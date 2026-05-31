@@ -19,6 +19,7 @@ use crate::soft_dirty::{
 #[cfg(target_arch = "x86_64")]
 use crate::vm_config::SgxEpcConfig;
 use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
+use crate::vm_fork::{ForkRegion, VmForkPlan};
 use crate::MEMORY_MANAGER_SNAPSHOT_ID;
 use crate::{GuestMemoryMmap, GuestRegionMmap};
 use acpi_tables::{aml, aml::Aml};
@@ -2181,6 +2182,109 @@ impl MemoryManager {
         Ok(table)
     }
 
+    /// Build a self-contained [`VmForkPlan`] that the child of a
+    /// `fork(2)` can use to dump every guest RAM region to disk.
+    ///
+    /// The plan only references host addresses and primitive numbers,
+    /// so the parent can drop all locks before forking.  This also
+    /// validates that every region uses a `MAP_PRIVATE` mapping; both
+    /// anonymous and file-backed `MAP_PRIVATE` are accepted (the
+    /// latter is what `fast_restore` produces, where guest RAM is
+    /// `MAP_PRIVATE`-mmap'd over the previous `memory-ranges` file).
+    ///
+    /// `MAP_SHARED` regions, hugepages and the dirty-log incremental
+    /// mode are rejected: under `MAP_SHARED` the child would observe
+    /// the parent's post-fork writes, corrupting the dump.
+    ///
+    /// For file-backed `MAP_PRIVATE` regions, an extra check refuses
+    /// the operation if any backing file shares its `(st_dev, st_ino)`
+    /// with the destination `memory-ranges`. Otherwise the child's
+    /// `renameat()` would replace the very file the parent is still
+    /// mmap'd against.
+    pub fn prepare_fork_plan(
+        &self,
+        dst_dir: PathBuf,
+    ) -> result::Result<VmForkPlan, MigratableError> {
+        if self.shared || self.hugepages {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork snapshot is unsupported when guest memory is shared or hugepage-backed"
+            )));
+        }
+        if self.dirty_log {
+            // Dirty-log driven snapshots are an incremental path; VmFork
+            // is full-dump only.  Refuse rather than silently mixing.
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork snapshot is incompatible with dirty_log mode"
+            )));
+        }
+        // virtio-mem hot(un)plug mutates the snapshot memory layout
+        // asynchronously; the parent's state.json and the child's
+        // dump could disagree.  Refuse rather than risk it.
+        for zone in self.memory_zones.values() {
+            if zone.virtio_mem_zone().is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork snapshot is incompatible with virtio-mem zones"
+                )));
+            }
+        }
+
+        // Identity of the destination memory-ranges file, if it
+        // already exists.  Used below to refuse the case where a
+        // file-backed region's backing file *is* the destination.
+        let dst_memory_path = dst_dir.join(crate::vm_fork::FORK_MEMORY_FILENAME);
+        let dst_memory_id = stat_dev_ino(&dst_memory_path);
+
+        let guest_memory = self.guest_memory.memory();
+        let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+        let mut file_offset: u64 = 0;
+        for range in self.snapshot_memory_ranges.regions() {
+            let region = guest_memory
+                .find_region(GuestAddress(range.gpa))
+                .ok_or_else(|| {
+                    MigratableError::MigrateSend(anyhow!(
+                        "VmFork: missing guest region for gpa {:x}",
+                        range.gpa
+                    ))
+                })?;
+            // MAP_SHARED stays rejected: under fork() the child would
+            // observe the parent's post-fork writes through the same
+            // shared mapping, corrupting the dump.
+            if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: region at gpa {:x} is MAP_SHARED",
+                    range.gpa
+                )));
+            }
+            // File-backed MAP_PRIVATE is allowed (fast_restore uses
+            // it), but the backing file must not collide with the
+            // destination memory-ranges file: the child would
+            // renameat() the destination on top of an inode that the
+            // parent still has mapped.
+            if let Some(fo) = region.file_offset() {
+                let src = fstat_dev_ino(fo.file());
+                if src.is_some() && src == dst_memory_id {
+                    return Err(MigratableError::MigrateSend(anyhow!(
+                        "VmFork: region at gpa {:x} is backed by the destination memory-ranges file",
+                        range.gpa
+                    )));
+                }
+            }
+            regions.push(ForkRegion {
+                gpa: range.gpa,
+                host_addr: region.as_ptr() as u64,
+                length: range.length,
+                file_offset,
+            });
+            file_offset += range.length;
+        }
+
+        Ok(VmForkPlan {
+            regions,
+            total_size: file_offset,
+            dst_dir,
+        })
+    }
+
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
         MemoryManagerSnapshotData {
             memory_ranges: self.snapshot_memory_ranges.clone(),
@@ -3307,6 +3411,50 @@ impl Transportable for MemoryManager {
                     file_offset += range.length;
                 }
             }
+        }
+
+        // Optional: also dump the full guest memory through a forked
+        // child, so the produced `memory-ranges-fork` file can be
+        // bit-compared against the legacy `memory-ranges` written
+        // above.  This is a validation hook for the upcoming VmFork
+        // snapshot path; it is gated behind an env var so the default
+        // behavior is unchanged and there is no extra downtime unless
+        // explicitly requested.
+        if std::env::var_os("CUBE_VMFORK_SNAPSHOT_VALIDATE").is_some() {
+            self.dump_via_fork_for_validation(destination_url)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl MemoryManager {
+    /// Validation-only helper used by Step 2 of the VmFork rollout: run
+    /// the fork-and-dump path *in addition to* the legacy synchronous
+    /// dump and wait for the child synchronously, so callers can diff
+    /// the two output files.  Production use will replace the legacy
+    /// dump with this path and return without waiting.
+    fn dump_via_fork_for_validation(
+        &self,
+        destination_url: &str,
+    ) -> result::Result<(), MigratableError> {
+        let dst_dir = url_to_path(destination_url)?;
+        let plan = self.prepare_fork_plan(dst_dir)?;
+
+        info!(
+            "VmFork validation: dumping {} bytes across {} regions via forked child",
+            plan.total_size,
+            plan.regions.len()
+        );
+
+        let pid = crate::vm_fork::fork_and_dump(plan)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
+        let code = crate::vm_fork::reap(pid)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: reap failed: {e}")))?;
+        if code != 0 {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork: child exited with code {code}"
+            )));
         }
         Ok(())
     }
@@ -4470,5 +4618,88 @@ mod sparse_full_tests {
         let _ = std::fs::remove_file(&out_path);
         let _ = std::fs::remove_file(&backing_path);
         assert_eq!(sparse_bytes, expected);
+    }
+}
+
+/// `(st_dev, st_ino)` of an open `File`, or `None` if `fstat` fails.
+///
+/// Used by [`MemoryManager::prepare_fork_plan`] to detect the case
+/// where a guest RAM region is `MAP_PRIVATE`-mmap'd over the very
+/// `memory-ranges` file the snapshot is about to (re)write.
+fn fstat_dev_ino(f: &File) -> Option<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: f is a valid open File, st is a valid stat buffer.
+    let ret = unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) };
+    if ret != 0 {
+        return None;
+    }
+    // SAFETY: fstat succeeded, so st is fully initialised.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// `(st_dev, st_ino)` of a path, or `None` if it does not exist or
+/// `stat` fails. A missing destination is fine — it just means
+/// there's no inode to collide with yet.
+fn stat_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: c is a valid C string, st is a valid stat buffer.
+    let ret = unsafe { libc::stat(c.as_ptr(), st.as_mut_ptr()) };
+    if ret != 0 {
+        return None;
+    }
+    // SAFETY: stat succeeded.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(test)]
+mod fork_plan_helpers_tests {
+    use super::{fstat_dev_ino, stat_dev_ino};
+    use std::io::Write;
+
+    /// `fstat_dev_ino` on an open file and `stat_dev_ino` on its
+    /// path must return the same identity. This is the invariant
+    /// `prepare_fork_plan` relies on to detect "destination file
+    /// is the backing file of a guest region".
+    #[test]
+    fn fstat_and_stat_agree_on_same_file() {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "vmfork-helper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(b"hello").unwrap();
+        f.sync_all().unwrap();
+
+        let via_fd = fstat_dev_ino(&f).expect("fstat");
+        let via_path = stat_dev_ino(&p).expect("stat");
+        assert_eq!(via_fd, via_path);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A non-existent path must return `None` rather than panicking
+    /// or giving back a bogus inode. This is what makes it safe to
+    /// call `stat_dev_ino` on the destination `memory-ranges` before
+    /// it has been written.
+    #[test]
+    fn stat_missing_path_returns_none() {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "vmfork-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(stat_dev_ino(&p).is_none());
     }
 }
