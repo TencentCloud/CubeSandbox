@@ -257,8 +257,9 @@ fn snapshot_api_command(
     url: &str,
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
+    fork: bool,
 ) -> Result<(), Error> {
-    snapshot_command(socket, "snapshot", url, snapshot_type, memory_vol_url)
+    snapshot_command(socket, "snapshot", url, snapshot_type, memory_vol_url, fork)
 }
 
 fn snapshot_command(
@@ -267,12 +268,14 @@ fn snapshot_command(
     url: &str,
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
+    fork: bool,
 ) -> Result<(), Error> {
     let snapshot_config = SnapshotConfig {
         destination_url: String::from(url),
         snapshot_type,
         memory_vol_url,
         include_memory: true,
+        fork,
     };
 
     simple_api_command(
@@ -316,7 +319,16 @@ fn pause2snapshot_api_command(
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
 ) -> Result<(), Error> {
-    snapshot_command(socket, "pause2snapshot", url, snapshot_type, memory_vol_url)
+    // pause2snapshot deliberately ignores `fork`: the VM is being torn
+    // down anyway, so there is no benefit to deferring the memory dump.
+    snapshot_command(
+        socket,
+        "pause2snapshot",
+        url,
+        snapshot_type,
+        memory_vol_url,
+        false,
+    )
 }
 
 fn resume_from_snap_api_command(socket: &mut UnixStream, config: &str) -> Result<(), Error> {
@@ -507,7 +519,13 @@ fn do_command(matches: &ArgMatches) -> Result<(), Error> {
             let sub_matches = matches.subcommand_matches("snapshot").unwrap();
             let (snapshot_config, snapshot_type, memory_vol_url) =
                 parse_snapshot_command_args(sub_matches);
-            snapshot_api_command(&mut socket, snapshot_config, snapshot_type, memory_vol_url)
+            snapshot_api_command(
+                &mut socket,
+                snapshot_config,
+                snapshot_type,
+                memory_vol_url,
+                sub_matches.get_flag("fork"),
+            )
         }
         Some("restore") => restore_api_command(
             &mut socket,
@@ -702,6 +720,16 @@ fn main() {
                         .long("memory-vol-url")
                         .help(MEMORY_VOL_URL_HELP)
                         .num_args(1),
+                )
+                .arg(
+                    Arg::new("fork")
+                        .long("fork")
+                        .help(
+                            "Use VmFork: dump guest memory in a forked child \
+                             so the VM resumes immediately. Requires anonymous \
+                             MAP_PRIVATE guest memory.",
+                        )
+                        .action(clap::ArgAction::SetTrue),
                 ),
         )
         .subcommand(

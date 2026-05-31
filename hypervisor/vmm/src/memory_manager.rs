@@ -3413,49 +3413,6 @@ impl Transportable for MemoryManager {
             }
         }
 
-        // Optional: also dump the full guest memory through a forked
-        // child, so the produced `memory-ranges-fork` file can be
-        // bit-compared against the legacy `memory-ranges` written
-        // above.  This is a validation hook for the upcoming VmFork
-        // snapshot path; it is gated behind an env var so the default
-        // behavior is unchanged and there is no extra downtime unless
-        // explicitly requested.
-        if std::env::var_os("CUBE_VMFORK_SNAPSHOT_VALIDATE").is_some() {
-            self.dump_via_fork_for_validation(destination_url)?;
-        }
-
-        Ok(())
-    }
-}
-
-impl MemoryManager {
-    /// Validation-only helper used by Step 2 of the VmFork rollout: run
-    /// the fork-and-dump path *in addition to* the legacy synchronous
-    /// dump and wait for the child synchronously, so callers can diff
-    /// the two output files.  Production use will replace the legacy
-    /// dump with this path and return without waiting.
-    fn dump_via_fork_for_validation(
-        &self,
-        destination_url: &str,
-    ) -> result::Result<(), MigratableError> {
-        let dst_dir = url_to_path(destination_url)?;
-        let plan = self.prepare_fork_plan(dst_dir)?;
-
-        info!(
-            "VmFork validation: dumping {} bytes across {} regions via forked child",
-            plan.total_size,
-            plan.regions.len()
-        );
-
-        let pid = crate::vm_fork::fork_and_dump(plan)
-            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
-        let code = crate::vm_fork::reap(pid)
-            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: reap failed: {e}")))?;
-        if code != 0 {
-            return Err(MigratableError::MigrateSend(anyhow!(
-                "VmFork: child exited with code {code}"
-            )));
-        }
         Ok(())
     }
 }
@@ -4635,7 +4592,7 @@ fn fstat_dev_ino(f: &File) -> Option<(u64, u64)> {
     }
     // SAFETY: fstat succeeded, so st is fully initialised.
     let st = unsafe { st.assume_init() };
-    Some((st.st_dev as u64, st.st_ino as u64))
+    Some((st.st_dev, st.st_ino))
 }
 
 /// `(st_dev, st_ino)` of a path, or `None` if it does not exist or
@@ -4651,7 +4608,7 @@ fn stat_dev_ino(path: &Path) -> Option<(u64, u64)> {
     }
     // SAFETY: stat succeeded.
     let st = unsafe { st.assume_init() };
-    Some((st.st_dev as u64, st.st_ino as u64))
+    Some((st.st_dev, st.st_ino))
 }
 
 #[cfg(test)]

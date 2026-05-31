@@ -190,6 +190,13 @@ pub struct SnapshotConfig {
     /// `..Default::default()` literal.
     #[serde(default = "default_include_memory")]
     pub include_memory: bool,
+    /// When true, the VMM forks a child to dump guest memory and
+    /// resumes vCPUs immediately, drastically reducing downtime.
+    /// Only honored by `vm.snapshot`; `vm.pause2snapshot` ignores it.
+    /// Requires anonymous `MAP_PRIVATE` guest memory (no shared, no
+    /// hugepage).
+    #[serde(default)]
+    pub fork: bool,
 }
 
 fn default_include_memory() -> bool {
@@ -203,6 +210,7 @@ impl Default for SnapshotConfig {
             snapshot_type: SnapshotType::default(),
             memory_vol_url: None,
             include_memory: true,
+            fork: false,
         }
     }
 }

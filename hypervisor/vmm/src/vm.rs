@@ -2576,6 +2576,144 @@ impl Vm {
         self.memory_manager.clone()
     }
 
+    /// VmFork variant of [`Transportable::send`].  Writes the JSON
+    /// state / config files exactly like the legacy path, but
+    /// off-loads the bulk guest-RAM dump to a `fork(2)`ed child so
+    /// the parent VMM can resume vCPUs immediately.
+    ///
+    /// Returns the child PID; the caller is responsible for reaping
+    /// it (typically via a detached thread) once the VM is back to
+    /// Running so that downtime is not extended.
+    ///
+    /// Preconditions:
+    ///   - The VM is paused (the snapshot path enforces this).
+    ///   - Guest RAM is anonymous `MAP_PRIVATE` (validated inside
+    ///     [`MemoryManager::prepare_fork_plan`]).
+    ///   - The caller drops every Mutex guard reachable from this
+    ///     `Vm` before invoking the returned closure / pid wait.
+    pub fn send_via_fork(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<libc::pid_t, MigratableError> {
+        let destination_url = &config.destination_url;
+        // Step 0: refuse configurations whose post-fork behaviour is
+        // unsafe or unspecified, regardless of guest memory backing:
+        //   - VFIO / vfio-user pin host pages and their DMA cannot be
+        //     correctly inherited across fork().
+        //   - vhost-user disks / net share guest memory with an
+        //     external process via SHM/eventfd; the child would
+        //     inherit those connections and either race with the
+        //     parent or be served stale data.
+        //   - virtio-balloon may MADV_DONTNEED guest pages at any
+        //     time; concurrent inflation during the dump would let
+        //     the parent drop pages the child is still pwriting.
+        //
+        // virtio-fs is NOT checked here: the native in-VMM backend
+        // (`--fs ...,native=true`) is fork-safe (no external process,
+        // no shared memory), and the vhost-user backend requires
+        // `mem,shared=on`, which is already rejected by
+        // `prepare_fork_plan`'s MAP_SHARED guard.
+        {
+            let cfg = self.config.lock().unwrap();
+            if cfg.devices.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: VFIO devices are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg.user_devices.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: user_devices (vfio-user) are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg
+                .disks
+                .as_ref()
+                .map_or(false, |v| v.iter().any(|d| d.vhost_user))
+            {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vhost-user disks are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg
+                .net
+                .as_ref()
+                .map_or(false, |v| v.iter().any(|n| n.vhost_user))
+            {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vhost-user net is incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg.balloon.is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: virtio-balloon is incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg.vdpa.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vDPA devices are incompatible with fork-based snapshot"
+                )));
+            }
+        }
+
+        // Step 1: write config.json + state.json synchronously.  These
+        // are tiny and there is no benefit in deferring them; doing so
+        // also keeps the on-disk layout invariant: by the time the
+        // parent returns from this call the snapshot is "openable",
+        // it just doesn't yet have memory contents.
+        let mut snapshot_config_path = url_to_path(destination_url)?;
+        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        let mut snapshot_config_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(snapshot_config_path)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        snapshot_config_file
+            .write(vm_config.as_bytes())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        snapshot_config_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        let mut snapshot_state_path = url_to_path(destination_url)?;
+        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
+        let mut snapshot_state_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(snapshot_state_path)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let mut snapshot_with_meta = snapshot.clone();
+        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
+            snapshot_type: config.snapshot_type,
+        });
+        let vm_state = serde_json::to_vec(&snapshot_with_meta)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        snapshot_state_file
+            .write(&vm_state)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        snapshot_state_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // Step 2: build the fork plan while we still hold a snapshot
+        // of the memory layout, then immediately drop the lock so the
+        // child does not inherit any held mutex.
+        let plan = {
+            let mm = self.memory_manager.lock().unwrap();
+            mm.prepare_fork_plan(url_to_path(destination_url)?)?
+        };
+
+        // Step 3: fork.  All Rust-level locks are released by now; the
+        // child only uses the plan's primitive fields.
+        let pid = crate::vm_fork::fork_and_dump(plan)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
+        Ok(pid)
+    }
+
     #[cfg(feature = "guest_debug")]
     pub fn debug_request(
         &mut self,
@@ -2998,6 +3136,7 @@ impl Transportable for Vm {
                 snapshot_type: config.snapshot_type,
                 memory_vol_url: config.memory_vol_url.clone(),
                 include_memory: true,
+                fork: false,
             };
             self.memory_manager
                 .lock()
