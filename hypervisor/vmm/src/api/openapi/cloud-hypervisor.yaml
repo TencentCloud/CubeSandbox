@@ -1141,6 +1141,14 @@ components:
         memory_vol_url:
           type: string
           description: Optional existing memory blob path for storing memory range data on a separate volume. Accepts /dev/... and file:///dev/... forms.
+        fork:
+          type: boolean
+          description: >-
+            If true, fork(2) a child process to dump guest memory and
+            resume vCPUs immediately. Reduces snapshot downtime to
+            roughly the cost of pause + state serialization + fork.
+            Only honored by /vm.snapshot. Requires anonymous
+            MAP_PRIVATE guest memory (no shared, no hugepage).
 
     VmCoredumpData:
       type: object

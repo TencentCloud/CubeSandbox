@@ -3,21 +3,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 //! VmFork: take a VM snapshot by `fork(2)`-ing a child process that dumps
-//! the entire guest RAM to disk, while the parent VMM resumes vCPUs almost
-//! immediately. The VM downtime is reduced to roughly `pause + state
-//! serialization + fork`, instead of `pause + full RAM write`.
+//! the entire guest RAM to disk while the parent VMM resumes vCPUs.
+//!
+//! The on-disk file is named `memory-ranges`, exactly the same as the
+//! legacy synchronous snapshot path, so a snapshot directory produced by
+//! either path is interchangeable on restore.
 //!
 //! Constraints:
 //! - Guest RAM must be backed by anonymous `MAP_PRIVATE` mappings so that
-//!   `fork(2)` gives the child a copy-on-write, point-in-time view of guest
-//!   memory.  Shared / hugepage / vhost-user / vfio backings are not
-//!   supported and must be filtered out by the caller.
+//!   `fork(2)` gives the child a copy-on-write, point-in-time view of
+//!   guest memory.  Shared / hugepage / file-backed regions are rejected
+//!   by `MemoryManager::prepare_fork_plan`.
+//! - The caller must guarantee no memory hotplug / balloon resize happens
+//!   during the snapshot; otherwise the parent's `state.json` and the
+//!   child's `memory-ranges` could disagree.
 //! - The child process MUST NOT take any Rust-level lock (including the
-//!   global stdio / log locks) that the parent might hold at fork time, or
-//!   that lives in another thread that does not exist in the child.  This
-//!   module deliberately uses raw `libc` I/O in the child path.
-//!
-//! See `docs/vm-fork-snapshot.md` for the full design.
+//!   global stdio / log locks).  Anything held by another thread at fork
+//!   time stays locked forever in the child.  This module sticks to raw
+//!   `libc` I/O in the child path.
 
 use std::ffi::CString;
 use std::io;
@@ -27,11 +30,9 @@ use std::path::{Path, PathBuf};
 
 use libc::{c_int, pid_t};
 
-/// Suffix used by VmFork-produced files, kept distinct from the legacy
-/// `memory-ranges` snapshot so the two can be diff'd for validation.
-pub const FORK_MEMORY_FILENAME: &str = "memory-ranges-fork";
-pub const FORK_META_FILENAME: &str = "memory-ranges-fork.meta";
-pub const FORK_DONE_FILENAME: &str = "memory-ranges-fork.done";
+/// Final memory image filename.  Matches the legacy synchronous path so
+/// VmFork output is a drop-in replacement.
+pub const FORK_MEMORY_FILENAME: &str = "memory-ranges";
 
 /// One contiguous chunk of guest RAM to be dumped by the child.
 ///
@@ -47,8 +48,8 @@ pub struct ForkRegion {
 }
 
 /// Everything the child needs to perform the dump.  Must be fully owned
-/// (no `Arc`, no references to anything reachable through a `Mutex`) so
-/// that the parent can drop all locks before calling [`fork_and_dump`].
+/// (no `Arc`, no references reachable through a `Mutex`) so the parent
+/// can drop all locks before calling [`fork_and_dump`].
 #[derive(Clone, Debug)]
 pub struct VmForkPlan {
     pub regions: Vec<ForkRegion>,
@@ -60,39 +61,25 @@ impl VmForkPlan {
     pub fn memory_path(&self) -> PathBuf {
         self.dst_dir.join(FORK_MEMORY_FILENAME)
     }
-    pub fn meta_path(&self) -> PathBuf {
-        self.dst_dir.join(FORK_META_FILENAME)
-    }
-    pub fn done_path(&self) -> PathBuf {
-        self.dst_dir.join(FORK_DONE_FILENAME)
-    }
 }
 
-/// fork() the current process and have the child synchronously dump the
-/// guest RAM described by `plan` into `plan.memory_path()`.  Returns the
-/// child PID to the parent.  The caller is responsible for reaping it via
-/// [`reap`].
+/// `fork(2)` the current process and have the child synchronously dump
+/// the guest RAM described by `plan` into `plan.memory_path()`.  Returns
+/// the child PID to the parent; the caller is responsible for waiting on
+/// it via [`reap`].
 ///
-/// Safety / correctness preconditions enforced by the caller, not here:
+/// Preconditions enforced by the caller, not here:
 ///   - The VM is paused, so no vCPU will mutate guest RAM concurrently.
 ///   - All `Mutex` / `RwLock` guards have been dropped on the calling
-///     thread.  Other threads may still hold locks; the child simply
-///     never touches them.
+///     thread.
 ///   - `plan.regions` reference live, anonymous `MAP_PRIVATE` mappings.
 pub fn fork_and_dump(plan: VmForkPlan) -> io::Result<pid_t> {
     // Pre-build C strings on the parent side so the child only does
     // async-signal-safe work after fork.
     let mem_tmp_c = path_to_cstring(&plan.dst_dir.join(format!("{FORK_MEMORY_FILENAME}.tmp")))?;
     let mem_final_c = path_to_cstring(&plan.memory_path())?;
-    let meta_tmp_c = path_to_cstring(&plan.dst_dir.join(format!("{FORK_META_FILENAME}.tmp")))?;
-    let meta_final_c = path_to_cstring(&plan.meta_path())?;
-    let done_c = path_to_cstring(&plan.done_path())?;
 
-    // Build the meta JSON in the parent (uses serde_json -> safe here).
-    let meta_json = build_meta_json(&plan);
-
-    // SAFETY: fork(2) is async-signal-safe.  We only read process-wide
-    // state from the child path that we control.
+    // SAFETY: fork(2) is async-signal-safe.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(io::Error::last_os_error());
@@ -105,24 +92,13 @@ pub fn fork_and_dump(plan: VmForkPlan) -> io::Result<pid_t> {
     // ---- child ----
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
-    let code = unsafe {
-        child_dump(
-            &plan,
-            &mem_tmp_c,
-            &mem_final_c,
-            &meta_tmp_c,
-            &meta_final_c,
-            &done_c,
-            &meta_json,
-        )
-    };
+    let code = unsafe { child_dump(&plan, &mem_tmp_c, &mem_final_c) };
     // _exit avoids running atexit handlers / flushing parent's stdio.
     unsafe { libc::_exit(code) };
 }
 
 /// Wait on a previously forked child.  Returns the child's exit code, or
-/// 128 + signum if it died from a signal.  Non-blocking variant should be
-/// added if the caller wants to poll instead.
+/// 128 + signum if it died from a signal.
 pub fn reap(pid: pid_t) -> io::Result<i32> {
     let mut status: c_int = 0;
     // SAFETY: waitpid with a valid status pointer.
@@ -148,45 +124,17 @@ fn path_to_cstring(p: &Path) -> io::Result<CString> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-fn build_meta_json(plan: &VmForkPlan) -> Vec<u8> {
-    // Hand-rolled to avoid pulling serde just for this; the schema is
-    // intentionally simple and stable.
-    let mut s = String::new();
-    s.push_str("{\"total_size\":");
-    s.push_str(&plan.total_size.to_string());
-    s.push_str(",\"regions\":[");
-    for (i, r) in plan.regions.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&format!(
-            "{{\"gpa\":{},\"length\":{},\"file_offset\":{}}}",
-            r.gpa, r.length, r.file_offset
-        ));
-    }
-    s.push_str("]}\n");
-    s.into_bytes()
-}
-
-/// All work the child does after `fork`.  Any failure path should return
-/// a non-zero exit code; the parent will surface that via [`reap`].
+/// All work the child does after `fork`.  Any failure path returns a
+/// non-zero exit code; the parent surfaces it via [`reap`].
 ///
-/// SAFETY: must run only in the child of `fork_and_dump`.
-unsafe fn child_dump(
-    plan: &VmForkPlan,
-    mem_tmp: &CString,
-    mem_final: &CString,
-    meta_tmp: &CString,
-    meta_final: &CString,
-    done: &CString,
-    meta_json: &[u8],
-) -> i32 {
+/// SAFETY: must run only in the child of [`fork_and_dump`].
+unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) -> i32 {
     // 1. Close inherited fds (except std{in,out,err}) to avoid leaking
     //    server sockets, KVM ioeventfds, virtio queue eventfds, etc.
     close_inherited_fds();
 
-    // 2. Open the memory tmp file with O_CLOEXEC; truncate to total size
-    //    so subsequent pwrite()s land at the right offsets.
+    // 2. Open the memory tmp file with O_CLOEXEC; truncate to total
+    //    size so subsequent pwrite()s land at the right offsets.
     let fd = libc::open(
         mem_tmp.as_ptr(),
         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
@@ -217,7 +165,6 @@ unsafe fn child_dump(
                 return 13;
             }
             if n == 0 {
-                // Should not happen on a regular file, treat as error.
                 libc::close(fd);
                 return 14;
             }
@@ -225,69 +172,31 @@ unsafe fn child_dump(
         }
     }
 
-    // 4. fsync + close + atomic rename to final memory file.
+    // 4. fsync + close + atomic rename to the final memory file.
     if libc::fsync(fd) < 0 {
         libc::close(fd);
         return 15;
     }
     libc::close(fd);
-    if libc::rename(mem_tmp.as_ptr(), mem_final.as_ptr()) < 0 {
+    // renameat with AT_FDCWD: the legacy SYS_rename is not always
+    // permitted by the VMM seccomp filter, but SYS_renameat /
+    // SYS_renameat2 are.
+    if libc::renameat(
+        libc::AT_FDCWD,
+        mem_tmp.as_ptr(),
+        libc::AT_FDCWD,
+        mem_final.as_ptr(),
+    ) < 0
+    {
         return 16;
     }
-
-    // 5. Write meta tmp -> rename.
-    let mfd = libc::open(
-        meta_tmp.as_ptr(),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-        0o600,
-    );
-    if mfd < 0 {
-        return 21;
-    }
-    let mut off: usize = 0;
-    while off < meta_json.len() {
-        let n = libc::write(
-            mfd,
-            meta_json.as_ptr().add(off) as *const libc::c_void,
-            meta_json.len() - off,
-        );
-        if n < 0 {
-            let err = *libc::__errno_location();
-            if err == libc::EINTR {
-                continue;
-            }
-            libc::close(mfd);
-            return 22;
-        }
-        off += n as usize;
-    }
-    if libc::fsync(mfd) < 0 {
-        libc::close(mfd);
-        return 23;
-    }
-    libc::close(mfd);
-    if libc::rename(meta_tmp.as_ptr(), meta_final.as_ptr()) < 0 {
-        return 24;
-    }
-
-    // 6. Touch the .done flag last so external watchers get a single
-    //    atomic transition from "missing" to "ready".
-    let dfd = libc::open(
-        done.as_ptr(),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-        0o600,
-    );
-    if dfd < 0 {
-        return 31;
-    }
-    libc::close(dfd);
 
     0
 }
 
-/// Close every fd we can find, except 0/1/2.  Best-effort: the child can
-/// tolerate leaked fds, but closing them avoids "ghost connections" if
-/// the parent later crashes while we're still dumping.
+/// Close every fd we can find, except 0/1/2.  Best-effort: leaked fds
+/// don't break correctness, but closing them avoids "ghost connections"
+/// if the parent later crashes while we're still dumping.
 ///
 /// Lists `/proc/self/fd` with raw `getdents64(2)` into a stack buffer
 /// rather than `opendir(3)`/`readdir(3)`: `opendir` allocates its
@@ -322,8 +231,7 @@ unsafe fn close_inherited_fds() {
                 }
                 pos += reclen;
                 let name_ptr = ent.add(name_at);
-                // Parse the directory entry name as a fd number, manually so
-                // we don't pull libc::atoi semantics on garbage.
+                // Manually parse the directory entry name as an fd number.
                 let mut fd: i64 = 0;
                 let mut i = 0;
                 let mut ok = true;
@@ -372,11 +280,10 @@ unsafe fn close_inherited_fds() {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::ffi::OsStrExt;
 
     /// Cover the happy path: fork a child, have it dump a single fake
-    /// region (an in-process buffer is fine since after fork the child
-    /// sees the same address), parent reaps and verifies file content.
+    /// region (an in-process buffer; after fork the child sees the same
+    /// address), parent reaps and verifies file content.
     #[test]
     fn fork_dump_single_region() {
         let dir = tempdir();
@@ -398,7 +305,6 @@ mod tests {
 
         let got = fs::read(plan.memory_path()).expect("read dumped memory");
         assert_eq!(got, payload);
-        assert!(plan.done_path().exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -484,9 +390,6 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&p).unwrap();
-        // Touch as_bytes so the import isn't unused on platforms without
-        // OsStr conversions; it's used implicitly via to_string_lossy.
-        let _ = p.as_os_str().as_bytes();
         p
     }
 }

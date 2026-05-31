@@ -766,6 +766,28 @@ impl Vmm {
     }
 
     fn vm_snapshot(&mut self, snapshot_config: &SnapshotConfig) -> result::Result<(), VmError> {
+        self.vm_snapshot_inner(snapshot_config, false)
+    }
+
+    /// VmFork variant of [`Self::vm_snapshot`].  The VM is paused only
+    /// long enough to serialize device/cpu state and `fork(2)`; vCPUs
+    /// are resumed as soon as the fork returns, so they run in
+    /// parallel with the child's memory dump.  The API call returns
+    /// without waiting for the dump; a detached reaper thread emits
+    /// `NotifyEvent::SnapshotComplete` (or `SnapshotFail`) once the
+    /// child has finished writing `memory-ranges` and exited.
+    fn vm_snapshot_fork(
+        &mut self,
+        snapshot_config: &SnapshotConfig,
+    ) -> result::Result<(), VmError> {
+        self.vm_snapshot_inner(snapshot_config, true)
+    }
+
+    fn vm_snapshot_inner(
+        &mut self,
+        snapshot_config: &SnapshotConfig,
+        fork: bool,
+    ) -> result::Result<(), VmError> {
         // Config-only snapshot: the guest keeps running and only the VM
         // configuration is serialized. `Vm::snapshot()` requires a paused VM
         // and would also produce state and memory, so it must not be entered.
@@ -773,16 +795,92 @@ impl Vmm {
             let vm_config = self.vm_config.as_ref().ok_or(VmError::VmNotRunning)?;
             return write_vm_config_only(snapshot_config, vm_config).map_err(VmError::SnapshotSend);
         }
-        if let Some(ref mut vm) = self.vm {
-            vm.snapshot()
-                .map_err(VmError::Snapshot)
-                .and_then(|snapshot| {
-                    vm.send(&snapshot, snapshot_config)
-                        .map_err(VmError::SnapshotSend)
-                })
-        } else {
-            Err(VmError::VmNotRunning)
+
+        let vm = self.vm.as_mut().ok_or(VmError::VmNotRunning)?;
+
+        if !fork {
+            let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
+            return vm
+                .send(&snapshot, snapshot_config)
+                .map_err(VmError::SnapshotSend);
         }
+
+        // VmFork path: pause -> snapshot state -> fork -> resume.
+        //
+        // No memory hotplug or balloon resize is permitted across this
+        // sequence: the parent's state.json describes the memory
+        // layout, and the child is dumping that exact layout.  Letting
+        // either change after fork would let the two diverge.
+        let was_running = matches!(vm.get_state(), Ok(crate::vm::VmState::Running));
+
+        // Track downtime: pause -> fork -> resume.  Useful for
+        // operators to verify the VmFork path actually delivers the
+        // expected speedup compared to the legacy synchronous dump.
+        let downtime_start = std::time::Instant::now();
+
+        if was_running {
+            vm.pause().map_err(VmError::Pause)?;
+        }
+
+        let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
+        let pid = vm
+            .send_via_fork(&snapshot, snapshot_config)
+            .map_err(VmError::SnapshotSend)?;
+
+        // Resume as soon as fork() returned; downtime ends here.
+        // From this point on the child is racing the parent: the
+        // parent writes guest RAM, triggering COW, while the child
+        // reads its (point-in-time) copy and pwrites it to disk.
+        if was_running {
+            if let Err(e) = vm.resume() {
+                // Even on resume failure we must still reap the
+                // child, otherwise it lingers as a zombie.
+                let _ = crate::vm_fork::reap(pid);
+                return Err(VmError::Resume(e));
+            }
+        }
+        let downtime = downtime_start.elapsed();
+        info!(
+            "VmFork: snapshot downtime {} us, child pid {}",
+            downtime.as_micros(),
+            pid
+        );
+
+        // Hand the child off to a detached reaper thread and return
+        // immediately, so the API call does not block on the dump.
+        // The reaper waits for the child to flush memory-ranges, then
+        // notifies completion: SnapshotComplete on success,
+        // SnapshotFail otherwise.  Consumers must wait for
+        // SnapshotComplete before using the snapshot directory.
+        let dump_start = std::time::Instant::now();
+        thread::Builder::new()
+            .name("vmfork-reaper".into())
+            .spawn(move || match crate::vm_fork::reap(pid) {
+                Ok(0) => {
+                    info!(
+                        "VmFork: child {} dumped memory in {} us (in parallel with running VM)",
+                        pid,
+                        dump_start.elapsed().as_micros()
+                    );
+                    event!("vm", "snapshot-complete");
+                    event_notify!(NotifyEvent::SnapshotComplete);
+                }
+                Ok(code) => {
+                    error!("VmFork: child {} exited with code {}", pid, code);
+                    event_notify!(NotifyEvent::SnapshotFail);
+                }
+                Err(e) => {
+                    error!("VmFork: waitpid({}) failed: {}", pid, e);
+                    event_notify!(NotifyEvent::SnapshotFail);
+                }
+            })
+            .map_err(|e| {
+                VmError::SnapshotSend(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: failed to spawn reaper thread: {e}"
+                )))
+            })?;
+
+        Ok(())
     }
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> result::Result<(), VmError> {
@@ -2142,10 +2240,13 @@ impl Vmm {
                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
                                 }
                                 ApiRequest::VmSnapshot(snapshot_data) => {
-                                    let response = self
-                                        .vm_snapshot(&snapshot_data)
-                                        .map_err(ApiError::VmSnapshot)
-                                        .map(|_| ApiResponsePayload::Empty);
+                                    let response = if snapshot_data.fork {
+                                        self.vm_snapshot_fork(&snapshot_data)
+                                    } else {
+                                        self.vm_snapshot(&snapshot_data)
+                                    }
+                                    .map_err(ApiError::VmSnapshot)
+                                    .map(|_| ApiResponsePayload::Empty);
 
                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
                                 }
