@@ -88,6 +88,7 @@ mod sigwinch_listener;
 pub mod soft_dirty;
 pub mod vm;
 pub mod vm_config;
+pub mod vm_fork;
 
 type GuestMemoryMmap = vm_memory::GuestMemoryMmap<AtomicBitmap>;
 type GuestRegionMmap = vm_memory::GuestRegionMmap<AtomicBitmap>;
