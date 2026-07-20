@@ -92,8 +92,15 @@ pub fn fork_and_dump(plan: VmForkPlan) -> io::Result<pid_t> {
     // ---- child ----
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
-    let code = unsafe { child_dump(&plan, &mem_tmp_c, &mem_final_c) };
+    // SAFETY: we are in the child of a successful fork(2) and hold no
+    // Rust locks; child_dump only calls async-signal-safe libc.
+    let code = match unsafe { child_dump(&plan, &mem_tmp_c, &mem_final_c) } {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
     // _exit avoids running atexit handlers / flushing parent's stdio.
+    // SAFETY: _exit is async-signal-safe and terminates the process immediately;
+    // no Rust destructors need to run in the forked child.
     unsafe { libc::_exit(code) };
 }
 
@@ -124,11 +131,12 @@ fn path_to_cstring(p: &Path) -> io::Result<CString> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-/// All work the child does after `fork`.  Any failure path returns a
-/// non-zero exit code; the parent surfaces it via [`reap`].
+/// All work the child does after `fork`.  On failure returns the exit
+/// code the caller should pass to `_exit`; the parent surfaces it via
+/// [`reap`].
 ///
 /// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) -> i32 {
+unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) -> Result<(), i32> {
     // 1. Close inherited fds (except std{in,out,err}) to avoid leaking
     //    server sockets, KVM ioeventfds, virtio queue eventfds, etc.
     close_inherited_fds();
@@ -141,11 +149,11 @@ unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) 
         0o600,
     );
     if fd < 0 {
-        return 11;
+        return Err(11);
     }
     if libc::ftruncate(fd, plan.total_size as libc::off_t) < 0 {
         libc::close(fd);
-        return 12;
+        return Err(12);
     }
 
     // 3. Walk regions and pwrite each one.
@@ -162,11 +170,11 @@ unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) 
                     continue;
                 }
                 libc::close(fd);
-                return 13;
+                return Err(13);
             }
             if n == 0 {
                 libc::close(fd);
-                return 14;
+                return Err(14);
             }
             written += n as u64;
         }
@@ -175,7 +183,7 @@ unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) 
     // 4. fsync + close + atomic rename to the final memory file.
     if libc::fsync(fd) < 0 {
         libc::close(fd);
-        return 15;
+        return Err(15);
     }
     libc::close(fd);
     // renameat with AT_FDCWD: the legacy SYS_rename is not always
@@ -188,10 +196,10 @@ unsafe fn child_dump(plan: &VmForkPlan, mem_tmp: &CString, mem_final: &CString) 
         mem_final.as_ptr(),
     ) < 0
     {
-        return 16;
+        return Err(16);
     }
 
-    0
+    Ok(())
 }
 
 /// Close every fd we can find, except 0/1/2.  Best-effort: leaked fds
@@ -240,7 +248,7 @@ unsafe fn close_inherited_fds() {
                     if c == 0 {
                         break;
                     }
-                    if !(b'0'..=b'9').contains(&c) {
+                    if !c.is_ascii_digit() {
                         ok = false;
                         break;
                     }
