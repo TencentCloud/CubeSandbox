@@ -2351,6 +2351,116 @@ fn assert_memory_ranges_full_size(snapshot_dir: &str, mem_params: &str) {
     );
 }
 
+/// Invoke `ch-remote snapshot <url> --fork` (VmFork path) against a
+/// running VM and wait until the child dumper has finished writing
+/// `memory-ranges`.
+///
+/// Differs from [`snapshot_and_check_events`] in three ways:
+///
+/// 1. No explicit `pause` step: the fork path pauses / resumes the
+///    VM internally, and the API returns while the dump is still in
+///    flight in the forked child.
+/// 2. We poll the event log for the `snapshot-complete` event
+///    emitted by the detached reaper thread once the child exits 0.
+///    That is the *only* stable signal that `memory-ranges` is on
+///    disk and safe to restore from.
+/// 3. `snapshot-fail` (child exited non-zero or `waitpid` failed) is
+///    treated as a hard test failure.
+fn fork_snapshot_and_check_events(api_socket: &str, snapshot_dir: &str, event_path: &str) {
+    // Kick off the fork-based snapshot.  The API returns as soon as
+    // fork() succeeds and the parent has resumed the vCPUs; the
+    // guest RAM dump keeps running in the background.
+    let mut cmd = Command::new(clh_command("ch-remote"));
+    cmd.args([
+        &format!("--api-socket={}", api_socket),
+        "snapshot",
+        format!("file://{}", snapshot_dir).as_str(),
+        "--fork",
+    ]);
+    let output = cmd.output().expect("Failed to launch ch-remote");
+    assert!(
+        output.status.success(),
+        "ch-remote snapshot --fork failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The synchronous half of the fork path still emits the standard
+    // snapshotting / snapshotted pair; verify that as a sanity check.
+    let latest_events = [
+        &MetaEvent {
+            event: "snapshotting".to_string(),
+            device_id: None,
+        },
+        &MetaEvent {
+            event: "snapshotted".to_string(),
+            device_id: None,
+        },
+    ];
+    // The snapshotted event is emitted synchronously before the API
+    // returns, so a short sleep is enough to make sure it has been
+    // written to the event log.  The VM was booted before this call
+    // (so `starting` / `booting` / `booted` sit at the head of the
+    // log) and the fork path immediately follows `snapshotted` with
+    // `pausing` / `paused` / `resuming` / `resumed` and eventually
+    // `snapshot-complete` at the tail.  Neither
+    // `check_sequential_events_exact` (head-aligned) nor
+    // `check_latest_events_exact` (tail-aligned) fits this case;
+    // use the subsequence-matching `check_sequential_events` to
+    // assert that `snapshotting` is followed by `snapshotted`
+    // somewhere in the log while ignoring surrounding events.
+    thread::sleep(std::time::Duration::new(2, 0));
+    assert!(check_sequential_events(&latest_events, event_path));
+
+    // Now block until the reaper thread reports the async dump has
+    // finished.  Give it a generous wall-clock budget: a multi-GiB
+    // memory-ranges dump on slow storage can take a while, and we do
+    // not want spurious CI failures.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let complete = MetaEvent {
+        event: "snapshot-complete".to_string(),
+        device_id: None,
+    };
+    let fail = MetaEvent {
+        event: "snapshot-fail".to_string(),
+        device_id: None,
+    };
+    loop {
+        // Any snapshot-fail is fatal regardless of how long we have
+        // waited: the child dumper reported a non-zero exit code.
+        let log = fs::read_to_string(event_path).unwrap_or_default();
+        assert!(
+            !log.contains("\"snapshot-fail\""),
+            "VmFork child reported snapshot-fail; event log:\n{}",
+            log
+        );
+        if check_latest_events_exact(&[&complete], event_path) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for snapshot-complete event; event log:\n{}",
+                log
+            );
+        }
+        thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Silence "unused" warnings for `fail` when the assertion above
+    // short-circuits: it documents the negative event we scan for.
+    let _ = fail;
+
+    // memory-ranges must exist and be non-empty by the time we get
+    // here: this is the whole point of waiting for snapshot-complete.
+    let mem_path = format!("{}/memory-ranges", snapshot_dir);
+    let mem_size = fs::metadata(&mem_path)
+        .unwrap_or_else(|e| panic!("stat {}: {}", mem_path, e))
+        .len();
+    assert!(
+        mem_size > 0,
+        "memory-ranges at {} is empty after snapshot-complete",
+        mem_path
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn _test_restore_from_config(
     binary_path: &str,
@@ -6930,6 +7040,342 @@ mod common_parallel {
         let r = std::panic::catch_unwind(|| {
             assert!(String::from_utf8_lossy(&output.stdout).contains(&console_text));
         });
+        handle_child_output(r, &output);
+    }
+
+    // ---------------------------------------------------------------
+    // VmFork snapshot integration tests.
+    //
+    // These exercise the `vm.snapshot --fork` path introduced by the
+    // vmfork-dev branch: pause -> serialize state -> fork(2) -> resume,
+    // with the forked child writing memory-ranges asynchronously.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn test_snapshot_restore_fork_basic() {
+        _test_snapshot_restore_fork("size=2G");
+    }
+
+    /// Happy-path VmFork snapshot / restore round-trip.  Boots a VM
+    /// with plain anonymous MAP_PRIVATE guest memory (the only
+    /// backing the fork plan accepts), takes a fork-snapshot,
+    /// tears down the source, restores from the same directory,
+    /// and validates that the restored guest is functional.
+    fn _test_snapshot_restore_fork(mem_params: &str) {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket_source = format!("{}.1", temp_api_path(&guest.tmp_dir));
+
+        let net_id = "net123";
+        let net_params = format!(
+            "id={},tap=,mac={},ip={},mask=255.255.255.0",
+            net_id, guest.network.guest_mac, guest.network.host_ip
+        );
+
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_source])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=2"])
+            .args(["--memory", mem_params])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let console_text = String::from("On a branch floating down river a cricket, singing.");
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+
+            assert_eq!(guest.get_cpu_count().unwrap_or_default(), 2);
+            guest.check_devices_common(Some(&socket), Some(&console_text), None);
+
+            // Trigger the fork-based snapshot and wait for the async
+            // dumper to finish writing memory-ranges.
+            fork_snapshot_and_check_events(
+                api_socket_source.as_str(),
+                snapshot_dir.as_str(),
+                event_path.as_str(),
+            );
+        });
+
+        // Shutdown the source VM and check console output.
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let r = std::panic::catch_unwind(|| {
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&console_text));
+        });
+        handle_child_output(r, &output);
+
+        // memory-ranges must be at least as big as the configured
+        // guest RAM: fork path does not do dirty-log filtering.
+        let mem_config = MemoryConfig::parse(mem_params, None).unwrap();
+        let mem_ranges_path = format!("{}/memory-ranges", snapshot_dir);
+        let mem_ranges_bytes = fs::metadata(mem_ranges_path)
+            .expect("stat memory-ranges")
+            .len();
+        assert!(
+            mem_ranges_bytes >= mem_config.size,
+            "memory-ranges ({} bytes) is smaller than configured RAM ({} bytes)",
+            mem_ranges_bytes,
+            mem_config.size
+        );
+
+        // Remove the vsock socket file so the restored VM gets a
+        // fresh one via the same path.
+        Command::new("rm")
+            .arg("-f")
+            .arg(socket.as_str())
+            .output()
+            .unwrap();
+
+        let api_socket_restored = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let event_path_restored = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+
+        // Restore from the fork-produced snapshot directory using
+        // the standard restore path -- the whole point of writing
+        // memory-ranges is that fork=true / fork=false outputs are
+        // interchangeable at restore time.
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_restored])
+            .args([
+                "--event-monitor",
+                format!("path={}", event_path_restored).as_str(),
+            ])
+            .args([
+                "--restore",
+                format!("source_url=file://{}", snapshot_dir).as_str(),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        thread::sleep(std::time::Duration::new(10, 0));
+        let expected_events = [
+            &MetaEvent {
+                event: "starting".to_string(),
+                device_id: None,
+            },
+            &MetaEvent {
+                event: "restoring".to_string(),
+                device_id: None,
+            },
+        ];
+        assert!(check_sequential_events_exact(
+            &expected_events,
+            &event_path_restored
+        ));
+
+        let r = std::panic::catch_unwind(|| {
+            let latest_events = [
+                &MetaEvent {
+                    event: "restored".to_string(),
+                    device_id: None,
+                },
+                &MetaEvent {
+                    event: "resuming".to_string(),
+                    device_id: None,
+                },
+                &MetaEvent {
+                    event: "resumed".to_string(),
+                    device_id: None,
+                },
+            ];
+            assert!(check_latest_events_exact(
+                &latest_events,
+                &event_path_restored
+            ));
+
+            assert_eq!(guest.get_cpu_count().unwrap_or_default(), 2);
+            guest.check_devices_common(Some(&socket), Some(&console_text), None);
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let r = std::panic::catch_unwind(|| {
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&console_text));
+        });
+        handle_child_output(r, &output);
+    }
+
+    /// Regression: fork- and legacy-produced snapshot directories
+    /// must be layout-compatible.  The output file is named
+    /// `memory-ranges` in both cases, and its size must be at least
+    /// the configured guest RAM size (fork does no dirty-log
+    /// filtering, so it is a full dump).
+    #[test]
+    fn test_snapshot_fork_memory_ranges_layout() {
+        let mem_params = "size=1G";
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", mem_params])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+
+            fork_snapshot_and_check_events(
+                api_socket.as_str(),
+                snapshot_dir.as_str(),
+                event_path.as_str(),
+            );
+
+            // Verify on-disk layout matches the legacy path: the
+            // canonical file is memory-ranges (not "memory-ranges-fork"
+            // or similar) and state.json / config.json coexist.
+            for name in ["memory-ranges", "state.json", "config.json"] {
+                let p = format!("{}/{}", snapshot_dir, name);
+                assert!(
+                    std::path::Path::new(&p).exists(),
+                    "missing expected snapshot file: {}",
+                    p
+                );
+            }
+            // No stale side-car files should be produced any more
+            // (they were removed by the 'simplify VmFork output'
+            // commit).
+            for stale in [
+                "memory-ranges.tmp",
+                "memory-ranges.meta",
+                "memory-ranges.done",
+            ] {
+                let p = format!("{}/{}", snapshot_dir, stale);
+                assert!(
+                    !std::path::Path::new(&p).exists(),
+                    "stale side-car file still present: {}",
+                    p
+                );
+            }
+
+            let mem_config = MemoryConfig::parse(mem_params, None).unwrap();
+            let mem_ranges_bytes = fs::metadata(format!("{}/memory-ranges", snapshot_dir))
+                .expect("stat memory-ranges")
+                .len();
+            assert!(
+                mem_ranges_bytes >= mem_config.size,
+                "fork memory-ranges ({} bytes) < configured RAM ({} bytes)",
+                mem_ranges_bytes,
+                mem_config.size
+            );
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+    }
+
+    /// Negative test: `prepare_fork_plan` rejects guest memory
+    /// backings that are incompatible with copy-on-write fork
+    /// semantics.  Booting a VM with `mem,shared=on` and then
+    /// asking for a fork-snapshot must fail synchronously; the API
+    /// must return non-zero and no `snapshot-complete` event must
+    /// ever be produced.
+    #[test]
+    fn test_snapshot_fork_rejects_shared_memory() {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", "size=1G,shared=true"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+
+            // Kick off the fork snapshot -- must fail because
+            // shared=true regions are refused by prepare_fork_plan.
+            let mut cmd = Command::new(clh_command("ch-remote"));
+            cmd.args([
+                &format!("--api-socket={}", api_socket),
+                "snapshot",
+                format!("file://{}", snapshot_dir).as_str(),
+                "--fork",
+            ]);
+            let output = cmd.output().expect("Failed to launch ch-remote");
+            assert!(
+                !output.status.success(),
+                "ch-remote snapshot --fork unexpectedly succeeded on shared guest memory; \
+                 stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            // Give the VMM a beat to flush any event, then confirm
+            // no snapshot-complete was ever emitted for this VM.
+            thread::sleep(std::time::Duration::new(2, 0));
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            assert!(
+                !log.contains("\"snapshot-complete\""),
+                "unexpected snapshot-complete event after a rejected \
+                 fork snapshot; event log:\n{}",
+                log
+            );
+
+            // The VM must remain runnable: the failure must be a
+            // clean rejection, not a half-torn-down VM.
+            assert!(remote_command(&api_socket, "info", None));
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
         handle_child_output(r, &output);
     }
 
