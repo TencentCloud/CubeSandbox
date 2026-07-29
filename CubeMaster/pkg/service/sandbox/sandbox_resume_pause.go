@@ -861,26 +861,6 @@ func lookupPauseSnapshotID(ctx context.Context, sandboxID string) string {
 	return ""
 }
 
-// resolvePauseHost prefers the pause-snap replica node, then cache/proxy.
-func resolvePauseHost(ctx context.Context, sandboxID string) (string, string, bool) {
-	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil && rec.NodeIP != "" {
-		return rec.NodeID, rec.NodeIP, true
-	}
-	if v := localcache.GetSandboxCache(sandboxID); v != nil && v.HostIP != "" {
-		return v.HostID, v.HostIP, true
-	}
-	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok && proxyMap != nil {
-		return proxyMap.HostID, proxyMap.HostIP, true
-	}
-	return "", "", false
-}
-
-// resolvePauseHostIP prefers the pause-snap replica node, then cache/proxy.
-func resolvePauseHostIP(ctx context.Context, sandboxID string) (string, bool) {
-	_, ip, ok := resolvePauseHost(ctx, sandboxID)
-	return ip, ok
-}
-
 // resumePlacement returns where Resume should Create. Same-node cases
 // (XFS, S3 not remote-ready, host-mount) use the pause row's node and
 // never consult the in-memory heartbeat cache. Only S3 remote=ready may
