@@ -16,6 +16,7 @@ lazy_static! {
 pub enum NotifyEvent {
     SnapshotComplete,
     SnapshotFail,
+    SnapshotCancelled,
     VmShutdown,
     VsockServerReady,
     RestoreReady,

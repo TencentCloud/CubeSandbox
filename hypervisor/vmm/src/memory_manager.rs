@@ -63,7 +63,8 @@ use vm_memory::{
 };
 use vm_migration::{
     protocol::MemoryRange, protocol::MemoryRangeTable, Migratable, MigratableError, Pausable,
-    Snapshot, SnapshotConfig, SnapshotDataSection, SnapshotType, Snapshottable, Transportable,
+    SharedFlag, Snapshot, SnapshotConfig, SnapshotDataSection, SnapshotType, Snapshottable,
+    Transportable,
 };
 
 pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
@@ -313,6 +314,12 @@ pub struct MemoryManager {
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
+    /// Cancellation flag observed by the snapshot write loops so a
+    /// caller can abort an in-progress `send` from another thread.
+    /// Injected at construction time by the VMM and shared with the
+    /// `Vmm` itself, so raising the flag on either end is visible to
+    /// both. Never rebound after construction; there is no setter.
+    snapshot_cancel: Arc<SharedFlag>,
     /// Whether the soft-dirty tracker is currently armed (i.e. the previous
     /// snapshot cycle ended with a successful `clear_soft_dirty()`, so the
     /// pagemap bit-55 set this cycle reflects only writes that happened
@@ -1046,6 +1053,7 @@ impl MemoryManager {
         existing_memory_files: Option<HashMap<u32, File>>,
         snap_file: Option<File>,
         #[cfg(target_arch = "x86_64")] sgx_epc_config: Option<Vec<SgxEpcConfig>>,
+        snapshot_cancel: Arc<SharedFlag>,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
         trace_scoped!("MemoryManager::new");
 
@@ -1300,6 +1308,7 @@ impl MemoryManager {
             sgx_epc_region: None,
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
+            snapshot_cancel,
             soft_dirty_armed: AtomicBool::new(false),
             memory_zones,
             guest_ram_mappings: Vec::new(),
@@ -1329,6 +1338,7 @@ impl MemoryManager {
         Ok(Arc::new(Mutex::new(memory_manager)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_from_snapshot(
         snapshot: &Snapshot,
         vm: Arc<dyn hypervisor::Vm>,
@@ -1337,6 +1347,7 @@ impl MemoryManager {
         prefault: bool,
         phys_bits: u8,
         memory_vol_url: Option<&str>,
+        snapshot_cancel: Arc<SharedFlag>,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
         if let Some(source_url) = source_url {
             let memory_file_target =
@@ -1371,6 +1382,7 @@ impl MemoryManager {
                 memory_file,
                 #[cfg(target_arch = "x86_64")]
                 None,
+                snapshot_cancel,
             )?;
 
             if !fast_restore {
@@ -2310,7 +2322,12 @@ impl MemoryManager {
             file_offset += range.length;
         }
 
-        Ok(VmForkPlan::new(regions, snapshot_type, memory_image))
+        Ok(VmForkPlan::new(
+            regions,
+            snapshot_type,
+            memory_image,
+            self.snapshot_cancel.clone(),
+        ))
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
@@ -2469,6 +2486,15 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Poll the injected cancel token. Cheap enough (one atomic load)
+    /// to call from any snapshot write loop.
+    #[inline]
+    fn check_snapshot_cancel(&self) -> result::Result<(), MigratableError> {
+        self.snapshot_cancel
+            .check()
+            .inspect_err(|_| info!("Snapshot cancelled"))
+    }
+
     pub fn save_range_to_file(
         &self,
         mut memory_file: &File,
@@ -2490,6 +2516,9 @@ impl MemoryManager {
         // following the correct behavior. For more info about this issue
         // see: https://github.com/rust-vmm/vm-memory/issues/174
         loop {
+            // A single range may still be gigabytes wide, so poll the
+            // cancel flag between chunks rather than only between ranges.
+            self.check_snapshot_cancel()?;
             let bytes_written = guest_memory
                 .write_volatile_to(
                     GuestAddress(range.gpa + offset),
@@ -2584,6 +2613,7 @@ impl MemoryManager {
         for (range, file_off) in
             snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
         {
+            self.check_snapshot_cancel()?;
             self.save_range_to_file(&memory_file, &range, file_off)?;
         }
 
@@ -2732,6 +2762,7 @@ impl MemoryManager {
         for (range, file_off) in
             snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
         {
+            self.check_snapshot_cancel()?;
             self.save_range_to_file(&memory_file, &range, file_off)?;
         }
         info!(
@@ -3360,6 +3391,7 @@ impl Transportable for MemoryManager {
 
             let mut offset = 0_u64;
             for range in self.snapshot_memory_ranges.regions() {
+                self.check_snapshot_cancel()?;
                 let vmm_dirty_bitmap = match self
                     .guest_memory
                     .memory()
@@ -3410,6 +3442,7 @@ impl Transportable for MemoryManager {
 
                 if !sub_table.regions().is_empty() {
                     for r in sub_table.regions() {
+                        self.check_snapshot_cancel()?;
                         self.save_range_to_file(&memory_file, r, r.gpa - range.gpa + offset)?;
                     }
                 }
@@ -3436,6 +3469,7 @@ impl Transportable for MemoryManager {
                 info!("Saving full guest memory to snapshot image file.");
                 let mut file_offset = 0u64;
                 for range in self.snapshot_memory_ranges.regions() {
+                    self.check_snapshot_cancel()?;
                     self.save_range_to_file(&memory_file, range, file_offset)?;
                     file_offset += range.length;
                 }

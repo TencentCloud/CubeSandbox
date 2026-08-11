@@ -133,6 +133,12 @@ pub enum Error {
     #[error("Error creating epoll context: {0}")]
     Epoll(#[source] io::Error),
 
+    /// Cannot allocate the shared-memory cancel flag used by the
+    /// snapshot subsystem. Failure here means the kernel refused a
+    /// `MAP_SHARED | MAP_ANONYMOUS` page, which is fatal for the VMM.
+    #[error("Error allocating snapshot cancel flag: {0}")]
+    AllocCancelToken(#[source] io::Error),
+
     /// Cannot create HTTP thread
     #[error("Error spawning HTTP thread: {0}")]
     HttpThreadSpawn(#[source] io::Error),
@@ -483,6 +489,17 @@ pub struct Vmm {
     sandbox_id: String,
     vcpu_started: Arc<AtomicBool>,
     guest_reset_shutdown: bool,
+    /// Cross-process cancel flag for the currently running snapshot.
+    /// Allocated once at VMM construction and reused for every
+    /// snapshot: the memory manager holds a clone that its write loops
+    /// poll, and the fork path passes another clone into the child so
+    /// both paths observe the same MAP_SHARED page.
+    ///
+    /// Because API requests are serialised by the VMM control loop,
+    /// two snapshots can never overlap: `vm_snapshot_inner` calls
+    /// [`vm_migration::SharedFlag::reset`] on entry, which is the only
+    /// way the flag ever moves back to `false`.
+    snapshot_cancel: Arc<vm_migration::SharedFlag>,
 }
 
 impl Vmm {
@@ -627,6 +644,9 @@ impl Vmm {
             sandbox_id,
             vcpu_started,
             guest_reset_shutdown,
+            snapshot_cancel: Arc::new(
+                vm_migration::SharedFlag::new().map_err(Error::AllocCancelToken)?,
+            ),
         })
     }
 
@@ -680,6 +700,7 @@ impl Vmm {
                         self.sandbox_id.clone(),
                         self.vcpu_started.clone(),
                         self.guest_reset_shutdown,
+                        self.snapshot_cancel.clone(),
                     )?;
 
                     self.vm = Some(vm);
@@ -798,6 +819,13 @@ impl Vmm {
 
         let vm = self.vm.as_mut().ok_or(VmError::VmNotRunning)?;
 
+        // Clear any stale cancel from a previous snapshot so a delayed
+        // `vm.cancel-snapshot` request cannot immediately fail this one.
+        // Safe to do unconditionally because the VMM control loop
+        // serialises snapshot requests: no other snapshot can be
+        // observing the flag right now.
+        self.snapshot_cancel.reset();
+
         if !fork {
             let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
             return vm
@@ -822,6 +850,10 @@ impl Vmm {
             vm.pause().map_err(VmError::Pause)?;
         }
 
+        // The MemoryManager already holds a clone of `snapshot_cancel`
+        // (injected at construction time), so `send_via_fork` can wire
+        // the same MAP_SHARED page into the fork plan on its own -- no
+        // need to thread the flag through this call.
         let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
         let pid = vm
             .send_via_fork(&snapshot, snapshot_config)
@@ -865,14 +897,26 @@ impl Vmm {
                     event!("vm", "snapshot-complete");
                     event_notify!(NotifyEvent::SnapshotComplete);
                 }
+                Ok(code) if code == crate::vm_fork::CANCEL_EXIT_CODE => {
+                    // Distinct from SnapshotFail: the dump was aborted
+                    // because the operator called `vm.cancel-snapshot`,
+                    // not because an I/O or scan step failed.
+                    info!(
+                        "VmFork: child {} cancelled by user after {} us",
+                        pid,
+                        dump_start.elapsed().as_micros()
+                    );
+                    event!("vm", "snapshot-cancelled");
+                    event_notify!(NotifyEvent::SnapshotCancelled);
+                }
                 Ok(code) => {
                     error!("VmFork: child {} exited with code {}", pid, code);
-                    event!("vm", "snapshot-failed");
+                    event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
                 Err(e) => {
                     error!("VmFork: waitpid({}) failed: {}", pid, e);
-                    event!("vm", "snapshot-failed");
+                    event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
             })
@@ -959,6 +1003,7 @@ impl Vmm {
             self.vcpu_started.clone(),
             restore_cfg.memory_vol_url.as_deref(),
             self.guest_reset_shutdown,
+            self.snapshot_cancel.clone(),
         )?;
 
         // Now we can restore the rest of the VM.
@@ -1048,6 +1093,7 @@ impl Vmm {
             self.sandbox_id.clone(),
             self.vcpu_started.clone(),
             self.guest_reset_shutdown,
+            self.snapshot_cancel.clone(),
         )?;
 
         // And we boot it
@@ -1509,6 +1555,7 @@ impl Vmm {
             None,
             #[cfg(target_arch = "x86_64")]
             None,
+            self.snapshot_cancel.clone(),
         )
         .map_err(|e| {
             MigratableError::MigrateReceive(anyhow!(
@@ -2054,6 +2101,24 @@ impl Vmm {
         })
     }
 
+    /// Raise the cancel flag a fork-based dump child polls between
+    /// writes. Idempotent: raising the flag when no snapshot is running
+    /// just leaves it set until the next snapshot begins, which resets
+    /// it back to `false`.
+    ///
+    /// Only a `--fork` snapshot can be cancelled. The inline write loops
+    /// poll the same flag, but they run on this control loop, so this
+    /// request is only dispatched after they have finished.
+    fn vm_cancel_snapshot(&mut self) -> result::Result<(), VmError> {
+        info!("Cancelling snapshot");
+
+        // The token lives on a MAP_SHARED page, so the forked child
+        // sees it being raised here.
+        self.snapshot_cancel.cancel();
+
+        Ok(())
+    }
+
     fn control_loop(
         &mut self,
         api_receiver: Rc<Receiver<ApiRequest>>,
@@ -2405,6 +2470,14 @@ impl Vmm {
                                     let response = self
                                         .vm_power_button()
                                         .map_err(ApiError::VmPowerButton)
+                                        .map(|_| ApiResponsePayload::Empty);
+
+                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                }
+                                ApiRequest::VmCancelSnapshot => {
+                                    let response = self
+                                        .vm_cancel_snapshot()
+                                        .map_err(ApiError::VmCancelSnapshot)
                                         .map(|_| ApiResponsePayload::Empty);
 
                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;

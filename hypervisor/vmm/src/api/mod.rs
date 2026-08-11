@@ -157,6 +157,9 @@ pub enum ApiError {
 
     /// Error triggering power button
     VmPowerButton(VmError),
+
+    /// Error canceling snapshot
+    VmCancelSnapshot(VmError),
     Service(VmmServiceError),
 }
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -198,6 +201,7 @@ impl Display for ApiError {
             VmReceiveMigration(migratable_error) => write!(f, "{}", migratable_error),
             VmSendMigration(migratable_error) => write!(f, "{}", migratable_error),
             VmPowerButton(vm_error) => write!(f, "{}", vm_error),
+            VmCancelSnapshot(vm_error) => write!(f, "{}", vm_error),
             VmSetFs(vm_error) => write!(f, "{}", vm_error),
             Service(service_error) => write!(f, "{}", service_error),
         }
@@ -394,6 +398,10 @@ pub enum ApiRequest {
 
     // Trigger power button
     VmPowerButton,
+
+    /// Cancel an in-progress snapshot. Idempotent: raising the cancel
+    /// flag has no effect if no snapshot is running.
+    VmCancelSnapshot,
 }
 
 pub fn vm_create(config: Box<VmConfig>) -> ApiResult<()> {
@@ -492,6 +500,9 @@ pub enum VmAction {
 
     /// Power Button for clean shutdown
     PowerButton,
+
+    /// Cancel Snapshot
+    CancelSnapshot,
 }
 
 fn vm_action(action: VmAction) -> ApiResult<Option<Body>> {
@@ -525,6 +536,7 @@ fn vm_action(action: VmAction) -> ApiResult<Option<Body>> {
         ReceiveMigration(v) => ApiRequest::VmReceiveMigration(v),
         SendMigration(v) => ApiRequest::VmSendMigration(v),
         PowerButton => ApiRequest::VmPowerButton,
+        CancelSnapshot => ApiRequest::VmCancelSnapshot,
     };
 
     let body = match VMM_SERVICE
@@ -707,4 +719,8 @@ pub fn vm_add_vdpa(data: Arc<VdpaConfig>) -> ApiResult<Option<Body>> {
 
 pub fn vm_add_vsock(data: Arc<VsockConfig>) -> ApiResult<Option<Body>> {
     vm_action(VmAction::AddVsock(data))
+}
+
+pub fn vm_cancel_snapshot() -> ApiResult<Option<Body>> {
+    vm_action(VmAction::CancelSnapshot)
 }
