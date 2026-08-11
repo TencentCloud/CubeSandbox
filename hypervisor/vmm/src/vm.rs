@@ -829,6 +829,7 @@ impl Vm {
         sandbox_id: String,
         vcpu_started: Arc<AtomicBool>,
         guest_reset_shutdown: bool,
+        snapshot_cancel: Arc<vm_migration::SharedFlag>,
     ) -> Result<Self> {
         trace_scoped!("Vm::new");
 
@@ -863,6 +864,7 @@ impl Vm {
             None,
             #[cfg(target_arch = "x86_64")]
             sgx_epc_config,
+            snapshot_cancel,
         )
         .map_err(Error::MemoryManager)?;
 
@@ -912,6 +914,7 @@ impl Vm {
         vcpu_started: Arc<AtomicBool>,
         memory_vol_url: Option<&str>,
         guest_reset_shutdown: bool,
+        snapshot_cancel: Arc<vm_migration::SharedFlag>,
     ) -> Result<Self> {
         let timestamp = Instant::now();
 
@@ -936,6 +939,7 @@ impl Vm {
                 prefault,
                 phys_bits,
                 memory_vol_url,
+                snapshot_cancel,
             )
             .map_err(Error::MemoryManager)?
         } else {

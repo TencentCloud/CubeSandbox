@@ -8,7 +8,10 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod cancel;
 pub mod protocol;
+
+pub use cancel::SharedFlag;
 
 #[derive(Error, Debug)]
 pub enum MigratableError {

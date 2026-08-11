@@ -301,6 +301,10 @@ fn parse_snapshot_command_args(sub_matches: &ArgMatches) -> (&str, SnapshotType,
     )
 }
 
+fn cancel_snapshot_api_command(socket: &mut UnixStream) -> Result<(), Error> {
+    simple_api_command(socket, "PUT", "cancel-snapshot", None).map_err(Error::ApiClient)
+}
+
 fn restore_api_command(socket: &mut UnixStream, config: &str) -> Result<(), Error> {
     let restore_config = RestoreConfig::parse(config).map_err(Error::Restore)?;
 
@@ -527,6 +531,7 @@ fn do_command(matches: &ArgMatches) -> Result<(), Error> {
                 sub_matches.get_flag("fork"),
             )
         }
+        Some("cancel-snapshot") => cancel_snapshot_api_command(&mut socket),
         Some("restore") => restore_api_command(
             &mut socket,
             matches
@@ -733,6 +738,7 @@ fn main() {
                         .action(clap::ArgAction::SetTrue),
                 ),
         )
+        .subcommand(Command::new("cancel-snapshot").about("Cancel an in-progress --fork snapshot"))
         .subcommand(
             Command::new("restore")
                 .about("Restore VM from a snapshot")

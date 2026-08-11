@@ -399,6 +399,22 @@ paths:
         405:
           description: The VM instance could not be snapshotted because it is not booted.
 
+  /vm.cancel-snapshot:
+    put:
+      summary: Cancel an in-progress VM snapshot.
+      description: |
+        Raise the cancel flag observed by a fork-based dump child so it
+        aborts as soon as possible. Only effective on a snapshot taken
+        with "fork": true. An inline snapshot holds the VMM control loop
+        that serves this request, so the request is only handled after
+        that snapshot has finished. Idempotent: raising the flag when no
+        snapshot is running is a no-op.
+      responses:
+        204:
+          description: The cancel flag was raised successfully.
+        500:
+          description: The cancel flag could not be raised.
+
   /vm.coredump:
     put:
       summary: Takes a VM coredump.

@@ -38,15 +38,24 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use libc::{c_int, pid_t};
-use vm_migration::SnapshotType;
+use vm_migration::{SharedFlag, SnapshotType};
 
 use crate::pagemap_anon::{self, host_page_size, page_count, pagemap_scratch_len, AnonScanner};
 
 /// Final memory image filename.  Matches the legacy synchronous path so
 /// VmFork output is a drop-in replacement.
 pub const FORK_MEMORY_FILENAME: &str = "memory-ranges";
+
+/// Exit code the forked child uses when it aborts because
+/// `plan.cancel` was raised (i.e. the operator called
+/// `vm.cancel-snapshot`).  Deliberately distinct from every
+/// [`crate::pagemap_anon::AnonScanError::exit_code`] value (30..=34) so the
+/// parent's reaper can tell "user cancelled" apart from "pagemap I/O
+/// failed" by inspecting only the exit status.
+pub const CANCEL_EXIT_CODE: i32 = 40;
 
 /// One contiguous chunk of guest RAM to be dumped by the child.
 ///
@@ -79,14 +88,22 @@ pub struct VmForkPlan {
     /// under [`SnapshotType::Full`], which scans nothing.
     pagemap_scratch: Vec<u8>,
     page_flags: Vec<u8>,
+    /// Cancel flag polled by the child between (and within) region
+    /// writes.  Must be created via [`SharedFlag::new`] **before**
+    /// `fork(2)` so parent and child observe the same MAP_SHARED page.
+    cancel: Arc<SharedFlag>,
 }
 
 impl VmForkPlan {
     /// Assemble a plan and size whatever scratch the child will need.
+    /// The `cancel` flag is polled by the child between (and within)
+    /// region writes and must therefore be created before `fork(2)` --
+    /// same `MAP_SHARED` page for parent and child.
     pub fn new(
         regions: Vec<ForkRegion>,
         snapshot_type: SnapshotType,
         memory_image: PathBuf,
+        cancel: Arc<SharedFlag>,
     ) -> Self {
         let total_size = regions.iter().map(|r| r.length).sum();
         // The child scans one region at a time, so the widest region
@@ -104,6 +121,7 @@ impl VmForkPlan {
             memory_image,
             pagemap_scratch: vec![0u8; pagemap_scratch_len(widest)],
             page_flags: vec![0u8; page_count(widest)],
+            cancel,
         }
     }
 }
@@ -241,12 +259,28 @@ unsafe fn child_dump_full(plan: &VmForkPlan, image: &CString) -> Result<(), i32>
     }
 
     for r in &plan.regions {
-        if let Err(code) = pwrite_all(fd, r.host_addr, r.length, r.file_offset) {
+        // Poll the shared cancel flag between region writes. The child
+        // cannot use any Rust-level synchronisation primitive, so it
+        // only touches the AtomicBool that lives on a MAP_SHARED page
+        // set up by the parent before fork(2).
+        if plan.cancel.is_cancelled() {
+            libc::close(fd);
+            return Err(CANCEL_EXIT_CODE);
+        }
+        if let Err(code) = pwrite_all(fd, r.host_addr, r.length, r.file_offset, &plan.cancel) {
             libc::close(fd);
             return Err(code);
         }
     }
 
+    // fsync(2) on a large memory image can block for seconds; check the
+    // cancel flag one last time before entering it, since the syscall
+    // itself is uninterruptible from user space.  This closes the
+    // pwrite-loop-exit -> fsync window.
+    if plan.cancel.is_cancelled() {
+        libc::close(fd);
+        return Err(CANCEL_EXIT_CODE);
+    }
     if libc::fsync(fd) < 0 {
         libc::close(fd);
         return Err(15);
@@ -287,18 +321,23 @@ unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Res
         }
     };
 
-    let VmForkPlan {
-        regions,
-        pagemap_scratch,
-        page_flags,
-        ..
-    } = plan;
+    // Borrow individual fields; we cannot destructure plan because we
+    // still need to reference plan.cancel below and destructuring would
+    // partially move the plan.
+    let cancel: &SharedFlag = &plan.cancel;
+    let regions: &[ForkRegion] = &plan.regions;
+    let pagemap_scratch: &mut [u8] = &mut plan.pagemap_scratch;
+    let page_flags: &mut [u8] = &mut plan.page_flags;
 
     // Probed (and cached) by the parent when it sized the scratch, so
     // this is a plain load here.
     let page_size = host_page_size();
 
     for r in regions.iter() {
+        if cancel.is_cancelled() {
+            libc::close(fd);
+            return Err(CANCEL_EXIT_CODE);
+        }
         let pages = page_count(r.length);
 
         if let Err(e) = scanner.scan(r.host_addr, r.length, pagemap_scratch, page_flags) {
@@ -310,7 +349,13 @@ unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Res
             let offset = start as u64 * page_size;
             // The final page of a region may run past its end.
             let length = (count as u64 * page_size).min(r.length - offset);
-            pwrite_all(fd, r.host_addr + offset, length, r.file_offset + offset)
+            pwrite_all(
+                fd,
+                r.host_addr + offset,
+                length,
+                r.file_offset + offset,
+                cancel,
+            )
         });
 
         if let Err(code) = written {
@@ -319,6 +364,14 @@ unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Res
         }
     }
 
+    // fsync(2) on a large memory image can block for seconds; check the
+    // cancel flag one last time before entering it, since the syscall
+    // itself is uninterruptible from user space.  This closes the
+    // pwrite-loop-exit -> fsync window.
+    if cancel.is_cancelled() {
+        libc::close(fd);
+        return Err(CANCEL_EXIT_CODE);
+    }
     if libc::fsync(fd) < 0 {
         libc::close(fd);
         return Err(22);
@@ -328,16 +381,46 @@ unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Res
     Ok(())
 }
 
+/// Upper bound on the byte count handed to a single `pwrite(2)` from
+/// [`pwrite_all`].  On a local filesystem `pwrite` will normally satisfy
+/// the whole request in one syscall, so this cap is what actually forces
+/// [`pwrite_all`] to loop -- and therefore what bounds how long the
+/// child can stay deaf to a `vm.cancel-snapshot` request.  128 MiB is
+/// small enough that the cancel latency stays sub-second on typical
+/// disks, and large enough that per-syscall overhead is negligible
+/// compared to the bulk write.
+const PWRITE_CHUNK: u64 = 128 * 1024 * 1024;
+
 /// Write `[addr, addr + len)` to `fd` at `offset`, retrying partial
 /// writes.  Returns the exit code the child should use on failure.
 ///
+/// Splits the range into chunks of at most [`PWRITE_CHUNK`] bytes and
+/// polls `cancel` between them, so a giant region cannot leave the
+/// child unresponsive to a `vm.cancel-snapshot` request even when the
+/// kernel would happily satisfy the whole write in a single `pwrite(2)`.
+///
 /// SAFETY: must run only in the child of [`fork_and_dump`]; `addr` must
 /// name `len` readable bytes and `fd` must be open for writing.
-unsafe fn pwrite_all(fd: c_int, addr: u64, len: u64, offset: u64) -> Result<(), i32> {
+unsafe fn pwrite_all(
+    fd: c_int,
+    addr: u64,
+    len: u64,
+    offset: u64,
+    cancel: &SharedFlag,
+) -> Result<(), i32> {
     let mut written: u64 = 0;
     while written < len {
+        // Snapshot cancels are user-driven and rare; a relaxed atomic
+        // load per pwrite chunk is a few nanoseconds of overhead.
+        if cancel.is_cancelled() {
+            return Err(CANCEL_EXIT_CODE);
+        }
         let buf = (addr + written) as *const libc::c_void;
-        let want = (len - written) as libc::size_t;
+        // Cap the per-syscall size so `pwrite` cannot swallow the entire
+        // remaining range in one go; otherwise the loop degenerates to a
+        // single iteration and the cancel poll above only fires once per
+        // region.
+        let want = (len - written).min(PWRITE_CHUNK) as libc::size_t;
         let off = (offset + written) as libc::off_t;
         let n = libc::pwrite(fd, buf, want, off);
         if n < 0 {
@@ -443,6 +526,13 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
+    /// Fresh, never-fired cancel flag for tests that do not exercise
+    /// cancellation. Kept as a helper so every `VmForkPlan::new` call in
+    /// the tests reads cleanly.
+    fn test_cancel() -> Arc<SharedFlag> {
+        Arc::new(SharedFlag::new().expect("mmap cancel flag"))
+    }
+
     /// Cover the happy path: fork a child, have it dump a single fake
     /// region (an in-process buffer; after fork the child sees the same
     /// address), parent reaps and verifies file content.
@@ -459,6 +549,7 @@ mod tests {
             }],
             SnapshotType::Full,
             dir.join(FORK_MEMORY_FILENAME),
+            test_cancel(),
         );
 
         let pid = fork_and_dump(plan.clone()).expect("fork");
@@ -491,6 +582,7 @@ mod tests {
             }],
             SnapshotType::Full,
             image.clone(),
+            test_cancel(),
         );
 
         let pid = fork_and_dump(plan).expect("fork");
@@ -565,6 +657,7 @@ mod tests {
             }],
             SnapshotType::Full,
             dir.join(FORK_MEMORY_FILENAME),
+            test_cancel(),
         );
 
         let pid = fork_and_dump(plan.clone()).expect("fork");
@@ -646,6 +739,7 @@ mod tests {
             }],
             SnapshotType::Incremental,
             image_path.clone(),
+            test_cancel(),
         );
 
         let pid = fork_and_dump(plan).expect("fork");
@@ -685,6 +779,7 @@ mod tests {
             }],
             SnapshotType::Incremental,
             dir.join("does-not-exist"),
+            test_cancel(),
         );
 
         let pid = fork_and_dump(plan).expect("fork");
@@ -717,6 +812,7 @@ mod tests {
             regions.clone(),
             SnapshotType::Full,
             PathBuf::from("/tmp/memory-ranges"),
+            test_cancel(),
         );
         assert_eq!(full.total_size, host_page_size() * 11);
         assert!(full.pagemap_scratch.is_empty());
@@ -726,6 +822,7 @@ mod tests {
             regions,
             SnapshotType::Incremental,
             PathBuf::from("/tmp/memory-ranges"),
+            test_cancel(),
         );
         assert_eq!(overlay.total_size, host_page_size() * 11);
         assert_eq!(overlay.page_flags.len(), 9);

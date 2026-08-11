@@ -61,6 +61,20 @@ Do **not** use `--fork` when any of these is true:
 The VMM enforces every constraint above at runtime and returns an
 error rather than silently falling back.
 
+### Cancelling
+
+`/vm.cancel-snapshot` (`ch-remote cancel-snapshot`) only takes effect
+on a `--fork` snapshot. It raises a flag on a `MAP_SHARED` page that
+the child checks between writes; the child then stops, exits with
+`CANCEL_EXIT_CODE`, and the reaper sends `snapshot-cancelled`. The
+image is left partially written.
+
+A snapshot without `--fork` cannot be cancelled. The cancel request is
+handled by the same VMM control loop that is busy writing the inline
+dump, so it only runs after that dump has finished, and the flag it
+raises is cleared when the next snapshot starts. The call still
+returns success, so do not take a 204 as proof that anything stopped.
+
 ### Re-snapshotting a `fast_restore`'d VM
 
 `fast_restore` mmap's the previous `memory-ranges` as `MAP_PRIVATE`
