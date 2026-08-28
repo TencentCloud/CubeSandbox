@@ -2381,6 +2381,20 @@ fn fork_snapshot_and_check_events_with_type(
     event_path: &str,
     snapshot_type: Option<&str>,
 ) {
+    // Remember where the event log stands before we kick off this
+    // snapshot.  The log file is append-only for the lifetime of the
+    // VM, so an earlier snapshot in the same test (e.g. the cancelled
+    // first attempt in `test_snapshot_fork_cancel`) may have already
+    // written a `snapshot-fail` line into it.  We only want to fail
+    // this call for `snapshot-fail` events emitted *after* the
+    // snapshot we are about to launch; older ones are somebody
+    // else's business.  `check_latest_events_exact` for
+    // `snapshot-complete` below is already tail-aligned, so it needs
+    // no analogous adjustment.
+    let baseline_len = fs::metadata(event_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+
     // Kick off the fork-based snapshot.  The API returns as soon as
     // fork() succeeds and the parent has resumed the vCPUs; the
     // guest RAM dump keeps running in the background.
@@ -2444,9 +2458,21 @@ fn fork_snapshot_and_check_events_with_type(
     loop {
         // Any snapshot-fail is fatal regardless of how long we have
         // waited: the child dumper reported a non-zero exit code.
+        // Restrict the search to the tail of the log added since
+        // this call started so we do not blame this snapshot for a
+        // `snapshot-fail` emitted by an earlier one in the same VM.
         let log = fs::read_to_string(event_path).unwrap_or_default();
+        let fresh = if baseline_len <= log.len() {
+            &log[baseline_len..]
+        } else {
+            // File was truncated between the baseline snapshot and
+            // now (should not happen for the append-only event log,
+            // but guard against it anyway).  Fall back to the whole
+            // current contents.
+            log.as_str()
+        };
         assert!(
-            !log.contains("\"snapshot-fail\""),
+            !fresh.contains("\"snapshot-fail\""),
             "VmFork child reported snapshot-fail; event log:\n{}",
             log
         );
