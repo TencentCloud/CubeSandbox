@@ -8,6 +8,7 @@ import time
 
 from adapters.api_adapter import ApiClient
 from adapters.base import SandboxAdapter
+
 from framework.config import SdkE2EConfig
 
 
@@ -28,7 +29,7 @@ def _is_sandbox_not_found(exc: Exception, sandbox_id: str) -> bool:
     )
 
 
-def safe_kill(adapter: SandboxAdapter, config: SdkE2EConfig) -> list[str]:
+def safe_kill(adapter: SandboxAdapter, config: SdkE2EConfig, *, verify_absent: bool = False) -> list[str]:
     """Best-effort sandbox cleanup.
 
     Returns diagnostic messages instead of raising, so teardown never hides the
@@ -37,6 +38,7 @@ def safe_kill(adapter: SandboxAdapter, config: SdkE2EConfig) -> list[str]:
     """
 
     errors: list[str] = []
+    close_errors: list[str] = []
     kill_adapter = adapter
     kill_completed = False
     already_absent = False
@@ -51,26 +53,27 @@ def safe_kill(adapter: SandboxAdapter, config: SdkE2EConfig) -> list[str]:
             else:
                 errors.append(f"{adapter.backend}.info failed for {adapter.sandbox_id}: {exc}")
 
-        if already_absent:
+        if already_absent and not verify_absent:
             kill_completed = True
             return errors
 
-        normalized_state = str(state).lower() if state is not None else None
-        if normalized_state == "paused":
-            # TODO: use direct deletion once the backend supports deleting
-            # paused sandboxes without resuming them first.
-            try:
-                kill_adapter = adapter.resume_or_connect(timeout=config.default_timeout)
-            except Exception as exc:  # noqa: BLE001 - fallback delete handles this
-                errors.append(
-                    f"{adapter.backend}.resume before kill failed for "
-                    f"{adapter.sandbox_id}: {exc}"
-                )
+        if not already_absent:
+            normalized_state = str(state).lower() if state is not None else None
+            if normalized_state == "paused":
+                # TODO: use direct deletion once the backend supports deleting
+                # paused sandboxes without resuming them first.
+                try:
+                    kill_adapter = adapter.resume_or_connect(timeout=config.default_timeout)
+                except Exception as exc:  # noqa: BLE001 - fallback delete handles this
+                    errors.append(
+                        f"{adapter.backend}.resume before kill failed for "
+                        f"{adapter.sandbox_id}: {exc}"
+                    )
 
-        kill_adapter.kill()
-        kill_completed = True
-        if normalized_state is None:
-            _rest_delete(adapter, config, errors)
+            kill_adapter.kill()
+            kill_completed = True
+            if normalized_state is None:
+                _rest_delete(adapter, config, errors)
     except KeyboardInterrupt as exc:
         interrupt = exc
         errors.append(f"{kill_adapter.backend}.kill interrupted for {adapter.sandbox_id}: {exc}")
@@ -85,16 +88,35 @@ def safe_kill(adapter: SandboxAdapter, config: SdkE2EConfig) -> list[str]:
             if kill_adapter is not adapter:
                 kill_adapter.close()
         except Exception as exc:  # noqa: BLE001
-            errors.append(
+            close_errors.append(
                 f"{kill_adapter.backend}.close failed for {adapter.sandbox_id}: {exc}"
             )
         try:
             adapter.close()
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{adapter.backend}.close failed for {adapter.sandbox_id}: {exc}")
+            close_errors.append(f"{adapter.backend}.close failed for {adapter.sandbox_id}: {exc}")
     if interrupt is not None:
         raise interrupt
-    return errors
+    if verify_absent:
+        api = None
+        try:
+            api = ApiClient(config)
+            if api.get_sandbox(adapter.sandbox_id):
+                errors.append(
+                    f"sandbox {adapter.sandbox_id} still exists after cleanup"
+                )
+            else:
+                # Kill tests already removed the sandbox; a confirmed 404 also
+                # validates a successful REST fallback after an SDK error.
+                errors.clear()
+        except Exception as exc:  # noqa: BLE001 - absence must be confirmed
+            errors.append(
+                f"cleanup verification failed for {adapter.sandbox_id}: {exc}"
+            )
+        finally:
+            if api is not None:
+                api.close()
+    return errors + close_errors
 
 
 def delete_snapshot_after_runtime_release(
