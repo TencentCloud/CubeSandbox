@@ -2868,6 +2868,16 @@ impl Pausable for Vm {
             .map_err(|e| MigratableError::Pause(anyhow!("Could not get VM state: {}", e)))?;
         let new_state = VmState::Paused;
 
+        // Idempotent short-circuit: repeated pause on an already-paused VM
+        // is a no-op. Skipping the descent avoids re-entering CpuManager /
+        // DeviceManager pause paths, which are edge-triggered and would
+        // otherwise deadlock on the virtio pause barrier or re-issue
+        // kvmclock_ctrl on already-paused vCPUs.
+        if *state == new_state {
+            info!("VM is already paused, skipping");
+            return Ok(());
+        }
+
         state
             .valid_transition(new_state)
             .map_err(|e| MigratableError::Pause(anyhow!("Invalid transition: {:?}", e)))?;
@@ -2904,6 +2914,15 @@ impl Pausable for Vm {
             .try_write()
             .map_err(|e| MigratableError::Resume(anyhow!("Could not get VM state: {}", e)))?;
         let new_state = VmState::Running;
+
+        // Idempotent short-circuit: repeated resume on an already-running VM
+        // is a no-op. Skipping the descent avoids re-entering CpuManager /
+        // DeviceManager resume paths and prevents re-applying saved_clock or
+        // signalling queue eventfds a second time.
+        if *state == new_state {
+            info!("VM is already running, skipping");
+            return Ok(());
+        }
 
         state
             .valid_transition(new_state)
