@@ -136,7 +136,7 @@ impl VmForkPlan {
 ///   - All `Mutex` / `RwLock` guards have been dropped on the calling
 ///     thread.
 ///   - `plan.regions` reference live, anonymous `MAP_PRIVATE` mappings.
-pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<pid_t> {
+pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     // Pre-build C strings on the parent side so the child only does
     // async-signal-safe work after fork.
     let image = path_to_cstring(&plan.memory_image)?;
@@ -146,47 +146,128 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<pid_t> {
         ChildTarget::Full { image }
     };
 
+    // A tiny private channel for the child to hand its libc errno back
+    // to the parent.  We use a pipe rather than stderr because stderr
+    // is shared with the guest's serial console when `--serial tty`
+    // is configured, and rather than the exit code because
+    // `WEXITSTATUS` is only 8 bits and cannot carry (category, errno).
+    // O_CLOEXEC keeps the fds out of any future exec.
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: pipe2 with a valid two-int array and O_CLOEXEC.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (report_rd, report_wr) = (fds[0], fds[1]);
+
     // SAFETY: fork(2) is async-signal-safe.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        // SAFETY: fds were just produced by pipe2 above.
+        unsafe {
+            libc::close(report_rd);
+            libc::close(report_wr);
+        }
+        return Err(err);
     }
     if pid > 0 {
-        // Parent.
-        return Ok(pid);
+        // Parent: drop the write end so read() sees EOF once the child exits.
+        // SAFETY: report_wr is a valid fd owned by the parent side.
+        unsafe { libc::close(report_wr) };
+        return Ok((pid, report_rd));
     }
 
     // ---- child ----
+    // SAFETY: report_rd is inherited from the parent and unused here.
+    unsafe { libc::close(report_rd) };
+
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
     // SAFETY: we are in the child of a successful fork(2) and hold no
     // Rust locks; child_dump only calls async-signal-safe libc.
-    let code = match unsafe { child_dump(&mut plan, &target) } {
+    let code = match unsafe { child_dump(&mut plan, &target, report_wr) } {
         Ok(()) => 0,
         Err(code) => code,
     };
-    // _exit avoids running atexit handlers / flushing parent's stdio.
+
+    // SAFETY: __errno_location returns a valid pointer to thread-local
+    // errno; the stack buffer outlives the write() call; write(2) is
+    // async-signal-safe.
+    let bytes = unsafe { *libc::__errno_location() }.to_le_bytes();
+    // SAFETY: report_wr is a valid fd owned by the child
+    let _ = unsafe {
+        libc::write(
+            report_wr,
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len() as libc::size_t,
+        )
+    };
+    // _exit avoids running atexit handlers / flushing parent's stdio,
+    // and closes report_wr so the parent's read() sees EOF.
     // SAFETY: _exit is async-signal-safe and terminates the process immediately;
     // no Rust destructors need to run in the forked child.
     unsafe { libc::_exit(code) };
 }
 
-/// Wait on a previously forked child.  Returns the child's exit code, or
-/// 128 + signum if it died from a signal.
-pub fn reap(pid: pid_t) -> io::Result<i32> {
+/// Wait on a previously forked child.  Returns `(exit_code, errno)`:
+/// `exit_code` is what `waitpid(2)` produced (or `128 + signum` if the
+/// child died from a signal), and `errno` is the libc errno the child
+/// reported through the pipe just before exiting (0 when no report was
+/// written, i.e. success, cancellation, or a non-libc failure).
+///
+/// `report_rd` must be the fd returned by [`fork_and_dump`] for `pid`;
+/// this function takes ownership of it and closes it before returning.
+pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<(i32, i32)> {
+    // Read the 4-byte errno frame the child may have written before
+    // _exit.  Any short read or EOF means "no report" -- write(2) of 4
+    // bytes is atomic under PIPE_BUF, so a partial frame is impossible
+    // unless the child was killed mid-write, in which case treating it
+    // as no report is the right thing anyway.
+    let mut buf = [0u8; 4];
+    let mut filled = 0usize;
+    let errno = loop {
+        if filled == buf.len() {
+            break i32::from_le_bytes(buf);
+        }
+        // SAFETY: read into a stack buffer of known remaining size.
+        let n = unsafe {
+            libc::read(
+                report_rd,
+                buf.as_mut_ptr().add(filled) as *mut libc::c_void,
+                (buf.len() - filled) as libc::size_t,
+            )
+        };
+        if n > 0 {
+            filled += n as usize;
+            continue;
+        }
+        if n == 0 {
+            break 0;
+        }
+        // SAFETY: __errno_location always returns a valid pointer.
+        let err = unsafe { *libc::__errno_location() };
+        if err == libc::EINTR {
+            continue;
+        }
+        break 0;
+    };
+    // SAFETY: report_rd was produced by pipe2 in fork_and_dump.
+    unsafe { libc::close(report_rd) };
+
     let mut status: c_int = 0;
     // SAFETY: waitpid with a valid status pointer.
     let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
-    if libc::WIFEXITED(status) {
-        Ok(libc::WEXITSTATUS(status))
+    let exit_code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {
-        Ok(128 + libc::WTERMSIG(status))
+        128 + libc::WTERMSIG(status)
     } else {
-        Ok(-1)
-    }
+        -1
+    };
+    Ok((exit_code, errno))
 }
 
 // --- internals ---------------------------------------------------------
@@ -215,10 +296,15 @@ enum ChildTarget {
 /// [`reap`].
 ///
 /// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump(plan: &mut VmForkPlan, target: &ChildTarget) -> Result<(), i32> {
-    // Close inherited fds (except std{in,out,err}) to avoid leaking
-    // server sockets, KVM ioeventfds, virtio queue eventfds, etc.
-    close_inherited_fds();
+unsafe fn child_dump(
+    plan: &mut VmForkPlan,
+    target: &ChildTarget,
+    report_wr: c_int,
+) -> Result<(), i32> {
+    // Close inherited fds (except std{in,out,err} and the failure-report
+    // pipe end we still need) to avoid leaking server sockets, KVM
+    // ioeventfds, virtio queue eventfds, etc.
+    close_inherited_fds(report_wr);
 
     match target {
         ChildTarget::Full { image } => child_dump_full(plan, image),
@@ -445,7 +531,7 @@ unsafe fn pwrite_all(
 /// Lists `/proc/self/fd` with raw `getdents64(2)` into a stack buffer
 /// rather than `opendir(3)`/`readdir(3)`: `opendir` allocates its
 /// buffer with `malloc`, which the child must not call.
-unsafe fn close_inherited_fds() {
+unsafe fn close_inherited_fds(except_fd: c_int) {
     // Try /proc/self/fd first; fall back to a brute-force range.
     let path = b"/proc/self/fd\0";
     let dirfd = libc::open(
@@ -497,6 +583,9 @@ unsafe fn close_inherited_fds() {
                 if fd <= 2 {
                     continue;
                 }
+                if fd as c_int == except_fd {
+                    continue;
+                }
                 // Don't close the dirfd we're iterating on.
                 if fd as RawFd == dirfd {
                     continue;
@@ -516,6 +605,9 @@ unsafe fn close_inherited_fds() {
         4096
     };
     for fd in 3..max {
+        if fd == except_fd {
+            continue;
+        }
         libc::close(fd);
     }
 }
@@ -552,9 +644,10 @@ mod tests {
             test_cancel(),
         );
 
-        let pid = fork_and_dump(plan.clone()).expect("fork");
-        let code = reap(pid).expect("reap");
+        let (pid, report_rd) = fork_and_dump(plan.clone()).expect("fork");
+        let (code, errno) = reap(pid, report_rd).expect("reap");
         assert_eq!(code, 0, "child exit code");
+        assert_eq!(errno, 0, "child errno");
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
@@ -585,8 +678,10 @@ mod tests {
             test_cancel(),
         );
 
-        let pid = fork_and_dump(plan).expect("fork");
-        assert_eq!(reap(pid).expect("reap"), 0, "child exit code");
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        let (code, errno) = reap(pid, report_rd).expect("reap");
+        assert_eq!(code, 0, "child exit code");
+        assert_eq!(errno, 0, "child errno");
 
         assert_eq!(fs::read(&image).expect("read image"), payload);
         assert_eq!(
@@ -660,9 +755,10 @@ mod tests {
             test_cancel(),
         );
 
-        let pid = fork_and_dump(plan.clone()).expect("fork");
-        let code = reap(pid).expect("reap");
+        let (pid, report_rd) = fork_and_dump(plan.clone()).expect("fork");
+        let (code, errno) = reap(pid, report_rd).expect("reap");
         assert_eq!(code, 0, "child exit code");
+        assert_eq!(errno, 0, "child errno");
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
@@ -742,13 +838,14 @@ mod tests {
             test_cancel(),
         );
 
-        let pid = fork_and_dump(plan).expect("fork");
-        let code = reap(pid).expect("reap");
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        let (code, errno) = reap(pid, report_rd).expect("reap");
 
         // SAFETY: addr came from the mmap above with this length.
         unsafe { libc::munmap(addr, len) };
 
         assert_eq!(code, 0, "child exit code");
+        assert_eq!(errno, 0, "child errno");
 
         let got = fs::read(&image_path).expect("read overlaid image");
         assert_eq!(got.len(), len, "overlay must not resize the image");
@@ -782,8 +879,13 @@ mod tests {
             test_cancel(),
         );
 
-        let pid = fork_and_dump(plan).expect("fork");
-        assert_eq!(reap(pid).expect("reap"), 21, "child should fail to open");
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        let (code, errno) = reap(pid, report_rd).expect("reap");
+        assert_eq!(code, 21, "child should fail to open");
+        // A libc open() failure must have reported its errno through
+        // the pipe; ENOENT is the expected value, but any non-zero
+        // errno proves the channel is wired end-to-end.
+        assert_ne!(errno, 0, "open failure should report errno");
 
         let _ = fs::remove_dir_all(&dir);
     }

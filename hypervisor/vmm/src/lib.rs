@@ -855,7 +855,7 @@ impl Vmm {
         // the same MAP_SHARED page into the fork plan on its own -- no
         // need to thread the flag through this call.
         let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
-        let pid = vm
+        let (pid, report_rd) = vm
             .send_via_fork(&snapshot, snapshot_config)
             .map_err(VmError::SnapshotSend)?;
 
@@ -866,8 +866,9 @@ impl Vmm {
         if was_running {
             if let Err(e) = vm.resume() {
                 // Even on resume failure we must still reap the
-                // child, otherwise it lingers as a zombie.
-                let _ = crate::vm_fork::reap(pid);
+                // child, otherwise it lingers as a zombie.  reap()
+                // also closes the errno-report pipe end.
+                let _ = crate::vm_fork::reap(pid, report_rd);
                 return Err(VmError::Resume(e));
             }
         }
@@ -887,8 +888,8 @@ impl Vmm {
         let dump_start = std::time::Instant::now();
         thread::Builder::new()
             .name("vmfork-reaper".into())
-            .spawn(move || match crate::vm_fork::reap(pid) {
-                Ok(0) => {
+            .spawn(move || match crate::vm_fork::reap(pid, report_rd) {
+                Ok((0, _)) => {
                     info!(
                         "VmFork: child {} dumped memory in {} us (in parallel with running VM)",
                         pid,
@@ -897,7 +898,7 @@ impl Vmm {
                     event!("vm", "snapshot-complete");
                     event_notify!(NotifyEvent::SnapshotComplete);
                 }
-                Ok(code) if code == crate::vm_fork::CANCEL_EXIT_CODE => {
+                Ok((code, _)) if code == crate::vm_fork::CANCEL_EXIT_CODE => {
                     // Distinct from SnapshotFail: the dump was aborted
                     // because the operator called `vm.cancel-snapshot`,
                     // not because an I/O or scan step failed.
@@ -909,8 +910,23 @@ impl Vmm {
                     event!("vm", "snapshot-cancelled");
                     event_notify!(NotifyEvent::SnapshotCancelled);
                 }
-                Ok(code) => {
-                    error!("VmFork: child {} exited with code {}", pid, code);
+                Ok((code, errno)) => {
+                    // Non-zero errno means the child reported a libc
+                    // errno through the pipe just before exiting;
+                    // std::io::Error::from_raw_os_error already renders
+                    // both the strerror text and the numeric errno
+                    // (e.g. "Input/output error (os error 5)"), so we
+                    // do not need to print `errno` separately.
+                    if errno != 0 {
+                        error!(
+                            "VmFork: child {} exited with code {} ({})",
+                            pid,
+                            code,
+                            std::io::Error::from_raw_os_error(errno),
+                        );
+                    } else {
+                        error!("VmFork: child {} exited with code {}", pid, code);
+                    }
                     event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
