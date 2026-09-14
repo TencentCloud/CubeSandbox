@@ -2671,7 +2671,7 @@ impl Vm {
         &self,
         snapshot: &Snapshot,
         config: &SnapshotConfig,
-    ) -> std::result::Result<libc::pid_t, MigratableError> {
+    ) -> std::result::Result<(libc::pid_t, std::os::unix::io::RawFd), MigratableError> {
         let destination_url = &config.destination_url;
 
         info!(
@@ -2760,10 +2760,12 @@ impl Vm {
         };
 
         // Step 3: fork.  All Rust-level locks are released by now; the
-        // child only uses the plan's primitive fields.
-        let pid = crate::vm_fork::fork_and_dump(plan)
+        // child only uses the plan's primitive fields.  Also returns
+        // the parent's read end of the errno-report pipe, which the
+        // caller must hand to `reap`.
+        let pid_and_rd = crate::vm_fork::fork_and_dump(plan)
             .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
-        Ok(pid)
+        Ok(pid_and_rd)
     }
 
     #[cfg(feature = "guest_debug")]
