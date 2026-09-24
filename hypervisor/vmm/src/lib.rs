@@ -889,44 +889,60 @@ impl Vmm {
         thread::Builder::new()
             .name("vmfork-reaper".into())
             .spawn(move || match crate::vm_fork::reap(pid, report_rd) {
-                Ok((0, _)) => {
+                Ok(status) if status.exit_code == 0 => {
+                    // The child cannot log for itself, so everything
+                    // it observed arrives here through the report pipe.
                     info!(
-                        "VmFork: child {} dumped memory in {} us (in parallel with running VM)",
+                        "VmFork: child {} dumped {} bytes in {} us (in parallel with running VM)",
                         pid,
+                        status.child.written,
                         dump_start.elapsed().as_micros()
                     );
                     event!("vm", "snapshot-complete");
                     event_notify!(NotifyEvent::SnapshotComplete);
                 }
-                Ok((code, _)) if code == crate::vm_fork::CANCEL_EXIT_CODE => {
+                Ok(status) if status.exit_code == crate::vm_fork::CANCEL_EXIT_CODE => {
                     // Distinct from SnapshotFail: the dump was aborted
                     // because the operator called `vm.cancel-snapshot`,
                     // not because an I/O or scan step failed.
                     info!(
-                        "VmFork: child {} cancelled by user after {} us",
+                        "VmFork: child {} cancelled by user after {} us, {} bytes written",
                         pid,
-                        dump_start.elapsed().as_micros()
+                        dump_start.elapsed().as_micros(),
+                        status.child.written
                     );
                     event!("vm", "snapshot-cancelled");
                     event_notify!(NotifyEvent::SnapshotCancelled);
                 }
-                Ok((code, errno)) => {
+                Ok(status) => {
                     // Non-zero errno means the child reported a libc
                     // errno through the pipe just before exiting;
                     // std::io::Error::from_raw_os_error already renders
                     // both the strerror text and the numeric errno
                     // (e.g. "Input/output error (os error 5)"), so we
                     // do not need to print `errno` separately.
-                    if errno != 0 {
-                        error!(
-                            "VmFork: child {} exited with code {} ({})",
-                            pid,
-                            code,
-                            std::io::Error::from_raw_os_error(errno),
-                        );
+                    let cause = if status.child.errno != 0 {
+                        format!(
+                            " ({})",
+                            std::io::Error::from_raw_os_error(status.child.errno)
+                        )
                     } else {
-                        error!("VmFork: child {} exited with code {}", pid, code);
-                    }
+                        String::new()
+                    };
+                    // fail_len stays 0 unless a pwrite was what broke,
+                    // so it doubles as "is the range below meaningful".
+                    let failed_write = if status.child.fail_len != 0 {
+                        format!(
+                            ", failed writing {} bytes at offset {}",
+                            status.child.fail_len, status.child.fail_offset
+                        )
+                    } else {
+                        String::new()
+                    };
+                    error!(
+                        "VmFork: child {} exited with code {}{}, {} bytes written{}",
+                        pid, status.exit_code, cause, status.child.written, failed_write
+                    );
                     event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }

@@ -57,6 +57,44 @@ pub const FORK_MEMORY_FILENAME: &str = "memory-ranges";
 /// failed" by inspecting only the exit status.
 pub const CANCEL_EXIT_CODE: i32 = 40;
 
+/// Everything the child tells the parent about the dump, written to the
+/// report pipe as one frame just before `_exit`.  The child cannot log:
+/// it may not allocate or take the logger's lock, and its stderr is the
+/// guest serial console under `--serial tty`.  So it accumulates facts
+/// here and the parent's reaper is what turns them into a log line.
+///
+/// Sent as a `#[repr(C)]` byte copy rather than an encoded frame: parent
+/// and child are the same binary in the same address space, so both
+/// sides agree on the layout.  32 bytes is far under `PIPE_BUF`, so
+/// the child's `write(2)` is atomic.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChildReport {
+    /// libc errno of whatever failed; 0 on success or cancellation.
+    pub errno: i32,
+    /// Explicit so the struct has no implicit padding: the child sends
+    /// it as raw bytes, and every byte written to the pipe should be
+    /// initialized.  Always 0.
+    pub _pad: u32,
+    /// Bytes the child successfully `pwrite`d, reported whether it went
+    /// on to exit 0, fail, or be cancelled.
+    pub written: u64,
+    /// File offset and length of the `pwrite` that failed; both 0 if
+    /// none did.
+    pub fail_offset: u64,
+    pub fail_len: u64,
+}
+
+// No implicit padding between `errno` and the u64 fields.
+const _: () = assert!(std::mem::offset_of!(ChildReport, written) == 8);
+
+/// What [`reap`] collected: `waitpid` status plus the child's report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReapStatus {
+    pub exit_code: i32,
+    pub child: ChildReport,
+}
+
 /// One contiguous chunk of guest RAM to be dumped by the child.
 ///
 /// `host_addr` is the address inside the *parent* VMM's virtual address
@@ -183,23 +221,35 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
 
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
-    // SAFETY: we are in the child of a successful fork(2) and hold no
-    // Rust locks; child_dump only calls async-signal-safe libc.
-    let code = match unsafe { child_dump(&mut plan, &target, report_wr) } {
+    let mut report = ChildReport::default();
+    let dump_result = {
+        // SAFETY: we are in the child of a successful fork(2) and hold no
+        // Rust locks; child_dump only calls async-signal-safe libc.
+        unsafe { child_dump(&mut plan, &target, report_wr, &mut report) }
+    };
+    let code = match dump_result {
         Ok(()) => 0,
         Err(code) => code,
     };
 
-    // SAFETY: __errno_location returns a valid pointer to thread-local
-    // errno; the stack buffer outlives the write() call; write(2) is
+    // Steps that do not record an errno of their own (a failed open,
+    // say) leave it in the thread-local, and none of the `close(2)`s
+    // on the way out here disturb it.  Only a failure reads it back:
+    // a successful syscall need not clear errno, so on success or
+    // cancellation it may hold a stale value (an ignored EBADF from
+    // closing inherited fds, say) that `ChildReport` promises is 0.
+    if code != 0 && code != CANCEL_EXIT_CODE && report.errno == 0 {
+        // SAFETY: __errno_location returns a valid pointer to thread-local errno.
+        report.errno = unsafe { *libc::__errno_location() };
+    }
+    // SAFETY: report_wr is a valid fd owned by the child, `report` is a
+    // repr(C) POD with no padding that outlives the call, and write(2) is
     // async-signal-safe.
-    let bytes = unsafe { *libc::__errno_location() }.to_le_bytes();
-    // SAFETY: report_wr is a valid fd owned by the child
     let _ = unsafe {
         libc::write(
             report_wr,
-            bytes.as_ptr() as *const libc::c_void,
-            bytes.len() as libc::size_t,
+            &report as *const ChildReport as *const libc::c_void,
+            std::mem::size_of::<ChildReport>() as libc::size_t,
         )
     };
     // _exit avoids running atexit handlers / flushing parent's stdio,
@@ -209,32 +259,29 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     unsafe { libc::_exit(code) };
 }
 
-/// Wait on a previously forked child.  Returns `(exit_code, errno)`:
-/// `exit_code` is what `waitpid(2)` produced (or `128 + signum` if the
-/// child died from a signal), and `errno` is the libc errno the child
-/// reported through the pipe just before exiting (0 when no report was
-/// written, i.e. success, cancellation, or a non-libc failure).
+/// Wait on a previously forked child.  Returns the `waitpid` status
+/// plus the [`ChildReport`] the child wrote before exiting.
+///
+/// A short read or EOF means "no report" and yields an all-zero
+/// [`ChildReport`] -- the frame is atomic under `PIPE_BUF`, so a partial
+/// one only happens if the child was killed mid-write, in which case
+/// half a frame is worth less than nothing.
 ///
 /// `report_rd` must be the fd returned by [`fork_and_dump`] for `pid`;
 /// this function takes ownership of it and closes it before returning.
-pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<(i32, i32)> {
-    // Read the 4-byte errno frame the child may have written before
-    // _exit.  Any short read or EOF means "no report" -- write(2) of 4
-    // bytes is atomic under PIPE_BUF, so a partial frame is impossible
-    // unless the child was killed mid-write, in which case treating it
-    // as no report is the right thing anyway.
-    let mut buf = [0u8; 4];
+pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<ReapStatus> {
+    let want = std::mem::size_of::<ChildReport>();
+    let mut child = ChildReport::default();
     let mut filled = 0usize;
-    let errno = loop {
-        if filled == buf.len() {
-            break i32::from_le_bytes(buf);
-        }
-        // SAFETY: read into a stack buffer of known remaining size.
+    while filled < want {
+        // SAFETY: reading into the tail of a live ChildReport of exactly
+        // `want` bytes.  Every field is an integer, so any byte pattern
+        // the child sent is a valid value.
         let n = unsafe {
             libc::read(
                 report_rd,
-                buf.as_mut_ptr().add(filled) as *mut libc::c_void,
-                (buf.len() - filled) as libc::size_t,
+                (&mut child as *mut ChildReport as *mut u8).add(filled) as *mut libc::c_void,
+                (want - filled) as libc::size_t,
             )
         };
         if n > 0 {
@@ -242,17 +289,21 @@ pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<(i32, i32)> {
             continue;
         }
         if n == 0 {
-            break 0;
+            break;
         }
         // SAFETY: __errno_location always returns a valid pointer.
         let err = unsafe { *libc::__errno_location() };
         if err == libc::EINTR {
             continue;
         }
-        break 0;
-    };
+        break;
+    }
     // SAFETY: report_rd was produced by pipe2 in fork_and_dump.
     unsafe { libc::close(report_rd) };
+
+    if filled != want {
+        child = ChildReport::default();
+    }
 
     let mut status: c_int = 0;
     // SAFETY: waitpid with a valid status pointer.
@@ -267,7 +318,7 @@ pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<(i32, i32)> {
     } else {
         -1
     };
-    Ok((exit_code, errno))
+    Ok(ReapStatus { exit_code, child })
 }
 
 // --- internals ---------------------------------------------------------
@@ -300,6 +351,7 @@ unsafe fn child_dump(
     plan: &mut VmForkPlan,
     target: &ChildTarget,
     report_wr: c_int,
+    report: &mut ChildReport,
 ) -> Result<(), i32> {
     // Close inherited fds (except std{in,out,err} and the failure-report
     // pipe end we still need) to avoid leaking server sockets, KVM
@@ -307,15 +359,23 @@ unsafe fn child_dump(
     close_inherited_fds(report_wr);
 
     match target {
-        ChildTarget::Full { image } => child_dump_full(plan, image),
-        ChildTarget::AnonOverlay { image } => child_dump_anon_overlay(plan, image),
+        ChildTarget::Full { image } => {
+            child_dump_full(plan, image, report)?;
+        }
+        ChildTarget::AnonOverlay { image } => child_dump_anon_overlay(plan, image, report)?,
     }
+
+    Ok(())
 }
 
 /// Write every region into the image, in place.
 ///
 /// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump_full(plan: &VmForkPlan, image: &CString) -> Result<(), i32> {
+unsafe fn child_dump_full(
+    plan: &VmForkPlan,
+    image: &CString,
+    report: &mut ChildReport,
+) -> Result<(), i32> {
     // O_CLOEXEC, and O_TRUNC so a longer image already at this path
     // cannot contribute stale tail bytes.
     let fd = libc::open(
@@ -353,7 +413,14 @@ unsafe fn child_dump_full(plan: &VmForkPlan, image: &CString) -> Result<(), i32>
             libc::close(fd);
             return Err(CANCEL_EXIT_CODE);
         }
-        if let Err(code) = pwrite_all(fd, r.host_addr, r.length, r.file_offset, &plan.cancel) {
+        if let Err(code) = pwrite_all(
+            fd,
+            r.host_addr,
+            r.length,
+            r.file_offset,
+            &plan.cancel,
+            report,
+        ) {
             libc::close(fd);
             return Err(code);
         }
@@ -388,7 +455,11 @@ unsafe fn child_dump_full(plan: &VmForkPlan, image: &CString) -> Result<(), i32>
 /// the originals.
 ///
 /// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Result<(), i32> {
+unsafe fn child_dump_anon_overlay(
+    plan: &mut VmForkPlan,
+    image: &CString,
+    report: &mut ChildReport,
+) -> Result<(), i32> {
     // No O_CREAT and no O_TRUNC: the image must already hold a full
     // memory dump, since every page we skip is a page we are asserting
     // the image already has right.  The parent checks this too before
@@ -441,6 +512,7 @@ unsafe fn child_dump_anon_overlay(plan: &mut VmForkPlan, image: &CString) -> Res
                 length,
                 r.file_offset + offset,
                 cancel,
+                report,
             )
         });
 
@@ -493,6 +565,7 @@ unsafe fn pwrite_all(
     len: u64,
     offset: u64,
     cancel: &SharedFlag,
+    report: &mut ChildReport,
 ) -> Result<(), i32> {
     let mut written: u64 = 0;
     while written < len {
@@ -514,12 +587,21 @@ unsafe fn pwrite_all(
             if err == libc::EINTR {
                 continue;
             }
+            // Record the failing range before unwinding: by the time
+            // the parent reads the report, `off` is the only way to
+            // tell which part of the image is short.
+            report.errno = err;
+            report.fail_offset = offset + written;
+            report.fail_len = want as u64;
             return Err(13);
         }
         if n == 0 {
+            report.fail_offset = offset + written;
+            report.fail_len = want as u64;
             return Err(14);
         }
         written += n as u64;
+        report.written += n as u64;
     }
     Ok(())
 }
@@ -645,9 +727,10 @@ mod tests {
         );
 
         let (pid, report_rd) = fork_and_dump(plan.clone()).expect("fork");
-        let (code, errno) = reap(pid, report_rd).expect("reap");
-        assert_eq!(code, 0, "child exit code");
-        assert_eq!(errno, 0, "child errno");
+        let status = reap(pid, report_rd).expect("reap");
+        assert_eq!(status.exit_code, 0, "child exit code");
+        assert_eq!(status.child.errno, 0, "child errno");
+        assert_eq!(status.child.written, payload.len() as u64);
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
@@ -679,9 +762,9 @@ mod tests {
         );
 
         let (pid, report_rd) = fork_and_dump(plan).expect("fork");
-        let (code, errno) = reap(pid, report_rd).expect("reap");
-        assert_eq!(code, 0, "child exit code");
-        assert_eq!(errno, 0, "child errno");
+        let status = reap(pid, report_rd).expect("reap");
+        assert_eq!(status.exit_code, 0, "child exit code");
+        assert_eq!(status.child.errno, 0, "child errno");
 
         assert_eq!(fs::read(&image).expect("read image"), payload);
         assert_eq!(
@@ -756,9 +839,9 @@ mod tests {
         );
 
         let (pid, report_rd) = fork_and_dump(plan.clone()).expect("fork");
-        let (code, errno) = reap(pid, report_rd).expect("reap");
-        assert_eq!(code, 0, "child exit code");
-        assert_eq!(errno, 0, "child errno");
+        let status = reap(pid, report_rd).expect("reap");
+        assert_eq!(status.exit_code, 0, "child exit code");
+        assert_eq!(status.child.errno, 0, "child errno");
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
@@ -839,13 +922,18 @@ mod tests {
         );
 
         let (pid, report_rd) = fork_and_dump(plan).expect("fork");
-        let (code, errno) = reap(pid, report_rd).expect("reap");
+        let status = reap(pid, report_rd).expect("reap");
 
         // SAFETY: addr came from the mmap above with this length.
         unsafe { libc::munmap(addr, len) };
 
-        assert_eq!(code, 0, "child exit code");
-        assert_eq!(errno, 0, "child errno");
+        assert_eq!(status.exit_code, 0, "child exit code");
+        assert_eq!(status.child.errno, 0, "child errno");
+        assert_eq!(
+            status.child.written,
+            (dirty.len() * page) as u64,
+            "only the dirty pages should be written"
+        );
 
         let got = fs::read(&image_path).expect("read overlaid image");
         assert_eq!(got.len(), len, "overlay must not resize the image");
@@ -880,12 +968,13 @@ mod tests {
         );
 
         let (pid, report_rd) = fork_and_dump(plan).expect("fork");
-        let (code, errno) = reap(pid, report_rd).expect("reap");
-        assert_eq!(code, 21, "child should fail to open");
+        let status = reap(pid, report_rd).expect("reap");
+        assert_eq!(status.exit_code, 21, "child should fail to open");
         // A libc open() failure must have reported its errno through
         // the pipe; ENOENT is the expected value, but any non-zero
         // errno proves the channel is wired end-to-end.
-        assert_ne!(errno, 0, "open failure should report errno");
+        assert_ne!(status.child.errno, 0, "open failure should report errno");
+        assert_eq!(status.child.written, 0, "open failure writes nothing");
 
         let _ = fs::remove_dir_all(&dir);
     }
