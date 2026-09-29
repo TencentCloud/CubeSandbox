@@ -5288,8 +5288,13 @@ mod common_parallel {
             // We now pause the VM
             assert!(remote_command(&api_socket, "pause", None));
 
-            // Check pausing again fails
-            assert!(!remote_command(&api_socket, "pause", None));
+            // Pause is idempotent in this fork: a repeated pause on an
+            // already-paused VM short-circuits to Ok(()) in Vm::pause() to
+            // avoid re-entering CpuManager / DeviceManager pause paths (which
+            // would deadlock on the virtio pause barrier or re-issue
+            // kvmclock_ctrl on already-paused vCPUs). So the second pause is
+            // expected to succeed, not fail.
+            assert!(remote_command(&api_socket, "pause", None));
 
             thread::sleep(std::time::Duration::new(2, 0));
 
@@ -5305,8 +5310,10 @@ mod common_parallel {
             // Resume the VM
             assert!(remote_command(&api_socket, "resume", None));
 
-            // Check resuming again fails
-            assert!(!remote_command(&api_socket, "resume", None));
+            // Resume is idempotent for the same reason as pause above:
+            // Vm::resume() short-circuits to Ok(()) when the VM is already
+            // running, so a repeated resume is expected to succeed.
+            assert!(remote_command(&api_socket, "resume", None));
 
             thread::sleep(std::time::Duration::new(2, 0));
 
@@ -9778,8 +9785,13 @@ mod vmm_instance {
 
         // We now pause the VM
         assert!(vmm.send_request(ApiRequest::VmPause));
-        // Check pausing again fails
-        assert!(!vmm.send_request(ApiRequest::VmPause));
+        // Pause is idempotent in this fork: a repeated VmPause on an
+        // already-paused VM short-circuits to Ok(()) in Vm::pause() to
+        // avoid re-entering CpuManager / DeviceManager pause paths (which
+        // would deadlock on the virtio pause barrier or re-issue
+        // kvmclock_ctrl on already-paused vCPUs). So the second VmPause
+        // is expected to succeed, not fail.
+        assert!(vmm.send_request(ApiRequest::VmPause));
 
         thread::sleep(std::time::Duration::new(1, 0));
         // SSH into the VM should fail
@@ -9793,8 +9805,10 @@ mod vmm_instance {
 
         // Resume the VM
         assert!(vmm.send_request(ApiRequest::VmResume));
-        // Check resuming again fails
-        assert!(!vmm.send_request(ApiRequest::VmResume));
+        // Resume is idempotent for the same reason as pause above:
+        // Vm::resume() short-circuits to Ok(()) when the VM is already
+        // running, so a repeated VmResume is expected to succeed.
+        assert!(vmm.send_request(ApiRequest::VmResume));
 
         thread::sleep(std::time::Duration::new(1, 0));
         // Now we should be able to SSH back in and get the right number of CPUs
