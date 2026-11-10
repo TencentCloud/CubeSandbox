@@ -893,10 +893,11 @@ impl Vmm {
                     // The child cannot log for itself, so everything
                     // it observed arrives here through the report pipe.
                     info!(
-                        "VmFork: child {} dumped {} bytes in {} us (in parallel with running VM)",
+                        "VmFork: child {} dumped {} bytes in {} us (in parallel with running VM); {}",
                         pid,
                         status.child.written,
-                        dump_start.elapsed().as_micros()
+                        dump_start.elapsed().as_micros(),
+                        status.child.stats_summary()
                     );
                     event!(
                         "vm",
@@ -913,10 +914,11 @@ impl Vmm {
                     // because the operator called `vm.cancel-snapshot`,
                     // not because an I/O or scan step failed.
                     info!(
-                        "VmFork: child {} cancelled by user after {} us, {} bytes written",
+                        "VmFork: child {} cancelled by user after {} us, {} bytes written; {}",
                         pid,
                         dump_start.elapsed().as_micros(),
-                        status.child.written
+                        status.child.written,
+                        status.child.stats_summary()
                     );
                     event!("vm", "snapshot-cancelled");
                     event_notify!(NotifyEvent::SnapshotCancelled);
@@ -940,15 +942,22 @@ impl Vmm {
                     // so it doubles as "is the range below meaningful".
                     let failed_write = if status.child.fail_len != 0 {
                         format!(
-                            ", failed writing {} bytes at offset {}",
-                            status.child.fail_len, status.child.fail_offset
+                            ", failed writing {} bytes at offset {} after {} us",
+                            status.child.fail_len,
+                            status.child.fail_offset,
+                            status.child.fail_ns / 1000
                         )
                     } else {
                         String::new()
                     };
                     error!(
-                        "VmFork: child {} exited with code {}{}, {} bytes written{}",
-                        pid, status.exit_code, cause, status.child.written, failed_write
+                        "VmFork: child {} exited with code {}{}, {} bytes written{}; {}",
+                        pid,
+                        status.exit_code,
+                        cause,
+                        status.child.written,
+                        failed_write,
+                        status.child.stats_summary()
                     );
                     event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
