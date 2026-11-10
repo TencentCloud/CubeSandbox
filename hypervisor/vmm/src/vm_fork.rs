@@ -65,8 +65,8 @@ pub const CANCEL_EXIT_CODE: i32 = 40;
 ///
 /// Sent as a `#[repr(C)]` byte copy rather than an encoded frame: parent
 /// and child are the same binary in the same address space, so both
-/// sides agree on the layout.  32 bytes is far under `PIPE_BUF`, so
-/// the child's `write(2)` is atomic.
+/// sides agree on the layout.  The frame stays under `PIPE_BUF` (checked
+/// at compile time below), so the child's `write(2)` is atomic.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChildReport {
@@ -83,10 +83,191 @@ pub struct ChildReport {
     /// none did.
     pub fail_offset: u64,
     pub fail_len: u64,
+    /// How long the failing `pwrite` took before it returned the error.
+    pub fail_ns: u64,
+    /// Latency of every `pwrite(2)` that wrote at least one byte.
+    pub writes: WriteStats,
+    /// Wall time of each phase of the dump, in nanoseconds.  A phase the
+    /// child never reached (or that does not apply to the snapshot
+    /// type, e.g. `scan_ns` under a full dump) stays 0.
+    pub open_ns: u64,
+    pub truncate_ns: u64,
+    /// Anonymous page scan (`/proc/self/pagemap`), incremental only.
+    pub scan_ns: u64,
+    pub fsync_ns: u64,
+    /// From entering the dump to the report being sent.
+    pub total_ns: u64,
 }
 
+// The report must fit in one atomic pipe write.
+const _: () = assert!(std::mem::size_of::<ChildReport>() <= libc::PIPE_BUF);
 // No implicit padding between `errno` and the u64 fields.
 const _: () = assert!(std::mem::offset_of!(ChildReport, written) == 8);
+
+/// Number of buckets in [`WriteStats::hist`].  Bucket 0 counts writes
+/// under 2 us, bucket `i` (1 <= i < last) counts `[2^i, 2^(i+1))` us, and
+/// the last bucket is open-ended (>= 2^27 us, about 134 s).
+pub const WRITE_LAT_BUCKETS: usize = 28;
+
+/// Per-`pwrite(2)` latency statistics accumulated by the child.  Plain
+/// integers only: the child cannot allocate, so the distribution is kept
+/// as a fixed log2 histogram rather than a list of samples.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteStats {
+    /// `pwrite` calls that wrote at least one byte.
+    pub count: u64,
+    /// Bytes written by those calls.
+    pub bytes: u64,
+    /// Sum of their latencies.
+    pub total_ns: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+    /// File offset and byte count of the slowest call.
+    pub max_offset: u64,
+    pub max_len: u64,
+    /// Calls that wrote fewer bytes than asked for.
+    pub short: u64,
+    /// Calls interrupted by a signal (`EINTR`) and retried.
+    pub eintr: u64,
+    pub hist: [u64; WRITE_LAT_BUCKETS],
+}
+
+impl WriteStats {
+    fn record(&mut self, ns: u64, len: u64, offset: u64) {
+        if self.count == 0 || ns < self.min_ns {
+            self.min_ns = ns;
+        }
+        if self.count == 0 || ns > self.max_ns {
+            self.max_ns = ns;
+            self.max_offset = offset;
+            self.max_len = len;
+        }
+        self.count += 1;
+        self.bytes += len;
+        self.total_ns += ns;
+        self.hist[latency_bucket(ns)] += 1;
+    }
+
+    /// Upper bound, in microseconds, of the bucket holding the `pct`-th
+    /// percentile; `None` for the open-ended last bucket or no samples.
+    pub fn percentile_upper_us(&self, pct: u64) -> Option<u64> {
+        if self.count == 0 {
+            return None;
+        }
+        let rank = (self.count * pct).div_ceil(100).max(1);
+        let mut seen = 0;
+        for (i, n) in self.hist.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return bucket_upper_us(i);
+            }
+        }
+        None
+    }
+
+    /// One-line human-readable summary for the reaper's log.
+    pub fn summary(&self) -> String {
+        if self.count == 0 {
+            return format!(
+                "no successful pwrite (short {}, eintr {})",
+                self.short, self.eintr
+            );
+        }
+        let pct = |p| match self.percentile_upper_us(p) {
+            Some(us) => format!("<={us}us"),
+            None => format!(">={}us", 1u64 << (WRITE_LAT_BUCKETS - 1)),
+        };
+        // Bytes per write-time: the device-side throughput, excluding
+        // scan / fsync time.
+        let mib_s = if self.total_ns > 0 {
+            self.bytes as f64 / (1024.0 * 1024.0) / (self.total_ns as f64 / 1e9)
+        } else {
+            0.0
+        };
+        let hist: Vec<String> = self
+            .hist
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n != 0)
+            .map(|(i, n)| format!("{}:{n}", bucket_label(i)))
+            .collect();
+        format!(
+            "pwrite {} calls / {} bytes in {} us ({:.1} MiB/s), avg {} us, min {} us, \
+             max {} us ({} bytes at offset {}), p50 {}, p90 {}, p99 {}, short {}, eintr {}, \
+             hist [{}]",
+            self.count,
+            self.bytes,
+            self.total_ns / 1000,
+            mib_s,
+            self.total_ns / self.count / 1000,
+            self.min_ns / 1000,
+            self.max_ns / 1000,
+            self.max_len,
+            self.max_offset,
+            pct(50),
+            pct(90),
+            pct(99),
+            self.short,
+            self.eintr,
+            hist.join(" "),
+        )
+    }
+}
+
+impl ChildReport {
+    /// Write latency plus per-phase timings, for the reaper's log.
+    pub fn stats_summary(&self) -> String {
+        format!(
+            "{}; phases: open {} us, truncate {} us, scan {} us, fsync {} us, \
+             child total {} us",
+            self.writes.summary(),
+            self.open_ns / 1000,
+            self.truncate_ns / 1000,
+            self.scan_ns / 1000,
+            self.fsync_ns / 1000,
+            self.total_ns / 1000,
+        )
+    }
+}
+
+fn latency_bucket(ns: u64) -> usize {
+    let us = ns / 1000;
+    if us < 2 {
+        0
+    } else {
+        (us.ilog2() as usize).min(WRITE_LAT_BUCKETS - 1)
+    }
+}
+
+fn bucket_upper_us(i: usize) -> Option<u64> {
+    if i + 1 >= WRITE_LAT_BUCKETS {
+        None
+    } else {
+        Some(1u64 << (i + 1))
+    }
+}
+
+fn bucket_label(i: usize) -> String {
+    match (i, bucket_upper_us(i)) {
+        (0, _) => "<2us".to_string(),
+        (_, Some(hi)) => format!("{}-{hi}us", 1u64 << i),
+        (_, None) => format!(">={}us", 1u64 << i),
+    }
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds.  Async-signal-safe (vDSO, or the
+/// `clock_gettime` syscall the VMM seccomp filter already allows), so
+/// the child may call it.
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime with a valid clock id and timespec pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
 
 /// What [`reap`] collected: `waitpid` status plus the child's report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -222,11 +403,13 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
     let mut report = ChildReport::default();
+    let child_start = now_ns();
     let dump_result = {
         // SAFETY: we are in the child of a successful fork(2) and hold no
         // Rust locks; child_dump only calls async-signal-safe libc.
         unsafe { child_dump(&mut plan, &target, report_wr, &mut report) }
     };
+    report.total_ns = now_ns().saturating_sub(child_start);
     let code = match dump_result {
         Ok(()) => 0,
         Err(code) => code,
@@ -378,11 +561,13 @@ unsafe fn child_dump_full(
 ) -> Result<(), i32> {
     // O_CLOEXEC, and O_TRUNC so a longer image already at this path
     // cannot contribute stale tail bytes.
+    let t = now_ns();
     let fd = libc::open(
         image.as_ptr(),
         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
         0o600,
     );
+    report.open_ns = now_ns().saturating_sub(t);
     if fd < 0 {
         return Err(11);
     }
@@ -397,12 +582,14 @@ unsafe fn child_dump_full(
         libc::close(fd);
         return Err(12);
     }
+    let t = now_ns();
     if st.st_mode & libc::S_IFMT != libc::S_IFBLK
         && libc::ftruncate(fd, plan.total_size as libc::off_t) < 0
     {
         libc::close(fd);
         return Err(12);
     }
+    report.truncate_ns = now_ns().saturating_sub(t);
 
     for r in &plan.regions {
         // Poll the shared cancel flag between region writes. The child
@@ -434,7 +621,10 @@ unsafe fn child_dump_full(
         libc::close(fd);
         return Err(CANCEL_EXIT_CODE);
     }
-    if libc::fsync(fd) < 0 {
+    let t = now_ns();
+    let rc = libc::fsync(fd);
+    report.fsync_ns = now_ns().saturating_sub(t);
+    if rc < 0 {
         libc::close(fd);
         return Err(15);
     }
@@ -465,7 +655,9 @@ unsafe fn child_dump_anon_overlay(
     // the image already has right.  The parent checks this too before
     // forking; doing it first here keeps the more likely failure ahead
     // of the privilege check below.
+    let t = now_ns();
     let fd = libc::open(image.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+    report.open_ns = now_ns().saturating_sub(t);
     if fd < 0 {
         return Err(21);
     }
@@ -497,7 +689,10 @@ unsafe fn child_dump_anon_overlay(
         }
         let pages = page_count(r.length);
 
-        if let Err(e) = scanner.scan(r.host_addr, r.length, pagemap_scratch, page_flags) {
+        let t = now_ns();
+        let scanned = scanner.scan(r.host_addr, r.length, pagemap_scratch, page_flags);
+        report.scan_ns += now_ns().saturating_sub(t);
+        if let Err(e) = scanned {
             libc::close(fd);
             return Err(e.exit_code());
         }
@@ -530,7 +725,10 @@ unsafe fn child_dump_anon_overlay(
         libc::close(fd);
         return Err(CANCEL_EXIT_CODE);
     }
-    if libc::fsync(fd) < 0 {
+    let t = now_ns();
+    let rc = libc::fsync(fd);
+    report.fsync_ns = now_ns().saturating_sub(t);
+    if rc < 0 {
         libc::close(fd);
         return Err(22);
     }
@@ -581,10 +779,13 @@ unsafe fn pwrite_all(
         // region.
         let want = (len - written).min(PWRITE_CHUNK) as libc::size_t;
         let off = (offset + written) as libc::off_t;
+        let t = now_ns();
         let n = libc::pwrite(fd, buf, want, off);
+        let ns = now_ns().saturating_sub(t);
         if n < 0 {
             let err = *libc::__errno_location();
             if err == libc::EINTR {
+                report.writes.eintr += 1;
                 continue;
             }
             // Record the failing range before unwinding: by the time
@@ -593,13 +794,19 @@ unsafe fn pwrite_all(
             report.errno = err;
             report.fail_offset = offset + written;
             report.fail_len = want as u64;
+            report.fail_ns = ns;
             return Err(13);
         }
         if n == 0 {
             report.fail_offset = offset + written;
             report.fail_len = want as u64;
+            report.fail_ns = ns;
             return Err(14);
         }
+        if (n as u64) < want as u64 {
+            report.writes.short += 1;
+        }
+        report.writes.record(ns, n as u64, offset + written);
         written += n as u64;
         report.written += n as u64;
     }
@@ -731,10 +938,47 @@ mod tests {
         assert_eq!(status.exit_code, 0, "child exit code");
         assert_eq!(status.child.errno, 0, "child errno");
         assert_eq!(status.child.written, payload.len() as u64);
+        let w = &status.child.writes;
+        assert_eq!(w.count, 1, "one region under PWRITE_CHUNK is one pwrite");
+        assert_eq!(w.bytes, payload.len() as u64);
+        assert_eq!(w.hist.iter().sum::<u64>(), w.count);
+        assert!(w.min_ns <= w.max_ns && w.max_ns <= w.total_ns);
+        assert_eq!(w.max_len, payload.len() as u64);
+        assert!(status.child.total_ns >= w.total_ns + status.child.fsync_ns);
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_stats_histogram_and_percentiles() {
+        assert_eq!(latency_bucket(0), 0);
+        assert_eq!(latency_bucket(1_999), 0);
+        assert_eq!(latency_bucket(2_000), 1);
+        assert_eq!(latency_bucket(3_999), 1);
+        assert_eq!(latency_bucket(4_000), 2);
+        assert_eq!(latency_bucket(u64::MAX), WRITE_LAT_BUCKETS - 1);
+
+        let mut s = WriteStats::default();
+        assert_eq!(s.percentile_upper_us(50), None);
+        // 98 fast writes (~1 us), one at 10 ms, one at 3 s.
+        for i in 0..98 {
+            s.record(1_000, 4096, i * 4096);
+        }
+        s.record(10_000_000, 1 << 20, 0x1000_0000);
+        s.record(3_000_000_000, 128 << 20, 0x2000_0000);
+        assert_eq!(s.count, 100);
+        assert_eq!(s.min_ns, 1_000);
+        assert_eq!(s.max_ns, 3_000_000_000);
+        assert_eq!(s.max_offset, 0x2000_0000);
+        assert_eq!(s.max_len, 128 << 20);
+        assert_eq!(s.percentile_upper_us(50), Some(2));
+        assert_eq!(s.percentile_upper_us(99), Some(16384));
+        assert_eq!(s.percentile_upper_us(100), Some(1 << 22));
+        let line = s.summary();
+        assert!(line.contains("pwrite 100 calls"), "{line}");
+        assert!(line.contains("<2us:98"), "{line}");
     }
 
     /// Where the image goes is independent of what goes into it: a full
@@ -934,6 +1178,8 @@ mod tests {
             (dirty.len() * page) as u64,
             "only the dirty pages should be written"
         );
+        assert_eq!(status.child.writes.count, dirty.len() as u64);
+        assert_eq!(status.child.writes.bytes, status.child.written);
 
         let got = fs::read(&image_path).expect("read overlaid image");
         assert_eq!(got.len(), len, "overlay must not resize the image");
