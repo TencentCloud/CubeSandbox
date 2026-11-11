@@ -898,8 +898,15 @@ impl Vmm {
                         status.child.written,
                         dump_start.elapsed().as_micros()
                     );
-                    event!("vm", "snapshot-complete");
-                    event_notify!(NotifyEvent::SnapshotComplete);
+                    event!(
+                        "vm",
+                        "snapshot-complete",
+                        "written_bytes",
+                        status.child.written.to_string()
+                    );
+                    event_notify!(NotifyEvent::SnapshotComplete {
+                        written_bytes: status.child.written,
+                    });
                 }
                 Ok(status) if status.exit_code == crate::vm_fork::CANCEL_EXIT_CODE => {
                     // Distinct from SnapshotFail: the dump was aborted
