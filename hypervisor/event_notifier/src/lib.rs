@@ -14,7 +14,13 @@ lazy_static! {
 ///
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotifyEvent {
-    SnapshotComplete,
+    /// A forked snapshot dump finished.  `written_bytes` is how many
+    /// bytes of guest memory the dump child actually `pwrite`d into the
+    /// snapshot: the whole RAM for a full dump, only the scanned
+    /// anonymous pages for a `incremental` one.
+    SnapshotComplete {
+        written_bytes: u64,
+    },
     SnapshotFail,
     SnapshotCancelled,
     VmShutdown,
