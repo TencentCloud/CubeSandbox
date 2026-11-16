@@ -504,6 +504,23 @@ pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<ReapStatus> {
     Ok(ReapStatus { exit_code, child })
 }
 
+/// Kill a dump child nobody is going to report on, then reap it.
+///
+/// For error paths that run on the VMM control loop after the child
+/// was forked, where the snapshot request is failing anyway: a plain
+/// [`reap`] there would block the control loop, and every API request
+/// behind it, until the whole guest memory had been written.
+/// `SIGKILL` takes effect once the child's current syscall returns,
+/// so the wait is bounded by one `pwrite(2)` chunk.
+///
+/// Takes ownership of `report_rd` like [`reap`].
+pub fn abort(pid: pid_t, report_rd: RawFd) -> io::Result<ReapStatus> {
+    // SAFETY: `pid` is our own child and has not been waited for, so
+    // it is still ours (at worst a zombie) and cannot have been reused.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    reap(pid, report_rd)
+}
+
 // --- internals ---------------------------------------------------------
 
 fn path_to_cstring(p: &Path) -> io::Result<CString> {
@@ -905,6 +922,7 @@ unsafe fn close_inherited_fds(except_fd: c_int) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     /// Fresh, never-fired cancel flag for tests that do not exercise
@@ -1264,6 +1282,109 @@ mod tests {
         assert_eq!(overlay.total_size, host_page_size() * 11);
         assert_eq!(overlay.page_flags.len(), 9);
         assert_eq!(overlay.pagemap_scratch.len(), 9 * 8);
+    }
+
+    #[test]
+    fn abort_does_not_wait_for_a_stuck_child() {
+        let dir = tempdir();
+        // A FIFO nobody opens for reading: the child's open(O_WRONLY)
+        // of the image blocks forever, so a plain reap() would too.
+        let image = dir.join(FORK_MEMORY_FILENAME);
+        let c_image = CString::new(image.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_image.as_ptr(), 0o600) }, 0);
+
+        let payload = vec![0u8; 4096];
+        let plan = VmForkPlan::new(
+            vec![ForkRegion {
+                gpa: 0,
+                host_addr: payload.as_ptr() as u64,
+                length: payload.len() as u64,
+                file_offset: 0,
+            }],
+            SnapshotType::Full,
+            image,
+            test_cancel(),
+        );
+
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        let start = std::time::Instant::now();
+        let status = abort(pid, report_rd).expect("abort");
+        assert_eq!(status.exit_code, 128 + libc::SIGKILL);
+        assert_eq!(
+            status.child,
+            ChildReport::default(),
+            "killed before reporting"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Reaped: the pid is no longer our child.
+        // SAFETY: waitpid with a null status pointer is allowed.
+        let again = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_closes_inherited_fds() {
+        let dir = tempdir();
+        // Park the child in open(2) on a reader-less FIFO, which it
+        // only reaches after close_inherited_fds().
+        let image = dir.join(FORK_MEMORY_FILENAME);
+        let c_image = CString::new(image.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_image.as_ptr(), 0o600) }, 0);
+
+        // A pipe the child inherits.  Once the parent drops its write
+        // end, the read end only sees EOF if the child closed its copy.
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: valid two-int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+
+        let payload = vec![0u8; 4096];
+        let plan = VmForkPlan::new(
+            vec![ForkRegion {
+                gpa: 0,
+                host_addr: payload.as_ptr() as u64,
+                length: payload.len() as u64,
+                file_offset: 0,
+            }],
+            SnapshotType::Full,
+            image,
+            test_cancel(),
+        );
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        // SAFETY: wr is ours.
+        unsafe { libc::close(wr) };
+
+        let mut pfd = libc::pollfd {
+            fd: rd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        let mut byte = 0u8;
+        // Only read once poll says so: with the write end still open in
+        // the child, a read would block forever.
+        let n = if ready == 1 {
+            // SAFETY: reading one byte into a live u8.
+            unsafe { libc::read(rd, &mut byte as *mut u8 as *mut libc::c_void, 1) }
+        } else {
+            -1
+        };
+        let status = abort(pid, report_rd).expect("abort");
+        // SAFETY: rd is ours.
+        unsafe { libc::close(rd) };
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(ready, 1, "child still holds the inherited write end");
+        assert_eq!(n, 0, "expected EOF on the inherited pipe");
+        assert_eq!(
+            status.exit_code,
+            128 + libc::SIGKILL,
+            "child was still parked"
+        );
     }
 
     fn tempdir() -> PathBuf {

@@ -228,6 +228,9 @@ pub enum Error {
     #[error("Failed to validate config: {0}")]
     ConfigValidation(#[source] ValidationError),
 
+    #[error("A fork-based snapshot is still being written")]
+    SnapshotInProgress,
+
     #[error("Too many virtio-vsock devices")]
     TooManyVsockDevices,
 
