@@ -59,7 +59,11 @@ Do **not** use `--fork` when any of these is true:
   the image it overlays.
 
 The VMM enforces every constraint above at runtime and returns an
-error rather than silently falling back.
+error rather than silently falling back. These checks run before the
+VM is paused and before anything is written to the destination, so a
+rejected request leaves the guest running and the directory as it
+was. If a later step fails after the pause (state serialization,
+`fork(2)` itself), the VM is resumed before the error is returned.
 
 ### Cancelling
 
@@ -288,6 +292,7 @@ sequenceDiagram
     participant Child as fork child
 
     API->>VMM: PUT /vm.snapshot {fork:true}
+    VMM->>VMM: refuse if config not fork-safe
     VMM->>vCPU: pause
     VMM->>VMM: serialize cpu/device/config state
     VMM->>VMM: write config.json + state.json

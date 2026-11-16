@@ -730,6 +730,10 @@ impl Vmm {
         &mut self,
         snapshot_config: &SnapshotConfig,
     ) -> result::Result<(), VmError> {
+        if snapshot_config.fork {
+            self.check_fork_snapshot(snapshot_config)?;
+        }
+
         self.vm_pause()?;
         self.vm_snapshot(snapshot_config)?;
         // Stop phase, before the reply: the baseline teardown runs here
@@ -817,6 +821,13 @@ impl Vmm {
             return write_vm_config_only(snapshot_config, vm_config).map_err(VmError::SnapshotSend);
         }
 
+        // Everything that can reject a fork-based snapshot without
+        // touching the VM goes here, before the pause, so a bad
+        // request is refused with the guest still running.
+        if fork {
+            self.check_fork_snapshot(snapshot_config)?;
+        }
+
         let vm = self.vm.as_mut().ok_or(VmError::VmNotRunning)?;
 
         // Clear any stale cancel from a previous snapshot so a delayed
@@ -854,10 +865,27 @@ impl Vmm {
         // (injected at construction time), so `send_via_fork` can wire
         // the same MAP_SHARED page into the fork plan on its own -- no
         // need to thread the flag through this call.
-        let snapshot = vm.snapshot().map_err(VmError::Snapshot)?;
-        let (pid, report_rd) = vm
-            .send_via_fork(&snapshot, snapshot_config)
-            .map_err(VmError::SnapshotSend)?;
+        let forked = vm
+            .snapshot()
+            .map_err(VmError::Snapshot)
+            .and_then(|snapshot| {
+                vm.send_via_fork(&snapshot, snapshot_config)
+                    .map_err(VmError::SnapshotSend)
+            });
+        let (pid, report_rd) = match forked {
+            Ok(v) => v,
+            Err(e) => {
+                // No child exists, so nothing is gained by keeping the
+                // guest stopped: put it back the way we found it rather
+                // than leave a failed request holding it in Paused.
+                if was_running {
+                    if let Err(re) = vm.resume() {
+                        error!("VmFork: failed to resume VM after snapshot error: {}", re);
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         // Resume as soon as fork() returned; downtime ends here.
         // From this point on the child is racing the parent: the
@@ -975,6 +1003,14 @@ impl Vmm {
             })?;
 
         Ok(())
+    }
+
+    /// Everything that can refuse a fork-based snapshot without
+    /// touching the VM, so callers can run it before pausing.
+    fn check_fork_snapshot(&self, config: &SnapshotConfig) -> result::Result<(), VmError> {
+        let vm = self.vm.as_ref().ok_or(VmError::VmNotRunning)?;
+        vm.check_fork_snapshot(config)
+            .map_err(VmError::SnapshotSend)
     }
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> result::Result<(), VmError> {

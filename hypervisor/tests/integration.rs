@@ -297,6 +297,14 @@ fn remote_command_w_output(api_socket: &str, command: &str, arg: Option<&str>) -
     (output.status.success(), output.stdout)
 }
 
+/// The VM state `info` reports, e.g. "Running" or "Paused".
+fn vm_state(api_socket: &str) -> String {
+    let (cmd_success, cmd_output) = remote_command_w_output(api_socket, "info", None);
+    assert!(cmd_success);
+    let info: serde_json::Value = serde_json::from_slice(&cmd_output).unwrap_or_default();
+    info["state"].as_str().unwrap_or_default().to_string()
+}
+
 fn resize_command(
     api_socket: &str,
     desired_vcpus: Option<u8>,
@@ -7422,6 +7430,11 @@ mod common_parallel {
             // The VM must remain runnable: the failure must be a
             // clean rejection, not a half-torn-down VM.
             assert!(remote_command(&api_socket, "info", None));
+            // Refused before the pause, so the guest never stopped,
+            // and before any file was written.
+            assert_eq!(vm_state(&api_socket), "Running");
+            assert!(!PathBuf::from(format!("{}/config.json", snapshot_dir)).exists());
+            assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
         });
 
         kill_child(&mut child);
@@ -7979,6 +7992,12 @@ mod common_parallel {
 
             // The rejection must be clean: the VM stays usable.
             assert!(remote_command(&api_socket, "info", None));
+            if fork {
+                // The fork path refuses before pausing and before
+                // writing any metadata.
+                assert_eq!(vm_state(&api_socket), "Running");
+                assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
+            }
         });
 
         kill_child(&mut child);
