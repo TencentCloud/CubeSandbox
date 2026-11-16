@@ -2764,18 +2764,13 @@ impl Vm {
         // control loop is busy with this request.
         self.check_fork_snapshot(config)?;
 
-        // Step 1: write config.json + state.json synchronously.  These
-        // are tiny and there is no benefit in deferring them; doing so
-        // also keeps the on-disk layout invariant: by the time the
-        // parent returns from this call the snapshot is "openable",
-        // it just doesn't yet have memory contents.
-        self.write_snapshot_metadata(snapshot, config)?;
-
-        // Step 2: build the fork plan while we still hold a snapshot
+        // Step 1: build the fork plan while we still hold a snapshot
         // of the memory layout, then immediately drop the lock so the
         // child does not inherit any held mutex.  The plan also carries
         // whatever scratch the child's page scan needs, so that nothing
-        // after the fork has to allocate.
+        // after the fork has to allocate.  Built before any file is
+        // touched, so a plan that cannot be made leaves the snapshot
+        // directory as it was.
         let plan = {
             let mm = self.memory_manager.lock().unwrap();
             mm.prepare_fork_plan(
@@ -2785,13 +2780,19 @@ impl Vm {
             )?
         };
 
+        // Step 2: write config.json + state.json synchronously.  These
+        // are tiny and there is no benefit in deferring them; doing so
+        // also keeps the on-disk layout invariant: by the time the
+        // parent returns from this call the snapshot is "openable",
+        // it just doesn't yet have memory contents.
+        self.write_snapshot_metadata(snapshot, config)?;
+
         // Step 3: fork.  All Rust-level locks are released by now; the
         // child only uses the plan's primitive fields.  Also returns
         // the parent's read end of the errno-report pipe, which the
         // caller must hand to `reap`.
-        let pid_and_rd = crate::vm_fork::fork_and_dump(plan)
-            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
-        Ok(pid_and_rd)
+        crate::vm_fork::fork_and_dump(plan)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))
     }
 
     #[cfg(feature = "guest_debug")]
