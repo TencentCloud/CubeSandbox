@@ -7450,14 +7450,12 @@ mod common_parallel {
     ///    stray `snapshot-fail`, `snapshot-complete`, or
     ///    `snapshot-cancelled` event; `info` continues to work).
     /// 2. Cancel raised while a fork dump is running interrupts the
-    ///    child.  Because the child races the API request, exactly
-    ///    one of `snapshot-cancelled` (cancel observed mid-dump),
-    ///    `snapshot-fail` (dump aborted by an unrelated I/O error),
-    ///    or `snapshot-complete` (very fast host, dump finished
-    ///    before the cancel landed) must be emitted -- never more
-    ///    than one for the same dump.  The parent must remain
-    ///    healthy in every case, i.e. no zombie reaper and `info`
-    ///    still works.
+    ///    child.  The cancel races the child, so an attempt may end as
+    ///    `snapshot-complete` (the dump finished first); the test
+    ///    retries and requires at least one attempt to end as
+    ///    `snapshot-cancelled`.  Every attempt emits exactly one
+    ///    terminal event, none emits `snapshot-fail`, and the parent
+    ///    stays healthy (no zombie reaper, `info` still works).
     /// 3. Cancel state resets between snapshots.  After the
     ///    (attempted) cancel above, a fresh fork snapshot in the
     ///    same VM must run to `snapshot-complete` without being
@@ -7550,96 +7548,119 @@ mod common_parallel {
 
             // ---- 2. Cancel while a fork snapshot is running ----
             //
-            // Kick off the fork snapshot.  The API returns as soon
-            // as fork() succeeded and the parent has resumed the
-            // vCPUs, so control returns quickly and the child is
-            // still writing memory-ranges in the background.
-            let snap = Command::new(clh_command("ch-remote"))
-                .args([
-                    &format!("--api-socket={}", api_socket),
-                    "snapshot",
-                    format!("file://{}", snapshot_dir_first).as_str(),
-                    "--fork",
-                ])
-                .output()
-                .expect("Failed to launch ch-remote snapshot --fork");
-            assert!(
-                snap.status.success(),
-                "ch-remote snapshot --fork failed: {}",
-                String::from_utf8_lossy(&snap.stderr)
-            );
-
-            // Immediately raise the cancel flag.  Do NOT sleep
-            // beforehand: any delay narrows the race window and
-            // makes the "cancel actually interrupted the dump"
-            // branch harder to hit.  The API is idempotent, so
-            // arriving after the child has already finished is
-            // still a success -- we simply fall through to the
-            // "complete before cancel" branch of the assertion.
-            let out = Command::new(clh_command("ch-remote"))
-                .args([&format!("--api-socket={}", api_socket), "cancel-snapshot"])
-                .output()
-                .expect("Failed to launch ch-remote cancel-snapshot");
-            assert!(
-                out.status.success(),
-                "cancel-snapshot during dump failed: stdout={:?} stderr={:?}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-
-            // Wait for the reaper thread to report a terminal
-            // event.  A generous deadline covers all branches:
-            //   * a slow child that observed the cancel and bailed
-            //     quickly (`snapshot-cancelled`),
-            //   * a slow child whose dump was aborted by an
-            //     unrelated I/O failure (`snapshot-fail`),
-            //   * a fast child that outraced the cancel and
-            //     finished normally (`snapshot-complete`).
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            let terminal = loop {
-                let log = fs::read_to_string(&event_path).unwrap_or_default();
-                let saw_fail = log.contains("\"snapshot-fail\"");
-                let saw_complete = log.contains("\"snapshot-complete\"");
-                let saw_cancelled = log.contains("\"snapshot-cancelled\"");
-                // Multiple terminals for the same dump would be a
-                // bug in the reaper.  The test would rather catch
-                // that than silently mask it.
-                let terminal_count =
-                    (saw_fail as u32) + (saw_complete as u32) + (saw_cancelled as u32);
-                assert!(
-                    terminal_count <= 1,
-                    "reaper emitted more than one terminal snapshot event \
-                     (fail={}, complete={}, cancelled={}) for the same dump; log:\n{}",
-                    saw_fail,
-                    saw_complete,
-                    saw_cancelled,
-                    log
-                );
-                if saw_fail {
-                    break "fail";
-                }
-                if saw_complete {
-                    break "complete";
-                }
-                if saw_cancelled {
-                    break "cancelled";
-                }
-                if std::time::Instant::now() >= deadline {
-                    panic!(
-                        "timed out waiting for terminal snapshot event; log:\n{}",
-                        log
-                    );
-                }
-                thread::sleep(std::time::Duration::from_millis(200));
+            // The cancel request races the child, so a single attempt
+            // may legitimately end as `snapshot-complete` (the dump won)
+            // and prove nothing about cancellation.  Retry a few times,
+            // each into its own directory, and require that at least one
+            // attempt really was interrupted: `snapshot-cancelled`.  Every
+            // attempt must end in exactly one terminal event, and none of
+            // them may fail.
+            const CANCEL_ATTEMPTS: usize = 5;
+            let count_terminals = |log: &str| {
+                (
+                    log.matches("\"snapshot-fail\"").count(),
+                    log.matches("\"snapshot-complete\"").count(),
+                    log.matches("\"snapshot-cancelled\"").count(),
+                )
             };
-            eprintln!(
-                "test_snapshot_fork_cancel: first snapshot ended as `{}`",
-                terminal
-            );
+            let mut cancelled_attempts = 0;
+            for attempt in 0..CANCEL_ATTEMPTS {
+                let snapshot_dir = if attempt == 0 {
+                    snapshot_dir_first.clone()
+                } else {
+                    let dir = String::from(
+                        guest
+                            .tmp_dir
+                            .as_path()
+                            .join(format!("snapshot-cancel-{attempt}"))
+                            .to_str()
+                            .unwrap(),
+                    );
+                    std::fs::create_dir(&dir).unwrap();
+                    dir
+                };
 
-            // The parent must still be healthy in either branch:
-            // no zombie reaper, no torn-down VM state.
-            assert!(remote_command(&api_socket, "info", None));
+                // Kick off the fork snapshot.  The API returns as soon
+                // as fork() succeeded and the parent has resumed the
+                // vCPUs, so the child is still writing memory-ranges in
+                // the background.
+                let snap = Command::new(clh_command("ch-remote"))
+                    .args([
+                        &format!("--api-socket={}", api_socket),
+                        "snapshot",
+                        format!("file://{}", snapshot_dir).as_str(),
+                        "--fork",
+                    ])
+                    .output()
+                    .expect("Failed to launch ch-remote snapshot --fork");
+                assert!(
+                    snap.status.success(),
+                    "ch-remote snapshot --fork failed: {}",
+                    String::from_utf8_lossy(&snap.stderr)
+                );
+
+                // Raise the cancel flag right away; any delay only
+                // narrows the window.  The API is idempotent, so landing
+                // after the child finished is still a success.
+                let out = Command::new(clh_command("ch-remote"))
+                    .args([&format!("--api-socket={}", api_socket), "cancel-snapshot"])
+                    .output()
+                    .expect("Failed to launch ch-remote cancel-snapshot");
+                assert!(
+                    out.status.success(),
+                    "cancel-snapshot during dump failed: stdout={:?} stderr={:?}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+
+                // Wait for this attempt's terminal event.  The log is
+                // append-only, so attempt N is over once N + 1 terminal
+                // events have been written in total.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                let terminal = loop {
+                    let log = fs::read_to_string(&event_path).unwrap_or_default();
+                    let (fail, complete, cancelled) = count_terminals(&log);
+                    assert_eq!(
+                        fail, 0,
+                        "snapshot-fail in cancel attempt {attempt}; log:\n{log}"
+                    );
+                    let total = complete + cancelled;
+                    assert!(
+                        total <= attempt + 1,
+                        "more than one terminal snapshot event for cancel \
+                         attempt {attempt} (complete={complete}, \
+                         cancelled={cancelled}); log:\n{log}"
+                    );
+                    if total == attempt + 1 {
+                        break if cancelled > cancelled_attempts {
+                            "cancelled"
+                        } else {
+                            "complete"
+                        };
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        panic!(
+                            "timed out waiting for terminal snapshot event in \
+                             cancel attempt {attempt}; log:\n{log}"
+                        );
+                    }
+                    thread::sleep(std::time::Duration::from_millis(200));
+                };
+                eprintln!("test_snapshot_fork_cancel: attempt {attempt} ended as `{terminal}`");
+
+                // The parent must stay healthy whichever way it went.
+                assert!(remote_command(&api_socket, "info", None));
+
+                if terminal == "cancelled" {
+                    cancelled_attempts += 1;
+                    break;
+                }
+            }
+            assert!(
+                cancelled_attempts > 0,
+                "cancel-snapshot never interrupted a running fork dump in \
+                 {CANCEL_ATTEMPTS} attempts"
+            );
 
             // ---- 3. Cancel state resets between snapshots ----
             //
@@ -7664,6 +7685,142 @@ mod common_parallel {
                  smaller than configured RAM ({} bytes)",
                 mem_ranges_bytes,
                 mem_config.size
+            );
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+    }
+
+    /// A fork-based dump outlives the API call that started it.  Until
+    /// its child has been reaped, another snapshot (fork or inline) must
+    /// be refused rather than race it for the image and the cancel
+    /// flag; once the dump is over, snapshots work again.
+    #[test]
+    fn test_snapshot_fork_rejects_overlap() {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+
+        // Large enough that the first dump is still running when the
+        // second request lands.
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", "size=4G"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let snapshot_dir_first = temp_snapshot_dir_path(&guest.tmp_dir);
+        let snapshot_dir_second =
+            String::from(guest.tmp_dir.as_path().join("snapshot2").to_str().unwrap());
+        std::fs::create_dir(&snapshot_dir_second).unwrap();
+        let snapshot_dir_third =
+            String::from(guest.tmp_dir.as_path().join("snapshot3").to_str().unwrap());
+        std::fs::create_dir(&snapshot_dir_third).unwrap();
+
+        let snapshot = |dir: &str| {
+            Command::new(clh_command("ch-remote"))
+                .args([
+                    &format!("--api-socket={}", api_socket),
+                    "snapshot",
+                    format!("file://{}", dir).as_str(),
+                    "--fork",
+                ])
+                .output()
+                .expect("Failed to launch ch-remote snapshot --fork")
+        };
+        let dump_over = || {
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            log.contains("\"snapshot-complete\"")
+                || log.contains("\"snapshot-fail\"")
+                || log.contains("\"snapshot-cancelled\"")
+        };
+        let dumps_over = || {
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            log.matches("\"snapshot-complete\"").count()
+                + log.matches("\"snapshot-fail\"").count()
+                + log.matches("\"snapshot-cancelled\"").count()
+        };
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+
+            let first = snapshot(&snapshot_dir_first);
+            assert!(
+                first.status.success(),
+                "first snapshot --fork failed: {}",
+                String::from_utf8_lossy(&first.stderr)
+            );
+
+            // The first dump may end at any point while the second
+            // request is in flight, so "not over before sending" does
+            // not mean "still running when it was checked". The reaper
+            // clears the in-flight flag microseconds before it logs
+            // the end of the dump, while an accepted fork snapshot
+            // only returns after pause, fork and resume. So a second
+            // request that succeeded with the first dump still not
+            // logged as over was accepted on top of it; one that
+            // succeeded after it was logged simply did not overlap.
+            let second = snapshot(&snapshot_dir_second);
+            let over_after_second = dump_over();
+            if !second.status.success() {
+                assert!(
+                    !PathBuf::from(format!("{}/state.json", snapshot_dir_second)).exists(),
+                    "a refused snapshot must not write metadata"
+                );
+                assert_eq!(vm_state(&api_socket), "Running");
+            } else {
+                assert!(
+                    over_after_second,
+                    "a second fork snapshot was accepted while the first was still dumping"
+                );
+                eprintln!(
+                    "test_snapshot_fork_rejects_overlap: first dump finished before the \
+                     second request was checked, overlap not exercised"
+                );
+            }
+
+            // An accepted second request runs its own dump; wait for
+            // it too so the third snapshot below is not refused.
+            let expected_dumps = if second.status.success() { 2 } else { 1 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            while dumps_over() < expected_dumps {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for the first dump to end"
+                );
+                thread::sleep(std::time::Duration::from_millis(200));
+            }
+            // The dump that was accepted must be the one that finished.
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            assert!(
+                log.contains("\"snapshot-complete\""),
+                "first fork snapshot did not complete; event log:\n{}",
+                log
+            );
+
+            // Once the child is reaped, snapshots are accepted again.
+            fork_snapshot_and_check_events(
+                api_socket.as_str(),
+                snapshot_dir_third.as_str(),
+                event_path.as_str(),
             );
         });
 

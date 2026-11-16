@@ -65,6 +65,17 @@ rejected request leaves the guest running and the directory as it
 was. If a later step fails after the pause (state serialization,
 `fork(2)` itself), the VM is resumed before the error is returned.
 
+### One dump at a time
+
+The API call returns as soon as the child exists, but the child may
+keep writing for a while. Until the reaper has collected it, the VMM
+refuses another `/vm.snapshot` (with or without `--fork`),
+`/vm.pause2snapshot`, `/vm.restore`, `/vm.create`,
+`/vm.send-migration` and `/vm.receive-migration` with
+"A fork-based snapshot is still being written". Wait for `snapshot-complete`,
+`snapshot-fail` or `snapshot-cancelled` before issuing the next one;
+the flag is cleared before that event is sent.
+
 ### Cancelling
 
 `/vm.cancel-snapshot` (`ch-remote cancel-snapshot`) only takes effect
@@ -292,7 +303,7 @@ sequenceDiagram
     participant Child as fork child
 
     API->>VMM: PUT /vm.snapshot {fork:true}
-    VMM->>VMM: refuse if config not fork-safe
+    VMM->>VMM: refuse if a dump is in flight / config not fork-safe
     VMM->>vCPU: pause
     VMM->>VMM: serialize cpu/device/config state
     VMM->>VMM: prepare_fork_plan (drop locks)
@@ -356,6 +367,13 @@ call has already returned. This:
 Because the API no longer blocks on the dump, callers must wait for
 `SnapshotComplete` before copying or restoring from the snapshot
 directory.
+
+If the request fails after the child was forked (the VM cannot be
+resumed, or the reaper thread cannot be spawned), there is no reaper
+to report on the dump. The VMM then `SIGKILL`s the child and reaps it
+on the spot instead of waiting for it to write all of guest memory on
+the control loop. The call returns the error, and no notify event is
+sent for that dump.
 
 ## Observability
 

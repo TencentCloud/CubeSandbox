@@ -49,7 +49,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, SendError, Sender};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -495,11 +495,20 @@ pub struct Vmm {
     /// poll, and the fork path passes another clone into the child so
     /// both paths observe the same MAP_SHARED page.
     ///
-    /// Because API requests are serialised by the VMM control loop,
-    /// two snapshots can never overlap: `vm_snapshot_inner` calls
-    /// [`vm_migration::SharedFlag::reset`] on entry, which is the only
-    /// way the flag ever moves back to `false`.
+    /// Two snapshots never overlap: inline ones are serialised by the
+    /// VMM control loop, and a fork-based one keeps
+    /// `snapshot_in_flight` raised until its child is reaped, which
+    /// refuses any other snapshot meanwhile. So when
+    /// `vm_snapshot_inner` calls [`vm_migration::SharedFlag::reset`]
+    /// on entry (the only way the flag ever moves back to `false`),
+    /// no other dump can be observing it.
     snapshot_cancel: Arc<vm_migration::SharedFlag>,
+    /// Raised from the moment a fork-based snapshot has a child until
+    /// the reaper thread has collected it.  The API call returns long
+    /// before the child is done writing, so the control loop alone does
+    /// not keep a second snapshot (or a restore of the image being
+    /// written) from racing it.
+    snapshot_in_flight: Arc<AtomicBool>,
 }
 
 impl Vmm {
@@ -647,10 +656,16 @@ impl Vmm {
             snapshot_cancel: Arc::new(
                 vm_migration::SharedFlag::new().map_err(Error::AllocCancelToken)?,
             ),
+            snapshot_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
     fn vm_create(&mut self, config: Box<VmConfig>) -> result::Result<(), VmError> {
+        // A fork-based dump of the previous VM may still be running. The
+        // VM booted from this config would take over the cancel flag that
+        // dump is watching, so wait for it to finish first.
+        self.check_no_snapshot_in_flight()?;
+
         // We only store the passed VM config.
         // The VM will be created when being asked to boot it.
         if self.vm_config.is_none() {
@@ -730,6 +745,7 @@ impl Vmm {
         &mut self,
         snapshot_config: &SnapshotConfig,
     ) -> result::Result<(), VmError> {
+        self.check_no_snapshot_in_flight()?;
         if snapshot_config.fork {
             self.check_fork_snapshot(snapshot_config)?;
         }
@@ -820,6 +836,11 @@ impl Vmm {
             let vm_config = self.vm_config.as_ref().ok_or(VmError::VmNotRunning)?;
             return write_vm_config_only(snapshot_config, vm_config).map_err(VmError::SnapshotSend);
         }
+        // A fork-based dump outlives the API call that started it.
+        // Refuse to start another one on top of it, inline or forked:
+        // both would write the same image, and they would share one
+        // cancel flag.
+        self.check_no_snapshot_in_flight()?;
 
         // Everything that can reject a fork-based snapshot without
         // touching the VM goes here, before the pause, so a bad
@@ -832,9 +853,8 @@ impl Vmm {
 
         // Clear any stale cancel from a previous snapshot so a delayed
         // `vm.cancel-snapshot` request cannot immediately fail this one.
-        // Safe to do unconditionally because the VMM control loop
-        // serialises snapshot requests: no other snapshot can be
-        // observing the flag right now.
+        // Safe to do unconditionally: the check above guarantees no
+        // other snapshot is observing the flag right now.
         self.snapshot_cancel.reset();
 
         if !fork {
@@ -893,10 +913,11 @@ impl Vmm {
         // reads its (point-in-time) copy and pwrites it to disk.
         if was_running {
             if let Err(e) = vm.resume() {
-                // Even on resume failure we must still reap the
-                // child, otherwise it lingers as a zombie.  reap()
-                // also closes the errno-report pipe end.
-                let _ = crate::vm_fork::reap(pid, report_rd);
+                // The request fails here and no reaper will report on
+                // the dump, so stop the child instead of waiting for
+                // it to write all of guest memory on the control loop.
+                // abort() still reaps it and closes the report pipe.
+                let _ = crate::vm_fork::abort(pid, report_rd);
                 return Err(VmError::Resume(e));
             }
         }
@@ -914,9 +935,19 @@ impl Vmm {
         // SnapshotFail otherwise.  Consumers must wait for
         // SnapshotComplete before using the snapshot directory.
         let dump_start = std::time::Instant::now();
-        thread::Builder::new()
+        // Raised before the reaper exists so there is no window in
+        // which the child runs unaccounted for; the reaper lowers it.
+        self.snapshot_in_flight.store(true, Ordering::SeqCst);
+        let in_flight = self.snapshot_in_flight.clone();
+        let spawned = thread::Builder::new()
             .name("vmfork-reaper".into())
-            .spawn(move || match crate::vm_fork::reap(pid, report_rd) {
+            .spawn(move || {
+                let reaped = crate::vm_fork::reap(pid, report_rd);
+                // Lowered before anyone is told the dump is over, so a
+                // consumer reacting to the event can start the next
+                // snapshot straight away.
+                in_flight.store(false, Ordering::SeqCst);
+                match reaped {
                 Ok(status) if status.exit_code == 0 => {
                     // The child cannot log for itself, so everything
                     // it observed arrives here through the report pipe.
@@ -995,13 +1026,28 @@ impl Vmm {
                     event!("vm", "snapshot-fail");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
-            })
-            .map_err(|e| {
-                VmError::SnapshotSend(MigratableError::MigrateSend(anyhow!(
-                    "VmFork: failed to spawn reaper thread: {e}"
-                )))
-            })?;
+            }
+            });
+        if let Err(e) = spawned {
+            // Nobody else will collect the child, and the request is
+            // failing, so nobody will hear about the dump either.  Stop
+            // it rather than block the control loop until it is done.
+            let _ = crate::vm_fork::abort(pid, report_rd);
+            self.snapshot_in_flight.store(false, Ordering::SeqCst);
+            return Err(VmError::SnapshotSend(MigratableError::MigrateSend(
+                anyhow!("VmFork: failed to spawn reaper thread: {e}"),
+            )));
+        }
 
+        Ok(())
+    }
+
+    /// Refuse to begin a snapshot or restore while a fork-based dump
+    /// started earlier is still being written.
+    fn check_no_snapshot_in_flight(&self) -> result::Result<(), VmError> {
+        if self.snapshot_in_flight.load(Ordering::SeqCst) {
+            return Err(VmError::SnapshotInProgress);
+        }
         Ok(())
     }
 
@@ -1017,6 +1063,10 @@ impl Vmm {
         if self.vm.is_some() || self.vm_config.is_some() {
             return Err(VmError::VmAlreadyCreated);
         }
+        // The image a fork-based snapshot is still writing is not
+        // ready to be read, and the restored VM would take over the
+        // cancel flag the running dump is watching.
+        self.check_no_snapshot_in_flight()?;
 
         let source_url = restore_cfg.source_url.as_path().to_str();
         if source_url.is_none() {
@@ -1762,6 +1812,12 @@ impl Vmm {
             receive_data_migration.receiver_url
         );
 
+        // Same as vm_restore: the incoming VM would take over the cancel
+        // flag a still-running fork-based dump is watching.
+        self.check_no_snapshot_in_flight().map_err(|e| {
+            MigratableError::MigrateReceive(anyhow!("Cannot receive a migration: {e}"))
+        })?;
+
         let path = Self::socket_url_to_path(&receive_data_migration.receiver_url)?;
         let listener = UnixListener::bind(&path).map_err(|e| {
             MigratableError::MigrateReceive(anyhow!("Error binding to UNIX socket: {}", e))
@@ -2085,6 +2141,14 @@ impl Vmm {
             "Sending migration: destination_url = {}, local = {}",
             send_data_migration.destination_url, send_data_migration.local
         );
+
+        // Same rule as snapshot and restore: nothing moves the VM while
+        // a fork-based dump of it is still being written.
+        if self.snapshot_in_flight.load(Ordering::SeqCst) {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A fork-based snapshot is still being written"
+            )));
+        }
 
         if !self
             .vm_config
