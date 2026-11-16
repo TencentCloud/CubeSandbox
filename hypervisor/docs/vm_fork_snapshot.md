@@ -295,8 +295,8 @@ sequenceDiagram
     VMM->>VMM: refuse if config not fork-safe
     VMM->>vCPU: pause
     VMM->>VMM: serialize cpu/device/config state
-    VMM->>VMM: write config.json + state.json
     VMM->>VMM: prepare_fork_plan (drop locks)
+    VMM->>VMM: write config.json + state.json
     VMM->>Child: fork()
     Child-->>VMM: pid
     VMM->>vCPU: resume   <-- VM downtime ends
