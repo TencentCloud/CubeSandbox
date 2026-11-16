@@ -2652,50 +2652,31 @@ impl Vm {
         Ok(())
     }
 
-    /// VmFork variant of [`Transportable::send`].  Writes the JSON
-    /// state / config files exactly like the legacy path, but
-    /// off-loads the bulk guest-RAM dump to a `fork(2)`ed child so
-    /// the parent VMM can resume vCPUs immediately.
+    /// Refuse configurations whose behaviour across a `fork(2)` is
+    /// unsafe or unspecified.  Reads configuration and memory layout
+    /// only, so the snapshot path runs it before pausing the VM and a
+    /// rejected request leaves the guest untouched.
     ///
-    /// Returns the child PID; the caller is responsible for reaping
-    /// it (typically via a detached thread) once the VM is back to
-    /// Running so that downtime is not extended.
+    ///   - VFIO / vfio-user pin host pages and their DMA cannot be
+    ///     correctly inherited across fork().
+    ///   - vhost-user disks / net share guest memory with an
+    ///     external process via SHM/eventfd; the child would
+    ///     inherit those connections and either race with the
+    ///     parent or be served stale data.
+    ///   - virtio-balloon may MADV_DONTNEED guest pages at any
+    ///     time; concurrent inflation during the dump would let
+    ///     the parent drop pages the child is still pwriting.
+    ///   - The guest memory checks in
+    ///     [`MemoryManager::check_fork_snapshot`].
     ///
-    /// Preconditions:
-    ///   - The VM is paused (the snapshot path enforces this).
-    ///   - Guest RAM is anonymous `MAP_PRIVATE` (validated inside
-    ///     [`MemoryManager::prepare_fork_plan`]).
-    ///   - The caller drops every Mutex guard reachable from this
-    ///     `Vm` before invoking the returned closure / pid wait.
-    pub fn send_via_fork(
+    /// virtio-fs is NOT checked here: the native in-VMM backend
+    /// (`--fs ...,native=true`) is fork-safe (no external process,
+    /// no shared memory), and the vhost-user backend requires
+    /// `mem,shared=on`, which the memory checks already reject.
+    pub fn check_fork_snapshot(
         &self,
-        snapshot: &Snapshot,
         config: &SnapshotConfig,
-    ) -> std::result::Result<(libc::pid_t, std::os::unix::io::RawFd), MigratableError> {
-        let destination_url = &config.destination_url;
-
-        info!(
-            "Creating {} snapshot to {} via fork",
-            config.snapshot_type, destination_url
-        );
-
-        // Step 0: refuse configurations whose post-fork behaviour is
-        // unsafe or unspecified, regardless of guest memory backing:
-        //   - VFIO / vfio-user pin host pages and their DMA cannot be
-        //     correctly inherited across fork().
-        //   - vhost-user disks / net share guest memory with an
-        //     external process via SHM/eventfd; the child would
-        //     inherit those connections and either race with the
-        //     parent or be served stale data.
-        //   - virtio-balloon may MADV_DONTNEED guest pages at any
-        //     time; concurrent inflation during the dump would let
-        //     the parent drop pages the child is still pwriting.
-        //
-        // virtio-fs is NOT checked here: the native in-VMM backend
-        // (`--fs ...,native=true`) is fork-safe (no external process,
-        // no shared memory), and the vhost-user backend requires
-        // `mem,shared=on`, which is already rejected by
-        // `prepare_fork_plan`'s MAP_SHARED guard.
+    ) -> std::result::Result<(), MigratableError> {
         {
             let cfg = self.config.lock().unwrap();
             if cfg.devices.as_ref().map_or(false, |v| !v.is_empty()) {
@@ -2737,6 +2718,51 @@ impl Vm {
                 )));
             }
         }
+
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .check_fork_snapshot(
+                &url_to_path(&config.destination_url)?,
+                config.snapshot_type,
+                config.memory_vol_url.as_deref(),
+            )
+            .map(|_| ())
+    }
+
+    /// VmFork variant of [`Transportable::send`].  Writes the JSON
+    /// state / config files exactly like the legacy path, but
+    /// off-loads the bulk guest-RAM dump to a `fork(2)`ed child so
+    /// the parent VMM can resume vCPUs immediately.
+    ///
+    /// Returns the child PID and the read end of its report pipe; the
+    /// caller owns both and must hand them to [`crate::vm_fork::reap`],
+    /// typically on a detached thread once the VM is back to Running so
+    /// that downtime is not extended.
+    ///
+    /// Preconditions:
+    ///   - The VM is paused (the snapshot path enforces this).
+    ///   - The caller has run [`Vm::check_fork_snapshot`] before
+    ///     pausing; it is repeated here, so skipping it only costs
+    ///     the guest a pause on a request that was bound to fail.
+    ///   - The caller drops every Mutex guard reachable from this
+    ///     `Vm` before reaping the child.
+    pub fn send_via_fork(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(libc::pid_t, std::os::unix::io::RawFd), MigratableError> {
+        let destination_url = &config.destination_url;
+
+        info!(
+            "Creating {} snapshot to {} via fork",
+            config.snapshot_type, destination_url
+        );
+
+        // Step 0: re-check.  Cheap, and the layout cannot have moved
+        // since the caller checked, because the VM is paused and the
+        // control loop is busy with this request.
+        self.check_fork_snapshot(config)?;
 
         // Step 1: write config.json + state.json synchronously.  These
         // are tiny and there is no benefit in deferring them; doing so

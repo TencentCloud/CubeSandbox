@@ -2222,6 +2222,51 @@ impl MemoryManager {
         snapshot_type: SnapshotType,
         memory_vol_url: Option<&str>,
     ) -> result::Result<VmForkPlan, MigratableError> {
+        let memory_image = self.check_fork_snapshot(&dst_dir, snapshot_type, memory_vol_url)?;
+
+        let guest_memory = self.guest_memory.memory();
+        let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+        let mut file_offset: u64 = 0;
+        for range in self.snapshot_memory_ranges.regions() {
+            let region = guest_memory
+                .find_region(GuestAddress(range.gpa))
+                .ok_or_else(|| {
+                    MigratableError::MigrateSend(anyhow!(
+                        "VmFork: missing guest region for gpa {:x}",
+                        range.gpa
+                    ))
+                })?;
+            regions.push(ForkRegion {
+                gpa: range.gpa,
+                host_addr: region.as_ptr() as u64,
+                length: range.length,
+                file_offset,
+            });
+            file_offset += range.length;
+        }
+
+        Ok(VmForkPlan::new(
+            regions,
+            snapshot_type,
+            memory_image,
+            self.snapshot_cancel.clone(),
+        ))
+    }
+
+    /// The guest memory half of the fork-snapshot checks: everything
+    /// [`MemoryManager::prepare_fork_plan`] would refuse, decided from
+    /// the current layout alone so it can run before the VM is paused.
+    /// Returns the memory image the dump would write.
+    ///
+    /// Walks every guest RAM region rather than the snapshot range
+    /// table, since the latter is only rebuilt by `snapshot()`, after
+    /// the pause.
+    pub fn check_fork_snapshot(
+        &self,
+        dst_dir: &Path,
+        snapshot_type: SnapshotType,
+        memory_vol_url: Option<&str>,
+    ) -> result::Result<PathBuf, MigratableError> {
         if snapshot_type == SnapshotType::SoftDirty {
             return Err(MigratableError::MigrateSend(anyhow!(
                 "VmFork snapshot does not support the soft-dirty snapshot type"
@@ -2277,57 +2322,46 @@ impl MemoryManager {
             None
         };
 
-        let guest_memory = self.guest_memory.memory();
-        let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
-        let mut file_offset: u64 = 0;
-        for range in self.snapshot_memory_ranges.regions() {
-            let region = guest_memory
-                .find_region(GuestAddress(range.gpa))
-                .ok_or_else(|| {
-                    MigratableError::MigrateSend(anyhow!(
-                        "VmFork: missing guest region for gpa {:x}",
-                        range.gpa
-                    ))
-                })?;
-            // MAP_SHARED stays rejected: under fork() the child would
-            // observe the parent's post-fork writes through the same
-            // shared mapping, corrupting the dump.
-            if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED {
-                return Err(MigratableError::MigrateSend(anyhow!(
-                    "VmFork: region at gpa {:x} is MAP_SHARED",
-                    range.gpa
-                )));
-            }
-            // File-backed MAP_PRIVATE is allowed (fast_restore uses
-            // it), but a full dump must not target the backing file:
-            // truncating it would zero the pages the mapping still
-            // shares with the page cache.
-            if let Some(fo) = region.file_offset() {
-                let src = fstat_dev_ino(fo.file());
-                if src.is_some() && src == dst_memory_id {
+        for zone in self.memory_zones.values() {
+            for region in zone.regions() {
+                let gpa = region.start_addr().raw_value();
+                // Left out of the snapshot range table (its contents live
+                // in the user's backing file), so the dump never reads it.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+                    && region
+                        .file_offset()
+                        .is_some_and(|fo| Self::is_hardlink(fo.file()))
+                {
+                    continue;
+                }
+                // MAP_SHARED stays rejected: under fork() the child would
+                // observe the parent's post-fork writes through the same
+                // shared mapping, corrupting the dump.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED {
                     return Err(MigratableError::MigrateSend(anyhow!(
-                        "VmFork: region at gpa {:x} is backed by {}, the very image this \
-                         full snapshot would truncate",
-                        range.gpa,
-                        memory_image.display()
+                        "VmFork: region at gpa {:x} is MAP_SHARED",
+                        gpa
                     )));
                 }
+                // File-backed MAP_PRIVATE is allowed (fast_restore uses
+                // it), but a full dump must not target the backing file:
+                // truncating it would zero the pages the mapping still
+                // shares with the page cache.
+                if let Some(fo) = region.file_offset() {
+                    let src = fstat_dev_ino(fo.file());
+                    if src.is_some() && src == dst_memory_id {
+                        return Err(MigratableError::MigrateSend(anyhow!(
+                            "VmFork: region at gpa {:x} is backed by {}, the very image this \
+                             full snapshot would truncate",
+                            gpa,
+                            memory_image.display()
+                        )));
+                    }
+                }
             }
-            regions.push(ForkRegion {
-                gpa: range.gpa,
-                host_addr: region.as_ptr() as u64,
-                length: range.length,
-                file_offset,
-            });
-            file_offset += range.length;
         }
 
-        Ok(VmForkPlan::new(
-            regions,
-            snapshot_type,
-            memory_image,
-            self.snapshot_cancel.clone(),
-        ))
+        Ok(memory_image)
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
