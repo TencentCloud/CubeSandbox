@@ -57,6 +57,11 @@ pub const FORK_MEMORY_FILENAME: &str = "memory-ranges";
 /// failed" by inspecting only the exit status.
 pub const CANCEL_EXIT_CODE: i32 = 40;
 
+/// Exit code the forked child uses when its parent was already gone
+/// before it could arm `PR_SET_PDEATHSIG`.  Nobody is left to read it;
+/// it exists so the case is distinguishable under strace or in a core.
+pub const ORPHANED_EXIT_CODE: i32 = 41;
+
 /// Everything the child tells the parent about the dump, written to the
 /// report pipe as one frame just before `_exit`.  The child cannot log:
 /// it may not allocate or take the logger's lock, and its stderr is the
@@ -378,6 +383,16 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     }
     let (report_rd, report_wr) = (fds[0], fds[1]);
 
+    // Recorded before the fork so the child can tell whether it was
+    // orphaned before it managed to arm PR_SET_PDEATHSIG.  The thread id
+    // matters as much as the pid: PR_SET_PDEATHSIG follows the forking
+    // thread, and when the VMM runs as a library that thread can exit
+    // while the host process, and so our parent pid, lives on.
+    // SAFETY: getpid(2) and gettid(2) have no preconditions.
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: as above.
+    let parent_tid = unsafe { libc::syscall(libc::SYS_gettid) } as pid_t;
+
     // SAFETY: fork(2) is async-signal-safe.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -399,6 +414,30 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     // ---- child ----
     // SAFETY: report_rd is inherited from the parent and unused here.
     unsafe { libc::close(report_rd) };
+
+    // Nobody but the parent's reaper thread waits for this dump.  If
+    // the VMM goes away (sandbox torn down, crash), there is no one
+    // left to report to, and finishing a multi-GB write would only
+    // burn I/O on an image nobody will hear about.  Ask the kernel to
+    // kill us with the parent.  PR_SET_PDEATHSIG fires on the exit of
+    // the forking *thread*, which is the VMM control loop: it lives as
+    // long as the VMM does, so that is the right trigger.  That thread
+    // may already be gone before the prctl took effect, and the signal
+    // is not sent after the fact.  If the whole process went, we have
+    // been reparented and getppid() no longer matches; if only the
+    // thread did (the VMM embedded as a library, the host process still
+    // running), the pid still matches, so also probe the thread itself
+    // with a null tgkill(2), which fails with ESRCH once it has exited.
+    // SAFETY: prctl(PR_SET_PDEATHSIG), getppid(2), tgkill(2) with signal
+    // 0 and _exit(2) are async-signal-safe and take no pointers.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+            || libc::getppid() != parent_pid
+            || libc::syscall(libc::SYS_tgkill, parent_pid, parent_tid, 0) != 0
+        {
+            libc::_exit(ORPHANED_EXIT_CODE);
+        }
+    }
 
     // From here on, do NOT call anything that may take a Rust lock or
     // allocate through a poisoned allocator.  Stick to libc.
@@ -488,11 +527,20 @@ pub fn reap(pid: pid_t, report_rd: RawFd) -> io::Result<ReapStatus> {
         child = ChildReport::default();
     }
 
+    // Retried on EINTR: a signal handler installed without SA_RESTART
+    // would otherwise make us give up on a child that is about to exit,
+    // leaving it a zombie and the snapshot reported as failed.
     let mut status: c_int = 0;
-    // SAFETY: waitpid with a valid status pointer.
-    let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: waitpid with a valid status pointer.
+        let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if ret >= 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
     }
     let exit_code = if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)

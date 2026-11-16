@@ -76,6 +76,14 @@ refuses another `/vm.snapshot` (with or without `--fork`),
 `snapshot-fail` or `snapshot-cancelled` before issuing the next one;
 the flag is cleared before that event is sent.
 
+The child arms `PR_SET_PDEATHSIG(SIGKILL)` as its first step, so if
+the VMM exits (sandbox torn down, crash) while a dump is in flight,
+the child is killed with it rather than finishing the write with
+nobody left to report to. The death signal follows the thread that
+forked (the VMM control loop), so in library mode, where that thread can
+exit while the process lives on, the child is killed as well. The image
+it was writing is then incomplete and must not be used.
+
 ### Cancelling
 
 `/vm.cancel-snapshot` (`ch-remote cancel-snapshot`) only takes effect
@@ -314,6 +322,7 @@ sequenceDiagram
     VMM->>Reaper: spawn(pid)
     VMM-->>API: 204 (does not wait for dump)
     Note over Reaper,Child: VM is running again, child dumps in parallel
+    Child->>Child: prctl(PR_SET_PDEATHSIG, SIGKILL)
     Child->>Child: close inherited fds
     Child->>Child: full: pwrite() each guest region
     Child->>Child: full: fsync the image
