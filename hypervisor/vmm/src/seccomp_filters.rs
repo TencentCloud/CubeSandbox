@@ -541,6 +541,9 @@ fn vmm_thread_rules(
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_getpgrp, vec![]),
         (libc::SYS_getpid, vec![]),
+        // vm_fork: the dump child checks it was not reparented after
+        // arming PR_SET_PDEATHSIG.
+        (libc::SYS_getppid, vec![]),
         (libc::SYS_getrandom, vec![]),
         // Device threads inherit this filter before installing their own
         // narrower per-device filter.
