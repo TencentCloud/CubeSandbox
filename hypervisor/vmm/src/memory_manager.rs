@@ -2157,11 +2157,18 @@ impl MemoryManager {
         &self,
         snapshot: bool,
     ) -> std::result::Result<MemoryRangeTable, MigratableError> {
-        let mut table = MemoryRangeTable::default();
+        // Collected first and sorted by guest physical address below:
+        // `memory_zones` is a HashMap, whose iteration order changes
+        // from one process to the next.  The snapshot image is these
+        // ranges laid end to end, so a VM restored in a new process
+        // must rebuild the table in the order the image was written
+        // in, or an incremental snapshot onto that image would write
+        // each zone's pages at another zone's offset.
+        let mut ranges: Vec<MemoryRange> = Vec::new();
 
         for memory_zone in self.memory_zones.values() {
             if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
-                table.extend(virtio_mem_zone.plugged_ranges());
+                ranges.extend_from_slice(virtio_mem_zone.plugged_ranges().regions());
             }
 
             for region in memory_zone.regions() {
@@ -2184,11 +2191,17 @@ impl MemoryManager {
                     }
                 }
 
-                table.push(MemoryRange {
+                ranges.push(MemoryRange {
                     gpa: region.start_addr().raw_value(),
                     length: region.len(),
                 });
             }
+        }
+
+        ranges.sort_unstable_by_key(|range| range.gpa);
+        let mut table = MemoryRangeTable::default();
+        for range in ranges {
+            table.push(range);
         }
 
         Ok(table)
