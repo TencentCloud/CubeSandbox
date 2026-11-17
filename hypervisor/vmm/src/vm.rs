@@ -2664,10 +2664,6 @@ impl Vm {
     /// it before pausing; [`Transportable::send`] runs it again before
     /// writing anything.
     ///
-    ///   - virtio-balloon, for an incremental snapshot: a ballooned-out
-    ///     page has no PTE, so the anonymous page scan would skip it and
-    ///     leave the image holding the data from before it was
-    ///     reclaimed.  The fork path refuses balloon outright.
     ///   - vDPA: `Vdpa::snapshot()` refuses outside live migration, so
     ///     the snapshot would only fail later, after the pause.
     ///   - A full snapshot's leftover `config.json` / `state.json`, see
@@ -2675,23 +2671,27 @@ impl Vm {
     ///   - The guest memory checks in
     ///     [`MemoryManager::check_inline_snapshot`], which also refuse a
     ///     leftover default-location `memory-ranges`.
+    ///
+    /// virtio-balloon is NOT refused, incremental included: a page the
+    /// balloon holds or the guest reported free has content nobody
+    /// reads.  The guest hands it back to its allocator with no
+    /// assumption about what it holds (the device offers no
+    /// PAGE_POISON), so whatever the image keeps for it is fine.
     pub fn check_inline_snapshot(
         &self,
         config: &SnapshotConfig,
     ) -> std::result::Result<(), MigratableError> {
+        if self
+            .config
+            .lock()
+            .unwrap()
+            .vdpa
+            .as_ref()
+            .map_or(false, |v| !v.is_empty())
         {
-            let cfg = self.config.lock().unwrap();
-            if config.snapshot_type != SnapshotType::Full && cfg.balloon.is_some() {
-                return Err(MigratableError::MigrateSend(anyhow!(
-                    "A {} snapshot is incompatible with virtio-balloon",
-                    config.snapshot_type
-                )));
-            }
-            if cfg.vdpa.as_ref().map_or(false, |v| !v.is_empty()) {
-                return Err(MigratableError::MigrateSend(anyhow!(
-                    "vDPA devices can only be snapshotted during live migration"
-                )));
-            }
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "vDPA devices can only be snapshotted during live migration"
+            )));
         }
         check_snapshot_metadata_absent(config)?;
         self.memory_manager
@@ -2711,11 +2711,17 @@ impl Vm {
     ///     external process via SHM/eventfd; the child would
     ///     inherit those connections and either race with the
     ///     parent or be served stale data.
-    ///   - virtio-balloon may MADV_DONTNEED guest pages at any
-    ///     time; concurrent inflation during the dump would let
-    ///     the parent drop pages the child is still pwriting.
     ///   - The guest memory checks in
     ///     [`MemoryManager::check_fork_snapshot`].
+    ///
+    /// virtio-balloon is NOT checked here.  Inflating after the fork
+    /// only MADV_DONTNEEDs the parent's PTEs; the child's page table
+    /// still maps the old pages, so the dump keeps the fork-time
+    /// contents.  Hole punching, the one discard that reaches the
+    /// backing file, is only done on MAP_SHARED file mappings, which
+    /// the memory checks reject.  Pages the balloon reclaimed before
+    /// the fork are free pages the guest never reads, so neither a
+    /// full nor an incremental image needs their contents.
     ///
     /// virtio-fs is NOT checked here: the native in-VMM backend
     /// (`--fs ...,native=true`) is fork-safe (no external process,
@@ -2753,11 +2759,6 @@ impl Vm {
             {
                 return Err(MigratableError::MigrateSend(anyhow!(
                     "VmFork: vhost-user net is incompatible with fork-based snapshot"
-                )));
-            }
-            if cfg.balloon.is_some() {
-                return Err(MigratableError::MigrateSend(anyhow!(
-                    "VmFork: virtio-balloon is incompatible with fork-based snapshot"
                 )));
             }
             if cfg.vdpa.as_ref().map_or(false, |v| !v.is_empty()) {

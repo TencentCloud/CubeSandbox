@@ -41,9 +41,6 @@ Do **not** use `--fork` when any of these is true:
   *is* supported; the vhost-user virtio-fs backend requires
   `mem,shared=on` and is therefore already caught by the
   `MAP_SHARED` rule above.)
-- The VM has a virtio-balloon (`balloon=`). Concurrent inflation
-  could `MADV_DONTNEED` guest pages while the child is still
-  writing them out.
 - The VM has a virtio-mem zone. Hot(un)plug mutates the snapshot
   layout asynchronously; the parent's `state.json` and the child's
   dump could disagree.
@@ -170,10 +167,17 @@ reported as swapped too, so they are saved rather than skipped.
   `mem,shared=on` a write never creates an anonymous page, so the
   scan would find nothing to save. Hugepage-backed memory is refused
   for the same reason.
-- **No virtio-balloon and no virtio-mem**, as for `--fork`. A
-  ballooned-out page has no PTE, so the scan would skip it and the
-  image would keep the data from before it was reclaimed; virtio-mem
-  can change the layout under the scan.
+- **No virtio-mem**, as for `--fork`: it can change the layout
+  under the scan.
+
+virtio-balloon is allowed, for `--fork` and `incremental` alike. A
+page the balloon took, or the guest reported free, has no anonymous
+PTE, so the scan skips it and the image keeps whatever it held
+before. That is harmless: the guest treats such a page as free and
+does not read it before writing it (the balloon offers no
+`PAGE_POISON`, so the guest assumes nothing about its contents).
+Inflating while a `--fork` dump runs only drops the parent's PTEs;
+the child still maps the fork-time pages.
 
 These are checked on the inline path too, before any file is
 written, so `incremental` is refused rather than reporting success

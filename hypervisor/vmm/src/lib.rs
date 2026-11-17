@@ -873,10 +873,11 @@ impl Vmm {
 
         // VmFork path: pause -> snapshot state -> fork -> resume.
         //
-        // No memory hotplug or balloon resize is permitted across this
-        // sequence: the parent's state.json describes the memory
-        // layout, and the child is dumping that exact layout.  Letting
-        // either change after fork would let the two diverge.
+        // No memory hotplug is permitted across this sequence: the
+        // parent's state.json describes the memory layout, and the
+        // child is dumping that exact layout.  Letting it change after
+        // fork would let the two diverge.  A balloon resize leaves the
+        // layout alone and only drops the parent's PTEs, so it is fine.
         let was_running = matches!(vm.get_state(), Ok(crate::vm::VmState::Running));
 
         // Track downtime: pause -> fork -> resume.  Useful for
