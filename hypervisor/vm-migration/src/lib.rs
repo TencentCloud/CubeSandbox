@@ -195,7 +195,8 @@ pub struct SnapshotConfig {
     pub include_memory: bool,
     /// When true, the VMM forks a child to dump guest memory and
     /// resumes vCPUs immediately, drastically reducing downtime.
-    /// Only honored by `vm.snapshot`; `vm.pause2snapshot` ignores it.
+    /// Refused by `vm.pause2snapshot`, which deletes the VM right
+    /// after the snapshot.
     /// Requires anonymous `MAP_PRIVATE` guest memory (no shared, no
     /// hugepage).
     #[serde(default)]

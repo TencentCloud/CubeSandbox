@@ -276,12 +276,11 @@ regular file or a block device, and defaults to
 `<destination_url>/memory-ranges`. The two flags are independent.
 
 `ch-remote pause2snapshot` accepts `--snapshot-type` and
-`--memory-vol-url` but not `--fork`. The `/vm.pause2snapshot` API does
-honor `"fork": true`: it returns once the child is forked and then
-deletes the VM while the child is still writing. The child keeps its
-copy of guest memory until the dump ends, so the host only gets that
-memory back at `snapshot-complete`, `snapshot-fail` or
-`snapshot-cancelled`, not when the call returns.
+`--memory-vol-url` but not `--fork`, and the `/vm.pause2snapshot` API
+refuses `"fork": true` before pausing, leaving the VM running. The VM
+is deleted right after the snapshot, so a forked child would keep a
+full copy of guest memory alive with no VM behind it until the dump
+ends, for no gain in downtime.
 
 ### REST API
 

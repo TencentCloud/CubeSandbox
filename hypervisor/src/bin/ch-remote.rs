@@ -323,8 +323,9 @@ fn pause2snapshot_api_command(
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
 ) -> Result<(), Error> {
-    // pause2snapshot deliberately ignores `fork`: the VM is being torn
-    // down anyway, so there is no benefit to deferring the memory dump.
+    // The CLI does not offer `--fork` here: the VM is being torn down
+    // anyway, so there is little to gain from deferring the dump, and the
+    // API refuses `fork` for this endpoint.
     snapshot_command(
         socket,
         "pause2snapshot",

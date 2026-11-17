@@ -745,10 +745,15 @@ impl Vmm {
         &mut self,
         snapshot_config: &SnapshotConfig,
     ) -> result::Result<(), VmError> {
-        self.check_no_snapshot_in_flight()?;
+        // The VM is deleted right after the snapshot, so a forked child
+        // would hold a full copy of guest memory with no VM left behind
+        // it: the host would not get that memory back until the dump
+        // ends, and nothing gains from the shorter pause.
         if snapshot_config.fork {
-            self.check_fork_snapshot(snapshot_config)?;
-        } else if snapshot_config.include_memory {
+            return Err(VmError::PauseToSnapshotFork);
+        }
+        self.check_no_snapshot_in_flight()?;
+        if snapshot_config.include_memory {
             self.check_inline_snapshot(snapshot_config)?;
         }
 
