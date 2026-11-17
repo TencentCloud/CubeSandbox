@@ -7111,7 +7111,12 @@ mod common_parallel {
 
     #[test]
     fn test_snapshot_restore_fork_basic() {
-        _test_snapshot_restore_fork("size=2G");
+        _test_snapshot_restore_fork("size=2G", false);
+    }
+
+    #[test]
+    fn test_snapshot_restore_fork_balloon() {
+        _test_snapshot_restore_fork("size=2G", true);
     }
 
     /// Happy-path VmFork snapshot / restore round-trip.  Boots a VM
@@ -7119,7 +7124,13 @@ mod common_parallel {
     /// backing the fork plan accepts), takes a fork-snapshot,
     /// tears down the source, restores from the same directory,
     /// and validates that the restored guest is functional.
-    fn _test_snapshot_restore_fork(mem_params: &str) {
+    ///
+    /// With `balloon` the VM also gets a virtio-balloon that is
+    /// inflated before the snapshot.  The pages it holds are free
+    /// pages the guest never reads, so the fork path must accept the
+    /// device and the restored guest must come back with the balloon
+    /// still at its size.
+    fn _test_snapshot_restore_fork(mem_params: &str, balloon: bool) {
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(focal));
         let kernel_path = direct_kernel_boot_path();
@@ -7135,8 +7146,8 @@ mod common_parallel {
         let socket = temp_vsock_path(&guest.tmp_dir);
         let event_path = temp_event_monitor_path(&guest.tmp_dir);
 
-        let mut child = GuestCommand::new(&guest)
-            .args(["--api-socket", &api_socket_source])
+        let mut cmd = GuestCommand::new(&guest);
+        cmd.args(["--api-socket", &api_socket_source])
             .args(["--event-monitor", format!("path={}", event_path).as_str()])
             .args(["--cpus", "boot=2"])
             .args(["--memory", mem_params])
@@ -7144,19 +7155,33 @@ mod common_parallel {
             .default_disks()
             .args(["--net", net_params.as_str()])
             .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
-            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
-            .capture_output()
-            .spawn()
-            .unwrap();
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE]);
+        if balloon {
+            cmd.args(["--balloon", "size=0"]);
+        }
+        let mut child = cmd.capture_output().spawn().unwrap();
 
         let console_text = String::from("On a branch floating down river a cricket, singing.");
         let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+        let balloon_bytes: u64 = 512 << 20;
 
         let r = std::panic::catch_unwind(|| {
             guest.wait_vm_boot(None).unwrap();
 
             assert_eq!(guest.get_cpu_count().unwrap_or_default(), 2);
             guest.check_devices_common(Some(&socket), Some(&console_text), None);
+
+            if balloon {
+                assert!(resize_command(
+                    &api_socket_source,
+                    None,
+                    None,
+                    Some(balloon_bytes as usize),
+                    None
+                ));
+                thread::sleep(std::time::Duration::new(10, 0));
+                assert_eq!(balloon_size(&api_socket_source), balloon_bytes);
+            }
 
             // Trigger the fork-based snapshot and wait for the async
             // dumper to finish writing memory-ranges.
@@ -7258,6 +7283,9 @@ mod common_parallel {
 
             assert_eq!(guest.get_cpu_count().unwrap_or_default(), 2);
             guest.check_devices_common(Some(&socket), Some(&console_text), None);
+            if balloon {
+                assert_eq!(balloon_size(&api_socket_restored), balloon_bytes);
+            }
         });
 
         kill_child(&mut child);
@@ -7840,12 +7868,22 @@ mod common_parallel {
 
     #[test]
     fn test_snapshot_restore_incremental() {
-        _test_snapshot_restore_incremental(false);
+        _test_snapshot_restore_incremental(false, false);
     }
 
     #[test]
     fn test_snapshot_restore_incremental_fork() {
-        _test_snapshot_restore_incremental(true);
+        _test_snapshot_restore_incremental(true, false);
+    }
+
+    #[test]
+    fn test_snapshot_restore_incremental_balloon() {
+        _test_snapshot_restore_incremental(false, true);
+    }
+
+    #[test]
+    fn test_snapshot_restore_incremental_fork_balloon() {
+        _test_snapshot_restore_incremental(true, true);
     }
 
     /// Full round-trip for the incremental snapshot type, with and
@@ -7859,7 +7897,13 @@ mod common_parallel {
     /// the second restore, so reading it back is a direct check that
     /// the overlay saved the right set of pages, rather than merely
     /// that it produced a plausibly sized file.
-    fn _test_snapshot_restore_incremental(fork: bool) {
+    ///
+    /// With `balloon` the restored VM inflates a virtio-balloon after
+    /// writing the datum.  Pages the balloon takes drop back to the
+    /// base image, which the scan then skips; they are free pages the
+    /// guest never reads, so the snapshot must succeed and the datum
+    /// must still survive.
+    fn _test_snapshot_restore_incremental(fork: bool, balloon: bool) {
         let mem_params = "size=1G";
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(focal));
@@ -7879,8 +7923,8 @@ mod common_parallel {
 
         // Step 1: boot a VM and take a full snapshot to act as the base
         // image the incremental snapshot will later overlay.
-        let mut child = GuestCommand::new(&guest)
-            .args(["--api-socket", &api_socket_source])
+        let mut cmd = GuestCommand::new(&guest);
+        cmd.args(["--api-socket", &api_socket_source])
             .args(["--event-monitor", format!("path={}", event_path).as_str()])
             .args(["--cpus", "boot=2"])
             .args(["--memory", mem_params])
@@ -7888,10 +7932,11 @@ mod common_parallel {
             .default_disks()
             .args(["--net", net_params.as_str()])
             .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
-            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
-            .capture_output()
-            .spawn()
-            .unwrap();
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE]);
+        if balloon {
+            cmd.args(["--balloon", "size=0"]);
+        }
+        let mut child = cmd.capture_output().spawn().unwrap();
 
         let r = std::panic::catch_unwind(|| {
             guest.wait_vm_boot(None).unwrap();
@@ -7967,6 +8012,19 @@ mod common_parallel {
             guest
                 .ssh_command("dd if=/dev/urandom of=/dev/shm/filler bs=1M count=64")
                 .unwrap();
+
+            if balloon {
+                let balloon_bytes: u64 = 256 << 20;
+                assert!(resize_command(
+                    &api_socket_restored,
+                    None,
+                    None,
+                    Some(balloon_bytes as usize),
+                    None
+                ));
+                thread::sleep(std::time::Duration::new(10, 0));
+                assert_eq!(balloon_size(&api_socket_restored), balloon_bytes);
+            }
 
             // Step 4: overlay the changed pages back onto the same
             // image, forking or not.
@@ -8164,27 +8222,17 @@ mod common_parallel {
 
     #[test]
     fn test_snapshot_incremental_inline_rejects_shared_memory() {
-        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", None, false);
-    }
-
-    #[test]
-    fn test_snapshot_incremental_inline_rejects_balloon() {
-        _test_snapshot_incremental_inline_rejects("size=1G", Some("size=0"), false);
+        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", false);
     }
 
     #[test]
     fn test_pause2snapshot_incremental_rejects_shared_memory() {
-        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", None, true);
-    }
-
-    #[test]
-    fn test_pause2snapshot_incremental_rejects_balloon() {
-        _test_snapshot_incremental_inline_rejects("size=1G", Some("size=0"), true);
+        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", true);
     }
 
     /// The anonymous page scan cannot see guest writes to shared memory,
-    /// nor pages a balloon reclaimed, so an inline incremental snapshot of
-    /// such a VM would report success while leaving the image stale.
+    /// so an inline incremental snapshot of such a VM would report
+    /// success while leaving the image stale.
     /// The fork path refuses these up front; the inline path must too,
     /// before writing anything, even though a base image exists.
     ///
@@ -8193,11 +8241,7 @@ mod common_parallel {
     /// pause hands the device fds over for the teardown that follows,
     /// and a VM refused after that could neither be snapshotted nor
     /// resumed cleanly.
-    fn _test_snapshot_incremental_inline_rejects(
-        mem_params: &str,
-        balloon: Option<&str>,
-        pause2snapshot: bool,
-    ) {
+    fn _test_snapshot_incremental_inline_rejects(mem_params: &str, pause2snapshot: bool) {
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
         let guest = Guest::new(Box::new(focal));
         let kernel_path = direct_kernel_boot_path();
@@ -8220,9 +8264,6 @@ mod common_parallel {
             .args(["--net", net_params.as_str()])
             .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
             .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE]);
-        if let Some(balloon) = balloon {
-            cmd.args(["--balloon", balloon]);
-        }
         let mut child = cmd.capture_output().spawn().unwrap();
 
         // A base image is present, so the only reason to refuse is the
@@ -8254,10 +8295,9 @@ mod common_parallel {
                 .expect("Failed to launch ch-remote");
             assert!(
                 !output.status.success(),
-                "an inline incremental snapshot unexpectedly succeeded on {} (balloon {:?}, \
-                 pause2snapshot {}); stdout={:?} stderr={:?}",
+                "an inline incremental snapshot unexpectedly succeeded on {} \
+                 (pause2snapshot {}); stdout={:?} stderr={:?}",
                 mem_params,
-                balloon,
                 pause2snapshot,
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)

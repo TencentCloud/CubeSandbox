@@ -24,9 +24,10 @@
 //!   gives the child a copy-on-write, point-in-time view of guest memory.
 //!   Shared / hugepage regions are rejected by
 //!   `MemoryManager::prepare_fork_plan`.
-//! - The caller must guarantee no memory hotplug / balloon resize happens
-//!   during the snapshot; otherwise the parent's `state.json` and the
-//!   child's `memory-ranges` could disagree.
+//! - The caller must guarantee no memory hotplug happens during the
+//!   snapshot; otherwise the parent's `state.json` and the child's
+//!   `memory-ranges` could disagree.  A balloon resize is fine: it
+//!   leaves the layout alone and only drops the parent's PTEs.
 //! - The child process MUST NOT take any Rust-level lock (including the
 //!   global stdio / log locks) or allocate.  Anything held by another
 //!   thread at fork time stays locked forever in the child.  This module
