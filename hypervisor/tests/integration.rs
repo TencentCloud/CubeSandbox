@@ -8294,6 +8294,90 @@ mod common_parallel {
         handle_child_output(r, &output);
     }
 
+    /// `vm.pause2snapshot` deletes the VM right after the snapshot, so a
+    /// fork-based dump would only keep a full copy of guest memory alive
+    /// with no VM behind it.  The request is refused before pausing,
+    /// leaving the guest running and nothing written.
+    #[test]
+    fn test_pause2snapshot_rejects_fork() {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket = temp_api_path(&guest.tmp_dir);
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", "size=512M"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .default_disks()
+            .default_net()
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+        fs::create_dir_all(&snapshot_dir).unwrap();
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+
+            // ch-remote has no --fork for pause2snapshot, so go through
+            // the API directly.  curl -i would succeed on a 4xx/5xx, hence
+            // the explicit status code.
+            let body = format!(
+                "{{\"destination_url\":\"file://{}\",\"fork\":true}}",
+                snapshot_dir
+            );
+            let output = Command::new("curl")
+                .args([
+                    "--unix-socket",
+                    api_socket.as_str(),
+                    "-s",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "-X",
+                    "PUT",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    body.as_str(),
+                    "http://localhost/api/v1/vm.pause2snapshot",
+                ])
+                .output()
+                .expect("Failed to launch curl");
+            let code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            assert!(
+                !code.starts_with('2'),
+                "pause2snapshot with fork unexpectedly returned {}",
+                code
+            );
+
+            assert!(!PathBuf::from(format!("{}/config.json", snapshot_dir)).exists());
+            assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            assert!(
+                !log.contains("\"snapshot-"),
+                "unexpected snapshot event after a rejected pause2snapshot; \
+                 event log:\n{}",
+                log
+            );
+
+            assert_eq!(vm_state(&api_socket), "Running");
+            guest.ssh_command("true").unwrap();
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+    }
+
     #[test]
     fn test_counters() {
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());

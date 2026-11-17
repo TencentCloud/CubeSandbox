@@ -1163,8 +1163,9 @@ components:
             If true, fork(2) a child process to dump guest memory and
             resume vCPUs immediately. Reduces snapshot downtime to
             roughly the cost of pause + state serialization + fork.
-            Only honored by /vm.snapshot. Requires anonymous
-            MAP_PRIVATE guest memory (no shared, no hugepage).
+            Refused by /vm.pause2snapshot, which deletes the VM right
+            after the snapshot. Requires MAP_PRIVATE guest
+            memory (no shared, no hugepage).
 
     VmCoredumpData:
       type: object

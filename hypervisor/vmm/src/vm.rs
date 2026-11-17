@@ -231,6 +231,9 @@ pub enum Error {
     #[error("A fork-based snapshot is still being written")]
     SnapshotInProgress,
 
+    #[error("vm.pause2snapshot does not support a fork-based snapshot")]
+    PauseToSnapshotFork,
+
     #[error("Too many virtio-vsock devices")]
     TooManyVsockDevices,
 
