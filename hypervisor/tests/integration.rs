@@ -7298,6 +7298,271 @@ mod common_parallel {
         handle_child_output(r, &output);
     }
 
+    #[test]
+    fn test_snapshot_fork_balloon_free_page_reporting() {
+        _test_snapshot_fork_balloon_fpr(false);
+    }
+
+    #[test]
+    fn test_snapshot_incremental_fork_balloon_free_page_reporting() {
+        _test_snapshot_fork_balloon_fpr(true);
+    }
+
+    /// Fork snapshots taken while the guest keeps reporting free pages
+    /// through virtio-balloon.
+    ///
+    /// Guest memory is churned with short-lived `stress` workers, so
+    /// the balloon driver keeps putting free pages on the reporting
+    /// queue and the VMM keeps dropping them.  Several fork snapshots
+    /// are taken in the middle of that, so some of them land while a
+    /// report is in flight.  The source VM has to keep running after
+    /// each one, the data it keeps in RAM must not change, and the
+    /// guest must not log a kernel BUG or a hung task.  The last image
+    /// is then restored and checked the same way, and free page
+    /// reporting must still work in the restored VM.
+    ///
+    /// With `incremental` the source VM is itself restored from a full
+    /// base image first, and every snapshot is an incremental fork
+    /// snapshot overlaid onto that base.
+    fn _test_snapshot_fork_balloon_fpr(incremental: bool) {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+        let snapshot_type = if incremental {
+            Some("incremental")
+        } else {
+            None
+        };
+
+        let restore = |idx: u32| {
+            Command::new("rm")
+                .arg("-f")
+                .arg(socket.as_str())
+                .output()
+                .unwrap();
+            let api_socket = format!("{}.{}", temp_api_path(&guest.tmp_dir), idx);
+            let event_path = format!("{}.{}", temp_event_monitor_path(&guest.tmp_dir), idx);
+            let child = GuestCommand::new(&guest)
+                .args(["--api-socket", &api_socket])
+                .args(["--event-monitor", format!("path={}", event_path).as_str()])
+                .args([
+                    "--restore",
+                    format!("source_url=file://{}", snapshot_dir).as_str(),
+                ])
+                .capture_output()
+                .spawn()
+                .unwrap();
+            thread::sleep(std::time::Duration::new(10, 0));
+            (child, api_socket, event_path)
+        };
+
+        let check_restored = |event_path: &str| {
+            let latest_events = [
+                &MetaEvent {
+                    event: "restored".to_string(),
+                    device_id: None,
+                },
+                &MetaEvent {
+                    event: "resuming".to_string(),
+                    device_id: None,
+                },
+                &MetaEvent {
+                    event: "resumed".to_string(),
+                    device_id: None,
+                },
+            ];
+            assert!(check_latest_events_exact(&latest_events, event_path));
+        };
+
+        // No kernel BUG / oops / hung task in the guest log.
+        let check_guest_dmesg = || {
+            let bad = guest
+                .ssh_command(
+                    "sudo dmesg | grep -E 'BUG:|Call Trace|blocked for more than|virtio_balloon.*(error|fail)' || true",
+                )
+                .unwrap();
+            assert!(bad.trim().is_empty(), "guest kernel complained:\n{}", bad);
+        };
+
+        let data_path = "/dev/shm/cube-fpr-data";
+        let md5_cmd = format!("md5sum {} | cut -d' ' -f1", data_path);
+
+        // Step 1: boot the source VM.  For incremental it first has to
+        // become a restored VM backed by a full base image.
+        let api_socket_boot = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path_boot = temp_event_monitor_path(&guest.tmp_dir);
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_boot])
+            .args([
+                "--event-monitor",
+                format!("path={}", event_path_boot).as_str(),
+            ])
+            .args(["--cpus", "boot=2"])
+            .args(["--memory", "size=2G"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .args(["--balloon", "size=0,free_page_reporting=on"])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+            if incremental {
+                snapshot_and_check_events(&api_socket_boot, &snapshot_dir, &event_path_boot);
+            }
+        });
+        let (api_socket, event_path) = if incremental {
+            kill_child(&mut child);
+            let output = child.wait_with_output().unwrap();
+            handle_child_output(r, &output);
+
+            let (c, a, e) = restore(2);
+            child = c;
+            (a, e)
+        } else {
+            if r.is_err() {
+                kill_child(&mut child);
+                let output = child.wait_with_output().unwrap();
+                handle_child_output(r, &output);
+                unreachable!();
+            }
+            (api_socket_boot.clone(), event_path_boot.clone())
+        };
+
+        // Step 2: churn guest memory and snapshot in the middle of it.
+        let r = std::panic::catch_unwind(|| {
+            if incremental {
+                check_restored(&event_path);
+            }
+
+            guest
+                .ssh_command(&format!(
+                    "sudo dd if=/dev/urandom of={} bs=1M count=128",
+                    data_path
+                ))
+                .unwrap();
+            let md5 = guest.ssh_command(&md5_cmd).unwrap();
+            assert_eq!(md5.trim().len(), 32);
+
+            // Workers without --vm-keep keep allocating, touching and
+            // freeing their buffers, so free pages keep piling up and
+            // the guest reports them every couple of seconds.
+            let guest_ip = guest.network.guest_ip.clone();
+            let churn = thread::spawn(move || {
+                ssh_command_ip(
+                    "rm -f /tmp/fpr-stop; for i in $(seq 1 40); do [ -f /tmp/fpr-stop ] && break; stress --vm 2 --vm-bytes 256M --timeout 3 >/dev/null 2>&1; done; true",
+                    &guest_ip,
+                    DEFAULT_SSH_RETRIES,
+                    DEFAULT_SSH_TIMEOUT,
+                )
+                .unwrap();
+            });
+
+            for round in 0..5 {
+                thread::sleep(std::time::Duration::from_millis(1500 + round * 700));
+                // A full snapshot refuses to overwrite an existing
+                // image, so start every round from an empty directory.
+                // incremental overlays the base image in place instead.
+                if !incremental {
+                    fs::remove_dir_all(&snapshot_dir).unwrap();
+                    fs::create_dir(&snapshot_dir).unwrap();
+                }
+                fork_snapshot_and_check_events_with_type(
+                    &api_socket,
+                    &snapshot_dir,
+                    &event_path,
+                    snapshot_type,
+                );
+                // The source VM must carry on after the fork.
+                assert_eq!(
+                    guest.ssh_command(&md5_cmd).unwrap().trim(),
+                    md5.trim(),
+                    "guest RAM data changed after fork snapshot round {}",
+                    round
+                );
+            }
+
+            churn.join().unwrap();
+            check_guest_dmesg();
+            assert_eq!(guest.ssh_command(&md5_cmd).unwrap().trim(), md5.trim());
+            md5
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        let md5 = match r {
+            Ok(md5) => md5,
+            Err(_) => {
+                handle_child_output(r.map(|_| ()), &output);
+                unreachable!();
+            }
+        };
+
+        // Step 3: restore the last image and check the guest again.
+        let (mut child, _api_socket_final, event_path_final) = restore(3);
+        let pid = child.id();
+        let r = std::panic::catch_unwind(|| {
+            check_restored(&event_path_final);
+            assert_eq!(guest.get_cpu_count().unwrap_or_default(), 2);
+            assert_eq!(
+                guest.ssh_command(&md5_cmd).unwrap().trim(),
+                md5.trim(),
+                "guest RAM data changed across the snapshot taken during free page reporting"
+            );
+            check_guest_dmesg();
+
+            // The image was taken while the churn loop was running, so
+            // the loop comes back with the restored guest.  Stop it
+            // before measuring RSS.
+            guest
+                .ssh_command("touch /tmp/fpr-stop; sudo pkill -x stress; true")
+                .unwrap();
+            thread::sleep(std::time::Duration::new(5, 0));
+
+            // Free page reporting must still work after restore: RSS
+            // goes up while stress holds 1GiB and back down once the
+            // guest reports the freed pages.
+            let guest_ip = guest.network.guest_ip.clone();
+            let hog = thread::spawn(move || {
+                ssh_command_ip(
+                    "stress --vm 1 --vm-bytes 1G --vm-keep --timeout 30",
+                    &guest_ip,
+                    DEFAULT_SSH_RETRIES,
+                    DEFAULT_SSH_TIMEOUT,
+                )
+                .unwrap();
+            });
+            thread::sleep(std::time::Duration::new(25, 0));
+            let rss_peak = process_rss_kib(pid);
+            hog.join().unwrap();
+            thread::sleep(std::time::Duration::new(30, 0));
+            let rss_after = process_rss_kib(pid);
+            println!("restored RSS peak {} after {}", rss_peak, rss_after);
+            assert!(
+                rss_after + 512 * 1024 < rss_peak,
+                "restored VM did not release reported pages: peak {} KiB, after {} KiB",
+                rss_peak,
+                rss_after
+            );
+            check_guest_dmesg();
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+    }
+
     /// Regression: fork- and legacy-produced snapshot directories
     /// must be layout-compatible.  The output file is named
     /// `memory-ranges` in both cases, and its size must be at least
