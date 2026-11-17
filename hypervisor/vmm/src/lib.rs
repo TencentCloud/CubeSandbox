@@ -748,6 +748,8 @@ impl Vmm {
         self.check_no_snapshot_in_flight()?;
         if snapshot_config.fork {
             self.check_fork_snapshot(snapshot_config)?;
+        } else if snapshot_config.include_memory {
+            self.check_inline_snapshot(snapshot_config)?;
         }
 
         self.vm_pause()?;
@@ -1056,6 +1058,13 @@ impl Vmm {
     fn check_fork_snapshot(&self, config: &SnapshotConfig) -> result::Result<(), VmError> {
         let vm = self.vm.as_ref().ok_or(VmError::VmNotRunning)?;
         vm.check_fork_snapshot(config)
+            .map_err(VmError::SnapshotSend)
+    }
+
+    /// The inline counterpart of [`Self::check_fork_snapshot`].
+    fn check_inline_snapshot(&self, config: &SnapshotConfig) -> result::Result<(), VmError> {
+        let vm = self.vm.as_ref().ok_or(VmError::VmNotRunning)?;
+        vm.check_inline_snapshot(config)
             .map_err(VmError::SnapshotSend)
     }
 

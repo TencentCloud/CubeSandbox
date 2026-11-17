@@ -56,7 +56,8 @@ Do **not** use `--fork` when any of these is true:
   `--snapshot-type full`, write the image somewhere other than the
   `memory-ranges` it was loaded from. The check does
   not apply to `incremental`, which deliberately writes back into
-  the image it overlays.
+  the image it overlays. An inline full snapshot runs the same
+  check, since its `O_TRUNC` open is just as destructive.
 
 The VMM enforces every constraint above at runtime and returns an
 error rather than silently falling back. These checks run before the
@@ -167,7 +168,17 @@ reported as swapped too, so they are saved rather than skipped.
   `--memory-vol-url`.
 - **`MAP_PRIVATE` guest memory**, as for `--fork`. With
   `mem,shared=on` a write never creates an anonymous page, so the
-  scan would find nothing to save.
+  scan would find nothing to save. Hugepage-backed memory is refused
+  for the same reason.
+- **No virtio-balloon and no virtio-mem**, as for `--fork`. A
+  ballooned-out page has no PTE, so the scan would skip it and the
+  image would keep the data from before it was reclaimed; virtio-mem
+  can change the layout under the scan.
+
+These are checked on the inline path too, before any file is
+written, so `incremental` is refused rather than reporting success
+for an image it did not bring up to date. `/vm.pause2snapshot` runs
+them before pausing, so a refused request leaves the VM running.
 
 No special capability is needed: unlike the page frame number, pagemap
 bit 61 is visible to unprivileged readers, so the scan works without
