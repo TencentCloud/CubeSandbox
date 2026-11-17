@@ -38,7 +38,7 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 	}{
 		{name: "cache recovers", createFailover: true, cacheRestored: true, wantRPCs: 1, wantCleanups: 1},
 		{name: "retry exhausted", createFailover: true},
-		{name: "ordinary destroy", wantCleanups: 1},
+		{name: "ordinary destroy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			localcache.DeleteSandboxCache("sb")
@@ -102,8 +102,9 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 				}
 				require.Len(t, queued, 1)
 			} else {
-				require.NoError(t, err)
-				require.Empty(t, queued)
+				require.ErrorContains(t, err, "cleanup is not confirmed")
+				require.Len(t, queued, 1)
+				require.Same(t, job, queued[0])
 			}
 			require.Equal(t, tc.wantRPCs, destroys)
 			require.Equal(t, tc.wantCleanups, proxyDeletes)

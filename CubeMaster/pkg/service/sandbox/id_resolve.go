@@ -49,6 +49,16 @@ func ResolveSandboxID(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 
+	// A cold Master cache or an unhealthy worker is not proof of deletion.
+	// Full IDs can be resolved from the durable routing record without scanning
+	// only healthy workers; the actual lookup then reports worker availability.
+	if sandboxid.IsFullID(input) {
+		canonical := strings.ToLower(input)
+		if proxy, ok := localcache.GetSandboxProxyMap(ctx, canonical); ok && proxy != nil && proxy.HostIP != "" {
+			return canonical, nil
+		}
+	}
+
 	// Live scan entries come last so they win on duplicate IDs.
 	entries := append(collectPausedSandboxIDs(ctx), collectClusterSandboxIDs(ctx)...)
 	cacheCollectedSandboxEntries(ctx, entries)
