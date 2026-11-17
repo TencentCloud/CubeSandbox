@@ -135,7 +135,7 @@ impl MemorySnapshotFile {
 
 #[cfg(test)]
 mod memory_snapshot_file_tests {
-    use super::{MemorySnapshotFile, SNAPSHOT_FILENAME};
+    use super::{MemoryManager, MemorySnapshotFile, SNAPSHOT_FILENAME};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -179,6 +179,29 @@ mod memory_snapshot_file_tests {
 
         assert_eq!(fs::metadata(&file_path).unwrap().len(), original_len);
         fs::remove_file(file_path).unwrap();
+    }
+
+    /// A full snapshot at the default location creates `memory-ranges`
+    /// with `create_new`, so a leftover one -- or a dangling symlink in
+    /// its place -- is refused up front.
+    #[test]
+    fn a_leftover_default_image_refuses_a_full_snapshot() {
+        let dir = unique_temp_path("leftover");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join(SNAPSHOT_FILENAME);
+        MemoryManager::check_default_image_absent(&image).unwrap();
+
+        fs::write(&image, b"memory").unwrap();
+        let err = MemoryManager::check_default_image_absent(&image)
+            .expect_err("leftover memory-ranges must be refused");
+        assert!(err.to_string().contains(SNAPSHOT_FILENAME), "{err}");
+
+        fs::remove_file(&image).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), &image).unwrap();
+        MemoryManager::check_default_image_absent(&image)
+            .expect_err("a dangling symlink still fails O_EXCL");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -2321,19 +2344,9 @@ impl MemoryManager {
             )));
         }
 
-        // Identity of the memory image, if it already exists.  Only a
-        // full dump cares: it opens the image with O_TRUNC, and pages
-        // a MAP_PRIVATE mapping of that file has not copied yet are
-        // still the file's page cache, so the guest (and the child
-        // reading them for the dump) would see them zeroed.  An overlay
-        // only rewrites pages the mapping has already copied, so doing
-        // it onto the image guest RAM was restored from is the normal
-        // incremental case rather than a hazard.
-        let dst_memory_id = if !incremental {
-            stat_dev_ino(&memory_image)
-        } else {
-            None
-        };
+        if !incremental {
+            self.check_image_not_guest_backing(&memory_image)?;
+        }
 
         for zone in self.memory_zones.values() {
             for region in zone.regions() {
@@ -2356,25 +2369,152 @@ impl MemoryManager {
                         gpa
                     )));
                 }
-                // File-backed MAP_PRIVATE is allowed (fast_restore uses
-                // it), but a full dump must not target the backing file:
-                // truncating it would zero the pages the mapping still
-                // shares with the page cache.
+            }
+        }
+
+        Ok(memory_image)
+    }
+
+    /// Refuse a full snapshot whose image is the file some guest RAM
+    /// region is mapped from.
+    ///
+    /// A full fork dump opens its image with `O_TRUNC`, and the pages a
+    /// `MAP_PRIVATE` mapping of that file (fast_restore) has not copied
+    /// yet are still the file's page cache: truncating it zeroes them
+    /// for whoever reads them next, and a guest access past the new end
+    /// of file raises `SIGBUS` in the VMM.  An overlay only rewrites
+    /// pages the mapping has already copied, so incremental snapshots
+    /// onto the image guest RAM was restored from are fine and do not
+    /// call this.
+    fn check_image_not_guest_backing(
+        &self,
+        memory_image: &Path,
+    ) -> result::Result<(), MigratableError> {
+        let Some(dst) = stat_dev_ino(memory_image) else {
+            return Ok(());
+        };
+        for zone in self.memory_zones.values() {
+            for region in zone.regions() {
                 if let Some(fo) = region.file_offset() {
-                    let src = fstat_dev_ino(fo.file());
-                    if src.is_some() && src == dst_memory_id {
+                    if fstat_dev_ino(fo.file()) == Some(dst) {
                         return Err(MigratableError::MigrateSend(anyhow!(
-                            "VmFork: region at gpa {:x} is backed by {}, the very image this \
-                             full snapshot would truncate",
-                            gpa,
+                            "Guest RAM region at gpa {:x} is backed by {}, the very image \
+                             this full snapshot would truncate",
+                            region.start_addr().raw_value(),
                             memory_image.display()
                         )));
                     }
                 }
             }
         }
+        Ok(())
+    }
 
-        Ok(memory_image)
+    /// Refuse an incremental snapshot of memory the anonymous page scan
+    /// cannot account for.
+    ///
+    /// The scan keeps only present, private anonymous pages.  Shared or
+    /// hugepage-backed memory never looks like that, so every guest
+    /// write would be skipped while the snapshot still reports success;
+    /// virtio-mem can change the layout under the scan.  The fork path
+    /// refuses all of these in [`Self::check_fork_snapshot`]; this is
+    /// the same set for the inline path.
+    fn check_incremental_memory(&self) -> result::Result<(), MigratableError> {
+        if self.shared || self.hugepages {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "An incremental snapshot is unsupported when guest memory is shared or \
+                 hugepage-backed"
+            )));
+        }
+        for zone in self.memory_zones.values() {
+            if zone.virtio_mem_zone().is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "An incremental snapshot is incompatible with virtio-mem zones"
+                )));
+            }
+            for region in zone.regions() {
+                // Hard-linked shared files are left out of the snapshot
+                // range table, so the scan never looks at them.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+                    && !region
+                        .file_offset()
+                        .is_some_and(|fo| Self::is_hardlink(fo.file()))
+                {
+                    return Err(MigratableError::MigrateSend(anyhow!(
+                        "An incremental snapshot cannot scan the MAP_SHARED region at gpa {:x}",
+                        region.start_addr().raw_value()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything that can refuse an inline snapshot before anything is
+    /// written, so a bad request leaves the snapshot directory alone.
+    ///
+    /// Decided from the configuration and current layout alone, like
+    /// [`Self::check_fork_snapshot`], so `vm.pause2snapshot` can run it
+    /// before pausing.
+    ///
+    /// Unlike the fork child, the inline full path never truncates an
+    /// image named by `memory_vol_url` (it is overwritten in place) and
+    /// creates the default `memory-ranges` with `create_new`, so it
+    /// needs no [`Self::check_image_not_guest_backing`].
+    pub fn check_inline_snapshot(
+        &self,
+        config: &SnapshotConfig,
+    ) -> result::Result<(), MigratableError> {
+        let incremental = matches!(
+            config.snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+        if self.dirty_log && incremental {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A {} snapshot cannot be combined with dirty_log memory",
+                config.snapshot_type
+            )));
+        }
+        let memory_image = MemorySnapshotFile::from_snapshot_url(
+            &config.destination_url,
+            config.memory_vol_url.as_deref(),
+        )?;
+        if incremental {
+            if !memory_image.path().exists() {
+                // Same wording as the write paths, which callers match on.
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "Base snapshot file not found at {:?}, a {} snapshot overlays an \
+                     existing memory image",
+                    memory_image.path(),
+                    config.snapshot_type
+                )));
+            }
+            self.check_incremental_memory()
+        } else if !memory_image.is_external() {
+            Self::check_default_image_absent(memory_image.path())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse a full snapshot whose default-location image is already
+    /// there.
+    ///
+    /// The inline full path creates `memory-ranges` with `create_new`, so
+    /// a leftover image fails the snapshot only after the VM has been
+    /// paused and `config.json`/`state.json` written, leaving the
+    /// directory half filled and, for `vm.pause2snapshot`, the VM stuck
+    /// in Paused.  `symlink_metadata` rather than `exists()`, because
+    /// `O_EXCL` also fails on a dangling symlink.  An image named by
+    /// `memory_vol_url` is overwritten in place and is not checked.
+    fn check_default_image_absent(memory_image: &Path) -> result::Result<(), MigratableError> {
+        if std::fs::symlink_metadata(memory_image).is_ok() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A full snapshot creates {}, but it already exists",
+                memory_image.display()
+            )));
+        }
+        Ok(())
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {

@@ -8150,11 +8150,143 @@ mod common_parallel {
             // The rejection must be clean: the VM stays usable.
             assert!(remote_command(&api_socket, "info", None));
             if fork {
-                // The fork path refuses before pausing and before
-                // writing any metadata.
+                // The fork path refuses before pausing.
                 assert_eq!(vm_state(&api_socket), "Running");
-                assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
             }
+            // Both paths refuse before writing any metadata.
+            assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+    }
+
+    #[test]
+    fn test_snapshot_incremental_inline_rejects_shared_memory() {
+        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", None, false);
+    }
+
+    #[test]
+    fn test_snapshot_incremental_inline_rejects_balloon() {
+        _test_snapshot_incremental_inline_rejects("size=1G", Some("size=0"), false);
+    }
+
+    #[test]
+    fn test_pause2snapshot_incremental_rejects_shared_memory() {
+        _test_snapshot_incremental_inline_rejects("size=1G,shared=on", None, true);
+    }
+
+    #[test]
+    fn test_pause2snapshot_incremental_rejects_balloon() {
+        _test_snapshot_incremental_inline_rejects("size=1G", Some("size=0"), true);
+    }
+
+    /// The anonymous page scan cannot see guest writes to shared memory,
+    /// nor pages a balloon reclaimed, so an inline incremental snapshot of
+    /// such a VM would report success while leaving the image stale.
+    /// The fork path refuses these up front; the inline path must too,
+    /// before writing anything, even though a base image exists.
+    ///
+    /// With `pause2snapshot` the request goes through
+    /// `vm.pause2snapshot`, which must refuse it before pausing: the
+    /// pause hands the device fds over for the teardown that follows,
+    /// and a VM refused after that could neither be snapshotted nor
+    /// resumed cleanly.
+    fn _test_snapshot_incremental_inline_rejects(
+        mem_params: &str,
+        balloon: Option<&str>,
+        pause2snapshot: bool,
+    ) {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+
+        let mut cmd = GuestCommand::new(&guest);
+        cmd.args(["--api-socket", &api_socket])
+            .args(["--event-monitor", format!("path={}", event_path).as_str()])
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", mem_params])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", net_params.as_str()])
+            .args(["--vsock", format!("cid=3,socket={}", socket).as_str()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE]);
+        if let Some(balloon) = balloon {
+            cmd.args(["--balloon", balloon]);
+        }
+        let mut child = cmd.capture_output().spawn().unwrap();
+
+        // A base image is present, so the only reason to refuse is the
+        // memory configuration.
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+        fs::create_dir_all(&snapshot_dir).unwrap();
+        let memory_ranges = PathBuf::from(format!("{}/memory-ranges", snapshot_dir));
+        fs::write(&memory_ranges, b"").unwrap();
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+            if !pause2snapshot {
+                assert!(remote_command(&api_socket, "pause", None));
+            }
+
+            let output = Command::new(clh_command("ch-remote"))
+                .args([
+                    format!("--api-socket={}", api_socket).as_str(),
+                    if pause2snapshot {
+                        "pause2snapshot"
+                    } else {
+                        "snapshot"
+                    },
+                    format!("file://{}", snapshot_dir).as_str(),
+                    "--snapshot-type",
+                    "incremental",
+                ])
+                .output()
+                .expect("Failed to launch ch-remote");
+            assert!(
+                !output.status.success(),
+                "an inline incremental snapshot unexpectedly succeeded on {} (balloon {:?}, \
+                 pause2snapshot {}); stdout={:?} stderr={:?}",
+                mem_params,
+                balloon,
+                pause2snapshot,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            // Refused before anything was written.
+            assert!(!PathBuf::from(format!("{}/config.json", snapshot_dir)).exists());
+            assert!(!PathBuf::from(format!("{}/state.json", snapshot_dir)).exists());
+            assert_eq!(fs::metadata(&memory_ranges).unwrap().len(), 0);
+
+            let log = fs::read_to_string(&event_path).unwrap_or_default();
+            assert!(
+                !log.contains("\"snapshot-complete\""),
+                "unexpected snapshot-complete event after a rejected snapshot; \
+                 event log:\n{}",
+                log
+            );
+
+            // The VM is untouched.  pause2snapshot refused before
+            // pausing, so the guest is still running and reachable;
+            // a plain snapshot leaves it paused and resumable.
+            if pause2snapshot {
+                assert_eq!(vm_state(&api_socket), "Running");
+                guest.ssh_command("true").unwrap();
+            } else {
+                assert_eq!(vm_state(&api_socket), "Paused");
+                assert!(remote_command(&api_socket, "resume", None));
+            }
+            assert!(remote_command(&api_socket, "info", None));
         });
 
         kill_child(&mut child);

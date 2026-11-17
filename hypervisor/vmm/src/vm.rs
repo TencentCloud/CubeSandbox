@@ -2655,6 +2655,48 @@ impl Vm {
         Ok(())
     }
 
+    /// Everything that can refuse an inline (non-fork) snapshot without
+    /// touching the VM.  Like [`Vm::check_fork_snapshot`] it reads the
+    /// configuration and memory layout only, so `vm.pause2snapshot` runs
+    /// it before pausing; [`Transportable::send`] runs it again before
+    /// writing anything.
+    ///
+    ///   - virtio-balloon, for an incremental snapshot: a ballooned-out
+    ///     page has no PTE, so the anonymous page scan would skip it and
+    ///     leave the image holding the data from before it was
+    ///     reclaimed.  The fork path refuses balloon outright.
+    ///   - vDPA: `Vdpa::snapshot()` refuses outside live migration, so
+    ///     the snapshot would only fail later, after the pause.
+    ///   - A full snapshot's leftover `config.json` / `state.json`, see
+    ///     [`check_snapshot_metadata_absent`].
+    ///   - The guest memory checks in
+    ///     [`MemoryManager::check_inline_snapshot`], which also refuse a
+    ///     leftover default-location `memory-ranges`.
+    pub fn check_inline_snapshot(
+        &self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        {
+            let cfg = self.config.lock().unwrap();
+            if config.snapshot_type != SnapshotType::Full && cfg.balloon.is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "A {} snapshot is incompatible with virtio-balloon",
+                    config.snapshot_type
+                )));
+            }
+            if cfg.vdpa.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "vDPA devices can only be snapshotted during live migration"
+                )));
+            }
+        }
+        check_snapshot_metadata_absent(config)?;
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .check_inline_snapshot(config)
+    }
+
     /// Refuse configurations whose behaviour across a `fork(2)` is
     /// unsafe or unspecified.  Reads configuration and memory layout
     /// only, so the snapshot path runs it before pausing the VM and a
@@ -3172,6 +3214,103 @@ pub fn write_vm_config_only(
     Ok(())
 }
 
+/// Refuse a full snapshot into a directory that already holds snapshot
+/// metadata.
+///
+/// [`Vm::write_snapshot_metadata`] creates `config.json` and
+/// `state.json` with `create_new` for a full or sparse-full snapshot, so
+/// a leftover one fails the snapshot only after the VM has been paused
+/// (and, for `vm.pause2snapshot`, left in Paused).  An incremental
+/// snapshot replaces its metadata and is not checked.  `symlink_metadata`
+/// rather than `exists()`, because `O_EXCL` also fails on a dangling
+/// symlink.
+fn check_snapshot_metadata_absent(
+    config: &SnapshotConfig,
+) -> std::result::Result<(), MigratableError> {
+    if matches!(
+        config.snapshot_type,
+        SnapshotType::Incremental | SnapshotType::SoftDirty
+    ) {
+        return Ok(());
+    }
+    let dir = url_to_path(&config.destination_url)?;
+    for name in [SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE] {
+        let path = dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A full snapshot creates {}, but it already exists",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod snapshot_metadata_tests {
+    use super::{check_snapshot_metadata_absent, SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE};
+    use std::fs;
+    use std::path::PathBuf;
+    use vm_migration::{SnapshotConfig, SnapshotType};
+
+    fn tempdir(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "snapshot-metadata-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn config(dir: &std::path::Path, snapshot_type: SnapshotType) -> SnapshotConfig {
+        SnapshotConfig {
+            destination_url: format!("file://{}", dir.display()),
+            snapshot_type,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_empty_directory_is_accepted() {
+        let dir = tempdir("empty");
+        check_snapshot_metadata_absent(&config(&dir, SnapshotType::Full)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Either file left over, or a dangling symlink in its place, is
+    /// refused for a full snapshot and ignored for an incremental one.
+    #[test]
+    fn leftover_metadata_refuses_a_full_snapshot() {
+        for name in [SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE] {
+            for dangling in [false, true] {
+                let dir = tempdir("leftover");
+                let path = dir.join(name);
+                if dangling {
+                    std::os::unix::fs::symlink(dir.join("gone"), &path).unwrap();
+                } else {
+                    fs::write(&path, b"{}").unwrap();
+                }
+
+                let err = check_snapshot_metadata_absent(&config(&dir, SnapshotType::Full))
+                    .expect_err("leftover metadata must be refused");
+                assert!(err.to_string().contains(name), "{err}");
+                check_snapshot_metadata_absent(&config(&dir, SnapshotType::Incremental)).unwrap();
+                let err = check_snapshot_metadata_absent(&config(&dir, SnapshotType::SparseFull))
+                    .expect_err("leftover metadata must be refused for sparse-full");
+                assert!(err.to_string().contains(name), "{err}");
+
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
 impl Transportable for Vm {
     fn send(
         &self,
@@ -3183,6 +3322,12 @@ impl Transportable for Vm {
             "Creating {} snapshot to {}",
             config.snapshot_type, destination_url
         );
+
+        // Refuse before any file is written.  Callers that pause first
+        // (vm.pause2snapshot) have already run this before the pause;
+        // it is repeated here for vm.snapshot, which snapshots a VM the
+        // caller paused.
+        self.check_inline_snapshot(config)?;
 
         self.write_snapshot_metadata(snapshot, config)?;
 
