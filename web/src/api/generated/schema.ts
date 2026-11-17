@@ -605,11 +605,6 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/snapshots. */
         CreateSnapshotRequest: {
-            /**
-             * Format: int64
-             * @description Lifetime from READY in seconds; omitted or zero means no expiration.
-             */
-            ttlSeconds?: number | null;
             /** @description CoW backend (xfs | s3). Empty means xfs. */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
@@ -619,6 +614,11 @@ export interface components {
             /** @description Snapshot artifact mode: full | fs-only | filesystem (E2B alias). */
             mode?: string | null;
             name?: string | null;
+            /**
+             * Format: int64
+             * @description Lifetime from READY in seconds; omitted or zero means no expiration.
+             */
+            ttlSeconds?: number | null;
         };
         /** @description Body for POST /templates (create from image). */
         CreateTemplateRequest: {
@@ -642,6 +642,12 @@ export interface components {
              * @description CPU in millicores, e.g. 2000 means 2000m.
              */
             cpu?: number | null;
+            /**
+             * @description Replace the default CA bundle environment variable names. Omitted or null
+             *     uses defaults; an empty list disables automatic variables. Names must
+             *     match [A-Za-z_][A-Za-z0-9_]* and accept a PEM bundle file path as their value.
+             */
+            cube_ca_env_vars?: string[] | null;
             /** @description Denied outbound CIDRs for CubeVS egress policy. */
             denyOut?: string[] | null;
             /** @description Container DNS nameservers. */
@@ -698,6 +704,11 @@ export interface components {
              *     Omitted or null defaults to true on CubeMaster.
              */
             with_cube_ca?: boolean | null;
+            /**
+             * @description Configure application CA environment defaults when CA baking is enabled.
+             *     False keeps CA baking without automatic runtime environment variables.
+             */
+            with_cube_ca_env?: boolean | null;
             /** @description Writable layer size for the rootfs, e.g. "1G". */
             writableLayerSize?: string | null;
         };
@@ -855,6 +866,8 @@ export interface components {
         /** @description One entry in GET /sandboxes (RunningSandbox in OpenAPI spec). */
         ListedSandbox: {
             alias?: string | null;
+            /** @description Persisted internet-access flag; absent when the spec was not read. */
+            allowInternetAccess?: boolean | null;
             clientID: string;
             /** Format: int32 */
             cpuCount: number;
@@ -870,13 +883,17 @@ export interface components {
              * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
              */
             endAt: string;
+            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
+            endAtStatus?: string | null;
             envdVersion: string;
+            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
              * @description Historical field name; the value is memory in MiB.
              */
             memoryMB: number;
             metadata?: null | components["schemas"]["HashMap"];
+            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -884,12 +901,6 @@ export interface components {
             state: components["schemas"]["SandboxState"];
             templateID: string;
             volumeMounts?: components["schemas"]["SandboxVolumeMount"][] | null;
-            /** @description Persisted internet-access flag; absent when the spec was not read. */
-            allowInternetAccess?: boolean | null;
-            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
-            endAtStatus?: string | null;
-            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
-            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
         };
         LivenessHTTPGet: {
             path?: string | null;
@@ -1209,6 +1220,8 @@ export interface components {
         /** @description Detailed sandbox info returned by GET /sandboxes/{sandboxID}. */
         SandboxDetail: {
             alias?: string | null;
+            /** @description Persisted internet-access flag; absent when the spec was not read. */
+            allowInternetAccess?: boolean | null;
             clientID: string;
             configuredQos?: null | components["schemas"]["QosConfig"];
             /** Format: int32 */
@@ -1226,16 +1239,20 @@ export interface components {
              * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
              */
             endAt: string;
+            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
+            endAtStatus?: string | null;
             envdAccessToken?: string | null;
             envdVersion: string;
             /** @description Stored status or exit reason for the primary container. Omitted when unavailable. */
             errorReason?: string;
+            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
              * @description Historical field name; the value is memory in MiB.
              */
             memoryMB: number;
             metadata?: null | components["schemas"]["HashMap"];
+            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -1243,12 +1260,6 @@ export interface components {
             state: components["schemas"]["SandboxState"];
             templateID: string;
             volumeMounts?: components["schemas"]["SandboxVolumeMount"][] | null;
-            /** @description Persisted internet-access flag; absent when the spec was not read. */
-            allowInternetAccess?: boolean | null;
-            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
-            endAtStatus?: string | null;
-            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
-            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
         };
         /**
          * @description Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
@@ -1366,10 +1377,10 @@ export interface components {
         };
         /** @description Response for POST /sandboxes/{id}/snapshots. */
         SnapshotInfo: {
-            /** Format: date-time */
-            expiresAt?: string | null;
             /** @description CoW backend that produced this snapshot (xfs | s3). */
             backend?: string | null;
+            /** Format: date-time */
+            expiresAt?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
@@ -1379,12 +1390,12 @@ export interface components {
         };
         /** @description One entry in the GET /snapshots list. */
         SnapshotListItem: {
-            /** Format: date-time */
-            expiresAt?: string | null;
             /** @description CoW backend that produced this snapshot (xfs | s3). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
+            /** Format: date-time */
+            expiresAt?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
