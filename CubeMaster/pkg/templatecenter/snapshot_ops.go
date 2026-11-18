@@ -561,7 +561,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"rootfs_dev":        commitRsp.GetRootfsDev(),
 		"memory_dev":        commitRsp.GetMemoryDev(),
 		"rootfs_size_bytes": commitRsp.GetRootfsSizeBytes(),
-		"backend":           firstNonEmpty(strings.TrimSpace(createReq.Backend), constants.SnapshotBackendXFS),
+		"backend":           commitBackend,
 		"mode":              mode.String(),
 		"origin_sandbox_id": sandboxID,
 		"origin_node_id":    nodeID,
@@ -594,6 +594,16 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	}
 	success = true
 	publishCheckpoint(ctx)
+	// The snapshot row is READY and its replica registered, so this is the
+	// boundary template.lifecycle.snapshot.created is contracted to fire on --
+	// the same moment as checkpointed, but identified by the snapshot instead of
+	// the sandbox so a subscriber can correlate it with snapshot.deleted.
+	// Notification absent means delivery was disabled when the job started, so
+	// there is nothing to publish and no identity to attribute it to.
+	if notification, ok := checkpointNotificationFrom(ctx); ok {
+		PublishSnapshotCreated(ctx, snapshotID, sandboxID, notification.templateID,
+			commitBackend)
+	}
 	logger.Infof("snapshot create finished successfully")
 	return nil
 }
@@ -880,6 +890,7 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 	}
 	success = true
 	jobTrace.handoffOrEndRegister(ctx)
+	PublishSnapshotRollback(ctx, snapshotID, sandboxID, rsp.GetNewGen())
 	return nil
 }
 
@@ -1174,6 +1185,7 @@ func runSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string) error {
 		return err
 	}
 	success = true
+	PublishSnapshotDeleted(ctx, snapshotID, "", "")
 	return nil
 }
 
