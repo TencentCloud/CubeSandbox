@@ -233,6 +233,9 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 	if err := runTemplateJobCleanup(ctx, templateID); err != nil {
 		return err
 	}
+
+	// Publish template deleted event after successful cleanup.
+	PublishTemplateDeleted(ctx, templateID, targets.InstanceType)
 	return nil
 }
 
@@ -261,6 +264,13 @@ func failActiveTemplateWork(ctx context.Context, templateID string, targets *tem
 			"error_message": forcedDeleteJobError,
 		}); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("fail active job %s: %w", job.JobID, err))
+			continue
+		}
+		// The build was already announced as started, so a force delete that
+		// failed its job has to close that pair: this path does not go through
+		// failTemplateImageJob and used to leave build.failed unpublished.
+		if announcesBuildStarted(ctx, job) {
+			PublishTemplateBuildFailedForJob(ctx, job.JobID)
 		}
 	}
 	if targets.hasActiveDefinitionBuild() {
@@ -271,6 +281,25 @@ func failActiveTemplateWork(ctx context.Context, templateID string, targets *tem
 		}
 	}
 	return errs
+}
+
+// announcesBuildStarted reports whether this job is one whose lifecycle
+// announces build.started, and may therefore announce build.failed. Only a
+// build does: a commit or an artifact migration is not a build, and a
+// redistribution-only redo runs inside this process without ever being
+// forwarded, so none of them published a start to pair with.
+func announcesBuildStarted(ctx context.Context, job models.TemplateImageJob) bool {
+	switch job.Operation {
+	case JobOperationCreate:
+		return true
+	case JobOperationRedo:
+		// RedoNeedsFullRebuild is the same predicate the redo handler uses to
+		// decide whether a redo is forwarded to CubeTemplateCenter, which is the
+		// only redo path that publishes build.started.
+		return RedoNeedsFullRebuild(ctx, job.JobID)
+	default:
+		return false
+	}
 }
 
 func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceType string) (*templateCleanupTargets, error) {

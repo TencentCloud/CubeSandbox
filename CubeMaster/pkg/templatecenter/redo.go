@@ -787,14 +787,25 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":          finalStatus,
-		"phase":           finalPhase,
-		"progress":        100,
-		"artifact_id":     artifact.ArtifactID,
-		"artifact_status": artifact.Status,
-		"template_status": info.Status,
-		"result_json":     string(resultPayload),
-		"error_message":   errorMessage,
+	writeErr := updateTemplateImageJob(ctx, jobID, map[string]any{
+		"status":           finalStatus,
+		"phase":            finalPhase,
+		"progress":         100,
+		"artifact_id":      artifact.ArtifactID,
+		"artifact_status":  artifact.Status,
+		"template_status":  info.Status,
+		"ready_node_count": len(readyTargets),
+		"result_json":      string(resultPayload),
+		"error_message":    errorMessage,
 	})
+	if writeErr != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+	}
+	// A redo IS the migrate/redistribute flow: the template now serves from its
+	// new node set. Publish only on the READY outcome, and only once the
+	// terminal row landed — the event is rebuilt from that row so it cannot
+	// announce a redistribution the database never recorded.
+	if finalStatus == JobStatusReady && writeErr == nil {
+		publishTemplateMigratedForJob(ctx, jobID)
+	}
 }
