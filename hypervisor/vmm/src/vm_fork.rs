@@ -728,6 +728,28 @@ unsafe fn child_dump_anon_overlay(
         return Err(21);
     }
 
+    // Memory hot-plugged (ACPI) since the base image was taken makes the
+    // layout longer than the image.  Pages of the new range the guest
+    // never touched have no PTE, so the scan skips them, and the image
+    // would stay short of `total_size`: restore then fails mapping past
+    // EOF.  Extend a short regular file; the new tail reads as zeroes,
+    // which is exactly what an untouched anonymous page holds.  Never
+    // shrink, and leave a block device alone, as in child_dump_full.
+    let mut st: libc::stat = std::mem::zeroed();
+    if libc::fstat(fd, &mut st) < 0 {
+        libc::close(fd);
+        return Err(23);
+    }
+    let t = now_ns();
+    if st.st_mode & libc::S_IFMT != libc::S_IFBLK
+        && (st.st_size as u64) < plan.total_size
+        && libc::ftruncate(fd, plan.total_size as libc::off_t) < 0
+    {
+        libc::close(fd);
+        return Err(23);
+    }
+    report.truncate_ns = now_ns().saturating_sub(t);
+
     let scanner = match AnonScanner::new() {
         Ok(scanner) => scanner,
         Err(e) => {
