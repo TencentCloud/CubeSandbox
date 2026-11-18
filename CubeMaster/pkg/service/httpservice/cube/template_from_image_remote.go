@@ -152,13 +152,23 @@ func markForwardBuildJobFailed(ctx context.Context, jobID, msg string) {
 		"error_message": msg,
 	}); err != nil {
 		log.G(failCtx).Errorf("forward to templatecenter: mark job failed fail: job_id=%s err=%v", jobID, err)
+		return
 	}
+	// build.started is announced when the job is accepted for forwarding, so a
+	// forward failure has to close the pair: a subscriber that saw started would
+	// otherwise wait for a terminal event that never comes.
+	templatecenter.PublishTemplateBuildFailedForJob(failCtx, jobID)
 }
 
 func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdPayload *templatecenter.EnvdInjectionPayload, parent trace.SpanContext) {
 	// Allow four attempts and backoff within the dispatch deadline.
 	callCtx, cancel := context.WithTimeout(trace.ContextWithSpanContext(context.Background(), parent), 120*time.Second)
 	defer cancel()
+	// The job is already persisted, so this is the accepted-and-forwarded
+	// boundary build.started is contracted to fire on: it precedes the image
+	// pull and pairs with the build.failed markForwardBuildJobFailed publishes
+	// when this forward cannot be delivered.
+	templatecenter.PublishTemplateBuildStartedForJob(callCtx, jobID)
 	templateID := ""
 	if req != nil {
 		templateID = req.TemplateID
@@ -215,6 +225,9 @@ func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFrom
 func forwardRedoBuildJobToTemplateCenter(jobID string, downloadBaseURL string) {
 	callCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	// Same accepted-and-forwarded boundary as a fresh build; the row already
+	// carries Operation=redo, so the event reports build_mode redo:<instance>.
+	templatecenter.PublishTemplateBuildStartedForJob(callCtx, jobID)
 
 	cfg := config.GetConfig()
 	endpoint := ""
