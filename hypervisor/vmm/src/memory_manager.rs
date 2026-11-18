@@ -43,6 +43,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::ops::Deref;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::result;
@@ -2793,6 +2794,8 @@ impl MemoryManager {
             offset += range.length;
         }
 
+        grow_short_image(&memory_file, offset)?;
+
         // Write only anonymous pages to the snapshot file.
         // With a base, non-anon regions already have the correct content.
         // Without a base, non-anon regions are zeros (sparse holes).
@@ -2944,6 +2947,8 @@ impl MemoryManager {
             offset += range.length;
         }
 
+        grow_short_image(&memory_file, offset)?;
+
         // Overlay only the filtered (anon ∩ soft-dirty) pages.
         let align = snapshot_write_align(&memory_file);
         for (range, file_off) in
@@ -2993,6 +2998,27 @@ impl MemoryManager {
             length
         )))
     }
+}
+
+/// Grow an incremental snapshot image to the current memory layout.
+///
+/// Memory hot-plugged since the base snapshot lies past the end of the
+/// base image. Its pages have no PTE in the restored mapping, so the scan
+/// skips them as "already in the base", which leaves the image short of
+/// the current layout and restore would fail on it. Grow a regular file to
+/// the full layout first: the extended tail reads as zeroes, which is what
+/// never-touched hot-plugged memory holds. Never shrink, and leave block
+/// devices alone (their size is fixed and provisioned by the caller).
+fn grow_short_image(memory_file: &File, layout_size: u64) -> result::Result<(), MigratableError> {
+    let metadata = memory_file
+        .metadata()
+        .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+    if !metadata.file_type().is_block_device() && metadata.len() < layout_size {
+        memory_file
+            .set_len(layout_size)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+    }
+    Ok(())
 }
 
 const FUSE_SNAPSHOT_WRITE_ALIGN: u64 = 1 << 20;
