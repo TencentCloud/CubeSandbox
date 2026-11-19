@@ -79,6 +79,10 @@ const SNAPSHOT_RECOVERY_ATTEMPTS: u32 = 6;
 /// Deadline for the guest freeze RPC; must exceed the agent's own 30 s timeout.
 const FREEZE_RPC_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Deadline for writing the frozen rootfs disk's host page cache back to the
+/// device. Well inside the 300 s freeze lease armed before the freeze.
+const ROOTFS_HOST_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// RPC context for guest freeze/thaw calls; the ttrpc client applies the
 /// context timeout to the response wait, so this bounds the call.
 fn freeze_rpc_context() -> Context {
@@ -1649,6 +1653,9 @@ impl SandBox {
         let mut snapshot_dir = PathBuf::from(spec_dir);
         snapshot_dir.push("snapshot");
         let capture_result: CResult<()> = async {
+            if let (SnapshotHold::Rootfs { .. }, Some(path)) = (&hold, rootfs_host_path) {
+                self.flush_rootfs_host_cache(path).await?;
+            }
             stdfs::create_dir_all(&snapshot_dir).map_err(|e| e.to_string())?;
             let hypervisor = ch.lock().await;
             hypervisor
@@ -1890,6 +1897,59 @@ impl SandBox {
             .into());
         }
         Ok(())
+    }
+
+    /// Writes the rootfs disk's host page cache back to the device.
+    ///
+    /// The guest mounts blk-cube ext4 with barrier=0, so neither FIFREEZE nor
+    /// any later journal commit sends a virtio FLUSH: the freeze only turns
+    /// into WRITE requests, which a buffered hypervisor backend completes into
+    /// the host page cache. A filesystem-only capture does not pause the VM
+    /// either, so the hypervisor's pause-time flush never runs. Without this,
+    /// the storage snapshot taken next is cut below a cache that still holds
+    /// the frozen filesystem's last writes.
+    ///
+    /// fsync() on any descriptor of a block device writes back the device's
+    /// shared page cache and then flushes the device, and on a regular file
+    /// does the same for that file, so this holds whichever backs the disk.
+    async fn flush_rootfs_host_cache(&self, path: &str) -> CResult<()> {
+        self.flush_rootfs_host_cache_with(path, ROOTFS_HOST_FLUSH_TIMEOUT, |target| {
+            stdfs::File::open(target).and_then(|file| file.sync_all())
+        })
+        .await
+    }
+
+    async fn flush_rootfs_host_cache_with<F>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        sync_fn: F,
+    ) -> CResult<()>
+    where
+        F: FnOnce(&str) -> std::io::Result<()> + Send + 'static,
+    {
+        let started = Instant::now();
+        let target = path.to_string();
+        let task = tokio::task::spawn_blocking(move || sync_fn(&target));
+        match tokio::time::timeout(timeout, task).await {
+            Ok(Ok(Ok(()))) => {
+                infof!(
+                    self.log,
+                    "flushed host cache of rootfs disk {path} in {:?}",
+                    started.elapsed()
+                );
+                Ok(())
+            }
+            Ok(Ok(Err(e))) => {
+                Err(format!("flush host cache of rootfs disk {path} failed: {e}").into())
+            }
+            Ok(Err(e)) => Err(format!("flush host cache of rootfs disk {path} failed: {e}").into()),
+            Err(_) => Err(format!(
+                "flush host cache of rootfs disk {path} timed out after {}s",
+                timeout.as_secs()
+            )
+            .into()),
+        }
     }
 
     async fn thaw_rootfs(&self, mount_point: &str) -> CResult<()> {
@@ -2402,6 +2462,177 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains(ERR_FREEZE_UNSUPPORTED));
         assert!(!sb.snapshot_is_frozen().await);
+    }
+
+    #[tokio::test]
+    async fn flush_rootfs_host_cache_succeeds_on_existing_file() {
+        let sb = new_ut_sandbox();
+        let path = std::env::temp_dir().join(format!("ut-rootfs-flush-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"dirty-rootfs-bytes").unwrap();
+
+        let res = sb.flush_rootfs_host_cache(path.to_str().unwrap()).await;
+        let _ = std::fs::remove_file(&path);
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flush_rootfs_host_cache_propagates_sync_error() {
+        let sb = new_ut_sandbox();
+        let missing =
+            std::env::temp_dir().join(format!("ut-rootfs-missing-{}", uuid::Uuid::new_v4()));
+        let err = sb
+            .flush_rootfs_host_cache(missing.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("flush host cache of rootfs disk"),
+            "{err}"
+        );
+
+        let err = sb
+            .flush_rootfs_host_cache_with(
+                "/dev/fake-rootfs",
+                std::time::Duration::from_secs(1),
+                |_| Err(std::io::Error::new(std::io::ErrorKind::Other, "sync EIO")),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("sync EIO"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn flush_rootfs_host_cache_times_out() {
+        let sb = new_ut_sandbox();
+        let err = sb
+            .flush_rootfs_host_cache_with(
+                "/dev/slow-rootfs",
+                std::time::Duration::from_millis(50),
+                |_| {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn filesystem_only_capture_thaws_guest_when_host_cache_flush_fails() {
+        use std::sync::Mutex as StdMutex;
+
+        struct FakeFreezeAgent {
+            frozen: Arc<StdMutex<Vec<String>>>,
+            thawed: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl agent_ttrpc::AgentService for FakeFreezeAgent {
+            async fn get_guest_details(
+                &self,
+                _ctx: &ttrpc::r#async::TtrpcContext,
+                _req: agent::GuestDetailsRequest,
+            ) -> ttrpc::Result<agent::GuestDetailsResponse> {
+                let mut resp = agent::GuestDetailsResponse::new();
+                resp.support_filesystem_freeze = true;
+                Ok(resp)
+            }
+
+            async fn freeze_rootfs(
+                &self,
+                _ctx: &ttrpc::r#async::TtrpcContext,
+                req: agent::FreezeRootfsRequest,
+            ) -> ttrpc::Result<agent::FreezeRootfsResponse> {
+                self.frozen.lock().unwrap().push(req.mount_point);
+                Ok(agent::FreezeRootfsResponse::new())
+            }
+
+            async fn thaw_rootfs(
+                &self,
+                _ctx: &ttrpc::r#async::TtrpcContext,
+                req: agent::ThawRootfsRequest,
+            ) -> ttrpc::Result<protoc::empty::Empty> {
+                self.thawed.lock().unwrap().push(req.mount_point);
+                Ok(protoc::empty::Empty::new())
+            }
+        }
+
+        let frozen = Arc::new(StdMutex::new(Vec::new()));
+        let thawed = Arc::new(StdMutex::new(Vec::new()));
+        let sock =
+            std::env::temp_dir().join(format!("ut-agent-freeze-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let service: Arc<Box<dyn agent_ttrpc::AgentService + Send + Sync>> =
+            Arc::new(Box::new(FakeFreezeAgent {
+                frozen: Arc::clone(&frozen),
+                thawed: Arc::clone(&thawed),
+            }));
+        let mut server = ttrpc::r#async::Server::new()
+            .set_domain_unix()
+            .add_listener(listener.into_raw_fd())
+            .unwrap()
+            .register_service(agent_ttrpc::create_agent_service(service));
+        server.start().await.unwrap();
+
+        let stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let client = ttrpc::r#async::Client::new(stream.into_raw_fd());
+        let mut sb = new_ut_sandbox();
+        sb.ch = Some(Arc::new(Mutex::new(CubeHypervisor::new(
+            HypConfig {
+                debug: false,
+                log_level: log::LevelFilter::Info,
+                sandbox_id: "ut".to_string(),
+                ch_http_api: None,
+            },
+            Log::default(),
+        ))));
+        sb.client = Some(Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
+            client,
+        ))));
+
+        let missing_rootfs =
+            std::env::temp_dir().join(format!("ut-missing-rootfs-{}", uuid::Uuid::new_v4()));
+        let missing_rootfs_str = missing_rootfs.to_string_lossy().to_string();
+        sb.conf.disk_path_map.insert(missing_rootfs_str.clone(), 1);
+        let spec_dir =
+            std::env::temp_dir().join(format!("ut-fs-only-spec-{}", uuid::Uuid::new_v4()));
+
+        let err = sb
+            .capture_snapshot_frozen(
+                "snap-flush-fail",
+                spec_dir.to_str().unwrap(),
+                None,
+                SnapshotType::Full,
+                SnapshotMode::FsOnly,
+                Some(&missing_rootfs_str),
+            )
+            .await
+            .unwrap_err();
+
+        server.shutdown().await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&spec_dir);
+
+        assert!(
+            err.to_string().contains("flush host cache of rootfs disk"),
+            "{err}"
+        );
+        assert_eq!(
+            *frozen.lock().unwrap(),
+            vec!["/run/blk-cube/vdb".to_string()],
+            "guest rootfs must have been frozen before host cache flush"
+        );
+        assert_eq!(
+            *thawed.lock().unwrap(),
+            vec!["/run/blk-cube/vdb".to_string()],
+            "a failed host cache flush must thaw the frozen guest filesystem"
+        );
+        assert!(
+            !sb.snapshot_is_frozen().await,
+            "freeze state must return to Idle once thaw succeeds"
+        );
     }
 
     #[test]
