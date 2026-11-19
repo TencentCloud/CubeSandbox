@@ -136,6 +136,15 @@ What to expect:
 
 A few behaviors worth knowing:
 
+- On the S3 (`s3lvol`) backend, an fs-only `create_snapshot` flushes the rootfs
+  disk's host page cache after freezing the guest filesystem and publishes the
+  snapshot's dirty chunks (and blobstore metadata) to S3 before the call
+  returns. Because the call includes that upload, a transient S3 error or
+  timeout may return an error after the snapshot has already been created on the
+  storage backend; retrying with the same name finishes publishing it. When
+  upgrading a cluster with the S3 backend, upgrade `CubeShim` and `CubeS3lvol`
+  together — a half-upgraded node cannot guarantee durability for fs-only
+  snapshots.
 - Every fs-only snapshot is an independent point-in-time image, not an
   incremental chain — take N snapshots and you store N images. Size for that
   rather than assuming "filesystem only, so it must be small"; the real

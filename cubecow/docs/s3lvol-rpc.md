@@ -34,7 +34,7 @@ s3lvol exposes only three kinds of objects:
 
 ### 1.4 Namespace
 
-- lvol / snapshot / clone **share** a single global flat string namespace. Any create-family operation that collides must fail with a message containing the keyword `already exists`.
+- lvol / snapshot / clone **share** a single global flat string namespace. Any create-family operation that collides must fail with a message containing the keyword `already exists`, except `rcow_create_snapshot` when retrying the same `snapshot_name` against an unchanged origin whose snapshot is already its direct parent (see §3.2).
 - Client-reserved prefixes (the server should be aware of them but **should not** apply special handling):
   - `__cbc_tmpclone_<uuid>`: intermediate clone name used by cubecow when flattening snapshots. Its lifecycle is managed explicitly by the client; the server **must not** garbage-collect it automatically.
   - `__cbc_probe_<uuid>`: startup liveness probe placeholder used by cubecow. The server will receive a `rcow_deactive_bdev` for such a name and should respond with a `not found`-class error and produce no side effects.
@@ -64,7 +64,7 @@ s3lvol exposes only three kinds of objects:
 | Long-lived connection | Yes; the client maintains a single long-lived connection and will auto-reconnect once on `BrokenPipe / ConnectionReset` |
 | Concurrency | Requests on the same connection are answered strictly in send order (the client does not match by `id`, it reads responses sequentially) |
 | Frame format | **Single-line JSON terminated by `\n`** |
-| Default client read/write timeout | 10s |
+| Default client read/write timeout | 10s (`rcow_create_snapshot` uses a minimum 60s per-call read timeout to cover chunk publish) |
 
 **Server behavior requirements:**
 
@@ -192,7 +192,9 @@ Derive a read-only snapshot from an lvol.
 
 **Requirements:**
 
-- Idempotent: name collision returns `"already exists"`.
+- **Publish before return**: the server flushes the snapshot's dirty overlay chunks and the blobstore metadata region naming them to COS before replying success.
+- **Same-name retry**: if `snapshot_name` already exists as the direct read-only parent of `lvol_name` and `lvol_name` has not been written or resized since, the server re-publishes its chunks and returns success instead of `"already exists"`. Any other name collision returns `"already exists"`.
+- **Failure semantics**: if chunk publish fails after the snapshot blob is created, the snapshot is kept on the server (the origin is already its clone) and the RPC fails; retrying under the same name finishes the publish.
 - The source lvol may be active when the snapshot is taken (the client will not deactivate it beforehand).
 
 ### 3.3 `rcow_create_clone`
