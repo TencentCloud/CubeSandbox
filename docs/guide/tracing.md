@@ -67,6 +67,40 @@ CubeShim pulls spans over the existing guest ttrpc connection and exports them o
 
 Use a template with the updated Cube Agent. CubeShim stops polling if the guest agent does not support the pull RPC. Guest collection is best effort, so queued spans may be lost when a sandbox exits before the next poll.
 
+### CubeProxy data-plane tracing
+
+The operator deploying CubeProxy enables tracing in the proxy's deployment
+configuration. Tracing is disabled by default.
+
+For one-click deployments, add these settings to the `.env` next to
+`install.sh` and run the installer to apply them:
+
+```dotenv
+CUBE_PROXY_OTEL_ENABLE=1
+CUBE_PROXY_OTEL_ENDPOINT=http://collector:4318/v1/traces
+```
+
+For Helm, add the following to your values overlay and apply it with Helm:
+
+```yaml
+cubeProxy:
+  tracing:
+    enabled: true
+    endpoint: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces
+```
+
+Use a Collector OTLP/HTTP endpoint that accepts JSON and is reachable from
+CubeProxy. The exporter supports plain HTTP. Hostname endpoints require an
+Nginx resolver. For custom deployments, set the same environment variables
+when launching CubeProxy.
+
+The optional settings are `CUBE_PROXY_OTEL_SERVICE_NAME` (default `cube-proxy`),
+`CUBE_PROXY_OTEL_SAMPLE_RATIO` (default `1`), `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`
+and `CUBE_PROXY_OTEL_TIMEOUT_MS` (both default to `2000`). In Helm these are
+`serviceName`, `sampleRatio`, `flushIntervalMs`, and `timeoutMs` under
+`cubeProxy.tracing`. The sampling ratio applies to requests with a sampled
+incoming W3C `traceparent`. CubeProxy forwards the child context to the sandbox.
+
 ### Rust envd REST tracing
 
 To enable tracing in Rust envd, set `CUBE_ENVD_OTEL_ENDPOINT` in the guest
