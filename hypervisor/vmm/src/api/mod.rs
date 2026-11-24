@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vm_migration::{MigratableError, SnapshotConfig};
 
-pub const SNAPSHOT_VERSION: &str = "1.0.3";
+pub const SNAPSHOT_VERSION: &str = "1.0.4";
 
 /// API errors are sent back from the VMM API server through the ApiResponse.
 #[derive(Debug)]
