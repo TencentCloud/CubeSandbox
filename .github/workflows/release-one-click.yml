@@ -41,6 +41,7 @@ jobs:
       kernel_bm_amd64_release_tag: ${{ steps.pins.outputs.kernel_bm_amd64_release_tag }}
       kernel_bm_arm64_release_tag: ${{ steps.pins.outputs.kernel_bm_arm64_release_tag }}
       kernel_pvm_release_tag: ${{ steps.pins.outputs.kernel_pvm_release_tag }}
+      kernel_kvm_amd64_release_tag: ${{ steps.pins.outputs.kernel_kvm_amd64_release_tag }}
       guest_image_release_tag: ${{ steps.pins.outputs.guest_image_release_tag }}
     steps:
       - name: Checkout
@@ -59,12 +60,14 @@ jobs:
           KERNEL_BM_AMD64_RELEASE_TAG: ${{ steps.pins.outputs.kernel_bm_amd64_release_tag }}
           KERNEL_BM_ARM64_RELEASE_TAG: ${{ steps.pins.outputs.kernel_bm_arm64_release_tag }}
           KERNEL_PVM_RELEASE_TAG: ${{ steps.pins.outputs.kernel_pvm_release_tag }}
+          KERNEL_KVM_AMD64_RELEASE_TAG: ${{ steps.pins.outputs.kernel_kvm_amd64_release_tag }}
           GUEST_IMAGE_RELEASE_TAG: ${{ steps.pins.outputs.guest_image_release_tag }}
         run: |
           set -euo pipefail
           echo "kernel_bm_amd64 pin: ${KERNEL_BM_AMD64_RELEASE_TAG}"
           echo "kernel_bm_arm64 pin: ${KERNEL_BM_ARM64_RELEASE_TAG}"
           echo "kernel_pvm pin: ${KERNEL_PVM_RELEASE_TAG}"
+          echo "kernel_kvm_amd64 pin: ${KERNEL_KVM_AMD64_RELEASE_TAG:-<unset>}"
           echo "guest_image pin: ${GUEST_IMAGE_RELEASE_TAG}"
 
           require_assets() {
@@ -96,6 +99,9 @@ jobs:
           require_assets "${GUEST_IMAGE_RELEASE_TAG}" \
             cube-guest-image-amd64.tar.gz \
             cube-guest-image-arm64.tar.gz
+          if [[ -n "${KERNEL_KVM_AMD64_RELEASE_TAG}" ]]; then
+            require_assets "${KERNEL_KVM_AMD64_RELEASE_TAG}" vmlinux-kvm-amd64 kernel-metadata.json
+          fi
 
           # Validate metadata fields (dedupe when pins share a Release).
           declare -A meta_checked=()
@@ -116,6 +122,9 @@ jobs:
           validate_metadata "${KERNEL_BM_AMD64_RELEASE_TAG}"
           validate_metadata "${KERNEL_BM_ARM64_RELEASE_TAG}"
           validate_metadata "${KERNEL_PVM_RELEASE_TAG}"
+          if [[ -n "${KERNEL_KVM_AMD64_RELEASE_TAG}" ]]; then
+            validate_metadata "${KERNEL_KVM_AMD64_RELEASE_TAG}"
+          fi
 
           pvm_assets="$(
             gh release view "${KERNEL_PVM_RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets \
@@ -251,8 +260,10 @@ jobs:
     env:
       VMLINUX_RELEASE_PATH: deploy/one-click/assets/kernel-artifacts/vmlinux
       PVM_VMLINUX_RELEASE_PATH: deploy/one-click/assets/kernel-artifacts/vmlinux-pvm
+      KVM_VMLINUX_RELEASE_PATH: deploy/one-click/assets/kernel-artifacts/vmlinux-kvm
       KERNEL_BM_AMD64_RELEASE_TAG: ${{ needs.resolve_pins.outputs.kernel_bm_amd64_release_tag }}
       KERNEL_PVM_RELEASE_TAG: ${{ needs.resolve_pins.outputs.kernel_pvm_release_tag }}
+      KERNEL_KVM_AMD64_RELEASE_TAG: ${{ needs.resolve_pins.outputs.kernel_kvm_amd64_release_tag }}
       GUEST_IMAGE_RELEASE_TAG: ${{ needs.resolve_pins.outputs.guest_image_release_tag }}
 
     steps:
@@ -283,6 +294,12 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --pattern "vmlinux-amd64" \
             --dir downloaded-kernel
+          if [[ -n "${KERNEL_KVM_AMD64_RELEASE_TAG}" ]]; then
+            gh release download "${KERNEL_KVM_AMD64_RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "vmlinux-kvm-amd64" \
+              --dir downloaded-kernel
+          fi
           gh release download "${KERNEL_BM_AMD64_RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --pattern "kernel-metadata.json" \
@@ -310,6 +327,15 @@ jobs:
           test -f "${PVM_VMLINUX_RELEASE_PATH}"
           file "${VMLINUX_RELEASE_PATH}"
           file "${PVM_VMLINUX_RELEASE_PATH}"
+          if [[ -n "${KERNEL_KVM_AMD64_RELEASE_TAG}" ]]; then
+            install -D -m 0644 \
+              downloaded-kernel/vmlinux-kvm-amd64 \
+              "${KVM_VMLINUX_RELEASE_PATH}"
+            test -f "${KVM_VMLINUX_RELEASE_PATH}"
+            file "${KVM_VMLINUX_RELEASE_PATH}"
+          else
+            echo "kernel_kvm_amd64 pin unset; building the one-click bundle without vmlinux-kvm"
+          fi
 
           eval "$(scripts/read-kernel-metadata.sh downloaded-kernel/bm-meta/kernel-metadata.json)"
           KERNEL_TAG="${KERNEL_BM_SOURCE_TAG}"

@@ -15,12 +15,14 @@
 //  4. release-manifest.json for remaining installed binary components / kernel.
 //
 // Kernel identity prefers bootstrap-state/vmlinux-active, then the artifact
-// vmlinux symlink, and reports only the active bm|pvm variant.
+// vmlinux symlink, and reports only the active bm|pvm|kvm variant.
 //
 // Collection never blocks register/heartbeat: missing sources degrade gracefully.
 package versioninfo
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -409,6 +411,8 @@ func kernelVariantFromVmlinuxBase(base string) string {
 	switch base {
 	case "vmlinux-pvm":
 		return "pvm"
+	case "vmlinux-kvm":
+		return "kvm"
 	case "vmlinux-bm":
 		return "bm"
 	}
@@ -437,6 +441,11 @@ func (c *Collector) kernelVersionLocked(man *releaseManifest) ComponentVersion {
 	case "pvm":
 		digest = man.Kernel.VMLinuxPVMDigest
 		source = SourceFile
+	case "kvm":
+		// release-manifest.json has no KVM digest entry; derive the identity
+		// from the kernel file the node actually boots.
+		digest = c.kernelFileDigestLocked()
+		source = SourceFile
 	case "bm":
 		source = SourceFile
 	default:
@@ -452,6 +461,17 @@ func (c *Collector) kernelVersionLocked(man *releaseManifest) ComponentVersion {
 		Source:    source,
 		Variant:   variant,
 	}
+}
+
+// kernelFileDigestLocked hashes the active kernel symlink target. It is used
+// for variants (kvm) that the release manifest does not carry a digest for.
+func (c *Collector) kernelFileDigestLocked() string {
+	data, err := os.ReadFile(filepath.Join(c.baseDir, kernelVmlinuxPath))
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func (c *Collector) kernelLinkTargetLocked() (string, bool) {

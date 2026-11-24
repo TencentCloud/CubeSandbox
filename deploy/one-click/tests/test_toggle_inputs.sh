@@ -48,6 +48,7 @@ reset_toggle_vars() {
     CUBE_LOGS_BACKEND \
     CUBE_SANDBOX_MINIO_ENABLED \
     CUBE_PVM_ENABLE \
+    CUBE_KVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
 }
@@ -68,6 +69,7 @@ run_toggle_roundtrip() {
   CUBE_LOGS_BACKEND="${MERGED_LOGS_BACKEND:-}"
   CUBE_SANDBOX_MINIO_ENABLED="${MERGED_MINIO:-}"
   CUBE_PVM_ENABLE="${MERGED_PVM:-}"
+  CUBE_KVM_ENABLE="${MERGED_KVM:-}"
   OTEL_EXPORTER_OTLP_ENDPOINT="${MERGED_OTEL:-}"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${MERGED_TRACES_OTEL:-}"
   apply_one_click_toggles 2>/dev/null
@@ -81,6 +83,7 @@ test_toggle_keys_registry() {
     CUBE_LOGS_BACKEND \
     CUBE_SANDBOX_MINIO_ENABLED \
     CUBE_PVM_ENABLE \
+    CUBE_KVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
 }
@@ -94,12 +97,14 @@ ONE_CLICK_ENABLE_S3LVOL=0
 ONE_CLICK_ENABLE_OBSERVABILITY=0
 CUBE_SANDBOX_MINIO_ENABLED=0
 CUBE_PVM_ENABLE=1
+CUBE_KVM_ENABLE=1
 EOF
   reset_toggle_vars
   MERGED_S3LVOL=1
   MERGED_OBSERVABILITY=1
   MERGED_MINIO=1
   MERGED_PVM=0
+  MERGED_KVM=0
   run_toggle_roundtrip "${dotenv}"
   [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "0" ]] \
     || fail "expected .env ONE_CLICK_ENABLE_S3LVOL=0 to disable the runtime 1"
@@ -109,6 +114,8 @@ EOF
     || fail "expected .env CUBE_SANDBOX_MINIO_ENABLED=0 to disable the runtime 1"
   [[ "${CUBE_PVM_ENABLE}" == "1" ]] \
     || fail "expected .env CUBE_PVM_ENABLE=1 to win over the runtime 0"
+  [[ "${CUBE_KVM_ENABLE}" == "1" ]] \
+    || fail "expected .env CUBE_KVM_ENABLE=1 to win over the runtime 0"
 }
 
 # `VAR=x ./install.sh`: process-environment intent survives the merge even
