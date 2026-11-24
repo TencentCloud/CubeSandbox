@@ -290,6 +290,34 @@ pub struct VmResource {
     pub preserve_memory: u64,
     #[serde(default)]
     pub snap_memory: u64,
+    #[serde(default)]
+    pub max_cpu: u32,
+    #[serde(default)]
+    pub max_memory: u64,
+    #[serde(default)]
+    pub snap_cpu: u32,
+}
+
+impl VmResource {
+    pub fn effective_snap_cpu(&self) -> u32 {
+        if self.snap_cpu > 0 {
+            self.snap_cpu
+        } else {
+            self.cpu
+        }
+    }
+
+    pub fn effective_max_cpu(&self) -> u32 {
+        self.max_cpu.max(self.effective_snap_cpu()).max(self.cpu)
+    }
+
+    pub fn effective_max_memory(&self) -> u64 {
+        self.max_memory.max(self.snap_memory).max(self.memory)
+    }
+
+    pub fn needs_resize(&self) -> bool {
+        self.cpu > self.effective_snap_cpu() || self.memory > self.snap_memory
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -551,5 +579,33 @@ mod tests {
                 .unwrap()
                 .use_passfd_io
         );
+    }
+
+    #[test]
+    fn test_vm_resource_resize_helpers() {
+        let base = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            snap_memory: 1024,
+            ..Default::default()
+        };
+        assert_eq!(base.effective_snap_cpu(), 2);
+        assert_eq!(base.effective_max_cpu(), 2);
+        assert_eq!(base.effective_max_memory(), 1024);
+        assert!(!base.needs_resize());
+
+        let resized = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            snap_cpu: 2,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert_eq!(resized.effective_snap_cpu(), 2);
+        assert_eq!(resized.effective_max_cpu(), 8);
+        assert_eq!(resized.effective_max_memory(), 4096);
+        assert!(resized.needs_resize());
     }
 }

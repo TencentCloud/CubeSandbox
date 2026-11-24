@@ -1452,53 +1452,78 @@ func setCgroup(ctx context.Context, pid uint32, group string) {
 	log.G(ctx).Debugf("set cgroup proc success, pid: %d, cgroup: %s", pid, group)
 }
 
-func updateCgroup(ctx context.Context, ci *cubeboxstore.Container) error {
-	cpuStr := ci.Config.GetResources().GetCpuLimit()
+func buildContainerLinuxResources(res *cubebox.Resource) (*specs.LinuxResources, error) {
+	if res == nil {
+		return nil, nil
+	}
+	var out specs.LinuxResources
+	hasUpdate := false
+
+	cpuStr := res.GetCpuLimit()
 	if cpuStr == "" {
-		cpuStr = ci.Config.GetResources().GetCpu()
+		cpuStr = res.GetCpu()
 	}
 	if cpuStr != "" {
 		cpuQ, err := resource.ParseQuantity(cpuStr)
 		if err != nil {
-			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
-				"cpu resource:%s", err.Error())
+			return nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "cpu resource:%s", err.Error())
 		}
-		var (
-			period = uint64(100000)
-			quota  = cpuQ.MilliValue() * 100
-		)
-		res := &specs.LinuxResources{
-			CPU: &specs.LinuxCPU{
-				Quota:  &quota,
-				Period: &period,
-			},
-		}
-		go func(ctx context.Context) {
-			namespace, err := namespaces.NamespaceRequired(ctx)
-			if err != nil {
-				log.G(ctx).Fatal(err.Error())
-				return
-			}
-			ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
-
-			ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
-			ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
-			defer cancel()
-			defer recov.HandleCrash(func(panicError interface{}) {
-				err = fmt.Errorf("update Resources panic :%v,stack:%s", panicError, string(debug.Stack()))
-				log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
-			})
-			t, err := ci.Container.Task(ctxTmp, nil)
-			if err != nil && !errdefs.IsNotFound(err) {
-				log.G(ctxTmp).Fatalf("Update Resources, load task %q:%v", ci.Container.ID(), err)
-			}
-			if err == nil {
-				if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
-					log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
-				}
-			}
-		}(ctx)
+		period := uint64(100000)
+		quota := cpuQ.MilliValue() * 100
+		out.CPU = &specs.LinuxCPU{Quota: &quota, Period: &period}
+		hasUpdate = true
 	}
+
+	memStr := res.GetMemLimit()
+	if memStr == "" {
+		memStr = res.GetMem()
+	}
+	if memStr != "" {
+		memQ, err := resource.ParseQuantity(memStr)
+		if err != nil {
+			return nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "mem resource:%s", err.Error())
+		}
+		limit := memQ.Value()
+		out.Memory = &specs.LinuxMemory{Limit: &limit}
+		hasUpdate = true
+	}
+
+	if !hasUpdate {
+		return nil, nil
+	}
+	return &out, nil
+}
+
+func updateCgroup(ctx context.Context, ci *cubeboxstore.Container) error {
+	res, err := buildContainerLinuxResources(ci.Config.GetResources())
+	if err != nil || res == nil {
+		return err
+	}
+	go func(ctx context.Context) {
+		namespace, err := namespaces.NamespaceRequired(ctx)
+		if err != nil {
+			log.G(ctx).Fatal(err.Error())
+			return
+		}
+		ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
+
+		ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
+		ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
+		defer cancel()
+		defer recov.HandleCrash(func(panicError interface{}) {
+			err = fmt.Errorf("update Resources panic :%v,stack:%s", panicError, string(debug.Stack()))
+			log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
+		})
+		t, err := ci.Container.Task(ctxTmp, nil)
+		if err != nil && !errdefs.IsNotFound(err) {
+			log.G(ctxTmp).Fatalf("Update Resources, load task %q:%v", ci.Container.ID(), err)
+		}
+		if err == nil {
+			if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
+				log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
+			}
+		}
+	}(ctx)
 	return nil
 }
 

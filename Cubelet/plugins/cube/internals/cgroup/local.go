@@ -366,6 +366,7 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
 	l.vmSpecLock.RLock()
 	vmSnapshotSpecs := l.vmSnapshotSpecs[opts.GetInstanceType()]
 	vmSnapshotSpec, resourceQuantity := l.overhead.MatchVMSnapshotSpec(ctx, *resourceQuantity, vmSnapshotSpecs, opts.GetInstanceType())
+	applyVMResizeAnnotations(&vmSnapshotSpec, realReq.GetAnnotations())
 	log.G(ctx).Infof("MatchVMSnapshotSpec result:%s", utils.InterfaceToString(vmSnapshotSpec))
 	if vmSnapshotSpec.PreservedMemory > vmSnapshotSpec.SnapPreservedMemory {
 		log.G(ctx).Errorf("MatchVMSnapshotSpec vmSnapshotSpec.PreservedMemory:%d>vmSnapshotSpec.SnapPreservedMemory:%d",

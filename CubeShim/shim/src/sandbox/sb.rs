@@ -710,6 +710,10 @@ impl SandBox {
             })
             .await?;
 
+        if snapshot && self.conf.vm_res.needs_resize() {
+            self.apply_post_restore_resize().await?;
+        }
+
         if !self.conf.app_snapshot_create {
             //watch oom
             let (sender, handle) = self.watch_oom().await?;
@@ -930,7 +934,9 @@ impl SandBox {
         let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
         vc.set_kernel(self.conf.kernel.clone())
             .set_vcpus(self.conf.vm_res.cpu)
+            .set_max_vcpus(self.conf.vm_res.effective_max_cpu())
             .set_memory(self.conf.vm_res.memory, false)
+            .set_max_memory(self.conf.vm_res.effective_max_memory())
             .add_nets(&self.conf.net)?
             .add_disks(&self.conf.disk)
             .add_virtiofs(&self.conf.virtiofs)
@@ -1141,14 +1147,20 @@ impl SandBox {
                     Self::ensure_ivshmem_file(&self.id)?;
                 }
 
+                let snap_cpu = self.conf.vm_res.effective_snap_cpu();
+                let snap_mem = self.conf.vm_res.snap_memory;
                 let ss_file = SnapshotInfo::load(
                     self.conf.snapshot_base.as_str(),
-                    self.conf.vm_res.cpu,
-                    self.conf.vm_res.snap_memory,
+                    snap_cpu,
+                    snap_mem,
                 )?;
 
-                let mut ss_req =
-                    SnapshotInfo::new(self.conf.vm_res.cpu, self.conf.vm_res.snap_memory);
+                let mut ss_req = SnapshotInfo::new_with_limits(
+                    snap_cpu,
+                    self.conf.vm_res.effective_max_cpu(),
+                    snap_mem,
+                    self.conf.vm_res.effective_max_memory(),
+                );
                 ss_req.set_image_version_for_path(self.conf.os_image_path.as_str())?;
                 ss_req.set_agent_version(self.conf.agent_path.as_str())?;
                 ss_req.set_kernel_version(self.conf.kernel.as_str())?;
@@ -1164,8 +1176,8 @@ impl SandBox {
 
                 let snapshot = Utils::get_snapshot_dir(
                     self.conf.snapshot_base.as_str(),
-                    self.conf.vm_res.cpu,
-                    self.conf.vm_res.snap_memory,
+                    snap_cpu,
+                    snap_mem,
                 );
                 infof!(self.log, "snapshot dir:{}", snapshot.clone());
                 let restore_memory_vol_url = self.conf.snapshot_memory_vol_url.clone();
@@ -2020,8 +2032,59 @@ impl SandBox {
         Ok(())
     }
 
+    async fn apply_post_restore_resize(&mut self) -> CResult<()> {
+        let snap_cpu = self.conf.vm_res.effective_snap_cpu();
+        let snap_mem = self.conf.vm_res.snap_memory;
+        let desired_vcpus = (self.conf.vm_res.cpu > snap_cpu).then_some(self.conf.vm_res.cpu as u8);
+        let desired_ram = (self.conf.vm_res.memory > snap_mem)
+            .then_some(self.conf.vm_res.memory * 1024 * 1024);
+
+        infof!(
+            self.log,
+            "post-restore resize vm: cpu {}->{}, mem {}->{} MiB",
+            snap_cpu,
+            self.conf.vm_res.cpu,
+            snap_mem,
+            self.conf.vm_res.memory
+        );
+
+        {
+            let ch = self.ch.as_ref().unwrap().lock().await;
+            ch.resize_vm(desired_vcpus, desired_ram).await?;
+        }
+
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "client is None in apply_post_restore_resize".to_string())?
+            .lock()
+            .await;
+        let mut ctx = self.ctx.clone();
+        ctx.timeout_nano = 25 * 1000 * 1000 * 1000;
+        let req = agent::OnlineCPUMemRequest {
+            wait: true,
+            nb_cpus: self.conf.vm_res.cpu.saturating_sub(snap_cpu),
+            cpu_only: desired_ram.is_none(),
+            ..Default::default()
+        };
+        client
+            .online_cpu_mem(ctx, &req)
+            .await
+            .map_err(|e| format!("online cpu/mem after resize failed:{}", e))?;
+        drop(client);
+
+        self.conf.vm_res.snap_cpu = self.conf.vm_res.cpu;
+        self.conf.vm_res.snap_memory = self.conf.vm_res.memory;
+        Ok(())
+    }
+
     async fn store_pause_snapshot_metadata(&self, spec_dir: &str) -> CResult<()> {
-        let mut snap_info = SnapshotInfo::new(self.conf.vm_res.cpu, self.conf.vm_res.snap_memory);
+        let mut snap_info = SnapshotInfo::new_with_limits(
+            self.conf.vm_res.cpu,
+            self.conf.vm_res.effective_max_cpu(),
+            self.conf.vm_res.snap_memory,
+            self.conf.vm_res.effective_max_memory(),
+        );
         snap_info.set_image_version_for_path(self.conf.os_image_path.as_str())?;
         snap_info.set_agent_version(self.conf.agent_path.as_str())?;
         snap_info.set_kernel_version(self.conf.kernel.as_str())?;

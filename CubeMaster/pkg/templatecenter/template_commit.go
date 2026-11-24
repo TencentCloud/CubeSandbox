@@ -223,6 +223,9 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 	// committed template from reporting the source template's alias.
 	delete(source.Annotations, constants.CubeAnnotationAppSnapshotTemplateAlias)
 	delete(source.Labels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+	// The committed template snapshot's boot spec is the sandbox's current spec.
+	delete(source.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(source.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	return source, nil
 }
 

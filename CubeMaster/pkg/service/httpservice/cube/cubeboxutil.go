@@ -601,6 +601,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 
+	requestedRes := requestedSandboxResources(reqInOut)
 	for i, templateCtr := range templateReq.Containers {
 		if len(reqInOut.Containers) <= i {
 
@@ -610,6 +611,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		if err := applyTemplateToContainer(reqInOut.Containers[i], templateCtr, i); err != nil {
 			return err
 		}
+	}
+	if err := applySandboxResourceOverride(templateReq, reqInOut, requestedRes); err != nil {
+		return err
 	}
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType

@@ -223,6 +223,10 @@ func constructCreateReq(r *http.Request) (*types.CreateCubeSandboxReq, error) {
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotID)
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
 	delete(req.Annotations, constants.CubeAnnotationDesiredSandboxID)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxMemoryMB)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	// Snapshot mode is a property of the snapshot record, never client input.
 	// Master's internal builders set it after this function returns.
 	req.SnapshotMode = ""

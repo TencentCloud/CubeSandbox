@@ -272,26 +272,20 @@ impl Sandbox {
         let guest_cpuset = rustjail_cgroups::fs::get_guest_cpuset()?;
 
         for (_, ctr) in self.containers.iter() {
-            let cpu = ctr
+            let container_cpust = ctr
                 .config
                 .spec
                 .as_ref()
-                .unwrap()
-                .linux
-                .as_ref()
-                .unwrap()
-                .resources
-                .as_ref()
-                .unwrap()
-                .cpu
-                .as_ref();
-            let container_cpust = if let Some(c) = cpu { &c.cpus } else { "" };
+                .and_then(|s| s.linux.as_ref())
+                .and_then(|l| l.resources.as_ref())
+                .and_then(|r| r.cpu.as_ref())
+                .map(|c| c.cpus.as_str())
+                .unwrap_or("");
 
-            info!(self.logger, "updating {}", ctr.id.as_str());
-            ctr.cgroup_manager
-                .as_ref()
-                .unwrap()
-                .update_cpuset_path(guest_cpuset.as_str(), container_cpust)?;
+            if let Some(cg) = ctr.cgroup_manager.as_ref() {
+                info!(self.logger, "updating {}", ctr.id.as_str());
+                cg.update_cpuset_path(guest_cpuset.as_str(), container_cpust)?;
+            }
         }
 
         Ok(())

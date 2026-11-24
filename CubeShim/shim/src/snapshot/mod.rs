@@ -264,7 +264,9 @@ impl Snapshot {
         vm_config
             .set_kernel(self.kernel.clone())
             .set_vcpus(self.res.cpu)
-            .set_memory(self.res.memory, true);
+            .set_max_vcpus(self.res.effective_max_cpu())
+            .set_memory(self.res.memory, true)
+            .set_max_memory(self.res.effective_max_memory());
 
         if self.tap {
             let net = Net {
@@ -396,7 +398,12 @@ impl Snapshot {
     }
 
     fn store_metadata(&self) -> CResult<()> {
-        let mut snap_info = SnapshotInfo::new(self.res.cpu, self.res.memory);
+        let mut snap_info = SnapshotInfo::new_with_limits(
+            self.res.cpu,
+            self.res.effective_max_cpu(),
+            self.res.memory,
+            self.res.effective_max_memory(),
+        );
         snap_info.image_version = Utils::get_image_version()?;
         snap_info.agent_version = Some(Utils::get_agent_version(
             crate::hypervisor::config::DEFAULT_AGENT_PATH,

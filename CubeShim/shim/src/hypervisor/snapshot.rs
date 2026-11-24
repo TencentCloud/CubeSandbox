@@ -39,6 +39,8 @@ pub struct VmRes {
     pub cpu: u32,
     pub cpu_max: u32,
     pub memory: u64,
+    #[serde(default)]
+    pub memory_max: u64,
     pub disks: Vec<Disk>,
     pub pmems: Vec<Pmem>,
 }
@@ -78,11 +80,16 @@ impl SnapshotInfo {
     }
 
     pub fn new(cpu: u32, memory: u64) -> Self {
+        Self::new_with_limits(cpu, cpu, memory, memory)
+    }
+
+    pub fn new_with_limits(cpu: u32, cpu_max: u32, memory: u64, memory_max: u64) -> Self {
         SnapshotInfo {
             vm_res: VmRes {
                 cpu,
-                cpu_max: cpu,
+                cpu_max: cpu_max.max(cpu),
                 memory,
+                memory_max: memory_max.max(memory),
                 disks: Vec::<Disk>::new(),
                 pmems: Vec::<Pmem>::new(),
             },
@@ -265,6 +272,21 @@ mod tests {
         let err = a.eq(&b).unwrap_err();
         assert!(err.contains("image version not eq"), "unexpected: {err}");
     }
+
+    #[test]
+    fn eq_memory_max_checks_when_both_nonzero() {
+        let mut a = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        let mut b = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        a.eq(&b).expect("matching limits should pass");
+
+        b.vm_res.memory_max = 8192;
+        let err = a.eq(&b).unwrap_err();
+        assert!(err.contains("mem max size not eq"), "unexpected: {err}");
+
+        // Legacy metadata with memory_max=0 remains compatible.
+        a.vm_res.memory_max = 0;
+        a.eq(&b).expect("legacy metadata without memory_max should pass");
+    }
 }
 
 impl Disk {
@@ -294,6 +316,13 @@ impl VmRes {
 
         if self.memory != o.memory {
             return Err(format!("mem size not eq: {} {}", self.memory, o.memory));
+        }
+
+        if self.memory_max > 0 && o.memory_max > 0 && self.memory_max != o.memory_max {
+            return Err(format!(
+                "mem max size not eq: {} {}",
+                self.memory_max, o.memory_max
+            ));
         }
 
         if self.disks.len() != o.disks.len() {
