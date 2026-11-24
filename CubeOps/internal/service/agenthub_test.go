@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -1271,6 +1272,17 @@ func TestWrapCMError(t *testing.T) {
 				t.Errorf("code = %q, want %q", got.Code, tt.wantCode)
 			}
 		})
+	}
+}
+
+func TestWrapCMErrorHidesTransportDetail(t *testing.T) {
+	// A transport failure must not expose the internal CubeMaster URL.
+	got := wrapCMError(fmt.Errorf("post: %w", &url.Error{Op: "Post", URL: "http://10.0.0.5:8089/api", Err: errors.New("connection refused")}))
+	if got.Status != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", got.Status)
+	}
+	if strings.Contains(got.Message, "10.0.0.5") || strings.Contains(got.Message, "8089") {
+		t.Errorf("502 message leaks the internal URL: %s", got.Message)
 	}
 }
 

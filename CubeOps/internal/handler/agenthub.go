@@ -21,13 +21,7 @@ import (
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
-// AgentHubHandler handles agenthub-related HTTP requests.
-//
-// The handler is a thin HTTP adapter: it binds request parameters, delegates
-// the business logic (CubeMaster request assembly, OpenClaw runtime apply,
-// failure compensation, DB upsert) to the service layer, and writes the
-// response. Heavy orchestration lives in service.AgentHubService /
-// service.openclaw so it can be unit-tested without spinning up gin.
+// AgentHubHandler handles agenthub HTTP requests.
 type AgentHubHandler struct {
 	store *store.Store
 	cm    CubeMasterClient
@@ -43,19 +37,15 @@ func NewAgentHubHandler(s *store.Store, cm CubeMasterClient) *AgentHubHandler {
 	}
 }
 
-// AgentHubService returns the underlying service. Used by server.go to wire
-// the SDK handler's reverse-sync (SDK template deletes must clean up AgentHub
-// registrations).
+// AgentHubService returns the underlying service.
 func (h *AgentHubHandler) AgentHubService() *service.AgentHubService { return h.svc }
 
-// writeServiceErrorNoID is the no-instance-id shorthand for handlers that
-// don't have one in scope. See writeServiceError.
+// writeServiceErrorNoID writes a service error without an instance ID.
 func writeServiceErrorNoID(c *gin.Context, err error) {
 	writeServiceError(c, err, "")
 }
 
-// writeServiceError maps a service.Error to the HTTP response; a non-empty
-// instanceID is stamped onto rt.InstanceID for ELK/Loki filtering.
+// writeServiceError writes a service error to the HTTP response.
 func writeServiceError(c *gin.Context, err error, instanceID string) {
 	ctx := c.Request.Context()
 	var svcErr *service.Error
@@ -64,7 +54,7 @@ func writeServiceError(c *gin.Context, err error, instanceID string) {
 			ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), instanceID, "", 0)
 		}
 		logging.G(ctx).Errorf("agenthub: handler failed: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, err.Error())
+		httputil.WriteError(c, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	status := svcErr.Status
@@ -81,7 +71,12 @@ func writeServiceError(c *gin.Context, err error, instanceID string) {
 	if status >= 500 {
 		logging.G(ctx).Errorf("agenthub: handler failed: %v", err)
 	}
-	httputil.WriteError(c, status, svcErr.Message)
+	msg := svcErr.Message
+	// 500 messages often wrap store errors; 502/503 carry upstream CubeMaster detail.
+	if status == http.StatusInternalServerError {
+		msg = "internal server error"
+	}
+	httputil.WriteError(c, status, msg)
 }
 
 // Register installs the agenthub routes on the given router group.
@@ -122,10 +117,6 @@ func (h *AgentHubHandler) Register(r *gin.RouterGroup) {
 }
 
 // ListInstances handles GET /agenthub/instances.
-//
-// Supports pagination via ?limit= and ?offset= query params. limit is
-// capped at store.MaxListLimit (200) to prevent OOM on large tables.
-// limit <= 0 or missing falls back to store.DefaultListLimit (50).
 func (h *AgentHubHandler) ListInstances(c *gin.Context) {
 	ctx := c.Request.Context()
 	limit, offset := parsePagination(c)
@@ -149,12 +140,7 @@ func (h *AgentHubHandler) DeleteInstance(c *gin.Context) {
 	httputil.WriteNoContent(c)
 }
 
-// compensateDeleteSandbox best-effort deletes a sandbox when Agent creation
-// fails after CubeMaster has already created it, so CPU/memory/quota aren't
-// leaked. Errors are logged only; the caller already has an error to return.
-// Stays on the handler (not delegated to the service layer) so the contract
-// tests in clone_compensate_test.go / compensate_requestid_test.go can drive
-// the DeleteSandbox request shape with a minimal fake.
+// compensateDeleteSandbox best-effort deletes a sandbox after Agent creation fails.
 func (h *AgentHubHandler) compensateDeleteSandbox(ctx context.Context, sandboxID, reason string) {
 	if _, err := h.cm.DeleteSandbox(ctx, map[string]interface{}{
 		"sandbox_id":    sandboxID,
@@ -167,9 +153,6 @@ func (h *AgentHubHandler) compensateDeleteSandbox(ctx context.Context, sandboxID
 }
 
 // ListTemplates handles GET /agenthub/templates.
-//
-// Supports pagination via ?limit= and ?offset= query params. See
-// ListInstances for the cap and default behaviour.
 func (h *AgentHubHandler) ListTemplates(c *gin.Context) {
 	ctx := c.Request.Context()
 	limit, offset := parsePagination(c)
@@ -182,13 +165,7 @@ func (h *AgentHubHandler) ListTemplates(c *gin.Context) {
 	httputil.WriteJSON(c, http.StatusOK, templates)
 }
 
-// DeleteTemplate handles DELETE /agenthub/templates/{templateID}.
-//
-// After the AgentHub template registration is soft-deleted, best-effort
-// reverse-sync any OTHER AgentHub registrations that referenced the same
-// infra template/snapshot id. This mirrors the old Rust
-// reverse_sync_agenthub_template and prevents dangling references when an
-// infra template is deleted via the AgentHub path.
+// DeleteTemplate soft-deletes a template and reverse-syncs related registrations.
 func (h *AgentHubHandler) DeleteTemplate(c *gin.Context) {
 	ctx := c.Request.Context()
 	templateID := c.Param("templateID")
@@ -197,15 +174,12 @@ func (h *AgentHubHandler) DeleteTemplate(c *gin.Context) {
 		httputil.WriteError(c, http.StatusInternalServerError, "failed to delete template: "+err.Error())
 		return
 	}
-	// Best-effort: clean up any other AgentHub registrations pointing at the
-	// same infra id. Failures are logged inside the service, never propagated.
+	// Best-effort cleanup of related registrations.
 	h.svc.ReverseSyncAgentHubTemplate(ctx, templateID)
 	httputil.WriteNoContent(c)
 }
 
-// RestartAgent handles POST /agenthub/instances/{agentID}/restart.
-// Restarts the OpenClaw process inside the sandbox via envd.
-// Returns AgentSetupResult { exitCode, stdout, stderr }.
+// RestartAgent restarts the sandbox's OpenClaw process.
 func (h *AgentHubHandler) RestartAgent(c *gin.Context) {
 	ctx := c.Request.Context()
 	agentID := c.Param("agentID")
@@ -252,9 +226,7 @@ func (h *AgentHubHandler) sandboxAction(c *gin.Context, action string) {
 	httputil.WriteJSON(c, http.StatusOK, inst)
 }
 
-// UpgradeAgent handles POST /agenthub/instances/{agentID}/upgrade.
-// Upgrades OpenClaw to the latest version (via npm/pnpm/pip) and restarts it.
-// Matches old Rust upgrade_agent_openclaw.
+// UpgradeAgent upgrades OpenClaw and restarts it.
 func (h *AgentHubHandler) UpgradeAgent(c *gin.Context) {
 	ctx := c.Request.Context()
 	agentID := c.Param("agentID")
@@ -415,9 +387,7 @@ func (h *AgentHubHandler) UpdateSettings(c *gin.Context) {
 		"llmCredentialMode": "llm_credential_mode",
 		"gatewayDomain":     "gateway_domain",
 	}
-	// Two-pass write: encrypt/validate all keys first, then persist. A 500 on
-	// the encrypt pass leaves the DB untouched; the batch persist is atomic
-	// (SetSettingsTx), so a mid-batch failure rolls back everything.
+	// Settings are validated before an atomic batch write.
 	prepared := make(map[string]string, len(body))
 	for jsonKey, value := range body {
 		if value == "" {
@@ -474,9 +444,7 @@ func (h *AgentHubHandler) DeleteSnapshot(c *gin.Context) {
 	httputil.WriteNoContent(c)
 }
 
-// GatewayHealth handles GET /agenthub/instances/{agentID}/gateway/health.
-// Probes the OpenClaw gateway via the sandbox proxy
-// get_agent_gateway_health). Returns { "ready": bool }.
+// GatewayHealth reports whether the OpenClaw gateway is ready.
 func (h *AgentHubHandler) GatewayHealth(c *gin.Context) {
 	ctx := c.Request.Context()
 	agentID := c.Param("agentID")

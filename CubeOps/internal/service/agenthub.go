@@ -101,7 +101,8 @@ func NewInternal(msg string) *Error { return &Error{Status: 500, Message: msg} }
 func wrapCMError(err error) *Error {
 	var cmErr *cubemaster.CMError
 	if !errors.As(err, &cmErr) {
-		return NewBadGateway("cubemaster: " + err.Error())
+		// Transport failures carry internal URLs; return a generic message.
+		return NewBadGateway("cubemaster unavailable")
 	}
 	switch {
 	case cmErr.IsNotFound():
@@ -1352,12 +1353,12 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 		if snap.OpenclawStateSnapshotPath == nil || *snap.OpenclawStateSnapshotPath == "" {
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
 			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "healthy snapshot has no OpenClaw state path")
-			return nil, NewInternal("cannot recover: healthy snapshot has no OpenClaw state path")
+			return nil, NewConflict("cannot recover: healthy snapshot has no OpenClaw state path")
 		}
 		if inst.OpenclawStatePath == nil || *inst.OpenclawStatePath == "" {
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
 			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "instance has no active OpenClaw state path")
-			return nil, NewInternal("cannot recover: instance has no active OpenClaw state path")
+			return nil, NewConflict("cannot recover: instance has no active OpenClaw state path")
 		}
 		if err := CopyOpenclawStateDir(*snap.OpenclawStateSnapshotPath, *inst.OpenclawStatePath); err != nil {
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")

@@ -157,7 +157,8 @@ func writeCMError(c *gin.Context, err error) {
 		return
 	}
 	logging.G(ctx).Errorf("sdk: cubemaster transport error: %v", err)
-	httputil.WriteError(c, http.StatusBadGateway, "cubemaster: "+err.Error())
+	// Transport failures carry internal URLs; return a generic message.
+	httputil.WriteError(c, http.StatusBadGateway, "cubemaster unavailable")
 }
 
 // longOpTimeout aligns with CubeMaster's snapshotOperationTimeout (15 min) for the
