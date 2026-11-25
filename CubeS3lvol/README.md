@@ -229,6 +229,41 @@ itself), and the only capability `--no-huge` drops is "DPDK resolving IOVAs for
 memory". Setting it to `0` switches to hugepages, in which case the script fails
 outright rather than silently degrading if `nr_hugepages=0`.
 
+### Chunk-object compression
+
+Chunk objects (`<lvs>/data/<uuid>` and `<lvs>/exports/<uuid>/<idx>`) can be
+stored LZ4-compressed. Manifests, checkpoints and every other key stay raw. The
+S3 client does the work, so the rest of s3lvol still sees raw chunk bytes.
+Compressed chunks are always readable; writing them is opt-in. Set these in the
+environment of `s3lvol_tgt` (for example, before running `rcow_start.sh`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `S3LVOL_COMPRESS` | `none` | how new chunk objects are written: `none` raw, `lz4` compressed |
+| `S3LVOL_COMPRESS_QAT` | `1` | offload LZ4 to Intel QAT through qatlib, with liblz4 as the fallback; `0` uses liblz4 only. QAT builds only |
+| `S3LVOL_COMPRESS_THREADS` | `4` | worker threads, started through the spawner so they avoid the reactor cores |
+
+A compressed object carries `x-amz-meta-s3lvol-codec: lz4` and
+`x-amz-meta-s3lvol-rawlen`. An object without these headers is read as raw, so
+lvstores written before compression was turned on stay readable. If a chunk
+does not compress to fewer bytes than the original, it is stored raw.
+
+Upgrade order matters: a build without this feature cannot read compressed
+chunks. Upgrade every node that can read an lvstore or its exports first, and
+switch writers to `lz4` only after that.
+
+QAT is built in by default (`S3LVOL_QAT=1`) when the qatlib headers are
+installed (`qatlib-devel` / `libqat-dev`); without them the build warns and
+uses liblz4 alone. qatlib itself is loaded with `dlopen()` the first time an LZ4
+object is written or read, so the binary does not link against it and runs on
+hosts without QAT. If the library is missing, no QAT device or VF is usable, or
+the process lacks access (vfio permissions, `RLIMIT_MEMLOCK`), s3lvol logs
+`s3c: QAT not available: ...` once and keeps using liblz4. A request QAT fails
+falls back to liblz4, and an instance whose request does not complete within 5 s
+is retired. QAT and liblz4 write the same LZ4 format, so objects written on a
+QAT host are readable on any host with this feature. liblz4 (`lz4-devel` /
+`liblz4-dev`) is needed either way; its archive is linked when present.
+
 ## Operations
 
 All of this project's RPCs go through `scripts/s3lvol_rpc.py` (raw JSON-RPC);

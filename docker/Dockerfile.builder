@@ -12,6 +12,7 @@ ARG APT_MIRROR_BASE=
 ARG GO_VERSION=1.25.7
 ARG PROTOC_VERSION=28.3
 ARG LIBSECCOMP_VERSION=2.5.5
+ARG QATLIB_VERSION=26.02.0
 ARG RUST_TOOLCHAIN_DEFAULT=1.89
 ARG RUST_TOOLCHAIN_HYPERVISOR=1.77.2
 ARG RUST_TOOLCHAIN_E2BAPI=1.85
@@ -109,6 +110,7 @@ RUN . /etc/buildenv \
         libiscsi-dev \
         libjson-c-dev \
         libkeyutils-dev \
+        liblz4-dev \
         libncurses5-dev \
         libncursesw5-dev \
         libnuma-dev \
@@ -249,6 +251,20 @@ RUN . /etc/buildenv \
     && make -j"$(nproc)" \
     && make install \
     && rm -rf "${tmp_dir}"
+
+# qatlib headers only: CubeS3lvol compiles its QAT LZ4 path against them and
+# dlopen()s qatlib at run time, so nothing from qatlib is linked.
+RUN . /etc/buildenv \
+    && if [ "${TARGET_UNAME_ARCH}" = x86_64 ]; then \
+        tmp_dir="$(mktemp -d)" \
+        && wget -q "https://github.com/intel/qatlib/archive/refs/tags/${QATLIB_VERSION}.tar.gz" -O "${tmp_dir}/qatlib.tgz" \
+        && tar -xzf "${tmp_dir}/qatlib.tgz" -C "${tmp_dir}" --strip-components=1 \
+        && mkdir -p /usr/include/qat \
+        && cp "${tmp_dir}"/quickassist/include/*.h "${tmp_dir}"/quickassist/include/dc/*.h \
+            "${tmp_dir}"/quickassist/lookaside/access_layer/include/icp_sal*.h \
+            "${tmp_dir}"/quickassist/utilities/libusdm_drv/qae_mem.h /usr/include/qat/ \
+        && rm -rf "${tmp_dir}"; \
+    fi
 
 RUN . /etc/buildenv \
     && openssl_dir=/usr/include/${TARGET_UNAME_ARCH}-linux-gnu/openssl \

@@ -236,6 +236,17 @@ verify_binary()
 		return 1
 	fi
 
+	bad="$(readelf -d "${TGT_BIN}" 2>/dev/null \
+		| grep -E 'NEEDED.*(liblz4|libqat|libusdm)' || true)"
+	if [ -n "${bad}" ]; then
+		err "the target depends on shared compression libraries:"
+		printf '%s\n' "${bad}" | sed 's/^/    /' >&2
+		err "hosts without them could not start it, compression on or off."
+		err "liblz4 must come from liblz4.a, and qatlib is dlopen()ed"
+		err "(S3LVOL_COMPRESS_LIBS in mk/s3lvol.common.mk)."
+		return 1
+	fi
+
 	n="$(readelf -d "${TGT_BIN}" 2>/dev/null | grep -cE 'RPATH|RUNPATH' || true)"
 	if [ "${n}" -ne 0 ]; then
 		err "the target carries an RPATH/RUNPATH:"
