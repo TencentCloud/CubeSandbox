@@ -101,6 +101,17 @@ cubemastercli tpl create-from-image \
 
 `POST /sandboxes` 接受的沙箱级 `lifecycle` 对象通过 `onTimeout` 和 `autoResume` 控制空闲时的行为，与 `POST /templates` 接受的模板容器生命周期钩子是不同的配置。
 
+`--cgroup-mode legacy` 让模板（以及之后从它创建的每个沙箱）使用 cgroup v1 层级，替代默认的 cgroup v2 统一层级。基于安卓的镜像（如 redroid）需要 cgroup v1。该参数只接受 `legacy`，传其他值会立即报错，而不是默默烘出一个用错层级的模板。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     <安卓镜像> \
+  --writable-layer-size 1G \
+  --cgroup-mode legacy
+```
+
+`POST /templates` 的字段名是 `cgroupMode`，Python SDK 为 `Template.build(cgroup_mode="legacy")`。: expose cgroup_mode through CubeAPI, Python SDK and docs)
+
 ## 第三步 — 监控进度
 
 有两种方式跟踪构建任务。
