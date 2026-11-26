@@ -81,8 +81,23 @@ func (v *vmExistDeleteCubeboxChecker) PreDelete(ctx context.Context, opt *cdp.De
 	if cb.GetStatus() != nil {
 		pid := cb.GetStatus().Get().Pid
 		if pid != 0 {
-			if utils.ProcessExists(ctx, int(pid)) {
-				return fmt.Errorf("cubebox %s process still exists, do not delete it", cb.ID)
+			// A bare kill(pid, 0) reports an unreaped zombie as exist and
+			// cannot rule out a recycled number, so a delete allowed on that
+			// answer could free the tap/IPs/volumes of a still-owned shim.
+			// When the endpoint pins this pid to one incarnation via
+			// PidStartTime, the /proc-backed identity is the authoritative
+			// answer: zombie reads as gone, unknown /proc read reads as still
+			// held, and a recycled number never matches. Refuse unless it is
+			// proven gone. Records written before PidStartTime existed fall
+			// back to the bare probe.
+			stillHeld := false
+			if cb.Endpoint.Pid == pid && cb.Endpoint.PidStartTime != 0 {
+				stillHeld = utils.ProcessIdentity{Pid: int(pid), StartTime: cb.Endpoint.PidStartTime}.Status() != utils.LivenessGone
+			} else {
+				stillHeld = utils.ProcessExists(ctx, int(pid))
+			}
+			if stillHeld {
+				return fmt.Errorf("cubebox %s process %d still exists, do not delete it", cb.ID, pid)
 			}
 		}
 	}

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +28,95 @@ func TestProcessExists(t *testing.T) {
 
 	flag = ProcessExists(ctx, 1000000000)
 	assert.False(t, flag)
+}
+
+// TestProcessExistsDoesNotBlock guards the fix for the previous busy-wait: a
+// live process must be reported "exists" without polling for a full second.
+func TestProcessExistsDoesNotBlock(t *testing.T) {
+	start := time.Now()
+	flag := ProcessExists(context.Background(), os.Getpid())
+	elapsed := time.Since(start)
+
+	assert.True(t, flag)
+	assert.Less(t, elapsed, 200*time.Millisecond,
+		"ProcessExists must not busy-wait on a live process")
+}
+
+func TestProcessExistsRejectsNonPositivePid(t *testing.T) {
+	start := time.Now()
+	assert.False(t, ProcessExists(context.Background(), 0))
+	assert.False(t, ProcessExists(context.Background(), -1))
+	assert.Less(t, time.Since(start), 50*time.Millisecond)
+}
+
+// TestProcessExistsViaKillSeam drives the syscall edge deterministically.
+// EPERM in particular is otherwise not reproducible when the test runner owns
+// every pid it probes (e.g. running as root in CI).
+func TestProcessExistsViaKillSeam(t *testing.T) {
+	orig := processKill
+	t.Cleanup(func() { processKill = orig })
+
+	for _, tc := range []struct {
+		name string
+		ret  error
+		want bool
+	}{
+		{name: "owned by someone", ret: nil, want: true},
+		{name: "eperm still held", ret: syscall.EPERM, want: true},
+		{name: "esrch means free", ret: syscall.ESRCH, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processKill = func(int, syscall.Signal) error { return tc.ret }
+			assert.Equal(t, tc.want, ProcessExists(context.Background(), 12345))
+		})
+	}
+}
+
+// TestProcessExistsCountsUnreapedZombieAsHeld pins the reason release
+// decisions go through ProcessIdentity.Status() instead: kill(pid, 0) on a
+// zombie succeeds, so the bare probe reads the number as still held, while
+// the /proc-backed identity reads the same process as gone.
+func TestProcessExistsCountsUnreapedZombieAsHeld(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait() // reap only at the end of the test
+	})
+	pid := cmd.Process.Pid
+
+	id, err := ReadProcessIdentity(pid)
+	require.NoError(t, err)
+
+	require.NoError(t, cmd.Process.Kill())
+	// Deliberately no Wait() yet: the child is now a zombie. Give the kernel a
+	// moment to settle the state field.
+	require.Eventually(t, func() bool { return id.Status() == LivenessGone },
+		2*time.Second, 5*time.Millisecond, "identity of a zombie must read as gone")
+
+	assert.True(t, ProcessExists(context.Background(), pid),
+		"kill(0) succeeds on a zombie, so the pid number is still held")
+}
+
+// TestProcessExistsIgnoresCancelledContext documents the intended probe: the
+// function is a pure synchronous probe; context parameters exist only for
+// signature compatibility with its call sites and must never suppress the
+// probe. (Historically a cancelled ctx short-circuited to a wrong "held".)
+func TestProcessExistsIgnoresCancelledContext(t *testing.T) {
+	orig := processKill
+	t.Cleanup(func() { processKill = orig })
+
+	var probed int32
+	processKill = func(int, syscall.Signal) error {
+		atomic.AddInt32(&probed, 1)
+		return syscall.ESRCH
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.False(t, ProcessExists(ctx, 12345))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&probed),
+		"the pid must be probed even on a cancelled context")
 }
 
 func TestReadProcessIdentity(t *testing.T) {

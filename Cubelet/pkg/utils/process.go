@@ -7,6 +7,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 )
 
 // procRootDefault is where the kernel exposes the process table on a normal
@@ -207,25 +206,25 @@ func readProcStatAt(procRoot string, pid int) (procStat, error) {
 	return procStat{state: fields[0][0], startTime: startTime}, nil
 }
 
-func ProcessExists(ctx context.Context, pid int) bool {
+// processKill is one indirection over kill(2) so tests can drive the syscall
+// edge deterministically (EPERM is not reproducible when the runner owns the
+// pid it probes).
+var processKill = syscall.Kill
+
+// ProcessExists reports whether the pid number is currently held.
+//
+// It answers "is this pid number occupied", not "is the referenced process
+// alive": kill(pid, 0) succeeds for anything that owns the number, including
+// an unreaped zombie whose parent has not wait()ed it and a recycled number
+// re-assigned to a stranger. nil = held, ESRCH = free, EPERM = held but we
+// may not signal the owner. A pid number alone is never a liveness answer —
+// callers making a resource-release decision must use
+// ProcessIdentity.Status(), which reads a zombie as gone and an unknown
+// /proc read as still held.
+func ProcessExists(_ context.Context, pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	ctxTmp, cancel := context.WithTimeout(ctx, 1*time.Second)
-	defer cancel()
-	for {
-		select {
-		case <-ctxTmp.Done():
-			log.G(ctx).Warnf("process[%d] check timeout,still exist,%v", pid, ctxTmp.Err())
-			return true
-		default:
-
-			if err := syscall.Kill(pid, syscall.Signal(0)); err != nil {
-				log.G(ctx).Debugf("process[%d] not exist,%v", pid, err)
-				return false
-			}
-
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
+	err := processKill(pid, syscall.Signal(0))
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
