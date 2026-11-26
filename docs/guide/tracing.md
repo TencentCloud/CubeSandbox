@@ -67,11 +67,13 @@ CubeShim pulls spans over the existing guest ttrpc connection and exports them o
 
 Use a template with the updated Cube Agent. CubeShim stops polling if the guest agent does not support the pull RPC. Guest collection is best effort, so queued spans may be lost when a sandbox exits before the next poll.
 
-### Lifecycle Manager timeout cleanup
+### Lifecycle Manager automatic actions
 
-To trace idle-timeout deletion, set an OTLP/gRPC endpoint on the Lifecycle Manager process. For Helm, add `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) under `lifecycleManager.env`.
+To trace automatic pause, resume, and timeout deletion, set an OTLP/gRPC endpoint on the Lifecycle Manager process. For Helm, add `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) under `lifecycleManager.env`.
 
 The `clm.sweep.kill` span records the sandbox ID, idle duration, and configured timeout. Its `clm.cubemaster.kill` child records CubeMaster's business return code and sends the trace context with `DELETE /cube/sandbox`. A complete trace into CubeMaster and Cubelet also requires deletion tracing on those components.
+
+Automatic pause starts a `clm.sweep.pause` trace with the sandbox ID, idle duration, and timeout. When a data-plane request wakes a paused sandbox, CubeProxy forwards the W3C trace context to Lifecycle Manager. The `clm.sandbox.resume` span covers the resume request, and `clm.sandbox.resume.ownership` records the ownership result. Both actions use `clm.cubemaster.update` for the downstream request, with `cube.action` distinguishing `pause` and `resume`.
 
 ### Rust envd REST tracing
 
