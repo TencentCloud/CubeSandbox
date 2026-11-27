@@ -572,10 +572,7 @@ func configureSandboxSpecHooks() {
 			// Keep the original launch source for later fallback.
 			return nil
 		}
-		storedReq, err := cloneCreateRequest(req)
-		if err != nil {
-			return err
-		}
+		storedReq := req.DeepCopy()
 		delete(storedReq.Annotations, sandbox.AnnotationPluginVolumeSources)
 		return sandboxspec.Put(ctx, sandboxID, storedReq, sandboxspec.PutOptions{
 			HostID: hostID,
@@ -616,10 +613,7 @@ func NormalizeRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.Cre
 	if req == nil {
 		return nil, "", errors.New("request is nil")
 	}
-	cloned, err := cloneCreateRequest(req)
-	if err != nil {
-		return nil, "", err
-	}
+	cloned := req.DeepCopy()
 	if cloned.Annotations == nil {
 		cloned.Annotations = make(map[string]string)
 	}
@@ -747,9 +741,7 @@ func CreateTemplate(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq)
 			return err
 		}
 		definitionCreated = true
-		if cacheErr := setTemplateRequestCache(templateID, storedReq); cacheErr != nil {
-			log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, cacheErr)
-		}
+		setTemplateRequestCache(templateID, storedReq)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -1093,13 +1085,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		telemetry.Str(telemetry.AttrJobID, opts.JobID),
 		telemetry.Str(telemetry.AttrTemplateID, templateID),
 	)
-	nodeReq, err := cloneCreateRequest(req)
-	if err != nil {
-		rpcSpan.End(err)
-		replica.Phase = ReplicaPhaseFailed
-		replica.ErrorMessage = err.Error()
-		return replica, ""
-	}
+	nodeReq := req.DeepCopy()
 	backend := storageBackendFromCreate(nodeReq)
 	if constants.IsSharedRemoteBackend(backend) &&
 		strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
@@ -1287,9 +1273,7 @@ func ensureTemplateDefinitionWithOptions(ctx context.Context, templateID string,
 	if err := createDefinitionWithOptions(ctx, templateID, storedReq, instanceType, version, opts); err != nil {
 		return false, err
 	}
-	if cacheErr := setTemplateRequestCache(templateID, storedReq); cacheErr != nil {
-		log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, cacheErr)
-	}
+	setTemplateRequestCache(templateID, storedReq)
 	// A new definition changes the aggregate list and the per-template info.
 	invalidateTemplateCaches(templateID)
 	return true, nil
@@ -2199,12 +2183,9 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 	cacheStart := time.Now()
 	_, cacheSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateCache,
 		telemetry.Str(telemetry.AttrTemplateID, templateID))
-	cached, cacheHit, cacheErr := getCachedTemplateRequest(templateID)
+	cached, cacheHit := getCachedTemplateRequest(templateID)
 	cacheSpan.SetAttrs(telemetry.Bool(telemetry.AttrCacheHit, cacheHit))
 	cacheSpan.End(nil)
-	if cacheErr != nil {
-		return nil, cacheErr
-	}
 	if cacheHit {
 		reportTemplateCacheMetric(ctx, constants.ActionTemplateCacheHit, time.Since(cacheStart))
 		ensureRuntimeTemplateRequest(cached)
@@ -2240,9 +2221,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 				if err = applyStoredCreateBackend(req, rec.Backend); err != nil {
 					return err
 				}
-				if err = setTemplateRequestCache(templateID, req); err != nil {
-					log.G(ctx).Warnf("set snapshot request cache fail, snapshot=%s err=%v", templateID, err)
-				}
+				setTemplateRequestCache(templateID, req)
 				return nil
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
@@ -2275,9 +2254,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			if err = applyStoredCreateBackend(req, def.StorageBackend); err != nil {
 				return err
 			}
-			if err = setTemplateRequestCache(templateID, req); err != nil {
-				log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, err)
-			}
+			setTemplateRequestCache(templateID, req)
 			return nil
 		})
 		if err != nil {
@@ -2292,10 +2269,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 	if !ok || req == nil {
 		return nil, errors.New("invalid template request cache entry")
 	}
-	cloned, err := cloneCreateRequest(req)
-	if err != nil {
-		return nil, err
-	}
+	cloned := req.DeepCopy()
 	ensureRuntimeTemplateRequest(cloned)
 	return cloned, nil
 }
@@ -2747,18 +2721,6 @@ func warmReadyTemplateLocality(ctx context.Context) error {
 		registerReadyTemplateReplicas(templateID, readyReplicas)
 	}
 	return nil
-}
-
-func cloneCreateRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.CreateCubeSandboxReq, error) {
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	out := &sandboxtypes.CreateCubeSandboxReq{}
-	if err = json.Unmarshal(payload, out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func calculateRequestSpec(req *sandboxtypes.CreateCubeSandboxReq) string {

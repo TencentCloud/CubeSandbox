@@ -586,9 +586,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	setTemplateLocalityCache(snapshotID, []ReplicaStatus{replica})
 	registerTemplateReplicaForSnapshot(snapshotID, nodeID, 1)
 	templateDefinitionCache.Delete(snapshotID)
-	if cacheErr := setTemplateRequestCache(snapshotID, storedReq); cacheErr != nil {
-		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
-	}
+	setTemplateRequestCache(snapshotID, storedReq)
 	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
 		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend)
 	}
@@ -1362,11 +1360,8 @@ func failSnapshotRollbackJob(ctx context.Context, jobID, phase string, resultPay
 }
 
 func buildSnapshotRequests(req *sandboxtypes.CreateCubeSandboxReq, snapshotID, snapshotName string) (*sandboxtypes.CreateCubeSandboxReq, *sandboxtypes.CreateCubeSandboxReq, error) {
-	createReq, err := cloneCreateRequest(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	if createReq.Request == nil || strings.TrimSpace(createReq.RequestID) == "" {
+	createReq := req.DeepCopy()
+	if createReq == nil || createReq.Request == nil || strings.TrimSpace(createReq.RequestID) == "" {
 		return nil, nil, errors.New("requestID is required")
 	}
 	if createReq.Annotations == nil {
