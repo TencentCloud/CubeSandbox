@@ -3462,6 +3462,7 @@ class TestTemplateAPI:
                 enable_ivshmem=True,
                 backend="s3",
                 user="1000:1000",
+                cgroup_mode="legacy",
                 config=config,
             )
 
@@ -3482,6 +3483,7 @@ class TestTemplateAPI:
                 "enableIvshmem": True,
                 "backend": "s3",
                 "user": "1000:1000",
+                "cgroupMode": "legacy",
             },
             headers={"Content-Type": "application/json"},
             timeout=config.request_timeout,
@@ -3497,6 +3499,7 @@ class TestTemplateAPI:
             Template.build(image="python:3.11-slim", config=make_config())
         assert "backend" not in post.call_args.kwargs["json"]
         assert "user" not in post.call_args.kwargs["json"]
+        assert "cgroupMode" not in post.call_args.kwargs["json"]
 
     def test_build_warns_when_backend_is_s3(self):
         body = {
