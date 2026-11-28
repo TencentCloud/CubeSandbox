@@ -576,6 +576,25 @@ describe("Sandbox instance operations", () => {
     sb.close();
   });
 
+  it("getExposedPortEndpoint resolves null while the endpoint is unavailable", async () => {
+    const sb = await createSandbox();
+    for (const reason of ["paused", "unavailable"]) {
+      setHandler(() => ({
+        status: 200,
+        json: {
+          sandboxID: SANDBOX_ID,
+          containerPort: 8080,
+          available: false,
+          reason,
+          mode: "",
+          endpoint: "",
+        },
+      }));
+      expect(await sb.getExposedPortEndpoint(8080)).toBeNull();
+    }
+    sb.close();
+  });
+
   it("kills via DELETE /sandboxes/:id", async () => {
     const sb = await createSandbox();
     setHandler((req) => {

@@ -77,6 +77,17 @@ func TestResolveExposedPortEndpoint(t *testing.T) {
 			return
 		}
 		assert.Contains(t, err.Error(), "sandbox ip is empty")
+		assert.ErrorIs(t, err, ErrExposedPortUnavailable)
+	})
+
+	t.Run("route without dial fields is unavailable", func(t *testing.T) {
+		// A paused or displaced sandbox keeps only identity fields.
+		proxyMap := &proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", AllowPublicTraffic: false}
+
+		for _, caller := range []string{"", "10.0.0.1", "10.0.0.2"} {
+			_, err := ResolveExposedPortEndpoint(caller, proxyMap, 8080)
+			assert.ErrorIs(t, err, ErrExposedPortUnavailable, "caller=%q", caller)
+		}
 	})
 
 	t.Run("missing host port mapping fails", func(t *testing.T) {
@@ -90,5 +101,6 @@ func TestResolveExposedPortEndpoint(t *testing.T) {
 			return
 		}
 		assert.Contains(t, err.Error(), "host port mapping")
+		assert.NotErrorIs(t, err, ErrExposedPortUnavailable, "an unexposed port is not an unavailable one")
 	})
 }

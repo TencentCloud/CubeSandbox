@@ -89,6 +89,20 @@ func CubeProxyHeartbeat() string {
 	return join(Prefix, Version, ScopeShared, "cube_proxy", "heartbeat")
 }
 
+// SandboxRouteOwnerHostPort records which sandbox currently owns the data-plane
+// address nodeIP:hostPort. Value: "{sandboxID}|{containerPort}".
+// Format: cube:v1:master:sandbox:route-owner:hostport:{nodeIP}:{hostPort}
+func SandboxRouteOwnerHostPort(nodeIP, hostPort string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "hostport", nodeIP, hostPort)
+}
+
+// SandboxRouteOwnerVMIP records which sandbox currently owns sandboxIP on the
+// node nodeIP. Value: "{sandboxID}".
+// Format: cube:v1:master:sandbox:route-owner:vmip:{nodeIP}:{sandboxIP}
+func SandboxRouteOwnerVMIP(nodeIP, sandboxIP string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "vmip", nodeIP, sandboxIP)
+}
+
 // LockSandbox is the Master op lock for pause / resume / delete on one sandbox.
 // Format: cube:v1:master:lock:sandbox:{sandboxID}
 func LockSandbox(sandboxID string) string {

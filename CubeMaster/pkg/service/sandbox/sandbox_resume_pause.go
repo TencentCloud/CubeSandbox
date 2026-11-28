@@ -174,6 +174,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
 		return rsp
 	}
+	releasePausedSandboxRoute(ctx, req.SandboxID, hostIP)
 	if pauseNeedsRemoteStatusWatch(req.Backend) {
 		remotestatus.WatchPause(ctx, snapID, nodeID, hostIP, req.Backend)
 	}

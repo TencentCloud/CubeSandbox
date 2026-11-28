@@ -1,0 +1,297 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package localcache
+
+import (
+	"context"
+	"testing"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+)
+
+const testNodeIP = "10.0.0.1"
+
+func setupRouteOwnerTest(t *testing.T) *miniredis.Miniredis {
+	t.Helper()
+	mr := ensureTestMiniredis(t)
+	t.Cleanup(ResetNodeCacheForTest())
+	return mr
+}
+
+func restrictedRoute(sandboxID, sandboxIP string, ports map[string]string) *proxytypes.SandboxProxyMap {
+	return &proxytypes.SandboxProxyMap{
+		HostIP:               testNodeIP,
+		SandboxID:            sandboxID,
+		SandboxIP:            sandboxIP,
+		CreatedAt:            "100",
+		AllowPublicTraffic:   false,
+		TrafficAccessToken:   "token-" + sandboxID,
+		MaskRequestHost:      "localhost:8000",
+		ContainerToHostPorts: ports,
+	}
+}
+
+func mustClaim(t *testing.T, p *proxytypes.SandboxProxyMap) []RouteEviction {
+	t.Helper()
+	evictions, err := ClaimSandboxProxyMap(context.Background(), p)
+	if err != nil {
+		t.Fatalf("ClaimSandboxProxyMap(%s): %v", p.SandboxID, err)
+	}
+	return evictions
+}
+
+func routeFields(t *testing.T, mr *miniredis.Miniredis, key string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	if !mr.Exists(key) {
+		return out
+	}
+	fields, err := mr.HKeys(key)
+	if err != nil {
+		t.Fatalf("HKeys %s: %v", key, err)
+	}
+	for _, f := range fields {
+		out[f] = mr.HGet(key, f)
+	}
+	return out
+}
+
+func assertDialFieldsStripped(t *testing.T, mr *miniredis.Miniredis, sandboxID string) {
+	t.Helper()
+	fields := routeFields(t, mr, rediskey.SandboxProxy(sandboxID))
+	for f := range fields {
+		if f == routeFieldSandboxIP || containerPortFieldRE.MatchString(f) {
+			t.Fatalf("dial field %q of %s survived eviction: %#v", f, sandboxID, fields)
+		}
+	}
+	for _, f := range []string{"HostIP", "AllowPublicTraffic", "TrafficAccessToken", "MaskRequestHost", "CreatedAt"} {
+		if _, ok := fields[f]; !ok {
+			t.Fatalf("identity field %q of %s was removed: %#v", f, sandboxID, fields)
+		}
+	}
+	if fields["AllowPublicTraffic"] != "false" || fields["TrafficAccessToken"] != "token-"+sandboxID {
+		t.Fatalf("access fields of %s changed: %#v", sandboxID, fields)
+	}
+}
+
+func TestClaimSandboxProxyMapEvictsHostPortOwner(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
+
+	evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.9", map[string]string{"9000": "20000"}))
+
+	if len(evictions) != 1 || evictions[0].SandboxID != "sb-a" || evictions[0].Claimant != "sb-b" ||
+		evictions[0].Kind != routeOwnerKindHostPort || evictions[0].Address != "20000" || evictions[0].NodeIP != testNodeIP {
+		t.Fatalf("evictions = %#v", evictions)
+	}
+	assertDialFieldsStripped(t, mr, "sb-a")
+	if got := mr.HGet(rediskey.SandboxProxy("sb-b"), "9000"); got != "20000" {
+		t.Fatalf("sb-b route port 9000 = %q, want 20000", got)
+	}
+	if got, _ := mr.Get(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")); got != "sb-b|9000" {
+		t.Fatalf("owner index = %q, want sb-b|9000", got)
+	}
+	// The evicted route still resolves for Resume / Delete.
+	got, ok := GetSandboxProxyMap(context.Background(), "sb-a")
+	if !ok || got.HostIP != testNodeIP || got.AllowPublicTraffic || got.SandboxIP != "" || len(got.ContainerToHostPorts) != 0 {
+		t.Fatalf("evicted route view = %#v ok=%v", got, ok)
+	}
+}
+
+func TestClaimSandboxProxyMapEvictsVMIPOwner(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+
+	evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.5", map[string]string{"8080": "20010"}))
+
+	if len(evictions) != 1 || evictions[0].SandboxID != "sb-a" || evictions[0].Kind != routeOwnerKindVMIP {
+		t.Fatalf("evictions = %#v", evictions)
+	}
+	assertDialFieldsStripped(t, mr, "sb-a")
+}
+
+func TestClaimSandboxProxyMapWithoutPortsEvictsVMIPOwner(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
+
+	// sb-b exposes no port, so its route carries only SandboxIP. Reusing
+	// sb-a's sandbox IP must still evict sb-a: same-node CubeProxy dials
+	// SandboxIP:containerPort for any port and would otherwise reach sb-b.
+	evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.5", nil))
+
+	if len(evictions) != 1 || evictions[0].SandboxID != "sb-a" || evictions[0].Claimant != "sb-b" ||
+		evictions[0].Kind != routeOwnerKindVMIP || evictions[0].Address != "192.168.0.5" {
+		t.Fatalf("evictions = %#v", evictions)
+	}
+	assertDialFieldsStripped(t, mr, "sb-a")
+	if got, _ := mr.Get(rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5")); got != "sb-b" {
+		t.Fatalf("vmip owner index = %q, want sb-b", got)
+	}
+	// sb-b claimed no host port, so sb-a's host-port indexes are untouched;
+	// the next sandbox taking one of them finds sb-a already stripped.
+	if got, _ := mr.Get(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")); got != "sb-a|8080" {
+		t.Fatalf("hostport owner index = %q, want sb-a|8080", got)
+	}
+	if evictions := mustClaim(t, restrictedRoute("sb-c", "192.168.0.9", map[string]string{"9000": "20000"})); len(evictions) != 0 {
+		t.Fatalf("claim of a stripped route's port evicted %#v", evictions)
+	}
+}
+
+func TestClaimSandboxProxyMapIgnoresOtherNodes(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+
+	other := restrictedRoute("sb-b", "192.168.0.5", map[string]string{"8080": "20000"})
+	other.HostIP = "10.0.0.2"
+	if evictions := mustClaim(t, other); len(evictions) != 0 {
+		t.Fatalf("claim on another node evicted %#v", evictions)
+	}
+	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "8080"); got != "20000" {
+		t.Fatalf("sb-a lost its route on another node's claim: 8080=%q", got)
+	}
+}
+
+func TestClaimSandboxProxyMapSkipsStaleOwnerIndex(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+	// sb-a has since moved to another port, but its old index entry remains.
+	mr.HSet(rediskey.SandboxProxy("sb-a"), "8080", "20005")
+
+	if evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.9", map[string]string{"9000": "20000"})); len(evictions) != 0 {
+		t.Fatalf("stale index evicted %#v", evictions)
+	}
+	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "8080"); got != "20005" {
+		t.Fatalf("sb-a route changed by a stale claim: 8080=%q", got)
+	}
+	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "SandboxIP"); got != "192.168.0.5" {
+		t.Fatalf("sb-a SandboxIP changed by a stale claim: %q", got)
+	}
+}
+
+func TestClaimSandboxProxyMapReleasesOwnPreviousAddresses(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+
+	// Resume rewrites the route with a fresh port and sandbox IP.
+	if evictions := mustClaim(t, restrictedRoute("sb-a", "192.168.0.6", map[string]string{"8080": "20010"})); len(evictions) != 0 {
+		t.Fatalf("self rewrite evicted %#v", evictions)
+	}
+	for _, key := range []string{
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
+		rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+	} {
+		if mr.Exists(key) {
+			t.Fatalf("previous owner index %s was not released", key)
+		}
+	}
+	if got, _ := mr.Get(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20010")); got != "sb-a|8080" {
+		t.Fatalf("new owner index = %q", got)
+	}
+	if got, _ := mr.Get(rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.6")); got != "sb-a" {
+		t.Fatalf("new vmip owner index = %q", got)
+	}
+}
+
+func TestStripRouteDialFieldsScriptRequiresUnchangedRoute(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	key := rediskey.SandboxProxy("sb-a")
+	mr.HSet(key, "HostIP", testNodeIP, "SandboxIP", "192.168.0.5", "8080", "20005")
+
+	// The caller verified 8080=20000, but the sandbox has since moved.
+	if n, err := stripRouteDialFields(key, testNodeIP, "8080", "20000"); err != nil || n != 0 {
+		t.Fatalf("strip with stale value: n=%d err=%v", n, err)
+	}
+	// Or moved to another node.
+	if n, err := stripRouteDialFields(key, "10.0.0.2", "8080", "20005"); err != nil || n != 0 {
+		t.Fatalf("strip with stale host: n=%d err=%v", n, err)
+	}
+	if got := mr.HGet(key, "8080"); got != "20005" {
+		t.Fatalf("route changed by a refused strip: 8080=%q", got)
+	}
+	if n, err := stripRouteDialFields(key, testNodeIP, "8080", "20005"); err != nil || n != 2 {
+		t.Fatalf("strip with current values: n=%d err=%v", n, err)
+	}
+}
+
+func TestDeleteSandboxProxyMapReleasesOnlyOwnClaims(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
+	// Another sandbox already took over 20001 without going through a claim
+	// (e.g. written by an older CubeMaster replica).
+	takeover := rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001")
+	mr.Set(takeover, "sb-b|9000")
+
+	if err := DeleteSandboxProxyMap(context.Background(), "sb-a"); err != nil {
+		t.Fatalf("DeleteSandboxProxyMap: %v", err)
+	}
+	if mr.Exists(rediskey.SandboxProxy("sb-a")) {
+		t.Fatal("route was not deleted")
+	}
+	for _, key := range []string{
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
+		rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+	} {
+		if mr.Exists(key) {
+			t.Fatalf("owner index %s was not released", key)
+		}
+	}
+	if got, _ := mr.Get(takeover); got != "sb-b|9000" {
+		t.Fatalf("delete released another sandbox's claim: %q", got)
+	}
+}
+
+func TestBuildRouteClaimsSkipsIncompleteRoutes(t *testing.T) {
+	if claims := buildRouteClaims("sb-a", "", "192.168.0.5", map[string]string{"8080": "20000"}); claims != nil {
+		t.Fatalf("claims without node IP = %#v", claims)
+	}
+	claims := buildRouteClaims("sb-a", testNodeIP, "", map[string]string{"8080": "", "MaskRequestHost": "x", "49983": "20001"})
+	if len(claims) != 1 || claims[0].field != "49983" || claims[0].value != "sb-a|49983" {
+		t.Fatalf("claims = %#v", claims)
+	}
+}
+func TestStripSandboxProxyDialFieldsReleasesClaims(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
+
+	stripped, err := StripSandboxProxyDialFields(context.Background(), "sb-a", testNodeIP)
+	if err != nil || !stripped {
+		t.Fatalf("StripSandboxProxyDialFields = %v, %v", stripped, err)
+	}
+	assertDialFieldsStripped(t, mr, "sb-a")
+	for _, key := range []string{
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001"),
+		rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+	} {
+		if mr.Exists(key) {
+			t.Fatalf("owner index %s survived the pause", key)
+		}
+	}
+	// A second call has nothing left to strip.
+	if stripped, err := StripSandboxProxyDialFields(context.Background(), "sb-a", testNodeIP); err != nil || stripped {
+		t.Fatalf("second strip = %v, %v", stripped, err)
+	}
+	// Another sandbox can now take the released port without evicting anyone.
+	if evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.9", map[string]string{"9000": "20000"})); len(evictions) != 0 {
+		t.Fatalf("claim after pause evicted %#v", evictions)
+	}
+}
+
+func TestStripSandboxProxyDialFieldsLeavesOtherNodeRoute(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+
+	if stripped, err := StripSandboxProxyDialFields(context.Background(), "sb-a", "10.0.0.2"); err != nil || stripped {
+		t.Fatalf("strip for another node = %v, %v", stripped, err)
+	}
+	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "8080"); got != "20000" {
+		t.Fatalf("route on its current node was stripped: 8080=%q", got)
+	}
+	if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")) {
+		t.Fatal("owner index released for a route that kept its fields")
+	}
+}

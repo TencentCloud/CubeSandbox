@@ -2643,12 +2643,24 @@ pub struct VolumeDetails {
 /// hostIP:hostPort, usable from any caller) or "tap_ip" (endpoint is
 /// sandboxIP:containerPort, only meaningful for callers on the sandbox's own
 /// node).
+///
+/// When `available` is false the port is exposed but has no endpoint right
+/// now: `reason` is "paused" (resume the sandbox, then ask again — the
+/// endpoint changes on every resume) or "unavailable". `mode` and
+/// `endpoint` are empty in that case.
+///
+/// Callers that dial a host_port endpoint directly bypass CubeProxy's route
+/// and traffic-token checks. Host ports are reassigned after a pause, resume
+/// or node restart, so an endpoint must not be cached.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ExposedPortEndpoint {
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
     #[serde(rename = "containerPort")]
     pub container_port: i32,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub mode: String,
     pub endpoint: String,
     #[serde(rename = "hostIP", skip_serializing_if = "Option::is_none")]

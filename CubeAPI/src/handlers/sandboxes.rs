@@ -32,7 +32,7 @@ use crate::{
         ("containerPort" = i32, Path, description = "Container port declared via the template's expose-port list"),
     ),
     responses(
-        (status = 200, description = "Exposed port endpoint", body = ExposedPortEndpoint),
+        (status = 200, description = "Exposed port endpoint; available=false with a reason while the sandbox is paused or its endpoint is unavailable", body = ExposedPortEndpoint),
         (status = 400, description = "Invalid container port", body = ApiError),
         (status = 404, description = "Sandbox not found or port not exposed", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),

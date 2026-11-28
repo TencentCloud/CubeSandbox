@@ -243,10 +243,6 @@ func NotifyEvent(e *Event) error {
 	}
 }
 
-func SetSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap) error {
-	return l.setByPassProsyToRedis(ctx, rediskey.SandboxProxy(proxyInfo.SandboxID), proxyInfo)
-}
-
 func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 	for _, key := range rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		proxyMap, err := l.getByPassProsyFromRedis(ctx, key)
@@ -299,7 +295,11 @@ func DeleteInstanceInfoMap(ctx context.Context, insID string) error {
 	return firstErr
 }
 
+// DeleteSandboxProxyMap removes a sandbox route and releases the owner index
+// entries it still holds. Index release is best effort: a leftover entry only
+// names an owner whose route is gone, which a later claim treats as stale.
 func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
+	releaseRouteClaims(ctx, currentRouteClaims(ctx, sandboxID))
 	var firstErr error
 	for _, key := range rediskey.DeleteKeys(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		if err := l.deleteKeyFromRedis(ctx, key); err != nil && firstErr == nil {

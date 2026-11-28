@@ -7,6 +7,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +84,10 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	// identity fields. A shimless binding whose node cannot be asked is
 	// rendered from the persisted create spec.
 	if applyPauseBindingToInfo(ctx, req, rsp, rec, locatedHost) {
+		if err := markPausedExposedPort(ctx, req, rsp); err != nil {
+			setError(errorcode.ErrorCode_MasterParamsError, rsp)
+			rsp.Ret.RetMsg = err.Error()
+		}
 		return
 	}
 	if len(rsp.Data) == 0 {
@@ -295,6 +301,13 @@ func decorateSandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq, rsp 
 		return nil
 	}
 	endpoint, err := ResolveExposedPortEndpoint(constants.GetHostIP(ctx), proxyMap, req.ContainerPort)
+	if errors.Is(err, ErrExposedPortUnavailable) {
+		for _, item := range rsp.Data {
+			item.RequestedContainerPort = req.ContainerPort
+			item.ExposedPortUnavailableReason = ExposedPortUnavailable
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -504,6 +517,49 @@ func pauseBindingOnHost(rec *pausesnap.Record, hostID string) bool {
 		return false
 	}
 	return rec.NodeID == hostID || rec.NodeIP == hostID
+}
+
+// markPausedExposedPort answers an exposed-port lookup for a sandbox whose
+// pause binding decided the view. A paused sandbox has released its host
+// ports and sandbox IP, so an exposed port is reported unavailable instead of
+// missing. A port the persisted spec does not expose is still an error.
+func markPausedExposedPort(ctx context.Context, req *types.GetCubeSandboxReq, rsp *types.GetCubeSandboxRes) error {
+	if req == nil || rsp == nil || req.ContainerPort <= 0 {
+		return nil
+	}
+	item := findSandboxData(rsp.Data, req.SandboxID)
+	if item == nil {
+		return nil
+	}
+	if exposed, known := specExposesPort(loadSandboxSpec(ctx, req.SandboxID), req.ContainerPort); known && !exposed {
+		return fmt.Errorf("container port %d is not exposed by sandbox %s", req.ContainerPort, req.SandboxID)
+	}
+	item.RequestedContainerPort = req.ContainerPort
+	switch item.Status {
+	case int32(cubebox.ContainerState_CONTAINER_PAUSED), int32(cubebox.ContainerState_CONTAINER_PAUSING):
+		item.ExposedPortUnavailableReason = ExposedPortUnavailablePaused
+	default:
+		item.ExposedPortUnavailableReason = ExposedPortUnavailable
+	}
+	return nil
+}
+
+// specExposesPort reports whether spec declares port through the
+// com.exposed_ports annotation. known is false when the spec cannot tell.
+func specExposesPort(spec *types.CreateCubeSandboxReq, port int32) (exposed, known bool) {
+	if spec == nil {
+		return false, false
+	}
+	raw, ok := spec.Annotations[constants.AnnotationsExposedPort]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return false, false
+	}
+	for _, p := range strings.Split(raw, ":") {
+		if strings.TrimSpace(p) == strconv.Itoa(int(port)) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 func findSandboxData(items []*types.SandboxData, sandboxID string) *types.SandboxData {

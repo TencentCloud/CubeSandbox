@@ -97,6 +97,12 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 // template-declared exposed port. The endpoint works identically for
 // off-node, host-side, and in-sandbox callers (same-node sandbox callers are
 // served by CubeVS hairpin).
+//
+// It returns "" with a nil error while the port has no endpoint, e.g. while
+// the sandbox is paused. Resume (or Connect) and ask again: the endpoint
+// changes on every pause/resume and after a node restart, so do not cache it.
+// Dialing the endpoint directly bypasses CubeProxy's routing and
+// traffic-token checks; authenticate at the application layer.
 func (s *Sandbox) GetExposedPortEndpoint(ctx context.Context, port int) (string, error) {
 	if err := s.ensureClient(); err != nil {
 		return "", err
@@ -104,10 +110,14 @@ func (s *Sandbox) GetExposedPortEndpoint(ctx context.Context, port int) (string,
 
 	path := fmt.Sprintf("/sandboxes/%s/exposed-ports/%d", url.PathEscape(s.SandboxID), port)
 	var endpoint struct {
-		Endpoint string `json:"endpoint"`
+		Available *bool  `json:"available"`
+		Endpoint  string `json:"endpoint"`
 	}
 	if err := s.client.doJSON(ctx, http.MethodGet, path, nil, &endpoint, http.StatusOK); err != nil {
 		return "", err
+	}
+	if endpoint.Available != nil && !*endpoint.Available {
+		return "", nil
 	}
 	return endpoint.Endpoint, nil
 }

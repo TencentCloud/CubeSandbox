@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -14,7 +15,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 // decorateSandboxInfo must resolve the host_port endpoint whenever the
@@ -74,5 +77,75 @@ func TestDecorateSandboxInfoExposedPortWithoutCallerIP(t *testing.T) {
 		assert.Equal(t, ExposedPortModeTapIP, item.ExposedPortMode)
 		assert.Equal(t, "192.168.0.2:8080", item.ExposedPortEndpoint)
 		assert.Equal(t, int32(0), item.ExposedPortHostPort)
+	})
+}
+func TestDecorateSandboxInfoExposedPortUnavailableWithoutDialFields(t *testing.T) {
+	const sandboxID = "sb-exposed-port-displaced"
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: sandboxID, HostIP: "10.0.0.1"}, true
+	})
+
+	req := &types.GetCubeSandboxReq{SandboxID: sandboxID, ContainerPort: 8080}
+	rsp := &types.GetCubeSandboxRes{Data: []*types.SandboxData{{SandboxID: sandboxID}}}
+	require.NoError(t, decorateSandboxInfo(context.Background(), req, rsp))
+	item := rsp.Data[0]
+	assert.Equal(t, ExposedPortUnavailable, item.ExposedPortUnavailableReason)
+	assert.Empty(t, item.ExposedPortEndpoint)
+	assert.Equal(t, int32(8080), item.RequestedContainerPort)
+}
+
+func TestMarkPausedExposedPort(t *testing.T) {
+	const sandboxID = "sb-exposed-port-paused"
+	paused := int32(cubebox.ContainerState_CONTAINER_PAUSED)
+	unknown := int32(cubebox.ContainerState_CONTAINER_UNKNOWN)
+
+	run := func(t *testing.T, annotations map[string]string, specErr error, status int32, port int32) (*types.SandboxData, error) {
+		t.Helper()
+		patches := gomonkey.NewPatches()
+		t.Cleanup(patches.Reset)
+		patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+			if specErr != nil {
+				return nil, specErr
+			}
+			return &types.CreateCubeSandboxReq{Annotations: annotations}, nil
+		})
+		req := &types.GetCubeSandboxReq{SandboxID: sandboxID, ContainerPort: port}
+		rsp := &types.GetCubeSandboxRes{Data: []*types.SandboxData{{SandboxID: sandboxID, Status: status}}}
+		err := markPausedExposedPort(context.Background(), req, rsp)
+		return rsp.Data[0], err
+	}
+
+	t.Run("exposed port of a paused sandbox is unavailable", func(t *testing.T) {
+		item, err := run(t, map[string]string{constants.AnnotationsExposedPort: "8080:49983"}, nil, paused, 8080)
+		require.NoError(t, err)
+		assert.Equal(t, ExposedPortUnavailablePaused, item.ExposedPortUnavailableReason)
+		assert.Empty(t, item.ExposedPortEndpoint)
+		assert.Equal(t, int32(8080), item.RequestedContainerPort)
+	})
+
+	t.Run("port the spec does not expose is still an error", func(t *testing.T) {
+		_, err := run(t, map[string]string{constants.AnnotationsExposedPort: "8080:49983"}, nil, paused, 9000)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "container port 9000 is not exposed")
+	})
+
+	t.Run("missing spec does not turn a paused sandbox into an error", func(t *testing.T) {
+		item, err := run(t, nil, errors.New("spec store down"), paused, 8080)
+		require.NoError(t, err)
+		assert.Equal(t, ExposedPortUnavailablePaused, item.ExposedPortUnavailableReason)
+	})
+
+	t.Run("failed pause view reports unavailable", func(t *testing.T) {
+		item, err := run(t, map[string]string{constants.AnnotationsExposedPort: "8080"}, nil, unknown, 8080)
+		require.NoError(t, err)
+		assert.Equal(t, ExposedPortUnavailable, item.ExposedPortUnavailableReason)
+	})
+
+	t.Run("plain info lookup is untouched", func(t *testing.T) {
+		item, err := run(t, nil, nil, paused, 0)
+		require.NoError(t, err)
+		assert.Empty(t, item.ExposedPortUnavailableReason)
 	})
 }

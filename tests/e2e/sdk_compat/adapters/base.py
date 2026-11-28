@@ -147,9 +147,9 @@ class SandboxAdapter(ABC):
     def get_host(self, port: int) -> str:
         raise UnsupportedCapability(self.backend, "network_public_access")
 
-    def get_exposed_port_endpoint(self, port: int) -> str:
+    def get_exposed_port_endpoint(self, port: int) -> str | None:
         """Return the hostIP:hostPort endpoint of a template-declared exposed
-        port via CubeAPI."""
+        port via CubeAPI, or None while it is unavailable (e.g. paused)."""
         raise UnsupportedCapability(self.backend, "network_sandbox_to_sandbox")
 
     def traffic_access_token(self) -> str | None:

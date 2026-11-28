@@ -1382,6 +1382,10 @@ pub struct GetSandboxDataItem {
     pub exposed_port_mode: String,
     #[serde(default)]
     pub exposed_port_host_port: i32,
+    /// Set instead of `exposed_port_endpoint` when the requested port is
+    /// exposed but cannot be dialed now ("paused" or "unavailable").
+    #[serde(default)]
+    pub exposed_port_unavailable_reason: String,
 }
 
 #[derive(Debug, Deserialize)]

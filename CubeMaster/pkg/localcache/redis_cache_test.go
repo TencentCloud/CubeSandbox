@@ -102,8 +102,8 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 		},
 	}
 
-	if err := SetSandboxProxyMap(context.Background(), want); err != nil {
-		t.Fatalf("SetSandboxProxyMap failed: %v", err)
+	if _, err := ClaimSandboxProxyMap(context.Background(), want); err != nil {
+		t.Fatalf("ClaimSandboxProxyMap failed: %v", err)
 	}
 
 	// Simulate BigPod recreate with a new Pod IP under the same NodeID.
@@ -142,8 +142,8 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 			"8080": "28081",
 		},
 	}
-	if err := SetSandboxProxyMap(context.Background(), rewritten); err != nil {
-		t.Fatalf("rewrite SetSandboxProxyMap failed: %v", err)
+	if _, err := ClaimSandboxProxyMap(context.Background(), rewritten); err != nil {
+		t.Fatalf("rewrite ClaimSandboxProxyMap failed: %v", err)
 	}
 	got2, ok := GetSandboxProxyMap(context.Background(), "sandbox-hostid-1")
 	if !ok || got2 == nil {

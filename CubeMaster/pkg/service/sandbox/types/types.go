@@ -674,12 +674,16 @@ type SandboxData struct {
 	RequestedContainerPort int32             `json:"requested_container_port,omitempty"`
 	// ExposedPortHostPort is the node-level host port when ExposedPortMode is
 	// host_port, so callers do not have to parse ExposedPortEndpoint.
-	ExposedPortHostPort int32              `json:"exposed_port_host_port,omitempty"`
-	CreateAt            int64              `json:"create_at,omitempty"`
-	EndAt               int64              `json:"end_at,omitempty"`
-	VolumeMounts        []*VolumeMountInfo `json:"volume_mounts,omitempty"`
-	RestartStatus       *RestartStatus     `json:"restart_status,omitempty"`
-	ConfiguredQos       *qos.Config        `json:"configured_qos,omitempty"`
+	ExposedPortHostPort int32 `json:"exposed_port_host_port,omitempty"`
+	// ExposedPortUnavailableReason is set instead of ExposedPortEndpoint when
+	// the requested port is exposed but cannot be dialed now ("paused" or
+	// "unavailable").
+	ExposedPortUnavailableReason string             `json:"exposed_port_unavailable_reason,omitempty"`
+	CreateAt                     int64              `json:"create_at,omitempty"`
+	EndAt                        int64              `json:"end_at,omitempty"`
+	VolumeMounts                 []*VolumeMountInfo `json:"volume_mounts,omitempty"`
+	RestartStatus                *RestartStatus     `json:"restart_status,omitempty"`
+	ConfiguredQos                *qos.Config        `json:"configured_qos,omitempty"`
 	// Echo of the persisted spec; pointers distinguish "spec not read" from explicit false.
 	AutoPause         *bool              `json:"auto_pause,omitempty"`
 	AutoResume        *bool              `json:"auto_resume,omitempty"`

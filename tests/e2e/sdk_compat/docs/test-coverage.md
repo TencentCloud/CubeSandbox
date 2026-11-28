@@ -165,7 +165,21 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   and A is created with `allow_out` for the node IP so the case also holds
   when the node IP falls inside the built-in always-denied private ranges;
 - egress policy applied to hairpin traffic: a deny-all A is rejected when
-  curling `nodeIP:hostPort`.
+  curling `nodeIP:hostPort`;
+- a paused B has no host-port endpoint: the exposed-port API answers 200 with
+  `available=false, reason=paused` (the SDK returns `None`), a port B never
+  exposed stays 404, and after resume a new endpoint is published and
+  reachable from A (requires `pause_resume`);
+- a restricted B (`allow_public_traffic=False`) still answers 403 without a
+  token and 200 with its original token after pause/resume through CubeProxy,
+  i.e. pause releases only the route's dial addresses (requires
+  `pause_resume`);
+- after A is paused and a new B receives A's released sandbox IP or host
+  port, requests for A through CubeProxy never reach B (the pause gate
+  answers 503 without auto_resume, otherwise routing answers 404), A's
+  exposed-port reports `available=false`, and after resume A and B each
+  serve their own traffic (requires `pause_resume`; skipped when the node
+  does not recycle A's address within four creates).
 
 All cases create B from a module-provisioned template that declares the
 service port (same pattern as `test_mask_request_host.py`), which makes them

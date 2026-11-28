@@ -200,13 +200,20 @@ class Sandbox:
         """
         return f"{port}-{self.sandbox_id}.{self.domain}"
 
-    def get_exposed_port_endpoint(self, port: int) -> str:
+    def get_exposed_port_endpoint(self, port: int) -> str | None:
         """Return the hostIP:hostPort endpoint of a template-declared exposed port.
 
         The port must be declared via the template's ``--expose-port``. The
         returned endpoint works identically for off-node, host-side, and
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
+
+        Returns ``None`` while the port has no endpoint, e.g. while the
+        sandbox is paused. Resume (or :meth:`connect`) and ask again: the
+        endpoint changes on every pause/resume and after a node restart, so do
+        not cache it. Dialing the endpoint directly bypasses CubeProxy's
+        routing and traffic-token checks; authenticate at the application
+        layer.
 
         Raises:
             SandboxNotFoundError: If the sandbox does not exist or the port
@@ -217,7 +224,10 @@ class Sandbox:
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/exposed-ports/{port}",
         )
         _check_response(resp)
-        return resp.json()["endpoint"]
+        body = resp.json()
+        if body.get("available") is False:
+            return None
+        return body.get("endpoint") or None
 
     def get_mcp_url(self) -> str:
         """Return the streamable-HTTP URL of the sandbox MCP gateway.
