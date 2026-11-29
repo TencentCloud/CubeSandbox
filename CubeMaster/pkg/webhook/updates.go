@@ -88,8 +88,10 @@ func portScopedAllowOut(raw string) string {
 		tail = "icmp"
 	case 3:
 		proto := strings.ToLower(parts[2])
+		// Only the canonical spelling: no leading zero, so "099" is not
+		// reported as a different entry ("99") than the one requested.
 		port, err := strconv.ParseUint(parts[1], 10, 16)
-		if err != nil || port == 0 || (proto != "tcp" && proto != "udp") {
+		if err != nil || parts[1][0] == '0' || (proto != "tcp" && proto != "udp") {
 			return ""
 		}
 		tail = strconv.FormatUint(port, 10) + ":" + proto
@@ -98,7 +100,8 @@ func portScopedAllowOut(raw string) string {
 	}
 	host := parts[0]
 	if addr, prefix, ok := strings.Cut(host, "/"); ok {
-		if prefix != "32" {
+		// "/32" is only a spelling of a single IPv4 address.
+		if ip := net.ParseIP(addr); prefix != "32" || ip == nil || ip.To4() == nil {
 			return ""
 		}
 		host = addr

@@ -37,6 +37,7 @@ func TestNetworkProtoProjection(t *testing.T) {
 		}
 	}
 }
+
 func TestNetworkProjectionPortScopedEntries(t *testing.T) {
 	n := mapNetwork(&NetworkFields{
 		AllowOut: []string{
@@ -77,6 +78,9 @@ func TestPortScopedAllowOutRejectsNonPortEntries(t *testing.T) {
 		"", "8.8.8.8", "10.0.0.0/8", "api.example.com", "2001:db8::1", "2001:db8::/32",
 		"1.2.3.4:993", "1.2.3.4:0:tcp", "1.2.3.4:65536:tcp", "1.2.3.4:993:sctp",
 		"1.2.3.4/24:993:tcp", "1.2.3.4:993:tcp:x", ":993:tcp",
+		// Rejected upstream; never rewritten into a different, valid entry.
+		"1.2.3.4:099:tcp", "1.2.3.4:00053:udp", "1.2.3.4:+99:tcp",
+		"foo.com/32:53:udp", "/32:53:udp", "1.2.3.4/032:icmp",
 	} {
 		require.Empty(t, portScopedAllowOut(raw), raw)
 	}
