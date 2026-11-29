@@ -234,21 +234,25 @@ fn normalize_port_scoped_host(host: &str) -> String {
 
 /// Normalizes an L7 rule's `sni` or `host` the way Cubelet projects it into a
 /// CubeVS target; None when it projects to nothing a port-scoped entry could
-/// collide with (invalid names, IPv6, CIDRs).
+/// collide with (invalid names, IPv6, CIDRs wider than /32).
 pub(crate) fn normalize_l7_rule_target(raw: &str, is_sni: bool) -> Option<String> {
     let mut target = raw.trim();
     if !is_sni {
-        // A Host match may carry a port ("api.example.com:8443").
-        if let Some((host, port)) = target.rsplit_once(':') {
-            if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                target = host;
-            }
+        // A Host match may carry a port ("api.example.com:8443"). Cubelet
+        // strips it with net.SplitHostPort, whatever the port string is.
+        if let Some(host) = split_host_port_host(target) {
+            target = host;
         }
         if let Ok(ip) = target.parse::<std::net::IpAddr>() {
             return ip.is_ipv4().then(|| ip.to_string());
         }
-        if target.contains('/') {
-            return None;
+        if let Some((addr, prefix)) = target.split_once('/') {
+            // Cubelet keeps an IPv4 CIDR and CubeVS accepts only /32 as an L7
+            // host: the same single address a port-scoped entry names.
+            return match addr.parse::<std::net::Ipv4Addr>() {
+                Ok(ip) if prefix == "32" => Some(ip.to_string()),
+                _ => None,
+            };
         }
     }
     let domain = target.trim_end_matches('.').to_ascii_lowercase();
@@ -256,6 +260,26 @@ pub(crate) fn normalize_l7_rule_target(raw: &str, is_sni: bool) -> Option<String
         return None;
     }
     Some(domain)
+}
+
+/// The host part of `s` as Go's net.SplitHostPort returns it, or None where
+/// SplitHostPort fails (no port, too many colons, misplaced brackets).
+fn split_host_port_host(s: &str) -> Option<&str> {
+    let last_colon = s.rfind(':')?;
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        let end = rest.find(']')? + 1;
+        if end + 1 != last_colon || s[1..].contains('[') || s[end + 1..].contains(']') {
+            return None;
+        }
+        &s[1..end]
+    } else {
+        let host = &s[..last_colon];
+        if host.contains(':') || s.contains('[') || s.contains(']') {
+            return None;
+        }
+        host
+    };
+    Some(host)
 }
 
 fn is_canonical_port(port: &str) -> bool {
@@ -468,6 +492,36 @@ mod port_scoped_target_tests {
             .contains("deny_out does not support port-scoped targets"));
         validate_network_targets(&[], &strings(&["2001:db8::/32"]), false)
             .expect("IPv6 deny_out keeps its existing handling");
+    }
+
+    #[test]
+    fn l7_host_targets_match_cubelet_projection() {
+        for (host, want) in [
+            ("api.example.com", Some("api.example.com")),
+            ("API.Example.com.:8443", Some("api.example.com")),
+            ("api.example.com:https", Some("api.example.com")),
+            ("api.example.com:", Some("api.example.com")),
+            ("198.51.100.1", Some("198.51.100.1")),
+            ("198.51.100.1:https", Some("198.51.100.1")),
+            ("198.51.100.1/32", Some("198.51.100.1")),
+            ("198.51.100.1/32:443", Some("198.51.100.1")),
+            ("[198.51.100.1]:443", Some("198.51.100.1")),
+            ("198.51.100.0/24", None),
+            ("api.example.com/32", None),
+            ("[::1]:443", None),
+            ("2001:db8::1", None),
+            ("a:b:c", None),
+            ("[198.51.100.1]", None),
+        ] {
+            assert_eq!(
+                normalize_l7_rule_target(host, false).as_deref(),
+                want,
+                "{host}"
+            );
+        }
+        // An SNI never carries a port or an address.
+        assert_eq!(normalize_l7_rule_target("api.example.com:443", true), None);
+        assert_eq!(normalize_l7_rule_target("198.51.100.1", true), None);
     }
 }
 

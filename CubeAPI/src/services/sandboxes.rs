@@ -4308,6 +4308,18 @@ mod tests {
                 "198.51.100.1/32:443:tcp",
                 l7_rule(None, Some("198.51.100.1"), None, None),
             ),
+            (
+                "198.51.100.1:443:tcp",
+                l7_rule(None, Some("198.51.100.1/32"), None, None),
+            ),
+            (
+                "api.example.com:443:tcp",
+                l7_rule(None, Some("api.example.com:https"), Some("https"), None),
+            ),
+            (
+                "198.51.100.1:80:tcp",
+                l7_rule(None, Some("198.51.100.1:http"), Some("http"), None),
+            ),
         ];
         for (target, rule) in cases {
             let err = network_with(&[target], vec![rule]).unwrap_err();
