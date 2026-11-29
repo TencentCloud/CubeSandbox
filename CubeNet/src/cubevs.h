@@ -51,6 +51,12 @@
  * allow_out to only the rule's ports.
  */
 #define NET_POLICY_FLAG_L3_ALLOWED	2
+/* dns_allow_value only: the entry exists so queries for a domain that has
+ * only port-scoped allow_out entries ("<domain>:<port>:tcp") are tracked. It
+ * grants nothing itself; the user-space learner installs the domain's
+ * (ip, port, proto)/56 rows. The datapath does not read it.
+ */
+#define NET_POLICY_FLAG_PORT_RULE	4
 #define NSEC_PER_SEC			1000000000ULL
 
 /* L7 scheme values embedded in dns_allow_value / net_policy_value_v2 per-port
@@ -261,8 +267,10 @@ struct lpm_key {
 /* LPM key for allow_out_v3. Carries the destination IP (32-bit, network
  * byte order), an optional destination port (16-bit, network byte order) and
  * an optional IP protocol, so a single longest-prefix lookup resolves:
- *   - exact (ip, port, proto): prefixlen = 56  (ip[4] + port[2] + proto[1])
- *   - exact (ip, port):        prefixlen = 48  (ip[4] + port[2], any proto)
+ *   - exact (ip, port, proto): prefixlen = 56  (ip[4] + port[2] + proto[1]);
+ *     L7 rows (proto TCP) and port-scoped allow_out rows
+ *   - exact (ip, port):        prefixlen = 48  (ip[4] + port[2], any proto);
+ *     legacy L7 rows written by older releases, replaced on the next converge
  *   - ip only (any port):      prefixlen = 32  (ip[4], port ignored)
  *   - ip/mask subnet:          prefixlen < 32  (only top bits of ip matter)
  * The datapath always looks up at /56, so shorter rows keep matching through

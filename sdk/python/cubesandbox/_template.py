@@ -279,7 +279,9 @@ class Template:
             command: Override container ENTRYPOINT.
             args: Override container CMD args.
             dns: Container DNS nameservers.
-            allow_out: Allowed outbound CIDRs for CubeVS egress policy.
+            allow_out: Allowed outbound targets for CubeVS egress policy: IPv4
+                addresses/CIDRs, domains, or port-scoped entries such as
+                ``"203.0.113.10:993:tcp"`` / ``"example.com:icmp"``.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
             backend: CoW backend for this template ("xfs" | "s3"). Omitted keeps xfs.

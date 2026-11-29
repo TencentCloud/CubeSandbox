@@ -119,7 +119,7 @@ struct {
  * value: fd of inner LPM trie map (destination ip[:port] allow list)
  *
  * Inner keys use lpm_key_v3 so a single longest-prefix lookup resolves
- * exact (ip, port, proto) (prefixlen 56), exact (ip, port) (prefixlen 48),
+ * exact (ip, port, proto) (prefixlen 56), legacy exact (ip, port) (prefixlen 48),
  * ip-only / any-port (prefixlen 32), or ip/mask subnet (prefixlen < 32)
  * rules. Inner values use
  * net_policy_value_v3, which marks the L7 scheme directly (the port is

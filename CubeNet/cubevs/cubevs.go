@@ -115,8 +115,9 @@ type netPolicyValueV2 struct {
 
 // lpmKeyV3 mirrors struct lpm_key_v3 on the BPF side. IP and port are
 // in network byte order; the datapath looks up at /56, so a single
-// longest-prefix lookup resolves exact (ip, port, proto) (prefixlen 56),
-// exact (ip, port) (prefixlen 48), ip-only (prefixlen 32), or ip/mask
+// longest-prefix lookup resolves exact (ip, port, proto) (prefixlen 56; L7
+// and port-scoped rows), legacy exact (ip, port) (prefixlen 48; L7 rows from
+// older releases), ip-only (prefixlen 32), or ip/mask
 // (prefixlen < 32) rules. Proto is an IPPROTO_* value and is 0 for rows
 // shorter than /56. Pad keeps the LPM data payload 4-byte aligned.
 type lpmKeyV3 struct {

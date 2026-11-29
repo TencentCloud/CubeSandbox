@@ -37,7 +37,7 @@ flowchart LR
 | CubeMaster | 将模板里的网络配置和本次创建请求里的网络配置合并，然后调度到 Cubelet 内置 network runtime。 |
 | Cubelet 内置 network runtime | 把 `CubeNetworkConfig` 转成 CubeVS 可理解的 `MVMOptions`；从 L7 `rules` 中抽取网络可达目标；注册或更新 TAP 的 eBPF map。它也在受控域名的 DNS 投递路径上：学习 A 记录，再把应答注入回 TAP。Cubelet 停机期间，这些域名的 DNS 会被阻断。 |
 | CubeVS | 运行在宿主机 eBPF 数据面。负责 per-sandbox L3/L4 allow/deny、跟踪已配置域名的 DNS 查询、session/NAT、TCP RST 拒绝，以及是否把流量送到 L7 代理。受控域名上可学习的应答不在这里转发，由 Cubelet 投递。 |
-| CubeEgress | 透明 HTTP/HTTPS 代理。只处理被 CubeVS 标记为需要 L7 检查的 TCP/80、TCP/443 流量，执行完整 `rules`。 |
+| CubeEgress | 透明 HTTP/HTTPS 代理。只处理被 CubeVS 标记为需要 L7 检查的 TCP 流量（默认 TCP/80、TCP/443，或规则自定义的端口），执行完整 `rules`。 |
 
 一个关键点是：**出站策略的主动判断发生在沙箱流量进入 TAP 后的 `from_cube` 方向**。宿主机网卡上的 `from_world` 方向主要处理已有会话的回包反向 NAT、端口映射流量，以及 DNS 响应学习；它不是出站 allow/deny 的主判断入口。
 
@@ -48,13 +48,13 @@ flowchart LR
 | 字段 | 配置位置 | 生效层 | 含义 |
 | --- | --- | --- | --- |
 | `allow_internet_access` | `Sandbox.create(allow_internet_access=...)` | CubeVS | 是否默认允许公网出网。默认 `true`。为 `false` 时，CubeVS 会安装 `0.0.0.0/0` 的 deny-all 规则，然后依靠显式 allow 放行。 |
-| `allow_out` | `network["allow_out"]` | CubeVS | 显式允许的 IPv4、CIDR 或 DNS 域名。IP/CIDR 写入 `allow_out_v2`；域名写入 `dns_allow`，通过 DNS 查询和响应学习变成临时 IP allow。条目也可以限定到一个端口和协议，例如 `203.0.113.10:993:tcp`（见[限定端口和协议的条目](#限定端口和协议的条目)）。 |
+| `allow_out` | `network["allow_out"]` | CubeVS | 显式允许的 IPv4、CIDR 或 DNS 域名。IP/CIDR 写入 `allow_out_v3`；域名写入 `dns_allow`，通过 DNS 查询和响应学习变成临时 IP allow。条目也可以限定到一个端口和协议，例如 `203.0.113.10:993:tcp`（见[限定端口和协议的条目](#限定端口和协议的条目)）。 |
 | `deny_out` | `network["deny_out"]` | CubeVS | 显式拒绝的 IPv4 或 CIDR。这里不接受域名，也不接受限定端口的条目。 |
 | `rules` | `network["rules"]` | CubeVS + CubeEgress | HTTP/HTTPS L7 规则。CubeVS 只抽取其中的 `match.sni` / `match.host` 作为网络可达目标并打上 L7 标记；CubeEgress 才会执行完整 match/action。 |
 
 CubeVS 的基础 IP 策略优先级是：
 
-1. **先查 `allow_out_v2`**：命中则允许；如果条目带 `L7_REQUIRED` 标记，后续 TCP/80、TCP/443 还会被送入 CubeEgress。
+1. **先查 `allow_out_v3`**：查找键是目的 IP、端口和协议，按最长前缀匹配。命中则允许；如果条目带 `L7_REQUIRED` 标记，该 TCP 连接会被送入 CubeEgress。
 2. **再查 `deny_out`**：命中则拒绝。TCP 会尽量返回 RST，非 TCP 直接 drop。
 3. **都不命中时默认允许**：除非 `allow_internet_access=false` 已经通过 `deny_out` 安装了 `0.0.0.0/0`。
 
@@ -72,9 +72,9 @@ CubeVS 的基础 IP 策略优先级是：
 
 | 最终 map 计数 | 上限 |
 | --- | --- |
-| `network.allow_out_v2`：来自 `allow_out` 和 `rules[].match.host/sni` 的唯一 IP/CIDR allow key | `8192` 条 |
+| `network.allow_out_v3`：来自 `allow_out` 和 `rules[].match.host/sni` 的 allow 行：每个 IP/CIDR 一行，每个 L7 (host, port) 一行，每条限定端口的条目一行 | `8192` 条 |
 | `network.deny_out`：最终唯一 deny key；启用内置内部网段时也计入其中 | `8192` 条 |
-| `network.dns_allow`：来自 `allow_out` 和 `rules[].match.host/sni` 的唯一域名 key | `1024` 条 |
+| `network.dns_allow`：来自 `allow_out`（含限定端口的域名条目）和 `rules[].match.host/sni` 的唯一域名 key | `1024` 条 |
 
 DNS inner trie 总容量是 `1024` 条域名规则。DNS policy mode 单独存放在 `ifindex_to_mvmmeta` 中，因此 `dns_allow` 不再为模式 marker 保留条目。
 
@@ -83,7 +83,7 @@ DNS inner trie 总容量是 `1024` 条域名规则。DNS policy mode 单独存�
 超限错误会包含最终 map 计数器、实际数量和最大值：
 
 ```text
-network.allow_out_v2 exceeds maximum entries: got 8193, max 8192
+network.allow_out_v3 exceeds maximum entries: got 8193, max 8192
 network.deny_out exceeds maximum entries: got 8193, max 8192
 network.dns_allow exceeds maximum entries: got 1025, max 1024
 ```
@@ -213,7 +213,7 @@ flowchart TD
     G --> H[Extract L7 allow targets from rules]
     H --> I[CubeVS AddTAPDevice / UpsertTAPDevice]
     I --> J[Validate final unique map keys]
-    J --> K[allow_out_v2 / deny_out / dns_allow maps]
+    J --> K[allow_out_v3 / deny_out / dns_allow maps]
     E --> L[CubeEgress receives full rules]
 ```
 
@@ -290,9 +290,11 @@ Cubelet 内置 network runtime 最终把不同来源写入不同 map：
 
 | 来源 | 写入位置 | 是否带 `L7_REQUIRED` | 作用 |
 | --- | --- | --- | --- |
-| `allow_out` IPv4/CIDR | `allow_out_v2[ifindex]` | 否 | 允许直接 L3/L4 出网。 |
-| `allow_out` 域名 | `dns_allow[ifindex]` | 否 | 跟踪匹配的 DNS A 查询，并把响应中的 A 记录临时学习到 `allow_out_v2`。要求同时设置 `allow_internet_access=false` 或显式 `deny_out=["0.0.0.0/0"]`，避免未学习 IP 被默认放行。 |
-| `rules[].match.host/sni` IPv4/CIDR | `allow_out_v2[ifindex]` | 是 | 允许访问该 IP/CIDR，并让 TCP/80、TCP/443 进入 CubeEgress。 |
+| `allow_out` IPv4/CIDR | `allow_out_v3[ifindex]` | 否 | 允许直接 L3/L4 出网。 |
+| `allow_out` 限定端口的 IP（`ip:port:proto`、`ip:icmp`） | `allow_out_v3[ifindex]` 中的 `(ip, port, proto)/56` 精确行 | 否 | 只放行该端口和协议，走普通 NAT。 |
+| `allow_out` 限定端口的域名 | `dns_allow[ifindex]` 中的跟踪条目；学习到的 IP 写成 `(ip, port, proto)/56` 行 | 否 | 跟踪匹配的 DNS A 查询，只对学习到的 IP 放行该端口和协议。与普通域名一样需要 deny-all 兜底。 |
+| `allow_out` 域名 | `dns_allow[ifindex]` | 否 | 跟踪匹配的 DNS A 查询，并把响应中的 A 记录临时学习到 `allow_out_v3`。要求同时设置 `allow_internet_access=false` 或显式 `deny_out=["0.0.0.0/0"]`，避免未学习 IP 被默认放行。 |
+| `rules[].match.host/sni` IPv4/CIDR | `allow_out_v3[ifindex]` 中的 `(ip, port, TCP)/56` 行 | 是 | 放行到规则端口（默认 80/443）的 TCP，并让它进入 CubeEgress。 |
 | `rules[].match.host/sni` 域名 | `dns_allow[ifindex]` | 是 | 跟踪匹配的 DNS A 查询并学习带 L7 标记的 IP；它本身不会影响无关 DNS 名称。 |
 | `deny_out` | `deny_out[ifindex]` | 不适用 | 拒绝匹配目的 IP/CIDR 的流量，除非先命中 allow。 |
 | 内置内部网段 | `deny_out[ifindex]` | 不适用 | 防止访问 Cube 内部基础设施。 |
@@ -353,7 +355,7 @@ flowchart TD
     E -->|Yes| F[Internal cube-dev path]
     E -->|No| G{Local port mapping?}
     G -->|Yes| H[SNAT to host mapped port and redirect host NIC]
-    G -->|No| I[Check allow_out_v2 then deny_out]
+    G -->|No| I[Check allow_out_v3 then deny_out]
     I -->|Denied TCP| J[Send TCP RST back to sandbox]
     I -->|Denied non-TCP| K[Drop]
     I -->|Allowed| L{TCP + L7_REQUIRED + port 80/443?}
@@ -387,9 +389,10 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 普通外部流量进入 `check_net_policy`：
 
-1. 用目的 IP 在 `allow_out_v2[ifindex]` 中做 LPM 查找。
+1. 用 `(目的 IP, 目的端口, 协议)` 在 `allow_out_v3[ifindex]` 中做 LPM 查找，最长匹配优先：先是 `(ip, port, proto)/56` 精确行（L7 端口或限定端口的条目），然后是旧版本写入的 `(ip, port)/48` L7 行，最后是 `ip/32` 或网段行。
    - 命中且未过期：允许。
-   - 如果 value 中有 `NET_POLICY_FLAG_L7_REQUIRED`，后续 TCP/80、TCP/443 会进代理。
+   - 如果 value 中有 `NET_POLICY_FLAG_L7_REQUIRED`，该 TCP 连接会进代理。
+   - 限定端口的行只放行它的端口和协议；到该主机的其他端口和协议继续走下面的判断。
    - L7 条目只放行 TCP。到同一 IP 的 UDP 和 ICMP，只有在普通 `allow_out` 条目（IP、CIDR 或域名）也覆盖该 IP 时才放行，否则继续走下面的 `deny_out` 判断。
 2. 未命中 allow 时，用目的 IP 在 `deny_out[ifindex]` 中做 LPM 查找。
    - 命中：拒绝。
@@ -410,9 +413,9 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 当一个 TCP 包满足下面条件时，CubeVS 不会做普通 SNAT 出网，而是把原始包重定向到 `cube-dev` ingress：
 
-- 命中了 `allow_out_v2`。
+- 命中了 `allow_out_v3` 中的行。
 - 命中的 value 带 `L7_REQUIRED` 标记。
-- 目的端口是 TCP `80` 或 `443`。
+- 目的端口是规则的 TCP 端口之一（默认 `80` / `443`）。
 
 随后宿主机 TPROXY 规则会按 `iif cube-dev + dport 80/443` 匹配，把连接交给 CubeEgress。CubeEgress 再根据完整 `rules` 判断 `scheme`、`sni`、`host`、`method`、`path`、`action`、`audit`、`inject`。
 
@@ -439,12 +442,12 @@ SNAT 会把沙箱内部源地址 `169.254.68.6` 改写为宿主机可路由的 S
 | `example.com` | `moc.elpmaxe\0` | 精确匹配 `example.com`。 |
 | `*.example.com` | `moc.elpmaxe.` | 匹配子域，例如 `api.example.com`，不匹配 `example.com`。 |
 
-`dns_allow` 只存域名规则和规则自身的标记，例如 `L7_REQUIRED`。沙箱级 DNS policy mode 存放在 `ifindex_to_mvmmeta[].dns_policy_flags` 中：
+`dns_allow` 只存域名规则和规则自身的标记，例如 `L7_REQUIRED`；只有限定端口条目的域名会写一条只用于跟踪的条目，带 `NET_POLICY_FLAG_PORT_RULE` 标记（学习器从自己的索引读取该域名的端口，不从这个 map 读取）。沙箱级 DNS policy mode 存放在 `ifindex_to_mvmmeta[].dns_policy_flags` 中：
 
 | 模式 | 域名来源 | 查询行为 | 学习行为 |
 | --- | --- | --- | --- |
 | Off | `allow_out` 和 L7 rules 都没有域名 | DNS 按普通 UDP 出站。 | 不进行 DNS 响应学习。 |
-| Track | 至少有一个 `allow_out` 域名或 L7 rules 域名 | 所有域名都放行；只跟踪命中的已配置域名。 | 命中的 A 记录会学习到 `allow_out_v2`，并保留 L7 标记。 |
+| Track | 至少有一个 `allow_out` 域名（含限定端口的域名）或 L7 rules 域名 | 所有域名都放行；只跟踪命中的已配置域名。 | 命中的 A 记录会学习到 `allow_out_v3`，并保留 L7 标记。 |
 
 `allow_out` 域名和 L7 rule 域名都会开启 DNS 学习。两者都不会把 DNS 本身变成 allow-list，CubeVS 也不再为未命中的域名返回合成 NXDOMAIN。
 
@@ -475,12 +478,12 @@ DNS 响应从外部回来时，先进入宿主机网卡上的 `from_world`：
 1. `from_world` 通过 `ingress_sessions` 找到对应 UDP session。
 2. 如果这是 DNS server 端口 `53` 的响应，会先调用 DNS 响应学习逻辑。
 3. 只有 `ifindex_to_mvmmeta[].dns_policy_flags` 带 learning flag 时才执行学习，并且响应必须匹配之前 `dns_query_track` 中的 pending query。
-4. 只有正向的 IPv4 A 应答可以学习。AAAA / IPv6 不会写入 `allow_out_v2`。
+4. 只有正向的 IPv4 A 应答可以学习。AAAA / IPv6 不会写入 `allow_out_v3`。
 5. 数据面在反向 NAT 之后给应答分类：
    - 对不上已跟踪的查询：转发给沙箱。
    - 跟踪过，但没有可缓存的地址（NXDOMAIN、NODATA、其它非成功 rcode，或 TC=1）：转发给沙箱。客户机必须看到否定结果，也必须看到截断位，解析器才能回退到 TCP。
    - 跟踪过且可以学习：不转发，把帧交给 Cubelet。
-6. Cubelet 解析应答，把学到的 IP 以 `/32` 写入 `allow_out_v2[ifindex]`，`expires_at_ns` 取自 DNS TTL；域名规则带 `L7_REQUIRED` 时，学到的 IP 也继承这个标记。然后把帧注入沙箱 TAP。注入之前，沙箱看不到这条应答。
+6. Cubelet 解析应答，把学到的 IP 按命中规则展开后写入 `allow_out_v3[ifindex]`，`expires_at_ns` 取自 DNS TTL：普通域名写一条 `ip/32` 行，每个 L7 端口写一条带 `L7_REQUIRED` 的 `(ip, port, TCP)/56` 行，每条限定端口的条目写一条 `(ip, port, proto)/56` 行。然后把帧注入沙箱 TAP。注入之前，沙箱看不到这条应答。
 7. 应答被分类时，pending query 会被删除。
 
 如果同一个 IP 已经是静态 `allow_out`，DNS 学习不会把它变成会过期的临时条目；静态条目会保持不过期，同时合并 flags。
@@ -495,13 +498,13 @@ Cubelet 停机期间，这些应答会被丢弃，受控域名的 DNS 失败。�
 
 Cubelet 内置 network runtime / CubeVS 用户态侧有 reaper 定期扫描：
 
-- `allow_out_v2`：删除已经过期的 DNS-learned 临时条目。
+- `allow_out_v3`：删除已经过期的 DNS-learned 临时条目。
 - `dns_query_track`：删除超过 `10` 秒仍未收到响应的 pending query。
 
 因此，如果域名 DNS TTL 很短，对应 IP allow 也会较快过期；下一次访问前需要再次 DNS 查询并学习。
 
 ::: warning 当前只学习 IPv4 A 记录
-动态域名授权路径当前只学习 IPv4 A 记录。IPv6 / AAAA 响应不会进入 `allow_out_v2`，`deny_out` 也仍然是 IPv4/IP-CIDR 策略。
+动态域名授权路径当前只学习 IPv4 A 记录。IPv6 / AAAA 响应不会进入 `allow_out_v3`，`deny_out` 也仍然是 IPv4/IP-CIDR 策略。
 :::
 
 ## 哪些流量会进入 CubeEgress
@@ -510,8 +513,10 @@ CubeEgress 并不会看到所有出站包。进入 CubeEgress 必须同时满足
 
 | 流量 | 是否进入 CubeEgress | 原因 |
 | --- | --- | --- |
-| TCP 目的端口 `80`，目的 IP 命中带 `L7_REQUIRED` 的 `allow_out_v2` | 是 | HTTP 需要由 CubeEgress 执行完整 `rules`。 |
-| TCP 目的端口 `443`，目的 IP 命中带 `L7_REQUIRED` 的 `allow_out_v2` | 是 | HTTPS 需要由 CubeEgress 根据 SNI/Host 等执行规则。 |
+| TCP 目的端口 `80`，目的 IP 命中带 `L7_REQUIRED` 的 `allow_out_v3` | 是 | HTTP 需要由 CubeEgress 执行完整 `rules`。 |
+| TCP 目的端口 `443`，目的 IP 命中带 `L7_REQUIRED` 的 `allow_out_v3` | 是 | HTTPS 需要由 CubeEgress 根据 SNI/Host 等执行规则。 |
+| 到 `rules[].match.port` 自定义端口的 TCP，且该 `(ip, port)` 有 L7 行 | 是 | 同上，按规则的端口和 scheme 处理。 |
+| 命中限定端口 `allow_out` 条目（例如 `ip:993:tcp`）的任何流量 | 否 | 普通 L3/L4 透传并做 NAT。 |
 | TCP `80/443`，但目的 IP 只来自普通 `allow_out`，没有 L7 标记 | 否 | 只做 L3/L4 放行和 NAT。 |
 | TCP 非 `80/443`，即使命中 L7 目标 | 否 | CubeEgress 是 HTTP/HTTPS 透明代理，目前只接管 80/443。 |
 | UDP/53 DNS 查询 | 否 | 由 CubeVS DNS 学习逻辑处理。 |
@@ -547,7 +552,7 @@ rules = [
 2. CubeVS 允许 DNS 查询，并记录 pending query。
 3. DNS 响应回来，CubeVS 学习 A 记录，例如 `203.0.113.10/32`，并打上 `L7_REQUIRED`。
 4. 沙箱连接 `203.0.113.10:443`。
-5. `from_cube` 命中带 L7 标记的 `allow_out_v2` 条目，重定向到 `cube-dev`。
+5. `from_cube` 命中带 L7 标记的 `allow_out_v3` 条目，重定向到 `cube-dev`。
 6. TPROXY 把连接交给 CubeEgress。
 7. CubeEgress 检查完整规则，决定 allow/deny/audit/inject。
 
@@ -596,7 +601,7 @@ with Sandbox.create(
 
 效果：
 
-- `1.1.1.1/32` 和 `203.0.113.0/24` 写入 `allow_out_v2`。
+- `1.1.1.1/32` 和 `203.0.113.0/24` 写入 `allow_out_v3`。
 - `0.0.0.0/0` 在 `deny_out` 中作为兜底拒绝。
 - allow 优先级高于 deny，所以这两个目标仍然可访问。
 
@@ -650,7 +655,7 @@ with Sandbox.create(
 
 - `api.github.com` 和 `*.example.com` 写入 `dns_allow`。
 - 允许匹配域名的 DNS A 查询。
-- DNS 响应中的 A 记录临时写入 `allow_out_v2`。
+- DNS 响应中的 A 记录临时写入 `allow_out_v3`。
 - 后续到这些 IP 的 TCP/443 直接 NAT 出网，不进入 CubeEgress，因为普通 `allow_out` 没有 L7 标记。
 
 注意：如果应用跳过 DNS，直接访问域名当前解析出的 IP，而该 IP 尚未通过沙箱 DNS 查询被学习，严格 allow-list 下会被 deny-all 拒绝。
@@ -790,8 +795,8 @@ with Sandbox.create(
 
 ```bash
 sudo cubevsmapdump --list-maps
-sudo cubevsmapdump --map dns_allow,dns_query_track,allow_out_v2,deny_out
-sudo cubevsmapdump --ifindex tapxxx --map dns_allow,allow_out_v2,deny_out
+sudo cubevsmapdump --map dns_allow_v2,dns_query_track,allow_out_v3,deny_out
+sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
 ```
 
 常用字段：
@@ -800,12 +805,14 @@ sudo cubevsmapdump --ifindex tapxxx --map dns_allow,allow_out_v2,deny_out
 | --- | --- |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | 沙箱级 DNS policy mode 的原始 flags。 |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | 表示当前沙箱是否启用 DNS 响应学习。 |
-| `dns_allow[].rules[].domain` | 当前沙箱安装的域名策略规则。 |
-| `dns_allow[].rules[].l7_required` | 这个域名学习出的 IP 后续是否需要进入 CubeEgress。 |
-| `dns_allow[].enabled` / `learning_enabled` / `flags` | 兼容展示字段，数据来自 `ifindex_to_mvmmeta`，不是 `dns_allow` 中存储的条目。 |
+| `dns_allow_v2[].rules[].domain` | 当前沙箱安装的域名策略规则。 |
+| `dns_allow_v2[].rules[].l7_required` | 这个域名学习出的 IP 后续是否需要进入 CubeEgress。 |
+| `dns_allow_v2[].rules[].port_rule` | 该条目只为限定端口的域名条目跟踪 DNS，本身不放行任何流量。 |
+| `dns_allow_v2[].enabled` / `learning_enabled` / `flags` | 兼容展示字段，数据来自 `ifindex_to_mvmmeta`，不是 `dns_allow` 中存储的条目。 |
 | `dns_query_track` | 当前正在等待响应的 DNS 查询，通常生命周期很短。 |
-| `allow_out_v2[].entries[].expires_at_ns` / `expires_in` | `0` 或空表示静态 allow；非零表示 DNS 学习出的临时条目。 |
-| `allow_out_v2[].entries[].l7_required` | 访问该 IP 的 TCP/80、TCP/443 是否进入 CubeEgress。 |
+| `allow_out_v3[].entries[].expires_at_ns` / `expires_in` | `0` 或空表示静态 allow；非零表示 DNS 学习出的临时条目。 |
+| `allow_out_v3[].entries[].cidr` | 行的键：精确行（L7 端口或限定端口的条目）为 `ip/56:port:proto`，旧版 L7 行为 `ip/48:port`，其余为 IP/CIDR。 |
+| `allow_out_v3[].entries[].l7_required` | 命中该行的 TCP 流量是否进入 CubeEgress。 |
 | `deny_out` | 当前沙箱的 deny CIDR，包括用户配置、内置内部网段或 deny-all。 |
 
 ### 查看服务状态

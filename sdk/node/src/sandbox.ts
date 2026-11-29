@@ -60,6 +60,12 @@ function shellQuote(value: string): string {
 
 /** Egress network policy passed to {@link Sandbox.create}. */
 export interface NetworkOptions {
+  /**
+   * Allowed outbound targets: IPv4 addresses/CIDRs, domains, or entries limited
+   * to one port and protocol (`"<ip|domain>:<port>:tcp"`, `":udp"`,
+   * `"<ip|domain>:icmp"`; a CubeSandbox extension). Domains, port-scoped ones
+   * included, require deny-all.
+   */
   allowOut?: string[];
   denyOut?: string[];
   allowPublicTraffic?: boolean;

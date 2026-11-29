@@ -41,7 +41,8 @@ import (
 
 // netPolicyFlagPortRule marks a dns_allow_v2 entry installed only so queries
 // for a port-ruled domain are tracked. It carries no plain or L7 access of its
-// own; the learner takes the rows from the domain's port rules.
+// own; the learner takes the rows from the domain's port rules. Must match
+// NET_POLICY_FLAG_PORT_RULE in src/cubevs.h.
 const netPolicyFlagPortRule = 1 << 2
 
 // maxPortRulesPerHost bounds the port rules one target can carry, the same

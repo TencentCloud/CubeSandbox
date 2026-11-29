@@ -173,6 +173,7 @@ export interface TemplateBuildOptions {
   command?: string[];
   args?: string[];
   dns?: string[];
+  /** Allowed outbound targets: IPv4 addresses/CIDRs, domains, or port-scoped entries (`"203.0.113.10:993:tcp"`). */
   allowOut?: string[];
   denyOut?: string[];
   backend?: string;

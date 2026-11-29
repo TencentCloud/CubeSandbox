@@ -47,10 +47,10 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
-| L3/L4 policy | `allow_out_v2`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
+| L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
 | L7 / domain policy | `dns_allow`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
 
-Entries in `allow_out_v2` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
+Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
 
 Maps are pinned so that programs loaded at different times (for example, per-TAP filters loaded after `Init()`) can share state through the filesystem.
 
@@ -185,7 +185,7 @@ CubeVS enforces per-sandbox outbound network policies entirely in kernel space, 
 
 Each sandbox can have two LPM tries associated with its TAP device:
 
-- **`allow_out_v2`** -- An allow list of destination CIDRs. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
+- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), or an exact `(ip, port, proto)/56` row: an L7 rule's port (TCP, carrying `L7_REQUIRED`) or a port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. Older releases wrote L7 rows as `(ip, port)/48`; the datapath still honours them until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
 - **`deny_out`** -- A deny list of destination CIDRs. If the destination matches (and it was not in the allow list), the packet is dropped.
 
 Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for one sandbox never touch the maps belonging to other sandboxes.
@@ -195,7 +195,7 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 For each outbound packet:
 
 1. If the destination is the sandbox gateway (`169.254.68.5`): allow (internal traffic).
-2. If `allow_out_v2` has a matching entry: allow.
+2. If `allow_out_v3` has a matching entry: allow.
 3. If `deny_out` has a matching entry: drop.
 4. Otherwise: allow.
 
@@ -208,7 +208,7 @@ Regardless of policy configuration, CubeVS always denies the following private a
 When a TAP device is registered, the caller provides an `MVMOptions` struct with:
 
 - `AllowInternetAccess` -- if `false`, a blanket `0.0.0.0/0` deny rule is installed.
-- `AllowOut` / `DenyOut` -- lists of CIDRs (or, for `AllowOut`, domain names -- see §6).
+- `AllowOut` / `DenyOut` -- lists of CIDRs (or, for `AllowOut`, domain names -- see §6 -- and port-scoped entries such as `host:993:tcp` or `host:icmp`).
 
 Policies can be updated at runtime by modifying the inner LPM tries without detaching or reloading BPF programs.
 
@@ -225,11 +225,11 @@ Domain rules are stored per sandbox in `dns_allow`, an LPM trie keyed by reverse
 - Exact match, for example `qq.com` -- matches only `qq.com`.
 - Wildcard prefix, for example `*.qq.com` -- matches subdomains such as `a.qq.com` but not the apex.
 
-When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v2` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
+When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
 
 Cubelet is on this delivery path. While it is stopped, DNS for names that match a domain rule is blocked. Names that match no rule, and negative or truncated replies, are still forwarded by the datapath. Addresses already learned stay in the kernel map until their TTL expires.
 
-Because DNS-learned rules land in the same `allow_out_v2` map as static CIDRs, the fast path in §5 does not need any special case for them.
+Because DNS-learned rules land in the same `allow_out_v3` map as static CIDRs, the fast path in §5 does not need any special case for them.
 
 ### 6.2 Zero Cost When Unused
 
