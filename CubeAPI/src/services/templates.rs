@@ -4,7 +4,7 @@
 
 use uuid::Uuid;
 
-use super::validate_allow_out_domains_require_deny_all;
+use super::validate_network_targets;
 use crate::{
     cubemaster::{
         CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig, CreateTemplateEnv,
@@ -722,7 +722,7 @@ fn build_template_cube_network_config(
 ) -> AppResult<Option<CreateTemplateCubeNetworkConfig>> {
     let allow_out = body.allow_out.clone().unwrap_or_default();
     let deny_out = body.deny_out.clone().unwrap_or_default();
-    validate_allow_out_domains_require_deny_all(
+    validate_network_targets(
         &allow_out,
         &deny_out,
         body.allow_internet_access == Some(false),

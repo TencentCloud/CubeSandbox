@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use super::validate_allow_out_domains_require_deny_all;
+use super::validate_network_targets;
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
@@ -2045,11 +2045,7 @@ pub(crate) fn build_cube_network_config(
         .and_then(|n| n.allow_out.clone())
         .unwrap_or_default();
     let deny_out = network.and_then(|n| n.deny_out.clone()).unwrap_or_default();
-    validate_allow_out_domains_require_deny_all(
-        &allow_out,
-        &deny_out,
-        allow_internet_access == Some(false),
-    )?;
+    validate_network_targets(&allow_out, &deny_out, allow_internet_access == Some(false))?;
 
     if let Some(rs) = network.and_then(|n| n.rules.as_ref()) {
         for (index, rule) in rs.iter().enumerate() {

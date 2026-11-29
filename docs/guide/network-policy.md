@@ -48,8 +48,8 @@ At sandbox creation time, these fields jointly control egress behavior:
 | Field | Where to set it | Layer | Meaning |
 | --- | --- | --- | --- |
 | `allow_internet_access` | `Sandbox.create(allow_internet_access=...)` | CubeVS | Whether public internet egress is allowed by default. Defaults to `true`. When set to `false`, CubeVS installs a `0.0.0.0/0` deny-all rule and relies on explicit allow targets to punch holes. |
-| `allow_out` | `network["allow_out"]` | CubeVS | Explicitly allowed IPv4 addresses, CIDRs, or DNS names. IP/CIDR targets go into `allow_out_v2`; domain targets go into `dns_allow` and become temporary IP allows through DNS query/response learning. |
-| `deny_out` | `network["deny_out"]` | CubeVS | Explicitly denied IPv4 addresses or CIDRs. Domain names are not accepted here. |
+| `allow_out` | `network["allow_out"]` | CubeVS | Explicitly allowed IPv4 addresses, CIDRs, or DNS names. IP/CIDR targets go into `allow_out_v2`; domain targets go into `dns_allow` and become temporary IP allows through DNS query/response learning. An entry can also be limited to one port and protocol, such as `203.0.113.10:993:tcp` (see [Port- and protocol-scoped entries](#port-and-protocol-scoped-entries)). |
+| `deny_out` | `network["deny_out"]` | CubeVS | Explicitly denied IPv4 addresses or CIDRs. Domain names and port-scoped entries are not accepted here. |
 | `rules` | `network["rules"]` | CubeVS + CubeEgress | HTTP/HTTPS L7 rules. CubeVS only extracts `match.sni` / `match.host` as network reachability targets and attaches the L7 flag; CubeEgress evaluates the complete match/action rule. |
 
 CubeVS evaluates the base IP policy in this order:
@@ -115,6 +115,40 @@ When `allow_out` contains a DNS name, the request must also establish a deny-all
 
 This is required because domain `allow_out` entries are learned into temporary IP allow entries after DNS A responses. Without a deny-all fallback, unmatched destinations would still be allowed by the default-allow policy, making the domain allow list misleading.
 
+#### Port- and protocol-scoped entries
+
+An `allow_out` entry can limit a single IPv4 address or a domain to one destination port and protocol:
+
+| Entry | Allows |
+| --- | --- |
+| `203.0.113.10:993:tcp` | TCP 993 to `203.0.113.10` only |
+| `imap.example.com:993:tcp` | TCP 993 to every address DNS learns for `imap.example.com` |
+| `*.example.com:465:tcp` | TCP 465 to every learned address of a subdomain of `example.com` |
+| `8.8.8.8:53:udp` | UDP 53 to `8.8.8.8` only |
+| `8.8.8.8:icmp` | ICMP echo to `8.8.8.8` only |
+
+Rules:
+
+- A port must come with a protocol, and `tcp` / `udp` must come with a port. `host:993` and `host:tcp` are rejected.
+- `icmp` takes no port. `host:0:icmp` and `host:993:icmp` are rejected.
+- The port is a decimal number in 1-65535 without leading zeros. Protocol names are case-insensitive.
+- The host must be a single IPv4 address or a domain (a leading `*.` is allowed). CIDRs, including `/32`, are rejected.
+- Each host can have at most 8 port-scoped entries.
+- `deny_out` does not accept port-scoped entries.
+- A port-scoped domain entry is a domain entry, so it also needs the deny-all fallback above.
+
+Under deny-all, a port-scoped entry opens only that port and protocol: other ports, other protocols and ICMP to the same host stay denied. A plain entry for the same host (`203.0.113.10` or `imap.example.com`) still allows every port and protocol, because both entries apply.
+
+The traffic is plain NAT and never passes CubeEgress, so it works for any TCP or UDP protocol, including IMAPS, SMTPS and DNS. For HTTP/HTTPS policy use `rules` instead. A `tcp` entry on the same host and port as an L7 rule is rejected, because the passthrough would bypass CubeEgress; for example, `api.example.com:443:tcp` together with a rule for `api.example.com` on 443. When the two only meet at run time, for example an L7 domain that resolves to an IP with a port-scoped entry, the L7 rule wins.
+
+Limits:
+
+- Enforcement is per IP. `imap.example.com:993:tcp` allows TCP 993 on the learned addresses, so another name served from the same address is reachable on that port too.
+- Domain entries need DNS answers from the tracked resolver. A connection to a hard-coded IP that was never learned is denied.
+- Only ICMP echo is supported.
+- The syntax is a CubeSandbox extension. The E2B SDKs pass it through unchanged to CubeSandbox, but E2B Cloud does not accept it.
+- Rolling back to a release without port-scoped entries drops them, which narrows access (fail closed). Requests that still contain such entries are rejected by the older release, so remove them before rolling back.
+
 ### `deny_out`
 
 `deny_out` only accepts IPv4 addresses or IPv4 CIDRs:
@@ -128,7 +162,7 @@ network={
 }
 ```
 
-`deny_out` does not accept domain names. Domain-based denial would require accounting for DNS resolution, multiple A records, TTLs, CNAMEs, and cache poisoning. The current denial path is a pure IP/CIDR LPM match.
+`deny_out` does not accept domain names or port-scoped entries. Domain-based denial would require accounting for DNS resolution, multiple A records, TTLs, CNAMEs, and cache poisoning. The current denial path is a pure IP/CIDR LPM match.
 
 In strict mode with `allow_internet_access=false`, `0.0.0.0/0` is already installed as the fallback deny entry in `deny_out`. Additional narrower `deny_out` entries are usually only documentation of intent and do not make the policy stricter than deny-all; the important configuration is the set of `allow_out` holes or L7 `rules` with `host` / `sni` targets.
 
@@ -735,6 +769,9 @@ Effect:
 | `allow_internet_access=False`, no allow targets | Any public IP | Rejected by `0.0.0.0/0`. TCP RST, non-TCP drop. |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | Allowed, NATed directly. |
 | `allow_internet_access=False` + `allow_out=["api.example.com"]` | DNS first, then learned IP | Allowed after DNS A response is learned, NATed directly. |
+| `allow_internet_access=False` + `allow_out=["203.0.113.10:993:tcp"]` | `203.0.113.10` | Only TCP 993 is allowed, NATed directly. Other ports, UDP and ICMP are rejected. |
+| `allow_internet_access=False` + `allow_out=["imap.example.com:993:tcp"]` | DNS first, then learned IP | Only TCP 993 to the learned IP is allowed after the DNS A response is learned. |
+| `allow_out=["api.example.com:443:tcp"]` + `rules` for `api.example.com` on 443 | - | Rejected: the passthrough would bypass CubeEgress. |
 | `allow_internet_access=False` + `rules` contains `sni="api.example.com"` | `api.example.com:443` | DNS-learned IP carries L7 flag; TCP/443 enters CubeEgress. |
 | `allow_internet_access=False` + `rules` contains `sni="api.example.com"` | `api.example.com` over UDP/443 (QUIC) or ICMP | Rejected: L7 rules authorize TCP only. Add `api.example.com` to plain `allow_out` to allow it. |
 | `rules` only has `path="/v1/*"`, no `host`/`sni` | Strict allow-list | May never reach CubeEgress because CubeVS has no network target to allow. |

@@ -329,3 +329,63 @@ describe("validateAllowOutDomainsRequireDenyAll", () => {
     ).not.toThrow();
   });
 });
+
+describe("port-scoped allowOut targets", () => {
+  it.each([
+    "203.0.113.10:993:tcp",
+    "8.8.8.8:53:UDP",
+    "8.8.8.8:icmp",
+  ])("accepts IP target %s without deny-all", (target) => {
+    expect(() => validateAllowOutDomainsRequireDenyAll([target])).not.toThrow();
+  });
+
+  it.each(["imap.qq.com:993:tcp", "*.qq.com:465:tcp", "IMAP.QQ.com.:icmp"])(
+    "treats domain target %s as a domain that needs deny-all",
+    (target) => {
+      expect(() => validateAllowOutDomainsRequireDenyAll([target])).toThrow(/must disable public/);
+      expect(() => validateAllowOutDomainsRequireDenyAll([target], ["0.0.0.0/0"])).not.toThrow();
+      expect(() => validateAllowOutDomainsRequireDenyAll([target], undefined, true)).not.toThrow();
+    },
+  );
+
+  it.each([
+    "1.2.3.4:993",
+    "1.2.3.4:tcp",
+    "1.2.3.4:0:tcp",
+    "1.2.3.4:65536:tcp",
+    "1.2.3.4:099:tcp",
+    "1.2.3.4:+99:tcp",
+    "1.2.3.4: 99:tcp",
+    "1.2.3.4:0:icmp",
+    "1.2.3.4:993:icmp",
+    "1.2.3.4:icmp:8",
+    "1.2.3.4:993:sctp",
+    "1.2.3.4:993:tcp:x",
+    "10.0.0.0/24:993:tcp",
+    "1.2.3.4/32:icmp",
+    ":993:tcp",
+    "999.1.1.1:53:udp",
+    "a b.com:53:udp",
+    "api.*.example.com:53:udp",
+  ])("rejects %s with ApiError(400)", (target) => {
+    let thrown: unknown;
+    try {
+      validateAllowOutDomainsRequireDenyAll([target], undefined, true);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(ApiError);
+    expect((thrown as ApiError).statusCode).toBe(400);
+  });
+
+  it("leaves IPv6 targets to the server", () => {
+    expect(() => validateAllowOutDomainsRequireDenyAll(["2001:db8::1"])).not.toThrow();
+    expect(() => validateAllowOutDomainsRequireDenyAll([], ["2001:db8::/32"])).not.toThrow();
+  });
+
+  it("rejects port-scoped denyOut targets", () => {
+    expect(() => validateAllowOutDomainsRequireDenyAll([], ["1.2.3.4:22:tcp"])).toThrow(
+      /deny_out does not support port-scoped targets/,
+    );
+  });
+});
