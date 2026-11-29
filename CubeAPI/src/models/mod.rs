@@ -475,6 +475,21 @@ pub struct NewSandbox {
     #[serde(rename = "templateID")]
     pub template_id: String,
 
+    /// Optional instance type (scheduling pool) for the new sandbox.
+    ///
+    /// When omitted — the normal case, including all E2B SDK callers — CubeAPI
+    /// does not send the field to CubeMaster, so the sandbox inherits the
+    /// template's instance type and stays in the template's pool. Supplying it
+    /// is an explicit choice and must match the template's pool; CubeMaster
+    /// rejects a mismatch rather than silently moving the sandbox.
+    #[serde(
+        rename = "instanceType",
+        alias = "instance_type",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance_type: Option<String>,
+
     /// Optional idle TTL in seconds. See docs/guide/lifecycle.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
