@@ -1626,3 +1626,37 @@ func TestPartialApplyRollsBackToMirror(t *testing.T) {
 		t.Fatal("rolled-back address reappeared")
 	}
 }
+
+// TestAllowMirrorProtoRoundTrip ensures Proto is part of a mirror row's
+// identity: two /56 rows differing only in protocol stay distinct through
+// row()/allowMirrorEntryFromRow and the allow diff.
+func TestAllowMirrorProtoRoundTrip(t *testing.T) {
+	addr := ipToUint32(net.IPv4(192, 0, 2, 60))
+	tcpKey := lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(53), Proto: ipprotoTCP}
+	udpKey := lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(53), Proto: ipprotoUDP}
+	val := netPolicyValueV3{KeyPrefixlen: 56}
+
+	tcp := allowMirrorEntryFromRow(tcpKey, val)
+	udp := allowMirrorEntryFromRow(udpKey, val)
+	if tcp.Proto != ipprotoTCP || udp.Proto != ipprotoUDP {
+		t.Fatalf("proto not mirrored: tcp=%+v udp=%+v", tcp, udp)
+	}
+	for _, e := range []allowMirrorEntry{tcp, udp} {
+		key, gotVal, err := e.row()
+		if err != nil {
+			t.Fatalf("row(): %v", err)
+		}
+		if key.Proto != e.Proto || key.Prefixlen != 56 || gotVal.KeyPrefixlen != 56 {
+			t.Fatalf("row() lost identity: key=%+v val=%+v", key, gotVal)
+		}
+	}
+
+	d := diffAllowOut([]allowMirrorEntry{tcp}, []allowMirrorEntry{tcp, udp})
+	if len(d.del) != 0 || len(d.upsert) != 1 || d.upsert[0].key != udpKey {
+		t.Fatalf("diff did not treat protocols as distinct rows: %+v", d)
+	}
+	d = diffAllowOut([]allowMirrorEntry{tcp, udp}, []allowMirrorEntry{udp})
+	if len(d.upsert) != 0 || len(d.del) != 1 || d.del[0] != tcpKey {
+		t.Fatalf("diff did not delete only the tcp row: %+v", d)
+	}
+}

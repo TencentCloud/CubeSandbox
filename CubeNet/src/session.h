@@ -176,8 +176,9 @@ enum flow_verdict {
  *
  * Priority: allow_out_v3 > deny_out > default allow.
  *
- *   1. Look up (daddr, dport)/48 in allow_out_v3. LPM automatically falls
- *      back to a matching /32 or subnet entry. A non-expired L7_REQUIRED
+ *   1. Look up (daddr, dport, protocol)/56 in allow_out_v3. LPM
+ *      automatically falls back to a matching (daddr, dport)/48, /32 or
+ *      subnet entry. A non-expired L7_REQUIRED
  *      entry returns FLOW_HTTP / FLOW_HTTPS only for TCP: L7 intercept is a
  *      TCP TPROXY path. UDP and ICMP that hit the same allow entry return
  *      FLOW_SNAT. Any other non-expired allow entry returns FLOW_SNAT.
@@ -188,7 +189,7 @@ enum flow_verdict {
  * Traffic to mvm_gateway_ip is internal (destined for cube-dev) and always
  * allowed regardless of policy.
  *
- * The L7 (/48) lookup is performed FIRST, before the deny check. This is
+ * The exact (/56) lookup is performed FIRST, before the deny check. This is
  * the key fix for DNS-learned L7 entries: those are stored as (ip, port)/48
  * in allow_out_v3, but the old session_policy_allowed() used a hardcoded
  * /32 key and could never match them, so an already-authorized L7 flow fell
@@ -206,14 +207,16 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 	if (daddr == mvm_gateway_ip)
 		return FLOW_SNAT;
 
-	/* 1) Allow: the /48 lookup resolves an exact L7 rule or falls back
-	 * to a plain /32/subnet rule in the same LPM trie.
+	/* 1) Allow: the /56 lookup resolves an exact (ip, port, proto) rule or
+	 * falls back to an (ip, port)/48 L7 rule or a plain /32/subnet rule in
+	 * the same LPM trie.
 	 */
 	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
 	if (inner_map) {
-		key.prefixlen = 48;
+		key.prefixlen = 56;
 		key.ip = daddr;
 		key.port = dport;
+		key.proto = protocol;
 		value = bpf_map_lookup_elem(inner_map, &key);
 		if (value && (value->expires_at_ns == 0 ||
 			      value->expires_at_ns > now)) {

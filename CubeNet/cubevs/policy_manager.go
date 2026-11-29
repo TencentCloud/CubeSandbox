@@ -145,9 +145,12 @@ type DNSIPTTL struct {
 // carries the L7 scheme and the DNS-learned expiry. ExpiresAtNs == 0 marks a
 // static row.
 type allowMirrorEntry struct {
-	IP          string `json:"ip"`
-	Prefixlen   uint32 `json:"prefixlen"`
-	Port        uint16 `json:"port,omitempty"`
+	IP        string `json:"ip"`
+	Prefixlen uint32 `json:"prefixlen"`
+	Port      uint16 `json:"port,omitempty"`
+	// Proto is the IPPROTO_* of an exact (ip, port, proto)/56 row; 0 for
+	// every shorter row. Part of the row's identity, like Port.
+	Proto       uint8  `json:"proto,omitempty"`
 	Flags       uint8  `json:"flags,omitempty"`
 	Scheme      uint8  `json:"scheme,omitempty"`
 	ExpiresAtNs uint64 `json:"expires_at_ns,omitempty"`
@@ -1554,6 +1557,7 @@ func allowMirrorEntryFromRow(key lpmKeyV3, val netPolicyValueV3) allowMirrorEntr
 		IP:          uint32ToIP(key.IP).String(),
 		Prefixlen:   key.Prefixlen,
 		Port:        ntohsPort(key.Port),
+		Proto:       key.Proto,
 		Flags:       val.Flags,
 		Scheme:      val.Scheme,
 		ExpiresAtNs: val.ExpiresAtNS,
@@ -1569,7 +1573,7 @@ func (e allowMirrorEntry) row() (lpmKeyV3, netPolicyValueV3, error) {
 	if ip == nil {
 		return lpmKeyV3{}, netPolicyValueV3{}, fmt.Errorf("invalid mirror IP: %s", e.IP) //nolint:err113
 	}
-	key := lpmKeyV3{Prefixlen: e.Prefixlen, IP: ipToUint32(ip), Port: htonsPort(e.Port)}
+	key := lpmKeyV3{Prefixlen: e.Prefixlen, IP: ipToUint32(ip), Port: htonsPort(e.Port), Proto: e.Proto}
 	val := netPolicyValueV3{
 		ExpiresAtNS:  e.ExpiresAtNs,
 		Flags:        e.Flags,
@@ -1674,7 +1678,10 @@ func lessLPMKeyV3(a, b lpmKeyV3) bool {
 	if a.IP != b.IP {
 		return a.IP < b.IP
 	}
-	return a.Port < b.Port
+	if a.Port != b.Port {
+		return a.Port < b.Port
+	}
+	return a.Proto < b.Proto
 }
 
 func lessLPMKey(a, b lpmKey) bool {
@@ -1700,7 +1707,10 @@ func sortAllowMirror(entries []allowMirrorEntry) {
 		if a.IP != b.IP {
 			return a.IP < b.IP
 		}
-		return a.Port < b.Port
+		if a.Port != b.Port {
+			return a.Port < b.Port
+		}
+		return a.Proto < b.Proto
 	})
 }
 

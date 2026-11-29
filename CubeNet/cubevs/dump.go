@@ -558,6 +558,10 @@ func dumpPolicyInnerMap(innerMapID uint32, now uint64) ([]PolicyEntryDump, error
 }
 
 func dumpLPMCIDRV3(key lpmKeyV3) string {
+	if key.Prefixlen > 48 {
+		return fmt.Sprintf("%s/%d:%d:%s", uint32ToIP(key.IP).String(), key.Prefixlen,
+			ntohsPort(key.Port), protocolName(key.Proto))
+	}
 	if key.Port != 0 {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}

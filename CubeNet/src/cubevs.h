@@ -258,11 +258,15 @@ struct lpm_key {
 };
 
 /* LPM key for allow_out_v3. Carries the destination IP (32-bit, network
- * byte order) and an optional destination port (16-bit, network byte order)
- * so a single longest-prefix lookup resolves:
- *   - exact (ip, port): prefixlen = 48  (ip[4] + port[2])
- *   - ip only (any port): prefixlen = 32  (ip[4], port ignored)
- *   - ip/mask subnet:        prefixlen < 32  (only top bits of ip matter)
+ * byte order), an optional destination port (16-bit, network byte order) and
+ * an optional IP protocol, so a single longest-prefix lookup resolves:
+ *   - exact (ip, port, proto): prefixlen = 56  (ip[4] + port[2] + proto[1])
+ *   - exact (ip, port):        prefixlen = 48  (ip[4] + port[2], any proto)
+ *   - ip only (any port):      prefixlen = 32  (ip[4], port ignored)
+ *   - ip/mask subnet:          prefixlen < 32  (only top bits of ip matter)
+ * The datapath always looks up at /56, so shorter rows keep matching through
+ * the trie's longest-prefix fallback. ICMP rows use port 0. Rows shorter than
+ * /56 leave proto 0 (the trie ignores bits past an entry's prefixlen).
  * The struct is padded to 12 bytes (8-byte data payload) so the trie's
  * word-wise compare stays 4-byte aligned on every kernel. Insert and
  * lookup MUST both fill ip/port from network-byte-order bytes (matching
@@ -272,8 +276,9 @@ struct lpm_key {
 struct lpm_key_v3 {
 	__u32 prefixlen;
 	__u32 ip;     /* network byte order */
-	__u16 port;   /* network byte order; 0 when key is ip-only/subnet */
-	__u16 _pad;   /* 0; keeps the data payload at 8 bytes */
+	__u16 port;   /* network byte order; 0 when key is ip-only/subnet/icmp */
+	__u8 proto;   /* IPPROTO_*; 0 for rows shorter than /56 */
+	__u8 _pad;    /* 0; keeps the data payload at 8 bytes */
 };
 
 struct dns_allow_key {
