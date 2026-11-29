@@ -45,6 +45,10 @@ type netPolicyPlan struct {
 	dnsAllowRules   []dnsAllowRule
 	denyOutEntries  []denyOutPolicyEntry
 	dnsPolicyFlags  uint8
+	// Port-scoped allow_out entries, kept apart from the plain/L7 inputs
+	// (see port_rules.go).
+	allowOutPortEntries []allowOutPortEntry
+	dnsPortRules        []dnsPortRule
 }
 
 // newInnerLPMMap creates a new LPM trie map with uint32 values for deny_out.
@@ -698,7 +702,11 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	if opts.AllowOut != nil {
 		allowOut = *opts.AllowOut
 	}
-	allowOutCIDRs, dnsAllowDomains, err := splitAllowOutTargets(allowOut)
+	allowOutCIDRs, dnsAllowDomains, portTargets, err := splitAllowOutTargets(allowOut)
+	if err != nil {
+		return nil, err
+	}
+	portEntries, dnsPortRules, err := buildPortRulePlan(portTargets)
 	if err != nil {
 		return nil, err
 	}
@@ -740,6 +748,9 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 		}
 		dnsAllowRules = append(dnsAllowRules, catchAll)
 	}
+	if err := checkPortRuleL7Conflicts(portEntries, dnsPortRules, allowOutEntries, dnsAllowRules); err != nil {
+		return nil, err
+	}
 
 	var denyOutEntries []denyOutPolicyEntry
 	if opts.AllowInternetAccess != nil && !*opts.AllowInternetAccess {
@@ -762,11 +773,18 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 		// here turns on the existing learning flag without a new mvm_meta field.
 		l7Names = append(l7Names, "*")
 	}
+	// Port-ruled domains are learned too; only whether any name is learned
+	// matters to the flag.
+	for _, r := range dnsPortRules {
+		l7Names = append(l7Names, r.domain)
+	}
 	plan := &netPolicyPlan{
-		allowOutEntries: allowOutEntries,
-		dnsAllowRules:   dnsAllowRules,
-		denyOutEntries:  denyOutEntries,
-		dnsPolicyFlags:  dnsPolicyFlagsForDomains(dnsAllowDomains, l7Names),
+		allowOutEntries:     allowOutEntries,
+		dnsAllowRules:       dnsAllowRules,
+		denyOutEntries:      denyOutEntries,
+		dnsPolicyFlags:      dnsPolicyFlagsForDomains(dnsAllowDomains, l7Names),
+		allowOutPortEntries: portEntries,
+		dnsPortRules:        dnsPortRules,
 	}
 	if err := validateNetPolicyPlan(plan); err != nil {
 		return nil, err
@@ -927,13 +945,31 @@ func expandedAllowOutEntryCount(entries []allowOutPolicyEntry) int {
 }
 
 func validateNetPolicyPlan(plan *netPolicyPlan) error {
-	if err := validateNetPolicyEntryCount("network.allow_out_v3", expandedAllowOutEntryCount(plan.allowOutEntries), maxNetPolicyEntries); err != nil {
+	allowRows := expandedAllowOutEntryCount(plan.allowOutEntries) + portRuleRowCount(plan.allowOutPortEntries)
+	if err := validateNetPolicyEntryCount("network.allow_out_v3", allowRows, maxNetPolicyEntries); err != nil {
 		return err
 	}
-	if err := validateNetPolicyEntryCount("network.dns_allow", len(plan.dnsAllowRules), maxDNSAllowDomains); err != nil {
+	if err := validateNetPolicyEntryCount("network.dns_allow", dnsAllowEntryCount(plan), maxDNSAllowDomains); err != nil {
 		return err
 	}
 	return validateNetPolicyEntryCount("network.deny_out", len(effectiveDenyOutEntriesForReplace(plan)), maxNetPolicyEntries)
+}
+
+// dnsAllowEntryCount is the number of dns_allow_v2 entries a plan occupies:
+// its plain/L7 domain rules plus one tracking entry per port-ruled domain
+// that has no plain/L7 rule of its own.
+func dnsAllowEntryCount(plan *netPolicyPlan) int {
+	n := len(plan.dnsAllowRules)
+	seen := make(map[string]struct{}, n)
+	for _, r := range plan.dnsAllowRules {
+		seen[normalizeQName(r.domain)] = struct{}{}
+	}
+	for _, r := range plan.dnsPortRules {
+		if _, ok := seen[r.domain]; !ok {
+			n++
+		}
+	}
+	return n
 }
 
 func validateNetPolicyEntryCounts(allowOutCIDRs, l7AllowOutCIDRs, dnsAllowDomains, l7DNSAllowDomains, denyOut []string) error {
@@ -1026,31 +1062,41 @@ func setDNSPolicyFlags(ifindex uint32, flags uint8) error {
 }
 
 // splitAllowOutTargets separates user-facing allow_out targets into IPv4/CIDR
-// entries for allow_out_v3 and DNS names for dns_allow_v2.
-func splitAllowOutTargets(targets []string) ([]string, []string, error) {
+// entries for allow_out_v3, DNS names for dns_allow_v2, and port-scoped
+// entries ("<host>:<port>:tcp|udp", "<host>:icmp", see port_rules.go).
+func splitAllowOutTargets(targets []string) ([]string, []string, []portTarget, error) {
 	cidrs := make([]string, 0, len(targets))
 	domains := make([]string, 0, len(targets))
+	var ports []portTarget
 	for _, rawTarget := range targets {
 		target := strings.TrimSpace(rawTarget)
 		if target == "" {
-			return nil, nil, fmt.Errorf("invalid allow_out target: empty") //nolint:err113
+			return nil, nil, nil, fmt.Errorf("invalid allow_out target: empty") //nolint:err113
+		}
+		if isPortScopedTarget(target) {
+			pt, err := parsePortScopedTarget(target)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			ports = append(ports, pt)
+			continue
 		}
 		if isIPv4Target(target) {
 			cidrs = append(cidrs, target)
 			continue
 		}
 		if strings.Contains(target, "/") {
-			return nil, nil, fmt.Errorf("invalid allow_out CIDR target: %s", target) //nolint:err113
+			return nil, nil, nil, fmt.Errorf("invalid allow_out CIDR target: %s", target) //nolint:err113
 		}
 		if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
-			return nil, nil, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
+			return nil, nil, nil, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
 		}
 		if !IsAllowOutDomainTarget(target) {
-			return nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
+			return nil, nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 		}
 		domains = append(domains, target)
 	}
-	return cidrs, domains, nil
+	return cidrs, domains, ports, nil
 }
 
 func isIPv4Target(target string) bool {
@@ -1088,8 +1134,15 @@ func isDottedDecimalLikeTarget(target string) bool {
 // because digits are valid DNS label characters, so asking it directly reports a
 // bare IPv4 literal as a domain. Callers outside this package need the install
 // decision, not the name-shape check, so this is the one they get.
+//
+// A port-scoped entry ("<domain>:<port>:tcp", "<domain>:icmp") is a domain
+// target too: it needs DNS learning to resolve its addresses.
 func IsAllowOutDomainTarget(target string) bool {
 	target = strings.TrimSpace(target)
+	if isPortScopedTarget(target) {
+		pt, err := parsePortScopedTarget(target)
+		return err == nil && pt.domain != ""
+	}
 	if target == "" || isIPv4Target(target) || strings.Contains(target, "/") {
 		return false
 	}
