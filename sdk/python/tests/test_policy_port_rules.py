@@ -23,6 +23,8 @@ from cubesandbox._policy import (
         ("imap.qq.com:993:tcp", "imap.qq.com"),
         ("IMAP.QQ.com.:65535:tcp", "IMAP.QQ.com."),
         ("*.qq.com:465:tcp", "*.qq.com"),
+        ("10.0.0.56/32:3000:tcp", "10.0.0.56"),
+        ("10.0.0.56/32:icmp", "10.0.0.56"),
     ],
 )
 def test_parse_valid_port_scoped_targets(target: str, host: str) -> None:
@@ -46,7 +48,10 @@ def test_parse_valid_port_scoped_targets(target: str, host: str) -> None:
         "1.2.3.4:993:sctp",
         "1.2.3.4:993:tcp:x",
         "10.0.0.0/24:993:tcp",
-        "1.2.3.4/32:icmp",
+        "1.2.3.4/31:993:tcp",
+        "/32:993:tcp",
+        "foo.com/32:53:udp",
+        "1.2.3.4/032:icmp",
         ":993:tcp",
         "999.1.1.1:53:udp",
         "a b.com:53:udp",

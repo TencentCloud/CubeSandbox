@@ -4304,6 +4304,10 @@ mod tests {
                 "*.example.com:443:TCP",
                 l7_rule(Some("*.example.com"), None, Some("https"), None),
             ),
+            (
+                "198.51.100.1/32:443:tcp",
+                l7_rule(None, Some("198.51.100.1"), None, None),
+            ),
         ];
         for (target, rule) in cases {
             let err = network_with(&[target], vec![rule]).unwrap_err();

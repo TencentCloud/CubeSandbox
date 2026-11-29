@@ -579,12 +579,21 @@ def _parse_port_scoped_target(target: str) -> str:
         raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
 
     host = parts[0]
+    if "/" in host:
+        # "<ip>/32" names the same single address; anything wider cannot carry a port.
+        addr, prefix = host.split("/", 1)
+        try:
+            single_ipv4 = prefix == "32" and ipaddress.ip_address(addr).version == 4
+        except ValueError:
+            single_ipv4 = False
+        if not single_ipv4:
+            raise bad(
+                "a port-scoped target must be a single IPv4 address (optionally /32) "
+                "or a domain, not a CIDR"
+            )
+        host = addr
     if not host:
         raise bad("empty host")
-    if "/" in host:
-        raise bad(
-            "a port-scoped target must be a single IPv4 address or a domain, not a CIDR"
-        )
     try:
         if ipaddress.ip_address(host).version == 4:
             return host

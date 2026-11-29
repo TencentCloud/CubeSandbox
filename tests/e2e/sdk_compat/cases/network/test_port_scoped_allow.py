@@ -20,21 +20,21 @@ from framework.capabilities import NETWORK_DNS_ALLOW, NETWORK_PORT_SCOPED
 from framework.cleanup import safe_kill
 from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
-    TCP_TARGET_IP,
-    TCP_TARGET_PORT,
     assert_tcp_blocked,
     assert_tcp_reachable,
     tcp_probe_command,
 )
 
-# A port on TCP_TARGET_IP that is reachable without any policy, used to show a
-# port-scoped entry does not open the host's other ports.
+# A DNS server reachable over both UDP/53 and TCP/53 without any policy. The
+# TCP and UDP cases both target it, so each can show the other protocol stays
+# denied.
+TARGET_IP = os.environ.get("SDK_E2E_PORT_SCOPED_TARGET_IP", "183.60.83.19")
+# Another port on TARGET_IP, used to show a port-scoped entry does not open the
+# host's other ports.
 OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_OTHER_TCP_PORT", "443"))
 DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DOMAIN_TCP_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
 DOMAIN_OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_DOMAIN_OTHER_PORT", "80"))
-# A public DNS server reachable over UDP/53 and TCP/53.
-DNS_SERVER = os.environ.get("SDK_E2E_PORT_SCOPED_DNS_SERVER", "8.8.8.8")
 
 pytestmark = [
     pytest.mark.e2e,
@@ -87,7 +87,8 @@ def _resolve_command(host: str) -> str:
 
 @pytest.mark.sandbox_create_options(
     network={
-        "allow_out": [f"{TCP_TARGET_IP}:{TCP_TARGET_PORT}:tcp"],
+        # The /32 form names the same single address as the bare IP.
+        "allow_out": [f"{TARGET_IP}/32:53:tcp"],
         "deny_out": ["0.0.0.0/0"],
     },
 )
@@ -95,11 +96,19 @@ def test_ip_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
     timeout = sdk_e2e_config.network_probe_timeout
 
     assert_tcp_reachable(
-        _run(sdk_sandbox, sdk_e2e_config, tcp_probe_command(timeout=timeout)), TCP_TARGET_IP
+        _run(
+            sdk_sandbox, sdk_e2e_config, tcp_probe_command(host=TARGET_IP, port=53, timeout=timeout)
+        ),
+        TARGET_IP,
+        53,
     )
     assert_tcp_blocked(
-        _run(sdk_sandbox, sdk_e2e_config, tcp_probe_command(port=OTHER_TCP_PORT, timeout=timeout)),
-        TCP_TARGET_IP,
+        _run(
+            sdk_sandbox,
+            sdk_e2e_config,
+            tcp_probe_command(host=TARGET_IP, port=OTHER_TCP_PORT, timeout=timeout),
+        ),
+        TARGET_IP,
         OTHER_TCP_PORT,
     )
     assert_tcp_blocked(
@@ -110,33 +119,31 @@ def test_ip_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
         ),
         ALTERNATE_TCP_TARGET_IP,
     )
-    if TCP_TARGET_PORT == 53:
-        udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(TCP_TARGET_IP, timeout))
-        assert_command_ok(udp)
-        assert udp.stdout.strip() != "OK", (
-            f"UDP to {TCP_TARGET_IP}:53 should stay denied by a tcp-only entry; "
-            f"stdout={udp.stdout!r}"
-        )
+    udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(TARGET_IP, timeout))
+    assert_command_ok(udp)
+    assert udp.stdout.strip() != "OK", (
+        f"UDP to {TARGET_IP}:53 should stay denied by a tcp-only entry; stdout={udp.stdout!r}"
+    )
 
 
 @pytest.mark.sandbox_create_options(
     network={
-        "allow_out": [f"{DNS_SERVER}:53:udp"],
+        "allow_out": [f"{TARGET_IP}:53:udp"],
         "deny_out": ["0.0.0.0/0"],
     },
 )
 def test_ip_udp_port_entry_opens_udp_only(sdk_sandbox, sdk_e2e_config):
     timeout = sdk_e2e_config.network_probe_timeout
 
-    udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(DNS_SERVER, timeout))
+    udp = _run(sdk_sandbox, sdk_e2e_config, _udp_dns_probe_command(TARGET_IP, timeout))
     assert_command_ok(udp)
     assert udp.stdout.strip() == "OK", (
-        f"UDP {DNS_SERVER}:53 should be allowed; stdout={udp.stdout!r} stderr={udp.stderr!r}"
+        f"UDP {TARGET_IP}:53 should be allowed; stdout={udp.stdout!r} stderr={udp.stderr!r}"
     )
     tcp = _run(
-        sdk_sandbox, sdk_e2e_config, tcp_probe_command(host=DNS_SERVER, port=53, timeout=timeout)
+        sdk_sandbox, sdk_e2e_config, tcp_probe_command(host=TARGET_IP, port=53, timeout=timeout)
     )
-    assert_tcp_blocked(tcp, DNS_SERVER, 53)
+    assert_tcp_blocked(tcp, TARGET_IP, 53)
 
 
 @pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
@@ -173,7 +180,13 @@ def test_domain_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config)
 
 @pytest.mark.parametrize(
     "target",
-    ["8.8.8.8:53", "8.8.8.8:tcp", "8.8.8.8:0:icmp", "10.0.0.0/24:53:udp", "8.8.8.8:99999:tcp"],
+    [
+        "183.60.83.19:53",
+        "183.60.83.19:tcp",
+        "183.60.83.19:0:icmp",
+        "183.60.83.0/24:53:udp",
+        "183.60.83.19:99999:tcp",
+    ],
 )
 def test_malformed_port_scoped_entry_is_rejected_at_create(sdk_backend, sdk_e2e_config, target):
     if not sdk_e2e_config.cube_template_id:

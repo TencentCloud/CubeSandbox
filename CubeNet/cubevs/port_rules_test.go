@@ -26,6 +26,8 @@ func TestParsePortScopedTarget(t *testing.T) {
 		{"IMAP.QQ.com.:65535:tcp", "", "imap.qq.com", portRule{65535, unix.IPPROTO_TCP}},
 		{"*.qq.com:465:tcp", "", "*.qq.com", portRule{465, unix.IPPROTO_TCP}},
 		{"example.com:icmp", "", "example.com", portRule{0, unix.IPPROTO_ICMP}},
+		{"10.0.0.56/32:3000:tcp", "10.0.0.56", "", portRule{3000, unix.IPPROTO_TCP}},
+		{"10.0.0.56/32:icmp", "10.0.0.56", "", portRule{0, unix.IPPROTO_ICMP}},
 	}
 	for _, tc := range valid {
 		t.Run(tc.in, func(t *testing.T) {
@@ -60,7 +62,10 @@ func TestParsePortScopedTarget(t *testing.T) {
 		"1.2.3.4:993:tcp:x",   // too many fields
 		"10.0.0.0/24:993:tcp", // subnet
 		"10.0.0.0/24:icmp",    // subnet
-		"1.2.3.4/32:993:tcp",  // CIDR form of a single IP
+		"1.2.3.4/31:993:tcp",  // wider than a single address
+		"/32:993:tcp",         // empty address
+		"foo.com/32:53:udp",   // prefix on a domain
+		"1.2.3.4/032:icmp",    // non-canonical prefix
 		":993:tcp",            // empty host
 		"999.1.1.1:53:udp",    // dotted-decimal non-IP
 		"a b.com:53:udp",      // invalid domain
@@ -77,7 +82,7 @@ func TestParsePortScopedTarget(t *testing.T) {
 		})
 	}
 	if !isPortScopedTarget("1.2.3.4/32:icmp") {
-		t.Fatal("an IPv4 CIDR with a port suffix must be parsed (and rejected) as port-scoped")
+		t.Fatal("an IPv4 /32 with a port suffix must be parsed as port-scoped")
 	}
 	for _, v6 := range []string{"2001:db8::1", "2001:db8::/32"} {
 		if isPortScopedTarget(v6) {
@@ -104,7 +109,8 @@ func TestIsAllowOutDomainTargetPortScoped(t *testing.T) {
 func TestBuildNetPolicyPlanPortRules(t *testing.T) {
 	allow := []string{
 		"203.0.113.10:993:tcp",
-		"203.0.113.10:993:tcp", // duplicate
+		"203.0.113.10:993:tcp",    // duplicate
+		"203.0.113.10/32:993:tcp", // same address in /32 form
 		"203.0.113.10:53:udp",
 		"203.0.113.10:icmp",
 		"imap.example.com:993:tcp",

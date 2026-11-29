@@ -97,9 +97,10 @@ func isPortScopedTarget(target string) bool {
 }
 
 // parsePortScopedTarget parses "<host>:<port>:tcp|udp" or "<host>:icmp".
-// host is a single IPv4 address or a domain as accepted elsewhere in
-// allow_out (a leading "*." wildcard included). CIDRs are rejected: an LPM
-// key shorter than /32 never reaches the port and protocol bits.
+// host is a single IPv4 address (optionally written "<ip>/32") or a domain as
+// accepted elsewhere in allow_out (a leading "*." wildcard included). Wider
+// CIDRs are rejected: an LPM key shorter than /32 never reaches the port and
+// protocol bits.
 func parsePortScopedTarget(target string) (portTarget, error) {
 	parts := strings.Split(target, ":")
 	var rule portRule
@@ -130,12 +131,18 @@ func parsePortScopedTarget(target string) (portTarget, error) {
 	}
 
 	host := parts[0]
+	if addr, prefix, ok := strings.Cut(host, "/"); ok {
+		// "<ip>/32" names the same single address; anything wider cannot
+		// reach the port and protocol bits of the key.
+		if ip := net.ParseIP(addr); prefix != "32" || ip == nil || ip.To4() == nil || strings.Contains(addr, ":") {
+			return portTarget{}, fmt.Errorf("invalid allow_out target %q: a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR", target) //nolint:err113
+		}
+		host = addr
+	}
 	out := portTarget{raw: target, rule: rule}
 	switch {
 	case host == "":
 		return portTarget{}, fmt.Errorf("invalid allow_out target %q: empty host", target) //nolint:err113
-	case strings.Contains(host, "/"):
-		return portTarget{}, fmt.Errorf("invalid allow_out target %q: a port-scoped target must be a single IPv4 address or a domain, not a CIDR", target) //nolint:err113
 	case net.ParseIP(host) != nil:
 		ip := net.ParseIP(host).To4()
 		if ip == nil {

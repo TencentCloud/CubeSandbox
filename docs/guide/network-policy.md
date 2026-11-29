@@ -134,7 +134,7 @@ Rules:
 - A port must come with a protocol, and `tcp` / `udp` must come with a port. `host:993` and `host:tcp` are rejected.
 - `icmp` takes no port. `host:0:icmp` and `host:993:icmp` are rejected.
 - The port is a decimal number in 1-65535 without leading zeros. Protocol names are case-insensitive.
-- The host must be a single IPv4 address or a domain (a leading `*.` is allowed). CIDRs, including `/32`, are rejected.
+- The host must be a single IPv4 address or a domain (a leading `*.` is allowed). A single address may also be written as `/32`, such as `10.0.0.56/32:3000:tcp`. Wider CIDRs are rejected.
 - Each host can have at most 8 port-scoped entries.
 - `deny_out` does not accept port-scoped entries.
 - A port-scoped domain entry is a domain entry, so it also needs the deny-all fallback above.

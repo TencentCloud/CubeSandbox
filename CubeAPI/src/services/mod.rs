@@ -151,14 +151,19 @@ fn parse_port_scoped_target(target: &str) -> Result<PortScopedTarget<'_>, String
         }
     };
 
-    let host = parts[0];
+    let mut host = parts[0];
+    if let Some((addr, prefix)) = host.split_once('/') {
+        // "<ip>/32" names the same single address; anything wider cannot carry
+        // a port.
+        if prefix != "32" || addr.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!(
+                "invalid allow_out target '{target}': a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR"
+            ));
+        }
+        host = addr;
+    }
     if host.is_empty() {
         return Err(format!("invalid allow_out target '{target}': empty host"));
-    }
-    if host.contains('/') {
-        return Err(format!(
-            "invalid allow_out target '{target}': a port-scoped target must be a single IPv4 address or a domain, not a CIDR"
-        ));
     }
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) if ip.is_ipv4() => return Ok(PortScopedTarget { host, port, tcp }),
@@ -385,6 +390,8 @@ mod port_scoped_target_tests {
             ("imap.qq.com:993:tcp", "imap.qq.com"),
             ("IMAP.QQ.com.:65535:tcp", "IMAP.QQ.com."),
             ("*.qq.com:465:tcp", "*.qq.com"),
+            ("10.0.0.56/32:3000:tcp", "10.0.0.56"),
+            ("10.0.0.56/32:icmp", "10.0.0.56"),
         ] {
             assert!(is_port_scoped_target(target), "{target}");
             assert_eq!(
@@ -411,7 +418,10 @@ mod port_scoped_target_tests {
             "1.2.3.4:993:sctp",
             "1.2.3.4:993:tcp:x",
             "10.0.0.0/24:993:tcp",
-            "1.2.3.4/32:icmp",
+            "1.2.3.4/31:993:tcp",
+            "/32:993:tcp",
+            "foo.com/32:53:udp",
+            "1.2.3.4/032:icmp",
             ":993:tcp",
             "999.1.1.1:53:udp",
             "a b.com:53:udp",

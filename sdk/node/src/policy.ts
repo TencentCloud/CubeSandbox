@@ -366,12 +366,19 @@ function parsePortScopedTarget(target: string): string {
     throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
   }
 
-  const host = parts[0];
+  let host = parts[0];
+  if (host.includes("/")) {
+    // "<ip>/32" names the same single address; anything wider cannot carry a port.
+    const [addr, prefix] = host.split("/", 2);
+    if (prefix !== "32" || !isIPv4(addr)) {
+      throw bad(
+        "a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR",
+      );
+    }
+    host = addr;
+  }
   if (!host) {
     throw bad("empty host");
-  }
-  if (host.includes("/")) {
-    throw bad("a port-scoped target must be a single IPv4 address or a domain, not a CIDR");
   }
   if (isIPv4(host)) {
     return host;
