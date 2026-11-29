@@ -70,6 +70,8 @@ func TestParsePortScopedTarget(t *testing.T) {
 		"999.1.1.1:53:udp",    // dotted-decimal non-IP
 		"a b.com:53:udp",      // invalid domain
 		"api.*.example.com:53:udp",
+		"10.0.0.56/32/24:3000:tcp",
+		"10.0.0.56/32/:3000:tcp",
 	}
 	for _, in := range invalid {
 		t.Run("invalid "+in, func(t *testing.T) {

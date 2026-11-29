@@ -2110,10 +2110,6 @@ fn validate_egress_rule_injects(rule: &EgressRule, index: usize) -> AppResult<()
     Ok(())
 }
 
-/// Validate the port/scheme pair on one egress rule match, mirroring the
-/// SDK client-side contract and the CubeEgress Lua validation: a set port
-/// must be in [1, 65535] and must be paired with a scheme, and a set scheme
-/// must be http or https (case-insensitive — downstream normalizes).
 /// The (host, port) tuples the L7 rules intercept, projected the way Cubelet
 /// hands them to CubeVS: a rule without port and scheme takes the default
 /// {80, 443}, a scheme alone takes that scheme's port, and a catch-all `*`
@@ -2154,6 +2150,10 @@ fn l7_rule_ports(rules: &[EgressRule]) -> Vec<L7RulePort> {
     out
 }
 
+/// Validate the port/scheme pair on one egress rule match, mirroring the
+/// SDK client-side contract and the CubeEgress Lua validation: a set port
+/// must be in [1, 65535] and must be paired with a scheme, and a set scheme
+/// must be http or https (case-insensitive — downstream normalizes).
 fn validate_egress_rule_match(rule_match: &EgressRuleMatch, index: usize) -> AppResult<()> {
     if let Some(port) = rule_match.port {
         if !(1..=65535).contains(&port) {

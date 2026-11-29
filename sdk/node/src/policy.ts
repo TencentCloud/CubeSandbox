@@ -369,7 +369,11 @@ function parsePortScopedTarget(target: string): string {
   let host = parts[0];
   if (host.includes("/")) {
     // "<ip>/32" names the same single address; anything wider cannot carry a port.
-    const [addr, prefix] = host.split("/", 2);
+    // Split at the first "/" only, like the server: "1.2.3.4/32/24" has
+    // prefix "32/24" and is rejected rather than truncated to "/32".
+    const slash = host.indexOf("/");
+    const addr = host.slice(0, slash);
+    const prefix = host.slice(slash + 1);
     if (prefix !== "32" || !isIPv4(addr)) {
       throw bad(
         "a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR",

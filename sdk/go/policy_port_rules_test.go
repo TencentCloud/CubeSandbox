@@ -52,6 +52,8 @@ func TestValidateRejectsInvalidPortScopedEntries(t *testing.T) {
 		"10.0.0.0/24:993:tcp",
 		"1.2.3.4/31:993:tcp",
 		"/32:993:tcp",
+		"10.0.0.56/32/24:3000:tcp",
+		"10.0.0.56/32/:3000:tcp",
 		"foo.com/32:53:udp",
 		"1.2.3.4/032:icmp",
 		":993:tcp",
