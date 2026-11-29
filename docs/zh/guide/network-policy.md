@@ -354,6 +354,7 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 1. 用目的 IP 在 `allow_out_v2[ifindex]` 中做 LPM 查找。
    - 命中且未过期：允许。
    - 如果 value 中有 `NET_POLICY_FLAG_L7_REQUIRED`，后续 TCP/80、TCP/443 会进代理。
+   - L7 条目只放行 TCP。到同一 IP 的 UDP 和 ICMP，只有在普通 `allow_out` 条目（IP、CIDR 或域名）也覆盖该 IP 时才放行，否则继续走下面的 `deny_out` 判断。
 2. 未命中 allow 时，用目的 IP 在 `deny_out[ifindex]` 中做 LPM 查找。
    - 命中：拒绝。
 3. allow/deny 都没命中：默认允许。
@@ -479,8 +480,18 @@ CubeEgress 并不会看到所有出站包。进入 CubeEgress 必须同时满足
 | TCP 非 `80/443`，即使命中 L7 目标 | 否 | CubeEgress 是 HTTP/HTTPS 透明代理，目前只接管 80/443。 |
 | UDP/53 DNS 查询 | 否 | 由 CubeVS DNS 学习逻辑处理。 |
 | UDP、ICMP、其他 TCP 端口 | 否 | 走 CubeVS NAT/session。 |
+| 到只由 L7 规则放行的 IP 的 UDP/ICMP | 否 | L7 规则只放行 TCP。这类流量按普通 `allow_out`/`deny_out` 判定，在 `allow_internet_access=False` 下，除非普通 `allow_out` 也覆盖该 IP，否则被拒绝。 |
 | 命中 `deny_out` 且没有先命中 allow 的流量 | 否 | 在 CubeVS 侧拒绝。 |
 | `from_world` 回包 | 否 | 回包方向按 session 做反向 NAT，不做 L7 代理入口判断。 |
+
+::: warning 策略变更：L7 规则只放行 TCP
+CubeEgress 是 TCP 透明代理，因此 L7 规则（`rules[].match.host/sni`，包括 DNS 学习到的主机和 `*` catch-all）现在只放行 TCP。此前的版本还会放行到该规则 IP 和端口的 UDP 与 ICMP，且这些流量不经过 CubeEgress，例如 UDP/443 上的 QUIC/HTTP3。
+
+- 在 `allow_internet_access=False` 下，到只由 L7 规则放行的主机的 UDP 和 ICMP 现在会被拒绝。HTTP/3 客户端会回退到 TCP，照常经过 CubeEgress。
+- 如果仍需要到这类主机的 UDP 或 ICMP，把它同时写进普通 `allow_out`。这样规则的 TCP 端口仍走 L7 代理，其他端口和协议走普通 SNAT。
+- 升级后，Cubelet 在第一次收敛某个运行中沙箱的策略时，会把它已有的 L7 条目改写为只放行 TCP 的形式，通常发生在 Cubelet 重启后不久。改写后不再放行的 UDP 和 ICMP 会话会在此时被作废。
+- 对于升级前就在运行的沙箱，在 Cubelet 为其重新挂载新版网络过滤程序之前，其 L7 流量（经 CubeEgress 的 HTTP/HTTPS）可能短暂中断，挂载完成后恢复。新建的沙箱不受影响。
+:::
 
 举例：
 
@@ -725,6 +736,7 @@ with Sandbox.create(
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | 允许，走 NAT。 |
 | `allow_internet_access=False` + `allow_out=["api.example.com"]` | 先 DNS，再访问学习到的 IP | DNS A 响应学习后允许，走 NAT。 |
 | `allow_internet_access=False` + `rules` 中有 `sni="api.example.com"` | `api.example.com:443` | DNS 学习出的 IP 带 L7 标记，TCP/443 进入 CubeEgress。 |
+| `allow_internet_access=False` + `rules` 中有 `sni="api.example.com"` | `api.example.com` 的 UDP/443（QUIC）或 ICMP | 拒绝：L7 规则只放行 TCP。需要时把 `api.example.com` 加进普通 `allow_out`。 |
 | `rules` 只写 `path="/v1/*"`，没有 `host`/`sni` | 严格 allow-list | 可能到不了 CubeEgress，因为 CubeVS 没有网络目标可放行。 |
 | `deny_out=["203.0.113.0/24"]` | `203.0.113.10` | 若未先命中 allow，则拒绝。 |
 | `allow_out=["203.0.113.10"]` + `deny_out=["203.0.113.0/24"]` | `203.0.113.10` | allow 优先，允许。 |

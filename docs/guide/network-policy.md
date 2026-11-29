@@ -354,6 +354,7 @@ Normal external traffic enters `check_net_policy`:
 1. Look up the destination IP in `allow_out_v2[ifindex]` with LPM.
    - If matched and not expired: allow.
    - If the value contains `NET_POLICY_FLAG_L7_REQUIRED`, TCP/80 and TCP/443 are later routed to the proxy.
+   - An L7 entry authorizes TCP only. UDP and ICMP to the same IP are allowed only when a plain `allow_out` entry (an IP, a CIDR, or a domain) also covers that IP; otherwise they continue to the `deny_out` check below.
 2. If allow did not match, look up the destination IP in `deny_out[ifindex]` with LPM.
    - If matched: reject.
 3. If neither allow nor deny matched: default allow.
@@ -479,8 +480,18 @@ CubeEgress does not see every egress packet. Traffic reaches CubeEgress only whe
 | TCP ports other than `80/443`, even if the IP came from an L7 target | No | CubeEgress is an HTTP/HTTPS transparent proxy and only intercepts 80/443. |
 | UDP/53 DNS queries | No | Handled by CubeVS DNS learning. |
 | UDP, ICMP, other TCP ports | No | Handled by CubeVS NAT/session tracking. |
+| UDP/ICMP to an IP allowed only by an L7 rule | No | L7 rules authorize TCP only. Such traffic is judged by plain `allow_out`/`deny_out`, so it is rejected under `allow_internet_access=False` unless plain `allow_out` also covers the IP. |
 | Traffic matching `deny_out` without a prior allow match | No | Rejected by CubeVS. |
 | `from_world` reply traffic | No | Reply direction uses session reverse NAT, not the L7 proxy entry decision. |
+
+::: warning Policy change: L7 rules are TCP-only
+CubeEgress is a TCP transparent proxy, so an L7 rule (`rules[].match.host/sni`, including DNS-learned hosts and the `*` catch-all) now authorizes TCP only. Earlier releases also let UDP and ICMP through to the rule's IP and ports without going through CubeEgress, for example QUIC/HTTP3 on UDP/443.
+
+- Under `allow_internet_access=False`, UDP and ICMP to a host that is allowed only by L7 rules are now rejected. HTTP/3 clients fall back to TCP and go through CubeEgress as usual.
+- To keep UDP or ICMP to such a host, also list it in plain `allow_out`. The host then keeps L7 interception on the rule's TCP ports, and every other port and protocol is plain SNAT.
+- After an upgrade, Cubelet rewrites each running sandbox's existing L7 entries into the TCP-only form the first time it reconciles that sandbox's policy, usually shortly after Cubelet restarts. UDP and ICMP sessions that the rewritten entries no longer allow are retired at that point.
+- Until Cubelet has re-attached the upgraded network filter to a sandbox that was already running, that sandbox's L7 traffic (HTTP/HTTPS through CubeEgress) can be briefly interrupted. It recovers once re-attachment completes. New sandboxes are not affected.
+:::
 
 Example:
 
@@ -725,6 +736,7 @@ Effect:
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | Allowed, NATed directly. |
 | `allow_internet_access=False` + `allow_out=["api.example.com"]` | DNS first, then learned IP | Allowed after DNS A response is learned, NATed directly. |
 | `allow_internet_access=False` + `rules` contains `sni="api.example.com"` | `api.example.com:443` | DNS-learned IP carries L7 flag; TCP/443 enters CubeEgress. |
+| `allow_internet_access=False` + `rules` contains `sni="api.example.com"` | `api.example.com` over UDP/443 (QUIC) or ICMP | Rejected: L7 rules authorize TCP only. Add `api.example.com` to plain `allow_out` to allow it. |
 | `rules` only has `path="/v1/*"`, no `host`/`sni` | Strict allow-list | May never reach CubeEgress because CubeVS has no network target to allow. |
 | `deny_out=["203.0.113.0/24"]` | `203.0.113.10` | Rejected unless allow matched first. |
 | `allow_out=["203.0.113.10"]` + `deny_out=["203.0.113.0/24"]` | `203.0.113.10` | Allowed because allow has priority. |

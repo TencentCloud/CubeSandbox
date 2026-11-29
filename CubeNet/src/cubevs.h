@@ -44,8 +44,9 @@
 #define NET_POLICY_FLAG_L7_REQUIRED	1
 /* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
  * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
- * to derive the plain /32 any-port row in addition to the L7 (ip, port)/48
- * rows, so non-rule ports keep plain SNAT access while the rule's ports are
+ * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/56
+ * rows, so non-rule ports (and UDP/ICMP on every port, since L7 rows authorize
+ * TCP only) keep plain SNAT access while the rule's TCP ports are
  * L7-intercepted. Without it an L7 rule silently narrows a same-domain plain
  * allow_out to only the rule's ports.
  */

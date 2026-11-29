@@ -120,8 +120,10 @@ func allowKey(t *testing.T, ip string, port uint16) lpmKeyV3 {
 	}
 	key := lpmKeyV3{Prefixlen: 32, IP: ipToUint32(addr)}
 	if port != 0 {
-		key.Prefixlen = 48
+		// L7 rows are (ip, port, TCP)/56.
+		key.Prefixlen = 56
 		key.Port = htonsPort(port)
+		key.Proto = ipprotoTCP
 	}
 	return key
 }
@@ -184,7 +186,7 @@ func TestRevokeDomainRetiresLearnedRowsImmediately(t *testing.T) {
 	requireNoAllowRow(t, ifindex, "1.2.3.4", 0)
 }
 
-// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /48
+// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /56
 // rows an L7 domain rule teaches.
 func TestRevokeL7DomainRetiresLearnedPortRows(t *testing.T) {
 	const ifindex = uint32(702)
@@ -1085,10 +1087,10 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 				ports: []l7PortEntry{{Port: htonsPort(8080), Scheme: L7SchemeHTTP}},
 			},
 			want: []allowOutRow{{
-				key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(8080)},
+				key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 				val: netPolicyValueV3{
 					ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-					Scheme: L7SchemeHTTP, KeyPrefixlen: 48,
+					Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
 				},
 			}},
 		},
@@ -1097,17 +1099,17 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			rule: domainRule{flags: uint8(netPolicyFlagL7Required)},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(80)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(80), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTP, KeyPrefixlen: 48,
+						Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
 					},
 				},
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(443)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(443), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTPS, KeyPrefixlen: 48,
+						Scheme: L7SchemeHTTPS, KeyPrefixlen: 56,
 					},
 				},
 			},
@@ -1120,11 +1122,11 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(8080)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires,
 						Flags:       uint8(netPolicyFlagL7Required | netPolicyFlagL3Allowed),
-						Scheme:      L7SchemeHTTP, KeyPrefixlen: 48,
+						Scheme:      L7SchemeHTTP, KeyPrefixlen: 56,
 					},
 				},
 				{
@@ -1442,8 +1444,8 @@ func TestCatchAllIsWrittenAndLearned(t *testing.T) {
 	portsByIP := map[string][]uint16{}
 	for _, row := range got.allowOut {
 		portsByIP[row.IP] = append(portsByIP[row.IP], row.Port)
-		if row.Prefixlen != 48 || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
-			t.Fatalf("learned row %+v, want a /48 L7 row without L3_ALLOWED", row)
+		if row.Prefixlen != 56 || row.Proto != ipprotoTCP || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
+			t.Fatalf("learned row %+v, want a /56 TCP L7 row without L3_ALLOWED", row)
 		}
 	}
 	if !samePorts(portsByIP["1.2.3.4"], []uint16{8080}) {

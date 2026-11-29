@@ -902,7 +902,11 @@ func diffDNSAllow(prev, next []dnsMirrorEntry) dnsAllowDiff {
 //
 //  1. dns_allow_v2 — stop matching revoked domains before anything else, so
 //     no new query is tracked under a rule that is going away
-//  2. allow_out_v3 deletions — strictly narrowing
+//  2. allow_out_v3 deletions — strictly narrowing. A (ip, port, TCP)/56 L7
+//     row replacing a deleted legacy (ip, port)/48 L7 row is written just
+//     before them when the trie has room (otherwise after them, with the
+//     other upserts): it authorizes TCP to that (ip, port), a subset of
+//     what the /48 row did, so writing it first never widens access
 //  3. deny_out insertions — strictly narrowing
 //  4. deny_out deletions — widening, so only after the desired denies exist
 //  5. allow_out_v3 insertions — the only step that opens access, so it is last
@@ -936,6 +940,19 @@ func (m *NetPolicyManager) applyDiffs(a allowOutDiff, d denyOutDiff, n dnsAllowD
 		if err != nil {
 			return err
 		}
+		// A /56 L7 row replacing a legacy /48 row goes in before the /48 row
+		// is deleted, so the TCP flow it carries never loses its match. Both
+		// rows are briefly present, so a full trie can refuse the write; such
+		// a row falls back to the normal order and is written after the
+		// deletions below.
+		replacements, rest := splitL7Replacements(a)
+		for i := range replacements {
+			r := replacements[i]
+			if err := allowInner.Update(&r.key, &r.val, ebpf.UpdateAny); err != nil {
+				rest = append(rest, r)
+			}
+		}
+		a.upsert = rest
 		for i := range a.del {
 			if err := allowInner.Delete(&a.del[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 				return fmt.Errorf("%s delete failed: %w", MapNameAllowOutV3, err)
@@ -1270,7 +1287,8 @@ func denyOutFromMirror(entries []denyMirrorEntry) []DenyOutRule {
 // adoptAllowInputs splits a live allow_out_v3 mirror into static rules and
 // rows whose QName cannot be recovered. Static rows are the ones
 // expandAllowOutEntry would have written with a zero expiry: a plain CIDR
-// (prefix <= 32, port 0) or an L7 (ip, port)/48 row. Anything else, and every
+// (prefix <= 32, port 0) or an L7 port row ((ip, port, TCP)/56 or the legacy
+// (ip, port)/48). Anything else, and every
 // row with a TTL, is kept byte-for-byte in AdoptedDynamic so the next diff
 // does not delete it.
 func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEntry) {
@@ -1287,7 +1305,7 @@ func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEnt
 }
 
 func staticAllowMirrorRow(e allowMirrorEntry) bool {
-	if e.Prefixlen == 48 && e.Port != 0 {
+	if isL7AllowRow(e) {
 		return true
 	}
 	return e.Port == 0 && e.Prefixlen <= 32
@@ -1312,15 +1330,23 @@ func allowOutFromStaticMirror(rows []allowMirrorEntry) []AllowOutRule {
 	plains := make(map[plainKey]allowMirrorEntry, len(rows))
 	var plainOrder []plainKey
 
+	seenPort := make(map[string]map[uint16]struct{}, len(rows))
 	for _, e := range rows {
-		if e.Prefixlen == 48 {
+		if isL7AllowRow(e) {
 			g := groups[e.IP]
 			if g == nil {
 				g = &l7Group{}
 				groups[e.IP] = g
 				groupOrder = append(groupOrder, e.IP)
+				seenPort[e.IP] = map[uint16]struct{}{}
 			}
 			g.flags |= e.Flags
+			// A port can have a /56 row and a legacy /48 row written by an
+			// older release; they describe one tuple.
+			if _, dup := seenPort[e.IP][e.Port]; dup {
+				continue
+			}
+			seenPort[e.IP][e.Port] = struct{}{}
 			g.ports = append(g.ports, L7Port{Port: e.Port, Scheme: e.Scheme})
 			continue
 		}

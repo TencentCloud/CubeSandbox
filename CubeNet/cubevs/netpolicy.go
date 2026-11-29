@@ -28,7 +28,7 @@ type allowOutPolicyEntry struct {
 	key   lpmKey
 	flags uint8
 	// ports holds the (port, scheme) tuples this entry expands into, one exact
-	// (ip, port)/48 row each — see expandAllowOutEntry. Empty means the default
+	// (ip, port, TCP)/56 row each — see expandAllowOutEntry. Empty means the default
 	// {80/http, 443/https} set. The port lives in the LPM key, not in the
 	// value: net_policy_value_v3 carries only flags, scheme and expiry.
 	ports  []l7PortEntry
@@ -481,7 +481,7 @@ const (
 func classifyL7Target(host string) (l7TargetKind, error) {
 	if isIPv4Target(host) {
 		// An L7 host must be a single host, not a subnet CIDR: the datapath
-		// matches exact (ip, port)/48 pairs and cannot express a subnet+port
+		// matches exact (ip, port, proto)/56 keys and cannot express a subnet+port
 		// rule, so reject network blocks here instead of silently narrowing
 		// them to the network address downstream.
 		key, err := parseCIDR(host)
@@ -729,7 +729,7 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	dnsAllowRules = mergeDNSAllowRules(dnsAllowRules, l7DNSRules)
 	// Mark each L7 domain rule that is also covered by a plain (non-L7)
 	// allow_out domain — an exact same-host entry or a leading-"*." wildcard —
-	// so the datapath keeps the plain /32 L3 access alongside the L7 /48
+	// so the datapath keeps the plain /32 L3 access alongside the L7 /56
 	// interception for that host.
 	markL3AllowedByPlainCover(dnsAllowRules, dnsAllowDomains)
 	if opts.DNSCatchAll != nil {
@@ -788,7 +788,7 @@ func l7DNSDomainNames(rules []dnsAllowRule) []string {
 // mergeAllowOutWithL7 combines the non-L7 base entries with the L7 entries.
 // When the same LPM key appears in both, the L7 version's flags and port set
 // win, and the merged entry is also marked netPolicyFlagL3Allowed so
-// expandAllowOutEntry emits the plain /32 any-port row alongside the L7 /48
+// expandAllowOutEntry emits the plain /32 any-port row alongside the L7 /56
 // rows — otherwise an L7 rule would silently narrow a same-host plain
 // allow_out to only the rule's ports. (Domain hosts get the same treatment in
 // mergeDNSAllowRules.)
@@ -845,7 +845,7 @@ func mergeDNSAllowRules(base, l7 []dnsAllowRule) []dnsAllowRule {
 // markL3AllowedByPlainCover sets netPolicyFlagL3Allowed on each L7 dns_allow
 // rule whose host is also covered by a plain (non-L7) allow_out domain. This
 // is what lets a host keep its plain /32 L3 access (SNAT on non-rule ports)
-// alongside the L7 /48 interception on the rule's ports — both when the host
+// alongside the L7 /56 interception on the rule's ports — both when the host
 // appears verbatim in allow_out and when a leading-"*." wildcard covers it
 // (the exact rule otherwise shadows the wildcard in the DNS LPM match, which
 // would silently deny the host's non-rule ports under deny-all).
@@ -899,7 +899,7 @@ func effectiveDenyOutEntriesForReplace(plan *netPolicyPlan) []denyOutPolicyEntry
 }
 
 // expandedAllowOutEntryCount returns the number of allow_out_v3 inner-map
-// entries a plan actually occupies: one per plain (non-L7) allow, and
+// entries a plan occupies: one per plain (non-L7) allow, and
 // len(ports) per L7 rule — or the default {80, 443} set when the L7 rule has
 // no explicit ports. The inner LPM trie is bounded by maxNetPolicyEntries, so
 // budget validation must use this expanded count, not len(allowOutEntries)
@@ -1154,10 +1154,11 @@ type allowOutRow struct {
 }
 
 // expandAllowOutEntry materialises the rows one entry occupies: an L7 entry
-// becomes one exact (ip, port)/48 row per (port, scheme) tuple — an empty port
-// set means the default {80/http, 443/https} — plus, when the host is also in
-// plain allow_out (netPolicyFlagL3Allowed), the any-port row that keeps L3
-// access on every other port. A plain entry is a single any-port row.
+// becomes one exact (ip, port, TCP)/56 row per (port, scheme) tuple (see
+// l7_rows.go) — an empty port set means the default {80/http, 443/https} —
+// plus, when the host is also in plain allow_out (netPolicyFlagL3Allowed), the
+// any-port row that keeps L3 access on every other port and protocol. A plain
+// entry is a single any-port row.
 //
 // Shared by the static and the DNS-learned paths (see learnedAllowOutRows), so
 // a learned row and a static row for the same host can never expand to
@@ -1180,15 +1181,12 @@ func expandAllowOutEntry(entry allowOutPolicyEntry) []allowOutRow {
 	}
 	rows := make([]allowOutRow, 0, len(ports)+1)
 	for _, p := range ports {
-		rows = append(rows, allowOutRow{
-			key: lpmKeyV3{Prefixlen: 48, IP: entry.key.IP, Port: p.Port},
-			val: netPolicyValueV3{Flags: entry.flags, Scheme: p.Scheme, KeyPrefixlen: 48},
-		})
+		rows = append(rows, l7Row(entry.key.IP, entry.flags, p))
 	}
 	if entry.flags&netPolicyFlagL3Allowed != 0 {
-		// The /48 rows win for the rule's ports (longest prefix); this one
-		// covers every other port via plain SNAT. Strip the marker bits so it
-		// reads as a plain allow.
+		// The L7 rows win for the rule's TCP ports (longest prefix); this one
+		// covers every other port and protocol via plain SNAT. Strip the
+		// marker bits so it reads as a plain allow.
 		rows = append(rows, plainRow(entry.flags&^(netPolicyFlagL7Required|netPolicyFlagL3Allowed)))
 	}
 	return rows

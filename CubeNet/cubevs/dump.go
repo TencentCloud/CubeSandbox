@@ -538,7 +538,7 @@ func dumpPolicyInnerMap(innerMapID uint32, now uint64) ([]PolicyEntryDump, error
 			Static:     value.ExpiresAtNS == 0,
 		}
 		// v3 carries the port in the key and the scheme in the value, so a
-		// single (ip, port)/48 entry is reported as one L7 (port, scheme)
+		// single (ip, port[, proto]) entry is reported as one L7 (port, scheme)
 		// tuple; ip-only / subnet entries carry no port.
 		if key.Port != 0 && value.Scheme != L7SchemeNone {
 			entry.PortCount = 1
