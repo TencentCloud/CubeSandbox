@@ -115,6 +115,8 @@ network.dns_allow exceeds maximum entries: got 1025, max 1024
 
 这是因为域名 `allow_out` 需要先通过 DNS A 响应学习成临时 IP allow 条目。如果没有 deny-all 兜底，未学习到的目的 IP 仍会被默认放行，域名 allow-list 就会产生误导。
 
+为了让域名能够被解析，只要策略中出现域名（`allow_out` 中的域名，或 L7 规则的 `host` / `sni`），Cubelet 就会同时放行沙箱的 DNS resolver。resolver 只放行 UDP 和 TCP 的 53 端口，相当于额外加上 `<resolver>:53:udp` 和 `<resolver>:53:tcp`，resolver 的其他端口仍被拒绝。由早期版本创建的沙箱会保留放行全部端口的 resolver 条目，直到下一次更新策略。
+
 #### 限定端口和协议的条目
 
 `allow_out` 条目可以把单个 IPv4 地址或域名限定到一个目的端口和协议：
@@ -147,7 +149,7 @@ network.dns_allow exceeds maximum entries: got 1025, max 1024
 - 域名条目依赖被跟踪的 resolver 返回的 DNS 应答。直接连接从未学习过的硬编码 IP 会被拒绝。
 - ICMP 只支持 echo。
 - 这种写法是 CubeSandbox 扩展。E2B SDK 会原样透传给 CubeSandbox，但 E2B Cloud 不接受。
-- 回滚到不支持该写法的版本时，这些条目会被丢弃，访问范围收窄（失败关闭）。旧版本会拒绝仍带这类条目的请求，回滚前请先移除。
+- 回滚到不支持该写法的版本时，这些条目会被丢弃，访问范围收窄（失败关闭）。旧版本会拒绝仍带这类条目的请求，回滚前请先移除。Cubelet 为域名策略自动添加的 resolver 条目也在此列：回滚后，带域名策略的运行中沙箱无法访问 resolver，直到其策略被更新一次，旧版本会以旧的形式重新加入 resolver。
 
 ### `deny_out`
 

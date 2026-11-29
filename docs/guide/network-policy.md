@@ -115,6 +115,8 @@ When `allow_out` contains a DNS name, the request must also establish a deny-all
 
 This is required because domain `allow_out` entries are learned into temporary IP allow entries after DNS A responses. Without a deny-all fallback, unmatched destinations would still be allowed by the default-allow policy, making the domain allow list misleading.
 
+So that the domains can be resolved at all, Cubelet also allows the sandbox's DNS resolvers whenever the policy names a domain, either in `allow_out` or as an L7 `host` / `sni`. A resolver is allowed on UDP and TCP port 53 only, as if `<resolver>:53:udp` and `<resolver>:53:tcp` had been added, so other ports on it stay denied. Sandboxes created by earlier releases keep the any-port resolver entry until their policy is next updated.
+
 #### Port- and protocol-scoped entries
 
 An `allow_out` entry can limit a single IPv4 address or a domain to one destination port and protocol:
@@ -147,7 +149,7 @@ Limits:
 - Domain entries need DNS answers from the tracked resolver. A connection to a hard-coded IP that was never learned is denied.
 - Only ICMP echo is supported.
 - The syntax is a CubeSandbox extension. The E2B SDKs pass it through unchanged to CubeSandbox, but E2B Cloud does not accept it.
-- Rolling back to a release without port-scoped entries drops them, which narrows access (fail closed). Requests that still contain such entries are rejected by the older release, so remove them before rolling back.
+- Rolling back to a release without port-scoped entries drops them, which narrows access (fail closed). Requests that still contain such entries are rejected by the older release, so remove them before rolling back. This includes the resolver entries Cubelet adds for domain policies: after a rollback, a running sandbox with a domain policy cannot reach its resolver until its policy is updated once, which re-adds the resolver in the older form.
 
 ### `deny_out`
 

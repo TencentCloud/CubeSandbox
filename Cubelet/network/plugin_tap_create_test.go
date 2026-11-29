@@ -410,7 +410,7 @@ func TestTapCreateWithNetworkRuntimeAddsDNSAllowOutCIDRsForDomainAllow(t *testin
 	if fakeClient.lastEnsureRequest == nil || fakeClient.lastEnsureRequest.CubeNetworkConfig == nil {
 		t.Fatal("EnsureNetwork request missing CubeNetworkConfig")
 	}
-	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1/32", "8.8.8.8/32"}
+	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1:53:udp", "1.1.1.1:53:tcp", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
 	if strings.Join(fakeClient.lastEnsureRequest.CubeNetworkConfig.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
 		t.Fatalf("AllowOut=%v, want %v", fakeClient.lastEnsureRequest.CubeNetworkConfig.AllowOut, wantAllowOut)
 	}
@@ -838,7 +838,7 @@ func TestMergeDNSAllowOutCIDRsForAllowOutDomain(t *testing.T) {
 	if len(dnsCIDRs) != 2 {
 		t.Fatalf("dnsCIDRs=%v, want duplicate-preserving IPv4 cidrs for logging", dnsCIDRs)
 	}
-	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1/32"}
+	wantAllowOut := []string{"172.67.0.0/16", "api.example.com", "1.1.1.1:53:udp", "1.1.1.1:53:tcp"}
 	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
 		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
 	}
@@ -881,7 +881,7 @@ func TestMergeDNSAllowOutCIDRsForL7DomainRule(t *testing.T) {
 	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "8.8.8.8/32" {
 		t.Fatalf("dnsCIDRs=%v, want [8.8.8.8/32]", dnsCIDRs)
 	}
-	wantAllowOut := []string{"172.67.0.0/16", "8.8.8.8/32"}
+	wantAllowOut := []string{"172.67.0.0/16", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
 	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
 		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
 	}
@@ -906,9 +906,35 @@ func TestMergeDNSAllowOutCIDRsForL7WildcardRules(t *testing.T) {
 	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "119.29.29.29/32" {
 		t.Fatalf("dnsCIDRs=%v, want [119.29.29.29/32]", dnsCIDRs)
 	}
-	wantAllowOut := []string{"119.29.29.29/32"}
+	wantAllowOut := []string{"119.29.29.29:53:udp", "119.29.29.29:53:tcp"}
 	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
 		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
+	}
+}
+
+// TestMergeDNSAllowOutCIDRsForPortScopedDomain: a port-scoped domain entry
+// needs DNS learning too, so the resolver is folded in for it.
+func TestMergeDNSAllowOutCIDRsForPortScopedDomain(t *testing.T) {
+	block := false
+	cfg := &networkruntime.CubeNetworkConfig{
+		AllowInternetAccess: &block,
+		AllowOut:            []string{"imap.example.com:993:tcp"},
+	}
+	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"8.8.8.8"})
+	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "8.8.8.8/32" {
+		t.Fatalf("dnsCIDRs=%v, want [8.8.8.8/32]", dnsCIDRs)
+	}
+	wantAllowOut := []string{"imap.example.com:993:tcp", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
+	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
+		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
+	}
+
+	ipOnly := &networkruntime.CubeNetworkConfig{
+		AllowInternetAccess: &block,
+		AllowOut:            []string{"203.0.113.10:993:tcp"},
+	}
+	if _, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), ipOnly, []string{"8.8.8.8"}); len(dnsCIDRs) != 0 {
+		t.Fatalf("an IP port rule needs no resolver, got %v", dnsCIDRs)
 	}
 }
 
