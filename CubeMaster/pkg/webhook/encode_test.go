@@ -170,6 +170,9 @@ func TestEncodeProtocolValues(t *testing.T) {
 		{TypeUpdated, ProtocolEventData{SetTimeout: ptr("2026-10-14T12:00:00Z"), NetworkEgress: &NetworkEgressData{
 			AllowedCIDRs: []string{}, DeniedCIDRs: []string{}, AllowedDomains: []string{},
 		}}, `{"set_timeout":"2026-10-14T12:00:00Z","network_egress":{"allowed_cidrs":[],"denied_cidrs":[],"allowed_domains":[]}}`},
+		{TypeUpdated, ProtocolEventData{NetworkEgress: &NetworkEgressData{
+			DeniedCIDRs: []string{"0.0.0.0/0"}, AllowedPorts: []string{"203.0.113.10:993:tcp"},
+		}}, `{"network_egress":{"allowed_cidrs":null,"denied_cidrs":["0.0.0.0/0"],"allowed_domains":null,"allowed_ports":["203.0.113.10:993:tcp"]}}`},
 		{TypeCreated, ProtocolEventData{SandboxMetadata: map[string]string{}}, `{"sandbox_metadata":{}}`},
 	} {
 		t.Run(tc.typ+"/"+tc.want, func(t *testing.T) {

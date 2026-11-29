@@ -5,6 +5,7 @@ package webhook
 
 import (
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -64,6 +65,59 @@ func networkCIDR(raw string) string {
 	}
 	return ""
 }
+
+// portScopedAllowOut normalizes a port-scoped AllowOut entry
+// ("<host>:<port>:tcp|udp", "<host>:icmp", host optionally "<ip>/32") to
+// "<host>:<port>:<proto>" / "<host>:icmp" with a canonical IPv4 address or a
+// lowercased domain without a trailing dot. It returns "" for anything else,
+// including IPv6 literals and CIDRs, which also contain ':'. Node success has
+// already validated the entry; this only classifies and normalizes it.
+func portScopedAllowOut(raw string) string {
+	s := strings.TrimSpace(raw)
+	if addr, _, _ := strings.Cut(s, "/"); !strings.Contains(s, ":") ||
+		(strings.Contains(addr, ":") && net.ParseIP(addr) != nil) {
+		return ""
+	}
+	parts := strings.Split(s, ":")
+	var tail string
+	switch len(parts) {
+	case 2:
+		if !strings.EqualFold(parts[1], "icmp") {
+			return ""
+		}
+		tail = "icmp"
+	case 3:
+		proto := strings.ToLower(parts[2])
+		port, err := strconv.ParseUint(parts[1], 10, 16)
+		if err != nil || port == 0 || (proto != "tcp" && proto != "udp") {
+			return ""
+		}
+		tail = strconv.FormatUint(port, 10) + ":" + proto
+	default:
+		return ""
+	}
+	host := parts[0]
+	if addr, prefix, ok := strings.Cut(host, "/"); ok {
+		if prefix != "32" {
+			return ""
+		}
+		host = addr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		v4 := ip.To4()
+		if v4 == nil {
+			return ""
+		}
+		host = v4.String()
+	} else {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if host == "" || strings.Contains(host, "/") {
+			return ""
+		}
+	}
+	return host + ":" + tail
+}
+
 func mapNetwork(n *NetworkFields) *NetworkEgressData {
 	if n == nil {
 		return nil
@@ -71,9 +125,16 @@ func mapNetwork(n *NetworkFields) *NetworkEgressData {
 	// Empty repeated proto fields arrive as nil. Match the producer's nil
 	// arrays, including categories with no entries after splitting AllowOut.
 	out := &NetworkEgressData{}
+	seenPorts := map[string]struct{}{}
 	for _, raw := range n.AllowOut {
 		if cidr := networkCIDR(raw); cidr != "" {
 			out.AllowedCIDRs = append(out.AllowedCIDRs, cidr)
+		} else if entry := portScopedAllowOut(raw); entry != "" {
+			// "<ip>:<port>:tcp" and "<ip>/32:<port>:tcp" normalize to one entry.
+			if _, dup := seenPorts[entry]; !dup {
+				seenPorts[entry] = struct{}{}
+				out.AllowedPorts = append(out.AllowedPorts, entry)
+			}
 		} else {
 			s := strings.TrimSpace(raw)
 			// Node success has already validated domain syntax. Do not reinterpret

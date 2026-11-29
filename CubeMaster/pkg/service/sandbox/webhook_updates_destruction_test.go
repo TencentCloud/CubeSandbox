@@ -205,7 +205,7 @@ func TestNetworkBoundary(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
-	for _, scenario := range []string{"success", "spec-write-fail", "spec-missing", "rpc-fail", "nil", "oversize", "same", "l7-empty", "mixed", "l7-only"} {
+	for _, scenario := range []string{"success", "spec-write-fail", "spec-missing", "rpc-fail", "nil", "oversize", "same", "l7-empty", "mixed", "l7-only", "port-scoped"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := setupDestroyFixture(t)
 			p := lifecycleBuffer(t)
@@ -223,6 +223,8 @@ func TestNetworkBoundary(t *testing.T) {
 				req.CubeNetworkConfig.AllowOut = []string{strings.Repeat("a", 17000)}
 			case "l7-empty":
 				req.CubeNetworkConfig = &types.CubeNetworkConfig{}
+			case "port-scoped":
+				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "IMAP.example.com:icmp")
 			}
 			if scenario == "mixed" || scenario == "l7-only" {
 				if scenario == "l7-only" {
@@ -243,7 +245,12 @@ func TestNetworkBoundary(t *testing.T) {
 			body := readUpdateDestroyEvent(t, p)
 			data := body["event_data"].(map[string]any)
 			n := data["network_egress"].(map[string]any)
-			require.Len(t, n, 3)
+			if scenario == "port-scoped" {
+				require.Len(t, n, 4)
+				require.Equal(t, []any{"203.0.113.10:993:tcp", "imap.example.com:icmp"}, n["allowed_ports"])
+			} else {
+				require.Len(t, n, 3)
+			}
 			wire, _ := json.Marshal(body)
 			require.NotContains(t, string(wire), "never-export")
 			require.NotContains(t, string(wire), "private.example")
