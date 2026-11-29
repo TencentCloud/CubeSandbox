@@ -198,8 +198,8 @@ func TestLegacyAndExplicitProfileSelectIdentically(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = explicitSet.Close() })
 	explicitPipeline := explicitSet.Match(&selctx.SelectorCtx{})
-	if explicitPipeline == nil || len(explicitPipeline.Guards) != 6 {
-		t.Fatalf("explicit pipeline = %+v, want the six mandatory guards", explicitPipeline)
+	if explicitPipeline == nil || len(explicitPipeline.Guards) != 7 {
+		t.Fatalf("explicit pipeline = %+v, want the seven mandatory guards", explicitPipeline)
 	}
 
 	legacyCtx, legacyPick := runCompatPipeline(t, legacyPipeline)

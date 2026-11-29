@@ -138,6 +138,13 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		rsp.Ret = ret
 		return
 	}
+	// Pause snapshots guest memory; a tinyvm sandbox has none. Refuse before
+	// taking the sandbox lock so the sandbox stays usable.
+	if IsTinyVMSandbox(ctx, req.SandboxID) {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+		rsp.Ret.RetMsg = "tinyvm sandboxes do not support pause or resume"
+		return
+	}
 
 	// Covers API pause/resume and CLM auto-pause/auto-resume (both hit Update).
 	// Hold until pause/resume reaches a terminal Master outcome; concurrent

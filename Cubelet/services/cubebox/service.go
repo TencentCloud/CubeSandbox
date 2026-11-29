@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -220,6 +221,7 @@ func init() {
 				otherRuntime: &ociRuntime{
 					cubeboxMgr: cb,
 				},
+				tinyvmRuntime: cb.tinyvm,
 			}
 
 			// Publish the cubebox manager as the authoritative source of
@@ -267,6 +269,10 @@ type service struct {
 
 	otherRuntime *ociRuntime
 
+	// tinyvmRuntime is the Sandswap-backed runtime; nil when the node does
+	// not configure it.
+	tinyvmRuntime *tinyvmRuntime
+
 	// Instance-scoped seam so Create-from-pause wiring can be exercised through
 	// service.Create without an on-disk pause package. Nil uses the real loader.
 	expandPauseSnapshotPackageFn func(*cubebox.RunCubeSandboxRequest) error
@@ -279,6 +285,28 @@ func (s *service) RegisterTCP(server *grpc.Server) error {
 
 func (s *service) Register(server *grpc.Server) error {
 	cubebox.RegisterCubeboxMgrServer(server, s)
+	return nil
+}
+
+// isTinyVMRequest reports whether the create request selects the
+// Sandswap-backed runtime.
+func isTinyVMRequest(req *cubebox.RunCubeSandboxRequest) bool {
+	return req != nil &&
+		strings.TrimSpace(req.GetRuntimeHandler()) == cubeboxstore.TinyVMRuntimeHandler
+}
+
+// RegisterOperation serves the tinyvm binding lookup on Cubelet's operation
+// socket (a node-local Unix socket): GET /tinyvm/binding/{sandboxID} returns
+// the SandFS and agent a sandbox is bound to. It is the only place the
+// Sandswap agent API key is handed out, and only to callers that can reach
+// the socket.
+func (s *service) RegisterOperation(mux *http.ServeMux) error {
+	if s.tinyvmRuntime == nil {
+		return nil
+	}
+	mux.HandleFunc("/tinyvm/binding/", func(w http.ResponseWriter, r *http.Request) {
+		s.tinyvmRuntime.ServeBinding(w, r, strings.TrimPrefix(r.URL.Path, "/tinyvm/binding/"))
+	})
 	return nil
 }
 
@@ -560,9 +588,17 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		}
 	}
 	var createErr error
-	if constants.IsCubeRuntime(ctx) {
+	switch {
+	case constants.IsCubeRuntime(ctx):
 		createErr = s.engine.Create(ctx, createInfo)
-	} else {
+	case isTinyVMRequest(req):
+		// A Sandswap-backed sandbox: no VM, no workflow — like runc it is
+		// handled by its own runtime branch.
+		if createInfo.SandboxID == "" {
+			createInfo.SandboxID = utils.GenerateID()
+		}
+		createErr = s.tinyvmRuntime.Create(ctx, createInfo)
+	default:
 		if createInfo.SandboxID == "" {
 			createInfo.SandboxID = utils.GenerateID()
 		}
@@ -936,6 +972,17 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 		}
 
+		if sb.IsTinyVM() {
+			destroyErr := s.tinyvmRuntime.Destroy(ctx, destroyInfo)
+			if destroyErr != nil {
+				rsp.Ret.RetMsg = destroyErr.Error()
+				rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+			} else {
+				rsp.Ret.RetMsg = "success"
+				rsp.Ret.RetCode = errorcode.ErrorCode_Success
+			}
+			return rsp, nil
+		}
 		if !constants.IsCubeRuntime(ctx) {
 			destroyErr := s.otherRuntime.cubeboxMgr.Destroy(ctx, destroyInfo)
 			if destroyErr != nil {
@@ -1347,6 +1394,13 @@ func scanDeadContainer(ctx context.Context, dc []*cubeboxstore.CubeBox, client *
 	now := time.Now()
 	var tmpDeadCount = 0
 	for _, cb := range dc {
+		// A tinyvm sandbox has no containerd container to re-check: its
+		// persistent state is a SandFS, so the record stays running for as
+		// long as the sandbox exists. RecoverContainer would find nothing and
+		// stamp the placeholder container as exited.
+		if cb.IsTinyVM() {
+			continue
+		}
 		stepLog := log.G(ctx).WithFields(CubeLog.Fields{
 			string(CubeLog.KeyInstanceId): cb.ID,
 		})

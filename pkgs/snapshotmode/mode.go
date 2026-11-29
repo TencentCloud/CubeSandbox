@@ -95,6 +95,10 @@ const (
 	ErrSnapshotRootfsUnusable          = "snapshot_rootfs_unusable"
 	ErrSnapshotModeInvalid             = "snapshot_mode_invalid"
 	ErrSnapshotModeConflict            = "snapshot_mode_conflict"
+	// ErrTinyVMSnapshotUnsupported rejects snapshot create/fork/rollback of a
+	// tinyvm (Sandswap-backed) sandbox: it has a SandFS, not a guest memory
+	// image, so there is nothing to capture or restore.
+	ErrTinyVMSnapshotUnsupported = "snapshot_tinyvm_unsupported"
 )
 
 // Kind classifies a failure that carries one of the stable identifiers above.
@@ -130,6 +134,7 @@ var identifierKinds = []struct {
 }{
 	{ErrSnapshotModeInvalid, KindClientError},
 	{ErrSnapshotModeConflict, KindClientError},
+	{ErrTinyVMSnapshotUnsupported, KindClientError},
 	{ErrFilesystemOnlyRollback, KindClientError},
 	{ErrFilesystemOnlyUnsupported, KindPrecondition},
 	{ErrFilesystemOnlyNotReady, KindPrecondition},

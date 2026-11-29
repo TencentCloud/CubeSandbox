@@ -108,6 +108,15 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		log.G(ctx).Error(err)
 		return rsp
 	}
+	// The runtime handler is now known (from the template). Refuse create
+	// parameters the tinyvm runtime cannot honour before any node is picked.
+	if msg := unsupportedTinyVMCreateParam(req); msg != "" {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+		rsp.Ret.RetMsg = msg
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+		log.G(ctx).Error(msg)
+		return rsp
+	}
 
 	ctx, err = runInsReq2Affinity(ctx, req)
 	if err != nil {

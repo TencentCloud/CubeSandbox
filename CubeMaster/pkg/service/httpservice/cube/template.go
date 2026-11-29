@@ -37,6 +37,7 @@ type templateResponse struct {
 	InstanceType               string                         `json:"instance_type,omitempty"`
 	Version                    string                         `json:"version,omitempty"`
 	Status                     string                         `json:"status,omitempty"`
+	RuntimeHandler             string                         `json:"runtime_handler,omitempty"`
 	LastError                  string                         `json:"last_error,omitempty"`
 	DisplayName                string                         `json:"display_name,omitempty"`
 	StorageBackend             string                         `json:"storage_backend,omitempty"`
@@ -64,6 +65,7 @@ type templateSummary struct {
 	InstanceType   string `json:"instance_type,omitempty"`
 	Version        string `json:"version,omitempty"`
 	Status         string `json:"status,omitempty"`
+	RuntimeHandler string `json:"runtime_handler,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
 	DisplayName    string `json:"display_name,omitempty"`
 	StorageBackend string `json:"storage_backend,omitempty"`
@@ -140,6 +142,7 @@ func templateResponseFromInfo(info *templatecenter.TemplateInfo, createReq *type
 		InstanceType:               info.InstanceType,
 		Version:                    info.Version,
 		Status:                     info.Status,
+		RuntimeHandler:             info.RuntimeHandler,
 		LastError:                  info.LastError,
 		DisplayName:                info.DisplayName,
 		StorageBackend:             info.StorageBackend,
@@ -393,6 +396,7 @@ func createTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		InstanceType:               info.InstanceType,
 		Version:                    info.Version,
 		Status:                     info.Status,
+		RuntimeHandler:             info.RuntimeHandler,
 		LastError:                  info.LastError,
 		JobID:                      info.JobID,
 		Replicas:                   info.Replicas,
@@ -519,6 +523,7 @@ func listTemplates(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			InstanceType:   info.InstanceType,
 			Version:        info.Version,
 			Status:         info.Status,
+			RuntimeHandler: info.RuntimeHandler,
 			LastError:      info.LastError,
 			DisplayName:    info.DisplayName,
 			StorageBackend: info.StorageBackend,

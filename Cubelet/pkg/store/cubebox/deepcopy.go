@@ -81,6 +81,11 @@ func (cb *CubeBox) DeepCopy() *CubeBox {
 		copied.OciRuntime = &runtimeCopy
 	}
 
+	if cb.TinyVM != nil {
+		binding := *cb.TinyVM
+		copied.TinyVM = &binding
+	}
+
 	if cb.PodConfig != nil {
 		podConfigCopy := *cb.PodConfig
 		copied.PodConfig = &podConfigCopy

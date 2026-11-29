@@ -47,7 +47,7 @@ const (
 	SelectionHighest = "highest" // 严格选取评分最高的节点
 )
 
-var mandatoryGuardNames = []string{"node_safety", "cpu", "mem", "disk", "template_locality", "realtime_create_num"}
+var mandatoryGuardNames = []string{"node_safety", "cpu", "mem", "disk", "template_locality", "runtime_offered", "realtime_create_num"}
 
 type FilterPlugin struct {
 	Name     string

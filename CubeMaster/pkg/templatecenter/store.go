@@ -150,11 +150,14 @@ type ReplicaStatus struct {
 }
 
 type TemplateInfo struct {
-	TemplateID                string          `json:"template_id"`
-	InstanceType              string          `json:"instance_type,omitempty"`
-	Version                   string          `json:"version,omitempty"`
-	Status                    string          `json:"status"`
-	Kind                      string          `json:"kind,omitempty"`
+	TemplateID   string `json:"template_id"`
+	InstanceType string `json:"instance_type,omitempty"`
+	Version      string `json:"version,omitempty"`
+	Status       string `json:"status"`
+	Kind         string `json:"kind,omitempty"`
+	// RuntimeHandler names the non-cube runtime this template creates its
+	// sandboxes on (empty means the cube runtime).
+	RuntimeHandler            string          `json:"runtime_handler,omitempty"`
 	OriginSandboxID           string          `json:"origin_sandbox_id,omitempty"`
 	OriginNodeID              string          `json:"origin_node_id,omitempty"`
 	OriginHostFactsJSON       string          `json:"origin_host_facts_json,omitempty"`
@@ -186,6 +189,7 @@ func templateInfoFromDefinition(def models.TemplateDefinition) TemplateInfo {
 		Version:                   def.Version,
 		Status:                    def.Status,
 		Kind:                      def.Kind,
+		RuntimeHandler:            runtimeHandlerFromCreateRequestJSON(def.RequestJSON),
 		OriginSandboxID:           def.OriginSandboxID,
 		OriginNodeID:              def.OriginNodeID,
 		OriginHostFactsJSON:       def.OriginHostFactsJSON,

@@ -46,6 +46,12 @@ type KubeletConfig struct {
 
 	CubeOpsAddr    string           `toml:"cubeops_addr,omitempty"`
 	CubeOpsTimeout tomlext.Duration `toml:"cubeops_timeout,omitempty"`
+
+	// NodeLabels are extra labels reported on the node object (and therefore
+	// to CubeMaster). A node that offers the tinyvm runtime sets
+	// "cube.io/runtime" = "tinyvm" here so the scheduler can send tinyvm
+	// sandboxes only to nodes that can run them.
+	NodeLabels map[string]string `toml:"node_labels,omitempty"`
 }
 
 func DefaultCubeletConfig() *KubeletConfig {
@@ -143,6 +149,9 @@ func NewCubelet(
 		corev1.LabelHostname:        identity.InstanceID,
 		corev1.LabelMetadataName:    identity.InstanceID,
 		constants.LabelInstanceType: identity.InstanceType,
+	}
+	for k, v := range mconfig.NodeLabels {
+		nodeLabels[k] = v
 	}
 
 	clet := &Cubelet{

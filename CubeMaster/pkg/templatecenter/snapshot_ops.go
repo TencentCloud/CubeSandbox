@@ -136,6 +136,9 @@ func SubmitSandboxSnapshotWithTTL(ctx context.Context, requestID, sandboxID, hos
 	if sandboxID == "" {
 		return nil, errors.New("sandboxID is required")
 	}
+	if err := rejectTinyVMSnapshot(ctx, sandboxID, "snapshots"); err != nil {
+		return nil, err
+	}
 	if err := validateSnapshotName(displayName); err != nil {
 		return nil, err
 	}
@@ -672,6 +675,9 @@ func RollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	}
 	if strings.TrimSpace(requestID) == "" {
 		return nil, errors.New("requestID is required")
+	}
+	if err := rejectTinyVMSnapshot(ctx, strings.TrimSpace(sandboxID), "rollback"); err != nil {
+		return nil, err
 	}
 	stage := &snapshotPrepareStage{}
 	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackPrepare,

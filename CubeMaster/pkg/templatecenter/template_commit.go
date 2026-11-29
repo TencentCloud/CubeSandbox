@@ -70,6 +70,9 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 	if requestID == "" {
 		return nil, errors.New("requestID is required for commit; retry should generate a new request id")
 	}
+	if err := rejectTinyVMSnapshot(ctx, strings.TrimSpace(sandboxID), "commit"); err != nil {
+		return nil, err
+	}
 	req, err := prepareTemplateCommitRequest(ctx, requestID, sandboxID, templateID, override)
 	if err != nil {
 		return nil, err

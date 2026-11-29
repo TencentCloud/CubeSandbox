@@ -74,6 +74,10 @@ type CubeConfig struct {
 
 	Runtimes map[string]cubeconfig.Runtime `toml:"runtimes"`
 
+	// TinyVM configures the Sandswap-backed runtime on this node. It is
+	// disabled unless tinyvm.enabled is set.
+	TinyVM TinyVMConfig `toml:"tinyvm"`
+
 	CubeboxGc CubeboxGc `toml:"cubebox_gc"`
 }
 
@@ -232,6 +236,13 @@ func init() {
 				return nil, fmt.Errorf("cubebox manager not support recover")
 			}
 
+			tinyvm, err := newTinyvmRuntime(l, config.TinyVM)
+			if err != nil {
+				return nil, fmt.Errorf("tinyvm runtime: %w", err)
+			}
+			l.tinyvm = tinyvm
+			tinyvm.recover(ic.Context, l.cubeboxManger.List())
+
 			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))
@@ -265,6 +276,10 @@ type local struct {
 	envdHTTPClient *http.Client
 	envdInitPort   int
 	destroyFn      func(context.Context, *workflow.DestroyContext) error
+
+	// tinyvm is the Sandswap-backed runtime handler; nil until the store
+	// has been recovered.
+	tinyvm *tinyvmRuntime
 
 	// newContainerFn is the container-creation step the create flow starts
 	// with. It is a field so a test can drive the record bookkeeping that has

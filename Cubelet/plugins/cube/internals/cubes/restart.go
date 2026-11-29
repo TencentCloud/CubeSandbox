@@ -103,6 +103,16 @@ func RecoverPod(ctx context.Context, client *containerd.Client, cb *cubeboxstore
 		return nil
 	}
 
+	// A tinyvm (Sandswap-backed) sandbox never has a containerd container:
+	// RecoverContainer would find none and stamp it as exited. Its files
+	// live in SandFS and outlive Cubelet; keep the store as-is.
+	if cb.IsTinyVM() {
+		if cb.SandboxID == "" {
+			cb.SandboxID = cb.ID
+		}
+		return nil
+	}
+
 	var mainContainer *cubeboxstore.Container
 
 	for id := range cb.AllContainers() {

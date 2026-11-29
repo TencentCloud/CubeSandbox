@@ -32,6 +32,11 @@ const (
 	CurrentCubeboxVersion = "v2"
 	CubeboxVersionV1      = "v1"
 	CubeboxVersionV2      = "v2"
+
+	// TinyVMRuntimeHandler is the Cubelet runtime handler name of the
+	// Sandswap-backed runtime: a sandbox is a SandFS directory, not a
+	// containerd container or a CubeSandbox MicroVM.
+	TinyVMRuntimeHandler = "tinyvm"
 )
 
 type Metadata struct {
@@ -268,6 +273,12 @@ type CubeBox struct {
 
 	ImageReferences map[string]ImageReference
 
+	// TinyVM binds a tinyvm (Sandswap-backed) sandbox to its SandFS and
+	// Sandswap agent. Nil for every other runtime. The record has no
+	// containerd container behind it: its one container entry is a
+	// placeholder whose stored status is what List reports.
+	TinyVM *TinyVMBinding `json:"tinyvm,omitempty"`
+
 	HostMetricsBaseline                    *HostMetricsBaseline `json:"host_metrics_baseline,omitempty"`
 	HostMetricsBaselineMissingAtAssignment bool                 `json:"host_metrics_baseline_missing_at_assignment,omitempty"`
 	hostMetricsBaselineLock                sync.RWMutex         `json:"-"`
@@ -288,6 +299,26 @@ type CubeBox struct {
 	memoryLineageLock sync.RWMutex   `json:"-"`
 
 	sync.RWMutex `json:"-"`
+}
+
+// TinyVMBinding is what a tinyvm sandbox is bound to on the node: the
+// Sandswap SandFS that holds its files and the agent whose API key reaches
+// it. Both are immutable for the sandbox's lifetime.
+//
+// APIKey is a credential. It never leaves this node-local record except
+// through Cubelet's binding API on its operation socket, which only the
+// node facade reads; it is not part of any gRPC response to CubeMaster.
+type TinyVMBinding struct {
+	SandfsID         string `json:"sandfs_id"`
+	AgentID          string `json:"agent_id"`
+	APIKey           string `json:"api_key"`
+	SandswapTemplate string `json:"sandswap_template,omitempty"`
+	TemplateID       string `json:"template_id,omitempty"`
+}
+
+// IsTinyVM reports whether the record belongs to the tinyvm runtime.
+func (cb *CubeBox) IsTinyVM() bool {
+	return cb != nil && cb.RuntimeHandler == TinyVMRuntimeHandler
 }
 
 type UserDeleteMark struct {

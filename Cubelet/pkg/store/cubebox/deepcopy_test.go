@@ -305,3 +305,25 @@ func TestCubeBoxDeepCopyKeepsRestartBookkeeping(t *testing.T) {
 		t.Fatal("DeepCopy aliased the original")
 	}
 }
+
+func TestCubeBoxDeepCopyPreservesTinyVMBinding(t *testing.T) {
+	original := &CubeBox{
+		Metadata:       Metadata{ID: "sb", SandboxID: "sb"},
+		RuntimeHandler: TinyVMRuntimeHandler,
+		TinyVM: &TinyVMBinding{
+			SandfsID: "sandfs-1",
+			AgentID:  "agent-1",
+			APIKey:   "sk-key",
+		},
+	}
+	copied := original.DeepCopy()
+	if copied.TinyVM == nil {
+		t.Fatal("DeepCopy dropped the tinyvm binding; Store.Sync would persist a binding-less record")
+	}
+	if copied.TinyVM.SandfsID != "sandfs-1" || copied.TinyVM.AgentID != "agent-1" || copied.TinyVM.APIKey != "sk-key" {
+		t.Fatalf("DeepCopy changed the tinyvm binding: %+v", copied.TinyVM)
+	}
+	if copied.TinyVM == original.TinyVM {
+		t.Fatal("DeepCopy must detach the binding")
+	}
+}

@@ -30,7 +30,10 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
   address="/data/cubelet/cubelet-operation.sock"
   gid = 0
   uid = 0
-  disable = true
+  # The tinyvm runtime serves its sandbox binding lookup here, so a node
+  # running tinyvm needs this server. The socket is local (AF_UNIX) and
+  # owned by the configured uid/gid.
+  disable = false
 [debug]
   address = ":9966"
 [cubelog]
@@ -44,6 +47,9 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     node_status_update_frequency = "1s"
     cubeops_addr = ""
     cubeops_timeout = "10m"
+    # Extra labels reported on this node. A node that enables the tinyvm
+    # runtime (see the cubebox plugin's [tinyvm] section) advertises it here:
+    # node_labels = { "cube.io/runtime" = "tinyvm" }
 
   [plugins."io.cubelet.internal.v1.volume"]
   [plugins."io.cubelet.internal.v1.shimlog"]
@@ -200,6 +206,22 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
         runtime_cfg_path = "/usr/local/services/cubetoolbox/cube-shim/conf/config-cube.toml"
       [plugins."io.cubelet.internal.v1.cubebox".runtimes.runc]
         runtime_type = "io.containerd.runc.v2"
+      # Sandswap-backed sandboxes. The type deliberately lacks the
+      # "io.containerd.cube" prefix, so cubebox handles this runtime on the
+      # same non-cube branch as runc (no VM, no workflow engine).
+      [plugins."io.cubelet.internal.v1.cubebox".runtimes.tinyvm]
+        runtime_type = "io.cubelet.tinyvm.v1"
+    [plugins."io.cubelet.internal.v1.cubebox".tinyvm]
+      # Sandswap runs beside Cubelet on the node; Cubelet calls its human API
+      # to create and destroy the sandbox's agent and SandFS. Off unless
+      # enabled. When enabled, also set operation_server.disable = false above
+      # and give the node the "cube.io/runtime" label in
+      # [plugins."io.cubelet.controller.config.v1.cubelet"].
+      enabled = false
+      # human_url = "http://127.0.0.1:13100"   # Sandswap human API
+      # human_token = ""                       # when the gateway needs a bearer token
+      # sandbox_cidr = "198.18.0.0/16"         # one address per sandbox
+      # device = "cube-tinyvm0"                # dummy device carrying those addresses
     #cube_host_shared_dir = "/run/cube-containers/shared/sandboxes/"
   [plugins."io.cubelet.cubebox-service.v1.cubebox-service"]
     destroy_dead_line = "60s"

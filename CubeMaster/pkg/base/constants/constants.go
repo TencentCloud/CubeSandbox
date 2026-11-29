@@ -381,4 +381,23 @@ const (
 const (
 	RuntimeHandlerCube = "cube"
 	RuntimeHandlerRunc = "runc"
+	// RuntimeHandlerTinyVM selects the Sandswap-backed runtime: a sandbox is a
+	// SandFS directory on the node, not a VM. Only nodes that offer the
+	// runtime carry NodeLabelRuntime=tinyvm.
+	RuntimeHandlerTinyVM = "tinyvm"
+
+	// NodeLabelRuntime is the node label naming the non-default runtime a node
+	// offers. The runtime_offered guard keeps a create request whose template
+	// names that runtime off every node that does not carry the label.
+	NodeLabelRuntime = "cube.io/runtime"
+
+	// AnnotationTinyVMSandswapTemplate carries the Sandswap template ref
+	// ("name:version") from a tinyvm template to Cubelet, which creates the
+	// sandbox's SandFS from it.
+	AnnotationTinyVMSandswapTemplate = "cube.tinyvm.sandswap-template"
+
+	// TemplateKindTinyVM marks a template registered by reference to a
+	// Sandswap template. It has no snapshot replica: the node's Sandswap
+	// install supplies the filesystem.
+	TemplateKindTinyVM = "tinyvm"
 )

@@ -43,8 +43,9 @@ const (
 
 func checkAndGetReqResource(req *types.CreateCubeSandboxReq) (*selctx.RequestResource, error) {
 	res := &selctx.RequestResource{
-		Cpu: resource.MustParse("0"),
-		Mem: resource.MustParse("0"),
+		Cpu:            resource.MustParse("0"),
+		Mem:            resource.MustParse("0"),
+		RuntimeHandler: strings.TrimSpace(req.RuntimeHandler),
 	}
 	cpu, mem, err := getReqResource(req)
 	if err != nil {
@@ -1066,6 +1067,14 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 
 	if v, ok := req.Annotations[constants.AnnotationsVIPs]; ok {
 		out.Annotations[constants.CubeAnnotationsVIPs] = v
+	}
+
+	// The tinyvm template ref ("name:version") travels from the registered
+	// template record to Cubelet, which creates the sandbox's SandFS from it.
+	// It deliberately lives outside the cube.master prefix, so the loop below
+	// would drop it; pass it through explicitly.
+	if v, ok := req.Annotations[constants.AnnotationTinyVMSandswapTemplate]; ok && strings.TrimSpace(v) != "" {
+		out.Annotations[constants.AnnotationTinyVMSandswapTemplate] = v
 	}
 
 	// Seed the legacy instance-type defaults. Template-managed annotations on

@@ -324,6 +324,22 @@ func TestCheckAndGetAnnotationStripsPlatformPauseKeys(t *testing.T) {
 	}
 }
 
+func TestCheckAndGetAnnotationForwardsTinyVMTemplateRef(t *testing.T) {
+	ensureSandboxTestConfig(t)
+	req := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.AnnotationTinyVMSandswapTemplate: "p0:v1",
+		},
+	}
+	out := &cubebox.RunCubeSandboxRequest{}
+	if err := checkAndGetAnnotation(req, out); err != nil {
+		t.Fatalf("checkAndGetAnnotation: %v", err)
+	}
+	if got := out.Annotations[constants.AnnotationTinyVMSandswapTemplate]; got != "p0:v1" {
+		t.Fatalf("the tinyvm template ref must reach Cubelet, got %q", got)
+	}
+}
+
 func TestStripUserCubeMasterLabelsDropsPauseKeys(t *testing.T) {
 	got := stripUserCubeMasterLabels(map[string]string{
 		constants.CubeAnnotationPauseSnapshotID:                  "snap-forged-pause",

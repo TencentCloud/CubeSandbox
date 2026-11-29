@@ -38,6 +38,9 @@ func RegisterBuiltins(registry *Registry) error {
 		"thirtparty": func(context.Context, config.SchedulerProfilePluginConf) (filter.Selector, error) {
 			return filter.NewThirtpartyFilter(), nil
 		},
+		"runtime_offered": func(context.Context, config.SchedulerProfilePluginConf) (filter.Selector, error) {
+			return filter.NewRuntimeOfferedFilter(), nil
+		},
 	}
 	for name, factory := range filters {
 		if err := registry.RegisterFilter(TypeGo, name, factory); err != nil {

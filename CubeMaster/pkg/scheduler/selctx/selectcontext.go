@@ -119,6 +119,10 @@ type RequestResource struct {
 	// local on the node" check. Used for S3 remote_ready cross-node restore
 	// where CubeCow loads objects on demand.
 	AllowNonLocalTemplate bool
+	// RuntimeHandler is the non-default runtime the request names (empty means
+	// the cube runtime). The runtime_offered guard keeps such requests only on
+	// nodes labelled with that runtime.
+	RuntimeHandler string
 }
 
 type ImageSpec struct {

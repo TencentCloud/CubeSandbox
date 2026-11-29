@@ -527,9 +527,14 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if err != nil {
 		return fmt.Errorf("failed to resolve template kind: %w", err)
 	}
+	// A tinyvm template is registered by reference to a Sandswap template; the
+	// sandbox's filesystem lives in a SandFS on the node, so there is no
+	// snapshot replica to wait for, bind, or place. Its own runtime guard
+	// (runtime_offered) keeps the request on nodes that offer the runtime.
+	tinyvm := isTinyVMTemplate(templateReq)
 	shared := sharedJFSTemplate(templateReq, templateKind)
 	stageStart = time.Now()
-	if shared || skipTemplateLocalityReady(ctx, templateID) {
+	if tinyvm || shared || skipTemplateLocalityReady(ctx, templateID) {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
 		trace.SpanFromContext(ctx).SetAttributes(
 			attribute.Bool(telemetry.AttrLocalitySkipped, true))
@@ -588,6 +593,11 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if reqInOut.Annotations == nil {
 		reqInOut.Annotations = make(map[string]string)
 	}
+	if tinyvm {
+		// The runtime guard checks the node label; the template-locality guard
+		// must not additionally demand a local snapshot replica.
+		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
+	}
 	delete(reqInOut.Annotations, constants.CubeAnnotationJFSTemplateVariantID)
 	delete(reqInOut.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
 	if policy := strings.TrimSpace(templateReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy]); policy != "" {
@@ -596,7 +606,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if err := templatecenter.InheritCreateBackendFromTemplate(reqInOut, templateReq); err != nil {
 		return err
 	}
-	if !strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
+	if !tinyvm && !strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
 		if err := bindAppSnapshotTemplateReplica(ctx, templateID, reqInOut, shared); err != nil {
 			return err
 		}
@@ -1104,6 +1114,17 @@ func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqI
 // sharedJFSTemplate reports whether templateReq is an AppSnapshot template
 // stored on jfs: built once on the volume every node mounts. User snapshots
 // keep their own cross-node rules.
+// isTinyVMTemplate reports whether the template record names the tinyvm
+// runtime. Such a template carries no snapshot replica: Cubelet creates the
+// sandbox's SandFS from a pre-imported Sandswap template instead, so the
+// create path skips replica locality and binding.
+func isTinyVMTemplate(templateReq *types.CreateCubeSandboxReq) bool {
+	if templateReq == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(templateReq.RuntimeHandler), constants.RuntimeHandlerTinyVM)
+}
+
 func sharedJFSTemplate(templateReq *types.CreateCubeSandboxReq, kind string) bool {
 	if templateReq == nil || strings.EqualFold(kind, templatecenter.TemplateKindSnapshot) {
 		return false

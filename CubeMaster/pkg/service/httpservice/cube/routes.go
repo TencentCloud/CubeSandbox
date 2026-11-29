@@ -119,6 +119,9 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(TemplateMigrateAction, handleTemplateMigrateAction)
 	g.GET(TemplateMigrateAction, getTemplateMigrateStatusAction)
 	g.POST(TemplateAction, createTemplateGinHandler)
+	// Register a template backed by a Sandswap template already imported on
+	// the nodes. There is no build and no replica; the row is metadata.
+	g.POST(TemplateTinyVMAction, registerTinyVMTemplateGinHandler)
 	g.DELETE(TemplateAction, deleteTemplateGinHandler)
 	g.GET(TemplateAction, getTemplateGinHandler)
 	g.PUT(TemplateAction+"/:template_id/alias", setTemplateAliasGinHandler)
