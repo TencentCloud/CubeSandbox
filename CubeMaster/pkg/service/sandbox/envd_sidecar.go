@@ -22,7 +22,7 @@ func injectEnvdSidecar(ctx context.Context, req *types.CreateCubeSandboxReq, out
 	if !ok || val != constants.CubeAnnotationsInjectEnvdOptIn {
 		return
 	}
-	if req.InstanceType != "" && req.InstanceType != cubebox.InstanceType_cubebox.String() {
+	if !constants.IsCubeboxProductInstanceType(req.InstanceType) {
 		log.G(ctx).Infof("envd: skipping injection for instance_type=%q (only cubebox is supported)", req.InstanceType)
 		return
 	}

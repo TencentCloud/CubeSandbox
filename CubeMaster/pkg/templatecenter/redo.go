@@ -736,16 +736,31 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
 		return
 	}
-	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+	_, err = createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
-	}); err != nil {
+	})
+	if err != nil {
 		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
 			"status":          JobStatusFailed,
 			"phase":           JobPhaseSnapshotting,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   err.Error(),
+		})
+		return
+	}
+	// The replicas just recorded the component versions they actually captured.
+	// Refresh the template-level pins before publishing READY: a redo to another
+	// node (or guest-kernel variant) invalidates the pins captured when the
+	// template was first built, and Create would otherwise keep requesting them.
+	if err := persistTemplateComponentPins(ctx, req.TemplateID); err != nil {
+		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
+			"status":          JobStatusFailed,
+			"phase":           JobPhaseSnapshotting,
+			"progress":        100,
+			"template_status": StatusFailed,
+			"error_message":   fmt.Sprintf("refresh template component pins: %v", err),
 		})
 		return
 	}

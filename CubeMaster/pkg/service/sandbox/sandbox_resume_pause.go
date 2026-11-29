@@ -103,7 +103,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		SandboxID: req.SandboxID,
 		Annotations: map[string]string{
 			constants.CubeAnnotationsUpdateAction:     "pause",
-			constants.CubeAnnotationsInsType:          req.InstanceType,
+			constants.CubeAnnotationsInsType:          constants.CubeletProductInstanceType(req.InstanceType),
 			constants.CubeAnnotationPauseSnapshotID:   snapID,
 			constants.CubeAnnotationRuntimeSnapshotID: snapID,
 		},
@@ -519,7 +519,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	// rebuild egress policy; Cubelet prefers packed values when present.
 	cubeletReq := &cubebox.RunCubeSandboxRequest{
 		RequestID:    req.RequestID,
-		InstanceType: instanceType,
+		InstanceType: constants.CubeletProductInstanceType(instanceType),
 		Annotations: map[string]string{
 			constants.CubeAnnotationDesiredSandboxID:          req.SandboxID,
 			constants.CubeAnnotationRuntimeSnapshotID:         snapID,

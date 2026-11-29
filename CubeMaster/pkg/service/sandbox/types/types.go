@@ -599,8 +599,11 @@ type ListCubeSandboxReq struct {
 
 	HostID string `json:"host_id,omitempty"`
 
-	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
-	InstanceType string             `json:"instance_type,omitempty"`
+	Filter *CubeSandboxFilter `json:"filter,omitempty"`
+	// InstanceType restricts the node window to one scheduling pool. Empty
+	// means no filter: list is not addressed by sandbox ID, so it covers every
+	// pool (see sandbox.listSandbox and localcache.RangeDBHost).
+	InstanceType string `json:"instance_type,omitempty"`
 }
 
 type ListCubeSandboxRes struct {

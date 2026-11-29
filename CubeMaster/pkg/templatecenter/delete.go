@@ -268,6 +268,16 @@ func failActiveTemplateWork(ctx context.Context, templateID string, targets *tem
 	return errs
 }
 
+// preferRecordInstanceType keeps an ID-addressed template/snapshot operation in
+// the pool recorded for that object. The caller's value is only a fallback for
+// legacy records that predate the field.
+func preferRecordInstanceType(requested, recorded string) string {
+	if v := strings.TrimSpace(recorded); v != "" {
+		return v
+	}
+	return strings.TrimSpace(requested)
+}
+
 func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceType string) (*templateCleanupTargets, error) {
 	targets := &templateCleanupTargets{
 		ArtifactIDs: make(map[string]struct{}),
@@ -277,9 +287,10 @@ func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceTyp
 	switch {
 	case err == nil:
 		targets.Definition = def
-		if instanceType == "" {
-			instanceType = def.InstanceType
-		}
+		// The record is authoritative for an operation addressed by template
+		// or snapshot ID. CubeAPI sends its deployment default here, which must
+		// not pull a KVM template's cleanup/in-use check into the standard pool.
+		instanceType = preferRecordInstanceType(instanceType, def.InstanceType)
 	case errors.Is(err, ErrTemplateNotFound):
 	default:
 		return nil, err
@@ -299,9 +310,7 @@ func discoverTemplateCleanupTargets(ctx context.Context, templateID, instanceTyp
 		if rec.RootfsArtifactID != "" {
 			targets.ArtifactIDs[rec.RootfsArtifactID] = struct{}{}
 		}
-		if instanceType == "" {
-			instanceType = rec.InstanceType
-		}
+		instanceType = preferRecordInstanceType(instanceType, rec.InstanceType)
 		targets.addLocator(templateCleanupLocator{
 			NodeID: rec.OriginNodeID,
 			NodeIP: rec.OriginNodeIP,

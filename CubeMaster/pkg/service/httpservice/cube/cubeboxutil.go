@@ -33,7 +33,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
-	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 var (
@@ -43,6 +42,7 @@ var (
 	getSnapshotRestoreSourceFn      = templatecenter.GetSnapshotRestoreSource
 	decideRestorePlacementFn        = restoreplace.Decide
 	ensureSnapshotReadyForNewUseFn  = templatecenter.EnsureSnapshotReadyForNewUse
+	ensureTemplateLocalityReadyFn   = templatecenter.EnsureTemplateLocalityReady
 )
 
 func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
@@ -61,7 +61,7 @@ func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
 
 //go:noinline
 func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) error {
-	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
+	if !constants.IsCubeboxProductInstanceType(reqInOut.InstanceType) {
 		return nil
 	}
 
@@ -432,7 +432,7 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 		telemetry.End(span, err)
 	}()
 
-	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
+	if !constants.IsCubeboxProductInstanceType(reqInOut.InstanceType) {
 		return nil
 	}
 	constants.NormalizeAppSnapshotAnnotations(reqInOut.Annotations)
@@ -532,7 +532,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart := time.Now()
 	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
 		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
+	templateReq, err := getTemplateRequestFn(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
 	telemetry.End(requestSpan, err)
 	if err != nil {
@@ -545,7 +545,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart = time.Now()
 	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
 		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
+	templateKind, err := createSandboxGetTemplateKindFn(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
 	telemetry.End(kindSpan, err)
 	if err != nil {
@@ -560,7 +560,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	} else {
 		localityCtx, localitySpan := telemetry.Start(ctx, telemetry.SpanTemplateLocality,
 			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
+		err = ensureTemplateLocalityReadyFn(localityCtx, templateID, reqInOut.InstanceType)
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
 		telemetry.End(localitySpan, err)
 		if err != nil {

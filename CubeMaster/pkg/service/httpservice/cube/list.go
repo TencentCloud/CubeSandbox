@@ -18,7 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
-	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func handleListAction(c *gin.Context) {
@@ -73,9 +72,10 @@ func handleListAction(c *gin.Context) {
 	}
 
 	rt.RequestID = req.RequestID
-	if req.InstanceType == "" {
-		req.InstanceType = cubebox.InstanceType_cubebox.String()
-	}
+	// An unset instance type means "every pool": list is not addressed by
+	// sandbox ID, so it cannot resolve a single pool from state. Defaulting it
+	// to the product here would hide sandboxes that live in another pool (for
+	// example a dedicated cubebox-kvm pool).
 	rt.InstanceType = req.InstanceType
 	ctx := log.WithLogger(c.Request.Context(), log.G(c.Request.Context()).WithFields(map[string]any{
 		"RequestId":    req.RequestID,

@@ -285,7 +285,7 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 		RequestID:         req.RequestID,
 		SnapshotMode:      snapshotmode.Normalize(req.SnapshotMode).String(),
 		Labels:            stripUserCubeMasterLabels(req.Labels),
-		InstanceType:      req.InstanceType,
+		InstanceType:      constants.CubeletProductInstanceType(req.InstanceType),
 		NetworkType:       req.NetworkType,
 		Annotations:       make(map[string]string),
 		RuntimeHandler:    req.RuntimeHandler,

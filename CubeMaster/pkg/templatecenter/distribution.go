@@ -23,7 +23,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -112,8 +111,10 @@ func destroyArtifactOnNode(ctx context.Context, artifactID, instanceType string,
 	instanceType = strings.TrimSpace(instanceType)
 	if instanceType == "" {
 		log.G(ctx).Warnf("artifact cleanup: empty instanceType for artifact %s on node %s, defaulting to cubebox", artifactID, target.ID())
-		instanceType = cubeboxv1.InstanceType_cubebox.String()
 	}
+	// Cubelet's ext4 destroy path keys the artifact directory of the product,
+	// not of the scheduling pool.
+	instanceType = constants.CubeletProductInstanceType(instanceType)
 	rsp, err := deleteImageOnCubelet(ctx, getCubeletAddrForDelete(target.HostIP()), &imagev1.DestroyImageRequest{
 		RequestID: uuid.NewString(),
 		Spec: &imagev1.ImageSpec{
@@ -342,7 +343,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			constants.CubeAnnotationRootfsArtifactSizeBytes: strconv.FormatInt(artifact.Ext4SizeBytes, 10),
 			constants.CubeAnnotationWritableLayerSize:       req.WritableLayerSize,
 			constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
-			constants.CubeAnnotationsInsType:                req.InstanceType,
+			constants.CubeAnnotationsInsType:                constants.CubeletProductInstanceType(req.InstanceType),
 		},
 	}
 	expected := int32(len(targets))

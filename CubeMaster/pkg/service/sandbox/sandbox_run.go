@@ -781,8 +781,7 @@ func (c *createSandboxContext) setProxyToRedis() error {
 
 		return nil
 	}
-	switch c.cubeletReq.GetInstanceType() {
-	case cubebox.InstanceType_cubebox.String():
+	if constants.IsCubeboxProductInstanceType(c.cubeletReq.GetInstanceType()) {
 		// allow_public_traffic defaults to true (publicly reachable) to keep
 		// pre-feature behavior intact. Only an explicit false unlocks the
 		// per-sandbox token flow.

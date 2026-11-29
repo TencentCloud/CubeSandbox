@@ -57,6 +57,12 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 		}
 	}()
 
+	totalNodes := localcache.GetHealthyNodesByInstanceType(-1, req.InstanceType).Len()
+	if strings.TrimSpace(req.InstanceType) == "" {
+		// List is not addressed by sandbox ID, so an unset instance type covers
+		// every pool. Keep the total consistent with RangeDBHost's windowing.
+		totalNodes = localcache.GetHealthyNodes(-1).Len()
+	}
 	rsp = &types.ListCubeSandboxRes{
 		RequestID: req.RequestID,
 		Ret: &types.Ret{
@@ -64,7 +70,7 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 			RetMsg:  errorcode.ErrorCode_Success.String(),
 		},
 
-		Total: localcache.GetHealthyNodesByInstanceType(-1, req.InstanceType).Len(),
+		Total: totalNodes,
 	}
 	// Inventory path: always emit data (even empty []) so callers can
 	// distinguish "0 sandboxes" from "list did not complete".

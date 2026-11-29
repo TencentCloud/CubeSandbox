@@ -297,7 +297,7 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		SandboxID: req.SandboxID,
 		Annotations: map[string]string{
 			constants.CubeAnnotationsUpdateAction: "network",
-			constants.CubeAnnotationsInsType:      req.InstanceType,
+			constants.CubeAnnotationsInsType:      constants.CubeletProductInstanceType(req.InstanceType),
 		},
 		CubeNetworkConfig: mapCubeNetworkConfig(req.CubeNetworkConfig),
 	}
