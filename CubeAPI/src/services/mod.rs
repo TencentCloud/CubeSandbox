@@ -108,13 +108,21 @@ fn is_port_scoped_target(target: &str) -> bool {
     target.contains(':') && addr.parse::<std::net::Ipv6Addr>().is_err()
 }
 
-/// Parses a port-scoped allow_out entry and returns its host, mirroring
-/// CubeNet's parsePortScopedTarget: a port requires tcp or udp, icmp takes no
-/// port, and the host is a single IPv4 address or a domain (no CIDR).
-fn parse_port_scoped_target(target: &str) -> Result<&str, String> {
+/// One parsed port-scoped allow_out entry. `port` is 0 for ICMP.
+#[derive(Debug, PartialEq, Eq)]
+struct PortScopedTarget<'a> {
+    host: &'a str,
+    port: u16,
+    tcp: bool,
+}
+
+/// Parses a port-scoped allow_out entry, mirroring CubeNet's
+/// parsePortScopedTarget: a port requires tcp or udp, icmp takes no port, and
+/// the host is a single IPv4 address or a domain (no CIDR).
+fn parse_port_scoped_target(target: &str) -> Result<PortScopedTarget<'_>, String> {
     let parts: Vec<&str> = target.split(':').collect();
-    match parts.as_slice() {
-        [_, proto] if proto.eq_ignore_ascii_case("icmp") => {}
+    let (port, tcp) = match parts.as_slice() {
+        [_, proto] if proto.eq_ignore_ascii_case("icmp") => (0, false),
         [_, port, proto] => {
             if proto.eq_ignore_ascii_case("icmp") {
                 return Err(format!(
@@ -131,13 +139,17 @@ fn parse_port_scoped_target(target: &str) -> Result<&str, String> {
                     "invalid allow_out target '{target}': port must be a decimal number in 1-65535"
                 ));
             }
+            (
+                port.parse::<u16>().unwrap_or_default(),
+                proto.eq_ignore_ascii_case("tcp"),
+            )
         }
         _ => {
             return Err(format!(
                 "invalid allow_out target '{target}': want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp"
             ))
         }
-    }
+    };
 
     let host = parts[0];
     if host.is_empty() {
@@ -149,7 +161,7 @@ fn parse_port_scoped_target(target: &str) -> Result<&str, String> {
         ));
     }
     match host.parse::<std::net::IpAddr>() {
-        Ok(ip) if ip.is_ipv4() => return Ok(host),
+        Ok(ip) if ip.is_ipv4() => return Ok(PortScopedTarget { host, port, tcp }),
         Ok(_) => return Err(format!("unsupported allow_out IP target: {target}")),
         Err(_) => {}
     }
@@ -159,7 +171,86 @@ fn parse_port_scoped_target(target: &str) -> Result<&str, String> {
     if !is_plain_domain_target(host) {
         return Err(format!("invalid allow_out domain target: {target}"));
     }
-    Ok(host)
+    Ok(PortScopedTarget { host, port, tcp })
+}
+
+/// One (host, port) an L7 rule intercepts, with the index of the rule that
+/// asked for it. `host` is normalized like CubeVS keys it: a canonical IPv4
+/// address or a lowercased domain without a trailing dot.
+pub(crate) struct L7RulePort {
+    pub host: String,
+    pub port: u16,
+    pub rule_index: usize,
+}
+
+/// Rejects a tcp port-scoped allow_out entry on the same host and port as an
+/// L7 rule. Both would install the same (ip, port, TCP) datapath key, and the
+/// passthrough would bypass CubeEgress. CubeNet enforces the same rule; this
+/// reports it as a 400 before the request reaches a node.
+pub(crate) fn validate_port_scoped_l7_conflicts(
+    allow_out: &[String],
+    l7_ports: &[L7RulePort],
+) -> AppResult<()> {
+    if l7_ports.is_empty() {
+        return Ok(());
+    }
+    for raw in allow_out {
+        let target = raw.trim();
+        if !is_port_scoped_target(target) {
+            continue;
+        }
+        let Ok(t) = parse_port_scoped_target(target) else {
+            continue;
+        };
+        if !t.tcp {
+            continue;
+        }
+        let host = normalize_port_scoped_host(t.host);
+        if let Some(l7) = l7_ports
+            .iter()
+            .find(|l7| l7.port == t.port && l7.host == host)
+        {
+            return Err(AppError::BadRequest(format!(
+                "allow_out entry '{target}' conflicts with network.rules[{}] on {}:{}: \
+                 a tcp passthrough on an L7 rule's host and port would bypass the egress proxy",
+                l7.rule_index, l7.host, l7.port
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_port_scoped_host(host: &str) -> String {
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
+    }
+}
+
+/// Normalizes an L7 rule's `sni` or `host` the way Cubelet projects it into a
+/// CubeVS target; None when it projects to nothing a port-scoped entry could
+/// collide with (invalid names, IPv6, CIDRs).
+pub(crate) fn normalize_l7_rule_target(raw: &str, is_sni: bool) -> Option<String> {
+    let mut target = raw.trim();
+    if !is_sni {
+        // A Host match may carry a port ("api.example.com:8443").
+        if let Some((host, port)) = target.rsplit_once(':') {
+            if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                target = host;
+            }
+        }
+        if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+            return ip.is_ipv4().then(|| ip.to_string());
+        }
+        if target.contains('/') {
+            return None;
+        }
+    }
+    let domain = target.trim_end_matches('.').to_ascii_lowercase();
+    if is_dotted_decimal_like_target(&domain) || !is_plain_domain_target(&domain) {
+        return None;
+    }
+    Some(domain)
 }
 
 fn is_canonical_port(port: &str) -> bool {
@@ -174,7 +265,7 @@ fn is_domain_allow_out_target(target: &str) -> bool {
     let target = target.trim();
     if is_port_scoped_target(target) {
         return parse_port_scoped_target(target)
-            .is_ok_and(|host| host.parse::<std::net::IpAddr>().is_err());
+            .is_ok_and(|t| t.host.parse::<std::net::IpAddr>().is_err());
     }
     is_plain_domain_target(target)
 }
@@ -296,7 +387,11 @@ mod port_scoped_target_tests {
             ("*.qq.com:465:tcp", "*.qq.com"),
         ] {
             assert!(is_port_scoped_target(target), "{target}");
-            assert_eq!(parse_port_scoped_target(target), Ok(host), "{target}");
+            assert_eq!(
+                parse_port_scoped_target(target).map(|t| t.host),
+                Ok(host),
+                "{target}"
+            );
         }
     }
 
