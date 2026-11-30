@@ -104,7 +104,7 @@ use vm_memory::{
 use vm_migration::protocol::{Request, Response, Status};
 use vm_migration::{
     protocol::MemoryRangeTable, snapshot_from_id, Migratable, MigratableError, Pausable, Snapshot,
-    SnapshotConfig, Snapshottable, Transportable,
+    SnapshotConfig, SnapshotType, Snapshottable, Transportable,
 };
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::signal::unblock_signal;
@@ -2576,6 +2576,78 @@ impl Vm {
         self.memory_manager.clone()
     }
 
+    /// Write `config.json` and `state.json` into the snapshot directory.
+    ///
+    /// A full snapshot creates a snapshot directory and so refuses to
+    /// overwrite one; an incremental snapshot updates the directory it
+    /// overlays, and its metadata has to be replaced to match the memory
+    /// image it just refreshed.
+    fn write_snapshot_metadata(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        let destination_url = &config.destination_url;
+        let incremental = matches!(
+            config.snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+
+        let open = |path: std::path::PathBuf| {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            if incremental {
+                options.create(true).truncate(true);
+            } else {
+                options.create_new(true);
+            }
+            options
+                .open(path)
+                .map_err(|e| MigratableError::MigrateSend(e.into()))
+        };
+
+        let mut snapshot_config_path = url_to_path(destination_url)?;
+        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        let mut snapshot_config_file = open(snapshot_config_path)?;
+
+        // Serialize and write the snapshot config
+        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        snapshot_config_file
+            .write_all(vm_config.as_bytes())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // Ensure config data is flushed to disk for cross-machine pause-snapshot.
+        snapshot_config_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        let mut snapshot_state_path = url_to_path(destination_url)?;
+        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
+        let mut snapshot_state_file = open(snapshot_state_path)?;
+
+        // Clone the snapshot and add metadata.
+        let mut snapshot_with_meta = snapshot.clone();
+        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
+            snapshot_type: config.snapshot_type,
+        });
+
+        let vm_state = serde_json::to_vec(&snapshot_with_meta)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        snapshot_state_file
+            .write_all(&vm_state)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // Ensure state data is flushed to disk for cross-machine pause-snapshot.
+        snapshot_state_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        Ok(())
+    }
+
     /// VmFork variant of [`Transportable::send`].  Writes the JSON
     /// state / config files exactly like the legacy path, but
     /// off-loads the bulk guest-RAM dump to a `fork(2)`ed child so
@@ -2597,6 +2669,12 @@ impl Vm {
         config: &SnapshotConfig,
     ) -> std::result::Result<libc::pid_t, MigratableError> {
         let destination_url = &config.destination_url;
+
+        info!(
+            "Creating {} snapshot to {} via fork",
+            config.snapshot_type, destination_url
+        );
+
         // Step 0: refuse configurations whose post-fork behaviour is
         // unsafe or unspecified, regardless of guest memory backing:
         //   - VFIO / vfio-user pin host pages and their DMA cannot be
@@ -2661,50 +2739,20 @@ impl Vm {
         // also keeps the on-disk layout invariant: by the time the
         // parent returns from this call the snapshot is "openable",
         // it just doesn't yet have memory contents.
-        let mut snapshot_config_path = url_to_path(destination_url)?;
-        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_config_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        snapshot_config_file
-            .write(vm_config.as_bytes())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        snapshot_config_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let mut snapshot_state_path = url_to_path(destination_url)?;
-        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_state_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        let mut snapshot_with_meta = snapshot.clone();
-        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
-            snapshot_type: config.snapshot_type,
-        });
-        let vm_state = serde_json::to_vec(&snapshot_with_meta)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        snapshot_state_file
-            .write(&vm_state)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        snapshot_state_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        self.write_snapshot_metadata(snapshot, config)?;
 
         // Step 2: build the fork plan while we still hold a snapshot
         // of the memory layout, then immediately drop the lock so the
-        // child does not inherit any held mutex.
+        // child does not inherit any held mutex.  The plan also carries
+        // whatever scratch the child's page scan needs, so that nothing
+        // after the fork has to allocate.
         let plan = {
             let mm = self.memory_manager.lock().unwrap();
-            mm.prepare_fork_plan(url_to_path(destination_url)?)?
+            mm.prepare_fork_plan(
+                url_to_path(destination_url)?,
+                config.snapshot_type,
+                config.memory_vol_url.as_deref(),
+            )?
         };
 
         // Step 3: fork.  All Rust-level locks are released by now; the
@@ -3076,58 +3124,12 @@ impl Transportable for Vm {
         config: &SnapshotConfig,
     ) -> std::result::Result<(), MigratableError> {
         let destination_url = &config.destination_url;
-        let mut snapshot_config_path = url_to_path(destination_url)?;
-        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        info!(
+            "Creating {} snapshot to {}",
+            config.snapshot_type, destination_url
+        );
 
-        // Create the snapshot config file
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_config_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Serialize and write the snapshot config
-        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_config_file
-            .write(vm_config.as_bytes())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Ensure config data is flushed to disk for cross-machine pause-snapshot.
-        snapshot_config_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let mut snapshot_state_path = url_to_path(destination_url)?;
-        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
-
-        // Create the snapshot state file
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_state_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Clone the snapshot and add metadata.
-        let mut snapshot_with_meta = snapshot.clone();
-        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
-            snapshot_type: config.snapshot_type,
-        });
-
-        let vm_state = serde_json::to_vec(&snapshot_with_meta)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_state_file
-            .write(&vm_state)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        // Ensure state data is flushed to disk for cross-machine pause-snapshot.
-
-        snapshot_state_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        self.write_snapshot_metadata(snapshot, config)?;
 
         // Tell the memory manager to also send/write its own snapshot.
         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
