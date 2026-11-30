@@ -726,8 +726,9 @@ fn main() {
                         .long("fork")
                         .help(
                             "Use VmFork: dump guest memory in a forked child \
-                             so the VM resumes immediately. Requires anonymous \
-                             MAP_PRIVATE guest memory.",
+                             so the VM resumes immediately. Requires \
+                             MAP_PRIVATE guest memory. Combines with \
+                             --snapshot-type full|incremental.",
                         )
                         .action(clap::ArgAction::SetTrue),
                 ),

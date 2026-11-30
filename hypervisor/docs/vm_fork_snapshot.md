@@ -22,10 +22,12 @@ Use `--fork` when:
 - The guest uses `MAP_PRIVATE` memory, either anonymous (default)
   **or** file-backed. The latter is what `fast_restore` produces:
   guest RAM is `MAP_PRIVATE`-mmap'd over a previous `memory-ranges`
-  file. Re-snapshotting such a VM with `--fork` is supported, as
-  long as the destination directory is **not** the same as the
-  backing file's directory (see below).
-- You do not need an incremental / dirty-tracked snapshot.
+  file. Re-snapshotting such a VM with `--fork` is supported; for a
+  full dump the destination directory must **not** be the same as
+  the backing file's directory (see below).
+- You want an incremental snapshot. `--snapshot-type incremental`
+  works in fork mode as well as inline; see
+  [Incremental snapshots](#incremental-snapshots).
 
 Do **not** use `--fork` when any of these is true:
 
@@ -45,14 +47,16 @@ Do **not** use `--fork` when any of these is true:
 - The VM has a virtio-mem zone. Hot(un)plug mutates the snapshot
   layout asynchronously; the parent's `state.json` and the child's
   dump could disagree.
-- Dirty-log incremental snapshots are in use; VmFork is full-dump
-  only and the two paths are mutually exclusive.
-- The destination `memory-ranges` file is the same inode as any
-  guest RAM region's backing file. The child's `renameat(2)` would
-  replace the very file the parent is still mapped against. In
-  practice this means: when re-snapshotting a `fast_restore`'d VM,
-  pick a destination directory different from the one its
-  `memory-ranges` was loaded from.
+- You are taking a **full** snapshot and the memory image
+  (`memory-ranges`, or wherever `--memory-vol-url` puts it) is the
+  same inode as any guest RAM region's backing file. The child
+  opens the image with `O_TRUNC`, which would zero the pages the
+  guest still shares with that file's page cache. In practice this
+  means: when re-snapshotting a `fast_restore`'d VM with
+  `--snapshot-type full`, write the image somewhere other than the
+  `memory-ranges` it was loaded from. The check does
+  not apply to `incremental`, which deliberately writes back into
+  the image it overlays.
 
 The VMM enforces every constraint above at runtime and returns an
 error rather than silently falling back.
@@ -65,16 +69,105 @@ file's page cache; pages the guest writes are COW'd into private
 anonymous pages. Both behave correctly under `fork(2)`: the child
 sees a point-in-time view either way.
 
-The one footgun is collision with the destination file. The plan
-builder rejects any region whose backing file shares its
-`(st_dev, st_ino)` with the destination `memory-ranges`. Using a
+For a full dump the one footgun is collision with the destination
+file. The plan builder rejects any region whose backing file shares
+its `(st_dev, st_ino)` with the destination `memory-ranges`. Using a
 fresh directory (or even the same directory under a different
-ancestor) is enough.
+ancestor) is enough. `incremental` skips this check on purpose:
+overlaying the image guest RAM was restored from is its normal mode
+of use, and it updates that image in place instead of replacing it.
 
-Note that the child will fault in every page that was still lazy in
-the parent, in order to dump it. After the snapshot completes the
-parent's resident set will be larger than before, even though the
-backing file is unchanged.
+Note that a full dump makes the child fault in every page that was
+still lazy in the parent, in order to write it out. After the
+snapshot completes the parent's resident set will be larger than
+before, even though the backing file is unchanged. `incremental`
+avoids this: a page with no PTE is a page the base image already
+describes, so the child never touches it.
+
+## Incremental snapshots
+
+`--snapshot-type incremental` saves only the pages the guest changed
+since it was restored, overlaying them onto an image that already holds
+a full dump. It is independent of `--fork`: inline and fork snapshots
+both support it and both produce the same bytes.
+
+It builds on the same `MAP_PRIVATE` property that makes VmFork work.
+After a `fast_restore`, a guest page is in one of three states:
+
+| State | Backing | Base image still correct? |
+| --- | --- | --- |
+| never accessed | no PTE | yes |
+| read, never written | base image's page cache | yes |
+| written | private anonymous page (COW) | no |
+
+Only the third group differs from the base, and the kernel already
+tells us which pages those are: `/proc/self/pagemap` exposes bit 61
+(`PM_FILE`, "page is file-page or shared-anon") for every resident page.
+Under `MAP_PRIVATE` guest RAM there is no shared-anon, so a present
+page with bit 61 clear is exactly a copy-on-write anonymous page. The
+scan costs nothing at run time — the COW faults happen whether or not
+anyone is watching. The alternatives (`clear_refs`,
+`UFFDIO_WRITEPROTECT`, `KVM_MEM_LOG_DIRTY_PAGES`) all have to arm a
+baseline first, and arming it write-protects pages that were already
+private, making the guest fault again on every subsequent write.
+
+Pagemap bit 61 is used rather than `KPF_DIRTY` because writeback clears
+the dirty bit behind our back, whereas the file/shared-anon flag stays
+put for as long as the page is mapped. It is also cheaper than
+following the PFN into `/proc/kpageflags` — one file, one `pread(2)`,
+no second lookup per page — and it needs no capability, so the scan
+works under any user the VMM runs as.
+
+Swapped pages (pagemap bit 62) are always saved: their contents are no
+longer reachable through the base image. Pages under migration are
+reported as swapped too, so they are saved rather than skipped.
+
+### Requirements
+
+- **An existing base image.** Since every skipped page asserts the
+  base already has the right content, there has to be a base. The
+  snapshot is rejected if none is found at the destination or at
+  `--memory-vol-url`.
+- **`MAP_PRIVATE` guest memory**, as for `--fork`. With
+  `mem,shared=on` a write never creates an anonymous page, so the
+  scan would find nothing to save.
+
+No special capability is needed: unlike the page frame number, pagemap
+bit 61 is visible to unprivileged readers, so the scan works without
+`CAP_SYS_ADMIN`.
+
+### Overwriting metadata
+
+Unlike a full snapshot, an incremental one does not create a new image
+— it writes into an existing one, in place. Because the destination is
+therefore already populated, `config.json` and `state.json` are opened
+with truncation rather than `create_new`, so an incremental snapshot
+can overwrite the metadata of the snapshot it is rolling forward.
+Snapshotting a VM back into the directory it was restored from just
+rolls that snapshot forward. Full snapshots still refuse to clobber an
+existing directory.
+
+## Where the memory image lives
+
+By default the image is `memory-ranges` inside the snapshot directory.
+`--memory-vol-url` moves it to a regular file or block device you name,
+leaving only `config.json` and `state.json` in the destination — useful
+when the image belongs on a dedicated volume, or is shared across
+several snapshots.
+
+**This is independent of `--snapshot-type`.** The type decides what gets
+written into the image; the URL decides where the image is. All four
+combinations are supported.
+
+Either way the image is written in place, so a named image keeps
+its inode and a full snapshot can target `/dev/vdb`. Nothing in the
+image says whether it is complete: wait for `SnapshotComplete`
+before using it.
+
+A named image does not have to exist yet — a full snapshot creates it —
+but its directory does, so a typo fails before any guest memory is
+written. An incremental snapshot is the one case that requires the image
+to already be there, since it overlays it.
 
 ## On-disk layout
 
@@ -86,23 +179,47 @@ synchronous path, so the two are interchangeable on restore:
   config.json         # VM configuration (parent, synchronous)
   state.json          # CPU / device state (parent, synchronous)
   memory-ranges       # full guest RAM (child, written via fork+pwrite)
+                      # unless --memory-vol-url moved it elsewhere
 ```
 
-`memory-ranges` is written to `memory-ranges.tmp` first and then
-`renameat(2)`-ed to its final name, so a consumer that observes
-`memory-ranges` always sees a complete file. The API call returns
-before the rename; wait for the `SnapshotComplete` event instead.
+The child `pwrite(2)`s into the image directly, which leaves it
+inconsistent while the dump is in flight. The API call returns
+before the child finishes, so wait for `SnapshotComplete` before
+reading the snapshot.
 
 ## Invocation
 
 ### `ch-remote`
 
 ```
+# full dump in a forked child
 ch-remote --api-socket <sock> snapshot file://<dir> --fork
+
+# incremental, overlaying the image the VM was restored from
+ch-remote --api-socket <sock> snapshot file://<dir> \
+    --snapshot-type incremental
+
+# full dump whose image lives on a dedicated volume
+ch-remote --api-socket <sock> snapshot file://<meta_dir> \
+    --memory-vol-url /dev/vdb
+
+# incremental in a forked child, overlaying that same volume
+ch-remote --api-socket <sock> snapshot file://<meta_dir> --fork \
+    --snapshot-type incremental --memory-vol-url /dev/vdb
 ```
 
-`pause2snapshot` deliberately ignores `--fork`: the VM is being torn
-down anyway, so deferring the dump buys nothing.
+`--snapshot-type` accepts `full` (the default) and `incremental`.
+`--memory-vol-url` takes an absolute path or `file://` URL naming a
+regular file or a block device, and defaults to
+`<destination_url>/memory-ranges`. The two flags are independent.
+
+`ch-remote pause2snapshot` accepts `--snapshot-type` and
+`--memory-vol-url` but not `--fork`. The `/vm.pause2snapshot` API does
+honor `"fork": true`: it returns once the child is forked and then
+deletes the VM while the child is still writing. The child keeps its
+copy of guest memory until the dump ends, so the host only gets that
+memory back at `snapshot-complete`, `snapshot-fail` or
+`snapshot-cancelled`, not when the call returns.
 
 ### REST API
 
@@ -111,9 +228,14 @@ down anyway, so deferring the dump buys nothing.
 ```json
 {
   "destination_url": "file:///path/to/dir",
-  "fork": true
+  "fork": true,
+  "snapshot_type": "incremental",
+  "memory_vol_url": "file:///dev/vdb"
 }
 ```
+
+`snapshot_type` and `memory_vol_url` are optional; omitting them gives
+a full snapshot into `destination_url`.
 
 ## Implementation overview
 
@@ -139,8 +261,10 @@ sequenceDiagram
     VMM-->>API: 204 (does not wait for dump)
     Note over Reaper,Child: VM is running again, child dumps in parallel
     Child->>Child: close inherited fds
-    Child->>Child: pwrite() each guest region
-    Child->>Child: fsync + renameat memory-ranges.tmp -> memory-ranges
+    Child->>Child: full: pwrite() each guest region
+    Child->>Child: full: fsync the image
+    Child->>Child: pagemap_anon: scan pagemap bit 61, pwrite changed runs
+    Child->>Child: pagemap_anon: fsync the overlaid image
     Child->>Child: _exit(0)
     Reaper->>Reaper: waitpid(pid)
     Reaper->>API: NotifyEvent::SnapshotComplete / SnapshotFail
@@ -157,8 +281,16 @@ implementation works around this by:
 2. Building a self-contained `VmForkPlan` (just primitive numbers and
    host pointers) before `fork()`, then dropping every Rust mutex.
 3. In the child, **never** taking a Rust-level lock. The child path
-   is pure `libc` — `pwrite`, `fsync`, `renameat`, `_exit`. No
-   `println!`, no `log` crate, no allocator pressure.
+   is pure `libc` — `open`, `pread`, `pwrite`, `fsync`,
+   `_exit`. No `println!`, no `log` crate, no allocator pressure.
+
+The incremental scan obeys the same rule. `AnonScanner` in
+`vmm/src/pagemap_anon.rs` issues only `open(2)` and `pread(2)` and
+scans into buffers the caller supplies, so it allocates nothing; the
+`VmForkPlan` carries the pagemap and page-flag scratch buffers, sized
+for the widest region and allocated before `fork()`. That is also why
+the inline path and the child share one implementation instead of
+having two that could drift apart.
 
 ### File descriptor hygiene
 
@@ -194,3 +326,16 @@ VmFork: child <pid> dumped memory in <us> us (in parallel with running VM)
 The first measures VM downtime (pause → resume). The second measures
 how long the child took to write `memory-ranges`; this happens with
 the VM already resumed, so it doesn't add to downtime.
+
+An inline incremental snapshot additionally reports what the scan
+found, which is the quickest way to confirm the guest's working set is
+as small as expected:
+
+```
+Incremental snapshot: <n> of <total> bytes changed (<n> of <total> pages, <n> swapped), skipping <pct>%
+Incremental snapshot saved: <n> bytes across <n> ranges written to <path>
+```
+
+The forked child cannot log — it may not allocate or take the logger's
+lock — so in fork mode these lines are absent and the child reports
+only success or failure, via `SnapshotComplete` / `SnapshotFail`.

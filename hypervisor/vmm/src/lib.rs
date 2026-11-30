@@ -867,10 +867,12 @@ impl Vmm {
                 }
                 Ok(code) => {
                     error!("VmFork: child {} exited with code {}", pid, code);
+                    event!("vm", "snapshot-failed");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
                 Err(e) => {
                     error!("VmFork: waitpid({}) failed: {}", pid, e);
+                    event!("vm", "snapshot-failed");
                     event_notify!(NotifyEvent::SnapshotFail);
                 }
             })

@@ -2183,28 +2183,38 @@ impl MemoryManager {
     }
 
     /// Build a self-contained [`VmForkPlan`] that the child of a
-    /// `fork(2)` can use to dump every guest RAM region to disk.
+    /// `fork(2)` can use to write guest RAM to disk.
     ///
-    /// The plan only references host addresses and primitive numbers,
-    /// so the parent can drop all locks before forking.  This also
-    /// validates that every region uses a `MAP_PRIVATE` mapping; both
-    /// anonymous and file-backed `MAP_PRIVATE` are accepted (the
-    /// latter is what `fast_restore` produces, where guest RAM is
-    /// `MAP_PRIVATE`-mmap'd over the previous `memory-ranges` file).
+    /// The plan only references host addresses, primitive numbers and
+    /// buffers it owns, so the parent can drop all locks before forking.
+    /// This also validates that every region uses a `MAP_PRIVATE`
+    /// mapping; both anonymous and file-backed `MAP_PRIVATE` are
+    /// accepted (the latter is what `fast_restore` produces, where guest
+    /// RAM is `MAP_PRIVATE`-mmap'd over the previous `memory-ranges`
+    /// file).
     ///
     /// `MAP_SHARED` regions, hugepages and the dirty-log incremental
     /// mode are rejected: under `MAP_SHARED` the child would observe
     /// the parent's post-fork writes, corrupting the dump.
     ///
-    /// For file-backed `MAP_PRIVATE` regions, an extra check refuses
-    /// the operation if any backing file shares its `(st_dev, st_ino)`
-    /// with the destination `memory-ranges`. Otherwise the child's
-    /// `renameat()` would replace the very file the parent is still
-    /// mmap'd against.
+    /// `snapshot_type` selects what the child writes, exactly as it does
+    /// on the inline path -- forking and incremental snapshots are
+    /// independent choices.  A [`SnapshotType::Incremental`] plan needs
+    /// an image to overlay, resolved the same way
+    /// [`MemorySnapshotFile::from_snapshot_url`] resolves it inline.
+    /// [`SnapshotType::SoftDirty`] is refused: it re-arms soft-dirty
+    /// tracking after the scan, which only the parent could do.
     pub fn prepare_fork_plan(
         &self,
         dst_dir: PathBuf,
+        snapshot_type: SnapshotType,
+        memory_vol_url: Option<&str>,
     ) -> result::Result<VmForkPlan, MigratableError> {
+        if snapshot_type == SnapshotType::SoftDirty {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork snapshot does not support the soft-dirty snapshot type"
+            )));
+        }
         if self.shared || self.hugepages {
             return Err(MigratableError::MigrateSend(anyhow!(
                 "VmFork snapshot is unsupported when guest memory is shared or hugepage-backed"
@@ -2228,11 +2238,32 @@ impl MemoryManager {
             }
         }
 
-        // Identity of the destination memory-ranges file, if it
-        // already exists.  Used below to refuse the case where a
-        // file-backed region's backing file *is* the destination.
-        let dst_memory_path = dst_dir.join(crate::vm_fork::FORK_MEMORY_FILENAME);
-        let dst_memory_id = stat_dev_ino(&dst_memory_path);
+        let incremental = snapshot_type == SnapshotType::Incremental;
+        let memory_image = match memory_vol_url {
+            Some(url) => memory_blob_to_path(url)?,
+            None => dst_dir.join(crate::vm_fork::FORK_MEMORY_FILENAME),
+        };
+        if incremental && !memory_image.exists() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A {snapshot_type} snapshot overlays an existing memory image, but none \
+                 was found at {}",
+                memory_image.display()
+            )));
+        }
+
+        // Identity of the memory image, if it already exists.  Only a
+        // full dump cares: it opens the image with O_TRUNC, and pages
+        // a MAP_PRIVATE mapping of that file has not copied yet are
+        // still the file's page cache, so the guest (and the child
+        // reading them for the dump) would see them zeroed.  An overlay
+        // only rewrites pages the mapping has already copied, so doing
+        // it onto the image guest RAM was restored from is the normal
+        // incremental case rather than a hazard.
+        let dst_memory_id = if !incremental {
+            stat_dev_ino(&memory_image)
+        } else {
+            None
+        };
 
         let guest_memory = self.guest_memory.memory();
         let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
@@ -2256,16 +2287,17 @@ impl MemoryManager {
                 )));
             }
             // File-backed MAP_PRIVATE is allowed (fast_restore uses
-            // it), but the backing file must not collide with the
-            // destination memory-ranges file: the child would
-            // renameat() the destination on top of an inode that the
-            // parent still has mapped.
+            // it), but a full dump must not target the backing file:
+            // truncating it would zero the pages the mapping still
+            // shares with the page cache.
             if let Some(fo) = region.file_offset() {
                 let src = fstat_dev_ino(fo.file());
                 if src.is_some() && src == dst_memory_id {
                     return Err(MigratableError::MigrateSend(anyhow!(
-                        "VmFork: region at gpa {:x} is backed by the destination memory-ranges file",
-                        range.gpa
+                        "VmFork: region at gpa {:x} is backed by {}, the very image this \
+                         full snapshot would truncate",
+                        range.gpa,
+                        memory_image.display()
                     )));
                 }
             }
@@ -2278,11 +2310,7 @@ impl MemoryManager {
             file_offset += range.length;
         }
 
-        Ok(VmForkPlan {
-            regions,
-            total_size: file_offset,
-            dst_dir,
-        })
+        Ok(VmForkPlan::new(regions, snapshot_type, memory_image))
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
@@ -2450,11 +2478,12 @@ impl MemoryManager {
         let guest_memory = self.guest_memory.memory();
         let mut offset: u64 = 0;
 
-        if file_offset != 0 {
-            memory_file
-                .seek(SeekFrom::Start(file_offset))
-                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        }
+        // Always seek, including to zero: an incremental snapshot writes
+        // scattered ranges, so the file position left by the previous
+        // range says nothing about where this one belongs.
+        memory_file
+            .seek(SeekFrom::Start(file_offset))
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
         // Here we are manually handling the retry in case we can't read
         // the whole region at once because we can't use the implementation
         // from vm-memory::GuestMemory of write_all_to() as it is not
