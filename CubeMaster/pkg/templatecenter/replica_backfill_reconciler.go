@@ -68,7 +68,7 @@ var (
 		if err != nil {
 			return nil, err
 		}
-		return placementScopeFromJobs(records)
+		return placementScopeFromJobs(ctx, records), nil
 	}
 	backfillArtifact        = getRootfsArtifactByID
 	backfillReplicas        = ListReplicas
@@ -83,79 +83,64 @@ var (
 
 // placementScopeFromJobs derives where a redone template belongs from its
 // create/redo jobs, newest first: the latest create's scope plus the nodes of
-// every redo after it. A create without a scope, or no create on record,
-// means every in-scope node (nil).
-func placementScopeFromJobs(records []models.TemplateImageJob) ([]string, error) {
+// every redo after it. A create without a scope means every in-scope node
+// (nil). Without a usable create (none on record, or its request no longer
+// decodes) the redo scopes alone are used, so a scoped template does not
+// widen to the whole fleet. A row that does not decode is skipped with a
+// warning: the scope only narrows targets, so one bad historical row must
+// not block backfill for good.
+func placementScopeFromJobs(ctx context.Context, records []models.TemplateImageJob) []string {
 	var redoScopes [][]string
 	for _, record := range records {
+		isCreate := strings.EqualFold(record.Operation, JobOperationCreate)
 		req, err := unmarshalTemplateImageJobRequest(record.RequestJSON)
 		if err != nil {
-			return nil, fmt.Errorf("decode %s job %s request: %w", strings.ToLower(record.Operation), record.JobID, err)
+			log.G(ctx).Warnf("template replica backfill: skip undecodable %s job %s in placement scope, template=%s err=%v",
+				strings.ToLower(record.Operation), record.JobID, record.TemplateID, err)
+			if isCreate {
+				break
+			}
+			continue
 		}
-		if !strings.EqualFold(record.Operation, JobOperationCreate) {
+		if !isCreate {
 			redoScopes = append(redoScopes, req.DistributionScope)
 			continue
 		}
 		if len(req.DistributionScope) == 0 {
-			return nil, nil
+			return nil
 		}
-		seen := make(map[string]struct{})
-		var scope []string
-		add := func(items []string) {
-			for _, item := range items {
-				if item = strings.TrimSpace(item); item == "" {
-					continue
-				}
-				if _, ok := seen[item]; ok {
-					continue
-				}
-				seen[item] = struct{}{}
-				scope = append(scope, item)
-			}
-		}
-		add(req.DistributionScope)
-		for i := len(redoScopes) - 1; i >= 0; i-- {
-			add(redoScopes[i])
-		}
-		return scope, nil
+		return mergeScopes(append([][]string{req.DistributionScope}, reverseScopes(redoScopes)...))
 	}
-	return nil, nil
+	return mergeScopes(reverseScopes(redoScopes))
 }
 
-// resolveBackfillNodes is resolveTemplateNodes without the all-or-nothing
-// scope check. A stored scope is a snapshot of the nodes that existed when
-// the job ran; once one of them leaves or turns unhealthy, the strict check
-// would fail the template on every tick and stop backfill to the nodes that
-// are still in scope. Entries without a healthy match are skipped instead.
-func resolveBackfillNodes(instanceType string, scope []string) ([]*node.Node, error) {
-	nodes := healthyTemplateNodes(instanceType)
-	if len(nodes) == 0 {
-		return nil, ErrNoTemplateNodes
-	}
-	allowed := make(map[string]struct{}, len(scope))
-	for _, item := range scope {
-		if item = strings.TrimSpace(item); item != "" {
-			allowed[item] = struct{}{}
+// mergeScopes unions scopes in order, trimming blanks and duplicates. Nil
+// when nothing is left.
+func mergeScopes(scopes [][]string) []string {
+	seen := make(map[string]struct{})
+	var merged []string
+	for _, scope := range scopes {
+		for _, item := range scope {
+			if item = strings.TrimSpace(item); item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			merged = append(merged, item)
 		}
 	}
-	if len(allowed) == 0 {
-		return nodes, nil
+	return merged
+}
+
+// reverseScopes turns the newest-first redo scopes into chronological order.
+func reverseScopes(scopes [][]string) [][]string {
+	out := make([][]string, 0, len(scopes))
+	for i := len(scopes) - 1; i >= 0; i-- {
+		out = append(out, scopes[i])
 	}
-	selected := make([]*node.Node, 0, len(nodes))
-	for _, item := range nodes {
-		if item == nil {
-			continue
-		}
-		_, byID := allowed[item.ID()]
-		_, byIP := allowed[item.HostIP()]
-		if byID || byIP {
-			selected = append(selected, item)
-		}
-	}
-	if len(selected) == 0 {
-		return nil, ErrNoTemplateNodes
-	}
-	return selected, nil
+	return out
 }
 
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
