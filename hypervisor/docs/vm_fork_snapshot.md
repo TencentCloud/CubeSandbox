@@ -169,6 +169,20 @@ but its directory does, so a typo fails before any guest memory is
 written. An incremental snapshot is the one case that requires the image
 to already be there, since it overlays it.
 
+### Restoring such a snapshot
+
+Nothing in the snapshot metadata records where the image was put, so a
+restore has to be handed the same location: `RestoreConfig` takes a
+`memory_vol_url` that means for restore exactly what it means for
+snapshot, and defaults the same way. Restore is the one direction that
+always needs the image to already exist, at either location.
+
+```
+# metadata from the snapshot dir, memory from the volume it was dumped to
+ch-remote --api-socket <sock> restore \
+    source_url=file://<meta_dir>,memory_vol_url=/dev/vdb
+```
+
 ## On-disk layout
 
 VmFork writes its memory image to the **same** file as the legacy
@@ -236,6 +250,16 @@ memory back at `snapshot-complete`, `snapshot-fail` or
 
 `snapshot_type` and `memory_vol_url` are optional; omitting them gives
 a full snapshot into `destination_url`.
+
+`PUT /vm.restore` (and `PUT /vm.resume-from-snapshot`) take the
+matching `memory_vol_url`:
+
+```json
+{
+  "source_url": "file:///path/to/dir",
+  "memory_vol_url": "file:///dev/vdb"
+}
+```
 
 ## Implementation overview
 
