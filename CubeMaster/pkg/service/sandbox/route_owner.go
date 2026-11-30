@@ -7,8 +7,6 @@ package sandbox
 import (
 	"context"
 
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -18,12 +16,9 @@ import (
 var (
 	claimSandboxProxyMapFn        = localcache.ClaimSandboxProxyMap
 	stripSandboxProxyDialFieldsFn = localcache.StripSandboxProxyDialFields
-	purgeProxyBackendCacheFn      = cubeproxy.InvalidateBackendCache
-
-	routePurgeFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "cube_route_owner_purge_failures_total",
-		Help: "CubeProxy cache purges that failed after a sandbox route lost its dial fields.",
-	})
+	// purgeProxyBackendCacheFn counts a failure and retries it in the
+	// background, so callers only log the returned error.
+	purgeProxyBackendCacheFn = cubeproxy.PurgeBackendCacheOrQueue
 )
 
 // publishSandboxProxyMap writes proxy as the only route to its data-plane
@@ -52,17 +47,25 @@ func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {
 		return
 	}
 	if err := purgeProxyBackendCacheFn(ctx, sandboxID, nodeIP); err != nil {
-		routePurgeFailuresTotal.Inc()
-		log.G(ctx).Errorf("pause: purge CubeProxy cache of sandbox %s: %v", sandboxID, err)
-		// A cache hit renews the entry's TTL, so a missed purge stays open
-		// until the proxy restarts. Retry in the background; the next Resume
-		// rewrites the route and purges again, superseding this entry.
-		routePurgeRetry.enqueue(sandboxID, nodeIP)
+		log.G(ctx).Errorf("pause: purge CubeProxy cache of sandbox %s (queued for retry): %v", sandboxID, err)
+	}
+}
+
+// purgeDeletedSandboxRoute drops the CubeProxy caches of a sandbox whose route
+// was just deleted. Destroy released its host ports and sandbox IP, and a
+// cache hit renews the entry's TTL, so an entry left behind would keep sending
+// the destroyed sandbox's traffic to whichever sandbox gets those addresses
+// next. The new owner's claim cannot evict it: the route and its owner indexes
+// are already gone. The destroy itself has succeeded, so a failure is only
+// logged.
+func purgeDeletedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {
+	if err := purgeProxyBackendCacheFn(ctx, sandboxID, nodeIP); err != nil {
+		log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s (queued for retry): %v", sandboxID, err)
 	}
 }
 
 // purgeEvictedRoutes drops CubeProxy route caches of displaced sandboxes. A
-// failure does not fail the caller's write; it is logged and counted.
+// failure does not fail the caller's write; it is logged and retried.
 func purgeEvictedRoutes(ctx context.Context, evictions []localcache.RouteEviction) {
 	seen := make(map[string]struct{}, len(evictions))
 	for _, ev := range evictions {
@@ -71,10 +74,8 @@ func purgeEvictedRoutes(ctx context.Context, evictions []localcache.RouteEvictio
 		}
 		seen[ev.SandboxID] = struct{}{}
 		if err := purgeProxyBackendCacheFn(ctx, ev.SandboxID, ev.NodeIP); err != nil {
-			routePurgeFailuresTotal.Inc()
-			log.G(ctx).Errorf("route owner: purge CubeProxy cache of displaced sandbox %s (now %s %s owned by %s): %v",
+			log.G(ctx).Errorf("route owner: purge CubeProxy cache of displaced sandbox %s (now %s %s owned by %s), queued for retry: %v",
 				ev.SandboxID, ev.Kind, ev.Address, ev.Claimant, err)
-			routePurgeRetry.enqueue(ev.SandboxID, ev.NodeIP)
 		}
 	}
 }

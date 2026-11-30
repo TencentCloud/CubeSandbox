@@ -5,6 +5,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -56,12 +57,21 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 				return nil
 			})
 
-			var destroys, proxyDeletes, cacheDeletes, hooks int
+			var destroys, proxyDeletes, purges, cacheDeletes, hooks int
 			p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 				destroys++
 				return &cubebox.DestroyCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
 			})
 			p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { proxyDeletes++; return nil })
+			oldPurge := purgeDeletedRouteFn
+			defer func() { purgeDeletedRouteFn = oldPurge }()
+			purgeDeletedRouteFn = func(_ context.Context, sandboxID, nodeIP string) error {
+				require.Equal(t, "sb", sandboxID)
+				require.Equal(t, "127.0.0.1", nodeIP)
+				require.Equal(t, proxyDeletes, purges+1, "purge only after the route is deleted")
+				purges++
+				return errors.New("proxy unreachable: retried in the background, destroy still succeeds")
+			}
 			p.ApplyFunc(localcache.DeleteSandboxCache, func(string) { cacheDeletes++ })
 			p.ApplyFunc(runAfterDestroyTaskSuccessHook, func(context.Context, string) error { hooks++; return nil })
 
@@ -95,6 +105,7 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 			}
 			require.Equal(t, tc.wantRPCs, destroys)
 			require.Equal(t, tc.wantCleanups, proxyDeletes)
+			require.Equal(t, tc.wantCleanups, purges)
 			require.Equal(t, tc.wantCleanups, cacheDeletes)
 			require.Equal(t, tc.wantCleanups, hooks)
 		})

@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/queueworker"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
@@ -121,6 +122,7 @@ type destroyFixture struct {
 	pending                   *task.Task
 	nodeCalls, specReads      int
 	order                     []string
+	purges                    []string
 }
 
 type capturedDestroyQueue struct {
@@ -162,6 +164,13 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 	})
 	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
+	// Patching the function itself covers both the sync (sandbox) and async
+	// (task) destroy paths, which hold it in package variables.
+	p.ApplyFunc(cubeproxy.PurgeBackendCacheOrQueue, func(_ context.Context, sandboxID, nodeIP string) error {
+		f.order = append(f.order, "proxy-purge")
+		f.purges = append(f.purges, sandboxID+"@"+nodeIP)
+		return nil
+	})
 	p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 		f.nodeCalls++
 		f.order = append(f.order, "node-destroy")
@@ -388,7 +397,9 @@ func TestUpdateDestroyNotificationFailureIsolation(t *testing.T) {
 				require.NoError(t, (&task.DestroySandboxTaskHandler{}).HandleTask(f.pending.Ctx, f.pending))
 			}
 		}
-		require.Equal(t, []string{"node-network", "spec-get", "spec-put", "spec-get", "node-destroy", "proxy-delete", "spec-get", "node-destroy", "proxy-delete"}, f.order)
+		// Both destroy paths purge CubeProxy only after the route is deleted.
+		require.Equal(t, []string{"node-network", "spec-get", "spec-put", "spec-get", "node-destroy", "proxy-delete", "proxy-purge", "spec-get", "node-destroy", "proxy-delete", "proxy-purge"}, f.order)
+		require.Equal(t, []string{"sb-destroy@127.0.0.1", "sb-destroy@127.0.0.1"}, f.purges)
 		require.Equal(t, 3, f.nodeCalls)
 		require.Equal(t, 3, f.specReads)
 	})
