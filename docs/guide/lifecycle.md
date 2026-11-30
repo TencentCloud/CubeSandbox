@@ -208,6 +208,8 @@ Resume recreates the guest NIC / host ports and rewrites the Redis sandbox proxy
 
 **CubeMaster and CubeProxy must share the same admin token**: on a Helm install the chart wires both sides automatically; hand-written deployments must align them. If the two tokens differ, the purge returns **403**, the stale route never expires on its own, and the sandbox stays unreachable.
 
+Pause, Destroy, and a new sandbox taking over a released host port or sandbox IP also purge the affected sandbox's cache, because its old addresses may now belong to another sandbox. These purges do not fail the operation. A failed purge is retried in the background with backoff (1s doubling to 30s) for up to an hour. Until it succeeds, a CubeProxy replica that still holds the entry can route that sandbox's traffic to the new owner of its address. Alert on `cube_route_owner_purge_failures_total`. If `cube_route_owner_purge_abandoned_total` increases, restart the CubeProxy replicas that CubeMaster could not reach. Retries are kept in CubeMaster's memory and are lost if CubeMaster restarts.
+
 Rotating `lifecycleManager.adminToken` rolls the master, proxy and lifecycle-manager Pods in sequence during the same `helm upgrade`; a Resume issued before the rollout finishes can fail while the old token is still being validated. Wait for the rollout to complete and retry the Resume.
 
 ## Snapshot capability declaration

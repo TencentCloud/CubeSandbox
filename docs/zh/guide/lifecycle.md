@@ -208,6 +208,8 @@ Resume 会重建 guest NIC／主机端口，并重写 Redis 沙箱代理路由�
 
 **CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，旧路由不会自行过期，沙箱将一直不可达。
 
+Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理失败不会导致操作失败，而是在后台按退避（1s 起翻倍，上限 30s）重试，最长一小时。重试成功前，仍持有该缓存的 CubeProxy 副本可能把这个沙箱的流量转发给地址的新主人。请对 `cube_route_owner_purge_failures_total` 配置告警；若 `cube_route_owner_purge_abandoned_total` 增长，请重启 CubeMaster 无法访问的 CubeProxy 副本。重试状态只保存在 CubeMaster 内存中，CubeMaster 重启后会丢失。
+
 轮换 `lifecycleManager.adminToken` 时，master、proxy、lifecycle-manager 会在同一次 `helm upgrade` 中依次滚动；滚动完成前发起的 Resume 可能因旧 token 仍被校验而失败。请等滚动结束后重试。
 
 ## 快照能力声明

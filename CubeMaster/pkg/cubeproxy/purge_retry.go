@@ -14,17 +14,30 @@ import (
 )
 
 const (
-	purgeRetryInterval = time.Second
-	// purgeRetryMax caps background attempts after the synchronous purge in
-	// InvalidateBackendCache already failed.
-	purgeRetryMax     = 5
+	purgeRetryTick      = time.Second
+	purgeRetryBaseDelay = time.Second
+	purgeRetryMaxDelay  = 30 * time.Second
+	// purgeRetryMaxAge bounds how long a failed purge is retried. Until it
+	// succeeds, a cache hit keeps renewing the stale entry, so traffic for the
+	// purged sandbox may still reach the new owner of its addresses: retry
+	// for a long time rather than a few seconds. The bound exists because a
+	// replica that never answers (e.g. a stale static admin URL) would
+	// otherwise keep every purge, including every destroy, queued forever.
+	// Giving up is counted for alerting.
+	purgeRetryMaxAge  = time.Hour
 	purgeRetryTimeout = 10 * time.Second
 )
 
-var purgeFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
-	Name: "cube_route_owner_purge_failures_total",
-	Help: "CubeProxy cache purges that failed after a sandbox route lost its dial fields or was deleted.",
-})
+var (
+	purgeFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "cube_route_owner_purge_failures_total",
+		Help: "CubeProxy cache purges that failed after a sandbox route lost its dial fields or was deleted.",
+	})
+	purgeAbandonedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "cube_route_owner_purge_abandoned_total",
+		Help: "Failed CubeProxy cache purges given up after retrying for an hour. A replica that still holds the entry routes the sandbox's traffic to its former addresses until it restarts.",
+	})
+)
 
 var defaultPurgeRetry = newPurgeRetryQueue(InvalidateBackendCache, true)
 
@@ -45,24 +58,32 @@ type purgeRetryKey struct {
 	nodeIP    string
 }
 
-// purgeRetryQueue retries failed CubeProxy cache purges in the background,
-// deduplicated by sandbox and node.
+type purgeRetryEntry struct {
+	attempts int       // background attempts made so far
+	since    time.Time // last time a caller's purge failed
+	next     time.Time // earliest next attempt
+}
+
+// purgeRetryQueue retries failed CubeProxy cache purges in the background
+// with capped exponential backoff, deduplicated by sandbox and node.
 type purgeRetryQueue struct {
 	// purge is fixed at construction, so the worker never reads a package
 	// variable that tests may be swapping.
 	purge     func(context.Context, string, string) error
+	now       func() time.Time
 	autoStart bool
 	once      sync.Once
 
 	mu      sync.Mutex
-	pending map[purgeRetryKey]int
+	pending map[purgeRetryKey]*purgeRetryEntry
 }
 
 func newPurgeRetryQueue(purge func(context.Context, string, string) error, autoStart bool) *purgeRetryQueue {
 	return &purgeRetryQueue{
 		purge:     purge,
+		now:       time.Now,
 		autoStart: autoStart,
-		pending:   make(map[purgeRetryKey]int),
+		pending:   make(map[purgeRetryKey]*purgeRetryEntry),
 	}
 }
 
@@ -79,11 +100,15 @@ func (q *purgeRetryQueue) purgeOrQueue(ctx context.Context, sandboxID, nodeIP st
 // of a queue built with autoStart.
 func (q *purgeRetryQueue) enqueue(sandboxID, nodeIP string) {
 	key := purgeRetryKey{sandboxID: sandboxID, nodeIP: nodeIP}
+	now := q.now()
 	q.mu.Lock()
-	// An already-pending entry keeps its attempt count: repeated failures must
-	// not reset the retry budget.
-	if _, exists := q.pending[key]; !exists {
-		q.pending[key] = 0
+	if e, exists := q.pending[key]; exists {
+		// A new failure may cover a newly warmed cache entry, so it gets the
+		// full retry window again. The backoff is kept: repeated failures
+		// must not make the queue hammer an unreachable replica.
+		e.since = now
+	} else {
+		q.pending[key] = &purgeRetryEntry{since: now, next: now.Add(purgeRetryBaseDelay)}
 	}
 	q.mu.Unlock()
 	if q.autoStart {
@@ -93,54 +118,73 @@ func (q *purgeRetryQueue) enqueue(sandboxID, nodeIP string) {
 
 // worker drains pending purges for the life of the process.
 func (q *purgeRetryQueue) worker() {
-	ticker := time.NewTicker(purgeRetryInterval)
+	ticker := time.NewTicker(purgeRetryTick)
 	defer ticker.Stop()
 	for range ticker.C {
-		q.retryPending()
+		q.retryDue()
 	}
 }
 
-// retryPending makes one attempt for every pending purge. It never holds the
-// lock while calling CubeProxy, so a slow replica cannot stall enqueues.
-func (q *purgeRetryQueue) retryPending() {
+// retryDue makes one attempt for every purge whose backoff has elapsed. It
+// never holds the lock while calling CubeProxy, so a slow replica cannot
+// stall enqueues.
+func (q *purgeRetryQueue) retryDue() {
+	now := q.now()
 	q.mu.Lock()
-	batch := make(map[purgeRetryKey]int, len(q.pending))
-	for k, attempts := range q.pending {
-		batch[k] = attempts
+	var due []purgeRetryKey
+	for k, e := range q.pending {
+		if !now.Before(e.next) {
+			due = append(due, k)
+		}
 	}
 	q.mu.Unlock()
-	if len(batch) == 0 {
+	if len(due) == 0 {
 		return
 	}
 
-	for key, attempts := range batch {
+	for _, key := range due {
 		ctx, cancel := context.WithTimeout(context.Background(), purgeRetryTimeout)
 		err := q.purge(ctx, key.sandboxID, key.nodeIP)
 		cancel()
 
 		q.mu.Lock()
-		current, stillPending := q.pending[key]
-		if err == nil || !stillPending {
-			delete(q.pending, key)
+		e, ok := q.pending[key]
+		if !ok {
 			q.mu.Unlock()
-			if err == nil {
-				log.G(ctx).Infof("cubeproxy: background purge of sandbox %s succeeded after %d retries",
-					key.sandboxID, attempts)
-			}
 			continue
 		}
-		if attempts > current {
-			current = attempts
-		}
-		current++
-		if current >= purgeRetryMax {
+		e.attempts++
+		attempts := e.attempts
+		if err == nil {
 			delete(q.pending, key)
 			q.mu.Unlock()
-			log.G(ctx).Errorf("cubeproxy: gave up purging cache of sandbox %s after %d background retries",
-				key.sandboxID, current)
+			log.G(ctx).Infof("cubeproxy: background purge of sandbox %s succeeded after %d attempts",
+				key.sandboxID, attempts)
 			continue
 		}
-		q.pending[key] = current
+		now := q.now()
+		if age := now.Sub(e.since); age >= purgeRetryMaxAge {
+			delete(q.pending, key)
+			q.mu.Unlock()
+			purgeAbandonedTotal.Inc()
+			log.G(ctx).Errorf("cubeproxy: gave up purging cache of sandbox %s after %d attempts over %s; "+
+				"restart any CubeProxy replica that still routes it: %v", key.sandboxID, attempts, age, err)
+			continue
+		}
+		e.next = now.Add(purgeRetryDelay(attempts))
 		q.mu.Unlock()
 	}
+}
+
+// purgeRetryDelay doubles from purgeRetryBaseDelay after each failed
+// attempt, capped at purgeRetryMaxDelay.
+func purgeRetryDelay(attempts int) time.Duration {
+	d := purgeRetryBaseDelay
+	for i := 1; i < attempts && d < purgeRetryMaxDelay; i++ {
+		d *= 2
+	}
+	if d > purgeRetryMaxDelay {
+		d = purgeRetryMaxDelay
+	}
+	return d
 }
