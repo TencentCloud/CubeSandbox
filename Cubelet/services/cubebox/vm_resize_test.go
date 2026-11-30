@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -43,5 +44,20 @@ func TestCanUseIncrementalMemoryBase(t *testing.T) {
 	}
 	if canUseIncrementalMemoryBase(&storage.CowSnapshotObject{SizeBytes: 1024}, 2048) {
 		t.Fatalf("expected smaller SizeBytes to be rejected")
+	}
+}
+
+func TestHasDynamicVMResizeLimits(t *testing.T) {
+	if hasDynamicVMResizeLimits(nil) {
+		t.Fatalf("expected nil annotations to return false")
+	}
+	if hasDynamicVMResizeLimits(map[string]string{"other": "1"}) {
+		t.Fatalf("expected unrelated annotations to return false")
+	}
+	if !hasDynamicVMResizeLimits(map[string]string{constants.MasterAnnotationVMMaxCPU: "8"}) {
+		t.Fatalf("expected max_cpu annotation to return true")
+	}
+	if !hasDynamicVMResizeLimits(map[string]string{constants.MasterAnnotationVMMaxMemoryMB: "4096"}) {
+		t.Fatalf("expected max_memory_mb annotation to return true")
 	}
 }

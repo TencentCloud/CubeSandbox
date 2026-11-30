@@ -263,6 +263,9 @@ impl Sandbox {
         if !req.cpu_only {
             // online memory
             online_memory(&self.logger)?;
+            for ctr in self.containers.values() {
+                refresh_container_envd_memory_cgroups(&self.logger, ctr);
+            }
         }
 
         if req.nb_cpus == 0 {
@@ -400,6 +403,94 @@ fn online_cpus(logger: &Logger, num: i32) -> Result<i32> {
 fn online_memory(logger: &Logger) -> Result<()> {
     online_resources(logger, SYSFS_MEMORY_ONLINE_PATH, r"memory[0-9]+", -1)?;
     Ok(())
+}
+
+const ENVD_MEMORY_RESERVE_CAP_BYTES: u64 = 128 * 1024 * 1024;
+const ENVD_MEMORY_CHILD_CGROUPS: &[&str] = &["user", "ptys"];
+const ENVD_MEMORY_LIMIT_FILES: &[&str] = &["memory.max", "memory.high"];
+
+fn parse_memtotal_bytes(meminfo: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+}
+
+fn envd_cgroup_memory_limit_bytes(total_bytes: u64) -> Option<u64> {
+    let reserve = (total_bytes / 8).min(ENVD_MEMORY_RESERVE_CAP_BYTES);
+    total_bytes.checked_sub(reserve).filter(|&v| v > 0)
+}
+
+fn raise_envd_cgroup_memory_limits_in_dir(
+    logger: &Logger,
+    ctr_cg_dir: &std::path::Path,
+    new_limit: u64,
+) {
+    let new_limit_str = new_limit.to_string();
+    for child in ENVD_MEMORY_CHILD_CGROUPS {
+        let child_dir = ctr_cg_dir.join(child);
+        if !child_dir.is_dir() {
+            continue;
+        }
+        for file_name in ENVD_MEMORY_LIMIT_FILES {
+            let file_path = child_dir.join(file_name);
+            let current = match fs::read_to_string(&file_path) {
+                Ok(content) => content,
+                Err(_) => continue,
+            };
+            let current_limit = match current.trim().parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if current_limit < new_limit {
+                if let Err(err) = fs::write(&file_path, &new_limit_str) {
+                    warn!(
+                        logger,
+                        "failed to raise envd cgroup limit {}: {}",
+                        file_path.display(),
+                        err
+                    );
+                } else {
+                    info!(
+                        logger,
+                        "raised envd cgroup limit {}: {} -> {}",
+                        file_path.display(),
+                        current_limit,
+                        new_limit
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn refresh_container_envd_memory_cgroups(logger: &Logger, ctr: &LinuxContainer) {
+    let cg = match ctr.cgroup_manager.as_ref() {
+        Some(cg) => cg,
+        None => return,
+    };
+    let cg_path = match cg.get_cg_path("memory") {
+        Some(path) => path,
+        None => return,
+    };
+    let meminfo = match fs::read_to_string("/proc/meminfo") {
+        Ok(content) => content,
+        Err(err) => {
+            warn!(logger, "failed to read /proc/meminfo after resize: {}", err);
+            return;
+        }
+    };
+    let total_bytes = match parse_memtotal_bytes(&meminfo) {
+        Some(total) => total,
+        None => return,
+    };
+    let new_limit = match envd_cgroup_memory_limit_bytes(total_bytes) {
+        Some(limit) => limit,
+        None => return,
+    };
+    raise_envd_cgroup_memory_limits_in_dir(logger, std::path::Path::new(&cg_path), new_limit);
 }
 
 #[cfg(test)]
@@ -1029,5 +1120,59 @@ mod tests {
                 assert_eq!(test_result_val, result_val, "{}", msg);
             }
         }
+    }
+
+    #[test]
+    fn test_envd_cgroup_memory_limit_calculation() {
+        let meminfo = "MemTotal:        2097152 kB\nMemFree:         1024000 kB\n";
+        let total = parse_memtotal_bytes(meminfo).unwrap();
+        assert_eq!(total, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            envd_cgroup_memory_limit_bytes(total),
+            Some(2 * 1024 * 1024 * 1024 - 128 * 1024 * 1024)
+        );
+
+        let small = 512 * 1024 * 1024;
+        assert_eq!(
+            envd_cgroup_memory_limit_bytes(small),
+            Some(small - small / 8)
+        );
+        assert_eq!(parse_memtotal_bytes("MemFree: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn test_raise_envd_cgroup_memory_limits_in_dir() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let dir = tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let ptys_dir = dir.path().join("ptys");
+        fs::create_dir(&user_dir).unwrap();
+        fs::create_dir(&ptys_dir).unwrap();
+
+        fs::write(user_dir.join("memory.max"), "900000000\n").unwrap();
+        fs::write(user_dir.join("memory.high"), "900000000\n").unwrap();
+        fs::write(ptys_dir.join("memory.max"), "max\n").unwrap();
+        fs::write(ptys_dir.join("memory.high"), "3000000000\n").unwrap();
+
+        let target = 1_900_000_000u64;
+        raise_envd_cgroup_memory_limits_in_dir(&logger, dir.path(), target);
+
+        assert_eq!(
+            fs::read_to_string(user_dir.join("memory.max")).unwrap(),
+            target.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(user_dir.join("memory.high")).unwrap(),
+            target.to_string()
+        );
+        // "max" and already-larger limits are preserved untouched.
+        assert_eq!(
+            fs::read_to_string(ptys_dir.join("memory.max")).unwrap(),
+            "max\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ptys_dir.join("memory.high")).unwrap(),
+            "3000000000\n"
+        );
     }
 }

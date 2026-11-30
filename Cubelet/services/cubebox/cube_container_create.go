@@ -524,8 +524,15 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	}
 
 	if !config.GetCommon().DisableVmCgroup && !constants.GetDisableVMCgroup(ctx) {
+		syncUpdate := hasDynamicVMResizeLimits(sandBox.Config.GetAnnotations())
 		for _, ci := range sandBox.AllContainers() {
-			if err := updateCgroup(ctx, ci); err != nil {
+			var err error
+			if syncUpdate {
+				err = updateCgroupSync(ctx, ci)
+			} else {
+				err = updateCgroup(ctx, ci)
+			}
+			if err != nil {
 				sanboxlog.Errorf("failed to update container %v cgroup: %v", ci.ID, err)
 			}
 		}
@@ -1494,34 +1501,57 @@ func buildContainerLinuxResources(res *cubebox.Resource) (*specs.LinuxResources,
 	return &out, nil
 }
 
+func hasDynamicVMResizeLimits(annotations map[string]string) bool {
+	if len(annotations) == 0 {
+		return false
+	}
+	return strings.TrimSpace(annotations[constants.MasterAnnotationVMMaxCPU]) != "" ||
+		strings.TrimSpace(annotations[constants.MasterAnnotationVMMaxMemoryMB]) != ""
+}
+
+func applyContainerCgroupUpdate(ctx context.Context, ci *cubeboxstore.Container, res *specs.LinuxResources) error {
+	namespace, err := namespaces.NamespaceRequired(ctx)
+	if err != nil {
+		return err
+	}
+	ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
+	ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
+	ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
+	defer cancel()
+
+	t, err := ci.Container.Task(ctxTmp, nil)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("load task %q: %w", ci.Container.ID(), err)
+	}
+	if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func updateCgroupSync(ctx context.Context, ci *cubeboxstore.Container) error {
+	res, err := buildContainerLinuxResources(ci.Config.GetResources())
+	if err != nil || res == nil {
+		return err
+	}
+	return applyContainerCgroupUpdate(ctx, ci, res)
+}
+
 func updateCgroup(ctx context.Context, ci *cubeboxstore.Container) error {
 	res, err := buildContainerLinuxResources(ci.Config.GetResources())
 	if err != nil || res == nil {
 		return err
 	}
 	go func(ctx context.Context) {
-		namespace, err := namespaces.NamespaceRequired(ctx)
-		if err != nil {
-			log.G(ctx).Fatal(err.Error())
-			return
-		}
-		ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
-
-		ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
-		ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
-		defer cancel()
 		defer recov.HandleCrash(func(panicError interface{}) {
 			err = fmt.Errorf("update Resources panic :%v,stack:%s", panicError, string(debug.Stack()))
-			log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
+			log.G(ctx).Fatalf("Update Resources error:%v", err)
 		})
-		t, err := ci.Container.Task(ctxTmp, nil)
-		if err != nil && !errdefs.IsNotFound(err) {
-			log.G(ctxTmp).Fatalf("Update Resources, load task %q:%v", ci.Container.ID(), err)
-		}
-		if err == nil {
-			if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
-				log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
-			}
+		if err := applyContainerCgroupUpdate(ctx, ci, res); err != nil {
+			log.G(ctx).Fatalf("Update Resources error:%v", err)
 		}
 	}(ctx)
 	return nil
