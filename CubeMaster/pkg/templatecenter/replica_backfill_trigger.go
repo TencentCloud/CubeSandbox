@@ -63,13 +63,22 @@ var (
 		}
 		return ids
 	}
+	// runTriggeredBackfill reports the lock error when the pass did not run,
+	// and only the pass's own error when it did: a failure to release the
+	// lock afterwards says nothing about these nodes.
 	runTriggeredBackfill = func(ctx context.Context, nodeIDs map[string]struct{}) (ran bool, failed int, err error) {
+		var sweepErr error
 		ran, err = withImageJobReconcileLockHeld(ctx, func() error {
-			var sweepErr error
 			failed, sweepErr = sweepTemplateReplicaBackfill(ctx, nodeIDs)
 			return sweepErr
 		})
-		return ran, failed, err
+		if !ran {
+			return false, 0, err
+		}
+		if err != nil && sweepErr == nil {
+			log.G(ctx).Warnf("new-node template backfill: reconcile lock bookkeeping after the pass: %v", err)
+		}
+		return true, failed, sweepErr
 	}
 )
 
@@ -150,11 +159,19 @@ func (t *backfillNodeTrigger) step(ctx context.Context, now time.Time) {
 		// Otherwise another replica holds the lock; check again next interval.
 		return
 	}
+	if err != nil && failed == 0 {
+		// The pass could not list the templates (database unreachable), so
+		// nothing was tried on these nodes. Like a lock error: back off
+		// without spending an attempt.
+		t.nextTry = now.Add(backfillNodeRetryInterval)
+		logger.Warnf("new-node template backfill could not scan templates: %v; retrying in %s", err, backfillNodeRetryInterval)
+		return
+	}
 	if err == nil && failed == 0 {
-		// Covered means no push to these nodes failed. It does not mean every
-		// template is prepared on them: a failed AppSnapshot prepare, or a
-		// template that is broken for every node, is logged by the pass and
-		// left to the periodic sweep.
+		// Covered means the pass pushed and prepared every template it found
+		// missing on these nodes. A template that is broken for every node
+		// (no job, artifact unavailable) is logged by the pass and left to
+		// the periodic sweep.
 		logger.Infof("new-node template backfill distributed to %d node(s)", len(targets))
 		for id := range targets {
 			t.covered[id] = struct{}{}

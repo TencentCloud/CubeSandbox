@@ -319,6 +319,7 @@ func backfillTemplateReplicasOn(ctx context.Context, def backfillDefinition, onl
 	var wg sync.WaitGroup
 	var preparedMu sync.Mutex
 	prepared := make([]ReplicaStatus, 0, len(readyTargets))
+	prepareFailed := 0
 	for _, target := range readyTargets {
 		target := target
 		if target == nil {
@@ -332,11 +333,14 @@ func backfillTemplateReplicasOn(ctx context.Context, def backfillDefinition, onl
 			if err := ctx.Err(); err != nil {
 				return
 			}
-			replica, persisted := backfillPrepareReplicaOnNode(ctx, def, instanceType, artifact, job, target, generatedReq)
+			replica, persisted, prepareErr := backfillPrepareReplicaOnNode(ctx, def, instanceType, artifact, job, target, generatedReq)
+			preparedMu.Lock()
+			defer preparedMu.Unlock()
+			if prepareErr != nil {
+				prepareFailed++
+			}
 			if persisted && replica.Status == ReplicaStatusReady {
-				preparedMu.Lock()
 				prepared = append(prepared, replica)
-				preparedMu.Unlock()
 			}
 		}()
 	}
@@ -359,6 +363,13 @@ func backfillTemplateReplicasOn(ctx context.Context, def backfillDefinition, onl
 			}
 			registerReadyTemplateReplicas(def.TemplateID, current)
 		}
+	}
+	// A node whose push succeeded but whose prepare failed still cannot run
+	// the template. The periodic sweep records the FAILED row and retries it
+	// next tick; a node-limited pass reports it like a failed push, so the
+	// trigger retries the node instead of calling it covered.
+	if prepareFailed > 0 && onlyNodes != nil {
+		distErr = errors.Join(distErr, fmt.Errorf("prepare replica failed on %d node(s)", prepareFailed))
 	}
 	return asBackfillTargetError(distErr)
 }
@@ -427,15 +438,17 @@ func backfillPrioritizeFresh(replicas []models.TemplateReplica, missing []*node.
 // backfillPrepareReplicaOnNode prepares one target and persists the outcome
 // (FAILED rows included — they are what the next sweep retries).
 //
-// It returns (replica, true) only when a READY row is in place (written by this
-// pass or kept from a concurrent job); failed and skipped outcomes are both
-// (replica, false).
+// It returns (replica, true, nil) only when a READY row is in place (written by
+// this pass or kept from a concurrent job). A prepare that failed, or whose
+// outcome could not be persisted, also returns an error: the node still lacks
+// the template. Skipped outcomes (template deleted, going away, or switched to
+// another artifact mid-prepare) return (replica, false, nil).
 //
 // The definition is re-checked before every persist: a DeleteTemplate
 // mid-prepare must not be resurrected as a fresh READY row, and a redo that
 // switched the artifact must not have its fresh row clobbered by our stale
 // result.
-func backfillPrepareReplicaOnNode(ctx context.Context, def backfillDefinition, instanceType string, artifact *models.RootfsArtifact, job *models.TemplateImageJob, target *node.Node, generatedReq *types.CreateCubeSandboxReq) (ReplicaStatus, bool) {
+func backfillPrepareReplicaOnNode(ctx context.Context, def backfillDefinition, instanceType string, artifact *models.RootfsArtifact, job *models.TemplateImageJob, target *node.Node, generatedReq *types.CreateCubeSandboxReq) (ReplicaStatus, bool, error) {
 	logger := log.G(ctx).WithFields(map[string]any{
 		"component":   "image_job_reconcile",
 		"template_id": def.TemplateID,
@@ -463,10 +476,10 @@ func backfillPrepareReplicaOnNode(ctx context.Context, def backfillDefinition, i
 				dropNodePackage()
 			}
 			logger.Warnf("template replica backfill: definition gone mid-prepare, dropped node package, node=%s", target.ID())
-		} else {
-			logger.Warnf("template replica backfill: recheck definition before persist fail, node=%s err=%v", target.ID(), err)
+			return replica, false, nil
 		}
-		return replica, false
+		logger.Warnf("template replica backfill: recheck definition before persist fail, node=%s err=%v", target.ID(), err)
+		return replica, false, fmt.Errorf("recheck definition before persist on node %s: %w", target.ID(), err)
 	}
 	if definition.Status != StatusReady && definition.Status != StatusPartiallyReady {
 		// Terminal status: the template is going away, so reclaim the package.
@@ -475,7 +488,7 @@ func backfillPrepareReplicaOnNode(ctx context.Context, def backfillDefinition, i
 			dropNodePackage()
 		}
 		logger.Infof("template replica backfill: definition status is %s, dropped prepare outcome, node=%s", definition.Status, target.ID())
-		return replica, false
+		return replica, false, nil
 	}
 	if want := strings.TrimSpace(definition.RootfsArtifactID); want != "" && want != artifact.ArtifactID {
 		// Redo switched the definition to a new artifact mid-prepare:
@@ -484,17 +497,17 @@ func backfillPrepareReplicaOnNode(ctx context.Context, def backfillDefinition, i
 		// keyed by template id, so the cleanup could delete the fresh
 		// package a concurrent redo just created on this node.
 		logger.Warnf("template replica backfill: definition points at artifact %s now, dropped stale prepare outcome, node=%s", want, target.ID())
-		return replica, false
+		return replica, false, nil
 	}
 	if err := backfillUpsertReplica(ctx, def.TemplateID, instanceType, replica); err != nil {
 		logger.Warnf("template replica backfill: persist prepare result fail, node=%s err=%v", target.ID(), err)
-		return replica, false
+		return replica, false, fmt.Errorf("persist prepare result on node %s: %w", target.ID(), err)
 	}
 	if replica.Status != ReplicaStatusReady {
 		logger.Warnf("template replica backfill: prepare replica fail, node=%s err=%s", target.ID(), replica.ErrorMessage)
-		return replica, false
+		return replica, false, fmt.Errorf("prepare replica on node %s: %s", target.ID(), replica.ErrorMessage)
 	}
-	return replica, true
+	return replica, true, nil
 }
 
 // backfillDefinitionTerminal reports whether the template is going away.
