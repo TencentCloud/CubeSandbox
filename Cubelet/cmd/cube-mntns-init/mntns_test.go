@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build linux
 
 package cubemntnsinit_test
@@ -27,7 +30,7 @@ func buildHelper(t *testing.T) string {
 func TestPassthroughWhenNotBigPod(t *testing.T) {
 	bin := buildHelper(t)
 
-	for _, val := range []string{"", "false", "0", "f"} {
+	for _, val := range []string{"", "   ", "false", " false ", "0", " 0\n", "f", "\tF "} {
 		cmd := exec.Command(bin, "--", "/bin/sh", "-c", "printf ok-passthrough")
 		cmd.Env = append(os.Environ(), "CUBELET_DEPLOYED_IN_BIG_POD="+val)
 		out, err := cmd.CombinedOutput()
@@ -64,6 +67,12 @@ func TestValidationErrors(t *testing.T) {
 			name: "empty paths in bigpod",
 			args: []string{"--", "/bin/true"},
 			env:  []string{"CUBELET_DEPLOYED_IN_BIG_POD=true", "CUBELET_SHARED_MNT_PATHS="},
+			want: "CUBELET_SHARED_MNT_PATHS is empty",
+		},
+		{
+			name: "whitespace padded true trims like Go",
+			args: []string{"--", "/bin/true"},
+			env:  []string{"CUBELET_DEPLOYED_IN_BIG_POD= true ", "CUBELET_SHARED_MNT_PATHS="},
 			want: "CUBELET_SHARED_MNT_PATHS is empty",
 		},
 		{
@@ -107,8 +116,12 @@ func TestValidationErrors(t *testing.T) {
 //  3. Pod2 starts with a distinct container rootfs + newly added d3 path:
 //     - keeps its own rootfs marker (not Pod1's),
 //     - reads Pod1's d1/sb1 payload and cleanly unmounts it,
-//     - receives d3 via sync_existing_anchor (upgrade compatibility).
-//  4. Host mounts d2/host_vol while Pod3 is running -> live H -> C propagation.
+//     - receives d3 via sync_existing_anchor (upgrade compatibility) and leaves
+//     d3/probe mounted on exit so Host H isolation (C -/> H) is verified
+//     while d3/probe is still active.
+//  4. Pod3 starts and verifies d3/probe survived Pod2 exit (C <-> C on synced
+//     path d3), unmounts d3/probe, then observes live Host H mounts on both
+//     d2/host_vol and d3/host_vol3 (H -> C on initial and synced paths).
 func TestEndToEndMountPropagation(t *testing.T) {
 	if os.Geteuid() != 0 {
 		if os.Getenv("CUBELET_REQUIRE_MOUNT_TESTS") == "1" {
@@ -149,9 +162,11 @@ mount --bind %q %q && mount --make-shared %q
 touch %q
 while [ ! -f %q ]; do
   if [ -f %q ] && [ ! -f %q ]; then
-    mkdir -p %q/host_vol
+    mkdir -p %q/host_vol %q/host_vol3
     mount -t tmpfs -o size=2m tmpfs %q/host_vol
     printf from-host > %q/host_vol/tag
+    mount -t tmpfs -o size=2m tmpfs %q/host_vol3
+    printf from-host-d3 > %q/host_vol3/tag
     touch %q
   fi
   sleep 0.05
@@ -163,7 +178,7 @@ done
 		readyFile,
 		stopFile,
 		triggerFile, hostDoneFile,
-		d2, d2, d2, hostDoneFile)
+		d2, d3, d2, d2, d3, d3, hostDoneFile)
 
 	hostHolder := exec.Command("unshare", "--mount", "/bin/bash", "-c", hostScript)
 	var hostOut bytes.Buffer
@@ -229,7 +244,9 @@ printf "%%s|%%s" "$(cat %q)" "$(cat %q/sb1/data)"
 	}
 
 	// 2. Pod1 has exited. Pod2 starts with its own rootfs + adds d3 (upgrade path):
-	//    must preserve pod2-rootfs, read Pod1's surviving d1/sb1, unmount it, and see d3.
+	//    must preserve pod2-rootfs, read Pod1's surviving d1/sb1, unmount it,
+	//    and mount d3/probe (kept mounted after Pod2 exits so we verify both
+	//    C -/> H isolation and C <-> C persistence for synced path d3).
 	got2 := runPod("pod2-rootfs", d1+":"+d2+":"+d3, fmt.Sprintf(`
 id="$(cat %q)"
 data="$(cat %q/sb1/data)"
@@ -238,14 +255,24 @@ mkdir -p %q/probe
 mount -t tmpfs -o size=2m tmpfs %q/probe
 printf ok-d3 > %q/probe/v
 d3v="$(cat %q/probe/v)"
-umount %q/probe
 printf "%%s|%%s|%%s" "$id" "$data" "$d3v"
-`, markerFile, d1, d1, d3, d3, d3, d3, d3))
+`, markerFile, d1, d1, d3, d3, d3, d3))
 	if got2 != "pod2-rootfs|from-pod1|ok-d3" {
 		t.Fatalf("pod2 output = %q, want pod2-rootfs|from-pod1|ok-d3", got2)
 	}
 
-	// 3. Pod3 runs while Host H mounts d2/host_vol -> live H -> C propagation.
+	// While d3/probe is still mounted in A_node, verify Host H does NOT see it
+	// (proves sync_existing_anchor established master:H, shared:C_i rather than a peer of H).
+	hostMI, err = os.ReadFile(fmt.Sprintf("/proc/%d/mountinfo", hostHolder.Process.Pid))
+	if err != nil {
+		t.Fatalf("read host mountinfo after pod2: %v", err)
+	}
+	if strings.Contains(string(hostMI), filepath.Join(d3, "probe")) {
+		t.Fatalf("host mountinfo leaked synced upgrade-path mount %s:\n%s", filepath.Join(d3, "probe"), hostMI)
+	}
+
+	// 3. Pod3 verifies d3/probe survived Pod2 exit (C <-> C on d3), unmounts it,
+	//    and then observes live H -> C propagation on both d2 and synced path d3.
 	pod3Ready := filepath.Join(work, "pod3_ready")
 	pod3Script := fmt.Sprintf(`
 set -euo pipefail
@@ -253,10 +280,12 @@ mount --make-rprivate /
 exec env CUBELET_DEPLOYED_IN_BIG_POD=true %q \
   --host-mntns %q --pin-dir %q --pin-file %q --paths %q -- \
   /bin/bash -ec '
+    d3p="$(cat %q/probe/v)"
+    umount %q/probe
     touch %q
     for _ in $(seq 1 100); do
-      if [ -f %q/host_vol/tag ]; then
-        cat %q/host_vol/tag
+      if [ -f %q/host_vol/tag ] && [ -f %q/host_vol3/tag ]; then
+        printf "%%s|%%s|%%s" "$d3p" "$(cat %q/host_vol/tag)" "$(cat %q/host_vol3/tag)"
         exit 0
       fi
       sleep 0.05
@@ -264,7 +293,7 @@ exec env CUBELET_DEPLOYED_IN_BIG_POD=true %q \
     echo "timeout waiting for host propagation" >&2
     exit 1
   '
-`, bin, hostMntns, pinDir, pinFile, d1+":"+d2+":"+d3, pod3Ready, d2, d2)
+`, bin, hostMntns, pinDir, pinFile, d1+":"+d2+":"+d3, d3, d3, pod3Ready, d2, d3, d2, d3)
 
 	pod3 := exec.Command("unshare", "--mount", "/bin/bash", "-c", pod3Script)
 	var pod3Out bytes.Buffer
@@ -281,8 +310,8 @@ exec env CUBELET_DEPLOYED_IN_BIG_POD=true %q \
 	if err := pod3.Wait(); err != nil {
 		t.Fatalf("pod3 failed: %v\noutput:\n%s", err, pod3Out.String())
 	}
-	if got := strings.TrimSpace(pod3Out.String()); got != "from-host" {
-		t.Fatalf("pod3 output = %q, want from-host", got)
+	if got := strings.TrimSpace(pod3Out.String()); got != "ok-d3|from-host|from-host-d3" {
+		t.Fatalf("pod3 output = %q, want ok-d3|from-host|from-host-d3", got)
 	}
 
 	// Verify Host H still has zero leaks from d3/probe or d1/sb1.
@@ -305,4 +334,27 @@ func waitForFile(t *testing.T, path string, timeout time.Duration, logBuf *bytes
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s (output: %s)", path, logBuf.String())
+}
+
+func TestRejectsContainerPID1WithoutHostPID(t *testing.T) {
+	if os.Geteuid() != 0 {
+		if os.Getenv("CUBELET_REQUIRE_MOUNT_TESTS") == "1" {
+			t.Fatal("CUBELET_REQUIRE_MOUNT_TESTS=1 requires root")
+		}
+		t.Skip("requires root (CAP_SYS_ADMIN)")
+	}
+
+	bin := buildHelper(t)
+	cmd := exec.Command("unshare", "--pid", "--fork", "--mount-proc", bin, "--", "/bin/true")
+	cmd.Env = append(os.Environ(),
+		"CUBELET_DEPLOYED_IN_BIG_POD=true",
+		"CUBELET_SHARED_MNT_PATHS=/data/cubelet",
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected failure when cube-mntns-init runs as PID 1, got success: %s", out)
+	}
+	if !strings.Contains(string(out), "hostPID=true is required") {
+		t.Fatalf("output %q does not contain hostPID=true error", string(out))
+	}
 }

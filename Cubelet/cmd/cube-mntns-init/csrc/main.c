@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -57,12 +58,19 @@ static void die(const char *fmt, ...) {
 
 static bool parse_bool_env(const char *name) {
     const char *v = getenv(name);
-    if (!v || !*v) return false;
-    if (strcmp(v, "1") == 0 || strcasecmp(v, "t") == 0 || strcasecmp(v, "true") == 0)
+    if (!v) return false;
+    while (*v && isspace((unsigned char)*v)) v++;
+    size_t len = strlen(v);
+    while (len > 0 && isspace((unsigned char)v[len - 1])) len--;
+    if (len == 0) return false;
+
+    if ((len == 1 && (v[0] == '1' || v[0] == 't' || v[0] == 'T')) ||
+        (len == 4 && strncasecmp(v, "true", 4) == 0))
         return true;
-    if (strcmp(v, "0") == 0 || strcasecmp(v, "f") == 0 || strcasecmp(v, "false") == 0)
+    if ((len == 1 && (v[0] == '0' || v[0] == 'f' || v[0] == 'F')) ||
+        (len == 5 && strncasecmp(v, "false", 5) == 0))
         return false;
-    die("invalid boolean %s='%s'", name, v);
+    die("invalid boolean %s='%s'", name, getenv(name));
     return false;
 }
 
@@ -450,6 +458,9 @@ int main(int argc, char **argv) {
     char **cmd_argv = &argv[i];
 
     if (parse_bool_env("CUBELET_DEPLOYED_IN_BIG_POD")) {
+        if (strcmp(host_mntns, DEFAULT_HOST_MNTNS) == 0 && getpid() == 1)
+            die("hostPID=true is required (PID 1 is this container, not host init)");
+
         char *paths[MAX_PATHS];
         int npaths = split_paths(paths_raw, paths, MAX_PATHS);
         if (npaths == 0)

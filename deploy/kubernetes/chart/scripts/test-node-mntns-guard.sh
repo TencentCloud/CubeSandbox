@@ -122,4 +122,21 @@ grep -Fq 'ENTRYPOINT ["/usr/local/bin/cube-mntns-init", "--", "/usr/bin/tini", "
   exit 1
 }
 
+if helm template hostpid-false "$CHART_DIR" \
+  --set-string mysql.password=test \
+  --set-string mysql.rootPassword=test \
+  --set-string redis.password=test \
+  --set security.hostPID=false >"$TMP_DIR/hostpid-false.out" 2>"$TMP_DIR/hostpid-false.err"; then
+  echo "FAIL: security.hostPID=false with cubeNode.enabled=true must be rejected by validate.yaml" >&2
+  exit 1
+fi
+grep -Fq "requires security.hostPID=true" "$TMP_DIR/hostpid-false.err" || {
+  echo "FAIL: unexpected error for security.hostPID=false:" >&2
+  cat "$TMP_DIR/hostpid-false.err" >&2
+  exit 1
+}
+echo "ok: security.hostPID=false rejected when cubeNode.enabled=true"
+
+bash -n "$SCRIPT_DIR/cleanup-node-host.sh"
+
 echo "ok: cubelet Big Pod mntns guard passed"
