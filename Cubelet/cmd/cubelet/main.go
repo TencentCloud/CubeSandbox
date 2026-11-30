@@ -435,6 +435,12 @@ func App() *cli.App {
 			config.TTRPC.UID = config.GRPC.UID
 			config.TTRPC.GID = config.GRPC.GID
 		}
+		// Derive the containerd v4 server plugin blocks from the final
+		// effective config: containerd v2.3.x hands the shim-facing
+		// gRPC/TTRPC addresses from these blocks, and both the flag
+		// overrides above (applyFlags) and the TTRPC defaulting just run
+		// are the values that must be visible to shims.
+		srvconfig.PopulateV4ServerPluginBlocks(config.Config)
 		log.G(ctx).WithFields(logrus.Fields{
 			"version":  version.Version,
 			"revision": version.Revision,
