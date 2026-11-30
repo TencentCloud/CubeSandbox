@@ -222,10 +222,10 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c wait-nod
 
 Normal path (summary): ensure `pvm-not-ready` → drain dependent Pods → invalidate ready markers → kernel swap / reboot → write `pvm-host-ready` and clear the gate → bootstrap writes `node-prep-ready` → Big Pod `wait-node-prep` init exits → run containers start. Full details: [Architecture · PVM](./architecture.md#pvmcube-node-pvm).
 
-If stuck on wait-node-prep: first confirm bootstrap is Ready and the `/var/lib/cube-node-bootstrap/node-prep-ready` fingerprint. If the node never reboots after kernel swap, it usually lacks reboot permission or GRUB was not updated — log into the node, `reboot` manually, and check:
+If stuck on wait-node-prep: first confirm bootstrap is Ready and the `/var/lib/cube-node-bootstrap/node-prep-ready` fingerprint. If the node does not reboot after kernel swap, inspect the `pvm-host-bootstrap` logs first — the script fails closed before rebooting when kernel artifacts (`vmlinuz`, `modules.dep`, `initramfs`) or bootloader verification (`grubby` / `grub.cfg`) fail, so do not blindly `reboot` manually before confirming those checks passed. If a node previously exhausted `reboot_count` (e.g., `reboot_count=1/1`) before upgrading to a fixed image, remove `/var/lib/cube-node-bootstrap/reboot-count` on the node (or raise `bootstrap.pvmHostKernel.reboot.maxCount`) so the next retry can repair artifacts and reboot cleanly. Once booted, verify:
 
 ```bash
-uname -r     # Should contain cubesandbox.pvm.host (matches Chart default DESIRED_KERNEL_PATTERN)
+uname -r     # Should contain pvm.host (Chart default desiredKernelPattern; standalone script default: cubesandbox.pvm.host)
 cat /proc/cmdline | grep -o pti=off
 ```
 
