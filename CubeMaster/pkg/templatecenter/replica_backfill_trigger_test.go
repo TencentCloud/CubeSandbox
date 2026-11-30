@@ -174,12 +174,17 @@ func TestBackfillTriggerRetriesFailuresWithBound(t *testing.T) {
 		t.Fatalf("node still pending after cap: %v", trigger.pending)
 	}
 
-	// A sweep error counts as a failed attempt too.
-	h.runs, h.failed, h.err = 0, 0, errors.New("scan failed")
+	// A pass that could not list the templates tried nothing: it backs off
+	// without spending an attempt.
+	h.runs, h.failed, h.err = 0, 0, errors.New("scan ready definitions: db down")
 	h.nodes = []string{"node-new", "node-other"}
 	trigger.step(ctx, now.Add(time.Hour))
-	if h.runs != 1 || trigger.pending["node-other"] != 1 {
-		t.Fatalf("error not counted: runs=%d pending=%v", h.runs, trigger.pending)
+	if h.runs != 1 || trigger.pending["node-other"] != 0 {
+		t.Fatalf("scan error spent an attempt: runs=%d pending=%v", h.runs, trigger.pending)
+	}
+	trigger.step(ctx, now.Add(time.Hour+backfillNodeWatchInterval))
+	if h.runs != 1 {
+		t.Fatalf("retried inside backoff after scan error: runs = %d", h.runs)
 	}
 	// Success clears the pending node.
 	h.err = nil
@@ -355,5 +360,26 @@ func TestResolveBackfillTargetsLimitsToNodes(t *testing.T) {
 	}
 	if _, err := resolveBackfillTargets("cubebox", nil, map[string]struct{}{"node-z": {}}); !errors.Is(err, ErrNoTemplateNodes) {
 		t.Fatalf("no listed node in scope: err=%v, want ErrNoTemplateNodes", err)
+	}
+}
+
+// A push that succeeded followed by a failed AppSnapshot prepare leaves the
+// node unable to run the template. The periodic sweep records the FAILED row
+// and retries next tick, as before; a node-limited pass reports it so the
+// trigger retries the node instead of calling it covered.
+func TestNodeLimitedPassReportsPrepareFailure(t *testing.T) {
+	f := newBackfillPrepareFixture(t, "xfs")
+	f.nodes = []*node.Node{testNode("node-new", "10.0.0.4")}
+	f.snapshotErrByNode = map[string]string{"node-new": "appsnapshot exploded"}
+	f.stub(t)
+
+	def := backfillDefinition{TemplateID: "tpl-1", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
+	err := backfillTemplateReplicasOn(context.Background(), def, map[string]struct{}{"node-new": {}})
+	var targetErr *backfillTargetError
+	if !errors.As(err, &targetErr) {
+		t.Fatalf("node-limited pass: err = %v, want a backfillTargetError for the failed prepare", err)
+	}
+	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
+		t.Fatalf("periodic sweep: err = %v, want nil (the FAILED row is the retry signal)", err)
 	}
 }
