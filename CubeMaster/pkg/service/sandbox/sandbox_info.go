@@ -551,30 +551,28 @@ func markPausedExposedPort(ctx context.Context, req *types.GetCubeSandboxReq, rs
 	return nil
 }
 
-// specExposesPort reports whether the sandbox exposes port. It mirrors the
-// create-time getExposedPorts fallback: when the persisted spec has no
-// com.exposed_ports annotation (normal for deployments relying on
-// CubeletConf.ExposedPortList), ExposedPortList is consulted instead. known is
-// false only when neither source can tell, i.e. the spec could not be read.
+// specExposesPort reports whether the sandbox exposes port, by the rules of
+// the create-time getExposedPorts: with CubeletConf.EnableExposedPort off no
+// port is exposed, and otherwise the com.exposed_ports annotation wins over
+// CubeletConf.ExposedPortList. known is false only when neither the spec nor
+// the config can be read.
 func specExposesPort(spec *types.CreateCubeSandboxReq, port int32) (exposed, known bool) {
 	if spec == nil {
 		return false, false
 	}
-	portStr := strconv.Itoa(int(port))
-	raw, ok := spec.Annotations[constants.AnnotationsExposedPort]
-	if !ok || strings.TrimSpace(raw) == "" {
-		cfg := config.GetConfig()
-		if cfg == nil || cfg.CubeletConf.ExposedPortList == nil {
-			return false, false
-		}
-		for _, p := range cfg.CubeletConf.ExposedPortList {
-			if strings.TrimSpace(p) == portStr {
-				return true, true
-			}
-		}
+	cfg := config.GetConfig()
+	if cfg == nil || cfg.CubeletConf == nil {
+		return false, false
+	}
+	if !cfg.CubeletConf.EnableExposedPort {
 		return false, true
 	}
-	for _, p := range strings.Split(raw, ":") {
+	ports := cfg.CubeletConf.ExposedPortList
+	if raw, ok := spec.Annotations[constants.AnnotationsExposedPort]; ok && strings.TrimSpace(raw) != "" {
+		ports = strings.Split(raw, ":")
+	}
+	portStr := strconv.Itoa(int(port))
+	for _, p := range ports {
 		if strings.TrimSpace(p) == portStr {
 			return true, true
 		}

@@ -157,7 +157,7 @@ func TestMarkPausedExposedPort(t *testing.T) {
 func TestSpecExposesPortFallsBackToConfigList(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	cfg := &config.Config{CubeletConf: &config.CubeletConf{ExposedPortList: []string{"8080", "49983"}}}
+	cfg := &config.Config{CubeletConf: &config.CubeletConf{EnableExposedPort: true, ExposedPortList: []string{"8080", "49983"}}}
 	patches.ApplyFunc(config.GetConfig, func() *config.Config { return cfg })
 
 	spec := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
@@ -176,6 +176,34 @@ func TestSpecExposesPortFallsBackToConfigList(t *testing.T) {
 	exposed, known = specExposesPort(nil, 8080)
 	assert.False(t, exposed)
 	assert.False(t, known)
+}
+
+// getExposedPorts exposes nothing while EnableExposedPort is off, whatever the
+// annotation or ExposedPortList say, so every port must keep its 404.
+func TestSpecExposesPortHonoursEnableExposedPort(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	cfg := &config.Config{CubeletConf: &config.CubeletConf{ExposedPortList: []string{"8080"}}}
+	patches.ApplyFunc(config.GetConfig, func() *config.Config { return cfg })
+
+	for _, annotations := range []map[string]string{{}, {constants.AnnotationsExposedPort: "8080"}} {
+		exposed, known := specExposesPort(&types.CreateCubeSandboxReq{Annotations: annotations}, 8080)
+		assert.False(t, exposed, "annotations=%v", annotations)
+		assert.True(t, known, "annotations=%v", annotations)
+	}
+}
+
+// A Config without CubeletConf must not panic the exposed-port API.
+func TestSpecExposesPortWithoutCubeletConf(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(config.GetConfig, func() *config.Config { return &config.Config{} })
+
+	for _, annotations := range []map[string]string{{}, {constants.AnnotationsExposedPort: "8080"}} {
+		exposed, known := specExposesPort(&types.CreateCubeSandboxReq{Annotations: annotations}, 8080)
+		assert.False(t, exposed, "annotations=%v", annotations)
+		assert.False(t, known, "annotations=%v", annotations)
+	}
 }
 
 // When the route lost its dial fields, an unexposed port must keep the 404
