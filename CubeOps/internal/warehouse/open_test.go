@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,68 @@ func TestOpenS3PrepareDoesNotWriteBucketLifecycle(t *testing.T) {
 	}
 	if err := st.EnsureBucket(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOpenS3AddressingStyle(t *testing.T) {
+	legacyFalse := false
+	for _, tc := range []struct {
+		name, style, nodeEndpoint, host, path string
+		legacyPathStyle                       *bool
+		wantVirtual                           bool
+	}{
+		{name: "legacy default", nodeEndpoint: "https://downloads.example.test", host: "downloads.example.test", path: "/artifacts/nested/a.ext4"},
+		{name: "legacy false", legacyPathStyle: &legacyFalse, nodeEndpoint: "https://downloads.example.test", host: "downloads.example.test", path: "/artifacts/nested/a.ext4"},
+		{name: "auto overrides default", style: "auto", nodeEndpoint: "https://s3.amazonaws.com", path: "/nested/a.ext4", wantVirtual: true},
+		{name: "path overrides false", style: "path", legacyPathStyle: &legacyFalse, nodeEndpoint: "https://s3.amazonaws.com", path: "/artifacts/nested/a.ext4"},
+		{name: "virtual overrides default", style: "virtual", nodeEndpoint: "https://downloads.example.test", host: "artifacts.downloads.example.test", path: "/nested/a.ext4", wantVirtual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := OpenS3(config.S3Config{
+				Endpoint:        "https://storage.example.test",
+				NodeEndpoint:    tc.nodeEndpoint,
+				AccessKeyID:     "test-access-key",
+				SecretAccessKey: "test-secret-key",
+				Bucket:          "artifacts",
+				Region:          "us-east-1",
+				PathStyle:       tc.legacyPathStyle,
+				AddressingStyle: tc.style,
+			}, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.(*Adapter).Store.Close()
+			raw, err := st.PresignGet(t.Context(), "nested/a.ext4", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.host != "" && u.Host != tc.host {
+				t.Fatalf("signed URL host=%q, want %q", u.Host, tc.host)
+			}
+			if strings.HasPrefix(u.Host, "artifacts.") != tc.wantVirtual {
+				t.Fatalf("signed URL host=%q virtual=%v, want virtual=%v", u.Host, strings.HasPrefix(u.Host, "artifacts."), tc.wantVirtual)
+			}
+			if u.Path != tc.path {
+				t.Fatalf("signed URL path=%q, want %q", u.Path, tc.path)
+			}
+		})
+	}
+}
+
+func TestOpenS3RejectsInvalidAddressingStyle(t *testing.T) {
+	_, err := OpenS3(config.S3Config{
+		Endpoint:        "https://storage.example.test",
+		AccessKeyID:     "test-access-key",
+		SecretAccessKey: "test-secret-key",
+		Bucket:          "artifacts",
+		AddressingStyle: "invalid",
+	}, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "addressing_style") {
+		t.Fatalf("invalid style must fail at OpenS3, got %v", err)
 	}
 }
 
