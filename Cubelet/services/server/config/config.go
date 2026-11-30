@@ -232,11 +232,10 @@ func LoadConfig(ctx context.Context, path string, out *Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to load TOML from %s: %w", path, err)
 	}
-	populateV4ServerPluginBlocks(out.Config)
 	return nil
 }
 
-// populateV4ServerPluginBlocks derives the containerd v4 server plugin blocks
+// PopulateV4ServerPluginBlocks derives the containerd v4 server plugin blocks
 // ("io.containerd.server.v1.grpc" / "io.containerd.server.v1.ttrpc") from the
 // legacy top-level [grpc] / [ttrpc] sections, mirroring containerd's own
 // serviceMigrate (v3 -> v4).
@@ -246,11 +245,17 @@ func LoadConfig(ctx context.Context, path string, out *Config) error {
 // these plugin blocks and falls back to /run/containerd/containerd.sock(.ttrpc)
 // when they are absent. Cubelet ships v3 config files whose legacy sections
 // also drive cmd/cubelet/main.go's listener setup, so the blocks are derived
-// additively on every load: the legacy fields stay populated for Cubelet's
-// own serving path and Version is left untouched. The derivation is
-// idempotent — already-present plugin blocks (e.g. from a real v4 file)
-// always win.
-func populateV4ServerPluginBlocks(c *srvconfig.Config) {
+// additively: the legacy fields stay populated for Cubelet's own serving path
+// and Version is left untouched. The derivation is idempotent — already-present
+// plugin blocks (e.g. from a real v4 file) always win.
+//
+// The caller must run this on the final effective config, after flag
+// overrides (cmd/cubelet's applyFlags rewrites GRPC.Address for -a/--address)
+// and after the TTRPC address defaulting in main.go. Deriving at LoadConfig
+// time would bake in a stale address — or skip the blocks entirely when no
+// config file is loaded — and leave every shim pointed at containerd's
+// default socket instead of the one Cubelet serves on.
+func PopulateV4ServerPluginBlocks(c *srvconfig.Config) {
 	if c == nil {
 		return
 	}
