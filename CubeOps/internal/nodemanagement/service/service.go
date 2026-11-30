@@ -811,7 +811,10 @@ func (svc *NodeService) getNodeFromRedisOrDB(ctx context.Context, nodeID string)
 		}
 		return nil, err
 	}
-	st, _ := svc.store.GetStatus(ctx, nodeID)
+	st, err := svc.store.GetStatus(ctx, nodeID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		logging.G(ctx).Warnf("nodemgmt: read node status: node=%s: %v", nodeID, err)
+	}
 	versions, _ := svc.store.ListComponentVersionsByNode(ctx, nodeID)
 	snap = buildSnapshotFromStore(reg, st, versions)
 	nodemetric.WriteNodeSnapshot(snap)

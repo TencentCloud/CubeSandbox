@@ -9,7 +9,7 @@ import (
 )
 
 // CanonicalLocalTemplates returns a copy ordered by every persisted field.
-// Older Cubelets build this list from a map, so normalize at the receiver too.
+// Cubelets build this list from a map, so the report order is not stable.
 func CanonicalLocalTemplates(templates []LocalTemplate) []LocalTemplate {
 	out := slices.Clone(templates)
 	slices.SortFunc(out, func(a, b LocalTemplate) int {
