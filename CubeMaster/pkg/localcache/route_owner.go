@@ -70,6 +70,19 @@ return #del
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 `
+
+	// casDeleteRouteFieldScript removes one dial field from a route Hash only
+	// while HostIP and that field still hold the verified values. A route
+	// rewritten concurrently keeps the field, so a stale claim is not released
+	// while the field it indexed is still served by CubeProxy.
+	//
+	// KEYS[1] route key; ARGV[1] expected HostIP; ARGV[2] field; ARGV[3]
+	// expected field value. Returns fields removed (0 or 1).
+	casDeleteRouteFieldScript = `
+if redis.call('HGET', KEYS[1], 'HostIP') ~= ARGV[1] then return 0 end
+if redis.call('HGET', KEYS[1], ARGV[2]) ~= ARGV[3] then return 0 end
+return redis.call('HDEL', KEYS[1], ARGV[2])
+`
 )
 
 var containerPortFieldRE = regexp.MustCompile(`^[0-9]+$`)
@@ -210,6 +223,15 @@ func stripRouteDialFields(key, hostIP, field, value string) (int, error) {
 	return redis.Int(wrapredis.GetRedis().Do("EVAL", stripRouteDialFieldsScript, 1, key, hostIP, field, value))
 }
 
+// casDeleteRouteField removes one dial field of a route while HostIP and that
+// field still hold the verified values. It reports whether the field was
+// actually removed, so the caller only releases the owner index once the
+// field is no longer part of the route.
+func casDeleteRouteField(key, hostIP, field, value string) (bool, error) {
+	n, err := redis.Int(wrapredis.GetRedis().Do("EVAL", casDeleteRouteFieldScript, 1, key, hostIP, field, value))
+	return n > 0, err
+}
+
 // evictRouteOwner removes the dial fields of owner when its route still sends
 // claim.address on nodeIP to it. A stale index entry (the owner has moved on)
 // is reported but leaves the owner alone.
@@ -306,7 +328,15 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 	sandboxID := proxyInfo.SandboxID
 	nodeIP := ResolveNodeIP(proxyInfo.HostID, proxyInfo.HostIP)
 	claims := buildRouteClaims(sandboxID, nodeIP, proxyInfo.SandboxIP, proxyInfo.ContainerToHostPorts)
-	previous := currentRouteClaims(ctx, sandboxID)
+	// Read the stored route once: its claims identify indexes to release, and
+	// its HostIP is needed to CAS-delete stale dial fields after the merge.
+	routeKey := rediskey.SandboxProxy(sandboxID)
+	oldFields, err := readRouteHash(routeKey)
+	if err != nil {
+		return nil, fmt.Errorf("read route %s: %w", routeKey, err)
+	}
+	previous := routeClaimsFromHash(sandboxID, oldFields)
+	oldHostIP := oldFields[routeFieldHostIP]
 
 	var evictions []RouteEviction
 	for _, claim := range claims {
@@ -333,17 +363,44 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		}
 	}
 
-	if err := l.setByPassProsyToRedis(ctx, rediskey.SandboxProxy(sandboxID), proxyInfo); err != nil {
+	if err := l.setByPassProsyToRedis(ctx, routeKey, proxyInfo); err != nil {
 		return evictions, err
 	}
 
+	// setByPassProsyToRedis is an HSET merge. A previous claim is stale for
+	// one of two reasons, and only the second needs a field deletion:
+	//
+	//   1. The new route still carries the field but with a different address
+	//      (e.g. 8080: 20000 -> 20010). HSET already overwrote it, so the old
+	//      address is no longer served and its index can be released as is.
+	//   2. The new route no longer carries the field at all (the port set
+	//      shrank or SandboxIP disappeared). HSET leaves the old value in the
+	//      Hash, so CAS-delete it before releasing the index; otherwise
+	//      CubeProxy keeps serving an address no index guards.
 	keep := make(map[string]string, len(claims))
+	newFields := make(map[string]string, len(claims))
 	for _, c := range claims {
 		keep[c.key] = c.value
+		newFields[c.field] = c.address
 	}
 	var released []routeClaim
 	for _, c := range previous {
-		if keep[c.key] != c.value {
+		if keep[c.key] == c.value {
+			continue
+		}
+		if _, stillCarried := newFields[c.field]; stillCarried {
+			// Case 1: HSET overwrote the field; the old address is gone.
+			released = append(released, c)
+			continue
+		}
+		// Case 2: field dropped from the route; remove it under CAS.
+		removed, err := casDeleteRouteField(routeKey, oldHostIP, c.field, c.address)
+		if err != nil {
+			log.G(ctx).Warnf("route owner: delete stale dial field %s of %s: %v", c.field, sandboxID, err)
+			// Keep the claim: the field may still be served.
+			continue
+		}
+		if removed {
 			released = append(released, c)
 		}
 	}

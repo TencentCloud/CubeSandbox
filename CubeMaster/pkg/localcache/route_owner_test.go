@@ -6,6 +6,7 @@ package localcache
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -293,5 +294,88 @@ func TestStripSandboxProxyDialFieldsLeavesOtherNodeRoute(t *testing.T) {
 	}
 	if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")) {
 		t.Fatal("owner index released for a route that kept its fields")
+	}
+}
+
+// A rewrite to a smaller port set must drop the dial fields the new route no
+// longer carries. Leaving them in the HSET-merged Hash while releasing their
+// owner index would let CubeProxy keep serving an unguarded address.
+func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
+		"8080": "20000", "49983": "20001",
+	}))
+
+	// Resume with fewer ports (e.g. a failed pause strip left 8080 behind).
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
+		"8080": "20000",
+	}))
+
+	fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
+	if _, ok := fields["49983"]; ok {
+		t.Fatalf("dropped port field 49983 survived the HSET merge: %#v", fields)
+	}
+	if mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001")) {
+		t.Fatal("owner index of the dropped port 20001 was not released")
+	}
+	if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")) {
+		t.Fatal("owner index of the retained port 20000 was released")
+	}
+	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "8080"); got != "20000" {
+		t.Fatalf("retained port field changed: 8080=%q", got)
+	}
+}
+
+// casDeleteRouteField must not remove a dial field whose value changed after
+// the caller read it: the owner index has to keep guarding the new address.
+func TestCasDeleteRouteFieldRequiresUnchangedValue(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	key := rediskey.SandboxProxy("sb-a")
+	mr.HSet(key, "HostIP", testNodeIP, "SandboxIP", "192.168.0.5", "49983", "20001")
+
+	// The caller verified 49983=20000, but the route has since moved.
+	if removed, err := casDeleteRouteField(key, testNodeIP, "49983", "20000"); err != nil || removed {
+		t.Fatalf("CAS delete with stale value = %v, %v", removed, err)
+	}
+	if got := mr.HGet(key, "49983"); got != "20001" {
+		t.Fatalf("route changed by a refused CAS delete: 49983=%q", got)
+	}
+	// Or moved to another node.
+	if removed, err := casDeleteRouteField(key, "10.0.0.2", "49983", "20001"); err != nil || removed {
+		t.Fatalf("CAS delete with stale host = %v, %v", removed, err)
+	}
+	if got := mr.HGet(key, "49983"); got != "20001" {
+		t.Fatalf("route changed by a refused CAS delete: 49983=%q", got)
+	}
+	// With current values the field is removed.
+	if removed, err := casDeleteRouteField(key, testNodeIP, "49983", "20001"); err != nil || !removed {
+		t.Fatalf("CAS delete with current values = %v, %v", removed, err)
+	}
+	if mr.HGet(key, "49983") != "" && mr.Exists(key) {
+		t.Fatalf("field survived CAS delete: %#v", routeFields(t, mr, key))
+	}
+}
+
+// If the route key cannot be deleted, its owner indexes must stay: a live
+// route without an index is a route a later sandbox can claim without evicting.
+func TestDeleteSandboxProxyMapKeepsClaimsWhenRouteDeleteFails(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+	ownerKey := rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")
+
+	old := deleteSandboxRouteKeyFn
+	defer func() { deleteSandboxRouteKeyFn = old }()
+	deleteSandboxRouteKeyFn = func(_ context.Context, key string) error {
+		if key == rediskey.SandboxProxy("sb-a") {
+			return errors.New("redis down")
+		}
+		return nil
+	}
+
+	if err := DeleteSandboxProxyMap(context.Background(), "sb-a"); err == nil {
+		t.Fatal("expected the route delete error")
+	}
+	if !mr.Exists(ownerKey) {
+		t.Fatal("owner index released while the route still exists")
 	}
 }
