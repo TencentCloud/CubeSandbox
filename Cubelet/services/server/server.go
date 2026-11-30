@@ -49,6 +49,7 @@ import (
 	"google.golang.org/grpc"
 
 	containerdserver "github.com/containerd/containerd/v2/cmd/containerd/server"
+	containerdplugins "github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/containerd/v2/pkg/sys"
 	"github.com/containerd/containerd/v2/pkg/timeout"
 	"github.com/containerd/log"
@@ -207,7 +208,14 @@ func New(ctx context.Context, config *srvconfig.Config) (*Server, error) {
 		if service, ok := instance.(tcpService); ok {
 			tcpServices = append(tcpServices, service)
 		}
-		if service, ok := instance.(grpcService); ok {
+		if service, ok := instance.(grpcService); ok && p.Registration.Type != containerdplugins.GRPCPlugin {
+			// plugins.GRPCPlugin-typed instances are fanned into the "grpc"
+			// ServerPlugin by containerd itself (plugins/server/grpc iterates
+			// every initialized plugin of that type and calls Register).
+			// Re-registering them here would register the same service name
+			// on the same *grpc.Server twice, which makes grpc-go abort with
+			// a duplicate-registration fatal error. Only Cubelet-owned plugin
+			// types need this manual fan-out.
 			grpcServices = append(grpcServices, service)
 		}
 	}
