@@ -347,7 +347,7 @@ controlPlane:
     s3Backed: false
     # Optional CUBE_S3_ADDRESSING_STYLE for Master and TC when s3Backed=true.
     # auto, path, or virtual overrides the legacy path-style setting; empty
-    # preserves it. global.env can override this value.
+    # preserves it. global.env or service env can override it.
     s3AddressingStyle: ""
     # Durable blob backend for template rootfs artifacts. Default s3 keeps
     # today's behaviour (incomplete CUBE_S3_* falls back to local disk).

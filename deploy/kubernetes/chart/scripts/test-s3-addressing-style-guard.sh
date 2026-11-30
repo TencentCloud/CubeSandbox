@@ -164,19 +164,21 @@ for label in ("master", "templatecenter"):
     want("manual", label, "CUBE_S3_ADDRESSING_STYLE", ["virtual"])
     want("manual", label, "CUBE_S3_ENDPOINT", ["https://storage.example.test"])
     want("manual", label, "CUBE_S3_USE_PATH_STYLE", [])
-    want("override", label, "CUBE_S3_ADDRESSING_STYLE", ["path"])
+    want("override", label, "CUBE_S3_ADDRESSING_STYLE", ["virtual", "path"])
     want("disabled", label, "CUBE_S3_ADDRESSING_STYLE", [])
-want("override", "ops", "CUBE_OPS_S3_ADDRESSING_STYLE", ["path"])
-want("service-override", "master", "CUBE_S3_ADDRESSING_STYLE", ["virtual", " PaTh "])
-want("service-override", "templatecenter", "CUBE_S3_ADDRESSING_STYLE", ["virtual", " AuTo "])
+want("override", "ops", "CUBE_OPS_S3_ADDRESSING_STYLE", ["virtual", "path"])
+want("service-override", "master", "CUBE_S3_ADDRESSING_STYLE", ["virtual", "virtual", " PaTh "])
+want("service-override", "templatecenter", "CUBE_S3_ADDRESSING_STYLE", ["virtual", "virtual", " AuTo "])
 for label in ("master", "templatecenter"):
     want("normalized", label, "CUBE_S3_ADDRESSING_STYLE", ["virtual"])
 want("normalized", "ops", "CUBE_OPS_S3_ADDRESSING_STYLE", ["path"])
 for label, key in (("master", "CUBE_S3_ADDRESSING_STYLE"), ("templatecenter", "CUBE_S3_ADDRESSING_STYLE"),
                    ("ops", "CUBE_OPS_S3_ADDRESSING_STYLE")):
     doc = component("style-from-secret", label)
-    if doc.count("name: " + key + "\n") != 1 or not re.search(r"name: " + key + r"\n\s+valueFrom:", doc):
-        raise SystemExit(f"{label}: expected exactly one {key} from the operator Secret")
+    entries = re.findall(r"name: " + re.escape(key) + r"\n\s+(value|valueFrom):", doc)
+    if entries != ["value", "valueFrom"]:
+        raise SystemExit(f"{label}: expected chart value first and operator valueFrom last for {key}, got {entries!r}")
+    want("style-from-secret", label, key, ["virtual"])
 print("ok: manual credentials retain chart style; service env follows global env")
 
 for label in ("volume-s3", "cube-s3lvol"):

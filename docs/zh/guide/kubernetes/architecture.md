@@ -156,9 +156,10 @@ artifact 客户端。`global.env` 中的 `CUBE_S3_ADDRESSING_STYLE` 会覆盖 Ch
 检查生效的字面值。对于 CubeOps，以及 `s3Backed=true` 的制品存储，Helm 会检查
 字面值配置的内置 MinIO 端点是否搭配了 `virtual`。`valueFrom` 的值在运行时读取。
 即使 `s3Backed=false`，完整的 `CUBE_S3_*` 环境变量也可以在制品服务中启用 S3，
-这种配置不在上述 Helm 校验范围内。使用内置 MinIO 时请设为 `path` 或留空。
+这种配置不在上述 Helm 校验范围内。使用内置 MinIO 时请设为 `path` 或留空；
+内置 MinIO 搭配 `virtual` 会在渲染期失败；`virtual` 需要 DNS 端点。
 CubeOps、CubeMaster 和 CubeTemplateCenter 在 S3 配置完整时会拒绝带非法寻址值的配置并终止启动。
-一键安装器会在停止服务前拒绝非法值和内置 MinIO 搭配 `virtual` 的配置。留空时保留原行为：`true` 强制 path style，`false` 使用
+一键安装器会在停止服务前拒绝非法值，以及内置 MinIO 或 IP 端点搭配 `virtual` 的配置。留空时保留原行为：`true` 强制 path style，`false` 使用
 minio-go 自动检测。现有内置 MinIO 部署无需修改。`auto` 不保证 COS 或 OBS 使用
 virtual-hosted URL；有此要求时应显式设置 `virtual`。同一策略同时用于数据请求和
 预签名 GET URL，也包括 CubeOps 单独配置的 `nodeEndpoint`。

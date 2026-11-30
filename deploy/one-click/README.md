@@ -182,17 +182,19 @@ One-click does not create an extra global `configs/` layer on the target machine
 For COS/OBS endpoints that require virtual-hosted addressing, set
 `CUBE_S3_ADDRESSING_STYLE=virtual` in `.env`. CubeMaster and CubeTemplateCenter use
 the shared setting. CubeOps inherits it unless `CUBE_OPS_S3_ADDRESSING_STYLE`
-has a non-empty value after trimming whitespace. The installer rejects
-`virtual` for services using bundled MinIO before stopping them. Use an
-external endpoint that supports bucket subdomains for `virtual`.
+has a non-empty value after trimming whitespace. `virtual` requires an
+external DNS endpoint that supports bucket subdomains; the installer rejects
+bundled MinIO and IP endpoints before stopping services.
 
 Both keys accept `auto`, `path`, or `virtual` and default to unset. Assign a
 literal mode with one `KEY=VALUE` per line, optionally prefixed by `export`. The installer
 saves the keys that are set to `.one-click.env`. On upgrades, `.env` takes
 precedence over the installer environment, and an explicit empty value
 clears a previous setting. Omitted keys retain their previous runtime value.
+An empty `CUBE_OPS_S3_ADDRESSING_STYLE` inherits the shared style.
 The existing upgrade merge requires `python3`. The warehouse keeps its separate
-`cube-ops` bucket. The S3 volume plugin and S3lvol use their own settings.
+`cube-ops` bucket. The addressing style does not configure the S3 volume
+plugin or S3lvol. Their connection settings still come from `CUBE_S3_*`.
 
 ### OpenTelemetry tracing (optional)
 

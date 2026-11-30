@@ -1902,7 +1902,7 @@ if [[ "${CUBE_OPS_STORE_BACKEND}" == "fs" ]]; then
 fi
 export CUBE_ARTIFACT_STORE_BACKEND CUBE_OPS_STORE_BACKEND
 fill_s3_from_local_minio
-validate_bundled_minio_addressing
+validate_s3_addressing_endpoints
 CUBE_SANDBOX_ETH_NAME="${CUBE_SANDBOX_ETH_NAME:-$(detect_primary_interface || true)}"
 if [[ -n "${CUBE_SANDBOX_ETH_NAME}" ]]; then
   export CUBE_SANDBOX_ETH_NAME

@@ -821,10 +821,10 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Render a chart style only when the operator does not supply that env name. */}}
+{{/* Render the chart style; operator env entries override it. */}}
 {{- define "cube.s3AddressingStyleEnv" -}}
 {{- $style := .default | default "" | toString | trim | lower -}}
-{{- if and $style (empty (include "cube.lastEnvEntry" . | fromJson)) -}}
+{{- if $style -}}
 - name: {{ .name }}
   value: {{ $style | quote }}
 {{- end -}}

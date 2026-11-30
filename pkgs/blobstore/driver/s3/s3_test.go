@@ -125,6 +125,7 @@ func TestOpenRejectsVirtualAddressingForIPLiteral(t *testing.T) {
 		name, endpoint, nodeEndpoint, want string
 	}{
 		{"data IPv4", "http://192.0.2.1:9000", "", "blobstore/s3: data endpoint:"},
+		{"data trailing-dot IPv4", "http://192.0.2.1.:9000", "", "blobstore/s3: data endpoint:"},
 		{"presign IPv6", "https://storage.example.test", "http://[2001:db8::1]:9000", "presign endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

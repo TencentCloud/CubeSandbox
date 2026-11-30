@@ -271,8 +271,8 @@ bundled MinIO guard covers literal styles and endpoints for CubeOps and for
 the artifact store with `s3Backed=true`. Values supplied through `valueFrom`
 are resolved at runtime. With `s3Backed=false`, a complete `CUBE_S3_*`
 environment can still enable S3 in the artifact services, outside this Helm
-guard. Use `path` or leave the value empty with bundled MinIO. Use `virtual`
-with external endpoints that support bucket subdomains.
+guard. Bundled MinIO only supports `path`; `virtual` fails at render time.
+`virtual` requires an external DNS endpoint that supports bucket subdomains.
 
 ## MinIO and the S3 volume plugin
 

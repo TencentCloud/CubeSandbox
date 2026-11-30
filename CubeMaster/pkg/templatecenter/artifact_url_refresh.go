@@ -18,7 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/configenv"
 	fsdriver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/fs"
-	s3driver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/s3"
 )
 
 // This file re-signs S3/MinIO presigned artifact download URLs at the point
@@ -100,19 +99,10 @@ func loadArtifactStore() *artifactStore {
 	if !s3.Enabled {
 		return nil
 	}
-	useSSL := s3.UseSSL
-	st, err := blobstore.Open(context.Background(), s3driver.Options{
-		Endpoint:           s3.Endpoint,
-		AccessKeyID:        s3.AccessKey,
-		SecretAccessKey:    s3.SecretKey,
-		Bucket:             s3.Bucket,
-		Region:             s3.Region,
-		PathStyle:          s3.UsePathStyle,
-		AddressingStyle:    s3.AddressingStyle,
-		UseSSL:             &useSSL,
-		PresignExpiry:      s3PresignExpiry,
-		AttachmentBasename: true,
-	}.Config(prefix))
+	opts := s3.Options()
+	opts.PresignExpiry = s3PresignExpiry
+	opts.AttachmentBasename = true
+	st, err := blobstore.Open(context.Background(), opts.Config(prefix))
 	if err != nil {
 		noteArtifactStoreErr("open", backend, err)
 		return nil

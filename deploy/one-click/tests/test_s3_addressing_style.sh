@@ -122,26 +122,31 @@ env -i PATH="${PATH}" TEST_SRC="${src}" ONE_CLICK_RUNTIME_ENV_FILE="${PWD}/${run
   bash wrappers/cubeops-start.sh 2> warning.log
 grep -Fq 'virtual overrides CUBE_OPS_S3_PATH_STYLE' warning.log
 
-# Check the same fill and validation calls used by the installer, in order.
+# Both preflight checks must run before the destructive phase.
 sed -n '/^fill_s3_from_local_minio() {$/,/^}$/p' "${src}/install.sh" > minio.sh
 awk '
+  /^validate_s3_addressing_styles$/ { enum = NR }
   /^fill_s3_from_local_minio$/ { filled = NR }
-  /^validate_bundled_minio_addressing$/ { checked = NR }
+  /^validate_s3_addressing_endpoints$/ { checked = NR }
   /^stop_existing_systemd_deployment$/ { stopped = NR }
-  END { exit !(filled && checked == filled + 1 && checked < stopped) }
+  END { exit !(enum && filled && checked && enum < filled && filled < checked && checked < stopped) }
 ' "${src}/install.sh"
 
-run_minio_preflight() {
+run_preflight() {
   env -i PATH="${PATH}" DEPLOY_ROLE=control \
-    CUBE_SANDBOX_MINIO_ENABLED=1 CUBE_SANDBOX_NODE_IP=192.0.2.10 \
+    CUBE_SANDBOX_NODE_IP=192.0.2.10 \
     CUBE_SANDBOX_MINIO_ROOT_USER=test CUBE_SANDBOX_MINIO_ROOT_PASSWORD=fixture \
     CUBE_ARTIFACT_STORE_BACKEND=s3 CUBE_OPS_STORE_BACKEND=s3 "$@" \
     bash -euo pipefail -c '
       source "$1/lib/common.sh"
       source ./minio.sh
       fill_s3_from_local_minio
-      validate_bundled_minio_addressing
+      validate_s3_addressing_endpoints
     ' _ "${src}"
+}
+
+run_minio_preflight() {
+  run_preflight CUBE_SANDBOX_MINIO_ENABLED=1 "$@"
 }
 
 reject_minio_virtual() {
@@ -151,16 +156,41 @@ reject_minio_virtual() {
   fi
   grep -Fq 'bundled MinIO uses path style' minio.log
 }
+reject_virtual_ip() {
+  if run_preflight "$@" > minio.log 2>&1; then
+    echo 'Expected virtual addressing with an IP endpoint to fail preflight' >&2
+    exit 1
+  fi
+  grep -Fq 'requires a DNS hostname' minio.log
+}
 reject_minio_virtual CUBE_S3_ADDRESSING_STYLE=' Virtual '
 reject_minio_virtual CUBE_OPS_S3_ADDRESSING_STYLE=virtual
 reject_minio_virtual CUBE_OPS_STORE_BACKEND='   ' CUBE_OPS_S3_ADDRESSING_STYLE=virtual
 reject_minio_virtual CUBE_ARTIFACT_STORE_BACKEND=fs CUBE_S3_ADDRESSING_STYLE=virtual CUBE_OPS_S3_ADDRESSING_STYLE='   '
 reject_minio_virtual CUBE_OPS_S3_ADDRESSING_STYLE=virtual \
   CUBE_OPS_S3_ENDPOINT=https://storage.example.test CUBE_OPS_S3_NODE_ENDPOINT=http://192.0.2.10:9000/
+reject_minio_virtual CUBE_SANDBOX_MINIO_API_BIND=minio.local CUBE_OPS_S3_ADDRESSING_STYLE=virtual
+
+# External IP endpoints are rejected before replacement.
+reject_virtual_ip CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual \
+  CUBE_S3_ENDPOINT=http://192.0.2.10:9000
+reject_virtual_ip CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual \
+  CUBE_S3_ENDPOINT=http://192.0.2.10.:9000
+reject_virtual_ip CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual \
+  CUBE_S3_ENDPOINT='http://[2001:db8::1]:9000'
+reject_virtual_ip CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_OPS_S3_ADDRESSING_STYLE=virtual \
+  CUBE_OPS_S3_ENDPOINT=http://192.0.2.10:9000
+reject_virtual_ip CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_OPS_S3_ADDRESSING_STYLE=virtual \
+  CUBE_OPS_S3_ENDPOINT=https://storage.example.test \
+  CUBE_OPS_S3_NODE_ENDPOINT=http://192.0.2.10:9000
+
 run_minio_preflight CUBE_S3_ADDRESSING_STYLE=auto CUBE_OPS_S3_ADDRESSING_STYLE=path
 run_minio_preflight CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual
 run_minio_preflight DEPLOY_ROLE=compute CUBE_S3_ADDRESSING_STYLE=virtual
 run_minio_preflight CUBE_ARTIFACT_STORE_BACKEND=fs CUBE_OPS_STORE_BACKEND=fs CUBE_S3_ADDRESSING_STYLE=virtual
 run_minio_preflight CUBE_OPS_S3_ADDRESSING_STYLE=virtual CUBE_OPS_S3_ENDPOINT=https://storage.example.test
+run_preflight CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual CUBE_S3_ENDPOINT=https://storage.example.test
+run_preflight CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_OPS_S3_ADDRESSING_STYLE=virtual CUBE_OPS_S3_ENDPOINT=https://storage.example.test
+run_preflight CUBE_SANDBOX_MINIO_ENABLED=0 CUBE_S3_ADDRESSING_STYLE=virtual CUBE_S3_ENDPOINT=http://192.0.2.10:9000 DEPLOY_ROLE=compute
 
 echo 'S3 addressing survives install and upgrades'

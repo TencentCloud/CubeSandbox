@@ -614,7 +614,7 @@ func overrideFromEnv(cfg *Config) {
 	if v := os.Getenv("CUBE_OPS_S3_REGION"); v != "" {
 		cfg.S3.Region = v
 	}
-	if v := os.Getenv("CUBE_OPS_S3_ADDRESSING_STYLE"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("CUBE_OPS_S3_ADDRESSING_STYLE")); v != "" {
 		cfg.S3.AddressingStyle = v
 	}
 	if v := os.Getenv("CUBE_OPS_S3_PATH_STYLE"); v != "" {

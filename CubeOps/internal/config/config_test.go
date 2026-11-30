@@ -213,6 +213,7 @@ func TestLoad_S3AddressingStyle(t *testing.T) {
 		{name: "YAML virtual", yamlStyle: "virtual", want: "virtual", pathStyle: true},
 		{name: "env overrides YAML", yamlStyle: "path", envStyle: "virtual", want: "virtual", pathStyle: true},
 		{name: "empty env preserves YAML", yamlStyle: "virtual", want: "virtual"},
+		{name: "whitespace env preserves YAML", yamlStyle: "virtual", envStyle: "   ", want: "virtual", pathStyle: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")

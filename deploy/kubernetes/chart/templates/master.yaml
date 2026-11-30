@@ -98,7 +98,7 @@ spec:
             {{- include "cube.artifactStoreEnv" . | nindent 12 }}
             {{- include "cube.artifactS3Env" . | nindent 12 }}
             {{- if (.Values.controlPlane.artifactStore).s3Backed }}
-            {{- with include "cube.s3AddressingStyleEnv" (dict "name" $styleName "env" (concat $globalEnv $serviceEnv) "default" (.Values.controlPlane.artifactStore).s3AddressingStyle) }}
+            {{- with include "cube.s3AddressingStyleEnv" (dict "name" $styleName "default" (.Values.controlPlane.artifactStore).s3AddressingStyle) }}
             {{- . | nindent 12 }}
             {{- end }}
             {{- end }}

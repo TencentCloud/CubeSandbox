@@ -64,16 +64,16 @@ forces path style, while `false` selects minio-go auto detection. A raw
 Existing MinIO deployments therefore need no configuration change.
 
 CubeOps, CubeMaster, and CubeTemplateCenter fail startup if the active S3
-backend has an invalid explicit addressing style. Helm and the one-click
-installer reject invalid values earlier.
+backend has an invalid explicit addressing style and the S3 configuration is
+complete. Helm and the one-click installer reject invalid values earlier.
 
 `auto` does **not** guarantee virtual-hosted addressing for COS or OBS. If
 an endpoint requires virtual-hosted requests, set `virtual` explicitly;
 there are no provider-domain special cases. Use a service endpoint without
 the bucket name or a path prefix. Virtual-hosted requests require DNS and
 TLS to work for the resulting bucket-prefixed hostname. Use a DNS hostname
-for both endpoints. The driver rejects IP literals in `virtual` mode. With
-a dotted bucket name, a single-label wildcard certificate such as
+for both endpoints. The driver rejects IP-literal endpoints in `virtual` mode.
+With a dotted bucket name, a single-label wildcard certificate such as
 `*.s3.example.com` does not cover the resulting hostname. Use a certificate
 that covers the full hostname, choose a bucket name without dots, or use
 path style if the provider supports it.
@@ -101,8 +101,9 @@ CubeOps environment values override the corresponding YAML fields.
 
 In one-click deployments, set `CUBE_S3_ADDRESSING_STYLE` in `.env`; CubeOps
 inherits it when `CUBE_OPS_S3_ADDRESSING_STYLE` is empty after trimming
-whitespace. The installer persists the keys that are set to `.one-click.env`,
-and the warehouse keeps its separate bucket.
+whitespace. The installer persists the keys that are set to `.one-click.env`
+and rejects `virtual` with IP-literal endpoints (including bundled MinIO).
+The warehouse keeps its separate bucket.
 The effective explicit style takes precedence over `CUBE_OPS_S3_PATH_STYLE`
 and the old path-style flag derived from `CUBE_S3_S3FS_EXTRA_OPTS`. The
 one-click CubeOps launcher warns when the legacy path-style setting

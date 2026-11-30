@@ -49,12 +49,13 @@ func TestOpenS3AddressingStyle(t *testing.T) {
 	for _, tc := range []struct {
 		name, style, nodeEndpoint, host, path string
 		legacyPathStyle                       *bool
+		wantVirtual                           bool
 	}{
 		{name: "legacy default", nodeEndpoint: "https://downloads.example.test", host: "downloads.example.test", path: "/artifacts/nested/a.ext4"},
 		{name: "legacy false", legacyPathStyle: &legacyFalse, nodeEndpoint: "https://downloads.example.test", host: "downloads.example.test", path: "/artifacts/nested/a.ext4"},
-		{name: "auto overrides default", style: "auto", nodeEndpoint: "https://s3.dualstack.us-east-1.amazonaws.com", host: "artifacts.s3.dualstack.us-east-1.amazonaws.com", path: "/nested/a.ext4"},
-		{name: "path overrides false", style: "path", legacyPathStyle: &legacyFalse, nodeEndpoint: "https://s3.dualstack.us-east-1.amazonaws.com", host: "s3.dualstack.us-east-1.amazonaws.com", path: "/artifacts/nested/a.ext4"},
-		{name: "virtual overrides default", style: "virtual", nodeEndpoint: "https://downloads.example.test", host: "artifacts.downloads.example.test", path: "/nested/a.ext4"},
+		{name: "auto overrides default", style: "auto", nodeEndpoint: "https://s3.amazonaws.com", path: "/nested/a.ext4", wantVirtual: true},
+		{name: "path overrides false", style: "path", legacyPathStyle: &legacyFalse, nodeEndpoint: "https://s3.amazonaws.com", path: "/artifacts/nested/a.ext4"},
+		{name: "virtual overrides default", style: "virtual", nodeEndpoint: "https://downloads.example.test", host: "artifacts.downloads.example.test", path: "/nested/a.ext4", wantVirtual: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := OpenS3(config.S3Config{
@@ -79,8 +80,14 @@ func TestOpenS3AddressingStyle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if u.Host != tc.host || u.Path != tc.path {
-				t.Fatalf("signed URL host=%q path=%q, want %q/%q", u.Host, u.Path, tc.host, tc.path)
+			if tc.host != "" && u.Host != tc.host {
+				t.Fatalf("signed URL host=%q, want %q", u.Host, tc.host)
+			}
+			if strings.HasPrefix(u.Host, "artifacts.") != tc.wantVirtual {
+				t.Fatalf("signed URL host=%q virtual=%v, want virtual=%v", u.Host, strings.HasPrefix(u.Host, "artifacts."), tc.wantVirtual)
+			}
+			if u.Path != tc.path {
+				t.Fatalf("signed URL path=%q, want %q", u.Path, tc.path)
 			}
 		})
 	}

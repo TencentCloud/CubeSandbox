@@ -227,7 +227,7 @@ func validateVirtualEndpoint(endpoint string) error {
 		return err
 	}
 	u := url.URL{Host: host}
-	if _, err := netip.ParseAddr(u.Hostname()); err == nil {
+	if _, err := netip.ParseAddr(strings.TrimSuffix(u.Hostname(), ".")); err == nil {
 		return fmt.Errorf("virtual addressing requires a DNS hostname, got IP endpoint %q", host)
 	}
 	return nil

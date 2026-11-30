@@ -161,11 +161,12 @@ The bundled MinIO guard covers literal styles and endpoints for CubeOps and
 for the artifact store with `s3Backed=true`. Values from `valueFrom` are resolved
 at runtime. With `s3Backed=false`, a complete `CUBE_S3_*` environment can still
 enable S3 in the artifact services, outside this Helm guard. Use `path` or leave
-the style unset with bundled MinIO.
+the style unset with bundled MinIO. Bundled MinIO combined with `virtual`
+fails at render time; `virtual` requires a DNS endpoint.
 CubeOps, CubeMaster, and CubeTemplateCenter reject invalid explicit addressing
 styles at startup when their S3 configuration is complete. The one-click
-installer rejects invalid modes and `virtual` with bundled MinIO before
-stopping services.
+installer rejects invalid modes and `virtual` with bundled MinIO or IP
+endpoints before stopping services.
 Leaving it empty preserves the existing behavior: `true` forces path style,
 and `false` uses minio-go auto detection. Existing bundled MinIO deployments are unchanged.
 `auto` does not guarantee virtual-hosted URLs for COS or OBS; select `virtual`

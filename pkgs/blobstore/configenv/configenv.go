@@ -73,6 +73,21 @@ func ParseArtifactS3() ArtifactS3 {
 	return cfg
 }
 
+// Options maps the parsed artifact S3 configuration to driver options.
+func (c ArtifactS3) Options() s3driver.Options {
+	useSSL := c.UseSSL
+	return s3driver.Options{
+		Endpoint:        c.Endpoint,
+		AccessKeyID:     c.AccessKey,
+		SecretAccessKey: c.SecretKey,
+		Bucket:          c.Bucket,
+		Region:          c.Region,
+		PathStyle:       c.UsePathStyle,
+		AddressingStyle: c.AddressingStyle,
+		UseSSL:          &useSSL,
+	}
+}
+
 // ValidateArtifactS3Addressing validates the explicitly configured S3 address
 // policy at service startup when the S3 backend has a complete configuration.
 func ValidateArtifactS3Addressing() error {
@@ -83,11 +98,7 @@ func ValidateArtifactS3Addressing() error {
 	if !cfg.Enabled {
 		return nil
 	}
-	opts := s3driver.Options{
-		AddressingStyle: os.Getenv(EnvS3AddressingStyle),
-		Endpoint:        cfg.Endpoint,
-	}
-	if err := opts.ValidateAddressing(); err != nil {
+	if err := cfg.Options().ValidateAddressing(); err != nil {
 		return fmt.Errorf("%s: %w", EnvS3AddressingStyle, err)
 	}
 	return nil

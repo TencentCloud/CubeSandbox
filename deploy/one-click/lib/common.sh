@@ -500,30 +500,52 @@ validate_cubelet_s3lvol_startup_deps() {
   log "CubeS3lvol startup dependencies OK: ${cmds[*]} + $(ldd "${s3lvol_bin}" 2>/dev/null | awk '/=> \//{n++} END{print n+0}') shared libs resolved; S3 config at ${s3_cfg}"
 }
 
-# Called after fill_s3_from_local_minio so the effective endpoint is known.
-validate_bundled_minio_addressing() {
-  [[ "${DEPLOY_ROLE}" != compute && "${CUBE_SANDBOX_MINIO_ENABLED}" == 1 ]] || return 0
+check_virtual_endpoint() {
+  local endpoint="$1" setting="$2"
+  [[ -n "${endpoint}" ]] || return 0
+  if is_ip_endpoint "${endpoint}"; then
+    die "${setting}=virtual requires a DNS hostname (got IP endpoint '${endpoint}')"
+  fi
+}
 
-  local shared_style ops_style ops_backend ops_endpoint endpoint minio_authority
+# Virtual addressing requires DNS endpoints; bundled MinIO is path-only.
+validate_s3_addressing_endpoints() {
+  [[ "${DEPLOY_ROLE}" != compute ]] || return 0
+
+  local shared_style ops_style artifact_backend ops_backend
+  local endpoint minio_authority candidate
   shared_style="$(normalize_s3_addressing_style "${CUBE_S3_ADDRESSING_STYLE:-}")"
   ops_style="$(normalize_s3_addressing_style "${CUBE_OPS_S3_ADDRESSING_STYLE:-}")"
-  if [[ "${shared_style}" == virtual &&
-        "$(normalize_s3_addressing_style "${CUBE_ARTIFACT_STORE_BACKEND}")" != fs ]]; then
-    die "CUBE_S3_ADDRESSING_STYLE=virtual requires an external S3 endpoint; bundled MinIO uses path style"
+  artifact_backend="$(normalize_s3_addressing_style "${CUBE_ARTIFACT_STORE_BACKEND:-}")"
+  ops_backend="$(normalize_s3_addressing_style "${CUBE_OPS_STORE_BACKEND:-}")"
+
+  if [[ "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == 1 ]]; then
+    if [[ "${shared_style}" == virtual && "${artifact_backend:-s3}" != fs ]]; then
+      die "CUBE_S3_ADDRESSING_STYLE=virtual requires an external S3 endpoint; bundled MinIO uses path style"
+    fi
+    if [[ "${ops_style:-${shared_style}}" == virtual && "${ops_backend:-s3}" == s3 ]]; then
+      minio_authority="${CUBE_S3_ENDPOINT#*://}"
+      endpoint="${CUBE_OPS_S3_ENDPOINT:-${CUBE_S3_ENDPOINT:-}}"
+      for candidate in "${endpoint}" "${CUBE_OPS_S3_NODE_ENDPOINT:-${endpoint}}"; do
+        [[ -n "${candidate}" ]] || continue
+        candidate="$(normalize_s3_addressing_style "${candidate}")"
+        candidate="${candidate#*://}"
+        candidate="${candidate%%[/?#]*}"
+        if [[ "${candidate##*@}" == "${minio_authority,,}" ]]; then
+          die "CubeOps virtual addressing requires external S3 data and download endpoints; bundled MinIO uses path style"
+        fi
+      done
+    fi
   fi
 
-  ops_backend="$(normalize_s3_addressing_style "${CUBE_OPS_STORE_BACKEND:-}")"
-  [[ "${ops_style:-${shared_style}}" == virtual && "${ops_backend:-s3}" == s3 ]] || return 0
-  ops_endpoint="${CUBE_OPS_S3_ENDPOINT:-${CUBE_S3_ENDPOINT}}"
-  minio_authority="${CUBE_S3_ENDPOINT#*://}"
-  for endpoint in "${ops_endpoint}" "${CUBE_OPS_S3_NODE_ENDPOINT:-${ops_endpoint}}"; do
-    endpoint="$(normalize_s3_addressing_style "${endpoint}")"
-    endpoint="${endpoint#*://}"
-    endpoint="${endpoint%%[/?#]*}"
-    if [[ "${endpoint##*@}" == "${minio_authority,,}" ]]; then
-      die "CubeOps virtual addressing requires external S3 data and download endpoints; bundled MinIO uses path style"
-    fi
-  done
+  if [[ "${shared_style}" == virtual && "${artifact_backend:-s3}" != fs ]]; then
+    check_virtual_endpoint "${CUBE_S3_ENDPOINT:-}" "CUBE_S3_ADDRESSING_STYLE"
+  fi
+  if [[ "${ops_style:-${shared_style}}" == virtual && "${ops_backend:-s3}" == s3 ]]; then
+    endpoint="${CUBE_OPS_S3_ENDPOINT:-${CUBE_S3_ENDPOINT:-}}"
+    check_virtual_endpoint "${endpoint}" "CUBE_OPS_S3_ADDRESSING_STYLE"
+    check_virtual_endpoint "${CUBE_OPS_S3_NODE_ENDPOINT:-${endpoint}}" "CUBE_OPS_S3_ADDRESSING_STYLE"
+  fi
 }
 
 # Preserve .env expressions on install. On upgrade, only rewrite settings

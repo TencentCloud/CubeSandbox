@@ -171,14 +171,14 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
 `CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
 若 `CUBE_OPS_S3_ADDRESSING_STYLE` 去掉首尾空白后为空，CubeOps 会继承共享值。
-若服务使用内置 MinIO，安装器会在停服务前拒绝 `virtual`。使用 `virtual` 时应选择支持
-存储桶子域名的外部端点。
+`virtual` 需要支持存储桶子域名的外部 DNS 端点；安装器会在停服务前拒绝内置 MinIO 和 IP 端点。
 
 两个配置项均接受 `auto`、`path` 或 `virtual`，默认不设置。请直接填写模式，
 每行写一条 `KEY=VALUE`，可以加 `export`。安装器将已设置的键写入 `.one-click.env`。升级时，
 `.env` 优先于安装器进程环境，显式空值会清除旧配置，省略的键保留旧值。
+`CUBE_OPS_S3_ADDRESSING_STYLE` 为空时继承共享值。
 原有升级合并流程需要 `python3`。仓库仍使用独立的 `cube-ops` 存储桶，
-S3 Volume 插件和 S3lvol 使用各自的配置。
+新的寻址方式不作用于 S3 Volume 插件和 S3lvol；它们的连接信息仍来自 `CUBE_S3_*`。
 
 ### OpenTelemetry 链路追踪（可选）
 
