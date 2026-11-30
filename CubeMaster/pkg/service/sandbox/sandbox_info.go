@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
@@ -302,6 +303,12 @@ func decorateSandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq, rsp 
 	}
 	endpoint, err := ResolveExposedPortEndpoint(constants.GetHostIP(ctx), proxyMap, req.ContainerPort)
 	if errors.Is(err, ErrExposedPortUnavailable) {
+		// The route lost its dial fields (pause or eviction). Only a port the
+		// sandbox actually exposed gets the additive 200/available=false
+		// answer; an unexposed port must keep returning the 404 path.
+		if exposed, known := specExposesPort(loadSandboxSpec(ctx, req.SandboxID), req.ContainerPort); known && !exposed {
+			return fmt.Errorf("container port %d is not exposed by sandbox %s", req.ContainerPort, req.SandboxID)
+		}
 		for _, item := range rsp.Data {
 			item.RequestedContainerPort = req.ContainerPort
 			item.ExposedPortUnavailableReason = ExposedPortUnavailable
@@ -544,18 +551,31 @@ func markPausedExposedPort(ctx context.Context, req *types.GetCubeSandboxReq, rs
 	return nil
 }
 
-// specExposesPort reports whether spec declares port through the
-// com.exposed_ports annotation. known is false when the spec cannot tell.
+// specExposesPort reports whether the sandbox exposes port. It mirrors the
+// create-time getExposedPorts fallback: when the persisted spec has no
+// com.exposed_ports annotation (normal for deployments relying on
+// CubeletConf.ExposedPortList), ExposedPortList is consulted instead. known is
+// false only when neither source can tell, i.e. the spec could not be read.
 func specExposesPort(spec *types.CreateCubeSandboxReq, port int32) (exposed, known bool) {
 	if spec == nil {
 		return false, false
 	}
+	portStr := strconv.Itoa(int(port))
 	raw, ok := spec.Annotations[constants.AnnotationsExposedPort]
 	if !ok || strings.TrimSpace(raw) == "" {
-		return false, false
+		cfg := config.GetConfig()
+		if cfg == nil || cfg.CubeletConf.ExposedPortList == nil {
+			return false, false
+		}
+		for _, p := range cfg.CubeletConf.ExposedPortList {
+			if strings.TrimSpace(p) == portStr {
+				return true, true
+			}
+		}
+		return false, true
 	}
 	for _, p := range strings.Split(raw, ":") {
-		if strings.TrimSpace(p) == strconv.Itoa(int(port)) {
+		if strings.TrimSpace(p) == portStr {
 			return true, true
 		}
 	}

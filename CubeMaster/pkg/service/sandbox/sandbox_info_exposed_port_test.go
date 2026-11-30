@@ -12,6 +12,7 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -148,4 +149,59 @@ func TestMarkPausedExposedPort(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, item.ExposedPortUnavailableReason)
 	})
+}
+
+// A spec without com.exposed_ports is normal for deployments relying on
+// CubeletConf.ExposedPortList. specExposesPort must mirror the create-time
+// fallback so a port the sandbox really exposed is not reported as unexposed.
+func TestSpecExposesPortFallsBackToConfigList(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	cfg := &config.Config{CubeletConf: &config.CubeletConf{ExposedPortList: []string{"8080", "49983"}}}
+	patches.ApplyFunc(config.GetConfig, func() *config.Config { return cfg })
+
+	spec := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
+	exposed, known := specExposesPort(spec, 8080)
+	assert.True(t, exposed)
+	assert.True(t, known)
+	exposed, known = specExposesPort(spec, 9999)
+	assert.False(t, exposed)
+	assert.True(t, known)
+	// An explicit annotation still wins over the config list.
+	spec.Annotations[constants.AnnotationsExposedPort] = "49983"
+	exposed, known = specExposesPort(spec, 8080)
+	assert.False(t, exposed)
+	assert.True(t, known)
+	// Only an unreadable spec is truly unknown.
+	exposed, known = specExposesPort(nil, 8080)
+	assert.False(t, exposed)
+	assert.False(t, known)
+}
+
+// When the route lost its dial fields, an unexposed port must keep the 404
+// path instead of being reported as 200/available=false.
+func TestDecorateSandboxInfoUnexposedPortOnStrippedRoute(t *testing.T) {
+	const sandboxID = "sb-stripped-port"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(_ context.Context, _ string) (*basetypes.SandboxProxyMap, bool) {
+		// All dial fields gone: ResolveExposedPortEndpoint returns unavailable.
+		return &basetypes.SandboxProxyMap{SandboxID: sandboxID, HostIP: "10.0.0.1"}, true
+	})
+	patches.ApplyFunc(sandboxspec.Get, func(_ context.Context, _ string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{Annotations: map[string]string{
+			constants.AnnotationsExposedPort: "8080",
+		}}, nil
+	})
+
+	req := &types.GetCubeSandboxReq{SandboxID: sandboxID, ContainerPort: 9999}
+	rsp := &types.GetCubeSandboxRes{Data: []*types.SandboxData{{SandboxID: sandboxID}}}
+	err := decorateSandboxInfo(context.Background(), req, rsp)
+	require.Error(t, err, "unexposed port on a stripped route must not be 200/available=false")
+
+	// An exposed port still gets the additive 200/available=false answer.
+	req.ContainerPort = 8080
+	rsp = &types.GetCubeSandboxRes{Data: []*types.SandboxData{{SandboxID: sandboxID}}}
+	require.NoError(t, decorateSandboxInfo(context.Background(), req, rsp))
+	assert.Equal(t, ExposedPortUnavailable, rsp.Data[0].ExposedPortUnavailableReason)
 }
