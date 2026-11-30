@@ -27,9 +27,7 @@ import {
 } from 'lucide-react';
 import { cn, formatRelative } from '@/lib/utils';
 import { NodeLabelsSection } from '@/components/nodes/NodeLabelsSection';
-
-// Sandbox states the list can hold, in display order for the header breakdown.
-const SANDBOX_STATES = ['running', 'paused', 'pausing', 'unknown'] as const;
+import { SANDBOX_STATES } from '@/lib/sandboxStates';
 
 // ── Resource bar ──────────────────────────────────────────────────────────────
 
@@ -772,7 +770,7 @@ export default function NodeDetailPage() {
   // dropped so only the states this node actually holds are listed.
   const sandboxStateCounts = SANDBOX_STATES.map((state) => ({
     state,
-    count: nodeSandboxes.filter((sb) => (sb.state ?? 'running') === state).length,
+    count: nodeSandboxes.filter((sb) => sb.state === state).length,
   })).filter(({ count }) => count > 0);
 
   if (isLoading) {
@@ -1125,11 +1123,11 @@ export default function NodeDetailPage() {
         action={
           nodeSandboxes.length > 0 ? (
             <span className="text-sm text-muted-foreground">
-              <span className="text-num">{nodeSandboxes.length}</span> total
+              {t('section.total')} <span className="text-num">{nodeSandboxes.length}</span>
               {sandboxStateCounts.map(({ state, count }) => (
                 <span key={state}>
                   {' · '}
-                  <span className="text-num">{count}</span> {state}
+                  {t(`section.states.${state}`)} <span className="text-num">{count}</span>
                 </span>
               ))}
             </span>

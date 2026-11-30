@@ -8,7 +8,14 @@
     "localTemplates": "本地模板",
     "localTemplatesDesc": "已缓存到该节点的模板副本，点击可查看模板详情。",
     "sandboxes": "节点沙箱",
-    "sandboxesDesc": "当前调度到该节点的沙箱实例。"
+    "sandboxesDesc": "当前调度到该节点的沙箱实例。",
+    "total": "总数",
+    "states": {
+      "running": "运行中",
+      "paused": "已暂停",
+      "pausing": "暂停中",
+      "unknown": "未知"
+    }
   },
   "fields": {
     "cpu": "CPU",
