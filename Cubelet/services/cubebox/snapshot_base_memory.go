@@ -181,15 +181,11 @@ func resolveMemoryObjectFromSnapshotID(ctx context.Context, backend, snapshotID 
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve %s/%s: %v", ErrNoBaseMemoryForIncremental, memoryVol, memoryKind, err)
 	}
-	obj := &storage.CowSnapshotObject{
+	return &storage.CowSnapshotObject{
 		Name:    memoryVol,
 		Kind:    memoryKind,
 		DevPath: devPath,
-	}
-	if st, statErr := os.Stat(devPath); statErr == nil && st.Size() > 0 {
-		obj.SizeBytes = uint64(st.Size())
-	}
-	return obj, nil
+	}, nil
 }
 
 // preparePauseMemoryArtifact builds the dest the VMM writes an incremental
@@ -213,17 +209,51 @@ func canUseIncrementalMemoryBase(base *storage.CowSnapshotObject, memorySizeByte
 	if memorySizeBytes == 0 {
 		return true
 	}
-	baseSize := base.SizeBytes
-	if baseSize == 0 && base.DevPath != "" {
+	// Regular-file backends (XFS reflink) expose file size via os.Stat; block
+	// devices (e.g. /dev/mapper/...) report st.Size()==0 and fall through to
+	// CommitMemoryFromBaseFor, which checks the true size and returns
+	// storage.ErrMemorySnapshotTooSmall when undersized.
+	if base.SizeBytes == 0 && base.DevPath != "" {
 		if st, err := os.Stat(base.DevPath); err == nil && st.Size() > 0 {
-			baseSize = uint64(st.Size())
+			base.SizeBytes = uint64(st.Size())
 		}
 	}
-	return baseSize == 0 || baseSize == memorySizeBytes
+	return base.SizeBytes == 0 || base.SizeBytes >= memorySizeBytes
 }
 
 func snapshotBaseFallbackError(err error) bool {
 	return snapshotBaseDisappeared(err) || errors.Is(err, storage.ErrMemorySnapshotTooSmall)
+}
+
+func tryClonePauseCatalogBase(
+	ctx context.Context,
+	stepLog *log.CubeWrapperLogEntry,
+	backend, label, snapshotID, templateID string,
+	memorySizeBytes uint64,
+) (*storage.CowSnapshotObject, error) {
+	base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
+	if err != nil {
+		if errors.Is(err, ErrNoBaseMemoryForIncremental) {
+			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to full snapshot", label, snapshotID, err)
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !canUseIncrementalMemoryBase(base, memorySizeBytes) {
+		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
+		return nil, nil
+	}
+	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
+	if cloneErr != nil {
+		if errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
+			stepLog.Warnf("pause memory artifact: %s %s too small (%v); falling back to full snapshot", label, snapshotID, cloneErr)
+			return nil, nil
+		}
+		return nil, cloneErr
+	}
+	stepLog.Infof("pause memory artifact: cloned %s %s (%s/%s) -> %s, snapshot type=%s",
+		label, snapshotID, base.Name, base.Kind, memoryObject.Name, snapshotTypeIncremental)
+	return memoryObject, nil
 }
 
 func preparePauseMemoryArtifact(
@@ -260,7 +290,7 @@ func preparePauseMemoryArtifact(
 		case !importedMemoryWasLivePauseBase(restoreID, priorPauseID, ancestorID, sandboxRolledBackSinceCreate(cb)):
 			stepLog.Warnf("pause memory artifact: own volume %s is not the live restore base for %s; skipping it", live.Name, sandboxID)
 		case !canUseIncrementalMemoryBase(live, memorySizeBytes):
-			stepLog.Warnf("pause memory artifact: own volume %s size %d != %d; skipping incremental base", live.Name, live.SizeBytes, memorySizeBytes)
+			stepLog.Warnf("pause memory artifact: own volume %s size %d < %d; skipping incremental base", live.Name, live.SizeBytes, memorySizeBytes)
 		default:
 			memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
 			if cloneErr == nil {
@@ -273,47 +303,23 @@ func preparePauseMemoryArtifact(
 	}
 
 	if launchAncestorIsLastRestore(restoreID, ancestorID) {
-		base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, ancestorID)
-		if err == nil && canUseIncrementalMemoryBase(base, memorySizeBytes) {
-			memoryObject, cloneErr := storage.CommitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
-			if cloneErr == nil {
-				stepLog.Infof("pause memory artifact: cloned launch ancestor %s (%s/%s) -> %s, snapshot type=%s",
-					ancestorID, base.Name, base.Kind, memoryObject.Name, snapshotTypeIncremental)
-				return memoryObject, snapshotTypeIncremental, nil
-			}
-			if !errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
-				return nil, "", cloneErr
-			}
-			stepLog.Warnf("pause memory artifact: launch ancestor %s too small (%v); falling back to full snapshot", ancestorID, cloneErr)
-		} else if err == nil {
-			stepLog.Warnf("pause memory artifact: launch ancestor %s size %d != %d; falling back to full snapshot", ancestorID, base.SizeBytes, memorySizeBytes)
-		} else if !errors.Is(err, ErrNoBaseMemoryForIncremental) {
+		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes)
+		if err != nil {
 			return nil, "", err
-		} else {
-			stepLog.Warnf("pause memory artifact: launch ancestor unavailable (%v); falling back to full snapshot", err)
+		}
+		if memoryObject != nil {
+			return memoryObject, snapshotTypeIncremental, nil
 		}
 	} else {
 		stepLog.Warnf("pause memory artifact: launch ancestor %s is not last restore %s; skipping ancestor incremental",
 			ancestorID, restoreID)
 		if restoreID != "" {
-			base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, restoreID)
-			if err == nil && canUseIncrementalMemoryBase(base, memorySizeBytes) {
-				memoryObject, cloneErr := storage.CommitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
-				if cloneErr == nil {
-					stepLog.Infof("pause memory artifact: cloned last restore %s (%s/%s) -> %s, snapshot type=%s",
-						restoreID, base.Name, base.Kind, memoryObject.Name, snapshotTypeIncremental)
-					return memoryObject, snapshotTypeIncremental, nil
-				}
-				if !errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
-					return nil, "", cloneErr
-				}
-				stepLog.Warnf("pause memory artifact: last restore %s too small (%v); falling back to full snapshot", restoreID, cloneErr)
-			} else if err == nil {
-				stepLog.Warnf("pause memory artifact: last restore %s size %d != %d; falling back to full snapshot", restoreID, base.SizeBytes, memorySizeBytes)
-			} else if !errors.Is(err, ErrNoBaseMemoryForIncremental) {
+			memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes)
+			if err != nil {
 				return nil, "", err
-			} else {
-				stepLog.Warnf("pause memory artifact: last restore %s unavailable (%v); falling back to full snapshot", restoreID, err)
+			}
+			if memoryObject != nil {
+				return memoryObject, snapshotTypeIncremental, nil
 			}
 		}
 	}
@@ -388,7 +394,7 @@ func prepareCommitMemoryArtifact(
 	baseMemoryObject, baseErr := resolveBaseMemoryObjectFn(ctx, cb, backend)
 	if baseErr == nil {
 		if !canUseIncrementalMemoryBase(baseMemoryObject, memorySizeBytes) {
-			baseErr = fmt.Errorf("%w: base size %d != %d", ErrNoBaseMemoryForIncremental, baseMemoryObject.SizeBytes, memorySizeBytes)
+			baseErr = fmt.Errorf("%w: base size %d < %d", ErrNoBaseMemoryForIncremental, baseMemoryObject.SizeBytes, memorySizeBytes)
 		} else {
 			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, baseMemoryObject, templateID, memorySizeBytes)
 			if err == nil {
@@ -398,7 +404,7 @@ func prepareCommitMemoryArtifact(
 			if !snapshotBaseFallbackError(err) {
 				return nil, "", err
 			}
-			baseErr = fmt.Errorf("%w: base disappeared before clone: %v", ErrNoBaseMemoryForIncremental, err)
+			baseErr = fmt.Errorf("%w: base unusable before clone: %v", ErrNoBaseMemoryForIncremental, err)
 		}
 	}
 	if !errors.Is(baseErr, ErrNoBaseMemoryForIncremental) {
@@ -415,7 +421,7 @@ func prepareCommitMemoryArtifact(
 	restoreBase, restoreErr := resolveRestoreBaseMemoryObjectFn(ctx, cb, backend)
 	if restoreErr == nil {
 		if !canUseIncrementalMemoryBase(restoreBase, memorySizeBytes) {
-			restoreErr = fmt.Errorf("%w: restore base size %d != %d", ErrNoBaseMemoryForIncremental, restoreBase.SizeBytes, memorySizeBytes)
+			restoreErr = fmt.Errorf("%w: restore base size %d < %d", ErrNoBaseMemoryForIncremental, restoreBase.SizeBytes, memorySizeBytes)
 		} else {
 			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, restoreBase, templateID, memorySizeBytes)
 			if err == nil {
@@ -425,7 +431,7 @@ func prepareCommitMemoryArtifact(
 			if !snapshotBaseFallbackError(err) {
 				return nil, "", err
 			}
-			restoreErr = fmt.Errorf("%w: restore base disappeared before clone: %v", ErrNoBaseMemoryForIncremental, err)
+			restoreErr = fmt.Errorf("%w: restore base unusable before clone: %v", ErrNoBaseMemoryForIncremental, err)
 		}
 	}
 	if !errors.Is(restoreErr, ErrNoBaseMemoryForIncremental) {

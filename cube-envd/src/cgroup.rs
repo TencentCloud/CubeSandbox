@@ -204,6 +204,9 @@ fn prepare(root: &Path) -> Result<CgroupSet, CgroupError> {
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|value| value.checked_mul(1024))
         .ok_or_else(|| CgroupError("failed to calculate host memory".into()))?;
+    // Keep this reserve formula and the `ptys`/`user` child cgroup names in
+    // sync with agent/src/sandbox.rs::refresh_container_envd_memory_cgroups,
+    // which raises these limits after post-restore memory hotplug.
     let available = total
         .checked_sub((total / 8).min(128 * 1024 * 1024))
         .ok_or_else(|| CgroupError("failed to calculate cgroup memory limit".into()))?;

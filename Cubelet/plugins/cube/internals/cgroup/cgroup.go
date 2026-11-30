@@ -89,7 +89,7 @@ func validateVMResizeArch(res CubeVMMResource, goarch string) error {
 	if !hasMaxLimits && !hasResize {
 		return nil
 	}
-	return fmt.Errorf("dynamic VM CPU/memory hotplug resize is only supported on amd64 hosts (current arch: %s)", goarch)
+	return fmt.Errorf("dynamic VM CPU/memory hotplug resize is only supported on x86_64/amd64 hosts (current arch: %s)", goarch)
 }
 
 type VmSnapshotSpec struct {

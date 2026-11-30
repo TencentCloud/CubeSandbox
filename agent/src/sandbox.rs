@@ -255,27 +255,31 @@ impl Sandbox {
 
     #[instrument]
     pub fn online_cpu_memory(&self, req: &OnlineCPUMemRequest) -> Result<()> {
-        if req.nb_cpus > 0 {
+        if req.nb_cpus > 0 || req.target_cpus > 0 {
             // online cpus
-            online_cpus(&self.logger, req.nb_cpus as i32)?;
+            online_cpus(&self.logger, req.nb_cpus as i32, req.target_cpus)?;
         }
 
         if !req.cpu_only {
             // online memory
-            online_memory(&self.logger)?;
-            for ctr in self.containers.values() {
-                refresh_container_envd_memory_cgroups(&self.logger, ctr);
+            let target_memory_bytes = req.target_memory_mb.saturating_mul(1024 * 1024);
+            online_memory(&self.logger, target_memory_bytes)?;
+            if let Some(new_limit) = read_memtotal_bytes().and_then(envd_cgroup_memory_limit_bytes)
+            {
+                for ctr in self.containers.values() {
+                    refresh_container_envd_memory_cgroups(&self.logger, ctr, new_limit);
+                }
             }
         }
 
-        if req.nb_cpus == 0 {
+        if req.nb_cpus == 0 && req.target_cpus == 0 {
             return Ok(());
         }
 
         let guest_cpuset = rustjail_cgroups::fs::get_guest_cpuset()?;
 
         for (_, ctr) in self.containers.iter() {
-            let container_cpust = ctr
+            let container_cpuset = ctr
                 .config
                 .spec
                 .as_ref()
@@ -287,7 +291,7 @@ impl Sandbox {
 
             if let Some(cg) = ctr.cgroup_manager.as_ref() {
                 info!(self.logger, "updating {}", ctr.id.as_str());
-                cg.update_cpuset_path(guest_cpuset.as_str(), container_cpust)?;
+                cg.update_cpuset_path(guest_cpuset.as_str(), container_cpuset)?;
             }
         }
 
@@ -372,39 +376,275 @@ fn online_resources(logger: &Logger, path: &str, pattern: &str, num: i32) -> Res
 const ONLINE_CPUMEM_WATI_MILLIS: u64 = 50;
 const ONLINE_CPUMEM_MAX_RETRIES: u32 = 100;
 
-#[instrument]
-fn online_cpus(logger: &Logger, num: i32) -> Result<i32> {
-    let mut onlined_count: i32 = 0;
+// Fallback quiet-pass thresholds when target_memory_bytes is unavailable
+// (legacy shim or unreadable sysfs block_size_bytes):
+// - After observing at least one block onlined or MemTotal growth, two
+//   consecutive quiet passes confirm ACPI DIMM delivery has settled.
+// - Before observing any change, wait 10 quiet passes (~500 ms) so delayed
+//   ACPI memory-add workqueues do not cause an early exit while still
+//   bounding latency when the kernel auto-onlined blocks before the RPC.
+const MEMORY_SETTLE_QUIET_PASSES_AFTER_CHANGE: u32 = 2;
+const MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE: u32 = 10;
 
-    for i in 0..ONLINE_CPUMEM_MAX_RETRIES {
-        let r = online_resources(
-            logger,
-            SYSFS_CPU_ONLINE_PATH,
-            r"cpu[0-9]+",
-            num - onlined_count,
-        );
-
-        onlined_count += r?;
-        if onlined_count == num {
-            info!(logger, "online {} CPU(s) after {} retries", num, i);
-            return Ok(num);
+fn parse_cpu_list_count(cpu_list: &str) -> Option<u32> {
+    let trimmed = cpu_list.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0u32;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
         }
-        thread::sleep(time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS));
+        if let Some((start, end)) = part.split_once('-') {
+            let start = start.trim().parse::<u32>().ok()?;
+            let end = end.trim().parse::<u32>().ok()?;
+            if end < start {
+                return None;
+            }
+            let span = end.checked_sub(start)?.checked_add(1)?;
+            total = total.checked_add(span)?;
+        } else {
+            let _ = part.parse::<u32>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    Some(total)
+}
+
+fn read_online_cpu_count_from(sysfs_cpu_dir: &str) -> Option<u32> {
+    let raw = fs::read_to_string(format!("{}/online", sysfs_cpu_dir)).ok()?;
+    parse_cpu_list_count(&raw)
+}
+
+fn read_online_cpu_count() -> Option<u32> {
+    read_online_cpu_count_from(SYSFS_CPU_ONLINE_PATH)
+}
+
+fn online_cpus_settle<FOnline, FCount, FSleep>(
+    nb_cpus: i32,
+    target_cpus: u32,
+    mut online_once: FOnline,
+    mut count_online: FCount,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<u32>
+where
+    FOnline: FnMut(i32) -> Result<i32>,
+    FCount: FnMut() -> Option<u32>,
+    FSleep: FnMut(),
+{
+    if target_cpus > 0 {
+        for i in 0..max_retries {
+            let current = count_online();
+            if let Some(cur) = current {
+                if cur >= target_cpus {
+                    return Ok(cur);
+                }
+            }
+            let missing = match current {
+                Some(cur) => target_cpus.saturating_sub(cur).max(1) as i32,
+                None => nb_cpus.max(1),
+            };
+            let _ = online_once(missing)?;
+            if let Some(cur) = count_online() {
+                if cur >= target_cpus {
+                    return Ok(cur);
+                }
+            }
+            if i + 1 < max_retries {
+                sleep_once();
+            }
+        }
+        return Err(anyhow!(
+            "failed to online CPUs to target {} after {} retries (online: {:?})",
+            target_cpus,
+            max_retries,
+            count_online()
+        ));
+    }
+
+    if nb_cpus <= 0 {
+        return Ok(0);
+    }
+
+    let mut onlined_count: i32 = 0;
+    for i in 0..max_retries {
+        onlined_count += online_once(nb_cpus - onlined_count)?;
+        if onlined_count >= nb_cpus {
+            return Ok(onlined_count as u32);
+        }
+        if i + 1 < max_retries {
+            sleep_once();
+        }
     }
 
     Err(anyhow!(
         "failed to online {} CPU(s) after {} retries",
-        num,
-        ONLINE_CPUMEM_MAX_RETRIES
+        nb_cpus,
+        max_retries
     ))
 }
 
 #[instrument]
-fn online_memory(logger: &Logger) -> Result<()> {
-    online_resources(logger, SYSFS_MEMORY_ONLINE_PATH, r"memory[0-9]+", -1)?;
+fn online_cpus(logger: &Logger, num: i32, target_cpus: u32) -> Result<u32> {
+    let result = online_cpus_settle(
+        num,
+        target_cpus,
+        |missing| online_resources(logger, SYSFS_CPU_ONLINE_PATH, r"cpu[0-9]+", missing),
+        read_online_cpu_count,
+        || thread::sleep(time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS)),
+        ONLINE_CPUMEM_MAX_RETRIES,
+    )?;
+    info!(
+        logger,
+        "online CPUs completed (requested delta={}, target={}, online={})",
+        num,
+        target_cpus,
+        result
+    );
+    Ok(result)
+}
+
+fn read_online_memory_bytes_from(sysfs_mem_dir: &str) -> Option<u64> {
+    let block_size_raw = fs::read_to_string(format!("{}/block_size_bytes", sysfs_mem_dir)).ok()?;
+    let block_size_str = block_size_raw.trim();
+    let block_size_hex = block_size_str
+        .strip_prefix("0x")
+        .or_else(|| block_size_str.strip_prefix("0X"))
+        .unwrap_or(block_size_str);
+    let block_size = u64::from_str_radix(block_size_hex, 16).ok()?;
+    if block_size == 0 {
+        return None;
+    }
+
+    let mut online_blocks = 0u64;
+    for entry in fs::read_dir(sysfs_mem_dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix("memory") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let online_path = entry.path().join(SYSFS_ONLINE_FILE);
+        if let Ok(state) = fs::read_to_string(online_path) {
+            if state.trim() == "1" {
+                online_blocks += 1;
+            }
+        }
+    }
+    online_blocks.checked_mul(block_size)
+}
+
+fn read_online_memory_bytes() -> Option<u64> {
+    read_online_memory_bytes_from(SYSFS_MEMORY_ONLINE_PATH)
+}
+
+fn read_memtotal_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_memtotal_bytes)
+}
+
+fn online_memory_settle<FOnline, FOnlineBytes, FMem, FSleep>(
+    target_memory_bytes: u64,
+    mut online_once: FOnline,
+    mut read_online_bytes: FOnlineBytes,
+    mut read_memtotal: FMem,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<bool>
+where
+    FOnline: FnMut() -> Result<i32>,
+    FOnlineBytes: FnMut() -> Option<u64>,
+    FMem: FnMut() -> Option<u64>,
+    FSleep: FnMut(),
+{
+    let mut prev_total = read_memtotal();
+    let mut ever_observed_change = false;
+    let mut stable_passes = 0u32;
+    for i in 0..max_retries {
+        if target_memory_bytes > 0 {
+            if let Some(online_bytes) = read_online_bytes() {
+                if online_bytes >= target_memory_bytes {
+                    return Ok(true);
+                }
+            }
+        }
+
+        let onlined = online_once()?;
+
+        if target_memory_bytes > 0 {
+            if let Some(online_bytes) = read_online_bytes() {
+                if online_bytes >= target_memory_bytes {
+                    return Ok(true);
+                }
+                if i + 1 < max_retries {
+                    sleep_once();
+                }
+                continue;
+            }
+        }
+
+        let cur_total = read_memtotal();
+        let grew = match (prev_total, cur_total) {
+            (Some(prev), Some(cur)) => cur > prev,
+            _ => false,
+        };
+        prev_total = cur_total;
+        if onlined > 0 || grew {
+            ever_observed_change = true;
+            stable_passes = 0;
+        } else {
+            stable_passes += 1;
+            let required_quiet = if ever_observed_change {
+                MEMORY_SETTLE_QUIET_PASSES_AFTER_CHANGE
+            } else {
+                MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE
+            };
+            if stable_passes >= required_quiet {
+                return Ok(true);
+            }
+        }
+        if i + 1 < max_retries {
+            sleep_once();
+        }
+    }
+    Ok(false)
+}
+
+#[instrument]
+fn online_memory(logger: &Logger, target_memory_bytes: u64) -> Result<()> {
+    let settled = online_memory_settle(
+        target_memory_bytes,
+        || online_resources(logger, SYSFS_MEMORY_ONLINE_PATH, r"memory[0-9]+", i32::MAX),
+        read_online_memory_bytes,
+        read_memtotal_bytes,
+        || thread::sleep(time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS)),
+        ONLINE_CPUMEM_MAX_RETRIES,
+    )?;
+    if !settled {
+        warn!(
+            logger,
+            "online_memory did not settle after {} retries (target_bytes={}, online_bytes={:?})",
+            ONLINE_CPUMEM_MAX_RETRIES,
+            target_memory_bytes,
+            read_online_memory_bytes()
+        );
+    }
     Ok(())
 }
 
+// Must stay aligned with cube-envd/src/cgroup.rs::prepare(), which initializes
+// the `user` and `ptys` child cgroups with `total - min(total / 8, 128 MiB)`
+// once at boot (before post-restore memory hotplug).
 const ENVD_MEMORY_RESERVE_CAP_BYTES: u64 = 128 * 1024 * 1024;
 const ENVD_MEMORY_CHILD_CGROUPS: &[&str] = &["user", "ptys"];
 const ENVD_MEMORY_LIMIT_FILES: &[&str] = &["memory.max", "memory.high"];
@@ -466,28 +706,13 @@ fn raise_envd_cgroup_memory_limits_in_dir(
     }
 }
 
-pub(crate) fn refresh_container_envd_memory_cgroups(logger: &Logger, ctr: &LinuxContainer) {
+fn refresh_container_envd_memory_cgroups(logger: &Logger, ctr: &LinuxContainer, new_limit: u64) {
     let cg = match ctr.cgroup_manager.as_ref() {
         Some(cg) => cg,
         None => return,
     };
     let cg_path = match cg.get_cg_path("memory") {
         Some(path) => path,
-        None => return,
-    };
-    let meminfo = match fs::read_to_string("/proc/meminfo") {
-        Ok(content) => content,
-        Err(err) => {
-            warn!(logger, "failed to read /proc/meminfo after resize: {}", err);
-            return;
-        }
-    };
-    let total_bytes = match parse_memtotal_bytes(&meminfo) {
-        Some(total) => total,
-        None => return,
-    };
-    let new_limit = match envd_cgroup_memory_limit_bytes(total_bytes) {
-        Some(limit) => limit,
         None => return,
     };
     raise_envd_cgroup_memory_limits_in_dir(logger, std::path::Path::new(&cg_path), new_limit);
@@ -1174,5 +1399,228 @@ mod tests {
             fs::read_to_string(ptys_dir.join("memory.high")).unwrap(),
             "3000000000\n"
         );
+    }
+
+    #[test]
+    fn test_parse_cpu_list_count() {
+        assert_eq!(parse_cpu_list_count("0\n"), Some(1));
+        assert_eq!(parse_cpu_list_count("0-3\n"), Some(4));
+        assert_eq!(parse_cpu_list_count("0-1,3,5-6"), Some(5));
+        assert_eq!(parse_cpu_list_count("0,2,4"), Some(3));
+        assert_eq!(parse_cpu_list_count(""), None);
+        assert_eq!(parse_cpu_list_count("   "), None);
+        assert_eq!(parse_cpu_list_count("3-1"), None);
+        assert_eq!(parse_cpu_list_count("0,,2"), None);
+        assert_eq!(parse_cpu_list_count("abc"), None);
+    }
+
+    #[test]
+    fn test_read_online_memory_bytes_from() {
+        let dir = tempdir().unwrap();
+        let block_size = 128 * 1024 * 1024u64; // 0x8000000
+        fs::write(dir.path().join("block_size_bytes"), "8000000\n").unwrap();
+        for idx in 0..8 {
+            let block = dir.path().join(format!("memory{}", idx));
+            fs::create_dir(&block).unwrap();
+            fs::write(block.join("online"), "1\n").unwrap();
+        }
+        // Offline block should not be counted.
+        let offline = dir.path().join("memory8");
+        fs::create_dir(&offline).unwrap();
+        fs::write(offline.join("online"), "0\n").unwrap();
+        // Non-numeric memory* entries should be ignored.
+        let ignored = dir.path().join("memory_probe");
+        fs::create_dir(&ignored).unwrap();
+        fs::write(ignored.join("online"), "1\n").unwrap();
+
+        assert_eq!(
+            read_online_memory_bytes_from(dir.path().to_str().unwrap()),
+            Some(8 * block_size)
+        );
+    }
+
+    #[test]
+    fn test_online_cpus_settle_handles_guest_auto_online_and_delayed_acpi() {
+        // Case 1: guest/udev already auto-onlined all added vCPUs before RPC arrived.
+        let mut writes = 0u32;
+        let mut sleeps = 0u32;
+        let res = online_cpus_settle(
+            2,
+            4,
+            |_| {
+                writes += 1;
+                Ok(0)
+            },
+            || Some(4),
+            || sleeps += 1,
+            10,
+        )
+        .unwrap();
+        assert_eq!(res, 4);
+        assert_eq!(writes, 0);
+        assert_eq!(sleeps, 0);
+
+        // Case 2: guest auto-onlined 1 of 2 added vCPUs (online=3), agent onlines the 4th.
+        let online = std::cell::Cell::new(3u32);
+        let mut requested_missing = Vec::new();
+        let mut sleeps2 = 0u32;
+        let res2 = online_cpus_settle(
+            2,
+            4,
+            |missing| {
+                requested_missing.push(missing);
+                online.set(4);
+                Ok(1)
+            },
+            || Some(online.get()),
+            || sleeps2 += 1,
+            10,
+        )
+        .unwrap();
+        assert_eq!(res2, 4);
+        assert_eq!(requested_missing, vec![1]);
+        assert_eq!(sleeps2, 0);
+
+        // Case 3: ACPI hotplug arrives after 3 retries.
+        let pass = std::cell::Cell::new(0u32);
+        let online3 = std::cell::Cell::new(2u32);
+        let mut sleeps3 = 0u32;
+        let res3 = online_cpus_settle(
+            2,
+            4,
+            |_| {
+                let p = pass.get();
+                pass.set(p + 1);
+                if p == 2 {
+                    online3.set(4);
+                    Ok(2)
+                } else {
+                    Ok(0)
+                }
+            },
+            || Some(online3.get()),
+            || sleeps3 += 1,
+            10,
+        )
+        .unwrap();
+        assert_eq!(res3, 4);
+        assert_eq!(sleeps3, 2);
+
+        // Case 4: timeout when target vCPU count is never reached.
+        let mut sleeps4 = 0u32;
+        assert!(online_cpus_settle(2, 4, |_| Ok(0), || Some(2), || sleeps4 += 1, 3).is_err());
+        assert_eq!(sleeps4, 2);
+
+        // Case 5: legacy shim fallback (target_cpus == 0) counts incremental writes.
+        let mut sleeps5 = 0u32;
+        let res5 = online_cpus_settle(2, 0, |_| Ok(1), || None, || sleeps5 += 1, 5).unwrap();
+        assert_eq!(res5, 2);
+        assert_eq!(sleeps5, 1);
+    }
+
+    #[test]
+    fn test_online_memory_settle_target_driven_and_legacy_fallback() {
+        let gib = 1024 * 1024 * 1024u64;
+
+        // Case 1 (target-driven): kernel already auto-onlined all DIMMs before RPC -> 0 sleeps.
+        let mut writes = 0u32;
+        let mut sleeps = 0u32;
+        assert!(online_memory_settle(
+            2 * gib,
+            || {
+                writes += 1;
+                Ok(0)
+            },
+            || Some(2 * gib),
+            || Some(2 * gib),
+            || sleeps += 1,
+            10,
+        )
+        .unwrap());
+        assert_eq!(writes, 0);
+        assert_eq!(sleeps, 0);
+
+        // Case 2 (target-driven): ACPI DIMM delayed 5 passes (> 50ms) -> must NOT exit early.
+        let step = std::cell::Cell::new(0usize);
+        let online_bytes = std::cell::Cell::new(gib);
+        let mut sleeps2 = 0u32;
+        assert!(online_memory_settle(
+            2 * gib,
+            || {
+                let p = step.get();
+                step.set(p + 1);
+                if p == 4 {
+                    online_bytes.set(gib + 512 * 1024 * 1024);
+                    Ok(4)
+                } else if p == 6 {
+                    online_bytes.set(2 * gib);
+                    Ok(4)
+                } else {
+                    Ok(0)
+                }
+            },
+            || Some(online_bytes.get()),
+            || Some(online_bytes.get()),
+            || sleeps2 += 1,
+            20,
+        )
+        .unwrap());
+        assert_eq!(step.get(), 7);
+        assert_eq!(sleeps2, 6);
+
+        // Case 3 (target-driven): target never reached exhausts retries -> Ok(false).
+        let mut sleeps3 = 0u32;
+        assert!(!online_memory_settle(
+            2 * gib,
+            || Ok(0),
+            || Some(gib),
+            || Some(gib),
+            || sleeps3 += 1,
+            4,
+        )
+        .unwrap());
+        assert_eq!(sleeps3, 3);
+
+        // Case 4 (legacy fallback, target == 0): delayed ACPI at pass 4 is still caught,
+        // then settles after 2 quiet passes post-change.
+        let step4 = std::cell::Cell::new(0usize);
+        let onlined_seq = [0, 0, 0, 0, 2, 0, 0, 0];
+        let mem_seq = [
+            gib,
+            gib,
+            gib,
+            gib,
+            gib,
+            gib + 256,
+            2 * gib,
+            2 * gib,
+            2 * gib,
+        ];
+        let mut sleeps4 = 0u32;
+        assert!(online_memory_settle(
+            0,
+            || {
+                let idx = step4.get();
+                let v = onlined_seq[idx.min(onlined_seq.len() - 1)];
+                step4.set(idx + 1);
+                Ok(v)
+            },
+            || None,
+            || Some(mem_seq[step4.get().min(mem_seq.len() - 1)]),
+            || sleeps4 += 1,
+            20,
+        )
+        .unwrap());
+        assert_eq!(step4.get(), 8);
+        assert_eq!(sleeps4, 7);
+
+        // Case 5 (legacy fallback, target == 0): no change ever observed waits
+        // MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE passes rather than exiting after 1 sleep.
+        let mut sleeps5 = 0u32;
+        assert!(
+            online_memory_settle(0, || Ok(0), || None, || Some(2 * gib), || sleeps5 += 1, 20,)
+                .unwrap()
+        );
+        assert_eq!(sleeps5, MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE - 1);
     }
 }

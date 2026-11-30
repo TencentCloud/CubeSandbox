@@ -102,3 +102,34 @@ func TestApplyTemplateMaxResourceAnnotations(t *testing.T) {
 		t.Fatalf("got max_memory_mb=%q, want 4096", annotations[constants.CubeAnnotationVMMaxMemoryMB])
 	}
 }
+
+func TestApplyTemplateMaxResourceAnnotations_FractionalBootCPUWithMax1000m(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{
+		MaxCPU: "1000m",
+		ContainerOverrides: &types.ContainerOverrides{
+			Resources: &types.Resource{Cpu: "500m", Mem: "1024Mi"},
+		},
+	}
+	annotations := map[string]string{}
+	if err := applyTemplateMaxResourceAnnotations(req, annotations); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if annotations[constants.CubeAnnotationVMMaxCPU] != "1" {
+		t.Fatalf("expected max_cpu=1 persisted for 500m->1000m template, got %v", annotations)
+	}
+
+	// Whole-vCPU template with max_cpu equal to boot cpu remains a no-op.
+	sameReq := &types.CreateTemplateFromImageReq{
+		MaxCPU: "2000m",
+		ContainerOverrides: &types.ContainerOverrides{
+			Resources: &types.Resource{Cpu: "2000m", Mem: "1024Mi"},
+		},
+	}
+	sameAnn := map[string]string{}
+	if err := applyTemplateMaxResourceAnnotations(sameReq, sameAnn); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := sameAnn[constants.CubeAnnotationVMMaxCPU]; ok {
+		t.Fatalf("expected equal whole-vCPU max_cpu to be omitted, got %v", sameAnn)
+	}
+}

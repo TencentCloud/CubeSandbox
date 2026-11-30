@@ -164,7 +164,11 @@ impl VmConfig {
     pub fn to_vm_config(&self) -> VC {
         let mut vc = VC::default();
 
-        let max_vcpus = self.max_vcpus.max(self.vcpus);
+        let max_vcpus = if self.max_vcpus > 0 {
+            self.max_vcpus
+        } else {
+            self.vcpus
+        };
         vc.cpus.max_vcpus = max_vcpus as u8;
         vc.cpus.boot_vcpus = self.vcpus as u8;
         let topology = CpuTopology {

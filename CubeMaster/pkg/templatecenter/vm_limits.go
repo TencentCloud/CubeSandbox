@@ -6,7 +6,6 @@ package templatecenter
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -42,17 +41,19 @@ func ParseWholeVCPU(raw string) (int, error) {
 	return vcpus, nil
 }
 
-// ParseBootVCPU parses a template's boot CPU quantity, rounding up fractional
-// millicores the same way Cubelet maps CPU quantities to VM vCPUs.
-func ParseBootVCPU(raw string) (int, error) {
+// ParseBootCPUMilli parses a template's boot CPU quantity, returning both the
+// VM vCPU count (rounding fractional millicores up the same way Cubelet maps
+// CPU quantities to VM vCPUs) and the exact millicore value.
+func ParseBootCPUMilli(raw string) (bootVCPU int, milli int64, err error) {
 	q, err := resource.ParseQuantity(strings.TrimSpace(raw))
 	if err != nil {
-		return 0, fmt.Errorf("invalid cpu quantity %q: %w", raw, err)
+		return 0, 0, fmt.Errorf("invalid cpu quantity %q: %w", raw, err)
 	}
-	if q.MilliValue() <= 0 {
-		return 0, fmt.Errorf("cpu %q must be positive", raw)
+	milli = q.MilliValue()
+	if milli <= 0 {
+		return 0, 0, fmt.Errorf("cpu %q must be positive", raw)
 	}
-	return int(math.Ceil(float64(q.MilliValue()) / 1000.0)), nil
+	return int((milli + 999) / 1000), milli, nil
 }
 
 // ParseMemoryMiB parses a Kubernetes memory quantity into a positive whole MiB count.
@@ -93,9 +94,6 @@ func ValidateMemoryDelta(field string, bootMemMiB, targetMemMiB int) error {
 }
 
 func resolveTemplateMaxResources(req *types.CreateTemplateFromImageReq) (maxCPU, maxMemMiB int, err error) {
-	if req == nil {
-		return 0, 0, nil
-	}
 	rawMaxCPU := strings.TrimSpace(req.MaxCPU)
 	rawMaxMem := strings.TrimSpace(req.MaxMemory)
 	if rawMaxCPU == "" && rawMaxMem == "" {
@@ -104,7 +102,7 @@ func resolveTemplateMaxResources(req *types.CreateTemplateFromImageReq) (maxCPU,
 
 	res := templateResources(req)
 	if rawMaxCPU != "" {
-		bootCPU, err := ParseBootVCPU(res.CPU)
+		bootCPU, bootCPUMilli, err := ParseBootCPUMilli(res.CPU)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -115,7 +113,7 @@ func resolveTemplateMaxResources(req *types.CreateTemplateFromImageReq) (maxCPU,
 		if err := ValidateMaxCPU(bootCPU, parsed); err != nil {
 			return 0, 0, err
 		}
-		if parsed > bootCPU {
+		if int64(parsed)*1000 > bootCPUMilli {
 			maxCPU = parsed
 		}
 	}

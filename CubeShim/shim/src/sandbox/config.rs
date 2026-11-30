@@ -316,13 +316,19 @@ impl VmResource {
     }
 
     pub fn effective_max_cpu(&self) -> u32 {
-        self.max_cpu.max(self.effective_snap_cpu()).max(self.cpu)
+        if self.max_cpu > 0 {
+            self.max_cpu
+        } else {
+            self.cpu.max(self.effective_snap_cpu())
+        }
     }
 
     pub fn effective_max_memory(&self) -> u64 {
-        self.max_memory
-            .max(self.effective_snap_memory())
-            .max(self.memory)
+        if self.max_memory > 0 {
+            self.max_memory
+        } else {
+            self.memory.max(self.effective_snap_memory())
+        }
     }
 
     pub fn needs_resize(&self) -> bool {
@@ -342,7 +348,7 @@ impl VmResource {
             return Ok(());
         }
         Err(format!(
-            "dynamic VM CPU/memory hotplug resize is only supported on x86_64 (current arch: {})",
+            "dynamic VM CPU/memory hotplug resize is only supported on x86_64/amd64 hosts (current arch: {})",
             arch
         )
         .into())
@@ -642,6 +648,17 @@ mod tests {
         assert_eq!(resized.effective_max_memory(), 4096);
         assert!(resized.needs_resize());
         assert!(resized.has_hotplug_limits());
+
+        // Explicit max_cpu/max_memory values are preserved verbatim (not silently raised).
+        let explicit = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            max_cpu: 2,
+            max_memory: 1024,
+            ..Default::default()
+        };
+        assert_eq!(explicit.effective_max_cpu(), 2);
+        assert_eq!(explicit.effective_max_memory(), 1024);
     }
 
     #[test]

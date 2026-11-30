@@ -39,6 +39,7 @@ from cubesandbox._exceptions import (
 from cases.templates.test_alias import DEFAULT_IMAGE
 from framework.build_throttle import template_build_slot
 from framework.parallel import scale_timeout_for_xdist
+from framework.restart_policy import CRASH_COMMAND, restart_status
 
 pytestmark = [
     pytest.mark.e2e,
@@ -129,7 +130,9 @@ def _sdk_config(sdk_e2e_config, *, template_id: str | None = None) -> Config:
 
 def _is_unsupported_arch_error(message: str) -> bool:
     lower = message.lower()
-    return "x86_64" in lower and ("unsupported" in lower or "only supported" in lower)
+    return ("x86_64" in lower or "amd64" in lower) and (
+        "unsupported" in lower or "only supported" in lower
+    )
 
 
 def _wait_template_ready(template_id: str, cfg: Config, timeout: float | None = None):
@@ -219,6 +222,85 @@ def _guest_vcpus_and_mem_mb(sb: Sandbox, *, timeout: int = 30) -> tuple[int, int
     assert match is not None, f"MemTotal missing from /proc/meminfo output: {out!r}"
     mem_mb = int(match.group(1)) // 1024
     return vcpus, mem_mb
+
+
+def _assert_guest_cgroup_limits(
+    sb: Sandbox,
+    *,
+    expected_cpu_mcores: int,
+    expected_mem_mb: int,
+    timeout: int = 30,
+) -> None:
+    """Verify container and envd child cgroups already reflect the resized spec."""
+    out = _run_ok(
+        sb,
+        "printf 'cpu.max=%s\\n' \"$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo missing)\"; "
+        "printf 'memory.max=%s\\n' \"$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo missing)\"; "
+        "printf 'user.memory.max=%s\\n' \"$(cat /sys/fs/cgroup/user/memory.max 2>/dev/null || echo missing)\"",
+        timeout=timeout,
+    )
+    kv = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+
+    cpu_max = kv.get("cpu.max", "").strip()
+    if cpu_max not in ("", "missing") and not cpu_max.startswith("max "):
+        quota_str, period_str = cpu_max.split()[:2]
+        quota, period = int(quota_str), int(period_str)
+        expected_quota = (expected_cpu_mcores * period) // 1000
+        assert quota == expected_quota, (
+            f"container cgroup cpu.max={cpu_max!r}, expected quota {expected_quota}"
+        )
+
+    mem_max = kv.get("memory.max", "").strip()
+    if mem_max not in ("", "missing", "max"):
+        expected_bytes = expected_mem_mb * 1024 * 1024
+        assert int(mem_max) == expected_bytes, (
+            f"container cgroup memory.max={mem_max!r}, expected {expected_bytes}"
+        )
+
+    user_mem_max = kv.get("user.memory.max", "").strip()
+    if user_mem_max not in ("", "missing", "max"):
+        min_user_bytes = (expected_mem_mb - 320) * 1024 * 1024
+        assert int(user_mem_max) >= min_user_bytes, (
+            f"envd user cgroup memory.max={user_mem_max!r} stayed below {min_user_bytes}"
+        )
+
+
+def _trigger_crash_and_wait_restart(
+    sb: Sandbox,
+    *,
+    timeout: float,
+    command_timeout: int,
+) -> None:
+    """Crash the guest via sysrq and wait until Restart completes and envd answers."""
+    try:
+        sb.commands.run(CRASH_COMMAND, timeout=min(command_timeout, 15))
+    except Exception:
+        # Channel drop while the guest crashes is expected.
+        pass
+
+    deadline = time.monotonic() + timeout
+    last_status = None
+    while time.monotonic() < deadline:
+        try:
+            last_status = restart_status(sb.get_info())
+        except Exception:
+            last_status = None
+        if (
+            last_status
+            and int(last_status.get("restartCount") or 0) >= 1
+            and str(last_status.get("restartState") or "").lower() == "running"
+        ):
+            try:
+                res = sb.commands.run("echo restarted", timeout=min(command_timeout, 15))
+                if res.exit_code == 0 and res.stdout.strip() == "restarted":
+                    return
+            except Exception:
+                pass
+        time.sleep(2)
+    pytest.fail(
+        f"sandbox {sb.sandbox_id} did not finish restart within {timeout}s; "
+        f"last_restart_status={last_status!r}"
+    )
 
 
 def _start_memory_daemon(sb: Sandbox, *, alloc_mb: int, token: str, timeout: int = 60) -> int:
@@ -428,6 +510,14 @@ def test_baseline_and_resized_sandbox_resources(
             memory_mb=RESIZE_MEMORY_MB,
             config=cfg,
         )
+        # Immediately verify synchronous cgroup update before any follow-up calls
+        # so a regressed async race or stale envd child limit fails deterministically.
+        _assert_guest_cgroup_limits(
+            resized,
+            expected_cpu_mcores=RESIZE_CPU_MCORES,
+            expected_mem_mb=RESIZE_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
         resized_info = resized.get_info()
         assert resized_info.cpu_count == RESIZE_CPU_MCORES // 1000
         assert resized_info.memory_mb == RESIZE_MEMORY_MB
@@ -446,6 +536,204 @@ def test_baseline_and_resized_sandbox_resources(
         for sb in (resized, baseline):
             if sb is not None:
                 _safe_kill_sandbox(sb)
+
+
+def test_single_dimension_cpu_only_and_memory_only_resize(
+    sdk_backend,
+    sdk_e2e_config,
+    resize_template_id,
+):
+    """Memory-only (nb_cpus=0) and CPU-only (cpu_only=true) resizes each apply cleanly."""
+    _require_cubesandbox(sdk_backend)
+    cfg = _sdk_config(sdk_e2e_config, template_id=resize_template_id)
+    mem_only = None
+    cpu_only = None
+    try:
+        # 1. Memory-only resize (2C/1G -> 2C/2G): exercises online_memory without CPU hotplug.
+        mem_only = Sandbox.create(
+            template=resize_template_id,
+            timeout=sdk_e2e_config.create_timeout,
+            memory_mb=RESIZE_MEMORY_MB,
+            config=cfg,
+        )
+        _assert_guest_cgroup_limits(
+            mem_only,
+            expected_cpu_mcores=BOOT_CPU_MCORES,
+            expected_mem_mb=RESIZE_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        m_info = mem_only.get_info()
+        assert m_info.cpu_count == BOOT_CPU_MCORES // 1000
+        assert m_info.memory_mb == RESIZE_MEMORY_MB
+        m_vcpus, m_mem_mb = _guest_vcpus_and_mem_mb(
+            mem_only, timeout=sdk_e2e_config.command_timeout
+        )
+        assert m_vcpus == BOOT_CPU_MCORES // 1000
+        assert m_mem_mb >= RESIZE_MEMORY_MB - 320, (
+            f"memory-only resize MemTotal={m_mem_mb} MiB, expected near {RESIZE_MEMORY_MB} MiB"
+        )
+        pid = _start_memory_daemon(mem_only, alloc_mb=DAEMON_ALLOC_MB, token="mem-only")
+        _verify_memory_daemon(mem_only, pid, timeout=sdk_e2e_config.command_timeout)
+
+        # 2. CPU-only resize (2C/1G -> 4C/1G): exercises CPU hotplug without memory hotplug.
+        cpu_only = Sandbox.create(
+            template=resize_template_id,
+            timeout=sdk_e2e_config.create_timeout,
+            cpu_count=RESIZE_CPU_MCORES,
+            config=cfg,
+        )
+        _assert_guest_cgroup_limits(
+            cpu_only,
+            expected_cpu_mcores=RESIZE_CPU_MCORES,
+            expected_mem_mb=BOOT_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        c_info = cpu_only.get_info()
+        assert c_info.cpu_count == RESIZE_CPU_MCORES // 1000
+        assert c_info.memory_mb == BOOT_MEMORY_MB
+        c_vcpus, c_mem_mb = _guest_vcpus_and_mem_mb(
+            cpu_only, timeout=sdk_e2e_config.command_timeout
+        )
+        assert c_vcpus == RESIZE_CPU_MCORES // 1000
+        assert 700 <= c_mem_mb <= BOOT_MEMORY_MB + 64
+    finally:
+        for sb in (cpu_only, mem_only):
+            if sb is not None:
+                _safe_kill_sandbox(sb)
+
+
+def test_fractional_boot_cpu_without_max_cpu_rejects_cpu_increase(
+    sdk_backend,
+    sdk_e2e_config,
+):
+    """A fractional-CPU template without max_cpu must reject whole-vCPU increases."""
+    _require_cubesandbox(sdk_backend)
+    cfg = _sdk_config(sdk_e2e_config)
+    image = os.environ.get("CUBE_TEMPLATE_E2E_IMAGE") or DEFAULT_IMAGE
+    template_id = None
+    sb = None
+    try:
+        with template_build_slot(label="dynamic_resize_fractional_boot_cpu"):
+            job = Template.build(
+                name=f"e2e-frac-cpu-{uuid.uuid4().hex[:8]}",
+                image=image,
+                writable_layer_size=os.environ.get(
+                    "CUBE_TEMPLATE_E2E_WRITABLE_LAYER_SIZE",
+                    DEFAULT_WRITABLE_LAYER_SIZE,
+                ),
+                exposed_ports=[49983, 49999],
+                probe_port=49999,
+                probe_path="/health",
+                cpu_count=500,
+                memory_mb=BOOT_MEMORY_MB,
+                config=cfg,
+            )
+            template_id = job.template_id
+            _wait_template_ready(template_id, cfg)
+
+        tpl_cfg = _sdk_config(sdk_e2e_config, template_id=template_id)
+
+        # Even though the VM boots with ceil(500m)=1 vCPU, max_cpu was not
+        # configured so raising container CPU quota to 1000m must be rejected.
+        with pytest.raises(ApiError) as exc_info:
+            Sandbox.create(
+                template=template_id,
+                timeout=sdk_e2e_config.create_timeout,
+                cpu_count=1000,
+                config=tpl_cfg,
+            )
+        assert exc_info.value.status_code == 400, (
+            f"expected HTTP 400 when raising 500m boot CPU without max_cpu, got {exc_info.value}"
+        )
+
+        # Baseline create without override still succeeds and preserves 500m quota.
+        sb = Sandbox.create(
+            template=template_id,
+            timeout=sdk_e2e_config.create_timeout,
+            config=tpl_cfg,
+        )
+        _assert_guest_cgroup_limits(
+            sb,
+            expected_cpu_mcores=500,
+            expected_mem_mb=BOOT_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        vcpus, _ = _guest_vcpus_and_mem_mb(sb, timeout=sdk_e2e_config.command_timeout)
+        assert vcpus == 1
+    finally:
+        if sb is not None:
+            _safe_kill_sandbox(sb)
+        if template_id is not None:
+            _delete_template_with_retry(template_id, cfg)
+
+
+def test_fractional_boot_cpu_with_max_cpu_1000m_allows_quota_raise(
+    sdk_backend,
+    sdk_e2e_config,
+):
+    """A 500m template with max_cpu=1000m persists max_cpu=1 and raises container quota synchronously."""
+    _require_cubesandbox(sdk_backend)
+    cfg = _sdk_config(sdk_e2e_config)
+    image = os.environ.get("CUBE_TEMPLATE_E2E_IMAGE") or DEFAULT_IMAGE
+    template_id = None
+    sb = None
+    try:
+        with template_build_slot(label="dynamic_resize_fractional_boot_cpu_max_1000m"):
+            job = Template.build(
+                name=f"e2e-frac-max1-{uuid.uuid4().hex[:8]}",
+                image=image,
+                writable_layer_size=os.environ.get(
+                    "CUBE_TEMPLATE_E2E_WRITABLE_LAYER_SIZE",
+                    DEFAULT_WRITABLE_LAYER_SIZE,
+                ),
+                exposed_ports=[49983, 49999],
+                probe_port=49999,
+                probe_path="/health",
+                cpu_count=500,
+                memory_mb=BOOT_MEMORY_MB,
+                max_cpu_count=1000,
+                config=cfg,
+            )
+            template_id = job.template_id
+            detail = _wait_template_ready(template_id, cfg)
+
+        ann = (detail.create_request or {}).get("annotations") or {}
+        assert ann.get("cube.master.vm.max_cpu") == "1", ann
+
+        tpl_cfg = _sdk_config(sdk_e2e_config, template_id=template_id)
+
+        # Raising 500m -> 1000m stays on 1 vCPU while updating container cpu.max synchronously.
+        sb = Sandbox.create(
+            template=template_id,
+            timeout=sdk_e2e_config.create_timeout,
+            cpu_count=1000,
+            config=tpl_cfg,
+        )
+        _assert_guest_cgroup_limits(
+            sb,
+            expected_cpu_mcores=1000,
+            expected_mem_mb=BOOT_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        vcpus, _ = _guest_vcpus_and_mem_mb(sb, timeout=sdk_e2e_config.command_timeout)
+        assert vcpus == 1
+
+        # Exceeding max_cpu=1000m is still rejected with HTTP 400.
+        with pytest.raises(ApiError) as exc_info:
+            Sandbox.create(
+                template=template_id,
+                timeout=sdk_e2e_config.create_timeout,
+                cpu_count=2000,
+                config=tpl_cfg,
+            )
+        assert exc_info.value.status_code == 400, (
+            f"expected HTTP 400 when exceeding max_cpu=1000m, got {exc_info.value}"
+        )
+    finally:
+        if sb is not None:
+            _safe_kill_sandbox(sb)
+        if template_id is not None:
+            _delete_template_with_retry(template_id, cfg)
 
 
 def test_resized_sandbox_lifecycle_snapshot_rollback_clone_scale_and_pause(
@@ -471,9 +759,20 @@ def test_resized_sandbox_lifecycle_snapshot_rollback_clone_scale_and_pause(
         daemon_pid = _start_memory_daemon(src, alloc_mb=DAEMON_ALLOC_MB, token="lifecycle-v1")
         src.files.write("/tmp/resize-version.txt", "v1")
 
-        # 1. Snapshot v1, mutate filesystem, snapshot v2.
+        # 1. Snapshot v1, verify scrubbed create_request, mutate filesystem, snapshot v2.
         snap_v1 = src.create_snapshot().snapshot_id
         snapshots.append(snap_v1)
+        snap_detail = Template.get(snap_v1, config=cfg)
+        snap_req = snap_detail.create_request or {}
+        snap_ann = snap_req.get("annotations") or {}
+        assert not snap_req.get("resources"), (
+            f"snapshot create_request leaked top-level resources: {snap_req.get('resources')!r}"
+        )
+        assert "cube.master.vm.snapshot_cpu" not in snap_ann, snap_ann
+        assert "cube.master.vm.snapshot_memory_mb" not in snap_ann, snap_ann
+        assert snap_ann.get("cube.master.vm.max_cpu") == str(MAX_CPU_MCORES // 1000), snap_ann
+        assert snap_ann.get("cube.master.vm.max_memory_mb") == str(MAX_MEMORY_MB), snap_ann
+
         src.files.write("/tmp/resize-version.txt", "v2")
         snap_v2 = src.create_snapshot().snapshot_id
         snapshots.append(snap_v2)
@@ -544,5 +843,90 @@ def test_resized_sandbox_lifecycle_snapshot_rollback_clone_scale_and_pause(
                 _safe_kill_sandbox(sb)
             else:
                 sb.close()
+        for snap_id in reversed(snapshots):
+            _delete_snapshot_with_retry(snap_id, cfg)
+
+
+def test_resized_sandbox_restart_preserves_resources_for_pause_and_snapshot(
+    sdk_backend,
+    sdk_e2e_config,
+    resize_template_id,
+):
+    """Cold-boot Restart of a resized sandbox must keep resized specs and valid pause/snapshot metadata."""
+    _require_cubesandbox(sdk_backend)
+    cfg = _sdk_config(sdk_e2e_config, template_id=resize_template_id)
+    sandboxes: list[Sandbox] = []
+    snapshots: list[str] = []
+    try:
+        sb = Sandbox.create(
+            template=resize_template_id,
+            timeout=max(sdk_e2e_config.create_timeout, 300),
+            cpu_count=RESIZE_CPU_MCORES,
+            memory_mb=RESIZE_MEMORY_MB,
+            restartPolicy="Always",
+            restartBackoff={
+                "initialIntervalSecond": 1,
+                "multiplier": 1,
+                "maxRestarts": 3,
+            },
+            config=cfg,
+        )
+        sandboxes.append(sb)
+        sb.files.write("/root/post-restart-check.txt", "survives-disk")
+        _run_ok(sb, "sync", timeout=sdk_e2e_config.command_timeout)
+
+        _trigger_crash_and_wait_restart(
+            sb,
+            timeout=scale_timeout_for_xdist(180),
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+
+        # Cold-restarted VM must boot directly at the resized 4C/2G spec.
+        vcpus, mem_mb = _guest_vcpus_and_mem_mb(sb, timeout=sdk_e2e_config.command_timeout)
+        assert vcpus == RESIZE_CPU_MCORES // 1000
+        assert mem_mb >= RESIZE_MEMORY_MB - 320
+        _assert_guest_cgroup_limits(
+            sb,
+            expected_cpu_mcores=RESIZE_CPU_MCORES,
+            expected_mem_mb=RESIZE_MEMORY_MB,
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert sb.files.read("/root/post-restart-check.txt") == "survives-disk"
+
+        daemon_pid = _start_memory_daemon(sb, alloc_mb=DAEMON_ALLOC_MB, token="post-restart")
+        _verify_memory_daemon(sb, daemon_pid, timeout=sdk_e2e_config.command_timeout)
+
+        # Pause -> Resume must succeed (regresses stale snap_memory=1024 in metadata.json).
+        sb.pause(timeout=sdk_e2e_config.default_timeout)
+        resumed = Sandbox.connect(sb.sandbox_id, timeout=sdk_e2e_config.default_timeout, config=cfg)
+        sandboxes.append(resumed)
+        r_vcpus, r_mem_mb = _guest_vcpus_and_mem_mb(resumed, timeout=sdk_e2e_config.command_timeout)
+        assert r_vcpus == RESIZE_CPU_MCORES // 1000
+        assert r_mem_mb >= RESIZE_MEMORY_MB - 320
+        _verify_memory_daemon(resumed, daemon_pid, timeout=sdk_e2e_config.command_timeout)
+
+        # Snapshot after Restart -> Resume must still allow secondary scale-up (4C/2G -> 6C/3G).
+        snap_id = resumed.create_snapshot().snapshot_id
+        snapshots.append(snap_id)
+        scaled = Sandbox.create(
+            template=snap_id,
+            timeout=sdk_e2e_config.create_timeout,
+            cpu_count=SCALE_UP_CPU_MCORES,
+            memory_mb=SCALE_UP_MEMORY_MB,
+            config=cfg,
+        )
+        sandboxes.append(scaled)
+        s_vcpus, s_mem_mb = _guest_vcpus_and_mem_mb(scaled, timeout=sdk_e2e_config.command_timeout)
+        assert s_vcpus == SCALE_UP_CPU_MCORES // 1000
+        assert s_mem_mb >= SCALE_UP_MEMORY_MB - 384
+        _verify_memory_daemon(scaled, daemon_pid, timeout=sdk_e2e_config.command_timeout)
+    finally:
+        seen: set[str] = set()
+        for item in reversed(sandboxes):
+            if item.sandbox_id not in seen:
+                seen.add(item.sandbox_id)
+                _safe_kill_sandbox(item)
+            else:
+                item.close()
         for snap_id in reversed(snapshots):
             _delete_snapshot_with_retry(snap_id, cfg)

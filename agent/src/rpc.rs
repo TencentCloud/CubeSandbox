@@ -898,23 +898,12 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
 
         if let Some(res) = res.as_ref() {
             let oci_res = rustjail::resources_grpc_to_oci(res);
-            let has_memory_limit = oci_res
-                .memory
-                .as_ref()
-                .and_then(|m| m.limit)
-                .map(|limit| limit > 0)
-                .unwrap_or(false);
             match ctr.set(oci_res) {
                 Err(e) => {
                     return Err(ttrpc_error!(ttrpc::Code::INTERNAL, e));
                 }
 
-                Ok(_) => {
-                    if has_memory_limit {
-                        crate::sandbox::refresh_container_envd_memory_cgroups(&sl!(), ctr);
-                    }
-                    return Ok(resp);
-                }
+                Ok(_) => return Ok(resp),
             }
         }
 

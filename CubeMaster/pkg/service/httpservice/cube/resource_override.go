@@ -14,27 +14,26 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 )
 
+func nonEmptyTrimmedResource(r *types.Resource) *types.Resource {
+	if r == nil {
+		return nil
+	}
+	cpu := strings.TrimSpace(r.Cpu)
+	mem := strings.TrimSpace(r.Mem)
+	if cpu == "" && mem == "" {
+		return nil
+	}
+	return &types.Resource{Cpu: cpu, Mem: mem}
+}
+
 func requestedSandboxResources(req *types.CreateCubeSandboxReq) *types.Resource {
 	if req == nil {
 		return nil
 	}
-	if req.Resources != nil && (strings.TrimSpace(req.Resources.Cpu) != "" || strings.TrimSpace(req.Resources.Mem) != "") {
-		return &types.Resource{
-			Cpu: strings.TrimSpace(req.Resources.Cpu),
-			Mem: strings.TrimSpace(req.Resources.Mem),
-		}
-	}
-	if len(req.Containers) == 0 || req.Containers[0] == nil || req.Containers[0].Resources == nil {
-		return nil
-	}
-	r := req.Containers[0].Resources
-	if strings.TrimSpace(r.Cpu) == "" && strings.TrimSpace(r.Mem) == "" {
-		return nil
-	}
-	return &types.Resource{
-		Cpu: strings.TrimSpace(r.Cpu),
-		Mem: strings.TrimSpace(r.Mem),
-	}
+	// Only honour explicit top-level Resources overrides so direct CubeMaster
+	// callers passing legacy boilerplate Containers[0].Resources keep the
+	// historical overwrite-from-template behaviour.
+	return nonEmptyTrimmedResource(req.Resources)
 }
 
 func parsePositiveAnnotationInt(annotations map[string]string, key string, fallback int) int {
@@ -45,21 +44,26 @@ func parsePositiveAnnotationInt(annotations map[string]string, key string, fallb
 	return v
 }
 
-func resolveDesiredCPU(raw string, bootCPU, maxCPU int) (int, error) {
+func resolveDesiredCPU(raw string, bootCPU int, bootCPUMilli int64, maxCPU int) (int, bool, error) {
 	if raw == "" {
-		return bootCPU, nil
+		return bootCPU, false, nil
+	}
+	// Echoing the template's exact boot CPU (including fractional values like
+	// "500m") is a no-op and must not be rejected by whole-vCPU resize checks.
+	if _, reqMilli, err := templatecenter.ParseBootCPUMilli(raw); err == nil && reqMilli == bootCPUMilli {
+		return bootCPU, false, nil
 	}
 	desired, err := templatecenter.ParseWholeVCPU(raw)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if desired < bootCPU {
-		return 0, fmt.Errorf("requested cpu (%d) must be >= template cpu (%d)", desired, bootCPU)
+		return 0, false, fmt.Errorf("requested cpu (%d) must be >= template cpu (%d)", desired, bootCPU)
 	}
 	if desired > maxCPU {
-		return 0, fmt.Errorf("requested cpu (%d) exceeds template max_cpu (%d)", desired, maxCPU)
+		return 0, false, fmt.Errorf("requested cpu (%d) exceeds template max_cpu (%d)", desired, maxCPU)
 	}
-	return desired, nil
+	return desired, int64(desired)*1000 != bootCPUMilli, nil
 }
 
 func resolveDesiredMemoryMiB(raw string, bootMem, maxMem int) (int, error) {
@@ -80,7 +84,9 @@ func resolveDesiredMemoryMiB(raw string, bootMem, maxMem int) (int, error) {
 }
 
 func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandboxReq, requested *types.Resource) error {
-	if requested == nil || (requested.Cpu == "" && requested.Mem == "") {
+	requested = nonEmptyTrimmedResource(requested)
+	if requested == nil {
+		reqInOut.Resources = nil
 		return nil
 	}
 	if len(templateReq.Containers) == 0 || templateReq.Containers[0] == nil || templateReq.Containers[0].Resources == nil {
@@ -91,7 +97,7 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 	}
 
 	tplRes := templateReq.Containers[0].Resources
-	bootCPU, err := templatecenter.ParseBootVCPU(tplRes.Cpu)
+	bootCPU, bootCPUMilli, err := templatecenter.ParseBootCPUMilli(tplRes.Cpu)
 	if err != nil {
 		return fmt.Errorf("parse template cpu: %w", err)
 	}
@@ -100,20 +106,35 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 		return fmt.Errorf("parse template memory: %w", err)
 	}
 
-	maxCPU := parsePositiveAnnotationInt(templateReq.Annotations, constants.CubeAnnotationVMMaxCPU, bootCPU)
+	rawMaxCPU := parsePositiveAnnotationInt(templateReq.Annotations, constants.CubeAnnotationVMMaxCPU, 0)
+	hasMaxCPU := rawMaxCPU > 0
+	maxCPU := bootCPU
+	if hasMaxCPU {
+		maxCPU = rawMaxCPU
+	}
 	maxMem := parsePositiveAnnotationInt(templateReq.Annotations, constants.CubeAnnotationVMMaxMemoryMB, bootMem)
 
-	desiredCPU, err := resolveDesiredCPU(requested.Cpu, bootCPU, maxCPU)
+	desiredCPU, cpuChanged, err := resolveDesiredCPU(requested.Cpu, bootCPU, bootCPUMilli, maxCPU)
 	if err != nil {
 		return err
+	}
+	if !hasMaxCPU && cpuChanged {
+		return fmt.Errorf("requested cpu (%dm) exceeds template cpu (%dm)", desiredCPU*1000, bootCPUMilli)
 	}
 	desiredMem, err := resolveDesiredMemoryMiB(requested.Mem, bootMem, maxMem)
 	if err != nil {
 		return err
 	}
-	if desiredCPU == bootCPU && desiredMem == bootMem {
+	memChanged := desiredMem != bootMem
+	if !cpuChanged && !memChanged {
+		reqInOut.Resources = nil
 		return nil
 	}
+
+	// Note: Cloud Hypervisor exposes 8 ACPI memory hotplug slots (HOTPLUG_COUNT = 8
+	// in hypervisor/vmm/src/memory_manager.rs) that persist across VM snapshots.
+	// Exceeding 8 chained memory resizes on the same VM-snapshot lineage fails
+	// explicitly during post-restore resize in CubeShim (NoSlotAvailable).
 
 	// Clone slice, container, resources, and annotations so cached templateReq is never mutated.
 	ctrCopy := *reqInOut.Containers[0]
@@ -125,14 +146,14 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 			resCopy.Limit = &limitCopy
 		}
 	}
-	if desiredCPU != bootCPU {
+	if cpuChanged {
 		cpuStr := fmt.Sprintf("%dm", desiredCPU*1000)
 		resCopy.Cpu = cpuStr
 		if resCopy.Limit != nil {
 			resCopy.Limit.Cpu = cpuStr
 		}
 	}
-	if desiredMem != bootMem {
+	if memChanged {
 		memStr := fmt.Sprintf("%dMi", desiredMem)
 		resCopy.Mem = memStr
 		if resCopy.Limit != nil {
@@ -144,6 +165,7 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 	copy(containers, reqInOut.Containers)
 	containers[0] = &ctrCopy
 	reqInOut.Containers = containers
+	reqInOut.Resources = nil
 
 	annotations := make(map[string]string, len(reqInOut.Annotations)+2)
 	for k, v := range reqInOut.Annotations {
