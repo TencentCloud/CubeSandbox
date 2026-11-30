@@ -54,6 +54,10 @@ func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {
 	if err := purgeProxyBackendCacheFn(ctx, sandboxID, nodeIP); err != nil {
 		routePurgeFailuresTotal.Inc()
 		log.G(ctx).Errorf("pause: purge CubeProxy cache of sandbox %s: %v", sandboxID, err)
+		// A cache hit renews the entry's TTL, so a missed purge stays open
+		// until the proxy restarts. Retry in the background; the next Resume
+		// rewrites the route and purges again, superseding this entry.
+		routePurgeRetry.enqueue(sandboxID, nodeIP)
 	}
 }
 
@@ -70,6 +74,7 @@ func purgeEvictedRoutes(ctx context.Context, evictions []localcache.RouteEvictio
 			routePurgeFailuresTotal.Inc()
 			log.G(ctx).Errorf("route owner: purge CubeProxy cache of displaced sandbox %s (now %s %s owned by %s): %v",
 				ev.SandboxID, ev.Kind, ev.Address, ev.Claimant, err)
+			routePurgeRetry.enqueue(ev.SandboxID, ev.NodeIP)
 		}
 	}
 }
