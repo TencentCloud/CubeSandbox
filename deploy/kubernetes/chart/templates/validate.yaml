@@ -103,6 +103,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "controlPlane.templateCenter.service.nodePort must be empty when service.type is ClusterIP" }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
+{{- if not .Values.security.hostPID }}
+{{- fail "cubeNode.enabled=true requires security.hostPID=true so cube-mntns-init can access host PID 1 (/proc/1/ns/mnt) for the node-level shared mount namespace anchor" }}
+{{- end }}
 {{- if not $computeSelector }}
 {{- fail "cube-node requires placement.compute.nodeSelector, otherwise host-mutating bootstrap may run on all nodes" }}
 {{- end }}
