@@ -339,12 +339,24 @@ function _M.resolve_backend(ins_id, container_port)
 
     local target_host_ip = metadata_map["HostIP"]
     local target_sandbox_ip = metadata_map["SandboxIP"]
+    local mapped_port = metadata_map[container_port]
     if utils:is_null(target_host_ip) then
         ngx.log(ngx.ERR, "LEVEL_WARN||",
             string.format("request %s using instance %s misses HostIP",
                 ngx.var.http_x_cube_request_id, ins_id))
         utils:respond_not_found()
     end
+
+    -- Pause and displacement remove every dial field at once, so a route that
+    -- kept neither SandboxIP nor the port mapping has no address left. Answer
+    -- it like a missing route: the E2B SDK reads only a 502 as "not running".
+    if utils:is_null(target_sandbox_ip) and utils:is_null(mapped_port) then
+        ngx.log(ngx.WARN, "LEVEL_WARN||",
+            string.format("request %s using instance %s has no dial fields",
+                ngx.var.http_x_cube_request_id, ins_id))
+        utils:respond_sandbox_not_found(ins_id)
+    end
+
     local resolved_host_ip = resolve_node_ip(cache, target_host_id, target_host_ip)
 
     if not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip then
@@ -358,7 +370,7 @@ function _M.resolve_backend(ins_id, container_port)
         host_port = container_port
     else
         host_ip = resolved_host_ip
-        host_port = metadata_map[container_port]
+        host_port = mapped_port
         if utils:is_null(host_port) then
             ngx.log(ngx.ERR, "LEVEL_ERROR||",
                 string.format("request %s instance %s misses host port mapping for container_port %s",

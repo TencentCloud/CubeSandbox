@@ -55,6 +55,31 @@ package.loaded["redis_iresty"] = {
                         "AllowPublicTraffic", "true",
                     }, nil
                 end
+                if sandbox_id == "stripped-local" then
+                    return {
+                        "HostIP", "10.0.0.1",
+                        "AllowPublicTraffic", "true",
+                    }, nil
+                end
+                if sandbox_id == "stripped-remote" then
+                    return {
+                        "HostIP", "10.0.0.2",
+                        "AllowPublicTraffic", "true",
+                    }, nil
+                end
+                if sandbox_id == "legacy-local" then
+                    return {
+                        "HostIP", "10.0.0.1",
+                        "AllowPublicTraffic", "true",
+                        "3000", "23000",
+                    }, nil
+                end
+                if sandbox_id == "missing-hostip" then
+                    return {
+                        "SandboxIP", "192.168.0.40",
+                        "AllowPublicTraffic", "true",
+                    }, nil
+                end
                 if sandbox_id == "redis-error" then
                     return nil, "connection refused"
                 end
@@ -120,6 +145,33 @@ expect_exit(502,
     function()
         backend.resolve_backend("other-host", "3000")
     end)
+
+-- Pause and displacement strip SandboxIP and every port mapping together. Such
+-- a route no longer has an address, so it answers like a missing route on both
+-- the same-host and the cross-node path.
+expect_exit(502,
+    '{"sandboxId":"stripped-local","message":"The sandbox was not found","code":502}',
+    function()
+        backend.resolve_backend("stripped-local", "3000")
+    end)
+assert(logs[#logs].message:find("has no dial fields", 1, true),
+    "a stripped route must be logged as having no dial fields")
+expect_exit(502,
+    '{"sandboxId":"stripped-remote","message":"The sandbox was not found","code":502}',
+    function()
+        backend.resolve_backend("stripped-remote", "3000")
+    end)
+
+-- A legacy same-host route that still has a port mapping but no SandboxIP keeps
+-- answering 404: it is malformed, not a stripped route.
+expect_exit(404, '{"error":"not found"}', function()
+    backend.resolve_backend("legacy-local", "3000")
+end)
+
+-- A route without HostIP is malformed, not a lifecycle state.
+expect_exit(404, '{"error":"not found"}', function()
+    backend.resolve_backend("missing-hostip", "3000")
+end)
 
 -- On the gRPC ingress the same answers are UNAVAILABLE with the same message.
 ngx.escape_uri = function(s) return (s:gsub(" ", "%%20")) end
