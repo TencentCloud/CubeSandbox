@@ -6,6 +6,7 @@ package warehouse
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -28,14 +29,26 @@ func fileExists(p string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
-func fileSHA256(path string) (string, error) {
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+func fileSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, contextReader{ctx: ctx, reader: f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -76,7 +89,7 @@ func ValidateInstalledTree(dir, component string) error {
 // WriteTarGz streams dir as a gzip-compressed tar to w. Paths are relative
 // to dir; symlinks are stored as links (not followed). Headers are
 // deterministic so identical trees produce identical archives.
-func WriteTarGz(w io.Writer, dir string) error {
+func WriteTarGz(ctx context.Context, w io.Writer, dir string) error {
 	gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
 	if err != nil {
 		return err
@@ -84,6 +97,9 @@ func WriteTarGz(w io.Writer, dir string) error {
 	tw := tar.NewWriter(gz)
 	walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(dir, path)
@@ -132,7 +148,7 @@ func WriteTarGz(w io.Writer, dir string) error {
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(tw, f)
+		_, copyErr := io.Copy(tw, contextReader{ctx: ctx, reader: f})
 		closeErr := f.Close()
 		if copyErr != nil {
 			return copyErr
@@ -151,22 +167,25 @@ func WriteTarGz(w io.Writer, dir string) error {
 }
 
 // ExtractTarGz unpacks a tar.gz into destDir with path-traversal guards.
-func ExtractTarGz(r io.Reader, destDir string) error {
-	gz, err := gzip.NewReader(r)
+func ExtractTarGz(ctx context.Context, r io.Reader, destDir string) error {
+	gz, err := gzip.NewReader(contextReader{ctx: ctx, reader: r})
 	if err != nil {
 		return fmt.Errorf("gzip: %w", err)
 	}
 	defer gz.Close()
-	return extractTar(gz, destDir)
+	return extractTar(ctx, gz, destDir)
 }
 
-func extractTar(r io.Reader, destDir string) error {
+func extractTar(ctx context.Context, r io.Reader, destDir string) error {
 	if err := os.MkdirAll(destDir, dirPerm); err != nil {
 		return err
 	}
 	tr := tar.NewReader(r)
 	var written int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			return nil
@@ -198,7 +217,7 @@ func extractTar(r io.Reader, destDir string) error {
 			if err != nil {
 				return err
 			}
-			n, copyErr := io.CopyN(f, tr, hdr.Size)
+			n, copyErr := io.CopyN(f, contextReader{ctx: ctx, reader: tr}, hdr.Size)
 			_ = f.Close()
 			if copyErr != nil {
 				return copyErr
@@ -239,7 +258,7 @@ func safeJoin(root, name string) (string, error) {
 	return cleaned, nil
 }
 
-func copyRegularFile(src, dst string) error {
+func copyRegularFile(ctx context.Context, src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
 		return err
 	}
@@ -260,7 +279,7 @@ func copyRegularFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, in)
+	_, copyErr := io.Copy(out, contextReader{ctx: ctx, reader: in})
 	if copyErr != nil {
 		_ = out.Close()
 		return copyErr
@@ -275,19 +294,25 @@ func copyRegularFile(src, dst string) error {
 	return os.Chmod(dst, mode)
 }
 
-func relocateTree(src, dst string) error {
+func relocateTree(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), dirPerm); err != nil {
 		return err
 	}
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	return copyTree(src, dst)
+	return copyTree(ctx, src, dst)
 }
 
-func copyTree(src, dst string) error {
+func copyTree(ctx context.Context, src, dst string) error {
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(src, path)
@@ -309,7 +334,7 @@ func copyTree(src, dst string) error {
 			_ = os.Remove(target)
 			return os.Symlink(link, target)
 		case info.Mode().IsRegular():
-			return copyRegularFile(path, target)
+			return copyRegularFile(ctx, path, target)
 		default:
 			return nil
 		}

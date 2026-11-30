@@ -245,17 +245,34 @@ RBAC is reserved for future use — currently any valid JWT grants full access.
 
 ### Warehouse
 
-Warehouse import workers assign a fresh token to each claim and check it on
-subsequent updates. Older CubeOps replicas update jobs without checking the
-token and leave the previous token in place when they take over a job. A
-worker from either version can therefore overwrite the other worker's state
-during a mixed-version rollout.
+Warehouse import workers assign a fresh token to each claim. They check it
+when renewing, completing, or requeuing a job and when inserting a warehouse
+catalog row. Older CubeOps replicas can update jobs without checking the token
+and leave the previous token in place when taking over a stale job. In-flight
+imports can therefore lose their ownership protection during a mixed-version
+rollout.
 
-Before upgrading or rolling back CubeOps, pause new imports and wait for
-all pending and running imports to finish. Resume imports once every replica
-runs the target version. Older binaries can use the database with the
-`claim_token` column in place. If you also roll back the migration, stop
-all replicas that use the column before running `Down`.
+Drain warehouse imports before switching between versions with and without
+claim tokens.
+
+1. Block `POST /api/v1/warehouse/imports` at all ingress routes and pause any
+   callers that bypass them, including direct scripts or console requests.
+   Let requests already in progress finish. Keep the existing CubeOps replicas
+   running so the importers can process queued jobs.
+2. Run this read-only query on the primary database until it returns zero.
+
+   ```sql
+   SELECT COUNT(*) FROM t_component_import_job
+   WHERE status IN ('pending', 'running');
+   ```
+
+   You can also page through `GET /api/v1/warehouse/imports` and check for
+   either status. On shutdown, a replica attempts to return its held jobs
+   to `pending`, so stopping replicas is not a drain check.
+3. Replace the replicas and resume submissions once every replica runs the
+   target version. Older binaries can use the database with the `claim_token`
+   column in place. If also rolling back the migration, run `Down` only after
+   all replicas that use the column have stopped, while submissions are blocked.
 
 CubeOps leaves S3 bucket lifecycle configuration to the bucket owner. It
 cleans up abandoned temporary uploads under `warehouse/uploads/` and

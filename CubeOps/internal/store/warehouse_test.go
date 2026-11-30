@@ -5,11 +5,89 @@ package store_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
+	"gorm.io/gorm"
 )
+
+func TestInsertClaimedWarehouseItem(t *testing.T) {
+	withWarehouseStores(t, func(t *testing.T, s *store.Store) {
+		ctx := t.Context()
+		const id = "catalog-claim"
+		const staleAfter = time.Minute
+		if err := s.CreateImportJob(ctx, store.ImportJob{
+			ID: id, Source: "upload", SourceRef: "uploads/catalog.tar.gz",
+			Tag: "v1.0.0", Arch: "amd64", Status: store.ImportPending,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range []string{"first", "current"} {
+			if ok, err := s.ClaimImportJob(ctx, id, token, staleAfter); err != nil || !ok {
+				t.Fatalf("claim with %q: applied=%v err=%v", token, ok, err)
+			}
+			backdateImportJob(t, s, id)
+		}
+		item := store.WarehouseItem{
+			Arch: "amd64", Component: "cube-shim", Version: "v1.0.0",
+			Source: "upload", ObjectKey: "blobs/catalog.tar.gz", Checksum: "sha256:abc", SizeBytes: 42,
+		}
+		if inserted, err := s.InsertClaimedWarehouseItem(ctx, id, "first", item); inserted || !errors.Is(err, store.ErrImportClaimLost) {
+			t.Fatalf("stale catalog write: inserted=%v err=%v", inserted, err)
+		}
+		if got, err := s.GetWarehouseItem(ctx, item.Arch, item.Component, item.Version); err != nil || got != nil {
+			t.Fatalf("catalog after stale write: item=%+v err=%v", got, err)
+		}
+		// Check the job row is still locked when the catalog INSERT executes.
+		// NOWAIT distinguishes a transaction spanning both steps from a check
+		// that releases the lock before inserting the warehouse row.
+		var probes int
+		var lockErr error
+		err := s.DB().Callback().Raw().Before("gorm:raw").Register("test:catalog-claim-lock", func(db *gorm.DB) {
+			if !strings.Contains(db.Statement.SQL.String(), "INTO t_component_warehouse") {
+				return
+			}
+			probes++
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			lockErr = s.DB().WithContext(probeCtx).Transaction(func(tx *gorm.DB) error {
+				var jobID string
+				return tx.Raw(`SELECT id FROM t_component_import_job WHERE id = ? FOR UPDATE NOWAIT`, id).Row().Scan(&jobID)
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inserted, err := s.InsertClaimedWarehouseItem(ctx, id, "current", item); err != nil || !inserted {
+			t.Fatalf("current catalog write: inserted=%v err=%v", inserted, err)
+		}
+		var mysqlErr *mysql.MySQLError
+		var postgresErr *pgconn.PgError
+		lockHeld := errors.As(lockErr, &mysqlErr) && mysqlErr.Number == 3572 ||
+			errors.As(lockErr, &postgresErr) && postgresErr.Code == "55P03"
+		if probes != 1 || !lockHeld {
+			t.Fatalf("claim row was not locked during catalog insert: probes=%d err=%v", probes, lockErr)
+		}
+		if err := s.DB().Callback().Raw().Remove("test:catalog-claim-lock"); err != nil {
+			t.Fatal(err)
+		}
+		if inserted, err := s.InsertClaimedWarehouseItem(ctx, id, "current", item); err != nil || inserted {
+			t.Fatalf("duplicate catalog write: inserted=%v err=%v", inserted, err)
+		}
+		if err := s.RequeueImportJob(ctx, id, "current"); err != nil {
+			t.Fatal(err)
+		}
+		item.Version = "v2.0.0"
+		if inserted, err := s.InsertClaimedWarehouseItem(ctx, id, "current", item); inserted || !errors.Is(err, store.ErrImportClaimLost) {
+			t.Fatalf("catalog write after release: inserted=%v err=%v", inserted, err)
+		}
+	})
+}
 
 func TestWarehouseItemQueries(t *testing.T) {
 	withWarehouseStores(t, testWarehouseItemQueries)
@@ -387,22 +465,35 @@ func testClaimImportJob(t *testing.T, s *store.Store) {
 	if err := s.RequeueImportJob(ctx, id, "old"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateImportJob(ctx, id, "old", store.ImportFailed, "late failure", 0); err != nil {
-		t.Fatal(err)
+	if applied, err := s.UpdateImportJob(ctx, id, "old", store.ImportFailed, "late failure", 0); err != nil || applied {
+		t.Fatalf("stale completion: applied=%v err=%v", applied, err)
 	}
 	got, err = s.GetImportJob(ctx, id)
 	if err != nil || got == nil || got.Status != store.ImportRunning {
 		t.Fatalf("stale owner changed the running job: %+v, err=%v", got, err)
 	}
-	if err := s.UpdateImportJob(ctx, id, "new", store.ImportSucceeded, "", 10); err != nil {
+	if applied, err := s.UpdateImportJob(ctx, id, "new", store.ImportSucceeded, "", 10); err != nil || !applied {
+		t.Fatalf("current completion: applied=%v err=%v", applied, err)
+	}
+	var tokenCleared bool
+	if err := s.DB().WithContext(ctx).Raw(
+		`SELECT claim_token IS NULL FROM t_component_import_job WHERE id = ?`, id,
+	).Row().Scan(&tokenCleared); err != nil || !tokenCleared {
+		t.Fatalf("token after completion: cleared=%v err=%v", tokenCleared, err)
+	}
+	// A terminal row may still have a token from an earlier version. Use it
+	// to verify the status requirement independently of token clearance.
+	if err := s.DB().WithContext(ctx).Exec(
+		`UPDATE t_component_import_job SET claim_token = ? WHERE id = ?`, "new", id,
+	).Error; err != nil {
 		t.Fatal(err)
 	}
 	backdateImportJob(t, s, id)
 	if ok, err := s.TouchImportJob(ctx, id, "new"); err != nil || ok {
 		t.Fatalf("heartbeat after completion: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateImportJob(ctx, id, "new", store.ImportFailed, "late failure", 0); err != nil {
-		t.Fatal(err)
+	if applied, err := s.UpdateImportJob(ctx, id, "new", store.ImportFailed, "late failure", 0); err != nil || applied {
+		t.Fatalf("completion after terminal state: applied=%v err=%v", applied, err)
 	}
 	got, err = s.GetImportJob(ctx, id)
 	if err != nil || got == nil || got.Status != store.ImportSucceeded || got.BytesTotal != 10 {
@@ -645,8 +736,8 @@ func testTouchImportJob(t *testing.T, s *store.Store) {
 	if err := s.RequeueImportJob(ctx, "touch-1", "owner"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateImportJob(ctx, "touch-1", "owner", store.ImportSucceeded, "", 0); err != nil {
-		t.Fatal(err)
+	if applied, err := s.UpdateImportJob(ctx, "touch-1", "owner", store.ImportSucceeded, "", 0); err != nil || applied {
+		t.Fatalf("completion after release: applied=%v err=%v", applied, err)
 	}
 	got, err = s.GetImportJob(ctx, "touch-1")
 	if err != nil || got == nil || got.Status != store.ImportPending {
@@ -660,8 +751,13 @@ func testTouchImportJob(t *testing.T, s *store.Store) {
 	if legacyClaim.Error != nil || legacyClaim.RowsAffected != 1 {
 		t.Fatalf("legacy claim: rows=%d err=%v", legacyClaim.RowsAffected, legacyClaim.Error)
 	}
-	if err := s.UpdateImportJob(ctx, "touch-1", "owner", store.ImportFailed, "late failure", 0); err != nil {
-		t.Fatal(err)
+	if applied, err := s.UpdateImportJob(ctx, "touch-1", "owner", store.ImportFailed, "late failure", 0); err != nil || applied {
+		t.Fatalf("completion after legacy claim: applied=%v err=%v", applied, err)
+	}
+	if inserted, err := s.InsertClaimedWarehouseItem(ctx, "touch-1", "owner", store.WarehouseItem{
+		Arch: "amd64", Component: "cube-shim", Version: "v0.6.0",
+	}); inserted || !errors.Is(err, store.ErrImportClaimLost) {
+		t.Fatalf("catalog write after legacy claim: inserted=%v err=%v", inserted, err)
 	}
 	var status string
 	var tokenCleared bool
@@ -672,6 +768,27 @@ func testTouchImportJob(t *testing.T, s *store.Store) {
 	}
 	if status != store.ImportRunning || !tokenCleared {
 		t.Fatalf("after legacy claim and late write: status=%s tokenCleared=%v", status, tokenCleared)
+	}
+
+	// A legacy worker that takes over a stale running job does not rotate the
+	// previous token. This is the mixed-version case that requires draining.
+	backdateImportJob(t, s, "touch-1")
+	if ok, err := s.ClaimImportJob(ctx, "touch-1", "modern", time.Minute); err != nil || !ok {
+		t.Fatalf("modern claim: ok=%v err=%v", ok, err)
+	}
+	past = backdateImportJob(t, s, "touch-1")
+	legacyTakeover := s.DB().WithContext(ctx).Exec(
+		`UPDATE t_component_import_job SET updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ? AND updated_at < ?`,
+		"touch-1", store.ImportRunning, past.Add(time.Second),
+	)
+	if legacyTakeover.Error != nil || legacyTakeover.RowsAffected != 1 {
+		t.Fatalf("legacy takeover: rows=%d err=%v", legacyTakeover.RowsAffected, legacyTakeover.Error)
+	}
+	var token string
+	if err := s.DB().WithContext(ctx).Raw(
+		`SELECT claim_token FROM t_component_import_job WHERE id = ?`, "touch-1",
+	).Row().Scan(&token); err != nil || token != "modern" {
+		t.Fatalf("token after legacy stale takeover: token=%q err=%v", token, err)
 	}
 }
 

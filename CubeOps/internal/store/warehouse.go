@@ -77,11 +77,41 @@ type NodeInstall struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// ErrImportClaimLost indicates that a warehouse import no longer owns its job.
+var ErrImportClaimLost = errors.New("warehouse import claim lost")
+
 func (s *Store) InsertWarehouseItem(ctx context.Context, item WarehouseItem) (inserted bool, err error) {
+	return insertWarehouseItem(s.db.WithContext(ctx), item)
+}
+
+// InsertClaimedWarehouseItem records an artifact while the import still owns
+// its running job. The job row stays locked until the catalog write commits.
+func (s *Store) InsertClaimedWarehouseItem(ctx context.Context, id, token string, item WarehouseItem) (bool, error) {
+	var inserted bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ownedID string
+		err := tx.Raw(
+			`SELECT id FROM t_component_import_job
+			 WHERE id = ? AND status = ? AND claim_token = ? FOR UPDATE`,
+			id, ImportRunning, token,
+		).Row().Scan(&ownedID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrImportClaimLost
+		}
+		if err != nil {
+			return fmt.Errorf("lock import job for warehouse insert: %w", err)
+		}
+		inserted, err = insertWarehouseItem(tx, item)
+		return err
+	})
+	return inserted && err == nil, err
+}
+
+func insertWarehouseItem(db *gorm.DB, item WarehouseItem) (bool, error) {
 	q := insertIgnorePrefix() +
 		` INTO t_component_warehouse (arch, component, version, source, source_ref, object_key, size_bytes, checksum)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)` + onConflictDoNothing()
-	res := s.db.WithContext(ctx).Exec(q,
+	res := db.Exec(q,
 		item.Arch, item.Component, item.Version, item.Source, item.SourceRef,
 		item.ObjectKey, item.SizeBytes, item.Checksum,
 	)
@@ -276,16 +306,17 @@ func (s *Store) ListImportJobs(ctx context.Context, limit, offset int) ([]Import
 	return jobs, int(total), nil
 }
 
-func (s *Store) UpdateImportJob(ctx context.Context, id, token, status, errMsg string, bytesTotal int64) error {
+// UpdateImportJob completes a running claim and reports whether it was applied.
+func (s *Store) UpdateImportJob(ctx context.Context, id, token, status, errMsg string, bytesTotal int64) (bool, error) {
 	res := s.db.WithContext(ctx).Exec(
-		`UPDATE t_component_import_job SET status = ?, error = ?, bytes_total = ?, updated_at = CURRENT_TIMESTAMP
+		`UPDATE t_component_import_job SET status = ?, error = ?, bytes_total = ?, claim_token = NULL, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status = ? AND claim_token = ?`,
 		status, nullIfEmpty(errMsg), bytesTotal, id, ImportRunning, token,
 	)
 	if res.Error != nil {
-		return fmt.Errorf("update import job: %w", res.Error)
+		return false, fmt.Errorf("update import job: %w", res.Error)
 	}
-	return nil
+	return res.RowsAffected == 1, nil
 }
 
 // TouchImportJob refreshes updated_at for a still-running import. Returns
