@@ -18,11 +18,11 @@ local _M = { _VERSION = "0.01" }
 --
 -- Both args are the raw values stored in Redis (string form). expected_token
 -- being empty while allow_public is "false" indicates a server-side
--- inconsistency. Both failure paths return 403 (not the collapsed 404 used
+-- inconsistency. Both failure paths return 403 (not the 502 used
 -- for "sandbox not found") to preserve E2B behavioral compatibility — E2B's
 -- restrict-public-access contract, our public docs, and the SDK all promise
 -- that unauthenticated / mismatched tokens are rejected with 403. This does
--- leak the fact that the sandbox exists (vs. non-existent → 404), but the
+-- leak the fact that the sandbox exists (vs. non-existent → 502), but the
 -- sandbox ID space is already unguessable and the wire compatibility win
 -- outweighs the enumeration signal.
 local function enforce_traffic_token(allow_public, expected_token, ins_id)
@@ -303,7 +303,7 @@ function _M.resolve_backend(ins_id, container_port)
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no Redis route",
                 ngx.var.http_x_cube_request_id, ins_id))
-        utils:respond_not_found()
+        utils:respond_sandbox_not_found(ins_id)
     end
 
     -- Fill path: mirror every metadata key (including every port's host-port
@@ -363,7 +363,7 @@ function _M.resolve_backend(ins_id, container_port)
             ngx.log(ngx.ERR, "LEVEL_ERROR||",
                 string.format("request %s instance %s misses host port mapping for container_port %s",
                     ngx.var.http_x_cube_request_id, ins_id, container_port))
-            utils:respond_not_found()
+            utils:respond_port_not_open(ins_id, container_port)
         end
     end
 

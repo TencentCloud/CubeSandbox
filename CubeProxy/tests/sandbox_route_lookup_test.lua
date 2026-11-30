@@ -45,8 +45,15 @@ package.loaded["redis_iresty"] = {
             hgetall = function(_, key)
                 local sandbox_id = key:match("([^:]+)$")
                 redis_calls[sandbox_id] = (redis_calls[sandbox_id] or 0) + 1
-                if sandbox_id == "missing" then
+                if sandbox_id == "missing" or sandbox_id:find('"', 1, true) then
                     return {}, nil
+                end
+                if sandbox_id == "other-host" then
+                    return {
+                        "HostIP", "10.0.0.2",
+                        "SandboxIP", "192.168.0.30",
+                        "AllowPublicTraffic", "true",
+                    }, nil
                 end
                 if sandbox_id == "redis-error" then
                     return nil, "connection refused"
@@ -88,15 +95,47 @@ local function expect_exit(status, body, fn)
 end
 
 -- Only successful misses from every supported Redis route key are authoritative.
-expect_exit(404, '{"error":"not found"}', function()
-    backend.resolve_backend("missing", "3000")
-end)
+expect_exit(502,
+    '{"sandboxId":"missing","message":"The sandbox was not found","code":502}',
+    function()
+        backend.resolve_backend("missing", "3000")
+    end)
 assert(redis_calls["missing"] == 2,
     "missing route must check every supported Redis key")
 assert(logs[#logs].level == ngx.WARN,
     "an expected confirmed miss must not be logged as an error")
 assert(logs[#logs].message:find("has no Redis route", 1, true),
     "confirmed-miss warning must identify the missing Redis route")
+
+-- An id that is not plain must never be echoed into the JSON body.
+expect_exit(502,
+    '{"sandboxId":"","message":"The sandbox was not found","code":502}',
+    function()
+        backend.resolve_backend('bad"id', "3000")
+    end)
+
+-- A route without a mapping for the port is a running sandbox with the port closed.
+expect_exit(502,
+    '{"sandboxId":"other-host","message":"The sandbox is running but port is not open","port":3000,"code":502}',
+    function()
+        backend.resolve_backend("other-host", "3000")
+    end)
+
+-- On the gRPC ingress the same answers are UNAVAILABLE with the same message.
+ngx.escape_uri = function(s) return (s:gsub(" ", "%%20")) end
+ngx.exec = function(location)
+    error({ exec = location }, 0)
+end
+ngx.var.cube_ingress_protocol = "grpc"
+local ok, exit = pcall(backend.resolve_backend, "missing", "3000")
+assert(not ok and exit.exec == "@grpc_lua_error", "gRPC miss must use @grpc_lua_error")
+assert(ngx.var.cube_grpc_status == "14", "gRPC miss must be UNAVAILABLE")
+assert(ngx.var.cube_grpc_message == "The%20sandbox%20was%20not%20found")
+ok, exit = pcall(backend.resolve_backend, "other-host", "3000")
+assert(not ok and exit.exec == "@grpc_lua_error")
+assert(ngx.var.cube_grpc_status == "14")
+assert(ngx.var.cube_grpc_message == "The%20sandbox%20is%20running%20but%20port%20is%20not%20open")
+ngx.var.cube_ingress_protocol = nil
 
 -- Redis transport failures remain 503.
 expect_exit(503, '{"error":"service unavailable"}', function()

@@ -337,7 +337,7 @@ func (s *Sweeper) KillStats() (triggered, failed int64) {
 // AcquireKill (empty/paused → killing) → notify proxy → RPC → finalise.
 // The terminal state is non-recoverable: on success we evict the registry
 // entry and tell every CubeProxy replica to forget the sandbox. The Lua
-// gate maps `killing` / `killed` to 410 Gone so any in-flight client
+// gate maps `killing` / `killed` to 502 "sandbox not found" so any in-flight client
 // request fails fast instead of hanging on a doomed retry.
 func (s *Sweeper) tryKill(ctx context.Context, e registry.Entry) error {
 	ctx, cancel := context.WithTimeout(ctx, s.o.ActionTimeout)

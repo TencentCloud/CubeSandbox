@@ -217,7 +217,7 @@ sandbox.kill()
 The destructive twin of `auto-resume.py`. Setting `on_timeout="kill"` (also the
 default when no `lifecycle` is passed) tells the platform to tear the sandbox
 down once it idles past `timeout` — no snapshot is kept, the next request
-fails fast with **410 Gone**:
+fails fast with **502 "The sandbox was not found"**:
 
 ```python
 sandbox = Sandbox.create(

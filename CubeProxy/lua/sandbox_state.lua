@@ -7,7 +7,7 @@
 --   - lets the request through (state == "running" or unknown / not paused),
 --   - returns 503 Retry-After when the sandbox is mid-pause (avoid the race
 --     where we'd resume something CLM is actively pausing),
---   - returns 410 when the sandbox is being or has been killed,
+--   - returns 502 "sandbox not found" when the sandbox is being or has been killed,
 --   - or fires an internal sub-request to CLM's /internal/resume,
 --     blocking the dataplane request until the sandbox is alive again.
 --
@@ -59,9 +59,9 @@ function _M.gate(ins_id)
 
     if state == "killing" or state == "killed" then
         ngx.log(ngx.WARN, "LEVEL_WARN||",
-            string.format("request %s sandbox %s is %s; returning 410",
+            string.format("request %s sandbox %s is %s; returning 502",
                 ngx.var.http_x_cube_request_id or "-", ins_id, state))
-        utils:respond_gone()
+        utils:respond_sandbox_not_found(ins_id)
     end
 
     if state ~= "paused" then
