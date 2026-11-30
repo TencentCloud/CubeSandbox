@@ -39,6 +39,29 @@ func TestPurgeOrQueueQueuesOnlyFailures(t *testing.T) {
 	}
 }
 
+// An idle queue must not purge anything: the worker ticks for the life of
+// the process.
+func TestPurgeRetryQueueIdleTickDoesNothing(t *testing.T) {
+	q := newPurgeRetryQueue(func(context.Context, string, string) error {
+		t.Fatal("idle queue called purge")
+		return nil
+	}, false)
+	q.retryPending()
+}
+
+// Only the process-wide queue starts a worker. A queue built without
+// autoStart, as every test builds it, never leaves a goroutine behind.
+func TestPurgeRetryQueueWithoutAutoStartStartsNoWorker(t *testing.T) {
+	purge, _ := failingPurge(1 << 30)
+	q := newPurgeRetryQueue(purge, false)
+	q.enqueue("sb-a", "10.0.0.1")
+	started := true
+	q.once.Do(func() { started = false })
+	if started {
+		t.Fatal("enqueue started a worker on a queue built without autoStart")
+	}
+}
+
 func TestPurgeRetryQueueRetriesUntilSuccess(t *testing.T) {
 	purge, calls := failingPurge(2)
 	q := newPurgeRetryQueue(purge, false)

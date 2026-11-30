@@ -109,6 +109,9 @@ func (q *purgeRetryQueue) retryPending() {
 		batch[k] = attempts
 	}
 	q.mu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
 
 	for key, attempts := range batch {
 		ctx, cancel := context.WithTimeout(context.Background(), purgeRetryTimeout)
