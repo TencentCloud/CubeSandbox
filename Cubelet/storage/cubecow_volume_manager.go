@@ -146,7 +146,7 @@ func (m *XfsCow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRo
 	if snapshotRootfsVol == "" {
 		return nil, fmt.Errorf("snapshot rootfs volume is required")
 	}
-	snapshotName := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
+	snapshotName := SandboxRootfsName(sandboxID, gen)
 	devPath, err := m.createOrResolveSnapshotPathFromSource(ctx, snapshotRootfsVol, snapshotName)
 	if err != nil {
 		return nil, err
