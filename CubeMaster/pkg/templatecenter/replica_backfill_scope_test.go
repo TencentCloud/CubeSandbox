@@ -9,16 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
-	"github.com/glebarez/sqlite"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // A stored scope names the nodes of the moment the job ran. Entries whose node
@@ -77,21 +73,12 @@ func TestResolveBackfillNodesNoHealthyNodes(t *testing.T) {
 }
 
 // backfillPlacementScope starts from the latest CREATE job (highest attempt)
-// and adds the nodes of every REDO after it. Redos before that create, a
-// create without a scope and a template without a create job leave it
-// unscoped (nil).
+// and adds the nodes of every REDO after it. Redos before that create do not
+// count, and a create without a scope leaves the template unscoped (nil).
+// Without a usable create the redo scopes alone are the placement, and a row
+// that does not decode is skipped.
 func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
-	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
-	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	if err := db.AutoMigrate(&models.TemplateImageJob{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	oldDB := store.db
-	store.db = db
-	t.Cleanup(func() { store.db = oldDB })
+	db := newBuiltCallbackTestDB(t)
 
 	request := func(scope ...string) string {
 		raw, err := json.Marshal(&sandboxtypes.CreateTemplateFromImageReq{
@@ -120,10 +107,17 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		// tpl-3: unscoped create stays unscoped.
 		job("t3-create-1", "tpl-3", JobOperationCreate, 1, request()),
 		job("t3-redo-2", "tpl-3", JobOperationRedo, 2, request("node-a")),
-		// tpl-4: no create on record.
+		// tpl-4: no create on record; the redos are the placement.
 		job("t4-redo-1", "tpl-4", JobOperationRedo, 1, request("node-a")),
-		// tpl-5: malformed create request.
+		job("t4-redo-2", "tpl-4", JobOperationRedo, 2, request("node-b")),
+		// tpl-5: the create request no longer decodes; fall back to the
+		// redos after it.
 		job("t5-create-1", "tpl-5", JobOperationCreate, 1, "{not json"),
+		job("t5-redo-2", "tpl-5", JobOperationRedo, 2, request("node-b")),
+		// tpl-6: an undecodable redo is skipped, the rest still counts.
+		job("t6-create-1", "tpl-6", JobOperationCreate, 1, request("node-a")),
+		job("t6-redo-2", "tpl-6", JobOperationRedo, 2, "{not json"),
+		job("t6-redo-3", "tpl-6", JobOperationRedo, 3, request("node-c")),
 	}
 	if err := db.Create(&rows).Error; err != nil {
 		t.Fatalf("insert jobs: %v", err)
@@ -137,7 +131,9 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		{tpl: "tpl-1", want: []string{"node-a", "node-b", "node-c", "node-d"}},
 		{tpl: "tpl-2", want: []string{"node-gone", "node-b"}},
 		{tpl: "tpl-3", want: nil},
-		{tpl: "tpl-4", want: nil},
+		{tpl: "tpl-4", want: []string{"node-a", "node-b"}},
+		{tpl: "tpl-5", want: []string{"node-b"}},
+		{tpl: "tpl-6", want: []string{"node-a", "node-c"}},
 	} {
 		got, err := backfillPlacementScope(ctx, tc.tpl)
 		if err != nil {
@@ -146,8 +142,5 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s scope = %v, want %v", tc.tpl, got, tc.want)
 		}
-	}
-	if _, err := backfillPlacementScope(ctx, "tpl-5"); err == nil {
-		t.Fatal("tpl-5: want a decode error for a malformed create request")
 	}
 }
