@@ -303,6 +303,9 @@ sandbox-curl-sandbox.py（数据面 / HTTP）
 - `CUBE_SERVICE_PORT`：`sandbox-port-mapping.py` 的服务端口（默认 8080）。
   两个 curl 类脚本的服务端口都需在模板的 `--expose-port` 中声明
   （`sandbox-curl-sandbox.py` 固定用 8080）。
+- `sandbox-port-mapping.py` 需要部署时设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`
+  （Helm：`controlPlane.api.allowGetHostPort`）；该开关默认关闭，关闭时查询端点
+  会返回 403。
 - B 以 `allow_public_traffic=False` 创建也可以 —— curl 示例会自动携带 B 的
   `traffic_access_token`。
 

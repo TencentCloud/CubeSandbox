@@ -208,7 +208,12 @@ class Sandbox:
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
 
+        The deployment must enable host-port endpoint lookup
+        (``CUBE_API_ALLOW_GET_HOST_PORT=true``); it is off by default.
+
         Raises:
+            AuthenticationError: HTTP 403 when the deployment has host-port
+                endpoint lookup disabled (or 401/403 from authentication).
             SandboxNotFoundError: If the sandbox does not exist or the port
                 is not exposed.
             ApiError: On unexpected backend error.

@@ -81,6 +81,8 @@ pub struct SandboxService {
     cubemaster: CubeMasterClient,
     instance_type: String,
     sandbox_domain: String,
+    /// See `ServerConfig::allow_get_host_port`; false unless enabled.
+    allow_get_host_port: bool,
 }
 
 impl SandboxService {
@@ -93,7 +95,13 @@ impl SandboxService {
             cubemaster,
             instance_type,
             sandbox_domain,
+            allow_get_host_port: false,
         }
+    }
+
+    pub fn with_allow_get_host_port(mut self, allow: bool) -> Self {
+        self.allow_get_host_port = allow;
+        self
     }
 
     pub async fn list(
@@ -378,6 +386,15 @@ impl SandboxService {
         sandbox_id: &str,
         container_port: i32,
     ) -> AppResult<crate::models::ExposedPortEndpoint> {
+        // Checked before anything else so a disabled deployment answers the
+        // same for every sandbox and port, and never asks CubeMaster.
+        if !self.allow_get_host_port {
+            return Err(AppError::Forbidden(
+                "host-port endpoint lookup is disabled on this deployment \
+                 (CUBE_API_ALLOW_GET_HOST_PORT=false)"
+                    .to_string(),
+            ));
+        }
         if container_port <= 0 {
             return Err(AppError::BadRequest(format!(
                 "containerPort {} is invalid",
@@ -2280,6 +2297,72 @@ mod tests {
 
     fn params_error_reason() -> &'static str {
         r#""host-mount" entry[0]: hostPath "/tmp" is not within an allowed mount prefix"#
+    }
+
+    /// Fake CubeMaster answering exposed-port lookups with a host_port
+    /// endpoint; counts how often it was asked.
+    fn exposed_port_cubemaster(calls: Arc<std::sync::atomic::AtomicUsize>) -> Router {
+        Router::new().route(
+            "/cube/sandbox/info",
+            get(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "RequestID": "req-1",
+                        "ret": { "ret_code": 0, "ret_msg": "" },
+                        "data": [{
+                            "sandbox_id": "sbx-1",
+                            "status": 1,
+                            "host_id": "host-1",
+                            "template_id": "tpl-1",
+                            "host_ip": "10.0.0.1",
+                            "sandbox_ip": "192.168.0.5",
+                            "exposed_port_endpoint": "10.0.0.1:20001",
+                            "exposed_port_mode": "host_port",
+                            "exposed_port_host_port": 20001
+                        }]
+                    }))
+                }
+            }),
+        )
+    }
+
+    // The host-port endpoint is off unless the deployment opts in: the lookup
+    // answers 403 for every sandbox and port without asking CubeMaster.
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_forbidden_by_default() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_fake_cubemaster(exposed_port_cubemaster(calls.clone())).await;
+
+        for port in [8080, 0] {
+            let err = service
+                .get_exposed_port_endpoint("sbx-1", port)
+                .await
+                .expect_err("lookup must be refused while disabled");
+            assert!(
+                matches!(err, AppError::Forbidden(ref m) if m.contains("CUBE_API_ALLOW_GET_HOST_PORT")),
+                "expected Forbidden naming the switch, got {err:?}"
+            );
+            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_returned_when_allowed() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_fake_cubemaster(exposed_port_cubemaster(calls.clone()))
+            .await
+            .with_allow_get_host_port(true);
+
+        let endpoint = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect("endpoint");
+        assert_eq!(endpoint.endpoint, "10.0.0.1:20001");
+        assert_eq!(endpoint.host_port, Some(20001));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

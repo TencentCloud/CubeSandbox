@@ -317,6 +317,9 @@ Script-specific environment variables:
   (default 8080). The service port of both curl-based scripts must be
   declared in the template's `--expose-port` (`sandbox-curl-sandbox.py`
   always uses 8080).
+- `sandbox-port-mapping.py` needs the deployment to set
+  `CUBE_API_ALLOW_GET_HOST_PORT=true` (Helm: `controlPlane.api.allowGetHostPort`);
+  it is off by default and the endpoint lookup then fails with 403.
 - `allow_public_traffic=False` on B works too — the curl example forwards
   B's `traffic_access_token` automatically.
 

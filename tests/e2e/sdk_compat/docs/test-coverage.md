@@ -172,7 +172,9 @@ service port (same pattern as `test_mask_request_host.py`), which makes them
 scheduler-placement independent: the CubeProxy route resolves cross-node via
 the host-port mapping, and same-node pairs exercise the in-software hairpin
 loopback while cross-node pairs traverse the wire, both satisfying the same
-assertions. Neither group needs public internet.
+assertions. Neither group needs public internet. The host-port cases need the
+deployment to set `CUBE_API_ALLOW_GET_HOST_PORT=true`; with the default (off)
+the endpoint lookup answers 403 and they are skipped.
 
 `cases/lifecycle/test_pause_resume_network.py` covers the same create-time
 policies after an SDK pause + connect resume:

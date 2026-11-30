@@ -96,7 +96,9 @@ func (s *Sandbox) IsRunning(ctx context.Context) (bool, error) {
 // GetExposedPortEndpoint returns the hostIP:hostPort endpoint of a
 // template-declared exposed port. The endpoint works identically for
 // off-node, host-side, and in-sandbox callers (same-node sandbox callers are
-// served by CubeVS hairpin).
+// served by CubeVS hairpin). The deployment must enable host-port endpoint
+// lookup (CUBE_API_ALLOW_GET_HOST_PORT=true); it is off by default and the
+// call then fails with ErrAuthentication (HTTP 403).
 func (s *Sandbox) GetExposedPortEndpoint(ctx context.Context, port int) (string, error) {
 	if err := s.ensureClient(); err != nil {
 		return "", err

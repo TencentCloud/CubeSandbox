@@ -94,6 +94,16 @@ pub struct ServerConfig {
     /// Env var: CUBE_API_KEY
     #[serde(default)]
     pub cube_api_key: Option<String>,
+
+    /// Whether GET /sandboxes/{id}/exposed-ports/{port} may return a node's
+    /// hostIP:hostPort endpoint. Off by default: the endpoint lets a caller
+    /// dial the sandbox directly, past CubeProxy's routing and traffic-token
+    /// checks. Turning it off only hides the address; the host port itself
+    /// stays reachable at the node, so this is not a security boundary.
+    ///
+    /// Env var: CUBE_API_ALLOW_GET_HOST_PORT (true/1/yes/on; default false)
+    #[serde(default = "default_allow_get_host_port")]
+    pub allow_get_host_port: bool,
 }
 
 fn default_bind() -> String {
@@ -127,6 +137,20 @@ fn default_log_dir() -> String {
 fn default_log_prefix() -> String {
     "cube-api".to_string()
 }
+fn default_allow_get_host_port() -> bool {
+    std::env::var("CUBE_API_ALLOW_GET_HOST_PORT")
+        .map(|v| parse_bool_flag(&v))
+        .unwrap_or(false)
+}
+
+/// Parses an opt-in flag. Anything but an explicit yes is false, so a typo
+/// keeps the feature off.
+fn parse_bool_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
 
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
@@ -155,6 +179,22 @@ impl Default for ServerConfig {
             log_prefix: default_log_prefix(),
             auth_callback_url: None,
             cube_api_key: std::env::var("CUBE_API_KEY").ok().filter(|s| !s.is_empty()),
+            allow_get_host_port: default_allow_get_host_port(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool_flag;
+
+    #[test]
+    fn parse_bool_flag_accepts_only_explicit_yes() {
+        for yes in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_bool_flag(yes), "{yes:?} should enable");
+        }
+        for no in ["", "0", "false", "no", "off", "ture", "enabled"] {
+            assert!(!parse_bool_flag(no), "{no:?} should keep it disabled");
         }
     }
 }
