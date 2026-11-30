@@ -1967,6 +1967,8 @@ impl SandBox {
                 .await;
         }
 
+        // Quiesce the agent only after capture succeeds. On capture failure,
+        // rollback can resume the VM with its existing monitors and waiters.
         self.quiesce_agent_for_pause().await;
         let finish_result = async {
             let ch = ch.lock().await;

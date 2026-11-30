@@ -167,6 +167,10 @@ Open `cubecli exec` / interactive sessions block Pause. Cubelet returns `TaskPau
 
 The pause request can time out after 120 seconds while the node is still saving the snapshot. If the save completes, the sandbox can be resumed on the original node with the same ID. If a snapshot write or flush fails and the original VM resumes, the pause request fails and the sandbox stays `running`.
 
+Cubelet allows up to 20 minutes for the shim to return a snapshot capture result. Set `pause_capture_timeout` in the Cubelet cubebox-service configuration to change this limit. On timeout, Cubelet terminates the shim and its embedded VMM. It keeps the lifecycle lock and temporary snapshot volumes until the shim's entire thread group exits. If a thread remains blocked in Linux kernel I/O, `kill()` and `DELETE /sandboxes/{sandboxID}` return HTTP 503 with `Retry-After: 2` until the process can exit. Restore access to the backing storage on the compute node if the write is blocked indefinitely.
+
+Upgrade CubeShim, Cubelet, and CubeMaster together for failed-capture rollback. CubeShim reports that the original VM is running, Cubelet propagates that result, and CubeMaster uses it to clear the failed pause attempt.
+
 `pause()` does **not** cancel idle reclamation. With the default `on_timeout="kill"`, a later-paused sandbox is still destroyed once idle exceeds `timeout`. To keep a paused sandbox, pass `timeout=NEVER_TIMEOUT`, omit `timeout` (with no positive server default), or set a high `timeout` — see [Behaviour](#behaviour) below.
 
 `connect(timeout=...)` can update the idle timeout whether the sandbox is already running or must first resume from a pause. For a running sandbox, a positive timeout only extends the deadline when the requested window is longer; use `set_timeout(...)` when you intentionally need to shorten it:

@@ -62,6 +62,9 @@ type ServicesConfig struct {
 	DeadContainerTTLStr string `toml:"dead_container_ttl"`
 	deadContainerTTL    time.Duration
 
+	PauseCaptureTimeoutStr string `toml:"pause_capture_timeout"`
+	pauseCaptureTimeout    time.Duration
+
 	// ShimIntentTTLStr bounds how long the "a shim may have been spawned"
 	// record may keep a sandbox's tap, IP and volumes allocated when no
 	// process can be found for it anywhere on the host. Every other piece of
@@ -166,6 +169,10 @@ func init() {
 			}
 
 			config.shimIntentTTL = parseShimIntentTTL(config.ShimIntentTTLStr)
+			config.pauseCaptureTimeout, err = time.ParseDuration(config.PauseCaptureTimeoutStr)
+			if err != nil || config.pauseCaptureTimeout <= 0 {
+				config.pauseCaptureTimeout = defaultPauseCaptureTimeout
+			}
 
 			CubeLog.Infof("%v init config:%+v",
 				fmt.Sprintf("%v.%v", constants.CubeboxServicePlugin, constants.CubeboxServiceID), config)

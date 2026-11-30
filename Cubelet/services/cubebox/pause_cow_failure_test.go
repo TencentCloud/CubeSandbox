@@ -38,16 +38,18 @@ type pauseFailureTask struct {
 func (*pauseFailureTask) Update(context.Context, ...containerd.UpdateTaskOpts) error { return nil }
 
 func TestPauseFailureCleansPackageUnderWriteGuard(t *testing.T) {
-	for _, stage := range []string{"memory-prepare", "memory-validation", "finalize", "capture-timeout"} {
+	for _, stage := range []string{"memory-prepare", "memory-validation", "finalize", "capture-timeout", "capture-watchdog"} {
 		t.Run(stage, func(t *testing.T) {
 			installCleanupTemplateTestHooks(t)
 			origSpec, origLayout, origRootfs := pauseSnapshotSpec, pauseSnapshotLayout, pauseSnapshotRootfs
 			origMemory, origPrepare, origRelease := pauseSnapshotMemory, pausePrepareMetadata, pauseReleaseMetadata
 			origCleanup, origCommit, origDeactivate, origFinalize := pauseCleanupObjects, pauseCommitRootfs, pauseDeactivateObjects, pauseFinalizePackage
+			origPin := pinPauseCaptureRuntime
 			t.Cleanup(func() {
 				pauseSnapshotSpec, pauseSnapshotLayout, pauseSnapshotRootfs = origSpec, origLayout, origRootfs
 				pauseSnapshotMemory, pausePrepareMetadata, pauseReleaseMetadata = origMemory, origPrepare, origRelease
 				pauseCleanupObjects, pauseCommitRootfs, pauseDeactivateObjects, pauseFinalizePackage = origCleanup, origCommit, origDeactivate, origFinalize
+				pinPauseCaptureRuntime = origPin
 			})
 			id := "snap-failure-" + stage
 			home := filepath.Join(t.TempDir(), id)
@@ -155,10 +157,26 @@ func TestPauseFailureCleansPackageUnderWriteGuard(t *testing.T) {
 			}
 			var rsp *cubebox.UpdateCubeSandboxResponse
 			var err error
-			if stage == "capture-timeout" {
+			pinPauseCaptureRuntime = func(*local, context.Context, *cubeboxstore.CubeBox, containerd.Task) (func(context.Context), func(), error) {
+				return func(context.Context) {
+					t.Error("expected capture to finish without process teardown")
+				}, func() {}, nil
+			}
+			if stage == "capture-timeout" || stage == "capture-watchdog" {
 				synctest.Test(t, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(requestCtx, 120*time.Second)
 					defer cancel()
+					stopRequested := make(chan struct{})
+					shimExited := make(chan struct{})
+					defer close(shimExited)
+					if stage == "capture-watchdog" {
+						pinPauseCaptureRuntime = func(*local, context.Context, *cubeboxstore.CubeBox, containerd.Task) (func(context.Context), func(), error) {
+							return func(context.Context) {
+								close(stopRequested)
+								<-shimExited
+							}, func() {}, nil
+						}
+					}
 					task := &blockingPauseTask{started: make(chan context.Context), saved: make(chan struct{}, 2)}
 					defer close(task.saved)
 					sb.FirstContainer().Container = &pauseFailureContainer{fakeDestroyContainer{task: task}}
@@ -170,7 +188,7 @@ func TestPauseFailureCleansPackageUnderWriteGuard(t *testing.T) {
 
 					<-task.started // CheckPauseAllowed preflight
 					task.saved <- struct{}{}
-					<-task.started // PauseToSnapshot is now writing
+					shimCtx := <-task.started // PauseToSnapshot is now writing
 					<-ctx.Done()
 					synctest.Wait()
 					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
@@ -179,14 +197,34 @@ func TestPauseFailureCleansPackageUnderWriteGuard(t *testing.T) {
 					require.False(t, objectsCleaned)
 					require.DirExists(t, home)
 
-					task.saved <- struct{}{}
+					if stage == "capture-watchdog" {
+						<-stopRequested
+						// Even a late RPC reply must not clear the write guard
+						// once the watchdog has started stopping the process.
+						task.saved <- struct{}{}
+						synctest.Wait()
+						require.NoError(t, shimCtx.Err())
+						assertExternalOperationsBlocked()
+						require.False(t, metadataCleaned)
+						require.False(t, objectsCleaned)
+						require.DirExists(t, home)
+						shimExited <- struct{}{}
+					} else {
+						task.saved <- struct{}{}
+					}
 					<-done
 				})
 			} else {
 				rsp, err = s.updateWithPauseCow(requestCtx, req, sb)
 			}
 			require.NoError(t, err)
-			require.Equal(t, errorcode.ErrorCode_Unknown, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+			if stage == "capture-watchdog" {
+				require.Equal(t, errorcode.ErrorCode_TaskPauseFailed, rsp.GetRet().GetRetCode())
+				require.Contains(t, rsp.GetRet().GetRetMsg(), "stopped after shim exit")
+				require.NotContains(t, rsp.GetExtInfo(), extInfoPauseVMRunning)
+			} else {
+				require.Equal(t, errorcode.ErrorCode_Unknown, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+			}
 			require.Equal(t, stage == "finalize" || stage == "capture-timeout", finalizeCalled)
 			require.True(t, metadataCleaned, "pause failure must reach metadata cleanup")
 			require.True(t, objectsCleaned, "pause failure must sweep sealed object names")

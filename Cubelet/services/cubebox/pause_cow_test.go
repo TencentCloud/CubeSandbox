@@ -48,7 +48,12 @@ func TestCapturePauseSnapshotFinishesAfterCallerDeadline(t *testing.T) {
 		task := &blockingPauseTask{started: make(chan context.Context), saved: make(chan struct{}, 1)}
 		defer close(task.saved)
 		result := make(chan error, 1)
-		go func() { result <- capturePauseSnapshot(ctx, task, "{}") }()
+		go func() {
+			_, err := capturePauseSnapshot(ctx, task, "{}", defaultPauseCaptureTimeout, func(context.Context) {
+				t.Error("a caller deadline must not stop capture")
+			})
+			result <- err
+		}()
 
 		shimCtx := <-task.started
 		<-ctx.Done()

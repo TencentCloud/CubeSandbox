@@ -167,6 +167,10 @@ sandbox.run_code("print('back!')")    # 像没暂停过一样继续用
 
 暂停请求等满 120 秒时，节点可能仍在保存快照。如果快照保存完成，可以在原节点用同一个 ID 恢复沙箱。如果快照写入或刷盘失败，且原虚拟机已恢复运行，暂停请求会返回失败，沙箱保持 `running`。
 
+Cubelet 默认等候 shim 返回快照写入结果最多 20 分钟，可通过 Cubelet 的 cubebox-service 配置项 `pause_capture_timeout` 调整。超时后，Cubelet 会向 shim 及其内嵌的 VMM 所在进程发送终止信号，确认整个线程组退出后才清理临时快照卷、释放生命周期锁。如果线程仍卡在 Linux 内核 I/O，该沙箱的 `kill()` 和 `DELETE /sandboxes/{sandboxID}` 会返回 HTTP 503 和 `Retry-After: 2`，直到进程能够退出。若写入一直卡住，请先恢复计算节点到后端存储的访问。
+
+快照写入失败后的回滚需要同时升级 CubeShim、Cubelet 和 CubeMaster。CubeShim 报告原虚拟机已恢复运行，Cubelet 将结果传给 CubeMaster，后者据此清除失败的暂停记录。
+
 `pause()` **不会取消**空闲回收。默认 `on_timeout="kill"` 时，之后被暂停的沙箱空闲仍超过 `timeout` 一样会被销毁。若要保住暂停中的沙箱，请传 `timeout=NEVER_TIMEOUT`、省略 `timeout`（且服务端未设正数默认）、或把 `timeout` 设得足够大——见下文 [行为说明](#行为说明)。
 
 `connect(timeout=...)` 可以更新空闲超时，无论沙箱已经在运行，还是需要先从暂停状态恢复。对于运行中的沙箱，正数 timeout 只会在请求窗口更长时延长 deadline；如果要主动缩短生命周期，请使用 `set_timeout(...)`：

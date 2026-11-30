@@ -408,14 +408,14 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 
 func TestRecoverTimedOutPauseForResumeUsesProductionWrapper(t *testing.T) {
 	oldProbe := timedOutPauseProbe
-	timedOutPauseProbe = func(_ context.Context, hostIP, sandboxID string) bool {
+	timedOutPauseProbe = func(_ context.Context, hostIP, sandboxID string) cubebox.ContainerState {
 		require.Equal(t, "127.0.0.1", hostIP)
 		require.Equal(t, "sb", sandboxID)
-		return false
+		return cubebox.ContainerState_CONTAINER_UNKNOWN
 	}
 	t.Cleanup(func() { timedOutPauseProbe = oldProbe })
 
-	_, err := recoverTimedOutPauseForResume(
+	_, _, err := recoverTimedOutPauseForResume(
 		context.Background(),
 		&types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"},
 		&pausesnap.Record{
@@ -438,11 +438,69 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	require.NoError(t, db.Create(row).Error)
 	rec, err := pausesnap.GetBySandbox(context.Background(), "sb")
 	require.NoError(t, err)
-	healed, err := recoverTimedOutPauseForResumeWithProbe(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1",
-		func(context.Context, string, string) bool { return true })
+	healed, running, err := recoverTimedOutPauseForResumeWithProbe(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1",
+		func(context.Context, string, string) cubebox.ContainerState {
+			return cubebox.ContainerState_CONTAINER_PAUSED
+		})
 	require.NoError(t, err)
+	require.False(t, running)
 	require.Equal(t, "READY", healed.Status)
 	require.Empty(t, p.Events(), "healing a timed-out pause is not a new successful pause")
+}
+
+func TestResumeAfterTimedOutPauseRollback(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("binding_changed=%t", changed), func(t *testing.T) {
+			const sandboxID = "sb-timeout-rollback"
+			const originIP = "127.0.0.1"
+			const timeoutError = "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+			ctx := context.Background()
+			db := webhooktest.SnapshotDB(t)
+			pausesnap.Init(db)
+			t.Cleanup(func() { pausesnap.Init(nil) })
+			t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+			publisher := lifecycleBuffer(t)
+			row := &models.PauseSnapshotRecord{
+				SnapshotID: "snap-timeout", SandboxID: sandboxID, NodeIP: originIP,
+				InstanceType: "cubebox", Status: pausesnap.StatusFailed, LastError: timeoutError,
+			}
+			require.NoError(t, db.Create(row).Error)
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+			patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				require.Equal(t, originIP, addr)
+				require.Equal(t, sandboxID, req.GetId())
+				if changed {
+					require.NoError(t, db.Model(row).Update("status", pausesnap.StatusReady).Error)
+				}
+				return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+					Id:         sandboxID,
+					Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+				}}}, nil
+			})
+			patches.ApplyFunc(cubelet.Create, func(context.Context, string, *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
+				t.Fatal("a rolled-back pause must not recreate the VM")
+				return nil, nil
+			})
+
+			rsp := resumeFromPauseSnapshot(ctx, &types.UpdateRequest{SandboxID: sandboxID, InstanceType: "cubebox", Action: "resume"}, "127.0.0.2")
+			require.Equal(t, int(errorcode.MasterCode(ec.ErrorCode_TaskStateInvalid)), rsp.Ret.RetCode)
+			require.Contains(t, rsp.Ret.RetMsg, "is already running")
+			cached := localcache.GetSandboxCache(sandboxID)
+			require.NotNil(t, cached)
+			require.Equal(t, originIP, cached.HostIP)
+			require.Empty(t, publisher.Events())
+
+			rec, err := pausesnap.GetBySandbox(ctx, sandboxID)
+			if changed {
+				require.NoError(t, err)
+				require.Equal(t, pausesnap.StatusReady, rec.Status)
+			} else {
+				require.ErrorIs(t, err, pausesnap.ErrNotFound)
+			}
+		})
+	}
 }
 
 func TestDisabledRuntimeSkipsLifecycleProducerPreparation(t *testing.T) {

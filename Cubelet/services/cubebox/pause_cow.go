@@ -367,15 +367,6 @@ var (
 	pauseFinalizePackage   = storage.FinalizeS3PackageSnapshots
 )
 
-func capturePauseSnapshot(ctx context.Context, task containerd.Task, configJSON string) error {
-	// A canceled Update can return while the VMM is still writing. Wait for
-	// the shim's save result before the caller can release the snapshot volumes.
-	return task.Update(context.WithoutCancel(ctx), containerd.WithAnnotations(map[string]string{
-		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
-		shimUpdatePauseSnapshotAnnotation: configJSON,
-	}))
-}
-
 // updateWithPauseCow pauses a running sandbox into a CubeCow-backed catalog
 // snapshot (same layout as CommitSandbox), packs sandbox_spec.json beside the
 // snapshot files, asks the shim to exit, then fully destroys the live sandbox.
@@ -631,6 +622,21 @@ func (s *service) updateWithPauseCow(
 		return rsp, nil
 	}
 
+	task, err := sb.FirstContainer().Container.Task(workCtx, nil)
+	if err != nil {
+		return failPause(errorcode.ErrorCode_TaskPauseFailed, err.Error())
+	}
+	stopCapture, releaseCapture, err := pinPauseCaptureRuntime(s.cubeboxMgr, workCtx, sb, task)
+	if err != nil {
+		// No capture request was sent. Leave the original VM available.
+		rollBackLocalPauseAttempt(sb, prevLiveSnap, snapID, cleanupArtifacts(workCtx))
+		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
+		rsp.Ret.RetCode = errorcode.ErrorCode_TaskPauseFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	defer releaseCapture()
+
 	for _, c := range sb.AllContainers() {
 		if c.Status != nil {
 			c.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
@@ -650,10 +656,6 @@ func (s *service) updateWithPauseCow(
 	}
 	doPreStop(workCtx, sb.FirstContainer())
 
-	task, err := sb.FirstContainer().Container.Task(workCtx, nil)
-	if err != nil {
-		return failPause(errorcode.ErrorCode_TaskPauseFailed, err.Error())
-	}
 	stageTimings.PreStopTaskMS = durationMS(time.Since(preStopTaskStarted))
 
 	// memoryObject is already a clone of the restore base for incremental
@@ -684,12 +686,16 @@ func (s *service) updateWithPauseCow(
 	// failure — do not treat ttrpc closed as success (shim no longer self-exits
 	// on PauseToSnapshot). Cubelet reaps the shim via keep_tombstone Delete below.
 	vmmPauseStarted := time.Now()
-	captureErr := capturePauseSnapshot(captureCtx, task, string(cfgJSON))
+	captureTimeout := defaultPauseCaptureTimeout
+	if s.config != nil && s.config.pauseCaptureTimeout > 0 {
+		captureTimeout = s.config.pauseCaptureTimeout
+	}
+	vmRunning, captureErr := capturePauseSnapshot(captureCtx, task, string(cfgJSON), captureTimeout, stopCapture)
 	workCtx, finalizeCancel := context.WithTimeout(pauseCtx, pauseCowWorkTimeout)
 	defer finalizeCancel()
 	if captureErr != nil {
 		cleanupOK := cleanupArtifacts(workCtx)
-		if pauseCaptureLeftVMRunning(captureErr.Error()) {
+		if vmRunning {
 			rollBackLocalPauseAttempt(sb, prevLiveSnap, snapID, cleanupOK)
 			rsp.ExtInfo = map[string][]byte{extInfoPauseVMRunning: []byte("true")}
 		} else {

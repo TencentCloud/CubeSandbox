@@ -37,8 +37,8 @@ const (
 	// node call and completed or failed after it.
 	StatusCreating = "CREATING"
 	statusCreating = StatusCreating
-	// StatusFailed is a terminal Pause failure. Binding and sandbox proxy are
-	// kept so the user can see the failure; Resume is rejected until Delete.
+	// StatusFailed records a Pause failure. Keep the binding and proxy so the
+	// user can see the failure. Resume can reconcile an RPC timeout with Cubelet.
 	StatusFailed = "FAILED"
 	statusFailed = StatusFailed
 	// StatusDeleteFailed marks a Delete whose node-side cleanup failed: the
@@ -315,6 +315,22 @@ func Abort(ctx context.Context, sandboxID, snapshotID string) {
 		Delete(&models.PauseSnapshotRecord{}).Error; err != nil {
 		log.G(ctx).Warnf("pausesnap.Abort delete failed sandbox=%s snap=%s: %v", sandboxID, snapshotID, err)
 	}
+}
+
+// DeleteFailedBinding removes the observed FAILED binding after Cubelet
+// confirms the original VM is running. A changed status or error survives.
+func DeleteFailedBinding(ctx context.Context, rec *Record) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if rec == nil || rec.SandboxID == "" || rec.SnapshotID == "" {
+		return errors.New("sandboxID and snapshotID are required")
+	}
+	return client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
+		Where("snapshot_id = ? AND sandbox_id = ? AND status = ? AND last_error = ?",
+			rec.SnapshotID, rec.SandboxID, statusFailed, rec.LastError).
+		Delete(&models.PauseSnapshotRecord{}).Error
 }
 
 // GetBySandbox returns the pause snapshot binding for a sandbox.
