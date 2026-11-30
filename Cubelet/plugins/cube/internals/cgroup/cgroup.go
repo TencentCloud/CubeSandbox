@@ -75,6 +75,23 @@ func applyVMResizeAnnotations(res *CubeVMMResource, annotations map[string]strin
 	}
 }
 
+// validateVMResizeArch rejects dynamic VM CPU/memory hotplug limits or
+// post-restore resize requests on non-amd64 hosts, where Cloud Hypervisor
+// direct-kernel boot does not support ACPI CPU/memory hotplug.
+func validateVMResizeArch(res CubeVMMResource, goarch string) error {
+	if goarch == "amd64" {
+		return nil
+	}
+	hasMaxLimits := (res.MaxCPU > 0 && res.MaxCPU > res.CPU) ||
+		(res.MaxMemory > 0 && res.MaxMemory > res.Memory)
+	hasResize := (res.SnapCPU > 0 && res.CPU > res.SnapCPU) ||
+		(res.SnapMemory > 0 && res.Memory > res.SnapMemory)
+	if !hasMaxLimits && !hasResize {
+		return nil
+	}
+	return fmt.Errorf("dynamic VM CPU/memory hotplug resize is only supported on amd64 hosts (current arch: %s)", goarch)
+}
+
 type VmSnapshotSpec struct {
 	CPU                 int    `json:"cpu"`
 	Memory              int    `json:"memory"`

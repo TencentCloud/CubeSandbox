@@ -260,6 +260,7 @@ impl Snapshot {
     }
 
     fn boot_vm(&mut self) -> CResult<()> {
+        self.res.validate_host_arch()?;
         let mut vm_config = VmConfig::default();
         vm_config
             .set_kernel(self.kernel.clone())

@@ -307,16 +307,49 @@ impl VmResource {
         }
     }
 
+    pub fn effective_snap_memory(&self) -> u64 {
+        if self.snap_memory > 0 {
+            self.snap_memory
+        } else {
+            self.memory
+        }
+    }
+
     pub fn effective_max_cpu(&self) -> u32 {
         self.max_cpu.max(self.effective_snap_cpu()).max(self.cpu)
     }
 
     pub fn effective_max_memory(&self) -> u64 {
-        self.max_memory.max(self.snap_memory).max(self.memory)
+        self.max_memory
+            .max(self.effective_snap_memory())
+            .max(self.memory)
     }
 
     pub fn needs_resize(&self) -> bool {
-        self.cpu > self.effective_snap_cpu() || self.memory > self.snap_memory
+        self.cpu > self.effective_snap_cpu() || self.memory > self.effective_snap_memory()
+    }
+
+    pub fn has_hotplug_limits(&self) -> bool {
+        self.effective_max_cpu() > self.effective_snap_cpu()
+            || self.effective_max_memory() > self.effective_snap_memory()
+    }
+
+    /// Rejects dynamic CPU/memory hotplug limits or post-restore resize on
+    /// non-x86_64 hosts, where Cloud Hypervisor direct-kernel boot does not
+    /// support ACPI CPU/memory hotplug.
+    pub fn validate_arch_support(&self, arch: &str) -> CResult<()> {
+        if arch == "x86_64" || (!self.needs_resize() && !self.has_hotplug_limits()) {
+            return Ok(());
+        }
+        Err(format!(
+            "dynamic VM CPU/memory hotplug resize is only supported on x86_64 (current arch: {})",
+            arch
+        )
+        .into())
+    }
+
+    pub fn validate_host_arch(&self) -> CResult<()> {
+        self.validate_arch_support(std::env::consts::ARCH)
     }
 }
 
@@ -604,8 +637,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resized.effective_snap_cpu(), 2);
+        assert_eq!(resized.effective_snap_memory(), 1024);
         assert_eq!(resized.effective_max_cpu(), 8);
         assert_eq!(resized.effective_max_memory(), 4096);
         assert!(resized.needs_resize());
+        assert!(resized.has_hotplug_limits());
+    }
+
+    #[test]
+    fn test_vm_resource_validate_arch_support() {
+        let cold_base = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            ..Default::default()
+        };
+        assert!(!cold_base.needs_resize());
+        assert!(!cold_base.has_hotplug_limits());
+        assert!(cold_base.validate_arch_support("aarch64").is_ok());
+
+        let with_max = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert!(with_max.validate_arch_support("x86_64").is_ok());
+        assert!(with_max.validate_arch_support("aarch64").is_err());
+
+        let with_resize = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            snap_cpu: 2,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert!(with_resize.validate_arch_support("x86_64").is_ok());
+        assert!(with_resize.validate_arch_support("aarch64").is_err());
     }
 }

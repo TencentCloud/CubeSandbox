@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -373,6 +374,10 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
 			vmSnapshotSpec.PreservedMemory, vmSnapshotSpec.SnapPreservedMemory)
 	}
 	l.vmSpecLock.RUnlock()
+
+	if err := validateVMResizeArch(vmSnapshotSpec, runtime.GOARCH); err != nil {
+		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "%s", err)
+	}
 
 	fullCgID, err = l.pool.Get(ctx, opts.GetSandboxID(), usePoolV2, numa)
 	if err != nil {

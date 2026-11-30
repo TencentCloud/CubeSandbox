@@ -637,6 +637,7 @@ impl SandBox {
     }
 
     pub async fn create_sandbox(&mut self, trace: &Trace) -> CResult<()> {
+        self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
         //todo: app snapshot
@@ -931,6 +932,7 @@ impl SandBox {
     }
 
     pub async fn prepare_resource(&mut self) -> CResult<VmConfig> {
+        self.conf.vm_res.validate_host_arch()?;
         let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
         vc.set_kernel(self.conf.kernel.clone())
             .set_vcpus(self.conf.vm_res.cpu)
@@ -2033,8 +2035,9 @@ impl SandBox {
     }
 
     async fn apply_post_restore_resize(&mut self) -> CResult<()> {
+        self.conf.vm_res.validate_host_arch()?;
         let snap_cpu = self.conf.vm_res.effective_snap_cpu();
-        let snap_mem = self.conf.vm_res.snap_memory;
+        let snap_mem = self.conf.vm_res.effective_snap_memory();
         let desired_vcpus = (self.conf.vm_res.cpu > snap_cpu).then_some(self.conf.vm_res.cpu as u8);
         let desired_ram = (self.conf.vm_res.memory > snap_mem)
             .then_some(self.conf.vm_res.memory * 1024 * 1024);
