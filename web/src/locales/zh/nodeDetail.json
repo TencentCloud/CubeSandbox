@@ -100,6 +100,31 @@
     "invalidInteger": "{{field}}必须是非负整数。",
     "invalidMem": "内存配额格式错误：需为数字（可带小数）+ Ki/Mi/Gi/Ti 单位，如 262144Mi。"
   },
+  "disposition": {
+    "title": "节点处置",
+    "state": {
+      "down": "失联",
+      "cubelet_down": "Cubelet 异常",
+      "reconciling": "对账中"
+    },
+    "since": "自 {{when}}",
+    "recoveryReady": "可恢复",
+    "yes": "是",
+    "no": "否",
+    "recover": "恢复节点",
+    "confirm": "确认",
+    "cancel": "取消",
+    "destroy": "销毁全部沙箱",
+    "markDown": "标记失联",
+    "plan": "迁移计划",
+    "evacuate": "迁移沙箱",
+    "evacuateConfirmHint": "请确认主机已断电，输入 {{nodeID}} 以执行跨机疏散：",
+    "confirmEvacuate": "确认迁移",
+    "recovered": "节点已恢复。",
+    "markedDown": "节点已标记为失联。",
+    "destroyed": "已提交沙箱销毁。",
+    "evacuated": "迁移已执行。"
+  },
   "labels": {
     "add": "添加标签",
     "addRow": "添加标签",

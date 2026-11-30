@@ -90,6 +90,30 @@ type Config struct {
 	Warehouse WarehouseConfig `yaml:"warehouse"`
 	Store     StoreConfig     `yaml:"store"`
 	OpsAgent  OpsAgentConfig  `yaml:"ops_agent"`
+
+	NodeDownWatcher NodeDownWatcherConfig `yaml:"node_down_watcher"`
+}
+
+// NodeDownWatcherConfig configures the CubeOps node-down detector. Enabled and
+// AutoIsolate default to true; DownGrace defaults to 120s.
+type NodeDownWatcherConfig struct {
+	Enabled        *bool         `yaml:"enabled"`
+	DownGrace      time.Duration `yaml:"down_grace"`
+	AutoIsolate    *bool         `yaml:"auto_isolate"`
+	ConsoleBaseURL string        `yaml:"console_base_url"`
+}
+
+// WatcherEnabled defaults to true.
+func (c NodeDownWatcherConfig) WatcherEnabled() bool { return defaultTrue(c.Enabled) }
+
+// WatcherAutoIsolate defaults to true.
+func (c NodeDownWatcherConfig) WatcherAutoIsolate() bool { return defaultTrue(c.AutoIsolate) }
+
+// ApplyNodeDownWatcherDefaults fills unset durations.
+func (c *NodeDownWatcherConfig) ApplyNodeDownWatcherDefaults() {
+	if c.DownGrace <= 0 {
+		c.DownGrace = 120 * time.Second
+	}
 }
 
 // OpsAgentConfig configures the CubeOps → ops-agent push channel;
@@ -190,6 +214,7 @@ func Load() (*Config, error) {
 	overrideFromEnv(cfg)
 
 	// Default durations.
+	cfg.NodeDownWatcher.ApplyNodeDownWatcherDefaults()
 	if cfg.AccessTTL == 0 {
 		cfg.AccessTTL = 15 * time.Minute
 	}

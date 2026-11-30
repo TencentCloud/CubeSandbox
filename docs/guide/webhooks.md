@@ -55,7 +55,7 @@ be nonblank and unique; they identify subscriptions, not sandboxes.
 | `allowed_cidrs` | empty | At most 64 valid CIDRs for private/loopback destinations |
 | `subscriptions` | empty | At most 64 subscriptions |
 | `subscriptions[].enabled` | `false` | Subscription switch |
-| `subscriptions[].id`, `.url`, `.events` | unset | Required; ID ≤1024 bytes, URL ≤4096 bytes, 1–6 distinct supported events |
+| `subscriptions[].id`, `.url`, `.events` | unset | Required; ID ≤1024 bytes, URL ≤4096 bytes, 1–13 distinct supported events |
 
 These count limits do not bound process RSS. Global enable with no active
 subscription does no capture or delivery work. Disabled operation skips
@@ -97,6 +97,43 @@ Killed follows original success rules for missing nodes, nil/not-found responses
 and warning-only cleanup. It adds no independent proof of physical destruction
 or completed binding removal. Business retries keep their original node calls;
 notifications introduce no completion gate or producer deduplication.
+
+## Node events (produced by CubeOps)
+
+CubeOps' node-disposition watcher pushes node events directly to the Master
+ingest endpoint `POST /internal/v1/webhook-events` with a short timeout. The
+Master validates the envelope (64 KiB limit, UUID, RFC3339, `node.*` only),
+then fans it out to matching subscriptions exactly like a lifecycle event.
+**Cubelet does not report capabilities**; node events describe cluster
+observations only.
+
+| Event | Trigger |
+| --- | --- |
+| `node.health.down` | Heartbeat expired and the ops-agent is unreachable beyond `down_grace` |
+| `node.health.cubelet_down` | Heartbeat expired but the ops-agent answers |
+| `node.health.mass_unreachable` | Too many newly down nodes in one tick; batch evacuation suppressed (cluster-scoped, `node_id` is `cluster`) |
+| `node.health.recovered` | Heartbeat returned (`down` / `cubelet_down` → `reconciling`) |
+| `node.disposition.evacuation_finished` | One cross-node evacuation finished |
+| `node.disposition.sandboxes_destroyed` | An operator destroyed sandboxes on a lost node |
+| `node.disposition.recovered` | An operator completed node recovery |
+
+The envelope matches lifecycle events:
+
+```json
+{
+  "id": "uuid",
+  "version": "v2",
+  "type": "node.health.down",
+  "timestamp": "2026-11-27T04:00:00Z",
+  "node_id": "10.0.0.2",
+  "event_data": {"severity": "critical", "incident_id": "10.0.0.2-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
+}
+```
+
+With no matching subscription the Master returns 200 `published:false`, and
+CubeOps marks the event delivered instead of retrying forever. With a matching
+subscription delivery is at-least-once; receivers deduplicate by `id` and
+aggregate by `incident_id`.
 
 ## Receive and deduplicate
 

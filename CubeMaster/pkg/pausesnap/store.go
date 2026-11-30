@@ -322,6 +322,33 @@ func Abort(ctx context.Context, sandboxID, snapshotID string) {
 	}
 }
 
+// ListBySandboxes returns the latest pause binding per sandbox for sandboxIDs
+// in a single query.
+func ListBySandboxes(ctx context.Context, sandboxIDs []string) (map[string]*Record, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrNotReady
+	}
+	out := make(map[string]*Record, len(sandboxIDs))
+	if len(sandboxIDs) == 0 {
+		return out, nil
+	}
+	var rows []models.PauseSnapshotRecord
+	if err := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
+		Where("sandbox_id IN ?", sandboxIDs).
+		Order("updated_at desc").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if _, exists := out[rows[i].SandboxID]; exists {
+			continue
+		}
+		out[rows[i].SandboxID] = recordFromModel(&rows[i])
+	}
+	return out, nil
+}
+
 // GetBySandbox returns the pause snapshot binding for a sandbox.
 func GetBySandbox(ctx context.Context, sandboxID string) (*Record, error) {
 	client := getDB()

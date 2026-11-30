@@ -138,7 +138,30 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 		{
 			table:   "t_cube_sandbox_spec",
 			columns: []string{"sandbox_id", "request_json", "backfilled", "backend"},
-			indexes: []string{"idx_sandbox_spec_deleted_at", "idx_sandbox_spec_backend"},
+			indexes: []string{
+				"idx_sandbox_spec_deleted_at",
+				"idx_sandbox_spec_backend",
+				"idx_sandbox_spec_host_id",
+			},
+		},
+		{
+			table:   "t_cube_sandbox_status",
+			columns: []string{"owner_epoch", "restore_source", "evacuated_from"},
+		},
+		{
+			table: "t_cube_node_pending_reclaim",
+			columns: []string{
+				"node_id", "sandbox_id", "owner_epoch", "reason", "kind",
+				"volume_ids", "rootfs_name", "backend", "created_at",
+			},
+			indexes: []string{"uk_pending_reclaim_node_sandbox", "idx_pending_reclaim_node"},
+		},
+		{
+			table: "t_cube_node_disposition",
+			columns: []string{
+				"node_id", "state", "since", "incident_id",
+				"isolated_by_watcher", "last_alert_at", "version", "updated_at",
+			},
 		},
 		{
 			table:   "t_cube_instance_info",
@@ -157,6 +180,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "origin_sandbox_id", "origin_node_id",
 				"backend", "remote_status", "request_json", "export_uuids",
+				"rootfs_capture",
 			},
 			absent: []string{"retain"},
 			indexes: []string{

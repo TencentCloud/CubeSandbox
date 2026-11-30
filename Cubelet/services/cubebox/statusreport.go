@@ -131,6 +131,7 @@ func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool)
 		RestartCount:            cb.RestartCount,
 		LastExitReason:          cb.LastExitReason,
 		StatusSeq:               cb.StatusSeq,
+		OwnerEpoch:              cb.OwnerEpoch,
 		LastRestartAt:           unixNanoTime(cb.LastRestartAt),
 		LastSuccessfulRestartAt: unixNanoTime(cb.LastSuccessfulRestartAt),
 		LastFailedRestartAt:     unixNanoTime(cb.LastFailedRestartAt),
@@ -144,7 +145,8 @@ func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool)
 		item.RestartPolicy = cb.Labels[restartpolicy.Label]
 	}
 	cb.Unlock()
-	if item.SandboxID == "" || (item.RestartState == "" && item.RestartCount == 0 && item.StatusSeq == 0) {
+	if item.SandboxID == "" ||
+		(item.RestartState == "" && item.RestartCount == 0 && item.StatusSeq == 0 && item.OwnerEpoch == 0) {
 		return statusclient.Item{}, false
 	}
 	if item.RestartPolicy == "" {

@@ -66,3 +66,21 @@ func (c *Client) PushQuota(ctx context.Context, hostIP string, req model.OpsAgen
 	}
 	return out.Applied, nil
 }
+
+// Ping checks whether the node-local ops-agent is reachable.
+func (c *Client) Ping(ctx context.Context, hostIP string) error {
+	url := fmt.Sprintf("http://%s:%d/health", hostIP, c.port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("agent unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("agent returned %s", resp.Status)
+	}
+	return nil
+}

@@ -49,7 +49,7 @@ webhooks:
 | `allowed_cidrs` | 空 | 最多 64 个有效 CIDR，允许私网/回环目标 |
 | `subscriptions` | 空 | 最多 64 个订阅 |
 | `subscriptions[].enabled` | `false` | 订阅开关 |
-| `subscriptions[].id`, `.url`, `.events` | 未设置 | 必填；ID ≤1024 字节，URL ≤4096 字节，1–6 个不同的支持事件 |
+| `subscriptions[].id`, `.url`, `.events` | 未设置 | 必填；ID ≤1024 字节，URL ≤4096 字节，1–13 个不同的支持事件 |
 
 这些数量限制不是进程 RSS 上限。全局开启但没有活动订阅时，不执行捕获或投递。
 关闭时跳过通知准备；开启后仍消耗 CPU 和内存。
@@ -83,6 +83,38 @@ provider 缺失或失败时也可能如此，因为截止时间可由既有 fall
 Killed 遵循原业务对缺节点、nil/not-found 响应和 warn-only 清理的成功规则，不增加
 物理销毁或 binding 删除完成的独立证明。业务重试仍执行原节点调用，通知不引入完成门控
 或生产端去重。
+
+## 节点事件（CubeOps 产生）
+
+CubeOps 的节点处置检测以短超时直接将节点事件推送到 Master 的内部入口
+`POST /internal/v1/webhook-events`。Master 校验报文（64 KiB 上限、UUID、RFC3339、只接受
+`node.*`）后，与生命周期事件一样扇出给匹配订阅。
+**Cubelet 不上报能力**；节点事件只描述集群观测，不承担能力协商。
+
+| 事件 | 触发条件 |
+| --- | --- |
+| `node.health.down` | 心跳过期且 ops-agent 不可达，超过 `down_grace` |
+| `node.health.cubelet_down` | 心跳过期但 ops-agent 可达 |
+| `node.health.mass_unreachable` | 同一轮新 Down 占比过高，抑制批量疏散（集群级事件，`node_id` 固定为 `cluster`） |
+| `node.health.recovered` | 心跳恢复（`down` / `cubelet_down` → `reconciling`） |
+| `node.disposition.evacuation_finished` | 一次跨机疏散结束 |
+| `node.disposition.sandboxes_destroyed` | 运维销毁失联节点上的沙箱 |
+| `node.disposition.recovered` | 运维完成节点恢复（清状态、解除隔离） |
+
+信封与生命周期事件一致：
+
+```json
+{
+  "id": "uuid",
+  "version": "v2",
+  "type": "node.health.down",
+  "timestamp": "2026-11-27T04:00:00Z",
+  "node_id": "10.0.0.2",
+  "event_data": {"severity": "critical", "incident_id": "10.0.0.2-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
+}
+```
+
+未配置匹配订阅时 Master 返回 200 `published:false`；`down`/`cubelet_down` 告警每小时周期重复推送作为兜底，接收端按 `id` 去重、按 `incident_id` 聚合。
 
 ## 接收与去重
 

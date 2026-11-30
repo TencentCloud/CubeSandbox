@@ -338,8 +338,12 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return snapshotErr, rootfsErr
 	}
 
+	// How the rootfs ends up being committed decides whether a cross-node cold
+	// boot may trust it; it is recorded on the artifact and in the response.
+	capture := snapshotmode.CaptureLive
 	if useCoordinatedSnapshotPath(shimCapability, mode) {
 		recordShimCapabilityDecision(decisionCoordinatedCapture, shimCapability)
+		capture = snapshotmode.CaptureForMode(mode)
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() (err error) {
@@ -366,7 +370,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 				payload.MemoryDevPath(), snapshotTypeForCmd, sourceRootfs.DevPath, mode,
 			)
 			if captureErr == nil {
-				captureErr = recordWritableLayer(layout.MetaWork, effectiveSandboxWritableLayer(cb))
+				captureErr = recordSnapshotPackage(layout.MetaWork, effectiveSandboxWritableLayer(cb), capture)
 			}
 			if shimRejectsCapture(captureErr, shimCapability) {
 				captureStarted = false
@@ -416,6 +420,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		// which keeps this entry point's rootfs-then-memory order. Retries happen once.
 		if shouldRetryWithLegacy(snapshotErr, rootfsErr, mode, shimCapability) {
 			logShimDegradedToLegacy(stepLog, shimCapability)
+			capture = snapshotmode.CaptureLive
 			snapshotErr, rootfsErr = runLegacy()
 		}
 	} else {
@@ -461,6 +466,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resume sandbox after snapshot: %v", resumeErr)
 		return rsp, nil
 	}
+	rsp.RootfsCapture = capture.String()
 	publishPhaseCtx := startPhase(telemetry.SpanTemplateCommitPublish,
 		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
 		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),

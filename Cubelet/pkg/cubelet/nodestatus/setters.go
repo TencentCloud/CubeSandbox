@@ -13,6 +13,7 @@ import (
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	cloudproviderapi "k8s.io/cloud-provider/api"
 	netutils "k8s.io/utils/net"
@@ -196,6 +197,48 @@ func LocalTemplate(localTemplateListFunc func(context.Context) (map[string]*temp
 		}
 		node.Status.CubeTemplates = templates
 
+		return nil
+	}
+}
+
+// OwnershipReconciledCondition is the node condition Cubelet publishes after
+// it has reconciled the sandboxes it found at startup with CubeMaster. It is
+// informational: scheduling is gated by CubeOps, not by this condition.
+const OwnershipReconciledCondition = corev1.NodeConditionType("OwnershipReconciled")
+
+// OwnershipReconciled publishes the startup ownership verdict. A false value
+// means Cubelet has not yet heard from CubeMaster (or is still retrying), so
+// operators holding a node in isolation know why running sandboxes may be
+// slow to restart.
+func OwnershipReconciled(reconciled func() bool) Setter {
+	return func(ctx context.Context, node *cubeletnodemeta.Node) error {
+		now := metav1.Now()
+		cond := corev1.NodeCondition{
+			Type:              OwnershipReconciledCondition,
+			Status:            corev1.ConditionFalse,
+			Reason:            "Reconciling",
+			Message:           "Cubelet is reconciling sandbox ownership with CubeMaster",
+			LastHeartbeatTime: now,
+		}
+		if reconciled != nil && reconciled() {
+			cond.Status = corev1.ConditionTrue
+			cond.Reason = "Reconciled"
+			cond.Message = "Every sandbox found at startup was reconciled with CubeMaster"
+		}
+		for i := range node.Status.Conditions {
+			if node.Status.Conditions[i].Type != cond.Type {
+				continue
+			}
+			if node.Status.Conditions[i].Status == cond.Status {
+				cond.LastTransitionTime = node.Status.Conditions[i].LastTransitionTime
+			} else {
+				cond.LastTransitionTime = now
+			}
+			node.Status.Conditions[i] = cond
+			return nil
+		}
+		cond.LastTransitionTime = now
+		node.Status.Conditions = append(node.Status.Conditions, cond)
 		return nil
 	}
 }

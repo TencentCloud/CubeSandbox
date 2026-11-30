@@ -100,6 +100,31 @@
     "invalidInteger": "{{field}}必須是非負整數。",
     "invalidMem": "記憶體配額格式錯誤：需為數字（可帶小數）+ Ki/Mi/Gi/Ti 單位，如 262144Mi。"
   },
+  "disposition": {
+    "title": "節點處置",
+    "state": {
+      "down": "失聯",
+      "cubelet_down": "Cubelet 異常",
+      "reconciling": "對帳中"
+    },
+    "since": "自 {{when}}",
+    "recoveryReady": "可恢復",
+    "yes": "是",
+    "no": "否",
+    "recover": "恢復節點",
+    "confirm": "確認",
+    "cancel": "取消",
+    "destroy": "銷毀全部沙箱",
+    "markDown": "標記失聯",
+    "plan": "遷移計畫",
+    "evacuate": "遷移沙箱",
+    "evacuateConfirmHint": "請確認主機已斷電，輸入 {{nodeID}} 以執行跨機疏散：",
+    "confirmEvacuate": "確認遷移",
+    "recovered": "節點已恢復。",
+    "markedDown": "節點已標記為失聯。",
+    "destroyed": "已提交沙箱銷毀。",
+    "evacuated": "遷移已執行。"
+  },
   "labels": {
     "add": "新增標籤",
     "addRow": "新增標籤",

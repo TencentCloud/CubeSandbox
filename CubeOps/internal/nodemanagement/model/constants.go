@@ -42,4 +42,7 @@ const (
 	OpSetQuota         = "set-quota"
 	OpSetClusterQuota  = "set-cluster-quota"
 	OpDelete           = "delete"
+	OpMarkDown         = "mark-down"
+	OpDestroySandboxes = "destroy-sandboxes"
+	OpPurge            = "purge"
 )

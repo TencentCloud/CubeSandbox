@@ -68,6 +68,10 @@ type Metadata struct {
 	NextRestartAt           int64  `json:"next_restart_at,omitempty"`
 	// StatusSeq is the monotonic counter reported to CubeMaster.
 	StatusSeq int64 `json:"status_seq,omitempty"`
+	// OwnerEpoch is the ownership generation Master assigned to this sandbox.
+	// A sandbox restored on another node carries a newer epoch; the node that
+	// still holds an older one reclaims its local copy when it reconnects.
+	OwnerEpoch int64 `json:"owner_epoch,omitempty"`
 	// DestroyFailCount counts restart destroys that did not finish.
 	// It is not the user-visible restart count.
 	DestroyFailCount int32 `json:"destroy_fail_count,omitempty"`

@@ -5,6 +5,13 @@
   "cpu": "CPU",
   "memory": "Memory",
   "isolated": "Isolated",
+  "disposition": {
+    "state": {
+      "down": "Down",
+      "cubelet_down": "Cubelet Down",
+      "reconciling": "Reconciling"
+    }
+  },
   "tabs": {
     "nodes": "Nodes",
     "machineTypes": "Machine types"

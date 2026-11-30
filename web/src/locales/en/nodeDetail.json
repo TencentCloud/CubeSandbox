@@ -100,6 +100,31 @@
     "invalidInteger": "{{field}} must be a non-negative integer.",
     "invalidMem": "Invalid memory quota: expect a number (decimals allowed) with a Ki/Mi/Gi/Ti suffix, e.g. 262144Mi."
   },
+  "disposition": {
+    "title": "Node Disposition",
+    "state": {
+      "down": "Down",
+      "cubelet_down": "Cubelet Down",
+      "reconciling": "Reconciling"
+    },
+    "since": "since {{when}}",
+    "recoveryReady": "Recovery ready",
+    "yes": "yes",
+    "no": "no",
+    "recover": "Recover node",
+    "confirm": "Confirm",
+    "cancel": "Cancel",
+    "destroy": "Destroy all sandboxes",
+    "markDown": "Mark down",
+    "plan": "Evacuation plan",
+    "evacuate": "Evacuate sandboxes",
+    "evacuateConfirmHint": "Confirm host is powered off. Type {{nodeID}} to evacuate:",
+    "confirmEvacuate": "Confirm evacuation",
+    "recovered": "Node recovered.",
+    "markedDown": "Node marked as down.",
+    "destroyed": "Sandbox destruction submitted.",
+    "evacuated": "Evacuation started."
+  },
   "labels": {
     "add": "Add label",
     "addRow": "Add label",

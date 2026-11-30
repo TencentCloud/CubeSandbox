@@ -11,6 +11,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 // runSnapshotWithRootfs captures memory and rootfs in one frozen window.
@@ -50,7 +51,7 @@ func (s *service) captureLegacyMemory(
 	if err := correctLegacySnapshotMetadataVersions(cb, workDir); err != nil {
 		return err
 	}
-	return recordWritableLayer(workDir, effectiveSandboxWritableLayer(cb))
+	return recordSnapshotPackage(workDir, effectiveSandboxWritableLayer(cb), snapshotmode.CaptureLive)
 }
 
 func captureLegacyCommitMemory(cb *cubeboxstore.CubeBox, snapshotID string, invalidate, capture func() error) error {

@@ -40,6 +40,13 @@ type NodeService struct {
 
 	sandboxCheckerFn SandboxInventoryChecker
 	opsAgentPusher   OpsAgentPusher
+	nodeDeleteHook   func(ctx context.Context, nodeID string) error
+}
+
+// SetNodeDeleteHook runs before a node's control-plane metadata is removed.
+// CubeOps wires it to purge a lost node's reclaim rows through CubeMaster.
+func (svc *NodeService) SetNodeDeleteHook(hook func(ctx context.Context, nodeID string) error) {
+	svc.nodeDeleteHook = hook
 }
 
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {
@@ -781,6 +788,13 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 
 // GuestAgentVersionChanged is a hook for template compatibility management.
 var GuestAgentVersionChanged func(nodeID string)
+
+// RecordOperation appends an operator action to the node operation log. It is
+// the exported form of the audit write every mutating action goes through, so
+// callers outside this package share the same table and shape.
+func (svc *NodeService) RecordOperation(ctx context.Context, nodeID, opType, operator, detail string) error {
+	return svc.recordOperation(ctx, nodeID, opType, operator, detail)
+}
 
 func (svc *NodeService) recordOperation(ctx context.Context, nodeID, opType, operator, detail string) error {
 	return svc.store.CreateOperation(ctx, &store.NodeOperation{

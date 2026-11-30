@@ -239,9 +239,64 @@ Confirm that `SCHEDULING_DISABLED` is `false` before returning the node to servi
 
 For a Kubernetes compute-plane upgrade, follow [Kubernetes Upgrade](./kubernetes/upgrade.md) after isolating and emptying the node.
 
+## Handle a down node
+
+The CubeOps node watcher is enabled by default (5s tick). It persists a
+disposition, mirrors the `cube.ops/disposition` label, isolates the node and
+emits node events; it never destroys sandboxes by itself.
+
+| Heartbeat | ops-agent | State | Action |
+| --- | --- | --- | --- |
+| Fresh | any | Healthy (computed) | none |
+| Expired | reachable | `cubelet_down` (warning) | alert only, no evacuation |
+| Expired, within `down_grace` | unreachable | Suspect (computed) | none |
+| Expired, beyond `down_grace` | unreachable | `down` (critical) | isolate + label + `node.health.down` |
+| Node labeled `down` | — | treated as down | control-plane destroy stops calling it |
+
+Protection: no Down during the first `down_grace` after CubeOps starts; when the
+share of newly Down nodes exceeds 30% in a cluster of at least 5 nodes, one
+`node.health.mass_unreachable` is emitted and new Down transitions are
+suppressed. Auto-isolation is only undone for isolation the watcher itself
+applied.
+
+```bash
+cubeopscli node status <node>
+cubeopscli node evacuate <node> --dry-run
+cubeopscli node evacuate <node> --confirm-host-down
+cubeopscli node destroy-sandboxes <node> [--group ...] [--sandbox ...]
+cubeopscli node mark-down <node>
+cubeopscli node recover <node> [--keep-exited]
+```
+
+```yaml
+# CubeOps
+node_down_watcher:
+  enabled: true
+  down_grace: 120s
+  auto_isolate: true
+  console_base_url: ""
+```
+
+```yaml
+# CubeMaster
+evacuation:
+  concurrency: 16
+  per_node: 4
+  retry: 3
+```
+
+- Only `down` counts as unreachable; `cubelet_down` only alerts and can be promoted via `mark-down`.
+- Cross-node rebuild covers sandboxes with a non-`Never` restart policy on jfs or s3; Never, local-disk and paused groups are skipped.
+- The sandbox's own newest qualifying snapshot is tried first, then its original launch source (historical full / fs-only snapshot or template). A snapshot qualifies only when it is `READY`, remotely `ready`, not expired, belongs to a shared backend (jfs/s3), came from a single-container sandbox, and — for a full snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). Rejections are reported as `snapshot_skips[].reason` in the plan: `remote_status_*`, `container_count_N`, `backend_not_shared`, `export_uuids_missing`, `rootfs_capture_live`, `rootfs_capture_unknown`.
+- Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on healthy peers: the target starts a fresh VM on the rootfs (running `e2fsck -y` on full snapshots and templates), never restores guest memory, and works across heterogeneous nodes.
+- Destroying a sandbox on a down node never calls the node; it records a pending reclaim row. A returning Cubelet reclaims residuals silently at startup via stateless pull-based ownership reconciliation (`ownershipGate`) and acknowledges each cleared row to Master.
+- `recovery` requires a stable heartbeat (60s) and `OwnershipReconciled=True`; it deletes Never-policy sandboxes (unless `--keep-exited`), removes the disposition, lifts watcher isolation and removes the label.
+
 ## Delete a node
 
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, or delete a Kubernetes Node object.
+> When the node is `down`, CubeOps calls the Master purge before deleting it: remaining sandboxes are destroyed, volume references released and pending reclaim rows cleared. A failed purge aborts the deletion so it can be retried.
+
+Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. Apart from the `down` purge above, it does not stop processes, destroy sandboxes, remove disks, or delete a Kubernetes Node object.
 
 ::: warning Isolate and empty the node first
 CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.

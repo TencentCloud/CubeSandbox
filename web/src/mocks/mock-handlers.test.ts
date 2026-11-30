@@ -298,3 +298,314 @@ test('unknown node is 404', async () => {
   });
   assert.equal(res.status, 404);
 });
+
+interface DispositionBody {
+  node_id: string;
+  state: string;
+  since: string;
+  incident_id: string;
+  version: number;
+}
+
+interface RecoveryCheckBody {
+  ready: boolean;
+  checks: string[];
+  heartbeat_fresh: boolean;
+  stable: boolean;
+}
+
+interface EvacuationBody {
+  dry_run: boolean;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  items: { sandbox_id: string; state: string; group?: string }[];
+}
+
+interface DestroyBody {
+  succeeded: number;
+  failed: number;
+  results: { sandbox_id: string; ok: boolean }[];
+}
+
+const nodePath = (nodeID: string, suffix: string) =>
+  `/opsapi/v1/nodes/${nodeID}${suffix ? `/${suffix}` : ''}`;
+
+const nodeRequest = (method: string, nodeID: string, suffix: string, body?: unknown) =>
+  api(method, nodePath(nodeID, suffix), body);
+
+test('disposition returns the seeded down record and null for a healthy node', async () => {
+  resetMockState();
+  const healthy = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/disposition',
+  )({
+    params: { nodeID: 'cube-edge-01' },
+    request: nodeRequest('GET', 'cube-edge-01', 'disposition'),
+  });
+  assert.equal(healthy.status, 200);
+  assert.equal(await healthy.json(), null);
+
+  const res = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/disposition',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('GET', 'cube-edge-03', 'disposition'),
+  });
+  assert.equal(res.status, 200);
+  const record = (await res.json()) as DispositionBody;
+  assert.equal(record.node_id, 'cube-edge-03');
+  assert.equal(record.state, 'down');
+  assert.ok(record.incident_id);
+  assert.ok(record.since);
+
+  const node = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('GET', 'cube-edge-03', ''),
+  });
+  const view = (await node.json()) as { labels?: Record<string, string> };
+  assert.equal(view.labels?.['cube.ops/disposition'], 'down');
+});
+
+test('recovery-check reports readiness and 404s an unknown node', async () => {
+  resetMockState();
+  const ready = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/recovery-check',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('GET', 'cube-edge-02', 'recovery-check'),
+  });
+  assert.equal(ready.status, 200);
+  const readyBody = (await ready.json()) as RecoveryCheckBody;
+  assert.equal(readyBody.ready, true);
+  assert.ok(readyBody.checks.includes('heartbeat_fresh'));
+  assert.ok(readyBody.checks.includes('heartbeat_stable'));
+
+  const notReady = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/recovery-check',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('GET', 'cube-edge-03', 'recovery-check'),
+  });
+  const notReadyBody = (await notReady.json()) as RecoveryCheckBody;
+  assert.equal(notReadyBody.ready, false);
+  assert.equal(notReadyBody.heartbeat_fresh, false);
+  assert.ok(notReadyBody.checks.includes('heartbeat_expired'));
+
+  const missing = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/recovery-check',
+  )({
+    params: { nodeID: 'missing' },
+    request: nodeRequest('GET', 'missing', 'recovery-check'),
+  });
+  assert.equal(missing.status, 404);
+});
+
+test('mark down promotes cubelet_down, mirrors the label, and rejects a healthy node', async () => {
+  resetMockState();
+  const promoted = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/down',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('POST', 'cube-edge-02', 'down'),
+  });
+  assert.equal(promoted.status, 200);
+  assert.equal(((await promoted.json()) as DispositionBody).state, 'down');
+
+  const again = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/down',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('POST', 'cube-edge-02', 'down'),
+  });
+  assert.equal(again.status, 200);
+  assert.equal(((await again.json()) as DispositionBody).state, 'down');
+
+  const node = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('GET', 'cube-edge-02', ''),
+  });
+  const view = (await node.json()) as { labels?: Record<string, string> };
+  assert.equal(view.labels?.['cube.ops/disposition'], 'down');
+
+  const healthy = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/down',
+  )({
+    params: { nodeID: 'cube-edge-01' },
+    request: nodeRequest('POST', 'cube-edge-01', 'down'),
+  });
+  assert.equal(healthy.status, 409);
+  assert.match(((await healthy.json()) as { error: string }).error, /cubelet_down/);
+});
+
+test('recover rejects an unstable node and clears a ready record', async () => {
+  resetMockState();
+  const early = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/recovery',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('POST', 'cube-edge-03', 'recovery', { keep_exited: false }),
+  });
+  assert.equal(early.status, 409);
+  assert.match(((await early.json()) as { error: string }).error, /stable/);
+
+  const malformed = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/recovery',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: new Request('http://localhost/opsapi/v1/nodes/cube-edge-02/recovery', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{',
+    }),
+  });
+  assert.equal(malformed.status, 400);
+
+  const recovered = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/recovery',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('POST', 'cube-edge-02', 'recovery', { keep_exited: false }),
+  });
+  assert.equal(recovered.status, 200);
+
+  const cleared = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/disposition',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('GET', 'cube-edge-02', 'disposition'),
+  });
+  assert.equal(await cleared.json(), null);
+
+  const node = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('GET', 'cube-edge-02', ''),
+  });
+  const view = (await node.json()) as { labels?: Record<string, string> };
+  assert.equal(view.labels?.['cube.ops/disposition'], undefined);
+});
+
+test('evacuation plan lists groups; evacuation needs down state and matching confirm id', async () => {
+  resetMockState();
+  const planned = await handlerFor(
+    'GET',
+    '/opsapi/v1/nodes/:nodeID/evacuation-plan',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('GET', 'cube-edge-03', 'evacuation-plan'),
+  });
+  assert.equal(planned.status, 200);
+  const plan = (await planned.json()) as EvacuationBody;
+  assert.equal(plan.dry_run, true);
+  const planGroups = plan.items.map((item) => item.group);
+  assert.ok(planGroups.includes('evacuable_snapshot'));
+  assert.ok(planGroups.includes('evacuable_template'));
+  assert.ok(plan.succeeded > 0);
+  assert.ok(plan.skipped > 0);
+
+  const wrongConfirm = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/evacuations',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('POST', 'cube-edge-03', 'evacuations', {
+      confirm_node_id: 'cube-edge-02',
+      sandbox_ids: [],
+    }),
+  });
+  assert.equal(wrongConfirm.status, 409);
+  assert.match(((await wrongConfirm.json()) as { error: string }).error, /confirm_node_id/);
+
+  const notDown = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/evacuations',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('POST', 'cube-edge-02', 'evacuations', {
+      confirm_node_id: 'cube-edge-02',
+      sandbox_ids: [],
+    }),
+  });
+  assert.equal(notDown.status, 409);
+  assert.match(((await notDown.json()) as { error: string }).error, /not marked down/);
+
+  const evacuated = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/evacuations',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('POST', 'cube-edge-03', 'evacuations', {
+      confirm_node_id: 'cube-edge-03',
+      sandbox_ids: [],
+    }),
+  });
+  assert.equal(evacuated.status, 200);
+  const result = (await evacuated.json()) as EvacuationBody;
+  assert.equal(result.dry_run, false);
+  assert.ok(result.succeeded > 0);
+});
+
+test('destroy requires a down node and returns affected counts', async () => {
+  resetMockState();
+  const blocked = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/sandboxes/destroy',
+  )({
+    params: { nodeID: 'cube-edge-02' },
+    request: nodeRequest('POST', 'cube-edge-02', 'sandboxes/destroy', {
+      groups: [],
+      sandbox_ids: [],
+    }),
+  });
+  assert.equal(blocked.status, 409);
+  assert.match(((await blocked.json()) as { error: string }).error, /not marked down/);
+
+  const byGroup = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/sandboxes/destroy',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('POST', 'cube-edge-03', 'sandboxes/destroy', {
+      groups: ['no_restart'],
+      sandbox_ids: [],
+    }),
+  });
+  assert.equal(byGroup.status, 200);
+  assert.equal(((await byGroup.json()) as DestroyBody).succeeded, 1);
+
+  const remaining = await handlerFor(
+    'POST',
+    '/opsapi/v1/nodes/:nodeID/sandboxes/destroy',
+  )({
+    params: { nodeID: 'cube-edge-03' },
+    request: nodeRequest('POST', 'cube-edge-03', 'sandboxes/destroy', {
+      groups: [],
+      sandbox_ids: [],
+    }),
+  });
+  const body = (await remaining.json()) as DestroyBody;
+  assert.equal(body.failed, 0);
+  assert.equal(body.succeeded, 3);
+  assert.equal(body.results.length, 3);
+  assert.ok(body.results.every((item) => item.ok));
+});

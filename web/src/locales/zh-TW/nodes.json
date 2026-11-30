@@ -5,6 +5,13 @@
   "cpu": "CPU",
   "memory": "記憶體",
   "isolated": "已隔離",
+  "disposition": {
+    "state": {
+      "down": "失聯",
+      "cubelet_down": "Cubelet 異常",
+      "reconciling": "對帳中"
+    }
+  },
   "tabs": {
     "nodes": "節點清單",
     "machineTypes": "機型管理"

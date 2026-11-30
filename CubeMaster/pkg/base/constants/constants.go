@@ -78,6 +78,13 @@ const (
 	// CubeAnnotationDesiredSandboxID asks Cubelet createid to reuse this
 	// sandbox ID (Resume-from-pause same-ID recreate).
 	CubeAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
+	// CubeAnnotationOwnerEpoch is the ownership generation Master assigns to a
+	// sandbox. Cubelet also uses it as the rootfs generation, so a sandbox
+	// rebuilt on another node never reuses the source node's on-disk name.
+	CubeAnnotationOwnerEpoch = "cube.master.owner.epoch"
+	// CubeAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
+	// to cold-boot from the rootfs artifact alone.
+	CubeAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
 	// CubeAnnotationPauseSnapshotID is the pause snapshot id allocated by
 	// Master (same snap-* format as normal snapshots). DB Kind=pause_snapshot;
 	// Cubelet only keeps the local catalog under that id.
@@ -260,6 +267,10 @@ const (
 	SnapshotRuntimeActiveTableName = "t_cube_snapshot_runtime_active"
 	SandboxSpecTableName           = "t_cube_sandbox_spec"
 	SandboxStatusTableName         = "t_cube_sandbox_status"
+	// NodePendingReclaimTableName records sandboxes a node still holds but no
+	// longer owns. Control-plane destroy never touches a lost node, so the
+	// row is the durable to-do list for the node's return (or node delete).
+	NodePendingReclaimTableName = "t_cube_node_pending_reclaim"
 	// SnapshotTableName holds user Commit snapshots (independent of template
 	// definitions). Pause bindings live in PauseSnapshotTableName.
 	SnapshotTableName      = "t_cube_snapshot"

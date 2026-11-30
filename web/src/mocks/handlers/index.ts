@@ -27,8 +27,18 @@ import {
   replaceNodeLabels,
   resetMockState,
   resumeSandbox,
+  setNodeDispositionLabel,
   setNodeMachineType,
 } from '../fixtures';
+import {
+  destroySandboxes,
+  evacuate,
+  getDisposition,
+  getEvacuationPlan,
+  getRecoveryCheck,
+  markDown,
+  recover,
+} from '../fixtures/disposition';
 import {
   createImportJobs,
   createPreinstallJobs,
@@ -163,6 +173,89 @@ export const handlers = [
     return result.ok
       ? new HttpResponse(null, { status: 204 })
       : opsError(result.status, result.error);
+  }),
+
+  // Node disposition / down-node recovery (CubeOps). A node without a
+  // disposition row returns 200 null, matching Store.Get.
+  http.get('/opsapi/v1/nodes/:nodeID/disposition', async ({ params }) => {
+    await mockDelay();
+    return HttpResponse.json(getDisposition(String(params.nodeID)));
+  }),
+
+  http.get('/opsapi/v1/nodes/:nodeID/recovery-check', async ({ params }) => {
+    await mockDelay();
+    const result = getRecoveryCheck(String(params.nodeID));
+    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/recovery', async ({ params, request }) => {
+    await mockDelay();
+    // keep_exited only affects which Never-policy sandboxes survive; the mock
+    // does not model those, but the body still has to parse.
+    const text = await request.text();
+    if (text.trim()) {
+      try {
+        JSON.parse(text);
+      } catch {
+        return opsError(400, 'invalid body');
+      }
+    }
+    const result = recover(String(params.nodeID));
+    if (!result.ok) return opsError(result.status, result.error);
+    setNodeDispositionLabel(String(params.nodeID), null);
+    return HttpResponse.json(result.value);
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/down', async ({ params }) => {
+    await mockDelay();
+    const result = markDown(String(params.nodeID));
+    if (!result.ok) return opsError(result.status, result.error);
+    setNodeDispositionLabel(String(params.nodeID), result.value.state);
+    return HttpResponse.json(result.value);
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/sandboxes/destroy', async ({ params, request }) => {
+    await mockDelay();
+    let body: { groups?: string[]; sandbox_ids?: string[] } = {};
+    const text = await request.text();
+    if (text.trim()) {
+      try {
+        body = JSON.parse(text) as typeof body;
+      } catch {
+        return opsError(400, 'invalid body');
+      }
+    }
+    const result = destroySandboxes(
+      String(params.nodeID),
+      body.groups ?? [],
+      body.sandbox_ids ?? [],
+    );
+    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+  }),
+
+  http.get('/opsapi/v1/nodes/:nodeID/evacuation-plan', async ({ params }) => {
+    await mockDelay();
+    const result = getEvacuationPlan(String(params.nodeID));
+    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/evacuations', async ({ params, request }) => {
+    await mockDelay();
+    let body: { confirm_node_id?: string; sandbox_ids?: string[] } = {};
+    const text = await request.text();
+    if (text.trim()) {
+      try {
+        body = JSON.parse(text) as typeof body;
+      } catch {
+        return opsError(400, 'invalid body');
+      }
+    }
+    const result = evacuate(
+      String(params.nodeID),
+      (body.confirm_node_id ?? '').trim(),
+      body.sandbox_ids ?? [],
+    );
+    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
   }),
 
   http.get('/cubeapi/v1/templates', async () => {

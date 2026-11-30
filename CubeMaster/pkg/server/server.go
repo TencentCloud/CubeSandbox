@@ -111,6 +111,8 @@ func (s *internalHttp) registerRoutes() {
 	internal := s.engine.Group("", gin.Recovery())
 	cube.RegisterInternalTemplateRoutes(internal)
 	cube.RegisterInternalSandboxStatusRoutes(internal)
+	cube.RegisterInternalOwnershipRoutes(internal)
+	cube.RegisterInternalWebhookRoutes(internal)
 
 	root := s.engine.Group("")
 	root.Use(telemetry.GinMiddleware(), middleware.GinRequestMiddleware())

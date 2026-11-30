@@ -275,6 +275,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			Annotations:  realReq.GetAnnotations(),
 			CreatedAt:    time.Now().UnixNano(),
 			InstanceType: flowOpts.GetInstanceType(),
+			OwnerEpoch:   ownerEpochFromAnnotations(realReq.GetAnnotations()),
 		},
 		IP:                getSandboxIp(flowOpts),
 		PortMappings:      getAllocatedPort(flowOpts),
@@ -289,6 +290,14 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		ExposedPorts:      append([]int64(nil), realReq.GetExposedPorts()...),
 		CubeNetworkConfig: cloneCubeNetworkConfig(realReq.GetCubeNetworkConfig()),
 	}
+	// A same-node restart keeps the generation the sandbox was created with,
+	// even if the stored request predates the annotation.
+	if sandBox.Metadata.OwnerEpoch == 0 && flowOpts.RestartPrior != nil && flowOpts.RestartPrior.OwnerEpoch > 0 {
+		sandBox.Metadata.OwnerEpoch = flowOpts.RestartPrior.OwnerEpoch
+	}
+	if sandBox.Metadata.Labels == nil {
+		sandBox.Metadata.Labels = make(map[string]string)
+	}
 	if flowOpts.RestartPrior != nil && (flowOpts.IsRestart || flowOpts.RestartPrior.StatusSeq != 0 || flowOpts.RestartPrior.RestartCount != 0 || flowOpts.RestartPrior.LastExitReason != "" || len(flowOpts.RestartPrior.OriginalRequest) > 0) {
 		applyRestartBookkeeping(sandBox, flowOpts.RestartPrior, flowOpts.IsRestart)
 		if flowOpts.IsPauseResume() {
@@ -302,10 +311,6 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		// A brand-new sandbox is up from now: anchor its stability window.
 		sandBox.StableSince = time.Now().UnixNano()
 	}
-	if sandBox.Metadata.Labels == nil {
-		sandBox.Metadata.Labels = make(map[string]string)
-	}
-
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())

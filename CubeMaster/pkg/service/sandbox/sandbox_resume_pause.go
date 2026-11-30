@@ -21,7 +21,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
@@ -621,12 +620,15 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	// Drop CubeProxy local_cache so the new SandboxIP is used immediately.
-	// A failed purge keeps the sandbox on its pre-resume address until the
-	// cache entry expires (timeout_max seconds), so it has to reach the
-	// caller — but only after the bookkeeping below, which describes a
-	// sandbox that is by now running whatever the proxy thinks.
-	purgeErr := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP)
+	// A cross-node Resume moves the same sandbox ID onto a new host. Update
+	// spec placement, local sandbox cache, and CubeProxy local_cache through
+	// the shared relocate primitive (a purge failure leaves the sandbox
+	// unreachable and is surfaced after the bookkeeping below).
+	resumeNodeID := ""
+	if placement != nil {
+		resumeNodeID = strings.TrimSpace(placement.NodeID)
+	}
+	purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume")
 
 	// After Create the sandbox has a private rootfs, while reflink memory
 	// restore may still use the pause package. The origin's PAUSED tombstone

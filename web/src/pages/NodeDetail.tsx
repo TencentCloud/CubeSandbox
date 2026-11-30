@@ -28,6 +28,7 @@ import {
 import { cn, formatRelative } from '@/lib/utils';
 import { NodeLabelsSection } from '@/components/nodes/NodeLabelsSection';
 import { SANDBOX_STATES } from '@/lib/sandboxStates';
+import { DispositionSection } from '@/components/nodes/DispositionSection';
 
 // ── Resource bar ──────────────────────────────────────────────────────────────
 
@@ -1040,6 +1041,11 @@ export default function NodeDetailPage() {
           ))}
         </div>
       </Section>
+
+      <DispositionSection
+        nodeID={data.nodeID}
+        label={data.labels?.['cube.ops/disposition'] ?? ''}
+      />
 
       {/* labels */}
       <NodeLabelsSection nodeID={data.nodeID} labels={data.labels ?? {}} />

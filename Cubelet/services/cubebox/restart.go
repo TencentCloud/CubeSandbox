@@ -365,6 +365,7 @@ func restartPriorFrom(old *cubeboxstore.CubeBox) *workflow.RestartPrior {
 		LastExitCode:            old.LastExitCode,
 		LastExitReason:          old.LastExitReason,
 		StatusSeq:               old.StatusSeq,
+		OwnerEpoch:              old.OwnerEpoch,
 		OriginalRequest:         append([]byte(nil), old.OriginalRequest...),
 	}
 }

@@ -54,23 +54,40 @@ func DisplayPolicy(raw string) string {
 	return sandboxrestart.Display(raw)
 }
 
-// Upsert writes rec when its status_seq is strictly newer than the stored one.
-// An older or equal seq is ignored. A soft-deleted row stays deleted so a
-// late report after destroy cannot bring the sandbox back. The bool is true
-// only when a row was created or updated.
-func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error) {
+// UpsertResult is the outcome of one node status report.
+type UpsertResult struct {
+	// Applied is true only when a row was created or updated.
+	Applied bool
+	// PrevState is the restart state stored before this report.
+	PrevState string
+	// Revoked is non-empty when this node no longer owns the sandbox. The
+	// value is the reason ("moved" / "deleted"); the node must reclaim its
+	// local copy. Nothing was written in that case.
+	Revoked string
+}
+
+// Upsert writes rec when this node still owns the sandbox and the report is
+// newer than the stored row. Ownership outranks status_seq: a stale owner
+// can never overwrite the new owner's row.
+func Upsert(ctx context.Context, rec *models.SandboxStatus) (UpsertResult, error) {
 	client := getDB()
 	if client == nil {
-		return false, "", ErrNotReady
+		return UpsertResult{}, ErrNotReady
 	}
 	if rec == nil || strings.TrimSpace(rec.SandboxID) == "" {
-		return false, "", errors.New("sandboxstatus.Upsert: sandbox_id is required")
+		return UpsertResult{}, errors.New("sandboxstatus.Upsert: sandbox_id is required")
 	}
 	rec.SandboxID = strings.TrimSpace(rec.SandboxID)
 	if rec.ReportedAt.IsZero() {
 		rec.ReportedAt = time.Now()
 	}
 	rec.RestartPolicy = DisplayPolicy(rec.RestartPolicy)
+
+	// A node that was told to reclaim a sandbox must not keep reporting it
+	// back to life, even before it finishes the local destroy.
+	if pending, err := pendingReclaim(ctx, rec.HostID, rec.SandboxID); err == nil && pending != nil {
+		return UpsertResult{Revoked: pendingReasonOrDefault(pending.Reason)}, nil
+	}
 
 	var existing models.SandboxStatus
 	err := client.WithContext(ctx).Unscoped().
@@ -79,31 +96,130 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = client.WithContext(ctx).Create(rec).Error
 		if err == nil {
-			return true, "", nil
+			return UpsertResult{Applied: true}, nil
 		}
 		if !isDuplicateKey(err) {
-			return false, "", err
+			return UpsertResult{}, err
 		}
 		err = client.WithContext(ctx).Unscoped().
 			Where("sandbox_id = ?", rec.SandboxID).
 			First(&existing).Error
 	}
 	if err != nil {
-		return false, "", err
+		return UpsertResult{}, err
 	}
-	if existing.DeletedAt.Valid || existing.StatusSeq >= rec.StatusSeq {
-		return false, existing.RestartState, nil
+	if existing.DeletedAt.Valid {
+		return UpsertResult{PrevState: existing.RestartState, Revoked: "deleted"}, nil
+	}
+	if rec.OwnerEpoch < existing.OwnerEpoch {
+		return UpsertResult{PrevState: existing.RestartState, Revoked: "moved"}, nil
+	}
+	if rec.OwnerEpoch == existing.OwnerEpoch && existing.StatusSeq >= rec.StatusSeq {
+		return UpsertResult{PrevState: existing.RestartState}, nil
+	}
+	// Preserve monotonic restart_count across cross-node moves where the new
+	// node starts from local restart_count=0 after SetPlacement incremented it.
+	if rec.RestartCount < existing.RestartCount {
+		rec.RestartCount = existing.RestartCount
 	}
 	// The WHERE keeps a destroy that lands between the read and the write
 	// from being overwritten. RowsAffected 0 means the row was deleted or
-	// a newer seq won.
-	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("id = ? AND deleted_at IS NULL AND status_seq < ?", existing.ID, rec.StatusSeq).
-		Updates(statusUpdates(rec))
-	if tx.Error != nil {
-		return false, existing.RestartState, tx.Error
+	// a newer report won under the same ownership generation.
+	q := client.WithContext(ctx).Model(&models.SandboxStatus{}).
+		Where("id = ? AND deleted_at IS NULL AND owner_epoch <= ?", existing.ID, rec.OwnerEpoch)
+	if rec.OwnerEpoch == existing.OwnerEpoch {
+		q = client.WithContext(ctx).Model(&models.SandboxStatus{}).
+			Where("id = ? AND deleted_at IS NULL AND owner_epoch = ? AND status_seq < ?",
+				existing.ID, rec.OwnerEpoch, rec.StatusSeq)
 	}
-	return tx.RowsAffected > 0, existing.RestartState, nil
+	tx := q.Updates(statusUpdates(rec))
+	if tx.Error != nil {
+		return UpsertResult{PrevState: existing.RestartState}, tx.Error
+	}
+	return UpsertResult{Applied: tx.RowsAffected > 0, PrevState: existing.RestartState}, nil
+}
+
+// SetPlacement moves the status row to a new owner before the target's first
+// report, so the ownership batch is consistent once the move is durable. A
+// soft-deleted row is left alone. restartPolicy is stored as given, never
+// defaulted to "Never", so a placement backfill cannot revoke a policy.
+func SetPlacement(ctx context.Context, sandboxID, hostID string, ownerEpoch int64, restoreSource, evacuatedFrom, restartPolicy string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return errors.New("sandboxstatus.SetPlacement: sandbox_id is required")
+	}
+	updates := map[string]any{
+		"host_id":        strings.TrimSpace(hostID),
+		"owner_epoch":    ownerEpoch,
+		"status_seq":     int64(0),
+		"restart_count":  gorm.Expr("restart_count + 1"),
+		"restore_source": restoreSource,
+		"evacuated_from": evacuatedFrom,
+		"reported_at":    time.Now(),
+	}
+	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
+		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
+		Updates(updates)
+	if tx.Error != nil {
+		return tx.Error
+	}
+	if tx.RowsAffected > 0 {
+		return nil
+	}
+	policy := ""
+	if strings.TrimSpace(restartPolicy) != "" {
+		policy = DisplayPolicy(restartPolicy)
+	}
+	// No live row: an old sandbox that never reported. Create the minimum the
+	// ownership batch needs so the target is immediately the owner.
+	rec := &models.SandboxStatus{
+		SandboxID:     sandboxID,
+		HostID:        strings.TrimSpace(hostID),
+		OwnerEpoch:    ownerEpoch,
+		RestartCount:  1,
+		RestoreSource: restoreSource,
+		EvacuatedFrom: evacuatedFrom,
+		RestartPolicy: policy,
+		ReportedAt:    time.Now(),
+	}
+	if err := client.WithContext(ctx).Create(rec).Error; err != nil && !isDuplicateKey(err) {
+		return err
+	}
+	return nil
+}
+
+// OwnerEpoch returns the ownership generation stored for a sandbox, or 0.
+func OwnerEpoch(ctx context.Context, sandboxID string) int64 {
+	rec, err := Get(ctx, sandboxID)
+	if err != nil || rec == nil {
+		return 0
+	}
+	return rec.OwnerEpoch
+}
+
+func pendingReasonOrDefault(reason string) string {
+	if strings.TrimSpace(reason) == "" {
+		return "moved"
+	}
+	return reason
+}
+
+// pendingReclaim is a seam so the status package does not take a hard
+// dependency on the reclaim store at test time.
+var pendingReclaim = func(ctx context.Context, nodeID, sandboxID string) (*models.NodePendingReclaim, error) {
+	return nil, nil
+}
+
+// SetPendingReclaimLookup wires the pending-reclaim lookup. It is called from
+// the reclaim store's Init so a package-level import cycle stays impossible.
+func SetPendingReclaimLookup(fn func(ctx context.Context, nodeID, sandboxID string) (*models.NodePendingReclaim, error)) {
+	if fn != nil {
+		pendingReclaim = fn
+	}
 }
 
 func exitCodeColumn(code *int32) any {
@@ -128,6 +244,7 @@ func statusUpdates(rec *models.SandboxStatus) map[string]any {
 		"last_failed_restart_at":     rec.LastFailedRestartAt,
 		"next_restart_at":            rec.NextRestartAt,
 		"status_seq":                 rec.StatusSeq,
+		"owner_epoch":                rec.OwnerEpoch,
 		"reported_at":                rec.ReportedAt,
 	}
 }

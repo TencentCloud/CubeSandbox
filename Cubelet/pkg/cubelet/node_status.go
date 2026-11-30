@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/resourcesource"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/versioninfo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/masterclient"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ownershipgate"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -119,6 +120,7 @@ func (kl *Cubelet) defaultNodeStatusFuncs() []func(context.Context, *cubeletnode
 			return []imagestore.Image{}, nil
 		}),
 		nodestatus.LocalTemplate(kl.rtManager.ListLocalTemplates),
+		nodestatus.OwnershipReconciled(ownershipgate.Reconciled),
 	)
 
 	setters = append(setters, ReadyCondition(

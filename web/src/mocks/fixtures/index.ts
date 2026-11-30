@@ -11,6 +11,7 @@ import {
   isReplaceProtectedKey,
   isSystemLabelKey,
 } from '@/lib/nodeLabels';
+import { resetDispositionState } from './disposition';
 import { resetWarehouseState } from './warehouse';
 
 type ClusterOverviewDto = ClusterOverview;
@@ -26,6 +27,9 @@ type VersionMatrixDto = VersionMatrixView;
 const ago = (secs: number) => new Date(Date.now() - secs * 1000).toISOString();
 const later = (secs: number) => new Date(Date.now() + secs * 1000).toISOString();
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+// Mirrors CubeOps disposition.LabelDisposition.
+const DISPOSITION_KEY = 'cube.ops/disposition';
 
 function buildSandboxes(): ListedSandboxDto[] {
   return [
@@ -210,8 +214,10 @@ function buildNodes(): NodeDto[] {
         cpuidHash: 'cpu-intel-e5',
         hostKernelRelease: '5.10.0-134',
       },
-      // No machine-type: exercises the "not set" empty state.
+      // No machine-type: exercises the "not set" empty state. The heartbeat
+      // returned but the watcher has not promoted the record to reconciling.
       labels: {
+        [DISPOSITION_KEY]: 'cubelet_down',
         team: 'web',
         'kubernetes.io/arch': 'amd64',
         'cube.cloud.tencentcloud.com/instance-type': 'standard',
@@ -262,6 +268,7 @@ function buildNodes(): NodeDto[] {
       // edge-03 is cordoned too, so it exercises the isolation row and an
       // unhealthy node badge.
       labels: {
+        [DISPOSITION_KEY]: 'down',
         [ISOLATION_KEY]: 'true',
         team: 'batch',
         'beta.kubernetes.io/os': 'linux',
@@ -535,11 +542,22 @@ export function deleteMachineType(name: string, unbind: boolean) {
   return { ok: true as const };
 }
 
+// Keeps the mirrored label in sync with the mock disposition state machine.
+export function setNodeDispositionLabel(nodeID: string, state: string | null) {
+  const found = findNode(nodeID);
+  if (!found) return;
+  const labels = { ...(found.node.labels ?? {}) };
+  if (state) labels[DISPOSITION_KEY] = state;
+  else delete labels[DISPOSITION_KEY];
+  found.node.labels = labels;
+}
+
 export function resetMockState() {
   sandboxes = buildSandboxes();
   templates = buildTemplates();
   nodes = buildNodes();
   machineTypes = seedMachineTypes();
+  resetDispositionState();
   resetWarehouseState();
 }
 

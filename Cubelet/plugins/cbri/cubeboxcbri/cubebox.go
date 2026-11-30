@@ -337,8 +337,8 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 		}
 	} else if flowOpts.IsColdBootFromSnapshot() {
-		// Filesystem-only snapshot: boot a fresh guest from the snapshot
-		// rootfs with locally resolved guest artifacts.
+		// Filesystem-only or rootfs-only snapshot: boot a fresh guest from the
+		// snapshot rootfs with locally resolved guest artifacts.
 		templateID, _ := flowOpts.GetSnapshotTemplateID()
 		paths, err := e.resolveSnapshotPaths(templateID, snapshotRestoreRawPath(ctx, flowOpts), flowOpts.ReqInfo)
 		if err != nil {
@@ -674,6 +674,12 @@ func snapshotRestoreRawPath(ctx context.Context, flowOpts *workflow.CreateContex
 }
 
 func pauseResumeCatalogBackend(flowOpts *workflow.CreateContext) string {
+	return restoreStorageBackend(flowOpts)
+}
+
+// restoreStorageBackend is the backend the restore artifacts live on. An
+// unset request means the toolbox default, which is xfs.
+func restoreStorageBackend(flowOpts *workflow.CreateContext) string {
 	if flowOpts == nil || flowOpts.ReqInfo == nil {
 		return cow.BackendXFS
 	}
@@ -877,6 +883,9 @@ type snapshotMetadata struct {
 	// captured rootfs was written to. Packages produced before this field
 	// existed only carry AppSnapshotContainerID.
 	RootfsWritableLayer string `json:"rootfs_writable_layer,omitempty"`
+	// RootfsCapture is how the committed rootfs was produced; empty means
+	// unknown and is never read as quiesced.
+	RootfsCapture string `json:"rootfs_capture,omitempty"`
 }
 
 func snapshotRestoreContainerID(templateID, snapshotSpecPath string) string {

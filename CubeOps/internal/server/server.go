@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/disposition"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/opsagent"
@@ -41,6 +42,9 @@ type Server struct {
 	importer *warehouse.Importer
 	blobs    warehouse.BlobStore
 	cancel   context.CancelFunc
+
+	dispHandler *disposition.Handler
+	dispCancel  context.CancelFunc
 }
 
 // New creates a new CubeOps server. blobs may be nil; warehouse routes then
@@ -88,6 +92,8 @@ func (s *Server) Start() error {
 	}
 	s.nodeSvc = nodeSvc
 
+	s.startDisposition()
+
 	engine := s.buildRouter()
 
 	writeTimeout := s.cfg.Warehouse.UploadTimeout
@@ -121,6 +127,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	logging.G(ctx).Info("CubeOps shutting down")
+	if s.dispCancel != nil {
+		s.dispCancel()
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -128,6 +137,31 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.importer.ReleaseHeld(ctx)
 	}
 	return s.httpSrv.Shutdown(ctx)
+}
+
+// startDisposition wires the node-down watcher when enabled. The watcher takes
+// a cluster-wide advisory lock, so multiple CubeOps replicas are safe.
+func (s *Server) startDisposition() {
+	cfg := s.cfg.NodeDownWatcher
+	if !cfg.WatcherEnabled() {
+		return
+	}
+	store := disposition.NewStore(s.store.DB())
+	svc := disposition.NewService(store, s.nodeSvc, s.cm, cfg)
+	s.dispHandler = disposition.NewHandler(svc)
+	s.nodeSvc.SetNodeDeleteHook(svc.OnNodeDeleted)
+
+	var prober disposition.Prober
+	if s.cfg.OpsAgent.Port > 0 {
+		prober = opsagent.New(s.cfg.OpsAgent.Port, s.cfg.OpsAgent.PushTimeout)
+	}
+	watcher := disposition.NewWatcher(store, s.nodeSvc, prober, s.cm, cfg,
+		func(ctx context.Context, fn func(context.Context) error) error {
+			return s.store.WithAdvisoryLock(ctx, "cubeops:node-down-watcher", fn)
+		})
+	ctx, cancel := context.WithCancel(context.Background())
+	s.dispCancel = cancel
+	go watcher.Run(ctx)
 }
 
 // buildRouter configures all routes on a gin engine.
@@ -162,6 +196,9 @@ func (s *Server) buildRouter() *gin.Engine {
 	sdkH := handler.NewSDKHandler(s.cm).WithAgentHubService(agenthubH.AgentHubService())
 
 	internalH := nmhandler.NewInternalHandler(s.nodeSvc)
+	if s.dispHandler != nil {
+		s.dispHandler.Register(r.Group("/internal/v1"))
+	}
 	agentH := nmhandler.NewAgentHandler(s.nodeSvc)
 	quotaH := nmhandler.NewQuotaHandler(s.nodeSvc)
 	opsAgentH := nmhandler.NewOpsAgentHandler(s.nodeSvc)
@@ -176,6 +213,9 @@ func (s *Server) buildRouter() *gin.Engine {
 	authH.RegisterAuthed(authed)
 
 	clusterH.Register(authed)
+	if s.dispHandler != nil {
+		s.dispHandler.Register(authed)
+	}
 	configH.Register(authed)
 	storeH.Register(authed)
 	agenthubH.Register(authed)

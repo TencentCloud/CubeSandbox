@@ -227,6 +227,10 @@ func constructCreateReq(r *http.Request) (*types.CreateCubeSandboxReq, error) {
 	delete(req.Annotations, constants.CubeAnnotationVMMaxMemoryMB)
 	delete(req.Annotations, constants.CubeAnnotationVMSnapshotCPU)
 	delete(req.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
+	// Cross-node rebuild markers are Master-internal. A caller that could set
+	// them would pick its own rootfs generation and forge restart counters.
+	delete(req.Annotations, constants.CubeAnnotationRootfsGeneration)
+	delete(req.Annotations, constants.CubeAnnotationRestoreRootfsOnly)
 	// Snapshot mode is a property of the snapshot record, never client input.
 	// Master's internal builders set it after this function returns.
 	req.SnapshotMode = ""

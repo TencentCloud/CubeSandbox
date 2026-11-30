@@ -14,7 +14,11 @@ type RestartPrior struct {
 	LastExitReason          string
 	// StatusSeq is the last value reported to CubeMaster. A rebuilt CubeBox
 	// continues from it so a newer report is not dropped as stale.
-	StatusSeq       int64
+	StatusSeq int64
+	// OwnerEpoch is the ownership generation of the sandbox being rebuilt.
+	// Same-node restarts keep it so Master never mistakes the replacement
+	// instance for one that lost its ownership.
+	OwnerEpoch      int64
 	OriginalRequest []byte
 }
 

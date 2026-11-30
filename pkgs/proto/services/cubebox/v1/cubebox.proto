@@ -993,6 +993,9 @@ message CommitSandboxResponse {
   string remote_uuids = 18;
   // Canonical mode this commit actually produced: "full" or "fs-only".
   string snapshot_mode = 19;
+  // How the rootfs was captured: "fs_frozen", "vm_paused" or "live".
+  // Empty means unknown; a rootfs-only cross-node restore must not trust it.
+  string rootfs_capture = 20;
 }
 
 message RollbackSandboxRequest {

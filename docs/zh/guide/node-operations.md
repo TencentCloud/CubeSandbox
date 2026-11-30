@@ -239,9 +239,59 @@ curl -X DELETE "http://127.0.0.1:3010/api/v1/nodes/<node_id>/isolation" \
 
 Kubernetes 计算面升级时，请在隔离并清空节点后继续参考 [Kubernetes 升级](./kubernetes/upgrade.md)。
 
+## 节点宕机处置
+
+CubeOps 的节点 watcher 默认开启（每 5s 一轮）：只落库状态、镜像
+`cube.ops/disposition` 标签、隔离节点、写节点事件，不会直接销毁沙箱。
+
+| 心跳 | ops-agent | 状态 | 动作 |
+| --- | --- | --- | --- |
+| 正常 | 任意 | Healthy（不落库） | 无 |
+| 过期 | 可达 | `cubelet_down`（warning） | 只告警，不疏散 |
+| 过期，未过 `down_grace` | 不可达 | Suspect（不落库） | 无 |
+| 过期，超过 `down_grace` | 不可达 | `down`（critical） | 隔离 + 标签 + `node.health.down` |
+| 节点被写入 `down` | — | 视为失联 | 控制面销毁不再访问节点 |
+
+保护：CubeOps 启动后 `down_grace` 内不判 Down；同轮新 Down 占比超过 30%（且集群节点数 ≥ 5）时只发一条 `node.health.mass_unreachable` 并暂停新的 Down；自动隔离只解除自己加的隔离。
+
+```bash
+cubeopscli node status <node>
+cubeopscli node evacuate <node> --dry-run             # 预览目标与分组
+cubeopscli node evacuate <node> --confirm-host-down   # 确认主机已断电后执行
+cubeopscli node destroy-sandboxes <node> [--group ...] [--sandbox ...]
+cubeopscli node mark-down <node>                      # 将 cubelet_down 确认为 down
+cubeopscli node recover <node> [--keep-exited]
+```
+
+```yaml
+# CubeOps
+node_down_watcher:
+  enabled: true
+  down_grace: 120s
+  auto_isolate: true
+  console_base_url: ""
+```
+
+```yaml
+# CubeMaster
+evacuation:
+  concurrency: 16
+  per_node: 4
+  retry: 3
+```
+
+- 只有 `down` 被视为失联；`cubelet_down` 只告警，运维可通过 `mark-down` 确认为 `down`。
+- 跨机只重建 `restart_policy` 非 `Never` 且后端为 jfs / s3 的沙箱；Never、本地盘、暂停分组跳过。
+- 先用沙箱自身最新合格快照，其次回退其原始启动源（历史 full / fs-only 快照或模板）。快照必须是 `READY`、远端 `ready`、未过期、属于共享后端（jfs / s3）、来自单容器沙箱；jfs 上的 full 快照还要求捕获方式为 `fs_frozen` / `vm_paused`。不合格的会写进计划的 `snapshot_skips[].reason`：`remote_status_*`、`container_count_N`、`backend_not_shared`、`export_uuids_missing`、`rootfs_capture_live`、`rootfs_capture_unknown`。
+- 模板 / full 快照 / fs-only 快照跨机统一只取 rootfs 冷启动：目标节点在新 VM 中启动（full 快照和模板启动前先跑 `e2fsck -y`），不恢复 guest 内存，可在异构可用节点上冷启动。
+- 节点失联时销毁沙箱不访问节点，只记 pending 行；节点回来后由 Cubelet 开机无状态拉模式对账（`ownershipGate`）静默回收并向 Master Ack 清行。
+- `recovery` 要求心跳稳定（60s）且 `OwnershipReconciled=True`；会清理 Never 策略沙箱（`--keep-exited` 保留），删除处置行、解除自己加的隔离并移除标签。
+
 ## 删除节点
 
-删除节点会从 CubeOps 移除节点注册信息、状态、组件版本元数据和指标缓存。它不会停止节点进程、销毁沙箱、删除磁盘或删除 Kubernetes Node 对象。
+> 若节点处于 `down`，CubeOps 删除节点前会先调用 Master purge：销毁仍在该节点的沙箱、释放卷引用并清 pending 行；purge 失败则不删除节点注册。
+
+删除节点会从 CubeOps 移除节点注册信息、状态、组件版本元数据和指标缓存。除上面的 `down` 节点 purge 外，它不会停止节点进程、销毁沙箱、删除磁盘或删除 Kubernetes Node 对象。
 
 ::: warning 删除前必须隔离并清空节点
 CubeOps 只允许删除已经隔离且没有沙箱的节点。删除操作本身不会隔离节点，也不会销毁节点上的负载。

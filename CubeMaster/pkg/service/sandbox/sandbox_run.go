@@ -340,26 +340,50 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if logicalID == "" {
 		return nil
 	}
-	if c.selectHost.HostFacts == nil {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
-	}
-	variantID, _, ok := hostcompat.TemplateVariantID(
-		logicalID,
-		c.selectHost.HostFacts.CPUIDHash,
-		c.selectHost.HostFacts.HostKernelRelease,
-	)
-	if !ok {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
-			c.selectHost.ID(), logicalID)
-	}
 	if jfsTemplateVariantResolver == nil {
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
 			"JFS template variant resolver is not initialized")
 	}
+	rootfsOnly := strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true")
+	var variantID string
+	var hasHostFacts bool
+	if c.selectHost.HostFacts != nil {
+		variantID, _, hasHostFacts = hostcompat.TemplateVariantID(
+			logicalID,
+			c.selectHost.HostFacts.CPUIDHash,
+			c.selectHost.HostFacts.HostKernelRelease,
+		)
+	}
+	if !hasHostFacts {
+		if !rootfsOnly {
+			if c.selectHost.HostFacts == nil {
+				return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+					"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
+			}
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+				"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
+				c.selectHost.ID(), logicalID)
+		}
+		// Rootfs-only cold boot does not restore guest memory, so any READY
+		// variant of the template shares the same rootfs image.
+		resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, "")
+		if err != nil || strings.TrimSpace(resolved) == "" {
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+				"JFS template %s has no ready variant for rootfs-only boot on node %s: %v",
+				logicalID, c.selectHost.ID(), err)
+		}
+		annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
+		return nil
+	}
 	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, variantID)
 	if err != nil {
+		if rootfsOnly {
+			resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, "")
+			if err == nil && strings.TrimSpace(resolved) != "" {
+				annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
+				return nil
+			}
+		}
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
 			"JFS template %s has no ready variant for node %s: %v",
 			logicalID, c.selectHost.ID(), err)
@@ -864,6 +888,14 @@ func (c *createSandboxContext) newContext(ctx context.Context, req *types.Create
 	c.selctx.Ctx = c.ctx
 
 	switch {
+	case strings.TrimSpace(req.PinnedHostID) != "":
+		tmpResult, exist := localcache.GetNode(strings.TrimSpace(req.PinnedHostID))
+		if !exist || tmpResult == nil {
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+				"pinned host %s is not registered", req.PinnedHostID)
+		}
+		c.selectHost = tmpResult
+		c.directHost = true
 	case req.InsId != "":
 		if !isDebug(req.Annotations) {
 			return ret.Errorf(errorcode.ErrorCode_MasterParamsError, "invalid debug req:%s", req.InsId)
