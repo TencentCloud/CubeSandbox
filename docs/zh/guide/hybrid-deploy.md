@@ -47,7 +47,7 @@
 - **文件系统（硬性要求）**：`/data/cubelet` 必须位于 **XFS** 文件系统上（`df -T /data/cubelet` 输出为 `xfs`），否则 `install-compute.sh` 预检会直接中止。生产环境建议为每台计算节点挂载独立数据盘并格式化为 XFS。
 - **容器运行时（必需）**：已安装并运行 **Docker**（**不支持 Snap 版 Docker**）。即使计算节点不跑控制面容器，`cube-egress` 仍以宿主机网络 Docker 容器形态运行。
 - **cgroup 与内核**：Linux 内核版本 **≥ 5.4**（`uname -r`），cgroup v2 需启用 `cpu` 控制器（或使用 cgroup v1），且需要 **root** 权限执行安装。
-- **版本一致**：物理机 / 虚拟机使用的发布包（`cube-sandbox-one-click-<version>.tar.gz`）应与 Kubernetes Helm Chart 使用的组件镜像版本保持一致。
+- **版本一致**：物理机 / 虚拟机使用的发布包（`cube-sandbox-one-click-<version>-<arch>.tar.gz`）应与 Kubernetes Helm Chart 使用的组件镜像版本保持一致。
 
 ### 2.3 网络连通性与端口矩阵
 
@@ -283,6 +283,9 @@ cubeOps:
     backend: fs
     fs:
       publicURL: "http://<K8s-CubeOps-外部可达IP>:<端口>"
+      # 仅测试/PoC 且集群无 StorageClass 时，可额外关闭 PVC（否则 cube-ops 会因无法绑定 PVC 而 Pending）：
+      # persistence:
+      #   enabled: false
 ```
 :::
 
@@ -339,8 +342,18 @@ observability:
   clusterId: "cube-hybrid-prod"
   backend:
     enabled: true
+    # 仅测试/PoC 且集群无可用 StorageClass 时，需将 prometheus、loki（或 elasticsearch）、grafana 的
+    # persistence.enabled 均显式设为 false（默认均为 true），避免 Pod 因 PVC Pending：
+    # prometheus:
+    #   persistence:
+    #     enabled: false
+    # loki:
+    #   persistence:
+    #     enabled: false
     grafana:
       serviceType: ClusterIP        # 默认通过 port-forward 访问，也可改用内网 LB
+      # persistence:
+      #   enabled: false
       # 生产环境建议提前创建 Secret 并配置 existingSecret 管理管理员密码
       # existingSecret: "cube-grafana-admin-custom"
   logs:
@@ -427,7 +440,7 @@ observability:
 #### 1.3 使用 Helm 安装控制面
 
 ::: tip 中国大陆用户
-在下方命令中追加 `-f <chart-dir>/values-cn.yaml`，即可从国内镜像源拉取镜像。
+在下方命令中追加 `-f <chart-dir>/values-cn.yaml`，即可从国内镜像源拉取 Cube 自研镜像。注意：`values-cn.yaml` 目前未覆写 `observability.*` 与 `helmTest.*` 辅助镜像（仍指向 DockerHub），在无法直连 DockerHub 的环境中若开启内置可观测性或执行 `helm test`，请结合[第 5.1 节](#offline-deployment)一并覆写这些镜像。
 :::
 
 将 `<chart-dir>` 替换为本地 Helm Chart 目录（例如 `CubeSandbox/deploy/kubernetes/chart`）或离线打包后的 Chart `.tgz` 路径，并指定步骤 1.2 创建的配置文件路径：
@@ -484,7 +497,7 @@ kubectl get secret -n cube-system \
 
   按 [PVM 部署](./pvm-deploy.md#第一步安装-pvm-宿主机内核) 为宿主机安装 PVM 内核并重启：
 
-  1. 前往 [CubeSandbox Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 筛选 `kernel-release`，按发行版下载对应的 PVM 宿主机内核包（RPM 或 DEB）。
+  1. 前往 [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases) 或 [CNB Releases（国内）](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 筛选 `kernel-release`，按发行版下载对应的 PVM 宿主机内核包（RPM 或 DEB）。
   2. 安装内核、设为默认启动项并应用 GRUB 启动参数（`host_grub_config.sh`），然后执行 `reboot`。
   3. 重启后加载并持久化 `kvm_pvm` 模块：
 
@@ -541,11 +554,11 @@ curl -fsS "http://<OPS_ADDR>/health"
 
 #### 3.1 下载并解压发布包
 
-从 [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases) 或 [CNB Releases（国内）](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载与 Kubernetes Helm Chart **相同版本** 的发布包（ARM64 物理机下载 `*-arm64.tar.gz`）：
+从 [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases) 或 [CNB Releases（国内）](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载与 Kubernetes Helm Chart **相同版本** 且匹配节点架构（`amd64` / `arm64`）的发布包：
 
 ```bash
-tar -xzf cube-sandbox-one-click-<version>.tar.gz
-cd cube-sandbox-one-click-<version>
+tar -xzf cube-sandbox-one-click-<version>-<arch>.tar.gz
+cd cube-sandbox-one-click-<version>-<arch>
 ```
 
 #### 3.2 配置 `.env`
@@ -633,7 +646,7 @@ sudo ./install-compute.sh
 6. 启动 `cube-sandbox-compute.target` 下的计算面服务，并自动运行 `quickcheck.sh` 完成基础自检。
 
 ::: details 可选：为已运行的计算节点增量启用可观测性（不影响存量沙箱）
-如果计算节点已经完成部署、事后想补装可观测性 Collector，无需重跑 `install-compute.sh`，直接在计算节点以 root 执行独立脚本即可（离线节点请额外传入 `CUBE_OTELCOL_BIN=/path/to/otelcol-contrib` 避免联网下载）：
+如果计算节点已经完成部署、事后想补装可观测性 Collector，无需重跑 `install-compute.sh`，直接在计算节点以 root 执行独立脚本即可（离线或无法直连 GitHub 的节点即使配置了 `MIRROR=cn`，安装脚本仍会尝试从 `github.com` 下载 `otelcol-contrib`，请提前准备二进制并通过 `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib` 传入，**切勿直接指向目标安装路径 `/usr/local/bin/otelcol-contrib`**）：
 
 ```bash
 # 示例：推送至 Loki + Prometheus OTLP（带鉴权时一并传入 *_AUTHORIZATION / *_TENANT_ID）
@@ -685,17 +698,17 @@ kubectl get svc -n cube-system
 3. **运行 Helm 内置健康测试**：
 
 ```bash
-helm test cube -n cube-system --timeout 10m --logs
+helm test cube -n cube-system --timeout 10m
 ```
 
-期望结果：测试通过（在 `cubeNode.enabled=false` 下，`health-test` 会验证 CubeMaster / CubeOps / CubeAPI / WebUI / CubeProxy 以及内置 DB / Redis / DNS，并自动跳过 K8s 集群内 `cube-node` 检查）。
+期望结果：测试通过（在 `cubeNode.enabled=false` 下，`health-test` 会验证 CubeMaster / CubeOps / CubeAPI / WebUI / CubeProxy 以及内置 DB / Redis / DNS，并自动跳过 K8s 集群内 `cube-node` 检查；测试成功时 Hook Pod 会自动清理，失败时会保留以便执行 `kubectl logs` 排查）。
 
 ### 4.2 数据面检查（每台物理机 / 虚拟机）
 
-1. **执行一键烟雾检查（`smoke.sh`）**：
+1. **执行一键冒烟检查（`smoke.sh`）**：
 
 ```bash
-cd cube-sandbox-one-click-<version>
+cd cube-sandbox-one-click-<version>-<arch>
 sudo ./smoke.sh
 ```
 
@@ -804,7 +817,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
     --probe 49999'
 ```
 
-跟踪构建与分发进度，直到状态变为 `READY`（记下输出中的 `<template_id>`）：
+该命令默认会阻塞跟踪构建与分发进度直至状态变为 `READY`（记下输出中的 `<template_id>`）。若使用了 `--detach` 异步提交或终端意外断开，可通过以下命令继续跟踪进度：
 
 ```bash
 kubectl exec -n cube-system deploy/cube-cubemastercli -- \
@@ -844,7 +857,9 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 
 ---
 
-## 5. 离线与私有镜像仓库部署 {#offline-deployment}
+<a id="offline-deployment"></a>
+
+## 5. 离线与私有镜像仓库部署
 
 当目标环境无公网访问（内网机房、隔离网段）或要求所有容器镜像统一走私有镜像仓库（如 Harbor）时，需同时对 **Kubernetes 控制面** 和 **物理机 / 虚拟机计算节点** 做好镜像与离线产物准备，其余安装与验收步骤与第 3、4 节一致。
 
@@ -868,7 +883,7 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 | --- | --- | --- |
 | **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-lifecycle-manager`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
 | **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.lifecycleManager`、`images.webui`、`images.cubemastercli` |
-| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；若在 K8s 启用了内置可观测性，还需改写 `observability.otelCollector.image` 及 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
 | **私有仓库拉取凭据** | `imagePullSecrets` | 顶层字段（非 `global` 下），引用已创建的 `docker-registry` Secret，如 `imagePullSecrets: [{ name: regcred }]` |
 | **私有仓库自签 / 内部 CA**（可选） | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` 或 `existingConfigMap` | 当 `cube-templatecenter` 从自签证书的私有仓库拉取业务 OCI 镜像构建模板时启用 |
 
@@ -900,6 +915,9 @@ helmTest:
     tag: "1.36"
 
 # 若未使用外部托管 MySQL / Redis（仅测试环境启用内置 StatefulSet 时需要）：
+# 注意：当前内置 mysql / redis StatefulSet 模板未注入顶层 imagePullSecrets，
+# 若私有仓库需要认证，请先将该 Secret 绑定到 cube-system 的 default ServiceAccount：
+#   kubectl patch serviceaccount default -n cube-system -p '{"imagePullSecrets":[{"name":"regcred"}]}'
 # mysql:
 #   image:
 #     repository: "registry.internal.example.com/cube-sandbox/mysql"
@@ -909,7 +927,8 @@ helmTest:
 #     repository: "registry.internal.example.com/cube-sandbox/redis"
 #     tag: "7-alpine"
 
-# 若在 K8s 启用了内置可观测性，同样需要覆盖为私有仓库镜像：
+# 只要在 K8s 开启 observability.enabled=true（含仅采集控制面日志到外部后端），就需覆写 otelCollector.image；
+# 仅在 observability.backend.enabled=true 时需额外覆写下方 backend.* 镜像：
 # observability:
 #   otelCollector:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
@@ -929,7 +948,7 @@ helmTest:
 
 ### 5.2 物理机 / 虚拟机数据面（计算节点离线部署）
 
-一键部署包（`cube-sandbox-one-click-<version>-<arch>.tar.gz`）已内置计算节点的全部版本锁定二进制与镜像产物（`Cubelet`、`CubeShim`、`vmlinux`、guest 镜像、`cube-agent.ext4`、`ops-agent`、`mkcert` 等），离线部署计算节点只需提前准备以下三类内容（若同时启用可观测性 Collector，另需准备同架构 `otelcol-contrib` 二进制并通过 `CUBE_OTELCOL_BIN` 指定）：
+一键部署包（`cube-sandbox-one-click-<version>-<arch>.tar.gz`）已内置计算节点的全部版本锁定二进制与镜像产物（`Cubelet`、`CubeShim`、`vmlinux`、guest 镜像、`cube-agent.ext4`、`ops-agent`、`mkcert` 等），离线部署计算节点只需提前准备以下三类内容（若同时启用可观测性 Collector，另需准备同架构 `otelcol-contrib` 二进制并通过 `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib` 指定，切勿直接放在目标路径 `/usr/local/bin/otelcol-contrib`）：
 
 1. **离线安装包（与控制面版本一致）**：
    - 在有公网的机器下载对应架构（`amd64` / `arm64`）的一键部署包 `cube-sandbox-one-click-<version>-<arch>.tar.gz` 并拷贝至计算节点。
@@ -937,13 +956,13 @@ helmTest:
 
 2. **宿主机系统软件包（无内网 apt / dnf 源时提前安装）**：
    - 若内网已有软件源且包含 Docker Engine（非 Snap 版），可跳过本项。
-   - 若完全无软件源，需提前离线安装 **Docker Engine（非 Snap）**、`e2fsprogs`、`util-linux`、`s3fs`、`jq`，以及在宿主机无 `systemd-resolved` 时安装 `dnsmasq`（完整清单见[离线部署指南 — 1.3 准备宿主机系统软件包](./offline-deploy.md#preinstall-os-packages)）。
+   - 若完全无软件源，需提前离线安装 **Docker Engine（非 Snap）**、`e2fsprogs`、`util-linux`、`s3fs`、`jq`，以及在宿主机无 `systemd-resolved` 时安装 `dnsmasq`（完整清单见[离线部署指南](./offline-deploy.md)第 1.3 节）。
 
 3. **计算节点容器镜像（`cube-egress` 必需）**：
 
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
-| `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（每台计算节点运行透明出站代理）；可在解压后的部署包目录执行 `grep -rhE 'CUBE_EGRESS_IMAGE.*_DEFAULT="' scripts/` 查看精确 `<tag>` |
+| `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（每台计算节点运行透明出站代理）；可在解压后的发布包根目录执行 `jq -r '.components["cube-egress"].version' release-manifest.json`（或 `grep -A2 '"cube-egress"' release-manifest.json`）查看精确 `<tag>` |
 | `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
 
 提供计算节点镜像有两种方式，任选其一：
@@ -1013,7 +1032,278 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 
 ---
 
-## 7. 运维与卸载
+<a id="in-place-upgrade"></a>
+
+## 7. 原地升级
+
+混合部署升级只抓一句话：**控制面走 Kubernetes（Helm），计算节点按蓝绿思路分批排空后再升级，尽量不惊动正在运行的沙箱。**
+
+升级前，先对照目标版本的 Release Notes 选择合适的升级路径：
+
+| 你的情况 | 推荐方案 | 存量沙箱是否中断 | 回滚速度 |
+| --- | --- | --- | --- |
+| 新版控制面与旧版计算节点**兼容**（绝大多数常规升级） | **[方案 A：同集群蓝绿升级（推荐）](#option-a-in-cluster-blue-green)** | 不中断 | 秒级切回旧节点 |
+| 新版控制面与旧版计算节点**不兼容**，且业务**不能停服** | **[方案 B：同 K8s 双控制面蓝绿迁移](#option-b-dual-control-plane-blue-green)** | 不中断 | 秒级切回旧集群 |
+| 新版控制面与旧版计算节点**不兼容**，且**允许短时间停服** | **[方案 C：维护窗口停机原地升级](#option-c-maintenance-window-upgrade)** | 维护窗内停服 | 分钟级恢复 |
+
+::: warning 为什么不能直接对在线计算节点重跑 `install-compute.sh`？
+`install-compute.sh --mode=upgrade` 虽然会自动保留原配置并热升级 `CubeS3lvol`，但会依次重启 `cubelet`、`cube-egress`、`cube-egress-net` 与 `juicefs` 服务：
+- 重启期间，该节点无法响应新建、暂停、恢复或销毁请求；
+- `cube-egress` 重启与 TPROXY 规则拆装会打断正在进行的 L7 出站连接；
+- 若启用了 JuiceFS，挂载重启会导致该节点上的 JFS 沙箱发生 IO 失败。
+
+因此，**生产环境不要在仍有活跃沙箱的计算节点上直接执行升级**，务必先隔离并排空，再升级。
+:::
+
+### 7.1 升级前通用准备（所有方案必做）
+
+动手之前，先确认以下 5 件事已完成：
+
+1. **查看 Release Notes**：确认目标版本是否支持「新版控制面 + 旧版计算节点」混跑，以及是否包含需要停写迁移的数据库变更（例如 PostgreSQL 从 `<= v0.8.0` 升级且涉及 `ADD COLUMN`，见 [Kubernetes 升级指南](./kubernetes/upgrade.md)）。
+2. **备份数据库与当前配置**：
+   - 备份 MySQL / PostgreSQL 数据库；
+   - 保留当前 Helm 使用的 `values.yaml`，并记录当前 release 版本号：
+     ```bash
+     helm history cube -n cube-system
+     ```
+3. **准备同版本安装包与镜像**：
+   - 控制面 Helm Chart / 镜像版本必须与计算节点 `cube-sandbox-one-click-<新版本>-<架构>.tar.gz` 保持一致；
+   - 离线或私有镜像仓库环境，提前同步新版控制面镜像及计算节点 `cube-egress` 镜像。
+4. **导入新版组件到 CubeOps 仓库（建议）**：
+   - 在 WebUI「组件仓库」导入新版 `one-click` 安装包，使新旧版本的 `cube-shim`、`cube-image`、`cube-agent`、`cube-kernel-scf` 能够共存，避免升级后老模板与老快照失效。
+5. **规划宿主机内核变更（仅涉及升级宿主机内核时需要）**：
+   - 如果本次同步升级物理机/虚拟机内核（包括 PVM 宿主内核），先通过 `cubeopscli machine-type` 将同 CPU 的计算节点绑定到同一机型，防止跨机恢复因内核小版本不同被拦截。
+
+<a id="option-a-in-cluster-blue-green"></a>
+
+### 7.2 方案 A：同集群蓝绿升级（推荐）
+
+核心思路：**先升级 K8s 控制面，再把物理机/虚拟机划分为「蓝池（旧版在线）」和「绿池（新版升级）」，逐批执行隔离 → 排空 → 原地升级 → 验收 → 切流。**
+
+#### 前提条件
+
+- 新版控制面兼容旧版计算节点（允许过渡期混跑）；
+- 集群至少有 **2 台及以上**计算节点（或少量临时缓冲节点），保证隔离一部分机器时，剩余节点仍能承接线上流量；
+- 控制面建议已接入外部高可用 MySQL/PostgreSQL、Redis 与 S3（开启 `controlPlane.artifactStore.s3Backed: true`），确保控制面滚动升级无单点中断。
+
+#### 第 1 步：升级 K8s 控制面
+
+1. 更新本地 `hybrid-control-plane-values.yaml` 中的目标镜像版本（或切换到新版 Chart），保持 `cubeNode.enabled: false` 与原外部依赖配置不变。
+2. 执行 Helm 升级（若涉及 PostgreSQL 旧版本 `ADD COLUMN` 迁移，请先按 [Kubernetes 升级指南](./kubernetes/upgrade.md) 摘流并停止旧控制面后再执行）：
+
+```bash
+helm upgrade cube <new-chart-dir> \
+  -n cube-system \
+  -f ~/cube-deploy/hybrid-control-plane-values.yaml \
+  --wait \
+  --timeout 30m
+```
+
+3. 确认控制面 Pod 全部 Ready 并通过健康检查：
+
+```bash
+kubectl get pods -n cube-system
+helm test cube -n cube-system --timeout 10m
+```
+
+> **多副本滚动提示**：在所有 `cube-master` 副本完成升级前，请避免发起跨节点 Resume。
+
+#### 第 2 步：分批蓝绿升级计算节点
+
+将计算节点分为多批（例如先选 **1 台做金丝雀**，验证通过后再按 30%～50% 分批推进）。每一批（绿池）严格按下面 5 步操作：
+
+1. **隔离并排空该批节点**（在 K8s 侧执行；隔离只阻止新调度，不影响存量沙箱）：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+    node isolate <node-1> <node-2>'
+```
+
+- 等待 **至少 60 秒**，让正在进行的调度请求结束；
+- 等待节点上的存量沙箱自然结束（长周期沙箱若启用跨机快照，可先 Pause，在蓝池节点 Resume 承接），确认节点上无活跃沙箱再继续。
+
+2. **在节点上执行原地升级**（以 `root` 身份登录目标物理机/虚拟机）：
+
+```bash
+tar -xzf cube-sandbox-one-click-<新版本>-<架构>.tar.gz
+cd cube-sandbox-one-click-<新版本>-<架构>
+
+# 注意：不要用新包的 env.example 全量覆盖原配置！
+# 仅在需要新增或调整参数时，将变更项写入 .env；否则安装器会自动合并线上 .one-click.env
+sudo ./install-compute.sh --mode=upgrade --yes
+```
+
+- 升级前，安装器会自动把原配置快照备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
+
+3. **单节点验收**（在升级后的计算节点执行）：
+
+```bash
+# 运行一键冒烟检查
+sudo ./smoke.sh
+
+# 核对本机已安装版本
+cat /usr/local/services/cubetoolbox/VERSION.txt
+
+# 核对 CubeEgress CA 与 K8s 控制面一致
+sha256sum /etc/cube/ca/cube-root-ca.crt
+```
+
+同时在控制面通过 `cubeopscli node list` 确认节点健康在线，并通过 `cubeopscli node list --json`（或 WebUI「节点管理」）核对上报的组件版本已更新。
+
+4. **模板预热（消除切流冷启动）**：
+
+在节点仍处于隔离状态时，把线上常用模板提前分发到新升级的节点：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl redo --template-id <template-id> --node <node-ip>'
+```
+
+5. **放开绿池接流，并观察验证**：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+    node unisolate <node-1> <node-2>'
+```
+
+- 放开后等待数秒让 `CubeMaster` 调度缓存刷新，再发起创建验收请求（立即请求可能短暂遇到 `no more resource`）；
+- 若绿池容量足以承接全量新流量（整池蓝绿），此时可直接 `isolate` 剩余蓝池节点，让旧流量自然排空；
+- 观察创建成功率、延迟、`CubeProxy` 错误率、出站访问与监控指标稳定后，对剩余蓝池节点重复第 1～5 步，直至全部节点升级完成。
+
+#### 快速回滚
+
+- **数据面秒级止损（最优先）**：立刻隔离新版节点、放开旧版节点，新流量立刻全部回到旧版本：
+  ```bash
+  # 在 cubemastercli Pod 中执行
+  cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node isolate <新版节点...>
+  cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node unisolate <旧版节点...>
+  ```
+  如需将已升级节点降回旧版软件，切换到**旧版发布包目录**执行：
+  ```bash
+  sudo ./install-compute.sh --mode=upgrade --allow-downgrade --yes
+  ```
+- **控制面回滚**：常规场景直接执行 `helm rollback cube <上一版本号> -n cube-system`。
+
+::: warning 涉及动态节点 IP（`HostID`）变更时的回滚顺序
+单条 `helm rollback` 会同时回滚所有 Deployment，无法保证 `cube-proxy` 先于 `cube-master` 完成回滚（详见[节点相关操作](./node-operations.md#控制面与数据面如何跟随节点-ip-变更)）。遇到该类变更时，请先回滚 `cube-proxy` 并等其就绪，再回滚 release：
+
+```bash
+kubectl rollout undo deploy/cube-proxy -n cube-system
+kubectl rollout status deploy/cube-proxy -n cube-system
+helm rollback cube <上一版本号> -n cube-system
+```
+
+若数据库已执行不可逆迁移，需结合数据库备份评估回档。
+:::
+
+<a id="option-b-dual-control-plane-blue-green"></a>
+
+### 7.3 方案 B：同 K8s 双控制面蓝绿迁移
+
+适用场景：**新版控制面与旧版计算节点不兼容（无法混跑），且业务要求零停服。**
+
+核心思路：**在同一个 K8s 集群里新起一套绿色控制面（独立 Namespace、独立 DB 和 Redis），用独立域名隔离数据面流量，然后把物理机分批从蓝集群迁入绿集群（“腾笼换鸟”），无需新建第二个 K8s 集群，也不需要准备双倍物理机。**
+
+#### 前提条件
+
+- **独立的控制面存储**：为绿集群准备独立的数据库（至少独立 database/schema，生产建议独立实例）和独立 Redis，避免新旧控制面互相污染表结构、节点状态和租约；
+- **独立的代理域名**：例如蓝集群继续使用 `cube.app`，绿集群使用 `green.cube.app`（同时配置 `cubeProxy.domain` 与 `controlPlane.api.sandboxDomain`）。`CubeAPI` 创建沙箱时会自动返回所属集群的 `domain`，SDK 访问旧沙箱走蓝 `CubeProxy`，访问新沙箱走绿 `CubeProxy`，数据面流量天然隔离；
+- **具备 API 入口分流能力**（三选一）：
+  1. **业务中台记录归属（推荐）**：新建沙箱按比例打到蓝/绿 `CubeAPI`，业务侧记录 `sandboxID` 归属集群，后续查询/暂停/销毁按归属路由；
+  2. **按租户/业务线切流**：按租户整体切换 `CubeAPI` 地址；
+  3. **前置 L7 网关分流**：在 Nginx / Envoy / APISIX 层按 `sandboxID` 维护蓝绿路由映射。
+- **可腾挪的计算节点**：至少能先空出 1～2 台计算节点（或临时扩容 1～2 台缓冲机）作为绿集群初始算力。
+
+#### 操作步骤
+
+1. **在同 K8s 集群部署绿色控制面**：
+   - 安装到新命名空间（如 `cube-system-green`），配置独立 DB、Redis、S3 制品前缀（或独立 bucket）；
+   - **同时设置 `cubeProxy.domain: "green.cube.app"` 与 `controlPlane.api.sandboxDomain: "green.cube.app"`**（Chart 不会自动推导后者；若只改前者，绿 `CubeAPI` 仍会返回 `cube.app` 并将新沙箱导向蓝 `CubeProxy`）；
+   - **务必设置 `cubeProxy.configureClusterDNS: false`**，避免覆写蓝集群正在使用的 CoreDNS 配置；
+   - 记录绿控制面暴露的内网 `MASTER_ADDR_GREEN`、`OPS_ADDR_GREEN` 与 `API_ADDR_GREEN`。
+
+2. **将首批排空的物理机迁入绿集群**：
+   - 在**蓝控制面**（通过蓝侧 `cubemastercli` Pod）隔离目标节点并等待存量沙箱排空：
+     ```bash
+     kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+       sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+         node isolate <node-id>'
+     # 等待 >= 60s 并确认无活跃沙箱
+     ```
+   - 在该物理机上停止并彻底清理旧集群运行态与旧配置目录（**保留 `/data/cubelet` XFS 挂载、Docker 和宿主机内核**）：
+     ```bash
+     sudo systemctl stop cube-sandbox-compute.target
+     sudo systemctl stop cube-sandbox-s3lvol.service || true
+     # uninstall.sh 需要交互式确认（暂不支持 --yes）；
+     # 卸载中若提示 /data/cube-shim/snapshot 权限受限或 LEFTOVER data /data/cube-shim 属于正常残留提示，不影响后续重装接入绿集群
+     sudo /usr/local/services/cubetoolbox/scripts/one-click/uninstall.sh
+     # uninstall.sh 会保留旧的 .one-click.env；删掉工具目录避免重装时误入 upgrade 合并回蓝集群地址
+     sudo rm -rf /usr/local/services/cubetoolbox
+     ```
+   - 在**蓝控制面**（通过蓝侧 `cubemastercli` Pod）删除该节点记录，避免蓝集群持续告警（节点已停服无法回查沙箱清单，需加 `--force`，仍要求节点处于已隔离状态）：
+     ```bash
+     kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+       sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+         node rm --force <node-id>'
+     ```
+   - 用新版发布包配置 `.env`，将控制面地址改为绿集群地址后以全新安装模式接入：
+     ```bash
+     ONE_CLICK_DEPLOY_ROLE=compute
+     ONE_CLICK_CONTROL_PLANE_IP=
+     ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=<MASTER_ADDR_GREEN>
+     ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<OPS_ADDR_GREEN>
+     ```
+     执行 `sudo ./install-compute.sh --mode=install` 与 `sudo ./smoke.sh`。
+     > 计算节点启动时会自动从 `MASTER_ADDR_GREEN` 拉取绿色控制面的 `CubeEgress` 根 CA，无需手工替换证书。
+
+3. **绿集群构建模板并做端到端验收**：
+   - 在绿控制面重新构建/注册业务所需模板，向绿池节点执行 `tpl redo`，并验证创建、代理访问、出站、Volume 挂载全链路正常。
+
+4. **灰度切流与分批迁入剩余节点**：
+   - 入口将新建沙箱流量按 `5% → 20% → 50% → 100%` 逐步切向绿集群（旧沙箱的后续操作与访问继续留在蓝集群）；
+   - 随着蓝集群负载下降，将空闲出来的蓝池物理机分批重复第 2 步迁入绿集群，直到全部机器迁移完成；
+   - 若使用持久化 S3 Volume，确认该 Volume 在蓝集群已完全解绑且无沙箱使用后再由绿集群挂载，**严禁蓝绿两套集群同时挂载同一个 Volume**。
+
+5. **异常回滚与蓝集群下线**：
+   - **秒级回滚**：灰度期间绿集群出现任何异常，直接将入口新建流量 100% 切回蓝集群即可止损，不影响存量业务；
+   - **回收旧集群**：待蓝集群全部存量沙箱自然结束且无残留节点后，卸载蓝控制面：
+     ```bash
+     helm uninstall cube -n cube-system
+     ```
+
+<a id="option-c-maintenance-window-upgrade"></a>
+
+### 7.4 方案 C：维护窗口停机原地升级
+
+适用场景：**新旧版本不兼容、集群规模较小（如 1～2 台计算节点）或允许短时间停服维护。**
+
+#### 前提条件
+
+- 已公告维护窗口，允许窗口内暂停新建与访问沙箱；
+- 已完成数据库与配置备份。
+
+#### 操作步骤
+
+1. 在控制面隔离全部计算节点（`cubeopscli node isolate ...`），等待 ≥ 60 秒并排空或销毁全部存量沙箱；
+2. 在全部计算节点停止服务：`sudo systemctl stop cube-sandbox-compute.target`（如启用 `s3lvol`，确认无沙箱后再停 `cube-sandbox-s3lvol.service`）；
+3. 在 K8s 侧执行 `helm upgrade cube <new-chart-dir> -n cube-system -f ~/cube-deploy/hybrid-control-plane-values.yaml --wait --timeout 30m`，确认控制面全部 Ready；
+4. 在全部计算节点执行新版 `sudo ./install-compute.sh --mode=upgrade --yes` 与 `sudo ./smoke.sh`；
+5. 核对 `cubeopscli node list` 全部健康，按需对模板执行 `tpl redo`，最后执行 `cubeopscli node unisolate ...` 恢复业务。
+
+### 7.5 升级常见避坑清单
+
+1. **不要直接 `cp env.example .env` 覆盖线上配置**：新版模板里部分开关的默认值（如 `CUBE_PVM_ENABLE=0`、`ONE_CLICK_ENABLE_S3LVOL=0`、`ONE_CLICK_ENABLE_JFS=0`）只要出现在 `.env` 中，就会被视为显式意图覆盖掉线上配置。升级时只需把本次要改的参数写入 `.env`，其余交给 `--mode=upgrade` 自动保留。
+2. **之前单独补装过可观测性 Collector 的节点**：升级前在 `.env` 中写上 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 及对应指标/日志端点，否则升级器看到默认 `0` 会卸载 `cube-sandbox-otelcol.service`。
+3. **PVM 节点不要只靠命令行传参**：`CUBE_PVM_ENABLE=1` 必须落在 `.env`（或已保存在 `.one-click.env` 中），避免被 `.env` 中的默认值覆盖。
+4. **放开节点前先做 `tpl redo`**：未预热模板的节点直接 `unisolate`，容易因 `template_locality` 过滤或首次拉取超时导致创建失败。
+5. **配置改坏了可随时对照还原**：每次 `--mode=upgrade` 都会在 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/` 下留存完整配置快照和 `env-diff.txt`。
+
+---
+
+## 8. 运维与卸载
 
 ### 下线或卸载单个计算节点
 
