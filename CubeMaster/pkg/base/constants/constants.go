@@ -215,22 +215,18 @@ const (
 	ActionTemplateResolve         = "templateresolve"
 	ActionTemplateGetDefinition   = "templategetdefinition"
 	ActionTemplateLocality        = "templatelocality"
-	ActionTemplateCacheHit        = "templatecachehit"
-	ActionTemplateCacheMiss       = "templatecachemiss"
 	ActionTemplateLocalityHit     = "templatelocalityhit"
 	ActionTemplateLocalityMiss    = "templatelocalitymiss"
 	ActionTemplateReplicaFallback = "templatereplicadbfallback"
 	// ActionTemplateResolve* split the integral templateresolve trace
 	// (already emitted as a single ActionTemplateResolve span) into the
-	// four sub-stages of dealCubeboxCreateReqWithTemplateCenter so that
+	// sub-stages of dealCubeboxCreateReqWithTemplateCenter so that
 	// hot-path latency can be attributed precisely:
-	//   - tpl-resolve-request  : GetTemplateRequest (cache hit ≈ 0ms)
+	//   - tpl-resolve-request  : GetTemplateRequestAndKind
 	//   - tpl-resolve-locality : EnsureTemplateLocalityReady
-	//   - tpl-resolve-kind     : GetTemplateKind (now cached)
 	//   - tpl-resolve-bind     : bind*Replica + snapshot view lookups
 	ActionTemplateResolveRequest  = "tpl-resolve-request"
 	ActionTemplateResolveLocality = "tpl-resolve-locality"
-	ActionTemplateResolveKind     = "tpl-resolve-kind"
 	ActionTemplateResolveBind     = "tpl-resolve-bind"
 )
 

@@ -14,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -93,19 +94,14 @@ func runCheckpointFixture(t *testing.T, backend, failure string) error {
 		}
 		return nil
 	})
-	p.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
 	p.ApplyFunc(registerTemplateReplicaForSnapshot, func(string, string, int64) {})
-	p.ApplyFunc(setTemplateRequestCache, func(_ string, req *sandboxtypes.CreateCubeSandboxReq) error {
-		require.Equal(t, "snapshot-name", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateAlias])
-		return errors.New("warn-only cache")
-	})
 	// Exercise the real failure cleanup, whose successful FAILED writes can
-	// return nil. Only its external RPC/database/cache dependencies are stubbed.
+	// return nil. Only its external RPC/database dependencies are stubbed.
 	p.ApplyFunc(cubelet.CleanupTemplate, func(context.Context, string, *cubebox.CleanupTemplateRequest) (*cubebox.CleanupTemplateResponse, error) {
 		return &cubebox.CleanupTemplateResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
 	})
 	p.ApplyFunc(deleteReplicasByTemplateID, func(context.Context, string) error { return nil })
-	p.ApplyFunc(invalidateTemplateCaches, func(string) {})
+	p.ApplyFunc(localcache.InvalidateImageState, func(string) {})
 	p.ApplyFunc(finalizeSnapshotJobByID, func(context.Context, string) (*sandboxtypes.TemplateImageJobInfo, error) {
 		if failedJob != nil {
 			return nil, failedJob

@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
@@ -301,7 +302,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	// Publish once for all rows: InvalidateImageState wipes the whole
 	// template's registrations, so per-goroutine publish would stomp.
 	if len(prepared) > 0 {
-		invalidateTemplateCaches(def.TemplateID)
+		localcache.InvalidateImageState(def.TemplateID)
 		// The re-register must cover the FULL READY set, not just the
 		// backfilled subset, or previously READY nodes lose locality until
 		// the next DB reload (same shape as refreshTemplateReplicaSummary).

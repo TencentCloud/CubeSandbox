@@ -12,6 +12,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"gorm.io/gorm"
 )
@@ -300,13 +301,15 @@ func testWarmReadyTemplateLocalitySkipsRowsAwaitingCleanup(t *testing.T, db *gor
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-warm") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-warm") })
 	if err := warmReadyTemplateLocality(ctx); err != nil {
 		t.Fatal(err)
 	}
-	replicas, ok := getCachedTemplateLocality("tpl-warm")
-	if !ok || len(replicas) != 1 || replicas[0].NodeID != "ok" {
-		t.Fatalf("only the clean READY row may be cached: ok=%v replicas=%+v", ok, replicas)
+	if localcache.GetImageStateByNode("tpl-warm", "ok") == nil {
+		t.Fatal("clean READY row must be registered in scheduler locality")
+	}
+	if localcache.GetImageStateByNode("tpl-warm", "pending") != nil {
+		t.Fatal("row awaiting cleanup must not be registered in scheduler locality")
 	}
 }
 

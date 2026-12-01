@@ -683,9 +683,7 @@ func TestBackfillCacheRefreshedAfterReadyUpsert(t *testing.T) {
 	}
 	f.stub(t)
 
-	// Pre-seed a stale locality snapshot as a previous tick left it.
-	setTemplateLocalityCache("tpl-cache", []ReplicaStatus{{NodeID: "node-old", NodeIP: "10.0.0.9", Status: ReplicaStatusReady, Phase: ReplicaPhaseReady}})
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-cache"); localcache.InvalidateImageState("tpl-cache") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-cache") })
 
 	def := backfillDefinition{TemplateID: "tpl-cache", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
@@ -693,9 +691,6 @@ func TestBackfillCacheRefreshedAfterReadyUpsert(t *testing.T) {
 	}
 	if state := localcache.GetImageStateByNode("tpl-cache", "node-a"); state == nil {
 		t.Fatalf("READY upsert must register node-a in the replica locality cache")
-	}
-	if _, ok := getCachedTemplateLocality("tpl-cache"); ok {
-		t.Fatalf("READY upsert must drop the stale locality cache so it reloads from the persisted row")
 	}
 }
 
@@ -867,7 +862,7 @@ func TestBackfillCacheRegistersAllReadyNodes(t *testing.T) {
 		{nodeB}, {nodeB}, {nodeAReady, nodeB},
 	}
 	f.stub(t)
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-cache2"); localcache.InvalidateImageState("tpl-cache2") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-cache2") })
 
 	def := backfillDefinition{TemplateID: "tpl-cache2", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
@@ -877,9 +872,6 @@ func TestBackfillCacheRegistersAllReadyNodes(t *testing.T) {
 		if state := localcache.GetImageStateByNode("tpl-cache2", nodeID); state == nil {
 			t.Fatalf("READY upsert must register %s in the replica locality cache (the FULL ready set, not just the backfilled node)", nodeID)
 		}
-	}
-	if _, ok := getCachedTemplateLocality("tpl-cache2"); ok {
-		t.Fatalf("READY upsert must drop the stale locality cache so it reloads from the persisted rows")
 	}
 }
 
@@ -1016,7 +1008,6 @@ func TestBackfillPrepareRunsWhenCleanupListingFails(t *testing.T) {
 	f.replicasSeqErr = []error{nil, errors.New("list replicas fail"), nil}
 	f.stub(t)
 	t.Cleanup(func() {
-		invalidateTemplateCaches("tpl-cleanup-list")
 		localcache.InvalidateImageState("tpl-cleanup-list")
 	})
 
@@ -1051,7 +1042,6 @@ func TestBackfillRegisterFallsBackToPreparedOnFreshListingError(t *testing.T) {
 	f.replicasSeqErr = []error{nil, nil, errors.New("fresh list fail")}
 	f.stub(t)
 	t.Cleanup(func() {
-		invalidateTemplateCaches("tpl-regfallback")
 		localcache.InvalidateImageState("tpl-regfallback")
 	})
 
@@ -1266,7 +1256,7 @@ func TestBackfillCleanupCoversJustPushedInFlightRows(t *testing.T) {
 	f.stub(t)
 
 	def := backfillDefinition{TemplateID: "tpl-inflight", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-inflight"); localcache.InvalidateImageState("tpl-inflight") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-inflight") })
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
 		t.Fatalf("backfillTemplateReplicas: %v", err)
 	}
@@ -1298,7 +1288,7 @@ func TestBackfillSweepCapsTargetsPerRound(t *testing.T) {
 	f.stub(t)
 
 	def := backfillDefinition{TemplateID: "tpl-cap", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-cap"); localcache.InvalidateImageState("tpl-cap") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-cap") })
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
 		t.Fatalf("backfillTemplateReplicas: %v", err)
 	}
@@ -1322,7 +1312,7 @@ func TestBackfillSweepPicksUpRemainderNextRound(t *testing.T) {
 	f.stub(t)
 
 	def := backfillDefinition{TemplateID: "tpl-remainder", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-remainder"); localcache.InvalidateImageState("tpl-remainder") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-remainder") })
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
 		t.Fatalf("first sweep: %v", err)
 	}
@@ -1391,7 +1381,7 @@ func TestBackfillSweepPrioritizesFreshNodesOverRetries(t *testing.T) {
 	f.stub(t)
 
 	def := backfillDefinition{TemplateID: "tpl-prio", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}
-	t.Cleanup(func() { invalidateTemplateCaches("tpl-prio"); localcache.InvalidateImageState("tpl-prio") })
+	t.Cleanup(func() { localcache.InvalidateImageState("tpl-prio") })
 	if err := backfillTemplateReplicas(context.Background(), def); err != nil {
 		t.Fatalf("backfillTemplateReplicas: %v", err)
 	}

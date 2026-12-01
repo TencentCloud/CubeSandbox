@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -107,11 +108,9 @@ func stubSnapshotCreateRun(t *testing.T, s snapshotCreateStubs) {
 		}
 		return nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(string, *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(string, string, int64) {})
 	patches.ApplyFunc(deleteReplicasByTemplateID, func(_ context.Context, _ string) error { return s.deleteReplicasErr })
-	patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+	patches.ApplyFunc(localcache.InvalidateImageState, func(string) {})
 }
 
 func snapshotCreateRequestFixture(snapshotID string) *sandboxtypes.CreateCubeSandboxReq {

@@ -39,19 +39,10 @@ func newRouteInspectEngine(t *testing.T, register func(g *gin.RouterGroup)) *gin
 
 // TestCubeRoutesTemplateWritesStayOnCubeMaster guards the control-plane /
 // data-plane split: every template route whose handler can reach a cubelet
-// over the worker grpc pool (create/delete/redo) or that goes through the
-// process-local template query caches (info/list read, alias write) MUST be
-// served by CubeMaster itself, never proxied to CubeTemplateCenter. The
-// build-status / from-image polls are local too: they read job rows
-// CubeMaster owns, and proxying them made a successful create look broken
-// when TC was unreachable (create 200, poll 502).
-//
-// Regression being guarded: DELETE /cube/template used to be proxied to TC,
-// where the uninitialized grpc conn pool failed every delete with "worker
-// grpc conn pool is not initialized"; and after the delete moved to
-// CubeMaster, a TC-served GET kept answering from its stale in-memory cache
-// for up to the 1-minute TTL because invalidateTemplateCaches only clears
-// the writing process's caches.
+// over the worker grpc pool (create/delete/redo) or reads/writes template
+// metadata owned by CubeMaster (info/list read, alias write, build-status /
+// from-image polls) MUST be served by CubeMaster itself, never proxied to
+// CubeTemplateCenter.
 func TestCubeRoutesTemplateWritesStayOnCubeMaster(t *testing.T) {
 	r := newRouteInspectEngine(t, RegisterCubeRoutes)
 

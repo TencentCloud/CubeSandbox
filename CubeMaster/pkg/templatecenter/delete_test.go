@@ -258,7 +258,7 @@ func TestDeleteTemplateWithTargetsPreservesJobsAfterPartialFailure(t *testing.T)
 	}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {
+	patches.ApplyFunc(localcache.InvalidateImageState, func(templateID string) {
 		invalidated = true
 	})
 
@@ -312,7 +312,7 @@ func TestDeleteTemplateWithTargetsPreservesMetadataAfterArtifactFailure(t *testi
 	}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {
+	patches.ApplyFunc(localcache.InvalidateImageState, func(templateID string) {
 		invalidated = true
 	})
 

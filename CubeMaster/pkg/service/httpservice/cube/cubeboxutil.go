@@ -511,22 +511,13 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart := time.Now()
 	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
 		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
+	templateReq, templateKind, err := templatecenter.GetTemplateRequestAndKind(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
 	telemetry.End(requestSpan, err)
 	if err != nil {
 		return fmt.Errorf("failed to get template param from store: %w", err)
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
-	stageStart = time.Now()
-	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
-	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
-	telemetry.End(kindSpan, err)
-	if err != nil {
-		return fmt.Errorf("failed to resolve template kind: %w", err)
-	}
 	shared := sharedJFSTemplate(templateReq, templateKind)
 	stageStart = time.Now()
 	if shared || skipTemplateLocalityReady(ctx, templateID) {

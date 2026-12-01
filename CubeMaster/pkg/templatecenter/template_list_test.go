@@ -64,18 +64,14 @@ func TestSliceTemplateInfos(t *testing.T) {
 
 // ---- ListTemplatesWithOptions ----
 
-func TestListTemplatesWithOptionsServesPagesFromCache(t *testing.T) {
+func TestListTemplatesWithOptionsServesPagesFromDB(t *testing.T) {
 	oldDB := store.db
 	defer func() { store.db = oldDB }()
-	store.db = stubListTemplatesDB(t, nil, nil)
-	templateListCache.Flush()
-	defer templateListCache.Flush()
-
-	setTemplateListCache([]TemplateInfo{
+	store.db = stubListTemplatesDB(t, []models.TemplateDefinition{
 		{TemplateID: "tpl-a"},
 		{TemplateID: "tpl-b"},
 		{TemplateID: "tpl-c"},
-	})
+	}, nil)
 
 	got, err := ListTemplatesWithOptions(context.Background(), TemplateListOptions{})
 	if err != nil {
@@ -85,7 +81,7 @@ func TestListTemplatesWithOptionsServesPagesFromCache(t *testing.T) {
 		t.Fatalf("unpaged = total %d len %d, want 3/3", got.Total, len(got.Templates))
 	}
 
-	// Consecutive pages must concatenate to the full cached list.
+	// Consecutive pages must concatenate to the full DB list.
 	var paged []string
 	for offset := 0; ; offset += 2 {
 		page, err := ListTemplatesWithOptions(context.Background(), TemplateListOptions{Limit: 2, Offset: offset})
@@ -124,11 +120,11 @@ func TestListTemplatesWithOptionsServesPagesFromCache(t *testing.T) {
 func TestListTemplatesBackCompatReturnsAll(t *testing.T) {
 	oldDB := store.db
 	defer func() { store.db = oldDB }()
-	store.db = stubListTemplatesDB(t, nil, nil)
-	templateListCache.Flush()
-	defer templateListCache.Flush()
+	store.db = stubListTemplatesDB(t, []models.TemplateDefinition{
+		{TemplateID: "tpl-a"},
+		{TemplateID: "tpl-b"},
+	}, nil)
 
-	setTemplateListCache([]TemplateInfo{{TemplateID: "tpl-a"}, {TemplateID: "tpl-b"}})
 	got, err := ListTemplates(context.Background())
 	if err != nil {
 		t.Fatalf("ListTemplates: %v", err)
@@ -248,12 +244,10 @@ func orderBySQL(tx *gorm.DB) string {
 
 // TestListTemplatesFromDBOrdersTotally pins the paging contract: the
 // definition query must order by a unique key combination so equal-second
-// rows keep a stable order across cache refreshes.
+// rows keep a stable order across paginated reads.
 func TestListTemplatesFromDBOrdersTotally(t *testing.T) {
 	oldDB := store.db
 	defer func() { store.db = oldDB }()
-	templateListCache.Flush()
-	defer templateListCache.Flush()
 
 	sqlDB, err := sql.Open("mysql", "root:root@tcp(127.0.0.1:3306)/unused?parseTime=true")
 	if err != nil {

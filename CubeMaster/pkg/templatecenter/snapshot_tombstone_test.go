@@ -610,9 +610,6 @@ func TestGetTemplateKindSkipsTombstone(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(getCachedTemplateKind, func(templateID string) (string, bool) {
-		return "", false
-	})
 	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, snapshotID string) (*models.SnapshotRecord, error) {
 		return &models.SnapshotRecord{SnapshotID: snapshotID, Status: StatusDeleted}, nil
 	})
@@ -798,9 +795,6 @@ func TestGetTemplateInfoHidesTombstoneDespiteCreateJob(t *testing.T) {
 }
 
 func TestGetTemplateRequestRejectsTombstone(t *testing.T) {
-	invalidateTemplateCaches("snap-gone-req")
-	defer invalidateTemplateCaches("snap-gone-req")
-
 	oldDB := store.db
 	store.db = &gorm.DB{}
 	defer func() { store.db = oldDB }()

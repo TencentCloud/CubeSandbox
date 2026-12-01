@@ -221,9 +221,6 @@ func TestCreateTemplateUsesRequestedDistributionScope(t *testing.T) {
 	patches.ApplyFunc(createDefinitionWithOptions, func(ctx context.Context, templateID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, _ definitionCreateOptions) error {
 		return nil
 	})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error {
-		return nil
-	})
 
 	var gotScope []string
 	patches.ApplyFunc(resolveTemplateNodes, func(instanceType string, scope []string) ([]*node.Node, error) {
@@ -274,7 +271,6 @@ func TestFinalizeTemplateReplicasClaimsAliasBeforePublishingReady(t *testing.T) 
 		order = append(order, "publish:"+status)
 		return "my-alias", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{{NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady}}
@@ -308,7 +304,6 @@ func TestFinalizeTemplateReplicasSkipsAliasClaimWhenFailed(t *testing.T) {
 		publishedStatus = status
 		return "", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusFailed, ErrorMessage: "boom"}}
@@ -334,7 +329,6 @@ func TestFinalizeTemplateReplicasClaimsAliasForPartiallyReady(t *testing.T) {
 		order = append(order, "publish:"+status)
 		return "my-alias", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{
@@ -373,7 +367,6 @@ func TestFinalizeTemplateReplicasSurfacesClaimWarningOnNonDuplicateError(t *test
 		published = true
 		return nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}}
@@ -406,7 +399,6 @@ func TestFinalizeTemplateReplicasSwallowsDuplicateAliasError(t *testing.T) {
 	patches.ApplyFunc(UpdateDefinitionStatus, func(ctx context.Context, templateID, status, lastError string) error {
 		return nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}}
@@ -434,7 +426,6 @@ func TestFinalizeTemplateReplicasSkipsClaimForEmptyAlias(t *testing.T) {
 		published = true
 		return "", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	replicas := []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}}
@@ -464,7 +455,6 @@ func TestRefreshTemplateReplicaSummaryClaimsAliasBeforePublishingReady(t *testin
 		order = append(order, "publish:"+status)
 		return "my-alias", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	claimWarning, err := refreshTemplateReplicaSummary(context.Background(), "tpl-redo", "job-redo")
@@ -493,7 +483,6 @@ func TestRefreshTemplateReplicaSummarySkipsAliasClaimWhenFailed(t *testing.T) {
 		publishedStatus = status
 		return "", "", nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
 	patches.ApplyFunc(registerReadyTemplateReplicas, func(templateID string, replicas []ReplicaStatus) {})
 
 	if _, err := refreshTemplateReplicaSummary(context.Background(), "tpl-redo-failed", "job-redo-failed"); err != nil {
@@ -506,14 +495,21 @@ func TestRefreshTemplateReplicaSummarySkipsAliasClaimWhenFailed(t *testing.T) {
 
 func TestGetTemplateRequestAssignsRuntimeRequestID(t *testing.T) {
 	templateID := "tpl-runtime-request"
-	invalidateTemplateCaches(templateID)
-	defer invalidateTemplateCaches(templateID)
-
-	if err := setTemplateRequestCache(templateID, &sandboxtypes.CreateCubeSandboxReq{
+	storedJSON, err := json.Marshal(&sandboxtypes.CreateCubeSandboxReq{
 		Annotations: map[string]string{constants.CubeAnnotationDesiredSandboxID: "old-sandbox"},
-	}); err != nil {
-		t.Fatalf("setTemplateRequestCache returned error: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("marshal stored request: %v", err)
 	}
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(GetDefinition, func(ctx context.Context, id string) (*models.TemplateDefinition, error) {
+		return &models.TemplateDefinition{
+			TemplateID:  id,
+			RequestJSON: string(storedJSON),
+		}, nil
+	})
 
 	first, err := GetTemplateRequest(context.Background(), templateID)
 	if err != nil {
@@ -542,17 +538,22 @@ func TestGetTemplateRequestAssignsRuntimeRequestID(t *testing.T) {
 
 func TestGetTemplateRequestSurfacesAliasAnnotation(t *testing.T) {
 	templateID := "tpl-runtime-alias"
-	invalidateTemplateCaches(templateID)
-	defer invalidateTemplateCaches(templateID)
+	storedJSON, err := json.Marshal(&sandboxtypes.CreateCubeSandboxReq{
+		Annotations: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("marshal stored request: %v", err)
+	}
 
-	cached := &sandboxtypes.CreateCubeSandboxReq{
-		Annotations: map[string]string{
-			constants.CubeAnnotationAppSnapshotTemplateAlias: "python-runtime",
-		},
-	}
-	if err := setTemplateRequestCache(templateID, cached); err != nil {
-		t.Fatalf("setTemplateRequestCache returned error: %v", err)
-	}
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(GetDefinition, func(ctx context.Context, id string) (*models.TemplateDefinition, error) {
+		return &models.TemplateDefinition{
+			TemplateID:  id,
+			DisplayName: "python-runtime",
+			RequestJSON: string(storedJSON),
+		}, nil
+	})
 
 	req, err := GetTemplateRequest(context.Background(), templateID)
 	if err != nil {
@@ -565,8 +566,6 @@ func TestGetTemplateRequestSurfacesAliasAnnotation(t *testing.T) {
 
 func TestGetTemplateRequestStampsSnapshotDisplayNameAsAlias(t *testing.T) {
 	snapshotID := "snap-alias-stamp"
-	invalidateTemplateCaches(snapshotID)
-	defer invalidateTemplateCaches(snapshotID)
 
 	// The stored snapshot request still carries the source template's alias.
 	stored := &sandboxtypes.CreateCubeSandboxReq{
@@ -612,8 +611,6 @@ func TestGetTemplateRequestStampsSnapshotDisplayNameAsAlias(t *testing.T) {
 // definition read path scrubs a leaked alias when display_name is empty.
 func TestGetTemplateRequestClearsStaleAliasWhenDisplayNameEmpty(t *testing.T) {
 	templateID := "tpl-alias-clear"
-	invalidateTemplateCaches(templateID)
-	defer invalidateTemplateCaches(templateID)
 
 	// The definition's request_json still carries a stale alias from the
 	// source template, but the definition itself has no display_name.

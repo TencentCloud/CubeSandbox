@@ -170,9 +170,6 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 		}
 		result.Migrated = false
 		result.Cleaned = cleaned
-		if result.Cleaned {
-			invalidateTemplateCaches(templateID)
-		}
 		return result, nil
 	}
 
@@ -295,7 +292,6 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 		// Nothing was removed, but the row's stored path did change above.
 		result.Migrated = true
 		result.Cleaned = false
-		invalidateTemplateCaches(templateID)
 		return result, nil
 	}
 
@@ -311,12 +307,10 @@ func MigrateTemplateArtifactToTC(ctx context.Context, templateID string) (*Templ
 		}
 		result.Migrated = true
 		result.Cleaned = false
-		invalidateTemplateCaches(templateID)
 		return result, nil
 	}
 	result.Migrated = true
 	result.Cleaned = cleaned
-	invalidateTemplateCaches(templateID)
 	return result, nil
 }
 

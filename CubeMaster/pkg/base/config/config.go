@@ -117,10 +117,8 @@ type CommonConf struct {
 	EnableGetStatusFromCubelet     bool              `yaml:"enable_get_status_from_cubelet"`
 	DisableHardDelete              bool              `yaml:"disable_hard_delete"`
 
-	// TemplateCacheTTL is how long template metadata stays in the local cache
-	// before expiring. Default 6 hours, matching the historical behavior.
-	// Shorter values reduce the stale-read window in multi-replica deployments
-	// at the cost of more frequent DB queries.
+	// Deprecated: template metadata is no longer cached in process; this field
+	// is retained only so existing YAML configs continue to parse cleanly.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()
@@ -985,9 +983,6 @@ func preComHandleConf(config *Config) error {
 
 	if config.Common.MaxNICQueue == 0 {
 		config.Common.MaxNICQueue = 4
-	}
-	if config.Common.TemplateCacheTTL == 0 {
-		config.Common.TemplateCacheTTL = 360 * time.Minute
 	}
 	return nil
 }

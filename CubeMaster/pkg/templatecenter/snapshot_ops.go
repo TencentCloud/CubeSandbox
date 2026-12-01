@@ -580,12 +580,8 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		registerErr = err
 		return failSnapshotCreateJob(registerCtx, jobID, snapshotID, nodeIP, snapshotPath, commitRsp, err, commitBackend)
 	}
-	setTemplateLocalityCache(snapshotID, []ReplicaStatus{replica})
 	registerTemplateReplicaForSnapshot(snapshotID, nodeID, 1)
 
-	if cacheErr := setTemplateRequestCache(snapshotID, storedReq); cacheErr != nil {
-		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
-	}
 	snapUpdates := map[string]any{
 		"status":                        StatusReady,
 		"last_error":                    "",
@@ -1109,7 +1105,7 @@ func runSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string) error {
 	if err := runMetadataCleanup(ctx, snapshotID); err != nil {
 		return errors.Join(err, failSnapshotDeleteJob(ctx, jobID, snapshotID, err))
 	}
-	invalidateTemplateCaches(snapshotID)
+	localcache.InvalidateImageState(snapshotID)
 	// Mirror template delete: drop job rows so ListTemplates does not
 	// resurrect the snapshot from orphan job fallback entries.
 	if err := runTemplateJobCleanup(ctx, snapshotID); err != nil {
@@ -1193,7 +1189,7 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 		"template_status": StatusFailed,
 		"error_message":   cause.Error(),
 	})
-	invalidateTemplateCaches(snapshotID)
+	localcache.InvalidateImageState(snapshotID)
 	spanErr = errors.Join(spanErr, defErr, jobErr)
 	return errors.Join(defErr, jobErr)
 }

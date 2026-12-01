@@ -221,10 +221,10 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 		return err
 	}
 	if err := runMetadataCleanup(ctx, templateID); err != nil {
-		invalidateTemplateCaches(templateID)
+		localcache.InvalidateImageState(templateID)
 		return err
 	}
-	invalidateTemplateCaches(templateID)
+	localcache.InvalidateImageState(templateID)
 	if err := runTemplateJobCleanup(ctx, templateID); err != nil {
 		return err
 	}

@@ -52,10 +52,9 @@ func TestMasterShimBindingCreateFlow(t *testing.T) {
 			patches := gomonkey.NewPatches()
 			defer patches.Reset()
 			key := constants.CubeAnnotationComponentCubeShimVersion
-			patches.ApplyFunc(templatecenter.GetTemplateRequest, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
-				return &types.CreateCubeSandboxReq{Backend: "xfs", Annotations: map[string]string{key: tc.pin}}, nil
+			patches.ApplyFunc(templatecenter.GetTemplateRequestAndKind, func(context.Context, string) (*types.CreateCubeSandboxReq, string, error) {
+				return &types.CreateCubeSandboxReq{Backend: "xfs", Annotations: map[string]string{key: tc.pin}}, tc.kind, nil
 			})
-			patches.ApplyFunc(templatecenter.GetTemplateKind, func(context.Context, string) (string, error) { return tc.kind, nil })
 			patches.ApplyFunc(templatecenter.EnsureTemplateLocalityReady, func(context.Context, string, string) error { return nil })
 			oldSource, oldReady := getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn
 			oldSnapshot, oldTemplate := resolveSnapshotReadyReplicaFn, resolveTemplateReadyReplicaFn

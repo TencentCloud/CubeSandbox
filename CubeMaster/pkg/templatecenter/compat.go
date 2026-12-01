@@ -136,7 +136,6 @@ func updateReplicaCompatBaseline(ctx context.Context, templateID, nodeID string,
 
 func evictReplicaFromSchedulingCaches(templateID, nodeID string) {
 	localcache.DeregisterTemplateReplica(templateID, nodeID)
-	evictReplicaFromLocalityCache(templateID, nodeID)
 }
 
 func GetCompatMatrix(ctx context.Context) (*TemplateCompatMatrix, error) {

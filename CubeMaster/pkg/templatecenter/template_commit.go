@@ -407,7 +407,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		}); writeErr != nil {
 			spanErr = errors.Join(spanErr, writeErr)
 		}
-		invalidateTemplateCaches(templateID)
+		localcache.InvalidateImageState(templateID)
 		jobErr = cause
 	}
 
@@ -416,9 +416,6 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		return
 	}
 	definitionCreated = true
-	if cacheErr := setTemplateRequestCache(templateID, storedReq); cacheErr != nil {
-		logger.Warnf("set template request cache fail:%v", cacheErr)
-	}
 
 	replica := ReplicaStatus{
 		NodeID:       nodeID,
@@ -432,7 +429,6 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		cleanupOnFailure(err)
 		return
 	}
-	setTemplateLocalityCache(templateID, []ReplicaStatus{replica})
 
 	templateStatus := StatusReady
 	expectedNodes := int32(localcache.GetHealthyNodesByInstanceType(-1, createReq.InstanceType).Len())

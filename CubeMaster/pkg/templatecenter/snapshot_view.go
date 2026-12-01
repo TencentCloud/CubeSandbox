@@ -160,30 +160,25 @@ func GetTemplateKind(ctx context.Context, templateID string) (string, error) {
 	if id == "" {
 		return "", ErrTemplateNotFound
 	}
-	if kind, ok := getCachedTemplateKind(id); ok {
-		return kind, nil
-	}
-	rec, snapErr := getSnapshotRecord(ctx, id)
-	if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) && !errors.Is(snapErr, ErrTemplateStoreNotInitialized) {
-		return "", snapErr
-	}
-	if rec != nil && !snapshotRejectsNewUse(rec.Status) {
-		setTemplateKindCache(id, TemplateKindSnapshot)
-		return TemplateKindSnapshot, nil
-	}
-	if rec, err := pausesnap.GetBySnapshotID(ctx, id); err == nil && rec != nil {
-		setTemplateKindCache(id, pausesnap.KindPauseSnapshot)
-		return pausesnap.KindPauseSnapshot, nil
-	} else if err != nil && !errors.Is(err, pausesnap.ErrNotFound) && !errors.Is(err, pausesnap.ErrNotReady) {
-		return "", err
+	if !isTemplateOnlyID(id) {
+		rec, snapErr := getSnapshotRecord(ctx, id)
+		if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) && !errors.Is(snapErr, ErrTemplateStoreNotInitialized) {
+			return "", snapErr
+		}
+		if rec != nil && !snapshotRejectsNewUse(rec.Status) {
+			return TemplateKindSnapshot, nil
+		}
+		if rec, err := pausesnap.GetBySnapshotID(ctx, id); err == nil && rec != nil {
+			return pausesnap.KindPauseSnapshot, nil
+		} else if err != nil && !errors.Is(err, pausesnap.ErrNotFound) && !errors.Is(err, pausesnap.ErrNotReady) {
+			return "", err
+		}
 	}
 	def, err := GetDefinition(ctx, id)
 	if err != nil {
 		return "", err
 	}
-	kind := strings.TrimSpace(def.Kind)
-	setTemplateKindCache(id, kind)
-	return kind, nil
+	return strings.TrimSpace(def.Kind), nil
 }
 
 func ResolveSnapshotReadyNodeScope(ctx context.Context, snapshotID string) ([]string, error) {

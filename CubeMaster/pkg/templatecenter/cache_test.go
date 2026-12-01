@@ -5,198 +5,182 @@
 package templatecenter
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
-func TestTemplateRequestCacheReturnsClone(t *testing.T) {
-	templateDefinitionCache.Flush()
-	templateID := "tpl-cache-test"
-	req := &types.CreateCubeSandboxReq{
-		Annotations: map[string]string{
-			constants.CubeAnnotationAppSnapshotTemplateID:      templateID,
-			constants.CubeAnnotationAppSnapshotTemplateVersion: DefaultTemplateVersion,
-		},
-		Labels: map[string]string{"k": "v"},
+func TestTemplateFetchGroupCoalescesConcurrentCalls(t *testing.T) {
+	group := &templateFetchGroup{calls: make(map[string]*templateFetchCall)}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+
+	const workers = 4
+	results := make([]interface{}, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	// Start the leader first so the in-flight entry is guaranteed to exist
+	// before followers enter Do.
+	go func() {
+		defer wg.Done()
+		results[0], errs[0] = group.Do(context.Background(), "tpl-coalesce", func() (interface{}, error) {
+			runs.Add(1)
+			close(started)
+			<-release
+			return "loaded", nil
+		})
+	}()
+	<-started
+
+	var followersReady sync.WaitGroup
+	followersReady.Add(workers - 1)
+	for i := 1; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			followersReady.Done()
+			results[idx], errs[idx] = group.Do(context.Background(), "tpl-coalesce", func() (interface{}, error) {
+				runs.Add(1)
+				return "unexpected", nil
+			})
+		}()
 	}
-	if err := setTemplateRequestCache(templateID, req); err != nil {
-		t.Fatalf("setTemplateRequestCache failed: %v", err)
+	followersReady.Wait()
+	// Give followers a moment to acquire group.mu and park on <-call.done.
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("expected 1 underlying call while in flight, got %d", got)
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil || results[i] != "loaded" {
+			t.Fatalf("worker %d got (%v, %v), want (loaded, nil)", i, results[i], errs[i])
+		}
 	}
 
-	cached, hit, err := getCachedTemplateRequest(templateID)
-	if err != nil {
-		t.Fatalf("getCachedTemplateRequest failed: %v", err)
+	// Next call after completion must hit the loader again (no persistent cache).
+	if _, err := group.Do(context.Background(), "tpl-coalesce", func() (interface{}, error) {
+		runs.Add(1)
+		return "fresh", nil
+	}); err != nil {
+		t.Fatalf("second Do failed: %v", err)
 	}
-	if !hit {
-		t.Fatal("expected cache hit")
-	}
-	cached.Labels["k"] = "changed"
-
-	cachedAgain, hit, err := getCachedTemplateRequest(templateID)
-	if err != nil {
-		t.Fatalf("getCachedTemplateRequest second read failed: %v", err)
-	}
-	if !hit {
-		t.Fatal("expected cache hit on second read")
-	}
-	if got := cachedAgain.Labels["k"]; got != "v" {
-		t.Fatalf("cache should return an isolated clone, got %q", got)
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("expected second sequential call to hit loader directly, got %d runs", got)
 	}
 }
 
-func TestTemplateLocalityCacheReturnsCopy(t *testing.T) {
-	templateLocalityReadyCache.Flush()
-	templateID := "tpl-locality-test"
-	setTemplateLocalityCache(templateID, []ReplicaStatus{
-		{NodeID: "node-a", Status: ReplicaStatusReady},
-		{NodeID: "node-b", Status: ReplicaStatusFailed},
-	})
-
-	replicas, hit := getCachedTemplateLocality(templateID)
-	if !hit {
-		t.Fatal("expected locality cache hit")
-	}
-	if len(replicas) != 1 {
-		t.Fatalf("expected only ready replicas to be cached, got %d", len(replicas))
-	}
-	replicas[0].NodeID = "mutated"
-
-	replicasAgain, hit := getCachedTemplateLocality(templateID)
-	if !hit {
-		t.Fatal("expected locality cache hit on second read")
-	}
-	if got := replicasAgain[0].NodeID; got != "node-a" {
-		t.Fatalf("expected cached locality copy to remain unchanged, got %q", got)
-	}
-}
-
-func TestInvalidateTemplateCachesClearsTemplateCaches(t *testing.T) {
-	templateDefinitionCache.Flush()
-	templateLocalityReadyCache.Flush()
-	templateKindCache.Flush()
-
-	templateID := "tpl-invalidate-test"
-	req := &types.CreateCubeSandboxReq{
-		Annotations: map[string]string{
-			constants.CubeAnnotationAppSnapshotTemplateID:      templateID,
-			constants.CubeAnnotationAppSnapshotTemplateVersion: DefaultTemplateVersion,
-		},
-	}
-	if err := setTemplateRequestCache(templateID, req); err != nil {
-		t.Fatalf("setTemplateRequestCache failed: %v", err)
-	}
-	setTemplateLocalityCache(templateID, []ReplicaStatus{
-		{NodeID: "node-a", Status: ReplicaStatusReady},
-	})
-	setTemplateKindCache(templateID, TemplateKindSnapshot)
-
-	if _, hit, err := getCachedTemplateRequest(templateID); err != nil {
-		t.Fatalf("getCachedTemplateRequest failed before invalidation: %v", err)
-	} else if !hit {
-		t.Fatal("expected template request cache hit before invalidation")
-	}
-	if _, hit := getCachedTemplateLocality(templateID); !hit {
-		t.Fatal("expected locality cache hit before invalidation")
-	}
-	if _, hit := getCachedTemplateKind(templateID); !hit {
-		t.Fatal("expected kind cache hit before invalidation")
-	}
-
-	invalidateTemplateCaches(templateID)
-
-	if _, hit, err := getCachedTemplateRequest(templateID); err != nil {
-		t.Fatalf("getCachedTemplateRequest failed after invalidation: %v", err)
-	} else if hit {
-		t.Fatal("expected template request cache miss after invalidation")
-	}
-	if _, hit := getCachedTemplateLocality(templateID); hit {
-		t.Fatal("expected locality cache miss after invalidation")
-	}
-	if _, hit := getCachedTemplateKind(templateID); hit {
-		t.Fatal("expected kind cache miss after invalidation")
-	}
-}
-
-func TestTemplateKindCacheRoundTrip(t *testing.T) {
-	templateKindCache.Flush()
-	templateID := "tpl-kind-cache-test"
-
-	if _, hit := getCachedTemplateKind(templateID); hit {
-		t.Fatal("expected kind cache miss before set")
-	}
-
-	setTemplateKindCache(templateID, TemplateKindSnapshot)
-	kind, hit := getCachedTemplateKind(templateID)
-	if !hit {
-		t.Fatal("expected kind cache hit after set")
-	}
-	if kind != TemplateKindSnapshot {
-		t.Fatalf("expected kind %q, got %q", TemplateKindSnapshot, kind)
-	}
-
-	setTemplateKindCache("", "ignored")
-	if _, hit := getCachedTemplateKind(""); hit {
-		t.Fatal("expected miss for empty key")
-	}
-}
-
-func TestTemplateWriteLockClearsConcurrentReadRefill(t *testing.T) {
-	templateDefinitionCache.Flush()
-	templateLocalityReadyCache.Flush()
-
+func TestTemplateWriteLockSerializesConcurrentRead(t *testing.T) {
 	templateID := "tpl-lock-race-test"
 	readerReady := make(chan struct{})
 	releaseReader := make(chan struct{})
-	readerErr := make(chan error, 1)
-	writerErr := make(chan error, 1)
+	writerDone := make(chan struct{})
+	var readerFinished atomic.Bool
 
 	go func() {
-		readerErr <- withTemplateReadLock(templateID, func() error {
+		_ = withTemplateReadLock(templateID, func() error {
 			close(readerReady)
 			<-releaseReader
-
-			req := &types.CreateCubeSandboxReq{
-				Annotations: map[string]string{
-					constants.CubeAnnotationAppSnapshotTemplateID:      templateID,
-					constants.CubeAnnotationAppSnapshotTemplateVersion: DefaultTemplateVersion,
-				},
-			}
-			if err := setTemplateRequestCache(templateID, req); err != nil {
-				return err
-			}
-			setTemplateLocalityCache(templateID, []ReplicaStatus{
-				{NodeID: "node-a", Status: ReplicaStatusReady},
-			})
+			readerFinished.Store(true)
 			return nil
 		})
 	}()
 
 	<-readerReady
-
 	go func() {
-		writerErr <- withTemplateWriteLock(templateID, func() error {
-			invalidateTemplateCaches(templateID)
+		_ = withTemplateWriteLock(templateID, func() error {
+			if !readerFinished.Load() {
+				t.Error("write lock ran before active read lock released")
+			}
+			close(writerDone)
 			return nil
 		})
 	}()
 
 	close(releaseReader)
+	<-writerDone
+}
 
-	if err := <-readerErr; err != nil {
-		t.Fatalf("reader refill failed: %v", err)
-	}
-	if err := <-writerErr; err != nil {
-		t.Fatalf("writer invalidation failed: %v", err)
+func TestGetTemplateRequestAndKindReadsDirectFromDBWithoutCache(t *testing.T) {
+	templateID := "tpl-direct-db"
+	storedJSON, err := json.Marshal(&sandboxtypes.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationAppSnapshotTemplateID:      templateID,
+			constants.CubeAnnotationAppSnapshotTemplateVersion: DefaultTemplateVersion,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal stored request: %v", err)
 	}
 
-	if _, hit, err := getCachedTemplateRequest(templateID); err != nil {
-		t.Fatalf("getCachedTemplateRequest failed after write lock invalidation: %v", err)
-	} else if hit {
-		t.Fatal("expected template request cache miss after concurrent delete invalidation")
+	var snapshotQueries, defQueries int
+	currentAlias := "alias-v1"
+	deleted := false
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, id string) (*models.SnapshotRecord, error) {
+		snapshotQueries++
+		return nil, ErrSnapshotNotFound
+	})
+	patches.ApplyFunc(GetDefinition, func(ctx context.Context, id string) (*models.TemplateDefinition, error) {
+		defQueries++
+		if deleted {
+			return nil, ErrTemplateNotFound
+		}
+		return &models.TemplateDefinition{
+			TemplateID:     id,
+			Kind:           TemplateKindTemplate,
+			DisplayName:    currentAlias,
+			StorageBackend: constants.SnapshotBackendXFS,
+			RequestJSON:    string(storedJSON),
+		}, nil
+	})
+
+	req1, kind1, err := GetTemplateRequestAndKind(context.Background(), templateID)
+	if err != nil {
+		t.Fatalf("first GetTemplateRequestAndKind failed: %v", err)
 	}
-	if _, hit := getCachedTemplateLocality(templateID); hit {
-		t.Fatal("expected locality cache miss after concurrent delete invalidation")
+	if kind1 != TemplateKindTemplate {
+		t.Fatalf("kind1 = %q, want %q", kind1, TemplateKindTemplate)
+	}
+	if got := req1.Annotations[constants.CubeAnnotationAppSnapshotTemplateAlias]; got != "alias-v1" {
+		t.Fatalf("alias1 = %q, want alias-v1", got)
+	}
+	if snapshotQueries != 0 {
+		t.Fatalf("tpl- ID must skip snapshot table lookup, got %d queries", snapshotQueries)
+	}
+
+	// Updating DB state is immediately visible on the next read.
+	currentAlias = "alias-v2"
+	req2, _, err := GetTemplateRequestAndKind(context.Background(), templateID)
+	if err != nil {
+		t.Fatalf("second GetTemplateRequestAndKind failed: %v", err)
+	}
+	if got := req2.Annotations[constants.CubeAnnotationAppSnapshotTemplateAlias]; got != "alias-v2" {
+		t.Fatalf("alias2 = %q, want alias-v2", got)
+	}
+
+	// Deleting DB row is immediately observed without stale cache hits.
+	deleted = true
+	if _, _, err := GetTemplateRequestAndKind(context.Background(), templateID); !errors.Is(err, ErrTemplateNotFound) {
+		t.Fatalf("expected ErrTemplateNotFound after delete, got %v", err)
+	}
+	if defQueries != 3 {
+		t.Fatalf("expected 3 direct DB reads, got %d", defQueries)
 	}
 }

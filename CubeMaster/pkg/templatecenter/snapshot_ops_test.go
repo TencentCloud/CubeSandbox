@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
@@ -575,8 +576,6 @@ func TestRunSnapshotCreateJobWritesThinReplica(t *testing.T) {
 		}
 		return nil
 	})
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	// localcache.RegisterTemplateReplica is a one-line wrapper that gomonkey
 	// cannot patch reliably (it may inline). Skip its real implementation by
 	// short-circuiting via package init: defer-restored later.
@@ -641,8 +640,6 @@ func TestRunSnapshotCreateJobPersistsS3RemoteUUIDs(t *testing.T) {
 		return nil
 	})
 	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(templateID, nodeID string, sizeBytes int64) {})
 
 	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
@@ -692,8 +689,6 @@ func TestRunSnapshotCreateJobEmptyRemoteUUIDsMarksFailedNotJobError(t *testing.T
 		return nil
 	})
 	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(templateID, nodeID string, sizeBytes int64) {})
 
 	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
@@ -762,8 +757,6 @@ func TestRunSnapshotCreateJobAnchorsTTLExpiryAtReady(t *testing.T) {
 		return nil
 	})
 	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
-	patches.ApplyFunc(setTemplateLocalityCache, func(templateID string, replicas []ReplicaStatus) {})
-	patches.ApplyFunc(setTemplateRequestCache, func(templateID string, req *sandboxtypes.CreateCubeSandboxReq) error { return nil })
 	patches.ApplyFunc(registerTemplateReplicaForSnapshot, func(templateID, nodeID string, sizeBytes int64) {})
 
 	finalizeStart := time.Now()
@@ -825,7 +818,7 @@ func TestRunSnapshotCreateJobRejectsMismatchedModeFromCubelet(t *testing.T) {
 		return nil
 	})
 	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, fields map[string]any) error { return nil })
-	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
+	patches.ApplyFunc(localcache.InvalidateImageState, func(templateID string) {})
 
 	if err := runSnapshotCreateJob(context.Background(), "job-1", "sb-1", "node-a", "10.0.0.1", &sandboxtypes.CreateCubeSandboxReq{
 		Backend:      constants.SnapshotBackendS3,
@@ -990,7 +983,7 @@ func TestDeleteSnapshotTombstonesWhenRuntimeRefsExist(t *testing.T) {
 		}
 		return nil
 	})
-	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
+	patches.ApplyFunc(localcache.InvalidateImageState, func(templateID string) {})
 
 	sentinel := errors.New("sentinel: reached nextSnapshotAttempt past tombstone path")
 	patches.ApplyFunc(nextSnapshotAttempt, func(ctx context.Context, snapshotID string) (int32, string, error) {
@@ -1106,7 +1099,7 @@ func TestRunSnapshotDeleteJobCleansTemplateJobs(t *testing.T) {
 	patches.ApplyFunc(snapshotDeleteLocators, func(targets *templateCleanupTargets) ([]templateCleanupLocator, error) {
 		return nil, nil
 	})
-	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
+	patches.ApplyFunc(localcache.InvalidateImageState, func(templateID string) {})
 	origCount := countActiveSnapshotRuntimeRefsFn
 	t.Cleanup(func() { countActiveSnapshotRuntimeRefsFn = origCount })
 	countActiveSnapshotRuntimeRefsFn = func(ctx context.Context, snapshotID string) (int64, error) {
