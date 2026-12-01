@@ -2,9 +2,10 @@ package.path = "./lua/?.lua;" .. package.path
 
 -- A route whose dial fields (SandboxIP and every container-port field) were
 -- removed by CubeMaster -- a paused sandbox, or one displaced by a sandbox
--- that now owns its node addresses -- must answer 404 on both the same-host
--- and the cross-node path, and must keep answering 404 even though the
--- per-port cache keys of an earlier fill are still present.
+-- that now owns its node addresses -- must answer 502 "The sandbox was not
+-- found" on both the same-host and the cross-node path, and must keep
+-- answering it even though the per-port cache keys of an earlier fill are
+-- still present. It must never dial an address the route no longer names.
 
 local cache_values = {}
 local cache = {}
@@ -99,15 +100,16 @@ local function identity_only(host_id, host_ip)
     }
 end
 
-local function expect_not_found(sandbox_id, container_port, log_fragment)
+local function expect_sandbox_gone(sandbox_id, container_port)
     response_body = nil
     local ok, exit = pcall(backend.resolve_backend, sandbox_id, container_port)
     assert(not ok, sandbox_id .. ":" .. container_port .. " must not resolve to a backend")
-    assert(type(exit) == "table" and exit.status == 404,
-        sandbox_id .. ":" .. container_port .. " must answer 404, got " .. tostring(exit and exit.status or exit))
-    assert(response_body == '{"error":"not found"}', "unexpected 404 body: " .. tostring(response_body))
-    assert(logs[#logs].message:find(log_fragment, 1, true),
-        "404 must be logged as '" .. log_fragment .. "', got: " .. logs[#logs].message)
+    assert(type(exit) == "table" and exit.status == 502,
+        sandbox_id .. ":" .. container_port .. " must answer 502, got " .. tostring(exit and exit.status or exit))
+    local want = '{"sandboxId":"' .. sandbox_id .. '","message":"The sandbox was not found","code":502}'
+    assert(response_body == want, "unexpected 502 body: " .. tostring(response_body))
+    assert(logs[#logs].message:find("has no dial fields", 1, true),
+        "the stripped route must be logged as 'has no dial fields', got: " .. logs[#logs].message)
 end
 
 -- 1. Same-host sandbox: dialed at SandboxIP:containerPort while running.
@@ -126,8 +128,8 @@ routes["same"] = identity_only("node-local", "10.0.0.1")
 backend_cache.invalidate_sandbox("same")
 assert(cache_values["same:8080"] == "20000", "precondition: per-port key of the earlier fill survives invalidation")
 for _ = 1, 3 do
-    expect_not_found("same", "8080", "misses SandboxIP")
-    expect_not_found("same", "49983", "misses SandboxIP")
+    expect_sandbox_gone("same", "8080")
+    expect_sandbox_gone("same", "49983")
 end
 assert(cache_values["same:SandboxIP"] == nil, "a stripped route must not leave a SandboxIP in the cache")
 
@@ -153,15 +155,15 @@ assert(cache_values["cross:8080"] == "30001", "precondition: stale host-port key
 for _ = 1, 3 do
     -- The missing SandboxIP keeps the read gate closed, so the stale
     -- cross:8080 entry is never served; the reload finds no host port.
-    expect_not_found("cross", "8080", "misses host port mapping")
+    expect_sandbox_gone("cross", "8080")
 end
 assert(redis_calls["cross"] == calls_before + 3, "every request must reload the stripped route")
 
 -- 3. A route that was stripped before this proxy ever cached it (e.g. a
--- sandbox paused while the cache was cold) answers 404 on both paths.
+-- sandbox paused while the cache was cold) answers 502 on both paths.
 routes["paused-local"] = identity_only("node-local", "10.0.0.1")
 routes["paused-remote"] = identity_only("node-remote", "10.0.0.9")
-expect_not_found("paused-local", "8080", "misses SandboxIP")
-expect_not_found("paused-remote", "8080", "misses host port mapping")
+expect_sandbox_gone("paused-local", "8080")
+expect_sandbox_gone("paused-remote", "8080")
 
 print("sandbox_backend dial-field tests passed")

@@ -778,13 +778,14 @@ def _route_addresses(config: SdkE2EConfig, sandbox_id: str) -> tuple[str, str, i
 def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
     sdk_backend, sdk_e2e_config, s2s_expose_template_id, request
 ):
-    """A paused sandbox's addresses go to B; requests for A must 404, not reach B.
+    """A paused sandbox's addresses go to B; requests for A must be refused, not reach B.
 
     Pause releases A's host ports and sandbox IP on the node. When Cubelet
     hands one of them to a new sandbox B, a route still naming the old
     address would send A's CubeProxy traffic to B (cross-tenant access).
-    Pause strips A's dial fields, so CubeProxy must answer 404 for A while
-    B serves its own traffic, and A must get fresh addresses on resume.
+    Pause strips A's dial fields, so CubeProxy must answer 502 "The sandbox
+    was not found" for A while B serves its own traffic, and A must get fresh
+    addresses on resume.
     """
     require_capabilities(sdk_backend, PAUSE_RESUME)
     if not s2s_expose_template_id:
@@ -859,12 +860,18 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
         )
         # CubeProxy's pause gate answers first when CLM tracks A (503: CLM
         # refuses to resume a sandbox without auto_resume); without a state
-        # entry the request reaches routing, which has no dial address -> 404.
-        assert code in ("404", "503"), (
+        # entry the request reaches routing, which has no dial address and
+        # answers the E2B-style 502 "The sandbox was not found".
+        assert code in ("502", "503"), (
             f"request for paused A should be rejected while its addresses belong "
             f"to B; rc={rc} code={code!r} body={body[:120]!r}"
         )
-        # The route itself no longer names any address, so the 404 fallback
+        if code == "502":
+            assert "was not found" in body, (
+                f"a stripped route must answer 'The sandbox was not found', not "
+                f"nginx's own 502 from dialing a dead address; body={body[:120]!r}"
+            )
+        # The route itself no longer names any address, so the 502 fallback
         # holds even if the pause gate lets the request through.
         resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
         assert resp.status_code == 200 and resp.json().get("available") is False, (

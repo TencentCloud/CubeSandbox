@@ -34,7 +34,8 @@ func publishSandboxProxyMap(ctx context.Context, proxy *proxytypes.SandboxProxyM
 // releasePausedSandboxRoute removes the dial fields of a sandbox whose pause
 // has completed. Cubelet released its host ports and sandbox IP during the
 // pause and may hand them to another sandbox; until Resume writes fresh ones,
-// CubeProxy must answer 404 instead of dialing those addresses. Failures are
+// CubeProxy must answer 502 "The sandbox was not found" instead of dialing
+// those addresses. Failures are
 // logged only: the claim check on the next sandbox to receive an address
 // still evicts this route.
 func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {

@@ -34,7 +34,8 @@ import (
 // that sandbox loses all of its dial fields (every container-port mapping and
 // SandboxIP). Its identity and access fields stay: Resume inherits
 // AllowPublicTraffic / TrafficAccessToken from them and Delete locates the
-// node through HostIP. CubeProxy answers 404 for a route without dial fields.
+// node through HostIP. CubeProxy answers 502 "The sandbox was not found" for a
+// route without dial fields.
 //
 // Each step is a single-key Redis operation so it works on Redis Cluster.
 

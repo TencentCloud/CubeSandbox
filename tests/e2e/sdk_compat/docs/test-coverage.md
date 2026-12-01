@@ -176,7 +176,8 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   `pause_resume`);
 - after A is paused and a new B receives A's released sandbox IP or host
   port, requests for A through CubeProxy never reach B (the pause gate
-  answers 503 without auto_resume, otherwise routing answers 404), A's
+  answers 503 without auto_resume, otherwise routing answers 502 "The sandbox
+  was not found"), A's
   exposed-port reports `available=false`, and after resume A and B each
   serve their own traffic (requires `pause_resume`; skipped when the node
   does not recycle A's address within four creates).
