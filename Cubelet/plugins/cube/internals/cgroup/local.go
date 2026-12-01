@@ -234,12 +234,18 @@ func (l *CgPlugin) initDb() error {
 }
 
 func (l *CgPlugin) initPool() error {
+	initialSize := dynamConf.GetPoolSizeForInit(l.resolvedPoolSize)
+	// mvm_limit overrides the resolved budget; log once when the effective size changes.
+	if initialSize != l.resolvedPoolSize && (l.pool == nil || l.pool.initialSize != initialSize) {
+		log.L.Infof("cgroup pool: host.quota.mvm_limit overrides the resolved pool size: initial=%d resolved=%d",
+			initialSize, l.resolvedPoolSize)
+	}
 	if l.pool != nil {
 		// Stop the old pool: the workflow Init path rebuilds it at runtime.
 		l.pool.stop()
 	}
 	p := &cgPool{
-		initialSize:         dynamConf.GetPoolSizeForInit(l.resolvedPoolSize),
+		initialSize:         initialSize,
 		db:                  l.db,
 		poolV1Handle:        l.poolV1Handle,
 		poolV2Handle:        l.poolV2Handle,

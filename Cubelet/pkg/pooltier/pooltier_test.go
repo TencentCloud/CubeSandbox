@@ -77,6 +77,9 @@ func TestTierTableIsOrderedLargestFirstAndEndsOpen(t *testing.T) {
 	require.Zero(t, last.MinMemMB)
 	for i := 1; i < len(tiers); i++ {
 		require.Greater(t, tiers[i-1].MinCPUs, tiers[i].MinCPUs, "tier %d must be larger than %d", i-1, i)
+		require.Greater(t, tiers[i-1].MinMemMB, tiers[i].MinMemMB,
+			"tier %d MinMemMB (%d) must exceed tier %d MinMemMB (%d)",
+			i-1, tiers[i-1].MinMemMB, i, tiers[i].MinMemMB)
 		require.Greater(t, tiers[i-1].CgroupPoolSize, tiers[i].CgroupPoolSize)
 		require.Greater(t, tiers[i-1].TapInitNum, tiers[i].TapInitNum)
 	}
