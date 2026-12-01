@@ -13,9 +13,9 @@ Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板
 
 ## 恢复卡住的 Big Pod 滚动
 
-在 runtime values 中恢复上一版 Big Pod 配置，保留当前 Operator 镜像，再应用配置。即使滚动预算用尽，Operator 也可以将卡住的节点恢复到上一版 Ready 模板。确认 StatefulSet 模板已恢复，且控制器已观察到当前 generation；如果坏 Pod 仍卡住，只正常删除该 Pod，不用 `--force` 或 `--grace-period=0`。等替换 Pod Ready 再继续升级。
+使用 `helm rollback cube <revision> -n cube-system --wait --timeout 20m` 回到含发布检查钩子的健康版本。Operator 只在 StatefulSet 已观察到恢复后的模板、且 Pod 未 Ready 并仍属于错误版本时，才优雅替换卡住的 Pod。回退到不含钩子的旧版本时，Helm 不等待计算面完成；也可保留当前 Operator 镜像，通过 `helm upgrade` 重新应用旧版 Big Pod 配置。
 
-TKE 自动退役只在 Pod 消失且 Node 仍报告 Ready 时释放固定 IP。Node 不存在或未 Ready 时，StatefulSet 保持零副本，IP claim 保留。永久退役时，先隔离旧工作负载、确认 CNI 已清理，再手动删除 claim 和零副本 StatefulSet。
+下线计算节点分四步：（1）`kubectl cordon` 并停止向该节点分配新沙箱；（2）排空存量沙箱；（3）移除计算标签；（4）确认 Big Pod 消失，TKE 上同时确认 `VpcIPClaim` 已清理。TKE 节点消失或未 Ready 时，Operator 保留 claim 和零副本 StatefulSet。永久失联时，先确认旧实例已停、CNI 接入已清理，再手动删除 claim 和 StatefulSet。
 
 ## 修改 JuiceFS 开关或存储配置
 
@@ -88,11 +88,13 @@ images:
 
 ```bash
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml
+  -f runtime-values.yaml --wait --timeout 20m
 # TKE / 单节点等场景继续叠加首次安装时用过的 values-tke.yaml / values-single-node.yaml
 ```
 
 ### 怎么确认升级成功？
+
+启用钩子时，发布检查 Job 只在所有目标计算节点运行本次版本且 Big Pod 均 Ready 后成功。失败时查看保留下来的 `*-node-rollout-wait` Job 日志。日常镜像发布不要同时修改计算节点 selector；集群节点较多时，同时调大 `cubeNode.statefulSet.rolloutTimeoutSeconds` 和 Helm `--timeout`，为整批滚动留足时间。
 
 ```bash
 # 确认新 Pod Ready；开启固定 IP 时确认 Pod IP 没变。
@@ -108,7 +110,7 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 - 控制面 Pod 已按各自 Deployment 配置的策略完成升级
 - 计算面：对应 StatefulSet 或节点准备 DaemonSet 的 Pod 已换成新镜像并 Ready
-- 若升了 Big Pod 运行时：有固定 Pod IP 时，该节点存量 L4 连接跨过了短暂停顿；无固定 IP 时存量连接已断——新沙箱可创建，节点已重新注册到 CubeOps
+- 若升了 Big Pod 运行时：新沙箱可创建，节点已重新注册到 CubeOps。Ready 不代表存量连接未中断。
 
 ---
 

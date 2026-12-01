@@ -67,9 +67,16 @@ init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DI
   || fail "startup gate must precede node preparation and TAP migration, got: $init_order"
 grep -qx '            - --startup-gate' "$TMP_DIR/base-node.yaml" \
   || fail "the first init must only install the startup gate"
+grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "true"' \
+  || fail "Pod network egress must preserve rules on shutdown"
+grep -q '"helm.sh/hook": post-install,post-upgrade,post-rollback' "$TMP_DIR/base.yaml" \
+  || fail "rollout check must run on install, upgrade and rollback"
+grep -Fq 'args: ["--wait-rollout"]' "$TMP_DIR/base.yaml" \
+  || fail "rollout hook must use the operator CLI"
+grep -Fq 'args: ["--check-rollout"]' "$TMP_DIR/base.yaml" \
+  || fail "helm test must check the desired version"
 
-# hostNetwork is a Pod field: cube-s3lvol inherits it and must not carry its own
-# copy, which the API server would reject.
+# hostNetwork belongs to the Pod, not its containers.
 if [ "$(grep -c 'hostNetwork:' "$TMP_DIR/s3lvol-node.yaml")" != "1" ]; then
   fail "hostNetwork must be declared once per Pod"
 fi
@@ -78,8 +85,7 @@ grep -q 'name: cube-s3lvol' "$TMP_DIR/s3lvol-node.yaml" \
 grep -qx '      hostNetwork: false' "$TMP_DIR/s3lvol-node.yaml" \
   || fail "the sidecar must inherit the Pod's network mode"
 
-# The host-port preflight runs from cube-node-init, so the Bootstrap DaemonSet
-# has to carry both the switch and the mode that gates it.
+# Bootstrap must pass both host-port preflight settings to node init.
 extract_bootstrap() {
   python3 - "$1" <<'PY'
 import pathlib
@@ -132,9 +138,7 @@ if ! grep -A1 'name: HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" 
   fail "enabling s3lvol must add its listen port to the checked set: $(grep -A1 HOST_PORT_RESERVED_PORTS "$TMP_DIR/s3lvol-bootstrap.yaml")"
 fi
 
-# The sentinel writer (write-node-prep-ready) must see the same reserved-port
-# set as cube-node-init, or its host_ports fingerprint field can never match
-# and SKIP_IF_NODE_PREP_READY is permanently defeated.
+# Node init and the readiness marker must agree on reserved ports.
 python3 - "$TMP_DIR/base-bootstrap.yaml" "$TMP_DIR/s3lvol-bootstrap.yaml" <<'PY' || exit 1
 import pathlib
 import re
@@ -160,10 +164,8 @@ for path in (sys.argv[1], sys.argv[2]):
         raise SystemExit(f"init vs write-node-prep-ready HOST_PORT_RESERVED_PORTS mismatch in {path}")
 PY
 
-# Port resolution is tested against a fixture tree: the real one needs a host.
-# /proc/net/tcp is hex, column 4 is the state (0A = LISTEN), column 10 the inode.
+# Use a fake procfs to test socket ownership.
 [ -f "$NODE_PREP_LIB" ] || fail "missing $NODE_PREP_LIB"
-# 4420 stands in for the s3lvol listen port the chart only adds when it is on.
 HOST_PORT_RESERVED_PORTS="9998 9999 9966 4420"
 export HOST_PORT_RESERVED_PORTS
 # shellcheck disable=SC1090
@@ -197,9 +199,7 @@ cat > "$fixture/1/net/tcp6" <<'EOF'
    0: 00000000000000000000000001000000:270E 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11117 1 0000000000000000 100 0 0 10 0
 EOF
 
-# 9999 is held by our own cubelet (comm only — fallback), 9966 by a foreign
-# nginx, 4420 by a thread whose comm is not in the allow-list but whose exe
-# is, 8080 and 12345 are none of our business. 9998 (tcp6) has no holder.
+# Cover known, foreign, and unknown owners, and ignore unreserved ports.
 printf 'cubelet\n' > "$fixture/4242/comm"
 ln -s 'socket:[11111]' "$fixture/4242/fd/7"
 printf 's3lvol_tgt\n' > "$fixture/5555/comm"
@@ -254,9 +254,7 @@ case "$conflicts" in
   *) ;;
 esac
 
-# check_host_ports gating, extracted from cube-node-init.sh (sourcing the script
-# would run every other check). The port preflight answers to its own switch and
-# the network mode only — the CIDR skip must not turn it off.
+# Host-port preflight is independent of CIDR preflight.
 init_body="$(sed -n '/^check_host_ports()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"
 [ -n "$init_body" ] || fail "could not extract check_host_ports() from cube-node-init.sh"
 eval "$init_body"
@@ -298,8 +296,7 @@ assert_check_runs true true 1
 assert_check_skipped false true 0
 assert_check_skipped true false 0
 
-# CIDR listing must enter the host netns when cube-node is on the host
-# network; bootstrap itself is always on the Pod network.
+# Query host CIDRs in the host network namespace.
 cidr_fn="$(sed -n '/^cidr_ip()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"
 [ -n "$cidr_fn" ] || fail "could not extract cidr_ip() from cube-node-init.sh"
 eval "$cidr_fn"

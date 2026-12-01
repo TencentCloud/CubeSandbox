@@ -19,8 +19,10 @@ cleanup() {
     kill "${reapply_timer}" 2>/dev/null || true
     wait "${reapply_timer}" 2>/dev/null || true
   fi
-  log "removing CubeEgress transparent proxy rules"
-  "${INIT_SCRIPT}" down || true
+  if [[ "${CUBE_EGRESS_NET_SKIP_TEARDOWN:-false}" != true ]]; then
+    log "removing CubeEgress transparent proxy rules"
+    "${INIT_SCRIPT}" down || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP

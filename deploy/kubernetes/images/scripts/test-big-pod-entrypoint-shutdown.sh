@@ -56,6 +56,12 @@ with tempfile.TemporaryDirectory() as directory:
     signal_entrypoint(['bash', str(scripts / 'cube-egress-net-entrypoint.sh')], egress_env, timer.exists)
     assert calls.read_text().splitlines() == ['up', 'down']
     assert not Path('/proc', timer.read_text().strip()).exists(), 'reapply timer was not reaped'
+    timer.unlink()
+    calls.unlink()
+    signal_entrypoint(['bash', str(scripts / 'cube-egress-net-entrypoint.sh')],
+                      dict(egress_env, CUBE_EGRESS_NET_SKIP_TEARDOWN='true'), timer.exists)
+    assert calls.read_text().splitlines() == ['up']
+    assert not Path('/proc', timer.read_text().strip()).exists(), 'reapply timer was not reaped'
 
     pidfile = root / 'cubelet.pid'
     ready = root / 'ready'

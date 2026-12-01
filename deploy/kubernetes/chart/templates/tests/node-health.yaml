@@ -129,21 +129,16 @@ spec:
           {{- end }}
     {{- if .Values.cubeNode.enabled }}
     - name: cube-node-statefulsets
-      image: {{ include "cube.image" .Values.images.kubectl | quote }}
-      imagePullPolicy: {{ .Values.images.kubectl.pullPolicy }}
-      command:
-        - /bin/bash
-        - -ec
-        - |
-          sa=/var/run/secrets/kubernetes.io/serviceaccount
-          kube=(kubectl --server="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}" --token="$(cat "${sa}/token")" --certificate-authority="${sa}/ca.crt" -n {{ .Release.Namespace | quote }})
-          "${kube[@]}" rollout status deployment/{{ include "cube.nodeOperatorName" . }} --timeout=2m
-          sets=$("${kube[@]}" get statefulsets -l 'app.kubernetes.io/instance={{ .Release.Name }},cube.tencent.com/managed-by=cube-node-operator' -o name)
-          [[ -n "${sets}" ]]
-          for set in ${sets}; do
-            "${kube[@]}" rollout status "${set}" --timeout=2m
-            "${kube[@]}" wait --for=condition=Ready "pod/${set#*/}-0" --timeout=2m
-          done
+      image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeNodeOperator "context" $) | quote }}
+      imagePullPolicy: {{ .Values.images.cubeNodeOperator.pullPolicy }}
+      args: ["--check-rollout"]
+      env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: TEMPLATE_NAME
+          value: {{ include "cube.nodeTemplateName" . | quote }}
     {{- end }}
 {{ if eq (include "cube.cubemastercliEnabled" .) "true" }}
 ---

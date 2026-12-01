@@ -13,9 +13,9 @@ The migration is not a live network migration. Do not use `helm rollback` or `--
 
 ## Recovering a stalled Big Pod rollout
 
-Restore the previous Big Pod settings in the runtime values and apply them while keeping the current Operator image. The Operator can restore the last Ready template on a stalled node even when the rollout budget is full. Verify the StatefulSet template and `observedGeneration`; if the bad Pod is still blocking rollback, delete only that Pod normally, without `--force` or `--grace-period=0`. Wait for the replacement to become Ready before resuming the upgrade.
+Use `helm rollback cube <revision> -n cube-system --wait --timeout 20m` to return to a healthy revision that includes the rollout hook. The Operator replaces a stuck, unready Pod only after the StatefulSet has observed the restored template and the Pod still belongs to the wrong revision. A rollback to a revision without the hook does not wait for the compute rollout; keep the current Operator image when reapplying older Big Pod settings via `helm upgrade`.
 
-On TKE, automatic retirement releases the fixed IP only after the Pod is gone and the Node still reports Ready. If the Node is missing or not Ready, the StatefulSet stays scaled to zero and the claim is retained. For a permanently removed node, isolate the old workload and verify CNI cleanup before manually deleting the claim and the scaled-down StatefulSet.
+To retire a compute node: (1) cordon it and stop new Cube sandbox placement, (2) drain existing sandboxes, (3) remove the compute label, and (4) verify that its Big Pod disappears and, on TKE, that its `VpcIPClaim` is removed. On TKE, if the Node is missing or not Ready, the Operator retains the claim and the scaled-down StatefulSet. For a permanently lost node, confirm the old instance is stopped and its CNI attachment is gone before manually deleting the claim and StatefulSet.
 
 ## Changing JuiceFS enablement or storage configuration
 
@@ -89,11 +89,13 @@ Big Pod runtime image changes recreate Pods. Drain first if fixed Pod IPs are un
 
 ```bash
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml
+  -f runtime-values.yaml --wait --timeout 20m
 # For TKE / single-node, continue to layer the same values-tke.yaml / values-single-node.yaml used at first install
 ```
 
 ### How do you confirm the upgrade succeeded?
+
+With hooks enabled, Helm's rollout Job only succeeds after every selected compute node runs the desired revision and its Big Pod is Ready. On failure, inspect the retained `*-node-rollout-wait` Job logs. Keep the compute node selector unchanged in ordinary image releases. For larger fleets, increase both `cubeNode.statefulSet.rolloutTimeoutSeconds` and Helm `--timeout`; allow enough time for the full rollout, not one Pod.
 
 ```bash
 # Verify the replacement Pod is Ready and keeps its IP when fixed IPs are enabled.
@@ -109,7 +111,7 @@ Expect:
 
 - Control-plane Pods completed the upgrade according to each Deployment's configured strategy
 - Compute: matching StatefulSet or node preparation DaemonSet Pods run the new images and are Ready
-- If you bumped Big Pod runtime: with fixed Pod IPs, existing L4 connections on the node kept working across a short pause; without fixed Pod IPs, existing connections broke — new sandboxes can be created and the node has re-registered with CubeOps
+- If you bumped Big Pod runtime: new sandboxes can be created and the node has re-registered with CubeOps. Readiness is not a guarantee that existing connections survived.
 
 ---
 

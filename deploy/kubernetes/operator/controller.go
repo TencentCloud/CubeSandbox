@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -46,12 +47,13 @@ type controller struct {
 }
 
 type settings struct {
-	NamePrefix      string            `json:"namePrefix"`
-	ServiceName     string            `json:"serviceName"`
-	NodeSelector    map[string]string `json:"nodeSelector"`
-	MaxUnavailable  int               `json:"maxUnavailable"`
-	DeleteOnUnlabel bool              `json:"deleteOnUnlabel"`
-	IPClaimCleanup  string            `json:"ipClaimCleanup"`
+	NamePrefix            string            `json:"namePrefix"`
+	ServiceName           string            `json:"serviceName"`
+	NodeSelector          map[string]string `json:"nodeSelector"`
+	MaxUnavailable        int               `json:"maxUnavailable"`
+	DeleteOnUnlabel       bool              `json:"deleteOnUnlabel"`
+	IPClaimCleanup        string            `json:"ipClaimCleanup"`
+	PrepullTimeoutSeconds int64             `json:"prepullTimeoutSeconds"`
 }
 
 func (c *controller) leaseMeta() metav1.ObjectMeta {
@@ -97,24 +99,32 @@ func (c *controller) run(ctx context.Context) {
 	}
 }
 
-func (c *controller) reconcile(ctx context.Context) error {
+func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings, *core.PodTemplateSpec, error) {
+	options := settings{PrepullTimeoutSeconds: 300}
 	config, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, c.templateName, metav1.GetOptions{})
+	if err != nil {
+		return nil, options, nil, err
+	}
+	if err := json.Unmarshal([]byte(config.Data["settings.json"]), &options); err != nil {
+		return nil, options, nil, err
+	}
+	var template core.PodTemplateSpec
+	if err := yaml.UnmarshalStrict([]byte(config.Data["pod-template.yaml"]), &template); err != nil {
+		return nil, options, nil, err
+	}
+	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || options.PrepullTimeoutSeconds < 1 || template.Spec.HostNetwork || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
+		return nil, options, nil, fmt.Errorf("invalid StatefulSet settings or Pod template")
+	}
+	return config, options, &template, nil
+}
+
+func (c *controller) reconcile(ctx context.Context) error {
+	config, options, template, err := c.loadConfig(ctx)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	var options settings
-	if err := json.Unmarshal([]byte(config.Data["settings.json"]), &options); err != nil {
-		return err
-	}
-	var template core.PodTemplateSpec
-	if err := yaml.UnmarshalStrict([]byte(config.Data["pod-template.yaml"]), &template); err != nil {
-		return err
-	}
-	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || template.Spec.HostNetwork || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
-		return fmt.Errorf("invalid StatefulSet settings or Pod template")
 	}
 	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -141,6 +151,7 @@ func (c *controller) reconcile(ctx context.Context) error {
 		pulling[pod.Name] = pod
 	}
 	active := make(map[string]*apps.StatefulSet)
+	var retireErr error
 	unavailable := 0
 	for index := range existing.Items {
 		set := &existing.Items[index]
@@ -151,7 +162,7 @@ func (c *controller) reconcile(ctx context.Context) error {
 		node := targets[name]
 		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
 			if err := c.retire(ctx, set, node, options.IPClaimCleanup); err != nil {
-				return err
+				retireErr = errors.Join(retireErr, fmt.Errorf("retire %s: %w", set.Name, err))
 			}
 			continue
 		}
@@ -167,11 +178,11 @@ func (c *controller) reconcile(ctx context.Context) error {
 		current := active[node.Name]
 		if !selector.Matches(labels.Set(node.Labels)) {
 			if current != nil {
-				c.cleanupPrepull(ctx, current, pulling[current.Name+prepullSuffix])
+				c.cleanupPrepull(ctx, current, pendingPrepull(current, pulling))
 			}
 			continue
 		}
-		desired := desiredSet(config, options, &template, node.Name)
+		desired := desiredSet(config, options, template, node.Name)
 		if current == nil {
 			if _, err := sets.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
 				return err
@@ -192,27 +203,34 @@ func (c *controller) reconcile(ctx context.Context) error {
 			continue
 		}
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
-		pull := pulling[current.Name+prepullSuffix]
+		pull := pendingPrepull(current, pulling)
 		if currentHash == desiredHash {
 			c.cleanupPrepull(ctx, current, pull)
+			if !stable(current) {
+				if err := c.recoverStuckPod(ctx, current); err != nil {
+					return errors.Join(retireErr, err)
+				}
+			}
 			continue
 		}
-		if stable(current) {
-			if unavailable+warming >= options.MaxUnavailable {
-				continue
-			}
-			prepared, err := c.prepull(ctx, current, desired, pull)
-			if err != nil {
-				log.Printf("pre-pull for %s: %v", node.Name, err)
-			}
-			if !prepared {
+		wasStable := stable(current)
+		lastReady := current.Annotations[lastReadyKey]
+		if (wasStable && unavailable+warming >= options.MaxUnavailable) || (!wasStable && lastReady != "" && lastReady != desiredHash) {
+			continue
+		}
+		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds)
+		if err != nil {
+			log.Printf("pre-pull for %s: %v", node.Name, err)
+		}
+		if !prepared {
+			if wasStable {
 				warming++
-				continue
 			}
+			continue
+		}
+		if wasStable {
 			current.Annotations[lastReadyKey] = currentHash
 			unavailable++
-		} else if current.Annotations[lastReadyKey] != desiredHash {
-			continue
 		}
 		current.Spec.Template = desired.Spec.Template
 		current.Annotations[hashKey] = desiredHash
@@ -220,7 +238,42 @@ func (c *controller) reconcile(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return retireErr
+}
+
+const revisionLabel = "controller-revision-hash"
+
+func podReady(pod *core.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == core.PodReady {
+			return condition.Status == core.ConditionTrue
+		}
+	}
+	return false
+}
+
+func (c *controller) recoverStuckPod(ctx context.Context, set *apps.StatefulSet) error {
+	if set.Status.ObservedGeneration < set.Generation || set.Status.UpdateRevision == "" {
+		return nil
+	}
+	pods := c.client.CoreV1().Pods(c.namespace)
+	pod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	revision := pod.Labels[revisionLabel]
+	if !metav1.IsControlledBy(pod, set) || pod.DeletionTimestamp != nil || podReady(pod) || revision == "" || revision == set.Status.UpdateRevision {
+		return nil
+	}
+	log.Printf("replace unready Pod %s at revision %s with %s", pod.Name, revision, set.Status.UpdateRevision)
+	err = pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil
+	}
+	return err
 }
 
 func stable(set *apps.StatefulSet) bool {

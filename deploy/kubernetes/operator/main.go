@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/signal"
@@ -16,9 +17,15 @@ import (
 )
 
 func main() {
+	wait := flag.Bool("wait-rollout", false, "wait for all compute nodes to run the desired template")
+	check := flag.Bool("check-rollout", false, "check the rollout once")
+	flag.Parse()
+	if *wait && *check {
+		log.Fatal("choose either --wait-rollout or --check-rollout")
+	}
 	namespace, template, identity := os.Getenv("POD_NAMESPACE"), os.Getenv("TEMPLATE_NAME"), os.Getenv("POD_NAME")
-	if namespace == "" || template == "" || identity == "" {
-		log.Fatal("POD_NAMESPACE, TEMPLATE_NAME and POD_NAME are required")
+	if namespace == "" || template == "" {
+		log.Fatal("POD_NAMESPACE and TEMPLATE_NAME are required")
 	}
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -28,13 +35,23 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	operator := &controller{client: client, namespace: namespace, templateName: template}
+	if *wait || *check {
+		if err := operator.waitRollout(ctx, *check); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if identity == "" {
+		log.Fatal("POD_NAME is required")
+	}
 	claims, err := dynamic.NewForConfig(config)
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	operator := &controller{client: client, dynamic: claims, namespace: namespace, templateName: template}
+	operator.dynamic = claims
 	lock := &resourcelock.LeaseLock{
 		LeaseMeta:  operator.leaseMeta(),
 		Client:     client.CoordinationV1(),

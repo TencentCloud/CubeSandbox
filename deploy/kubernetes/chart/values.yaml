@@ -824,7 +824,7 @@ minio:
       - ReadWriteOnce
   resources: {}
 
-# Node-local quota agent. Runs as a Big Pod sidecar at the address Cubelet registers.
+# Node-local quota agent runs in the Big Pod.
 opsAgent:
   port: 8890
   resources: {}
@@ -833,6 +833,8 @@ opsAgent:
 cubeNode:
   statefulSet:
     maxUnavailable: 1
+    prepullTimeoutSeconds: 300
+    rolloutTimeoutSeconds: 900
     deleteOnUnlabel: true
     ifindexFloor: 64
     operator:
@@ -851,15 +853,13 @@ cubeNode:
   # cubelet pidfile; containerd-shim-cube-rs / microVMs are left alone.
   terminationGracePeriodSeconds: 30
 
-  # cube-node only supports Pod networking. The explicit false value remains
-  # accepted in existing runtime values.
+  # cube-node requires Pod networking.
   hostNetwork: false
-  # One-time migration acknowledgement. Drain and remove the legacy cube-node
-  # and ops-agent DaemonSets before setting this; remove it after upgrading.
+  # Acknowledge migration only after draining and removing the legacy DaemonSets.
   hostNetworkChangeAck: false
 
   # Stable NodeID = Kubernetes node name (CUBE_SANDBOX_NODE_ID).
-  # Endpoint = status.podIP (CUBE_SANDBOX_ENDPOINT_IP).
+  # The sandbox endpoint uses the Pod IP.
   nodeIDSource: specNodeName
 
   # Default to the PVM profile so a labelled compute node can be initialized by
@@ -869,7 +869,7 @@ cubeNode:
     enabled: true
 
   network:
-    # Auto-detect the primary NIC in the Pod's netns and patch Cubelet eth_name.
+    # Auto-detect the primary Pod interface.
     autoDetectEthName: true
     # Leave empty to keep auto-detection. Set to pin Cubelet eth_name.
     ethName: ""
@@ -1442,10 +1442,7 @@ bootstrap:
       priorityClassName: ""
       priorityClassCreate: true
       priorityValue: 1000000
-      # requirePreflight=true installs the pre-install/pre-upgrade Hook that
-      # verifies PVM fingerprint/CNI before compute workloads roll. With
-      # no matching placement.pvm nodes the Hook logs and exits successfully;
-      # nodes that join later are gated by the PVM DaemonSet.
+      # Verify PVM and CNI readiness before rolling compute workloads.
       requirePreflight: true
       preflightTimeoutSeconds: 900
       drainTimeoutSeconds: 300

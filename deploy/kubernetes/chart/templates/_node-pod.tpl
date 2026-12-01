@@ -40,8 +40,7 @@
             {{- end }}
           securityContext:
             privileged: true
-        # wait-node-prep: block until bootstrap wrote a matching node-prep-ready
-        # fingerprint, then exit 0 so run containers can start.
+        # Start CubeNode only after node preparation is ready.
         - name: wait-node-prep
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.waitNodePrep.pullPolicy }}
@@ -65,7 +64,7 @@
           securityContext:
             privileged: true
       containers:
-        # Artifact install (shim/kernel/guest) lives in cube-node-installer.
+        # cube-node-installer installs runtime artifacts.
         - name: cubelet
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
@@ -148,16 +147,13 @@
           volumeMounts:
             {{- include "cube.nodeDataplaneVolumeMounts" . | nindent 12 }}
           {{- if .Values.volumeCos.enabled }}
-            # File bind on the hostPath toolbox. cubelet staging overlays Cubelet/
-            # in place so this mount is not renamed aside with the directory.
+            # Cubelet staging preserves plugin config mounts.
             - name: volume-cos-conf
               mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-cos.conf
               subPath: volume-cos.conf
               readOnly: true
           {{- end }}
           {{- if eq (include "cube.volumeS3Enabled" .) "true" }}
-            # File bind on the hostPath toolbox. cubelet staging overlays Cubelet/
-            # in place so this mount is not renamed aside with the directory.
             - name: volume-s3-conf
               mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-s3.conf
               subPath: volume-s3.conf
@@ -252,6 +248,8 @@
               value: {{ .Values.cubeEgress.network.tproxyOnIP | quote }}
             - name: CUBE_EGRESS_NET_INITIAL_WAIT_SECONDS
               value: {{ .Values.cubeEgress.network.initialWaitSeconds | quote }}
+            - name: CUBE_EGRESS_NET_SKIP_TEARDOWN
+              value: "true"
             - name: CUBE_EGRESS_NET_REAPPLY_INTERVAL_SECONDS
               value: {{ .Values.cubeEgress.network.reapplyIntervalSeconds | quote }}
           {{- if .Values.cubeEgress.network.probes.readiness.enabled }}

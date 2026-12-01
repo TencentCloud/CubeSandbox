@@ -213,6 +213,10 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## Compute / PVM / sandbox
 
+### `cube-netns-init` reports an interface index collision
+
+Check the init logs for the device name and ifindex, then inspect the device occupying that index in the replacement Pod's network namespace and the old namespaces pinned under `/run/cube-node-netns/netns-*` on the node. If the CNI repeatedly assigns the occupied index, another Pod delete or a higher `ifindexFloor` will not free it. Do not remove anchors containing live TAPs; resolve the conflict or coordinate a drained maintenance window.
+
 ### `pvm-host-bootstrap` keeps restarting / node reboots
 
 Runs on **`cube-node-pvm`** (only nodes with `allow-pvm-bootstrap`). Most “repeated restarts” are actually normal reboots after kernel swap. Check logs first:

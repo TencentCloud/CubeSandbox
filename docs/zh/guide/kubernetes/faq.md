@@ -213,6 +213,10 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## 计算面 / PVM / 沙箱
 
+### `cube-netns-init` 报网卡编号冲突
+
+先查 init 日志中的设备名和 ifindex，再检查新 Pod 网络命名空间中占用该编号的接口及节点上 `/run/cube-node-netns/netns-*` 保留的旧命名空间。如果 CNI 每次都抢占同一编号，反复删 Pod 或提高 `ifindexFloor` 都不会释放它。不要手工删除仍有活跃 TAP 的锚点；先解决冲突，无法解决时安排排空后的维护窗口。
+
 ### `pvm-host-bootstrap` 反复重启 / 节点 reboot
 
 跑在 **`cube-node-pvm`**（仅 `allow-pvm-bootstrap` 节点）。多数「反复重启」其实是换核后的正常 reboot。先看日志：

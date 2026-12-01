@@ -22,12 +22,10 @@ rules:
     resources: ["deployments", "daemonsets", "statefulsets"]
     verbs: ["get", "list"]
   {{- if .Values.cubeNode.enabled }}
-  - apiGroups: ["apps"]
-    resources: ["deployments", "statefulsets"]
-    verbs: ["watch"]
   - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["watch"]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "cube.nodeTemplateName" . | quote }}]
+    verbs: ["get"]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

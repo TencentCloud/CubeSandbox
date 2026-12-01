@@ -247,6 +247,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if hasKey .Values.cubeNode "updateStrategy" }}
 {{- fail "cubeNode.updateStrategy was removed; use cubeNode.statefulSet.maxUnavailable" }}
 {{- end }}
+{{- if and .Values.cubeNode.enabled (or (lt (int .Values.cubeNode.statefulSet.rolloutTimeoutSeconds) 1) (lt (int .Values.cubeNode.statefulSet.prepullTimeoutSeconds) 1)) }}
+{{- fail "cubeNode.statefulSet rolloutTimeoutSeconds and prepullTimeoutSeconds must be positive" }}
+{{- end }}
 {{- $installerRolling := (((.Values.cubeNodeInstaller).updateStrategy).rollingUpdate) | default dict -}}
 {{- if hasKey $installerRolling "rollingUpdateType" }}
 {{- fail "cubeNodeInstaller.updateStrategy.rollingUpdate.rollingUpdateType was removed; cube-node-installer is a native apps/v1 DaemonSet. Remove rollingUpdateType from your values." }}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,10 +18,10 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	const oldImage = "cubelet:old"
 	const missingImage = "cubelet:missing"
 	const newImage = "cubelet:new"
-	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-netns-gate","image":"GATE_IMAGE","imagePullPolicy":"IfNotPresent"}],"containers":[{"name":"cubelet","image":"GATE_IMAGE"}]}}`
+	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-netns-gate","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
 		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1}`,
-		"pod-template.yaml": strings.ReplaceAll(manifest, "GATE_IMAGE", oldImage),
+		"pod-template.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
 	}}
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 	client := fake.NewSimpleClientset(config, node)
@@ -38,7 +39,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	}
 	update := func(image string) {
 		t.Helper()
-		config.Data["pod-template.yaml"] = strings.ReplaceAll(manifest, "GATE_IMAGE", image)
+		config.Data["pod-template.yaml"] = strings.ReplaceAll(manifest, "SIDECAR_IMAGE", image)
 		if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +62,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	}
 	assertImage := func(expected string) {
 		t.Helper()
-		if actual := startupGate(&getSet().Spec.Template.Spec).Image; actual != expected {
+		if actual := getSet().Spec.Template.Spec.Containers[1].Image; actual != expected {
 			t.Fatalf("StatefulSet has image %s; want %s", actual, expected)
 		}
 	}
@@ -74,11 +75,11 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	update(missingImage)
 	reconcile()
 	pod := getPull()
-	if !ownsPrepull(set, pod) || metav1.GetControllerOf(pod) != nil || pod.Spec.NodeName != node.Name || pod.Spec.HostNetwork || pod.Spec.HostPID || len(pod.Spec.Volumes) != 0 || pod.Spec.ServiceAccountName != "runtime" || pod.Spec.ImagePullSecrets[0].Name != "registry" || *pod.Spec.AutomountServiceAccountToken || pod.Annotations["tke.cloud.tencent.com/vpc-ip-claim-delete-policy"] != "" {
+	if !ownsPrepull(set, pod) || metav1.GetControllerOf(pod) != nil || pod.Spec.NodeName != node.Name || !pod.Spec.HostNetwork || pod.Spec.HostPID || len(pod.Spec.Volumes) != 0 || pod.Spec.ServiceAccountName != "runtime" || pod.Spec.ImagePullSecrets[0].Name != "registry" || *pod.Spec.AutomountServiceAccountToken || pod.Annotations["tke.cloud.tencent.com/vpc-ip-claim-delete-policy"] != "" || pod.Spec.ActiveDeadlineSeconds == nil || *pod.Spec.ActiveDeadlineSeconds != 300 {
 		t.Fatalf("unexpected pre-pull Pod: %+v", pod)
 	}
 	container := pod.Spec.Containers[0]
-	if container.Image != missingImage || container.ImagePullPolicy != core.PullIfNotPresent || container.Command[0] != "/usr/local/bin/cube-netns-init" || container.Args[0] != "--help" {
+	if len(pod.Spec.Containers) != 1 || container.Image != missingImage || container.ImagePullPolicy != core.PullIfNotPresent || container.Command[0] != "/bin/true" {
 		t.Fatalf("unexpected pre-pull container: %+v", container)
 	}
 	pod.Status = core.PodStatus{Phase: core.PodPending, ContainerStatuses: []core.ContainerStatus{{Name: container.Name, State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}
@@ -87,6 +88,15 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	}
 	reconcile()
 	assertImage(oldImage)
+	pod = getPull()
+	pod.Status.Phase = core.PodFailed
+	if _, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if getPull().Status.Phase != core.PodFailed {
+		t.Fatal("failed pre-pull must remain available for diagnostics")
+	}
 	update(newImage)
 	reconcile()
 	if _, err := pods.Get(ctx, pullName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -107,5 +117,21 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	reconcile()
 	if _, err := pods.Get(ctx, pullName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("completed pre-pull was not cleaned up: %v", err)
+	}
+}
+
+func TestChangedImages(t *testing.T) {
+	current := &core.PodSpec{Containers: []core.Container{{Image: "old"}}}
+	desired := &core.PodSpec{
+		InitContainers: []core.Container{{Image: "new"}, {Image: "never", ImagePullPolicy: core.PullNever}},
+		Containers:     []core.Container{{Image: "new", ImagePullPolicy: core.PullAlways}, {Image: "old", ImagePullPolicy: core.PullAlways}, {Image: "other"}},
+	}
+	want := []pullTarget{{"new", core.PullAlways}, {"old", core.PullAlways}, {"other", core.PullIfNotPresent}}
+	if got := changedImages(current, desired); !slices.Equal(got, want) {
+		t.Fatalf("changed images=%v; want %v", got, want)
+	}
+	long := strings.Repeat("worker-", 8)
+	if name := prepullName(long); len(name) > 63 || name == prepullName(long+"b") {
+		t.Fatalf("invalid long prepull name %q", name)
 	}
 }
