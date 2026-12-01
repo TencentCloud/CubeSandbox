@@ -15,5 +15,5 @@ codegen-units = 1
 clap = "=4.5.20"
 log = "=0.4.22"
 anyhow = "=1.0.89"
-tokio = "=1.40.0"
+tokio = "1.53.3"
 home = "=0.5.9"
