@@ -318,8 +318,9 @@ func (s *store) Put(ctx context.Context, key string, r io.Reader, opts blobstore
 	if err := blobstore.ValidateKey(key); err != nil {
 		return blobstore.ObjectInfo{}, err
 	}
-	// If the caller cancels a multipart upload, the SDK's abort can also
-	// be canceled. The configured incomplete-upload GC handles those parts.
+	// Caller cancellation can also cancel the SDK's multipart abort. On a
+	// later GC pass, the driver aborts uploads past the retention threshold
+	// (24 hours by default).
 	putCtx, cancel := s.putContext(ctx, opts.CancelWithContext)
 	defer cancel()
 	full := s.objKey(key)
