@@ -174,7 +174,7 @@ assert_eq(metrics.upstream_seconds("0.25, 0.5"), 0.75, "retries are summed")
 assert_eq(metrics.upstream_seconds("0.25 : 0.5"), 0.75, "internal redirects are summed")
 assert_eq(metrics.upstream_seconds("-, 0.5"), 0.5, "attempt without headers is skipped")
 
--- Responses CubeProxy generates itself (e.g. 404 for an unknown sandbox) never
+-- Responses CubeProxy generates itself (e.g. 502 for an unknown sandbox) never
 -- reach a sandbox: they are counted in the total but kept out of the histogram.
 _G.ngx.shared.cube_proxy_metrics = FakeDict:new()
 ngx.var.uri = "/files"

@@ -7,7 +7,11 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { Config } from "../src/config.js";
-import { FilesystemNotFoundError, PartialWriteError } from "../src/exceptions.js";
+import {
+  FilesystemNotFoundError,
+  PartialWriteError,
+  SandboxNotFoundError,
+} from "../src/exceptions.js";
 import { Sandbox } from "../src/index.js";
 
 const SANDBOX_ID = "sb-test-001";
@@ -326,6 +330,27 @@ describe("Filesystem RPCs", () => {
     const sb = await createSandbox();
     handler = () => ({ status: 404, json: { code: "not_found", message: "missing" } });
     expect(await sb.files.exists("/tmp/missing.txt")).toBe(false);
+    sb.close();
+  });
+
+  it("exists surfaces the proxy's sandbox-not-found 502", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 502,
+      json: { sandboxId: SANDBOX_ID, message: "The sandbox was not found", code: 502 },
+    });
+    const err = await sb.files.exists("/tmp/f.txt").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SandboxNotFoundError);
+    expect((err as Error).message).toMatch(/The sandbox was not found/);
+    sb.close();
+  });
+
+  it("exists surfaces a 404 that carries no envd error code", async () => {
+    const sb = await createSandbox();
+    handler = () => ({ status: 404, json: { error: "not found" } });
+    const err = await sb.files.exists("/tmp/f.txt").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(FilesystemNotFoundError);
     sb.close();
   });
 

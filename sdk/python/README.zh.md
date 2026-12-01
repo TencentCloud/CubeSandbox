@@ -365,7 +365,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.files.write_files(files)` | 批量写入 `[(path, data), ...]`，遇错即停 |
 | `sb.files.list(path)` | 列出目录条目 → `list[dict]` |
 | `sb.files.stat(path)` | 文件/目录元数据 → `dict` |
-| `sb.files.exists(path)` | 路径存在则返回 `True`（stat + 404 检测） |
+| `sb.files.exists(path)` | 路径存在则返回 `True`（stat 判定；envd `not_found` 返回 `False`，沙箱已销毁抛出 `SandboxNotFoundError`） |
 | `sb.files.make_dir(path)` | 创建目录 → `dict` |
 | `sb.files.rename(old, new)` | 移动/重命名 → `dict` |
 | `sb.files.remove(path)` | 删除文件或目录 |
