@@ -160,6 +160,9 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 				if newHostID, newHostIP, ok := findRunningRerouteHost(ctx, req.SandboxID, hostIP); ok {
 					log.G(ctx).Infof("pause: sandbox=%s not found on %s; rerouting pause to %s",
 						req.SandboxID, hostIP, newHostIP)
+					if s := updateStagesFrom(ctx); s != nil {
+						s.end(rsp.Ret.RetCode)
+					}
 					localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
 						SandboxID: req.SandboxID,
 						HostID:    newHostID,
@@ -270,7 +273,11 @@ func cubeletReportsStateWithTimeout(ctx context.Context, hostIP, sandboxID strin
 	} else {
 		listRsp, err = cubelet.List(ctx, addr, req)
 	}
-	if err != nil || listRsp == nil {
+	if err != nil {
+		log.G(ctx).Warnf("pause: probe sandbox=%s state=%s on %s: %v", sandboxID, want, hostIP, err)
+		return false
+	}
+	if listRsp == nil {
 		return false
 	}
 	for _, item := range listRsp.GetItems() {
