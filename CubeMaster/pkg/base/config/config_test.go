@@ -175,13 +175,19 @@ func TestApplyMaxProcsOnlyLowers(t *testing.T) {
 
 	runtime.GOMAXPROCS(16)
 	assert.Equal(t, 16, runtime.GOMAXPROCS(0))
+	// The flag records whether max_procs is what set the width, so it must start
+	// from a known state: what a previous test left behind says nothing here.
+	maxProcsApplied.Store(false)
 
 	if prev, now := (&Config{Common: &CommonConf{MaxProcs: 32}}).ApplyMaxProcs(); prev != 16 || now != 16 {
 		t.Fatalf("max_procs above the current width must not raise it: prev=%d now=%d", prev, now)
 	}
+	assert.False(t, maxProcsApplied.Load(), "max_procs above the current width is inert and must not be recorded as applied")
+
 	if prev, now := (&Config{Common: &CommonConf{MaxProcs: 4}}).ApplyMaxProcs(); prev != 16 || now != 4 {
 		t.Fatalf("max_procs below the current width must lower it: prev=%d now=%d", prev, now)
 	}
+	assert.True(t, maxProcsApplied.Load(), "max_procs that lowered the width must be recorded as applied")
 	// Both the reload path (value edited to 0) and a nil config must leave the
 	// width alone rather than resetting it to something the runtime no longer
 	// remembers.
@@ -236,6 +242,80 @@ func TestClassifyMaxProcsReload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyMaxProcsOnReload(t *testing.T) {
+	// The reload path is the only place the width changes at runtime, so the
+	// sequence is what matters: narrow once, stay quiet afterwards, warn once
+	// when the key that did the narrowing is deleted.
+	origWidth, origApplied := runtime.GOMAXPROCS(0), maxProcsApplied.Load()
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(origWidth)
+		maxProcsApplied.Store(origApplied)
+	})
+
+	runtime.GOMAXPROCS(16)
+	maxProcsApplied.Store(false)
+	unset := &Config{Common: &CommonConf{}}
+	capped := func(n int) *Config { return &Config{Common: &CommonConf{MaxProcs: n}} }
+
+	if got := applyMaxProcsOnReload(unset, capped(8)); got != maxProcsNarrowed {
+		t.Fatalf("a smaller max_procs on reload should narrow, got %d", got)
+	}
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
+	assert.True(t, maxProcsApplied.Load())
+
+	// Staying at the same value, or editing an unrelated key, must not produce
+	// a line: this is the steady state of every deployment that sets the key.
+	if got := applyMaxProcsOnReload(capped(8), capped(8)); got != maxProcsUnchanged {
+		t.Fatalf("an unchanged max_procs should be silent, got %d", got)
+	}
+	if got := applyMaxProcsOnReload(capped(8), &Config{Common: &CommonConf{MaxProcs: 8, HttpPort: 9001}}); got != maxProcsUnchanged {
+		t.Fatalf("an unrelated edit should be silent, got %d", got)
+	}
+
+	// Deleting the key cannot restore the runtime default, so it warns once --
+	// and only once: the flag stays set for the life of the process.
+	if got := applyMaxProcsOnReload(capped(8), unset); got != maxProcsLostNarrowing {
+		t.Fatalf("deleting a key that narrowed the process should warn, got %d", got)
+	}
+	if got := applyMaxProcsOnReload(unset, &Config{Common: &CommonConf{HttpPort: 9002}}); got != maxProcsUnchanged {
+		t.Fatalf("a later unrelated edit after the removal should be silent, got %d", got)
+	}
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0), "no reload path may widen the scheduler")
+}
+
+func TestListenerOnEventAppliesMaxProcs(t *testing.T) {
+	// OnEvent is the reload entrypoint, so this asserts the width itself: with
+	// the applyMaxProcsOnReload call removed from OnEvent, the classifier tests
+	// would still pass but these assertions would not.
+	origCfg, origWidth, origApplied := cfg, runtime.GOMAXPROCS(0), maxProcsApplied.Load()
+	t.Cleanup(func() {
+		cfg = origCfg
+		runtime.GOMAXPROCS(origWidth)
+		maxProcsApplied.Store(origApplied)
+	})
+
+	runtime.GOMAXPROCS(16)
+	maxProcsApplied.Store(false)
+	// preHandle fills in the rest of the config; validate only needs a log
+	// section to be present.
+	withLog := func(n int) *Config {
+		return &Config{Common: &CommonConf{MaxProcs: n}, Log: &log.Conf{}}
+	}
+
+	cfg = withLog(0)
+	narrowed := withLog(8)
+	(&listener{}).OnEvent(narrowed)
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0), "a reload with a smaller max_procs must lower the width")
+	assert.True(t, maxProcsApplied.Load())
+	assert.Same(t, narrowed, cfg, "OnEvent must publish the reloaded config")
+
+	(&listener{}).OnEvent(withLog(8))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0), "an unrelated reload must leave the width alone")
+
+	(&listener{}).OnEvent(withLog(0))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0), "removing the key must not widen the width")
 }
 
 func TestCommonConfMaxProcsYAML(t *testing.T) {

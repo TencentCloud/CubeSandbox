@@ -145,19 +145,7 @@ type CommonConf struct {
 	DisableCreateImageCluster       map[string]bool `yaml:"disable_create_image_cluster"`
 	EnableAGSColdStartSwitch        bool            `yaml:"enable_ags_cold_start_switch"`
 
-	// MaxProcs lowers the Go scheduler width (runtime.GOMAXPROCS) when the
-	// runtime picked a wider one. It never raises it: on Go 1.25+ the default
-	// already accounts for the cgroup CPU quota, so a pod limited to 4 CPUs
-	// starts at 4 and a copied "16-32" recommendation must not push it back up.
-	// Zero (the default) keeps whatever the runtime computed.
-	//
-	// CubeMaster is I/O bound: goroutine time goes to MySQL, redis and cubelet
-	// HTTP, so on a many-core bare-metal host the default buys little real
-	// parallelism and a lot of runtime overhead — GOMAXPROCS/4 GC mark workers,
-	// one shard per P in every sync.Pool, and the preemption signals that go
-	// with both. In a create-heavy profile on a 384-core host, GC was 73.5% of
-	// CubeMaster's CPU; capping at 32 cut CPU per create from 29.7ms to 8.6ms.
-	// 16-32 is the recommended range for such hosts.
+	// MaxProcs optionally lowers GOMAXPROCS; 0 keeps the runtime default.
 	MaxProcs int `yaml:"max_procs"`
 }
 
@@ -873,12 +861,21 @@ func (l *listener) OnEvent(data interface{}) {
 	}
 	previous := cfg
 	cfg = conf
-	// conf.yaml is hot-reloadable, so apply a narrowed max_procs here as well.
-	// Widening is not possible: once lowered, the runtime default this process
-	// started with is gone, so raising the value back needs a restart. Only an
-	// edit that actually asks for something unapplied is worth a warning.
+	applyMaxProcsOnReload(previous, conf)
+	notify(conf)
+}
+
+// applyMaxProcsOnReload re-applies common.max_procs after a hot reload. Widening
+// is not possible: once the width is lowered, the runtime default this process
+// started with is gone, so raising the value back needs a restart. Only an edit
+// that asks for something that cannot be applied is worth a warning.
+//
+// The decision is returned, not only logged, so a test can pin it without
+// parsing log output; every action other than maxProcsUnchanged logs once.
+func applyMaxProcsOnReload(previous, conf *Config) maxProcsReloadAction {
 	prev, now := conf.ApplyMaxProcs()
-	switch classifyMaxProcsReload(previous, conf, prev, now, maxProcsApplied.Load()) {
+	action := classifyMaxProcsReload(previous, conf, prev, now, maxProcsApplied.Load())
+	switch action {
 	case maxProcsNarrowed:
 		CubeLog.Infof("config reload: gomaxprocs %d -> %d (max_procs=%d)", prev, now, conf.Common.MaxProcs)
 	case maxProcsNotApplied:
@@ -887,7 +884,7 @@ func (l *listener) OnEvent(data interface{}) {
 	case maxProcsLostNarrowing:
 		CubeLog.Warnf("config reload: max_procs removed, gomaxprocs stays %d until restart", prev)
 	}
-	notify(conf)
+	return action
 }
 
 type maxProcsReloadAction int
