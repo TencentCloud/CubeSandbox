@@ -88,6 +88,12 @@ return redis.call('HDEL', KEYS[1], ARGV[2])
 
 var containerPortFieldRE = regexp.MustCompile(`^[0-9]+$`)
 
+// writeSandboxRouteFn HSET-merges a route. Indirection keeps the
+// release-after-write ordering testable without a failing Redis.
+var writeSandboxRouteFn = func(ctx context.Context, key string, proxyInfo *types.SandboxProxyMap) error {
+	return l.setByPassProsyToRedis(ctx, key, proxyInfo)
+}
+
 var (
 	routeOwnerEvictionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cube_route_owner_evictions_total",
@@ -364,20 +370,22 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		}
 	}
 
-	if err := l.setByPassProsyToRedis(ctx, routeKey, proxyInfo); err != nil {
-		return evictions, err
-	}
-
 	// setByPassProsyToRedis is an HSET merge. A previous claim is stale for
 	// one of two reasons, and only the second needs a field deletion:
 	//
 	//   1. The new route still carries the field but with a different address
-	//      (e.g. 8080: 20000 -> 20010). HSET already overwrote it, so the old
-	//      address is no longer served and its index can be released as is.
+	//      (e.g. 8080: 20000 -> 20010). HSET overwrites it, so the old address
+	//      is no longer served and its index can be released after the write.
 	//   2. The new route no longer carries the field at all (the port set
 	//      shrank or SandboxIP disappeared). HSET leaves the old value in the
-	//      Hash, so CAS-delete it before releasing the index; otherwise
-	//      CubeProxy keeps serving an address no index guards.
+	//      Hash, so CAS-delete it; otherwise CubeProxy keeps serving an
+	//      address no index guards.
+	//
+	// Case 2 runs before the write. The CAS is guarded by the HostIP read
+	// above, and the write replaces HostIP when the route moves to another
+	// node (cross-node resume, or a node IP change under the same HostID);
+	// after it the guard could never match, the old field would stay, and
+	// CubeProxy would dial newNodeIP:oldHostPort, which no index guards.
 	keep := make(map[string]string, len(claims))
 	newFields := make(map[string]string, len(claims))
 	for _, c := range claims {
@@ -390,7 +398,7 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 			continue
 		}
 		if _, stillCarried := newFields[c.field]; stillCarried {
-			// Case 1: HSET overwrote the field; the old address is gone.
+			// Case 1: the write below overwrites the field.
 			released = append(released, c)
 			continue
 		}
@@ -404,6 +412,12 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		if removed {
 			released = append(released, c)
 		}
+	}
+
+	if err := writeSandboxRouteFn(ctx, routeKey, proxyInfo); err != nil {
+		// Keep every previous claim: a case-1 field may not have been
+		// overwritten. A claim whose field is already gone is merely stale.
+		return evictions, err
 	}
 	releaseRouteClaims(ctx, released)
 	return evictions, nil

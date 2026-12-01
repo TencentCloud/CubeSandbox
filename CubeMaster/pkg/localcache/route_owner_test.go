@@ -326,6 +326,74 @@ func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 	}
 }
 
+// A rewrite that moves the route to another node and drops a port must still
+// remove the dropped field. The CAS delete is guarded by the old HostIP, so it
+// has to run before the write replaces HostIP; otherwise the field stays and
+// CubeProxy dials newNodeIP:oldHostPort, an address no index guards.
+func TestClaimSandboxProxyMapDropsRemovedDialFieldsAcrossNodes(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
+		"8080": "20000", "49983": "20001",
+	}))
+
+	// Resume on another node with fewer ports.
+	moved := restrictedRoute("sb-a", "192.168.0.9", map[string]string{"8080": "20005"})
+	moved.HostIP = "10.0.0.2"
+	mustClaim(t, moved)
+
+	fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
+	if _, ok := fields["49983"]; ok {
+		t.Fatalf("dropped port field 49983 survived a cross-node rewrite: %#v", fields)
+	}
+	if fields["HostIP"] != "10.0.0.2" || fields["8080"] != "20005" || fields["SandboxIP"] != "192.168.0.9" {
+		t.Fatalf("route not rewritten to the new node: %#v", fields)
+	}
+	for _, key := range []string{
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
+		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001"),
+		rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+	} {
+		if mr.Exists(key) {
+			t.Fatalf("old-node owner index %s was not released", key)
+		}
+	}
+	for _, key := range []string{
+		rediskey.SandboxRouteOwnerHostPort("10.0.0.2", "20005"),
+		rediskey.SandboxRouteOwnerVMIP("10.0.0.2", "192.168.0.9"),
+	} {
+		if !mr.Exists(key) {
+			t.Fatalf("new-node owner index %s was not claimed", key)
+		}
+	}
+}
+
+// If the route write fails, no previous claim may be released: a field the
+// write was meant to overwrite is still served from its old address.
+func TestClaimSandboxProxyMapKeepsPreviousClaimsWhenWriteFails(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
+		"8080": "20000", "49983": "20001",
+	}))
+
+	routeKey := rediskey.SandboxProxy("sb-a")
+	failing := restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20010"})
+	orig := writeSandboxRouteFn
+	writeSandboxRouteFn = func(context.Context, string, *proxytypes.SandboxProxyMap) error {
+		return errors.New("redis down")
+	}
+	t.Cleanup(func() { writeSandboxRouteFn = orig })
+
+	if _, err := ClaimSandboxProxyMap(context.Background(), failing); err == nil {
+		t.Fatal("a failed route write must be reported")
+	}
+	if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")) {
+		t.Fatal("claim of the still-served 8080=20000 was released after a failed write")
+	}
+	if got := mr.HGet(routeKey, "8080"); got != "20000" {
+		t.Fatalf("route changed by a failed write: 8080=%q", got)
+	}
+}
+
 // casDeleteRouteField must not remove a dial field whose value changed after
 // the caller read it: the owner index has to keep guarding the new address.
 func TestCasDeleteRouteFieldRequiresUnchangedValue(t *testing.T) {
