@@ -126,7 +126,11 @@ assert(host == "192.168.0.10" and port == "8080", "running same-host route must 
 
 routes["same"] = identity_only("node-local", "10.0.0.1")
 backend_cache.invalidate_sandbox("same")
-assert(cache_values["same:8080"] == "20000", "precondition: per-port key of the earlier fill survives invalidation")
+assert(cache_values["same:8080"] == nil and cache_values["same:Ports"] == nil,
+    "invalidation must drop the per-port keys the last fill listed")
+-- A per-port key whose port list was lost (e.g. LRU eviction) must not
+-- reopen the route either.
+cache_values["same:8080"] = "20000"
 for _ = 1, 3 do
     expect_sandbox_gone("same", "8080")
     expect_sandbox_gone("same", "49983")
@@ -151,9 +155,10 @@ assert(host == "10.0.0.9" and port == "30001" and redis_calls["cross"] == calls_
 
 routes["cross"] = identity_only("node-remote", "10.0.0.9")
 backend_cache.invalidate_sandbox("cross")
-assert(cache_values["cross:8080"] == "30001", "precondition: stale host-port key survives invalidation")
+assert(cache_values["cross:8080"] == nil, "invalidation must drop the listed host-port key")
+cache_values["cross:8080"] = "30001"
 for _ = 1, 3 do
-    -- The missing SandboxIP keeps the read gate closed, so the stale
+    -- The missing SandboxIP keeps the read gate closed, so the planted
     -- cross:8080 entry is never served; the reload finds no host port.
     expect_sandbox_gone("cross", "8080")
 end
@@ -165,5 +170,88 @@ routes["paused-local"] = identity_only("node-local", "10.0.0.1")
 routes["paused-remote"] = identity_only("node-remote", "10.0.0.9")
 expect_sandbox_gone("paused-local", "8080")
 expect_sandbox_gone("paused-remote", "8080")
+
+-- 4. A rewrite that keeps SandboxIP but drops a port (e.g. a resume whose
+-- create response maps fewer ports). The dropped port's old host port may
+-- belong to another sandbox now, so it must never be dialed again: the fill
+-- deletes its key, and a key that survives anyway is not served because the
+-- port list no longer names it. The remaining port keeps working.
+local function expect_port_not_open(sandbox_id, container_port)
+    response_body = nil
+    local ok, exit = pcall(backend.resolve_backend, sandbox_id, container_port)
+    assert(not ok, sandbox_id .. ":" .. container_port .. " must not resolve to a backend")
+    assert(type(exit) == "table" and exit.status == 502,
+        sandbox_id .. ":" .. container_port .. " must answer 502, got " .. tostring(exit and exit.status or exit))
+    local want = '{"sandboxId":"' .. sandbox_id .. '","message":"The sandbox is running but port is not open","port":'
+        .. container_port .. ',"code":502}'
+    assert(response_body == want, "unexpected 502 body: " .. tostring(response_body))
+end
+
+local function shrink_route(host_port_8080)
+    return {
+        "HostID", "node-remote",
+        "HostIP", "10.0.0.9",
+        "SandboxIP", "192.168.0.12",
+        "AllowPublicTraffic", "true",
+        "CreatedAt", "100",
+        "8080", host_port_8080,
+    }
+end
+
+routes["shrink"] = {
+    "HostID", "node-remote",
+    "HostIP", "10.0.0.9",
+    "SandboxIP", "192.168.0.12",
+    "AllowPublicTraffic", "true",
+    "CreatedAt", "100",
+    "8080", "30010",
+    "49983", "30011",
+}
+host, port = backend.resolve_backend("shrink", "49983")
+assert(host == "10.0.0.9" and port == "30011", "running route must dial the 49983 host port")
+assert(cache_values["shrink:Ports"] == ",8080,49983," or cache_values["shrink:Ports"] == ",49983,8080,",
+    "the fill must record its ports, got " .. tostring(cache_values["shrink:Ports"]))
+
+-- 4a. Rewrite with the purge delivered: invalidation drops every listed key.
+routes["shrink"] = shrink_route("30020")
+backend_cache.invalidate_sandbox("shrink")
+host, port = backend.resolve_backend("shrink", "8080")
+assert(host == "10.0.0.9" and port == "30020", "the kept port must dial its new host port")
+assert(cache_values["shrink:49983"] == nil, "a dropped port must not keep its host-port key")
+expect_port_not_open("shrink", "49983")
+
+-- 4b. Rewrite reloaded without the purge (the fixed keys were evicted):
+-- the fill itself deletes the dropped port's key.
+routes["shrink"] = {
+    "HostID", "node-remote",
+    "HostIP", "10.0.0.9",
+    "SandboxIP", "192.168.0.12",
+    "AllowPublicTraffic", "true",
+    "CreatedAt", "100",
+    "8080", "30030",
+    "49983", "30031",
+}
+backend_cache.invalidate_sandbox("shrink")
+host, port = backend.resolve_backend("shrink", "49983")
+assert(port == "30031")
+routes["shrink"] = shrink_route("30030")
+cache_values["shrink:HostIP"] = nil
+host, port = backend.resolve_backend("shrink", "8080")
+assert(host == "10.0.0.9" and port == "30030")
+assert(cache_values["shrink:49983"] == nil, "the fill must delete the key of a port the route dropped")
+assert(cache_values["shrink:Ports"] == ",8080,", "unexpected port list " .. tostring(cache_values["shrink:Ports"]))
+expect_port_not_open("shrink", "49983")
+
+-- 4c. A stale host-port key that survived anyway (its list entry was lost) is
+-- not served: the read gate checks the port list, and the reload answers
+-- "port is not open" instead of dialing 10.0.0.9:30031.
+cache_values["shrink:49983"] = "30031"
+local calls_shrink = redis_calls["shrink"]
+expect_port_not_open("shrink", "49983")
+assert(redis_calls["shrink"] == calls_shrink + 1, "a port the list does not name must reload, not hit")
+-- A warm listed port still hits without touching Redis.
+calls_shrink = redis_calls["shrink"]
+host, port = backend.resolve_backend("shrink", "8080")
+assert(port == "30030" and redis_calls["shrink"] == calls_shrink, "a listed port must stay a cache hit")
 
 print("sandbox_backend dial-field tests passed")

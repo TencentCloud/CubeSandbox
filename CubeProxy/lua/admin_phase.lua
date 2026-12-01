@@ -117,8 +117,9 @@ end
 
 -- POST /admin/backend_cache/delete
 --   body: {"sandbox_id": "..."}
---   semantics: invalidate fixed ngx.shared.local_cache route metadata for this
---              sandbox without scanning dynamic per-port entries.
+--   semantics: invalidate the ngx.shared.local_cache route of this sandbox:
+--              the fixed metadata plus the per-port entries its last fill
+--              listed, without scanning the dict.
 --              Used by CubeMaster after Resume rewrites Redis SandboxIP/ports.
 local function handle_backend_cache_delete()
     local obj, err = read_json_body()

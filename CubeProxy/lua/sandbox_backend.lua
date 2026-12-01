@@ -8,6 +8,7 @@
 
 local utils = require "utils"
 local redis_keys = require "redis_keys"
+local backend_cache = require "backend_cache"
 
 local _M = { _VERSION = "0.01" }
 
@@ -224,6 +225,7 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     local allow_public = cache:get(ins_id .. ":AllowPublicTraffic")
     local traffic_token = cache:get(ins_id .. ":TrafficAccessToken")
     local mask_request_host = cache:get(ins_id .. ":MaskRequestHost")
+    local ports = cache:get(backend_cache.ports_key(ins_id))
 
     if not (target_host_ip and target_sandbox_ip
             and target_host_id ~= nil
@@ -238,7 +240,11 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     -- Same-host callers dial the sandbox IP + container port directly; only a
     -- cross-host caller needs the mapped host port.
     local same_host = not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip
-    if not same_host and mapped_port == nil then
+    -- Serve a host-port key only while the last fill listed its port: a port
+    -- the route dropped keeps its old key until deleted, and that host port
+    -- may now belong to another sandbox.
+    if not same_host and (mapped_port == nil
+            or not backend_cache.ports_contain(ports, container_port)) then
         return nil
     end
 
@@ -266,6 +272,9 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     cache:set(ins_id .. ":AllowPublicTraffic", allow_public, timeout)
     cache:set(ins_id .. ":TrafficAccessToken", traffic_token, timeout)
     cache:set(ins_id .. ":MaskRequestHost", mask_request_host, timeout)
+    if ports ~= nil then
+        cache:set(backend_cache.ports_key(ins_id), ports, timeout)
+    end
 
     return host_ip, host_port, decode_optional_cache_value(mask_request_host)
 end
@@ -311,15 +320,23 @@ function _M.resolve_backend(ins_id, container_port)
     -- then sees every served field present, which is the completeness signal.
     local metadata_map = {}
     local has_port_mapping = false
+    local ports, port_set = {}, {}
     for i = 1, #metadata, 2 do
         local k = metadata[i]
         local v = metadata[i + 1]
         metadata_map[k] = v
         if k:match("^%d+$") then
             has_port_mapping = true
+            ports[#ports + 1] = k
+            port_set[k] = true
         end
         cache:set(ins_id .. ":" .. k, v, timeout)
     end
+    -- Drop the host-port keys of ports the previous fill cached but this
+    -- route no longer carries, then record this fill's ports for the read gate.
+    local ports_key = backend_cache.ports_key(ins_id)
+    backend_cache.drop_listed_ports(cache, ins_id, cache:get(ports_key), port_set)
+    cache:set(ports_key, backend_cache.encode_ports(ports), timeout)
     -- Optional fields must be re-written with encode_optional_cache_value so a
     -- missing Redis key becomes an explicit false negative-cache sentinel
     -- (ngx.shared.DICT returns nil for both "missing" and "evicted").

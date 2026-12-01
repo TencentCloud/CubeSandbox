@@ -38,9 +38,13 @@ store["sb-1:CreatedAt"] = "1786900000000000000"
 store["sb-1:AllowPublicTraffic"] = "false"
 store["sb-1:TrafficAccessToken"] = false
 store["sb-1:MaskRequestHost"] = false
--- The raw per-port host-port mapping is gated by the fixed keys (HostIP /
--- SandboxIP) and overwritten on the next fill, so invalidate need not delete it.
+-- Per-port host-port keys the last fill listed in {sid}:Ports are dropped with
+-- the route; a key the list does not name is left alone (the read gate never
+-- serves it).
 store["sb-1:49999"] = "30001"
+store["sb-1:8080"] = "30002"
+store["sb-1:Ports"] = ",49999,8080,"
+store["sb-1:9000"] = "30003"
 store["sb-2:HostIP"] = "10.0.0.5"
 store["cube_proxy_heartbeat_last_pushed_ms"] = "1"
 
@@ -61,11 +65,11 @@ for _, suffix in ipairs(fixed_suffixes) do
         "fixed route key must be deleted: " .. suffix)
 end
 
--- The per-port mapping is intentionally left in place: with the fixed keys
--- gone the read path misses regardless, and the next fill rewrites it. Other
--- sandboxes and unrelated keys are untouched, and invalidate never scans.
-assert(store["sb-1:49999"] == "30001",
-    "per-port mapping is gated by the fixed keys, not deleted")
+assert(store["sb-1:49999"] == nil and store["sb-1:8080"] == nil,
+    "listed per-port mappings must be deleted")
+assert(store["sb-1:Ports"] == nil, "the port list must be deleted")
+-- Other sandboxes and unrelated keys are untouched, and invalidate never scans.
+assert(store["sb-1:9000"] == "30003", "an unlisted key is not touched")
 assert(store["sb-2:HostIP"] == "10.0.0.5", "other sandbox untouched")
 assert(store["cube_proxy_heartbeat_last_pushed_ms"] == "1")
 
