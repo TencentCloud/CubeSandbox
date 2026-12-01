@@ -59,8 +59,14 @@ spec:
             - /bin/sh
             - -c
             - |
+              set -eu
               cp /webui-staging/nginx.conf /etc/cube-webui/nginx.conf
-              RESOLVER=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)
+              RESOLVER=$(awk '/^nameserver[[:space:]]+/ { printf "%s ", $2 }' /etc/resolv.conf | sed 's/[[:space:]]*$//')
+              [ -n "${RESOLVER}" ] || { echo "no nameserver in /etc/resolv.conf" >&2; exit 1; }
+              case "${RESOLVER}" in
+                *[\;\{\}\$\`]*)
+                  echo "invalid resolver in /etc/resolv.conf: ${RESOLVER}" >&2; exit 1 ;;
+              esac
               sed -i "s/__RESOLVER__/${RESOLVER}/" /etc/cube-webui/nginx.conf
           volumeMounts:
             - name: webui-config-staging
