@@ -76,6 +76,22 @@ to `127.0.0.1` will break the WebUI in bridge-mode Docker. Use a private-IP bind
 or a firewall rule instead.
 :::
 
+`CUBE_API_ALLOW_GET_HOST_PORT` (default `false`) controls whether
+`GET /sandboxes/{id}/exposed-ports/{port}` (SDK `get_exposed_port_endpoint`)
+returns a sandbox's `nodeIP:hostPort`. While it is off the lookup answers 403.
+Keep it off unless you use host-port
+[sandbox-to-sandbox access](./sandbox-to-sandbox.md). Helm sets it with
+`controlPlane.api.allowGetHostPort`, the Tencent Cloud Terraform deployment with
+`TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT`.
+
+::: warning
+This switch only hides the address and is not a security boundary. CubeVS
+accepts host-port traffic from any source that can reach the node IP, and host
+ports are allocated in order from 20000, so they can be enumerated. Such traffic
+skips CubeProxy's routing and traffic-token checks. Restrict who can reach node
+IPs with the firewall rules below or `deny_out`.
+:::
+
 ### Cubelet (gRPC + HTTP)
 
 Cubelet reads its listen addresses from `config/config.toml`. After

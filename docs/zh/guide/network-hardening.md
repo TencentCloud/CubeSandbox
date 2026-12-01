@@ -71,6 +71,20 @@ WebUI 容器通过 `host.docker.internal` 访问 CubeAPI。将 CubeAPI 绑定到
 防火墙规则。
 :::
 
+`CUBE_API_ALLOW_GET_HOST_PORT`（默认 `false`）控制
+`GET /sandboxes/{id}/exposed-ports/{port}`（SDK `get_exposed_port_endpoint`）
+是否返回沙箱的 `nodeIP:hostPort`。关闭时该查询返回 403。除非使用基于母机端口
+映射的[沙箱间互访](./sandbox-to-sandbox.md)，否则保持关闭。Helm 通过
+`controlPlane.api.allowGetHostPort` 设置，腾讯云 Terraform 部署通过
+`TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT` 设置。
+
+::: warning
+该开关只隐藏地址，不是安全边界。CubeVS 接受任何能访问节点 IP 的来源发往
+hostPort 的流量，而 hostPort 从 20000 起按顺序分配，可以被枚举。这类流量会绕过
+CubeProxy 的路由和 traffic token 校验。请用下文的防火墙规则或 `deny_out` 限制
+谁能访问节点 IP。
+:::
+
 ### Cubelet（gRPC + HTTP）
 
 Cubelet 从 `config/config.toml` 读取监听地址。安装完成后该文件位于
