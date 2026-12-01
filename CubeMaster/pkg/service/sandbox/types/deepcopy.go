@@ -179,6 +179,9 @@ func (c *Container) DeepCopy() *Container {
 	out.HostAliases = copyPtrSlice(c.HostAliases, (*HostAlias).DeepCopy)
 	out.Prestop = c.Prestop.DeepCopy()
 	out.Poststop = c.Poststop.DeepCopy()
+	if c.Lifecycle != nil {
+		out.Lifecycle = proto.Clone(c.Lifecycle).(*cubeboxv1.TemplateLifecycleCommands)
+	}
 	out.Hooks = c.Hooks.DeepCopy()
 	return &out
 }
