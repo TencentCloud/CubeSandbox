@@ -30,11 +30,15 @@ import (
 //
 // A pass that could not push everything (the new cubelet may still be
 // settling) is retried on a short interval for a bounded number of attempts;
-// after that the node is left to the periodic sweep. Only distribution
-// failures count: a failed AppSnapshot prepare is logged by the pass and
-// retried by the periodic sweep, like any other replica that is not READY.
-// The trigger only speeds coverage up; the periodic sweep, which reads the
-// same bounded batch of templates, remains what guarantees it.
+// after that the node is left to the periodic sweep. The retry interval is
+// counted from the end of a pass, so a slow pass (a settling cubelet that
+// times out) does not turn into back-to-back passes holding the reconcile
+// lock. Only failures that happen after a pending node was found missing the
+// template count: the push, the definition recheck before cleanup, or a
+// failed AppSnapshot prepare. A template that is broken for every node is
+// left to the periodic sweep. The trigger only speeds coverage up; the
+// periodic sweep, which reads the same bounded batch of templates, remains
+// what guarantees it.
 //
 // The pass takes the same advisory lock as the periodic sweep, so only one
 // master replica pushes at a time. Losing the lock to another replica, or
@@ -53,6 +57,7 @@ const (
 
 // Seams for tests.
 var (
+	backfillTriggerNow   = time.Now
 	backfillWatchNodeIDs = func() []string {
 		nodes := localcache.GetHealthyNodes(-1)
 		ids := make([]string, 0, nodes.Len())
@@ -148,12 +153,15 @@ func (t *backfillNodeTrigger) step(ctx context.Context, now time.Time) {
 		return
 	}
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
+	passStart := backfillTriggerNow()
 	ran, failed, err := runTriggeredBackfill(ctx, targets)
+	// Back off from the end of the pass, not from when it started.
+	retryAt := now.Add(backfillTriggerNow().Sub(passStart) + backfillNodeRetryInterval)
 	if !ran {
 		if err != nil {
 			// The lock could not even be tried (database unreachable). Not
 			// the node's doing: back off without spending an attempt.
-			t.nextTry = now.Add(backfillNodeRetryInterval)
+			t.nextTry = retryAt
 			logger.Warnf("new-node template backfill could not take the reconcile lock: %v; retrying in %s", err, backfillNodeRetryInterval)
 		}
 		// Otherwise another replica holds the lock; check again next interval.
@@ -163,7 +171,7 @@ func (t *backfillNodeTrigger) step(ctx context.Context, now time.Time) {
 		// The pass could not list the templates (database unreachable), so
 		// nothing was tried on these nodes. Like a lock error: back off
 		// without spending an attempt.
-		t.nextTry = now.Add(backfillNodeRetryInterval)
+		t.nextTry = retryAt
 		logger.Warnf("new-node template backfill could not scan templates: %v; retrying in %s", err, backfillNodeRetryInterval)
 		return
 	}
@@ -187,7 +195,7 @@ func (t *backfillNodeTrigger) step(ctx context.Context, now time.Time) {
 			delete(t.pending, id)
 		}
 	}
-	t.nextTry = now.Add(backfillNodeRetryInterval)
+	t.nextTry = retryAt
 	logger.Warnf("new-node template backfill incomplete: failed_templates=%d err=%v; retrying in %s", failed, err, backfillNodeRetryInterval)
 }
 

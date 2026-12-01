@@ -28,15 +28,20 @@ type triggerHarness struct {
 	ran     bool
 	failed  int
 	err     error
+	// passTook advances the trigger's clock while a pass runs.
+	passTook time.Duration
+	clock    time.Time
 }
 
 func installTriggerHarness(t *testing.T) *triggerHarness {
 	t.Helper()
 	h := &triggerHarness{ran: true}
-	origNodes, origRun := backfillWatchNodeIDs, runTriggeredBackfill
+	origNodes, origRun, origNow := backfillWatchNodeIDs, runTriggeredBackfill, backfillTriggerNow
 	backfillWatchNodeIDs = func() []string { return append([]string(nil), h.nodes...) }
+	backfillTriggerNow = func() time.Time { return h.clock }
 	runTriggeredBackfill = func(_ context.Context, nodeIDs map[string]struct{}) (bool, int, error) {
 		h.runs++
+		h.clock = h.clock.Add(h.passTook)
 		h.targets = h.targets[:0]
 		for id := range nodeIDs {
 			h.targets = append(h.targets, id)
@@ -44,7 +49,7 @@ func installTriggerHarness(t *testing.T) *triggerHarness {
 		sort.Strings(h.targets)
 		return h.ran, h.failed, h.err
 	}
-	t.Cleanup(func() { backfillWatchNodeIDs, runTriggeredBackfill = origNodes, origRun })
+	t.Cleanup(func() { backfillWatchNodeIDs, runTriggeredBackfill, backfillTriggerNow = origNodes, origRun, origNow })
 	return h
 }
 
@@ -191,6 +196,32 @@ func TestBackfillTriggerRetriesFailuresWithBound(t *testing.T) {
 	trigger.step(ctx, now.Add(time.Hour+backfillNodeRetryInterval))
 	if h.runs != 2 || len(trigger.pending) != 0 {
 		t.Fatalf("success did not clear: runs=%d pending=%v", h.runs, trigger.pending)
+	}
+}
+
+// The retry backoff counts from the end of a pass: a pass slower than the
+// retry interval must not be followed by an immediate retry.
+func TestBackfillTriggerBackoffCountsFromPassEnd(t *testing.T) {
+	h := installTriggerHarness(t)
+	ctx, now := context.Background(), time.Unix(1000, 0)
+	trigger := newBackfillNodeTrigger()
+	trigger.step(ctx, now)
+
+	h.nodes = []string{"node-new"}
+	h.failed = 1
+	h.passTook = 2 * time.Minute
+	trigger.step(ctx, now)
+	if h.runs != 1 {
+		t.Fatalf("runs = %d, want 1", h.runs)
+	}
+	// The pass ended at now+2m: a check at now+2m+20s is still in backoff.
+	trigger.step(ctx, now.Add(h.passTook+backfillNodeRetryInterval-10*time.Second))
+	if h.runs != 1 {
+		t.Fatalf("retried before the backoff after a slow pass: runs = %d", h.runs)
+	}
+	trigger.step(ctx, now.Add(h.passTook+backfillNodeRetryInterval))
+	if h.runs != 2 {
+		t.Fatalf("not retried after the backoff: runs = %d", h.runs)
 	}
 }
 
