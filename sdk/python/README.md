@@ -392,7 +392,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.files.write_files(files)` | Batch write `[(path, data), ...]`, stops on first error |
 | `sb.files.list(path)` | List directory entries → `list[dict]` |
 | `sb.files.stat(path)` | File/directory metadata → `dict` |
-| `sb.files.exists(path)` | `True` if path exists (stat + 404 check) |
+| `sb.files.exists(path)` | `True` if path exists (stat; envd `not_found` returns `False`, a killed sandbox raises `SandboxNotFoundError`) |
 | `sb.files.make_dir(path)` | Create directory → `dict` |
 | `sb.files.rename(old, new)` | Move/rename → `dict` |
 | `sb.files.remove(path)` | Delete file or directory |

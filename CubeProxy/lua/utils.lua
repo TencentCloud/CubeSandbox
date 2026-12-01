@@ -59,7 +59,7 @@ end
     gRPC over HTTP/2. Do not ngx.say a JSON body on the gRPC path — that
     breaks framing for native clients.
 
-    2 args:
+    3 args:
         - status: HTTP status code to exit with (also selects gRPC mapping)
         - body:   response body string (JSON); ignored on the gRPC path
         - grpc_message: optional; overrides the GRPC_MESSAGE text on the gRPC path

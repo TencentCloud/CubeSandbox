@@ -527,7 +527,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `writeFiles(files, options?)` | Batch write, stops on first error, returns count |
 | `list(path)` | List directory entries |
 | `stat(path)` | File/directory metadata |
-| `exists(path)` | `true` if path exists (stat + 404 check) |
+| `exists(path)` | `true` if path exists (stat; envd `not_found` returns `false`, a killed sandbox throws `SandboxNotFoundError`) |
 | `makeDir(path)` | Create directory |
 | `rename(old, new)` | Move/rename |
 | `remove(path)` | Delete file or directory |
