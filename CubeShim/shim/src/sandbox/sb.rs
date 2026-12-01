@@ -42,6 +42,7 @@ use crate::common::{
 };
 use crate::container::container_mgr::ContainerInfo;
 use crate::container::{exec::Tty, Container, GUEST_DEV_SHM};
+use crate::guest_trace::TracePuller;
 use crate::hypervisor::config::{HypConfig, VmConfig};
 use crate::hypervisor::cube_hypervisor as CH;
 use crate::hypervisor::snapshot::SnapshotInfo;
@@ -166,6 +167,7 @@ pub struct SandBox {
     monitor_conn: Option<Client>,
     tx_oom_exited: Option<Sender<()>>,
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
+    trace_puller: Arc<Mutex<Option<TracePuller>>>,
 }
 
 impl SandBox {
@@ -208,6 +210,7 @@ impl SandBox {
             monitor_conn: None,
             tx_oom_exited: None,
             oom_handle: None,
+            trace_puller: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -375,9 +378,12 @@ impl SandBox {
 
     async fn connect_agent(&mut self) -> CResult<()> {
         let conn = AsyncUtils::connect_agent(&self.id).await?;
-        let client = agent_ttrpc::AgentServiceClient::new(conn.clone());
+        let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
+            conn.clone(),
+        )));
+        *self.trace_puller.lock().await = TracePuller::spawn(client.clone(), self.id.clone());
         self.conn = Some(Arc::new(Mutex::new(conn)));
-        self.client = Some(Arc::new(Mutex::new(client)));
+        self.client = Some(client);
 
         Ok(())
     }
@@ -424,6 +430,7 @@ impl SandBox {
     /// disconnect (rollback): whatever holds a clone of the agent client must
     /// be stopped before the connection is dealt with.
     async fn stop_watchers(&mut self) {
+        self.trace_puller.lock().await.take();
         //stop monitor
         if let Some(tx) = self.tx_monitor_exited.as_ref() {
             let _ = tx.try_send(());
@@ -646,8 +653,10 @@ impl SandBox {
 
         infof!(self.log, "agent is ready");
 
-        let mut stat = trace
-            .start(telemetry::SPAN_GUEST_INIT)
+        let stage = trace.start(telemetry::SPAN_GUEST_INIT);
+        let mut ctx = self.ctx.clone();
+        stage.inject(&mut ctx.metadata);
+        let mut stat = stage
             .run(async {
                 //add vfio device
                 if !self.app_snapshot_restore() {
@@ -658,8 +667,8 @@ impl SandBox {
                 let dns = self.get_dns()?;
                 let stat = self.new_create_stat(stat_defer::CALLEE_ACT_CREATE_SANDBOX.to_string());
                 let mut req = agent::CreateSandboxRequest {
-                    //hostname: self.id.clone(),
-                    hostname: self.id.chars().take(8).collect::<String>(),
+                    // 12-char sandbox-ID prefix so the prompt matches cubecli ls.
+                    hostname: hostname_from_sandbox_id(&self.id),
                     dns: dns.into(),
                     storages: storages.into(),
                     sandbox_pidns: false,
@@ -674,8 +683,6 @@ impl SandBox {
                 if snapshot {
                     req.cube_preserve_mem_m = self.conf.vm_res.preserve_memory as u32;
                 }
-
-                let mut ctx = self.ctx.clone();
 
                 ctx.timeout_nano = 25 * 1000 * 1000 * 1000;
                 if self.app_snapshot_create() {
@@ -845,6 +852,11 @@ impl SandBox {
     }
 
     pub async fn destroy_sandbox(&mut self) -> CResult<()> {
+        self.trace_puller.lock().await.take();
+        self.destroy_guest_and_vm().await
+    }
+
+    async fn destroy_guest_and_vm(&mut self) -> CResult<()> {
         infof!(self.log, "destroy sandbox start");
         let req = agent::DestroySandboxRequest {
             ..Default::default()
@@ -2218,6 +2230,15 @@ fn recreate_dir(path: &str, context: &str) -> CResult<()> {
     Ok(())
 }
 
+/// Build the guest hostname from the sandbox ID.
+///
+/// Uses a 12-character prefix so the prompt matches `cubecli ls` truncated
+/// CONTAINER/CUBEBOX IDs. Collisions are fine: each sandbox has its own UTS
+/// namespace.
+fn hostname_from_sandbox_id(id: &str) -> String {
+    id.chars().take(12).collect()
+}
+
 fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
@@ -2272,6 +2293,7 @@ mod tests {
     use super::agent;
     use super::agent_ttrpc;
     use super::config;
+    use super::hostname_from_sandbox_id;
     use super::normalize_dns_for_agent;
     use super::Log;
     use super::RestoreConfig;
@@ -2696,6 +2718,17 @@ mod tests {
             sandbox.guest_container_id("real-task").await.unwrap(),
             "guest-container"
         );
+    }
+
+    #[test]
+    fn test_hostname_from_sandbox_id_uses_short_prefix() {
+        let sandbox_id = "711be366a1b2c3d4e5f60718293a4b5c";
+        assert_eq!(hostname_from_sandbox_id(sandbox_id), "711be366a1b2");
+
+        let template_id = "tpl-cd1c0123456789abcdef0123";
+        assert_eq!(hostname_from_sandbox_id(template_id), "tpl-cd1c0123");
+
+        assert_eq!(hostname_from_sandbox_id("abc"), "abc");
     }
 
     #[test]
