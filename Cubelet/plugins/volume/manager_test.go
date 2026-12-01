@@ -99,7 +99,7 @@ func TestSharedFirstAttachReportFollowsSuccessfulCreate(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, req.NodeRefLastDetach, "no -1 for a mount that never reported +1")
 
-			require.NoError(t, store.Restore("default", "shared", "legacy", driver.Name(), nil))
+			require.NoError(t, store.Restore("default", "shared", "legacy", driver.Name(), nil, ""))
 			req, err = detach("legacy")
 			require.NoError(t, err)
 			require.True(t, req.NodeRefLastDetach)
