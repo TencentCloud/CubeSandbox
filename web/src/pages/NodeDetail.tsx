@@ -1044,6 +1044,7 @@ export default function NodeDetailPage() {
 
       <DispositionSection
         nodeID={data.nodeID}
+        healthy={Boolean(data.healthy)}
         label={data.labels?.['cube.ops/disposition'] ?? ''}
       />
 

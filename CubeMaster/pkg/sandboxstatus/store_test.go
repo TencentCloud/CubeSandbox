@@ -68,7 +68,6 @@ func TestUpsertIgnoresOlderSeqAndSoftDelete(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, res.Applied)
-	require.Equal(t, "deleted", res.Revoked)
 	_, err = Get(ctx, "sb-1")
 	require.ErrorIs(t, err, ErrNotFound)
 }
@@ -182,7 +181,7 @@ func TestSetPlacementIsConditionalAndTombstoneAware(t *testing.T) {
 	require.ErrorIs(t, SetPlacement(ctx, "sb-cas", "host-d", 3, "snapshot", "host-b", "OnFailure"), ErrTombstone)
 }
 
-func TestUpsertHigherEpochSelfHealsAndEqualEpochHostMismatchRevokes(t *testing.T) {
+func TestUpsertHigherEpochSelfHealsAndEqualEpochHostMismatchIgnores(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
 	_, err := Upsert(ctx, &models.SandboxStatus{
@@ -210,33 +209,5 @@ func TestUpsertHigherEpochSelfHealsAndEqualEpochHostMismatchRevokes(t *testing.T
 		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "moved", res.Revoked)
-}
-
-func TestUpsertStalePendingDoesNotRevokeNewerReport(t *testing.T) {
-	newTestDB(t)
-	ctx := context.Background()
-	old := pendingReclaim
-	pendingReclaim = func(context.Context, string, string) (*models.NodePendingReclaim, error) {
-		return &models.NodePendingReclaim{OwnerEpoch: 1, Reason: "moved"}, nil
-	}
-	t.Cleanup(func() { pendingReclaim = old })
-
-	res, err := Upsert(ctx, &models.SandboxStatus{
-		SandboxID: "sb-pending", HostID: "host-a", OwnerEpoch: 2, StatusSeq: 1,
-		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
-	})
-	require.NoError(t, err)
-	require.Empty(t, res.Revoked)
-	require.True(t, res.Applied)
-
-	pendingReclaim = func(context.Context, string, string) (*models.NodePendingReclaim, error) {
-		return &models.NodePendingReclaim{OwnerEpoch: 2, Reason: "moved"}, nil
-	}
-	res, err = Upsert(ctx, &models.SandboxStatus{
-		SandboxID: "sb-pending", HostID: "host-a", OwnerEpoch: 2, StatusSeq: 2,
-		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
-	})
-	require.NoError(t, err)
-	require.Equal(t, "moved", res.Revoked)
+	require.False(t, res.Applied)
 }

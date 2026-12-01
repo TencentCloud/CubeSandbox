@@ -64,29 +64,13 @@ type UpsertResult struct {
 	Applied bool
 	// PrevState is the restart state stored before this report.
 	PrevState string
-	// Revoked is non-empty when this node no longer owns the sandbox. The
-	// value is the reason ("moved" / "deleted"); the node must reclaim its
-	// local copy. Nothing was written in that case.
-	Revoked string
 }
 
-// Upsert writes one report. See UpsertWithPending for the batch-friendly form.
+// Upsert writes rec when this node still owns the sandbox and the report is
+// newer than the stored row. Ownership outranks status_seq: a stale owner can
+// never overwrite the new owner's row. A late report for a tombstone or for a
+// lower generation is silently ignored.
 func Upsert(ctx context.Context, rec *models.SandboxStatus) (UpsertResult, error) {
-	if rec == nil {
-		return UpsertResult{}, errors.New("sandboxstatus.Upsert: nil record")
-	}
-	pending, err := pendingReclaim(ctx, strings.TrimSpace(rec.HostID), strings.TrimSpace(rec.SandboxID))
-	if err != nil {
-		return UpsertResult{}, err
-	}
-	return UpsertWithPending(ctx, rec, pending)
-}
-
-// UpsertWithPending writes rec when this node still owns the sandbox and the
-// report is newer than the stored row. Ownership outranks status_seq: a stale
-// owner can never overwrite the new owner's row. Callers that already fetched
-// reclaim intents pass them in, so a batch does not query per item.
-func UpsertWithPending(ctx context.Context, rec *models.SandboxStatus, pending *models.NodePendingReclaim) (UpsertResult, error) {
 	client := getDB()
 	if client == nil {
 		return UpsertResult{}, ErrNotReady
@@ -99,14 +83,6 @@ func UpsertWithPending(ctx context.Context, rec *models.SandboxStatus, pending *
 		rec.ReportedAt = time.Now()
 	}
 	rec.RestartPolicy = DisplayPolicy(rec.RestartPolicy)
-
-	// A node that was told to reclaim a sandbox must not keep reporting it
-	// back to life, even before it finishes the local destroy. A report from a
-	// newer generation supersedes an older intent: the pending row describes
-	// the copy this node still holds, not the new owner.
-	if pending != nil && pending.OwnerEpoch >= rec.OwnerEpoch {
-		return UpsertResult{Revoked: pendingReasonOrDefault(pending.Reason)}, nil
-	}
 
 	var existing models.SandboxStatus
 	err := client.WithContext(ctx).Unscoped().
@@ -128,17 +104,17 @@ func UpsertWithPending(ctx context.Context, rec *models.SandboxStatus, pending *
 		return UpsertResult{}, err
 	}
 	if existing.DeletedAt.Valid {
-		return UpsertResult{PrevState: existing.RestartState, Revoked: "deleted"}, nil
+		return UpsertResult{PrevState: existing.RestartState}, nil
 	}
 	if rec.OwnerEpoch < existing.OwnerEpoch {
-		return UpsertResult{PrevState: existing.RestartState, Revoked: "moved"}, nil
+		return UpsertResult{PrevState: existing.RestartState}, nil
 	}
 	// Two live owners of the same non-zero generation: the stored host is the
 	// owner. seq cannot promote a different host into ownership.
 	if rec.OwnerEpoch == existing.OwnerEpoch && existing.OwnerEpoch > 0 &&
 		strings.TrimSpace(existing.HostID) != "" && strings.TrimSpace(rec.HostID) != "" &&
 		strings.TrimSpace(existing.HostID) != strings.TrimSpace(rec.HostID) {
-		return UpsertResult{PrevState: existing.RestartState, Revoked: "moved"}, nil
+		return UpsertResult{PrevState: existing.RestartState}, nil
 	}
 	if rec.OwnerEpoch == existing.OwnerEpoch && existing.StatusSeq >= rec.StatusSeq {
 		return UpsertResult{PrevState: existing.RestartState}, nil
@@ -259,27 +235,6 @@ func OwnerEpoch(ctx context.Context, sandboxID string) int64 {
 	return rec.OwnerEpoch
 }
 
-func pendingReasonOrDefault(reason string) string {
-	if strings.TrimSpace(reason) == "" {
-		return "moved"
-	}
-	return reason
-}
-
-// pendingReclaim is a seam so the status package does not take a hard
-// dependency on the reclaim store at test time.
-var pendingReclaim = func(ctx context.Context, nodeID, sandboxID string) (*models.NodePendingReclaim, error) {
-	return nil, nil
-}
-
-// SetPendingReclaimLookup wires the pending-reclaim lookup. It is called from
-// the reclaim store's Init so a package-level import cycle stays impossible.
-func SetPendingReclaimLookup(fn func(ctx context.Context, nodeID, sandboxID string) (*models.NodePendingReclaim, error)) {
-	if fn != nil {
-		pendingReclaim = fn
-	}
-}
-
 func exitCodeColumn(code *int32) any {
 	if code == nil {
 		return gorm.Expr("NULL")
@@ -328,6 +283,36 @@ func Get(ctx context.Context, sandboxID string) (*models.SandboxStatus, error) {
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// BatchGetUnscoped returns rows for the given ids including soft-deleted
+// tombstones. The ownership verdict uses DeletedAt to tell a deleted sandbox
+// apart from one that never reported.
+func BatchGetUnscoped(ctx context.Context, sandboxIDs []string) (map[string]*models.SandboxStatus, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrNotReady
+	}
+	ids := make([]string, 0, len(sandboxIDs))
+	for _, id := range sandboxIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	out := map[string]*models.SandboxStatus{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []models.SandboxStatus
+	if err := client.WithContext(ctx).Unscoped().
+		Where("sandbox_id IN ?", ids).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		out[rows[i].SandboxID] = &rows[i]
+	}
+	return out, nil
 }
 
 // BatchGet returns live rows for the given ids. Missing ids are omitted.

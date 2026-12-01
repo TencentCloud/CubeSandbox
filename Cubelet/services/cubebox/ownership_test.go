@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/statusclient"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 )
 
 // TestOwnershipGateApply locks the verdict → action mapping: a revoked dead
@@ -21,9 +20,9 @@ func TestOwnershipGateApply(t *testing.T) {
 	var restarted, reclaimed []string
 	g := &ownershipGate{
 		restart: func(c ownershipCandidate) { restarted = append(restarted, c.sandboxID) },
-		reclaim: func(_ context.Context, sandboxID string, _ int64, _ string) ([]workflow.VolumeRefEvent, error) {
+		reclaim: func(_ context.Context, sandboxID string, _ int64, _ string) error {
 			reclaimed = append(reclaimed, sandboxID)
-			return nil, nil
+			return nil
 		},
 	}
 	cands := []ownershipCandidate{

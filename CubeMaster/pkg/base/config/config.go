@@ -60,50 +60,6 @@ type Config struct {
 	//       type: rpc
 	//       socket_path: /run/cube-volume-cos-rpc.sock
 	VolumePlugins []volumeplugin.Config `yaml:"volume_plugins"`
-
-	// Evacuation tunes the cross-node rebuild path. All fields have safe
-	// defaults; an absent section is the normal case.
-	Evacuation *EvacuationConf `yaml:"evacuation"`
-}
-
-// EvacuationConf tunes cross-node rebuilds.
-type EvacuationConf struct {
-	// Concurrency caps parallel sandbox rebuilds in one run.
-	Concurrency int `yaml:"concurrency"`
-	// PerNode caps parallel rebuilds onto one target node.
-	PerNode int `yaml:"per_node"`
-	// Retry caps distinct target nodes tried per sandbox.
-	Retry int `yaml:"retry"`
-}
-
-// DefaultEvacuationConf returns the documented defaults.
-func DefaultEvacuationConf() EvacuationConf {
-	return EvacuationConf{
-		Concurrency: 16,
-		PerNode:     4,
-		Retry:       3,
-	}
-}
-
-// GetEvacuation returns the configured evacuation settings with defaults
-// applied for every unset field.
-func GetEvacuation() EvacuationConf {
-	out := DefaultEvacuationConf()
-	cfg := GetConfig()
-	if cfg == nil || cfg.Evacuation == nil {
-		return out
-	}
-	e := cfg.Evacuation
-	if e.Concurrency > 0 {
-		out.Concurrency = e.Concurrency
-	}
-	if e.PerNode > 0 {
-		out.PerNode = e.PerNode
-	}
-	if e.Retry > 0 {
-		out.Retry = e.Retry
-	}
-	return out
 }
 
 type CommonConf struct {

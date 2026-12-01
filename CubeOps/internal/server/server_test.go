@@ -282,14 +282,11 @@ func TestCubeopsRecovery_NoDoubleWriteWhenHandlerAlreadyWrote(t *testing.T) {
 	}
 }
 
-// TestStartDisposition_DisabledStillWiresAPI: node_down_watcher.enabled=false
-// disables automatic detection only. The operator API routes and the
-// node-delete purge hook must remain wired.
-func TestStartDisposition_DisabledStillWiresAPI(t *testing.T) {
+// TestStartDisposition_WiresOperatorAPI: the disposition API is the only
+// surface of the node failure workflow; there is no background watcher.
+func TestStartDisposition_WiresOperatorAPI(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	disabled := false
 	cfg := &config.Config{}
-	cfg.NodeDownWatcher.Enabled = &disabled
 
 	nodeSvc, err := nodemanagement.New(context.Background(), nil, nodemanagement.DefaultDeclaredVersionInfo())
 	if err != nil {
@@ -299,13 +296,7 @@ func TestStartDisposition_DisabledStillWiresAPI(t *testing.T) {
 	s.startDisposition()
 
 	if s.dispHandler == nil {
-		t.Fatal("disposition handler was not wired while the watcher is disabled")
-	}
-	if s.dispCancel != nil {
-		t.Fatal("watcher goroutine was started while the watcher is disabled")
-	}
-	if !nodeSvc.NodeDeleteHookConfigured() {
-		t.Fatal("node-delete purge hook was not wired while the watcher is disabled")
+		t.Fatal("disposition handler was not wired")
 	}
 
 	routes := make(map[string]bool)
@@ -313,10 +304,12 @@ func TestStartDisposition_DisabledStillWiresAPI(t *testing.T) {
 		routes[route.Method+" "+route.Path] = true
 	}
 	for _, want := range []string{
-		"GET /internal/v1/nodes/:nodeID/disposition",
+		"GET /internal/v1/nodes/:nodeID/recovery-check",
 		"POST /internal/v1/nodes/:nodeID/recovery",
 		"POST /internal/v1/nodes/:nodeID/down",
-		"POST /internal/v1/nodes/:nodeID/purge",
+		"GET /internal/v1/nodes/:nodeID/evacuation-plan",
+		"POST /internal/v1/nodes/:nodeID/evacuations",
+		"POST /internal/v1/nodes/:nodeID/sandboxes/destroy",
 		"POST /api/v1/nodes/:nodeID/recovery",
 	} {
 		if !routes[want] {

@@ -656,16 +656,3 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	}
 	return out
 }
-
-// VolumeIDsJSON is VolumeIDs encoded as the pending-reclaim column.
-func VolumeIDsJSON(spec *sandboxtypes.CreateCubeSandboxReq) string {
-	ids := VolumeIDs(spec)
-	if len(ids) == 0 {
-		return ""
-	}
-	data, err := json.Marshal(ids)
-	if err != nil {
-		return ""
-	}
-	return string(data)
-}

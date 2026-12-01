@@ -40,18 +40,6 @@ type NodeService struct {
 
 	sandboxCheckerFn SandboxInventoryChecker
 	opsAgentPusher   OpsAgentPusher
-	nodeDeleteHook   func(ctx context.Context, nodeID string) error
-}
-
-// SetNodeDeleteHook runs before a node's control-plane metadata is removed.
-// CubeOps wires it to purge a lost node's reclaim rows through CubeMaster.
-func (svc *NodeService) SetNodeDeleteHook(hook func(ctx context.Context, nodeID string) error) {
-	svc.nodeDeleteHook = hook
-}
-
-// NodeDeleteHookConfigured reports whether a pre-delete hook is wired.
-func (svc *NodeService) NodeDeleteHookConfigured() bool {
-	return svc.nodeDeleteHook != nil
 }
 
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {

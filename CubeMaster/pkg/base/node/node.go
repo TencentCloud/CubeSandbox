@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -169,6 +170,15 @@ func (n *Node) SchedulingDisabled() bool {
 
 // SchedulingAllowed reports whether this node may receive new sandboxes based
 // solely on cordon state (health / metrics are orthogonal).
+// IsMarkedDown reports whether the node carries the down disposition label.
+// An absent label is a healthy node.
+func (n *Node) IsMarkedDown() bool {
+	if n == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(n.NodeLabels[constants.NodeDispositionLabel]), constants.NodeDispositionDown)
+}
+
 func (n *Node) SchedulingAllowed() bool {
 	return n != nil && !n.schedulingDisabled.Load()
 }

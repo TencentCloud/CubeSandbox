@@ -29,7 +29,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/instancecache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodedisposition"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
@@ -271,11 +270,11 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 	if t.NodeID != "" {
 		if n, ok := localcache.GetNode(t.NodeID); ok && n != nil {
 			nodeID = n.ID()
-			nodeLost = nodedisposition.IsLost(n)
+			nodeLost = n.IsMarkedDown()
 		}
 	} else if n, ok := localcache.GetNodesByIp(strings.Split(t.CallEp, ":")[0]); ok && n != nil {
 		nodeID = n.ID()
-		nodeLost = nodedisposition.IsLost(n)
+		nodeLost = n.IsMarkedDown()
 	}
 	killReason := webhook.KillReasonFromContext(ctx)
 	if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
@@ -293,14 +292,9 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			_, nodeOK = localcache.GetNodesByIp(hostIP)
 		}
 		if nodeLost {
-			// The node cannot be reached. Record the residual it still holds and
-			// finish the control-plane half now; the retry worker reclaims the
-			// node side once it is reachable again.
-			if err := recordNodeLostDestroy(ctx, req, nodeID); err != nil {
-				log.G(ctx).Errorf("record node-lost destroy sandbox=%s node=%s: %v", req.GetSandboxID(), nodeID, err)
-				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
-			}
-			logNodeLostDestroy(ctx, req.GetSandboxID(), nodeID)
+			// The node cannot be reached. Release its volume references now and
+			// finish the control-plane half; the node is never contacted.
+			releaseNodeLostResources(ctx, req.GetSandboxID(), nodeID)
 		} else {
 			handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
 			if err != nil {

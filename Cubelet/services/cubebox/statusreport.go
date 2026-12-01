@@ -6,7 +6,6 @@ package cubebox
 
 import (
 	"context"
-	"errors"
 	"math/rand"
 	"sync"
 	"time"
@@ -31,14 +30,10 @@ type statusReporter struct {
 	client *statusclient.Client
 	store  cubes.CubeboxAPI
 	hostID string
-	// revoke reclaims a sandbox Master says this node no longer owns. It
-	// returns an ack to retry when the reclaim succeeded but the ack failed.
-	revoke func(context.Context, statusclient.RevokedItem) *statusclient.ReclaimedItem
 
-	mu         sync.Mutex
-	pending    map[string]statusclient.Item
-	acked      map[string]ackMark
-	ackPending []statusclient.ReclaimedItem
+	mu      sync.Mutex
+	pending map[string]statusclient.Item
+	acked   map[string]ackMark
 }
 
 type ackMark struct {
@@ -55,7 +50,6 @@ func (m *restartMgr) startStatusReporter() {
 		client:  statusclient.NewFromConfig(),
 		store:   m.store,
 		hostID:  host,
-		revoke:  m.revokeFromStatus,
 		pending: map[string]statusclient.Item{},
 		acked:   map[string]ackMark{},
 	}
@@ -115,9 +109,6 @@ func (r *statusReporter) reconcile() {
 	if r == nil || r.store == nil {
 		return
 	}
-	// The periodic pass is also the partition-recovery path: resend every live
-	// row even when its seq did not change, so Master can revoke a copy whose
-	// control-plane record was deleted while the node was unreachable.
 	for _, cb := range r.store.List() {
 		if cb == nil {
 			continue
@@ -126,17 +117,8 @@ func (r *statusReporter) reconcile() {
 		if !ok {
 			continue
 		}
-		r.enqueueForce(item)
+		r.enqueue(item)
 	}
-}
-
-func (r *statusReporter) enqueueForce(item statusclient.Item) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if prev, ok := r.pending[item.SandboxID]; ok && prev.StatusSeq > item.StatusSeq {
-		return
-	}
-	r.pending[item.SandboxID] = item
 }
 
 func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool) {
@@ -163,7 +145,7 @@ func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool)
 		item.RestartPolicy = cb.Labels[restartpolicy.Label]
 	}
 	cb.Unlock()
-	if item.SandboxID == "" {
+	if item.SandboxID == "" || (item.RestartState == "" && item.RestartCount == 0 && item.StatusSeq == 0) {
 		return statusclient.Item{}, false
 	}
 	if item.RestartPolicy == "" {
@@ -195,60 +177,18 @@ func (r *statusReporter) enqueue(item statusclient.Item) {
 }
 
 func (r *statusReporter) flush() error {
-	r.flushPendingAcks()
 	items := r.take(config.StatusReportBatchSize())
 	if len(items) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	resp, err := r.client.Report(ctx, r.hostID, items)
-	if err != nil {
+	if err := r.client.Report(ctx, r.hostID, items); err != nil {
 		r.restore(items)
 		return err
 	}
-	revoked := map[string]bool{}
-	if resp != nil {
-		for _, rv := range resp.Revoked {
-			revoked[rv.SandboxID] = true
-		}
-	}
-	acked := make([]statusclient.Item, 0, len(items))
-	for _, item := range items {
-		if !revoked[item.SandboxID] {
-			acked = append(acked, item)
-		}
-	}
-	r.ack(acked)
-	if resp != nil && r.revoke != nil {
-		for _, rv := range resp.Revoked {
-			if pending := r.revoke(ctx, rv); pending != nil {
-				r.mu.Lock()
-				r.ackPending = append(r.ackPending, *pending)
-				r.mu.Unlock()
-			}
-		}
-	}
+	r.ack(items)
 	return nil
-}
-
-func (r *statusReporter) flushPendingAcks() {
-	r.mu.Lock()
-	pending := append([]statusclient.ReclaimedItem(nil), r.ackPending...)
-	r.ackPending = nil
-	r.mu.Unlock()
-	if len(pending) == 0 || r.client == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := r.client.AckOwnership(ctx, r.hostID, pending); err != nil &&
-		!errors.Is(err, statusclient.ErrOwnershipUnsupported) {
-		log.G(context.Background()).Warnf("sandbox status: retry ownership ack: %v", err)
-		r.mu.Lock()
-		r.ackPending = append(r.ackPending, pending...)
-		r.mu.Unlock()
-	}
 }
 
 func (r *statusReporter) take(n int) []statusclient.Item {

@@ -81,10 +81,6 @@ const (
 	// CubeAnnotationOwnerEpoch is the ownership generation Master assigns to a
 	// sandbox.
 	CubeAnnotationOwnerEpoch = "cube.master.owner.epoch"
-	// CubeAnnotationRootfsGeneration selects the on-disk rootfs generation for
-	// a cross-node rootfs-only rebuild. It is unique per attempt so a failed
-	// candidate cannot collide with the next one.
-	CubeAnnotationRootfsGeneration = "cube.master.rootfs.generation"
 	// CubeAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
 	// to cold-boot from the rootfs artifact alone.
 	CubeAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
@@ -270,10 +266,6 @@ const (
 	SnapshotRuntimeActiveTableName = "t_cube_snapshot_runtime_active"
 	SandboxSpecTableName           = "t_cube_sandbox_spec"
 	SandboxStatusTableName         = "t_cube_sandbox_status"
-	// NodePendingReclaimTableName records sandboxes a node still holds but no
-	// longer owns. Control-plane destroy never touches a lost node, so the
-	// row is the durable to-do list for the node's return (or node delete).
-	NodePendingReclaimTableName = "t_cube_node_pending_reclaim"
 	// SnapshotTableName holds user Commit snapshots (independent of template
 	// definitions). Pause bindings live in PauseSnapshotTableName.
 	SnapshotTableName      = "t_cube_snapshot"
@@ -356,6 +348,13 @@ const (
 	// cross-node memory restore skip the host kernel release comparison.
 	// CubeOps owns writing it.
 	LabelMachineType = "cube.cubesandbox.io/machine-type"
+
+	// NodeDispositionLabel marks a node as down so control-plane destroy and
+	// evacuation stop calling it. CubeOps owns writing it.
+	NodeDispositionLabel = "cube.ops/disposition"
+	// NodeDispositionDown is the only disposition value; an absent label means
+	// the node is healthy.
+	NodeDispositionDown = "down"
 )
 
 const (

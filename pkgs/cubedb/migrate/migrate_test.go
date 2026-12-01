@@ -404,21 +404,6 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{"owner_epoch", "restore_source", "evacuated_from"},
 		},
 		{
-			table: "t_cube_node_pending_reclaim",
-			columns: []string{
-				"node_id", "sandbox_id", "owner_epoch", "reason", "kind",
-				"volume_ids", "rootfs_name", "backend", "created_at",
-			},
-			indexes: []string{"uk_pending_reclaim_node_sandbox", "idx_pending_reclaim_node"},
-		},
-		{
-			table: "t_cube_node_disposition",
-			columns: []string{
-				"node_id", "state", "since", "incident_id",
-				"isolated_by_watcher", "last_alert_at", "version", "updated_at",
-			},
-		},
-		{
 			table:   "t_cube_instance_info",
 			indexes: []string{"idx_instance_info_deleted_at"},
 		},

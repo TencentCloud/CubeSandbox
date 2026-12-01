@@ -28,8 +28,7 @@ func TestNodeLostReadsDispositionLabel(t *testing.T) {
 		{"down", true},
 		{"Down", true},
 		{" DOWN ", true},
-		{"cubelet_down", false},
-		{"reconciling", false},
+		{"maintenance", false},
 	}
 	for _, tc := range cases {
 		n := &node.Node{NodeLabels: map[string]string{}}
@@ -57,13 +56,14 @@ func TestEvacuationEligibility(t *testing.T) {
 // new create. A template fallback switches to rootfs-only cold boot.
 func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 	original := &types.CreateCubeSandboxReq{
-		Request:       &types.Request{RequestID: "orig"},
-		InstanceType:  "cubebox",
-		RestartPolicy: "OnFailure",
-		SnapshotDir:   "/snap/dir",
-		SnapshotMode:  "full",
-		InsId:         "node-a",
-		InsIp:         "10.0.0.1",
+		Request:           &types.Request{RequestID: "orig"},
+		InstanceType:      "cubebox",
+		RestartPolicy:     "OnFailure",
+		SnapshotDir:       "/snap/dir",
+		SnapshotMode:      "full",
+		InsId:             "node-a",
+		InsIp:             "10.0.0.1",
+		DistributionScope: []string{"node-a"},
 		Annotations: map[string]string{
 			constants.CubeAnnotationAppSnapshotTemplateID:     "tpl-keep",
 			constants.CubeAnnotationRuntimeSnapshotID:         "snap-1",
@@ -78,7 +78,7 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 		Labels: map[string]string{"app": "keep"},
 	}
 
-	req, err := buildEvacuationRequest(original, "sb", 5, 0, nil)
+	req, err := buildEvacuationRequest(original, "sb", 5, nil)
 	require.NoError(t, err)
 	require.Equal(t, "5", req.Annotations[constants.CubeAnnotationOwnerEpoch])
 	require.NotNil(t, req.Request)
@@ -87,6 +87,7 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 	require.Empty(t, req.SnapshotMode)
 	require.Empty(t, req.InsId)
 	require.Empty(t, req.InsIp)
+	require.Empty(t, req.DistributionScope, "the original placement scope must not constrain the scheduler")
 	require.Equal(t, "OnFailure", req.RestartPolicy)
 	require.Equal(t, "keep", req.Labels["app"])
 
@@ -181,4 +182,24 @@ func TestClassifyForDispositionUnifiesInventoryAndEvacuation(t *testing.T) {
 	require.Equal(t, "evacuable_snapshot", cls.Group)
 	require.True(t, cls.Evacuable)
 	require.Equal(t, snap.SnapshotID, cls.SnapshotID)
+}
+
+// TestApplyOutcomeKeepsSkipped locks the already_moved pass-through: a target
+// that skipped the sandbox must not surface as a success.
+func TestApplyOutcomeKeepsSkipped(t *testing.T) {
+	item := EvacuateItem{SandboxID: "sb", Group: "evacuable_template"}
+	applyOutcome(&item, &EvacuateItem{
+		SandboxID: "sb", State: EvacuateSkipped, Reason: "already_moved",
+	})
+	require.Equal(t, EvacuateSkipped, item.State)
+	require.Equal(t, "already_moved", item.Reason)
+	require.Empty(t, item.TargetNodeID)
+
+	applyOutcome(&item, &EvacuateItem{
+		SandboxID: "sb", State: EvacuateSucceeded,
+		TargetNodeID: "node-b", TargetNodeIP: "10.0.0.2", OwnerEpoch: 3,
+	})
+	require.Equal(t, EvacuateSucceeded, item.State)
+	require.Equal(t, "node-b", item.TargetNodeID)
+	require.Equal(t, int64(3), item.OwnerEpoch)
 }

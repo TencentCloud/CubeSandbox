@@ -22,15 +22,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
-func withSnapshotSource(t *testing.T, snaps []snapshotsource.Snapshot, err error) {
-	t.Helper()
-	previous := listEvacuationSnapshotsFn
-	listEvacuationSnapshotsFn = func(context.Context, string) ([]snapshotsource.Snapshot, error) {
-		return snaps, err
-	}
-	t.Cleanup(func() { listEvacuationSnapshotsFn = previous })
-}
-
 func candidate(mode snapshotmode.Mode, capture snapshotmode.Capture, backend string) snapshotsource.Snapshot {
 	return snapshotsource.Snapshot{
 		SnapshotID:     "snap-" + string(mode) + "-" + string(capture),
@@ -89,24 +80,13 @@ func TestSnapshotUnusableReason(t *testing.T) {
 	}
 }
 
-func TestEvacuationSnapshotCandidatesSplitsUsableFromRejected(t *testing.T) {
+func TestFilterSnapshotCandidatesKeepsUsable(t *testing.T) {
 	usable := candidate(snapshotmode.FsOnly, "", "jfs")
 	unusable := candidate(snapshotmode.Full, snapshotmode.CaptureLive, "jfs")
-	withSnapshotSource(t, []snapshotsource.Snapshot{unusable, usable}, nil)
 
-	snaps, skips := evacuationSnapshotCandidates(context.Background(), "sb", "jfs")
+	snaps := filterSnapshotCandidates([]snapshotsource.Snapshot{unusable, usable}, "jfs")
 	require.Len(t, snaps, 1)
 	require.Equal(t, usable.SnapshotID, snaps[0].SnapshotID)
-	require.Equal(t, []SnapshotSkip{{SnapshotID: unusable.SnapshotID, Reason: "rootfs_capture_live"}}, skips)
-}
-
-// The catalog is not a prerequisite: when it cannot be read the sandbox still
-// evacuates from its template.
-func TestEvacuationSnapshotCandidatesToleratesUnreadableStore(t *testing.T) {
-	withSnapshotSource(t, nil, errors.New("boom"))
-	snaps, skips := evacuationSnapshotCandidates(context.Background(), "sb", "jfs")
-	require.Empty(t, snaps)
-	require.Empty(t, skips)
 }
 
 func TestApplyEvacuationSnapshot(t *testing.T) {
@@ -148,16 +128,6 @@ func TestApplyEvacuationSnapshot(t *testing.T) {
 	})
 }
 
-// A defect in the artifact must move the plan to the next snapshot; a target
-// that rejected the request must move it to the next node.
-func TestSnapshotDefect(t *testing.T) {
-	require.True(t, snapshotDefect(errors.New("create rejected: "+snapshotmode.ErrSnapshotRootfsCaptureUnsafe)))
-	require.True(t, snapshotDefect(errors.New("snapshot: "+snapshotmode.ErrSnapshotRootfsUnusable+": e2fsck")))
-	require.True(t, snapshotDefect(errors.New(snapshotmode.ErrSnapshotMemoryMissing+": snap-1")))
-	require.False(t, snapshotDefect(errors.New("create rejected: code=3 msg=invalid param")))
-	require.False(t, snapshotDefect(nil))
-}
-
 // A snapshot source must not leak the previous attempt's bindings either.
 func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 	original := &types.CreateCubeSandboxReq{
@@ -174,7 +144,7 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 		},
 	}
 	snap := candidate(snapshotmode.Full, snapshotmode.CaptureVMPaused, "jfs")
-	req, err := buildEvacuationRequest(original, "sb", 1, 0, &snap)
+	req, err := buildEvacuationRequest(original, "sb", 1, &snap)
 	require.NoError(t, err)
 	require.Equal(t, snap.SnapshotID, req.Annotations[constants.CubeAnnotationRuntimeSnapshotID])
 	require.Equal(t, snap.SnapshotID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
@@ -206,7 +176,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Equal(t, "evacuable_template", cls.Group)
 		require.False(t, cls.LaunchedFromSnapshot)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, nil)
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, nil)
 		require.NoError(t, err)
 		require.Equal(t, "tpl-base", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -231,7 +201,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Len(t, cls.Snapshots, 1)
 		require.Equal(t, "snap-origin-full", cls.SnapshotID)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, &cls.Snapshots[0])
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-full", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -253,7 +223,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.True(t, cls.LaunchedFromSnapshot)
 		require.Equal(t, "snap-origin-fsonly", cls.SnapshotID)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, &cls.Snapshots[0])
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-fsonly", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "fs-only", req.SnapshotMode)
@@ -263,7 +233,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 
 	t.Run("plain image sandbox does not set rootfs_only", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, nil)
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, nil)
 		require.NoError(t, err)
 		require.NotContains(t, req.Annotations, constants.CubeAnnotationRestoreRootfsOnly)
 	})

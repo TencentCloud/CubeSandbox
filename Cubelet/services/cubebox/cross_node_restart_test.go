@@ -35,14 +35,16 @@ func TestOwnerEpochFromAnnotations(t *testing.T) {
 	require.Zero(t, ownerEpochFromAnnotations(nil))
 }
 
-func TestStatusItemReportsEpochOnlySandbox(t *testing.T) {
+func TestStatusItemReportsOwnerEpoch(t *testing.T) {
 	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{
-		ID:         "sb-epoch",
-		SandboxID:  "sb-epoch",
-		OwnerEpoch: 5,
+		ID:           "sb-epoch",
+		SandboxID:    "sb-epoch",
+		OwnerEpoch:   5,
+		RestartState: "Running",
+		StatusSeq:    1,
 	}}
 	item, ok := statusItem(cb, "10.0.0.1")
-	require.True(t, ok, "an epoch-only row must still reach CubeMaster for the ownership echo")
+	require.True(t, ok)
 	require.Equal(t, int64(5), item.OwnerEpoch)
 	require.Equal(t, "10.0.0.1", item.HostID)
 

@@ -164,7 +164,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1"}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "reconciling", "watcher"); err != nil {
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "down", "operator"); err != nil {
 		t.Fatalf("control-plane write: %v", err)
 	}
 
@@ -186,7 +186,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get node: %v", err)
 	}
-	if got := snap.Labels[model.LabelDisposition]; got != "reconciling" {
+	if got := snap.Labels[model.LabelDisposition]; got != "down" {
 		t.Fatalf("replace dropped disposition, got %q", got)
 	}
 
@@ -201,7 +201,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get node: %v", err)
 	}
-	if got := snap.Labels[model.LabelDisposition]; got != "reconciling" {
+	if got := snap.Labels[model.LabelDisposition]; got != "down" {
 		t.Fatalf("cubelet overwrote disposition, got %q", got)
 	}
 	if got := service.CountUserLabels(snap.Labels); got != 1 {

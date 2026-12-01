@@ -33,15 +33,4 @@ func TestRootfsGenerationFromAnnotations(t *testing.T) {
 		require.Equalf(t, tc.want, rootfsGenerationFromAnnotations(ann), "raw=%q", tc.raw)
 	}
 	require.Zero(t, rootfsGenerationFromAnnotations(nil))
-
-	// The per-attempt generation wins over the ownership epoch; an invalid
-	// per-attempt value falls back to the epoch for older Masters.
-	require.Equal(t, uint32(77), rootfsGenerationFromAnnotations(map[string]string{
-		constants.MasterAnnotationOwnerEpoch:     "3",
-		constants.MasterAnnotationRootfsGeneration: "77",
-	}))
-	require.Equal(t, uint32(3), rootfsGenerationFromAnnotations(map[string]string{
-		constants.MasterAnnotationOwnerEpoch:     "3",
-		constants.MasterAnnotationRootfsGeneration: "nope",
-	}))
 }

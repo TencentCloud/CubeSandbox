@@ -5,19 +5,14 @@
 package cube
 
 import (
-	"context"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/lifecycle"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/ownerreclaim"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 )
 
@@ -34,12 +29,6 @@ func RegisterInternalSandboxStatusRoutes(g *gin.RouterGroup) {
 type sandboxStatusReport struct {
 	HostID string              `json:"host_id"`
 	Items  []sandboxStatusItem `json:"items"`
-}
-
-type sandboxStatusRevoked struct {
-	SandboxID  string `json:"sandbox_id"`
-	OwnerEpoch int64  `json:"owner_epoch"`
-	Reason     string `json:"reason"`
 }
 
 type sandboxStatusItem struct {
@@ -74,35 +63,9 @@ func handleSandboxStatusBatch(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	hostFor := func(item sandboxStatusItem) string {
-		if h := strings.TrimSpace(item.HostID); h != "" {
-			return h
-		}
-		return strings.TrimSpace(body.HostID)
-	}
-	// One pending lookup per host instead of one per item.
-	pendingByHost := map[string]map[string]*models.NodePendingReclaim{}
-	idsByHost := map[string][]string{}
-	for i := range body.Items {
-		id := strings.TrimSpace(body.Items[i].SandboxID)
-		host := hostFor(body.Items[i])
-		if id == "" || host == "" {
-			continue
-		}
-		idsByHost[host] = append(idsByHost[host], id)
-	}
-	for host, ids := range idsByHost {
-		rows, err := ownerreclaim.ListByNodeAndSandboxes(ctx, host, ids)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "load reclaim intents"})
-			return
-		}
-		pendingByHost[host] = rows
-	}
 	accepted := 0
 	rejected := 0
 	failed := 0
-	revoked := make([]sandboxStatusRevoked, 0)
 	for i := range body.Items {
 		item := body.Items[i]
 		item.SandboxID = strings.TrimSpace(item.SandboxID)
@@ -130,28 +93,10 @@ func handleSandboxStatusBatch(c *gin.Context) {
 			OwnerEpoch:              item.OwnerEpoch,
 			ReportedAt:              time.Now(),
 		}
-		res, err := sandboxstatus.UpsertWithPending(ctx, rec, pendingByHost[item.HostID][item.SandboxID])
+		res, err := sandboxstatus.Upsert(ctx, rec)
 		if err != nil {
 			failed++
 			log.G(ctx).Warnf("sandbox status upsert %s: %v", item.SandboxID, err)
-			continue
-		}
-		if res.Revoked != "" {
-			// This node lost ownership (older epoch, deleted, or pending
-			// reclaim). Reject without overwriting the new owner's row and tell
-			// the node to reclaim; the pending row must exist before the node
-			// acks, so its volume events are exactly-once.
-			if err := ensureReclaimForRevoke(ctx, item, res.Revoked); err != nil {
-				log.G(ctx).Warnf("sandbox status revoke %s: %v", item.SandboxID, err)
-				failed++
-				continue
-			}
-			rejected++
-			revoked = append(revoked, sandboxStatusRevoked{
-				SandboxID:  item.SandboxID,
-				OwnerEpoch: item.OwnerEpoch,
-				Reason:     res.Revoked,
-			})
 			continue
 		}
 		accepted++
@@ -172,36 +117,7 @@ func handleSandboxStatusBatch(c *gin.Context) {
 		"accepted": accepted,
 		"rejected": rejected,
 		"failed":   failed,
-		"revoked":  revoked,
 	})
-}
-
-// ensureReclaimForRevoke makes the reclaim intent durable before the node is
-// told to reclaim. The ack then has a row to claim, so its volume events are
-// applied exactly once even if the status response is retried.
-func ensureReclaimForRevoke(ctx context.Context, item sandboxStatusItem, reason string) error {
-	nodeID := strings.TrimSpace(item.HostID)
-	if nodeID == "" {
-		// Malformed/legacy report: tell the node to reclaim, but there is no
-		// node-scoped claim to write. The ack will find no row and skip events.
-		return nil
-	}
-	row := &models.NodePendingReclaim{
-		NodeID:     nodeID,
-		SandboxID:  item.SandboxID,
-		OwnerEpoch: item.OwnerEpoch,
-		Reason:     reason,
-		Kind:       "sandbox",
-		CreatedAt:  time.Now(),
-	}
-	if req, err := sandboxspec.Get(ctx, item.SandboxID); err == nil {
-		row.Backend = strings.TrimSpace(req.Backend)
-		row.VolumeIDs = sandboxspec.VolumeIDsJSON(req)
-	}
-	if row.Backend == "" || constants.IsJFSBackend(row.Backend) {
-		row.RootfsName = fmt.Sprintf("sb-%s-rootfs-gen%d", item.SandboxID, item.OwnerEpoch)
-	}
-	return ownerreclaim.Record(ctx, row)
 }
 
 func lifecycleStateForRestart(state string) (string, bool) {

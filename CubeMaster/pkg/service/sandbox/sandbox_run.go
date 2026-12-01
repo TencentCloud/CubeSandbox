@@ -500,7 +500,6 @@ func (c *createSandboxContext) callCubelet() bool {
 
 func (c *createSandboxContext) dealSuccResult() {
 	if c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_Success {
-		c.masterRsp.CreateCommitted = true
 		c.masterRsp.SandboxID = c.cubeletRsp.GetSandboxID()
 		c.masterRsp.SandboxIP = c.cubeletRsp.GetSandboxIP()
 		c.masterRsp.HostIP = c.selectHost.HostIP()
@@ -608,12 +607,6 @@ func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string)
 
 func (c *createSandboxContext) failover() {
 	if c.masterRsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
-		return
-	}
-	// A move create that already produced a sandbox is the new owner's
-	// instance; the async cleanup must not delete it (or its rootfs) while
-	// the evacuator finishes recording the move.
-	if isMoveCreate(c.ctx) && c.masterRsp.CreateCommitted {
 		return
 	}
 	t := c.failoverTask

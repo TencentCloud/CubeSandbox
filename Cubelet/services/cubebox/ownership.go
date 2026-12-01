@@ -71,8 +71,7 @@ type ownershipGate struct {
 	client  *statusclient.Client
 	hostID  string
 	restart func(cand ownershipCandidate)
-	reclaim func(ctx context.Context, sandboxID string, epoch int64, reason string) (
-		[]workflow.VolumeRefEvent, error)
+	reclaim func(ctx context.Context, sandboxID string, epoch int64, reason string) error
 }
 
 // reconcileOwnership runs the gate in the background. cands may be empty, in
@@ -156,10 +155,9 @@ func (g *ownershipGate) check(cands []ownershipCandidate) (map[string]statusclie
 }
 
 // apply turns verdicts into local actions. Reclaims run with bounded
-// concurrency (a returning node can carry hundreds of revoked copies), and
-// their volume 1→0 events are collected into one ack. It reports false when
-// any reclaim or the ack failed, so the node does not advertise a clean
-// reconciliation.
+// concurrency (a returning node can carry hundreds of revoked copies). It
+// reports false when any reclaim failed, so the node does not advertise a
+// clean reconciliation.
 func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]statusclient.OwnershipVerdict) bool {
 	type reclaimJob struct {
 		cand   ownershipCandidate
@@ -191,11 +189,10 @@ func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]st
 		return allOK
 	}
 	var (
-		mu        sync.Mutex
-		reclaimed []statusclient.ReclaimedItem
-		wg        sync.WaitGroup
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 8)
 	)
-	sem := make(chan struct{}, 8)
 	for _, job := range jobs {
 		job := job
 		wg.Add(1)
@@ -203,8 +200,7 @@ func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]st
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			events, err := g.reclaimWithRetry(context.Background(), job.cand.sandboxID, job.cand.epoch, job.reason)
-			if err != nil {
+			if err := g.reclaimWithRetry(context.Background(), job.cand.sandboxID, job.cand.epoch, job.reason); err != nil {
 				log.G(context.Background()).Warnf(
 					"ownership: reclaim %s epoch=%d reason=%s: %v",
 					job.cand.sandboxID, job.cand.epoch, job.reason, err)
@@ -217,61 +213,10 @@ func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]st
 				"ownership: reclaimed sandbox %s epoch=%d (reason=%s)",
 				job.cand.sandboxID, job.cand.epoch, job.reason)
 			ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(job.reason)).Inc()
-			mu.Lock()
-			reclaimed = append(reclaimed, statusclient.ReclaimedItem{
-				SandboxID:   job.cand.sandboxID,
-				OwnerEpoch:  job.cand.epoch,
-				Reason:      job.reason,
-				VolumeEvent: events,
-			})
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()
-	if len(reclaimed) == 0 || g.client == nil {
-		return allOK
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := g.client.AckOwnership(ctx, g.hostID, reclaimed); err != nil &&
-		!errors.Is(err, statusclient.ErrOwnershipUnsupported) {
-		log.G(context.Background()).Warnf("ownership: ack %d reclaimed sandboxes: %v", len(reclaimed), err)
-		allOK = false
-	}
 	return allOK
-}
-
-// revokeFromStatus reclaims a sandbox Master revoked in a status response.
-// This is the partition-recovery path: the node never restarted, but its
-// control-plane record is gone or owned elsewhere.
-func (m *restartMgr) revokeFromStatus(ctx context.Context, rv statusclient.RevokedItem) *statusclient.ReclaimedItem {
-	if m == nil || m.ownership == nil || rv.SandboxID == "" {
-		return nil
-	}
-	g := m.ownership
-	events, err := g.reclaimWithRetry(ctx, rv.SandboxID, rv.OwnerEpoch, rv.Reason)
-	if err != nil {
-		log.G(ctx).Warnf("ownership: status revoke %s epoch=%d reason=%s: %v",
-			rv.SandboxID, rv.OwnerEpoch, rv.Reason, err)
-		return nil
-	}
-	log.G(ctx).Warnf("ownership: reclaimed sandbox %s epoch=%d from status (reason=%s)",
-		rv.SandboxID, rv.OwnerEpoch, rv.Reason)
-	ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(rv.Reason)).Inc()
-	item := statusclient.ReclaimedItem{
-		SandboxID:   rv.SandboxID,
-		OwnerEpoch:  rv.OwnerEpoch,
-		Reason:      rv.Reason,
-		VolumeEvent: events,
-	}
-	ackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := g.client.AckOwnership(ackCtx, g.hostID, []statusclient.ReclaimedItem{item}); err != nil &&
-		!errors.Is(err, statusclient.ErrOwnershipUnsupported) {
-		log.G(ctx).Warnf("ownership: status revoke ack %s: %v", rv.SandboxID, err)
-		return &item
-	}
-	return nil
 }
 
 // normalizeReclaimReason keeps the label cardinality bounded: reasons come
@@ -292,16 +237,16 @@ func normalizeReclaimReason(reason string) string {
 // leaking the instance.
 const reclaimRetryAttempts = 5
 
-func (g *ownershipGate) reclaimWithRetry(ctx context.Context, sandboxID string, epoch int64, reason string) ([]workflow.VolumeRefEvent, error) {
+func (g *ownershipGate) reclaimWithRetry(ctx context.Context, sandboxID string, epoch int64, reason string) error {
 	if g.reclaim == nil {
-		return nil, nil
+		return nil
 	}
 	delay := 2 * time.Second
 	var lastErr error
 	for attempt := 0; attempt < reclaimRetryAttempts; attempt++ {
-		events, err := g.reclaim(ctx, sandboxID, epoch, reason)
+		err := g.reclaim(ctx, sandboxID, epoch, reason)
 		if err == nil {
-			return events, nil
+			return nil
 		}
 		lastErr = err
 		log.G(ctx).Warnf("ownership: reclaim %s attempt %d/%d: %v",
@@ -314,37 +259,37 @@ func (g *ownershipGate) reclaimWithRetry(ctx context.Context, sandboxID string, 
 			}
 		}
 	}
-	return nil, lastErr
+	return lastErr
 }
 
 // reclaimOwnedByAnother destroys a sandbox this node no longer owns. Disks are
 // generation-scoped, so deleting them cannot touch the new owner; the epoch
 // compare closes the race with a newer instance on this node.
-func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string, epoch int64, reason string) ([]workflow.VolumeRefEvent, error) {
+func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string, epoch int64, reason string) error {
 	if s == nil || s.cubeboxMgr == nil || s.engine == nil || sandboxID == "" {
-		return nil, nil
+		return nil
 	}
 	unlock, err := s.sandboxLifecycleLocks.LockContext(ctx, sandboxID)
 	if err != nil {
-		return nil, fmt.Errorf("lock sandbox %s: %w", sandboxID, err)
+		return fmt.Errorf("lock sandbox %s: %w", sandboxID, err)
 	}
 	defer unlock()
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {
-			return nil, nil
+			return nil
 		}
-		return nil, fmt.Errorf("load sandbox %s: %w", sandboxID, err)
+		return fmt.Errorf("load sandbox %s: %w", sandboxID, err)
 	}
 	if cb == nil {
-		return nil, nil
+		return nil
 	}
 	if cb.OwnerEpoch != epoch {
 		log.G(ctx).Infof(
 			"ownership: skip reclaim of %s: local epoch %d != revoked epoch %d",
 			sandboxID, cb.OwnerEpoch, epoch)
-		return nil, nil
+		return nil
 	}
 
 	// A running instance that lost ownership must stop probing before its
@@ -393,8 +338,5 @@ func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string, e
 		},
 		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: sandboxID},
 	}
-	if err := s.engine.Destroy(destroyCtx, info); err != nil {
-		return nil, err
-	}
-	return info.VolumeRefEvents, nil
+	return s.engine.Destroy(destroyCtx, info)
 }

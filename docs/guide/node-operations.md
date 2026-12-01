@@ -241,67 +241,59 @@ For a Kubernetes compute-plane upgrade, follow [Kubernetes Upgrade](./kubernetes
 
 ## Handle a down node
 
-The CubeOps node watcher is enabled by default (5s tick). It persists a
-disposition, mirrors the `cube.ops/disposition` label, isolates the node and
-emits node events; it never destroys sandboxes by itself.
-
-| Heartbeat | ops-agent | State | Action |
-| --- | --- | --- | --- |
-| Fresh | any | Healthy (computed) | none |
-| Expired, beyond `down_grace` | reachable | `cubelet_down` (warning) | alert only, no evacuation |
-| Expired, within `down_grace` | unreachable | Suspect (computed) | none |
-| Expired, beyond `down_grace` | unreachable | `down` (critical) | isolate + label + `node.health.down` |
-| Node labeled `down` | — | treated as down | control-plane destroy stops calling it |
-
-Protection: no Down during the first `down_grace` after CubeOps starts; when the
-share of newly Down nodes exceeds 30% in a cluster of at least 5 nodes, a
-`node.health.mass_unreachable` incident is emitted (deduplicated per incident and
-repeated at most hourly) and only new Down transitions are suppressed. Existing
-rows still transition to `reconciling`/healthy, and `mark-down --force` remains
-available. Auto-isolation is only undone for isolation the watcher itself
-applied.
+Node failure is an operator-initiated workflow; CubeOps does not detect it
+automatically. A node's disposition is a single node label,
+`cube.ops/disposition` (`down`; absent means healthy) that CubeMaster mirrors
+into its node view. While a node is marked down, control-plane destroy and
+evacuation never call the node.
 
 ```bash
-cubeopscli node status <node>
-cubeopscli node evacuate <node> --dry-run
-cubeopscli node evacuate <node> --confirm-host-down   # asserts the host is powered off
+cubeopscli node status <node>                          # heartbeat + recovery readiness
+cubeopscli node mark-down <node>                       # label down, disable scheduling
+cubeopscli node evacuate <node> --dry-run              # preview groups and targets
+cubeopscli node evacuate <node> --confirm-host-down    # assert the host is powered off
 cubeopscli node destroy-sandboxes <node> [--group ...] [--sandbox ...]
-cubeopscli node mark-down <node> [--force]
-cubeopscli node recover <node> [--keep-exited] [--force]
+cubeopscli node recover <node>                         # node is back and reconciled
 ```
 
-```yaml
-# CubeOps
-node_down_watcher:
-  enabled: true
-  down_grace: 120s
-  auto_isolate: true
-  console_base_url: ""
-```
-
-```yaml
-# CubeMaster
-evacuation:
-  concurrency: 16
-  per_node: 4
-  retry: 3
-```
-
-- Only `down` counts as unreachable; `cubelet_down` only alerts and can be promoted via `mark-down`.
-- Cross-node rebuild covers sandboxes with a non-`Never` restart policy on jfs or s3; Never, local-disk and paused groups are skipped.
-- The sandbox's own newest qualifying snapshot is tried first, then its original launch source (historical full / fs-only snapshot or template). A snapshot qualifies only when it is `READY`, remotely `ready`, not expired, belongs to a shared backend (jfs/s3), came from a single-container sandbox, and — for a full snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). Rejections are reported as `snapshot_skips[].reason` in the plan: `remote_status_*`, `container_count_N`, `backend_not_shared`, `export_uuids_missing`, `rootfs_capture_live`, `rootfs_capture_unknown`.
-- Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on healthy peers: the target starts a fresh VM on the rootfs (running `e2fsck -y` on full snapshots and templates), never restores guest memory, and works across heterogeneous nodes.
-- Destroying a sandbox on a down node never calls the node; it records a pending reclaim row. A returning Cubelet reclaims residuals silently at startup via stateless pull-based ownership reconciliation (`ownershipGate`) and acknowledges each cleared row to Master.
-- Full snapshots created before rootfs-capture provenance existed carry an empty capture; JFS refuses them for cross-node cold boot (`rootfs_capture_unknown`), while S3 accepts them because its snapshots are point-in-time.
-- A partitioned node that never restarted also reclaims revoked copies: Master returns `revoked[]` in the status-report response, provided `sandbox_status_report` is enabled. Old Cubelets ignore that field and are reclaimed on their next startup or node purge.
-- At startup a dead restart-policy sandbox waits for the Master ownership verdict before restarting; if Master is unreachable the restart is delayed with bounded backoff (the live sandbox keeps its probe).
-- `recovery` requires the node to be `reconciling` with a stable heartbeat (60s) and `OwnershipReconciled=True` when the node reports that condition. It clears the disposition/label first (so cleanup uses the reachable-node path), then deletes `no_restart` sandboxes unless `--keep-exited`; running `no_restart` sandboxes are skipped unless `--force`. It lifts only watcher-applied isolation.
+- `mark-down` is idempotent and also disables scheduling on the node; it stops
+  and deletes nothing. A node whose heartbeat is still fresh is refused with
+  `409`: stop its Cubelet (or wait for the heartbeat to expire) first, so the
+  control plane never marks a live node as lost. Writing the label by hand
+  through the generic label API is rejected, so the disposition stays
+  control-plane owned.
+- Evacuation covers only sandboxes with a non-`Never` restart policy on jfs or
+  s3. Never, local-disk and paused sandboxes are skipped and can be destroyed
+  with `destroy-sandboxes`.
+- The sandbox's own newest qualifying snapshot is used first, then its original
+  launch source (historical full / fs-only snapshot or template). A snapshot
+  qualifies only when it is `READY`, remotely `ready`, belongs to a shared
+  backend (jfs/s3), came from a single-container sandbox, and — for a full
+  snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). If
+  the chosen snapshot fails and the sandbox was not originally launched from
+  one, evacuation retries once from the template.
+- Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on
+  healthy peers: the target starts a fresh VM on the rootfs (running
+  `e2fsck -y` on full snapshots and templates), never restores guest memory, and
+  works across heterogeneous nodes.
+- Full snapshots created before rootfs-capture provenance existed carry an empty
+  capture; JFS refuses them for cross-node cold boot, while S3 accepts them
+  because its snapshots are point-in-time.
+- `evacuate` without `--dry-run` requires `--confirm-host-down`: rebuilding
+  while the old host may still write the same disks corrupts them. Evacuation
+  is idempotent; a sandbox already recorded on another node is skipped.
+- Destroying a sandbox on a down node never contacts the node; CubeMaster
+  releases the control-plane volume references directly. A returning Cubelet
+  reclaims leftover instances locally at startup from the Master ownership
+  verdict and reports `OwnershipReconciled`.
+- `recover` requires the node to be marked down, to have a fresh heartbeat, and
+  to report `OwnershipReconciled=True` when it reports that condition. It clears
+  the label and deletes nothing. Re-enable scheduling separately with
+  `cubeopscli node unisolate <node>` once the node is back in service.
 
 ## Delete a node
 
-> When the node has a disposition (down/reconciling), CubeOps calls the Master purge before deleting it: remaining control-plane sandboxes are destroyed, volume references released and pending reclaim rows cleared. A failed purge aborts the deletion so it can be retried. Purging a node whose state is not known-lost requires an explicit `force`; shared JFS objects and pause packages that cannot be reached are logged for manual cleanup.
-
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. Apart from the `down` purge above, it does not stop processes, destroy sandboxes, remove disks, or delete a Kubernetes Node object.
+Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, delete Kubernetes Node objects, or release shared JFS/S3 artifacts left by a down node.
 
 ::: warning Isolate and empty the node first
 CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.

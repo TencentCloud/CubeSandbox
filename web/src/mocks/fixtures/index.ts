@@ -214,10 +214,8 @@ function buildNodes(): NodeDto[] {
         cpuidHash: 'cpu-intel-e5',
         hostKernelRelease: '5.10.0-134',
       },
-      // No machine-type: exercises the "not set" empty state. The heartbeat
-      // returned but the watcher has not promoted the record to reconciling.
+      // No machine-type: exercises the "not set" empty state.
       labels: {
-        [DISPOSITION_KEY]: 'cubelet_down',
         team: 'web',
         'kubernetes.io/arch': 'amd64',
         'cube.cloud.tencentcloud.com/instance-type': 'standard',

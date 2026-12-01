@@ -8,8 +8,7 @@
   "disposition": {
     "state": {
       "down": "Down",
-      "cubelet_down": "Cubelet Down",
-      "reconciling": "Reconciling"
+      "unhealthy": "Unreachable"
     }
   },
   "tabs": {

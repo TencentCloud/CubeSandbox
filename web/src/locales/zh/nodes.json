@@ -8,8 +8,7 @@
   "disposition": {
     "state": {
       "down": "失联",
-      "cubelet_down": "Cubelet 异常",
-      "reconciling": "对账中"
+      "unhealthy": "失联"
     }
   },
   "tabs": {

@@ -56,22 +56,3 @@ func TestCheckOwnershipEmptyIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rsp.Items)
 }
-
-func TestAckOwnership(t *testing.T) {
-	called := false
-	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		require.Equal(t, "/internal/v1/sandbox-ownership/ack", r.URL.Path)
-		var body struct {
-			NodeID string          `json:"node_id"`
-			Items  []ReclaimedItem `json:"items"`
-		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		require.Equal(t, "node-a", body.NodeID)
-		require.Len(t, body.Items, 1)
-		require.Equal(t, "sb", body.Items[0].SandboxID)
-		w.WriteHeader(http.StatusOK)
-	})
-	require.NoError(t, c.AckOwnership(context.Background(), "node-a", []ReclaimedItem{{SandboxID: "sb", OwnerEpoch: 1}}))
-	require.True(t, called)
-}

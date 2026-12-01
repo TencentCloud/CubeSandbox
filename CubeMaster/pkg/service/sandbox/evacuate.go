@@ -9,47 +9,39 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodedisposition"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
-	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 // DispositionLabel and the disposition value are re-exported for callers in
-// this package; nodedisposition is the single implementation.
-const DispositionLabel = nodedisposition.Label
+// this package.
+const DispositionLabel = constants.NodeDispositionLabel
 
 const (
-	DispositionDown = nodedisposition.Down
+	DispositionDown = constants.NodeDispositionDown
 )
 
 // NodeLost reports whether a node's disposition means its sandboxes must be
 // treated as unreachable. An absent label is a healthy node.
-func NodeLost(n *node.Node) bool { return nodedisposition.IsLost(n) }
+func NodeLost(n *node.Node) bool { return n.IsMarkedDown() }
 
 // EvacuateOptions selects what one evacuation run does.
 type EvacuateOptions struct {
@@ -57,8 +49,9 @@ type EvacuateOptions struct {
 	SourceNodeID string
 	// SandboxIDs limits the run; empty means every eligible sandbox.
 	SandboxIDs []string
-	// TargetNodeIDs limits candidate targets, in preference order. Empty means
-	// every healthy node except the source.
+	// TargetNodeIDs pins each sandbox to one of these nodes (round-robin).
+	// Empty means CubeMaster's scheduler chooses a healthy node other than the
+	// source.
 	TargetNodeIDs []string
 	// DryRun builds the plan and returns it without creating anything.
 	DryRun bool
@@ -86,18 +79,6 @@ type EvacuateItem struct {
 	// SnapshotID is the snapshot the sandbox was restored from. Empty when it
 	// came from the template.
 	SnapshotID string `json:"snapshot_id,omitempty"`
-	// SnapshotSkips explains why snapshots of this sandbox were not used, so a
-	// dry run answers "why the template" without a second query.
-	SnapshotSkips []SnapshotSkip `json:"snapshot_skips,omitempty"`
-	// Warnings are post-commit bookkeeping gaps. The sandbox is running on the
-	// target; the caller/reconciler must finish the writes.
-	Warnings []string `json:"warnings,omitempty"`
-}
-
-// SnapshotSkip is one rejected snapshot candidate and the reason.
-type SnapshotSkip struct {
-	SnapshotID string `json:"snapshot_id"`
-	Reason     string `json:"reason"`
 }
 
 // EvacuateResult is one run's outcome.
@@ -110,11 +91,15 @@ type EvacuateResult struct {
 	Skipped      int            `json:"skipped"`
 }
 
+const evacuateConcurrency = 4
+
 var evacuateCreateFn = CreateSandbox
 
 // EvacuateNode rebuilds restartPolicy sandboxes from one node on healthy
 // peers. It is synchronous and idempotent: a sandbox already recorded on a
 // different node is skipped, and a re-run after a crash simply continues.
+// With no explicit targets the scheduler places each rebuild; explicit targets
+// are pinned round-robin so a large run does not pile onto one node.
 func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, error) {
 	sourceID := strings.TrimSpace(opts.SourceNodeID)
 	if sourceID == "" {
@@ -135,6 +120,15 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 	if err != nil {
 		return nil, err
 	}
+	// Automatic placement goes through the scheduler; it may only choose a
+	// different node while the source stays cordoned. Refusing a schedulable
+	// source keeps a stray uncordon from recreating sandboxes on it.
+	if !opts.DryRun {
+		if src, ok := localcache.GetNode(sourceID); ok && src != nil && src.SchedulingAllowed() {
+			return nil, fmt.Errorf("evacuate: source node %s is still schedulable; mark it down before evacuating", sourceID)
+		}
+	}
+	pinTargets := len(opts.TargetNodeIDs) > 0
 
 	result := &EvacuateResult{SourceNodeID: sourceID, DryRun: opts.DryRun}
 	toProcess := make([]sandboxspec.SpecRow, 0, len(specs))
@@ -152,18 +146,13 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 	items := make([]EvacuateItem, len(toProcess))
 	if opts.DryRun || len(toProcess) <= 1 {
 		for i, spec := range toProcess {
-			items[i] = evacuateOne(ctx, spec, sourceID, targets, opts.DryRun, prefetched, nil)
+			items[i] = evacuateOne(ctx, spec, sourceID, targets, pinTargets, i, opts.DryRun, prefetched)
 		}
 	} else {
-		cfg := config.GetEvacuation()
-		concurrency := cfg.Concurrency
-		if concurrency <= 0 {
-			concurrency = 4
-		}
+		concurrency := evacuateConcurrency
 		if concurrency > len(toProcess) {
 			concurrency = len(toProcess)
 		}
-		limiter := newNodeConcurrencyLimiter(targets, cfg.PerNode)
 		sem := make(chan struct{}, concurrency)
 		var wg sync.WaitGroup
 		for i, spec := range toProcess {
@@ -172,7 +161,7 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 			go func(idx int, row sandboxspec.SpecRow) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				items[idx] = evacuateOne(ctx, row, sourceID, targets, false, prefetched, limiter)
+				items[idx] = evacuateOne(ctx, row, sourceID, targets, pinTargets, idx, false, prefetched)
 			}(i, spec)
 		}
 		wg.Wait()
@@ -264,7 +253,6 @@ type DispositionClassification struct {
 	RestoreSource        string
 	SnapshotID           string
 	Snapshots            []snapshotsource.Snapshot
-	SnapshotSkips        []SnapshotSkip
 	LaunchedFromSnapshot bool
 }
 
@@ -319,13 +307,11 @@ func ClassifyForDisposition(
 	out.Evacuable = true
 	allSnaps := appendOriginSnapshot(snaps, originSnap)
 	out.LaunchedFromSnapshot = originSnap != nil
-	candidates, skips := filterSnapshotCandidates(allSnaps, out.Backend)
-	out.Snapshots = candidates
-	out.SnapshotSkips = skips
-	if len(candidates) > 0 {
+	out.Snapshots = filterSnapshotCandidates(allSnaps, out.Backend)
+	if len(out.Snapshots) > 0 {
 		out.Group = "evacuable_snapshot"
 		out.RestoreSource = restoreSourceSnapshot
-		out.SnapshotID = candidates[0].SnapshotID
+		out.SnapshotID = out.Snapshots[0].SnapshotID
 	} else {
 		out.Group = "evacuable_template"
 		out.RestoreSource = restoreSourceTemplate
@@ -389,63 +375,43 @@ func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) *
 	if pauses, err := pausesnap.ListBySandboxes(ctx, ids); err == nil {
 		p.pauses = pauses
 	}
-	if reflect.ValueOf(listEvacuationSnapshotsFn).Pointer() == reflect.ValueOf(snapshotsource.ListByOrigin).Pointer() {
-		snaps, err := snapshotsource.ListByOrigins(ctx, ids)
-		if err == nil {
-			p.snaps = snaps
-		} else if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("prefetch snapshots for %d sandboxes: %v", len(ids), err)
+	if snapsByOrigin, err := listEvacuationSnapshotsFn(ctx, ids); err != nil {
+		if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
+			log.G(ctx).Warnf("prefetch snapshots: %v", err)
 		}
 	} else {
-		for _, id := range ids {
-			snaps, err := listEvacuationSnapshotsFn(ctx, id)
-			if err != nil {
-				if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-					log.G(ctx).Warnf("classify %s: list snapshots: %v", id, err)
-				}
-				continue
-			}
-			p.snaps[id] = snaps
-		}
+		p.snaps = snapsByOrigin
 	}
-	// Resolve distinct original launch sources once so sandboxes created from
-	// a historical full or fs-only snapshot also cold-boot rootfs-only.
-	srcIDs := make([]string, 0)
-	seenSrc := map[string]bool{}
+	// Resolve distinct original launch sources in one query so sandboxes
+	// created from a historical full or fs-only snapshot also cold-boot
+	// rootfs-only.
+	originOf := make(map[string]string, len(ids))
+	originSet := map[string]struct{}{}
 	for _, id := range ids {
 		req := p.reqs[id]
 		if req == nil || req.Annotations == nil {
 			continue
 		}
 		srcID := strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
-		if srcID != "" && !seenSrc[srcID] {
-			seenSrc[srcID] = true
-			srcIDs = append(srcIDs, srcID)
-		}
-	}
-	resolvedOrigin := make(map[string]*snapshotsource.Snapshot, len(srcIDs))
-	if reflect.ValueOf(getEvacuationSnapshotFn).Pointer() == reflect.ValueOf(snapshotsource.GetByID).Pointer() {
-		if batch, err := snapshotsource.BatchGetByIDs(ctx, srcIDs); err == nil {
-			resolvedOrigin = batch
-		} else if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("prefetch origin snapshots: %v", err)
-		}
-	} else {
-		for _, srcID := range srcIDs {
-			snap, err := getEvacuationSnapshotFn(ctx, srcID)
-			if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-				log.G(ctx).Warnf("prefetch origin snapshot %s: %v", srcID, err)
-			}
-			resolvedOrigin[srcID] = snap
-		}
-	}
-	for _, id := range ids {
-		req := p.reqs[id]
-		if req == nil || req.Annotations == nil {
+		if srcID == "" {
 			continue
 		}
-		if snap := resolvedOrigin[strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])]; snap != nil {
-			p.originSnaps[id] = snap
+		originOf[id] = srcID
+		originSet[srcID] = struct{}{}
+	}
+	if len(originSet) > 0 {
+		originIDs := make([]string, 0, len(originSet))
+		for srcID := range originSet {
+			originIDs = append(originIDs, srcID)
+		}
+		originSnaps, err := getEvacuationSnapshotsFn(ctx, originIDs)
+		if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
+			log.G(ctx).Warnf("prefetch origin snapshots: %v", err)
+		}
+		for id, srcID := range originOf {
+			if snap := originSnaps[srcID]; snap != nil {
+				p.originSnaps[id] = snap
+			}
 		}
 	}
 	return p
@@ -472,107 +438,22 @@ func ClassifyNodeSandboxes(ctx context.Context, specs []sandboxspec.SpecRow) []D
 	return out
 }
 
-// ClassifyNodeSandbox fetches the records for one sandbox and applies
-// ClassifyForDisposition. Batch callers should use ClassifyNodeSandboxes.
-func ClassifyNodeSandbox(ctx context.Context, spec sandboxspec.SpecRow) DispositionClassification {
-	req, _ := sandboxspec.Get(ctx, spec.SandboxID)
-	status, _ := sandboxstatus.Get(ctx, spec.SandboxID)
-	paused := IsPausedForEvacuation(ctx, spec.SandboxID)
-	snaps, err := listEvacuationSnapshotsFn(ctx, spec.SandboxID)
-	if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-		log.G(ctx).Warnf("classify %s: list snapshots: %v", spec.SandboxID, err)
-	}
-	originSnap := lookupOriginSnapshot(ctx, req)
-	return ClassifyForDisposition(spec, req, status, paused, snaps, originSnap)
-}
-
-func lookupOriginSnapshot(ctx context.Context, req *types.CreateCubeSandboxReq) *snapshotsource.Snapshot {
-	if req == nil || req.Annotations == nil {
-		return nil
-	}
-	srcID := strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
-	if srcID == "" {
-		return nil
-	}
-	snap, err := getEvacuationSnapshotFn(ctx, srcID)
-	if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-		log.G(ctx).Warnf("lookup origin snapshot %s: %v", srcID, err)
-	}
-	return snap
-}
-
-// nodeConcurrencyLimiter bounds concurrent evacuations targeting the same
-// destination node so one node is not overwhelmed during a large node drain.
-type nodeConcurrencyLimiter struct {
-	sems map[string]chan struct{}
-}
-
-func newNodeConcurrencyLimiter(targets []*node.Node, perNode int) *nodeConcurrencyLimiter {
-	if perNode <= 0 {
-		return nil
-	}
-	sems := make(map[string]chan struct{}, len(targets))
-	for _, t := range targets {
-		if t == nil {
-			continue
-		}
-		if _, ok := sems[t.ID()]; !ok {
-			sems[t.ID()] = make(chan struct{}, perNode)
-		}
-	}
-	return &nodeConcurrencyLimiter{sems: sems}
-}
-
-func (l *nodeConcurrencyLimiter) acquire(ctx context.Context, nodeID string) (func(), error) {
-	if l == nil {
-		return func() {}, nil
-	}
-	sem, ok := l.sems[nodeID]
-	if !ok {
-		return func() {}, nil
-	}
-	select {
-	case sem <- struct{}{}:
-		return func() { <-sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
 func evacuateOne(
 	ctx context.Context,
 	spec sandboxspec.SpecRow,
 	sourceID string,
 	targets []*node.Node,
+	pinTargets bool,
+	idx int,
 	dryRun bool,
 	prefetched *dispositionPrefetch,
-	limiter *nodeConcurrencyLimiter,
 ) EvacuateItem {
 	item := EvacuateItem{SandboxID: spec.SandboxID}
-	var (
-		req        *types.CreateCubeSandboxReq
-		status     *models.SandboxStatus
-		paused     bool
-		snaps      []snapshotsource.Snapshot
-		originSnap *snapshotsource.Snapshot
-	)
-	if prefetched != nil {
-		req = prefetched.reqs[spec.SandboxID]
-		status = prefetched.statuses[spec.SandboxID]
-		paused = isPausedRecord(prefetched.pauses[spec.SandboxID])
-		snaps = prefetched.snaps[spec.SandboxID]
-		originSnap = prefetched.originSnaps[spec.SandboxID]
-	} else {
-		req, _ = sandboxspec.Get(ctx, spec.SandboxID)
-		status, _ = sandboxstatus.Get(ctx, spec.SandboxID)
-		paused = IsPausedForEvacuation(ctx, spec.SandboxID)
-		var snapErr error
-		snaps, snapErr = listEvacuationSnapshotsFn(ctx, spec.SandboxID)
-		if snapErr != nil && !errors.Is(snapErr, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("evacuate %s: list snapshots: %v", spec.SandboxID, snapErr)
-		}
-		originSnap = lookupOriginSnapshot(ctx, req)
-	}
+	req := prefetched.reqs[spec.SandboxID]
+	status := prefetched.statuses[spec.SandboxID]
+	paused := isPausedRecord(prefetched.pauses[spec.SandboxID])
+	snaps := prefetched.snaps[spec.SandboxID]
+	originSnap := prefetched.originSnaps[spec.SandboxID]
 	if req == nil {
 		item.State, item.Reason = EvacuateSkipped, "spec_unreadable"
 		return item
@@ -585,127 +466,71 @@ func evacuateOne(
 		return item
 	}
 	oldEpoch := cls.OwnerEpoch
-	snapshots := cls.Snapshots
-	item.SnapshotSkips = cls.SnapshotSkips
 	item.RestoreSource = cls.RestoreSource
 	item.SnapshotID = cls.SnapshotID
 	item.OwnerEpoch = oldEpoch + 1
+
+	var advisory, pinned *node.Node
+	if len(targets) > 0 {
+		advisory = targets[idx%len(targets)]
+		if pinTargets {
+			pinned = advisory
+		}
+	}
 	if dryRun {
 		item.State = EvacuatePlanned
-		if len(targets) > 0 {
-			item.TargetNodeID = targets[0].ID()
-			item.TargetNodeIP = targets[0].HostIP()
+		if advisory != nil {
+			// An automatic run lets the scheduler pick the real node; the
+			// plan only names the first candidate.
+			item.TargetNodeID = advisory.ID()
+			item.TargetNodeIP = advisory.HostIP()
 		} else {
-			item.State = EvacuateSkipped
-			item.Reason = "no_compatible_target"
+			item.State, item.Reason = EvacuateSkipped, "no_compatible_target"
 		}
 		return item
 	}
-
-	maxTargets := config.GetEvacuation().Retry
-	if maxTargets <= 0 {
-		maxTargets = maxEvacuationTargets
-	}
-	// trySource walks the candidate targets for one restore source. A failure
-	// that is a property of the snapshot itself stops the walk immediately:
-	// the other targets would read the same bytes and fail the same way.
-	trySource := func(restoreSource string, snap *snapshotsource.Snapshot) (*EvacuateItem, error) {
-		var lastErr error
-		for attempt, target := range targets {
-			if attempt >= maxTargets {
-				break
-			}
-			release, err := limiter.acquire(ctx, target.ID())
-			if err != nil {
-				return nil, err
-			}
-			out, err := evacuateToTarget(ctx, sourceID, spec, target, oldEpoch, restoreSource, snap)
-			release()
-			if err == nil {
-				return out, nil
-			}
-			lastErr = err
-			label := restoreSource
-			if snap != nil {
-				label = restoreSource + "/" + snap.SnapshotID
-			}
-			log.G(ctx).Warnf("evacuate %s -> %s (%s): %v", spec.SandboxID, target.ID(), label, err)
-			if errors.Is(err, errEvacuationStop) {
-				return nil, err
-			}
-			if snap != nil && snapshotDefect(err) {
-				return nil, err
-			}
-		}
-		return nil, lastErr
+	if advisory == nil {
+		item.State, item.Reason = EvacuateFailed, "no_compatible_target"
+		return item
 	}
 
-	var lastErr error
-	for i := range snapshots {
-		out, err := trySource(restoreSourceSnapshot, &snapshots[i])
-		if err == nil {
-			if out != nil && out.State == EvacuateSkipped {
-				return *out
-			}
-			item.State = EvacuateSucceeded
-			item.TargetNodeID = out.TargetNodeID
-			item.TargetNodeIP = out.TargetNodeIP
-			item.OwnerEpoch = out.OwnerEpoch
-			item.RestoreSource = restoreSourceSnapshot
-			item.SnapshotID = out.SnapshotID
-			item.Warnings = out.Warnings
+	var snap *snapshotsource.Snapshot
+	if len(cls.Snapshots) > 0 {
+		snap = &cls.Snapshots[0]
+	}
+	out, err := evacuateToTarget(ctx, sourceID, spec, pinned, oldEpoch, cls.RestoreSource, snap)
+	if err == nil {
+		applyOutcome(&item, out)
+		return item
+	}
+	if snap != nil && !cls.LaunchedFromSnapshot {
+		// One template fallback when the best snapshot is unusable and the
+		// sandbox was not originally launched from a snapshot.
+		out, terr := evacuateToTarget(ctx, sourceID, spec, pinned, oldEpoch, restoreSourceTemplate, nil)
+		if terr == nil {
+			applyOutcome(&item, out)
 			return item
 		}
-		if errors.Is(err, errEvacuationStop) {
-			return stopEvacuationItem(item, err)
-		}
-		lastErr = err
+		err = terr
 	}
-	if cls.LaunchedFromSnapshot {
-		// Original launch source was a snapshot rather than a template; if all
-		// snapshot candidates were unusable or failed, there is no template to
-		// fall back to.
-		item.State = EvacuateFailed
-		if lastErr != nil {
-			item.Reason = fmt.Sprintf("no_usable_snapshot: %v", lastErr)
-		} else {
-			item.Reason = "no_usable_snapshot"
-		}
-		return item
-	}
-	if len(snapshots) > 0 {
-		log.G(ctx).Warnf("evacuate %s: no usable snapshot, falling back to template", spec.SandboxID)
-	}
-	out, err := trySource(restoreSourceTemplate, nil)
-	if err == nil {
-		if out != nil && out.State == EvacuateSkipped {
-			return *out
-		}
-		item.State = EvacuateSucceeded
-		item.TargetNodeID = out.TargetNodeID
-		item.TargetNodeIP = out.TargetNodeIP
-		item.OwnerEpoch = out.OwnerEpoch
-		item.RestoreSource = restoreSourceTemplate
-		item.SnapshotID = ""
-		item.Warnings = out.Warnings
-		return item
-	}
-	if errors.Is(err, errEvacuationStop) {
-		return stopEvacuationItem(item, err)
-	}
-	if err != nil {
-		lastErr = err
-	}
-	item.State = EvacuateFailed
-	if lastErr != nil {
-		item.Reason = fmt.Sprintf("no_compatible_target: %v", lastErr)
-	} else {
-		item.Reason = "no_compatible_target"
-	}
+	item.State, item.Reason = EvacuateFailed, err.Error()
 	return item
 }
 
-const maxEvacuationTargets = 3
+// applyOutcome copies the target's decision onto the run item, including
+// skipped outcomes such as already_moved.
+func applyOutcome(item, out *EvacuateItem) {
+	if out == nil {
+		return
+	}
+	item.State = out.State
+	item.Reason = out.Reason
+	item.TargetNodeID = out.TargetNodeID
+	item.TargetNodeIP = out.TargetNodeIP
+	item.OwnerEpoch = out.OwnerEpoch
+	item.RestoreSource = out.RestoreSource
+	item.SnapshotID = out.SnapshotID
+}
 
 func restartPolicyKeeps(policy string) bool {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
@@ -738,23 +563,6 @@ func isTerminalRestartState(state string) bool {
 	}
 }
 
-// IsPausedForEvacuation reports whether the sandbox currently exists only as a
-// pause binding. A paused sandbox's shim is gone, so its status row keeps the
-// pre-pause restart state; the binding is the only reliable signal. CREATING
-// counts as paused: a pause in flight must not race a cross-node create.
-func IsPausedForEvacuation(ctx context.Context, sandboxID string) bool {
-	rec, err := pausesnap.GetBySandbox(ctx, sandboxID)
-	if err != nil || rec == nil {
-		return false
-	}
-	switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
-	case pausesnap.StatusReady, pausesnap.StatusDeleteFailed, pausesnap.StatusCreating:
-		return true
-	default:
-		return false
-	}
-}
-
 func hasHostDirMount(req *types.CreateCubeSandboxReq) bool {
 	if req == nil || req.Annotations == nil {
 		return false
@@ -762,18 +570,18 @@ func hasHostDirMount(req *types.CreateCubeSandboxReq) bool {
 	return strings.TrimSpace(req.Annotations[AnnotationHostDirMount]) != ""
 }
 
-// evacuateToTarget rebuilds one sandbox on one node. A failure before the
-// create is dispatched may be retried on another target; a dispatched create
-// is a commit and only its bookkeeping may be retried, on the same target.
-func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec.SpecRow, target *node.Node, oldEpoch int64, restoreSource string, snap *snapshotsource.Snapshot) (*EvacuateItem, error) {
+// evacuateToTarget rebuilds one sandbox on one node. It runs under the
+// sandbox lock, re-checks that the sandbox still belongs to the source, and
+// makes a single create attempt; a failure is reported and the operator can
+// re-run the idempotent evacuation. pinned is nil for an automatic run, in
+// which case CubeMaster's scheduler chooses the node.
+func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec.SpecRow, pinned *node.Node, oldEpoch int64, restoreSource string, snap *snapshotsource.Snapshot) (*EvacuateItem, error) {
 	sandboxID := spec.SandboxID
 	var out *EvacuateItem
 	err := sandboxlock.WithLock(ctx, sandboxID, sandboxlock.Options{
 		Value: "evacuate",
 		TTL:   sandboxlock.LifecycleTTL,
 	}, func(ctx context.Context) error {
-		// Re-read inside the lock: the sandbox may have moved or been deleted
-		// since the plan was built.
 		current, err := sandboxspec.Get(ctx, sandboxID)
 		if err != nil {
 			return fmt.Errorf("reload spec: %w", err)
@@ -792,77 +600,71 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 				host = strings.TrimSpace(placement.HostIP)
 			}
 			if host != "" && host != sourceNodeID {
-				out = skippedEvacuationItem(sandboxID, "already_moved")
+				out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 				return nil
 			}
 		}
 		if st != nil && (st.OwnerEpoch > oldEpoch ||
 			(st.OwnerEpoch > 0 && strings.TrimSpace(st.HostID) != "" && strings.TrimSpace(st.HostID) != sourceNodeID)) {
-			out = skippedEvacuationItem(sandboxID, "already_moved")
+			out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 			return nil
 		}
-		if target == nil || NodeLost(target) || !target.SchedulingAllowed() {
-			return fmt.Errorf("target %s is not schedulable", targetID(target))
+		if pinned != nil && (NodeLost(pinned) || !pinned.SchedulingAllowed()) {
+			return fmt.Errorf("pinned target node is not schedulable")
 		}
-
-		newEpoch, sourceEpoch, err := PlanOwnerEpoch(ctx, sandboxID, oldEpoch, false)
+		newEpoch := oldEpoch
+		if st != nil && st.OwnerEpoch > newEpoch {
+			newEpoch = st.OwnerEpoch
+		}
+		newEpoch++
+		if newEpoch < 1 {
+			newEpoch = 1
+		}
+		req, err := buildEvacuationRequest(current, sandboxID, newEpoch, snap)
 		if err != nil {
 			return err
 		}
-		rootfsGen := newRootfsGeneration()
-		req, err := buildEvacuationRequest(current, sandboxID, newEpoch, rootfsGen, snap)
-		if err != nil {
-			return err
+		if pinned != nil {
+			req.PinnedHostID = pinned.ID()
 		}
-		req.PinnedHostID = target.ID()
-
-		rsp := evacuateCreateFn(withMoveCreate(ctx), req)
-		committed := rsp != nil && (rsp.CreateCommitted ||
-			(rsp.Ret != nil && rsp.Ret.RetCode == int(errorcode.ErrorCode_Success)))
-		if !committed {
-			if rsp != nil && rsp.CreateNotStarted {
-				return fmt.Errorf("create not started: %s", retMessage(rsp))
-			}
-			// The RPC may have reached the node. Never try another target: the
-			// target's status report (with the new epoch) will self-heal.
-			return stopEvacuation("outcome_unknown", nil)
+		rsp := evacuateCreateFn(ctx, req)
+		if rsp == nil || rsp.Ret == nil {
+			return fmt.Errorf("create returned no result")
 		}
-
+		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+			return fmt.Errorf("create rejected: code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
+		}
 		targetID := strings.TrimSpace(rsp.HostID)
-		if targetID == "" {
-			targetID = target.ID()
-		}
 		targetIP := strings.TrimSpace(rsp.HostIP)
-		if targetIP == "" {
-			targetIP = target.HostIP()
-		}
-		mv := OwnershipMove{
-			SandboxID:     sandboxID,
-			SourceNodeID:  sourceNodeID,
-			TargetNodeID:  targetID,
-			TargetHostIP:  targetIP,
-			OldEpoch:      oldEpoch,
-			RestoreSource: restoreSource,
-			RestartPolicy: current.RestartPolicy,
-			Backend:       spec.Backend,
-		}
-		warnings, cerr := commitOwnershipMoveWithRetry(ctx, mv, newEpoch, sourceEpoch)
-		if rsp.Ret == nil || rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-			warnings = append(warnings, "create_report: "+retMessage(rsp))
-		}
-		if cerr != nil {
-			reason := "already_moved"
-			if errors.Is(cerr, sandboxstatus.ErrTombstone) {
-				reason = "deleted_during_move"
-			} else if !errors.Is(cerr, sandboxstatus.ErrStaleMove) {
-				// The sandbox is running; the ownership write is the only gap.
-				warnings = append(warnings, "bookkeeping_pending: "+cerr.Error())
-				cerr = nil
+		if pinned != nil {
+			if targetID == "" {
+				targetID = pinned.ID()
 			}
-			if cerr != nil {
-				destroyCommittedMoveTarget(ctx, target, sandboxID, req)
-				return stopEvacuation(reason, cerr)
+			if targetIP == "" {
+				targetIP = pinned.HostIP()
 			}
+		}
+		if targetID == "" || targetIP == "" {
+			return fmt.Errorf("create returned no placement")
+		}
+		if targetID == sourceNodeID {
+			return fmt.Errorf("create landed on the source node; refusing to record the move")
+		}
+		if err := sandboxstatus.SetPlacement(ctx, sandboxID, targetID, newEpoch, restoreSource, sourceNodeID, current.RestartPolicy); err != nil {
+			return fmt.Errorf("set status placement: %w", err)
+		}
+		if err := sandboxspec.UpdatePlacement(ctx, sandboxID, targetID, targetIP); err != nil {
+			return fmt.Errorf("update spec placement: %w", err)
+		}
+		localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
+			SandboxID: sandboxID,
+			HostID:    targetID,
+			HostIP:    targetIP,
+		})
+		if err := cubeproxy.InvalidateBackendCache(ctx, sandboxID, targetIP); err != nil {
+			// The move is already committed. A stale proxy route must not turn
+			// a successful rebuild into a failure (or a second create attempt).
+			log.G(ctx).Warnf("evacuate %s: invalidate proxy cache: %v", sandboxID, err)
 		}
 		out = &EvacuateItem{
 			SandboxID:     sandboxID,
@@ -871,7 +673,6 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 			TargetNodeIP:  targetIP,
 			OwnerEpoch:    newEpoch,
 			RestoreSource: restoreSource,
-			Warnings:      warnings,
 		}
 		if snap != nil {
 			out.SnapshotID = snap.SnapshotID
@@ -890,128 +691,12 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 	return out, nil
 }
 
-func targetID(n *node.Node) string {
-	if n == nil {
-		return ""
-	}
-	return n.ID()
-}
-
-func retMessage(rsp *types.CreateCubeSandboxRes) string {
-	if rsp == nil || rsp.Ret == nil {
-		return "no result"
-	}
-	return fmt.Sprintf("code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
-}
-
-func skippedEvacuationItem(sandboxID, reason string) *EvacuateItem {
-	return &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: reason}
-}
-
-func stopEvacuationItem(item EvacuateItem, err error) EvacuateItem {
-	reason := evacuationStopReason(err)
-	if reason == "already_moved" {
-		item.State = EvacuateSkipped
-	} else {
-		item.State = EvacuateFailed
-	}
-	item.Reason = reason
-	return item
-}
-
-func newRootfsGeneration() uint32 {
-	for {
-		if v := rand.Uint32(); v != 0 {
-			return v
-		}
-	}
-}
-
-var (
-	errEvacuationStop = errors.New("evacuation must stop")
-	commitBackoff     = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second}
-)
-
-type evacuationStopError struct {
-	reason string
-	cause  error
-}
-
-func (e *evacuationStopError) Error() string {
-	if e.cause == nil {
-		return e.reason
-	}
-	return e.reason + ": " + e.cause.Error()
-}
-
-func (e *evacuationStopError) Unwrap() error { return e.cause }
-
-func (e *evacuationStopError) Is(target error) bool { return target == errEvacuationStop }
-
-func stopEvacuation(reason string, cause error) error {
-	return &evacuationStopError{reason: reason, cause: cause}
-}
-
-func evacuationStopReason(err error) string {
-	var e *evacuationStopError
-	if errors.As(err, &e) {
-		return e.reason
-	}
-	return "evacuation_failed"
-}
-
-func commitOwnershipMoveWithRetry(ctx context.Context, mv OwnershipMove, newEpoch, sourceEpoch int64) ([]string, error) {
-	var warnings []string
-	var err error
-	for attempt := 0; attempt <= len(commitBackoff); attempt++ {
-		var w []string
-		w, err = CommitOwnershipMove(ctx, mv, newEpoch, sourceEpoch)
-		warnings = append(warnings, w...)
-		if err == nil {
-			return warnings, nil
-		}
-		if errors.Is(err, sandboxstatus.ErrTombstone) || errors.Is(err, sandboxstatus.ErrStaleMove) ||
-			errors.Is(err, sandboxstatus.ErrNotReady) {
-			return warnings, err
-		}
-		if attempt == len(commitBackoff) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return warnings, err
-		case <-time.After(commitBackoff[attempt]):
-		}
-	}
-	return warnings, err
-}
-
-func destroyCommittedMoveTarget(ctx context.Context, target *node.Node, sandboxID string, req *types.CreateCubeSandboxReq) {
-	if target == nil || sandboxID == "" {
-		return
-	}
-	instanceType := ""
-	requestID := ""
-	if req != nil {
-		instanceType = req.InstanceType
-		requestID = req.RequestID
-	}
-	rsp, err := cubelet.Destroy(context.WithoutCancel(ctx), cubelet.GetCubeletAddr(target.HostIP()), &cubebox.DestroyCubeSandboxRequest{
-		RequestID: requestID,
-		SandboxID: sandboxID,
-		Filter:    &cubebox.CubeSandboxFilter{InstanceType: instanceType},
-	})
-	if err != nil || rsp == nil || rsp.GetRet() == nil {
-		log.G(ctx).Errorf("evacuate: cleanup committed target %s/%s outcome unknown: %v", target.ID(), sandboxID, err)
-	}
-}
-
 // buildEvacuationRequest replays the stored create request with a fresh
 // generation, stripping per-invocation bindings and configuring the chosen
 // restore source for rootfs-only cold boot.
 func buildEvacuationRequest(
 	original *types.CreateCubeSandboxReq, sandboxID string, newEpoch int64,
-	rootfsGen uint32, snap *snapshotsource.Snapshot,
+	snap *snapshotsource.Snapshot,
 ) (*types.CreateCubeSandboxReq, error) {
 	if original == nil {
 		return nil, fmt.Errorf("sandbox %s has no stored create request", sandboxID)
@@ -1054,6 +739,10 @@ func buildEvacuationRequest(
 	req.SnapshotMode = ""
 	req.InsId = ""
 	req.InsIp = ""
+	// The original request may have been scoped to the source node. Replaying
+	// that scope would make the scheduler choose the down source again (or no
+	// node at all), so the evacuation re-places from scratch.
+	req.DistributionScope = nil
 
 	if snap != nil {
 		applyEvacuationSnapshot(req, *snap)
@@ -1070,9 +759,6 @@ func buildEvacuationRequest(
 	}
 	req.Annotations[constants.CubeAnnotationDesiredSandboxID] = sandboxID
 	req.Annotations[constants.CubeAnnotationOwnerEpoch] = strconv.FormatInt(newEpoch, 10)
-	if rootfsGen > 0 {
-		req.Annotations[constants.CubeAnnotationRootfsGeneration] = strconv.FormatUint(uint64(rootfsGen), 10)
-	}
 	return req, nil
 }
 
@@ -1082,14 +768,10 @@ const (
 	restoreSourceTemplate = "template"
 )
 
-// maxSnapshotSkips bounds how many rejected candidates a plan explains. The
-// list exists to answer "why the template", not to dump the snapshot history.
-const maxSnapshotSkips = 5
-
-// listEvacuationSnapshotsFn and getEvacuationSnapshotFn are seams: production
-// reads the snapshot table, tests hand over fixed values.
-var listEvacuationSnapshotsFn = snapshotsource.ListByOrigin
-var getEvacuationSnapshotFn = snapshotsource.GetByID
+// listEvacuationSnapshotsFn and getEvacuationSnapshotsFn are batch seams:
+// production reads the snapshot table, tests hand over fixed values.
+var listEvacuationSnapshotsFn = snapshotsource.ListByOrigins
+var getEvacuationSnapshotsFn = snapshotsource.BatchGetByIDs
 
 // applyEvacuationSnapshot points the replayed request at one published
 // snapshot. The target still pins the host; these annotations only say which
@@ -1127,33 +809,17 @@ func applyEvacuationSnapshot(req *types.CreateCubeSandboxReq, snap snapshotsourc
 	}
 }
 
-// evacuationSnapshotCandidates filters a sandbox's snapshots down to the ones
-// that can be cold booted on another node (newest first), and reports why the
-// rest were rejected.
-func evacuationSnapshotCandidates(ctx context.Context, sandboxID, sandboxBackend string) ([]snapshotsource.Snapshot, []SnapshotSkip) {
-	snaps, err := listEvacuationSnapshotsFn(ctx, sandboxID)
-	if err != nil {
-		if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("evacuate %s: list snapshots: %v", sandboxID, err)
-		}
-		return nil, nil
-	}
-	return filterSnapshotCandidates(snaps, sandboxBackend)
-}
-
-func filterSnapshotCandidates(snaps []snapshotsource.Snapshot, sandboxBackend string) ([]snapshotsource.Snapshot, []SnapshotSkip) {
+// filterSnapshotCandidates keeps the snapshots that can be cold booted on
+// another node, in store order.
+func filterSnapshotCandidates(snaps []snapshotsource.Snapshot, sandboxBackend string) []snapshotsource.Snapshot {
 	candidates := make([]snapshotsource.Snapshot, 0, len(snaps))
-	skips := make([]SnapshotSkip, 0, len(snaps))
 	for _, snap := range snaps {
-		if reason := snapshotUnusableReason(snap, sandboxBackend); reason != "" {
-			if len(skips) < maxSnapshotSkips {
-				skips = append(skips, SnapshotSkip{SnapshotID: snap.SnapshotID, Reason: reason})
-			}
+		if snapshotUnusableReason(snap, sandboxBackend) != "" {
 			continue
 		}
 		candidates = append(candidates, snap)
 	}
-	return candidates, skips
+	return candidates
 }
 
 // snapshotUnusableReason reports why a snapshot cannot be a cross-node source,
@@ -1195,29 +861,6 @@ func snapshotUnusableReason(snap snapshotsource.Snapshot, sandboxBackend string)
 		return "rootfs_capture_" + snap.RootfsCapture.String()
 	}
 	return ""
-}
-
-// snapshotDefect reports a failure caused by the snapshot data itself. Trying
-// another target would read the same bytes and fail the same way, so the plan
-// moves on to the next candidate instead.
-func snapshotDefect(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	for _, id := range []string{
-		snapshotmode.ErrSnapshotRootfsCaptureUnsafe,
-		snapshotmode.ErrSnapshotRootfsUnusable,
-		snapshotmode.ErrSnapshotMemoryMissing,
-		snapshotmode.ErrFilesystemOnlyCatalog,
-		snapshotmode.ErrFilesystemOnlyGuestRuntime,
-		snapshotmode.ErrFilesystemOnlyRestoreFailed,
-	} {
-		if strings.Contains(msg, id) {
-			return true
-		}
-	}
-	return false
 }
 
 // relocateSandboxPlacement moves an existing sandbox onto another node for

@@ -234,9 +234,6 @@ const (
 	// MasterAnnotationOwnerEpoch is the ownership generation Master assigns to a
 	// sandbox.
 	MasterAnnotationOwnerEpoch = "cube.master.owner.epoch"
-	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
-	// for a cross-node rootfs-only rebuild.
-	MasterAnnotationRootfsGeneration = "cube.master.rootfs.generation"
 	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
 	// to cold-boot from the rootfs artifact alone (no guest memory).
 	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"

@@ -33,7 +33,6 @@ import {
 import {
   destroySandboxes,
   evacuate,
-  getDisposition,
   getEvacuationPlan,
   getRecoveryCheck,
   markDown,
@@ -175,31 +174,16 @@ export const handlers = [
       : opsError(result.status, result.error);
   }),
 
-  // Node disposition / down-node recovery (CubeOps). A node without a
-  // disposition row returns 200 null, matching Store.Get.
-  http.get('/opsapi/v1/nodes/:nodeID/disposition', async ({ params }) => {
-    await mockDelay();
-    return HttpResponse.json(getDisposition(String(params.nodeID)));
-  }),
-
+  // Node failure workflow (CubeOps): recovery preflight, mark down, recover,
+  // and the CubeMaster-backed destroy/evacuation actions.
   http.get('/opsapi/v1/nodes/:nodeID/recovery-check', async ({ params }) => {
     await mockDelay();
     const result = getRecoveryCheck(String(params.nodeID));
     return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
   }),
 
-  http.post('/opsapi/v1/nodes/:nodeID/recovery', async ({ params, request }) => {
+  http.post('/opsapi/v1/nodes/:nodeID/recovery', async ({ params }) => {
     await mockDelay();
-    // keep_exited only affects which Never-policy sandboxes survive; the mock
-    // does not model those, but the body still has to parse.
-    const text = await request.text();
-    if (text.trim()) {
-      try {
-        JSON.parse(text);
-      } catch {
-        return opsError(400, 'invalid body');
-      }
-    }
     const result = recover(String(params.nodeID));
     if (!result.ok) return opsError(result.status, result.error);
     setNodeDispositionLabel(String(params.nodeID), null);

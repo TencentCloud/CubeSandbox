@@ -645,13 +645,9 @@ export const clusterApi = {
   clearNodeMachineType: (id: string) =>
     ops<void>(`/nodes/${encodeURIComponent(id)}/machine-type`, { method: 'DELETE' }),
   // Node disposition / down-node recovery (CubeOps).
-  nodeDisposition: (id: string) => ops<Record<string, unknown> | null>(`/nodes/${encodeURIComponent(id)}/disposition`),
   nodeRecoveryCheck: (id: string) => ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery-check`),
-  recoverNode: (id: string, keepExited: boolean) =>
-    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery`, {
-      method: 'POST',
-      body: JSON.stringify({ keep_exited: keepExited }),
-    }),
+  recoverNode: (id: string) =>
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery`, { method: 'POST' }),
   markNodeDown: (id: string) =>
     ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/down`, { method: 'POST' }),
   destroyNodeSandboxes: (id: string, groups: string[], sandboxIDs: string[]) =>

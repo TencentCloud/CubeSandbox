@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 
@@ -426,47 +425,4 @@ func TestDeleteNode_ProductionPath_CubeletListFailed(t *testing.T) {
 	if _, err := svc.GetNode(ctx, "node-1"); err != nil {
 		t.Fatalf("node should still exist after failed delete: %v", err)
 	}
-}
-
-func TestDeleteNode_RunsPurgeHookBeforeRemoval(t *testing.T) {
-	svc, _ := newTestService(t)
-	ctx := context.Background()
-	registerAndIsolate(t, svc, "node-1")
-
-	var got string
-	svc.SetNodeDeleteHook(func(_ context.Context, nodeID string) error {
-		got = nodeID
-		return nil
-	})
-	if _, err := svc.DeleteNode(ctx, "node-1", false); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	if got != "node-1" {
-		t.Fatalf("purge hook node=%q, want node-1", got)
-	}
-}
-
-func TestDeleteNode_PurgeHookFailureAbortsRemoval(t *testing.T) {
-	svc, _ := newTestService(t)
-	ctx := context.Background()
-	registerAndIsolate(t, svc, "node-1")
-
-	svc.SetNodeDeleteHook(func(context.Context, string) error { return errors.New("cubemaster down") })
-	_, err := svc.DeleteNode(ctx, "node-1", false)
-	if err == nil || !containsAll(err.Error(), "purge lost node", "cubemaster down") {
-		t.Fatalf("expected purge error, got %v", err)
-	}
-	// The registration must survive so the operator can retry deletion.
-	if _, err := svc.DeleteNode(ctx, "node-1", true); err == nil {
-		t.Fatal("node registration was removed despite purge failure")
-	}
-}
-
-func containsAll(s string, parts ...string) bool {
-	for _, p := range parts {
-		if !strings.Contains(s, p) {
-			return false
-		}
-	}
-	return true
 }

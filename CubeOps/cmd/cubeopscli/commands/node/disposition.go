@@ -29,24 +29,17 @@ var dispositionCommands = []cli.Command{
 	},
 	{
 		Name:      "recover",
-		Usage:     "finish recovering a node that came back (clears disposition)",
+		Usage:     "finish recovering a node that came back (clears the down label)",
 		ArgsUsage: "<node-id>",
-		Flags: []cli.Flag{
-			cli.BoolFlag{Name: "keep-exited", Usage: "keep every no_restart sandbox instead of deleting them"},
-			cli.BoolFlag{Name: "force", Usage: "also delete Running no_restart sandboxes (default: skip them)"},
-			cli.BoolFlag{Name: "json", Usage: "print raw json"},
-		},
-		Action: dispositionRecoverAction,
+		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
+		Action:    dispositionRecoverAction,
 	},
 	{
 		Name:      "mark-down",
-		Usage:     "confirm a cubelet_down node as down",
+		Usage:     "mark a node down so its sandboxes are handled by the control plane",
 		ArgsUsage: "<node-id>",
-		Flags: []cli.Flag{
-			cli.BoolFlag{Name: "force", Usage: "create/override the down row even without a disposition row (mass-unreachable override)"},
-			cli.BoolFlag{Name: "json", Usage: "print raw json"},
-		},
-		Action: dispositionMarkDownAction,
+		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
+		Action:    dispositionMarkDownAction,
 	},
 	{
 		Name:      "destroy-sandboxes",
@@ -110,13 +103,11 @@ func dispositionStatusAction(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	var rec map[string]any
-	if err := dispositionCall(c, http.MethodGet, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/disposition", nil, &rec); err != nil {
+	var check map[string]any
+	if err := dispositionCall(c, http.MethodGet, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery-check", nil, &check); err != nil {
 		return err
 	}
-	var check map[string]any
-	_ = dispositionCall(c, http.MethodGet, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery-check", nil, &check)
-	return printRaw(c, map[string]any{"disposition": rec, "recovery": check})
+	return printRaw(c, check)
 }
 
 func dispositionRecoverAction(c *cli.Context) error {
@@ -126,10 +117,7 @@ func dispositionRecoverAction(c *cli.Context) error {
 	}
 	var out map[string]any
 	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery",
-		map[string]any{
-			"keep_exited": c.Bool("keep-exited"),
-			"force":       c.Bool("force"),
-		}, &out); err != nil {
+		nil, &out); err != nil {
 		return err
 	}
 	return printRaw(c, out)
@@ -142,7 +130,7 @@ func dispositionMarkDownAction(c *cli.Context) error {
 	}
 	var out map[string]any
 	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/down",
-		map[string]any{"force": c.Bool("force")}, &out); err != nil {
+		nil, &out); err != nil {
 		return err
 	}
 	return printRaw(c, out)

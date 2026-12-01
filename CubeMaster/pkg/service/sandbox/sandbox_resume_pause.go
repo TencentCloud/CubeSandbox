@@ -512,11 +512,14 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 
 	crossNode := placement != nil && placement.CrossNode
 	oldEpoch := sandboxstatus.OwnerEpoch(ctx, req.SandboxID)
-	newEpoch, sourceEpoch, epochErr := PlanOwnerEpoch(ctx, req.SandboxID, oldEpoch, !crossNode)
-	if epochErr != nil {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
-		rsp.Ret.RetMsg = fmt.Sprintf("plan ownership: %v", epochErr)
-		return rsp
+	newEpoch := oldEpoch
+	if crossNode {
+		// A cross-node resume is a move: the target must carry a generation
+		// newer than anything the source could still report.
+		newEpoch = oldEpoch + 1
+		if newEpoch < 1 {
+			newEpoch = 1
+		}
 	}
 
 	// Thin Create: identity + snapshot binding. Containers/volumes come from
@@ -634,15 +637,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	// A cross-node Resume moves the same sandbox ID onto a new host. It must
-	// advance ownership exactly like evacuation, or the target's startup gate
-	// would later revoke the live copy. Same-node resume only refreshes the
-	// placement/proxy view and keeps the epoch.
+	// A cross-node Resume moves the same sandbox ID onto a new host, so the
+	// durable placement must advance too or the target's startup gate would
+	// later revoke the live copy. Same-node resume keeps the epoch.
 	resumeNodeID := targetNodeID
 	if placement != nil && strings.TrimSpace(placement.NodeID) != "" {
 		resumeNodeID = strings.TrimSpace(placement.NodeID)
 	}
-	var proxyErr error
 	if crossNode {
 		sourceNodeID := strings.TrimSpace(rec.NodeID)
 		if sourceNodeID == "" {
@@ -652,36 +653,14 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		if createReq != nil {
 			restartPolicy = createReq.RestartPolicy
 		}
-		mv := OwnershipMove{
-			SandboxID:     req.SandboxID,
-			SourceNodeID:  sourceNodeID,
-			TargetNodeID:  resumeNodeID,
-			TargetHostIP:  targetIP,
-			OldEpoch:      oldEpoch,
-			RestartPolicy: restartPolicy,
-			Backend:       rec.Backend,
+		if err := sandboxstatus.SetPlacement(ctx, req.SandboxID, resumeNodeID, newEpoch, "", sourceNodeID, restartPolicy); err != nil {
+			log.G(ctx).Warnf("resume %s: set status placement: %v", req.SandboxID, err)
 		}
-		warnings, cerr := commitOwnershipMoveWithRetry(ctx, mv, newEpoch, sourceEpoch)
-		if cerr != nil {
-			if errors.Is(cerr, sandboxstatus.ErrTombstone) || errors.Is(cerr, sandboxstatus.ErrStaleMove) {
-				cleanupFailedPauseResume(ctx, calleeEndpoint, cubeletReq, req.SandboxID)
-				rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
-				rsp.Ret.RetMsg = fmt.Sprintf("resume ownership commit: %s", cerr.Error())
-				return rsp
-			}
-			log.G(ctx).Warnf("resume %s: ownership bookkeeping pending: %v", req.SandboxID, cerr)
-		}
-		for _, w := range warnings {
-			log.G(ctx).Warnf("resume %s: %s", req.SandboxID, w)
-			if strings.Contains(w, "proxy invalidation pending") {
-				proxyErr = errors.New(w)
-			}
-		}
-	} else {
-		if purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume"); purgeErr != nil {
-			log.G(ctx).Warnf("resume %s: relocate placement: %v", req.SandboxID, purgeErr)
-			proxyErr = purgeErr
-		}
+	}
+	var proxyErr error
+	if purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume"); purgeErr != nil {
+		log.G(ctx).Warnf("resume %s: relocate placement: %v", req.SandboxID, purgeErr)
+		proxyErr = purgeErr
 	}
 
 	// After Create the sandbox has a private rootfs, while reflink memory

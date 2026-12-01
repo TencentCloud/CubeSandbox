@@ -32,7 +32,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/ownerreclaim"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
@@ -438,16 +437,12 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			if initErr = sandboxstatus.Init(store.db); initErr != nil {
 				return
 			}
-			if initErr = ownerreclaim.Init(store.db); initErr != nil {
-				return
-			}
 			if initErr = snapshotsource.Init(store.db); initErr != nil {
 				return
 			}
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
-			sandboxspec.StartPlacementReconcile(ctx)
 		}
 		if includeSnapshotSide {
 			pausesnap.Init(store.db)

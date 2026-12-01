@@ -6,92 +6,47 @@ package task
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/ownerreclaim"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
-	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
+	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-// AnnotationPluginVolumeMounts mirrors the annotation CubeAPI uses to forward
-// plugin volume mount entries. Kept local so the task package does not depend
-// on the sandbox service (which imports task).
-const AnnotationPluginVolumeMounts = "plugin-volume-mounts"
-
-// recordNodeLostDestroy persists that a lost node still holds a sandbox. It is
-// written before the control plane drops its records, so a crash afterwards
-// still leaves the row for the retry worker.
-func recordNodeLostDestroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest, nodeID string) error {
-	if nodeID == "" {
-		return fmt.Errorf("node-lost destroy: cannot resolve node for sandbox %s", req.GetSandboxID())
+// releaseNodeLostResources releases the control-plane volume references of a
+// sandbox whose node cannot be reached. The dead node will never report its
+// final detach, so the control plane applies the 1→0 transition now.
+func releaseNodeLostResources(ctx context.Context, sandboxID, nodeID string) {
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return
 	}
-	sandboxID := strings.TrimSpace(req.GetSandboxID())
-	epoch := sandboxstatus.OwnerEpoch(ctx, sandboxID)
-	rec := &models.NodePendingReclaim{
-		NodeID:     nodeID,
-		SandboxID:  sandboxID,
-		OwnerEpoch: epoch,
-		Reason:     "deleted",
-		Kind:       "sandbox",
-		CreatedAt:  time.Now(),
-	}
-	if pause, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && pause != nil && strings.TrimSpace(pause.SnapshotID) != "" {
-		// The paused instance's only residual on the node is its pause package.
-		rec.Kind = "pause_package"
-		rec.RootfsName = strings.TrimSpace(pause.SnapshotID)
-		rec.Backend = strings.TrimSpace(pause.Backend)
-		if len(pause.PluginVolumeIDs) > 0 {
-			// The node cannot report the final detach itself; carry the volume
-			// references so ack/purge can release them.
-			if raw, merr := json.Marshal(pause.PluginVolumeIDs); merr == nil {
-				rec.VolumeIDs = string(raw)
+	seen := map[string]struct{}{}
+	add := func(ids []string) {
+		for _, id := range ids {
+			if id = strings.TrimSpace(id); id != "" {
+				seen[id] = struct{}{}
 			}
 		}
-	} else {
-		spec, _ := sandboxspec.Get(ctx, sandboxID)
-		rec.Backend = specBackend(spec)
-		if rec.Backend == "" || constants.IsJFSBackend(rec.Backend) {
-			// jfs lives in one cluster-wide namespace, so the exact object name
-			// is derivable from the generation the node still holds.
-			rec.RootfsName = fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, epoch)
+	}
+	if pause, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && pause != nil && strings.TrimSpace(pause.SnapshotID) != "" {
+		add(pause.PluginVolumeIDs)
+		if err := pausesnap.Delete(ctx, pause.SnapshotID); err != nil {
+			log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)
 		}
-		rec.VolumeIDs = specVolumeIDsJSON(spec)
+	} else if spec, err := sandboxspec.Get(ctx, sandboxID); err == nil {
+		add(sandboxspec.VolumeIDs(spec))
 	}
-	return ownerreclaim.Record(ctx, rec)
-}
-
-func specBackend(spec *sandboxtypes.CreateCubeSandboxReq) string {
-	if spec == nil {
-		return ""
+	events := make([]volrefcount.Event, 0, len(seen))
+	for id := range seen {
+		events = append(events, volrefcount.Event{VolumeID: id, Referenced: 0})
 	}
-	if backend := strings.TrimSpace(spec.Backend); backend != "" {
-		return backend
-	}
-	if spec.Annotations != nil {
-		return strings.TrimSpace(spec.Annotations[constants.CubeAnnotationStorageBackend])
-	}
-	return ""
-}
-
-func specVolumeIDsJSON(spec *sandboxtypes.CreateCubeSandboxReq) string {
-	return sandboxspec.VolumeIDsJSON(spec)
-}
-
-func specVolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
-	return sandboxspec.VolumeIDs(spec)
-}
-
-func logNodeLostDestroy(ctx context.Context, sandboxID, nodeID string) {
-	log.G(ctx).Warnf("node-lost destroy: sandbox=%s node=%s recorded for reclaim; control-plane clean-up completes now", sandboxID, nodeID)
+	volrefcount.ApplyEvents(ctx, dao.Default(), events)
+	log.G(ctx).Warnf("node-lost destroy: sandbox=%s node=%s released_volumes=%d", sandboxID, nodeID, len(events))
 }
 
 // DestroyNodeLostNow runs the node-lost destroy path synchronously for one

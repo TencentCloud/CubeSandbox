@@ -295,17 +295,17 @@ func TestDeleteAction_MultiNodeErrorOnce(t *testing.T) {
 	assert.Empty(t, stderr)
 }
 
-// TestMarkDownForceSendsBody verifies the mass-unreachable override reaches the
-// API as {"force":true}; without it a rowless node is rejected server-side.
-func TestMarkDownForceSendsBody(t *testing.T) {
+// TestMarkDownSendsNoOverrides verifies mark-down posts to the down endpoint
+// with no body: the absent label is the only precondition.
+func TestMarkDownSendsNoOverrides(t *testing.T) {
 	srv, cap, h, p := setupCaptureServer(t, map[string]any{"node_id": "node-1", "state": "down"})
 	defer srv.Close()
-	flags := []cli.Flag{cli.BoolFlag{Name: "force"}, cli.BoolFlag{Name: "json"}}
-	ctx := newCommandContext(t, "mark-down", flags, h, p, []string{"--force", "node-1"})
+	flags := []cli.Flag{cli.BoolFlag{Name: "json"}}
+	ctx := newCommandContext(t, "mark-down", flags, h, p, []string{"node-1"})
 
 	var err error
 	captureStdout(t, func() { err = dispositionMarkDownAction(ctx) })
 	assert.NoError(t, err)
 	assert.Equal(t, "/internal/v1/nodes/node-1/down", cap.path)
-	assert.Equal(t, true, cap.body["force"])
+	assert.Nil(t, cap.body)
 }

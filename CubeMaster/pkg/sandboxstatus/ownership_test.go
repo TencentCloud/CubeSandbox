@@ -67,7 +67,6 @@ func TestOwnerEpochOutranksStatusSeq(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, res.Applied)
-	require.Equal(t, "moved", res.Revoked)
 
 	got, err = Get(ctx, "sb")
 	require.NoError(t, err)
@@ -90,12 +89,11 @@ func TestOwnerEpochIgnoresStaleSeqWithinGeneration(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, res.Applied)
-	require.Empty(t, res.Revoked)
 }
 
-// TestSoftDeletedRowRevokesReport makes a late report after destroy a reclaim
-// signal instead of a resurrection.
-func TestSoftDeletedRowRevokesReport(t *testing.T) {
+// TestSoftDeletedRowIgnoresReport makes a late report after destroy a no-op
+// instead of a resurrection.
+func TestSoftDeletedRowIgnoresReport(t *testing.T) {
 	newOwnershipTestDB(t)
 	ctx := context.Background()
 	_, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb", HostID: "node-a", StatusSeq: 1, ReportedAt: time.Now()})
@@ -105,7 +103,6 @@ func TestSoftDeletedRowRevokesReport(t *testing.T) {
 	res, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb", HostID: "node-a", StatusSeq: 2, ReportedAt: time.Now()})
 	require.NoError(t, err)
 	require.False(t, res.Applied)
-	require.Equal(t, "deleted", res.Revoked)
 }
 
 // TestSetPlacementMovesRow covers both the update and the create-fallback for
@@ -134,28 +131,4 @@ func TestSetPlacementMovesRow(t *testing.T) {
 	require.Equal(t, "node-b", got.HostID)
 	require.Equal(t, int64(1), got.OwnerEpoch)
 	require.Equal(t, "", got.RestartPolicy)
-}
-
-// TestPendingReclaimBlocksReport proves a node that was told to reclaim a
-// sandbox cannot report it back to life, even before its local destroy ends.
-func TestPendingReclaimBlocksReport(t *testing.T) {
-	newOwnershipTestDB(t)
-	ctx := context.Background()
-	prev := pendingReclaim
-	t.Cleanup(func() { pendingReclaim = prev })
-	pendingReclaim = func(_ context.Context, nodeID, sandboxID string) (*models.NodePendingReclaim, error) {
-		if nodeID == "node-a" && sandboxID == "sb" {
-			return &models.NodePendingReclaim{NodeID: nodeID, SandboxID: sandboxID, Reason: "moved"}, nil
-		}
-		return nil, nil
-	}
-
-	res, err := Upsert(ctx, &models.SandboxStatus{
-		SandboxID: "sb", HostID: "node-a", StatusSeq: 1, ReportedAt: time.Now(),
-	})
-	require.NoError(t, err)
-	require.False(t, res.Applied)
-	require.Equal(t, "moved", res.Revoked)
-	_, err = Get(ctx, "sb")
-	require.ErrorIs(t, err, ErrNotFound)
 }

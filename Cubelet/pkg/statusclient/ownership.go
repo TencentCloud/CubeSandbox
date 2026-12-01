@@ -13,14 +13,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 )
 
-const (
-	ownershipBatchPath = "/internal/v1/sandbox-ownership/batch"
-	ownershipAckPath   = "/internal/v1/sandbox-ownership/ack"
-)
+const ownershipBatchPath = "/internal/v1/sandbox-ownership/batch"
 
 // Ownership verdicts returned by CubeMaster.
 const (
@@ -96,56 +91,4 @@ func (c *Client) CheckOwnership(ctx context.Context, nodeID string, items []Owne
 		return nil, fmt.Errorf("sandbox ownership batch: decode: %w", err)
 	}
 	return out, nil
-}
-
-// ReclaimedVolumeEvents is what the ack carries back so CubeMaster can apply
-// the node-level volume 1→0 transitions the silent destroy produced.
-type ReclaimedVolumeEvent = workflow.VolumeRefEvent
-
-// ReclaimedItem is one sandbox this node destroyed silently because CubeMaster
-// said another node owns it.
-type ReclaimedItem struct {
-	SandboxID   string                 `json:"sandbox_id"`
-	OwnerEpoch  int64                  `json:"owner_epoch"`
-	Reason      string                 `json:"reason,omitempty"`
-	VolumeEvent []ReclaimedVolumeEvent `json:"volume_events,omitempty"`
-}
-
-// AckOwnership reports silently reclaimed sandboxes back to CubeMaster. The
-// call is idempotent per (node, sandbox, epoch); a failure only delays volume
-// ref-count bookkeeping and pending-reclaim cleanup, never the reclaim itself.
-func (c *Client) AckOwnership(ctx context.Context, nodeID string, items []ReclaimedItem) error {
-	if c == nil {
-		return errors.New("nil status client")
-	}
-	if len(items) == 0 {
-		return nil
-	}
-	body, err := json.Marshal(struct {
-		NodeID string          `json:"node_id"`
-		Items  []ReclaimedItem `json:"items"`
-	}{NodeID: nodeID, Items: items})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+ownershipAckPath, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	rsp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer rsp.Body.Close()
-	if rsp.StatusCode == http.StatusNotFound || rsp.StatusCode == http.StatusNotImplemented {
-		_, _ = io.Copy(io.Discard, rsp.Body)
-		return ErrOwnershipUnsupported
-	}
-	if rsp.StatusCode != http.StatusOK {
-		slurp, _ := io.ReadAll(io.LimitReader(rsp.Body, 512))
-		return fmt.Errorf("sandbox ownership ack: http %d: %s", rsp.StatusCode, strings.TrimSpace(string(slurp)))
-	}
-	_, _ = io.Copy(io.Discard, rsp.Body)
-	return nil
 }

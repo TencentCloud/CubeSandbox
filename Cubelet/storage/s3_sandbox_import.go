@@ -11,7 +11,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -211,29 +210,15 @@ func (s *SandboxImport) importOne(ctx context.Context, name, role, uuid string) 
 	}
 	if !present {
 		if _, err := importer.ImportLvol(name, uuid); err != nil && !isCowSemantic(err, cubecow.SemAlreadyExists) {
-			s.cleanupFailedImport(ctx, store, name, role)
 			return "", fmt.Errorf("import %s %s (remote_uuid=%s): %w", role, name, uuid, err)
 		}
 	}
 	if _, err := store.engine.ActivateVolume(name); err != nil && !isCowSemantic(err, cubecow.SemAlreadyExists) {
-		s.cleanupFailedImport(ctx, store, name, role)
 		return "", fmt.Errorf("activate imported %s %s: %w", role, name, err)
 	}
 	dev, err := store.ResolveDevPath(ctx, name, cowKindVolume)
 	if err != nil {
-		s.cleanupFailedImport(ctx, store, name, role)
 		return "", fmt.Errorf("resolve imported %s %s: %w", role, name, err)
 	}
 	return dev, nil
-}
-
-// cleanupFailedImport removes the partially imported object so the next
-// candidate/target cannot activate it. Names are unique per attempt.
-func (s *SandboxImport) cleanupFailedImport(ctx context.Context, store cow.Store, name, role string) {
-	if store == nil || strings.TrimSpace(name) == "" {
-		return
-	}
-	if err := store.DeleteByKind(ctx, name, cowKindVolume); err != nil {
-		log.G(ctx).Warnf("s3 import cleanup %s %s: %v", role, name, err)
-	}
 }

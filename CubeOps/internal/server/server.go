@@ -44,7 +44,6 @@ type Server struct {
 	cancel   context.CancelFunc
 
 	dispHandler *disposition.Handler
-	dispCancel  context.CancelFunc
 }
 
 // New creates a new CubeOps server. blobs may be nil; warehouse routes then
@@ -127,9 +126,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	logging.G(ctx).Info("CubeOps shutting down")
-	if s.dispCancel != nil {
-		s.dispCancel()
-	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -139,31 +135,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
 }
 
-// startDisposition always wires the operator API and the node-delete purge
-// hook; disabling the watcher only stops automatic down detection. Operators
-// keep mark-down/recover/evacuate/purge and the pre-delete purge when
-// node_down_watcher.enabled=false.
+// startDisposition wires the operator-facing node failure workflow. There is
+// no background watcher: the operator marks a node down explicitly.
 func (s *Server) startDisposition() {
-	cfg := s.cfg.NodeDownWatcher
-	store := disposition.NewStore(s.store.DB())
-	svc := disposition.NewService(store, s.nodeSvc, s.cm, cfg)
-	s.dispHandler = disposition.NewHandler(svc)
-	s.nodeSvc.SetNodeDeleteHook(svc.OnNodeDeleted)
-	if !cfg.WatcherEnabled() {
-		return
-	}
-
-	var prober disposition.Prober
-	if s.cfg.OpsAgent.Port > 0 {
-		prober = opsagent.New(s.cfg.OpsAgent.Port, s.cfg.OpsAgent.PushTimeout)
-	}
-	watcher := disposition.NewWatcher(store, s.nodeSvc, prober, s.cm, cfg,
-		func(ctx context.Context, fn func(context.Context) error) error {
-			return s.store.WithAdvisoryLock(ctx, "cubeops:node-down-watcher", fn)
-		})
-	ctx, cancel := context.WithCancel(context.Background())
-	s.dispCancel = cancel
-	go watcher.Run(ctx)
+	s.dispHandler = disposition.NewHandler(disposition.NewService(s.nodeSvc, s.cm))
 }
 
 // buildRouter configures all routes on a gin engine.

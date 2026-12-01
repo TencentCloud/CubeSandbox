@@ -20,10 +20,9 @@ const (
 	// by it: same value + same cpuid_hash.
 	LabelMachineType = "cube.cubesandbox.io/machine-type"
 
-	// LabelDisposition mirrors the CubeOps node disposition
-	// (cubelet_down/down/reconciling) for CubeMaster. It is control-plane
-	// owned: only the disposition service may write it, and Cubelet
-	// registration plus generic label mutations must leave it intact.
+	// LabelDisposition marks a node as down for CubeMaster. It is
+	// control-plane owned: only the disposition service may write it, and
+	// Cubelet registration plus generic label mutations must leave it intact.
 	LabelDisposition = "cube.ops/disposition"
 )
 
@@ -49,6 +48,7 @@ const (
 	OpSetClusterQuota  = "set-cluster-quota"
 	OpDelete           = "delete"
 	OpMarkDown         = "mark-down"
+	OpRecover          = "recover"
+	OpEvacuate         = "evacuate"
 	OpDestroySandboxes = "destroy-sandboxes"
-	OpPurge            = "purge"
 )

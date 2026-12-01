@@ -540,16 +540,6 @@ func (c *Client) CountNodeSandboxes(ctx context.Context, hostID string) (int, er
 	return len(items), nil
 }
 
-// NodeSandboxes returns CubeMaster's control-plane inventory for one node.
-func (c *Client) NodeSandboxes(ctx context.Context, nodeID string) (json.RawMessage, error) {
-	return c.get(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes")
-}
-
-// NodeSandboxesSummary returns only the per-group counts for one node.
-func (c *Client) NodeSandboxesSummary(ctx context.Context, nodeID string) (json.RawMessage, error) {
-	return c.get(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/summary")
-}
-
 // EvacuateNode rebuilds a lost node's restartable sandboxes elsewhere.
 func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/evacuate", body)
@@ -558,35 +548,4 @@ func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface
 // DestroyNodeSandboxes destroys sandboxes on a lost node without calling it.
 func (c *Client) DestroyNodeSandboxes(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy", body)
-}
-
-// PurgeNode releases everything a deleted lost node still holds. force lets
-// CubeMaster clear reclaim rows for a node it does not currently see as
-// down/lost (CubeOps calls it while deleting a reconciling or untracked node).
-func (c *Client) PurgeNode(ctx context.Context, nodeID string, force bool) (json.RawMessage, error) {
-	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/purge"
-	if force {
-		path += "?force=true"
-	}
-	return c.post(ctx, path, nil)
-}
-
-// PostNodeEvent forwards one pre-encoded node event to CubeMaster.
-func (c *Client) PostNodeEvent(ctx context.Context, payload []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/v1/webhook-events", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	setTraceHeaders(req, RequestIDFromContext(ctx))
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("cubemaster returned %d: %s", resp.StatusCode, string(body))
-	}
-	return nil
 }

@@ -399,11 +399,6 @@ func (a *App) startWebhooks(ctx context.Context, cfg *config.Config) {
 		sandbox.SetWebhookPublisher(a.WebhookPublisher())
 		task.SetWebhookPublisher(a.WebhookPublisher())
 		templatecenter.SetWebhookPublisher(a.WebhookPublisher())
-		if a.webhooks != nil {
-			webhook.SetNodeEventIngestor(a.webhooks.IngestEncoded)
-		} else {
-			webhook.SetNodeEventIngestor(nil)
-		}
 		if err != nil {
 			CubeLog.Warnf("webhooks disabled: invalid startup configuration; values redacted")
 		}
@@ -448,7 +443,6 @@ func (a *App) startWebhooks(ctx context.Context, cfg *config.Config) {
 // Complete the webhook's bounded drain before the existing cancellation path
 // can terminate the process. Other services retain their shutdown behavior.
 func (a *App) shutdownWebhooksAndCancel(cancel context.CancelFunc) {
-	webhook.SetNodeEventIngestor(nil)
 	if a.webhooks != nil {
 		a.webhooks.Shutdown(context.Background())
 	}

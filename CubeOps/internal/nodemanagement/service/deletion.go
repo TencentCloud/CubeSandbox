@@ -80,12 +80,6 @@ func (svc *NodeService) DeleteNode(ctx context.Context, nodeID string, force boo
 		logging.G(ctx).Warnf("nodemgmt: force deleting node without sandbox inventory verification: node=%s", nodeID)
 	}
 
-	if svc.nodeDeleteHook != nil {
-		if err := svc.nodeDeleteHook(ctx, nodeID); err != nil {
-			return nil, fmt.Errorf("purge lost node %s before deletion: %w", nodeID, err)
-		}
-	}
-
 	if err := svc.store.DeleteNode(ctx, nodeID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("%w: %s", ErrNodeNotFound, nodeID)
