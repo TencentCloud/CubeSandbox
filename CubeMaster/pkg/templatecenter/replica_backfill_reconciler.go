@@ -68,7 +68,7 @@ var (
 		if err != nil {
 			return nil, err
 		}
-		return placementScopeFromJobs(ctx, records), nil
+		return placementScopeFromJobs(ctx, templateID, records), nil
 	}
 	backfillArtifact        = getRootfsArtifactByID
 	backfillReplicas        = ListReplicas
@@ -86,17 +86,18 @@ var (
 // every redo after it. A create without a scope means every in-scope node
 // (nil). Without a usable create (none on record, or its request no longer
 // decodes) the redo scopes alone are used, so a scoped template does not
-// widen to the whole fleet. A row that does not decode is skipped with a
-// warning: the scope only narrows targets, so one bad historical row must
+// widen to the whole fleet; an undecodable create still ends the walk, so
+// redos before it do not count. Any row that does not decode is logged and
+// skipped: the scope only narrows targets, so one bad historical row must
 // not block backfill for good.
-func placementScopeFromJobs(ctx context.Context, records []models.TemplateImageJob) []string {
+func placementScopeFromJobs(ctx context.Context, templateID string, records []models.TemplateImageJob) []string {
 	var redoScopes [][]string
 	for _, record := range records {
 		isCreate := strings.EqualFold(record.Operation, JobOperationCreate)
 		req, err := unmarshalTemplateImageJobRequest(record.RequestJSON)
 		if err != nil {
 			log.G(ctx).Warnf("template replica backfill: skip undecodable %s job %s in placement scope, template=%s err=%v",
-				strings.ToLower(record.Operation), record.JobID, record.TemplateID, err)
+				strings.ToLower(record.Operation), record.JobID, templateID, err)
 			if isCreate {
 				break
 			}
