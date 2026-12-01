@@ -18,12 +18,12 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestNodeInventoryRollout(t *testing.T) {
+func TestNodeInventoryLifecycle(t *testing.T) {
 	const inventoryMigrationVersion int64 = 20261125031758
 	withWarehouseStores(t, func(t *testing.T, backend *store.Store) {
 		ctx := context.Background()
 		db := backend.DB()
-		compat, split := nmstore.NewNodeStore(db, false), nmstore.NewNodeStore(db, true)
+		nodes := nmstore.NewNodeStore(db)
 		report := nmstore.NodeStatus{NodeID: "node", HeartbeatUnix: 234, HeartbeatReceivedUnix: 101,
 			Healthy: true, ConditionsJSON: "[]", ImagesJSON: "[]", LocalTemplatesJSON: `[{"id":"a"}]`}
 
@@ -35,49 +35,37 @@ func TestNodeInventoryRollout(t *testing.T) {
 		}
 		checkReaders := func() {
 			t.Helper()
-			for _, reader := range []nmstore.NodeStore{compat, split} {
-				got, err := reader.GetStatus(ctx, report.NodeID)
-				require.NoError(t, err)
-				require.Equal(t, report.HeartbeatReceivedUnix, got.HeartbeatReceivedUnix)
-				require.Equal(t, report.HeartbeatUnix, got.HeartbeatUnix)
-				require.Equal(t, report.Healthy, got.Healthy)
-				require.Equal(t, report.ImagesJSON, got.ImagesJSON)
-				require.Equal(t, report.LocalTemplatesJSON, got.LocalTemplatesJSON)
-				rows, err := reader.ListStatuses(ctx)
-				require.NoError(t, err)
-				require.Equal(t, []nmstore.NodeStatus{*got}, rows)
-			}
+			got, err := nodes.GetStatus(ctx, report.NodeID)
+			require.NoError(t, err)
+			require.Equal(t, report.HeartbeatReceivedUnix, got.HeartbeatReceivedUnix)
+			require.Equal(t, report.HeartbeatUnix, got.HeartbeatUnix)
+			require.Equal(t, report.Healthy, got.Healthy)
+			require.Equal(t, report.ImagesJSON, got.ImagesJSON)
+			require.Equal(t, report.LocalTemplatesJSON, got.LocalTemplatesJSON)
+			rows, err := nodes.ListStatuses(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []nmstore.NodeStatus{*got}, rows)
 		}
 
-		require.NoError(t, compat.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: report.NodeID}))
-		// Existing row before any new writer has reported.
+		require.NoError(t, nodes.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: report.NodeID}))
+		// Row left by an older instance.
 		require.NoError(t, db.Create(&report).Error)
 		checkReaders()
 		report.HeartbeatReceivedUnix++
-		queries := 0
-		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:compat_queries", func(tx *gorm.DB) {
-			queries++
-		}))
-		input := report
-		require.NoError(t, compat.UpsertStatus(ctx, &report))
-		require.Zero(t, queries)
-		require.Equal(t, input, report)
-		require.NoError(t, db.Callback().Query().Remove("test:compat_queries"))
-		require.Equal(t, report.LocalTemplatesJSON, readInline().LocalTemplatesJSON)
-		var inventoryCount int64
-		require.NoError(t, db.Table("t_cube_node_inventory").Count(&inventoryCount).Error)
-		require.Zero(t, inventoryCount)
-		// A legacy writer only updates the status table, even in the same second.
+		// Legacy writer: status table only.
 		report.LocalTemplatesJSON = `[{"id":"b"}]`
-		require.NoError(t, db.Model(&report).Update("local_templates_json", report.LocalTemplatesJSON).Error)
+		require.NoError(t, db.Model(&report).Updates(map[string]any{
+			"local_templates_json":    report.LocalTemplatesJSON,
+			"heartbeat_received_unix": report.HeartbeatReceivedUnix,
+		}).Error)
 		checkReaders()
-		require.NoError(t, split.UpsertStatus(ctx, &report))
+		require.NoError(t, nodes.UpsertStatus(ctx, &report))
 		require.Empty(t, readInline().LocalTemplatesJSON)
-		var splitCount int64
+		var nullInline int64
 		require.NoError(t, db.Model(&nmstore.NodeStatus{}).
 			Where("node_id = ? AND images_json IS NULL AND local_templates_json IS NULL", report.NodeID).
-			Count(&splitCount).Error)
-		require.Equal(t, int64(1), splitCount)
+			Count(&nullInline).Error)
+		require.Equal(t, int64(1), nullInline)
 		checkReaders()
 
 		// A heartbeat with clock skew still advances the independent receipt time.
@@ -93,12 +81,12 @@ func TestNodeInventoryRollout(t *testing.T) {
 			report.HeartbeatUnix--
 			report.HeartbeatReceivedUnix++
 			report.Healthy = !report.Healthy
-			require.NoError(t, split.UpsertStatus(ctx, &report))
+			require.NoError(t, nodes.UpsertStatus(ctx, &report))
 		}
 		require.Zero(t, writes)
 		checkReaders()
 		report.ImagesJSON = `[{"names":["new"]}]`
-		require.NoError(t, split.UpsertStatus(ctx, &report))
+		require.NoError(t, nodes.UpsertStatus(ctx, &report))
 		require.Equal(t, 1, writes)
 		checkReaders()
 
@@ -107,24 +95,25 @@ func TestNodeInventoryRollout(t *testing.T) {
 		rejected := report
 		rejected.ImagesJSON = "reject"
 		rejected.HeartbeatReceivedUnix++
-		require.Error(t, split.UpsertStatus(ctx, &rejected))
+		require.Error(t, nodes.UpsertStatus(ctx, &rejected))
 		checkReaders()
 
-		// Switching the flag back also works on a node that still has split data.
-		report.ImagesJSON = `[{"names":["compat"]}]`
-		require.NoError(t, compat.UpsertStatus(ctx, &report))
+		// A later report clears inline fields a legacy writer repopulates.
+		report.ImagesJSON = `[{"names":["legacy"]}]`
+		require.NoError(t, db.Model(&report).Update("images_json", report.ImagesJSON).Error)
 		require.Equal(t, report.ImagesJSON, readInline().ImagesJSON)
 		checkReaders()
-		require.NoError(t, split.UpsertStatus(ctx, &report))
+		require.NoError(t, nodes.UpsertStatus(ctx, &report))
+		require.Empty(t, readInline().ImagesJSON)
 		checkReaders()
-		require.NoError(t, split.DeleteNode(ctx, report.NodeID))
+		require.NoError(t, nodes.DeleteNode(ctx, report.NodeID))
 		var count int64
 		require.NoError(t, db.Table("t_cube_node_inventory").Count(&count).Error)
 		require.Zero(t, count)
 
 		// A rollback must restore an offline node without waiting for a report.
 		report.ID = 0
-		require.NoError(t, split.UpsertStatus(ctx, &report))
+		require.NoError(t, nodes.UpsertStatus(ctx, &report))
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
 		// Keep all migrations older than this feature, including any that
@@ -149,7 +138,7 @@ func TestNodeInventoryOrderDoesNotWrite(t *testing.T) {
 	withWarehouseStores(t, func(t *testing.T, backend *store.Store) {
 		ctx := context.Background()
 		db := backend.DB()
-		nodes := nmstore.NewNodeStore(db, true)
+		nodes := nmstore.NewNodeStore(db)
 		require.NoError(t, nodes.UpsertRegistration(ctx, &nmstore.NodeRegistration{NodeID: "ordered-node"}))
 		svc := service.NewNodeService(nodes, service.DeclaredVersionInfo{})
 		writes := 0
@@ -202,7 +191,7 @@ func TestConcurrentNodeInventoryReports(t *testing.T) {
 		for i := range n {
 			go func() {
 				<-start
-				s := nmstore.NewNodeStore(backend.DB(), i%2 == 0)
+				s := nmstore.NewNodeStore(backend.DB())
 				errs <- s.UpsertStatus(ctx, &nmstore.NodeStatus{NodeID: "node", HeartbeatReceivedUnix: int64(i + 1),
 					ImagesJSON: fmt.Sprintf("[%d]", i+1), LocalTemplatesJSON: "[]"})
 			}()
@@ -211,7 +200,7 @@ func TestConcurrentNodeInventoryReports(t *testing.T) {
 		for range n {
 			require.NoError(t, <-errs)
 		}
-		got, err := nmstore.NewNodeStore(backend.DB(), true).GetStatus(ctx, "node")
+		got, err := nmstore.NewNodeStore(backend.DB()).GetStatus(ctx, "node")
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf("[%d]", got.HeartbeatReceivedUnix), got.ImagesJSON)
 	})

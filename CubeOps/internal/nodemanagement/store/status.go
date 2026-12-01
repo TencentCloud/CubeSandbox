@@ -23,7 +23,7 @@ type nodeInventory struct {
 func (nodeInventory) TableName() string { return "t_cube_node_inventory" }
 
 // UpsertStatus leaves the input unchanged, including its ID and timestamps.
-// Split writers lock the status row before publishing inventory in the same transaction.
+// The status-row lock serializes writers; inventory is written in the same transaction.
 func (s *gormNodeStore) UpsertStatus(ctx context.Context, status *NodeStatus) error {
 	conflict := clause.OnConflict{
 		Columns: []clause.Column{{Name: "node_id"}},
@@ -33,9 +33,6 @@ func (s *gormNodeStore) UpsertStatus(ctx context.Context, status *NodeStatus) er
 		}),
 	}
 	row := *status
-	if !s.splitInventory {
-		return s.db.WithContext(ctx).Clauses(conflict).Create(&row).Error
-	}
 
 	// A NUL byte cannot occur in JSON text.
 	sum := sha256.Sum256([]byte(status.ImagesJSON + "\x00" + status.LocalTemplatesJSON))

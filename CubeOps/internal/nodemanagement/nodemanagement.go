@@ -30,9 +30,9 @@ func DefaultDeclaredVersionInfo() DeclaredVersionInfo {
 }
 
 // New creates and initialises the node domain service.
-func New(ctx context.Context, db *gorm.DB, declared DeclaredVersionInfo, splitInventory bool) (*Service, error) {
+func New(ctx context.Context, db *gorm.DB, declared DeclaredVersionInfo) (*Service, error) {
 	svc := service.NewNodeServiceWithHostMeta(
-		store.NewNodeStore(db, splitInventory),
+		store.NewNodeStore(db),
 		store.NewHostMetaLoader(db),
 		declared,
 	)

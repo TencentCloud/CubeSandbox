@@ -84,12 +84,11 @@ type NodeStore interface {
 }
 
 type gormNodeStore struct {
-	db             *gorm.DB
-	splitInventory bool
+	db *gorm.DB
 }
 
-func NewNodeStore(db *gorm.DB, splitInventory bool) NodeStore {
-	return &gormNodeStore{db: db, splitInventory: splitInventory}
+func NewNodeStore(db *gorm.DB) NodeStore {
+	return &gormNodeStore{db: db}
 }
 
 func (s *gormNodeStore) UpsertRegistration(ctx context.Context, reg *NodeRegistration) error {
