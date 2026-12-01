@@ -457,12 +457,12 @@ func stripSelinuxXattrs(r io.Reader, f *os.File, dc io.Closer) *stripResult {
 				pw.CloseWithError(err)
 				return
 			}
-		if hdr.PAXRecords != nil {
-			for k := range hdr.PAXRecords {
-				if k == "SCHILY.xattr.security.selinux" {
-					delete(hdr.PAXRecords, k)
+			if hdr.PAXRecords != nil {
+				for k := range hdr.PAXRecords {
+					if k == "SCHILY.xattr.security.selinux" {
+						delete(hdr.PAXRecords, k)
+					}
 				}
-			}
 				if len(hdr.PAXRecords) == 0 {
 					hdr.PAXRecords = nil
 				}
