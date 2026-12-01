@@ -168,7 +168,9 @@ def fetch_state(sandbox):
         info = sandbox.get_info()
         return info.get("state") or "unknown"
     except Exception as exc:  # noqa: BLE001
-        # Once the sandbox is killed, get_info() typically raises (502 sandbox not found).
+        # Once the sandbox is killed, get_info() typically raises. The status
+        # differs by call path (CubeAPI answers 404, the proxy answers 502), so
+        # keep this status-agnostic.
         # We surface that as a synthetic terminal state so the rest of the
         # demo can pattern-match uniformly.
         return f"unreachable ({type(exc).__name__})"

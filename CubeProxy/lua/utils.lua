@@ -15,7 +15,6 @@ local GRPC_STATUS = {
     [400] = 3,  -- INVALID_ARGUMENT
     [403] = 7,  -- PERMISSION_DENIED
     [404] = 5,  -- NOT_FOUND
-    [410] = 9,  -- FAILED_PRECONDITION
     [502] = 14, -- UNAVAILABLE
     [503] = 14, -- UNAVAILABLE
 }
@@ -24,7 +23,6 @@ local GRPC_MESSAGE = {
     [400] = "bad request",
     [403] = "forbidden",
     [404] = "not found",
-    [410] = "gone",
     [502] = "bad gateway",
     [503] = "unavailable",
 }
@@ -89,9 +87,10 @@ end
 
 -- Convenience wrappers for the error shapes the dataplane returns.
 -- 400 = malformed request; 403 = traffic-token gate rejection
--- (deliberately distinct from 404 to preserve E2B header/status
--- compatibility for restricted-public-access clients); 404 hides
--- the cause of a broken route; 503 hides the specific failing subsystem.
+-- (deliberately distinct from the 502 that a missing sandbox returns,
+-- to preserve E2B header/status compatibility for
+-- restricted-public-access clients); 404 hides the cause of a broken
+-- route; 503 hides the specific failing subsystem.
 function _M.respond_bad_request(self)
     self:respond_with(400, '{"error":"bad request"}')
 end
@@ -117,6 +116,17 @@ local function json_safe_sandbox_id(ins_id)
     return ""
 end
 
+-- Routing accepts any number of digits, so an out-of-range port reaches the
+-- caller as a string that int64 formatting cannot represent (a 21-digit value
+-- prints as -9223372036854775808). Echo 0 for anything outside 1-65535.
+local function json_safe_port(port)
+    local n = tonumber(port)
+    if not n or n < 1 or n > 65535 or n % 1 ~= 0 then
+        return 0
+    end
+    return n
+end
+
 -- E2B-shaped 502s. Unlike respond_not_found they reveal whether the sandbox
 -- exists, which is accepted because sandbox ids are not guessable.
 function _M.respond_sandbox_not_found(self, ins_id)
@@ -129,7 +139,7 @@ end
 function _M.respond_port_not_open(self, ins_id, port)
     self:respond_with(502, string.format(
         '{"sandboxId":"%s","message":"%s","port":%d,"code":502}',
-        json_safe_sandbox_id(ins_id), PORT_NOT_OPEN_MESSAGE, tonumber(port) or 0),
+        json_safe_sandbox_id(ins_id), PORT_NOT_OPEN_MESSAGE, json_safe_port(port)),
         PORT_NOT_OPEN_MESSAGE)
 end
 

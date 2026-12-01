@@ -146,6 +146,19 @@ expect_exit(502,
         backend.resolve_backend("other-host", "3000")
     end)
 
+-- Routing accepts any number of digits. An out-of-range container port must not
+-- print as an int64 sentinel in the body.
+expect_exit(502,
+    '{"sandboxId":"other-host","message":"The sandbox is running but port is not open","port":0,"code":502}',
+    function()
+        backend.resolve_backend("other-host", "99999999999999999999")
+    end)
+expect_exit(502,
+    '{"sandboxId":"other-host","message":"The sandbox is running but port is not open","port":0,"code":502}',
+    function()
+        backend.resolve_backend("other-host", "70000")
+    end)
+
 -- Pause and displacement strip SandboxIP and every port mapping together. Such
 -- a route no longer has an address, so it answers like a missing route on both
 -- the same-host and the cross-node path.
