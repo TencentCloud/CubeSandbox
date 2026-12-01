@@ -56,14 +56,19 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     #mount -t tmpfs -o size=100m none /data/cubelet/cleanup
     root_path = "/data/cubelet/cleanup"
   [plugins."io.cubelet.internal.v1.cgroup"]
-    pool_size = 3000
+    # Only the active pool is prewarmed. The budget is host.quota.mvm_limit
+    # (when positive) or pool_size: poolV1 prewarms budget+1 slots; poolV2
+    # splits the budget across NUMA nodes. The pool grows on demand; it is
+    # not a sandbox limit. Lowering it only reduces prewarming: existing
+    # slots and assignments are retained.
+    pool_size = 1000
     pool_workers = 1
     # Pin each sandbox's CPUs and memory to one NUMA node by placing it under
     # cube_sandbox_v2/sandbox/numa<N>. Off by default.
     #
     # The pool is pre-provisioned only when this is on AND the host has more
-    # than one NUMA node, as pool_size slots per node. Otherwise it is not
-    # created at all, and sandboxes from an earlier run stay untouched until
+    # than one NUMA node, dividing the effective budget across nodes. Otherwise
+    # it is not created at all, and sandboxes from an earlier run stay untouched until
     # they are destroyed. Requires a usable cpuset controller; cubelet refuses
     # to start if any node has no CPUs (memory-only CXL/PMEM, or all CPUs listed
     # in cgroup_disable_cpuset_list).
