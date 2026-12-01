@@ -765,6 +765,40 @@ export TENCENTCLOUD_BUILD_IMAGES=0          # 复用已推送的镜像
 
 上述文件也内嵌在 `assets/package/sandbox-package.tar.gz` 中（供跳板机侧的 `build_images.sh` 使用）；顶层副本只是让部署器无需先解压内层包即可访问。
 
+### 私有 CA 镜像仓库信任（可信 CA 证书）
+
+若 TemplateCenter 拉取镜像的仓库使用私有 CA 签发的证书，请以 Terraform 变量形式传入证书。这些值**不会**读入或写入 `.env`，推荐写入 `terraform/tencentcloud/terraform.tfvars`（可跨次运行持久生效），或在每次运行 `create.sh` 前通过 `TF_VAR_` 环境变量导出：
+
+```hcl
+# deploy/one-click/terraform/tencentcloud/terraform.tfvars
+templatecenter_trusted_ca_certs = [
+  <<-EOT
+  -----BEGIN CERTIFICATE-----
+  <替换为真实的 PEM CA 证书>
+  -----END CERTIFICATE-----
+  EOT
+]
+```
+
+或单次运行时通过环境变量传入：
+
+```bash
+export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM 正文>\n-----END CERTIFICATE-----"]'
+./terraform/tencentcloud/create.sh
+```
+
+- **重跑生命周期：** 每次运行 `create.sh` 都必须提供该变量（写入 `terraform.tfvars` 可避免遗忘）。重跑时若未提供，不仅会移除 `cube-templatecenter` 的挂载与 `SSL_CERT_DIR`，由于 Deployment 的 `volume` 块对托管 ConfigMap（`cube-templatecenter-trusted-ca`）存在静态依赖边，该 ConfigMap 也会在同一次 targeted addons apply 中**一并被销毁**；后续重新提供变量时会自动重建。
+- **机制与边界：** 每个条目可含一或多个证书（证书链），渲染为 `ca-N.crt` key 并以只读方式挂载到 `/etc/cube/trusted-ca`，通过 `SSL_CERT_DIR` 暴露给 Go——Go 在系统信任库**之外追加**读取该目录，公共 CA 仓库不受影响。注意 `SSL_CERT_DIR` 会对 `cube-templatecenter` pod 的**全部出站 TLS 连接**生效，不仅限于镜像仓库拉取。
+- **校验规则：** 仅接受完整的大写 PEM `CERTIFICATE` 块（含 base64 正文）；畸形块或非证书块（如私钥）会在首次 plan 时被拒绝，写入时会逐行去除首尾空白，因此从 YAML 复制出来的缩进块也能正常生效。Terraform 无法在 plan 期解码校验 DER/X.509 语义，若 PEM 封装合法但 DER 损坏，Go 会在运行期静默跳过。
+- **自建 ConfigMap（备选路径）：** 可设置 `templatecenter_trusted_ca_existing_config_map`（与 `templatecenter_trusted_ca_certs` 互斥），挂载你在 `cubesandbox` namespace 中自行维护的 ConfigMap：
+  1. 首次部署时先按默认配置正常运行 `./terraform/tencentcloud/create.sh`，以便先创建 `cubesandbox` namespace。
+  2. 登录跳板机（内置 `/root/.kube/config`）创建 ConfigMap（不要使用为 inline 路径保留的名称 `cube-templatecenter-trusted-ca`，plan 会拒绝；且 key 内容须为列 0 标准 PEM，此路径不做缩进清理）：
+     ```bash
+     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
+     ```
+  3. 设置 `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca`（或写入 `terraform.tfvars`）后重跑 `create.sh`。
+- **滚动与验证：** inline 证书内容变更会通过 checksum 注解自动滚动 pod；自建 ConfigMap 内容变更需在跳板机手动执行 `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`。可在跳板机执行 `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca` 验证挂载生效。
+
 ### 运行环境要求与 Terraform 说明
 
 `create.sh` 在你的本地机器上驱动 Terraform，无需事先手动安装 Terraform：

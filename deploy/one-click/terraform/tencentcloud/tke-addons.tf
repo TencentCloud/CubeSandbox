@@ -140,6 +140,16 @@ locals {
 
   # Precondition for creating the TKE addons
   deploy_addons = var.create_tke && var.deploy_tke_addons
+
+  # Keep line trimming in sync with variables.tf.
+  templatecenter_trusted_ca_certs_normalized = [
+    for pem in var.templatecenter_trusted_ca_certs :
+    join("\n", [for line in split("\n", pem) : trimspace(line)])
+  ]
+  templatecenter_trusted_ca_enabled = (
+    length(var.templatecenter_trusted_ca_certs) > 0 ||
+    var.templatecenter_trusted_ca_existing_config_map != ""
+  )
 }
 
 resource "random_password" "cube_admin_token" {
@@ -667,6 +677,29 @@ resource "kubernetes_secret" "templatecenter_conf" {
   }
 }
 
+# Managed ConfigMap for inline trusted CA certs used by cube-templatecenter.
+resource "kubernetes_config_map" "templatecenter_trusted_ca" {
+  count = local.deploy_addons && length(var.templatecenter_trusted_ca_certs) > 0 ? 1 : 0
+
+  # Enforced here during the addons apply (cross-variable validation needs Terraform >= 1.9).
+  lifecycle {
+    precondition {
+      condition     = var.templatecenter_trusted_ca_existing_config_map == ""
+      error_message = "templatecenter_trusted_ca_certs and templatecenter_trusted_ca_existing_config_map are mutually exclusive: inline certs render a terraform-managed ConfigMap; existing_config_map references one you own."
+    }
+  }
+
+  metadata {
+    # Must match the reserved name in variables.tf and create.sh.
+    name      = "cube-templatecenter-trusted-ca"
+    namespace = kubernetes_namespace.cubesandbox[0].metadata[0].name
+    labels    = { app = "cube-templatecenter" }
+  }
+
+  # One ca-N.crt key per entry (each entry may contain a certificate chain).
+  data = { for i, pem in local.templatecenter_trusted_ca_certs_normalized : "ca-${i}.crt" => pem }
+}
+
 resource "kubernetes_deployment" "templatecenter" {
   count      = local.deploy_addons ? 1 : 0
   depends_on = [kubernetes_deployment.cubemaster, kubernetes_secret.templatecenter_conf]
@@ -709,6 +742,10 @@ resource "kubernetes_deployment" "templatecenter" {
     template {
       metadata {
         labels = { app = "cube-templatecenter" }
+        # Roll pods when normalized inline certs change; null when disabled to avoid plan diff.
+        annotations = length(var.templatecenter_trusted_ca_certs) > 0 ? {
+          "checksum/trusted-ca" = sha256(jsonencode(local.templatecenter_trusted_ca_certs_normalized))
+        } : null
       }
       spec {
         # With use_cfs=false TC must land on the SAME NODE as a cubemaster
@@ -762,6 +799,14 @@ resource "kubernetes_deployment" "templatecenter" {
             name  = "CUBE_TEMPLATE_CENTER_ARTIFACT_STORE_DIR"
             value = "/data/CubeMaster/storage"
           }
+          # Append mounted CA dir to Go's TLS search path while keeping the system CA bundle active.
+          dynamic "env" {
+            for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
+            content {
+              name  = "SSL_CERT_DIR"
+              value = "/etc/cube/trusted-ca:/etc/ssl/certs:/etc/pki/tls/certs"
+            }
+          }
           port {
             name           = "http"
             container_port = 8090
@@ -790,6 +835,14 @@ resource "kubernetes_deployment" "templatecenter" {
             name       = "cube-egress-ca"
             mount_path = "/etc/cube/ca"
             read_only  = true
+          }
+          dynamic "volume_mount" {
+            for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
+            content {
+              name       = "trusted-ca"
+              mount_path = "/etc/cube/trusted-ca"
+              read_only  = true
+            }
           }
         }
         # Share the same storage backend as CubeMaster: the same NFS export
@@ -833,6 +886,16 @@ resource "kubernetes_deployment" "templatecenter" {
             items {
               key  = "conf.yaml"
               path = "conf.yaml"
+            }
+          }
+        }
+        # Mount the operator-owned ConfigMap if set, otherwise the managed one (also creates the -target dependency edge).
+        dynamic "volume" {
+          for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
+          content {
+            name = "trusted-ca"
+            config_map {
+              name = var.templatecenter_trusted_ca_existing_config_map != "" ? var.templatecenter_trusted_ca_existing_config_map : kubernetes_config_map.templatecenter_trusted_ca[0].metadata[0].name
             }
           }
         }

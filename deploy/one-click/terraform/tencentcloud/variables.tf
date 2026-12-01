@@ -350,6 +350,40 @@ variable "templatecenter_replicas" {
     error_message = "templatecenter_replicas must be an integer >= 1."
   }
 }
+
+variable "templatecenter_trusted_ca_certs" {
+  description = "Inline PEM CA certificates (CERTIFICATE blocks only) trusted by cube-templatecenter via SSL_CERT_DIR. Supply via terraform.tfvars to persist across reruns; omitting on rerun removes trust and destroys the managed ConfigMap. Mutually exclusive with templatecenter_trusted_ca_existing_config_map."
+  type        = list(string)
+  default     = []
+
+  # Allow complete uppercase PEM CERTIFICATE blocks only; fails on the first plan.
+  # Keep line trimming in sync with tke-addons.tf.
+  validation {
+    condition = alltrue([
+      for norm in [for pem in var.templatecenter_trusted_ca_certs :
+        join("\n", [for line in split("\n", pem) : trimspace(line)])
+      ] :
+      length(regexall("(?m)^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]+\n+)+-----END CERTIFICATE-----$", norm)) > 0 &&
+      length(regexall("(?m)^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]+\n+)+-----END CERTIFICATE-----$", norm)) ==
+      length(regexall("(?i)-----BEGIN", norm)) &&
+      length(regexall("(?i)-----BEGIN", norm)) ==
+      length(regexall("(?i)-----END", norm))
+    ])
+    error_message = "templatecenter_trusted_ca_certs must contain complete, uppercase PEM CERTIFICATE blocks with base64 bodies only; malformed blocks and non-CERTIFICATE blocks (such as private keys) are rejected."
+  }
+}
+
+variable "templatecenter_trusted_ca_existing_config_map" {
+  description = "Name of an operator-managed ConfigMap in the cubesandbox namespace containing column-0 PEM CA certificates for cube-templatecenter (mutually exclusive with templatecenter_trusted_ca_certs; 'cube-templatecenter-trusted-ca' is reserved)."
+  type        = string
+  default     = ""
+
+  # Reserved for the managed ConfigMap so drift reconciliation never deletes an operator-owned one.
+  validation {
+    condition     = var.templatecenter_trusted_ca_existing_config_map != "cube-templatecenter-trusted-ca"
+    error_message = "'cube-templatecenter-trusted-ca' is reserved for the terraform-managed ConfigMap on the inline path; choose a different name for your own ConfigMap."
+  }
+}
 # Per-component replica counts. All four default to 1 in env.example / variables.tf
 # and are independently tunable via -var / TF_VAR_* / the TENCENTCLOUD_*_REPLICAS
 # env knobs wired by create.sh.
