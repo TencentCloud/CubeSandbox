@@ -201,6 +201,10 @@ func fullCreateRequest() *CreateCubeSandboxReq {
 					},
 				},
 			},
+			Lifecycle: &cubeboxv1.TemplateLifecycleCommands{
+				PostStart: []string{"/bin/post-start"},
+				PreStop:   []string{"/bin/pre-stop"},
+			},
 			Id: "ctr-1",
 			Hooks: &Hooks{Prestart: []*Hook{{
 				Path:    "/hook",
