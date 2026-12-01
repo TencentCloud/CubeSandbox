@@ -122,9 +122,11 @@ var bundleFiles = []string{
 // a workload that runs apt install some-package and triggers a
 // post-install hook) pick the CA up too.
 var anchorDirs = []string{
-	"usr/local/share/ca-certificates",  // Debian/Ubuntu
-	"etc/pki/ca-trust/source/anchors",  // RHEL/Fedora/CentOS
-	"etc/ca-certificates/trust-source", // Arch
+	"usr/local/share/ca-certificates",           // Debian/Ubuntu
+	"etc/pki/ca-trust/source/anchors",           // RHEL/Fedora/CentOS
+	"etc/ca-certificates/trust-source",          // Arch
+	"system/etc/security/cacerts",               // Android system trust store (pre-APEX location)
+	"system/apex/com.android.conscrypt/cacerts", // Android 14+ conscrypt APEX system store
 }
 
 // seedBundlePath is the bundle file we *create* from scratch when an
@@ -136,6 +138,31 @@ var anchorDirs = []string{
 // pass runs first and, on an image without a bundle, records it "missing"; the
 // seed pass then creates it.
 const seedBundlePath = "etc/ssl/certs/ca-certificates.crt"
+
+// androidCacertsDirs are the Android system trust store entries from
+// anchorDirs. Unlike the Linux anchor dirs (where update-ca-* parses any
+// PEM file), Android's TLS stack loads system CAs by their OpenSSL
+// X509_NAME_hash_old file name (<hash>.<n>, as produced by
+// `openssl x509 -subject_hash_old`; see OpenSSLSubjectHashOld), so the
+// anchor copies in these directories must be written under that name to
+// be honoured at runtime.
+//
+// Android 14 moved the system store into the conscrypt APEX: the
+// runtime reads the copy under system/apex/com.android.conscrypt, while
+// system/etc/security/cacerts remains for older releases and legacy
+// tooling. Stock A14 images ship both directories with identical
+// content, so the bake writes both and whichever the runtime reads has
+// the root.
+var androidCacertsDirs = map[string]bool{
+	"system/etc/security/cacerts":               true,
+	"system/apex/com.android.conscrypt/cacerts": true,
+}
+
+// isAndroidCacertsDir reports whether rel is one of the Android system
+// trust store directories that load anchors by subject-hash name.
+func isAndroidCacertsDir(rel string) bool {
+	return androidCacertsDirs[rel]
+}
 
 // Bake runs against rootfsDir, applying caPEM to every bundle/anchor
 // location it finds. Returns the structured Result plus an error iff
@@ -169,6 +196,12 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		return Result{}, err
 	}
 	canonical := pem.EncodeToMemory(caBlock)
+	// parseCA already validated the block parses as x509; keep the
+	// parsed form for the Android anchor's subject-hash file name.
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return Result{}, fmt.Errorf("cube_egress_ca: re-parse caPEM: %w", err)
+	}
 
 	res := Result{Fingerprint: fingerprint}
 	for _, rel := range bundleFiles {
@@ -189,9 +222,21 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		}
 	}
 
+	// Pre-compute the Android subject-hash anchor name. One MD5 of the
+	// subject costs nanoseconds even for images with no Android anchor
+	// directory, and keeping it outside the loop avoids recomputing it
+	// per entry.
+	androidAnchorHash := fmt.Sprintf("%08x", OpenSSLSubjectHashOld(caCert))
+
 	for _, rel := range anchorDirs {
 		full := filepath.Join(rootfsDir, rel)
-		written, reason, err := dropAnchor(full, canonical)
+		var written bool
+		var reason string
+		if isAndroidCacertsDir(rel) {
+			written, reason, err = dropAndroidAnchor(full, androidAnchorHash, canonical)
+		} else {
+			written, reason, err = dropAnchor(full, canonical)
+		}
 		if err != nil {
 			return res, fmt.Errorf("cube_egress_ca: drop anchor in %s: %w", rel, err)
 		}
@@ -344,6 +389,55 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 		return false, "", err
 	}
 	return true, "", nil
+}
+
+// dropAndroidAnchor writes the CA to the first free <hash>.<n> slot in
+// the Android system trust store. Unlike Linux anchor dirs (which use a
+// unique file name), Android's <hash>.<n> namespace is shared with the
+// image's own preinstalled CAs: writing .0 unconditionally would destroy
+// a preinstalled CA whose subject hashes to the same value. The scan
+// finds either our cert (idempotent "present") or the first empty slot,
+// so a collision lands at <hash>.1, <hash>.2, and so on — exactly how
+// Android's own update tools handle renewed certs sharing a subject.
+func dropAndroidAnchor(dir, baseHash string, canonical []byte) (bool, string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "dir missing", nil
+		}
+		return false, "", err
+	}
+	if !info.IsDir() {
+		return false, "not a directory", nil
+	}
+
+	// Scan existing slots for our cert (idempotent no-op) and find the
+	// first free slot.
+	for n := 0; n < 100; n++ {
+		fileName := fmt.Sprintf("%s.%d", baseHash, n)
+		full := filepath.Join(dir, fileName)
+		existing, err := os.ReadFile(full)
+		if err == nil {
+			if bytes.Equal(existing, canonical) {
+				return false, "present", nil
+			}
+			continue // different cert in this slot, try the next
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, "", err
+		}
+		// Slot is free — write here.
+		tmp := full + ".cube-egress-tmp"
+		if err := os.WriteFile(tmp, canonical, 0o644); err != nil {
+			return false, "", err
+		}
+		if err := os.Rename(tmp, full); err != nil {
+			_ = os.Remove(tmp)
+			return false, "", err
+		}
+		return true, "", nil
+	}
+	return false, "no free slot within 100 entries", nil
 }
 
 // seedBundle creates a fresh ca-bundle at `full` containing only the
