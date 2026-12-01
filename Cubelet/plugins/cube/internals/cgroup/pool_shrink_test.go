@@ -16,8 +16,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle"
 )
 
-// Directory enumeration is backed by a persistent tree, not the list of Create
-// calls. This models slots that predate the current process and have no DB row.
+// Directory enumeration comes from a persistent tree, modeling slots that
+// predate this process and have no DB row.
 type shrinkTestHandle struct {
 	*poolTestHandle
 	root     string
@@ -174,6 +174,63 @@ func TestPoolShrinkStillRetriesDirtySlots(t *testing.T) {
 			require.Len(t, h.recorded().cleaned, 4, "each dirty slot was retried")
 			require.Empty(t, h.recorded().deleted)
 			require.DirExists(t, filepath.Join(h.root, orphan))
+		})
+	}
+}
+
+func TestGetCleansRetainedOutOfRangeSlotsAndQuarantinesDirtyFailure(t *testing.T) {
+	for _, activeV2 := range []bool{false, true} {
+		t.Run(strconv.FormatBool(activeV2), func(t *testing.T) {
+			stubPrewarmNodes(t, 1)
+			v1, v2 := newShrinkTestHandle(t), newShrinkTestHandle(t)
+			active := v1
+			budget := 0 // poolV1 prewarmSize = 1 (slot 0)
+			if activeV2 {
+				active = v2
+				budget = 1 // poolV2 prewarmSize = 1 (slot 0)
+			}
+			// Retained directories left behind by a smaller prewarm budget.
+			for id := uint16(0); id <= 2; id++ {
+				group := MakeCgroupPathByID(MakeFullCgID(id, activeV2, 0))
+				require.NoError(t, os.MkdirAll(filepath.Join(active.root, group), 0755))
+			}
+
+			p, _ := newPoolForTest(t, v1, v2, budget, activeV2)
+			require.NoError(t, p.init())
+			t.Cleanup(p.stop)
+
+			// Inside prewarmSize: the hot path must not clean.
+			cg0, err := p.Get(context.Background(), "warm-0", activeV2, 0)
+			require.NoError(t, err)
+			require.Equal(t, MakeFullCgID(0, activeV2, 0), *cg0)
+			require.Empty(t, active.recorded().cleaned)
+
+			// Outside prewarmSize: a failed clean quarantines the slot instead
+			// of releasing it.
+			active.cleanErr = errors.New("stuck process in retained slot")
+			_, err = p.Get(context.Background(), "retained-fail", activeV2, 0)
+			require.Error(t, err)
+			slot1 := MakeFullCgID(1, activeV2, 0)
+			p.mutex.RLock()
+			_, isDirty := p.dirtySet[slot1]
+			p.mutex.RUnlock()
+			require.True(t, isDirty, "uncleanable retained slot must be quarantined in dirtySet")
+			require.Contains(t, p.All(), slot1, "quarantined slot stays allocated so next Get skips it")
+
+			// The next Get skips slot 1, expands to slot 2, and cleans it.
+			active.cleanErr = nil
+			cg2, err := p.Get(context.Background(), "retained-ok", activeV2, 0)
+			require.NoError(t, err)
+			slot2 := MakeFullCgID(2, activeV2, 0)
+			require.Equal(t, slot2, *cg2)
+			require.Contains(t, active.recorded().cleaned, MakeCgroupPathByID(slot2))
+
+			// Tidy retries the quarantined slot via Put.
+			require.Empty(t, p.Tidy())
+			p.mutex.RLock()
+			_, stillDirty := p.dirtySet[slot1]
+			p.mutex.RUnlock()
+			require.False(t, stillDirty)
 		})
 	}
 }

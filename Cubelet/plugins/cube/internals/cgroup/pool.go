@@ -34,6 +34,38 @@ func isNotExistError(err error) bool {
 		strings.Contains(err.Error(), "not exist"))
 }
 
+// legacySlotSet tracks assignments from an inactive pool. Reporting and
+// release still see them; their cgroups are never touched.
+type legacySlotSet struct {
+	mu  sync.Mutex
+	ids map[uint32]struct{}
+}
+
+func (s *legacySlotSet) trackLegacy(id uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ids == nil {
+		s.ids = make(map[uint32]struct{})
+	}
+	s.ids[id] = struct{}{}
+}
+
+func (s *legacySlotSet) forgetLegacy(id uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.ids, id)
+}
+
+func (s *legacySlotSet) legacyAll() []uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := make([]uint32, 0, len(s.ids))
+	for id := range s.ids {
+		all = append(all, id)
+	}
+	return all
+}
+
 type cgPool struct {
 	dirtySet map[uint32]struct{}
 	mutex    sync.RWMutex
@@ -80,32 +112,38 @@ func (p *cgPool) addIndividualCgroup(group ...string) {
 	}
 }
 
-func (p *cgPool) createCgroup(ctx context.Context, fullCgID uint32) error {
-	var handle handle.Interface
-	var err error
-	group := MakeCgroupPathByID(fullCgID)
-
+func (p *cgPool) handleFor(fullCgID uint32) handle.Interface {
 	if IsPoolV2ID(fullCgID) {
-		handle = p.poolV2Handle
-	} else {
-		handle = p.poolV1Handle
+		return p.poolV2Handle
 	}
+	return p.poolV1Handle
+}
 
-	exists := handle.IsExist(ctx, group)
-	if exists {
-		return nil
+func (p *cgPool) shouldSetReparentFile() bool {
+	return p.reparentFileEnabled != nil && p.reparentFileEnabled()
+}
+
+func (p *cgPool) cleanCgroupForReuse(ctx context.Context, fullCgID uint32) error {
+	return p.handleFor(fullCgID).CleanForReuse(ctx, MakeCgroupPathByID(fullCgID))
+}
+
+func (p *cgPool) createCgroup(ctx context.Context, fullCgID uint32) (bool, error) {
+	group := MakeCgroupPathByID(fullCgID)
+	h := p.handleFor(fullCgID)
+
+	if h.IsExist(ctx, group) {
+		return false, nil
 	}
 	log.G(ctx).Debugf("cgroup %s not exist, create it", group)
-	err = handle.Create(ctx, group)
-	if err != nil {
-		return fmt.Errorf("create cgroup %s error: %w", group, err)
+	if err := h.Create(ctx, group); err != nil {
+		return false, fmt.Errorf("create cgroup %s error: %w", group, err)
 	}
 
 	// Best effort: a disabled config still writes 0 to any existing
 	// reparent file; failures do not fail creation.
-	_ = setupMemoryReparentFileFn(ctx, fullCgID, p.reparentFileEnabled())
+	_ = setupMemoryReparentFileFn(ctx, fullCgID, p.shouldSetReparentFile())
 
-	return nil
+	return true, nil
 }
 
 func (p *cgPool) init() error {
@@ -123,14 +161,16 @@ func (p *cgPool) init() error {
 	p.baselineCache = make(map[uint32]handle.UsageSnapshot)
 	p.queue = newIDQueue()
 	p.stopCh = make(chan struct{})
+	p.poolV1 = cgPoolV1{}
+	p.poolV2 = cgPoolV2{}
 	if p.workers < 1 {
 		p.workers = 1
 	}
 	if p.triggerInterval <= 0 {
 		p.triggerInterval = time.Duration(defaultPoolTriggerIntervalInMs) * time.Millisecond
 	}
-	// Bootstrap only the pool that serves new sandboxes. Assignments from
-	// the other pool are tracked without touching their cgroups (#2393).
+	// Bootstrap only the active pool. Assignments from the other pool are
+	// tracked without touching their cgroups.
 	poolV2Enabled := p.isPoolV2Enabled()
 	p.poolV1.enabled = !poolV2Enabled
 	p.poolV2.enabled = poolV2Enabled
@@ -144,28 +184,34 @@ func (p *cgPool) init() error {
 		return fmt.Errorf("init active cgroup pool: %w", err)
 	}
 
+	ctx := context.Background()
 	for _, inuseCgIdBytes := range allUse {
 		id, parseErr := strconv.ParseUint(string(inuseCgIdBytes), 10, 32)
 		if parseErr != nil {
 			continue
 		}
 		fullID := uint32(id)
-		inUse[fullID] = struct{}{}
+		if _, seen := inUse[fullID]; seen {
+			log.G(ctx).Warnf("duplicate cgroup %d in db, skipping", fullID)
+			continue
+		}
+		var assignErr error
 		if fullID < CgPoolV1IdLimit {
 			if p.poolV1.enabled {
-				err = p.poolV1.initialAssign(fullID)
+				assignErr = p.poolV1.initialAssign(fullID)
 			} else {
 				p.poolV1.trackLegacy(fullID)
 			}
 		} else if poolV2Enabled {
-			err = p.poolV2.initialAssign(fullID)
+			assignErr = p.poolV2.initialAssign(fullID)
 		} else {
 			p.poolV2.trackLegacy(fullID)
 		}
-		if err != nil {
-			p.mutex.Unlock()
-			return fmt.Errorf("recover cgroup %d: %w", fullID, err)
+		if assignErr != nil {
+			log.G(ctx).Errorf("recover cgroup %d failed, skipping: %v", fullID, assignErr)
+			continue
 		}
+		inUse[fullID] = struct{}{}
 	}
 	p.mutex.Unlock()
 
@@ -178,24 +224,38 @@ func (p *cgPool) init() error {
 		return fmt.Errorf("prewarm active cgroup pool: %w", err)
 	}
 
-	// Recovery may expand the ranger, but must not precreate the holes up
-	// to a high ID. Only restore assigned slots in the active pool.
+	// Restore only assigned slots in the active pool; do not precreate
+	// the holes up to a recovered high ID.
 	for fullID := range inUse {
 		if IsPoolV2ID(fullID) != poolV2Enabled {
 			continue
 		}
+		var node numa.NumaNode
 		if poolV2Enabled {
-			nodeID, _ := CgroupID2NumaID(fullID)
+			nodeID, nodeErr := CgroupID2NumaID(fullID)
+			if nodeErr != nil || nodeID >= len(p.poolV2.numaPools) {
+				continue
+			}
 			if int(fullID%CgPoolIdLimit) < p.poolV2.numaPools[nodeID].prewarmSize {
 				continue
 			}
+			node = p.poolV2.numaPools[nodeID].numaNode
 		} else if int(fullID) < p.poolV1.prewarmSize {
 			continue
 		}
-		if err := p.createCgroup(context.Background(), fullID); err != nil {
-			return fmt.Errorf("restore cgroup %d: %w", fullID, err)
+		created, restoreErr := p.createCgroup(ctx, fullID)
+		if restoreErr != nil {
+			log.G(ctx).Errorf("restore cgroup %d failed: %v", fullID, restoreErr)
+			continue
 		}
-		_ = setupMemoryReparentFileFn(context.Background(), fullID, p.reparentFileEnabled())
+		if !created {
+			_ = setupMemoryReparentFileFn(ctx, fullID, p.shouldSetReparentFile())
+		}
+		if poolV2Enabled {
+			if err := ensureSandboxSlotCpuset(p.poolV2.handle, MakeCgroupPathByID(fullID), node.Cpulist, node.NodeId); err != nil {
+				log.G(ctx).Warnf("cgroup pool v2 restore: cgroup %d kept its previous cpuset: %v", fullID, err)
+			}
+		}
 	}
 	p.sweepBaselines(inUse)
 	p.start()
@@ -213,7 +273,7 @@ func newCgroupRanger(size int) (*allocator.SimpleLinearRanger, error) {
 }
 
 func (p *cgPool) initPoolV1() error {
-	// Preserve the active poolV1's quota-based, inclusive sizing semantics.
+	// poolV1 sizes inclusively: prewarmSize is initialSize+1.
 	if p.initialSize < 0 || p.initialSize >= CgPoolIdLimit {
 		return fmt.Errorf("invalid cgroup pool v1 initial size %d", p.initialSize)
 	}
@@ -233,10 +293,11 @@ func (p *cgPool) initPoolV1Late(poolV1ActualSize int) error {
 
 	ctx := context.Background()
 	for cgId := 0; cgId < poolV1ActualSize; cgId++ {
-		if err := p.createCgroup(ctx, uint32(cgId)); err != nil {
+		created, err := p.createCgroup(ctx, uint32(cgId))
+		if err != nil {
 			log.G(ctx).Errorf("cgroup pool v1 init: %v", err)
-		} else {
-			_ = setupMemoryReparentFileFn(ctx, uint32(cgId), p.reparentFileEnabled())
+		} else if !created {
+			_ = setupMemoryReparentFileFn(ctx, uint32(cgId), p.shouldSetReparentFile())
 		}
 	}
 
@@ -297,16 +358,11 @@ func (p *cgPool) initPoolV2() error {
 	p.poolV2.handle = p.poolV2Handle
 	p.poolV2.numaPools = make([]cgPoolV2Numa, nodeCount)
 
-	// Index by nd.NodeId, never by the position in numaNodes: GetAllNumaNodes
-	// reads /sys/devices/system/node with os.ReadDir, which sorts
-	// lexicographically, so on a host with 11+ nodes the slice order is
-	// node0, node1, node10, node11, node2, ... Using the position would pair a
-	// slot's ranger with another node's directory, and tidyPoolV2 range-checks
-	// the directories it lists against that ranger - so it would delete in-use
-	// slots of the wrong node once a node grows past the initial pool size.
+	// Index by nd.NodeId, not by position: numaNodes is not ordered by ID.
+	// A slot must use its own node's allocator and cpuset.
 	for _, nd := range numaNodes {
-		// The effective budget is node-wide, with the remainder assigned by
-		// node ID independently of the sysfs enumeration order.
+		// Node-wide budget: each node gets budget/N, with the remainder
+		// assigned by node ID.
 		size := p.initialSize / len(numaNodes)
 		if nd.NodeId < p.initialSize%len(numaNodes) {
 			size++
@@ -475,10 +531,9 @@ func applyCpusetFiles(dir, cpulist string, nodeID int) error {
 	return nil
 }
 
-// initPoolV2Late creates and validates the per-NUMA pool: one node directory per
-// node plus its share of prewarmed slots under it. Called only with the switch
-// on, so any failure is fatal: a node reporting ready with an unbound pool
-// would place every sandbox there without affinity.
+// initPoolV2Late creates and validates the per-NUMA pool: one directory per
+// node plus its share of prewarmed slots. Any failure is fatal; this pool is
+// what Create hands out.
 func (p *cgPool) initPoolV2Late() error {
 	ctx := context.Background()
 	for i := 0; i < len(p.poolV2.numaPools); i++ {
@@ -521,11 +576,14 @@ func (p *cgPool) initPoolV2Late() error {
 		var firstSlotMaskErr error
 		for shortCgId := 0; shortCgId < cap; shortCgId++ {
 			fullCgID := MakeFullCgID(uint16(shortCgId), true, int32(numaNode.NodeId))
-			if err := p.createCgroup(ctx, fullCgID); err != nil {
+			created, err := p.createCgroup(ctx, fullCgID)
+			if err != nil {
 				log.G(ctx).Errorf("cgroup pool v2 init: create fullCgID: %d failed: %v", fullCgID, err)
 				continue
 			}
-			_ = setupMemoryReparentFileFn(ctx, fullCgID, p.reparentFileEnabled())
+			if !created {
+				_ = setupMemoryReparentFileFn(ctx, fullCgID, p.shouldSetReparentFile())
+			}
 			// Repair slots created before a CPU hot-add, which would otherwise
 			// silently miss the new CPUs. Best effort: one failed patch does not
 			// make the whole pool useless, so it is counted and logged once.
@@ -563,20 +621,39 @@ func (p *cgPool) Get(ctx context.Context, sandboxID string, usePoolV2 bool, numa
 
 	fullCgID := MakeFullCgID(*cg, usePoolV2, numaNode)
 
-	if err := p.createCgroup(ctx, fullCgID); err != nil {
+	created, err := p.createCgroup(ctx, fullCgID)
+	if err != nil {
 		p.allocatorReleaseCgroup(fullCgID)
 		return nil, fmt.Errorf("failed to create cgroup %v in slow path: %w", cg, err)
 	}
 
+	prewarmSize := p.poolV1.prewarmSize
 	if usePoolV2 {
-		// Existing slots outside prewarmSize (including holes below recovered
-		// IDs) were not patched at startup. On v1 they retain a copied mask.
-		node := p.poolV2.numaPools[numaNode].numaNode
-		if err := ensureSandboxSlotCpuset(p.poolV2Handle, MakeCgroupPathByID(fullCgID), node.Cpulist, node.NodeId); err != nil {
-			// Match startup's best-effort slot repair: keep the previous mask
-			// and the allocation. Releasing it would repeatedly select the
-			// same broken slot instead of exhausting the range and growing.
-			log.G(ctx).Warnf("cgroup %d kept its previous cpuset: %v", fullCgID, err)
+		prewarmSize = p.poolV2.numaPools[numaNode].prewarmSize
+	}
+	if !created && int(*cg) >= prewarmSize {
+		// A retained slot outside prewarmSize may hold a previous run's
+		// processes or limits; clean it before reuse.
+		if err := p.cleanCgroupForReuse(ctx, fullCgID); err != nil {
+			// Keep the ID allocated so later requests skip it and grow on
+			// demand; Tidy retries it via dirtySet.
+			p.mutex.Lock()
+			if p.dirtySet == nil {
+				p.dirtySet = make(map[uint32]struct{})
+			}
+			p.dirtySet[fullCgID] = struct{}{}
+			p.mutex.Unlock()
+			return nil, fmt.Errorf("failed to clean retained cgroup %d for reuse: %w", fullCgID, err)
+		}
+		if usePoolV2 {
+			// Slots outside prewarmSize were not patched at startup and may
+			// keep a stale cpuset.
+			node := p.poolV2.numaPools[numaNode].numaNode
+			if err := ensureSandboxSlotCpuset(p.poolV2Handle, MakeCgroupPathByID(fullCgID), node.Cpulist, node.NodeId); err != nil {
+				// Best effort, as at startup: keep the slot and its previous
+				// mask. Releasing it would only re-select the same bad slot.
+				log.G(ctx).Warnf("cgroup %d kept its previous cpuset: %v", fullCgID, err)
+			}
 		}
 	}
 	return &fullCgID, nil
@@ -596,13 +673,7 @@ func (p *cgPool) Put(ctx context.Context, fullCgID uint32) {
 		return
 	}
 
-	group := MakeCgroupPathByID(fullCgID)
-	var err error
-	if IsPoolV2ID(fullCgID) {
-		err = p.poolV2Handle.CleanForReuse(ctx, group)
-	} else {
-		err = p.poolV1Handle.CleanForReuse(ctx, group)
-	}
+	err := p.cleanCgroupForReuse(ctx, fullCgID)
 
 	p.mutex.Lock()
 	if err == nil {
@@ -679,10 +750,9 @@ func (p *cgPool) tidyPoolV1(dirtyWork map[uint32]struct{}) error {
 			p.Put(context.Background(), cgId)
 			continue
 		}
-		// A smaller prewarming budget does not prove that an existing slot
-		// is unused: its DB assignment may be absent after a restart. Keep
-		// valid pool IDs out of Delete, which can SIGKILL resident processes.
-		// Explicitly dirty returned slots still take the cleanup path above.
+		// Keep valid pool IDs out of Delete: a missing DB row does not prove
+		// the slot is unused, and Delete can SIGKILL resident processes.
+		// Dirty returned slots still take the cleanup path above.
 	}
 
 	for _, cg := range toDelete {
@@ -695,10 +765,8 @@ func (p *cgPool) tidyPoolV1(dirtyWork map[uint32]struct{}) error {
 	return nil
 }
 
-// tidyPoolV2 retries dirty slots and deletes malformed directories of the
-// per-NUMA pool. Existing valid slots survive prewarming budget reductions.
-// While the pool is disabled there is nothing to do: Put never marks a v2 slot
-// dirty in that mode, and the subtree is not ours to walk.
+// tidyPoolV2 retries dirty slots and deletes malformed directories. Valid
+// slots survive budget reductions. A disabled pool is not walked.
 func (p *cgPool) tidyPoolV2(dirtyWork map[uint32]struct{}) error {
 	if !p.isPoolV2Enabled() {
 		return nil
@@ -730,8 +798,8 @@ func (p *cgPool) tidyPoolV2(dirtyWork map[uint32]struct{}) error {
 				continue
 			}
 
-			// Retain historical slots regardless of the current ranger or
-			// prewarmSize. Neither is evidence that their processes are gone.
+			// Retain historical slots: neither the ranger nor prewarmSize
+			// proves their processes are gone.
 		}
 
 		for _, path := range toDelete {

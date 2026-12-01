@@ -160,7 +160,7 @@ func (p *cgPool) finishBaseline(ctx context.Context, fullCgID uint32) {
 	if err != nil && isNotExistError(err) {
 		// The cgroup vanished; a fresh one reads as all-zero counters,
 		// which is a valid baseline.
-		if createErr := p.createCgroup(ctx, fullCgID); createErr == nil {
+		if _, createErr := p.createCgroup(ctx, fullCgID); createErr == nil {
 			usage, err = p.readUsageSnapshot(ctx, fullCgID)
 		}
 	}
@@ -184,11 +184,7 @@ func (p *cgPool) finishBaseline(ctx context.Context, fullCgID uint32) {
 }
 
 func (p *cgPool) readUsageSnapshot(ctx context.Context, fullCgID uint32) (handle.UsageSnapshot, error) {
-	group := MakeCgroupPathByID(fullCgID)
-	if IsPoolV2ID(fullCgID) {
-		return p.poolV2Handle.UsageSnapshot(ctx, group)
-	}
-	return p.poolV1Handle.UsageSnapshot(ctx, group)
+	return p.handleFor(fullCgID).UsageSnapshot(ctx, MakeCgroupPathByID(fullCgID))
 }
 
 // BaselineFor returns the counters an idle slot had when it became idle; on
@@ -229,8 +225,8 @@ func (p *cgPool) BaselineFor(ctx context.Context, fullCgID uint32) (handle.Usage
 	return handle.UsageSnapshot{}, false, err
 }
 
-// sweepBaselines enqueues only prewarmed idle slots. Allocator ranges may
-// have expanded to reserve high DB IDs; their holes must not be swept.
+// sweepBaselines enqueues only prewarmed idle slots; holes from expanded
+// allocator ranges must not be swept.
 func (p *cgPool) sweepBaselines(inUse map[uint32]struct{}) {
 	p.mutex.RLock()
 	v1Cap := p.poolV1.prewarmSize

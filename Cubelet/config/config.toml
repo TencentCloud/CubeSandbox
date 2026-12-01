@@ -56,12 +56,11 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     #mount -t tmpfs -o size=100m none /data/cubelet/cleanup
     root_path = "/data/cubelet/cleanup"
   [plugins."io.cubelet.internal.v1.cgroup"]
-    # Only the selected pool is prewarmed. The effective initial budget
-    # (host.quota.mvm_limit when positive, otherwise pool_size) is shared
-    # across NUMA nodes for poolV2. Historical assignments remain tracked.
-    # To tune prewarming, edit pool_size in this section of the Cubelet config
-    # and restart Cubelet. The pool grows on demand; this is not a sandbox limit.
-    # Reducing this budget retains existing slots; it only reduces prewarming.
+    # Only the active pool is prewarmed. The budget is host.quota.mvm_limit
+    # (when positive) or pool_size: poolV1 prewarms budget+1 slots; poolV2
+    # splits the budget across NUMA nodes. The pool grows on demand; it is
+    # not a sandbox limit. Lowering it only reduces prewarming: existing
+    # slots and assignments are retained.
     pool_size = 1000
     pool_workers = 1
     # Pin each sandbox's CPUs and memory to one NUMA node by placing it under

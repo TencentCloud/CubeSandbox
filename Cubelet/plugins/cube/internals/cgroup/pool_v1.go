@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"sync"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/allocator"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle"
@@ -18,38 +17,10 @@ import (
 type cgPoolV1 struct {
 	enabled     bool
 	prewarmSize int
-	legacyMutex sync.Mutex
-	legacyInUse map[uint32]struct{}
-	handle      handle.Interface
-	allocator   allocator.Allocator[uint16]
-	cgRanger    *allocator.SimpleLinearRanger
-}
-
-// Disabled pools retain only the DB assignments from a previous run. Their
-// directories, limits and cpusets are left untouched, matching poolV2.
-func (cgp1 *cgPoolV1) trackLegacy(id uint32) {
-	cgp1.legacyMutex.Lock()
-	defer cgp1.legacyMutex.Unlock()
-	if cgp1.legacyInUse == nil {
-		cgp1.legacyInUse = make(map[uint32]struct{})
-	}
-	cgp1.legacyInUse[id] = struct{}{}
-}
-
-func (cgp1 *cgPoolV1) forgetLegacy(id uint32) {
-	cgp1.legacyMutex.Lock()
-	defer cgp1.legacyMutex.Unlock()
-	delete(cgp1.legacyInUse, id)
-}
-
-func (cgp1 *cgPoolV1) legacyAll() []uint32 {
-	cgp1.legacyMutex.Lock()
-	defer cgp1.legacyMutex.Unlock()
-	ids := make([]uint32, 0, len(cgp1.legacyInUse))
-	for id := range cgp1.legacyInUse {
-		ids = append(ids, id)
-	}
-	return ids
+	legacySlotSet
+	handle    handle.Interface
+	allocator allocator.Allocator[uint16]
+	cgRanger  *allocator.SimpleLinearRanger
 }
 
 func (cgp1 *cgPoolV1) initialAssign(inuseCgIdInt uint32) error {

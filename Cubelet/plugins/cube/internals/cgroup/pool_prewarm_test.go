@@ -205,6 +205,7 @@ func TestGetCpusetRepairFailureDoesNotBlockGrowth(t *testing.T) {
 	p := newCpusetTestPool(t, h)
 	r, err := newCgroupRanger(1)
 	require.NoError(t, err)
+	p.poolV2.numaPools[0].prewarmSize = 0
 	p.poolV2.numaPools[0].cgRanger = r
 	p.poolV2.numaPools[0].allocator = allocator.NewAllocator[uint16](r)
 	for id := uint16(0); id < 3; id++ {
@@ -216,6 +217,70 @@ func TestGetCpusetRepairFailureDoesNotBlockGrowth(t *testing.T) {
 	require.Equal(t, 3, r.Cap(), "repair failure must not suppress on-demand expansion")
 	require.Equal(t, "0", readCpusetFile(t, dir, "cpuset.cpus"))
 	require.Equal(t, "0", readCpusetFile(t, dir, "cpuset.mems"))
+}
+
+// Recovered poolV2 slots above prewarmSize must still get their cpuset repaired.
+func TestActiveRecoveryRepairsHighPoolV2SlotCpuset(t *testing.T) {
+	stubNumaNodes(t, numa.NumaNode{NodeId: 0, Cpulist: "0-3"}, numa.NumaNode{NodeId: 1, Cpulist: "4-7"})
+	node0Dir := newSlotDir(t)
+	node1Dir := newSlotDir(t)
+	highSlotID := MakeFullCgID(40, true, 1)
+	highSlotGroup := MakeCgroupPathByID(highSlotID)
+	highSlotDir := newSlotDir(t)
+	require.NoError(t, applyCpusetFiles(highSlotDir, "4", 0))
+
+	h := &cpusetTestHandle{
+		dir: node0Dir,
+		dirs: map[string]string{
+			handle.DefaultPathPoolV2 + "/numa0": node0Dir,
+			handle.DefaultPathPoolV2 + "/numa1": node1Dir,
+			highSlotGroup:                       highSlotDir,
+		},
+	}
+	p, db := newPoolForTest(t, newPoolTestHandle(t), h, 2, true)
+	recordInUse(t, db, "high-v2", highSlotID)
+	require.NoError(t, p.init())
+	t.Cleanup(p.stop)
+
+	require.Equal(t, "4-7", readCpusetFile(t, highSlotDir, "cpuset.cpus"))
+	require.Equal(t, "1", readCpusetFile(t, highSlotDir, "cpuset.mems"))
+}
+
+type failingCreateHandle struct {
+	*poolTestHandle
+	failGroup string
+}
+
+func (h *failingCreateHandle) Create(ctx context.Context, group string) error {
+	if group == h.failGroup {
+		return errors.New("injected create failure")
+	}
+	return h.poolTestHandle.Create(ctx, group)
+}
+
+func TestInitToleratesDuplicateInvalidDBAndRestoreFailure(t *testing.T) {
+	stubPrewarmNodes(t, 2)
+	v1 := newPoolTestHandle(t)
+	failID := MakeFullCgID(41, true, 1)
+	v2 := &failingCreateHandle{
+		poolTestHandle: newPoolTestHandle(t),
+		failGroup:      MakeCgroupPathByID(failID),
+	}
+	p, db := newPoolForTest(t, v1, v2, 2, true)
+
+	validID := MakeFullCgID(40, true, 0)
+	outOfRangeNumaID := MakeFullCgID(5, true, 9)
+	recordInUse(t, db, "sb-1", validID)
+	recordInUse(t, db, "sb-dup", validID)
+	recordInUse(t, db, "sb-bad-numa", outOfRangeNumaID)
+	recordInUse(t, db, "sb-restore-fail", failID)
+
+	require.NoError(t, p.init())
+	t.Cleanup(p.stop)
+	require.Contains(t, p.All(), validID)
+	require.Contains(t, p.All(), failID)
+	require.NotContains(t, p.All(), outOfRangeNumaID)
+	require.Contains(t, v2.recorded().created, MakeCgroupPathByID(validID))
 }
 
 func TestPrewarmCapacityBounds(t *testing.T) {

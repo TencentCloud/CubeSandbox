@@ -195,9 +195,8 @@ func TestPoolTidy(t *testing.T) {
 	retained := append([]string(nil), cgList...)
 	p.stop()
 
-	// Exercise the real kill-on-delete regression when cgroupfs is writable.
-	// Neither process has a DB assignment, including the high slot that falls
-	// outside the smaller prewarming range after restart.
+	// Real kill-on-delete regression: unassigned processes in low and high
+	// slots must survive Tidy.
 	var running []<-chan struct{}
 	for _, id := range []uint32{0, 10} {
 		cmd := exec.Command("sleep", "60")
