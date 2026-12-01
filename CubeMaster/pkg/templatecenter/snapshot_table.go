@@ -54,7 +54,11 @@ func updateSnapshotFields(ctx context.Context, snapshotID string, values map[str
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
 	}
-	return updateSnapshotFieldsTx(store.db.WithContext(ctx), snapshotID, values)
+	if err := updateSnapshotFieldsTx(store.db.WithContext(ctx), snapshotID, values); err != nil {
+		return err
+	}
+	invalidateTemplateResolvedCache(snapshotID)
+	return nil
 }
 
 func updateSnapshotFieldsTx(tx *gorm.DB, snapshotID string, values map[string]any) error {
@@ -80,7 +84,11 @@ func updateSnapshotFieldsIfStatusIn(ctx context.Context, snapshotID string, valu
 	if result.Error != nil {
 		return false, result.Error
 	}
-	return result.RowsAffected > 0, nil
+	if result.RowsAffected > 0 {
+		invalidateTemplateResolvedCache(snapshotID)
+		return true, nil
+	}
+	return false, nil
 }
 
 func createSnapshotTx(ctx context.Context, tx *gorm.DB, snapshotID string, storedReq *sandboxtypes.CreateCubeSandboxReq, instanceType, version string, rec *models.SnapshotRecord) error {
@@ -232,7 +240,7 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 // outside this transaction and may fail; discovery can recover the plan on
 // a subsequent DELETE or tombstone reconciliation, even after replicas vanish.
 func releaseSnapshotArtifactReferences(ctx context.Context, snapshotID string, targets *templateCleanupTargets) error {
-	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rec models.SnapshotRecord
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("snapshot_id = ?", snapshotID).First(&rec).Error; err != nil {
@@ -274,4 +282,8 @@ func releaseSnapshotArtifactReferences(ctx context.Context, snapshotID string, t
 		}
 		return tx.Unscoped().Where("template_id = ?", snapshotID).Delete(&models.TemplateDefinition{}).Error
 	})
+	if err == nil {
+		invalidateTemplateRedisCaches(snapshotID)
+	}
+	return err
 }

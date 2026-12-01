@@ -285,13 +285,17 @@ func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, t
 	if len(variantIDs) == 0 {
 		return nil
 	}
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND template_variant_id IN ?", templateID, variantIDs).
 		Updates(map[string]any{
 			"status":        ReplicaStatusFailed,
 			"phase":         ReplicaPhaseSnapshotting,
 			"error_message": "JFS template variant redo in progress",
 		}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
+	return err
 }
 
 func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []*node.Node) error {
@@ -299,9 +303,13 @@ func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []
 	if len(variantIDs) == 0 {
 		return nil
 	}
-	return store.db.WithContext(ctx).Unscoped().Table(constants.TemplateReplicaTableName).
+	err := store.db.WithContext(ctx).Unscoped().Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND template_variant_id IN ?", templateID, variantIDs).
 		Delete(&models.TemplateReplica{}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
+	return err
 }
 
 func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType string, existingReplicas []models.TemplateReplica, targets []*node.Node, backend string) error {

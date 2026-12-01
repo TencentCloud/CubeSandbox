@@ -443,6 +443,7 @@ func cleanupTemplateMetadata(ctx context.Context, templateID string) error {
 		Where("snapshot_id = ?", templateID).Delete(&models.SnapshotRecord{}).Error; err != nil {
 		cleanupErr = errors.Join(cleanupErr, err)
 	}
+	invalidateTemplateRedisCaches(templateID)
 	return cleanupErr
 }
 
@@ -492,9 +493,13 @@ func cleanupTemplateReplicas(ctx context.Context, templateID string) error {
 // clearTemplateCleanupRequired drops the redo flag on every addressable row once
 // all of them confirmed cleanup; rows without any address had no locator.
 var clearTemplateCleanupRequired = func(ctx context.Context, templateID string) error {
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND cleanup_required = ? AND (node_id <> '' OR node_ip <> '')", templateID, true).
 		Updates(map[string]any{"cleanup_required": false, "updated_at": time.Now()}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
+	return err
 }
 
 // markReplicaCleanupRequired flags the node's replica row, matched on the table's
@@ -509,15 +514,22 @@ var markReplicaCleanupRequired = func(ctx context.Context, templateID string, lo
 	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("id IN ?", ids).
 		Updates(map[string]any{"cleanup_required": true, "updated_at": time.Now()}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
 	return err == nil, err
 }
 
 // clearReplicaCleanupRequired drops the node's redo flag once it confirmed cleanup,
 // so metadata cleanup deletes the row instead of leaving it to the orphan sweep.
 var clearReplicaCleanupRequired = func(ctx context.Context, templateID string, locator templateCleanupLocator) error {
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND node_id = ? AND cleanup_required = ?", templateID, locator.NodeID, true).
 		Updates(map[string]any{"cleanup_required": false, "updated_at": time.Now()}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
+	return err
 }
 
 // cleanupTemplateReplicasDeferringUnreachable tombstones replica rows on nodes

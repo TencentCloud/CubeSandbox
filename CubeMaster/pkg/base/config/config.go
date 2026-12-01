@@ -117,8 +117,9 @@ type CommonConf struct {
 	EnableGetStatusFromCubelet     bool              `yaml:"enable_get_status_from_cubelet"`
 	DisableHardDelete              bool              `yaml:"disable_hard_delete"`
 
-	// Deprecated: template metadata is no longer cached in process; this field
-	// is retained only so existing YAML configs continue to parse cleanly.
+	// TemplateCacheTTL sets the TTL for the shared Redis hot-path cache of
+	// resolved template requests and schedulable replicas. Defaults to 1h when
+	// unset or non-positive.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()

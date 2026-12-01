@@ -676,6 +676,7 @@ func CreateTemplate(ctx context.Context, req *sandboxtypes.CreateCubeSandboxReq)
 			return err
 		}
 		definitionCreated = true
+		invalidateTemplateResolvedCache(templateID)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -1071,6 +1072,7 @@ func ensureTemplateDefinitionWithOptions(ctx context.Context, templateID string,
 	if err := createDefinitionWithOptions(ctx, templateID, storedReq, instanceType, version, opts); err != nil {
 		return false, err
 	}
+	invalidateTemplateResolvedCache(templateID)
 	return true, nil
 }
 
@@ -1121,13 +1123,17 @@ func UpdateDefinitionStatus(ctx context.Context, templateID, status, lastError s
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
 	}
-	return store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
 		Where("template_id = ?", templateID).
 		Updates(map[string]any{
 			"status":     status,
 			"last_error": lastError,
 			"updated_at": time.Now(),
 		}).Error
+	if err == nil {
+		invalidateTemplateResolvedCache(templateID)
+	}
+	return err
 }
 
 func GetTemplateInfo(ctx context.Context, templateID string) (*TemplateInfo, error) {
@@ -1468,6 +1474,10 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 		err = run()
 	}
 	if err == nil {
+		invalidateTemplateResolvedCache(templateID)
+		if displacedTemplateID != "" {
+			invalidateTemplateResolvedCache(displacedTemplateID)
+		}
 		if claimed {
 			if displacedTemplateID != "" {
 				// The DELETING branch never compares job order, so calling the
@@ -1496,6 +1506,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError); statusErr != nil {
 		return "", "", statusErr
 	}
+	invalidateTemplateResolvedCache(templateID)
 	if isDuplicateAliasError(claimErr) {
 		return "", "", nil
 	}
@@ -1789,7 +1800,9 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
 	}
-	return retryOnceOnDeadlock(func() error {
+	oldHolderToInvalidate := ""
+	err := retryOnceOnDeadlock(func() error {
+		oldHolderToInvalidate = ""
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			def, err := lockTemplateDefinitionTx(tx, templateID)
 			if err != nil {
@@ -1831,11 +1844,22 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 				return err
 			}
 			if oldHolder != "" {
-				return syncCreateRedoImageJobAliasTx(tx, oldHolder, "")
+				if err := syncCreateRedoImageJobAliasTx(tx, oldHolder, ""); err != nil {
+					return err
+				}
+				oldHolderToInvalidate = oldHolder
 			}
 			return nil
 		})
 	})
+	if err != nil {
+		return err
+	}
+	invalidateTemplateResolvedCache(templateID)
+	if oldHolderToInvalidate != "" {
+		invalidateTemplateResolvedCache(oldHolderToInvalidate)
+	}
+	return nil
 }
 
 // applyAliasToRequestJSON returns payload with its "alias" field set to alias
@@ -1933,19 +1957,25 @@ func isTemplateOnlyID(id string) bool {
 	return strings.HasPrefix(id, "tpl-")
 }
 
-// GetTemplateRequestAndKind loads the stored create request and logical kind
-// directly from the database in one lookup path, coalescing concurrent
-// in-flight fetches for the same templateID via singleflight.
+// GetTemplateRequestAndKind loads the stored create request and logical kind,
+// checking the shared Redis cache first and falling back to the database with
+// in-flight singleflight coalescing on a miss.
 func GetTemplateRequestAndKind(ctx context.Context, templateID string) (*sandboxtypes.CreateCubeSandboxReq, string, error) {
 	templateID = strings.TrimSpace(templateID)
 	if templateID == "" {
 		return nil, "", ErrTemplateNotFound
+	}
+	if rec, ok := getRedisResolvedTemplate(templateID); ok {
+		return cloneAndHydrateTemplateRequest(rec)
 	}
 	v, err := templateRequestFetchGroup.Do(ctx, templateID, func() (interface{}, error) {
 		var rec resolvedTemplateRecord
 		err := withTemplateReadLock(templateID, func() error {
 			var loadErr error
 			rec, loadErr = loadTemplateRequestAndKindFromDB(ctx, templateID)
+			if loadErr == nil {
+				setRedisResolvedTemplate(templateID, rec)
+			}
 			return loadErr
 		})
 		if err != nil {
@@ -1960,6 +1990,10 @@ func GetTemplateRequestAndKind(ctx context.Context, templateID string) (*sandbox
 	if !ok || rec.req == nil {
 		return nil, "", errors.New("invalid template request entry")
 	}
+	return cloneAndHydrateTemplateRequest(rec)
+}
+
+func cloneAndHydrateTemplateRequest(rec resolvedTemplateRecord) (*sandboxtypes.CreateCubeSandboxReq, string, error) {
 	cloned, err := cloneCreateRequest(rec.req)
 	if err != nil {
 		return nil, "", err
@@ -2284,12 +2318,20 @@ func UpsertReplica(ctx context.Context, templateID, instanceType string, replica
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
-			Create(replicaStatusToModel(templateID, instanceType, replica)).Error
+		if err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+			Create(replicaStatusToModel(templateID, instanceType, replica)).Error; err != nil {
+			return err
+		}
+		invalidateTemplateReadyReplicasCache(templateID)
+		return nil
 	}
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	if err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("template_id = ? AND node_id = ?", templateID, replica.NodeID).
-		Updates(replicaStatusUpdateFields(instanceType, replica)).Error
+		Updates(replicaStatusUpdateFields(instanceType, replica)).Error; err != nil {
+		return err
+	}
+	invalidateTemplateReadyReplicasCache(templateID)
+	return nil
 }
 
 // upsertReplicaKeepingReady is the repairer write path (backfill sweep): it may
@@ -2310,6 +2352,7 @@ func upsertReplicaKeepingReady(ctx context.Context, templateID, instanceType str
 		return update.Error
 	}
 	if update.RowsAffected > 0 {
+		invalidateTemplateReadyReplicasCache(templateID)
 		return nil
 	}
 
@@ -2320,8 +2363,12 @@ func upsertReplicaKeepingReady(ctx context.Context, templateID, instanceType str
 		First(&stored).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
-			Create(replicaStatusToModel(templateID, instanceType, replica)).Error
+		if err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+			Create(replicaStatusToModel(templateID, instanceType, replica)).Error; err != nil {
+			return err
+		}
+		invalidateTemplateReadyReplicasCache(templateID)
+		return nil
 	case err != nil:
 		return err
 	}
@@ -2362,20 +2409,6 @@ func ResolveTemplateReadyReplica(ctx context.Context, templateID, preferredNodeI
 	return ReplicaStatus{}, ErrTemplateHasNoReadyReplica
 }
 
-func isTemplateReplicaSchedulable(ctx context.Context, templateID, nodeID string) bool {
-	if !isReady() || strings.TrimSpace(templateID) == "" || strings.TrimSpace(nodeID) == "" {
-		return false
-	}
-	replica := models.TemplateReplica{}
-	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
-		Where("template_id = ? AND node_id = ?", templateID, nodeID).
-		First(&replica).Error
-	if err != nil {
-		return false
-	}
-	return isReplicaSchedulableNow(ctx, replicaModelToStatus(replica))
-}
-
 func isReplicaSchedulableNow(ctx context.Context, replica ReplicaStatus) bool {
 	_ = ctx
 	return strings.TrimSpace(replica.Status) == ReplicaStatusReady && !replica.CleanupRequired
@@ -2387,62 +2420,93 @@ func EnsureTemplateLocalityReady(ctx context.Context, templateID, instanceType s
 		reportTemplateMetric(ctx, constants.CubeMasterTemplateID, constants.CubeMasterTemplateID, constants.ActionTemplateLocality, time.Since(start), 0)
 	}()
 	nodes := localcache.GetHealthyNodesByInstanceType(-1, instanceType)
-	healthyNodeIDs := make(map[string]struct{}, len(nodes))
-	healthyNodeIPs := make(map[string]struct{}, len(nodes))
-	for i := range nodes {
-		if localcache.GetImageStateByNode(templateID, nodes[i].ID()) != nil {
-			if isTemplateReplicaSchedulable(ctx, templateID, nodes[i].ID()) {
-				reportTemplateMetric(ctx, constants.CubeMasterTemplateID, constants.CubeMasterTemplateID, constants.ActionTemplateLocalityHit, 0, 0)
-				return nil
-			}
-			evictReplicaFromSchedulingCaches(templateID, nodes[i].ID())
-		}
-		healthyNodeIDs[nodes[i].ID()] = struct{}{}
-		if hostIP := strings.TrimSpace(nodes[i].HostIP()); hostIP != "" {
-			healthyNodeIPs[hostIP] = struct{}{}
-		}
-	}
-	reportTemplateMetric(ctx, constants.CubeMasterTemplateID, constants.CubeMasterTemplateID, constants.ActionTemplateLocalityMiss, 0, 0)
-	if !isReady() {
+	if len(nodes) == 0 {
 		return ErrTemplateHasNoReadyReplica
 	}
-	matched, err := refreshSchedulableReplicasFromDB(ctx, templateID, healthyNodeIDs, healthyNodeIPs)
+	readyReplicas, err := loadSchedulableReplicas(ctx, templateID)
 	if err != nil {
 		return err
 	}
-	if !matched {
+	if !syncAndMatchHealthyReplicas(templateID, nodes, readyReplicas) {
 		return ErrTemplateHasNoReadyReplica
 	}
 	return nil
 }
 
-func refreshSchedulableReplicasFromDB(ctx context.Context, templateID string, healthyNodeIDs, healthyNodeIPs map[string]struct{}) (bool, error) {
-	matched := false
-	err := withTemplateReadLock(templateID, func() error {
-		dbStart := time.Now()
-		replicas, err := ListReplicas(ctx, templateID)
-		reportTemplateMetric(ctx, constants.MySQL, store.dbAddr, constants.ActionTemplateReplicaFallback, time.Since(dbStart), 0)
+func loadSchedulableReplicas(ctx context.Context, templateID string) ([]readyReplicaEntry, error) {
+	if cached, ok := getRedisReadyReplicas(templateID); ok {
+		reportTemplateMetric(ctx, constants.CubeMasterTemplateID, constants.CubeMasterTemplateID, constants.ActionTemplateLocalityHit, 0, 0)
+		return cached, nil
+	}
+	reportTemplateMetric(ctx, constants.CubeMasterTemplateID, constants.CubeMasterTemplateID, constants.ActionTemplateLocalityMiss, 0, 0)
+	if !isReady() {
+		return nil, ErrTemplateHasNoReadyReplica
+	}
+	v, err := templateLocalityFetchGroup.Do(ctx, templateID, func() (interface{}, error) {
+		var entries []readyReplicaEntry
+		err := withTemplateReadLock(templateID, func() error {
+			dbStart := time.Now()
+			replicas, err := ListReplicas(ctx, templateID)
+			reportTemplateMetric(ctx, constants.MySQL, store.dbAddr, constants.ActionTemplateReplicaFallback, time.Since(dbStart), 0)
+			if err != nil {
+				return err
+			}
+			entries = make([]readyReplicaEntry, 0, len(replicas))
+			for _, replica := range replicas {
+				status := replicaModelToStatus(replica)
+				if !isReplicaSchedulableNow(ctx, status) {
+					continue
+				}
+				entries = append(entries, readyReplicaEntry{
+					NodeID: strings.TrimSpace(replica.NodeID),
+					NodeIP: strings.TrimSpace(replica.NodeIP),
+				})
+			}
+			setRedisReadyReplicas(templateID, entries)
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		readyReplicas := make([]ReplicaStatus, 0, len(replicas))
-		for _, replica := range replicas {
-			status := replicaModelToStatus(replica)
-			if !isReplicaSchedulableNow(ctx, status) {
-				continue
-			}
-			readyReplicas = append(readyReplicas, status)
-			if _, ok := healthyNodeIDs[replica.NodeID]; ok {
-				matched = true
-			}
-			if _, ok := healthyNodeIPs[replica.NodeIP]; ok {
-				matched = true
-			}
-		}
-		registerReadyTemplateReplicas(templateID, readyReplicas)
-		return nil
+		return entries, nil
 	})
-	return matched, err
+	if err != nil {
+		return nil, err
+	}
+	entries, _ := v.([]readyReplicaEntry)
+	return entries, nil
+}
+
+// syncAndMatchHealthyReplicas aligns this replica's scheduler locality table
+// with the authoritative schedulable replica list and reports whether at least
+// one healthy node holds a schedulable replica.
+func syncAndMatchHealthyReplicas(templateID string, nodes node.NodeList, ready []readyReplicaEntry) bool {
+	readyNodeIDs := make(map[string]struct{}, len(ready))
+	readyNodeIPs := make(map[string]struct{}, len(ready))
+	for _, r := range ready {
+		if r.NodeID != "" {
+			readyNodeIDs[r.NodeID] = struct{}{}
+		}
+		if r.NodeIP != "" {
+			readyNodeIPs[r.NodeIP] = struct{}{}
+		}
+	}
+	matched := false
+	for i := range nodes {
+		nodeID := nodes[i].ID()
+		hostIP := strings.TrimSpace(nodes[i].HostIP())
+		_, byID := readyNodeIDs[nodeID]
+		_, byIP := readyNodeIPs[hostIP]
+		if byID || (hostIP != "" && byIP) {
+			localcache.RegisterTemplateReplica(templateID, nodeID, 1)
+			matched = true
+			continue
+		}
+		if localcache.GetImageStateByNode(templateID, nodeID) != nil {
+			evictReplicaFromSchedulingCaches(templateID, nodeID)
+		}
+	}
+	return matched
 }
 
 func warmReadyTemplateLocality(ctx context.Context) error {

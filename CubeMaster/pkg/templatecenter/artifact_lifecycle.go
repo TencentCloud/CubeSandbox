@@ -191,6 +191,9 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 	}); err != nil {
 		return err
 	}
+	if excludeTemplateID != "" {
+		invalidateTemplateReadyReplicasCache(excludeTemplateID)
+	}
 	if !proceed {
 		return nil
 	}

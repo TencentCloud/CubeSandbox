@@ -96,6 +96,7 @@ func tombstoneSnapshotRecord(ctx context.Context, snapshotID string) error {
 		return err
 	}
 	localcache.InvalidateImageState(snapshotID)
+	invalidateTemplateRedisCaches(snapshotID)
 	return nil
 }
 
@@ -322,6 +323,7 @@ func insertSnapshotDeleteJob(ctx context.Context, requestID, snapshotID, originN
 	}); err != nil {
 		return "", err
 	}
+	invalidateTemplateResolvedCache(snapshotID)
 	return jobID, nil
 }
 

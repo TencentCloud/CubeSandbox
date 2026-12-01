@@ -6,17 +6,29 @@ package templatecenter
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gomodule/redigo/redis"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
+
+const defaultTemplateRedisCacheTTL = time.Hour
+
+var errTemplateRedisUnavailable = errors.New("template redis cache unavailable")
 
 type templateFetchCall struct {
 	done chan struct{}
@@ -25,7 +37,7 @@ type templateFetchCall struct {
 }
 
 // templateFetchGroup coalesces concurrent in-flight DB reads for the same
-// templateID (singleflight) without caching results past the call.
+// templateID (singleflight) without retaining process-local cache entries.
 type templateFetchGroup struct {
 	mu    sync.Mutex
 	calls map[string]*templateFetchCall
@@ -35,9 +47,21 @@ type templateLockGroup struct {
 	locks sync.Map
 }
 
+type cachedResolvedTemplate struct {
+	Req  *sandboxtypes.CreateCubeSandboxReq `json:"req"`
+	Kind string                             `json:"kind"`
+}
+
+type readyReplicaEntry struct {
+	NodeID string `json:"node_id"`
+	NodeIP string `json:"node_ip"`
+}
+
 var (
-	templateRequestFetchGroup = &templateFetchGroup{calls: make(map[string]*templateFetchCall)}
-	templateRequestLockGroup  = &templateLockGroup{}
+	templateRequestFetchGroup  = &templateFetchGroup{calls: make(map[string]*templateFetchCall)}
+	templateLocalityFetchGroup = &templateFetchGroup{calls: make(map[string]*templateFetchCall)}
+	templateRequestLockGroup   = &templateLockGroup{}
+	templateRedisDoFn          = defaultTemplateRedisDo
 )
 
 func (g *templateLockGroup) get(templateID string) *sync.RWMutex {
@@ -45,8 +69,7 @@ func (g *templateLockGroup) get(templateID string) *sync.RWMutex {
 		return nil
 	}
 	if v, ok := g.locks.Load(templateID); ok {
-		lock, _ := v.(*sync.RWMutex)
-		if lock != nil {
+		if lock, _ := v.(*sync.RWMutex); lock != nil {
 			return lock
 		}
 	}
@@ -97,6 +120,115 @@ func (g *templateFetchGroup) Do(ctx context.Context, key string, fn func() (inte
 	delete(g.calls, key)
 	g.mu.Unlock()
 	return call.val, call.err
+}
+
+func defaultTemplateRedisDo(cmd string, args ...interface{}) (interface{}, error) {
+	cfg := config.GetConfig()
+	if cfg == nil || cfg.RedisConf == nil {
+		return nil, errTemplateRedisUnavailable
+	}
+	rc := cfg.RedisConf
+	if strings.TrimSpace(rc.Nodes) == "" && strings.TrimSpace(rc.ClusterNodes) == "" && strings.TrimSpace(rc.SentinelNodes) == "" {
+		return nil, errTemplateRedisUnavailable
+	}
+	client := wrapredis.GetRedis()
+	if client == nil {
+		return nil, errTemplateRedisUnavailable
+	}
+	return client.Do(cmd, args...)
+}
+
+func templateRedisCacheTTLSeconds() int64 {
+	ttl := defaultTemplateRedisCacheTTL
+	if cfg := config.GetConfig(); cfg != nil && cfg.Common != nil && cfg.Common.TemplateCacheTTL > 0 {
+		ttl = cfg.Common.TemplateCacheTTL
+	}
+	sec := int64(ttl / time.Second)
+	if sec < 1 {
+		return 1
+	}
+	return sec
+}
+
+func getRedisJSON(key string, dst interface{}) bool {
+	raw, err := redis.Bytes(templateRedisDoFn("GET", key))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	return json.Unmarshal(raw, dst) == nil
+}
+
+func setRedisJSON(key string, val interface{}) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return
+	}
+	_, _ = templateRedisDoFn("SET", key, raw, "EX", templateRedisCacheTTLSeconds())
+}
+
+func deleteRedisKey(key string) {
+	if _, err := templateRedisDoFn("DEL", key); err != nil && !errors.Is(err, errTemplateRedisUnavailable) {
+		log.G(context.Background()).Warnf("delete template redis cache key=%s failed: %v", key, err)
+	}
+}
+
+func getRedisResolvedTemplate(templateID string) (resolvedTemplateRecord, bool) {
+	if templateID == "" {
+		return resolvedTemplateRecord{}, false
+	}
+	var cached cachedResolvedTemplate
+	if !getRedisJSON(rediskey.TemplateResolved(templateID), &cached) || cached.Req == nil {
+		return resolvedTemplateRecord{}, false
+	}
+	return resolvedTemplateRecord{req: cached.Req, kind: cached.Kind}, true
+}
+
+func setRedisResolvedTemplate(templateID string, rec resolvedTemplateRecord) {
+	if templateID == "" || rec.req == nil {
+		return
+	}
+	setRedisJSON(rediskey.TemplateResolved(templateID), cachedResolvedTemplate{
+		Req:  rec.req,
+		Kind: rec.kind,
+	})
+}
+
+func getRedisReadyReplicas(templateID string) ([]readyReplicaEntry, bool) {
+	if templateID == "" {
+		return nil, false
+	}
+	var entries []readyReplicaEntry
+	if !getRedisJSON(rediskey.TemplateReadyReplicas(templateID), &entries) {
+		return nil, false
+	}
+	return entries, true
+}
+
+func setRedisReadyReplicas(templateID string, entries []readyReplicaEntry) {
+	if templateID == "" {
+		return
+	}
+	if entries == nil {
+		entries = []readyReplicaEntry{}
+	}
+	setRedisJSON(rediskey.TemplateReadyReplicas(templateID), entries)
+}
+
+func invalidateTemplateResolvedCache(templateID string) {
+	if templateID = strings.TrimSpace(templateID); templateID != "" {
+		deleteRedisKey(rediskey.TemplateResolved(templateID))
+	}
+}
+
+func invalidateTemplateReadyReplicasCache(templateID string) {
+	if templateID = strings.TrimSpace(templateID); templateID != "" {
+		deleteRedisKey(rediskey.TemplateReadyReplicas(templateID))
+	}
+}
+
+func invalidateTemplateRedisCaches(templateID string) {
+	invalidateTemplateResolvedCache(templateID)
+	invalidateTemplateReadyReplicasCache(templateID)
 }
 
 func registerReadyTemplateReplicas(templateID string, replicas []ReplicaStatus) {

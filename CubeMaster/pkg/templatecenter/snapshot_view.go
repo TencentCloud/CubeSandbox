@@ -160,6 +160,9 @@ func GetTemplateKind(ctx context.Context, templateID string) (string, error) {
 	if id == "" {
 		return "", ErrTemplateNotFound
 	}
+	if rec, ok := getRedisResolvedTemplate(id); ok {
+		return rec.kind, nil
+	}
 	if !isTemplateOnlyID(id) {
 		rec, snapErr := getSnapshotRecord(ctx, id)
 		if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) && !errors.Is(snapErr, ErrTemplateStoreNotInitialized) {

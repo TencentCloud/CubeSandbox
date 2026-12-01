@@ -95,6 +95,20 @@ func LockSandbox(sandboxID string) string {
 	return join(Prefix, Version, ScopeMaster, "lock", "sandbox", sandboxID)
 }
 
+// TemplateResolved caches the resolved create request and logical kind for a
+// template or snapshot ID across all CubeMaster replicas.
+// Format: cube:v1:master:template:resolved:{templateID}
+func TemplateResolved(templateID string) string {
+	return join(Prefix, Version, ScopeMaster, "template", "resolved", templateID)
+}
+
+// TemplateReadyReplicas caches the schedulable replica list for a template or
+// snapshot ID across all CubeMaster replicas.
+// Format: cube:v1:master:template:ready_replicas:{templateID}
+func TemplateReadyReplicas(templateID string) string {
+	return join(Prefix, Version, ScopeMaster, "template", "ready_replicas", templateID)
+}
+
 // ---- legacy key builders (read fallback / delete cleanup only) ----
 
 // LegacyNodeMetric is the bare node ID used before namespacing.

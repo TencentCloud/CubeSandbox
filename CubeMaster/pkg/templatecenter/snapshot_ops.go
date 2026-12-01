@@ -389,6 +389,9 @@ func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID,
 	}); err != nil {
 		return "", false, nil, err
 	}
+	if !reusedExistingJob {
+		invalidateTemplateRedisCaches(snapshotID)
+	}
 	return jobID, reusedExistingJob, originReq, nil
 }
 
@@ -1202,7 +1205,7 @@ var withStoreTx = func(ctx context.Context, fn func(*gorm.DB) error) error {
 }
 
 func failSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string, cause error) error {
-	return withStoreTx(ctx, func(tx *gorm.DB) error {
+	err := withStoreTx(ctx, func(tx *gorm.DB) error {
 		if err := updateSnapshotFieldsTx(tx, snapshotID, map[string]any{
 			"status":     StatusDeleted,
 			"last_error": cause.Error(),
@@ -1216,6 +1219,10 @@ func failSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string, cause 
 			"error_message": cause.Error(),
 		})
 	})
+	if err == nil {
+		invalidateTemplateResolvedCache(snapshotID)
+	}
+	return err
 }
 
 func failSnapshotRollbackJob(ctx context.Context, jobID, phase string, resultPayload []byte, cause error) error {
@@ -1460,13 +1467,21 @@ func maxUint32(a, b uint32) uint32 {
 
 func updateDefinitionFields(ctx context.Context, templateID string, values map[string]any) error {
 	values["updated_at"] = gorm.Expr("CURRENT_TIMESTAMP")
-	return store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateDefinitionTableName).
 		Where("template_id = ?", templateID).Updates(values).Error
+	if err == nil {
+		invalidateTemplateResolvedCache(templateID)
+	}
+	return err
 }
 
 func deleteReplicasByTemplateID(ctx context.Context, templateID string) error {
-	return store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Where("template_id = ?", templateID).Delete(&models.TemplateReplica{}).Error
+	if err == nil {
+		invalidateTemplateReadyReplicasCache(templateID)
+	}
+	return err
 }
 
 func deleteSnapshotMetadataOnly(ctx context.Context, snapshotID string) error {
