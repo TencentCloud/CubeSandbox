@@ -14,7 +14,7 @@ use serial_buffer::SerialBuffer;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,19 @@ pub enum Error {
 
     /// Cannot create epoll context.
     #[error("Error creating epoll context: {0}")]
-    Epoll(#[source] io::Error),
+    EpollCreate(#[source] io::Error),
+
+    /// Cannot add the shutdown event to the epoll context.
+    #[error("Error adding shutdown event to epoll context: {0}")]
+    EpollAddKillEvent(#[source] io::Error),
+
+    /// Cannot add the input file to the epoll context.
+    #[error("Error adding input file to epoll context: {0}")]
+    EpollAddInput(#[source] io::Error),
+
+    /// Cannot wait for events from the epoll context.
+    #[error("Error waiting for epoll events: {0}")]
+    EpollWait(#[source] io::Error),
 
     /// Cannot handle the VM input stream.
     #[error("Error handling VM input: {0:?}")]
@@ -77,6 +89,104 @@ impl From<u64> for EpollDispatch {
     }
 }
 
+fn add_input_to_epoll(epoll_fd: i32, input_fd: i32, mode: &ConsoleOutputMode) -> Result<bool> {
+    if let Err(e) = epoll::ctl(
+        epoll_fd,
+        epoll::ControlOptions::EPOLL_CTL_ADD,
+        input_fd,
+        epoll::Event::new(epoll::Events::EPOLLIN, EpollDispatch::File as u64),
+    ) {
+        // Some TTY-like descriptors report isatty(3) success but cannot be
+        // monitored by epoll. Serial output remains usable without an input
+        // manager, so do not fail VM creation for this optional input path.
+        if *mode == ConsoleOutputMode::Tty && e.raw_os_error() == Some(libc::EPERM) {
+            warn!("TTY input does not support epoll; disabling serial input: {e}");
+            return Ok(false);
+        }
+        return Err(Error::EpollAddInput(e));
+    }
+
+    Ok(true)
+}
+
+/// Reopen a host TTY input descriptor with an independent non-blocking open
+/// file description (`O_NONBLOCK | O_NOCTTY | O_CLOEXEC`) so enabling
+/// non-blocking reads cannot affect descriptors sharing the same open file
+/// description (such as `stdout`).
+///
+/// Non-TTY, closed, or non-reopenable terminal descriptors return `Ok(None)`
+/// so optional input never aborts VM startup, while unexpected OS errors
+/// (such as `EMFILE`/`ENFILE`) remain fatal.
+pub(crate) fn open_tty_input_fd(fd: RawFd) -> io::Result<Option<File>> {
+    // Fast path for non-TTY/closed descriptors (pipes, sockets, /dev/null,
+    // closed fd 0) to avoid unnecessary dup/procfs syscalls on startup.
+    // SAFETY: FFI call to isatty; invalid descriptors safely return 0 (EBADF).
+    if unsafe { libc::isatty(fd) } != 1 {
+        return Ok(None);
+    }
+
+    // Duplicate into a private CLOEXEC descriptor first so concurrent
+    // close/reuse of `fd` cannot race with opening `/proc/self/fd/<n>`.
+    // SAFETY: FFI call to fcntl(F_DUPFD_CLOEXEC); invalid fds return -1 (EBADF).
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBADF) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `dup_fd` was just allocated by fcntl(F_DUPFD_CLOEXEC) and is
+    // owned exclusively here.
+    let dup_file = unsafe { File::from_raw_fd(dup_fd) };
+
+    // Validate the privately owned descriptor before touching procfs so a
+    // concurrent fd reuse cannot open an unrelated non-TTY file.
+    // SAFETY: FFI call with a valid owned descriptor.
+    if unsafe { libc::isatty(dup_file.as_raw_fd()) } != 1 {
+        return Ok(None);
+    }
+
+    // Reopen via our private descriptor with O_NONBLOCK | O_NOCTTY (Rust's
+    // OpenOptions sets O_CLOEXEC on Linux) so O_NONBLOCK does not alter the
+    // open file description shared with stdout and opening cannot acquire a
+    // controlling terminal.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", dup_file.as_raw_fd()))
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(
+                    libc::EACCES
+                        | libc::EBADF
+                        | libc::EIO
+                        | libc::ENODEV
+                        | libc::ENOENT
+                        | libc::ENXIO
+                        | libc::EPERM
+                )
+            ) =>
+        {
+            warn!("Cannot reopen TTY input descriptor; disabling optional input: {e}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Re-validate the reopened descriptor in case the underlying terminal was
+    // revoked or replaced concurrently.
+    // SAFETY: FFI call with a valid owned descriptor.
+    if unsafe { libc::isatty(file.as_raw_fd()) } != 1 {
+        return Ok(None);
+    }
+
+    Ok(Some(file))
+}
+
 pub struct SerialManager {
     #[cfg(target_arch = "x86_64")]
     serial: Arc<Mutex<Serial>>,
@@ -110,40 +220,32 @@ impl SerialManager {
                 }
             }
             ConsoleOutputMode::Tty => {
-                // If running on an interactive TTY then accept input
-                if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
-                    // Reopen stdin so setting O_NONBLOCK does not change the
-                    // file status flags shared with stdout.
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open("/proc/self/fd/0")
-                        .map_err(Error::OpenInput)?
-                } else {
-                    return Ok(None);
+                match open_tty_input_fd(libc::STDIN_FILENO).map_err(Error::OpenInput)? {
+                    Some(file) => file,
+                    None => return Ok(None),
                 }
             }
             _ => return Ok(None),
         };
 
-        let epoll_fd = epoll::create(true).map_err(Error::Epoll)?;
+        let epoll_fd = epoll::create(true).map_err(Error::EpollCreate)?;
+        // Own the descriptor immediately so every following error path closes it.
+        // SAFETY: `epoll_fd` was just created by `epoll::create` and is owned
+        // exclusively here.
+        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
         let kill_evt = EventFd::new(EFD_NONBLOCK).map_err(Error::EventFd)?;
 
         epoll::ctl(
-            epoll_fd,
+            epoll_file.as_raw_fd(),
             epoll::ControlOptions::EPOLL_CTL_ADD,
             kill_evt.as_raw_fd(),
             epoll::Event::new(epoll::Events::EPOLLIN, EpollDispatch::Kill as u64),
         )
-        .map_err(Error::Epoll)?;
+        .map_err(Error::EpollAddKillEvent)?;
 
-        epoll::ctl(
-            epoll_fd,
-            epoll::ControlOptions::EPOLL_CTL_ADD,
-            in_file.as_raw_fd(),
-            epoll::Event::new(epoll::Events::EPOLLIN, EpollDispatch::File as u64),
-        )
-        .map_err(Error::Epoll)?;
+        if !add_input_to_epoll(epoll_file.as_raw_fd(), in_file.as_raw_fd(), &mode)? {
+            return Ok(None);
+        }
 
         let mut pty_write_out = None;
         if mode == ConsoleOutputMode::Pty {
@@ -153,9 +255,6 @@ impl SerialManager {
             let buffer = SerialBuffer::new(Box::new(writer), write_out);
             serial.as_ref().lock().unwrap().set_out(Box::new(buffer));
         }
-
-        // Use 'File' to enforce closing on 'epoll_fd'
-        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
 
         Ok(Some(SerialManager {
             serial,
@@ -237,7 +336,7 @@ impl SerialManager {
                                     // appropriate to retry, by calling into epoll_wait().
                                     continue;
                                 } else {
-                                    return Err(Error::Epoll(e));
+                                    return Err(Error::EpollWait(e));
                                 }
                             }
                         };
@@ -261,20 +360,29 @@ impl SerialManager {
                                 EpollDispatch::File => {
                                     if event.events & libc::EPOLLIN as u32 != 0 {
                                         let mut input = [0u8; 64];
-                                        let count =
-                                            in_file.read(&mut input).map_err(Error::ReadInput)?;
+                                        match in_file.read(&mut input) {
+                                            Ok(0) => {}
+                                            Ok(count) => {
+                                                // Replace "\n" with "\r" to deal with Windows SAC (#1170)
+                                                if count == 1 && input[0] == 0x0a {
+                                                    input[0] = 0x0d;
+                                                }
 
-                                        // Replace "\n" with "\r" to deal with Windows SAC (#1170)
-                                        if count == 1 && input[0] == 0x0a {
-                                            input[0] = 0x0d;
+                                                serial
+                                                    .as_ref()
+                                                    .lock()
+                                                    .unwrap()
+                                                    .queue_input_bytes(&input[..count])
+                                                    .map_err(Error::QueueInput)?;
+                                            }
+                                            Err(e)
+                                                if matches!(
+                                                    e.kind(),
+                                                    io::ErrorKind::WouldBlock
+                                                        | io::ErrorKind::Interrupted
+                                                ) => {}
+                                            Err(e) => return Err(Error::ReadInput(e)),
                                         }
-
-                                        serial
-                                            .as_ref()
-                                            .lock()
-                                            .unwrap()
-                                            .queue_input_bytes(&input[..count])
-                                            .map_err(Error::QueueInput)?;
                                     }
                                     if event.events & libc::EPOLLHUP as u32 != 0 {
                                         if let Some(pty_write_out) = &pty_write_out {
@@ -317,5 +425,124 @@ impl Drop for SerialManager {
         if let Some(handle) = self.handle.take() {
             handle.join().ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_input_to_epoll, open_tty_input_fd, Error};
+    use crate::device_manager::create_pty;
+    use crate::vm_config::ConsoleOutputMode;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+
+    fn nonblocking_pipe() -> (File, File) {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` points to a valid 2-element array for `pipe2`.
+        let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(ret, 0);
+        // SAFETY: `pipe2` succeeded and returned two newly allocated descriptors
+        // owned exclusively here.
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn tty_input_that_cannot_be_polled_is_optional() {
+        let epoll_fd = epoll::create(true).unwrap();
+        // SAFETY: `epoll_fd` was just created by `epoll::create` and is owned here.
+        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
+        let regular_file = File::open("/dev/null").unwrap();
+
+        assert!(!add_input_to_epoll(
+            epoll_file.as_raw_fd(),
+            regular_file.as_raw_fd(),
+            &ConsoleOutputMode::Tty,
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn pollable_tty_input_is_registered() {
+        let epoll_fd = epoll::create(true).unwrap();
+        // SAFETY: `epoll_fd` was just created by `epoll::create` and is owned here.
+        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
+        let (read_end, _write_end) = nonblocking_pipe();
+
+        assert!(add_input_to_epoll(
+            epoll_file.as_raw_fd(),
+            read_end.as_raw_fd(),
+            &ConsoleOutputMode::Tty,
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn tty_non_eperm_epoll_error_remains_fatal() {
+        let epoll_fd = epoll::create(true).unwrap();
+        // SAFETY: `epoll_fd` was just created by `epoll::create` and is owned here.
+        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
+
+        let error = add_input_to_epoll(epoll_file.as_raw_fd(), -1, &ConsoleOutputMode::Tty)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EpollAddInput(ref e) if e.raw_os_error() == Some(libc::EBADF)
+        ));
+    }
+
+    #[test]
+    fn pty_input_epoll_failure_remains_fatal() {
+        let epoll_fd = epoll::create(true).unwrap();
+        // SAFETY: `epoll_fd` was just created by `epoll::create` and is owned here.
+        let epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
+        let regular_file = File::open("/dev/null").unwrap();
+
+        let error = add_input_to_epoll(
+            epoll_file.as_raw_fd(),
+            regular_file.as_raw_fd(),
+            &ConsoleOutputMode::Pty,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EpollAddInput(ref e) if e.raw_os_error() == Some(libc::EPERM)
+        ));
+    }
+
+    #[test]
+    fn open_tty_input_skips_non_tty_and_closed_fds() {
+        let dev_null = File::open("/dev/null").unwrap();
+        let (pipe_read, _pipe_write) = nonblocking_pipe();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+
+        assert!(open_tty_input_fd(-1).unwrap().is_none());
+        assert!(open_tty_input_fd(dev_null.as_raw_fd()).unwrap().is_none());
+        assert!(open_tty_input_fd(pipe_read.as_raw_fd()).unwrap().is_none());
+        assert!(open_tty_input_fd(socket.as_raw_fd()).unwrap().is_none());
+    }
+
+    #[test]
+    fn open_tty_input_reopens_pty_nonblocking_without_mutating_original() {
+        let (_main, sub, _path) = create_pty().unwrap();
+        // SAFETY: FFI call with a valid owned descriptor.
+        let original_flags = unsafe { libc::fcntl(sub.as_raw_fd(), libc::F_GETFL) };
+        assert!(original_flags >= 0);
+        assert_eq!(original_flags & libc::O_NONBLOCK, 0);
+
+        let reopened = open_tty_input_fd(sub.as_raw_fd())
+            .unwrap()
+            .expect("PTY subordinate should reopen as TTY input");
+
+        // SAFETY: FFI calls with valid owned descriptors.
+        let reopened_flags = unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_GETFL) };
+        // SAFETY: FFI call with a valid owned descriptor.
+        let reopened_fd_flags = unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_GETFD) };
+        // SAFETY: FFI call with a valid owned descriptor.
+        let original_flags_after = unsafe { libc::fcntl(sub.as_raw_fd(), libc::F_GETFL) };
+
+        assert_ne!(reopened_flags & libc::O_NONBLOCK, 0);
+        assert_ne!(reopened_fd_flags & libc::FD_CLOEXEC, 0);
+        assert_eq!(original_flags_after & libc::O_NONBLOCK, 0);
     }
 }
