@@ -337,7 +337,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | 方法 | 说明 |
 |---|---|
-| `Sandbox.create(template, *, timeout, env_vars, metadata, distribution_scope, volume_mounts, config)` | `POST /sandboxes` — 创建新沙箱（可限定计算节点或挂载卷） |
+| `Sandbox.create(template, *, timeout, env_vars, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, config)` | `POST /sandboxes` — 创建新沙箱（可按需扩容 `cpu_count`（单位**毫核**，如 `4000` = 4 核）与 `memory_mb`（MiB，需在模板 `[cpu, maxCpu]` / `[memory, maxMemory]` 范围内）、限定计算节点或挂载卷） |
 | `Sandbox.connect(sandbox_id, timeout=None, *, config)` | `POST /sandboxes/:id/connect` — 连接（暂停状态下自动恢复），并可选地重置空闲超时 |
 | `Sandbox.list(config)` | `GET /sandboxes` — 列出运行中沙箱（v1） |
 | `Sandbox.list_v2(config)` | `GET /v2/sandboxes` — 列出运行中与已暂停的沙箱（v2 E2B 视图） |

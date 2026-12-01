@@ -92,6 +92,8 @@ print(sandbox.sandbox_id)
 | `metadata`              | 任意键值对，写入沙箱元数据，可在列表 / 详情接口中读出                      |
 | `env_vars`              | 注入沙箱进程的环境变量                                                     |
 | `allow_internet_access` | 是否允许出公网；`network` 提供更细粒度的出站策略                           |
+| `cpu_count`             | 可选，请求 CPU，单位为**毫核**（非 vCPU 核数，如 `4000` = 4 核；需为模板 `[cpu, maxCpu]` 内的整核，仅 `x86_64`）。详见[沙箱动态 CPU / 内存扩容](./templates.md#沙箱动态-cpu--内存扩容) |
+| `memory_mb`             | 可选，请求内存（MiB，需在模板 `[memory, maxMemory]` 内且按 128 MiB 步进，仅 `x86_64`）。详见[沙箱动态 CPU / 内存扩容](./templates.md#沙箱动态-cpu--内存扩容) |
 
 > Cube 不像托管 e2b 那样有严格的 24h/1h 单次运行上限。省略 `timeout` 时，实际空闲 TTL 由集群运维在服务端配置（见下文[设计与运维要点](#设计与运维要点)）。
 
