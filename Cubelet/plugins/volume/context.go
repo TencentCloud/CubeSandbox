@@ -55,9 +55,11 @@ type AttachRequest struct {
 	Driver string
 	// RefCount is the number of sandboxes already attached to this volume
 	// BEFORE this call (pre-attach count).
-	// The Manager fills this in; the plugin uses it to detect first-attach.
+	// The Manager fills this in; the plugin uses it to decide whether to mount.
 	//
-	// 0 → first attach: volume not yet mounted on the host.
+	// 0 → the volume is not mounted on the host: either this is the first
+	//     attach on this node, or the existing holders' mount was made before
+	//     the last host reboot and is gone.
 	//     Plugin SHOULD perform host-level setup (e.g. mount NFS share).
 	// >0 → already attached by other sandboxes; reuse existing host mount.
 	RefCount int64

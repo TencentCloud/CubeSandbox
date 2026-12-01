@@ -32,7 +32,7 @@ import (
 // resulting RefCount is embedded in AttachRequest / DetachRequest so that
 // plugins can decide:
 //
-//   - Attach: RefCount == 1 → first attach, perform host-level setup.
+//   - Attach: RefCount == 0 → host mount needed, perform host-level setup.
 //   - Detach: RefCount == 0 → last detach, safe to tear down host resources.
 //
 // # Concurrency
@@ -134,7 +134,8 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 	defer unlock()
 
 	// Acquire ref-count and pass the BEFORE value to the plugin.
-	// before == 0 means this is the first sandbox to attach the volume.
+	// before == 0 means the host mount must be set up: this is the first
+	// sandbox to attach the volume, or the mount was lost in a host reboot.
 	var acquired bool
 	rc := m.rcStore
 	if rc != nil {
@@ -148,7 +149,7 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 			return nil, cause
 		}
 		acquired = !ar.AlreadyHeld
-		req.RefCount = ar.Before // 0 = first attach
+		req.RefCount = ar.Before // 0 = mount needed
 	}
 
 	res, pluginErr := p.Attach(ctx, req)
@@ -168,6 +169,11 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 			return nil, fmt.Errorf("plugin_volume %q: %v (no new holder confirmed released)", volID, pluginErr)
 		}
 		return nil, pluginErr
+	}
+	if rc != nil && req.RefCount == 0 {
+		// Best effort: if this fails the record stays stale and the next
+		// Attach asks the plugin to mount again.
+		_ = rc.MarkMounted(req.Namespace, volID)
 	}
 	return res, nil
 }
@@ -220,6 +226,7 @@ func (m *Manager) Detach(ctx context.Context, req *DetachRequest) error {
 	// after == 0 means this was the last sandbox; host cleanup is appropriate.
 	released := false
 	var reportPending *bool
+	var releasedBootID string
 	if rc := m.rcStore; rc != nil {
 		rr, err := rc.Release(req.Namespace, volID, req.SandboxID)
 		if err != nil {
@@ -230,6 +237,7 @@ func (m *Manager) Detach(ctx context.Context, req *DetachRequest) error {
 		} else if !rr.NotHeld {
 			released = true
 			reportPending = rr.ReportPending
+			releasedBootID = rr.BootID
 		}
 		req.RefCount = rr.After // 0 = last detach
 		// 1 → 0 on this node: last sandbox here stopped referencing the volume.
@@ -243,7 +251,7 @@ func (m *Manager) Detach(ctx context.Context, req *DetachRequest) error {
 		// Plugin failed: restore the local reference and suppress 1→0 reporting.
 		if released {
 			if rc := m.rcStore; rc != nil {
-				if rbErr := rc.Restore(req.Namespace, volID, req.SandboxID, req.Driver, reportPending); rbErr != nil {
+				if rbErr := rc.Restore(req.Namespace, volID, req.SandboxID, req.Driver, reportPending, releasedBootID); rbErr != nil {
 					_ = rbErr
 				}
 			}

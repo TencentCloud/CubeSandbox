@@ -666,6 +666,9 @@ func (l *local) initDb() error {
 	if err != nil {
 		return fmt.Errorf("init volume refcount store: %w", err)
 	}
+	if l.rcStore.BootID() == "" {
+		CubeLog.Warnf("volume refcount: cannot read host boot id; volumes lost in a host reboot will not be remounted")
+	}
 	return nil
 }
 
