@@ -962,6 +962,120 @@ mod tests {
         get_seccomp_filter as get_virtio_filter, Thread as VirtioThread,
     };
 
+    fn wait_for_child(pid: libc::pid_t) -> libc::c_int {
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is a valid child PID returned by `fork()` and
+            // `status` is a valid mutable stack variable.
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited == pid {
+                return status;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted,
+                "waitpid failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    fn assert_filter_allows_serial_manager_syscalls(
+        action: &SeccompAction,
+        thread: Thread,
+        label: &str,
+    ) {
+        let filter = get_seccomp_filter(action, thread, HypervisorType::Kvm).unwrap();
+        // SAFETY: Test-only fork; child executes only raw syscalls / `apply_filter`
+        // and exits immediately via `SYS_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+
+        if pid == 0 {
+            let exit_raw = |code: libc::c_long| -> ! {
+                // SAFETY: `SYS_exit` terminates only the forked child process.
+                unsafe { libc::syscall(libc::SYS_exit, code) };
+                unreachable!()
+            };
+
+            if apply_filter(&filter).is_err() {
+                exit_raw(3);
+            }
+
+            // SAFETY: Static NUL-terminated path passed to `openat`.
+            let null_fd = unsafe {
+                libc::openat(
+                    libc::AT_FDCWD,
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+                )
+            };
+            if null_fd < 0 {
+                exit_raw(10);
+            }
+            // SAFETY: Valid descriptor; `fcntl(F_DUPFD_CLOEXEC)` is allowed.
+            let dup_fd = unsafe { libc::fcntl(null_fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                exit_raw(11);
+            }
+            // SAFETY: Valid descriptor; verifies `ioctl(TCGETS)` is permitted
+            // (returns 0 / ENOTTY for /dev/null without triggering seccomp).
+            let _ = unsafe { libc::isatty(dup_fd) };
+
+            // SAFETY: FFI call to `epoll_create1`.
+            let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if epoll_fd < 0 {
+                exit_raw(12);
+            }
+            // SAFETY: FFI call to `eventfd`.
+            let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+            if event_fd < 0 {
+                exit_raw(13);
+            }
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: 1,
+            };
+            // SAFETY: `epoll_fd` and `event_fd` are valid descriptors and `event`
+            // points to an initialized `epoll_event`.
+            if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, event_fd, &mut event) } != 0
+            {
+                exit_raw(14);
+            }
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }];
+            // SAFETY: `epoll_fd` is valid and `events` has capacity 1.
+            if unsafe { libc::epoll_wait(epoll_fd, events.as_mut_ptr(), 1, 0) } != 0 {
+                exit_raw(15);
+            }
+            // SAFETY: `epoll_fd` and `event_fd` are valid descriptors.
+            if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, event_fd, &mut event) } != 0
+            {
+                exit_raw(16);
+            }
+            exit_raw(0);
+        }
+
+        let status = wait_for_child(pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{label} rejected serial-manager syscalls: wait status {status:#x}"
+        );
+    }
+
+    #[test]
+    fn strict_seccomp_filters_allow_serial_manager_operations() {
+        assert_filter_allows_serial_manager_syscalls(
+            &SeccompAction::KillProcess,
+            Thread::All,
+            "inherited all-threads filter",
+        );
+        assert_filter_allows_serial_manager_syscalls(
+            &SeccompAction::Trap,
+            Thread::Vmm,
+            "strict VMM thread filter",
+        );
+    }
+
     #[test]
     fn strict_vmm_parent_filter_allows_vsock_peer_credentials() {
         let (socket, _peer) = UnixStream::pair().unwrap();
