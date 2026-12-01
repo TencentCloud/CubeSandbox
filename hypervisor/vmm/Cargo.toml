@@ -47,7 +47,7 @@ serde_json = "1.0.87"
 serial_buffer = { path = "../serial_buffer" }
 signal-hook = "0.3.14"
 thiserror = "1.0.37"
-tokio = { version = "=1.40.0", features = ["full"] }
+tokio = { version = "1.53.3", features = ["full"] }
 tracer = { path = "../tracer" }
 uuid = "1.2.1"
 vfio-ioctls = { git = "https://github.com/rust-vmm/vfio", rev = "64171f3", default-features = false }
