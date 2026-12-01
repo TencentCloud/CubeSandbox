@@ -396,8 +396,10 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			_, applyErr := archive.Apply(egCtx, destDir, stripped)
 			// Close drains the whole chain deterministically (pipe → layer
 			// file → join the filter goroutine → decompress stream) so an
-			// early-exiting Apply cannot race the decoder's buffer. A no-op
-			// close on the success path.
+			// early-exiting Apply cannot race the decoder's buffer. On the
+			// success path the goroutine has already emitted the tar trailer,
+			// so the join returns immediately and Close only releases the
+			// file and decoder resources.
 			_ = stripped.Close()
 			_ = f.Close() // safe to double close, ensures FD is freed immediately
 
@@ -452,12 +454,12 @@ func stripSelinuxXattrs(r io.Reader, f *os.File, dc io.Closer) *stripResult {
 				pw.CloseWithError(err)
 				return
 			}
-			if hdr.PAXRecords != nil {
-				for k := range hdr.PAXRecords {
-					if strings.HasPrefix(k, "SCHILY.xattr.security.selinux") {
-						delete(hdr.PAXRecords, k)
-					}
+		if hdr.PAXRecords != nil {
+			for k := range hdr.PAXRecords {
+				if k == "SCHILY.xattr.security.selinux" {
+					delete(hdr.PAXRecords, k)
 				}
+			}
 				if len(hdr.PAXRecords) == 0 {
 					hdr.PAXRecords = nil
 				}
@@ -494,10 +496,11 @@ func stripSelinuxXattrs(r io.Reader, f *os.File, dc io.Closer) *stripResult {
 // stripResult is the reader archive.Apply consumes, paired with the
 // resources the filter goroutine runs on.
 type stripResult struct {
-	r    *io.PipeReader
-	done chan struct{}
-	f    *os.File
-	dc   io.Closer
+	r       *io.PipeReader
+	done    chan struct{}
+	f       *os.File
+	dc      io.Closer
+	closed  bool
 }
 
 func (s *stripResult) Read(p []byte) (int, error) { return s.r.Read(p) }
@@ -510,7 +513,14 @@ func (s *stripResult) Read(p []byte) (int, error) { return s.r.Read(p) }
 //  3. join the goroutine — nobody touches the decoder after this point;
 //  4. the decompress stream — its readCloser mutates decoder state (and may
 //     recycle its pooled peek buffer), so it must be closed last.
+//
+// Idempotent: a second call is a no-op, so a consumer that both defers and
+// explicitly closes cannot double-close the decoder.
 func (s *stripResult) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	_ = s.r.Close()
 	if s.f != nil {
 		_ = s.f.Close()
