@@ -117,9 +117,36 @@ var bundleFiles = []string{
 // a workload that runs apt install some-package and triggers a
 // post-install hook) pick the CA up too.
 var anchorDirs = []string{
-	"usr/local/share/ca-certificates",  // Debian/Ubuntu
-	"etc/pki/ca-trust/source/anchors",  // RHEL/Fedora/CentOS
-	"etc/ca-certificates/trust-source", // Arch
+	"usr/local/share/ca-certificates",           // Debian/Ubuntu
+	"etc/pki/ca-trust/source/anchors",           // RHEL/Fedora/CentOS
+	"etc/ca-certificates/trust-source",          // Arch
+	"system/etc/security/cacerts",               // Android system trust store (pre-APEX location)
+	"system/apex/com.android.conscrypt/cacerts", // Android 14+ conscrypt APEX system store
+}
+
+// androidCacertsDirs are the Android system trust store entries from
+// anchorDirs. Unlike the Linux anchor dirs (where update-ca-* parses any
+// PEM file), Android's TLS stack loads system CAs by their OpenSSL
+// X509_NAME_hash_old file name (<hash>.<n>, as produced by
+// `openssl x509 -subject_hash_old`; see opensslSubjectHashOld), so the
+// anchor copies in these directories must be written under that name to
+// be honoured at runtime.
+//
+// Android 14 moved the system store into the conscrypt APEX: the
+// runtime reads the copy under system/apex/com.android.conscrypt, while
+// system/etc/security/cacerts remains for older releases and legacy
+// tooling. Stock A14 images ship both directories with identical
+// content, so the bake writes both and whichever the runtime reads has
+// the root.
+var androidCacertsDirs = map[string]bool{
+	"system/etc/security/cacerts":               true,
+	"system/apex/com.android.conscrypt/cacerts": true,
+}
+
+// isAndroidCacertsDir reports whether rel is one of the Android system
+// trust store directories that load anchors by subject-hash name.
+func isAndroidCacertsDir(rel string) bool {
+	return androidCacertsDirs[rel]
 }
 
 // seedBundlePath is the bundle file we *create* from scratch when an
@@ -164,6 +191,12 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		return Result{}, err
 	}
 	canonical := pem.EncodeToMemory(caBlock)
+	// parseCA already validated the block parses as x509; keep the parsed
+	// form for the Android anchor's subject-hash file name.
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return Result{}, fmt.Errorf("cube_egress_ca: re-parse caPEM: %w", err)
+	}
 
 	res := Result{Fingerprint: fingerprint}
 	// caPresent tracks whether the CA already lives in some bundle/anchor
@@ -190,8 +223,15 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 	}
 
 	for _, rel := range anchorDirs {
+		anchorName := AnchorFileName
+		if isAndroidCacertsDir(rel) {
+			// Android loads system CAs by their X509_NAME_hash_old
+			// subject-hash file name; any other file name in these
+			// directories is silently ignored.
+			anchorName = fmt.Sprintf("%08x.0", opensslSubjectHashOld(caCert))
+		}
 		full := filepath.Join(rootfsDir, rel)
-		written, reason, err := dropAnchor(full, canonical)
+		written, reason, err := dropAnchor(full, anchorName, canonical)
 		if err != nil {
 			return res, fmt.Errorf("cube_egress_ca: drop anchor in %s: %w", rel, err)
 		}
@@ -312,14 +352,15 @@ func appendBundle(full string, canonical, derNeedle []byte) (bool, string, error
 	return true, "", nil
 }
 
-// dropAnchor copies the canonical PEM into <dir>/<AnchorFileName> if
-// the directory exists. Skips quietly if the dir is missing — most
-// images carry only one of the candidate anchor dirs.
+// dropAnchor copies the canonical PEM into <dir>/<fileName> if the
+// directory exists. Skips quietly if the dir is missing — most images
+// carry only one of the candidate anchor dirs; fileName is AnchorFileName
+// for Linux dirs and the Android subject-hash name for the Android ones.
 //
 // Idempotent: if the file already exists with identical content, we
 // don't bump its mtime (the result is the same as a re-write but it's
 // nicer for diff/debug to leave it alone).
-func dropAnchor(dir string, canonical []byte) (bool, string, error) {
+func dropAnchor(dir, fileName string, canonical []byte) (bool, string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -330,7 +371,7 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 	if !info.IsDir() {
 		return false, "not a directory", nil
 	}
-	full := filepath.Join(dir, AnchorFileName)
+	full := filepath.Join(dir, fileName)
 	existing, err := os.ReadFile(full) // #nosec G304 — fixed basename
 	if err == nil && bytes.Equal(existing, canonical) {
 		return false, "present", nil
