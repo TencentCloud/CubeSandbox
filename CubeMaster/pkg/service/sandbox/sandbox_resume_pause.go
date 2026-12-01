@@ -151,18 +151,23 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 	// (node 1→0). Timeout / nil-response paths have no ext_info (do not adjust).
 	volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		if allowReroute && isPauseMissingSandboxErr(rsp) {
-			if newHostID, newHostIP, ok := findRunningRerouteHost(ctx, req.SandboxID, hostIP); ok {
-				log.G(ctx).Infof("pause: sandbox=%s not found on %s; rerouting pause to %s",
-					req.SandboxID, hostIP, newHostIP)
-				pausesnap.Abort(ctx, req.SandboxID, snapID)
-				localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
-					SandboxID: req.SandboxID,
-					HostID:    newHostID,
-					HostIP:    newHostIP,
-				})
-				return pauseSandboxAttempt(ctx, req, newHostID, newHostIP, false)
+		if isPauseMissingSandboxErr(rsp) {
+			// Cubelet returns 130483 only from initial cubeboxMgr.Get before pause
+			// work starts; abort the CREATING binding so Resume is never wedged.
+			pausesnap.Abort(ctx, req.SandboxID, snapID)
+			if allowReroute {
+				if newHostID, newHostIP, ok := findRunningRerouteHost(ctx, req.SandboxID, hostIP); ok {
+					log.G(ctx).Infof("pause: sandbox=%s not found on %s; rerouting pause to %s",
+						req.SandboxID, hostIP, newHostIP)
+					localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
+						SandboxID: req.SandboxID,
+						HostID:    newHostID,
+						HostIP:    newHostIP,
+					})
+					return pauseSandboxAttempt(ctx, req, newHostID, newHostIP, false)
+				}
 			}
+			return rsp
 		}
 		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg)
 		return rsp
@@ -394,13 +399,14 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 		}
 		candidates = append(candidates, ip)
 	}
-	addCandidate(hostIP)
 	var pmHostID, pmHostIP string
 	if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
 		pmHostIP = strings.TrimSpace(pm.HostIP)
 		pmHostID = strings.TrimSpace(pm.HostID)
+		// Shared proxy map is authoritative across replicas; probe it first.
 		addCandidate(pmHostIP)
 	}
+	addCandidate(hostIP)
 	addCandidate(rec.NodeIP)
 	if len(candidates) == 0 {
 		return

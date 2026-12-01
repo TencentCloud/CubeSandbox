@@ -491,11 +491,11 @@ func TestClearStalePauseBindingProbesCurrentAndProxyHosts(t *testing.T) {
 	})
 
 	// Even when both hostIP (10.0.0.1) and rec.NodeIP (10.0.0.1) point at the old
-	// node, the shared proxy map host (10.0.0.2) is probed, deletes the stale
-	// binding, and repairs localcache.
+	// node, the shared proxy map host (10.0.0.2) is probed first, deletes the
+	// stale binding, and repairs localcache without waiting on stale probes.
 	clearStalePauseBindingIfRunning(context.Background(), "req-probe", sandboxID, "10.0.0.1")
 	require.Equal(t, "snap-stale-failed", deleted)
-	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, probed)
+	require.Equal(t, []string{"10.0.0.2"}, probed)
 	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
 }
 
@@ -581,4 +581,53 @@ func TestPauseSandboxReroutesOnKeyNotFound(t *testing.T) {
 	require.False(t, markFailedCalled)
 	require.Equal(t, "10.0.0.2", completedHost)
 	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
+}
+
+func TestPauseSandboxMissingWithoutRerouteAbortsBinding(t *testing.T) {
+	sandboxID := "sb-pause-missing-abort"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return nil, pausesnap.ErrNotFound
+	})
+	var aborted []string
+	markFailedCalled := false
+	patches.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) {
+		return "snap-missing", nil
+	})
+	patches.ApplyFunc(pausesnap.Abort, func(_ context.Context, _ string, snapID string) {
+		aborted = append(aborted, snapID)
+	})
+	patches.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {
+		markFailedCalled = true
+	})
+	patches.ApplyFunc(refcount.ApplyFromExtInfo, func(context.Context, map[string][]byte) {})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	}
+
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+		return &cubebox.UpdateCubeSandboxResponse{
+			Ret: &cubeleterrorcode.Ret{
+				RetCode: cubeleterrorcode.ErrorCode_InvalidParamFormat,
+				RetMsg:  "key not found",
+			},
+		}, nil
+	})
+
+	rsp := pauseSandbox(context.Background(), &types.UpdateRequest{
+		RequestID:    "req-missing",
+		SandboxID:    sandboxID,
+		InstanceType: "default",
+		Action:       "pause",
+	}, "node-1", "10.0.0.1")
+
+	require.Equal(t, int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_InvalidParamFormat)), rsp.Ret.RetCode)
+	require.Equal(t, []string{"snap-missing"}, aborted)
+	require.False(t, markFailedCalled)
 }
