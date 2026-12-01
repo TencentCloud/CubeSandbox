@@ -686,3 +686,55 @@ func TestPauseSandboxMissingWithoutRerouteAbortsBinding(t *testing.T) {
 	require.Equal(t, []string{"snap-missing"}, aborted)
 	require.False(t, markFailedCalled)
 }
+
+func TestClearStalePauseBindingRedirectsToRecNodeWhenProxyMapAbsent(t *testing.T) {
+	sandboxID := "sb-pause-stale-rec-node"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{
+			SandboxID:  sandboxID,
+			SnapshotID: "snap-stale-rec",
+			NodeID:     "node-3",
+			NodeIP:     "10.0.0.3",
+			Status:     pausesnap.StatusFailed,
+		}, nil
+	})
+	deleted := ""
+	patches.ApplyFunc(pausesnap.Delete, func(_ context.Context, snapID string) error {
+		deleted = snapID
+		return nil
+	})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	}
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+
+	var probed []string
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.List, func(ctx context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		_, hasDeadline := ctx.Deadline()
+		require.True(t, hasDeadline, "stale pause probe must bound list ctx deadline")
+		probed = append(probed, addr)
+		if addr != "10.0.0.3" {
+			return &cubebox.ListCubeSandboxResponse{}, nil
+		}
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	newHostID, newHostIP, ok := clearStalePauseBindingIfRunning(context.Background(), "req-rec-redirect", sandboxID, "10.0.0.1")
+	require.True(t, ok)
+	require.Equal(t, "node-3", newHostID)
+	require.Equal(t, "10.0.0.3", newHostIP)
+	require.Equal(t, "snap-stale-rec", deleted)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.3"}, probed)
+	require.Equal(t, "10.0.0.3", localcache.GetSandboxCache(sandboxID).HostIP)
+	require.Equal(t, "node-3", localcache.GetSandboxCache(sandboxID).HostID)
+}

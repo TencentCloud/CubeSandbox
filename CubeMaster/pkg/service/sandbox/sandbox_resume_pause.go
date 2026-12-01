@@ -383,53 +383,76 @@ func findRunningRerouteHost(ctx context.Context, sandboxID, currentHostIP string
 	return strings.TrimSpace(pm.HostID), targetIP, true
 }
 
+const stalePauseProbeTimeout = 5 * time.Second
+
 // clearStalePauseBindingIfRunning drops a leftover pause binding when the
 // sandbox is already RUNNING (typical: Resume succeeded but pausesnap.Delete
 // failed, or a previous pause failed on a stale pre-restore node). Probes the
-// shared proxy map host, caller's resolved hostIP, and rec.NodeIP so a
-// multi-replica stale rec.NodeIP cannot hide a live sandbox on the new node,
-// returning the discovered live host when it differs from hostIP so the caller
-// can dispatch directly there without hitting an unreachable stale node.
+// shared proxy map host, caller's resolved hostIP, and rec.NodeIP with a
+// bounded per-probe timeout so a stale host cannot stall the pause lock or
+// hide a live sandbox, returning the discovered live host when it differs from
+// hostIP so the caller can dispatch directly there without hitting an
+// unreachable stale node.
 func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, hostIP string) (string, string, bool) {
 	rec, err := pausesnap.GetBySandbox(ctx, sandboxID)
 	if err != nil || rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
 		return "", "", false
 	}
-	candidates := make([]string, 0, 3)
-	addCandidate := func(ip string) {
+	type probeCandidate struct {
+		hostID string
+		hostIP string
+	}
+	candidates := make([]probeCandidate, 0, 3)
+	addCandidate := func(id, ip string) {
 		ip = strings.TrimSpace(ip)
-		if ip == "" || slices.Contains(candidates, ip) {
+		id = strings.TrimSpace(id)
+		if ip == "" {
 			return
 		}
-		candidates = append(candidates, ip)
+		for i := range candidates {
+			if candidates[i].hostIP == ip {
+				if candidates[i].hostID == "" {
+					candidates[i].hostID = id
+				}
+				return
+			}
+		}
+		candidates = append(candidates, probeCandidate{hostID: id, hostIP: ip})
 	}
-	var pmHostID, pmHostIP string
 	if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
-		pmHostIP = strings.TrimSpace(pm.HostIP)
-		pmHostID = strings.TrimSpace(pm.HostID)
 		// Shared proxy map is authoritative across replicas; probe it first.
-		addCandidate(pmHostIP)
+		addCandidate(pm.HostID, pm.HostIP)
 	}
-	addCandidate(hostIP)
-	addCandidate(rec.NodeIP)
+	trimmedHostIP := strings.TrimSpace(hostIP)
+	addCandidate("", trimmedHostIP)
+	addCandidate(rec.NodeID, rec.NodeIP)
 	if len(candidates) == 0 {
 		return "", "", false
 	}
 	running := false
 	var redirectedHostID, redirectedHostIP string
 	var redirected bool
-	for _, probeIP := range candidates {
-		if !cubeletReportsRunning(ctx, probeIP, sandboxID) {
+	for _, c := range candidates {
+		probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
+		ok := cubeletReportsRunning(probeCtx, c.hostIP, sandboxID)
+		cancel()
+		if !ok {
 			continue
 		}
 		running = true
-		if probeIP != strings.TrimSpace(hostIP) && probeIP == pmHostIP && pmHostIP != "" {
+		if c.hostIP != trimmedHostIP {
+			targetHostID := c.hostID
+			if targetHostID == "" {
+				if n, found := localcache.GetNodesByIp(c.hostIP); found {
+					targetHostID = n.ID()
+				}
+			}
 			localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 				SandboxID: sandboxID,
-				HostID:    pmHostID,
-				HostIP:    pmHostIP,
+				HostID:    targetHostID,
+				HostIP:    c.hostIP,
 			})
-			redirectedHostID, redirectedHostIP, redirected = pmHostID, pmHostIP, true
+			redirectedHostID, redirectedHostIP, redirected = targetHostID, c.hostIP, true
 		}
 		break
 	}

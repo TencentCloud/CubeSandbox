@@ -178,6 +178,18 @@ func GetStorageMetrics(ctx context.Context, calleeEp string,
 	return c.GetStorageMetrics(ctx, req)
 }
 
+func listRPCTimeout(ctx context.Context, fallback time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < fallback {
+			if remaining < 0 {
+				return 0
+			}
+			return remaining
+		}
+	}
+	return fallback
+}
+
 func List(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
@@ -186,10 +198,10 @@ func List(ctx context.Context, calleeEp string,
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	ctx, cancel := context.WithTimeout(context.Background(),
-		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	timeout := listRPCTimeout(ctx, time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	rpcCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.List(ctx, req)
+	return c.List(rpcCtx, req)
 }
 
 func CreateImage(ctx context.Context, calleeEp string,
