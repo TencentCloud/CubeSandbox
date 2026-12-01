@@ -529,22 +529,6 @@ webui:
   # Optional overrides (empty = chart-managed Service FQDNs).
   opsUpstream: ""
   proxyUpstream: ""
-  # DNS resolver IP for the WebUI nginx config. The chart uses an explicit
-  # resolver (instead of relying on the system resolver) so that upstream
-  # hostnames are resolved at request time, not at nginx startup. This
-  # prevents CrashLoopBackOff when CoreDNS is slow during pod startup.
-  #
-  # Resolution order:
-  #   1. This value (if non-empty) — use for non-standard kube-dns ClusterIP
-  #      or when rendering with `helm template` (offline, no API access).
-  #   2. Helm `lookup` of kube-system/kube-dns Service ClusterIP — works
-  #      automatically during `helm install/upgrade` with cluster access.
-  #   3. Fallback: 10.96.0.10 — the default kube-dns ClusterIP in most
-  #      Kubernetes distributions (kube-system namespace, first Service IP).
-  #
-  # The resolver IP must be a literal IP, not a hostname, because nginx needs
-  # to know where to send DNS queries before it can resolve any names.
-  resolverIP: ""
   resources: {}
 
 cubeOps:

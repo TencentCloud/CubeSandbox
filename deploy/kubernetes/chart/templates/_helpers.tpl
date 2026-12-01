@@ -273,13 +273,22 @@ CrashLoopBackOff. Adding a `resolver` directive plus variable-based proxy_pass
 request time, where nginx has built-in retry logic and tolerates transient DNS
 failures with a 502 instead of a full process crash.
 
-── Why resolver must use an IP, not a hostname ─────────────────────────────────
-The `resolver` directive itself requires an IP address. Using a hostname like
-kube-dns.kube-system.svc.cluster.local creates a chicken-and-egg problem:
-nginx must resolve the resolver's address at startup, hitting the same timeout.
-The Helm `lookup` function fetches the kube-dns ClusterIP at install/upgrade
-time; for offline `helm template`, an explicit `webui.resolverIP` value or the
-Kubernetes default 10.96.0.10 is used as fallback.
+── How the resolver IP is obtained ─────────────────────────────────────────────
+The `resolver` directive requires a literal IP address. An init container in
+the WebUI Deployment reads the nameserver from /etc/resolv.conf at pod startup
+(Kubernetes injects the cluster DNS IP there) and substitutes the __RESOLVER__
+placeholder via sed before openresty starts.
+
+An earlier revision used Helm `lookup` to fetch the kube-dns ClusterIP at
+install/upgrade time with a 10.96.0.10 fallback. That approach was replaced
+because: (a) `lookup` returns empty under `helm template`, so offline
+renderers (CI, GitOps dry-run) always shipped the kubeadm-specific fallback,
+which is wrong on k3s (10.43.0.10), EKS (172.20.0.10), GKE/AKS, etc.;
+(b) even during `helm install/upgrade`, lookup depends on the rendering
+identity having cross-namespace Service read access, which is not guaranteed.
+Reading /etc/resolv.conf at runtime is distribution-agnostic, needs no
+extra RBAC, and is consistent with how CubeProxy discovers its resolver
+(see files/cube-proxy/cube-proxy-entrypoint.sh).
 
 ── Why ipv6=off ────────────────────────────────────────────────────────────────
 This flag is a defensive measure for the resolver directive added above, not a
@@ -301,16 +310,8 @@ improvement, not an optional feature.
 */}}
 {{- define "cube.webuiNginxConf" -}}
 {{- $opsUpstream := include "cube.opsUpstream" . -}}
-{{- $proxyUpstream := include "cube.webuiProxyUpstream" . -}}
-{{- $resolverIP := .Values.webui.resolverIP | default "" -}}
-{{- if not $resolverIP -}}
-{{- $dnsSvc := lookup "v1" "Service" "kube-system" "kube-dns" -}}
-{{- if and $dnsSvc $dnsSvc.spec.clusterIP -}}
-{{- $resolverIP = $dnsSvc.spec.clusterIP -}}
-{{- else -}}
-{{- $resolverIP = "10.96.0.10" -}}
-{{- end -}}
-{{- end }}
+{{- $proxyUpstream := include "cube.webuiProxyUpstream" . }}
+
 worker_processes auto;
 
 events {
@@ -333,6 +334,9 @@ http {
         default upgrade;
         ''      '';
     }
+
+    resolver __RESOLVER__ ipv6=off valid=5s;
+
 
     server {
         listen 80;
