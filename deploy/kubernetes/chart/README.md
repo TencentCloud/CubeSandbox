@@ -720,6 +720,11 @@ cubeNode:
 
 ## WebUI and CubeOps
 
+Upgraded CubeOps instances require the `t_cube_node_inventory` table, which
+the default automatic migration creates. See the
+[CubeOps upgrade and rollback instructions](../../../CubeOps/README.md#node-inventory-during-a-rolling-upgrade)
+for schema migration, backup, and binary rollback requirements.
+
 `webui.enabled=true` delivers the one-click WebUI by default and **requires** `cubeOps.enabled=true`:
 
 - `cube-webui` image packages one-click `webui/dist` static assets;
