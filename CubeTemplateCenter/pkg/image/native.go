@@ -496,11 +496,11 @@ func stripSelinuxXattrs(r io.Reader, f *os.File, dc io.Closer) *stripResult {
 // stripResult is the reader archive.Apply consumes, paired with the
 // resources the filter goroutine runs on.
 type stripResult struct {
-	r       *io.PipeReader
-	done    chan struct{}
-	f       *os.File
-	dc      io.Closer
-	closed  bool
+	r      *io.PipeReader
+	done   chan struct{}
+	f      *os.File
+	dc     io.Closer
+	closed bool
 }
 
 func (s *stripResult) Read(p []byte) (int, error) { return s.r.Read(p) }
