@@ -426,25 +426,11 @@ func (em *eventMonitor) handleContainerExit(ctx context.Context, e *eventtypes.T
 	}
 	pid := uint32(0)
 	if cntr.IsPod {
-		// This is a release decision (clearing the recorded pid), so a bare
-		// kill(0) is not enough: it keeps an unreaped zombie as "held" and
-		// would retain a stale pid for a process that is already gone. When
-		// the endpoint pins this pid to one incarnation, the /proc-backed
-		// identity answers authoritatively; unknown reads keep the pid
-		// (fail closed), zombie reads as gone. Records without a start time
-		// fall back to the bare probe.
+		// Keep the pid while the recorded process may still hold resources.
 		curPid := cntr.Status.Get().Pid
-		if curPid != 0 {
-			stillHeld := false
-			if cb != nil && cb.Endpoint.Pid == curPid && cb.Endpoint.PidStartTime != 0 {
-				stillHeld = utils.ProcessIdentity{Pid: int(curPid), StartTime: cb.Endpoint.PidStartTime}.Status() != utils.LivenessGone
-			} else {
-				stillHeld = utils.ProcessExists(ctx, int(curPid))
-			}
-			if stillHeld {
-				pid = cntr.Status.Status.Pid
-				log.G(ctx).Errorf("sandbox %s still exist", e.ID)
-			}
+		if curPid != 0 && utils.ProcessHeld(int(curPid), int(cb.Endpoint.Pid), cb.Endpoint.PidStartTime) {
+			pid = curPid
+			log.G(ctx).Errorf("sandbox %s still exist", e.ID)
 		}
 	}
 

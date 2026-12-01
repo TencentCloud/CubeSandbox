@@ -57,7 +57,7 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 		if cb.GetStatus() != nil && cb.GetStatus().IsTerminated() {
 			pid := cb.GetStatus().Get().Pid
 			if pid != 0 {
-				if utils.ProcessExists(podCtx, int(pid)) {
+				if utils.ProcessExists(int(pid)) {
 					log.G(podCtx).Warnf("sandbox %s is terminating, but process still exists", cb.ID)
 				} else {
 					log.G(podCtx).Warnf("sandbox %s is terminating, but process not exists, please delete it after check", cb.ID)

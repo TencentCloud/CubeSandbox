@@ -21,20 +21,17 @@ import (
 )
 
 func TestProcessExists(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	flag := ProcessExists(ctx, 1)
+	flag := ProcessExists(1)
 	assert.True(t, flag)
 
-	flag = ProcessExists(ctx, 1000000000)
+	flag = ProcessExists(1000000000)
 	assert.False(t, flag)
 }
 
-// TestProcessExistsDoesNotBlock guards the fix for the previous busy-wait: a
-// live process must be reported "exists" without polling for a full second.
+// TestProcessExistsDoesNotBlock ensures one probe answers a live process.
 func TestProcessExistsDoesNotBlock(t *testing.T) {
 	start := time.Now()
-	flag := ProcessExists(context.Background(), os.Getpid())
+	flag := ProcessExists(os.Getpid())
 	elapsed := time.Since(start)
 
 	assert.True(t, flag)
@@ -43,10 +40,19 @@ func TestProcessExistsDoesNotBlock(t *testing.T) {
 }
 
 func TestProcessExistsRejectsNonPositivePid(t *testing.T) {
-	start := time.Now()
-	assert.False(t, ProcessExists(context.Background(), 0))
-	assert.False(t, ProcessExists(context.Background(), -1))
-	assert.Less(t, time.Since(start), 50*time.Millisecond)
+	orig := processKill
+	t.Cleanup(func() { processKill = orig })
+
+	var probed int32
+	processKill = func(int, syscall.Signal) error {
+		atomic.AddInt32(&probed, 1)
+		return nil
+	}
+
+	assert.False(t, ProcessExists(0))
+	assert.False(t, ProcessExists(-1))
+	assert.Zero(t, atomic.LoadInt32(&probed),
+		"a non-positive pid must never reach kill(2)")
 }
 
 // TestProcessExistsViaKillSeam drives the syscall edge deterministically.
@@ -67,15 +73,13 @@ func TestProcessExistsViaKillSeam(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			processKill = func(int, syscall.Signal) error { return tc.ret }
-			assert.Equal(t, tc.want, ProcessExists(context.Background(), 12345))
+			assert.Equal(t, tc.want, ProcessExists(12345))
 		})
 	}
 }
 
-// TestProcessExistsCountsUnreapedZombieAsHeld pins the reason release
-// decisions go through ProcessIdentity.Status() instead: kill(pid, 0) on a
-// zombie succeeds, so the bare probe reads the number as still held, while
-// the /proc-backed identity reads the same process as gone.
+// TestProcessExistsCountsUnreapedZombieAsHeld: kill(pid, 0) succeeds on a
+// zombie, while the /proc identity reads it as gone.
 func TestProcessExistsCountsUnreapedZombieAsHeld(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	require.NoError(t, cmd.Start())
@@ -94,29 +98,27 @@ func TestProcessExistsCountsUnreapedZombieAsHeld(t *testing.T) {
 	require.Eventually(t, func() bool { return id.Status() == LivenessGone },
 		2*time.Second, 5*time.Millisecond, "identity of a zombie must read as gone")
 
-	assert.True(t, ProcessExists(context.Background(), pid),
-		"kill(0) succeeds on a zombie, so the pid number is still held")
+	assert.True(t, ProcessExists(pid), "kill(0) succeeds on a zombie")
 }
 
-// TestProcessExistsIgnoresCancelledContext documents the intended probe: the
-// function is a pure synchronous probe; context parameters exist only for
-// signature compatibility with its call sites and must never suppress the
-// probe. (Historically a cancelled ctx short-circuited to a wrong "held".)
-func TestProcessExistsIgnoresCancelledContext(t *testing.T) {
-	orig := processKill
-	t.Cleanup(func() { processKill = orig })
+// TestProcessHeld pins the release-decision semantics.
+func TestProcessHeld(t *testing.T) {
+	self, err := ReadProcessIdentity(os.Getpid())
+	require.NoError(t, err)
 
-	var probed int32
-	processKill = func(int, syscall.Signal) error {
-		atomic.AddInt32(&probed, 1)
-		return syscall.ESRCH
-	}
+	assert.True(t, ProcessHeld(self.Pid, self.Pid, self.StartTime),
+		"the pinned incarnation is still running")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	assert.False(t, ProcessExists(ctx, 12345))
-	assert.Equal(t, int32(1), atomic.LoadInt32(&probed),
-		"the pid must be probed even on a cancelled context")
+	// A mismatched start time is a recycled number.
+	assert.False(t, ProcessHeld(self.Pid, self.Pid, self.StartTime+1))
+
+	// Records that do not pin the pid fall back to the bare probe.
+	assert.True(t, ProcessHeld(self.Pid, self.Pid+1, self.StartTime),
+		"a diverged record falls back to the bare probe")
+	assert.True(t, ProcessHeld(self.Pid, self.Pid, 0),
+		"a legacy record falls back to the bare probe")
+
+	assert.False(t, ProcessHeld(1000000000, 1000000000, 1))
 }
 
 func TestReadProcessIdentity(t *testing.T) {

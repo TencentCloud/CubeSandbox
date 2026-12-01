@@ -94,10 +94,9 @@ func ReadProcessIdentityAt(procRoot string, pid int) (ProcessIdentity, error) {
 
 // Status reports whether the recorded incarnation is still running.
 //
-// Liveness comes from /proc rather than kill(pid, 0) on purpose: kill fails
-// with EPERM for a process we may not signal, which is indistinguishable from
-// ESRCH at the call site and would report a running process as gone. Reading
-// /proc/<pid>/stat needs no such permission.
+// Liveness comes from /proc rather than kill(pid, 0): /proc reports the
+// process state and start time, which tell a zombie or a recycled number
+// apart from our process.
 //
 // A zero StartTime means the caller never captured one (e.g. a record written
 // by an older version). We cannot prove identity in that case, so a live pid
@@ -206,25 +205,25 @@ func readProcStatAt(procRoot string, pid int) (procStat, error) {
 	return procStat{state: fields[0][0], startTime: startTime}, nil
 }
 
-// processKill is one indirection over kill(2) so tests can drive the syscall
-// edge deterministically (EPERM is not reproducible when the runner owns the
-// pid it probes).
+// processKill is the syscall edge; tests replace it, never in parallel.
 var processKill = syscall.Kill
 
-// ProcessExists reports whether the pid number is currently held.
-//
-// It answers "is this pid number occupied", not "is the referenced process
-// alive": kill(pid, 0) succeeds for anything that owns the number, including
-// an unreaped zombie whose parent has not wait()ed it and a recycled number
-// re-assigned to a stranger. nil = held, ESRCH = free, EPERM = held but we
-// may not signal the owner. A pid number alone is never a liveness answer —
-// callers making a resource-release decision must use
-// ProcessIdentity.Status(), which reads a zombie as gone and an unknown
-// /proc read as still held.
-func ProcessExists(_ context.Context, pid int) bool {
+// ProcessExists reports whether the pid number is occupied, not whether the
+// process is alive: a zombie and a recycled number both count. Only ESRCH
+// means free; callers releasing resources must use ProcessHeld instead.
+func ProcessExists(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := processKill(pid, syscall.Signal(0))
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return !errors.Is(processKill(pid, syscall.Signal(0)), syscall.ESRCH)
+}
+
+// ProcessHeld reports whether pid may still hold resources. A record that
+// pins pid to one incarnation is judged by /proc, where an unreadable read
+// counts as held; otherwise it falls back to ProcessExists.
+func ProcessHeld(pid, recordedPid int, recordedStartTime uint64) bool {
+	if recordedPid == pid && recordedStartTime != 0 {
+		return ProcessIdentity{Pid: pid, StartTime: recordedStartTime}.Status() != LivenessGone
+	}
+	return ProcessExists(pid)
 }
