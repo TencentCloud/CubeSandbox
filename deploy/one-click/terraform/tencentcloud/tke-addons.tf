@@ -140,6 +140,16 @@ locals {
 
   # Precondition for creating the TKE addons
   deploy_addons = var.create_tke && var.deploy_tke_addons
+
+  # Keep line trimming in sync with variables.tf.
+  templatecenter_trusted_ca_certs_normalized = [
+    for pem in var.templatecenter_trusted_ca_certs :
+    join("\n", [for line in split("\n", pem) : trimspace(line)])
+  ]
+  templatecenter_trusted_ca_enabled = (
+    length(var.templatecenter_trusted_ca_certs) > 0 ||
+    var.templatecenter_trusted_ca_existing_config_map != ""
+  )
 }
 
 resource "random_password" "cube_admin_token" {
@@ -667,19 +677,11 @@ resource "kubernetes_secret" "templatecenter_conf" {
   }
 }
 
-# Private-CA trust for the cube-templatecenter pod (chart-side design: PR
-# #1995). Rendered only on the inline-certs path; an operator-owned
-# templatecenter_trusted_ca_existing_config_map is referenced by the
-# Deployment's volume instead of being created here. The CERTIFICATE-blocks
-# content guard lives in the variable's validation block (variables.tf) so
-# it runs on the first plan.
+# Managed ConfigMap for inline trusted CA certs used by cube-templatecenter.
 resource "kubernetes_config_map" "templatecenter_trusted_ca" {
   count = local.deploy_addons && length(var.templatecenter_trusted_ca_certs) > 0 ? 1 : 0
 
-  # The inline path is mutually exclusive with the operator-owned ConfigMap.
-  # Checked here (not variable validation) because cross-variable references
-  # in variable validation need Terraform >= 1.9 and this module supports 1.2+;
-  # with both set the count above is 1, so the precondition always evaluates.
+  # Enforced here during the addons apply (cross-variable validation needs Terraform >= 1.9).
   lifecycle {
     precondition {
       condition     = var.templatecenter_trusted_ca_existing_config_map == ""
@@ -688,19 +690,14 @@ resource "kubernetes_config_map" "templatecenter_trusted_ca" {
   }
 
   metadata {
+    # Must match the reserved name in variables.tf and create.sh.
     name      = "cube-templatecenter-trusted-ca"
     namespace = kubernetes_namespace.cubesandbox[0].metadata[0].name
     labels    = { app = "cube-templatecenter" }
   }
 
-  # One key per entry, matching the chart's ca-N.crt naming. A single entry
-  # may hold several certificates (a chain): Go's directory loader parses
-  # every PEM document in the file. Lines are whitespace-trimmed when
-  # written: Go's PEM decoder only recognizes BEGIN/END markers at column
-  # 0, so the write must produce the same normalized text that the
-  # variable's content guard checked in variables.tf.
-  data = { for i, pem in var.templatecenter_trusted_ca_certs :
-  "ca-${i}.crt" => join("\n", [for line in split("\n", pem) : trimspace(line)]) }
+  # One ca-N.crt key per entry (each entry may contain a certificate chain).
+  data = { for i, pem in local.templatecenter_trusted_ca_certs_normalized : "ca-${i}.crt" => pem }
 }
 
 resource "kubernetes_deployment" "templatecenter" {
@@ -745,12 +742,10 @@ resource "kubernetes_deployment" "templatecenter" {
     template {
       metadata {
         labels = { app = "cube-templatecenter" }
-        # Roll the pod when the inline certs change: the process reads
-        # SSL_CERT_DIR once at startup. The existing-config-map path is
-        # operator-owned (restart manually).
+        # Roll pods when normalized inline certs change; null when disabled to avoid plan diff.
         annotations = length(var.templatecenter_trusted_ca_certs) > 0 ? {
-          "checksum/trusted-ca" = md5(jsonencode(var.templatecenter_trusted_ca_certs))
-        } : {}
+          "checksum/trusted-ca" = sha256(jsonencode(local.templatecenter_trusted_ca_certs_normalized))
+        } : null
       }
       spec {
         # With use_cfs=false TC must land on the SAME NODE as a cubemaster
@@ -804,15 +799,9 @@ resource "kubernetes_deployment" "templatecenter" {
             name  = "CUBE_TEMPLATE_CENTER_ARTIFACT_STORE_DIR"
             value = "/data/CubeMaster/storage"
           }
-          # Private-CA trust for outbound TLS (registries behind a private
-          # CA). Go reads SSL_CERT_DIR as the directory-candidate list:
-          # listing the ConfigMap mount first ADDS the mounted certificates
-          # while the system bundle file candidate
-          # (/etc/ssl/certs/ca-certificates.crt) stays active, so
-          # publicly-trusted registries keep working. Verified on Go 1.25
-          # and on a live cluster (chart-side PR #1995).
+          # Append mounted CA dir to Go's TLS search path while keeping the system CA bundle active.
           dynamic "env" {
-            for_each = length(var.templatecenter_trusted_ca_certs) > 0 || var.templatecenter_trusted_ca_existing_config_map != "" ? [1] : []
+            for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
             content {
               name  = "SSL_CERT_DIR"
               value = "/etc/cube/trusted-ca:/etc/ssl/certs:/etc/pki/tls/certs"
@@ -848,7 +837,7 @@ resource "kubernetes_deployment" "templatecenter" {
             read_only  = true
           }
           dynamic "volume_mount" {
-            for_each = length(var.templatecenter_trusted_ca_certs) > 0 || var.templatecenter_trusted_ca_existing_config_map != "" ? [1] : []
+            for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
             content {
               name       = "trusted-ca"
               mount_path = "/etc/cube/trusted-ca"
@@ -900,14 +889,9 @@ resource "kubernetes_deployment" "templatecenter" {
             }
           }
         }
-        # Operator-owned ConfigMap wins; otherwise the terraform-managed one.
-        # The reference to the managed resource's attribute both keeps the
-        # ordering right and pulls the ConfigMap into a -target'ed addons
-        # apply through the dependency edge. The false branch of the ternary
-        # is lazy and dynamic blocks are not evaluated when their for_each is
-        # empty, so the [0] index is safe with the feature off.
+        # Mount the operator-owned ConfigMap if set, otherwise the managed one (also creates the -target dependency edge).
         dynamic "volume" {
-          for_each = length(var.templatecenter_trusted_ca_certs) > 0 || var.templatecenter_trusted_ca_existing_config_map != "" ? [1] : []
+          for_each = local.templatecenter_trusted_ca_enabled ? [1] : []
           content {
             name = "trusted-ca"
             config_map {

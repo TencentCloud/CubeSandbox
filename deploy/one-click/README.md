@@ -953,38 +953,69 @@ makes the deployer reachable without first extracting the inner package.
 
 If the image registries the TemplateCenter pod pulls from sit behind a private
 CA, pass the certificates as Terraform variables. They are **not** read from or
-written to `.env`, so export them (or put them in a `terraform.tfvars` file)
-before every `create.sh` run:
+written to `.env`, so put them in `terraform/tencentcloud/terraform.tfvars`
+(recommended so they persist across reruns) or export `TF_VAR_` before every
+`create.sh` run:
+
+```hcl
+# deploy/one-click/terraform/tencentcloud/terraform.tfvars
+templatecenter_trusted_ca_certs = [
+  <<-EOT
+  -----BEGIN CERTIFICATE-----
+  <replace with your PEM CA certificate>
+  -----END CERTIFICATE-----
+  EOT
+]
+```
+
+Or for a single run via environment variable:
 
 ```bash
-export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"]'
+export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM body>\n-----END CERTIFICATE-----"]'
 ./terraform/tencentcloud/create.sh
 ```
 
-- The value must be supplied on every `create.sh` run (via `TF_VAR_`, or via a
-  `terraform.tfvars` next to `variables.tf`, which persists across runs); a
-  rerun without it drops the mount and `SSL_CERT_DIR`, so the trust stops
-  working. The ConfigMap object itself stays until `destroy.sh` or a full
-  (non-targeted) apply.
-- Each entry may hold one or several certificates (a chain); entries are
-  rendered as keys of a terraform-managed ConfigMap mounted at
-  `/etc/cube/trusted-ca` and exposed through `SSL_CERT_DIR`, which Go reads
-  **in addition to** the system bundle — publicly-trusted registries keep
-  working. Certificate blocks only: a pasted private key fails the plan, and
-  lines are whitespace-trimmed when written, so blocks copied out of YAML
-  manifests work.
-- Alternative: `templatecenter_trusted_ca_existing_config_map` names a
-  ConfigMap you own in the `cubesandbox` namespace. That namespace is
-  created by the same addons apply, so on a **first** deployment this path
-  only becomes usable on a rerun: let the first apply fail waiting for the
-  rollout, create the ConfigMap, then run `create.sh` again. The name
-  `cube-templatecenter-trusted-ca` is reserved for the inline path and
-  rejected by plan. Its keys must hold standard column-0 PEM, which Go
-  parses strictly -- indented blocks are ignored. Mutually exclusive with
-  the certs variable.
-- Certificate changes roll the pod (checksum annotation on the inline path);
-  changes to an operator-owned ConfigMap need a manual
-  `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`.
+- **Lifecycle on rerun:** the variable must be supplied on every `create.sh`
+  run (using `terraform.tfvars` avoids forgetting it). Rerunning without it
+  removes the mount and `SSL_CERT_DIR` from `cube-templatecenter` **and**
+  destroys the terraform-managed ConfigMap (`cube-templatecenter-trusted-ca`)
+  during the targeted addons apply because the Deployment's `volume` block
+  holds a static dependency edge on it. Supplying the variable again recreates
+  the ConfigMap.
+- **How it works & boundaries:** each entry may hold one or several
+  certificates (a chain); entries are rendered as `ca-N.crt` keys mounted
+  read-only at `/etc/cube/trusted-ca` and exposed through `SSL_CERT_DIR`, which
+  Go reads **in addition to** the system bundle — publicly-trusted registries
+  keep working. Note that `SSL_CERT_DIR` applies to all outbound TLS
+  connections made by the `cube-templatecenter` pod, not only registry pulls.
+- **Validation:** complete, uppercase PEM `CERTIFICATE` blocks with base64
+  bodies only; malformed blocks and non-certificate blocks (such as private
+  keys) fail the first plan, and lines are whitespace-trimmed on write so
+  indented YAML blocks work. Terraform cannot decode DER/X.509 at plan time —
+  corrupted DER inside an otherwise valid PEM block is ignored by Go at
+  runtime.
+- **Operator-managed ConfigMap (alternative):** set
+  `templatecenter_trusted_ca_existing_config_map` (mutually exclusive with
+  `templatecenter_trusted_ca_certs`) to mount a ConfigMap you manage in the
+  `cubesandbox` namespace instead:
+  1. On a first deployment, run `./terraform/tencentcloud/create.sh` with
+     defaults first so the `cubesandbox` namespace is created cleanly.
+  2. SSH to the jumpserver (which holds `/root/.kube/config`) and create the
+     ConfigMap (do not use the reserved name `cube-templatecenter-trusted-ca`,
+     which plan rejects; keys must hold standard column-0 PEM because this path
+     does not trim indentation):
+     ```bash
+     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
+     ```
+  3. Re-run `create.sh` with
+     `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca` (or
+     set it in `terraform.tfvars`).
+- **Rollout & verification:** inline certificate changes roll the pod via a
+  checksum annotation; changes to an operator-managed ConfigMap require a
+  manual restart on the jumpserver:
+  `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`. To
+  verify the mount from the jumpserver, run
+  `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca`.
 
 ### Environment requirements & how Terraform is used
 
