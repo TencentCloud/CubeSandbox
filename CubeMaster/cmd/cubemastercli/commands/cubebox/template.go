@@ -1793,6 +1793,13 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 			Mem: fmt.Sprintf("%dMi", memoryMB),
 		}
 	}
+	// Validate --probe-type regardless of whether --probe is set, so an
+	// unsupported value fails fast instead of slipping through the
+	// warning path and silently producing a probe-less template.
+	probeTypeVal := strings.ToLower(strings.TrimSpace(c.String("probe-type")))
+	if probeTypeVal != "" && probeTypeVal != "http" && probeTypeVal != "tcp" {
+		return nil, fmt.Errorf("invalid --probe-type %q: must be http or tcp", c.String("probe-type"))
+	}
 	if probePort > 0 {
 		timeoutMs := probeTimeout.Milliseconds()
 		if timeoutMs <= 0 {
