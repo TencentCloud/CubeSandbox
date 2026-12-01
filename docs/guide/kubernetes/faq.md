@@ -59,7 +59,7 @@ kubectl -n cube-system get daemonset \
 | --- | --- |
 | Operator Deployment not Ready | No StatefulSets are created or rolled → check the operator Pod logs |
 | A compute node has no StatefulSet | No node matches `placement.compute` → add the compute label, or the node was unlabelled for retirement |
-| StatefulSet `READY` < 1 | Blocked by taints, or the Pod is up but not Ready → for Big Pod, check `wait-node-prep` / `cube-netns-init` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
+| StatefulSet `READY` < 1 | Blocked by taints, or the Pod is up but not Ready → for Big Pod, check `wait-node-prep` / `cube-net-init` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
 | DaemonSet `CURRENT < DESIRED` / `READY < CURRENT` | Blocked by taints → check `compute` taint and tolerations; not Ready → see [Compute](#compute--pvm--sandbox) |
 
 ### CubeAPI `/health` fails in `helm test`
@@ -213,9 +213,9 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## Compute / PVM / sandbox
 
-### `cube-netns-init` reports an interface index collision
+### `cube-net-init` reports an interface index collision
 
-Check the init logs for the device name and ifindex, then inspect the device occupying that index in the replacement Pod's network namespace and the old namespaces pinned under `/run/cube-node-netns/netns-*` on the node. If the CNI repeatedly assigns the occupied index, another Pod delete or a higher `ifindexFloor` will not free it. Do not remove anchors containing live TAPs; resolve the conflict or coordinate a drained maintenance window.
+Check the init logs for the device name and ifindex, then inspect the device occupying that index in the replacement Pod's network namespace and the old namespaces pinned under `/run/cube-node-netns/netns-*` on the node. If the CNI repeatedly assigns the occupied index, recreating the Pod will not free it. Do not remove anchors containing live TAPs; resolve the conflict or coordinate a drained maintenance window.
 
 ### `pvm-host-bootstrap` keeps restarting / node reboots
 
@@ -264,7 +264,7 @@ A common cause is inability to reach CubeMaster (network / DNS).
 
 ### All sandboxes on one node lost network at the same time
 
-Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready, kept its expected fixed IP, and completed `cube-netns-init` and Cubelet recovery:
+Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready, kept its expected fixed IP, and completed `cube-net-init` and Cubelet recovery:
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide

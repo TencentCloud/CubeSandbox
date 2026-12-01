@@ -1,6 +1,8 @@
 # 升级
 
-Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。在同一个健康节点上，`cube-netns-init` 和 Cubelet 将存量沙箱的 TAP 迁入新 Pod 的网络命名空间。固定 Pod IP（TKE 见 `values-tke.yaml`）让存量 L4 TCP 连接有机会靠重传恢复，但新 Pod 的数据面就绪前仍可能收到报文并返回 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
+Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。在同一个健康节点上，`cube-net-init` 和 Cubelet 将存量沙箱的 TAP 迁入新 Pod 的网络命名空间。固定 Pod IP（TKE 见 `values-tke.yaml`）让存量 L4 TCP 连接有机会靠重传恢复，但新 Pod 的数据面就绪前仍可能收到报文并返回 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
+
+`cubeNode.statefulSet.upgradeStrategy.type` 当前只支持 `migrate-tap`（默认）。网卡编号水位由 `cube-net-init` 内置。
 
 ## 从旧 DaemonSet 迁移
 

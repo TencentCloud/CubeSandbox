@@ -7,8 +7,11 @@
 {{- fail "cube-node requires Pod networking (cubeNode.hostNetwork=false), security.hostPID=true and security.privileged=true" }}
 {{- end }}
 {{- $settings := .Values.cubeNode.statefulSet }}
-{{- if or (not $computeSelector) (lt (int $settings.maxUnavailable) 1) (lt (int $settings.ifindexFloor) 1) (lt (int $settings.operator.replicas) 1) }}
-{{- fail "StatefulSet mode requires a compute selector and positive maxUnavailable, ifindexFloor and operator replicas" }}
+{{- if or (not $computeSelector) (lt (int $settings.maxUnavailable) 1) (lt (int $settings.operator.replicas) 1) }}
+{{- fail "StatefulSet mode requires a compute selector and positive maxUnavailable and operator replicas" }}
+{{- end }}
+{{- if not (has (dig "upgradeStrategy" "type" "" $settings) (list "migrate-tap")) }}
+{{- fail "unsupported cubeNode.statefulSet.upgradeStrategy.type (supported: migrate-tap)" }}
 {{- end }}
 {{- end }}
 {{- $controlPlaneSelector := .Values.placement.controlPlane.nodeSelector -}}

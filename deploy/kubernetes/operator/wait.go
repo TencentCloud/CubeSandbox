@@ -82,6 +82,9 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			} else if candidate := pendingPrepull(set, pods); candidate != nil && ownsPrepull(set, candidate) && candidate.DeletionTimestamp == nil && candidate.Annotations[hashKey] == desired {
 				pull, stage = candidate, "prepull"
 			}
+			if phase := set.Annotations[upgradePhaseKey]; phase != "" {
+				stage = phase
+			}
 		}
 		line := fmt.Sprintf("node=%s stage=%s stsHash=%.8s/%.8s pod=%s prepull=%s", node.Name, stage, actual, desired, describePod(pod), describePod(pull))
 		if progress[node.Name] != line {

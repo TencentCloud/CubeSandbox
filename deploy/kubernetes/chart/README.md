@@ -4,7 +4,7 @@ This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources.
 
 Current compute-plane shape (per compute node):
 
-- **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node, on the Pod network. `wait-node-prep` and `cube-netns-init` run before Cubelet and its sidecars. Existing DaemonSet releases must drain before migrating.
+- **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node, on the Pod network. `wait-node-prep` and `cube-net-init` run before Cubelet and its sidecars. Existing DaemonSet releases must drain before migrating.
 - **`cube-node-installer`**: native DaemonSet that stages shim / kernel / guest into the host toolbox tree.
 - **`cube-node-bootstrap`**: native DaemonSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
 - **`cube-node-pvm`**: native `apps/v1` DaemonSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
@@ -893,10 +893,12 @@ busybox for node-runtime-test only.
 StatefulSet is the only supported Big Pod workload: the operator keeps one
 replica on each selected compute node and rolls at most
 `cubeNode.statefulSet.maxUnavailable` nodes at a time. `ops-agent` moves into
-the Big Pod when enabled. Use a Cubelet image that contains `cube-netns-init`;
+the Big Pod when enabled. Use a Cubelet image that contains `cube-net-init`;
 the chart ships `images.cubeNodeOperator` at the same version.
+`cubeNode.statefulSet.upgradeStrategy.type` defaults to `migrate-tap`, currently
+the only supported strategy. The network init uses a built-in ifindex floor.
 
-Before rolling a healthy node to a new `cube-netns-gate` image, the operator
+Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
 the pre-pull succeeds. If it is stuck, check the pre-pull Pod events for image
 or registry errors. Use an immutable tag or digest with `IfNotPresent` so the

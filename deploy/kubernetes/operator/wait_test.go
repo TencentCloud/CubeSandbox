@@ -65,6 +65,11 @@ func TestRolloutStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert(true, "", "ready")
+	set.Annotations[upgradePhaseKey] = "finalizing:resuming"
+	if _, err := sets.Update(ctx, set, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assert(false, "", "finalizing:resuming")
 	if err := client.CoreV1().Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}

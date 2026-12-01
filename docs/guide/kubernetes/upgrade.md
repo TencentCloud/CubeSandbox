@@ -1,6 +1,8 @@
 # Upgrade
 
-The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. On the same healthy node, `cube-netns-init` and Cubelet move the existing sandbox TAPs into the replacement Pod's network namespace. A fixed Pod IP (see `values-tke.yaml` for TKE) lets an established L4 TCP connection recover by retransmitting, but the replacement Pod can receive and reset packets before the datapath is ready. Do not rely on connection preservation; drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
+The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. On the same healthy node, `cube-net-init` and Cubelet move the existing sandbox TAPs into the replacement Pod's network namespace. A fixed Pod IP (see `values-tke.yaml` for TKE) lets an established L4 TCP connection recover by retransmitting, but the replacement Pod can receive and reset packets before the datapath is ready. Do not rely on connection preservation; drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
+
+`cubeNode.statefulSet.upgradeStrategy.type` supports only `migrate-tap` (the default). The interface index floor is built into `cube-net-init`.
 
 ## Migrating from legacy DaemonSets
 

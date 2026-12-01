@@ -151,7 +151,7 @@ import sys
 docs = pathlib.Path(sys.argv[1]).read_text().split('\n---\n')
 assert not any('kind: DaemonSet' in doc and re.search(r'(?m)^\s+app.kubernetes.io/component: (cube-node|ops-agent)$', doc) for doc in docs)
 template, = (doc for doc in docs if 'pod-template.yaml: |' in doc)
-for field in ('hostNetwork: false', 'hostPID: true', 'cube-netns-init', 'name: ops-agent',
+for field in ('hostNetwork: false', 'hostPID: true', 'cube-net-init', 'name: ops-agent',
               'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never', 'tke.cloud.tencent.com/eni-ip:'):
     assert field in template, field
 assert 'mountPropagation: Bidirectional' not in template

@@ -305,7 +305,7 @@ bootstrap:
 
 ### 8.3 cube-node networking and Pod recreation
 
-The `cube-node` operator creates one StatefulSet per selected compute node. Big Pods use the Pod network, not the host network. On the same healthy node, `cube-netns-init` and Cubelet move sandbox TAP devices into the new Pod network namespace and restore forwarding policy during recreation.
+The `cube-node` operator creates one StatefulSet per selected compute node. Big Pods use the Pod network, not the host network. On the same healthy node, `cube-net-init` and Cubelet move sandbox TAP devices into the new Pod network namespace and restore forwarding policy during recreation.
 
 Use a CNI that retains StatefulSet Pod IPs if established L4 connections must survive a rollout. `values-tke.yaml` requests fixed Pod IPs for `cube-node` by default and requires a TKE cluster with shared-ENI VPC-CNI and fixed Pod IP support enabled. Without stable Pod IPs, TAP recovery alone cannot preserve established connections. See [Upgrade](./upgrade.md) for legacy DaemonSet migration and when to drain.
 

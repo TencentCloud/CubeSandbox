@@ -24,17 +24,22 @@ import (
 const anchorPrefix = "netns-"
 
 const (
-	padPrefix = "_cube_pad"
-	padGroup  = 0x43554245
+	padPrefix    = "_cube_pad"
+	padGroup     = 0x43554245
+	ifindexFloor = 64
 )
 
 func main() {
 	pinDir := flag.String("pin-dir", "/run/cube-node-netns", "host mount namespace directory")
 	cidr := flag.String("sandbox-cidr", os.Getenv("CUBE_SANDBOX_NETWORK_CIDR"), "sandbox IPv4 CIDR")
-	floor := flag.Int("ifindex-floor", 64, "minimum automatic ifindex allocation watermark")
+	floor := flag.Int("ifindex-floor", ifindexFloor, "minimum automatic ifindex allocation watermark")
+	strategy := flag.String("upgrade-strategy", "migrate-tap", "CubeNode upgrade strategy")
 	gateOnly := flag.Bool("startup-gate", false, "only install the Pod startup firewall gate")
 	gateDevice := flag.String("startup-gate-interface", "", "Pod interface for the startup gate (default: auto-detect)")
 	flag.Parse()
+	if *strategy != "migrate-tap" {
+		log.Fatalf("unsupported upgrade strategy %q (supported: migrate-tap)", *strategy)
+	}
 	if os.Getenv("CUBELET_HOST_NETWORK") == "true" {
 		return
 	}
@@ -83,7 +88,7 @@ func checkedHostNetNS(current uint64) (uint64, error) {
 		return 0, err
 	}
 	if os.Getpid() == 1 || current == hostNet.Ino {
-		return 0, fmt.Errorf("cube-netns-init requires hostPID and a separate Pod network namespace")
+		return 0, fmt.Errorf("cube-net-init requires hostPID and a separate Pod network namespace")
 	}
 	return hostNet.Ino, nil
 }

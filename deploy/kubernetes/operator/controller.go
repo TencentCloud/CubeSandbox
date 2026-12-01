@@ -47,13 +47,15 @@ type controller struct {
 }
 
 type settings struct {
-	NamePrefix            string            `json:"namePrefix"`
-	ServiceName           string            `json:"serviceName"`
-	NodeSelector          map[string]string `json:"nodeSelector"`
-	MaxUnavailable        int               `json:"maxUnavailable"`
-	DeleteOnUnlabel       bool              `json:"deleteOnUnlabel"`
-	IPClaimCleanup        string            `json:"ipClaimCleanup"`
-	PrepullTimeoutSeconds int64             `json:"prepullTimeoutSeconds"`
+	NamePrefix            string                `json:"namePrefix"`
+	ServiceName           string                `json:"serviceName"`
+	NodeSelector          map[string]string     `json:"nodeSelector"`
+	MaxUnavailable        int                   `json:"maxUnavailable"`
+	DeleteOnUnlabel       bool                  `json:"deleteOnUnlabel"`
+	IPClaimCleanup        string                `json:"ipClaimCleanup"`
+	PrepullTimeoutSeconds int64                 `json:"prepullTimeoutSeconds"`
+	UpgradeStrategy       upgradeStrategyConfig `json:"upgradeStrategy"`
+	strategy              upgradeStrategy
 }
 
 func (c *controller) leaseMeta() metav1.ObjectMeta {
@@ -100,12 +102,16 @@ func (c *controller) run(ctx context.Context) {
 }
 
 func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings, *core.PodTemplateSpec, error) {
-	options := settings{PrepullTimeoutSeconds: 300}
+	options := settings{PrepullTimeoutSeconds: 300, UpgradeStrategy: upgradeStrategyConfig{Type: migrateTap}}
 	config, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, c.templateName, metav1.GetOptions{})
 	if err != nil {
 		return nil, options, nil, err
 	}
 	if err := json.Unmarshal([]byte(config.Data["settings.json"]), &options); err != nil {
+		return nil, options, nil, err
+	}
+	options.strategy, err = newUpgradeStrategy(options.UpgradeStrategy)
+	if err != nil {
 		return nil, options, nil, err
 	}
 	var template core.PodTemplateSpec
@@ -126,6 +132,10 @@ func (c *controller) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return c.reconcileNodes(ctx, config, options, template)
+}
+
+func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap, options settings, template *core.PodTemplateSpec) error {
 	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -161,13 +171,19 @@ func (c *controller) reconcile(ctx context.Context) error {
 		name := set.Annotations[targetNode]
 		node := targets[name]
 		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
-			if err := c.retire(ctx, set, node, options.IPClaimCleanup); err != nil {
+			var err error
+			if set.Annotations[upgradePhaseKey] != "" {
+				err = c.abortUpgrade(ctx, options.strategy, node, set)
+			} else {
+				err = c.retire(ctx, set, node, options.IPClaimCleanup)
+			}
+			if err != nil {
 				retireErr = errors.Join(retireErr, fmt.Errorf("retire %s: %w", set.Name, err))
 			}
 			continue
 		}
 		active[name] = set
-		if !stable(set) {
+		if !stable(set) || set.Annotations[upgradePhaseKey] != "" {
 			unavailable++
 		}
 	}
@@ -179,6 +195,9 @@ func (c *controller) reconcile(ctx context.Context) error {
 		if !selector.Matches(labels.Set(node.Labels)) {
 			if current != nil {
 				c.cleanupPrepull(ctx, current, pendingPrepull(current, pulling))
+				if current.Annotations[upgradePhaseKey] != "" {
+					retireErr = errors.Join(retireErr, c.abortUpgrade(ctx, options.strategy, node, current))
+				}
 			}
 			continue
 		}
@@ -197,6 +216,7 @@ func (c *controller) reconcile(ctx context.Context) error {
 			current.Spec.Replicas = desired.Spec.Replicas
 			current.Spec.Template = desired.Spec.Template
 			current.Annotations[hashKey] = desired.Annotations[hashKey]
+			current.Annotations[upgradeStrategyKey] = options.strategy.Name()
 			if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 				return err
 			}
@@ -204,10 +224,39 @@ func (c *controller) reconcile(ctx context.Context) error {
 		}
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
+		phase := current.Annotations[upgradePhaseKey]
+		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
+		cancelPreparation := preparing && currentHash == desiredHash
+		cancelFinalization := phase != "" && !preparing && currentHash != desiredHash
+		if cancelPreparation || cancelFinalization {
+			if cancelPreparation {
+				c.cleanupPrepull(ctx, current, pull)
+			}
+			if err := c.abortUpgrade(ctx, options.strategy, node, current); err != nil {
+				return errors.Join(retireErr, err)
+			}
+			continue
+		}
 		if currentHash == desiredHash {
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {
+					return errors.Join(retireErr, err)
+				}
+			} else if phase != "" {
+				strategy, err := strategyForSet(options.strategy, current)
+				if err != nil {
+					return errors.Join(retireErr, err)
+				}
+				done, detail, err := strategy.Finalize(ctx, node, current)
+				if err == nil {
+					next := ""
+					if !done {
+						next = strategyPhase(finalizingPhase, detail)
+					}
+					err = c.updateUpgradePhase(ctx, current, next)
+				}
+				if err != nil {
 					return errors.Join(retireErr, err)
 				}
 			}
@@ -215,7 +264,8 @@ func (c *controller) reconcile(ctx context.Context) error {
 		}
 		wasStable := stable(current)
 		lastReady := current.Annotations[lastReadyKey]
-		if (wasStable && unavailable+warming >= options.MaxUnavailable) || (!wasStable && lastReady != "" && lastReady != desiredHash) {
+		needsSlot := wasStable && phase == ""
+		if (needsSlot && unavailable+warming >= options.MaxUnavailable) || (!wasStable && lastReady != "" && lastReady != desiredHash) {
 			continue
 		}
 		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds)
@@ -223,22 +273,63 @@ func (c *controller) reconcile(ctx context.Context) error {
 			log.Printf("pre-pull for %s: %v", node.Name, err)
 		}
 		if !prepared {
-			if wasStable {
+			if needsSlot {
 				warming++
+			}
+			continue
+		}
+		ready, detail, err := options.strategy.Prepare(ctx, node, current, desired)
+		if err != nil {
+			return errors.Join(retireErr, err)
+		}
+		if needsSlot {
+			unavailable++
+		}
+		if !ready {
+			if err := c.updateUpgradePhase(ctx, current, strategyPhase(preparingPhase, detail)); err != nil {
+				return errors.Join(retireErr, err)
 			}
 			continue
 		}
 		if wasStable {
 			current.Annotations[lastReadyKey] = currentHash
-			unavailable++
 		}
 		current.Spec.Template = desired.Spec.Template
 		current.Annotations[hashKey] = desiredHash
+		current.Annotations[upgradeStrategyKey] = options.strategy.Name()
+		delete(current.Annotations, upgradePhaseKey)
+		if detail != "" {
+			current.Annotations[upgradePhaseKey] = strategyPhase(finalizingPhase, detail)
+		}
 		if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 			return err
 		}
 	}
 	return retireErr
+}
+
+func (c *controller) updateUpgradePhase(ctx context.Context, set *apps.StatefulSet, phase string) error {
+	if set.Annotations[upgradePhaseKey] == phase {
+		return nil
+	}
+	if phase == "" {
+		delete(set.Annotations, upgradePhaseKey)
+	} else {
+		set.Annotations[upgradePhaseKey] = phase
+	}
+	_, err := c.client.AppsV1().StatefulSets(c.namespace).Update(ctx, set, metav1.UpdateOptions{})
+	return err
+}
+
+func (c *controller) abortUpgrade(ctx context.Context, configured upgradeStrategy, node *core.Node, set *apps.StatefulSet) error {
+	strategy, err := strategyForSet(configured, set)
+	if err != nil {
+		return err
+	}
+	if err := strategy.Abort(ctx, node, set); err != nil {
+		return err
+	}
+	return c.updateUpgradePhase(ctx, set, "")
 }
 
 const revisionLabel = "controller-revision-hash"
@@ -301,7 +392,7 @@ func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemp
 	return &apps.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: prefix + "-" + key, Namespace: config.Namespace, Labels: metadata,
-			Annotations:     map[string]string{targetNode: node, hashKey: fmt.Sprintf("%x", sha256.Sum256(encoded))},
+			Annotations:     map[string]string{targetNode: node, hashKey: fmt.Sprintf("%x", sha256.Sum256(encoded)), upgradeStrategyKey: options.UpgradeStrategy.Type},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: config.Name, UID: config.UID, Controller: ptr.To(true)}},
 		},
 		Spec: apps.StatefulSetSpec{

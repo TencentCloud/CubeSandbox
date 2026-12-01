@@ -59,7 +59,7 @@ kubectl -n cube-system get daemonset \
 | --- | --- |
 | Operator Deployment 不 Ready | StatefulSet 不会被创建或滚动 → 查 operator Pod 日志 |
 | 某计算节点没有 StatefulSet | 没有节点匹配 `placement.compute` → 补 compute label，或该节点已被摘标签下线 |
-| StatefulSet `READY` < 1 | 被污点挡住，或 Pod 起来了但未 Ready → Big Pod 先看 `wait-node-prep` / `cube-netns-init` 与 bootstrap，见[计算面](#计算面--pvm--沙箱) |
+| StatefulSet `READY` < 1 | 被污点挡住，或 Pod 起来了但未 Ready → Big Pod 先看 `wait-node-prep` / `cube-net-init` 与 bootstrap，见[计算面](#计算面--pvm--沙箱) |
 | DaemonSet `CURRENT < DESIRED` / `READY < CURRENT` | 污点挡住了 → 检查 `compute` 污点与 toleration；未 Ready → 见[计算面](#计算面--pvm--沙箱) |
 
 ### `helm test` 里 CubeAPI `/health` 失败
@@ -213,9 +213,9 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## 计算面 / PVM / 沙箱
 
-### `cube-netns-init` 报网卡编号冲突
+### `cube-net-init` 报网卡编号冲突
 
-先查 init 日志中的设备名和 ifindex，再检查新 Pod 网络命名空间中占用该编号的接口及节点上 `/run/cube-node-netns/netns-*` 保留的旧命名空间。如果 CNI 每次都抢占同一编号，反复删 Pod 或提高 `ifindexFloor` 都不会释放它。不要手工删除仍有活跃 TAP 的锚点；先解决冲突，无法解决时安排排空后的维护窗口。
+先查 init 日志中的设备名和 ifindex，再检查新 Pod 网络命名空间中占用该编号的接口及节点上 `/run/cube-node-netns/netns-*` 保留的旧命名空间。如果 CNI 每次都抢占同一编号，反复删 Pod 也不会释放它。不要手工删除仍有活跃 TAP 的锚点；先解决冲突，无法解决时安排排空后的维护窗口。
 
 ### `pvm-host-bootstrap` 反复重启 / 节点 reboot
 
@@ -264,7 +264,7 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c cubelet 
 
 ### 某个节点上所有沙箱同时断网
 
-先对比 `cube-node` Pod 的 AGE / UID 与故障时间。如果刚重建，确认新 Pod 已 Ready、保留了预期的固定 IP，并检查 `cube-netns-init` 和 Cubelet 的恢复日志：
+先对比 `cube-node` Pod 的 AGE / UID 与故障时间。如果刚重建，确认新 Pod 已 Ready、保留了预期的固定 IP，并检查 `cube-net-init` 和 Cubelet 的恢复日志：
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide

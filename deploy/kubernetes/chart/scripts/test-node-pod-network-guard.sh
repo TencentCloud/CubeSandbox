@@ -63,8 +63,24 @@ grep -qx '      hostNetwork: false' "$TMP_DIR/podnet-node.yaml" \
 grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/podnet-node.yaml" \
   || fail "the Pod network must render ClusterFirst"
 init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/base-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
-[[ "$init_order" == 'cube-netns-gate wait-node-prep cube-netns-init' ]] \
+[[ "$init_order" == 'cube-net-gate wait-node-prep cube-net-init' ]] \
   || fail "startup gate must precede node preparation and TAP migration, got: $init_order"
+grep -Fq '"upgradeStrategy":{"type":"migrate-tap"}' "$TMP_DIR/base-node.yaml" \
+  || fail "the operator must receive the selected upgrade strategy"
+[[ "$(grep -Fc 'command: ["/usr/local/bin/cube-net-init"]' "$TMP_DIR/base-node.yaml")" == 2 ]] \
+  || fail "network init and gate must use cube-net-init"
+[[ "$(grep -c -- '--upgrade-strategy=migrate-tap$' "$TMP_DIR/base-node.yaml")" == 2 ]] \
+  || fail "network init and gate must receive the selected strategy"
+if grep -Fq -- '--ifindex-floor' "$TMP_DIR/base-node.yaml"; then
+  fail "the network init must use its built-in ifindex floor"
+fi
+for unsupported in local-pause-resume drain; do
+  if render "$TMP_DIR/invalid-strategy.yaml" --set-string "cubeNode.statefulSet.upgradeStrategy.type=$unsupported" 2> "$TMP_DIR/invalid-strategy.log"; then
+    fail "the chart accepted $unsupported"
+  fi
+  grep -Fq 'upgradeStrategy.type (supported: migrate-tap)' "$TMP_DIR/invalid-strategy.log" \
+    || fail "the chart must identify supported upgrade strategies"
+done
 grep -qx '            - --startup-gate' "$TMP_DIR/base-node.yaml" \
   || fail "the first init must only install the startup gate"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "true"' \

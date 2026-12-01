@@ -304,7 +304,7 @@ bootstrap:
 
 ### 8.3 cube-node 网络与 Pod 重建
 
-`cube-node` Operator 为每个符合条件的计算节点创建一个 StatefulSet。Big Pod 只使用 Pod 网络。在同一个健康节点上，`cube-netns-init` 和 Cubelet 在 Pod 重建时将沙箱 TAP 迁到新的 Pod 网络命名空间，并恢复转发策略。
+`cube-node` Operator 为每个符合条件的计算节点创建一个 StatefulSet。Big Pod 只使用 Pod 网络。在同一个健康节点上，`cube-net-init` 和 Cubelet 在 Pod 重建时将沙箱 TAP 迁到新的 Pod 网络命名空间，并恢复转发策略。
 
 如果要求 L4 存量连接跨滚动存活，需要 CNI 为 StatefulSet 保留 Pod IP。`values-tke.yaml` 默认给 `cube-node` 配置固定 Pod IP，要求 TKE 集群已开启共享网卡 VPC-CNI 和固定 Pod IP 支持。没有固定 Pod IP 时，恢复 TAP 不等于保住存量连接。旧 DaemonSet 的迁移与排空步骤见[升级](./upgrade.md)。
 

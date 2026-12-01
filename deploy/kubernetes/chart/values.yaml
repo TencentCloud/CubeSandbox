@@ -836,7 +836,8 @@ cubeNode:
     prepullTimeoutSeconds: 300
     rolloutTimeoutSeconds: 900
     deleteOnUnlabel: true
-    ifindexFloor: 64
+    upgradeStrategy:
+      type: migrate-tap
     operator:
       replicas: 2
       resources:

@@ -1,6 +1,7 @@
 {{- define "cube.nodePodTemplate" -}}
 {{- $annotations := .Values.cubeNode.podAnnotations | default dict | deepCopy -}}
 {{- $resources := .Values.cubeNode.resources | deepCopy -}}
+{{- $strategy := .Values.cubeNode.statefulSet.upgradeStrategy.type -}}
 {{- if eq .Values.global.platform "tke" -}}
 {{- $_ := set $annotations "tke.cloud.tencent.com/vpc-ip-claim-delete-policy" "Never" -}}
 {{- $eniIP := dict "tke.cloud.tencent.com/eni-ip" "1" -}}
@@ -27,12 +28,14 @@
       {{- end }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       initContainers:
-        - name: cube-netns-gate
+        {{- if eq $strategy "migrate-tap" }}
+        - name: cube-net-gate
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
-          command: ["/usr/local/bin/cube-netns-init"]
+          command: ["/usr/local/bin/cube-net-init"]
           args:
             - --startup-gate
+            - --upgrade-strategy={{ $strategy }}
             {{- if .Values.cubeNode.network.ethName }}
             - {{ printf "--startup-gate-interface=%s" .Values.cubeNode.network.ethName | quote }}
             {{- else if not .Values.cubeNode.network.autoDetectEthName }}
@@ -40,6 +43,7 @@
             {{- end }}
           securityContext:
             privileged: true
+        {{- end }}
         # Start CubeNode only after node preparation is ready.
         - name: wait-node-prep
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
@@ -54,13 +58,13 @@
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-        - name: cube-netns-init
+        - name: cube-net-init
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
-          command: ["/usr/local/bin/cube-netns-init"]
+          command: ["/usr/local/bin/cube-net-init"]
           args:
             - --sandbox-cidr={{ .Values.cubeNode.network.cidr | default "192.168.0.0/18" }}
-            - --ifindex-floor={{ .Values.cubeNode.statefulSet.ifindexFloor }}
+            - --upgrade-strategy={{ $strategy }}
           securityContext:
             privileged: true
       containers:
