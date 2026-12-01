@@ -125,7 +125,7 @@ cubemastercli tpl create-from-image \
   --cgroup-mode legacy
 ```
 
-`POST /templates` 的字段名是 `cgroupMode`，Python SDK 为 `Template.build(cgroup_mode="legacy")`。: expose cgroup_mode through CubeAPI, Python SDK and docs)
+`POST /templates` 的字段名也是 `cgroupMode`，Python SDK 为 `Template.build(cgroup_mode="legacy")`。
 
 ## 第三步 — 监控进度
 
