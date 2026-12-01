@@ -139,17 +139,19 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
 }
 
-// startDisposition wires the node-down watcher when enabled. The watcher takes
-// a cluster-wide advisory lock, so multiple CubeOps replicas are safe.
+// startDisposition always wires the operator API and the node-delete purge
+// hook; disabling the watcher only stops automatic down detection. Operators
+// keep mark-down/recover/evacuate/purge and the pre-delete purge when
+// node_down_watcher.enabled=false.
 func (s *Server) startDisposition() {
 	cfg := s.cfg.NodeDownWatcher
-	if !cfg.WatcherEnabled() {
-		return
-	}
 	store := disposition.NewStore(s.store.DB())
 	svc := disposition.NewService(store, s.nodeSvc, s.cm, cfg)
 	s.dispHandler = disposition.NewHandler(svc)
 	s.nodeSvc.SetNodeDeleteHook(svc.OnNodeDeleted)
+	if !cfg.WatcherEnabled() {
+		return
+	}
 
 	var prober disposition.Prober
 	if s.cfg.OpsAgent.Port > 0 {

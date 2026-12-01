@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -93,8 +94,6 @@ func (m *restartMgr) reconcileOwnership(cands []ownershipCandidate) {
 }
 
 func (g *ownershipGate) run(cands []ownershipCandidate) {
-	defer ownershipgate.SetReconciled(true)
-
 	backoff := ownershipBackoffMin
 	for {
 		verdicts, err := g.check(cands)
@@ -107,6 +106,7 @@ func (g *ownershipGate) run(cands []ownershipCandidate) {
 					g.restart(c)
 				}
 			}
+			ownershipgate.SetReconciled(true)
 			return
 		}
 		if err != nil {
@@ -120,7 +120,9 @@ func (g *ownershipGate) run(cands []ownershipCandidate) {
 			}
 			continue
 		}
-		g.apply(cands, verdicts)
+		if g.apply(cands, verdicts) {
+			ownershipgate.SetReconciled(true)
+		}
 		return
 	}
 }
@@ -153,36 +155,30 @@ func (g *ownershipGate) check(cands []ownershipCandidate) (map[string]statusclie
 	return out, nil
 }
 
-// apply turns verdicts into local actions. Reclaims are collected into one
-// ack so the volume 1→0 events reach CubeMaster in a single request.
-func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]statusclient.OwnershipVerdict) {
-	var reclaimed []statusclient.ReclaimedItem
+// apply turns verdicts into local actions. Reclaims run with bounded
+// concurrency (a returning node can carry hundreds of revoked copies), and
+// their volume 1→0 events are collected into one ack. It reports false when
+// any reclaim or the ack failed, so the node does not advertise a clean
+// reconciliation.
+func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]statusclient.OwnershipVerdict) bool {
+	type reclaimJob struct {
+		cand   ownershipCandidate
+		reason string
+	}
+	var jobs []reclaimJob
+	allOK := true
 	for _, c := range cands {
 		v, ok := verdicts[c.sandboxID]
 		if !ok {
-			// No row anywhere: keep the historical behaviour and count it.
 			v = statusclient.OwnershipVerdict{SandboxID: c.sandboxID, Verdict: statusclient.VerdictUnknown}
 		}
 		switch strings.ToLower(strings.TrimSpace(v.Verdict)) {
 		case statusclient.VerdictRevoked:
 			if g.reclaim == nil {
+				allOK = false
 				continue
 			}
-			events, err := g.reclaimWithRetry(context.Background(), c.sandboxID, c.epoch, v.Reason)
-			if err != nil {
-				log.G(context.Background()).Warnf(
-					"ownership: reclaim %s epoch=%d reason=%s: %v", c.sandboxID, c.epoch, v.Reason, err)
-				continue
-			}
-			log.G(context.Background()).Warnf(
-				"ownership: reclaimed sandbox %s epoch=%d (reason=%s)", c.sandboxID, c.epoch, v.Reason)
-			ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(v.Reason)).Inc()
-			reclaimed = append(reclaimed, statusclient.ReclaimedItem{
-				SandboxID:   c.sandboxID,
-				OwnerEpoch:  c.epoch,
-				Reason:      v.Reason,
-				VolumeEvent: events,
-			})
+			jobs = append(jobs, reclaimJob{cand: c, reason: v.Reason})
 		default:
 			// owned / unknown: a dead sandbox goes back to the normal
 			// backoff loop; a live one keeps the probe Recover already armed.
@@ -191,15 +187,91 @@ func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]st
 			}
 		}
 	}
+	if len(jobs) == 0 {
+		return allOK
+	}
+	var (
+		mu        sync.Mutex
+		reclaimed []statusclient.ReclaimedItem
+		wg        sync.WaitGroup
+	)
+	sem := make(chan struct{}, 8)
+	for _, job := range jobs {
+		job := job
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			events, err := g.reclaimWithRetry(context.Background(), job.cand.sandboxID, job.cand.epoch, job.reason)
+			if err != nil {
+				log.G(context.Background()).Warnf(
+					"ownership: reclaim %s epoch=%d reason=%s: %v",
+					job.cand.sandboxID, job.cand.epoch, job.reason, err)
+				mu.Lock()
+				allOK = false
+				mu.Unlock()
+				return
+			}
+			log.G(context.Background()).Warnf(
+				"ownership: reclaimed sandbox %s epoch=%d (reason=%s)",
+				job.cand.sandboxID, job.cand.epoch, job.reason)
+			ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(job.reason)).Inc()
+			mu.Lock()
+			reclaimed = append(reclaimed, statusclient.ReclaimedItem{
+				SandboxID:   job.cand.sandboxID,
+				OwnerEpoch:  job.cand.epoch,
+				Reason:      job.reason,
+				VolumeEvent: events,
+			})
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
 	if len(reclaimed) == 0 || g.client == nil {
-		return
+		return allOK
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := g.client.AckOwnership(ctx, g.hostID, reclaimed); err != nil &&
 		!errors.Is(err, statusclient.ErrOwnershipUnsupported) {
 		log.G(context.Background()).Warnf("ownership: ack %d reclaimed sandboxes: %v", len(reclaimed), err)
+		allOK = false
 	}
+	return allOK
+}
+
+// revokeFromStatus reclaims a sandbox Master revoked in a status response.
+// This is the partition-recovery path: the node never restarted, but its
+// control-plane record is gone or owned elsewhere.
+func (m *restartMgr) revokeFromStatus(ctx context.Context, rv statusclient.RevokedItem) *statusclient.ReclaimedItem {
+	if m == nil || m.ownership == nil || rv.SandboxID == "" {
+		return nil
+	}
+	g := m.ownership
+	events, err := g.reclaimWithRetry(ctx, rv.SandboxID, rv.OwnerEpoch, rv.Reason)
+	if err != nil {
+		log.G(ctx).Warnf("ownership: status revoke %s epoch=%d reason=%s: %v",
+			rv.SandboxID, rv.OwnerEpoch, rv.Reason, err)
+		return nil
+	}
+	log.G(ctx).Warnf("ownership: reclaimed sandbox %s epoch=%d from status (reason=%s)",
+		rv.SandboxID, rv.OwnerEpoch, rv.Reason)
+	ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(rv.Reason)).Inc()
+	item := statusclient.ReclaimedItem{
+		SandboxID:   rv.SandboxID,
+		OwnerEpoch:  rv.OwnerEpoch,
+		Reason:      rv.Reason,
+		VolumeEvent: events,
+	}
+	ackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := g.client.AckOwnership(ackCtx, g.hostID, []statusclient.ReclaimedItem{item}); err != nil &&
+		!errors.Is(err, statusclient.ErrOwnershipUnsupported) {
+		log.G(ctx).Warnf("ownership: status revoke ack %s: %v", rv.SandboxID, err)
+		return &item
+	}
+	return nil
 }
 
 // normalizeReclaimReason keeps the label cardinality bounded: reasons come

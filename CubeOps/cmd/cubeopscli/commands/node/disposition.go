@@ -32,7 +32,8 @@ var dispositionCommands = []cli.Command{
 		Usage:     "finish recovering a node that came back (clears disposition)",
 		ArgsUsage: "<node-id>",
 		Flags: []cli.Flag{
-			cli.BoolFlag{Name: "keep-exited", Usage: "keep exited Never-policy sandboxes instead of deleting them"},
+			cli.BoolFlag{Name: "keep-exited", Usage: "keep every no_restart sandbox instead of deleting them"},
+			cli.BoolFlag{Name: "force", Usage: "also delete Running no_restart sandboxes (default: skip them)"},
 			cli.BoolFlag{Name: "json", Usage: "print raw json"},
 		},
 		Action: dispositionRecoverAction,
@@ -41,8 +42,11 @@ var dispositionCommands = []cli.Command{
 		Name:      "mark-down",
 		Usage:     "confirm a cubelet_down node as down",
 		ArgsUsage: "<node-id>",
-		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
-		Action:    dispositionMarkDownAction,
+		Flags: []cli.Flag{
+			cli.BoolFlag{Name: "force", Usage: "create/override the down row even without a disposition row (mass-unreachable override)"},
+			cli.BoolFlag{Name: "json", Usage: "print raw json"},
+		},
+		Action: dispositionMarkDownAction,
 	},
 	{
 		Name:      "destroy-sandboxes",
@@ -122,7 +126,10 @@ func dispositionRecoverAction(c *cli.Context) error {
 	}
 	var out map[string]any
 	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery",
-		map[string]any{"keep_exited": c.Bool("keep-exited")}, &out); err != nil {
+		map[string]any{
+			"keep_exited": c.Bool("keep-exited"),
+			"force":       c.Bool("force"),
+		}, &out); err != nil {
 		return err
 	}
 	return printRaw(c, out)
@@ -134,7 +141,8 @@ func dispositionMarkDownAction(c *cli.Context) error {
 		return err
 	}
 	var out map[string]any
-	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/down", nil, &out); err != nil {
+	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/down",
+		map[string]any{"force": c.Bool("force")}, &out); err != nil {
 		return err
 	}
 	return printRaw(c, out)

@@ -49,6 +49,11 @@ func (svc *NodeService) SetNodeDeleteHook(hook func(ctx context.Context, nodeID 
 	svc.nodeDeleteHook = hook
 }
 
+// NodeDeleteHookConfigured reports whether a pre-delete hook is wired.
+func (svc *NodeService) NodeDeleteHookConfigured() bool {
+	return svc.nodeDeleteHook != nil
+}
+
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {
 	return NewNodeServiceWithHostMeta(s, nil, declared)
 }
@@ -658,6 +663,50 @@ func labelChangeDetail(before, after map[string]string) string {
 		detail += fmt.Sprintf(" (+%d more)", len(names)-maxNames)
 	}
 	return detail
+}
+
+// UpdateControlPlaneLabel writes (or, with an empty value, removes) a label
+// owned by CubeOps. The generic label API rejects these keys; in-process
+// control-plane components (the node-down watcher and disposition actions)
+// use this method instead.
+func (svc *NodeService) UpdateControlPlaneLabel(ctx context.Context, nodeID, key, value, operator string) error {
+	if nodeID == "" {
+		return ErrNodeIDRequired
+	}
+	if !IsControlPlaneLabelKey(key) {
+		return fmt.Errorf("%w: label key %q is not control-plane managed", ErrReservedLabel, key)
+	}
+	_, changed, err := svc.store.MutateLabels(ctx, nodeID, func(current map[string]string) (map[string]string, bool, error) {
+		if value == "" {
+			if _, ok := current[key]; !ok {
+				return current, false, nil
+			}
+			delete(current, key)
+			return current, true, nil
+		}
+		if current[key] == value {
+			return current, false, nil
+		}
+		current[key] = value
+		return current, true, nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrCorruptLabelsJSON) {
+			logging.G(ctx).Errorf("nodemgmt: control-plane label corrupt: node=%s: %v", nodeID, err)
+			return fmt.Errorf("%w: %v", ErrLabelsJSONCorrupt, err)
+		}
+		logging.G(ctx).Errorf("nodemgmt: update control-plane label failed: node=%s key=%s: %v", nodeID, key, err)
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	svc.syncRegistrationLabelsToRedis(ctx, nodeID)
+	detail := fmt.Sprintf("control-plane label %s=%s", key, value)
+	if err := svc.recordOperation(ctx, nodeID, model.OpSetLabels, operator, truncateOperationDetail(detail)); err != nil {
+		logging.G(ctx).Warnf("nodemgmt: control-plane label record operation failed: node=%s: %v", nodeID, err)
+	}
+	return nil
 }
 
 func (svc *NodeService) SetNodeSchedulingDisabled(ctx context.Context, nodeID string, disabled bool, operator, detail string) (*model.NodeSnapshot, error) {

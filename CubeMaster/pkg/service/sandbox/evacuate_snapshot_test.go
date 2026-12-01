@@ -174,7 +174,7 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 		},
 	}
 	snap := candidate(snapshotmode.Full, snapshotmode.CaptureVMPaused, "jfs")
-	req, _, err := buildEvacuationRequest(original, "sb", 0, &snap)
+	req, err := buildEvacuationRequest(original, "sb", 1, 0, &snap)
 	require.NoError(t, err)
 	require.Equal(t, snap.SnapshotID, req.Annotations[constants.CubeAnnotationRuntimeSnapshotID])
 	require.Equal(t, snap.SnapshotID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
@@ -206,7 +206,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Equal(t, "evacuable_template", cls.Group)
 		require.False(t, cls.LaunchedFromSnapshot)
 
-		req, _, err := buildEvacuationRequest(orig, "sb-1", 0, nil)
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, nil)
 		require.NoError(t, err)
 		require.Equal(t, "tpl-base", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -231,7 +231,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Len(t, cls.Snapshots, 1)
 		require.Equal(t, "snap-origin-full", cls.SnapshotID)
 
-		req, _, err := buildEvacuationRequest(orig, "sb-1", 0, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, &cls.Snapshots[0])
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-full", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -253,7 +253,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.True(t, cls.LaunchedFromSnapshot)
 		require.Equal(t, "snap-origin-fsonly", cls.SnapshotID)
 
-		req, _, err := buildEvacuationRequest(orig, "sb-1", 0, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, &cls.Snapshots[0])
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-fsonly", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "fs-only", req.SnapshotMode)
@@ -263,7 +263,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 
 	t.Run("plain image sandbox does not set rootfs_only", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
-		req, _, err := buildEvacuationRequest(orig, "sb-1", 0, nil)
+		req, err := buildEvacuationRequest(orig, "sb-1", 1, 0, nil)
 		require.NoError(t, err)
 		require.NotContains(t, req.Annotations, constants.CubeAnnotationRestoreRootfsOnly)
 	})

@@ -49,6 +49,22 @@ type batchRequest struct {
 	Items  []Item `json:"items"`
 }
 
+// RevokedItem is a sandbox Master says this node no longer owns.
+type RevokedItem struct {
+	SandboxID  string `json:"sandbox_id"`
+	OwnerEpoch int64  `json:"owner_epoch"`
+	Reason     string `json:"reason"`
+}
+
+// ReportResponse is the batch result. Revoked entries must be reclaimed
+// locally and acknowledged through the ownership ack path.
+type ReportResponse struct {
+	Accepted int           `json:"accepted"`
+	Rejected int           `json:"rejected"`
+	Failed   int           `json:"failed"`
+	Revoked  []RevokedItem `json:"revoked"`
+}
+
 // Client posts batches to CubeMaster. Cubelet and CubeMaster sit on the
 // internal network, which sandboxes cannot reach, so the request carries no token.
 type Client struct {
@@ -79,31 +95,36 @@ func masterBase() string {
 }
 
 // Report posts items. An empty batch is a no-op.
-func (c *Client) Report(ctx context.Context, hostID string, items []Item) error {
+func (c *Client) Report(ctx context.Context, hostID string, items []Item) (*ReportResponse, error) {
 	if c == nil {
-		return errors.New("nil status client")
+		return nil, errors.New("nil status client")
 	}
 	if len(items) == 0 {
-		return nil
+		return &ReportResponse{}, nil
 	}
 	body, err := json.Marshal(batchRequest{HostID: hostID, Items: items})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+reportPath, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	rsp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rsp.Body.Close()
 	if rsp.StatusCode == http.StatusOK {
-		_, _ = io.Copy(io.Discard, rsp.Body)
-		return nil
+		var out ReportResponse
+		if err := json.NewDecoder(io.LimitReader(rsp.Body, 1<<20)).Decode(&out); err != nil {
+			if !errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("sandbox status report: decode response: %w", err)
+			}
+		}
+		return &out, nil
 	}
 	slurp, _ := io.ReadAll(io.LimitReader(rsp.Body, 512))
-	return fmt.Errorf("sandbox status report: http %d: %s", rsp.StatusCode, strings.TrimSpace(string(slurp)))
+	return nil, fmt.Errorf("sandbox status report: http %d: %s", rsp.StatusCode, strings.TrimSpace(string(slurp)))
 }

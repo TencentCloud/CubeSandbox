@@ -645,23 +645,23 @@ export const clusterApi = {
   clearNodeMachineType: (id: string) =>
     ops<void>(`/nodes/${encodeURIComponent(id)}/machine-type`, { method: 'DELETE' }),
   // Node disposition / down-node recovery (CubeOps).
-  nodeDisposition: (id: string) => ops<Record<string, unknown> | null>(`/nodes/${id}/disposition`),
-  nodeRecoveryCheck: (id: string) => ops<Record<string, unknown>>(`/nodes/${id}/recovery-check`),
+  nodeDisposition: (id: string) => ops<Record<string, unknown> | null>(`/nodes/${encodeURIComponent(id)}/disposition`),
+  nodeRecoveryCheck: (id: string) => ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery-check`),
   recoverNode: (id: string, keepExited: boolean) =>
-    ops<Record<string, unknown>>(`/nodes/${id}/recovery`, {
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery`, {
       method: 'POST',
       body: JSON.stringify({ keep_exited: keepExited }),
     }),
   markNodeDown: (id: string) =>
-    ops<Record<string, unknown>>(`/nodes/${id}/down`, { method: 'POST' }),
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/down`, { method: 'POST' }),
   destroyNodeSandboxes: (id: string, groups: string[], sandboxIDs: string[]) =>
-    ops<Record<string, unknown>>(`/nodes/${id}/sandboxes/destroy`, {
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/sandboxes/destroy`, {
       method: 'POST',
       body: JSON.stringify({ groups, sandbox_ids: sandboxIDs }),
     }),
-  evacuationPlan: (id: string) => ops<Record<string, unknown>>(`/nodes/${id}/evacuation-plan`),
+  evacuationPlan: (id: string) => ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/evacuation-plan`),
   evacuateNode: (id: string, confirmNodeID: string, sandboxIDs: string[]) =>
-    ops<Record<string, unknown>>(`/nodes/${id}/evacuations`, {
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/evacuations`, {
       method: 'POST',
       body: JSON.stringify({ confirm_node_id: confirmNodeID, sandbox_ids: sandboxIDs }),
     }),

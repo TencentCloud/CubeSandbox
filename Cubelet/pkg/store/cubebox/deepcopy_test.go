@@ -28,6 +28,7 @@ func TestCubeBoxDeepCopy(t *testing.T) {
 				"label1": "labelvalue1",
 			},
 			CreatedAt:   now.Unix(),
+			OwnerEpoch:  7,
 			DeletedTime: &now,
 			ResourceWithOverHead: &ResourceWithOverHead{
 				MemReq:   resource.MustParse("1Gi"),

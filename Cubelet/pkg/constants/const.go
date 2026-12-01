@@ -232,9 +232,11 @@ const (
 	// cannot satisfy instead of failing later on an unexplained catalog miss.
 	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
 	// MasterAnnotationOwnerEpoch is the ownership generation Master assigns to a
-	// sandbox. It also selects the rootfs generation, so a sandbox restored on
-	// another node never reuses the source node's on-disk name.
+	// sandbox.
 	MasterAnnotationOwnerEpoch = "cube.master.owner.epoch"
+	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rootfs-only rebuild.
+	MasterAnnotationRootfsGeneration = "cube.master.rootfs.generation"
 	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
 	// to cold-boot from the rootfs artifact alone (no guest memory).
 	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"

@@ -143,21 +143,21 @@ func TestSetPlacementIncrementsRestartCountAndResetsSeq(t *testing.T) {
 	require.Equal(t, "host-b", got.HostID)
 	require.Equal(t, int64(1), got.OwnerEpoch)
 	require.Equal(t, int32(3), got.RestartCount)
-	require.Equal(t, int64(0), got.StatusSeq)
+	require.Equal(t, int64(-1), got.StatusSeq)
 
-	// New node's first report starts at seq=1, restart_count=0: must be
+	// New node's first report starts at seq=0, restart_count=0: must be
 	// accepted and must not regress the incremented restart_count.
 	res, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-move", HostID: "host-b", OwnerEpoch: 1,
 		RestartPolicy: "OnFailure", RestartState: "Running",
-		RestartCount: 0, StatusSeq: 1, ReportedAt: time.Now(),
+		RestartCount: 0, StatusSeq: 0, ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
 	require.True(t, res.Applied)
 	got, err = Get(ctx, "sb-move")
 	require.NoError(t, err)
 	require.Equal(t, int32(3), got.RestartCount)
-	require.Equal(t, int64(1), got.StatusSeq)
+	require.Equal(t, int64(0), got.StatusSeq)
 
 	// Sandbox that never reported before evacuation gets RestartCount=1.
 	require.NoError(t, SetPlacement(ctx, "sb-fresh", "host-b", 1, "template", "host-a", "OnFailure"))
@@ -165,4 +165,78 @@ func TestSetPlacementIncrementsRestartCountAndResetsSeq(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(1), fresh.RestartCount)
 	require.Equal(t, "OnFailure", fresh.RestartPolicy)
+}
+
+func TestSetPlacementIsConditionalAndTombstoneAware(t *testing.T) {
+	newTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, SetPlacement(ctx, "sb-cas", "host-b", 2, "snapshot", "host-a", "OnFailure"))
+	// Same move replayed is idempotent.
+	require.NoError(t, SetPlacement(ctx, "sb-cas", "host-b", 2, "snapshot", "host-a", "OnFailure"))
+	// An older writer must not regress the row.
+	require.ErrorIs(t, SetPlacement(ctx, "sb-cas", "host-c", 1, "snapshot", "host-a", "OnFailure"), ErrStaleMove)
+	// The same generation cannot silently change host.
+	require.ErrorIs(t, SetPlacement(ctx, "sb-cas", "host-c", 2, "snapshot", "host-a", "OnFailure"), ErrStaleMove)
+
+	require.NoError(t, SoftDelete(ctx, "sb-cas"))
+	require.ErrorIs(t, SetPlacement(ctx, "sb-cas", "host-d", 3, "snapshot", "host-b", "OnFailure"), ErrTombstone)
+}
+
+func TestUpsertHigherEpochSelfHealsAndEqualEpochHostMismatchRevokes(t *testing.T) {
+	newTestDB(t)
+	ctx := context.Background()
+	_, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-ep", HostID: "host-a", OwnerEpoch: 0, StatusSeq: 5,
+		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+
+	// A target created with a newer generation repairs the stale row even
+	// before SetPlacement lands.
+	res, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-ep", HostID: "host-b", OwnerEpoch: 1, StatusSeq: 0,
+		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+	require.True(t, res.Applied)
+	got, err := Get(ctx, "sb-ep")
+	require.NoError(t, err)
+	require.Equal(t, "host-b", got.HostID)
+	require.Equal(t, int64(1), got.OwnerEpoch)
+
+	// A different host at the same non-zero generation is a stale copy.
+	res, err = Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-ep", HostID: "host-a", OwnerEpoch: 1, StatusSeq: 9,
+		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "moved", res.Revoked)
+}
+
+func TestUpsertStalePendingDoesNotRevokeNewerReport(t *testing.T) {
+	newTestDB(t)
+	ctx := context.Background()
+	old := pendingReclaim
+	pendingReclaim = func(context.Context, string, string) (*models.NodePendingReclaim, error) {
+		return &models.NodePendingReclaim{OwnerEpoch: 1, Reason: "moved"}, nil
+	}
+	t.Cleanup(func() { pendingReclaim = old })
+
+	res, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-pending", HostID: "host-a", OwnerEpoch: 2, StatusSeq: 1,
+		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+	require.Empty(t, res.Revoked)
+	require.True(t, res.Applied)
+
+	pendingReclaim = func(context.Context, string, string) (*models.NodePendingReclaim, error) {
+		return &models.NodePendingReclaim{OwnerEpoch: 2, Reason: "moved"}, nil
+	}
+	res, err = Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-pending", HostID: "host-a", OwnerEpoch: 2, StatusSeq: 2,
+		RestartPolicy: "OnFailure", RestartState: "Running", ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "moved", res.Revoked)
 }

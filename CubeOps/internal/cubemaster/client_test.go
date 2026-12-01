@@ -483,6 +483,40 @@ func TestClient_QueryAndHeaderRequestIDAgreeWithoutTrace(t *testing.T) {
 	}
 }
 
+// TestPurgeNode_ForceQuery pins the wire contract CubeOps relies on: a
+// reconciling/unregistered node must be purgeable with ?force=true, while a
+// known-lost node is purged without it.
+func TestPurgeNode_ForceQuery(t *testing.T) {
+	cases := []struct {
+		force     bool
+		wantQuery string
+	}{
+		{true, "true"},
+		{false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("force=%v", tc.force), func(t *testing.T) {
+			var gotPath, gotForce string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.EscapedPath()
+				gotForce = r.URL.Query().Get("force")
+				fmt.Fprint(w, `{"ret":{"ret_code":200}}`)
+			}))
+			defer srv.Close()
+
+			if _, err := New(srv.URL).PurgeNode(context.Background(), "node/1", tc.force); err != nil {
+				t.Fatalf("PurgeNode: %v", err)
+			}
+			if gotPath != "/internal/v1/nodes/node%2F1/purge" {
+				t.Fatalf("path = %q", gotPath)
+			}
+			if gotForce != tc.wantQuery {
+				t.Fatalf("force query = %q, want %q", gotForce, tc.wantQuery)
+			}
+		})
+	}
+}
+
 // --- helpers ---
 
 // stringReader is a minimal io.Reader for test responses.

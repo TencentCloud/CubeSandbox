@@ -447,6 +447,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
+			sandboxspec.StartPlacementReconcile(ctx)
 		}
 		if includeSnapshotSide {
 			pausesnap.Init(store.db)

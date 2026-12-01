@@ -327,9 +327,19 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	thinNetworkType := req.GetNetworkType()
 	thinRuntimeHandler := req.GetRuntimeHandler()
 	thinExposedPorts := append([]int64(nil), req.GetExposedPorts()...)
+	// The ownership generation belongs to the Master-issued thin request, not
+	// to the packed pre-pause spec. Losing it makes the target report the old
+	// generation and Master revokes the live sandbox.
+	thinOwnerEpoch := strings.TrimSpace(ann[constants.MasterAnnotationOwnerEpoch])
 
 	*req = *packed
 	binding.applyTo(req)
+	if thinOwnerEpoch != "" {
+		if req.Annotations == nil {
+			req.Annotations = map[string]string{}
+		}
+		req.Annotations[constants.MasterAnnotationOwnerEpoch] = thinOwnerEpoch
+	}
 
 	// Prefer packed values; fall back to thin Create for older pause snaps.
 	if req.GetCubeNetworkConfig() == nil {

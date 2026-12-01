@@ -123,7 +123,14 @@
     "recovered": "节点已恢复。",
     "markedDown": "节点已标记为失联。",
     "destroyed": "已提交沙箱销毁。",
-    "evacuated": "迁移已执行。"
+    "evacuated": "迁移已执行。",
+    "keepExited": "保留 Never 策略沙箱（不会重启）",
+    "recoverWarning": "取消勾选会销毁节点上所有 Never 策略沙箱。",
+    "planEmpty": "没有受影响的沙箱。",
+    "planGroup": "分组",
+    "planResult": "结果",
+    "planReason": "原因",
+    "planTarget": "目标节点"
   },
   "labels": {
     "add": "添加标签",

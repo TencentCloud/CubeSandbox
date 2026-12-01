@@ -37,6 +37,9 @@ const (
 	alertRepeatInterval = time.Hour
 	recoverStableWindow = 60 * time.Second
 	postEventTimeout    = 3 * time.Second
+	// affectedTimeout bounds the advisory "affected sandboxes" lookup so a
+	// hung CubeMaster cannot hold the watcher's cluster-wide lock.
+	affectedTimeout = 2 * time.Second
 )
 
 // Facts is everything the evaluator needs about one node this tick.

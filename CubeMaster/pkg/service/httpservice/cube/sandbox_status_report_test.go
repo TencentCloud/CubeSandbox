@@ -17,6 +17,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/ownerreclaim"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -27,8 +28,9 @@ func TestSandboxStatusBatchSeq(t *testing.T) {
 	name := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
 	client, err := gorm.Open(sqlite.Open(name), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}))
+	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}, &models.NodePendingReclaim{}))
 	require.NoError(t, sandboxstatus.Init(client))
+	require.NoError(t, ownerreclaim.Init(client))
 
 	engine := gin.New()
 	RegisterInternalSandboxStatusRoutes(engine.Group(""))
@@ -72,8 +74,9 @@ func TestSandboxStatusBatchRejectsMalformedWithoutFailingBatch(t *testing.T) {
 	name := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
 	client, err := gorm.Open(sqlite.Open(name), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}))
+	require.NoError(t, client.AutoMigrate(&models.SandboxStatus{}, &models.NodePendingReclaim{}))
 	require.NoError(t, sandboxstatus.Init(client))
+	require.NoError(t, ownerreclaim.Init(client))
 	engine := gin.New()
 	RegisterInternalSandboxStatusRoutes(engine.Group(""))
 	body := `{"items":[{"sandbox_id":"","status_seq":1},{"sandbox_id":"sb-ok","status_seq":1,"restart_state":"Running"}]}`

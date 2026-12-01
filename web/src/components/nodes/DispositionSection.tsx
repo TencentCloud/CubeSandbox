@@ -12,6 +12,23 @@ import { showToast } from '@/components/ui/ToastProvider';
 
 type Tone = 'default' | 'info' | 'ok' | 'warn' | 'err' | 'mute';
 
+type PlanItem = {
+  sandbox_id?: string;
+  group?: string;
+  state?: string;
+  reason?: string;
+  target_node_id?: string;
+  target_node_ip?: string;
+  restore_source?: string;
+};
+
+type EvacuationPlan = {
+  items?: PlanItem[];
+  succeeded?: number;
+  failed?: number;
+  skipped?: number;
+};
+
 function toneFor(state: string): Tone {
   switch (state) {
     case 'down':
@@ -33,8 +50,9 @@ export function DispositionSection({ nodeID, label }: { nodeID: string; label: s
   const { t } = useTranslation('nodeDetail');
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState('');
+  const [keepExited, setKeepExited] = useState(true);
   const [evacuateInput, setEvacuateInput] = useState('');
-  const [plan, setPlan] = useState<unknown>(null);
+  const [plan, setPlan] = useState<EvacuationPlan | null>(null);
 
   const disposition = useQuery({
     queryKey: ['node-disposition', nodeID],
@@ -118,35 +136,32 @@ export function DispositionSection({ nodeID, label }: { nodeID: string; label: s
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            onClick={() => {
-              if (confirm === 'recover') {
-                recover.mutate(false);
-                setConfirm('');
-              } else {
-                setConfirm('recover');
-              }
-            }}
-            disabled={recover.isPending}
-          >
-            {confirm === 'recover' ? t('disposition.confirm') : t('disposition.recover')}
-          </Button>
-          <Button
-            size="sm"
-            variant="destructive"
-            onClick={() => {
-              if (confirm === 'destroy') {
-                destroy.mutate();
-                setConfirm('');
-              } else {
-                setConfirm('destroy');
-              }
-            }}
-            disabled={destroy.isPending}
-          >
-            {confirm === 'destroy' ? t('disposition.confirm') : t('disposition.destroy')}
-          </Button>
+          {state === 'reconciling' && (
+            <Button
+              size="sm"
+              onClick={() => setConfirm(confirm === 'recover' ? '' : 'recover')}
+              disabled={recover.isPending || !ready}
+            >
+              {t('disposition.recover')}
+            </Button>
+          )}
+          {state === 'down' && (
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                if (confirm === 'destroy') {
+                  destroy.mutate();
+                  setConfirm('');
+                } else {
+                  setConfirm('destroy');
+                }
+              }}
+              disabled={destroy.isPending}
+            >
+              {confirm === 'destroy' ? t('disposition.confirm') : t('disposition.destroy')}
+            </Button>
+          )}
           {state === 'cubelet_down' && (
             <Button
               size="sm"
@@ -172,7 +187,7 @@ export function DispositionSection({ nodeID, label }: { nodeID: string; label: s
                 onClick={() =>
                   clusterApi
                     .evacuationPlan(nodeID)
-                    .then(setPlan)
+                    .then((p) => setPlan(p as EvacuationPlan))
                     .catch((e: Error) => showToast(e.message, 'warn'))
                 }
               >
@@ -197,6 +212,36 @@ export function DispositionSection({ nodeID, label }: { nodeID: string; label: s
             </>
           )}
         </div>
+
+        {confirm === 'recover' && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs">
+            <label className="flex items-center gap-1 text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={keepExited}
+                onChange={(e) => setKeepExited(e.target.checked)}
+              />
+              {t('disposition.keepExited')}
+            </label>
+            {!keepExited && (
+              <span className="text-destructive">{t('disposition.recoverWarning')}</span>
+            )}
+            <Button
+              size="sm"
+              variant={keepExited ? 'default' : 'destructive'}
+              onClick={() => {
+                recover.mutate(keepExited);
+                setConfirm('');
+              }}
+              disabled={recover.isPending}
+            >
+              {t('disposition.confirm')}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setConfirm('')}>
+              {t('disposition.cancel')}
+            </Button>
+          </div>
+        )}
 
         {canEvacuate && confirm === 'evacuate' && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
@@ -223,9 +268,36 @@ export function DispositionSection({ nodeID, label }: { nodeID: string; label: s
         )}
 
         {plan != null && (
-          <pre className="max-h-64 overflow-auto rounded-md bg-muted/40 p-2 text-[11px] font-mono">
-            {JSON.stringify(plan, null, 2)}
-          </pre>
+          <div className="max-h-64 overflow-auto rounded-md border border-border/60">
+            {(plan.items ?? []).length === 0 ? (
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                {t('disposition.planEmpty')}
+              </p>
+            ) : (
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-muted/40 text-muted-foreground">
+                  <tr>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planGroup')}</th>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planResult')}</th>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planTarget')}</th>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planReason')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(plan.items ?? []).map((item, idx) => (
+                    <tr key={item.sandbox_id ?? idx} className="border-t border-border/40">
+                      <td className="px-2 py-1 font-mono">{item.group ?? '—'}</td>
+                      <td className="px-2 py-1">{item.state ?? '—'}</td>
+                      <td className="px-2 py-1 font-mono">
+                        {item.target_node_id ?? item.target_node_ip ?? '—'}
+                      </td>
+                      <td className="px-2 py-1 text-muted-foreground">{item.reason ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         )}
       </div>
     </Section>

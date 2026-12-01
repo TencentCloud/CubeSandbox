@@ -97,3 +97,31 @@ func TestDecideOwnershipVerdicts(t *testing.T) {
 	v = decideOwnership(ctx, "node-a", "sb-unknown", 2)
 	require.Equal(t, "owned", v.Verdict)
 }
+
+func TestOwnershipVerdictEpochOrdering(t *testing.T) {
+	newOwnershipStores(t)
+	ctx := context.Background()
+
+	require.NoError(t, sandboxstatus.SetPlacement(ctx, "sb-ep", "node-b", 1, "", "node-a", "OnFailure"))
+	// A candidate newer than the stored row is the target of an in-flight
+	// move: owned, so a restart before SetPlacement does not kill it.
+	v := decideOwnership(ctx, "node-b", "sb-ep", 2)
+	require.Equal(t, "owned", v.Verdict)
+	// Same generation, different host: not owned.
+	v = decideOwnership(ctx, "node-a", "sb-ep", 1)
+	require.Equal(t, "revoked", v.Verdict)
+
+	// A pending intent older than the report does not veto the newer copy.
+	require.NoError(t, ownerreclaim.Record(ctx, &models.NodePendingReclaim{
+		NodeID: "node-a", SandboxID: "sb-ep", OwnerEpoch: 0, Reason: "moved", Kind: "sandbox", CreatedAt: time.Now(),
+	}))
+	v = decideOwnership(ctx, "node-b", "sb-ep", 2)
+	require.Equal(t, "owned", v.Verdict)
+
+	// A pending intent at or above the report does.
+	require.NoError(t, ownerreclaim.Record(ctx, &models.NodePendingReclaim{
+		NodeID: "node-c", SandboxID: "sb-ep", OwnerEpoch: 3, Reason: "moved", Kind: "sandbox", CreatedAt: time.Now(),
+	}))
+	v = decideOwnership(ctx, "node-c", "sb-ep", 2)
+	require.Equal(t, "revoked", v.Verdict)
+}

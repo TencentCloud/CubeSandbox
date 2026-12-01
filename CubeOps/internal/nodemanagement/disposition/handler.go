@@ -63,6 +63,7 @@ func (h *Handler) RecoveryCheck(c *gin.Context) {
 func (h *Handler) Recover(c *gin.Context) {
 	var body struct {
 		KeepExited bool `json:"keep_exited"`
+		Force      bool `json:"force"`
 	}
 	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&body); err != nil {
@@ -70,7 +71,11 @@ func (h *Handler) Recover(c *gin.Context) {
 			return
 		}
 	}
-	check, err := h.svc.Recover(c.Request.Context(), c.Param("nodeID"), operator(c), RecoverOptions{KeepExited: body.KeepExited})
+	force := body.Force || c.Query("force") == "true"
+	check, err := h.svc.Recover(c.Request.Context(), c.Param("nodeID"), operator(c), RecoverOptions{
+		KeepExited: body.KeepExited,
+		Force:      force,
+	})
 	if err != nil {
 		mapError(c, err)
 		return
@@ -79,7 +84,17 @@ func (h *Handler) Recover(c *gin.Context) {
 }
 
 func (h *Handler) MarkDown(c *gin.Context) {
-	rec, err := h.svc.MarkDown(c.Request.Context(), c.Param("nodeID"), operator(c))
+	var body struct {
+		Force bool `json:"force"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			httputil.WriteError(c, http.StatusBadRequest, "invalid body")
+			return
+		}
+	}
+	force := body.Force || c.Query("force") == "true"
+	rec, err := h.svc.MarkDown(c.Request.Context(), c.Param("nodeID"), operator(c), force)
 	if err != nil {
 		mapError(c, err)
 		return
@@ -140,7 +155,8 @@ func (h *Handler) Evacuate(c *gin.Context) {
 }
 
 func (h *Handler) Purge(c *gin.Context) {
-	raw, err := h.svc.Purge(c.Request.Context(), c.Param("nodeID"), operator(c))
+	force := c.Query("force") == "true"
+	raw, err := h.svc.Purge(c.Request.Context(), c.Param("nodeID"), operator(c), force)
 	if err != nil {
 		mapError(c, err)
 		return
@@ -154,7 +170,7 @@ func mapError(c *gin.Context, err error) {
 	case errors.Is(err, ErrNodeNotFound):
 		httputil.WriteError(c, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrHeartbeatNotStable), errors.Is(err, ErrOwnershipPending), errors.Is(err, ErrNotDown),
-		errors.Is(err, ErrConfirmRequired):
+		errors.Is(err, ErrNotRecovering), errors.Is(err, ErrConfirmRequired):
 		httputil.WriteError(c, http.StatusConflict, err.Error())
 	default:
 		httputil.WriteError(c, http.StatusBadGateway, err.Error())

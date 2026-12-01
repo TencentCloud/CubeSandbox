@@ -147,8 +147,9 @@ func ListByOrigin(ctx context.Context, sandboxID string) ([]Snapshot, error) {
 	return out, nil
 }
 
-// ListByOrigins returns usable snapshots for multiple sandboxes in one query,
-// keyed by origin_sandbox_id and ordered newest first per sandbox.
+// ListByOrigins returns usable snapshots for multiple sandboxes, keyed by
+// origin_sandbox_id and ordered newest first per sandbox. IDs are chunked and
+// the query is bounded so one large node cannot load the whole snapshot table.
 func ListByOrigins(ctx context.Context, sandboxIDs []string) (map[string][]Snapshot, error) {
 	conn := client()
 	if conn == nil {
@@ -158,23 +159,66 @@ func ListByOrigins(ctx context.Context, sandboxIDs []string) (map[string][]Snaps
 	if len(sandboxIDs) == 0 {
 		return out, nil
 	}
+	const chunkSize = 500
+	for start := 0; start < len(sandboxIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(sandboxIDs) {
+			end = len(sandboxIDs)
+		}
+		chunk := sandboxIDs[start:end]
+		var rows []models.SnapshotRecord
+		err := conn.WithContext(ctx).Table(constants.SnapshotTableName).
+			Where("origin_sandbox_id IN ?", chunk).
+			Where("status = ?", snapshotStatusReady).
+			Where("expires_at IS NULL OR expires_at > ?", time.Now()).
+			Order("created_at desc, id desc").
+			Limit(snapshotLimit * len(chunk)).
+			Find(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			rec := &rows[i]
+			origin := strings.TrimSpace(rec.OriginSandboxID)
+			if len(out[origin]) >= snapshotLimit {
+				continue
+			}
+			out[origin] = append(out[origin], Snapshot{
+				SnapshotID:     rec.SnapshotID,
+				Mode:           snapshotmode.Normalize(rec.Mode),
+				Backend:        strings.TrimSpace(rec.Backend),
+				RemoteStatus:   strings.TrimSpace(rec.RemoteStatus),
+				RootfsCapture:  snapshotmode.NormalizeCapture(rec.RootfsCapture),
+				ExportUUIDs:    strings.TrimSpace(rec.ExportUUIDs),
+				ContainerCount: containerCount(rec.RequestJSON),
+				CreatedAt:      rec.CreatedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+// BatchGetByIDs resolves usable snapshots by snapshot id in one query.
+func BatchGetByIDs(ctx context.Context, snapshotIDs []string) (map[string]*Snapshot, error) {
+	conn := client()
+	if conn == nil {
+		return nil, ErrStoreNotReady
+	}
+	out := make(map[string]*Snapshot, len(snapshotIDs))
+	if len(snapshotIDs) == 0 {
+		return out, nil
+	}
 	var rows []models.SnapshotRecord
-	err := conn.WithContext(ctx).Table(constants.SnapshotTableName).
-		Where("origin_sandbox_id IN ?", sandboxIDs).
+	if err := conn.WithContext(ctx).Table(constants.SnapshotTableName).
+		Where("snapshot_id IN ?", snapshotIDs).
 		Where("status = ?", snapshotStatusReady).
 		Where("expires_at IS NULL OR expires_at > ?", time.Now()).
-		Order("created_at desc, id desc").
-		Find(&rows).Error
-	if err != nil {
+		Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
 		rec := &rows[i]
-		origin := strings.TrimSpace(rec.OriginSandboxID)
-		if len(out[origin]) >= snapshotLimit {
-			continue
-		}
-		out[origin] = append(out[origin], Snapshot{
+		out[rec.SnapshotID] = &Snapshot{
 			SnapshotID:     rec.SnapshotID,
 			Mode:           snapshotmode.Normalize(rec.Mode),
 			Backend:        strings.TrimSpace(rec.Backend),
@@ -183,7 +227,7 @@ func ListByOrigins(ctx context.Context, sandboxIDs []string) (map[string][]Snaps
 			ExportUUIDs:    strings.TrimSpace(rec.ExportUUIDs),
 			ContainerCount: containerCount(rec.RequestJSON),
 			CreatedAt:      rec.CreatedAt,
-		})
+		}
 	}
 	return out, nil
 }

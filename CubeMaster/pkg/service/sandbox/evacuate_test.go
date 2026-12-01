@@ -78,9 +78,9 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 		Labels: map[string]string{"app": "keep"},
 	}
 
-	req, epoch, err := buildEvacuationRequest(original, "sb", 4, nil)
+	req, err := buildEvacuationRequest(original, "sb", 5, 0, nil)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), epoch)
+	require.Equal(t, "5", req.Annotations[constants.CubeAnnotationOwnerEpoch])
 	require.NotNil(t, req.Request)
 	require.NotEqual(t, "orig", req.Request.RequestID)
 	require.Empty(t, req.SnapshotDir)

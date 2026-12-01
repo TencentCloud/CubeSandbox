@@ -560,9 +560,15 @@ func (c *Client) DestroyNodeSandboxes(ctx context.Context, nodeID string, body i
 	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy", body)
 }
 
-// PurgeNode releases everything a deleted lost node still holds.
-func (c *Client) PurgeNode(ctx context.Context, nodeID string) (json.RawMessage, error) {
-	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/purge", nil)
+// PurgeNode releases everything a deleted lost node still holds. force lets
+// CubeMaster clear reclaim rows for a node it does not currently see as
+// down/lost (CubeOps calls it while deleting a reconciling or untracked node).
+func (c *Client) PurgeNode(ctx context.Context, nodeID string, force bool) (json.RawMessage, error) {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/purge"
+	if force {
+		path += "?force=true"
+	}
+	return c.post(ctx, path, nil)
 }
 
 // PostNodeEvent forwards one pre-encoded node event to CubeMaster.

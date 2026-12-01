@@ -75,18 +75,28 @@ func ReleasedVolumeIDs(extInfo map[string][]byte) []string {
 // Ref-count drift is not fatal to the sandbox lifecycle, so parse/DB errors are
 // logged rather than returned.
 func ApplyFromExtInfo(ctx context.Context, extInfo map[string][]byte) {
-	if len(extInfo) == 0 {
+	events := EventsFromExtInfo(ctx, extInfo)
+	if len(events) == 0 {
 		return
+	}
+	ApplyEvents(ctx, dao.Default(), events)
+}
+
+// EventsFromExtInfo decodes and validates the events in an ext_info map.
+func EventsFromExtInfo(ctx context.Context, extInfo map[string][]byte) []Event {
+	if len(extInfo) == 0 {
+		return nil
 	}
 	raw, ok := extInfo[ExtInfoKey]
 	if !ok || len(raw) == 0 {
-		return
+		return nil
 	}
 	var events []Event
 	if err := json.Unmarshal(raw, &events); err != nil {
 		log.G(ctx).Warnf("volume refcount: unmarshal events %q: %v", string(raw), err)
-		return
+		return nil
 	}
+	out := events[:0]
 	for _, e := range events {
 		if e.VolumeID == "" {
 			continue
@@ -96,7 +106,19 @@ func ApplyFromExtInfo(ctx context.Context, extInfo map[string][]byte) {
 				e.Referenced, e.VolumeID)
 			continue
 		}
-		apply(ctx, dao.Default(), e)
+		out = append(out, e)
+	}
+	return out
+}
+
+// ApplyEvents applies events on a caller-owned transaction, so a reclaim ack
+// can delete its claim and adjust the counts atomically.
+func ApplyEvents(ctx context.Context, tx *gorm.DB, events []Event) {
+	if tx == nil {
+		return
+	}
+	for _, e := range events {
+		apply(ctx, tx, e)
 	}
 }
 

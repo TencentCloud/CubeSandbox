@@ -145,12 +145,16 @@ type CreateCubeSandboxRes struct {
 	// CreateNotStarted certifies that no node RPC was issued and none can start
 	// after this response. Internal callers may release pre-create reservations.
 	CreateNotStarted bool `json:"-"`
-	RequestID        string
-	Ret              *Ret   `json:"ret,omitempty"`
-	SandboxID        string `json:"sandbox_id,omitempty"`
-	SandboxIP        string `json:"sandbox_ip,omitempty"`
-	HostID           string `json:"host_id,omitempty"`
-	HostIP           string `json:"host_ip,omitempty"`
+	// CreateCommitted is true once Cubelet reported a concrete sandbox. Later
+	// Master bookkeeping failures (proxy Redis, spec) do not undo the node-side
+	// instance, so a move must never retry it on another node.
+	CreateCommitted bool `json:"-"`
+	RequestID       string
+	Ret             *Ret   `json:"ret,omitempty"`
+	SandboxID       string `json:"sandbox_id,omitempty"`
+	SandboxIP       string `json:"sandbox_ip,omitempty"`
+	HostID          string `json:"host_id,omitempty"`
+	HostIP          string `json:"host_ip,omitempty"`
 	// TrafficAccessToken is populated only when the request set
 	// CubeNetworkConfig.AllowPublicTraffic = false. Empty otherwise.
 	TrafficAccessToken string            `json:"traffic_access_token,omitempty"`

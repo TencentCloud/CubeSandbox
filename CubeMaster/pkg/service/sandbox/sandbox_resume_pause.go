@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
@@ -509,6 +510,15 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		return rsp
 	}
 
+	crossNode := placement != nil && placement.CrossNode
+	oldEpoch := sandboxstatus.OwnerEpoch(ctx, req.SandboxID)
+	newEpoch, sourceEpoch, epochErr := PlanOwnerEpoch(ctx, req.SandboxID, oldEpoch, !crossNode)
+	if epochErr != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
+		rsp.Ret.RetMsg = fmt.Sprintf("plan ownership: %v", epochErr)
+		return rsp
+	}
+
 	// Thin Create: identity + snapshot binding. Containers/volumes come from
 	// Cubelet sandbox_spec.json. Recreate-needed network fields are also
 	// injected from Master sandboxspec (same store snapshot/template commit
@@ -524,6 +534,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			constants.CubeAnnotationPauseSnapshotID:           snapID,
 		},
 	}
+	if crossNode {
+		// The target's local CubeBox must carry the new generation, or its
+		// reports and startup ownership check would use the stale source one.
+		cubeletReq.Annotations[constants.CubeAnnotationOwnerEpoch] = fmt.Sprintf("%d", newEpoch)
+	}
 	if b := strings.TrimSpace(rec.Backend); b != "" {
 		cubeletReq.Backend = b
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
@@ -533,7 +548,6 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
 		}
 	}
-	crossNode := placement != nil && placement.CrossNode
 	if crossNode {
 		// Only Master knows the target holds no replica. Saying so lets
 		// Cubelet import the package up front instead of inferring it from a
@@ -620,15 +634,55 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	// A cross-node Resume moves the same sandbox ID onto a new host. Update
-	// spec placement, local sandbox cache, and CubeProxy local_cache through
-	// the shared relocate primitive (a purge failure leaves the sandbox
-	// unreachable and is surfaced after the bookkeeping below).
-	resumeNodeID := ""
-	if placement != nil {
+	// A cross-node Resume moves the same sandbox ID onto a new host. It must
+	// advance ownership exactly like evacuation, or the target's startup gate
+	// would later revoke the live copy. Same-node resume only refreshes the
+	// placement/proxy view and keeps the epoch.
+	resumeNodeID := targetNodeID
+	if placement != nil && strings.TrimSpace(placement.NodeID) != "" {
 		resumeNodeID = strings.TrimSpace(placement.NodeID)
 	}
-	purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume")
+	var proxyErr error
+	if crossNode {
+		sourceNodeID := strings.TrimSpace(rec.NodeID)
+		if sourceNodeID == "" {
+			sourceNodeID = strings.TrimSpace(rec.NodeIP)
+		}
+		restartPolicy := ""
+		if createReq != nil {
+			restartPolicy = createReq.RestartPolicy
+		}
+		mv := OwnershipMove{
+			SandboxID:     req.SandboxID,
+			SourceNodeID:  sourceNodeID,
+			TargetNodeID:  resumeNodeID,
+			TargetHostIP:  targetIP,
+			OldEpoch:      oldEpoch,
+			RestartPolicy: restartPolicy,
+			Backend:       rec.Backend,
+		}
+		warnings, cerr := commitOwnershipMoveWithRetry(ctx, mv, newEpoch, sourceEpoch)
+		if cerr != nil {
+			if errors.Is(cerr, sandboxstatus.ErrTombstone) || errors.Is(cerr, sandboxstatus.ErrStaleMove) {
+				cleanupFailedPauseResume(ctx, calleeEndpoint, cubeletReq, req.SandboxID)
+				rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+				rsp.Ret.RetMsg = fmt.Sprintf("resume ownership commit: %s", cerr.Error())
+				return rsp
+			}
+			log.G(ctx).Warnf("resume %s: ownership bookkeeping pending: %v", req.SandboxID, cerr)
+		}
+		for _, w := range warnings {
+			log.G(ctx).Warnf("resume %s: %s", req.SandboxID, w)
+			if strings.Contains(w, "proxy invalidation pending") {
+				proxyErr = errors.New(w)
+			}
+		}
+	} else {
+		if purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume"); purgeErr != nil {
+			log.G(ctx).Warnf("resume %s: relocate placement: %v", req.SandboxID, purgeErr)
+			proxyErr = purgeErr
+		}
+	}
 
 	// After Create the sandbox has a private rootfs, while reflink memory
 	// restore may still use the pause package. The origin's PAUSED tombstone
@@ -651,11 +705,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	}
 	runAfterUpdateSandboxSuccessHook(ctx, req.SandboxID, req.InstanceType, "resume", req.RequestID)
 
-	if purgeErr != nil {
+	if proxyErr != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
 		rsp.Ret.RetMsg = fmt.Sprintf(
 			"sandbox %s resumed on %s but CubeProxy kept its pre-pause route and will not reach it: %v",
-			req.SandboxID, targetIP, purgeErr)
+			req.SandboxID, targetIP, proxyErr)
 		log.G(ctx).Errorf("resume: %s", rsp.Ret.RetMsg)
 	} else if lifecyclePublisher.Enabled() {
 		template, fields := webhook.PrepareLifecycle(createReq)

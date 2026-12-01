@@ -109,12 +109,12 @@ CubeOps 的节点处置检测以短超时直接将节点事件推送到 Master �
   "version": "v2",
   "type": "node.health.down",
   "timestamp": "2026-11-27T04:00:00Z",
-  "node_id": "10.0.0.2",
-  "event_data": {"severity": "critical", "incident_id": "10.0.0.2-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
+  "node_id": "node-a",
+  "event_data": {"severity": "critical", "incident_id": "node-a-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
 }
 ```
 
-未配置匹配订阅时 Master 返回 200 `published:false`；`down`/`cubelet_down` 告警每小时周期重复推送作为兜底，接收端按 `id` 去重、按 `incident_id` 聚合。
+CubeOps → Master 的入口是一次短超时的 best-effort POST，CubeOps 不重试；`down`/`cubelet_down` 告警在条件持续期间每小时重复，其余节点事件只发一次。Master → 订阅端的投递是 at-least-once，接收端按 `id` 去重、按 `incident_id` 聚合。
 
 ## 接收与去重
 

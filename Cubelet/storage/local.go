@@ -1423,18 +1423,26 @@ func destroyStorageBackend(info *StorageInfo, opts *workflow.DestroyContext) str
 	return cow.BackendXFS
 }
 
-// rootfsGenerationFromAnnotations maps Master's ownership generation onto the
-// rootfs generation. Missing / malformed values keep the historical gen 0.
+// rootfsGenerationFromAnnotations maps Master's per-attempt rootfs generation
+// onto the on-disk name. Older Masters only send the ownership epoch, which
+// remains the fallback; missing/malformed values keep the historical gen 0.
 func rootfsGenerationFromAnnotations(ann map[string]string) uint32 {
-	raw := strings.TrimSpace(ann[constants.MasterAnnotationOwnerEpoch])
+	if gen := parseUint32Annotation(ann[constants.MasterAnnotationRootfsGeneration]); gen != 0 {
+		return gen
+	}
+	return parseUint32Annotation(ann[constants.MasterAnnotationOwnerEpoch])
+}
+
+func parseUint32Annotation(raw string) uint32 {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
-	epoch, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || epoch < 0 || epoch > int64(^uint32(0)) {
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
 		return 0
 	}
-	return uint32(epoch)
+	return uint32(v)
 }
 
 func optionalCreateContextBackend(opts *workflow.CreateContext) string {
@@ -1478,7 +1486,12 @@ func (l *local) allocateSnapshotRootfs(ctx context.Context, opts *workflow.Creat
 	if rootfsOnlySnapshotRestore(opts) {
 		if err := repairSnapshotRootfs(ctx, volume.FilePath); err != nil {
 			// The image itself is unusable: Master must move to the next
-			// snapshot candidate rather than blame the target node.
+			// snapshot candidate rather than blame the target node. Delete the
+			// artifact under this attempt's unique generation so the next
+			// candidate cannot inherit it.
+			if delErr := store.DeleteByKind(ctx, volume.VolumeName, cowKindVolume); delErr != nil {
+				log.G(ctx).Warnf("snapshot rootfs cleanup %s after repair failure: %v", volume.VolumeName, delErr)
+			}
 			return nil, fmt.Errorf("%s: sandbox %s: %w", snapshotmode.ErrSnapshotRootfsUnusable, sandboxID, err)
 		}
 	}

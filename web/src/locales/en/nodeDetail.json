@@ -123,7 +123,14 @@
     "recovered": "Node recovered.",
     "markedDown": "Node marked as down.",
     "destroyed": "Sandbox destruction submitted.",
-    "evacuated": "Evacuation started."
+    "evacuated": "Evacuation started.",
+    "keepExited": "Keep Never-policy sandboxes (they are not restarted)",
+    "recoverWarning": "Unchecking this destroys every Never-policy sandbox on the node.",
+    "planEmpty": "No sandboxes are affected.",
+    "planGroup": "Group",
+    "planResult": "Result",
+    "planReason": "Reason",
+    "planTarget": "Target"
   },
   "labels": {
     "add": "Add label",

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
+	"gorm.io/gorm"
 )
 
 const ownershipMaxItems = 1000
@@ -88,9 +90,21 @@ func handleOwnershipBatch(c *gin.Context) {
 			ids = append(ids, id)
 		}
 	}
-	reclaims, _ := ownerreclaim.ListByNodeAndSandboxes(ctx, nodeID, ids)
-	statuses, _ := sandboxstatus.BatchGet(ctx, ids)
-	placements, _ := sandboxspec.BatchGetPlacement(ctx, ids)
+	reclaims, err := ownerreclaim.ListByNodeAndSandboxes(ctx, nodeID, ids)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "load reclaim intents"})
+		return
+	}
+	statuses, err := sandboxstatus.BatchGet(ctx, ids)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "load sandbox status"})
+		return
+	}
+	placements, err := sandboxspec.BatchGetPlacement(ctx, ids)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "load sandbox placement"})
+		return
+	}
 
 	out := ownershipBatchResponse{Items: make([]ownershipVerdict, 0, len(ids))}
 	for _, item := range body.Items {
@@ -124,7 +138,9 @@ func decideOwnershipFromState(
 	spec sandboxspec.Placement,
 ) ownershipVerdict {
 	v := ownershipVerdict{SandboxID: sandboxID, OwnerEpoch: epoch}
-	if pending != nil {
+	// A reclaim intent only vetoes a copy at or below its generation. A newer
+	// report means a later move owns the sandbox again.
+	if pending != nil && pending.OwnerEpoch >= epoch {
 		v.Verdict = "revoked"
 		v.Reason = pending.Reason
 		if v.Reason == "" {
@@ -133,9 +149,15 @@ func decideOwnershipFromState(
 		return v
 	}
 	if st != nil {
-		v.OwnerEpoch = st.OwnerEpoch
 		if st.OwnerEpoch > epoch {
 			v.Verdict, v.Reason = "revoked", "moved"
+			return v
+		}
+		// A candidate strictly newer than the stored row is the target of a
+		// move whose placement write has not landed yet. Trust the generation;
+		// the next status report promotes the row.
+		if epoch > st.OwnerEpoch {
+			v.Verdict = "owned"
 			return v
 		}
 		if host := strings.TrimSpace(st.HostID); host != "" && host != nodeID {
@@ -196,33 +218,65 @@ func handleOwnershipAck(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	cleared := 0
-	failed := 0
-	for _, item := range body.Items {
-		id := strings.TrimSpace(item.SandboxID)
-		if id == "" {
-			continue
+	// Delete the claim and apply its volume events in one transaction: a retry
+	// finds no row and therefore cannot decrement the same volume twice.
+	err := ownerreclaim.Transaction(ctx, func(tx *gorm.DB) error {
+		for _, item := range body.Items {
+			id := strings.TrimSpace(item.SandboxID)
+			if id == "" {
+				continue
+			}
+			row, cerr := ownerreclaim.ClaimAndDeleteTx(tx, nodeID, id, item.OwnerEpoch)
+			if cerr != nil {
+				return cerr
+			}
+			if row == nil {
+				continue
+			}
+			events := toRefcountEvents(item.VolumeEvent)
+			if len(events) == 0 {
+				// The node had no local state left to report; release the
+				// volumes recorded with the reclaim intent instead.
+				events = volumeEventsFromIDs(row.VolumeIDs)
+			}
+			refcount.ApplyEvents(ctx, tx, events)
+			cleared++
 		}
-		// Volume 1→0 transitions were observed by the node's own destroy;
-		// applying them here is what keeps the ref-count correct without the
-		// control plane ever reaching the old node.
-		applyVolumeEvents(ctx, item.VolumeEvent)
-		if err := ownerreclaim.Ack(ctx, nodeID, id, item.OwnerEpoch); err != nil {
-			failed++
-			log.G(ctx).Warnf("ownership ack %s/%s: %v", nodeID, id, err)
-			continue
-		}
-		cleared++
+		return nil
+	})
+	if err != nil {
+		log.G(ctx).Warnf("ownership ack %s: %v", nodeID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ack reclaim"})
+		return
 	}
-	status := http.StatusOK
-	if failed > 0 {
-		status = http.StatusInternalServerError
-	}
-	c.JSON(status, gin.H{"cleared": cleared, "failed": failed})
+	c.JSON(http.StatusOK, gin.H{"cleared": cleared, "failed": 0})
 }
 
-func applyVolumeEvents(ctx context.Context, events []ownershipAckVolumeEvent) {
+func volumeEventsFromIDs(raw string) []refcount.Event {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]refcount.Event, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, refcount.Event{VolumeID: id, Referenced: 0})
+	}
+	return out
+}
+
+func toRefcountEvents(events []ownershipAckVolumeEvent) []refcount.Event {
 	if len(events) == 0 {
-		return
+		return nil
 	}
 	converted := make([]refcount.Event, 0, len(events))
 	for _, e := range events {
@@ -232,12 +286,7 @@ func applyVolumeEvents(ctx context.Context, events []ownershipAckVolumeEvent) {
 			CreateReportClaimed: e.CreateReportClaimed,
 		})
 	}
-	payload, err := json.Marshal(converted)
-	if err != nil {
-		log.G(ctx).Warnf("ownership ack: marshal volume events: %v", err)
-		return
-	}
-	refcount.ApplyFromExtInfo(ctx, map[string][]byte{refcount.ExtInfoKey: payload})
+	return converted
 }
 
 // sandboxListView is one row of the node-sandbox inventory.
@@ -411,43 +460,60 @@ func handleNodePurge(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	node, found := localcache.GetNode(nodeID)
+	lost := found && node != nil && sandbox.NodeLost(node)
+	force := c.Query("force") == "true" || c.Query("force") == "1"
+	if !lost && !force {
+		// Clearing a healthy node's reclaim intent would lose the only record
+		// of who still holds the sandbox.
+		c.JSON(http.StatusConflict, gin.H{"error": "node is not marked down/lost; pass force=true to purge anyway"})
+		return
+	}
 	// Purge must not forget a sandbox that still exists on the lost node: the
 	// control plane cannot free it, so record the residual and let the node's
 	// ownership ack clear it.
-	if node, ok := localcache.GetNode(nodeID); ok && node != nil && sandbox.NodeLost(node) {
+	if lost {
 		if err := destroyRemainingOnLostNode(ctx, nodeID, node); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 	}
-	// Atomically claim and delete pending reclaim rows first so concurrent or
-	// retried purges cannot decrement volume reference counts twice.
-	rows, err := ownerreclaim.TakeByNode(ctx, nodeID)
+	rootfsNames := make([]string, 0)
+	released := 0
+	cleared := 0
+	err := ownerreclaim.Transaction(ctx, func(tx *gorm.DB) error {
+		rows, err := ownerreclaim.ClaimByNodeTx(tx, nodeID)
+		if err != nil {
+			return err
+		}
+		seen := map[string]bool{}
+		events := make([]refcount.Event, 0)
+		for _, row := range rows {
+			cleared++
+			if strings.TrimSpace(row.RootfsName) != "" {
+				rootfsNames = append(rootfsNames, row.RootfsName)
+			}
+			var ids []string
+			if strings.TrimSpace(row.VolumeIDs) != "" {
+				_ = json.Unmarshal([]byte(row.VolumeIDs), &ids)
+			}
+			for _, id := range ids {
+				id = strings.TrimSpace(id)
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				events = append(events, refcount.Event{VolumeID: id, Referenced: 0})
+			}
+		}
+		released = len(events)
+		refcount.ApplyEvents(ctx, tx, events)
+		return nil
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	seen := map[string]bool{}
-	events := make([]ownershipAckVolumeEvent, 0, len(rows))
-	rootfsNames := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if strings.TrimSpace(row.RootfsName) != "" {
-			rootfsNames = append(rootfsNames, row.RootfsName)
-		}
-		var ids []string
-		if strings.TrimSpace(row.VolumeIDs) != "" {
-			_ = json.Unmarshal([]byte(row.VolumeIDs), &ids)
-		}
-		for _, id := range ids {
-			id = strings.TrimSpace(id)
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			events = append(events, ownershipAckVolumeEvent{VolumeID: id, Referenced: 0})
-		}
-	}
-	applyVolumeEvents(ctx, events)
 	if len(rootfsNames) > 0 {
 		// Shared-namespace objects need a reachable jfs node. The node being
 		// purged is gone by definition, so record what remains for an operator
@@ -456,8 +522,8 @@ func handleNodePurge(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"node_id":             nodeID,
-		"released_volumes":    len(events),
-		"cleared_reclaims":    len(rows),
+		"released_volumes":    released,
+		"cleared_reclaims":    cleared,
 		"shared_objects_left": len(rootfsNames),
 	})
 }
@@ -530,14 +596,20 @@ func handleNodeEvacuate(c *gin.Context) {
 			return
 		}
 	}
-	ctx := c.Request.Context()
-	if src, ok := localcache.GetNode(nodeID); ok && src != nil && !sandbox.NodeLost(src) && !body.DryRun {
-		// The operator must have marked the node down first. Refusing an
-		// evacuation of a live node is what prevents two writers on one disk.
-		c.JSON(http.StatusConflict, gin.H{
-			"error": "source node is not marked down/lost; mark it down before evacuating",
-		})
-		return
+	// A long evacuation must not be cancelled by a client/gateway disconnect;
+	// it is idempotent and the result is logged by the caller's audit trail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 30*time.Minute)
+	defer cancel()
+	src, ok := localcache.GetNode(nodeID)
+	if !body.DryRun {
+		if !ok || src == nil || !sandbox.NodeLost(src) {
+			// Refusing an evacuation whose source is not known-lost prevents two
+			// writers on one disk when the control plane's view is stale.
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "source node is not marked down/lost; mark it down before evacuating",
+			})
+			return
+		}
 	}
 	result, err := sandbox.EvacuateNode(ctx, sandbox.EvacuateOptions{
 		SourceNodeID:  nodeID,

@@ -125,15 +125,17 @@ The envelope matches lifecycle events:
   "version": "v2",
   "type": "node.health.down",
   "timestamp": "2026-11-27T04:00:00Z",
-  "node_id": "10.0.0.2",
-  "event_data": {"severity": "critical", "incident_id": "10.0.0.2-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
+  "node_id": "node-a",
+  "event_data": {"severity": "critical", "incident_id": "node-a-20261127040000", "affected": {"evacuable_snapshot": 1, "evacuable_template": 1}}
 }
 ```
 
-With no matching subscription the Master returns 200 `published:false`, and
-CubeOps marks the event delivered instead of retrying forever. With a matching
-subscription delivery is at-least-once; receivers deduplicate by `id` and
-aggregate by `incident_id`.
+The CubeOps -> Master ingress is a single best-effort POST with a short
+timeout; CubeOps does not retry it. `node.health.down` and
+`node.health.cubelet_down` repeat hourly while the condition persists; the other
+node events are single-shot. With a matching subscription, Master -> receiver
+delivery is at-least-once; receivers deduplicate by `id` and aggregate by
+`incident_id`.
 
 ## Receive and deduplicate
 

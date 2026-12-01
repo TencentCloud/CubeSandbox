@@ -73,18 +73,33 @@ var ErrInvalidLabel = errors.New("invalid label")
 var cubeletProtectedLabelKeys = map[string]struct{}{
 	model.LabelSchedulingDisabled: {},
 	model.LabelMachineType:        {},
+	model.LabelDisposition:        {},
 }
 
 // replaceProtectedLabelKeys survive every generic label write.
 var replaceProtectedLabelKeys = map[string]struct{}{
 	model.LabelSchedulingDisabled: {},
 	model.LabelMachineType:        {},
+	model.LabelDisposition:        {},
 }
 
 // IsReservedLabelKey reports whether key cannot be written through the generic
-// label API. Machine-type membership is changed by the machine type API.
+// label API. Machine-type membership is changed by the machine type API; the
+// disposition mirror is written by the node-down watcher and operator actions
+// through UpdateControlPlaneLabel.
 func IsReservedLabelKey(key string) bool {
-	return IsSystemLabelKey(key) || key == model.LabelMachineType
+	return IsSystemLabelKey(key) || key == model.LabelMachineType || key == model.LabelDisposition
+}
+
+// IsControlPlaneLabelKey reports whether key is managed by CubeOps itself
+// rather than by an operator through the generic label API.
+func IsControlPlaneLabelKey(key string) bool {
+	switch key {
+	case model.LabelSchedulingDisabled, model.LabelMachineType, model.LabelDisposition:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsCubeletProtectedLabelKey reports whether a Cubelet registration must leave

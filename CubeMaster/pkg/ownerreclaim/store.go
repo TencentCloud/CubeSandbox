@@ -52,8 +52,9 @@ func getDB() *gorm.DB {
 // IsReady reports whether Init has run.
 func IsReady() bool { return getDB() != nil }
 
-// Record inserts the reclaim intent. Inserting the same (node, sandbox) twice
-// is a no-op: the first epoch wins, because it describes the copy on disk.
+// Record upserts the reclaim intent for (node, sandbox). A newer generation
+// replaces an older intent; an older generation never rewrites a newer one,
+// so a later legitimate instance is not revoked by a stale row.
 func Record(ctx context.Context, rec *models.NodePendingReclaim) error {
 	client := getDB()
 	if client == nil {
@@ -73,12 +74,44 @@ func Record(ctx context.Context, rec *models.NodePendingReclaim) error {
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now()
 	}
-	return client.WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "node_id"}, {Name: "sandbox_id"}},
-			DoNothing: true,
-		}).
-		Create(rec).Error
+	// The first attempt and one retry cover the concurrent-insert race.
+	for attempt := 0; attempt < 2; attempt++ {
+		err := client.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var existing models.NodePendingReclaim
+			ferr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("node_id = ? AND sandbox_id = ?", rec.NodeID, rec.SandboxID).
+				First(&existing).Error
+			if errors.Is(ferr, gorm.ErrRecordNotFound) {
+				insert := *rec
+				insert.ID = 0
+				return tx.Create(&insert).Error
+			}
+			if ferr != nil {
+				return ferr
+			}
+			if rec.OwnerEpoch < existing.OwnerEpoch {
+				return nil
+			}
+			return tx.Model(&models.NodePendingReclaim{}).
+				Where("id = ?", existing.ID).
+				Updates(map[string]any{
+					"owner_epoch": rec.OwnerEpoch,
+					"reason":      rec.Reason,
+					"kind":        rec.Kind,
+					"volume_ids":  rec.VolumeIDs,
+					"rootfs_name": rec.RootfsName,
+					"backend":     rec.Backend,
+					"created_at":  rec.CreatedAt,
+				}).Error
+		})
+		if err == nil {
+			return nil
+		}
+		if !isDuplicateKey(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // Get returns the reclaim row for one sandbox on one node.
@@ -183,20 +216,95 @@ func Count(ctx context.Context, nodeID string) (int64, error) {
 	return n, err
 }
 
-// Ack clears one row after the node proved it reclaimed the instance. When
-// epoch > 0 only the row written for that generation is removed, so a newer
-// intent recorded after the node's ack was in flight is preserved.
+// Ack clears the intent after the node proved it reclaimed the instance.
+// Any row at or below the acked generation is obsolete: a newer ack clears an
+// older intent, while a newer row (a later move) is preserved.
 func Ack(ctx context.Context, nodeID, sandboxID string, epoch int64) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady
 	}
-	q := client.WithContext(ctx).
-		Where("node_id = ? AND sandbox_id = ?", strings.TrimSpace(nodeID), strings.TrimSpace(sandboxID))
-	if epoch > 0 {
-		q = q.Where("owner_epoch = ?", epoch)
+	return client.WithContext(ctx).
+		Where("node_id = ? AND sandbox_id = ? AND owner_epoch <= ?",
+			strings.TrimSpace(nodeID), strings.TrimSpace(sandboxID), epoch).
+		Delete(&models.NodePendingReclaim{}).Error
+}
+
+// Transaction runs fn on the shared database. Callers use it to delete a
+// claim and apply its volume events atomically.
+func Transaction(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
 	}
-	return q.Delete(&models.NodePendingReclaim{}).Error
+	return client.WithContext(ctx).Transaction(fn)
+}
+
+// ClaimAndDelete atomically removes the intent for (node, sandbox) at or below
+// epoch and returns it. Only the caller that actually deleted the row may
+// apply its volume events, so retries and ack/purge races are exactly-once.
+func ClaimAndDelete(ctx context.Context, nodeID, sandboxID string, epoch int64) (*models.NodePendingReclaim, error) {
+	var claimed *models.NodePendingReclaim
+	err := Transaction(ctx, func(tx *gorm.DB) error {
+		row, err := ClaimAndDeleteTx(tx, nodeID, sandboxID, epoch)
+		claimed = row
+		return err
+	})
+	return claimed, err
+}
+
+// ClaimAndDeleteTx is ClaimAndDelete inside a caller-owned transaction.
+func ClaimAndDeleteTx(tx *gorm.DB, nodeID, sandboxID string, epoch int64) (*models.NodePendingReclaim, error) {
+	if tx == nil {
+		return nil, ErrNotReady
+	}
+	var row models.NodePendingReclaim
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("node_id = ? AND sandbox_id = ? AND owner_epoch <= ?",
+			strings.TrimSpace(nodeID), strings.TrimSpace(sandboxID), epoch).
+		Order("owner_epoch DESC").
+		First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	res := tx.Where("id = ? AND owner_epoch = ?", row.ID, row.OwnerEpoch).
+		Delete(&models.NodePendingReclaim{})
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected != 1 {
+		return nil, nil
+	}
+	return &row, nil
+}
+
+// ClaimByNodeTx removes every intent for a node inside a caller-owned
+// transaction. Only the caller that deletes a row applies its volume events.
+func ClaimByNodeTx(tx *gorm.DB, nodeID string) ([]models.NodePendingReclaim, error) {
+	if tx == nil {
+		return nil, ErrNotReady
+	}
+	var rows []models.NodePendingReclaim
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("node_id = ?", strings.TrimSpace(nodeID)).
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	ids := make([]uint64, 0, len(rows))
+	for i := range rows {
+		ids = append(ids, rows[i].ID)
+	}
+	if err := tx.Where("id IN ?", ids).Delete(&models.NodePendingReclaim{}).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // DeleteNode drops every row for a node. Called only when the operator deletes
@@ -209,4 +317,18 @@ func DeleteNode(ctx context.Context, nodeID string) error {
 	return client.WithContext(ctx).
 		Where("node_id = ?", strings.TrimSpace(nodeID)).
 		Delete(&models.NodePendingReclaim{}).Error
+}
+
+func isDuplicateKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "1062") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate key")
 }

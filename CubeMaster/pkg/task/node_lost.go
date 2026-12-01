@@ -6,6 +6,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -48,6 +49,13 @@ func recordNodeLostDestroy(ctx context.Context, req *cubebox.DestroyCubeSandboxR
 		rec.Kind = "pause_package"
 		rec.RootfsName = strings.TrimSpace(pause.SnapshotID)
 		rec.Backend = strings.TrimSpace(pause.Backend)
+		if len(pause.PluginVolumeIDs) > 0 {
+			// The node cannot report the final detach itself; carry the volume
+			// references so ack/purge can release them.
+			if raw, merr := json.Marshal(pause.PluginVolumeIDs); merr == nil {
+				rec.VolumeIDs = string(raw)
+			}
+		}
 	} else {
 		spec, _ := sandboxspec.Get(ctx, sandboxID)
 		rec.Backend = specBackend(spec)

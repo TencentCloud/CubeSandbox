@@ -6,7 +6,11 @@ package disposition
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,11 +23,19 @@ import (
 // NodeView is the slice of the node service the watcher needs.
 type NodeView interface {
 	ListNodes(ctx context.Context) ([]*model.NodeSnapshot, error)
-	UpdateNodeLabels(ctx context.Context, nodeID string, labels map[string]string, operator string) error
-	DeleteNodeLabel(ctx context.Context, nodeID, key, operator string) error
+	// UpdateControlPlaneLabel writes or (with an empty value) removes a
+	// CubeOps-owned label, bypassing the generic label API reservation.
+	UpdateControlPlaneLabel(ctx context.Context, nodeID, key, value, operator string) error
 	SetNodeSchedulingDisabled(ctx context.Context, nodeID string, disabled bool, operator, detail string) (*model.NodeSnapshot, error)
 	// RecordOperation appends an operator action to the node operation log.
 	RecordOperation(ctx context.Context, nodeID, opType, operator, detail string) error
+}
+
+// watcherStore is the persistence surface the watcher needs. *Store implements
+// it; tests substitute an in-memory fake.
+type watcherStore interface {
+	dispositionStore
+	List(ctx context.Context) ([]Record, error)
 }
 
 // Prober checks the node-local ops-agent.
@@ -42,7 +54,7 @@ type Locker func(ctx context.Context, fn func(context.Context) error) error
 
 // Watcher evaluates every registered node once per tick.
 type Watcher struct {
-	store  *Store
+	store  watcherStore
 	nodes  NodeView
 	probe  Prober
 	master MasterReader
@@ -50,9 +62,16 @@ type Watcher struct {
 	lock   Locker
 
 	startedAt time.Time
+
+	// Mass-unreachable events are deduplicated per incident so a partition
+	// does not re-alert every tick. Guarded because tick may run without the
+	// advisory lock in tests.
+	massMu         sync.Mutex
+	massIncidentID string
+	massEmittedAt  time.Time
 }
 
-func NewWatcher(store *Store, nodes NodeView, probe Prober, master MasterReader, cfg config.NodeDownWatcherConfig, lock Locker) *Watcher {
+func NewWatcher(store watcherStore, nodes NodeView, probe Prober, master MasterReader, cfg config.NodeDownWatcherConfig, lock Locker) *Watcher {
 	return &Watcher{store: store, nodes: nodes, probe: probe, master: master, cfg: cfg, lock: lock, startedAt: time.Now()}
 }
 
@@ -110,7 +129,7 @@ func (w *Watcher) tick(ctx context.Context) error {
 		dec  Decision
 	}
 	plans := make([]plan, 0, len(nodes))
-	newDowns := 0
+	newDownIDs := make([]string, 0)
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -135,31 +154,116 @@ func (w *Watcher) tick(ctx context.Context) error {
 		if warmup && dec.State == StateDown {
 			continue
 		}
-		if dec.State == StateDown && (prev[n.NodeID] == nil || prev[n.NodeID].State != StateDown) {
-			newDowns++
+		if isNewDown(prev[n.NodeID], dec) {
+			newDownIDs = append(newDownIDs, n.NodeID)
 		}
 		plans = append(plans, plan{node: n, dec: dec})
 	}
 
 	// Mass-unreachable protection: a network partition must not evacuate the
-	// cluster. Emit one aggregate alert and skip the new Down decisions.
-	if len(nodes) >= massMinNodes && newDowns > 0 && float64(newDowns)/float64(len(nodes)) > massDownRatio {
-		logging.G(ctx).Warnf("disposition: mass unreachable detected: %d/%d nodes newly down; suppressing down transitions", newDowns, len(nodes))
-		postEventBestEffort(ctx, w.master, ClusterNodeID, "", EventMassUnreachable, "critical", map[string]any{
-			"new_down": newDowns,
-			"total":    len(nodes),
-			"ratio":    float64(newDowns) / float64(len(nodes)),
-		})
-		return nil
+	// cluster. Suppress only NEW down transitions; reconciling/recovered and
+	// repeat decisions for existing rows still apply, so a real incident does
+	// not stop the watcher from settling nodes it already recorded.
+	suppressed := map[string]struct{}{}
+	if len(nodes) >= massMinNodes && len(newDownIDs) > 0 &&
+		float64(len(newDownIDs))/float64(len(nodes)) > massDownRatio {
+		logging.G(ctx).Warnf("disposition: mass unreachable detected: %d/%d nodes newly down; suppressing new down transitions", len(newDownIDs), len(nodes))
+		for _, p := range plans {
+			if isNewDown(prev[p.node.NodeID], p.dec) {
+				suppressed[p.node.NodeID] = struct{}{}
+			}
+		}
+		w.emitMassOnce(ctx, newDownIDs, len(nodes), now)
 	}
+
+	// Repair the mirrored label even when Evaluate produced no decision, so a
+	// transient mirror failure cannot leave CubeMaster with a stale state.
+	w.reconcileMirror(ctx, nodes, prev)
 
 	for _, p := range plans {
 		if p.dec.State == "" {
 			continue
 		}
+		if _, skip := suppressed[p.node.NodeID]; skip {
+			continue
+		}
 		w.apply(ctx, p.node, prev[p.node.NodeID], p.dec, now)
 	}
 	return nil
+}
+
+// isNewDown reports a down transition that has not been persisted yet.
+func isNewDown(prev *Record, dec Decision) bool {
+	return dec.State == StateDown && (prev == nil || prev.State != StateDown)
+}
+
+// emitMassOnce posts at most one mass-unreachable event per incident per
+// repeat interval. The incident id is derived from the sorted set of newly
+// down node ids, so retries of the same partition reuse it while a different
+// node set starts a new incident.
+func (w *Watcher) emitMassOnce(ctx context.Context, nodeIDs []string, total int, now time.Time) {
+	incident := massIncidentID(nodeIDs)
+	w.massMu.Lock()
+	if w.massIncidentID == incident && now.Sub(w.massEmittedAt) < alertRepeatInterval {
+		w.massMu.Unlock()
+		return
+	}
+	w.massIncidentID = incident
+	w.massEmittedAt = now
+	w.massMu.Unlock()
+	postEventBestEffort(ctx, w.master, ClusterNodeID, incident, EventMassUnreachable, "critical", map[string]any{
+		"new_down":     len(nodeIDs),
+		"new_down_ids": nodeIDs,
+		"total":        total,
+		"ratio":        float64(len(nodeIDs)) / float64(total),
+	})
+}
+
+// reconcileMirror compares every persisted disposition state with the label
+// mirrored onto the node and repairs a divergence. It runs every tick, so a
+// label write that failed while Evaluate produced no decision is eventually
+// applied.
+func (w *Watcher) reconcileMirror(ctx context.Context, nodes []*model.NodeSnapshot, prev map[string]*Record) {
+	if w.nodes == nil || len(prev) == 0 {
+		return
+	}
+	byID := make(map[string]*model.NodeSnapshot, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			byID[n.NodeID] = n
+		}
+	}
+	for nodeID, rec := range prev {
+		if rec == nil || rec.State == "" {
+			continue
+		}
+		node := byID[nodeID]
+		if node == nil {
+			continue
+		}
+		current := node.Labels[LabelDisposition]
+		if current == rec.State {
+			continue
+		}
+		// Re-read before repairing: an operator Recover may have deleted the
+		// row after this tick listed it. A missing row means the label is
+		// stale and must be cleared, not re-mirrored.
+		fresh, err := w.store.Get(ctx, nodeID)
+		if err != nil {
+			logging.G(ctx).Warnf("disposition: reconcile read %s: %v", nodeID, err)
+			continue
+		}
+		desired := ""
+		if fresh != nil && fresh.State != "" {
+			desired = fresh.State
+		}
+		if desired == current {
+			continue
+		}
+		if err := w.nodes.UpdateControlPlaneLabel(ctx, nodeID, LabelDisposition, desired, "cubeops-watcher"); err != nil {
+			logging.G(ctx).Warnf("disposition: reconcile label %s=%q: %v", nodeID, desired, err)
+		}
+	}
 }
 
 func (w *Watcher) probeStaleNodes(ctx context.Context, nodes []*model.NodeSnapshot, now time.Time, agentEnabled bool) map[string]bool {
@@ -279,7 +383,12 @@ func (w *Watcher) apply(ctx context.Context, node *model.NodeSnapshot, prev *Rec
 		"console_url":           consoleURL(w.cfg.ConsoleBaseURL, node.NodeID),
 	}
 	if dec.State == StateDown || dec.State == StateCubeletDown {
-		if affected := w.affected(ctx, node.NodeID); affected != nil {
+		// A hung CubeMaster must not hold the cluster-wide advisory lock for
+		// the whole tick; the affected count is advisory alert data.
+		actx, cancel := context.WithTimeout(ctx, affectedTimeout)
+		affected := w.affected(actx, node.NodeID)
+		cancel()
+		if affected != nil {
 			data["affected"] = affected
 		}
 	}
@@ -304,7 +413,16 @@ func (w *Watcher) affected(ctx context.Context, nodeID string) map[string]int {
 }
 
 // LabelDisposition is the node label CubeOps mirrors for CubeMaster.
-const LabelDisposition = "cube.ops/disposition"
+const LabelDisposition = model.LabelDisposition
+
+// massIncidentID derives a deterministic incident id from the sorted set of
+// newly down node ids.
+func massIncidentID(nodeIDs []string) string {
+	sorted := append([]string(nil), nodeIDs...)
+	sort.Strings(sorted)
+	sum := sha256.Sum256([]byte(strings.Join(sorted, ",")))
+	return "mass-" + hex.EncodeToString(sum[:8])
+}
 
 func heartbeatAge(n *model.NodeSnapshot, now time.Time) time.Duration {
 	hb := n.HeartbeatReceivedAt
