@@ -11,7 +11,6 @@ import {
   isReplaceProtectedKey,
   isSystemLabelKey,
 } from '@/lib/nodeLabels';
-import { resetDispositionState } from './disposition';
 import { resetWarehouseState } from './warehouse';
 
 type ClusterOverviewDto = ClusterOverview;
@@ -555,7 +554,6 @@ export function resetMockState() {
   templates = buildTemplates();
   nodes = buildNodes();
   machineTypes = seedMachineTypes();
-  resetDispositionState();
   resetWarehouseState();
 }
 

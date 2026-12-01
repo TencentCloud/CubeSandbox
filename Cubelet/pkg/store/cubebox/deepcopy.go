@@ -160,7 +160,6 @@ func (m Metadata) DeepCopy() Metadata {
 		RestartState:            m.RestartState,
 		NextRestartAt:           m.NextRestartAt,
 		StatusSeq:               m.StatusSeq,
-		OwnerEpoch:              m.OwnerEpoch,
 		DestroyFailCount:        m.DestroyFailCount,
 		StableSince:             m.StableSince,
 		OriginalRequest:         append([]byte(nil), m.OriginalRequest...),

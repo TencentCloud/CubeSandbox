@@ -29,15 +29,7 @@ type SandboxStatus struct {
 	LastFailedRestartAt     *time.Time `json:"last_failed_restart_at" gorm:"column:last_failed_restart_at"`
 	NextRestartAt           *time.Time `json:"next_restart_at" gorm:"column:next_restart_at"`
 	StatusSeq               int64      `json:"status_seq" gorm:"column:status_seq"`
-	// OwnerEpoch is the ownership generation of the instance the node holds.
-	// A node report with a lower epoch than the row is a stale copy that lost
-	// the sandbox to another node and must reclaim it.
-	OwnerEpoch int64 `json:"owner_epoch" gorm:"column:owner_epoch"`
-	// RestoreSource records how a rebuilt sandbox came back: snapshot |
-	// template | "". EvacuatedFrom is the node it was moved away from.
-	RestoreSource string    `json:"restore_source" gorm:"column:restore_source"`
-	EvacuatedFrom string    `json:"evacuated_from" gorm:"column:evacuated_from"`
-	ReportedAt    time.Time `json:"reported_at" gorm:"column:reported_at"`
+	ReportedAt              time.Time  `json:"reported_at" gorm:"column:reported_at"`
 }
 
 func (SandboxStatus) TableName() string {

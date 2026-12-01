@@ -22,11 +22,9 @@ type Handler struct{ svc *Service }
 func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
 
 func (h *Handler) Register(r *gin.RouterGroup) {
-	r.GET("/nodes/:nodeID/recovery-check", h.RecoveryCheck)
 	r.POST("/nodes/:nodeID/down", h.MarkDown)
 	r.POST("/nodes/:nodeID/recovery", h.Recover)
 	r.POST("/nodes/:nodeID/sandboxes/destroy", h.DestroySandboxes)
-	r.GET("/nodes/:nodeID/evacuation-plan", h.Plan)
 	r.POST("/nodes/:nodeID/evacuations", h.Evacuate)
 }
 
@@ -40,15 +38,6 @@ func operator(c *gin.Context) string {
 	return "cubeops"
 }
 
-func (h *Handler) RecoveryCheck(c *gin.Context) {
-	check, err := h.svc.RecoveryCheck(c.Request.Context(), c.Param("nodeID"))
-	if err != nil {
-		mapError(c, err)
-		return
-	}
-	httputil.WriteJSON(c, http.StatusOK, check)
-}
-
 func (h *Handler) MarkDown(c *gin.Context) {
 	result, err := h.svc.MarkDown(c.Request.Context(), c.Param("nodeID"), operator(c))
 	if err != nil {
@@ -59,17 +48,16 @@ func (h *Handler) MarkDown(c *gin.Context) {
 }
 
 func (h *Handler) Recover(c *gin.Context) {
-	check, err := h.svc.Recover(c.Request.Context(), c.Param("nodeID"), operator(c))
+	result, err := h.svc.Recover(c.Request.Context(), c.Param("nodeID"), operator(c))
 	if err != nil {
 		mapError(c, err)
 		return
 	}
-	httputil.WriteJSON(c, http.StatusOK, check)
+	httputil.WriteJSON(c, http.StatusOK, result)
 }
 
 func (h *Handler) DestroySandboxes(c *gin.Context) {
 	var body struct {
-		Groups     []string `json:"groups"`
 		SandboxIDs []string `json:"sandbox_ids"`
 	}
 	if c.Request.ContentLength != 0 {
@@ -78,16 +66,7 @@ func (h *Handler) DestroySandboxes(c *gin.Context) {
 			return
 		}
 	}
-	raw, err := h.svc.DestroySandboxes(c.Request.Context(), c.Param("nodeID"), operator(c), body.Groups, body.SandboxIDs)
-	if err != nil {
-		mapError(c, err)
-		return
-	}
-	c.Data(http.StatusOK, "application/json", raw)
-}
-
-func (h *Handler) Plan(c *gin.Context) {
-	raw, err := h.svc.Plan(c.Request.Context(), c.Param("nodeID"))
+	raw, err := h.svc.DestroySandboxes(c.Request.Context(), c.Param("nodeID"), operator(c), body.SandboxIDs)
 	if err != nil {
 		mapError(c, err)
 		return
@@ -125,8 +104,7 @@ func mapError(c *gin.Context, err error) {
 	case errors.Is(err, ErrNodeNotFound):
 		httputil.WriteError(c, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrNodeHealthy), errors.Is(err, ErrHeartbeatNotFresh),
-		errors.Is(err, ErrOwnershipPending), errors.Is(err, ErrNotDown),
-		errors.Is(err, ErrConfirmRequired):
+		errors.Is(err, ErrNotDown), errors.Is(err, ErrConfirmRequired):
 		httputil.WriteError(c, http.StatusConflict, err.Error())
 	default:
 		httputil.WriteError(c, http.StatusBadGateway, err.Error())

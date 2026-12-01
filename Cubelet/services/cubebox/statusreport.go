@@ -131,7 +131,6 @@ func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool)
 		RestartCount:            cb.RestartCount,
 		LastExitReason:          cb.LastExitReason,
 		StatusSeq:               cb.StatusSeq,
-		OwnerEpoch:              cb.OwnerEpoch,
 		LastRestartAt:           unixNanoTime(cb.LastRestartAt),
 		LastSuccessfulRestartAt: unixNanoTime(cb.LastSuccessfulRestartAt),
 		LastFailedRestartAt:     unixNanoTime(cb.LastFailedRestartAt),

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package disposition owns the operator-facing node failure workflow: mark a
-// node down, plan/run an evacuation, destroy the sandboxes left behind, and
-// recover the node. The only persisted state is the mirrored
-// cube.ops/disposition node label; there is no watcher and no database table.
+// Package disposition implements the two-state node failure workflow: mark a
+// node down, evacuate or destroy its sandboxes, and recover it. State lives
+// only in the cube.ops/disposition label.
 package disposition
 
 import (
@@ -25,8 +24,12 @@ import (
 // calling the node for destructive operations.
 const LabelDisposition = model.LabelDisposition
 
-// StateDown is the only disposition this service writes.
-const StateDown = "down"
+const (
+	// StateDown is the only disposition this service writes.
+	StateDown = "down"
+	// StateHealthy is what a recovered node reports.
+	StateHealthy = "healthy"
+)
 
 // MasterActions is the CubeMaster surface the operator actions use.
 type MasterActions interface {
@@ -46,7 +49,6 @@ var (
 	ErrNodeNotFound      = errors.New("node is not registered")
 	ErrNodeHealthy       = errors.New("node heartbeat is fresh; stop its cubelet or wait for the heartbeat to expire before marking it down")
 	ErrHeartbeatNotFresh = errors.New("node heartbeat is not fresh")
-	ErrOwnershipPending  = errors.New("node has not completed ownership reconciliation")
 	ErrNotDown           = errors.New("node is not marked down")
 	ErrConfirmRequired   = errors.New("confirm_node_id must match the node id")
 )
@@ -61,57 +63,8 @@ func NewService(nodes NodeView, mc MasterActions) *Service {
 	return &Service{nodes: nodes, mc: mc}
 }
 
-// RecoveryCheck is the read-only preflight the panel renders. A node is ready
-// for recovery once its heartbeat is fresh and, when the Cubelet reports the
-// condition, its ownership reconciliation is complete.
-type RecoveryCheck struct {
-	NodeID              string   `json:"node_id"`
-	Disposition         string   `json:"disposition"`
-	HeartbeatFresh      bool     `json:"heartbeat_fresh"`
-	HeartbeatAgeSeconds int64    `json:"heartbeat_age_seconds"`
-	OwnershipKnown      bool     `json:"ownership_known"`
-	OwnershipReconciled bool     `json:"ownership_reconciled"`
-	Ready               bool     `json:"ready"`
-	Checks              []string `json:"checks"`
-}
-
-func (s *Service) RecoveryCheck(ctx context.Context, nodeID string) (*RecoveryCheck, error) {
-	snap, err := s.findNode(ctx, nodeID)
-	if err != nil {
-		return nil, err
-	}
-	out := &RecoveryCheck{
-		NodeID:      nodeID,
-		Disposition: strings.TrimSpace(snap.Labels[LabelDisposition]),
-	}
-	age := heartbeatAge(snap, time.Now())
-	out.HeartbeatAgeSeconds = int64(age.Seconds())
-	out.HeartbeatFresh = age <= nodesvc.MetadataTimeout()
-	if out.HeartbeatFresh {
-		out.Checks = append(out.Checks, "heartbeat_fresh")
-	} else {
-		out.Checks = append(out.Checks, "heartbeat_expired")
-	}
-	for _, c := range snap.Conditions {
-		if c.Type == "OwnershipReconciled" {
-			out.OwnershipKnown = true
-			out.OwnershipReconciled = c.Status == "True"
-		}
-	}
-	if !out.OwnershipKnown {
-		// An old Cubelet does not report the condition. Do not block; warn.
-		out.Checks = append(out.Checks, "ownership_condition_missing")
-	} else if out.OwnershipReconciled {
-		out.Checks = append(out.Checks, "ownership_reconciled")
-	} else {
-		out.Checks = append(out.Checks, "ownership_pending")
-	}
-	out.Ready = out.HeartbeatFresh && (!out.OwnershipKnown || out.OwnershipReconciled)
-	return out, nil
-}
-
-// MarkDownResult is what the CLI and Web UI render after marking a node down.
-type MarkDownResult struct {
+// NodeState is what the CLI and Web UI render after mark-down or recovery.
+type NodeState struct {
 	NodeID string `json:"node_id"`
 	State  string `json:"state"`
 }
@@ -119,7 +72,7 @@ type MarkDownResult struct {
 // MarkDown labels the node down so CubeMaster handles its sandboxes through
 // the control plane. Scheduling is disabled at the same time; marking a node
 // that is already down is idempotent.
-func (s *Service) MarkDown(ctx context.Context, nodeID, operator string) (*MarkDownResult, error) {
+func (s *Service) MarkDown(ctx context.Context, nodeID, operator string) (*NodeState, error) {
 	snap, err := s.findNode(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -141,42 +94,36 @@ func (s *Service) MarkDown(ctx context.Context, nodeID, operator string) (*MarkD
 		return nil, err
 	}
 	s.audit(ctx, nodeID, model.OpMarkDown, operator, "state=down")
-	return &MarkDownResult{NodeID: nodeID, State: StateDown}, nil
+	return &NodeState{NodeID: nodeID, State: StateDown}, nil
 }
 
-// Recover clears the down label of a returned node once its heartbeat is fresh
-// and ownership reconciliation is complete. It deletes nothing and does not
-// re-enable scheduling.
-func (s *Service) Recover(ctx context.Context, nodeID, operator string) (*RecoveryCheck, error) {
-	check, err := s.RecoveryCheck(ctx, nodeID)
+// Recover clears the down label of a healthy returned node. It deletes
+// nothing and leaves scheduling untouched.
+func (s *Service) Recover(ctx context.Context, nodeID, operator string) (*NodeState, error) {
+	snap, err := s.findNode(ctx, nodeID)
 	if err != nil {
 		return nil, err
 	}
-	if check.Disposition != StateDown {
-		return check, ErrNotDown
+	if !strings.EqualFold(strings.TrimSpace(snap.Labels[LabelDisposition]), StateDown) {
+		return nil, ErrNotDown
 	}
-	if !check.HeartbeatFresh {
-		return check, ErrHeartbeatNotFresh
-	}
-	if check.OwnershipKnown && !check.OwnershipReconciled {
-		return check, ErrOwnershipPending
+	if heartbeatAge(snap, time.Now()) > nodesvc.MetadataTimeout() {
+		return nil, ErrHeartbeatNotFresh
 	}
 	if err := s.nodes.UpdateControlPlaneLabel(ctx, nodeID, LabelDisposition, "", operator); err != nil {
-		return check, err
+		return nil, err
 	}
 	s.audit(ctx, nodeID, model.OpRecover, operator, "state=healthy")
-	check.Disposition = ""
-	return check, nil
+	return &NodeState{NodeID: nodeID, State: StateHealthy}, nil
 }
 
 // DestroySandboxes forwards a batch node-lost destroy to CubeMaster.
-func (s *Service) DestroySandboxes(ctx context.Context, nodeID, operator string, groups, ids []string) (json.RawMessage, error) {
+func (s *Service) DestroySandboxes(ctx context.Context, nodeID, operator string, ids []string) (json.RawMessage, error) {
 	if s.mc == nil {
 		return nil, errors.New("cubemaster client is not configured")
 	}
 	raw, err := s.mc.DestroyNodeSandboxes(ctx, nodeID, map[string]any{
 		"sandbox_ids": ids,
-		"groups":      groups,
 	})
 	if err != nil {
 		return nil, err
@@ -187,20 +134,13 @@ func (s *Service) DestroySandboxes(ctx context.Context, nodeID, operator string,
 	}
 	_ = json.Unmarshal(raw, &result)
 	s.audit(ctx, nodeID, model.OpDestroySandboxes, operator,
-		fmt.Sprintf("groups=%s sandbox_ids=%s succeeded=%d failed=%d",
-			strings.Join(groups, ","), strings.Join(ids, ","), result.Succeeded, result.Failed))
+		fmt.Sprintf("sandbox_ids=%s succeeded=%d failed=%d",
+			strings.Join(ids, ","), result.Succeeded, result.Failed))
 	return raw, nil
 }
 
-// Plan returns the evacuation preview.
-func (s *Service) Plan(ctx context.Context, nodeID string) (json.RawMessage, error) {
-	if s.mc == nil {
-		return nil, errors.New("cubemaster client is not configured")
-	}
-	return s.mc.EvacuateNode(ctx, nodeID, map[string]any{"dry_run": true})
-}
-
-// EvacuateOptions is the operator's confirmed evacuation request.
+// EvacuateOptions previews an evacuation (DryRun) or executes it; execution
+// requires ConfirmNodeID == nodeID.
 type EvacuateOptions struct {
 	ConfirmNodeID string
 	SandboxIDs    []string

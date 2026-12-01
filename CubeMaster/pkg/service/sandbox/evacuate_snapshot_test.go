@@ -160,7 +160,7 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 // sources (template, original full snapshot, original fs-only snapshot) cold
 // boot rootfs-only when a sandbox has no newer snapshots of its own.
 func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
-	spec := sandboxspec.SpecRow{SandboxID: "sb-1", Backend: "jfs"}
+	spec := sandboxspec.SpecRow{SandboxID: "sb", Backend: "jfs"}
 
 	t.Run("from template sets rootfs_only", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{
@@ -172,11 +172,11 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 				constants.CubeAnnotationJFSTemplateVariantID:     "tpl-base-hf1-src",
 			},
 		}
-		cls := ClassifyForDisposition(spec, orig, nil, false, nil, nil)
-		require.Equal(t, "evacuable_template", cls.Group)
-		require.False(t, cls.LaunchedFromSnapshot)
+		item := evacuateOne(context.Background(), spec, "node-a", true, onePrefetch(orig, nil, nil, nil))
+		require.Equal(t, EvacuatePlanned, item.State)
+		require.Equal(t, restoreSourceTemplate, item.RestoreSource)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, nil)
+		req, err := buildEvacuationRequest(orig, "sb", 1, nil)
 		require.NoError(t, err)
 		require.Equal(t, "tpl-base", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -195,13 +195,14 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 				constants.CubeAnnotationAppSnapshotTemplateID: originFull.SnapshotID,
 			},
 		}
-		cls := ClassifyForDisposition(spec, orig, nil, false, nil, &originFull)
-		require.Equal(t, "evacuable_snapshot", cls.Group)
-		require.True(t, cls.LaunchedFromSnapshot)
-		require.Len(t, cls.Snapshots, 1)
-		require.Equal(t, "snap-origin-full", cls.SnapshotID)
+		prefetch := onePrefetch(orig, nil, nil, nil)
+		prefetch.originSnaps["sb"] = &originFull
+		item := evacuateOne(context.Background(), spec, "node-a", true, prefetch)
+		require.Equal(t, EvacuatePlanned, item.State)
+		require.Equal(t, restoreSourceSnapshot, item.RestoreSource)
+		require.Equal(t, "snap-origin-full", item.SnapshotID)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb", 1, &originFull)
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-full", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
@@ -218,12 +219,14 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 				constants.CubeAnnotationAppSnapshotTemplateID: originFsOnly.SnapshotID,
 			},
 		}
-		cls := ClassifyForDisposition(spec, orig, nil, false, nil, &originFsOnly)
-		require.Equal(t, "evacuable_snapshot", cls.Group)
-		require.True(t, cls.LaunchedFromSnapshot)
-		require.Equal(t, "snap-origin-fsonly", cls.SnapshotID)
+		prefetch := onePrefetch(orig, nil, nil, nil)
+		prefetch.originSnaps["sb"] = &originFsOnly
+		item := evacuateOne(context.Background(), spec, "node-a", true, prefetch)
+		require.Equal(t, EvacuatePlanned, item.State)
+		require.Equal(t, restoreSourceSnapshot, item.RestoreSource)
+		require.Equal(t, "snap-origin-fsonly", item.SnapshotID)
 
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, &cls.Snapshots[0])
+		req, err := buildEvacuationRequest(orig, "sb", 1, &originFsOnly)
 		require.NoError(t, err)
 		require.Equal(t, "snap-origin-fsonly", req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 		require.Equal(t, "fs-only", req.SnapshotMode)
@@ -233,7 +236,7 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 
 	t.Run("plain image sandbox does not set rootfs_only", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
-		req, err := buildEvacuationRequest(orig, "sb-1", 1, nil)
+		req, err := buildEvacuationRequest(orig, "sb", 1, nil)
 		require.NoError(t, err)
 		require.NotContains(t, req.Annotations, constants.CubeAnnotationRestoreRootfsOnly)
 	})

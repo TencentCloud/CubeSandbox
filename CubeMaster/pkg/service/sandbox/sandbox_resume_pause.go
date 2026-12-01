@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
@@ -511,16 +512,6 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	}
 
 	crossNode := placement != nil && placement.CrossNode
-	oldEpoch := sandboxstatus.OwnerEpoch(ctx, req.SandboxID)
-	newEpoch := oldEpoch
-	if crossNode {
-		// A cross-node resume is a move: the target must carry a generation
-		// newer than anything the source could still report.
-		newEpoch = oldEpoch + 1
-		if newEpoch < 1 {
-			newEpoch = 1
-		}
-	}
 
 	// Thin Create: identity + snapshot binding. Containers/volumes come from
 	// Cubelet sandbox_spec.json. Recreate-needed network fields are also
@@ -536,11 +527,6 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			constants.CubeAnnotationRuntimeSnapshotAttachedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			constants.CubeAnnotationPauseSnapshotID:           snapID,
 		},
-	}
-	if crossNode {
-		// The target's local CubeBox must carry the new generation, or its
-		// reports and startup ownership check would use the stale source one.
-		cubeletReq.Annotations[constants.CubeAnnotationOwnerEpoch] = fmt.Sprintf("%d", newEpoch)
 	}
 	if b := strings.TrimSpace(rec.Backend); b != "" {
 		cubeletReq.Backend = b
@@ -637,30 +623,27 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	// A cross-node Resume moves the same sandbox ID onto a new host, so the
-	// durable placement must advance too or the target's startup gate would
-	// later revoke the live copy. Same-node resume keeps the epoch.
+	// Cross-node resume moves the sandbox; update both durable placement rows.
 	resumeNodeID := targetNodeID
 	if placement != nil && strings.TrimSpace(placement.NodeID) != "" {
 		resumeNodeID = strings.TrimSpace(placement.NodeID)
 	}
+	var proxyErr error
 	if crossNode {
-		sourceNodeID := strings.TrimSpace(rec.NodeID)
-		if sourceNodeID == "" {
-			sourceNodeID = strings.TrimSpace(rec.NodeIP)
-		}
 		restartPolicy := ""
 		if createReq != nil {
 			restartPolicy = createReq.RestartPolicy
 		}
-		if err := sandboxstatus.SetPlacement(ctx, req.SandboxID, resumeNodeID, newEpoch, "", sourceNodeID, restartPolicy); err != nil {
-			log.G(ctx).Warnf("resume %s: set status placement: %v", req.SandboxID, err)
+		if err := sandboxspec.UpdatePlacement(ctx, req.SandboxID, resumeNodeID, targetIP); err != nil {
+			log.G(ctx).Warnf("resume %s: update spec placement: %v", req.SandboxID, err)
+		}
+		if err := sandboxstatus.UpdateHost(ctx, req.SandboxID, resumeNodeID, restartPolicy); err != nil {
+			log.G(ctx).Warnf("resume %s: update status host: %v", req.SandboxID, err)
 		}
 	}
-	var proxyErr error
-	if purgeErr := relocateSandboxPlacement(ctx, req.SandboxID, resumeNodeID, targetIP, "resume"); purgeErr != nil {
-		log.G(ctx).Warnf("resume %s: relocate placement: %v", req.SandboxID, purgeErr)
-		proxyErr = purgeErr
+	if err := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP); err != nil {
+		log.G(ctx).Warnf("resume %s: invalidate proxy cache: %v", req.SandboxID, err)
+		proxyErr = err
 	}
 
 	// After Create the sandbox has a private rootfs, while reflink memory

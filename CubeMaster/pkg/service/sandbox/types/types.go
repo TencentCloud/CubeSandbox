@@ -58,14 +58,10 @@ type CreateCubeSandboxReq struct {
 
 	// Optional idle TTL in seconds; nil = client omitted the field.
 	// See docs/guide/lifecycle.md — Timeout semantics (canonical).
-	Timeout     *int   `json:"timeout,omitempty"`
-	SnapshotDir string `json:"snapshot_dir,omitempty"`
-	InsId       string `json:"ins_id,omitempty"`
-	InsIp       string `json:"ins_ip,omitempty"`
-	// PinnedHostID pins an internal create to one node. It is used by the
-	// evacuator (which has already chosen a target) and is never deserialized
-	// from a client request, so a caller cannot use it to bypass scheduling.
-	PinnedHostID      string             `json:"-"`
+	Timeout           *int               `json:"timeout,omitempty"`
+	SnapshotDir       string             `json:"snapshot_dir,omitempty"`
+	InsId             string             `json:"ins_id,omitempty"`
+	InsIp             string             `json:"ins_ip,omitempty"`
 	Volumes           []*Volume          `json:"volumes,omitempty"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
 

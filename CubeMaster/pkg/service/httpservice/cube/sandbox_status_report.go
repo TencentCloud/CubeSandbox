@@ -45,9 +45,6 @@ type sandboxStatusItem struct {
 	LastFailedRestartAt     *time.Time `json:"last_failed_restart_at"`
 	NextRestartAt           *time.Time `json:"next_restart_at"`
 	StatusSeq               int64      `json:"status_seq"`
-	// OwnerEpoch is the generation this node holds. Zero is the pre-epoch
-	// value; Master treats it as older than any assigned generation.
-	OwnerEpoch int64 `json:"owner_epoch"`
 }
 
 func handleSandboxStatusBatch(c *gin.Context) {
@@ -69,7 +66,7 @@ func handleSandboxStatusBatch(c *gin.Context) {
 	for i := range body.Items {
 		item := body.Items[i]
 		item.SandboxID = strings.TrimSpace(item.SandboxID)
-		if item.SandboxID == "" || item.StatusSeq < 0 || item.OwnerEpoch < 0 {
+		if item.SandboxID == "" || item.StatusSeq < 0 {
 			rejected++
 			continue
 		}
@@ -90,17 +87,16 @@ func handleSandboxStatusBatch(c *gin.Context) {
 			LastFailedRestartAt:     item.LastFailedRestartAt,
 			NextRestartAt:           item.NextRestartAt,
 			StatusSeq:               item.StatusSeq,
-			OwnerEpoch:              item.OwnerEpoch,
 			ReportedAt:              time.Now(),
 		}
-		res, err := sandboxstatus.Upsert(ctx, rec)
+		applied, prevState, err := sandboxstatus.Upsert(ctx, rec)
 		if err != nil {
 			failed++
 			log.G(ctx).Warnf("sandbox status upsert %s: %v", item.SandboxID, err)
 			continue
 		}
 		accepted++
-		if res.Applied && item.RestartState != res.PrevState {
+		if applied && item.RestartState != prevState {
 			if st, ok := lifecycleStateForRestart(item.RestartState); ok {
 				lifecycle.PublishStateDefault(ctx, item.SandboxID, st, "cubelet")
 			}
@@ -113,11 +109,7 @@ func handleSandboxStatusBatch(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"accepted": accepted, "rejected": rejected, "failed": failed})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"accepted": accepted,
-		"rejected": rejected,
-		"failed":   failed,
-	})
+	c.JSON(http.StatusOK, gin.H{"accepted": accepted, "rejected": rejected, "failed": failed})
 }
 
 func lifecycleStateForRestart(state string) (string, bool) {

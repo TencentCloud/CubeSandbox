@@ -60,7 +60,7 @@ func TestCanonicalizeStripsCrossNodeMarkers(t *testing.T) {
 	req := &sandboxtypes.CreateCubeSandboxReq{
 		InstanceType: "cubebox",
 		Annotations: map[string]string{
-			constants.CubeAnnotationOwnerEpoch:            "7",
+			constants.CubeAnnotationRootfsGeneration:      "7",
 			constants.CubeAnnotationRestoreRootfsOnly:     "true",
 			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-keep",
 		},
@@ -68,7 +68,7 @@ func TestCanonicalizeStripsCrossNodeMarkers(t *testing.T) {
 	out, err := CanonicalizeRequest(req)
 	require.NoError(t, err)
 	for _, k := range []string{
-		constants.CubeAnnotationOwnerEpoch,
+		constants.CubeAnnotationRootfsGeneration,
 		constants.CubeAnnotationRestoreRootfsOnly,
 	} {
 		_, present := out.Annotations[k]

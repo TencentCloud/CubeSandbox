@@ -42,20 +42,6 @@ var (
 	mutex   sync.Mutex
 )
 
-// TryGetRedis returns the shared Redis client when Redis is configured, or nil
-// when running without Redis (for example in unit tests). Unlike GetRedis, it
-// never panics on a missing config.
-func TryGetRedis() *RedisWrap {
-	if r, ok := safeMap.Load(redisPoolKey); ok {
-		return r.(*RedisWrap)
-	}
-	cfg := config.GetConfig()
-	if cfg == nil || cfg.RedisConf == nil {
-		return nil
-	}
-	return GetRedis()
-}
-
 func GetRedis() *RedisWrap {
 	r, ok := safeMap.Load(redisPoolKey)
 	if ok {

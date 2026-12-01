@@ -59,7 +59,9 @@ export function isReadOnlyLabelKey(key: string): boolean {
 
 /** Keys a bulk replace keeps at their stored value. */
 export function isReplaceProtectedKey(key: string): boolean {
-  return isIsolationKey(key) || isMachineTypeKey(key) || key === DISPOSITION_KEY || isSystemLabelKey(key);
+  return (
+    isIsolationKey(key) || isMachineTypeKey(key) || key === DISPOSITION_KEY || isSystemLabelKey(key)
+  );
 }
 
 /** Labels an operator manages: shown as editable in the UI. */

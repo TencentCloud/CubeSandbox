@@ -471,7 +471,7 @@ func stripTransientSnapshotAnnotations(annotations map[string]string) {
 	// Cross-node rebuild markers are per-invocation. The durable restart
 	// bookkeeping lives in t_cube_sandbox_status, so keeping them here would
 	// make the next evacuation replay a stale generation.
-	delete(annotations, constants.CubeAnnotationOwnerEpoch)
+	delete(annotations, constants.CubeAnnotationRootfsGeneration)
 	delete(annotations, constants.CubeAnnotationRestoreRootfsOnly)
 }
 
@@ -585,35 +585,6 @@ func BatchGetPlacement(ctx context.Context, sandboxIDs []string) (map[string]Pla
 			HostIP: recs[i].HostIP,
 			Found:  true,
 		}
-	}
-	return out, nil
-}
-
-// BatchGet decodes the stored canonical create request for each sandbox in
-// sandboxIDs in a single query. Entries whose JSON cannot be decoded are
-// omitted rather than failing the whole batch.
-func BatchGet(ctx context.Context, sandboxIDs []string) (map[string]*sandboxtypes.CreateCubeSandboxReq, error) {
-	client := getDB()
-	if client == nil {
-		return nil, ErrSandboxSpecStoreNotReady
-	}
-	out := make(map[string]*sandboxtypes.CreateCubeSandboxReq, len(sandboxIDs))
-	if len(sandboxIDs) == 0 {
-		return out, nil
-	}
-	var recs []models.SandboxSpec
-	if err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
-		Select("sandbox_id", "request_json").
-		Where("sandbox_id IN ?", sandboxIDs).
-		Find(&recs).Error; err != nil {
-		return nil, err
-	}
-	for i := range recs {
-		req := &sandboxtypes.CreateCubeSandboxReq{}
-		if err := json.Unmarshal([]byte(recs[i].RequestJSON), req); err != nil {
-			continue
-		}
-		out[recs[i].SandboxID] = req
 	}
 	return out, nil
 }

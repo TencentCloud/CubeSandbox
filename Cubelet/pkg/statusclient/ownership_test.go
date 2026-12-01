@@ -33,11 +33,10 @@ func TestCheckOwnershipBatch(t *testing.T) {
 		}})
 	})
 
-	rsp, err := c.CheckOwnership(context.Background(), "node-a", []OwnershipItem{{SandboxID: "sb-a"}, {SandboxID: "sb-b", OwnerEpoch: 2}})
+	rsp, err := c.CheckOwnership(context.Background(), "node-a", []string{"sb-a", "sb-b"})
 	require.NoError(t, err)
 	require.Equal(t, "node-a", got.NodeID)
-	require.Len(t, got.Items, 2)
-	require.Equal(t, int64(2), got.Items[1].OwnerEpoch)
+	require.Equal(t, []string{"sb-a", "sb-b"}, got.SandboxIDs)
 	require.Len(t, rsp.Items, 2)
 	require.Equal(t, VerdictRevoked, rsp.Items[1].Verdict)
 }
@@ -46,7 +45,7 @@ func TestCheckOwnershipUnsupportedOn404(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
-	_, err := c.CheckOwnership(context.Background(), "node-a", []OwnershipItem{{SandboxID: "sb"}})
+	_, err := c.CheckOwnership(context.Background(), "node-a", []string{"sb"})
 	require.True(t, errors.Is(err, ErrOwnershipUnsupported))
 }
 

@@ -106,9 +106,6 @@
       "down": "失联",
       "unhealthy": "失联"
     },
-    "recoveryReady": "可恢复",
-    "yes": "是",
-    "no": "否",
     "recover": "恢复节点",
     "recoverHint": "恢复只清除失联标签，不会删除任何沙箱。节点重新投用前请另行恢复调度。",
     "confirm": "确认",
@@ -125,7 +122,8 @@
     "destroyed": "已提交沙箱销毁。",
     "evacuated": "迁移已执行。",
     "planEmpty": "没有受影响的沙箱。",
-    "planGroup": "分组",
+    "planSandbox": "沙箱",
+    "planSource": "恢复源",
     "planResult": "结果",
     "planReason": "原因",
     "planTarget": "目标节点"

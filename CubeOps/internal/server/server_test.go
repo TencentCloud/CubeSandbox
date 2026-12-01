@@ -304,10 +304,8 @@ func TestStartDisposition_WiresOperatorAPI(t *testing.T) {
 		routes[route.Method+" "+route.Path] = true
 	}
 	for _, want := range []string{
-		"GET /internal/v1/nodes/:nodeID/recovery-check",
 		"POST /internal/v1/nodes/:nodeID/recovery",
 		"POST /internal/v1/nodes/:nodeID/down",
-		"GET /internal/v1/nodes/:nodeID/evacuation-plan",
 		"POST /internal/v1/nodes/:nodeID/evacuations",
 		"POST /internal/v1/nodes/:nodeID/sandboxes/destroy",
 		"POST /api/v1/nodes/:nodeID/recovery",

@@ -645,21 +645,26 @@ export const clusterApi = {
   clearNodeMachineType: (id: string) =>
     ops<void>(`/nodes/${encodeURIComponent(id)}/machine-type`, { method: 'DELETE' }),
   // Node disposition / down-node recovery (CubeOps).
-  nodeRecoveryCheck: (id: string) => ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery-check`),
   recoverNode: (id: string) =>
     ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery`, { method: 'POST' }),
   markNodeDown: (id: string) =>
     ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/down`, { method: 'POST' }),
-  destroyNodeSandboxes: (id: string, groups: string[], sandboxIDs: string[]) =>
+  destroyNodeSandboxes: (id: string, sandboxIDs: string[]) =>
     ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/sandboxes/destroy`, {
       method: 'POST',
-      body: JSON.stringify({ groups, sandbox_ids: sandboxIDs }),
+      body: JSON.stringify({ sandbox_ids: sandboxIDs }),
     }),
-  evacuationPlan: (id: string) => ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/evacuation-plan`),
-  evacuateNode: (id: string, confirmNodeID: string, sandboxIDs: string[]) =>
+  evacuateNode: (
+    id: string,
+    opts: { confirmNodeID?: string; sandboxIDs?: string[]; dryRun?: boolean } = {},
+  ) =>
     ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/evacuations`, {
       method: 'POST',
-      body: JSON.stringify({ confirm_node_id: confirmNodeID, sandbox_ids: sandboxIDs }),
+      body: JSON.stringify({
+        confirm_node_id: opts.confirmNodeID ?? '',
+        sandbox_ids: opts.sandboxIDs ?? [],
+        dry_run: Boolean(opts.dryRun),
+      }),
     }),
   nodeQuota: (id: string) => ops<QuotaViewDto>(`/nodes/${id}/config/quota`),
   setNodeQuota: (id: string, spec: QuotaSpecDto) =>

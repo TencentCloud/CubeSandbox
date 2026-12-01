@@ -888,14 +888,6 @@ func (c *createSandboxContext) newContext(ctx context.Context, req *types.Create
 	c.selctx.Ctx = c.ctx
 
 	switch {
-	case strings.TrimSpace(req.PinnedHostID) != "":
-		tmpResult, exist := localcache.GetNode(strings.TrimSpace(req.PinnedHostID))
-		if !exist || tmpResult == nil {
-			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-				"pinned host %s is not registered", req.PinnedHostID)
-		}
-		c.selectHost = tmpResult
-		c.directHost = true
 	case req.InsId != "":
 		if !isDebug(req.Annotations) {
 			return ret.Errorf(errorcode.ErrorCode_MasterParamsError, "invalid debug req:%s", req.InsId)

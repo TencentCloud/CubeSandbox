@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Tencent. All rights reserved.
 
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { clusterApi } from '@/api/client';
 import { Badge } from '@/components/ui/badge';
@@ -12,19 +12,13 @@ import { showToast } from '@/components/ui/ToastProvider';
 
 type PlanItem = {
   sandbox_id?: string;
-  group?: string;
+  restore_source?: string;
   state?: string;
   reason?: string;
-  target_node_id?: string;
-  target_node_ip?: string;
-  restore_source?: string;
 };
 
 type EvacuationPlan = {
   items?: PlanItem[];
-  succeeded?: number;
-  failed?: number;
-  skipped?: number;
 };
 
 /**
@@ -49,15 +43,7 @@ export function DispositionSection({
 
   const isDown = label === 'down';
 
-  const check = useQuery({
-    queryKey: ['node-recovery-check', nodeID],
-    queryFn: () => clusterApi.nodeRecoveryCheck(nodeID),
-    retry: false,
-    enabled: isDown,
-  });
-
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ['node-recovery-check', nodeID] });
     void qc.invalidateQueries({ queryKey: ['node', nodeID] });
     void qc.invalidateQueries({ queryKey: ['node-operations', nodeID] });
     void qc.invalidateQueries({ queryKey: ['sandboxes'] });
@@ -81,7 +67,7 @@ export function DispositionSection({
     onError: (e: Error) => showToast(e.message, 'warn'),
   });
   const destroy = useMutation({
-    mutationFn: () => clusterApi.destroyNodeSandboxes(nodeID, [], []),
+    mutationFn: () => clusterApi.destroyNodeSandboxes(nodeID, []),
     onSuccess: () => {
       showToast(t('disposition.destroyed'), 'success');
       refresh();
@@ -89,7 +75,7 @@ export function DispositionSection({
     onError: (e: Error) => showToast(e.message, 'warn'),
   });
   const evacuate = useMutation({
-    mutationFn: (confirmNodeID: string) => clusterApi.evacuateNode(nodeID, confirmNodeID, []),
+    mutationFn: (confirmNodeID: string) => clusterApi.evacuateNode(nodeID, { confirmNodeID }),
     onSuccess: () => {
       showToast(t('disposition.evacuated'), 'success');
       setConfirm('');
@@ -131,31 +117,17 @@ export function DispositionSection({
     );
   }
 
-  const ready = Boolean(check.data?.ready);
-
   return (
     <Section
       title={t('disposition.title')}
       action={<Badge tone="err">{t('disposition.state.down')}</Badge>}
     >
       <div className="rounded-xl border border-border/60 bg-card/40 px-4 py-3 space-y-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          <span>
-            {t('disposition.recoveryReady')}:{' '}
-            <span className={ready ? 'text-green-500' : 'text-amber-500'}>
-              {ready ? t('disposition.yes') : t('disposition.no')}
-            </span>
-          </span>
-          {Array.isArray(check.data?.checks) && (
-            <span className="font-mono">{(check.data?.checks as string[]).join(', ')}</span>
-          )}
-        </div>
-
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             onClick={() => setConfirm(confirm === 'recover' ? '' : 'recover')}
-            disabled={recover.isPending || !ready}
+            disabled={recover.isPending || !healthy}
           >
             {t('disposition.recover')}
           </Button>
@@ -179,7 +151,7 @@ export function DispositionSection({
             variant="outline"
             onClick={() =>
               clusterApi
-                .evacuationPlan(nodeID)
+                .evacuateNode(nodeID, { dryRun: true })
                 .then((p) => setPlan(p as EvacuationPlan))
                 .catch((e: Error) => showToast(e.message, 'warn'))
             }
@@ -257,20 +229,18 @@ export function DispositionSection({
               <table className="w-full text-left text-[11px]">
                 <thead className="bg-muted/40 text-muted-foreground">
                   <tr>
-                    <th className="px-2 py-1 font-medium">{t('disposition.planGroup')}</th>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planSandbox')}</th>
+                    <th className="px-2 py-1 font-medium">{t('disposition.planSource')}</th>
                     <th className="px-2 py-1 font-medium">{t('disposition.planResult')}</th>
-                    <th className="px-2 py-1 font-medium">{t('disposition.planTarget')}</th>
                     <th className="px-2 py-1 font-medium">{t('disposition.planReason')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(plan.items ?? []).map((item, idx) => (
                     <tr key={item.sandbox_id ?? idx} className="border-t border-border/40">
-                      <td className="px-2 py-1 font-mono">{item.group ?? '—'}</td>
+                      <td className="px-2 py-1 font-mono">{item.sandbox_id ?? '—'}</td>
+                      <td className="px-2 py-1">{item.restore_source ?? '—'}</td>
                       <td className="px-2 py-1">{item.state ?? '—'}</td>
-                      <td className="px-2 py-1 font-mono">
-                        {item.target_node_id ?? item.target_node_ip ?? '—'}
-                      </td>
                       <td className="px-2 py-1 text-muted-foreground">{item.reason ?? '—'}</td>
                     </tr>
                   ))}

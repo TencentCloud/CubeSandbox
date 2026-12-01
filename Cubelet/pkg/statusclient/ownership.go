@@ -24,25 +24,18 @@ const (
 	VerdictRevoked = "revoked"
 )
 
-// OwnershipItem is one sandbox this node holds, with the generation it holds.
-type OwnershipItem struct {
-	SandboxID  string `json:"sandbox_id"`
-	OwnerEpoch int64  `json:"owner_epoch"`
-}
-
 // OwnershipBatchRequest asks CubeMaster whether this node still owns each
 // sandbox it found on disk at startup.
 type OwnershipBatchRequest struct {
-	NodeID string          `json:"node_id"`
-	Items  []OwnershipItem `json:"items"`
+	NodeID     string   `json:"node_id"`
+	SandboxIDs []string `json:"sandbox_ids"`
 }
 
 // OwnershipVerdict is CubeMaster's answer for one sandbox.
 type OwnershipVerdict struct {
-	SandboxID  string `json:"sandbox_id"`
-	Verdict    string `json:"verdict"`
-	Reason     string `json:"reason,omitempty"`
-	OwnerEpoch int64  `json:"owner_epoch"`
+	SandboxID string `json:"sandbox_id"`
+	Verdict   string `json:"verdict"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // OwnershipBatchResponse carries one verdict per requested sandbox.
@@ -54,17 +47,16 @@ type OwnershipBatchResponse struct {
 // gate. The node then behaves exactly as before the feature existed.
 var ErrOwnershipUnsupported = errors.New("sandbox ownership reconciliation is not supported")
 
-// CheckOwnership asks CubeMaster for a verdict on every sandbox in items.
-// A 404 / 501 means the Master has not been upgraded; the caller treats that
-// as "all owned" so upgrade order never strands a node.
-func (c *Client) CheckOwnership(ctx context.Context, nodeID string, items []OwnershipItem) (*OwnershipBatchResponse, error) {
+// CheckOwnership asks CubeMaster for a verdict on every sandbox ID. A 404/501
+// means the Master predates the gate and the caller treats all as owned.
+func (c *Client) CheckOwnership(ctx context.Context, nodeID string, sandboxIDs []string) (*OwnershipBatchResponse, error) {
 	if c == nil {
 		return nil, errors.New("nil status client")
 	}
-	if len(items) == 0 {
+	if len(sandboxIDs) == 0 {
 		return &OwnershipBatchResponse{}, nil
 	}
-	body, err := json.Marshal(OwnershipBatchRequest{NodeID: nodeID, Items: items})
+	body, err := json.Marshal(OwnershipBatchRequest{NodeID: nodeID, SandboxIDs: sandboxIDs})
 	if err != nil {
 		return nil, err
 	}

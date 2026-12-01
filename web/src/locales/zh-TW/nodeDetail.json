@@ -106,9 +106,6 @@
       "down": "失聯",
       "unhealthy": "失聯"
     },
-    "recoveryReady": "可恢復",
-    "yes": "是",
-    "no": "否",
     "recover": "恢復節點",
     "recoverHint": "恢復只清除失聯標籤，不會刪除任何沙箱。節點重新投用前請另行恢復排程。",
     "confirm": "確認",
@@ -125,7 +122,8 @@
     "destroyed": "已提交沙箱銷毀。",
     "evacuated": "遷移已執行。",
     "planEmpty": "沒有受影響的沙箱。",
-    "planGroup": "分組",
+    "planSandbox": "沙箱",
+    "planSource": "恢復來源",
     "planResult": "結果",
     "planReason": "原因",
     "planTarget": "目標節點"

@@ -30,14 +30,7 @@ import {
   setNodeDispositionLabel,
   setNodeMachineType,
 } from '../fixtures';
-import {
-  destroySandboxes,
-  evacuate,
-  getEvacuationPlan,
-  getRecoveryCheck,
-  markDown,
-  recover,
-} from '../fixtures/disposition';
+import { destroyResult, evacuationResult, nodeState } from '../fixtures/disposition';
 import {
   createImportJobs,
   createPreinstallJobs,
@@ -174,58 +167,37 @@ export const handlers = [
       : opsError(result.status, result.error);
   }),
 
-  // Node failure workflow (CubeOps): recovery preflight, mark down, recover,
-  // and the CubeMaster-backed destroy/evacuation actions.
-  http.get('/opsapi/v1/nodes/:nodeID/recovery-check', async ({ params }) => {
+  // Node failure workflow: four operator actions with static results.
+  http.post('/opsapi/v1/nodes/:nodeID/down', async ({ params }) => {
     await mockDelay();
-    const result = getRecoveryCheck(String(params.nodeID));
-    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+    const nodeID = String(params.nodeID);
+    setNodeDispositionLabel(nodeID, 'down');
+    return HttpResponse.json(nodeState(nodeID, 'down'));
   }),
 
   http.post('/opsapi/v1/nodes/:nodeID/recovery', async ({ params }) => {
     await mockDelay();
-    const result = recover(String(params.nodeID));
-    if (!result.ok) return opsError(result.status, result.error);
-    setNodeDispositionLabel(String(params.nodeID), null);
-    return HttpResponse.json(result.value);
-  }),
-
-  http.post('/opsapi/v1/nodes/:nodeID/down', async ({ params }) => {
-    await mockDelay();
-    const result = markDown(String(params.nodeID));
-    if (!result.ok) return opsError(result.status, result.error);
-    setNodeDispositionLabel(String(params.nodeID), result.value.state);
-    return HttpResponse.json(result.value);
+    const nodeID = String(params.nodeID);
+    setNodeDispositionLabel(nodeID, null);
+    return HttpResponse.json(nodeState(nodeID, 'healthy'));
   }),
 
   http.post('/opsapi/v1/nodes/:nodeID/sandboxes/destroy', async ({ params, request }) => {
     await mockDelay();
-    let body: { groups?: string[]; sandbox_ids?: string[] } = {};
     const text = await request.text();
     if (text.trim()) {
       try {
-        body = JSON.parse(text) as typeof body;
+        JSON.parse(text);
       } catch {
         return opsError(400, 'invalid body');
       }
     }
-    const result = destroySandboxes(
-      String(params.nodeID),
-      body.groups ?? [],
-      body.sandbox_ids ?? [],
-    );
-    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
-  }),
-
-  http.get('/opsapi/v1/nodes/:nodeID/evacuation-plan', async ({ params }) => {
-    await mockDelay();
-    const result = getEvacuationPlan(String(params.nodeID));
-    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+    return HttpResponse.json(destroyResult(String(params.nodeID)));
   }),
 
   http.post('/opsapi/v1/nodes/:nodeID/evacuations', async ({ params, request }) => {
     await mockDelay();
-    let body: { confirm_node_id?: string; sandbox_ids?: string[] } = {};
+    let body: { confirm_node_id?: string; dry_run?: boolean } = {};
     const text = await request.text();
     if (text.trim()) {
       try {
@@ -234,12 +206,12 @@ export const handlers = [
         return opsError(400, 'invalid body');
       }
     }
-    const result = evacuate(
-      String(params.nodeID),
-      (body.confirm_node_id ?? '').trim(),
-      body.sandbox_ids ?? [],
-    );
-    return result.ok ? HttpResponse.json(result.value) : opsError(result.status, result.error);
+    const nodeID = String(params.nodeID);
+    const dryRun = Boolean(body.dry_run);
+    if (!dryRun && (body.confirm_node_id ?? '').trim() !== nodeID) {
+      return opsError(409, 'confirm_node_id must match the node id');
+    }
+    return HttpResponse.json(evacuationResult(nodeID, dryRun));
   }),
 
   http.get('/cubeapi/v1/templates', async () => {

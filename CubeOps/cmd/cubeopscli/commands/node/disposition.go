@@ -21,13 +21,6 @@ func init() {
 
 var dispositionCommands = []cli.Command{
 	{
-		Name:      "status",
-		Usage:     "show node disposition and recovery readiness",
-		ArgsUsage: "<node-id>",
-		Flags:     []cli.Flag{cli.BoolFlag{Name: "json", Usage: "print raw json"}},
-		Action:    dispositionStatusAction,
-	},
-	{
 		Name:      "recover",
 		Usage:     "finish recovering a node that came back (clears the down label)",
 		ArgsUsage: "<node-id>",
@@ -46,7 +39,6 @@ var dispositionCommands = []cli.Command{
 		Usage:     "destroy sandboxes on a down node without contacting it",
 		ArgsUsage: "<node-id>",
 		Flags: []cli.Flag{
-			cli.StringSliceFlag{Name: "group", Usage: "only this affected group (repeatable)"},
 			cli.StringSliceFlag{Name: "sandbox", Usage: "only this sandbox id (repeatable)"},
 			cli.BoolFlag{Name: "json", Usage: "print raw json"},
 		},
@@ -98,18 +90,6 @@ func printRaw(c *cli.Context, v interface{}) error {
 	return nil
 }
 
-func dispositionStatusAction(c *cli.Context) error {
-	host, nodeID, err := dispositionPrepare(c)
-	if err != nil {
-		return err
-	}
-	var check map[string]any
-	if err := dispositionCall(c, http.MethodGet, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/recovery-check", nil, &check); err != nil {
-		return err
-	}
-	return printRaw(c, check)
-}
-
 func dispositionRecoverAction(c *cli.Context) error {
 	host, nodeID, err := dispositionPrepare(c)
 	if err != nil {
@@ -143,7 +123,7 @@ func dispositionDestroyAction(c *cli.Context) error {
 	}
 	var out map[string]any
 	if err := dispositionCall(c, http.MethodPost, host, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy",
-		map[string]any{"groups": c.StringSlice("group"), "sandbox_ids": c.StringSlice("sandbox")}, &out); err != nil {
+		map[string]any{"sandbox_ids": c.StringSlice("sandbox")}, &out); err != nil {
 		return err
 	}
 	return printRaw(c, out)

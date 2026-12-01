@@ -78,9 +78,9 @@ const (
 	// CubeAnnotationDesiredSandboxID asks Cubelet createid to reuse this
 	// sandbox ID (Resume-from-pause same-ID recreate).
 	CubeAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
-	// CubeAnnotationOwnerEpoch is the ownership generation Master assigns to a
-	// sandbox.
-	CubeAnnotationOwnerEpoch = "cube.master.owner.epoch"
+	// CubeAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	CubeAnnotationRootfsGeneration = "cube.master.rootfs.gen"
 	// CubeAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
 	// to cold-boot from the rootfs artifact alone.
 	CubeAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"

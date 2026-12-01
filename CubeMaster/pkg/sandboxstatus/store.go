@@ -24,10 +24,6 @@ import (
 var (
 	ErrNotFound = errors.New("sandbox status not found")
 	ErrNotReady = errors.New("sandbox status store is not initialized")
-	// ErrTombstone means the sandbox was deleted; a move must not revive it.
-	ErrTombstone = errors.New("sandbox status row is a tombstone")
-	// ErrStaleMove means another owner already advanced the row.
-	ErrStaleMove = errors.New("sandbox status owner epoch is newer")
 )
 
 var (
@@ -58,25 +54,16 @@ func DisplayPolicy(raw string) string {
 	return sandboxrestart.Display(raw)
 }
 
-// UpsertResult is the outcome of one node status report.
-type UpsertResult struct {
-	// Applied is true only when a row was created or updated.
-	Applied bool
-	// PrevState is the restart state stored before this report.
-	PrevState string
-}
-
-// Upsert writes rec when this node still owns the sandbox and the report is
-// newer than the stored row. Ownership outranks status_seq: a stale owner can
-// never overwrite the new owner's row. A late report for a tombstone or for a
-// lower generation is silently ignored.
-func Upsert(ctx context.Context, rec *models.SandboxStatus) (UpsertResult, error) {
+// Upsert applies a newer status report. Reports from another host, a
+// tombstone, or an older seq are ignored. It returns true when a row was
+// created or updated.
+func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error) {
 	client := getDB()
 	if client == nil {
-		return UpsertResult{}, ErrNotReady
+		return false, "", ErrNotReady
 	}
 	if rec == nil || strings.TrimSpace(rec.SandboxID) == "" {
-		return UpsertResult{}, errors.New("sandboxstatus.Upsert: sandbox_id is required")
+		return false, "", errors.New("sandboxstatus.Upsert: sandbox_id is required")
 	}
 	rec.SandboxID = strings.TrimSpace(rec.SandboxID)
 	if rec.ReportedAt.IsZero() {
@@ -91,87 +78,66 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (UpsertResult, error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = client.WithContext(ctx).Create(rec).Error
 		if err == nil {
-			return UpsertResult{Applied: true}, nil
+			return true, "", nil
 		}
 		if !isDuplicateKey(err) {
-			return UpsertResult{}, err
+			return false, "", err
 		}
 		err = client.WithContext(ctx).Unscoped().
 			Where("sandbox_id = ?", rec.SandboxID).
 			First(&existing).Error
 	}
 	if err != nil {
-		return UpsertResult{}, err
+		return false, "", err
 	}
 	if existing.DeletedAt.Valid {
-		return UpsertResult{PrevState: existing.RestartState}, nil
+		return false, existing.RestartState, nil
 	}
-	if rec.OwnerEpoch < existing.OwnerEpoch {
-		return UpsertResult{PrevState: existing.RestartState}, nil
-	}
-	// Two live owners of the same non-zero generation: the stored host is the
-	// owner. seq cannot promote a different host into ownership.
-	if rec.OwnerEpoch == existing.OwnerEpoch && existing.OwnerEpoch > 0 &&
-		strings.TrimSpace(existing.HostID) != "" && strings.TrimSpace(rec.HostID) != "" &&
+	// A stale owner cannot take the row back.
+	if strings.TrimSpace(existing.HostID) != "" && strings.TrimSpace(rec.HostID) != "" &&
 		strings.TrimSpace(existing.HostID) != strings.TrimSpace(rec.HostID) {
-		return UpsertResult{PrevState: existing.RestartState}, nil
+		return false, existing.RestartState, nil
 	}
-	if rec.OwnerEpoch == existing.OwnerEpoch && existing.StatusSeq >= rec.StatusSeq {
-		return UpsertResult{PrevState: existing.RestartState}, nil
+	if existing.StatusSeq >= rec.StatusSeq {
+		return false, existing.RestartState, nil
 	}
-	// Preserve monotonic restart_count across cross-node moves where the new
-	// node starts from local restart_count=0 after SetPlacement incremented it.
+	// Keep restart_count monotonic across a move.
 	if rec.RestartCount < existing.RestartCount {
 		rec.RestartCount = existing.RestartCount
 	}
-	// The WHERE keeps a destroy that lands between the read and the write
-	// from being overwritten. RowsAffected 0 means the row was deleted or
-	// a newer report won under the same ownership generation.
+	// Pin a same-host report and do not overwrite a concurrent destroy.
 	q := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("id = ? AND deleted_at IS NULL AND owner_epoch <= ?", existing.ID, rec.OwnerEpoch)
-	if rec.OwnerEpoch == existing.OwnerEpoch {
-		q = client.WithContext(ctx).Model(&models.SandboxStatus{}).
-			Where("id = ? AND deleted_at IS NULL AND owner_epoch = ? AND status_seq < ? AND host_id = ?",
-				existing.ID, rec.OwnerEpoch, rec.StatusSeq, existing.HostID)
+		Where("id = ? AND deleted_at IS NULL AND status_seq < ?", existing.ID, rec.StatusSeq)
+	if strings.TrimSpace(existing.HostID) != "" {
+		q = q.Where("host_id = ?", existing.HostID)
 	}
 	tx := q.Updates(statusUpdates(rec))
 	if tx.Error != nil {
-		return UpsertResult{PrevState: existing.RestartState}, tx.Error
+		return false, existing.RestartState, tx.Error
 	}
-	return UpsertResult{Applied: tx.RowsAffected > 0, PrevState: existing.RestartState}, nil
+	return tx.RowsAffected > 0, existing.RestartState, nil
 }
 
-// SetPlacement advances the status row to a new owner before the target's
-// first report. It is a compare-and-set on owner_epoch: an older writer can
-// never regress a newer move. status_seq is reset to -1 so the target's first
-// report (seq 0) is accepted. A soft-deleted row is a tombstone and returns
-// ErrTombstone instead of silently creating a live row. restartPolicy is
-// stored as given, never defaulted to "Never".
-func SetPlacement(ctx context.Context, sandboxID, hostID string, ownerEpoch int64, restoreSource, evacuatedFrom, restartPolicy string) error {
+// UpdateHost moves the status row to a new owner and resets status_seq so the
+// target's first report is accepted. A tombstone is never revived.
+func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady
 	}
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostID = strings.TrimSpace(hostID)
-	if sandboxID == "" {
-		return errors.New("sandboxstatus.SetPlacement: sandbox_id is required")
-	}
-	if ownerEpoch < 0 {
-		return errors.New("sandboxstatus.SetPlacement: owner_epoch must be non-negative")
-	}
-	updates := map[string]any{
-		"host_id":        hostID,
-		"owner_epoch":    ownerEpoch,
-		"status_seq":     int64(-1),
-		"restart_count":  gorm.Expr("restart_count + 1"),
-		"restore_source": restoreSource,
-		"evacuated_from": evacuatedFrom,
-		"reported_at":    time.Now(),
+	if sandboxID == "" || hostID == "" {
+		return errors.New("sandboxstatus.UpdateHost: sandbox_id and host_id are required")
 	}
 	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("sandbox_id = ? AND deleted_at IS NULL AND owner_epoch < ?", sandboxID, ownerEpoch).
-		Updates(updates)
+		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
+		Updates(map[string]any{
+			"host_id":       hostID,
+			"status_seq":    int64(-1),
+			"restart_count": gorm.Expr("restart_count + 1"),
+			"reported_at":   time.Now(),
+		})
 	if tx.Error != nil {
 		return tx.Error
 	}
@@ -188,51 +154,26 @@ func SetPlacement(ctx context.Context, sandboxID, hostID string, ownerEpoch int6
 		if strings.TrimSpace(restartPolicy) != "" {
 			policy = DisplayPolicy(restartPolicy)
 		}
-		// No row: an old sandbox that never reported. Create the minimum the
-		// ownership batch needs so the target is immediately the owner.
 		rec := &models.SandboxStatus{
 			SandboxID:     sandboxID,
 			HostID:        hostID,
-			OwnerEpoch:    ownerEpoch,
 			StatusSeq:     -1,
 			RestartCount:  1,
-			RestoreSource: restoreSource,
-			EvacuatedFrom: evacuatedFrom,
 			RestartPolicy: policy,
 			ReportedAt:    time.Now(),
 		}
-		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil {
-			if !isDuplicateKey(cerr) {
-				return cerr
-			}
-			if rerr := client.WithContext(ctx).Unscoped().
-				Where("sandbox_id = ?", sandboxID).
-				First(&existing).Error; rerr != nil {
-				return rerr
-			}
-		} else {
-			return nil
+		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil && !isDuplicateKey(cerr) {
+			return cerr
 		}
-	} else if err != nil {
-		return err
-	}
-
-	if existing.DeletedAt.Valid {
-		return ErrTombstone
-	}
-	if existing.OwnerEpoch == ownerEpoch && strings.TrimSpace(existing.HostID) == hostID {
 		return nil
 	}
-	return ErrStaleMove
-}
-
-// OwnerEpoch returns the ownership generation stored for a sandbox, or 0.
-func OwnerEpoch(ctx context.Context, sandboxID string) int64 {
-	rec, err := Get(ctx, sandboxID)
-	if err != nil || rec == nil {
-		return 0
+	if err != nil {
+		return err
 	}
-	return rec.OwnerEpoch
+	if existing.DeletedAt.Valid {
+		return errors.New("sandbox status is deleted; refusing to revive it")
+	}
+	return nil
 }
 
 func exitCodeColumn(code *int32) any {
@@ -257,7 +198,6 @@ func statusUpdates(rec *models.SandboxStatus) map[string]any {
 		"last_failed_restart_at":     rec.LastFailedRestartAt,
 		"next_restart_at":            rec.NextRestartAt,
 		"status_seq":                 rec.StatusSeq,
-		"owner_epoch":                rec.OwnerEpoch,
 		"reported_at":                rec.ReportedAt,
 	}
 }

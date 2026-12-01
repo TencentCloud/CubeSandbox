@@ -114,67 +114,6 @@ func newService(nodes ...*model.NodeSnapshot) (*Service, *fakeNodeView, *fakeMas
 	return NewService(view, mc), view, mc
 }
 
-func TestRecoveryCheckReadiness(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("fresh heartbeat without ownership condition is ready", func(t *testing.T) {
-		svc, _, _ := newService(freshNode("node-a"))
-		check, err := svc.RecoveryCheck(ctx, "node-a")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !check.Ready || !check.HeartbeatFresh || check.Disposition != "" {
-			t.Fatalf("check = %+v", check)
-		}
-		found := false
-		for _, c := range check.Checks {
-			if c == "ownership_condition_missing" {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("checks = %v", check.Checks)
-		}
-	})
-
-	t.Run("expired heartbeat is never ready", func(t *testing.T) {
-		n := freshNode("node-a")
-		n.HeartbeatReceivedAt = time.Now().Add(-2 * nodesvc.MetadataTimeout())
-		n.HeartbeatTime = n.HeartbeatReceivedAt
-		svc, _, _ := newService(n)
-		check, err := svc.RecoveryCheck(ctx, "node-a")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if check.Ready || check.HeartbeatFresh {
-			t.Fatalf("check = %+v", check)
-		}
-	})
-
-	t.Run("ownership pending blocks readiness", func(t *testing.T) {
-		n := downNode("node-a")
-		n.Conditions = []model.NodeCondition{{Type: "OwnershipReconciled", Status: "False"}}
-		svc, _, _ := newService(n)
-		check, err := svc.RecoveryCheck(ctx, "node-a")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if check.Ready || !check.OwnershipKnown || check.OwnershipReconciled {
-			t.Fatalf("check = %+v", check)
-		}
-		if check.Disposition != StateDown {
-			t.Fatalf("disposition = %q", check.Disposition)
-		}
-	})
-
-	t.Run("unknown node", func(t *testing.T) {
-		svc, _, _ := newService()
-		if _, err := svc.RecoveryCheck(ctx, "node-x"); !errors.Is(err, ErrNodeNotFound) {
-			t.Fatalf("err = %v", err)
-		}
-	})
-}
-
 func TestMarkDownWritesLabelAndDisablesScheduling(t *testing.T) {
 	ctx := context.Background()
 	svc, view, _ := newService(staleNode("node-a"))
@@ -221,13 +160,20 @@ func TestMarkDownRejectsHealthyNodeUnlessAlreadyDown(t *testing.T) {
 
 	// A node that is already down stays idempotent even if its heartbeat came
 	// back: the operator is re-asserting the existing state.
-	n := downNode("node-b")
-	svc, view, _ = newService(n)
+	svc, view, _ = newService(downNode("node-b"))
 	if _, err := svc.MarkDown(ctx, "node-b", "alice"); err != nil {
 		t.Fatalf("already-down err = %v", err)
 	}
 	if len(view.scheduling) != 0 {
 		t.Fatalf("already cordoned node must not be cordoned again: %v", view.scheduling)
+	}
+}
+
+func TestMarkDownLabelErrorIsReturned(t *testing.T) {
+	svc, view, _ := newService(staleNode("node-a"))
+	view.labelErr = errors.New("store down")
+	if _, err := svc.MarkDown(context.Background(), "node-a", "alice"); err == nil {
+		t.Fatal("expected error")
 	}
 }
 
@@ -251,25 +197,14 @@ func TestRecoverPreconditions(t *testing.T) {
 		}
 	})
 
-	t.Run("down node with ownership pending", func(t *testing.T) {
-		n := downNode("node-a")
-		n.Conditions = []model.NodeCondition{{Type: "OwnershipReconciled", Status: "False"}}
-		svc, _, _ := newService(n)
-		if _, err := svc.Recover(ctx, "node-a", "alice"); !errors.Is(err, ErrOwnershipPending) {
-			t.Fatalf("err = %v", err)
-		}
-	})
-
 	t.Run("ready down node clears the label", func(t *testing.T) {
-		n := downNode("node-a")
-		n.Conditions = []model.NodeCondition{{Type: "OwnershipReconciled", Status: "True"}}
-		svc, view, _ := newService(n)
-		check, err := svc.Recover(ctx, "node-a", "alice")
+		svc, view, _ := newService(downNode("node-a"))
+		result, err := svc.Recover(ctx, "node-a", "alice")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if check.Disposition != "" {
-			t.Fatalf("disposition = %q", check.Disposition)
+		if result.State != StateHealthy {
+			t.Fatalf("result = %+v", result)
 		}
 		if _, ok := view.labels["node-a"][LabelDisposition]; ok {
 			t.Fatalf("label still present: %+v", view.labels)
@@ -282,14 +217,6 @@ func TestRecoverPreconditions(t *testing.T) {
 			t.Fatalf("scheduling = %v", view.scheduling)
 		}
 	})
-}
-
-func TestMarkDownLabelErrorIsReturned(t *testing.T) {
-	svc, view, _ := newService(staleNode("node-a"))
-	view.labelErr = errors.New("store down")
-	if _, err := svc.MarkDown(context.Background(), "node-a", "alice"); err == nil {
-		t.Fatal("expected error")
-	}
 }
 
 func TestEvacuateRequiresConfirmation(t *testing.T) {
@@ -323,12 +250,15 @@ func TestEvacuateRequiresConfirmation(t *testing.T) {
 
 func TestDestroySandboxesForwardsAndAudits(t *testing.T) {
 	svc, view, mc := newService(downNode("node-a"))
-	raw, err := svc.DestroySandboxes(context.Background(), "node-a", "alice", []string{"no_restart"}, []string{"sb-1"})
+	raw, err := svc.DestroySandboxes(context.Background(), "node-a", "alice", []string{"sb-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(mc.destroyCalls) != 1 {
 		t.Fatalf("destroy calls = %+v", mc.destroyCalls)
+	}
+	if _, hasGroups := mc.destroyCalls[0]["groups"]; hasGroups {
+		t.Fatalf("destroy must not send groups: %+v", mc.destroyCalls[0])
 	}
 	var parsed struct {
 		Succeeded int `json:"succeeded"`

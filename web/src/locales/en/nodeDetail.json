@@ -106,9 +106,6 @@
       "down": "Down",
       "unhealthy": "Unreachable"
     },
-    "recoveryReady": "Recovery ready",
-    "yes": "yes",
-    "no": "no",
     "recover": "Recover node",
     "recoverHint": "Recovery only clears the down label. It deletes nothing; re-enable scheduling separately once the node is back in service.",
     "confirm": "Confirm",
@@ -125,7 +122,8 @@
     "destroyed": "Sandbox destruction submitted.",
     "evacuated": "Evacuation started.",
     "planEmpty": "No sandboxes are affected.",
-    "planGroup": "Group",
+    "planSandbox": "Sandbox",
+    "planSource": "Source",
     "planResult": "Result",
     "planReason": "Reason",
     "planTarget": "Target"

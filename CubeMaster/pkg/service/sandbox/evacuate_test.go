@@ -5,6 +5,7 @@
 package sandbox
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,13 +13,14 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
-func TestNodeLostReadsDispositionLabel(t *testing.T) {
+func TestNodeIsMarkedDown(t *testing.T) {
 	cases := []struct {
 		label string
 		want  bool
@@ -33,11 +35,11 @@ func TestNodeLostReadsDispositionLabel(t *testing.T) {
 	for _, tc := range cases {
 		n := &node.Node{NodeLabels: map[string]string{}}
 		if tc.label != "" {
-			n.NodeLabels[DispositionLabel] = tc.label
+			n.NodeLabels[constants.NodeDispositionLabel] = tc.label
 		}
-		require.Equalf(t, tc.want, NodeLost(n), "label=%q", tc.label)
+		require.Equalf(t, tc.want, n.IsMarkedDown(), "label=%q", tc.label)
 	}
-	require.False(t, NodeLost(nil))
+	require.False(t, (*node.Node)(nil).IsMarkedDown())
 }
 
 func TestEvacuationEligibility(t *testing.T) {
@@ -51,9 +53,31 @@ func TestEvacuationEligibility(t *testing.T) {
 	require.False(t, crossNodeBackend(""))
 }
 
-// TestBuildEvacuationRequestStripsBindings locks the replay contract: the
-// source node is gone, so its snapshot/pause catalogs must not leak into the
-// new create. A template fallback switches to rootfs-only cold boot.
+func TestHasSchedulablePeer(t *testing.T) {
+	orig := healthyNodeList
+	t.Cleanup(func() { healthyNodeList = orig })
+
+	healthyNodeList = func() node.NodeList {
+		var l node.NodeList
+		l.Append(&node.Node{InsID: "source", IP: "10.0.0.1", Healthy: true})
+		return l
+	}
+	require.False(t, hasSchedulablePeer("source"))
+
+	healthyNodeList = func() node.NodeList {
+		var l node.NodeList
+		l.Append(&node.Node{InsID: "source", IP: "10.0.0.1", Healthy: true})
+		l.Append(&node.Node{InsID: "down", IP: "10.0.0.2", Healthy: true,
+			NodeLabels: map[string]string{constants.NodeDispositionLabel: constants.NodeDispositionDown}})
+		l.Append(&node.Node{InsID: "target", IP: "10.0.0.3", Healthy: true,
+			NodeLabels: map[string]string{}})
+		return l
+	}
+	require.True(t, hasSchedulablePeer("source"))
+}
+
+// TestBuildEvacuationRequestStripsBindings: a replay must not leak the
+// source's bindings or placement.
 func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 	original := &types.CreateCubeSandboxReq{
 		Request:           &types.Request{RequestID: "orig"},
@@ -72,15 +96,14 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 			constants.CubeAnnotationSnapshotCrossNode:         "true",
 			constants.CubeAnnotationPauseSnapshotID:           "pause-1",
 			constants.CubeAnnotationDesiredSandboxID:          "old",
-			constants.CubeAnnotationOwnerEpoch:                "3",
+			constants.CubeAnnotationRootfsGeneration:          "3",
 			constants.CubeAnnotationJFSTemplateVariantID:      "tpl-keep-hf1-old",
 		},
 		Labels: map[string]string{"app": "keep"},
 	}
 
-	req, err := buildEvacuationRequest(original, "sb", 5, nil)
+	req, err := buildEvacuationRequest(original, "sb", 9, nil)
 	require.NoError(t, err)
-	require.Equal(t, "5", req.Annotations[constants.CubeAnnotationOwnerEpoch])
 	require.NotNil(t, req.Request)
 	require.NotEqual(t, "orig", req.Request.RequestID)
 	require.Empty(t, req.SnapshotDir)
@@ -106,100 +129,79 @@ func TestBuildEvacuationRequestStripsBindings(t *testing.T) {
 		require.Falsef(t, present, "annotation %q must not be replayed", k)
 	}
 	require.Equal(t, "sb", req.Annotations[constants.CubeAnnotationDesiredSandboxID])
-	require.Equal(t, "5", req.Annotations[constants.CubeAnnotationOwnerEpoch])
+	require.Equal(t, "9", req.Annotations[constants.CubeAnnotationRootfsGeneration])
 
 	// The caller's request must not be mutated.
 	require.Equal(t, "old", original.Annotations[constants.CubeAnnotationDesiredSandboxID])
-	require.Equal(t, "3", original.Annotations[constants.CubeAnnotationOwnerEpoch])
+	require.Equal(t, "3", original.Annotations[constants.CubeAnnotationRootfsGeneration])
 }
 
-// TestEvacuationTargetsUsesFullHealthyList is the regression guard for the
-// "0 means at most zero nodes" trap: automatic target selection must see every
-// healthy node, exclude the source, and exclude nodes already marked down.
-func TestEvacuationTargetsUsesFullHealthyList(t *testing.T) {
-	orig := healthyNodeList
-	t.Cleanup(func() { healthyNodeList = orig })
-
-	healthyNodeList = func() node.NodeList {
-		var l node.NodeList
-		l.Append(&node.Node{InsID: "source", IP: "10.0.0.1", Healthy: true})
-		l.Append(&node.Node{InsID: "target", IP: "10.0.0.2", Healthy: true,
-			NodeLabels: map[string]string{}})
-		l.Append(&node.Node{InsID: "down", IP: "10.0.0.3", Healthy: true,
-			NodeLabels: map[string]string{DispositionLabel: DispositionDown}})
-		return l
+func onePrefetch(req *types.CreateCubeSandboxReq, st *models.SandboxStatus, pause *pausesnap.Record, snaps []snapshotsource.Snapshot) *dispositionPrefetch {
+	p := &dispositionPrefetch{
+		reqs:        map[string]*types.CreateCubeSandboxReq{},
+		statuses:    map[string]*models.SandboxStatus{},
+		pauses:      map[string]*pausesnap.Record{},
+		snaps:       map[string][]snapshotsource.Snapshot{},
+		originSnaps: map[string]*snapshotsource.Snapshot{},
 	}
-
-	targets, err := evacuationTargets("source", nil)
-	require.NoError(t, err)
-	require.Len(t, targets, 1)
-	require.Equal(t, "target", targets[0].ID())
-}
-
-// TestClassifyForDispositionUnifiesInventoryAndEvacuation verifies the single
-// classification function used by inventory, alerts, recovery cleanup, and
-// evacuation: an OnFailure sandbox that never restarted (no status row) must
-// still read its policy from the spec rather than being classified no_restart.
-func TestClassifyForDispositionUnifiesInventoryAndEvacuation(t *testing.T) {
-	spec := sandboxspec.SpecRow{SandboxID: "sb-1", Backend: "jfs"}
-	onFailureReq := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
-
-	// No status row at all: must fall back to spec RestartPolicy.
-	cls := ClassifyForDisposition(spec, onFailureReq, nil, false, nil, nil)
-	require.Equal(t, "evacuable_template", cls.Group)
-	require.True(t, cls.Evacuable)
-	require.Equal(t, "OnFailure", cls.RestartPolicy)
-
-	// Host-dir mount is local_only even on jfs.
-	hostMountReq := &types.CreateCubeSandboxReq{
-		RestartPolicy: "OnFailure",
-		Backend:       "jfs",
-		Annotations:   map[string]string{AnnotationHostDirMount: "/host:/mnt"},
+	if req != nil {
+		p.reqs["sb"] = req
+		if st != nil {
+			p.statuses["sb"] = st
+		}
+		if pause != nil {
+			p.pauses["sb"] = pause
+		}
+		if snaps != nil {
+			p.snaps["sb"] = snaps
+		}
 	}
-	cls = ClassifyForDisposition(spec, hostMountReq, nil, false, nil, nil)
-	require.Equal(t, "local_only", cls.Group)
-	require.Equal(t, "host_mount", cls.SkipReason)
-	require.False(t, cls.Evacuable)
-
-	// Terminal restart state is gave_up.
-	cls = ClassifyForDisposition(spec, onFailureReq, &models.SandboxStatus{RestartPolicy: "OnFailure", RestartState: "GaveUp"}, false, nil, nil)
-	require.Equal(t, "gave_up", cls.Group)
-	require.False(t, cls.Evacuable)
-
-	// Paused takes precedence over backend/snapshots.
-	cls = ClassifyForDisposition(spec, onFailureReq, nil, true, nil, nil)
-	require.Equal(t, "paused", cls.Group)
-	require.False(t, cls.Evacuable)
-
-	// Never policy is no_restart.
-	cls = ClassifyForDisposition(spec, &types.CreateCubeSandboxReq{RestartPolicy: "Never", Backend: "jfs"}, nil, false, nil, nil)
-	require.Equal(t, "no_restart", cls.Group)
-	require.False(t, cls.Evacuable)
-
-	// Ready snapshot upgrades to evacuable_snapshot.
-	snap := candidate(snapshotmode.Full, snapshotmode.CaptureVMPaused, "jfs")
-	cls = ClassifyForDisposition(spec, onFailureReq, nil, false, []snapshotsource.Snapshot{snap}, nil)
-	require.Equal(t, "evacuable_snapshot", cls.Group)
-	require.True(t, cls.Evacuable)
-	require.Equal(t, snap.SnapshotID, cls.SnapshotID)
+	return p
 }
 
-// TestApplyOutcomeKeepsSkipped locks the already_moved pass-through: a target
-// that skipped the sandbox must not surface as a success.
-func TestApplyOutcomeKeepsSkipped(t *testing.T) {
-	item := EvacuateItem{SandboxID: "sb", Group: "evacuable_template"}
-	applyOutcome(&item, &EvacuateItem{
-		SandboxID: "sb", State: EvacuateSkipped, Reason: "already_moved",
-	})
-	require.Equal(t, EvacuateSkipped, item.State)
-	require.Equal(t, "already_moved", item.Reason)
-	require.Empty(t, item.TargetNodeID)
+// TestEvacuateOneSkipsIneligible covers the inline classification.
+func TestEvacuateOneSkipsIneligible(t *testing.T) {
+	spec := sandboxspec.SpecRow{SandboxID: "sb"}
+	onFailure := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
 
-	applyOutcome(&item, &EvacuateItem{
-		SandboxID: "sb", State: EvacuateSucceeded,
-		TargetNodeID: "node-b", TargetNodeIP: "10.0.0.2", OwnerEpoch: 3,
-	})
-	require.Equal(t, EvacuateSucceeded, item.State)
-	require.Equal(t, "node-b", item.TargetNodeID)
-	require.Equal(t, int64(3), item.OwnerEpoch)
+	cases := []struct {
+		name  string
+		req   *types.CreateCubeSandboxReq
+		st    *models.SandboxStatus
+		pause *pausesnap.Record
+		want  string
+	}{
+		{"never", &types.CreateCubeSandboxReq{RestartPolicy: "Never", Backend: "jfs"}, nil, nil, "restart_policy_never"},
+		{"gave_up", onFailure, &models.SandboxStatus{RestartPolicy: "OnFailure", RestartState: "GaveUp"}, nil, "restart_state_gaveup"},
+		{"paused", onFailure, &models.SandboxStatus{RestartPolicy: "OnFailure", Phase: "Paused"}, nil, "paused"},
+		{"paused-record", onFailure, nil, &pausesnap.Record{Status: pausesnap.StatusReady}, "paused"},
+		{"xfs", &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "xfs"}, nil, nil, "backend_not_shared"},
+		{"host-mount", &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs",
+			Annotations: map[string]string{AnnotationHostDirMount: "/host:/mnt"}}, nil, nil, "host_mount"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			item := evacuateOne(context.Background(), spec, "node-a", true, onePrefetch(tc.req, tc.st, tc.pause, nil))
+			require.Equal(t, EvacuateSkipped, item.State)
+			require.Equal(t, tc.want, item.Reason)
+		})
+	}
+}
+
+func TestEvacuateOnePlansTemplateAndSnapshot(t *testing.T) {
+	spec := sandboxspec.SpecRow{SandboxID: "sb"}
+	req := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
+
+	item := evacuateOne(context.Background(), spec, "node-a", true, onePrefetch(req, nil, nil, nil))
+	require.Equal(t, EvacuatePlanned, item.State)
+	require.Equal(t, restoreSourceTemplate, item.RestoreSource)
+
+	snap := snapshotsource.Snapshot{
+		SnapshotID: "snap-1", Mode: snapshotmode.FsOnly, Backend: "jfs",
+		RemoteStatus: constants.RemoteStatusReady, ContainerCount: 1,
+	}
+	item = evacuateOne(context.Background(), spec, "node-a", true, onePrefetch(req, nil, nil, []snapshotsource.Snapshot{snap}))
+	require.Equal(t, EvacuatePlanned, item.State)
+	require.Equal(t, restoreSourceSnapshot, item.RestoreSource)
+	require.Equal(t, "snap-1", item.SnapshotID)
 }

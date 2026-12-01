@@ -248,30 +248,38 @@ into its node view. While a node is marked down, control-plane destroy and
 evacuation never call the node.
 
 ```bash
-cubeopscli node status <node>                          # heartbeat + recovery readiness
 cubeopscli node mark-down <node>                       # label down, disable scheduling
-cubeopscli node evacuate <node> --dry-run              # preview groups and targets
+cubeopscli node evacuate <node> --dry-run              # preview the rebuild plan
 cubeopscli node evacuate <node> --confirm-host-down    # assert the host is powered off
-cubeopscli node destroy-sandboxes <node> [--group ...] [--sandbox ...]
-cubeopscli node recover <node>                         # node is back and reconciled
+cubeopscli node destroy-sandboxes <node> [--sandbox ...]
+cubeopscli node recover <node>                         # node is back and healthy
 ```
 
-- `mark-down` is idempotent and also disables scheduling on the node; it stops
-  and deletes nothing. A node whose heartbeat is still fresh is refused with
-  `409`: stop its Cubelet (or wait for the heartbeat to expire) first, so the
-  control plane never marks a live node as lost. Writing the label by hand
-  through the generic label API is rejected, so the disposition stays
-  control-plane owned.
-- Evacuation covers only sandboxes with a non-`Never` restart policy on jfs or
-  s3. Never, local-disk and paused sandboxes are skipped and can be destroyed
-  with `destroy-sandboxes`.
+1. Mark the node down once its heartbeat has expired. `mark-down` also
+   disables scheduling; it stops and deletes nothing. A node whose heartbeat is
+   still fresh is refused with `409` — stop its Cubelet (or wait for the
+   heartbeat to expire) first, so the control plane never marks a live node as
+   lost. Writing the label by hand through the generic label API is rejected.
+2. Preview the plan with `evacuate --dry-run`, then run it with
+   `--confirm-host-down`. Rebuilding while the old host may still write the same
+   disks corrupts them. Evacuation is idempotent; a sandbox already recorded on
+   another node is skipped.
+3. Evacuation covers only sandboxes with a non-`Never` restart policy on jfs or
+   s3. Never, local-disk and paused sandboxes are skipped and can be destroyed
+   with `destroy-sandboxes` (all leftovers, or the listed `--sandbox` IDs).
+4. When the node is repaired, restart its Cubelet. Startup ownership
+   reconciliation asks CubeMaster which sandboxes still belong to this node and
+   destroys local leftovers, including the old rootfs. Wait for the node
+   heartbeat to become fresh, then `recover` clears the down label and deletes
+   nothing. Re-enable scheduling separately with `cubeopscli node unisolate
+   <node>` once the node is back in service.
+
 - The sandbox's own newest qualifying snapshot is used first, then its original
   launch source (historical full / fs-only snapshot or template). A snapshot
   qualifies only when it is `READY`, remotely `ready`, belongs to a shared
   backend (jfs/s3), came from a single-container sandbox, and — for a full
-  snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). If
-  the chosen snapshot fails and the sandbox was not originally launched from
-  one, evacuation retries once from the template.
+  snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). A
+  failed create is reported as `failed`; there is no silent template fallback.
 - Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on
   healthy peers: the target starts a fresh VM on the rootfs (running
   `e2fsck -y` on full snapshots and templates), never restores guest memory, and
@@ -279,17 +287,8 @@ cubeopscli node recover <node>                         # node is back and reconc
 - Full snapshots created before rootfs-capture provenance existed carry an empty
   capture; JFS refuses them for cross-node cold boot, while S3 accepts them
   because its snapshots are point-in-time.
-- `evacuate` without `--dry-run` requires `--confirm-host-down`: rebuilding
-  while the old host may still write the same disks corrupts them. Evacuation
-  is idempotent; a sandbox already recorded on another node is skipped.
 - Destroying a sandbox on a down node never contacts the node; CubeMaster
-  releases the control-plane volume references directly. A returning Cubelet
-  reclaims leftover instances locally at startup from the Master ownership
-  verdict and reports `OwnershipReconciled`.
-- `recover` requires the node to be marked down, to have a fresh heartbeat, and
-  to report `OwnershipReconciled=True` when it reports that condition. It clears
-  the label and deletes nothing. Re-enable scheduling separately with
-  `cubeopscli node unisolate <node>` once the node is back in service.
+  releases the control-plane volume references directly.
 
 ## Delete a node
 

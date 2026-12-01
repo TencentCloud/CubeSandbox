@@ -17,7 +17,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ownershipgate"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/statusclient"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -448,7 +447,6 @@ func (m *restartMgr) Recover() {
 		return
 	}
 	if restartDisabled() {
-		ownershipgate.SetReconciled(true)
 		return
 	}
 	// Every row is a reclaim candidate, including Never sandboxes and paused
@@ -459,7 +457,7 @@ func (m *restartMgr) Recover() {
 		if cb == nil {
 			continue
 		}
-		cand := ownershipCandidate{sandboxID: cb.ID, epoch: cb.OwnerEpoch}
+		cand := ownershipCandidate{sandboxID: cb.ID}
 		// A row marked deleted by a user (or by a half-finished reclaim) is a
 		// reclaim-only candidate: it still owns disks, but nothing may
 		// restart it. Including it makes a failed reclaim retry on the next
@@ -487,8 +485,7 @@ func (m *restartMgr) Recover() {
 			// Only backfill the stability anchor for live sandboxes (avoid
 			// persisting invented FinishedAt before exit handling).
 			m.backfillStableAnchor(cb)
-			// A live sandbox keeps its probes while the gate runs; a revoked
-			// verdict (the network partition case) still stops and reclaims it.
+			// A live sandbox keeps its probe; a revoked verdict reclaims it.
 			if !config.RecoverLivenessProbesDisabled() {
 				m.Start(cb.ID, req)
 			}

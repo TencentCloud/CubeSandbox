@@ -28,7 +28,7 @@ func TestRootfsGenerationFromAnnotations(t *testing.T) {
 	for _, tc := range cases {
 		ann := map[string]string{}
 		if tc.raw != "" {
-			ann[constants.MasterAnnotationOwnerEpoch] = tc.raw
+			ann[constants.MasterAnnotationRootfsGeneration] = tc.raw
 		}
 		require.Equalf(t, tc.want, rootfsGenerationFromAnnotations(ann), "raw=%q", tc.raw)
 	}

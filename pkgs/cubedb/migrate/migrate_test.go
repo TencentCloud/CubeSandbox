@@ -400,10 +400,6 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			},
 		},
 		{
-			table:   "t_cube_sandbox_status",
-			columns: []string{"owner_epoch", "restore_source", "evacuated_from"},
-		},
-		{
 			table:   "t_cube_instance_info",
 			indexes: []string{"idx_instance_info_deleted_at"},
 		},

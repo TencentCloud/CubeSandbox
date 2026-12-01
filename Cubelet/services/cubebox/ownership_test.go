@@ -20,14 +20,14 @@ func TestOwnershipGateApply(t *testing.T) {
 	var restarted, reclaimed []string
 	g := &ownershipGate{
 		restart: func(c ownershipCandidate) { restarted = append(restarted, c.sandboxID) },
-		reclaim: func(_ context.Context, sandboxID string, _ int64, _ string) error {
+		reclaim: func(_ context.Context, sandboxID string) error {
 			reclaimed = append(reclaimed, sandboxID)
 			return nil
 		},
 	}
 	cands := []ownershipCandidate{
 		{sandboxID: "dead-owned", dead: true},
-		{sandboxID: "dead-revoked", dead: true, epoch: 3},
+		{sandboxID: "dead-revoked", dead: true},
 		{sandboxID: "dead-unknown", dead: true},
 		{sandboxID: "live-owned"},
 	}

@@ -9,16 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ownershipgate"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/statusclient"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -37,26 +34,10 @@ const (
 	ownershipBackoffMax = 30 * time.Second
 )
 
-// ownershipReclaimedTotal counts sandboxes this node destroyed because another
-// node owns them.
-var ownershipReclaimedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-	Name: "cubelet_ownership_reclaimed_total",
-	Help: "Sandboxes reclaimed locally because another node owns them, by reason.",
-}, []string{"reason"})
-
-func init() {
-	prometheus.MustRegister(ownershipReclaimedTotal)
-	// Instantiate at zero so the metric is exported before the first reclaim.
-	for _, reason := range []string{"moved", "deleted", "other"} {
-		ownershipReclaimedTotal.WithLabelValues(reason)
-	}
-}
-
 // ownershipCandidate is one sandbox found at startup whose owner this node
 // has to confirm before it may keep running or restart it.
 type ownershipCandidate struct {
 	sandboxID  string
-	epoch      int64
 	dead       bool
 	exitCode   int32
 	exitReason restartpolicy.Reason
@@ -71,7 +52,7 @@ type ownershipGate struct {
 	client  *statusclient.Client
 	hostID  string
 	restart func(cand ownershipCandidate)
-	reclaim func(ctx context.Context, sandboxID string, epoch int64, reason string) error
+	reclaim func(ctx context.Context, sandboxID string) error
 }
 
 // reconcileOwnership runs the gate in the background. cands may be empty, in
@@ -81,7 +62,6 @@ func (m *restartMgr) reconcileOwnership(cands []ownershipCandidate) {
 	if gate == nil || gate.client == nil || !config.StatusReportEnabled() {
 		// Without a usable gate the node keeps the historical behaviour:
 		// restart what the local store says should restart.
-		ownershipgate.SetReconciled(true)
 		for _, c := range cands {
 			if c.dead {
 				m.restartRecovered(c)
@@ -105,7 +85,6 @@ func (g *ownershipGate) run(cands []ownershipCandidate) {
 					g.restart(c)
 				}
 			}
-			ownershipgate.SetReconciled(true)
 			return
 		}
 		if err != nil {
@@ -119,9 +98,7 @@ func (g *ownershipGate) run(cands []ownershipCandidate) {
 			}
 			continue
 		}
-		if g.apply(cands, verdicts) {
-			ownershipgate.SetReconciled(true)
-		}
+		g.apply(cands, verdicts)
 		return
 	}
 }
@@ -134,13 +111,12 @@ func (g *ownershipGate) check(cands []ownershipCandidate) (map[string]statusclie
 		if end > len(cands) {
 			end = len(cands)
 		}
-		batch := cands[start:end]
-		items := make([]statusclient.OwnershipItem, 0, len(batch))
-		for _, c := range batch {
-			items = append(items, statusclient.OwnershipItem{SandboxID: c.sandboxID, OwnerEpoch: c.epoch})
+		ids := make([]string, 0, end-start)
+		for _, c := range cands[start:end] {
+			ids = append(ids, c.sandboxID)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		rsp, err := g.client.CheckOwnership(ctx, g.hostID, items)
+		rsp, err := g.client.CheckOwnership(ctx, g.hostID, ids)
 		cancel()
 		if err != nil {
 			return nil, err
@@ -154,118 +130,33 @@ func (g *ownershipGate) check(cands []ownershipCandidate) (map[string]statusclie
 	return out, nil
 }
 
-// apply turns verdicts into local actions. Reclaims run with bounded
-// concurrency (a returning node can carry hundreds of revoked copies). It
-// reports false when any reclaim failed, so the node does not advertise a
-// clean reconciliation.
-func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]statusclient.OwnershipVerdict) bool {
-	type reclaimJob struct {
-		cand   ownershipCandidate
-		reason string
-	}
-	var jobs []reclaimJob
-	allOK := true
+// apply reclaims revoked copies and restarts dead owned ones. A failed
+// reclaim is logged and retried at the next boot.
+func (g *ownershipGate) apply(cands []ownershipCandidate, verdicts map[string]statusclient.OwnershipVerdict) {
 	for _, c := range cands {
-		v, ok := verdicts[c.sandboxID]
-		if !ok {
-			v = statusclient.OwnershipVerdict{SandboxID: c.sandboxID, Verdict: statusclient.VerdictUnknown}
-		}
-		switch strings.ToLower(strings.TrimSpace(v.Verdict)) {
-		case statusclient.VerdictRevoked:
+		v := verdicts[c.sandboxID]
+		if strings.EqualFold(strings.TrimSpace(v.Verdict), statusclient.VerdictRevoked) {
 			if g.reclaim == nil {
-				allOK = false
 				continue
 			}
-			jobs = append(jobs, reclaimJob{cand: c, reason: v.Reason})
-		default:
-			// owned / unknown: a dead sandbox goes back to the normal
-			// backoff loop; a live one keeps the probe Recover already armed.
-			if c.dead && g.restart != nil {
-				g.restart(c)
-			}
-		}
-	}
-	if len(jobs) == 0 {
-		return allOK
-	}
-	var (
-		mu  sync.Mutex
-		wg  sync.WaitGroup
-		sem = make(chan struct{}, 8)
-	)
-	for _, job := range jobs {
-		job := job
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := g.reclaimWithRetry(context.Background(), job.cand.sandboxID, job.cand.epoch, job.reason); err != nil {
+			if err := g.reclaim(context.Background(), c.sandboxID); err != nil {
 				log.G(context.Background()).Warnf(
-					"ownership: reclaim %s epoch=%d reason=%s: %v",
-					job.cand.sandboxID, job.cand.epoch, job.reason, err)
-				mu.Lock()
-				allOK = false
-				mu.Unlock()
-				return
+					"ownership: reclaim %s reason=%s: %v", c.sandboxID, v.Reason, err)
+				continue
 			}
 			log.G(context.Background()).Warnf(
-				"ownership: reclaimed sandbox %s epoch=%d (reason=%s)",
-				job.cand.sandboxID, job.cand.epoch, job.reason)
-			ownershipReclaimedTotal.WithLabelValues(normalizeReclaimReason(job.reason)).Inc()
-		}()
-	}
-	wg.Wait()
-	return allOK
-}
-
-// normalizeReclaimReason keeps the label cardinality bounded: reasons come
-// from the control plane, and an unexpected value must not mint a new series.
-func normalizeReclaimReason(reason string) string {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "moved":
-		return "moved"
-	case "deleted":
-		return "deleted"
-	default:
-		return "other"
-	}
-}
-
-// reclaimRetryAttempts bounds one startup's reclaim attempts. A leftover row
-// keeps its pending-reclaim entry, so the next boot retries rather than
-// leaking the instance.
-const reclaimRetryAttempts = 5
-
-func (g *ownershipGate) reclaimWithRetry(ctx context.Context, sandboxID string, epoch int64, reason string) error {
-	if g.reclaim == nil {
-		return nil
-	}
-	delay := 2 * time.Second
-	var lastErr error
-	for attempt := 0; attempt < reclaimRetryAttempts; attempt++ {
-		err := g.reclaim(ctx, sandboxID, epoch, reason)
-		if err == nil {
-			return nil
+				"ownership: reclaimed sandbox %s reason=%s", c.sandboxID, v.Reason)
+			continue
 		}
-		lastErr = err
-		log.G(ctx).Warnf("ownership: reclaim %s attempt %d/%d: %v",
-			sandboxID, attempt+1, reclaimRetryAttempts, err)
-		time.Sleep(delay)
-		if delay < ownershipBackoffMax {
-			delay *= 2
-			if delay > ownershipBackoffMax {
-				delay = ownershipBackoffMax
-			}
+		// Owned: a dead sandbox is restarted; a live one keeps its probe.
+		if c.dead && g.restart != nil {
+			g.restart(c)
 		}
 	}
-	return lastErr
 }
 
-// reclaimOwnedByAnother destroys a sandbox this node no longer owns. Disks are
-// generation-scoped, so deleting them cannot touch the new owner; the epoch
-// compare closes the race with a newer instance on this node.
-func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string, epoch int64, reason string) error {
+// reclaimOwnedByAnother destroys a sandbox this node no longer owns.
+func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string) error {
 	if s == nil || s.cubeboxMgr == nil || s.engine == nil || sandboxID == "" {
 		return nil
 	}
@@ -283,12 +174,6 @@ func (s *service) reclaimOwnedByAnother(ctx context.Context, sandboxID string, e
 		return fmt.Errorf("load sandbox %s: %w", sandboxID, err)
 	}
 	if cb == nil {
-		return nil
-	}
-	if cb.OwnerEpoch != epoch {
-		log.G(ctx).Infof(
-			"ownership: skip reclaim of %s: local epoch %d != revoked epoch %d",
-			sandboxID, cb.OwnerEpoch, epoch)
 		return nil
 	}
 

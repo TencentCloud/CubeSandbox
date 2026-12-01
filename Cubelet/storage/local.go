@@ -1423,10 +1423,10 @@ func destroyStorageBackend(info *StorageInfo, opts *workflow.DestroyContext) str
 	return cow.BackendXFS
 }
 
-// rootfsGenerationFromAnnotations maps Master's ownership generation onto the
-// on-disk rootfs name; missing/malformed values keep the historical gen 0.
+// rootfsGenerationFromAnnotations maps Master's rootfs generation onto the
+// on-disk name; missing values keep gen 0.
 func rootfsGenerationFromAnnotations(ann map[string]string) uint32 {
-	return parseUint32Annotation(ann[constants.MasterAnnotationOwnerEpoch])
+	return parseUint32Annotation(ann[constants.MasterAnnotationRootfsGeneration])
 }
 
 func parseUint32Annotation(raw string) uint32 {

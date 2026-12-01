@@ -38,10 +38,6 @@ type Item struct {
 	LastFailedRestartAt     *time.Time `json:"last_failed_restart_at,omitempty"`
 	NextRestartAt           *time.Time `json:"next_restart_at,omitempty"`
 	StatusSeq               int64      `json:"status_seq"`
-	// OwnerEpoch is the ownership generation this node holds for the sandbox.
-	// Zero means the row predates the epoch, which Master treats as older than
-	// any assigned generation.
-	OwnerEpoch int64 `json:"owner_epoch"`
 }
 
 type batchRequest struct {

@@ -35,21 +35,15 @@ func RegisterInternalOwnershipRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/v1/nodes/:node_id/evacuate", handleNodeEvacuate)
 }
 
-type ownershipBatchItem struct {
-	SandboxID  string `json:"sandbox_id"`
-	OwnerEpoch int64  `json:"owner_epoch"`
-}
-
 type ownershipBatchRequest struct {
-	NodeID string               `json:"node_id"`
-	Items  []ownershipBatchItem `json:"items"`
+	NodeID     string   `json:"node_id"`
+	SandboxIDs []string `json:"sandbox_ids"`
 }
 
 type ownershipVerdict struct {
-	SandboxID  string `json:"sandbox_id"`
-	Verdict    string `json:"verdict"`
-	Reason     string `json:"reason,omitempty"`
-	OwnerEpoch int64  `json:"owner_epoch"`
+	SandboxID string `json:"sandbox_id"`
+	Verdict   string `json:"verdict"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type ownershipBatchResponse struct {
@@ -63,8 +57,8 @@ func handleOwnershipBatch(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid ownership batch"})
 		return
 	}
-	if len(body.Items) == 0 || len(body.Items) > ownershipMaxItems {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "items must contain 1 to 1000 entries"})
+	if len(body.SandboxIDs) == 0 || len(body.SandboxIDs) > ownershipMaxItems {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "sandbox_ids must contain 1 to 1000 entries"})
 		return
 	}
 	nodeID := strings.TrimSpace(body.NodeID)
@@ -73,9 +67,9 @@ func handleOwnershipBatch(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	ids := make([]string, 0, len(body.Items))
-	for _, item := range body.Items {
-		if id := strings.TrimSpace(item.SandboxID); id != "" {
+	ids := make([]string, 0, len(body.SandboxIDs))
+	for _, id := range body.SandboxIDs {
+		if id = strings.TrimSpace(id); id != "" {
 			ids = append(ids, id)
 		}
 	}
@@ -91,46 +85,18 @@ func handleOwnershipBatch(c *gin.Context) {
 	}
 
 	out := ownershipBatchResponse{Items: make([]ownershipVerdict, 0, len(ids))}
-	for _, item := range body.Items {
-		id := strings.TrimSpace(item.SandboxID)
-		if id == "" {
-			continue
-		}
+	for _, id := range ids {
 		out.Items = append(out.Items, decideOwnershipFromState(
-			nodeID, id, item.OwnerEpoch, statuses[id], placements[id],
+			nodeID, id, statuses[id], placements[id],
 		))
 	}
 	c.JSON(http.StatusOK, out)
 }
 
-// decideOwnershipFromState decides from the status row, then the spec. A
-// tombstone or a newer generation revokes; an older generation is conservative
-// (unknown) so a node is never killed from a stale read.
-func decideOwnershipFromState(
-	nodeID, sandboxID string,
-	epoch int64,
-	st *models.SandboxStatus,
-	spec sandboxspec.Placement,
-) ownershipVerdict {
-	v := ownershipVerdict{SandboxID: sandboxID, OwnerEpoch: epoch}
-	if st != nil {
-		if st.DeletedAt.Valid {
-			v.Verdict, v.Reason = "revoked", "deleted"
-			return v
-		}
-		if st.OwnerEpoch > epoch {
-			v.Verdict, v.Reason = "revoked", "moved"
-			return v
-		}
-		if st.OwnerEpoch == epoch {
-			if host := strings.TrimSpace(st.HostID); host != "" && host != nodeID {
-				v.Verdict, v.Reason = "revoked", "moved"
-				return v
-			}
-		}
-		v.Verdict = "owned"
-		return v
-	}
+// decideOwnershipFromState revokes when the spec or status names another host,
+// or the status row is a tombstone. Everything else stays owned.
+func decideOwnershipFromState(nodeID, sandboxID string, st *models.SandboxStatus, spec sandboxspec.Placement) ownershipVerdict {
+	v := ownershipVerdict{SandboxID: sandboxID}
 	if spec.Found {
 		host := strings.TrimSpace(spec.HostID)
 		if host == "" {
@@ -140,16 +106,23 @@ func decideOwnershipFromState(
 			v.Verdict, v.Reason = "revoked", "moved"
 			return v
 		}
-		v.Verdict = "owned"
+	}
+	if st != nil && st.DeletedAt.Valid {
+		v.Verdict, v.Reason = "revoked", "deleted"
 		return v
 	}
-	v.Verdict = "unknown"
+	if st != nil {
+		if host := strings.TrimSpace(st.HostID); host != "" && host != nodeID {
+			v.Verdict, v.Reason = "revoked", "moved"
+			return v
+		}
+	}
+	v.Verdict = "owned"
 	return v
 }
 
 type nodeDestroyRequest struct {
 	SandboxIDs []string `json:"sandbox_ids"`
-	Groups     []string `json:"groups"`
 }
 
 type nodeDestroyResult struct {
@@ -172,7 +145,7 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "node is not registered"})
 		return
 	}
-	if !sandbox.NodeLost(node) {
+	if !node.IsMarkedDown() {
 		c.JSON(http.StatusConflict, gin.H{"error": "node is not marked down/lost"})
 		return
 	}
@@ -195,22 +168,9 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 			wantIDs[id] = true
 		}
 	}
-	wantGroups := map[string]bool{}
-	for _, g := range body.Groups {
-		if g = strings.TrimSpace(g); g != "" {
-			wantGroups[g] = true
-		}
-	}
-	var classes []sandbox.DispositionClassification
-	if len(wantGroups) > 0 {
-		classes = sandbox.ClassifyNodeSandboxes(ctx, rows)
-	}
 	selected := make([]string, 0, len(rows))
-	for i, row := range rows {
+	for _, row := range rows {
 		if len(wantIDs) > 0 && !wantIDs[row.SandboxID] {
-			continue
-		}
-		if len(wantGroups) > 0 && !wantGroups[classes[i].Group] {
 			continue
 		}
 		selected = append(selected, row.SandboxID)
@@ -249,9 +209,8 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 }
 
 type nodeEvacuateRequest struct {
-	SandboxIDs    []string `json:"sandbox_ids"`
-	TargetNodeIDs []string `json:"target_node_ids"`
-	DryRun        bool     `json:"dry_run"`
+	SandboxIDs []string `json:"sandbox_ids"`
+	DryRun     bool     `json:"dry_run"`
 }
 
 func handleNodeEvacuate(c *gin.Context) {
@@ -273,7 +232,7 @@ func handleNodeEvacuate(c *gin.Context) {
 	defer cancel()
 	src, ok := localcache.GetNode(nodeID)
 	if !body.DryRun {
-		if !ok || src == nil || !sandbox.NodeLost(src) {
+		if !ok || src == nil || !src.IsMarkedDown() {
 			// Refusing an evacuation whose source is not known-lost prevents two
 			// writers on one disk when the control plane's view is stale.
 			c.JSON(http.StatusConflict, gin.H{
@@ -283,10 +242,9 @@ func handleNodeEvacuate(c *gin.Context) {
 		}
 	}
 	result, err := sandbox.EvacuateNode(ctx, sandbox.EvacuateOptions{
-		SourceNodeID:  nodeID,
-		SandboxIDs:    body.SandboxIDs,
-		TargetNodeIDs: body.TargetNodeIDs,
-		DryRun:        body.DryRun,
+		SourceNodeID: nodeID,
+		SandboxIDs:   body.SandboxIDs,
+		DryRun:       body.DryRun,
 	})
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})

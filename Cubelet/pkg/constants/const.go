@@ -231,9 +231,9 @@ const (
 	// can know this, so Cubelet takes it as fact and refuses a restore it
 	// cannot satisfy instead of failing later on an unexplained catalog miss.
 	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
-	// MasterAnnotationOwnerEpoch is the ownership generation Master assigns to a
-	// sandbox.
-	MasterAnnotationOwnerEpoch = "cube.master.owner.epoch"
+	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"
 	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
 	// to cold-boot from the rootfs artifact alone (no guest memory).
 	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"

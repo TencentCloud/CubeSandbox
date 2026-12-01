@@ -299,24 +299,6 @@ test('unknown node is 404', async () => {
   assert.equal(res.status, 404);
 });
 
-interface RecoveryCheckBody {
-  ready: boolean;
-  checks: string[];
-  disposition: string;
-}
-
-interface EvacuationBody {
-  dry_run: boolean;
-  succeeded: number;
-  skipped: number;
-  items: { sandbox_id: string; state: string; group?: string }[];
-}
-
-interface DestroyBody {
-  succeeded: number;
-  results: { sandbox_id: string; ok: boolean }[];
-}
-
 const nodePath = (nodeID: string, suffix: string) =>
   `/opsapi/v1/nodes/${nodeID}${suffix ? `/${suffix}` : ''}`;
 
@@ -324,7 +306,10 @@ const nodeRequest = (method: string, nodeID: string, suffix: string, body?: unkn
   api(method, nodePath(nodeID, suffix), body);
 
 const call = (method: string, nodeID: string, suffix: string, body?: unknown) =>
-  handlerFor(method, `/opsapi/v1/nodes/:nodeID${suffix ? `/${suffix}` : ''}`)({
+  handlerFor(
+    method,
+    `/opsapi/v1/nodes/:nodeID${suffix ? `/${suffix}` : ''}`,
+  )({
     params: { nodeID },
     request: nodeRequest(method, nodeID, suffix, body),
   });
@@ -334,55 +319,33 @@ const nodeLabels = async (nodeID: string) => {
   return ((await res.json()) as { labels?: Record<string, string> }).labels ?? {};
 };
 
-test('recovery check, mark-down and recover drive the two-state label', async () => {
+test('mark-down and recover mirror the two-state label', async () => {
   resetMockState();
-  const ready = await call('GET', 'cube-edge-02', 'recovery-check');
-  assert.equal(ready.status, 200);
-  const check = (await ready.json()) as RecoveryCheckBody;
-  assert.equal(check.ready, true);
-  assert.deepEqual(check.checks, ['heartbeat_fresh', 'ownership_reconciled']);
-  assert.equal((await call('GET', 'missing', 'recovery-check')).status, 404);
+  const down = await call('POST', 'cube-edge-01', 'down');
+  assert.equal(down.status, 200);
+  assert.deepEqual(await down.json(), { node_id: 'cube-edge-01', state: 'down' });
+  assert.equal((await nodeLabels('cube-edge-01'))['cube.ops/disposition'], 'down');
 
-  assert.equal((await call('POST', 'cube-edge-02', 'down')).status, 200);
-  assert.equal((await nodeLabels('cube-edge-02'))['cube.ops/disposition'], 'down');
-  assert.equal((await call('POST', 'cube-edge-01', 'recovery')).status, 409);
-
-  const recovered = await call('POST', 'cube-edge-02', 'recovery');
+  const recovered = await call('POST', 'cube-edge-01', 'recovery');
   assert.equal(recovered.status, 200);
-  assert.equal(((await recovered.json()) as RecoveryCheckBody).disposition, '');
-  assert.equal((await nodeLabels('cube-edge-02'))['cube.ops/disposition'], undefined);
+  assert.deepEqual(await recovered.json(), { node_id: 'cube-edge-01', state: 'healthy' });
+  assert.equal((await nodeLabels('cube-edge-01'))['cube.ops/disposition'], undefined);
 });
 
-test('plan, evacuation and destroy enforce the down gate', async () => {
+test('evacuation previews without confirmation and destroy returns counts', async () => {
   resetMockState();
-  const plan = (await (await call('GET', 'cube-edge-03', 'evacuation-plan')).json()) as EvacuationBody;
+  const preview = await call('POST', 'cube-edge-01', 'evacuations', { dry_run: true });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json()) as { dry_run: boolean; items: { state: string }[] };
   assert.equal(plan.dry_run, true);
-  assert.ok(plan.items.some((item) => item.state === 'planned'));
-  assert.ok(plan.items.some((item) => item.group === 'no_restart' && item.state === 'skipped'));
+  assert.equal(plan.items[0]?.state, 'planned');
 
-  for (const [nodeID, suffix, body] of [
-    ['cube-edge-03', 'evacuations', { confirm_node_id: 'cube-edge-02', sandbox_ids: [] }],
-    ['cube-edge-02', 'evacuations', { confirm_node_id: 'cube-edge-02', sandbox_ids: [] }],
-    ['cube-edge-02', 'sandboxes/destroy', { groups: [], sandbox_ids: [] }],
-  ] as const) {
-    assert.equal((await call('POST', nodeID, suffix, body)).status, 409);
-  }
+  const wrongConfirm = await call('POST', 'cube-edge-01', 'evacuations', {
+    confirm_node_id: 'cube-edge-02',
+  });
+  assert.equal(wrongConfirm.status, 409);
 
-  const destroyed = (await (
-    await call('POST', 'cube-edge-03', 'sandboxes/destroy', {
-      groups: ['no_restart'],
-      sandbox_ids: [],
-    })
-  ).json()) as DestroyBody;
-  assert.equal(destroyed.succeeded, 1);
-  assert.equal(destroyed.results[0]?.ok, true);
-
-  const evacuated = (await (
-    await call('POST', 'cube-edge-03', 'evacuations', {
-      confirm_node_id: 'cube-edge-03',
-      sandbox_ids: [],
-    })
-  ).json()) as EvacuationBody;
-  assert.equal(evacuated.dry_run, false);
-  assert.equal(evacuated.succeeded, 1);
+  const destroyed = await call('POST', 'cube-edge-01', 'sandboxes/destroy', { sandbox_ids: [] });
+  assert.equal(destroyed.status, 200);
+  assert.equal(((await destroyed.json()) as { succeeded: number }).succeeded, 1);
 });
