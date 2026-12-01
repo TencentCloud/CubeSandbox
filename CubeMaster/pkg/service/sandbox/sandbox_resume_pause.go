@@ -58,6 +58,10 @@ var decidePauseResumePlacementFn = restoreplace.Decide
 // Called under sandboxlock. Returns only after READY or FAILED is recorded so
 // resume/delete cannot interleave. Never CleanupTemplate / delete the sandbox record.
 func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP string) *types.Res {
+	return pauseSandboxAttempt(ctx, req, hostID, hostIP, true)
+}
+
+func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, hostIP string, allowReroute bool) *types.Res {
 	rsp := &types.Res{
 		Ret: &types.Ret{
 			RetCode: int(errorcode.ErrorCode_Success),
@@ -147,6 +151,19 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// (node 1→0). Timeout / nil-response paths have no ext_info (do not adjust).
 	volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		if allowReroute && isPauseMissingSandboxErr(rsp) {
+			if newHostID, newHostIP, ok := findRunningRerouteHost(ctx, req.SandboxID, hostIP); ok {
+				log.G(ctx).Infof("pause: sandbox=%s not found on %s; rerouting pause to %s",
+					req.SandboxID, hostIP, newHostIP)
+				pausesnap.Abort(ctx, req.SandboxID, snapID)
+				localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
+					SandboxID: req.SandboxID,
+					HostID:    newHostID,
+					HostIP:    newHostIP,
+				})
+				return pauseSandboxAttempt(ctx, req, newHostID, newHostIP, false)
+			}
+		}
 		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg)
 		return rsp
 	}
@@ -331,39 +348,77 @@ func isPauseTimeoutMessage(msg string) bool {
 		(strings.Contains(e, "timeout") && strings.Contains(e, "rpc"))
 }
 
+// isPauseMissingSandboxErr reports the Cubelet 130483 "key not found" error
+// returned when a pause RPC hits a stale node whose local box record or
+// paused tombstone was already dropped by a cross-node resume.
+func isPauseMissingSandboxErr(rsp *types.Res) bool {
+	if rsp == nil || rsp.Ret == nil {
+		return false
+	}
+	return rsp.Ret.RetCode == int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_InvalidParamFormat)) &&
+		strings.Contains(strings.ToLower(rsp.Ret.RetMsg), "key not found")
+}
+
+// findRunningRerouteHost checks the shared Redis proxy map for a node other
+// than currentHostIP where the sandbox is actively RUNNING.
+func findRunningRerouteHost(ctx context.Context, sandboxID, currentHostIP string) (string, string, bool) {
+	pm, ok := getSandboxProxyMapFn(ctx, sandboxID)
+	if !ok || pm == nil {
+		return "", "", false
+	}
+	targetIP := strings.TrimSpace(pm.HostIP)
+	if targetIP == "" || targetIP == strings.TrimSpace(currentHostIP) {
+		return "", "", false
+	}
+	if !cubeletReportsRunning(ctx, targetIP, sandboxID) {
+		return "", "", false
+	}
+	return strings.TrimSpace(pm.HostID), targetIP, true
+}
+
 // clearStalePauseBindingIfRunning drops a leftover pause binding when the
 // sandbox is already RUNNING (typical: Resume succeeded but pausesnap.Delete
-// failed). Does not touch a real Paused sandbox's binding.
+// failed, or a previous pause failed on a stale pre-restore node). Probes the
+// caller's resolved hostIP, the shared proxy map host, and rec.NodeIP so a
+// multi-replica stale rec.NodeIP cannot hide a live sandbox on the new node.
 func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, hostIP string) {
 	rec, err := pausesnap.GetBySandbox(ctx, sandboxID)
 	if err != nil || rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
 		return
 	}
-	probeIP := hostIP
-	if ip := strings.TrimSpace(rec.NodeIP); ip != "" {
-		probeIP = ip
+	candidates := make([]string, 0, 3)
+	addCandidate := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || slices.Contains(candidates, ip) {
+			return
+		}
+		candidates = append(candidates, ip)
 	}
-	if probeIP == "" {
-		return
+	addCandidate(hostIP)
+	var pmHostID, pmHostIP string
+	if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
+		pmHostIP = strings.TrimSpace(pm.HostIP)
+		pmHostID = strings.TrimSpace(pm.HostID)
+		addCandidate(pmHostIP)
 	}
-	listRsp, err := cubelet.List(ctx, cubelet.GetCubeletAddr(probeIP), &cubebox.ListCubeSandboxRequest{
-		Id: &sandboxID,
-	})
-	if err != nil || listRsp == nil {
-		log.G(ctx).Warnf("pause: probe sandbox %s for stale binding: %v", sandboxID, err)
+	addCandidate(rec.NodeIP)
+	if len(candidates) == 0 {
 		return
 	}
 	running := false
-	for _, item := range listRsp.GetItems() {
-		if item.GetId() != sandboxID {
+	for _, probeIP := range candidates {
+		if !cubeletReportsRunning(ctx, probeIP, sandboxID) {
 			continue
 		}
-		for _, c := range item.GetContainers() {
-			if c.GetId() == sandboxID && c.GetState() == cubebox.ContainerState_CONTAINER_RUNNING {
-				running = true
-				break
-			}
+		running = true
+		if probeIP != strings.TrimSpace(hostIP) && probeIP == pmHostIP && pmHostIP != "" {
+			localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
+				SandboxID: sandboxID,
+				HostID:    pmHostID,
+				HostIP:    pmHostIP,
+			})
 		}
+		break
 	}
 	if !running {
 		return

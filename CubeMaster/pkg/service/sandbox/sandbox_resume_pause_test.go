@@ -450,3 +450,135 @@ func TestResumeWithoutBindingFindsSandboxResumedOnAnotherNode(t *testing.T) {
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, probed)
 	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
 }
+
+func TestClearStalePauseBindingProbesCurrentAndProxyHosts(t *testing.T) {
+	sandboxID := "sb-stale-pause-probe"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{
+			SandboxID:  sandboxID,
+			SnapshotID: "snap-stale-failed",
+			NodeIP:     "10.0.0.1",
+			Status:     pausesnap.StatusFailed,
+		}, nil
+	})
+	deleted := ""
+	patches.ApplyFunc(pausesnap.Delete, func(_ context.Context, snapID string) error {
+		deleted = snapID
+		return nil
+	})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-2", HostIP: "10.0.0.2"}, true
+	}
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+
+	var probed []string
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		probed = append(probed, addr)
+		if addr != "10.0.0.2" {
+			return &cubebox.ListCubeSandboxResponse{}, nil
+		}
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	// Even when both hostIP (10.0.0.1) and rec.NodeIP (10.0.0.1) point at the old
+	// node, the shared proxy map host (10.0.0.2) is probed, deletes the stale
+	// binding, and repairs localcache.
+	clearStalePauseBindingIfRunning(context.Background(), "req-probe", sandboxID, "10.0.0.1")
+	require.Equal(t, "snap-stale-failed", deleted)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, probed)
+	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
+}
+
+func TestPauseSandboxReroutesOnKeyNotFound(t *testing.T) {
+	sandboxID := "sb-pause-reroute"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return nil, pausesnap.ErrNotFound
+	})
+	var begunHosts []string
+	var aborted []string
+	var completedHost string
+	markFailedCalled := false
+	seq := 0
+	patches.ApplyFunc(pausesnap.Begin, func(_ context.Context, _ string, _ string, hostIP string, _ string, _ string) (string, error) {
+		seq++
+		begunHosts = append(begunHosts, hostIP)
+		return fmt.Sprintf("snap-%d", seq), nil
+	})
+	patches.ApplyFunc(pausesnap.Abort, func(_ context.Context, _ string, snapID string) {
+		aborted = append(aborted, snapID)
+	})
+	patches.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {
+		markFailedCalled = true
+	})
+	patches.ApplyFunc(pausesnap.Complete, func(_ context.Context, _ string, _ string, _ string, hostIP string, _ string, _ []string, _ string) error {
+		completedHost = hostIP
+		return nil
+	})
+	patches.ApplyFunc(refcount.ApplyFromExtInfo, func(context.Context, map[string][]byte) {})
+	patches.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-2", HostIP: "10.0.0.2"}, true
+	}
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{SandboxID: sandboxID, HostID: "node-1", HostIP: "10.0.0.1"})
+
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		if addr != "10.0.0.2" {
+			return &cubebox.ListCubeSandboxResponse{}, nil
+		}
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	var updateHosts []string
+	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, addr string, _ *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+		updateHosts = append(updateHosts, addr)
+		if addr == "10.0.0.1" {
+			return &cubebox.UpdateCubeSandboxResponse{
+				Ret: &cubeleterrorcode.Ret{
+					RetCode: cubeleterrorcode.ErrorCode_InvalidParamFormat,
+					RetMsg:  "key not found",
+				},
+			}, nil
+		}
+		return &cubebox.UpdateCubeSandboxResponse{
+			Ret: &cubeleterrorcode.Ret{
+				RetCode: cubeleterrorcode.ErrorCode_Success,
+			},
+		}, nil
+	})
+
+	rsp := pauseSandbox(context.Background(), &types.UpdateRequest{
+		RequestID:    "req-reroute",
+		SandboxID:    sandboxID,
+		InstanceType: "default",
+		Action:       "pause",
+	}, "node-1", "10.0.0.1")
+
+	require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, updateHosts)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, begunHosts)
+	require.Equal(t, []string{"snap-1"}, aborted)
+	require.False(t, markFailedCalled)
+	require.Equal(t, "10.0.0.2", completedHost)
+	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
+}
