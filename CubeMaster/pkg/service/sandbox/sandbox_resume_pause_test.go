@@ -494,7 +494,8 @@ func TestClearStalePauseBindingProbesCurrentAndProxyHosts(t *testing.T) {
 	// Even when both hostIP (10.0.0.1) and rec.NodeIP (10.0.0.1) point at the old
 	// node, the shared proxy map host (10.0.0.2) is probed first, deletes the
 	// stale binding, and repairs localcache without waiting on stale probes.
-	newHostID, newHostIP, ok := clearStalePauseBindingIfRunning(context.Background(), "req-probe", sandboxID, "10.0.0.1")
+	newHostID, newHostIP, ok, clearErr := clearStalePauseBindingIfRunning(context.Background(), "req-probe", sandboxID, "10.0.0.1")
+	require.NoError(t, clearErr)
 	require.True(t, ok)
 	require.Equal(t, "node-2", newHostID)
 	require.Equal(t, "10.0.0.2", newHostIP)
@@ -731,7 +732,8 @@ func TestClearStalePauseBindingRedirectsToRecNodeWhenProxyMapAbsent(t *testing.T
 		}}}, nil
 	})
 
-	newHostID, newHostIP, ok := clearStalePauseBindingIfRunning(context.Background(), "req-rec-redirect", sandboxID, "10.0.0.1")
+	newHostID, newHostIP, ok, clearErr := clearStalePauseBindingIfRunning(context.Background(), "req-rec-redirect", sandboxID, "10.0.0.1")
+	require.NoError(t, clearErr)
 	require.True(t, ok)
 	require.Equal(t, "node-3", newHostID)
 	require.Equal(t, "10.0.0.3", newHostIP)
@@ -768,4 +770,50 @@ func TestFindRunningRerouteHostUsesBoundedProbeTimeout(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "node-2", hostID)
 	require.Equal(t, "10.0.0.2", hostIP)
+}
+
+func TestClearStalePauseBindingDeleteErrorFailsPauseExplicitly(t *testing.T) {
+	sandboxID := "sb-pause-stale-del-err"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{SandboxID: sandboxID, SnapshotID: "snap-stale", NodeIP: "10.0.0.1", Status: "FAILED"}, nil
+	})
+	patches.ApplyFunc(pausesnap.Delete, func(context.Context, string) error {
+		return errors.New("db delete locked")
+	})
+	patches.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) {
+		t.Fatal("pausesnap.Begin must not be called when clearing stale binding fails")
+		return "", nil
+	})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-2", HostIP: "10.0.0.2"}, true
+	}
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, _ time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
+		if addr != "10.0.0.2" {
+			return &cubebox.ListCubeSandboxResponse{}, nil
+		}
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	rsp := pauseSandbox(context.Background(), &types.UpdateRequest{
+		RequestID:    "req-del-err",
+		SandboxID:    sandboxID,
+		InstanceType: "default",
+	}, "node-1", "10.0.0.1")
+	require.NotNil(t, rsp)
+	require.NotNil(t, rsp.Ret)
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), rsp.Ret.RetCode)
+	require.Contains(t, rsp.Ret.RetMsg, "delete stale pause binding")
+	require.Contains(t, rsp.Ret.RetMsg, "db delete locked")
 }

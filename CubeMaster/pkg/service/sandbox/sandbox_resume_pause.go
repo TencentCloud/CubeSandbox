@@ -69,7 +69,13 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 		},
 	}
 	// Resume success + failed pausesnap.Delete must not brick the next Pause.
-	if newHostID, newHostIP, ok := clearStalePauseBindingIfRunning(ctx, req.RequestID, req.SandboxID, hostIP); ok {
+	newHostID, newHostIP, redirected, delErr := clearStalePauseBindingIfRunning(ctx, req.RequestID, req.SandboxID, hostIP)
+	if delErr != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+		rsp.Ret.RetMsg = fmt.Sprintf("delete stale pause binding: %v", delErr)
+		return rsp
+	}
+	if redirected {
 		hostID, hostIP = newHostID, newHostIP
 	}
 	nodeID := strings.TrimSpace(hostID)
@@ -422,10 +428,10 @@ const stalePauseProbeTimeout = 5 * time.Second
 // hide a live sandbox, returning the discovered live host when it differs from
 // hostIP so the caller can dispatch directly there without hitting an
 // unreachable stale node.
-func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, hostIP string) (string, string, bool) {
+func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, hostIP string) (string, string, bool, error) {
 	rec, err := pausesnap.GetBySandbox(ctx, sandboxID)
 	if err != nil || rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
-		return "", "", false
+		return "", "", false, nil
 	}
 	type probeCandidate struct {
 		hostID string
@@ -456,7 +462,7 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	addCandidate("", trimmedHostIP)
 	addCandidate(rec.NodeID, rec.NodeIP)
 	if len(candidates) == 0 {
-		return "", "", false
+		return "", "", false, nil
 	}
 	running := false
 	var redirectedHostID, redirectedHostIP string
@@ -486,14 +492,15 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 		break
 	}
 	if !running {
-		return "", "", false
+		return "", "", false, nil
 	}
 	log.G(ctx).Warnf("pause: clearing stale pause binding sandbox=%s snap=%s (sandbox is RUNNING)",
 		sandboxID, rec.SnapshotID)
 	if delErr := pausesnap.Delete(ctx, rec.SnapshotID); delErr != nil {
 		log.G(ctx).Warnf("pause: delete stale binding %s: %v", rec.SnapshotID, delErr)
+		return "", "", false, delErr
 	}
-	return redirectedHostID, redirectedHostIP, redirected
+	return redirectedHostID, redirectedHostIP, redirected, nil
 }
 
 // runningHostForLostResume returns the node on which a sandbox whose pause
