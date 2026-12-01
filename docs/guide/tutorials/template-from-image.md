@@ -101,6 +101,23 @@ The hooks are skipped during template snapshot builds and when an existing sandb
 
 The separate sandbox-level `lifecycle` object accepted by `POST /sandboxes` controls idle behavior through `onTimeout` and `autoResume`. It is distinct from the template container lifecycle hooks accepted by `POST /templates`.
 
+### Probe Transport and Timing
+
+By default the readiness probe performs HTTP `GET` requests against `--probe-path` (default `/health`) on the `--probe` port. Two additional flags adjust the probe:
+
+- `--probe-type <http|tcp>` — probe transport, default `http`. `tcp` (a raw connect) suits services that speak no HTTP: an Android-based image's `adbd` on :5555, a database, or an SSH daemon. With `--probe-type tcp`, `--probe-path` is ignored.
+- `--probe-initial-delay <duration>` — delay before the probe starts polling, default `0`, for full-OS guests whose boot takes a fixed long time. The delay applies to the template build sandbox only; sandboxes restored from the template start probing immediately.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     <android-image> \
+  --writable-layer-size 1G \
+  --expose-port 5555 \
+  --probe      5555 \
+  --probe-type tcp \
+  --probe-initial-delay 10s
+```
+
 ## Step 3 — Monitor Progress
 
 There are two ways to follow the build job.
