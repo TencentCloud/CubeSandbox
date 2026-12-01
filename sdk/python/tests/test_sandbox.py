@@ -2299,6 +2299,30 @@ class TestFilesystem:
         with patch.object(sb, "_build_data_client", return_value=client):
             assert sb.files.exists("/tmp/missing.txt") is False
 
+    def test_exists_raises_on_proxy_sandbox_not_found(self):
+        sb = make_sandbox()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(502, json={
+                "sandboxId": "sb-test", "message": "The sandbox was not found", "code": 502,
+            })
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(SandboxNotFoundError, match="The sandbox was not found"):
+                sb.files.exists("/tmp/f.txt")
+
+    def test_exists_raises_on_404_without_envd_code(self):
+        sb = make_sandbox()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"error": "not found"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(IOError, match="Filesystem Stat failed"):
+                sb.files.exists("/tmp/f.txt")
+
     def test_remove_success(self):
         sb = make_sandbox()
         seen = {}
