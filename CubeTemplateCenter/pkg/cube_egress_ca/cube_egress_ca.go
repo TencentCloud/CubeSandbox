@@ -504,6 +504,12 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 		return false, "not a directory", nil
 	}
 	full := filepath.Join(dir, AnchorFileName)
+	// Refuse to read or write through a leaf symlink: the anchor
+	// directory was resolved inside the rootfs, but the anchor file
+	// itself could still be a symlink to a build-host file.
+	if info, err := os.Lstat(full); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return false, "anchor file is a symlink", nil
+	}
 	existing, err := os.ReadFile(full) // #nosec G304 — fixed basename
 	if err == nil && bytes.Equal(existing, canonical) {
 		return false, "present", nil
