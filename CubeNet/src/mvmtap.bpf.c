@@ -509,7 +509,7 @@ do_nat:
 	if (err)
 		return 0;
 
-	return sess->node_ifindex;
+	return egress_ifindex ? egress_ifindex : sess->node_ifindex;
 }
 
 /* Core UDP NAT implementation as a forced-inline helper.
@@ -646,7 +646,7 @@ do_nat:
 	if (err)
 		return 0;
 
-	return sess->node_ifindex;
+	return egress_ifindex ? egress_ifindex : sess->node_ifindex;
 }
 
 /* Non-inline wrapper used by dns_finish.
@@ -924,7 +924,7 @@ do_nat:
 			return TCP_NAT_DROP;
 
 		skb->mark = (skb->mark & ~cube_l7_mark_mask) | l7_mark;
-		return TCP_NAT_PACK(sess->node_ifindex, TCP_L7PROXY_OK);
+		return TCP_NAT_PACK(cubegw0_ifindex, TCP_L7PROXY_OK);
 	}
 
 	/* Node-local: caller injects cubegw0 into cube-dev. No header rewrite. */
@@ -971,7 +971,7 @@ do_nat:
 	 * unused for this status. */
 	if (sess->packet_class == HAIRPIN_PACKET)
 		return TCP_NAT_PACK(0, TCP_HAIRPIN_OK);
-	return TCP_NAT_PACK(sess->node_ifindex, TCP_NAT_OK);
+	return TCP_NAT_PACK(egress_ifindex ? egress_ifindex : sess->node_ifindex, TCP_NAT_OK);
 }
 
 static __always_inline bool dns_policy_enabled(const struct mvm_meta *mvm_meta)

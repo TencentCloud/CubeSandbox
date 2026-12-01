@@ -1,0 +1,344 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
+)
+
+const (
+	managedLabel = "cube.tencent.com/managed-by"
+	managedValue = "cube-node-operator"
+	targetNode   = "cube.tencent.com/target-node"
+	nodeHash     = "cube.tencent.com/node-name-hash"
+	nodeKey      = "cube.tencent.com/node-key"
+	hashKey      = "cube.tencent.com/template-hash"
+	lastReadyKey = "cube.tencent.com/last-ready-template-hash"
+	allowDelete  = "cube.tencent.com/allow-sts-delete"
+)
+
+var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
+
+type controller struct {
+	client       kubernetes.Interface
+	dynamic      dynamic.Interface
+	namespace    string
+	templateName string
+}
+
+type settings struct {
+	NamePrefix      string            `json:"namePrefix"`
+	ServiceName     string            `json:"serviceName"`
+	NodeSelector    map[string]string `json:"nodeSelector"`
+	MaxUnavailable  int               `json:"maxUnavailable"`
+	DeleteOnUnlabel bool              `json:"deleteOnUnlabel"`
+	IPClaimCleanup  string            `json:"ipClaimCleanup"`
+}
+
+func (c *controller) leaseMeta() metav1.ObjectMeta {
+	return metav1.ObjectMeta{Namespace: c.namespace, Name: c.templateName}
+}
+
+func (c *controller) run(ctx context.Context) {
+	nodes := informers.NewSharedInformerFactory(c.client, 0)
+	workloads := informers.NewSharedInformerFactoryWithOptions(c.client, 0, informers.WithNamespace(c.namespace), informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+		opts.LabelSelector = managedLabel + "=" + managedValue
+	}))
+	configuration := informers.NewSharedInformerFactoryWithOptions(c.client, 0, informers.WithNamespace(c.namespace), informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+		opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", c.templateName).String()
+	}))
+	changed := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	events := cache.ResourceEventHandlerFuncs{AddFunc: func(any) { signal() }, UpdateFunc: func(any, any) { signal() }, DeleteFunc: func(any) { signal() }}
+	for _, watcher := range []cache.SharedIndexInformer{nodes.Core().V1().Nodes().Informer(), workloads.Apps().V1().StatefulSets().Informer(), configuration.Core().V1().ConfigMaps().Informer()} {
+		if _, err := watcher.AddEventHandler(events); err != nil {
+			log.Printf("watch: %v", err)
+			return
+		}
+		go watcher.RunWithContext(ctx)
+	}
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	signal()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		case <-tick.C:
+		}
+		if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("reconcile: %v", err)
+		}
+	}
+}
+
+func (c *controller) reconcile(ctx context.Context) error {
+	config, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, c.templateName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var options settings
+	if err := json.Unmarshal([]byte(config.Data["settings.json"]), &options); err != nil {
+		return err
+	}
+	var template core.PodTemplateSpec
+	if err := yaml.UnmarshalStrict([]byte(config.Data["pod-template.yaml"]), &template); err != nil {
+		return err
+	}
+	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || template.Spec.HostNetwork || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
+		return fmt.Errorf("invalid StatefulSet settings or Pod template")
+	}
+	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	selector := labels.SelectorFromSet(options.NodeSelector)
+	targets := make(map[string]*core.Node)
+	for index := range nodes.Items {
+		node := &nodes.Items[index]
+		targets[node.Name] = node
+	}
+	sets := c.client.AppsV1().StatefulSets(c.namespace)
+	existing, err := sets.List(ctx, metav1.ListOptions{LabelSelector: managedLabel + "=" + managedValue})
+	if err != nil {
+		return err
+	}
+	pulls, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: prepullSelector})
+	if err != nil {
+		return err
+	}
+	pulling := make(map[string]*core.Pod, len(pulls.Items))
+	for index := range pulls.Items {
+		pod := &pulls.Items[index]
+		pulling[pod.Name] = pod
+	}
+	active := make(map[string]*apps.StatefulSet)
+	unavailable := 0
+	for index := range existing.Items {
+		set := &existing.Items[index]
+		if !metav1.IsControlledBy(set, config) {
+			continue
+		}
+		name := set.Annotations[targetNode]
+		node := targets[name]
+		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
+			if err := c.retire(ctx, set, node, options.IPClaimCleanup); err != nil {
+				return err
+			}
+			continue
+		}
+		active[name] = set
+		if !stable(set) {
+			unavailable++
+		}
+	}
+	sort.Slice(nodes.Items, func(left, right int) bool { return nodes.Items[left].Name < nodes.Items[right].Name })
+	warming := 0
+	for index := range nodes.Items {
+		node := &nodes.Items[index]
+		current := active[node.Name]
+		if !selector.Matches(labels.Set(node.Labels)) {
+			if current != nil {
+				c.cleanupPrepull(ctx, current, pulling[current.Name+prepullSuffix])
+			}
+			continue
+		}
+		desired := desiredSet(config, options, &template, node.Name)
+		if current == nil {
+			if _, err := sets.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+				return err
+			}
+			unavailable++
+			continue
+		}
+		if current.DeletionTimestamp != nil {
+			continue
+		}
+		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 {
+			current.Spec.Replicas = desired.Spec.Replicas
+			current.Spec.Template = desired.Spec.Template
+			current.Annotations[hashKey] = desired.Annotations[hashKey]
+			if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+				return err
+			}
+			continue
+		}
+		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
+		pull := pulling[current.Name+prepullSuffix]
+		if currentHash == desiredHash {
+			c.cleanupPrepull(ctx, current, pull)
+			continue
+		}
+		if stable(current) {
+			if unavailable+warming >= options.MaxUnavailable {
+				continue
+			}
+			prepared, err := c.prepull(ctx, current, desired, pull)
+			if err != nil {
+				log.Printf("pre-pull for %s: %v", node.Name, err)
+			}
+			if !prepared {
+				warming++
+				continue
+			}
+			current.Annotations[lastReadyKey] = currentHash
+			unavailable++
+		} else if current.Annotations[lastReadyKey] != desiredHash {
+			continue
+		}
+		current.Spec.Template = desired.Spec.Template
+		current.Annotations[hashKey] = desiredHash
+		if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stable(set *apps.StatefulSet) bool {
+	status := set.Status
+	return set.DeletionTimestamp == nil && status.ObservedGeneration >= set.Generation &&
+		status.ReadyReplicas == 1 && status.UpdatedReplicas == 1 &&
+		status.CurrentRevision != "" && status.CurrentRevision == status.UpdateRevision
+}
+
+func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemplateSpec, node string) *apps.StatefulSet {
+	key, hash := nodeIdentity(node)
+	pod := template.DeepCopy()
+	pod.Spec.NodeSelector = nil
+	bindNode(&pod.Spec, node)
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string)
+	}
+	pod.Labels[nodeKey] = key
+	metadata := labels.Merge(pod.Labels, map[string]string{managedLabel: managedValue, nodeHash: hash})
+	encoded, _ := json.Marshal(pod)
+	prefix := options.NamePrefix
+	if len(prefix) > 60-len(key) {
+		prefix = strings.TrimRight(prefix[:60-len(key)], "-.")
+	}
+	return &apps.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: prefix + "-" + key, Namespace: config.Namespace, Labels: metadata,
+			Annotations:     map[string]string{targetNode: node, hashKey: fmt.Sprintf("%x", sha256.Sum256(encoded))},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: config.Name, UID: config.UID, Controller: ptr.To(true)}},
+		},
+		Spec: apps.StatefulSetSpec{
+			Replicas: ptr.To[int32](1), ServiceName: options.ServiceName, PodManagementPolicy: apps.OrderedReadyPodManagement,
+			UpdateStrategy: apps.StatefulSetUpdateStrategy{Type: apps.RollingUpdateStatefulSetStrategyType},
+			Selector:       &metav1.LabelSelector{MatchLabels: map[string]string{nodeKey: key, "app.kubernetes.io/instance": pod.Labels["app.kubernetes.io/instance"], "app.kubernetes.io/component": "cube-node"}},
+			Template:       *pod,
+		},
+	}
+}
+
+func nodeIdentity(node string) (string, string) {
+	base := strings.Map(func(ch rune) rune {
+		if ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' {
+			return ch
+		}
+		return '-'
+	}, strings.ToLower(node))
+	base = strings.Trim(base, "-")
+	if len(base) > 30 {
+		base = strings.TrimRight(base[:30], "-")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(node)))
+	return base + "-" + digest[:8], digest[:12]
+}
+
+func bindNode(pod *core.PodSpec, node string) {
+	if pod.Affinity == nil {
+		pod.Affinity = &core.Affinity{}
+	}
+	if pod.Affinity.NodeAffinity == nil {
+		pod.Affinity.NodeAffinity = &core.NodeAffinity{}
+	}
+	affinity := pod.Affinity.NodeAffinity
+	if affinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		affinity.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{NodeSelectorTerms: []core.NodeSelectorTerm{{}}}
+	}
+	terms := affinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for index := range terms {
+		terms[index].MatchFields = append(terms[index].MatchFields, core.NodeSelectorRequirement{Key: "metadata.name", Operator: core.NodeSelectorOpIn, Values: []string{node}})
+	}
+	for _, condition := range []string{"unschedulable", "memory-pressure", "disk-pressure", "pid-pressure"} {
+		pod.Tolerations = append(pod.Tolerations, core.Toleration{Key: "node.kubernetes.io/" + condition, Operator: core.TolerationOpExists, Effect: core.TaintEffectNoSchedule})
+	}
+	for _, condition := range []string{"not-ready", "unreachable"} {
+		pod.Tolerations = append(pod.Tolerations, core.Toleration{Key: "node.kubernetes.io/" + condition, Operator: core.TolerationOpExists, Effect: core.TaintEffectNoExecute})
+	}
+}
+
+func nodeReady(node *core.Node) bool {
+	if node == nil || node.DeletionTimestamp != nil {
+		return false
+	}
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == core.NodeReady {
+			return condition.Status == core.ConditionTrue
+		}
+	}
+	return false
+}
+
+func (c *controller) retire(ctx context.Context, set *apps.StatefulSet, node *core.Node, cleanup string) error {
+	sets := c.client.AppsV1().StatefulSets(c.namespace)
+	if set.DeletionTimestamp != nil {
+		return nil
+	}
+	if set.Spec.Replicas == nil || *set.Spec.Replicas != 0 {
+		set.Spec.Replicas = ptr.To[int32](0)
+		_, err := sets.Update(ctx, set, metav1.UpdateOptions{})
+		return err
+	}
+	pod := set.Name + "-0"
+	_, err := c.client.CoreV1().Pods(c.namespace).Get(ctx, pod, metav1.GetOptions{})
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	if cleanup == "tke-vpcipclaim" {
+		if !nodeReady(node) {
+			return nil
+		}
+		claims := c.dynamic.Resource(claimResource).Namespace(c.namespace)
+		if err := claims.Delete(ctx, pod, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if _, err := claims.Get(ctx, pod, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return sets.Delete(ctx, set.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &set.UID}, PropagationPolicy: ptr.To(metav1.DeletePropagationForeground)})
+}

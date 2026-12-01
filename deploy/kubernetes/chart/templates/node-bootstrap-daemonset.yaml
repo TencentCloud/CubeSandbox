@@ -156,7 +156,7 @@ spec:
             - name: CHECK_HOST_PORTS
               value: {{ .Values.bootstrap.nodeInit.checkHostPorts | quote }}
             - name: CUBE_NODE_HOST_NETWORK
-              value: {{ .Values.cubeNode.hostNetwork | quote }}
+              value: "false"
             - name: HOST_PORT_RESERVED_PORTS
               value: {{ include "cube.hostPortReserved" . | quote }}
             - name: CHECK_CUBECOW_DEPS

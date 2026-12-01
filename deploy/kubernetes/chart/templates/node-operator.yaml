@@ -1,0 +1,159 @@
+{{- define "cube.nodeOperatorName" -}}
+{{- printf "%s-operator" (include "cube.nodeName" .) -}}
+{{- end -}}
+{{- define "cube.nodeTemplateName" -}}
+{{- printf "%s-template" (include "cube.nodeName" .) -}}
+{{- end -}}
+{{- define "cube.nodeHeadlessName" -}}
+{{- printf "%s-headless" (include "cube.nodeName" .) -}}
+{{- end -}}
+{{- if .Values.cubeNode.enabled }}
+{{- $name := include "cube.nodeOperatorName" . }}
+{{- $template := include "cube.nodeTemplateName" . }}
+{{- $headless := include "cube.nodeHeadlessName" . }}
+{{- $sts := .Values.cubeNode.statefulSet }}
+{{- $tke := eq .Values.global.platform "tke" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $headless }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-node
+  ports:
+    - name: cubelet-grpc
+      port: 9999
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $template }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+data:
+  settings.json: |
+    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tke) | toJson }}
+  pod-template.yaml: |
+{{ include "cube.nodePodTemplate" . }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["list", "watch", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $template | quote }}]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ $template | quote }}]
+    verbs: ["get", "update"]
+  {{- if $tke }}
+  - apiGroups: ["networking.tke.cloud.tencent.com"]
+    resources: ["vpcipclaims"]
+    verbs: ["get", "delete"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-node-operator
+spec:
+  replicas: {{ $sts.operator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: cube-node-operator
+  template:
+    metadata:
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cube-node-operator
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      containers:
+        - name: operator
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeNodeOperator "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubeNodeOperator.pullPolicy }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TEMPLATE_NAME
+              value: {{ $template }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $sts.operator.resources | nindent 12 }}
+{{- end }}

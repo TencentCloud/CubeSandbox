@@ -1194,7 +1194,7 @@ change bind without editing multiple places.
 {{- end -}}
 
 {{/*
-cube-node / installer / bootstrap use native apps/v1 DaemonSet.
+Node installer and bootstrap use native apps/v1 DaemonSets.
 */}}
 {{- define "cube.nodeDaemonSetAPIVersion" -}}
 apps/v1
@@ -1238,13 +1238,6 @@ strategy:
 {{- define "cube.pvmPriorityClassName" -}}
 {{- $base := include "cube.fullname" . | trunc 42 | trimSuffix "-" -}}
 {{- default (printf "cube-pvm-%s-%s" $base (include "cube.releaseIdentityHash" .)) .Values.bootstrap.pvmHostKernel.startupGate.priorityClassName -}}
-{{- end -}}
-
-{{/*
-Kubernetes API path prefix for the cube-node DaemonSet (health-test).
-*/}}
-{{- define "cube.nodeDaemonSetAPIPath" -}}
-/apis/apps/v1/namespaces
 {{- end -}}
 
 {{/*

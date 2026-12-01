@@ -1,32 +1,4 @@
-{{/*
-Node-local ops-agent: pulls the desired quota spec from CubeOps and applies it
-to the cubelet dynamicconf under the shared toolbox hostPath. Runs on the same
-nodes as the cubelet DaemonSet (shared compute placement) and follows its
-network mode, so CubeOps pushes reach it on the same address the cubelet
-registers.
-*/}}
-{{- if eq (include "cube.opsAgentEnabled" .) "true" }}
-apiVersion: apps/v1
-kind: DaemonSet
-metadata:
-  name: {{ include "cube.opsAgentName" . }}
-  labels:
-    {{- include "cube.labels" . | nindent 4 }}
-spec:
-  selector:
-    matchLabels:
-      {{- include "cube.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: ops-agent
-  template:
-    metadata:
-      labels:
-        {{- include "cube.labels" . | nindent 8 }}
-        app.kubernetes.io/component: ops-agent
-    spec:
-      hostNetwork: {{ .Values.cubeNode.hostNetwork }}
-      dnsPolicy: {{ if .Values.cubeNode.hostNetwork }}ClusterFirstWithHostNet{{ else }}ClusterFirst{{ end }}
-      {{- include "cube.computePlacement" . | nindent 6 }}
-      containers:
+{{- define "cube.opsAgentContainer" }}
         - name: ops-agent
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.opsAgent "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.opsAgent.pullPolicy }}
@@ -68,13 +40,4 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      volumes:
-        - name: toolbox
-          hostPath:
-            path: {{ .Values.hostPaths.toolbox }}
-            type: DirectoryOrCreate
-        - name: data-log
-          hostPath:
-            path: {{ .Values.hostPaths.dataLog }}
-            type: DirectoryOrCreate
 {{- end }}

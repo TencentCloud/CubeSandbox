@@ -18,6 +18,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/netnsgate"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
@@ -290,6 +291,7 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 		EgressSrcMacAddr:    egressSrcMac,
 		EgressDstMacAddr:    egressDstMac,
 		EgressRedirectFlags: egressRedirectFlags,
+		EgressIfindex:       uint32(snatIfindex),
 		CubeRouterIfindex:   cubeRouterIfindex,
 		NodeIfindex:         uint32(device.Index),
 		NodeIP:              device.IP,
@@ -442,6 +444,15 @@ func startCubeVSSessionLogDrain() {
 func (s *NetworkController) startControllerRuntime() error {
 	if err := s.recover(); err != nil {
 		return err
+	}
+	if os.Getenv("CUBELET_DEPLOYED_IN_BIG_POD") == "true" {
+		removed, err := netnsgate.Remove()
+		if err != nil {
+			return fmt.Errorf("remove Pod startup gate: %w", err)
+		}
+		if removed {
+			CubeLog.WithContext(context.Background()).Info("Pod startup gate removed after network recovery")
+		}
 	}
 	// Stale HashOfMaps cleanup is part of startup reconciliation. Complete it
 	// before starting the reaper, background pool creation, or returning the

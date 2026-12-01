@@ -1,47 +1,21 @@
 # Upgrade
 
-The goal in one sentence: **the control plane can roll in an orderly fashion; compute-plane upgrades recreate the `cube-node` Big Pod, which is safe for sandbox networking on the default host network and destructive on the Pod network.**
+The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. On the same healthy node, `cube-netns-init` and Cubelet move the existing sandbox TAPs into the replacement Pod's network namespace. A fixed Pod IP (see `values-tke.yaml` for TKE) lets an established L4 TCP connection recover by retransmitting, but the replacement Pod can receive and reset packets before the datapath is ready. Do not rely on connection preservation; drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
 
----
+## Migrating from legacy DaemonSets
 
-::: warning Preview version warning
-The compute plane uses native `apps/v1` DaemonSets: image / resource / template changes **delete and recreate** the Big Pod, and the cubelet process restarts. What that costs the running sandboxes depends on the Pod's network mode:
+1. Isolate the compute nodes, wait for in-flight scheduling to stop, and drain all sandboxes. See [Node Operations](../node-operations.md).
+2. Remove the legacy `cube-node` and standalone `ops-agent` DaemonSets and wait for their Pods to exit. Run `cleanup-node-host.sh` on the drained nodes with `CUBE_NETWORK_CIDR` set to the old sandbox CIDR.
+3. Remove `cubeNode.workloadMode: daemonset` and `cubeNode.hostNetwork: true` from your values, and replace any `cubeNode.updateStrategy` setting with `cubeNode.statefulSet.maxUnavailable`. Upgrade once with `cubeNode.hostNetworkChangeAck: true`, then remove the acknowledgement. It does not change the Pod template.
+4. Run `helm test` and verify the operator-managed StatefulSets before restoring scheduling.
 
-- **Host network (default)**: tap devices and cubevs hooks live in the host netns and survive recreation. Drain (isolate ≥ 60s, destroy sandboxes) remains the supported path until sandbox survival through a cubelet restart is live-validated. See [Node Operations](../node-operations.md).
-- **Pod network** (`cubeNode.hostNetwork: false`): recreation destroys the netns and breaks networking for every sandbox on the node, with no self-healing. **Drain is mandatory.**
+The migration is not a live network migration. Do not use `helm rollback` or `--atomic` to return to a DaemonSet revision: a rollback replays the old chart and may bypass the migration check. Already-migrated releases do not need the acknowledgement for normal upgrades. Drain before removing a compute label; cordoning alone does not retire a StatefulSet.
 
-If you must stay on the Pod network for now, the alternative remains a Kubernetes plugin you are familiar with to achieve an “in-place upgrade” — update container images without recreating the Pod.
+## Recovering a stalled Big Pod rollout
 
-After deploying the current version, carefully evaluate changes and test before upgrading further.
+Restore the previous Big Pod settings in the runtime values and apply them while keeping the current Operator image. The Operator can restore the last Ready template on a stalled node even when the rollout budget is full. Verify the StatefulSet template and `observedGeneration`; if the bad Pod is still blocking rollback, delete only that Pod normally, without `--force` or `--grace-period=0`. Wait for the replacement to become Ready before resuming the upgrade.
 
-**These issues will be addressed in later versions. You are welcome to try the K8s deployment path and report issues and suggestions via Issues.**
-:::
-
-## Why the network mode decides what a recreate costs
-
-CubeSandbox’s network (cubevs) hooks attach to the Pod’s network interface, and sandbox tap devices live in the same netns as the Pod. On the Pod network, recreating the Pod destroys that netns and breaks sandbox networking; on the host network the netns is the host's and does not change across recreation, so the devices survive.
-
-See [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation) for the trade-offs, and [PR #1189](https://github.com/TencentCloud/CubeSandbox/pull/1189) for the full in-place replacement design (not yet merged).
-
-## Changing the network mode
-
-`cubeNode.hostNetwork` is a Pod-template field, so changing it recreates every Big Pod, and the sandbox dataplane moves between netns. It is gated: a `pre-install` / `pre-upgrade` / `pre-rollback` Hook (`cube-node-hostnet-preflight`) refuses the change while the live DaemonSet's mode differs from the rendered one. The failure message gives you both ways out:
-
-1. **Keep the current mode** — set `cubeNode.hostNetwork` to the live value in your values file.
-2. **Adopt the new mode** — isolate each compute node, wait ≥ 60s, destroy its sandboxes (see [Node Operations](../node-operations.md)), then set:
-
-```yaml
-cubeNode:
-  hostNetworkChangeAck: true   # remove it once the upgrade has gone through
-```
-
-A release installed before the host-network default usually has no `cubeNode.hostNetwork` in its values: a routine tag-bump upgrade then renders the new default and trips this gate. Pin `cubeNode.hostNetwork: false` to keep the old behavior through such upgrades.
-
-The acknowledgement is only read by the Hook — it does not verify the drain, the flag is your certification — and it is not part of the Pod template, so setting or removing it never recreates a Pod.
-
-Two notes around a switch:
-- node-init re-runs on already-ready nodes (prepGeneration was bumped) and stops at a host port conflict, leaving cubelet unstarted there.
-- `helm rollback` / `--atomic` are gated only when the target revision ships this Hook; older targets are unguarded — drain first. They replay the target's stored values, so to flip the mode back use `helm upgrade` with `hostNetworkChangeAck: true`, not `helm rollback`.
+On TKE, automatic retirement releases the fixed IP only after the Pod is gone and the Node still reports Ready. If the Node is missing or not Ready, the StatefulSet stays scaled to zero and the claim is retained. For a permanently removed node, isolate the old workload and verify CNI cleanup before manually deleting the claim and the scaled-down StatefulSet.
 
 ## Changing JuiceFS enablement or storage configuration
 
@@ -110,7 +84,7 @@ Only change the keys you truly need to bump; leave other images alone. Full key 
 **⚠️ Warning:** In production, canary-upgrade node by node and component by component. A full-fleet upgrade is very dangerous!
 
 ::: warning Preview version warning
-Before bumping Big Pod runtime images, the upgrade recreates the Big Pod. Drain first (see above); on the Pod network it is mandatory.
+Big Pod runtime image changes recreate Pods. Drain first if fixed Pod IPs are unavailable or the workload cannot tolerate a brief pause.
 :::
 
 ```bash
@@ -122,10 +96,9 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 ### How do you confirm the upgrade succeeded?
 
 ```bash
-# Big Pod is recreated: UID changes (on the host network the PodIP is the node
-# IP and does not); check the new Pod is Ready and the node re-registered
+# Verify the replacement Pod is Ready and keeps its IP when fixed IPs are enabled.
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
-kubectl get daemonset -n cube-system cube-node
+kubectl get statefulset -n cube-system -l app.kubernetes.io/component=cube-node
 
 # Control-plane Deployments roll as usual
 kubectl get deploy -n cube-system
@@ -135,8 +108,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 Expect:
 
 - Control-plane Pods completed the upgrade according to each Deployment's configured strategy
-- Compute: matching DaemonSet Pods run the new images and are Ready
-- If you bumped Big Pod runtime on a **Pod-network** node: existing sandboxes there were interrupted; new sandboxes can be created; the node has re-registered with CubeOps
+- Compute: matching StatefulSet or node preparation DaemonSet Pods run the new images and are Ready
+- If you bumped Big Pod runtime: with fixed Pod IPs, existing L4 connections on the node kept working across a short pause; without fixed Pod IPs, existing connections broke — new sandboxes can be created and the node has re-registered with CubeOps
 
 ---
 
@@ -163,12 +136,11 @@ During the cube-master → cube-ops migration, components target different endpo
 
 ## Red lines: these operations also recreate the Big Pod
 
-Any of the following **recreates** the Big Pod → the Pod UID changes; on the Pod network the netns is destroyed and existing sandboxes interrupt. Do them only in a planned maintenance window.
+These operations recreate the Big Pod and change its UID. Schedule changes that may interrupt your workloads in a maintenance window.
 
 | Do not do casually | Why |
 | --- | --- |
-| Change `cubeNode.hostNetwork` | Moves the sandbox dataplane across netns; gated by the pre-install/pre-upgrade/pre-rollback Hook |
-| Add/remove Big Pod containers (including changing slot count) | Changes the Pod template; the DaemonSet recreates the Pod |
+| Add/remove Big Pod containers | Changes the Pod template; the operator rolls the StatefulSets |
 | Change volumeMount / securityContext / container name / env directly | Same |
 | Change `wait-node-prep` env / mount (bumping image also recreates) | wait is an initContainer; any template change recreates |
 | Manually delete the Big Pod | Equivalent to rebuilding the data plane |

@@ -1,8 +1,6 @@
 #!/bin/bash
-# Helm pre-install/pre-upgrade/pre-rollback: refuse to change cube-node's
-# network mode on an existing release without an explicit acknowledgement. The
-# mode is a Pod-template field, so the change recreates every Big Pod and
-# strands the sandbox network devices in the old netns, in either direction.
+# Helm pre-install/pre-upgrade/pre-rollback: prevent overlap with the legacy
+# DaemonSets and require acknowledgement after draining an existing release.
 # pre-rollback runs from the *target* revision's stored manifest: it gates
 # helm rollback / --atomic only when that revision already shipped this Hook.
 if [[ "${CUBE_NODE_HOSTNET_PREFLIGHT_SOURCE_ONLY:-0}" != "1" ]]; then
@@ -35,47 +33,6 @@ normalize_bool() {
     true|True|TRUE) printf 'true\n' ;;
     *) printf 'false\n' ;;
   esac
-}
-
-# hostnet_change_decision <live|absent> <desired> <ack>
-#   keep    - fresh install, or the live value already matches the desired one
-#   ack-ok  - the mode changes and the operator acknowledged the disruption
-#   block   - the mode changes without an acknowledgement
-hostnet_change_decision() {
-  local live="$1" desired ack
-
-  desired="$(normalize_bool "${2:-}")"
-  ack="$(normalize_bool "${3:-}")"
-
-  if [[ "${live}" == "absent" ]]; then
-    printf 'keep\n'
-    return 0
-  fi
-  if [[ "$(normalize_bool "${live}")" == "${desired}" ]]; then
-    printf 'keep\n'
-    return 0
-  fi
-  if [[ "${ack}" == "true" ]]; then
-    printf 'ack-ok\n'
-    return 0
-  fi
-  printf 'block\n'
-}
-
-block_message() {
-  local live="$1" desired="$2" ns="$3" ds="$4"
-  cat <<EOF
-cube-node hostNetwork is changing on an existing release: ${live} -> ${desired} (DaemonSet ${ns}/${ds}).
-This recreates every compute node's Big Pod and moves the sandbox dataplane
-between network namespaces, so every sandbox on those nodes loses its
-networking -- inbound and outbound -- until it is recreated.
-Either:
-  1. keep the current mode: set cubeNode.hostNetwork: ${live} in your values; or
-  2. adopt the new mode: isolate each compute node, wait >= 60s and destroy its
-     sandboxes (docs/guide/node-operations.md), then set
-     cubeNode.hostNetworkChangeAck: true and re-run this upgrade. Remove the ack
-     once the upgrade has gone through.
-EOF
 }
 
 # juicefs_change_decision <live|absent> <live_hash> <desired> <desired_hash> <ack> <fresh_install>
@@ -150,64 +107,36 @@ check_juicefs_existing_release() {
   esac
 }
 
+check_legacy_workloads() {
+  local ns="$1" ds="$2" ack="$3" live daemonsets pods
+  local instance="app.kubernetes.io/instance=${CUBE_RELEASE_INSTANCE}"
+  local component="app.kubernetes.io/component"
+  local -a get=(kubectl "${kubectl_opts[@]}" -n "${ns}" get)
+  daemonsets="$("${get[@]}" daemonset "${ds}" "${CUBE_OPS_AGENT_DS_NAME}" --ignore-not-found -o name)" || fail 'cannot check the legacy DaemonSets'
+  pods="$("${get[@]}" pods -l "${instance},${component} in (cube-node,ops-agent),!cube.tencent.com/node-key" -o name)" || fail 'cannot check the legacy Pods'
+  if [[ -n "${daemonsets}${pods}" ]]; then
+    fail 'legacy DaemonSets or Pods still exist; drain sandboxes, remove the DaemonSets, and wait for their Pods to stop before installing StatefulSets'
+  fi
+  live="$("${get[@]}" configmap "${CUBE_NODE_TEMPLATE_NAME}" --ignore-not-found -o name)" || fail 'cannot check the cube-node template'
+  if [[ -z "${live}" && "${CUBE_RELEASE_IS_INSTALL:-false}" != true && "$(normalize_bool "${ack}")" != true ]]; then
+    fail 'migrating to cube-node StatefulSets requires cubeNode.hostNetworkChangeAck: true after draining and removing the old workloads'
+  fi
+}
+
 main() {
-  local ns ds desired ack live err decision
+  local ns ds ack
 
   ns="${RELEASE_NAMESPACE:-}"
   ds="${CUBE_NODE_DS_NAME:-}"
-  desired="${CUBE_NODE_HOSTNETWORK_DESIRED:-true}"
   ack="${CUBE_NODE_HOSTNETWORK_CHANGE_ACK:-0}"
 
   [[ -n "${ns}" ]] || fail "RELEASE_NAMESPACE is required"
   [[ -n "${ds}" ]] || fail "CUBE_NODE_DS_NAME is required"
 
-  err="$(mktemp)"
-  if ! live="$(kubectl "${kubectl_opts[@]}" -n "${ns}" get daemonset "${ds}" \
-    -o jsonpath='{.spec.template.spec.hostNetwork}' 2>"${err}")"; then
-    # NotFound is the install case; any other error must not read as "safe to
-    # flip", so it fails the release instead.
-    if ! grep -q "NotFound" "${err}"; then
-      cat "${err}" >&2
-      rm -f "${err}"
-      fail "could not read DaemonSet ${ns}/${ds}"
-    fi
-    rm -f "${err}"
-    # A missing cube-node DaemonSet usually means a fresh install, but it can
-    # also be a manually deleted or half-installed release. Guard only what
-    # exists: a leftover JuiceFS mount DaemonSet still requires the ack, while
-    # creating one from nothing disrupts nothing.
-    if [[ -n "${CUBE_JUICEFS_DS_NAME:-}" ]]; then
-      check_juicefs_existing_release "${ns}" true
-    fi
-    log "no DaemonSet ${ns}/${ds} yet (fresh install); hostNetwork=${desired}"
-    return 0
-  fi
-  rm -f "${err}"
-
-  # On an existing release, creating the JuiceFS DaemonSet (first enable)
-  # recreates every cube-node Pod, so it needs the acknowledgement too.
+  check_legacy_workloads "${ns}" "${ds}" "${ack}"
   if [[ -n "${CUBE_JUICEFS_DS_NAME:-}" ]]; then
-    check_juicefs_existing_release "${ns}" false
+    check_juicefs_existing_release "${ns}" "${CUBE_RELEASE_IS_INSTALL:-false}"
   fi
-
-  decision="$(hostnet_change_decision "${live}" "${desired}" "${ack}")"
-  case "${decision}" in
-    keep)
-      log "hostNetwork unchanged ($(normalize_bool "${live}")); nothing to do"
-      if [[ "$(normalize_bool "${ack}")" == "true" ]]; then
-        log "WARNING: cubeNode.hostNetworkChangeAck is set while the mode is unchanged; remove it so a future mode change is gated again"
-      fi
-      ;;
-    ack-ok)
-      log "WARNING: hostNetwork changes to ${desired} with cubeNode.hostNetworkChangeAck=true; every Big Pod is recreated and the sandboxes still running on those nodes lose their networking"
-      ;;
-    block)
-      fail "$(block_message "$(normalize_bool "${live}")" "$(normalize_bool "${desired}")" "${ns}" "${ds}")"
-      ;;
-    *)
-      fail "internal error: unexpected decision '${decision}'"
-      ;;
-  esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

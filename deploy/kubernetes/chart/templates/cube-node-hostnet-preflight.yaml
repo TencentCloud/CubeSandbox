@@ -1,6 +1,6 @@
 {{- if .Values.cubeNode.enabled }}
 {{/*
-Pre-install/pre-upgrade/pre-rollback gate on cube-node's network mode; rules in
+Pre-install/pre-upgrade/pre-rollback gate on legacy cube-node migration; rules in
 files/cube-node-hostnet-preflight.sh. Like the cubevs CIDR preflight it is a Job
 on a control-plane node — it only needs the API, and Helm surfaces its failure
 message in the Hook logs. pre-rollback covers helm rollback / --atomic when the
@@ -36,6 +36,12 @@ rules:
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -115,8 +121,14 @@ spec:
               value: {{ .Release.Namespace | quote }}
             - name: CUBE_NODE_DS_NAME
               value: {{ include "cube.nodeName" . | quote }}
-            - name: CUBE_NODE_HOSTNETWORK_DESIRED
-              value: {{ ternary "true" "false" .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBE_NODE_TEMPLATE_NAME
+              value: {{ include "cube.nodeTemplateName" . | quote }}
+            - name: CUBE_OPS_AGENT_DS_NAME
+              value: {{ include "cube.opsAgentName" . | quote }}
+            - name: CUBE_RELEASE_INSTANCE
+              value: {{ .Release.Name | quote }}
+            - name: CUBE_RELEASE_IS_INSTALL
+              value: {{ .Release.IsInstall | quote }}
             - name: CUBE_NODE_HOSTNETWORK_CHANGE_ACK
               value: {{ ternary "true" "false" .Values.cubeNode.hostNetworkChangeAck | quote }}
             - name: CUBE_JUICEFS_DS_NAME

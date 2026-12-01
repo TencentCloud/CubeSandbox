@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Guard for cube-node's default network mode and for the host-port preflight that
-# only makes sense under it. No cluster required.
+# Guard for cube-node Pod networking and node-init network checks.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -37,11 +36,11 @@ import sys
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if re.search(r"(?m)^kind:\s*DaemonSet\s*$", doc)
+    if "  pod-template.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
 pathlib.Path(sys.argv[2]).write_text(matches[0] + "\n")
 PY
 }
@@ -55,18 +54,19 @@ extract_big_pod "$TMP_DIR/base.yaml" "$TMP_DIR/base-node.yaml"
 extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
 extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
 
-# The default decides whether sandbox tap devices survive Big Pod recreation, so
-# it is asserted rather than left to the values file alone.
-grep -qx '      hostNetwork: true' "$TMP_DIR/base-node.yaml" \
-  || fail "cube-node must default to the host network"
-grep -qx '      dnsPolicy: ClusterFirstWithHostNet' "$TMP_DIR/base-node.yaml" \
-  || fail "host network requires ClusterFirstWithHostNet for in-cluster DNS"
-
-# Opting into the Pod network flips both, so the opt-out stays usable.
+grep -qx '      hostNetwork: false' "$TMP_DIR/base-node.yaml" \
+  || fail "cube-node must use Pod networking"
+grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/base-node.yaml" \
+  || fail "Pod networking requires ClusterFirst"
 grep -qx '      hostNetwork: false' "$TMP_DIR/podnet-node.yaml" \
   || fail "cubeNode.hostNetwork=false must render the Pod network"
 grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/podnet-node.yaml" \
   || fail "the Pod network must render ClusterFirst"
+init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/base-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
+[[ "$init_order" == 'cube-netns-gate wait-node-prep cube-netns-init' ]] \
+  || fail "startup gate must precede node preparation and TAP migration, got: $init_order"
+grep -qx '            - --startup-gate' "$TMP_DIR/base-node.yaml" \
+  || fail "the first init must only install the startup gate"
 
 # hostNetwork is a Pod field: cube-s3lvol inherits it and must not carry its own
 # copy, which the API server would reject.
@@ -75,7 +75,7 @@ if [ "$(grep -c 'hostNetwork:' "$TMP_DIR/s3lvol-node.yaml")" != "1" ]; then
 fi
 grep -q 'name: cube-s3lvol' "$TMP_DIR/s3lvol-node.yaml" \
   || fail "expected the s3lvol sidecar in the same Pod"
-grep -qx '      hostNetwork: true' "$TMP_DIR/s3lvol-node.yaml" \
+grep -qx '      hostNetwork: false' "$TMP_DIR/s3lvol-node.yaml" \
   || fail "the sidecar must inherit the Pod's network mode"
 
 # The host-port preflight runs from cube-node-init, so the Bootstrap DaemonSet
@@ -113,8 +113,8 @@ def envs(path):
 base, podnet = envs(sys.argv[1]), envs(sys.argv[2])
 if base.get("CHECK_HOST_PORTS") != "true":
     raise SystemExit(f"CHECK_HOST_PORTS must default to true, got {base.get('CHECK_HOST_PORTS')!r}")
-if base.get("CUBE_NODE_HOST_NETWORK") != "true":
-    raise SystemExit("the default render must tell node-init it is on the host network")
+if base.get("CUBE_NODE_HOST_NETWORK") != "false":
+    raise SystemExit("the default render must tell node-init it is on the Pod network")
 if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966":
     raise SystemExit(f"unexpected default port set: {base.get('HOST_PORT_RESERVED_PORTS')!r}")
 if base.get("PREP_GENERATION") != "2":
@@ -320,4 +320,4 @@ sed -n '/^check_cidr_conflict()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scr
   | grep -q 'cidr_ip -o -4' \
   || fail "check_cidr_conflict must list addrs/routes via cidr_ip"
 
-echo "cube-node host-network default guard passed"
+echo "cube-node Pod network guard passed"

@@ -97,6 +97,9 @@ for f in node-cm node-ds component-cm component-ds; do
   [ -s "$TMP_DIR/$f.yaml" ] || { echo "could not locate rendered $f document" >&2; exit 1; }
 done
 grep -Fq 'endpoint: 127.0.0.1:13133' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'field: "spec.nodeName=${env:CUBE_NODE_NAME}"' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/components.yaml"
 grep -Fq 'hostNetwork: true' "$TMP_DIR/node-ds.yaml"
 [ "$(grep -c 'host: 127.0.0.1' "$TMP_DIR/node-ds.yaml")" -eq 2 ] || {
   echo "node Collector readiness/liveness probes must target 127.0.0.1" >&2

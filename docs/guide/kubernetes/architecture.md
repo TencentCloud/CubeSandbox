@@ -1,6 +1,6 @@
 # Architecture
 
-This page describes how CubeSandbox is delivered via the **Kubernetes / Helm Chart**: component layers, core and optional compute DaemonSets, install and startup order, and runtime paths for DNS / Proxy / Egress.
+This page describes CubeSandbox on Kubernetes: component layering, compute StatefulSets and node preparation DaemonSets, startup order, and runtime traffic flows.
 
 For install steps, see [Helm Install](./install.md). For compute image upgrades, see [Upgrade](./upgrade.md). For troubleshooting, see [FAQ](./faq.md).
 
@@ -18,7 +18,7 @@ For install steps, see [Helm Install](./install.md). For compute image upgrades,
 | Admin entry | WebUI | Deployment + Service + ConfigMap | Static console; reverse-proxies `/opsapi/` and `/cubeapi/v1/` to CubeOps (depends on `cubeOps.enabled`) |
 | Ops entry | cubemastercli | Deployment | CLI for `kubectl exec`; injects this Release’s CubeMaster endpoint |
 | Dependent storage | MySQL / Redis / MinIO | Built-in StatefulSet or third-party | Business data / Proxy and lifecycle state / S3 volume backend |
-| Compute · runtime | `cube-node` (Big Pod) | Native `apps/v1` DaemonSet | `wait-node-prep` init + cubelet with embedded network runtime + egress / optional s3lvol |
+| Compute · runtime | `cube-node` (Big Pod) | One operator-managed StatefulSet per compute node | Cubelet, egress, and optional sidecars |
 | Compute · artifacts | `cube-node-installer` | Native `apps/v1` DaemonSet | Installs shim / kernel / guest into the host toolbox |
 | Compute · node bootstrap | `cube-node-bootstrap` | Native `apps/v1` DaemonSet | `wait-pvm-host`, `cube-node-init`, writes `node-prep-ready` |
 | Compute · PVM host | `cube-node-pvm` | Native `apps/v1` DaemonSet (`placement.pvm` only) | PVM host kernel install (may reboot); manages L0 taints and writes fingerprints |
@@ -181,12 +181,12 @@ These options configure component packages and template artifacts. The S3
 Volume plugin (`volumeS3.*`) and S3lvol/SPDK (`cubeS3lvol.s3.*`) use separate
 settings.
 
-### 2.3 Compute plane: four core DaemonSets plus optional storage
+### 2.3 Compute plane: StatefulSets, node preparation, and optional storage
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` use `placement.compute` (**without** `allow-pvm-bootstrap`). `cube-node-pvm` uses `placement.pvm` (includes `allow-pvm-bootstrap`), so non-PVM nodes do not pull the large `cube-pvm-host-bootstrap` image.
 
-The four core compute lines (Big Pod / installer / bootstrap / PVM) are native
-`apps/v1` DaemonSets. Enabling `cubeJuiceFS` adds a fifth, `OnDelete` mount
+The Big Pod runs in an operator-managed StatefulSet. The installer, bootstrap,
+and PVM workloads remain `apps/v1` DaemonSets. Enabling `cubeJuiceFS` adds an `OnDelete` mount
 DaemonSet on the same compute placement; a format Job initializes the shared
 volume, and the mount is propagated through `/data/cubelet`. By default, a
 dedicated Redis StatefulSet stores JuiceFS metadata separately from Cube's
@@ -197,10 +197,10 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 
 #### Big Pod: `cube-node`
 
-- `hostNetwork: true` (host network by default; `cubeNode.hostNetwork: false` opts into the Pod network); native `apps/v1` DaemonSet.
+- `hostNetwork: false`: the operator-managed Big Pod uses the Pod network.
 - **initContainer**: `wait-node-prep` (**exits 0** when the fingerprint matches; not a long-running sidecar).
-- Image / resource / Pod template changes **recreate** the Big Pod. Sandbox tap devices and cubevs hooks live in the Pod netns: on the host network they survive that, on the Pod network they do not. See [Upgrade](./upgrade.md).
-- **NodeID** = `spec.nodeName` (`CUBE_SANDBOX_NODE_ID`); **Endpoint** = `status.podIP` (`CUBE_SANDBOX_ENDPOINT_IP`, the node IP on the host network). Because `NodeID` stays stable on the same node, control-plane (`CubeOps` / `CubeMaster`) and data-plane (`CubeProxy`) traffic resolves the node's live `Endpoint` dynamically by `NodeID` when the Pod IP changes — see [Node Operations · Node identity and dynamic IP resolution](../node-operations.md#node-identity-and-dynamic-ip-resolution).
+- Pod template changes recreate the Big Pod. Stable Pod IPs and TAP migration allow established L4 TCP flows to survive a brief pause; see [Upgrade](./upgrade.md).
+- **NodeID** = `spec.nodeName` (`CUBE_SANDBOX_NODE_ID`); **Endpoint** = `status.podIP` (`CUBE_SANDBOX_ENDPOINT_IP`). Control-plane and proxy traffic resolve the current endpoint by NodeID, which stays stable on the same node.
 - toolbox **whole tree** hostPath: `/usr/local/services/cubetoolbox`.
 
 | Container | Image | Responsibility |
@@ -314,7 +314,7 @@ Main validations:
 - `configureClusterDNS=true` requires `cubeProxy.domain`.
 - compute-only requires `externalControlPlane.masterEndpoint`.
 - When `pvmHostKernel.enabled=true`, `placement.pvm` must include `allow-pvm-bootstrap`, and it **must not** be written under `placement.compute`.
-- `security.hostNetwork` has been removed; cube-node's mode is `cubeNode.hostNetwork` (default true = host network).
+- `security.hostNetwork` has been removed; Big Pods only support Pod networking.
 
 Scheduling: control plane uses `placement.controlPlane`; `cube-node` / installer / bootstrap use `placement.compute`; `cube-node-pvm` uses `placement.pvm`. Chart-managed containers get `TZ` injected via `global.timezone` (default `Asia/Shanghai`).
 
@@ -481,8 +481,8 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `cubeProxy.configureClusterDNS` | `true` | Whether to write cluster CoreDNS |
 | `cubeNode.dns.sandbox.followNodeDns` | `true` | guest follows node DNS |
 | `cubeNode.pvmGuestKernel.enabled` | `true` | Whether first-install default prefers PVM guest |
-| `cubeNode.hostNetwork` | `true` | Host network; on the Pod network a Pod recreate breaks every sandbox's networking on the node |
-| `cubeNode.hostNetworkChangeAck` | `false` | One-time acknowledgement for the network-mode preflight Hook |
+| `cubeNode.hostNetwork` | `false` | Only Pod networking is supported |
+| `cubeNode.hostNetworkChangeAck` | `false` | One-time acknowledgement for legacy DaemonSet migration |
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap (may reboot nodes) |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | Hard NoSchedule node taint gate when PVM is not ready |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | Current `kvm_pvm` does not support host KPTI |

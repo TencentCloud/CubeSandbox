@@ -1,4 +1,16 @@
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
+{{- if and (hasKey .Values.cubeNode "workloadMode") (ne .Values.cubeNode.workloadMode "statefulset") }}
+{{- fail (printf "cubeNode.workloadMode=%v is no longer supported; remove this setting (drain and remove any legacy DaemonSets before upgrading)" .Values.cubeNode.workloadMode) }}
+{{- end }}
+{{- if .Values.cubeNode.enabled }}
+{{- if or .Values.cubeNode.hostNetwork (not .Values.security.hostPID) (not .Values.security.privileged) }}
+{{- fail "cube-node requires Pod networking (cubeNode.hostNetwork=false), security.hostPID=true and security.privileged=true" }}
+{{- end }}
+{{- $settings := .Values.cubeNode.statefulSet }}
+{{- if or (not $computeSelector) (lt (int $settings.maxUnavailable) 1) (lt (int $settings.ifindexFloor) 1) (lt (int $settings.operator.replicas) 1) }}
+{{- fail "StatefulSet mode requires a compute selector and positive maxUnavailable, ifindexFloor and operator replicas" }}
+{{- end }}
+{{- end }}
 {{- $controlPlaneSelector := .Values.placement.controlPlane.nodeSelector -}}
 {{- if and .Values.controlPlane.enabled (not $controlPlaneSelector) }}
 {{- fail "controlPlane.enabled=true requires placement.controlPlane.nodeSelector" }}
@@ -227,14 +239,13 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "cubeNode.placeholderSlots was removed; Big Pod no longer reserves cube-slot-1..6. Remove cubeNode.placeholderSlots from your values." }}
 {{- end }}
 {{- if hasKey .Values.security "hostNetwork" }}
-{{- fail "security.hostNetwork was removed; cube-node's network mode is cubeNode.hostNetwork (default true = host network). Remove security.hostNetwork from your values." }}
+{{- fail "security.hostNetwork was removed; cube-node uses Pod networking. Remove security.hostNetwork from your values." }}
 {{- end }}
 {{- if hasKey .Values.cubeNode "useAdvancedDaemonSet" }}
-{{- fail "cubeNode.useAdvancedDaemonSet was removed; cube-node uses a native apps/v1 DaemonSet. Remove cubeNode.useAdvancedDaemonSet from your values." }}
+{{- fail "cubeNode.useAdvancedDaemonSet was removed; cube-node uses StatefulSets. Remove cubeNode.useAdvancedDaemonSet from your values." }}
 {{- end }}
-{{- $nodeRolling := (((.Values.cubeNode).updateStrategy).rollingUpdate) | default dict -}}
-{{- if hasKey $nodeRolling "rollingUpdateType" }}
-{{- fail "cubeNode.updateStrategy.rollingUpdate.rollingUpdateType was removed; cube-node is a native apps/v1 DaemonSet. Remove rollingUpdateType from your values." }}
+{{- if hasKey .Values.cubeNode "updateStrategy" }}
+{{- fail "cubeNode.updateStrategy was removed; use cubeNode.statefulSet.maxUnavailable" }}
 {{- end }}
 {{- $installerRolling := (((.Values.cubeNodeInstaller).updateStrategy).rollingUpdate) | default dict -}}
 {{- if hasKey $installerRolling "rollingUpdateType" }}

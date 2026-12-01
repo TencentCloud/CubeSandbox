@@ -5,6 +5,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 global:
+  platform: kubernetes
   timezone: Asia/Shanghai
   # Cluster DNS domain used to build in-cluster Service FQDNs (mysql, redis,
   # minio, cube-master, cube-api). Override when the cluster is configured with
@@ -16,6 +17,10 @@ global:
   imageRegistry: ""
 
 images:
+  cubeNodeOperator:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
+    tag: v0.8.0
+    pullPolicy: IfNotPresent
   # Bootstrap DaemonSet init: installs/configures PVM host kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
@@ -819,16 +824,22 @@ minio:
       - ReadWriteOnce
   resources: {}
 
-# Node-local ops-agent DaemonSet: applies CubeOps-desired quota config to the
-# cubelet dynamicconf on every compute node. Shares the compute placement of
-# the cubelet DaemonSet and follows cubeNode.hostNetwork so CubeOps reaches it
-# on the same address the cubelet registers.
+# Node-local quota agent. Runs as a Big Pod sidecar at the address Cubelet registers.
 opsAgent:
   port: 8890
   resources: {}
   extraEnv: []
 
 cubeNode:
+  statefulSet:
+    maxUnavailable: 1
+    deleteOnUnlabel: true
+    ifindexFloor: 64
+    operator:
+      replicas: 2
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 200m, memory: 256Mi}
   # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
   # Restart Cubelet after changes; sandbox callers cannot modify this list.
   operatorAllowOut: []
@@ -836,35 +847,19 @@ cubeNode:
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
     kubectl.kubernetes.io/default-container: cubelet
-  # Native apps/v1 DaemonSet. Image/tag/resource changes recreate the Pod; on the
-  # Pod network that interrupts existing sandboxes on that node (see hostNetwork).
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   # Give cubelet time to exit cleanly on Pod delete. preStop only signals the
   # cubelet pidfile; containerd-shim-cube-rs / microVMs are left alone.
   terminationGracePeriodSeconds: 30
 
-  # Run cube-node on the host network (dnsPolicy becomes ClusterFirstWithHostNet):
-  # the Pod netns is the host's, so sandbox taps stay across Pod recreation —
-  # on the Pod network a recreate destroys the netns and breaks every sandbox's
-  # networking on that node. Trade-offs: NetworkPolicy cannot govern sandbox
-  # traffic, and cubelet / CubeS3lvol / cube-egress bind on the host (cubelet
-  # is unauthenticated — firewall it like kubelet). Set false only when
-  # NetworkPolicy must apply. On the Pod network CubeOps cannot push quota to
-  # ops-agent (pushes target the node IP); quota then converges via the 300s
-  # pull reconcile instead.
-  hostNetwork: true
-  # One-time acknowledgement read by the cube-node-hostnet preflight Hook
-  # (pre-install/pre-upgrade/pre-rollback): changing hostNetwork on an existing
-  # release recreates every Big Pod, so the Hook blocks until this is set.
-  # Remove it after that upgrade.
+  # cube-node only supports Pod networking. The explicit false value remains
+  # accepted in existing runtime values.
+  hostNetwork: false
+  # One-time migration acknowledgement. Drain and remove the legacy cube-node
+  # and ops-agent DaemonSets before setting this; remove it after upgrading.
   hostNetworkChangeAck: false
 
   # Stable NodeID = Kubernetes node name (CUBE_SANDBOX_NODE_ID).
-  # Endpoint = status.podIP (CUBE_SANDBOX_ENDPOINT_IP) — the node IP on the host
-  # network.
+  # Endpoint = status.podIP (CUBE_SANDBOX_ENDPOINT_IP).
   nodeIDSource: specNodeName
 
   # Default to the PVM profile so a labelled compute node can be initialized by
@@ -874,8 +869,7 @@ cubeNode:
     enabled: true
 
   network:
-    # Auto-detect the primary NIC in the Pod's netns (the host's with
-    # hostNetwork) and patch Cubelet eth_name.
+    # Auto-detect the primary NIC in the Pod's netns and patch Cubelet eth_name.
     autoDetectEthName: true
     # Leave empty to keep auto-detection. Set to pin Cubelet eth_name.
     ethName: ""
@@ -1449,7 +1443,7 @@ bootstrap:
       priorityClassCreate: true
       priorityValue: 1000000
       # requirePreflight=true installs the pre-install/pre-upgrade Hook that
-      # verifies PVM fingerprint/CNI before the compute DaemonSets roll. With
+      # verifies PVM fingerprint/CNI before compute workloads roll. With
       # no matching placement.pvm nodes the Hook logs and exits successfully;
       # nodes that join later are gated by the PVM DaemonSet.
       requirePreflight: true
@@ -1471,9 +1465,7 @@ bootstrap:
     checkBPFFS: true
     checkGlibc: true
     checkCIDR: true
-    # Fail when a reserved host port is already held. Runs under
-    # cubeNode.hostNetwork=true; the reserved-port set is part of the
-    # node-prep fingerprint, so changing it re-runs the check.
+    # Legacy node-init option. StatefulSet Big Pods do not bind host ports.
     checkHostPorts: true
     checkCubecowDeps: true
     dataCubelet:
@@ -1484,8 +1476,6 @@ bootstrap:
         size: 25G
 
 security:
-  # cube-node network mode is controlled by cubeNode.hostNetwork (default true =
-  # host network; false = Pod network).
   hostPID: true
   privileged: true
 
@@ -1597,7 +1587,8 @@ observability:
     image: "otel/opentelemetry-collector-contrib:0.162.0"
     pullPolicy: IfNotPresent
     scrapeInterval: "15s"
-    cubeletMetricsTarget: "127.0.0.1:9998"
+    # Empty discovers the ready Cubelet Pod on the collector's node.
+    cubeletMetricsTarget: ""
     # Per-node persistent state for filelog offsets, queued OTLP data, and the
     # Remote Write WAL. Keep this outside the sandbox log directory.
     stateHostPath: "/var/lib/cube-sandbox/otelcol-k8s"

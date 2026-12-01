@@ -68,6 +68,8 @@ RUN set -eux; \
       -o /out/bin/cubecli ./cmd/cubecli; \
     gcc -O2 -Wall -Wextra -Werror \
       -o /out/bin/cube-mntns-init ./cmd/cube-mntns-init/csrc/main.c; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" go build -trimpath -ldflags '-s -w' \
+      -o /out/bin/cube-netns-init ./cmd/cube-netns-init; \
     cd /workspace/volume-s3; \
     go mod download; \
     CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" go build -trimpath -ldflags '-s -w' \
@@ -129,6 +131,7 @@ RUN chmod +x /tmp/docker-install-volume-deps.sh \
 COPY --from=builder /out/Cubelet ${IMAGE_ROOT}/Cubelet
 COPY --from=builder /out/cube-vs ${IMAGE_ROOT}/cube-vs
 COPY --from=builder /out/bin/cube-mntns-init /usr/local/bin/cube-mntns-init
+COPY --from=builder /out/bin/cube-netns-init /usr/local/bin/cube-netns-init
 COPY examples/volume/cos/binary/cube-volume-cos.sh ${IMAGE_ROOT}/Cubelet/plugin/cube-volume-cos
 COPY examples/volume/cos/volume-cos.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-cos.conf.example
 COPY examples/volume/s3/volume-s3.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-s3.conf.example

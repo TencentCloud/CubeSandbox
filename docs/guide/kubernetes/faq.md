@@ -44,20 +44,23 @@ Related validations:
 
 How to label nodes: [Helm Install · Label nodes](./install.md#3-label-nodes-and-roles).
 
-### Compute DaemonSet Ready count is short
+### Compute workload Ready count is short
 
-First check the four native DaemonSets:
+The Big Pod runs in an operator-managed StatefulSet per compute node; the installer, bootstrap, and PVM host remain DaemonSets:
 
 ```bash
+kubectl -n cube-system get deploy -l app.kubernetes.io/component=cube-node-operator
+kubectl -n cube-system get statefulset -l app.kubernetes.io/component=cube-node
 kubectl -n cube-system get daemonset \
-  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
+  -l 'app.kubernetes.io/component in (cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
 ```
 
 | Symptom | Action |
 | --- | --- |
-| `DESIRED=0` | No nodes match `placement.compute` → add `cube-node=true` label |
-| `CURRENT < DESIRED` | Blocked by taints → check `compute` taint and tolerations |
-| `READY < CURRENT` | Pod is up but not Ready → for Big Pod, check `wait-node-prep` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
+| Operator Deployment not Ready | No StatefulSets are created or rolled → check the operator Pod logs |
+| A compute node has no StatefulSet | No node matches `placement.compute` → add the compute label, or the node was unlabelled for retirement |
+| StatefulSet `READY` < 1 | Blocked by taints, or the Pod is up but not Ready → for Big Pod, check `wait-node-prep` / `cube-netns-init` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
+| DaemonSet `CURRENT < DESIRED` / `READY < CURRENT` | Blocked by taints → check `compute` taint and tolerations; not Ready → see [Compute](#compute--pvm--sandbox) |
 
 ### CubeAPI `/health` fails in `helm test`
 
@@ -257,14 +260,13 @@ A common cause is inability to reach CubeMaster (network / DNS).
 
 ### All sandboxes on one node lost network at the same time
 
-Most likely the `cube-node` Pod on that node was recreated (manual deletion, DaemonSet template change, node drain) while running on the Pod network: sandbox TAP devices live in the Pod's netns there, so recreation destroys it and **all sandbox networking on the node breaks — inbound and outbound — and does not self-heal**. On the default host network the netns is the host's and survives recreation, so this symptom there points somewhere else. Confirm by comparing Pod age / UID with the incident time:
+Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready, kept its expected fixed IP, and completed `cube-netns-init` and Cubelet recovery:
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
 ```
 
-- **Recovery**: destroy and recreate the affected sandboxes.
-- **Prevention**: keep `cube-node` on the default host network (`cubeNode.hostNetwork: true`), where Pod recreation does not change the netns; see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). If you run on the Pod network because NetworkPolicy must govern sandbox traffic, the same section covers that trade-off.
+- If only existing TCP connections broke, reconnect and check whether the Pod IP changed. See [Upgrade](./upgrade.md) for rollout limits and when to drain.
 
 ### How do I run `cubecli` in a Kubernetes deployment?
 
@@ -281,7 +283,7 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 
 By default, `kubectl exec` enters the `cubelet` container in that `cube-node` Pod, which is the supported place to run `cubecli` in a Kubernetes deployment.
 
-For network-device diagnostics such as `cubecli container taps`, note which netns the TAP devices live in: with the default `hostNetwork: true` they are created in the host network namespace, so a host login shell and the `cube-node` Pod see the same devices. On the Pod network (`cubeNode.hostNetwork: false`) they live in the `cube-node` Pod's network namespace, and a host login shell cannot provide the same view — run the command inside the Pod there.
+Run network-device diagnostics such as `cubecli container taps` in the Big Pod. The TAPs are in the Pod's network namespace, not the host's.
 
 ### Sandbox start is slow (>10s) while the node is mostly idle
 
@@ -411,7 +413,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### Will `helm upgrade` interrupt existing sandboxes? Will Pod IP change?
 
-**Bumping Big Pod runtime images / changing the Pod template recreates the Pod (the UID changes).** What that costs the sandboxes depends on the network mode: on the Pod network the netns is destroyed and existing sandboxes on the node lose networking; on the default host network the netns survives — see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). Plan a maintenance window either way until in-place replacement lands. Bumping only Installer / Bootstrap / PVM while leaving the Big Pod template untouched can leave the Big Pod unchanged. Steps and red lines: [Upgrade](./upgrade.md).
+**Bumping Big Pod runtime images / changing the Pod template recreates the Pod (the UID changes).** On the same healthy node, the sandbox TAPs move into the replacement Pod's network namespace. With fixed Pod IPs (see `values-tke.yaml` for TKE), established L4 TCP connections survive a short pause by retransmitting and the Pod IP stays; without fixed Pod IPs, drain first — see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). Bumping only Installer / Bootstrap / PVM while leaving the Big Pod template untouched can leave the Big Pod unchanged. Steps and red lines: [Upgrade](./upgrade.md).
 
 Typical Big Pod recreate triggers: bump `images.cubelet` and other runtime images, add/remove containers, change volumeMount / securityContext / container name / env.
 

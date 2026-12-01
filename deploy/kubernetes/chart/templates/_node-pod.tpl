@@ -1,42 +1,45 @@
-{{- if .Values.cubeNode.enabled }}
-apiVersion: {{ include "cube.nodeDaemonSetAPIVersion" . }}
-kind: DaemonSet
-metadata:
-  name: {{ include "cube.nodeName" . }}
-  labels:
-    {{- include "cube.labels" . | nindent 4 }}
-    app.kubernetes.io/component: cube-node
-spec:
-  updateStrategy:
-    {{- toYaml .Values.cubeNode.updateStrategy | nindent 4 }}
-  selector:
-    matchLabels:
-      {{- include "cube.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: cube-node
-  template:
+{{- define "cube.nodePodTemplate" -}}
+{{- $annotations := .Values.cubeNode.podAnnotations | default dict | deepCopy -}}
+{{- $resources := .Values.cubeNode.resources | deepCopy -}}
+{{- if eq .Values.global.platform "tke" -}}
+{{- $_ := set $annotations "tke.cloud.tencent.com/vpc-ip-claim-delete-policy" "Never" -}}
+{{- $eniIP := dict "tke.cloud.tencent.com/eni-ip" "1" -}}
+{{- $resources = mergeOverwrite $resources (dict "requests" $eniIP "limits" $eniIP) -}}
+{{- end }}
     metadata:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: cube-node
       annotations:
-        {{- with .Values.cubeNode.podAnnotations }}
+        {{- with $annotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: true
       hostPID: {{ .Values.security.hostPID }}
-      hostNetwork: {{ .Values.cubeNode.hostNetwork }}
+      hostNetwork: false
       terminationGracePeriodSeconds: {{ include "cube.nodeTerminationGracePeriodSeconds" . }}
-      # With hostNetwork the Pod shares the host netns; ClusterFirstWithHostNet
-      # keeps in-cluster DNS working from the host network namespace.
-      dnsPolicy: {{ if .Values.cubeNode.hostNetwork }}ClusterFirstWithHostNet{{ else }}ClusterFirst{{ end }}
+      dnsPolicy: ClusterFirst
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       initContainers:
+        - name: cube-netns-gate
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
+          command: ["/usr/local/bin/cube-netns-init"]
+          args:
+            - --startup-gate
+            {{- if .Values.cubeNode.network.ethName }}
+            - {{ printf "--startup-gate-interface=%s" .Values.cubeNode.network.ethName | quote }}
+            {{- else if not .Values.cubeNode.network.autoDetectEthName }}
+            - --startup-gate-interface=eth0
+            {{- end }}
+          securityContext:
+            privileged: true
         # wait-node-prep: block until bootstrap wrote a matching node-prep-ready
         # fingerprint, then exit 0 so run containers can start.
         - name: wait-node-prep
@@ -52,6 +55,15 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        - name: cube-netns-init
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
+          command: ["/usr/local/bin/cube-netns-init"]
+          args:
+            - --sandbox-cidr={{ .Values.cubeNode.network.cidr | default "192.168.0.0/18" }}
+            - --ifindex-floor={{ .Values.cubeNode.statefulSet.ifindexFloor }}
+          securityContext:
+            privileged: true
       containers:
         # Artifact install (shim/kernel/guest) lives in cube-node-installer.
         - name: cubelet
@@ -93,19 +105,6 @@ spec:
               containerPort: 9998
             - name: cubelet-debug
               containerPort: 9966
-          lifecycle:
-            preStop:
-              exec:
-                command:
-                  - /bin/bash
-                  - -ec
-                  - |
-                    # Kill only this container's pidfile. Never pkill -f —
-                    # must not match containerd-shim-cube-rs / cube-runtime / VMM.
-                    pidfile=/run/cube-node/cubelet.pid
-                    if [[ -f "${pidfile}" ]]; then
-                      kill -TERM "$(cat "${pidfile}")" 2>/dev/null || true
-                    fi
           {{- if .Values.cubeNode.probes.startup.enabled }}
           startupProbe:
             {{- if .Values.cubeNode.probes.startup.exec }}
@@ -169,7 +168,7 @@ spec:
               mountPath: /var/run/s3lvol
           {{- end }}
           resources:
-            {{- toYaml .Values.cubeNode.resources | nindent 12 }}
+            {{- toYaml $resources | nindent 12 }}
         - name: cube-egress
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeEgress "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubeEgress.pullPolicy }}
@@ -380,6 +379,9 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
         {{- end }}
+      {{- if eq (include "cube.opsAgentEnabled" .) "true" }}
+{{ include "cube.opsAgentContainer" . }}
+      {{- end }}
       volumes:
         - name: host-root
           hostPath:
