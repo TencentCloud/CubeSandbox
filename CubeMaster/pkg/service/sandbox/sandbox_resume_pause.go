@@ -244,16 +244,32 @@ func cubeletReportsPaused(ctx context.Context, hostIP, sandboxID string) bool {
 }
 
 func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
-	return cubeletReportsState(ctx, hostIP, sandboxID, cubebox.ContainerState_CONTAINER_RUNNING)
+	return cubeletReportsStateWithTimeout(ctx, hostIP, sandboxID, cubebox.ContainerState_CONTAINER_RUNNING, 0)
+}
+
+func cubeletReportsRunningWithTimeout(ctx context.Context, hostIP, sandboxID string, timeout time.Duration) bool {
+	return cubeletReportsStateWithTimeout(ctx, hostIP, sandboxID, cubebox.ContainerState_CONTAINER_RUNNING, timeout)
 }
 
 func cubeletReportsState(ctx context.Context, hostIP, sandboxID string, want cubebox.ContainerState) bool {
+	return cubeletReportsStateWithTimeout(ctx, hostIP, sandboxID, want, 0)
+}
+
+func cubeletReportsStateWithTimeout(ctx context.Context, hostIP, sandboxID string, want cubebox.ContainerState, timeout time.Duration) bool {
 	if strings.TrimSpace(hostIP) == "" {
 		return false
 	}
-	listRsp, err := cubelet.List(ctx, cubelet.GetCubeletAddr(hostIP), &cubebox.ListCubeSandboxRequest{
-		Id: &sandboxID,
-	})
+	addr := cubelet.GetCubeletAddr(hostIP)
+	req := &cubebox.ListCubeSandboxRequest{Id: &sandboxID}
+	var (
+		listRsp *cubebox.ListCubeSandboxResponse
+		err     error
+	)
+	if timeout > 0 {
+		listRsp, err = cubelet.ListWithTimeout(ctx, addr, req, timeout)
+	} else {
+		listRsp, err = cubelet.List(ctx, addr, req)
+	}
 	if err != nil || listRsp == nil {
 		return false
 	}
@@ -355,9 +371,12 @@ func isPauseTimeoutMessage(msg string) bool {
 }
 
 // isPauseMissingSandboxErr reports the Cubelet 130483 "key not found" error
-// returned by Cubelet/services/cubebox/update.go (cubeboxMgr.Get ->
-// utils.ErrorKeyNotFound in Cubelet/pkg/utils/localstorage.go) when a pause RPC
-// hits a stale node whose local record was dropped by a cross-node resume.
+// returned when Cubelet's initial cubeboxMgr.Get lookup
+// (Cubelet/services/cubebox/update.go -> utils.ErrorKeyNotFound) fails after a
+// cross-node resume dropped the local record. Note that Cubelet also emits
+// 130483 (ErrorCode_InvalidParamFormat) for parameter/layout validation in
+// update.go and pause_cow.go, so both the code and the "key not found" marker
+// are matched intentionally.
 func isPauseMissingSandboxErr(rsp *types.Res) bool {
 	if rsp == nil || rsp.Ret == nil {
 		return false
@@ -367,7 +386,8 @@ func isPauseMissingSandboxErr(rsp *types.Res) bool {
 }
 
 // findRunningRerouteHost checks the shared Redis proxy map for a node other
-// than currentHostIP where the sandbox is actively RUNNING.
+// than currentHostIP where the sandbox is actively RUNNING, bounding the probe
+// with stalePauseProbeTimeout so an unresponsive node cannot exhaust PauseTTL.
 func findRunningRerouteHost(ctx context.Context, sandboxID, currentHostIP string) (string, string, bool) {
 	pm, ok := getSandboxProxyMapFn(ctx, sandboxID)
 	if !ok || pm == nil {
@@ -377,7 +397,9 @@ func findRunningRerouteHost(ctx context.Context, sandboxID, currentHostIP string
 	if targetIP == "" || targetIP == strings.TrimSpace(currentHostIP) {
 		return "", "", false
 	}
-	if !cubeletReportsRunning(ctx, targetIP, sandboxID) {
+	probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
+	defer cancel()
+	if !cubeletReportsRunningWithTimeout(probeCtx, targetIP, sandboxID, stalePauseProbeTimeout) {
 		return "", "", false
 	}
 	return strings.TrimSpace(pm.HostID), targetIP, true
@@ -434,7 +456,7 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	var redirected bool
 	for _, c := range candidates {
 		probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
-		ok := cubeletReportsRunning(probeCtx, c.hostIP, sandboxID)
+		ok := cubeletReportsRunningWithTimeout(probeCtx, c.hostIP, sandboxID, stalePauseProbeTimeout)
 		cancel()
 		if !ok {
 			continue

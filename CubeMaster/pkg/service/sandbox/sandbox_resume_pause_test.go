@@ -479,7 +479,8 @@ func TestClearStalePauseBindingProbesCurrentAndProxyHosts(t *testing.T) {
 
 	var probed []string
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
-	patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
+		require.Equal(t, stalePauseProbeTimeout, timeout)
 		probed = append(probed, addr)
 		if addr != "10.0.0.2" {
 			return &cubebox.ListCubeSandboxResponse{}, nil
@@ -528,7 +529,7 @@ func TestClearStalePauseBindingRedirectsPauseBeforeStaleRPC(t *testing.T) {
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
 
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
-	patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, _ time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
 		if addr != "10.0.0.2" {
 			return &cubebox.ListCubeSandboxResponse{}, nil
 		}
@@ -594,7 +595,7 @@ func TestPauseSandboxReroutesOnKeyNotFound(t *testing.T) {
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{SandboxID: sandboxID, HostID: "node-1", HostIP: "10.0.0.1"})
 
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
-	patches.ApplyFunc(cubelet.List, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, _ time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
 		if addr != "10.0.0.2" {
 			return &cubebox.ListCubeSandboxResponse{}, nil
 		}
@@ -716,9 +717,10 @@ func TestClearStalePauseBindingRedirectsToRecNodeWhenProxyMapAbsent(t *testing.T
 
 	var probed []string
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
-	patches.ApplyFunc(cubelet.List, func(ctx context.Context, addr string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(ctx context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
 		_, hasDeadline := ctx.Deadline()
 		require.True(t, hasDeadline, "stale pause probe must bound list ctx deadline")
+		require.Equal(t, stalePauseProbeTimeout, timeout)
 		probed = append(probed, addr)
 		if addr != "10.0.0.3" {
 			return &cubebox.ListCubeSandboxResponse{}, nil
@@ -737,4 +739,33 @@ func TestClearStalePauseBindingRedirectsToRecNodeWhenProxyMapAbsent(t *testing.T
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.3"}, probed)
 	require.Equal(t, "10.0.0.3", localcache.GetSandboxCache(sandboxID).HostIP)
 	require.Equal(t, "node-3", localcache.GetSandboxCache(sandboxID).HostID)
+}
+
+func TestFindRunningRerouteHostUsesBoundedProbeTimeout(t *testing.T) {
+	sandboxID := "sb-pause-reroute-bounded"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-2", HostIP: "10.0.0.2"}, true
+	}
+
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(ctx context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
+		require.Equal(t, "10.0.0.2", addr)
+		_, hasDeadline := ctx.Deadline()
+		require.True(t, hasDeadline, "reroute probe must bound ctx deadline")
+		require.Equal(t, stalePauseProbeTimeout, timeout)
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	hostID, hostIP, ok := findRunningRerouteHost(context.WithoutCancel(context.Background()), sandboxID, "10.0.0.1")
+	require.True(t, ok)
+	require.Equal(t, "node-2", hostID)
+	require.Equal(t, "10.0.0.2", hostIP)
 }
