@@ -310,10 +310,14 @@ function _M.resolve_backend(ins_id, container_port)
     -- mapping), so one fill refreshes the whole sandbox's route. The read gate
     -- then sees every served field present, which is the completeness signal.
     local metadata_map = {}
+    local has_port_mapping = false
     for i = 1, #metadata, 2 do
         local k = metadata[i]
         local v = metadata[i + 1]
         metadata_map[k] = v
+        if k:match("^%d+$") then
+            has_port_mapping = true
+        end
         cache:set(ins_id .. ":" .. k, v, timeout)
     end
     -- Optional fields must be re-written with encode_optional_cache_value so a
@@ -348,9 +352,12 @@ function _M.resolve_backend(ins_id, container_port)
     end
 
     -- Pause and displacement remove every dial field at once, so a route that
-    -- kept neither SandboxIP nor the port mapping has no address left. Answer
+    -- kept neither SandboxIP nor any port mapping has no address left. Answer
     -- it like a missing route: the E2B SDK reads only a 502 as "not running".
-    if utils:is_null(target_sandbox_ip) and utils:is_null(mapped_port) then
+    -- Key off the whole route, not the requested port: a legacy route without
+    -- SandboxIP that still maps other ports has an address, and the port it
+    -- does not map is the ordinary "port is not open" case below.
+    if utils:is_null(target_sandbox_ip) and not has_port_mapping then
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no dial fields",
                 ngx.var.http_x_cube_request_id, ins_id))

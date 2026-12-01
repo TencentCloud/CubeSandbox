@@ -80,6 +80,13 @@ package.loaded["redis_iresty"] = {
                         "AllowPublicTraffic", "true",
                     }, nil
                 end
+                if sandbox_id == "mixed-remote" then
+                    return {
+                        "HostIP", "10.0.0.2",
+                        "AllowPublicTraffic", "true",
+                        "3000", "23000",
+                    }, nil
+                end
                 if sandbox_id == "redis-error" then
                     return nil, "connection refused"
                 end
@@ -157,6 +164,15 @@ expect_exit(502,
     '{"sandboxId":"other-host","message":"The sandbox is running but port is not open","port":0,"code":502}',
     function()
         backend.resolve_backend("other-host", "70000")
+    end)
+
+-- "Stripped" is a property of the whole route, not of the requested port. A
+-- route without SandboxIP that still maps another port is answerable
+-- cross-node, so an unmapped port there is "port is not open", not "gone".
+expect_exit(502,
+    '{"sandboxId":"mixed-remote","message":"The sandbox is running but port is not open","port":4000,"code":502}',
+    function()
+        backend.resolve_backend("mixed-remote", "4000")
     end)
 
 -- Pause and displacement strip SandboxIP and every port mapping together. Such

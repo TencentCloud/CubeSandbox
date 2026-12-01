@@ -69,3 +69,8 @@ def test_e2b_header_routing_envd_via_fixed_address(
             f"unknown sandbox id should resolve no route (502); got "
             f"{unknown.status_code}: {unknown.text[:200]!r}"
         )
+        # The E2B SDKs key on the message, not the bare status.
+        assert "The sandbox was not found" in unknown.text, (
+            f"502 body must carry the E2B message; got "
+            f"{unknown.text[:200]!r}"
+        )
