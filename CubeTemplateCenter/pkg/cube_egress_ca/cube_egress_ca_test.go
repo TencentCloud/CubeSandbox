@@ -529,17 +529,17 @@ func TestOpenSSLSubjectHashOldHashesRawDER(t *testing.T) {
 	cnBytes := []byte("Test Printable CA!!")
 
 	printableSubject := append([]byte{
-		0x30, byte(28 + len(cnBytes) + 2), // SEQUENCE
-		0x31, byte(26 + len(cnBytes) + 2), // SET
-		0x30, byte(24 + len(cnBytes) + 2), // SEQUENCE (ATV)
+		0x30, byte(11 + len(cnBytes)), // SEQUENCE: SET header(2) + SET content
+		0x31, byte(9 + len(cnBytes)),  // SET: ATV header(2) + ATV content
+		0x30, byte(7 + len(cnBytes)),  // SEQUENCE (ATV): OID(5) + string header(2) + content
 		0x06, 0x03, 0x55, 0x04, 0x03, // OID 2.5.4.3 (commonName)
 		0x13, byte(len(cnBytes)), // PrintableString
 	}, cnBytes...)
 
 	utf8Subject := append([]byte{
-		0x30, byte(28 + len(cnBytes) + 2),
-		0x31, byte(26 + len(cnBytes) + 2),
-		0x30, byte(24 + len(cnBytes) + 2),
+		0x30, byte(11 + len(cnBytes)),
+		0x31, byte(9 + len(cnBytes)),
+		0x30, byte(7 + len(cnBytes)),
 		0x06, 0x03, 0x55, 0x04, 0x03,
 		0x0c, byte(len(cnBytes)), // UTF8String
 	}, cnBytes...)
