@@ -1466,36 +1466,18 @@ func (l *local) allocateSnapshotRootfs(ctx context.Context, opts *workflow.Creat
 	return replaceStaleResumeRootfs(ctx, store, sandboxID, templateID, desiredSizeBytes, err)
 }
 
-// replaceStaleResumeRootfs handles a resume whose derive found
-// sb-<id>-rootfs-gen0 already there: an earlier resume failed after deriving
-// it, and the reflink backend cannot confirm where an existing object came
-// from, so every retry would fail the same way (#1847). The object may hold
-// writes of the failed attempt's VM: drop it and derive a fresh one from the
-// snapshot the resume restores (templateID), which stays untouched. existsErr
-// is the error of the derive that collided.
+// replaceStaleResumeRootfs replaces sb-<id>-rootfs-gen0 left by an earlier
+// failed resume: resolve the pause source, keep gen0 while it is in use or
+// the check cannot tell, then delete it and derive it again from the source.
 //
-// The failed attempt's VM can outlive its rollback: when the runtime does not
-// exit in time the failover keeps the PAUSED row but leaves the VM running on
-// this disk, and the PAUSED row only knows the runtime of the pause, not of
-// that attempt. So keep the object while anything on this node still has it
-// open or mapped (fileInUse), or while that cannot be checked; the retry after
-// that VM is gone replaces it. The snapshot to derive from is resolved first,
-// so gen0 is not removed when that snapshot is already gone.
-//
-// Not covered:
-//   - The check and the delete are not atomic, and the lifecycle lock does not
-//     cover the earlier attempt's shim: a process that opens the object
-//     between them would still lose it.
-//   - Where leases cannot be taken (fs.leases-enable=0, say), the check fails
-//     and gen0 is kept on every retry.
-//   - When gen0 was already removed from disk outside cubecow, there is no
-//     path left to check. A leftover VM that still has the removed file open
-//     keeps writing to it, and the fresh gen0 is a different file.
+// Not covered: the check and delete are not atomic; when leases are
+// unavailable gen0 is kept; a gen0 already removed outside cubecow has no
+// path left to check.
 func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, templateID string, desiredSizeBytes uint64, existsErr error) (*cowVolume, error) {
 	name := SandboxRootfsName(sandboxID, 0)
 	source := cowTemplateRootfsName(templateID)
 	if _, err := store.ResolveDevPath(ctx, source, cowKindSnapshot); err != nil {
-		return nil, fmt.Errorf("%w; keeping it, resolving %s to derive it again from failed: %w", existsErr, source, err)
+		return nil, fmt.Errorf("%w; keeping it: resolving %s to derive it again failed: %w", existsErr, source, err)
 	}
 	path, err := store.ResolveDevPath(ctx, name, cowKindSnapshot)
 	// gen0 may have been removed outside cubecow (by hand, say) after the

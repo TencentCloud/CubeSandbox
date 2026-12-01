@@ -101,7 +101,7 @@ func (m *S3Cow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRoo
 		return nil, fmt.Errorf("snapshot rootfs is required")
 	}
 	// S3: sandbox rootfs is a RW volume cloned from a RO package snapshot.
-	volumeName := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
+	volumeName := SandboxRootfsName(sandboxID, gen)
 	devPath, err := m.createOrResolveVolumeFromSnapshot(ctx, snapshotRootfsVol, volumeName)
 	if err != nil {
 		return nil, err

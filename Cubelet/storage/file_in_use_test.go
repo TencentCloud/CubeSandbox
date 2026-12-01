@@ -29,6 +29,25 @@ func requireInUse(t *testing.T, path string, want bool) {
 	require.Equal(t, want, inUse)
 }
 
+// requireMappedInUse checks that a mapping keeps path in use until unmapped.
+func requireMappedInUse(t *testing.T, flag, prot, mapFlag int) {
+	t.Helper()
+	path := diskFile(t)
+	var fs unix.Statfs_t
+	require.NoError(t, unix.Statfs(path, &fs))
+	if fs.Type == unix.OVERLAYFS_SUPER_MAGIC {
+		t.Skip("overlayfs maps the file underneath, which the lease does not see")
+	}
+	f, err := os.OpenFile(path, flag, 0)
+	require.NoError(t, err)
+	mem, err := unix.Mmap(int(f.Fd()), 0, 4096, prot, mapFlag)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	requireInUse(t, path, true)
+	require.NoError(t, unix.Munmap(mem))
+	requireInUse(t, path, false)
+}
+
 func TestFileInUse(t *testing.T) {
 	t.Run("nobody has it open", func(t *testing.T) {
 		requireInUse(t, diskFile(t), false)
@@ -43,21 +62,14 @@ func TestFileInUse(t *testing.T) {
 			requireInUse(t, path, false)
 		})
 	}
-	t.Run("mapped, descriptor closed", func(t *testing.T) {
-		path := diskFile(t)
-		var fs unix.Statfs_t
-		require.NoError(t, unix.Statfs(path, &fs))
-		if fs.Type == unix.OVERLAYFS_SUPER_MAGIC {
-			t.Skip("overlayfs maps the file underneath, which the lease does not see")
-		}
-		f, err := os.OpenFile(path, os.O_RDWR, 0)
-		require.NoError(t, err)
-		mem, err := unix.Mmap(int(f.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-		require.NoError(t, err)
-		require.NoError(t, f.Close())
-		requireInUse(t, path, true)
-		require.NoError(t, unix.Munmap(mem))
-		requireInUse(t, path, false)
+	t.Run("mapped shared writable, descriptor closed", func(t *testing.T) {
+		requireMappedInUse(t, os.O_RDWR, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	})
+	t.Run("mapped private writable, descriptor closed", func(t *testing.T) {
+		requireMappedInUse(t, os.O_RDWR, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE)
+	})
+	t.Run("mapped read-only, descriptor closed", func(t *testing.T) {
+		requireMappedInUse(t, os.O_RDONLY, unix.PROT_READ, unix.MAP_SHARED)
 	})
 	t.Run("open by another process", func(t *testing.T) {
 		path := diskFile(t)
