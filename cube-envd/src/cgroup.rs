@@ -4,6 +4,7 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -50,6 +51,7 @@ struct CgroupSet {
     ptys: Arc<ProcessCgroup>,
     socats: Arc<ProcessCgroup>,
     user: Arc<ProcessCgroup>,
+    applied_mem_total: AtomicU64,
 }
 
 impl CgroupSet {
@@ -59,6 +61,7 @@ impl CgroupSet {
             ptys: group.clone(),
             socats: group.clone(),
             user: group,
+            applied_mem_total: AtomicU64::new(0),
         }
     }
 
@@ -67,6 +70,32 @@ impl CgroupSet {
             ProcessClass::Pty => self.ptys.clone(),
             ProcessClass::Socat => self.socats.clone(),
             ProcessClass::User => self.user.clone(),
+        }
+    }
+
+    fn refresh_memory_limits_if_changed(&self, root: &Path, meminfo_path: &Path) {
+        let applied = self.applied_mem_total.load(Ordering::Relaxed);
+        if applied == 0 {
+            return;
+        }
+        let Ok(current) = read_memtotal_bytes(meminfo_path) else {
+            return;
+        };
+        if current == applied {
+            return;
+        }
+        let Ok(available) = memory_limit_for_total(current) else {
+            return;
+        };
+        match apply_memory_limits(root, available) {
+            Ok(()) => self.applied_mem_total.store(current, Ordering::Relaxed),
+            Err(error) => tracing::warn!(
+                cgroup_root = %root.display(),
+                applied_mem_total = applied,
+                current_mem_total = current,
+                %error,
+                "failed to refresh cgroup memory limits after MemTotal change"
+            ),
         }
     }
 }
@@ -127,7 +156,11 @@ impl CgroupManager {
         } else {
             self.groups.clone().lock_owned().await
         };
-        if let Some(groups) = slot.as_ref() {
+        if let Some(groups) = slot.as_ref().cloned() {
+            drop(slot);
+            if matches!(class, ProcessClass::User | ProcessClass::Pty) {
+                groups.refresh_memory_limits_if_changed(&self.root, Path::new("/proc/meminfo"));
+            }
             return Ok(CgroupLease {
                 group: groups.get(class),
                 initializing: None,
@@ -193,23 +226,40 @@ impl Drop for CgroupLease {
     }
 }
 
-fn prepare(root: &Path) -> Result<CgroupSet, CgroupError> {
-    verify_cgroup2(root)?;
-    let memory = std::fs::read_to_string("/proc/meminfo")
-        .map_err(|error| io_error("read memory metrics", Path::new("/proc/meminfo"), error))?;
-    let total = memory
+fn read_memtotal_bytes(meminfo_path: &Path) -> Result<u64, CgroupError> {
+    let memory = std::fs::read_to_string(meminfo_path)
+        .map_err(|error| io_error("read memory metrics", meminfo_path, error))?;
+    memory
         .lines()
         .find_map(|line| line.strip_prefix("MemTotal:"))
         .and_then(|line| line.split_whitespace().next())
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|value| value.checked_mul(1024))
-        .ok_or_else(|| CgroupError("failed to calculate host memory".into()))?;
-    // Keep this reserve formula and the `ptys`/`user` child cgroup names in
-    // sync with agent/src/sandbox.rs::refresh_container_envd_memory_cgroups,
-    // which raises these limits after post-restore memory hotplug.
-    let available = total
+        .ok_or_else(|| CgroupError("failed to calculate host memory".into()))
+}
+
+fn memory_limit_for_total(total: u64) -> Result<u64, CgroupError> {
+    total
         .checked_sub((total / 8).min(128 * 1024 * 1024))
-        .ok_or_else(|| CgroupError("failed to calculate cgroup memory limit".into()))?;
+        .ok_or_else(|| CgroupError("failed to calculate cgroup memory limit".into()))
+}
+
+fn apply_memory_limits(root: &Path, available: u64) -> Result<(), CgroupError> {
+    let limit = available.to_string();
+    for group in ["ptys", "user"] {
+        for file in ["memory.high", "memory.max"] {
+            let path = root.join(group).join(file);
+            std::fs::write(&path, &limit)
+                .map_err(|error| io_error("configure cgroup", &path, error))?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare(root: &Path) -> Result<CgroupSet, CgroupError> {
+    verify_cgroup2(root)?;
+    let total = read_memtotal_bytes(Path::new("/proc/meminfo"))?;
+    let available = memory_limit_for_total(total)?;
 
     let ptys = create(
         root,
@@ -242,6 +292,7 @@ fn prepare(root: &Path) -> Result<CgroupSet, CgroupError> {
         ptys: Arc::new(ptys),
         socats: Arc::new(socats),
         user: Arc::new(user),
+        applied_mem_total: AtomicU64::new(total),
     })
 }
 
@@ -298,4 +349,63 @@ fn create(
 
 fn io_error(operation: &str, path: &Path, error: std::io::Error) -> CgroupError {
     CgroupError(format!("{operation} {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_updates_ptys_and_user_limits_when_memtotal_changes() {
+        let root =
+            std::env::temp_dir().join(format!("cube-envd-cgroup-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ptys = root.join("ptys");
+        let user = root.join("user");
+        std::fs::create_dir_all(&ptys).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+
+        let initial_total = 1024 * 1024 * 1024u64;
+        let initial_limit = memory_limit_for_total(initial_total).unwrap();
+        apply_memory_limits(&root, initial_limit).unwrap();
+
+        let meminfo = root.join("meminfo");
+        std::fs::write(&meminfo, "MemTotal:        2097152 kB\n").unwrap();
+
+        let group = Arc::new(ProcessCgroup { managed: None });
+        let set = CgroupSet {
+            ptys: group.clone(),
+            socats: group.clone(),
+            user: group,
+            applied_mem_total: AtomicU64::new(initial_total),
+        };
+
+        set.refresh_memory_limits_if_changed(&root, &meminfo);
+
+        let expected_total = 2 * 1024 * 1024 * 1024u64;
+        let expected_limit = memory_limit_for_total(expected_total).unwrap().to_string();
+        assert_eq!(
+            set.applied_mem_total.load(Ordering::Relaxed),
+            expected_total
+        );
+        for dir in [&ptys, &user] {
+            for file in ["memory.high", "memory.max"] {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join(file)).unwrap(),
+                    expected_limit
+                );
+            }
+        }
+
+        // No-op manager (applied_mem_total == 0) must not touch files.
+        let noop = CgroupSet::noop();
+        std::fs::write(&meminfo, "MemTotal:        4194304 kB\n").unwrap();
+        noop.refresh_memory_limits_if_changed(&root, &meminfo);
+        assert_eq!(
+            std::fs::read_to_string(user.join("memory.max")).unwrap(),
+            expected_limit
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
