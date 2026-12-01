@@ -131,7 +131,7 @@ flowchart LR
 | `score.enable_scorers` | 启用评分器。多机部署通常启用 `real_time_weighted_average`，且必须配好对应的 `plugin_conf`，否则该评分器不生效（有 Warn 日志）。 |
 | `score.resource_weights` | 各打分因子的权重；因子必须同时列在 `enable_weight_factors` 里。 |
 | `node_max_mvm_num` / `node_max_mvm_num_conf` | 全局或按实例类型限制单节点 MVM 数，与 Cubelet 上报值共同决定实际上限。 |
-| `disk_usage_max_percent` | 磁盘水位阈值，超过的节点被排除。 |
+| `disk_usage_max_percent` | 磁盘水位阈值，节点的数据盘或存储盘任一超过即被排除。Cubelet 在 `config.toml` 的 `root` 下统计数据盘（默认 `/data/cubelet/root`），在存储插件的 `data_path` 统计存储盘（默认 `/data/cubelet/storage`），或使用 cubecow 存储池的数据。系统盘（`/`）照常上报，但不会因此排除节点。 |
 | `affinityconf` / `node_affinity_selector_allowed_keys` | 按标签、可用区、机型等做亲和约束。 |
 
 :::

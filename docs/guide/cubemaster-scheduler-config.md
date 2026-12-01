@@ -131,7 +131,7 @@ Without scoring, filtering still runs, but selection leans toward the front of t
 | `score.enable_scorers` | Enabled scorers. Multi-node deployments usually enable `real_time_weighted_average` with its matching `plugin_conf`; without it the scorer is a no-op (Warn logged). |
 | `score.resource_weights` | Weight per scoring factor; each factor must also appear in `enable_weight_factors`. |
 | `node_max_mvm_num` / `node_max_mvm_num_conf` | Global or per-instance-type single-node MVM cap, combined with the Cubelet-reported value. |
-| `disk_usage_max_percent` | Disk watermark; nodes past it are excluded. |
+| `disk_usage_max_percent` | Disk watermark; a node is excluded once its data or storage disk passes it. Cubelet measures the data disk under `root` in `config.toml` (`/data/cubelet/root` by default) and the storage disk at the storage `data_path` (`/data/cubelet/storage` by default), or the cubecow pool. The system disk (`/`) is reported but never excludes a node. |
 | `affinityconf` / `node_affinity_selector_allowed_keys` | Affinity constraints by label, zone, instance type, and other selector keys. |
 
 :::
