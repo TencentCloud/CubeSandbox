@@ -142,6 +142,9 @@ token；任何失败都会回退一次到 CubeMaster URL，并在那里续传已
 sha256 校验把关。在 CubeMaster 上设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`
 可让所有下载都走 CubeMaster。
 
+直连 URL 使用 CubeMaster 的 `CUBE_S3_*` 地址签名，因此 Cubelet 需要能访问该地址。
+访问不到时，下载会在连接超时（5 秒）或响应头超时（10 秒）后回退到 CubeMaster，而不是失败。
+
 `RegisterTemplateRoutes`（TC 进程）只注册**无缓存纯 DB 路由**与**artifact 下载 / 内部 API**子集。两份清单由合同测试钉住，保证“模板写路由不漂移到 TC”。
 
 ## 5. 配置

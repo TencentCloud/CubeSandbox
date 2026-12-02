@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -89,7 +90,8 @@ func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error 
 // CreateImage call; the body transfer itself is not time-limited.
 var directDownloadClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.ResponseHeaderTimeout = 30 * time.Second
+	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	t.ResponseHeaderTimeout = 10 * time.Second
 	return &http.Client{Transport: t}
 }()
 

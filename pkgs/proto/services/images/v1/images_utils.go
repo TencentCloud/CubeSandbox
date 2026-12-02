@@ -11,8 +11,11 @@ import (
 )
 
 const (
-	MasterAnnotationsImageUserName = "cube.master.image.username"
-	MasterAnnotationsImagetoken    = "cube.master.image.token"
+	MasterAnnotationsImageUserName      = "cube.master.image.username"
+	MasterAnnotationsImagetoken         = "cube.master.image.token"
+	MasterAnnotationRootfsArtifactToken = "cube.master.rootfs.artifact.token"
+	// MasterAnnotationRootfsArtifactDirectURL is a presigned object-store URL.
+	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
 )
 
 func (x *ImageSpec) GetUsername() string {
@@ -28,7 +31,8 @@ func SafePrintImageSpec(imageReq *ImageSpec) string {
 		return "nil"
 	}
 	// Annotations carry registry credentials (MasterAnnotationsImagetoken /
-	// MasterAnnotationsImageUserName); mask them before the spec is logged.
+	// MasterAnnotationsImageUserName) and artifact download credentials; mask them
+	// before the spec is logged.
 	// Clone (deep copy) instead of copying the struct by value -- a proto
 	// message embeds protoimpl.MessageState (a sync.Mutex), so a value copy
 	// trips go vet's copylocks and is unsafe to modify.
@@ -36,7 +40,9 @@ func SafePrintImageSpec(imageReq *ImageSpec) string {
 	if safe.Annotations != nil {
 		ann := make(map[string]string, len(safe.Annotations))
 		for k, v := range safe.Annotations {
-			if k == MasterAnnotationsImagetoken || k == MasterAnnotationsImageUserName {
+			switch k {
+			case MasterAnnotationsImagetoken, MasterAnnotationsImageUserName,
+				MasterAnnotationRootfsArtifactToken, MasterAnnotationRootfsArtifactDirectURL:
 				v = "***"
 			}
 			ann[k] = v

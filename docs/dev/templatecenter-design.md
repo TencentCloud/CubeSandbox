@@ -117,6 +117,11 @@ the sha256 check gates both. Set
 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` on CubeMaster to keep every
 download on the CubeMaster route.
 
+The direct URL is signed with CubeMaster's `CUBE_S3_*` endpoint, so Cubelet
+must be able to reach that endpoint. If it cannot, the download falls back to
+CubeMaster after the 5-second connect timeout or the 10-second
+response-header timeout instead of failing.
+
 `RegisterTemplateRoutes` (the TC process) registers only the uncached pure-DB
 and file-serving subset. The two lists are pinned by contract tests
 (`TestCubeRoutesTemplateWritesStayOnCubeMaster`,
