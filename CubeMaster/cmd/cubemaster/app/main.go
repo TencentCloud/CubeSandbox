@@ -15,6 +15,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"time"
 
@@ -148,6 +149,12 @@ func (a *App) Run() {
 func coreInit(ctx context.Context, cfg *config.Config) error {
 
 	log.Init(config.GetLogConfig())
+
+	// Apply before business Init: pools and GC workers size from GOMAXPROCS.
+	cfg.ApplyMaxProcs()
+
+	CubeLog.WithContext(ctx).Infof("runtime: num_cpu=%d gomaxprocs=%d max_procs=%d",
+		runtime.NumCPU(), runtime.GOMAXPROCS(0), cfg.Common.MaxProcs)
 
 	if err := templatecenter.InitArtifactStore(ctx); err != nil {
 		return fmt.Errorf("artifact store: %w", err)
