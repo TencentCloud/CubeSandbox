@@ -416,6 +416,23 @@ http://<控制节点 IP>:12088
 
 详见[架构概览](./docs/zh/architecture/overview.md)和 [CubeVS 网络模型](./docs/zh/architecture/network.md)。
 
+## Agent Skills
+
+[`plugins/cubesandbox`](plugins/cubesandbox) 插件（构建/测试、部署、SDK 技能）
+用两份市场清单描述同一插件，格式分别对应各工具自己的 schema：
+
+- [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) —
+  OpenAI Codex 仓库级市场
+  （[文档](https://developers.openai.com/codex/plugins)）。在本仓库工作目录中
+  Codex 会自动发现；也可执行
+  `codex plugin marketplace add TencentCloud/CubeSandbox`，再在 `/plugins`
+  中安装。
+- [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) —
+  Claude Code 插件市场
+  （[文档](https://docs.claude.com/en/docs/claude-code/plugin-marketplaces)）。先执行
+  `/plugin marketplace add TencentCloud/CubeSandbox`，再执行
+  `/plugin install cubesandbox@cubesandbox`。
+
 ## 社区与贡献
 
 我们欢迎各种形式的贡献——Bug 报告、功能建议、文档改进、代码提交。
