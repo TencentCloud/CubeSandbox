@@ -46,8 +46,9 @@ func ResolveSandboxID(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 
-	entries := append(collectClusterSandboxIDs(ctx), collectPausedSandboxIDs(ctx)...)
-	cacheCollectedSandboxEntries(entries)
+	// Live scan entries come last so they win on duplicate IDs.
+	entries := append(collectPausedSandboxIDs(ctx), collectClusterSandboxIDs(ctx)...)
+	cacheCollectedSandboxEntries(ctx, entries)
 	clusterIDs := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		clusterIDs = append(clusterIDs, entry.SandboxID)
@@ -76,15 +77,44 @@ func mergeSandboxIDs(base, extra []string) []string {
 	return merged
 }
 
-func cacheCollectedSandboxEntries(entries []clusterSandboxEntry) {
+// cacheCollectedSandboxEntries seeds the cache from a cluster scan.
+func cacheCollectedSandboxEntries(ctx context.Context, entries []clusterSandboxEntry) {
+	// hosts maps each reported IP to its reporting node; last keeps scan order.
+	hosts := make(map[string]map[string]string, len(entries))
+	last := make(map[string]string, len(entries))
+	order := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.SandboxID == "" || entry.HostIP == "" {
 			continue
 		}
-		localcache.SetSandboxCache(entry.SandboxID, &localcache.SandboxCache{
-			SandboxID: entry.SandboxID,
-			HostID:    entry.HostID,
-			HostIP:    entry.HostIP,
+		if hosts[entry.SandboxID] == nil {
+			hosts[entry.SandboxID] = make(map[string]string, 2)
+			order = append(order, entry.SandboxID)
+		}
+		hosts[entry.SandboxID][entry.HostIP] = entry.HostID
+		last[entry.SandboxID] = entry.HostIP
+	}
+	for _, sandboxID := range order {
+		hostIP := last[sandboxID]
+		// A proxy host wins only if a scan reported it; the read is gated so an
+		// outage is not paid once per ghost.
+		if len(hosts[sandboxID]) > 1 {
+			var routedIP string
+			if gatedRouteRead(ctx, func() {
+				if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
+					routedIP = pm.HostIP
+				}
+			}) {
+				if _, routed := hosts[sandboxID][routedIP]; routed && routedIP != "" {
+					hostIP = routedIP
+				}
+			}
+		}
+		// A scan must not overwrite a fresh route.
+		localcache.SetSandboxCacheIfAbsent(sandboxID, &localcache.SandboxCache{
+			SandboxID: sandboxID,
+			HostID:    hosts[sandboxID][hostIP],
+			HostIP:    hostIP,
 		})
 	}
 }

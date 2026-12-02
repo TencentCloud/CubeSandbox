@@ -52,6 +52,7 @@ CubeSandbox 将计算节点的稳定身份标识（`node_id` / `InstanceID`）�
 - 存量不含 `HostID` 的 `sandbox:proxy:{sandboxID}` 路由，在 CubeMaster 和 CubeProxy 中都会自动降级使用静态 `HostIP`，无需数据迁移。
 - 推荐滚动升级顺序：先升级 **CubeOps**（节点心跳约 10s 内自动补齐 `cube:v1:shared:node:endpoint`），再升级 **CubeProxy** 和 **CubeMaster**（先升级 CubeMaster 再升级 CubeProxy 同样安全，旧版 CubeProxy 会忽略 `HostID` 并继续使用静态 `HostIP`）。
 - **多副本 CubeMaster 滚动升级注意事项**：在所有 CubeMaster 副本完成升级前，请避免执行跨节点 Resume。新旧版本混跑期间，旧版 CubeMaster 不识别 `HostID`，跨节点恢复时仅改写 `HostIP` 而不会清除新版写入的 `HostID`，可能导致该沙箱继续解析到旧节点。
+- **多副本 CubeMaster 滚动升级注意事项（路由缓存）**：旧版副本不消费 `sandbox:route:events` 事件流，其他副本发出失效通知后旧副本仍会继续使用本地缓存的路由。混版本集群内，该副本的路由可能持续指向旧节点，直到下一次周期性缓存重置（每 2 小时）为止。
 - **回滚注意事项**：若将 **CubeMaster** 从新版回滚到旧版，Redis 中已写入的 `HostID` 字段不会被旧版清理；后续旧版 CubeMaster 跨节点 Resume 时只改写 `HostIP`，而新版 CubeProxy 仍会按旧 `HostID` 解析并把流量导回原节点。回滚时请**先回滚 CubeProxy**，或清理受影响 `sandbox:proxy:{sandboxID}` 中的 `HostID` 字段。
 - **CubeProxy 平滑重载说明**：升级后通过 nginx 平滑重载保留的旧路由缓存项不含 `HostID` 字段，首次命中时会集中从 Redis 重新加载一次。
 

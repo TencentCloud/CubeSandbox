@@ -49,6 +49,10 @@ import (
 
 var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
+var proxyRouteGoneFn = localcache.ProxyRouteGone
+var routeReadAllowedFn = localcache.RouteReadAllowed
+var routeReadHealthyFn = localcache.RouteReadHealthy
+var routeReadBoundedFn = localcache.RouteReadBounded
 
 // JFSTemplateVariantResolver verifies that the variant selected for a
 // target host-fact class was built successfully. Templatecenter wires the DB
@@ -821,6 +825,7 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			proxy.ContainerToHostPorts = c.cubeletRspPorts
 		}
 
+		// A new sandbox ID is cached on no replica, so no invalidation is needed.
 		if err := setSandboxProxyMapFn(c.ctx, proxy); err != nil {
 			return err
 		}

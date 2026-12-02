@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/retry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -37,6 +38,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -256,6 +258,14 @@ func cubeletReportsState(ctx context.Context, hostIP, sandboxID string, want cub
 // READY with empty plugin-volume list (no ext_info → do not adjust refcount).
 var timedOutPauseProbe = cubeletReportsPaused
 
+// rewriteSandboxProxyMapFn rewrites a resumed route and invalidates peers.
+var rewriteSandboxProxyMapFn = func(ctx context.Context, proxy *proxytypes.SandboxProxyMap) error {
+	err := publishSandboxProxyMap(ctx, proxy)
+	// A failed write may still have applied.
+	localcache.PublishSandboxRouteInvalidate(ctx, proxy.SandboxID)
+	return err
+}
+
 func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string) (*pausesnap.Record, error) {
 	return recoverTimedOutPauseForResumeWithProbe(ctx, req, rec, hostIP, timedOutPauseProbe)
 }
@@ -391,10 +401,11 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) string {
 	hostIP = strings.TrimSpace(hostIP)
 	candidates := []string{hostIP}
-	var pmHostID string
+	proxyHost, pmHostID := "", ""
 	if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
-		if ip := strings.TrimSpace(pm.HostIP); ip != "" && ip != hostIP {
-			candidates = append(candidates, ip)
+		proxyHost = strings.TrimSpace(pm.HostIP)
+		if proxyHost != "" && proxyHost != hostIP {
+			candidates = append(candidates, proxyHost)
 			pmHostID = pm.HostID
 		}
 	}
@@ -750,9 +761,8 @@ func fillResumeRecreateFields(ctx context.Context, sandboxID string, out *cubebo
 	}
 }
 
-// refreshProxyMapAfterResume rewrites sandbox→backend routing for CubeProxy.
-// Preserves AllowPublicTraffic / TrafficAccessToken / MaskRequestHost /
-// CreatedAt from the pre-pause entry when present.
+// refreshProxyMapAfterResume rewrites sandbox→backend routing, keeping policy
+// fields from the pre-pause entry and leaving the old route on write failure.
 func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP string, cubeRsp *cubebox.RunCubeSandboxResponse) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostID = strings.TrimSpace(hostID)
@@ -805,13 +815,14 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 		}
 	}
 
-	if err := setSandboxProxyMapFn(ctx, proxy); err != nil {
+	// Retry to ride out Cluster transport errors and short Redis failovers.
+	bf := &wait.Backoff{Steps: 3, Duration: 100 * time.Millisecond, Factor: 2, Jitter: 0.3}
+	if err := retry.DoWithBackoff(func() error { return rewriteSandboxProxyMapFn(ctx, proxy) }, bf); err != nil {
 		return err
 	}
+	// Write back the new host; the publish echo only expired the entry.
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
-		SandboxID: sandboxID,
-		HostID:    hostID,
-		HostIP:    hostIP,
+		SandboxID: sandboxID, HostID: proxy.HostID, HostIP: proxy.HostIP,
 	})
 	log.G(ctx).Infof("resume: refreshed proxy map sandbox=%s host=%s sandboxIP=%s ports=%v",
 		sandboxID, hostIP, proxy.SandboxIP, proxy.ContainerToHostPorts)
@@ -863,6 +874,14 @@ func lookupPauseSnapshotID(ctx context.Context, sandboxID string) string {
 		return rec.SnapshotID
 	}
 	return ""
+}
+
+// pauseBindingHost returns the node a pause binding points at.
+func pauseBindingHost(ctx context.Context, sandboxID string) (string, string, bool) {
+	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil && rec.NodeIP != "" {
+		return rec.NodeID, rec.NodeIP, true
+	}
+	return "", "", false
 }
 
 // resumePlacement returns where Resume should Create. Same-node cases

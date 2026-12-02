@@ -9,10 +9,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -56,6 +59,30 @@ func TestDestroySandboxMissingSandboxReturnsNotFound(t *testing.T) {
 	assert.Equal(t, int(errorcode.ErrorCode_NotFound), got.Ret.RetCode)
 	assert.Equal(t, "no such sandbox", got.Ret.RetMsg)
 	assert.False(t, hookCalled, "after-destroy success hook should not run for missing sandbox")
+}
+
+func TestCallCubeletDestroyLeavesTombstoneWithoutPriorCache(t *testing.T) {
+	const id = "sb-sync-destroy-tombstone"
+	localcache.DeleteSandboxCache(id)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, f func(context.Context) error) error {
+		return f(ctx)
+	})
+	patches.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) {
+		return false, nil
+	})
+	patches.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return nil, false })
+	patches.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { return nil })
+	patches.ApplyFunc(runAfterDestroySandboxSuccessHook, func(context.Context, string) error { return nil })
+
+	err := callCubelet(context.Background(), "10.0.0.1:1", &cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+	assert.NoError(t, err)
+	cached := localcache.GetSandboxCache(id)
+	assert.NotNil(t, cached)
+	assert.Empty(t, cached.HostIP)
+	assert.Contains(t, localcache.ListKnownSandboxIDs(), id)
 }
 
 func TestSetSyncDestroyFailurePreservesDeleteAutoResumeBusinessCodes(t *testing.T) {

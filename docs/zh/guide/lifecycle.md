@@ -313,6 +313,19 @@ python examples/code-sandbox-quickstart/auto-kill.py
 - **失败回退**：自动恢复 RPC 失败时，CubeProxy 直接对客户端返回 503 + `Retry-After`，不会让用户卡在长超时上；当沙箱已经被销毁（`killing` / `killed`），则返回 502（消息为 `The sandbox was not found`，与 E2B 对已销毁沙箱的回复一致），让客户端立即停止重试。
 - **故障排查**：控制节点上执行 `docker logs cube-lifecycle-manager` 查看运行日志，关键事件包括 `create event applied`、`auto-paused sandbox`、`auto-resumed sandbox`、`timeout-killed sandbox`。每个 CubeProxy 副本额外提供 `GET http://<node-ip>:8082/admin/healthz`，其中 `heartbeat_last_pushed_ms` 表示该副本最近一次向 manager 上报心跳的时间戳。管理端口默认为 `8082`；由于 CubeProxy 使用主机网络，当该端口已被占用时可通过 `CUBE_PROXY_ADMIN_PORT` 覆盖。
 
+### 跨 CubeMaster 副本的路由缓存（`sandbox_cache_ttl`）
+
+每个 CubeMaster 副本都会缓存沙箱所在的节点。resume 把沙箱迁到其他节点，或在某个副本上销毁沙箱，都会通知其他副本，并在它们的下一次请求生效；`common.sandbox_cache_ttl` 决定漏掉通知时最长的不一致时间。
+
+| 场景 | 行为 |
+|------|------|
+| 沙箱在其他副本上被销毁 | 通知到达后，或最迟 `sandbox_cache_ttl` 后，`exec`、`info`、`update`、`timeout`、`refresh` 提示沙箱不存在 |
+| 沙箱在其他节点上被 resume | 通知到达后，或最迟 `sandbox_cache_ttl` 后，请求转向新节点 |
+| resume 重写路由连续 3 次失败 | resume 接口返回错误，但沙箱已在新节点上运行；`sandbox:proxy` 保留 resume 之前的路由，直到后续被重写。其他副本的缓存仍会过期，但这不会修正路由 |
+| Redis 500ms 内无响应 | 路由读取暂停 5 秒；已缓存节点的沙箱继续使用该节点，其余提示沙箱不存在 |
+
+`sandbox_cache_ttl` 默认 `1m`；小于 `1s` 的值会被提升为 `1s`；负值关闭过期，此时只靠通知和 2 小时的整体缓存重置收敛。
+
 ### 暂停资源释放与节点调度配额
 
 沙箱暂停后，其 CPU 和内存在物理上已被回收——但在默认情况下，节点资源计账仍然将暂停中（`paused`/`pausing`）的沙箱视为"已占用"调度配额。这意味着：即使大量闲置沙箱被暂停，宿主机上仍然没有"空位"来创建新沙箱。

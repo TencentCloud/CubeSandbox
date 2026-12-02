@@ -313,6 +313,19 @@ The repository ships with **no cluster-wide idle timeout** (`default_timeout_ins
 - **Failure mode**: when an auto-resume RPC fails, CubeProxy returns `503 + Retry-After` to the client immediately rather than hanging on a long timeout. When the sandbox has already been killed (`killing` / `killed`) the proxy returns `502` with the message `The sandbox was not found` instead, the same answer E2B gives for a killed sandbox, telling SDK clients to stop retrying.
 - **Diagnostics**: `docker logs cube-lifecycle-manager` (control node) is the runtime log for the auto-pause coordinator. Look for `create event applied`, `auto-paused sandbox`, `auto-resumed sandbox`, `timeout-killed sandbox`. Each CubeProxy replica additionally exposes `GET http://<node-ip>:8082/admin/healthz` reporting `heartbeat_last_pushed_ms` (the last time it announced itself to the manager). The admin port defaults to `8082`; override it with `CUBE_PROXY_ADMIN_PORT` when that port is already in use on the host (CubeProxy uses host networking).
 
+### Route cache across CubeMaster replicas (`sandbox_cache_ttl`)
+
+Each CubeMaster replica caches where a sandbox runs. A resume that moves a sandbox, or a destroy on one replica, is announced to the others and takes effect on their next request; `common.sandbox_cache_ttl` bounds how long a missed announcement can last.
+
+| Situation | Behavior |
+|-----------|----------|
+| Sandbox destroyed on another replica | `exec`, `info`, `update`, `timeout` and `refresh` report the sandbox as not found after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
+| Sandbox resumed on another node | Requests follow the new node after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
+| Resume route rewrite fails after 3 attempts | The resume API returns an error while the sandbox runs on the new node; `sandbox:proxy` keeps the pre-resume route until a later rewrite. Peers' caches are still expired, but that does not repair the route |
+| Redis does not answer within 500ms | Route reads pause for 5 seconds; sandboxes with a cached node keep using it, others are reported as not found |
+
+`sandbox_cache_ttl` defaults to `1m`; values below `1s` are raised to `1s`, and a negative value disables expiry so only the announcement and the 2-hour cache reset converge.
+
 ### Paused Resource Release & Scheduling Quota
 
 When a sandbox is paused, its CPU and memory are physically reclaimed — but by default, the node resource accounting still counts `paused`/`pausing` sandboxes as "occupied" against the scheduler quota. This means: even after many idle sandboxes are paused, the host still shows no available capacity to create new ones.
