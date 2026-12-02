@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -861,117 +860,44 @@ func (l *listener) OnEvent(data interface{}) {
 	}
 	previous := cfg
 	cfg = conf
-	applyMaxProcsOnReload(previous, conf)
+	prev, now := conf.ApplyMaxProcs()
+	logMaxProcsReload(previous, conf, prev, now)
 	notify(conf)
 }
 
-// applyMaxProcsOnReload re-applies common.max_procs after a hot reload. Widening
-// is not possible: once the width is lowered, the runtime default this process
-// started with is gone, so raising the value back needs a restart. Only an edit
-// that asks for something that cannot be applied is worth a warning.
-//
-// The decision is returned, not only logged, so a test can pin it without
-// parsing log output; every action other than maxProcsUnchanged logs once.
-func applyMaxProcsOnReload(previous, conf *Config) maxProcsReloadAction {
-	prev, now := conf.ApplyMaxProcs()
-	action := classifyMaxProcsReload(previous, conf, prev, now, maxProcsApplied.Load())
-	switch action {
-	case maxProcsNarrowed:
-		CubeLog.Infof("config reload: gomaxprocs %d -> %d (max_procs=%d)", prev, now, conf.Common.MaxProcs)
-	case maxProcsNotApplied:
-		CubeLog.Warnf("config reload: max_procs=%d not applied (gomaxprocs is already %d); max_procs only lowers the scheduler width",
-			conf.Common.MaxProcs, prev)
-	case maxProcsLostNarrowing:
-		CubeLog.Warnf("config reload: max_procs removed, gomaxprocs stays %d until restart", prev)
-	}
-	return action
-}
-
-type maxProcsReloadAction int
-
-const (
-	// maxProcsUnchanged covers "nothing to do" and "the edit asked for a value
-	// that is already meaningless here": both stay silent, so a reload that only
-	// touches an unrelated key does not produce a warning about a raise nobody
-	// made.
-	maxProcsUnchanged maxProcsReloadAction = iota
-	maxProcsNarrowed
-	maxProcsNotApplied
-	maxProcsLostNarrowing
-)
-
-// classifyMaxProcsReload decides what a reload did with common.max_procs, for
-// logging only. prev/now are the widths reported by ApplyMaxProcs, and narrowed
-// says whether max_procs is what set the current width (as opposed to sitting
-// above a runtime default it never touched).
-//
-// The messages have to stay true in the steady state, which is a value at or
-// above the width in effect: that is normal on a CPU-limited pod (Go 1.25
-// starts at the cgroup quota) and on any host where the cap was copied from a
-// bigger machine. So an edit that changes the value and still cannot be applied
-// is reported as "not applied", never as a raise -- the edit may well have been
-// a decrease -- and a removal is only worth a warning when a narrowing really
-// happened, because otherwise a restart would land on the same width.
-func classifyMaxProcsReload(previous, conf *Config, prev, now int, narrowed bool) maxProcsReloadAction {
+// logMaxProcsReload logs a max_procs reload. A smaller value is applied
+// immediately; any other change leaves the current width until restart.
+func logMaxProcsReload(previous, conf *Config, prev, now int) {
 	if prev != now {
-		return maxProcsNarrowed
+		CubeLog.Infof("config reload: gomaxprocs %d -> %d (max_procs=%d)", prev, now, conf.Common.MaxProcs)
+		return
 	}
-	if conf == nil || conf.Common == nil {
-		return maxProcsUnchanged
+	if previous == nil || previous.Common == nil {
+		return
 	}
-	before, hadBefore := 0, false
-	if previous != nil && previous.Common != nil {
-		before, hadBefore = previous.Common.MaxProcs, true
+	if previous.Common.MaxProcs == conf.Common.MaxProcs || conf.Common.MaxProcs == now {
+		return
 	}
-	changed := !hadBefore || before != conf.Common.MaxProcs
-	switch {
-	case conf.Common.MaxProcs > prev && changed:
-		return maxProcsNotApplied
-	case conf.Common.MaxProcs == 0 && narrowed && changed:
-		// The key was deleted after it had narrowed the process; the runtime
-		// default it would restore is no longer known. `changed` keeps later,
-		// unrelated reloads quiet: once the key is gone, deleting it again is not
-		// an event, and maxProcsApplied stays set for the life of the process.
-		return maxProcsLostNarrowing
-	}
-	return maxProcsUnchanged
+	CubeLog.Warnf("config reload: max_procs=%d not applied (gomaxprocs stays %d until restart)",
+		conf.Common.MaxProcs, now)
 }
 
-// ApplyMaxProcs lowers the Go scheduler width when common.max_procs asks for a
-// narrower one, and returns the width in effect before and after the call.
-//
-// It deliberately never raises the width. The Go runtime already picked one
-// from the CPU count, or on Go 1.25+ from the cgroup CPU quota (a pod limited
-// to 4 CPUs starts at 4), so raising would over-subscribe a limited container
-// and reintroduce the GC mark fan-out and per-P pool shards this knob exists to
-// remove. It also keeps a stricter GOMAXPROCS from the environment: the value
-// being compared is what the runtime actually chose, environment included.
+// ApplyMaxProcs lowers GOMAXPROCS when max_procs is smaller.
+// 0 keeps the runtime default.
 func (c *Config) ApplyMaxProcs() (prev, now int) {
 	prev = runtime.GOMAXPROCS(0)
-	if c == nil || c.Common == nil || c.Common.MaxProcs <= 0 || c.Common.MaxProcs >= prev {
+	n := c.Common.MaxProcs
+	if n <= 0 || n >= prev {
 		return prev, prev
 	}
-	// runtime.GOMAXPROCS returns the value it replaced, hence the explicit
-	// width below rather than the call's result.
-	runtime.GOMAXPROCS(c.Common.MaxProcs)
-	maxProcsApplied.Store(true)
-	return prev, c.Common.MaxProcs
+	runtime.GOMAXPROCS(n)
+	return prev, n
 }
-
-// maxProcsApplied records that max_procs actually set the width, as opposed to
-// sitting at or above a runtime default it never touched. A reload needs this
-// to tell "the key is what made this process narrow" from "the key has always
-// been inert here": only the former makes deleting it worth a warning, because
-// otherwise a restart would land on the same width.
-var maxProcsApplied atomic.Bool
 
 func preHandle(config *Config) (*Config, error) {
 	if config == nil {
 		return nil, errors.New("config is nil")
 	}
-	// Keep the wrapped reason: reporting only "xxx fail" hides why the
-	// configuration was rejected, which is all an operator sees at startup when
-	// a value is out of range (e.g. a negative max_procs).
 	if err := preComHandleConf(config); err != nil {
 		return nil, fmt.Errorf("preComHandleConf fail: %w", err)
 	}
@@ -994,8 +920,6 @@ func preComHandleConf(config *Config) error {
 		return errors.New("config.Common is nil")
 	}
 	if config.Common.MaxProcs < 0 {
-		// Reject instead of silently ignoring: a negative cap would otherwise
-		// look like "keep the default" while reading like a deliberate value.
 		return errors.New("common.max_procs must be >= 0")
 	}
 	if config.Common.HttpPort == 0 {
