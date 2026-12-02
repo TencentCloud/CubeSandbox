@@ -19,6 +19,11 @@ Pytest counterparts of the quickstart demos
   needed.
 - Egress policy is not bypassed by hairpin: a deny-all sandbox A is rejected
   when curling ``nodeIP:hostPort``.
+- Pause/resume (requires ``pause_resume``): a paused sandbox has no
+  host-port endpoint (404) and publishes a new one on resume; a restricted
+  sandbox keeps its traffic-token check across pause/resume; and once a paused
+  sandbox's address is handed to a new sandbox, requests for the paused one
+  never reach the new one.
 
 All cases are scheduler-placement independent: B is always created from the
 module-provisioned template that declares SERVICE_PORT, so the CubeProxy

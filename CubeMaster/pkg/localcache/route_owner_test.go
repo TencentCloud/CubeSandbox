@@ -328,8 +328,7 @@ func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 
 // A rewrite that moves the route to another node and drops a port must still
 // remove the dropped field; otherwise CubeProxy dials newNodeIP:oldHostPort,
-// an address no index guards. (A delete guarded by the old HostIP and run
-// after the write used to miss exactly this case.)
+// an address no index guards.
 func TestClaimSandboxProxyMapDropsRemovedDialFieldsAcrossNodes(t *testing.T) {
 	mr := setupRouteOwnerTest(t)
 	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{

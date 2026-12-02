@@ -295,15 +295,15 @@ func DeleteInstanceInfoMap(ctx context.Context, insID string) error {
 	return firstErr
 }
 
-// DeleteSandboxProxyMap removes a sandbox route and releases the owner index
-// entries it still holds. Index release is best effort: a leftover entry only
-// names an owner whose route is gone, which a later claim treats as stale.
 // deleteSandboxRouteKeyFn deletes one proxy route key. Indirection keeps the
 // release-after-delete ordering testable without a live Redis.
 var deleteSandboxRouteKeyFn = func(ctx context.Context, key string) error {
 	return l.deleteKeyFromRedis(ctx, key)
 }
 
+// DeleteSandboxProxyMap removes a sandbox route and releases the owner index
+// entries it still holds. Index release is best effort: a leftover entry only
+// names an owner whose route is gone, which a later claim treats as stale.
 func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
 	// Read the claims before deleting the route, but release them only after
 	// the route key is gone. Releasing first would leave a still-present route
