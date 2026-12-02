@@ -6,6 +6,7 @@ package cube
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -175,4 +176,25 @@ func applySandboxResourceOverride(templateReq, reqInOut *types.CreateCubeSandbox
 	annotations[constants.CubeAnnotationVMSnapshotMemoryMB] = strconv.Itoa(bootMem)
 	reqInOut.Annotations = annotations
 	return nil
+}
+
+// effectiveRequestForSnapshotPlacement builds a shallow preview of reqInOut
+// with template container resources and annotations merged plus any top-level
+// resource override applied, so cross-node snapshot placement sees the final
+// CPU/memory request rather than pre-merge empty containers.
+func effectiveRequestForSnapshotPlacement(templateReq, reqInOut *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {
+	if templateReq == nil {
+		return reqInOut, nil
+	}
+	preview := *reqInOut
+	preview.Containers = templateReq.Containers
+	if len(templateReq.Annotations) > 0 || len(reqInOut.Annotations) > 0 {
+		preview.Annotations = make(map[string]string, len(templateReq.Annotations)+len(reqInOut.Annotations))
+		maps.Copy(preview.Annotations, templateReq.Annotations)
+		maps.Copy(preview.Annotations, reqInOut.Annotations)
+	}
+	if err := applySandboxResourceOverride(templateReq, &preview, requestedSandboxResources(reqInOut)); err != nil {
+		return nil, err
+	}
+	return &preview, nil
 }

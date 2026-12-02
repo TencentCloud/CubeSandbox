@@ -557,7 +557,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}()
 	if strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
-		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, pinToOrigin)
+		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, templateReq, pinToOrigin)
 		if err != nil {
 			return err
 		}
@@ -885,14 +885,14 @@ func bindSnapshotCreateReplica(ctx context.Context, snapshotID string, reqInOut 
 }
 
 func bindSnapshotCreateReplicaWithHostMount(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) error {
-	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, pinToOrigin)
+	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, nil, pinToOrigin)
 	return err
 }
 
 // bindSnapshotCreateReplicaForCreate places the sandbox and returns the
 // restore source it used; nil on the legacy local fallback. A filesystem-only
 // source is never pinned to its origin.
-func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
+func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
 	delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	if err := ensureSnapshotReadyForNewUseFn(ctx, snapshotID); err != nil {
 		return nil, err
@@ -903,7 +903,7 @@ func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, 
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, src, pinToOrigin)
+		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, templateReq, src, pinToOrigin)
 	} else if err != nil && !errors.Is(err, templatecenter.ErrSnapshotNotFound) &&
 		!errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized) {
 		return nil, err
@@ -957,12 +957,16 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	})
 }
 
-func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+	effectiveReq, err := effectiveRequestForSnapshotPlacement(templateReq, reqInOut)
+	if err != nil {
+		return err
+	}
 	var reqRes *selctx.RequestResource
-	if config.GetConfig() != nil {
-		if r, err := sandbox.RequestResources(reqInOut); err == nil {
-			reqRes = r
-		}
+	if r, err := sandbox.RequestResources(effectiveReq); err == nil {
+		reqRes = r
+	} else if templateReq != nil {
+		return err
 	}
 	instanceType := strings.TrimSpace(reqInOut.InstanceType)
 	if instanceType == "" {

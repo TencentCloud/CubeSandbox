@@ -23,9 +23,12 @@ Set ``CUBE_RESIZE_E2E_TEMPLATE_ID`` to reuse a prebuilt 2C/1G->8C/4G template.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import pytest
@@ -100,8 +103,10 @@ def _verify_and_stop(signum, _frame):
     for blk in blocks:
         check.update(blk[:64])
     ok = "ok" if check.hexdigest() == expected else "corrupt"
-    with open(status_file + ".verify", "w", encoding="ascii") as fh:
+    tmp_verify = status_file + ".verify.tmp"
+    with open(tmp_verify, "w", encoding="ascii") as fh:
         fh.write(f"{ok}\\n")
+    os.replace(tmp_verify, status_file + ".verify")
     if signum == signal.SIGTERM:
         sys.exit(0)
 
@@ -349,10 +354,10 @@ def _start_memory_daemon(sb: Sandbox, *, alloc_mb: int, token: str, timeout: int
 def _verify_memory_daemon(sb: Sandbox, expected_pid: int, *, timeout: int = 30) -> None:
     out = _run_ok(
         sb,
-        f"rm -f /tmp/mem_daemon.status.verify && "
+        f"rm -f /tmp/mem_daemon.status.verify /tmp/mem_daemon.status.verify.tmp && "
         f"kill -0 {expected_pid} && "
         f"kill -USR1 {expected_pid} && "
-        f"for i in $(seq 1 30); do [ -f /tmp/mem_daemon.status.verify ] && break; sleep 0.2; done && "
+        f"for i in $(seq 1 30); do [ -s /tmp/mem_daemon.status.verify ] && break; sleep 0.2; done && "
         f"cat /tmp/mem_daemon.status.verify",
         timeout=timeout,
     )
@@ -930,3 +935,101 @@ def test_resized_sandbox_restart_preserves_resources_for_pause_and_snapshot(
                 item.close()
         for snap_id in reversed(snapshots):
             _delete_snapshot_with_retry(snap_id, cfg)
+
+
+def test_resized_sandbox_poststart_hook_uses_resized_cgroup_limits(
+    sdk_backend,
+    sdk_e2e_config,
+):
+    """Parent container cgroup limits must be raised before postStart hooks run."""
+    _require_cubesandbox(sdk_backend)
+    cfg = _sdk_config(sdk_e2e_config)
+
+    # Touch 1200 MiB (> 1024 MiB boot memory, < 2048 MiB resized memory) and
+    # record the parent cgroup memory/cpu limits observed inside postStart.
+    post_start_py = "\n".join(
+        [
+            "import os",
+            "mem_path = '/sys/fs/cgroup/memory.max' if os.path.exists('/sys/fs/cgroup/memory.max') else '/sys/fs/cgroup/memory/memory.limit_in_bytes'",
+            "cpu_path = '/sys/fs/cgroup/cpu.max' if os.path.exists('/sys/fs/cgroup/cpu.max') else '/sys/fs/cgroup/cpu/cpu.cfs_quota_us'",
+            "mem_lim = open(mem_path).read().strip()",
+            "cpu_lim = open(cpu_path).read().strip()",
+            "buf = bytearray(1200 * 1024 * 1024)",
+            "for i in range(0, len(buf), 4096): buf[i] = 1",
+            "open('/tmp/poststart-resize-ok.txt', 'w').write(f'{mem_lim}\\n{cpu_lim}\\n')",
+        ]
+    )
+    image = os.environ.get("CUBE_TEMPLATE_E2E_IMAGE") or DEFAULT_IMAGE
+    writable_layer_size = os.environ.get(
+        "CUBE_TEMPLATE_E2E_WRITABLE_LAYER_SIZE",
+        DEFAULT_WRITABLE_LAYER_SIZE,
+    )
+    payload = {
+        "image": image,
+        "cpu": BOOT_CPU_MCORES,
+        "memory": BOOT_MEMORY_MB,
+        "maxCpu": RESIZE_CPU_MCORES,
+        "maxMemory": RESIZE_MEMORY_MB,
+        "writableLayerSize": writable_layer_size,
+        "exposedPorts": [49983, 49999],
+        "probePort": 49999,
+        "probePath": "/health",
+        "alias": f"e2e-resize-poststart-{uuid.uuid4().hex[:8]}",
+        "lifecycle": {
+            "postStart": {
+                "exec": {
+                    "command": ["python3", "-c", post_start_py],
+                }
+            }
+        },
+    }
+    headers = {"Content-Type": "application/json"}
+    if getattr(sdk_e2e_config, "cube_api_key", None):
+        headers["X-API-Key"] = sdk_e2e_config.cube_api_key
+
+    req = urllib.request.Request(
+        f"{sdk_e2e_config.cube_api_url.rstrip('/')}/templates",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    tpl_id = None
+    try:
+        with template_build_slot(label="dynamic_resize_poststart_template"):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    created = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if _is_unsupported_arch_error(err_body):
+                    pytest.skip(f"cluster does not support x86_64 hotplug resize: {err_body}")
+                raise
+            tpl_id = created["templateID"]
+            _wait_template_ready(tpl_id, cfg)
+
+        sb = None
+        try:
+            sb = Sandbox.create(
+                template=tpl_id,
+                timeout=sdk_e2e_config.create_timeout,
+                cpu_count=RESIZE_CPU_MCORES,
+                memory_mb=RESIZE_MEMORY_MB,
+                config=cfg,
+            )
+            marker = sb.files.read("/tmp/poststart-resize-ok.txt").strip().splitlines()
+            assert len(marker) == 2, f"unexpected postStart marker: {marker!r}"
+            assert int(marker[0]) == RESIZE_MEMORY_MB * 1024 * 1024, (
+                f"postStart saw stale memory limit {marker[0]!r}, "
+                f"expected {RESIZE_MEMORY_MB * 1024 * 1024}"
+            )
+            expected_quota = RESIZE_CPU_MCORES * 100
+            observed_quota = int(marker[1].split()[0])
+            assert observed_quota == expected_quota, (
+                f"postStart saw stale cpu quota {marker[1]!r}, expected {expected_quota}"
+            )
+        finally:
+            if sb is not None:
+                _safe_kill_sandbox(sb)
+    finally:
+        if tpl_id:
+            _delete_template_with_retry(tpl_id, cfg)
