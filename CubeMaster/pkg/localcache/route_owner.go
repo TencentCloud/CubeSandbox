@@ -29,13 +29,22 @@ import (
 // new sandboxes while an earlier one is paused. A route left behind for the
 // earlier owner would then send its traffic to the new sandbox.
 //
-// Every route write therefore claims its addresses in owner indexes. When an
-// address is already owned by another sandbox whose route still points at it,
-// that sandbox loses all of its dial fields (every container-port mapping and
-// SandboxIP). Its identity and access fields stay: Resume inherits
-// AllowPublicTraffic / TrafficAccessToken from them and Delete locates the
-// node through HostIP. CubeProxy answers 502 "The sandbox was not found" for a
-// route without dial fields.
+// Every route write therefore claims its addresses in owner indexes. Each
+// address is indexed twice on its node: under the route's HostID and under
+// its HostIP. CubeProxy dials node_endpoint[HostID] and falls back to HostIP
+// when that node ID has no endpoint, so a stale route reaches an address
+// through either: the same node back on a new IP, or another node taking over
+// the old IP. A claim through either index evicts the old owner. The cost:
+// when a live node moves to a new IP and another live node takes over the old
+// one, a sandbox on the first node can be evicted by a claim on the second.
+// It then answers 502 until rewritten; it never reaches the wrong sandbox.
+//
+// When an address is already owned by another sandbox whose route still
+// points at it, that sandbox loses all of its dial fields (every
+// container-port mapping and SandboxIP). Its identity and access fields stay:
+// Resume inherits AllowPublicTraffic / TrafficAccessToken from them and
+// Delete locates the node through HostIP. CubeProxy answers 502 "The sandbox
+// was not found" for a route without dial fields.
 //
 // Each step is a single-key Redis operation so it works on Redis Cluster.
 
@@ -49,14 +58,15 @@ const (
 
 	// stripRouteDialFieldsScript removes every dial field (numeric
 	// container-port fields and SandboxIP) from one route Hash, but only while
-	// HostIP and the checked field still hold the values the caller verified.
-	// A sandbox that has meanwhile rewritten its route keeps it.
+	// the node field and the checked field still hold the values the caller
+	// verified. A sandbox that has meanwhile rewritten its route keeps it.
 	//
-	// KEYS[1] route key; ARGV[1] expected HostIP; ARGV[2] checked field;
-	// ARGV[3] expected value of the checked field. Returns fields removed.
+	// KEYS[1] route key; ARGV[1] node field (HostID or HostIP); ARGV[2] its
+	// expected value; ARGV[3] checked field; ARGV[4] its expected value.
+	// Returns the number of fields removed.
 	stripRouteDialFieldsScript = `
-if redis.call('HGET', KEYS[1], 'HostIP') ~= ARGV[1] then return 0 end
-if redis.call('HGET', KEYS[1], ARGV[2]) ~= ARGV[3] then return 0 end
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+if redis.call('HGET', KEYS[1], ARGV[3]) ~= ARGV[4] then return 0 end
 local del = {}
 for _, k in ipairs(redis.call('HKEYS', KEYS[1])) do
   if k == 'SandboxIP' or string.match(k, '^%d+$') then del[#del + 1] = k end
@@ -84,12 +94,12 @@ var writeSandboxRouteFn = func(ctx context.Context, key string, proxyInfo *types
 var (
 	routeOwnerEvictionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cube_route_owner_evictions_total",
-		Help: "Sandbox routes whose dial fields were removed because another sandbox claimed one of their addresses, by address kind.",
-	}, []string{"kind"})
+		Help: "Sandbox routes whose dial fields were removed because another sandbox claimed one of their addresses, by address kind and by the node index (id: HostID, ip: HostIP) that matched.",
+	}, []string{"kind", "node"})
 	routeOwnerStaleClaimsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cube_route_owner_stale_claims_total",
-		Help: "Owner index entries whose recorded owner no longer routes to the address, by address kind.",
-	}, []string{"kind"})
+		Help: "Owner index entries whose recorded owner no longer routes to the address, by address kind and node index (id: HostID, ip: HostIP).",
+	}, []string{"kind", "node"})
 )
 
 // RouteEviction describes a sandbox whose dial fields were removed because
@@ -97,54 +107,80 @@ var (
 type RouteEviction struct {
 	SandboxID string
 	Claimant  string
-	NodeIP    string
+	// NodeIP is the evicted sandbox's node IP, used to reach CubeProxy when
+	// no replica is registered.
+	NodeIP string
 	// Kind is "hostport" or "vmip"; Address is the host port or sandbox IP.
 	Kind    string
 	Address string
 }
 
 type routeClaim struct {
-	key    string
-	value  string
-	kind   string
-	nodeIP string
+	key   string
+	value string
+	kind  string
+	// nodeKind is rediskey.RouteOwnerNodeID or rediskey.RouteOwnerNodeIP;
+	// node is the HostID or HostIP it names.
+	nodeKind string
+	node     string
 	// field is the route Hash field that holds address for the owner.
 	field   string
 	address string
 }
 
-// buildRouteClaims lists the owner indexes a route occupies on nodeIP.
-func buildRouteClaims(sandboxID, nodeIP, sandboxIP string, ports map[string]string) []routeClaim {
+// routeNodeField is the route Hash field an owner index's node refers to.
+func routeNodeField(nodeKind string) string {
+	if nodeKind == rediskey.RouteOwnerNodeID {
+		return routeFieldHostID
+	}
+	return routeFieldHostIP
+}
+
+// buildRouteClaims lists the owner indexes a route on the node hostID /
+// hostIP occupies: every address once per non-empty node identity.
+func buildRouteClaims(sandboxID, hostID, hostIP, sandboxIP string, ports map[string]string) []routeClaim {
 	sandboxID = strings.TrimSpace(sandboxID)
-	nodeIP = strings.TrimSpace(nodeIP)
-	if sandboxID == "" || nodeIP == "" {
+	hostID = strings.TrimSpace(hostID)
+	hostIP = strings.TrimSpace(hostIP)
+	if sandboxID == "" || (hostID == "" && hostIP == "") {
 		return nil
 	}
-	claims := make([]routeClaim, 0, len(ports)+1)
+	type nodeRef struct{ kind, node string }
+	var nodes []nodeRef
+	if hostID != "" {
+		nodes = append(nodes, nodeRef{rediskey.RouteOwnerNodeID, hostID})
+	}
+	if hostIP != "" {
+		nodes = append(nodes, nodeRef{rediskey.RouteOwnerNodeIP, hostIP})
+	}
+	claims := make([]routeClaim, 0, (len(ports)+1)*len(nodes))
+	add := func(kind, field, address, value string) {
+		for _, n := range nodes {
+			key := rediskey.SandboxRouteOwnerHostPort(n.kind, n.node, address)
+			if kind == routeOwnerKindVMIP {
+				key = rediskey.SandboxRouteOwnerVMIP(n.kind, n.node, address)
+			}
+			claims = append(claims, routeClaim{
+				key:      key,
+				value:    value,
+				kind:     kind,
+				nodeKind: n.kind,
+				node:     n.node,
+				field:    field,
+				address:  address,
+			})
+		}
+	}
 	for containerPort, hostPort := range ports {
 		containerPort = strings.TrimSpace(containerPort)
 		hostPort = strings.TrimSpace(hostPort)
 		if !containerPortFieldRE.MatchString(containerPort) || hostPort == "" {
 			continue
 		}
-		claims = append(claims, routeClaim{
-			key:     rediskey.SandboxRouteOwnerHostPort(nodeIP, hostPort),
-			value:   sandboxID + "|" + containerPort,
-			kind:    routeOwnerKindHostPort,
-			nodeIP:  nodeIP,
-			field:   containerPort,
-			address: hostPort,
-		})
+		add(routeOwnerKindHostPort, containerPort, hostPort, sandboxID+"|"+containerPort)
 	}
 	if ip := strings.TrimSpace(sandboxIP); ip != "" {
-		claims = append(claims, routeClaim{
-			key:     rediskey.SandboxRouteOwnerVMIP(nodeIP, ip),
-			value:   sandboxID,
-			kind:    routeOwnerKindVMIP,
-			nodeIP:  nodeIP,
-			field:   routeFieldSandboxIP,
-			address: ip,
-		})
+		add(routeOwnerKindVMIP, routeFieldSandboxIP, ip, sandboxID)
 	}
 	sort.Slice(claims, func(i, j int) bool { return claims[i].key < claims[j].key })
 	return claims
@@ -161,8 +197,7 @@ func routeClaimsFromHash(sandboxID string, fields map[string]string) []routeClai
 			ports[k] = v
 		}
 	}
-	nodeIP := ResolveNodeIP(fields[routeFieldHostID], fields[routeFieldHostIP])
-	return buildRouteClaims(sandboxID, nodeIP, fields[routeFieldSandboxIP], ports)
+	return buildRouteClaims(sandboxID, fields[routeFieldHostID], fields[routeFieldHostIP], fields[routeFieldSandboxIP], ports)
 }
 
 // parseRouteOwner returns the owning sandbox and the route field holding the
@@ -212,45 +247,44 @@ func releaseRouteClaims(ctx context.Context, claims []routeClaim) {
 }
 
 // stripRouteDialFields removes the dial fields of the route stored at key
-// while HostIP still equals hostIP and field still equals value.
-func stripRouteDialFields(key, hostIP, field, value string) (int, error) {
-	return redis.Int(wrapredis.GetRedis().Do("EVAL", stripRouteDialFieldsScript, 1, key, hostIP, field, value))
+// while nodeField still equals node and field still equals value.
+func stripRouteDialFields(key, nodeField, node, field, value string) (int, error) {
+	return redis.Int(wrapredis.GetRedis().Do("EVAL", stripRouteDialFieldsScript, 1, key, nodeField, node, field, value))
 }
 
 // evictRouteOwner removes the dial fields of owner when its route still sends
-// claim.address on nodeIP to it. A stale index entry (the owner has moved on)
-// is reported but leaves the owner alone.
-func evictRouteOwner(ctx context.Context, owner, field, claimant, nodeIP string, claim routeClaim) (*RouteEviction, error) {
+// claim.address on claim's node to it. A stale index entry (the owner has
+// moved on) is reported but leaves the owner alone.
+func evictRouteOwner(ctx context.Context, owner, field, claimant string, claim routeClaim) (*RouteEviction, error) {
+	nodeField := routeNodeField(claim.nodeKind)
 	evicted := false
+	nodeIP := ""
 	for _, key := range sandboxRouteKeys(owner) {
 		fields, err := readRouteHash(key)
 		if err != nil {
 			return nil, fmt.Errorf("read route %s: %w", key, err)
 		}
-		if len(fields) == 0 {
+		if fields[nodeField] != claim.node || fields[field] != claim.address {
 			continue
 		}
-		hostIP := fields[routeFieldHostIP]
-		if ResolveNodeIP(fields[routeFieldHostID], hostIP) != nodeIP || fields[field] != claim.address {
-			continue
-		}
-		n, err := stripRouteDialFields(key, hostIP, field, claim.address)
+		n, err := stripRouteDialFields(key, nodeField, claim.node, field, claim.address)
 		if err != nil {
 			return nil, fmt.Errorf("strip route %s: %w", key, err)
 		}
 		if n > 0 {
 			evicted = true
+			nodeIP = ResolveNodeIP(fields[routeFieldHostID], fields[routeFieldHostIP])
 		}
 	}
 	if !evicted {
-		routeOwnerStaleClaimsTotal.WithLabelValues(claim.kind).Inc()
-		log.G(ctx).Debugf("route owner: %s %s on %s was indexed to %s, which no longer routes there",
-			claim.kind, claim.address, nodeIP, owner)
+		routeOwnerStaleClaimsTotal.WithLabelValues(claim.kind, claim.nodeKind).Inc()
+		log.G(ctx).Debugf("route owner: %s %s on %s %s was indexed to %s, which no longer routes there",
+			claim.kind, claim.address, claim.nodeKind, claim.node, owner)
 		return nil, nil
 	}
-	routeOwnerEvictionsTotal.WithLabelValues(claim.kind).Inc()
-	log.G(ctx).Warnf("route owner: evicted dial fields of sandbox %s: %s %s on %s now belongs to %s",
-		owner, claim.kind, claim.address, nodeIP, claimant)
+	routeOwnerEvictionsTotal.WithLabelValues(claim.kind, claim.nodeKind).Inc()
+	log.G(ctx).Warnf("route owner: evicted dial fields of sandbox %s: %s %s on %s %s now belongs to %s",
+		owner, claim.kind, claim.address, claim.nodeKind, claim.node, claimant)
 	return &RouteEviction{
 		SandboxID: owner,
 		Claimant:  claimant,
@@ -260,18 +294,30 @@ func evictRouteOwner(ctx context.Context, owner, field, claimant, nodeIP string,
 	}, nil
 }
 
+// routeOnNode reports whether a stored route points at the node hostID /
+// hostIP: the same node ID, the same HostIP, or a HostID that currently
+// resolves to hostIP.
+func routeOnNode(fields map[string]string, hostID, hostIP string) bool {
+	if hostID != "" && fields[routeFieldHostID] == hostID {
+		return true
+	}
+	return hostIP != "" && (fields[routeFieldHostIP] == hostIP ||
+		ResolveNodeIP(fields[routeFieldHostID], fields[routeFieldHostIP]) == hostIP)
+}
+
 // StripSandboxProxyDialFields removes every dial field of sandboxID's route
-// while the route still points at nodeIP, and releases the owner index
-// entries those fields held. Identity and access fields stay for Resume.
-// It reports whether any field was removed.
+// while the route still points at the node hostID / hostIP, and releases the
+// owner index entries those fields held. Identity and access fields stay for
+// Resume. It reports whether any field was removed.
 //
 // Pause calls it once Cubelet has released the sandbox's host ports and
 // sandbox IP: from then on the dial fields name addresses Cubelet may hand to
 // another sandbox.
-func StripSandboxProxyDialFields(ctx context.Context, sandboxID, nodeIP string) (bool, error) {
+func StripSandboxProxyDialFields(ctx context.Context, sandboxID, hostID, hostIP string) (bool, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
-	nodeIP = strings.TrimSpace(nodeIP)
-	if sandboxID == "" || nodeIP == "" {
+	hostID = strings.TrimSpace(hostID)
+	hostIP = strings.TrimSpace(hostIP)
+	if sandboxID == "" || (hostID == "" && hostIP == "") {
 		return false, nil
 	}
 	stripped := false
@@ -280,15 +326,12 @@ func StripSandboxProxyDialFields(ctx context.Context, sandboxID, nodeIP string) 
 		if err != nil {
 			return stripped, fmt.Errorf("read route %s: %w", key, err)
 		}
-		hostIP := fields[routeFieldHostIP]
-		if hostIP == "" {
-			continue
-		}
-		if hostIP != nodeIP && ResolveNodeIP(fields[routeFieldHostID], hostIP) != nodeIP {
+		routeHostIP := fields[routeFieldHostIP]
+		if routeHostIP == "" || !routeOnNode(fields, hostID, hostIP) {
 			continue
 		}
 		claims := routeClaimsFromHash(sandboxID, fields)
-		n, err := stripRouteDialFields(key, hostIP, routeFieldHostIP, hostIP)
+		n, err := stripRouteDialFields(key, routeFieldHostIP, routeHostIP, routeFieldHostIP, routeHostIP)
 		if err != nil {
 			return stripped, fmt.Errorf("strip route %s: %w", key, err)
 		}
@@ -311,8 +354,7 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		return nil, errors.New("sandbox proxy map requires a sandbox id")
 	}
 	sandboxID := proxyInfo.SandboxID
-	nodeIP := ResolveNodeIP(proxyInfo.HostID, proxyInfo.HostIP)
-	claims := buildRouteClaims(sandboxID, nodeIP, proxyInfo.SandboxIP, proxyInfo.ContainerToHostPorts)
+	claims := buildRouteClaims(sandboxID, proxyInfo.HostID, proxyInfo.HostIP, proxyInfo.SandboxIP, proxyInfo.ContainerToHostPorts)
 	// The stored route's claims are the indexes to release after the write.
 	routeKey := rediskey.SandboxProxy(sandboxID)
 	oldFields, err := readRouteHash(routeKey)
@@ -322,6 +364,9 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 	previous := routeClaimsFromHash(sandboxID, oldFields)
 
 	var evictions []RouteEviction
+	// An evicted sandbox has no dial field left, so the other index of the
+	// same address (or any further address) has nothing more to evict.
+	evicted := make(map[string]bool)
 	for _, claim := range claims {
 		current, err := redis.String(wrapredis.GetRedis().Do("GET", claim.key))
 		if err != nil && !errors.Is(err, redis.ErrNil) {
@@ -329,14 +374,15 @@ func ClaimSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap)
 		}
 		if current != "" && current != claim.value {
 			owner, field := parseRouteOwner(claim.kind, current)
-			if owner != "" && owner != sandboxID && field != "" {
-				ev, err := evictRouteOwner(ctx, owner, field, sandboxID, nodeIP, claim)
+			if owner != "" && owner != sandboxID && field != "" && !evicted[owner] {
+				ev, err := evictRouteOwner(ctx, owner, field, sandboxID, claim)
 				if err != nil {
 					// Leave the index naming the old owner so a retry
 					// verifies and evicts again.
 					return evictions, fmt.Errorf("evict route owner %s of %s: %w", owner, claim.key, err)
 				}
 				if ev != nil {
+					evicted[owner] = true
 					evictions = append(evictions, *ev)
 				}
 			}

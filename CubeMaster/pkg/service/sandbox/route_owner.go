@@ -39,8 +39,8 @@ func publishSandboxProxyMap(ctx context.Context, proxy *proxytypes.SandboxProxyM
 // pause metadata is recorded. A timed-out pause RPC does not call it: the
 // sandbox may still be running. Failures are logged only: the claim check on
 // the next sandbox to receive an address still evicts this route.
-func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {
-	stripped, err := stripSandboxProxyDialFieldsFn(ctx, sandboxID, nodeIP)
+func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeID, nodeIP string) {
+	stripped, err := stripSandboxProxyDialFieldsFn(ctx, sandboxID, nodeID, nodeIP)
 	if err != nil {
 		log.G(ctx).Warnf("pause: release route of sandbox %s on %s: %v", sandboxID, nodeIP, err)
 		return

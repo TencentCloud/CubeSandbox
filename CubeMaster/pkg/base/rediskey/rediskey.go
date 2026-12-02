@@ -89,18 +89,26 @@ func CubeProxyHeartbeat() string {
 	return join(Prefix, Version, ScopeShared, "cube_proxy", "heartbeat")
 }
 
-// SandboxRouteOwnerHostPort records which sandbox currently owns the data-plane
-// address nodeIP:hostPort. Value: "{sandboxID}|{containerPort}".
-// Format: cube:v1:master:sandbox:route-owner:hostport:{nodeIP}:{hostPort}
-func SandboxRouteOwnerHostPort(nodeIP, hostPort string) string {
-	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "hostport", nodeIP, hostPort)
+// Route owner indexes name a node by its node ID (the route's HostID) or by
+// the HostIP written in the route. Every address is indexed under both.
+const (
+	RouteOwnerNodeID = "id"
+	RouteOwnerNodeIP = "ip"
+)
+
+// SandboxRouteOwnerHostPort records which sandbox currently owns hostPort on a
+// node. nodeKind is RouteOwnerNodeID or RouteOwnerNodeIP and node the node ID
+// or HostIP. Value: "{sandboxID}|{containerPort}".
+// Format: cube:v1:master:sandbox:route-owner:hostport:{id|ip}:{node}:{hostPort}
+func SandboxRouteOwnerHostPort(nodeKind, node, hostPort string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "hostport", nodeKind, node, hostPort)
 }
 
-// SandboxRouteOwnerVMIP records which sandbox currently owns sandboxIP on the
-// node nodeIP. Value: "{sandboxID}".
-// Format: cube:v1:master:sandbox:route-owner:vmip:{nodeIP}:{sandboxIP}
-func SandboxRouteOwnerVMIP(nodeIP, sandboxIP string) string {
-	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "vmip", nodeIP, sandboxIP)
+// SandboxRouteOwnerVMIP records which sandbox currently owns sandboxIP on a
+// node, named as in SandboxRouteOwnerHostPort. Value: "{sandboxID}".
+// Format: cube:v1:master:sandbox:route-owner:vmip:{id|ip}:{node}:{sandboxIP}
+func SandboxRouteOwnerVMIP(nodeKind, node, sandboxIP string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "vmip", nodeKind, node, sandboxIP)
 }
 
 // LockSandbox is the Master op lock for pause / resume / delete on one sandbox.

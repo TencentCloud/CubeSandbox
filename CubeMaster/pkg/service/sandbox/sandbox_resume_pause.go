@@ -168,7 +168,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// Cubelet has released the host ports and sandbox IP, so stop routing to
 	// them now. Waiting for Complete would keep the route alive when the
 	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
-	releasePausedSandboxRoute(ctx, req.SandboxID, hostIP)
+	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, hostIP)
 	if s := updateStagesFrom(ctx); s != nil {
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}

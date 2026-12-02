@@ -19,8 +19,8 @@ func recordPauseRouteStrips(t *testing.T, stripped bool, stripErr error) *[]stri
 	old := stripSandboxProxyDialFieldsFn
 	t.Cleanup(func() { stripSandboxProxyDialFieldsFn = old })
 	var calls []string
-	stripSandboxProxyDialFieldsFn = func(_ context.Context, sandboxID, nodeIP string) (bool, error) {
-		calls = append(calls, sandboxID+"@"+nodeIP)
+	stripSandboxProxyDialFieldsFn = func(_ context.Context, sandboxID, nodeID, nodeIP string) (bool, error) {
+		calls = append(calls, sandboxID+"@"+nodeID+"/"+nodeIP)
 		return stripped, stripErr
 	}
 	return &calls
@@ -46,7 +46,7 @@ func TestPauseReleasesRouteOnceCubeletPaused(t *testing.T) {
 			patchPauseDependencies(t, tc.failure, "xfs")
 			calls := recordPauseRouteStrips(t, false, nil)
 
-			rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
+			rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "node-1", "127.0.0.1")
 
 			if tc.wantSuccess {
 				require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
@@ -54,7 +54,7 @@ func TestPauseReleasesRouteOnceCubeletPaused(t *testing.T) {
 				require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 			}
 			if tc.wantRelease {
-				require.Equal(t, []string{"sb@127.0.0.1"}, *calls)
+				require.Equal(t, []string{"sb@node-1/127.0.0.1"}, *calls)
 			} else {
 				require.Empty(t, *calls, "a failed pause may leave the sandbox running; its route must stay")
 			}
@@ -77,7 +77,7 @@ func TestReleasePausedSandboxRoutePurgesOnlyStrippedRoutes(t *testing.T) {
 			recordPauseRouteStrips(t, tc.stripped, tc.stripErr)
 			purged := stubRouteOwner(t, nil, nil, errors.New("purge failures are logged only"))
 
-			releasePausedSandboxRoute(context.Background(), "sb", "10.0.0.1")
+			releasePausedSandboxRoute(context.Background(), "sb", "node-1", "10.0.0.1")
 
 			if tc.wantPurge {
 				require.Equal(t, []string{"sb@10.0.0.1"}, *purged)

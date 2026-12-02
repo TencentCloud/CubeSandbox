@@ -147,7 +147,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 	oldStrip := stripSandboxProxyDialFieldsFn
 	t.Cleanup(func() { stripSandboxProxyDialFieldsFn = oldStrip })
-	stripSandboxProxyDialFieldsFn = func(context.Context, string, string) (bool, error) { return false, nil }
+	stripSandboxProxyDialFieldsFn = func(context.Context, string, string, string) (bool, error) { return false, nil }
 	return p
 }
 func TestPauseLocalBoundary(t *testing.T) {
