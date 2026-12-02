@@ -285,12 +285,22 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 //   - The final component is resolved too: callers Stat/Read/Write the
 //     returned path, and an unresolved leaf symlink would let those
 //     reach files outside the verified chain.
+//
+// The root is made absolute before resolution (so a "." root works), and
+// any failure to resolve the root itself is an error — the walk has no
+// fallback to the raw join it replaced, so a rootfs that cannot be
+// resolved fails the bake instead of silently following image symlinks
+// onto the build host.
 func resolveUnderRootfs(rootfsDir, rel string) (string, error) {
-	cleanRoot, err := filepath.EvalSymlinks(rootfsDir)
+	// Make the root absolute first: containedInRoot compares strings, so
+	// a "." root never matches (Join(".", "etc") is "etc", not "./etc").
+	absRoot, err := filepath.Abs(rootfsDir)
 	if err != nil {
-		// The rootfs itself must exist (Bake stats it earlier); treat any
-		// failure as "cannot resolve" and fall through to the raw path.
-		return filepath.Join(rootfsDir, rel), nil
+		return "", fmt.Errorf("cube_egress_ca: resolve rootfs %q: %w", rootfsDir, err)
+	}
+	cleanRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("cube_egress_ca: resolve rootfs %q: %w", rootfsDir, err)
 	}
 	relParts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
 	for _, part := range relParts {
@@ -503,7 +513,12 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 	full := filepath.Join(dir, AnchorFileName)
 	// Refuse to read or write through a leaf symlink: the anchor
 	// directory was resolved inside the rootfs, but the anchor file
-	// itself could still be a symlink to a build-host file.
+	// itself could still be a symlink to a build-host file. The skip
+	// (not an error) is deliberate: when this is the only target, the
+	// bake falls back to seeding inside the rootfs, which is the safe
+	// outcome. Resolving the leaf instead would require guest-side
+	// symlink semantics for the <hash>.<n> slot walk; that is future
+	// work if an image ever ships a legitimate symlinked anchor.
 	if info, err := os.Lstat(full); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return false, "anchor file is a symlink", nil
 	}

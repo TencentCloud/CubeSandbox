@@ -678,3 +678,103 @@ func TestBakeRefusesWriteThroughSymlinkedTmp(t *testing.T) {
 		t.Fatalf("host file was modified through the tmp symlink: %q", got)
 	}
 }
+
+// TestBakeBundleLeafSymlinkDoesNotLeakHostFile pins exsz's S1: an image
+// that ships its CA bundle as a symlink to a build-host file must not
+// have that host file's content baked into the image rootfs as a regular
+// file. The old code read the host file, appended the CA, and renamed
+// the result over the symlink; the walk must skip the bundle instead.
+func TestBakeBundleLeafSymlinkDoesNotLeakHostFile(t *testing.T) {
+	root := t.TempDir()
+	hostPEM, _ := makeCA(t, "Host Secret CA")
+	secret := filepath.Join(t.TempDir(), "host-secret.pem")
+	if err := os.WriteFile(secret, hostPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustMkdir(t, root, "etc/pki/tls/certs")
+	if err := os.Symlink(secret, filepath.Join(root, "etc/pki/tls/certs/ca-bundle.crt")); err != nil {
+		t.Fatal(err)
+	}
+
+	caPEM, _ := makeCA(t, "Bundle Leaf Leak Test CA")
+	_, _ = Bake(root, caPEM) // the bundle is missing inside the rootfs; skip, not leak
+
+	// The image path must NOT have become a regular file holding host content.
+	// Use Lstat (not Stat) so a still-symlinked path is correctly identified.
+	if info, err := os.Lstat(filepath.Join(root, "etc/pki/tls/certs/ca-bundle.crt")); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("bundle symlink was replaced by a regular file (host content baked into the image)")
+	}
+	if got, _ := os.ReadFile(secret); string(got) != string(hostPEM) {
+		t.Fatal("host file was modified")
+	}
+}
+
+// TestBakeRelativeDotDotClamps pins exsz's S4: a relative symlink target
+// with a ../../../.. climb must be clamped at the guest root, not followed
+// onto the build host.
+func TestBakeRelativeDotDotClamps(t *testing.T) {
+	root := t.TempDir()
+	hostPEM, _ := makeCA(t, "Relative Escape CA")
+	secret := filepath.Join(t.TempDir(), "host-secret.pem")
+	if err := os.WriteFile(secret, hostPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	certs := filepath.Join(root, "etc/ssl/certs")
+	if err := os.MkdirAll(certs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(certs, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, filepath.Join(certs, "ca-certificates.crt")); err != nil {
+		t.Fatal(err)
+	}
+
+	caPEM, _ := makeCA(t, "Relative DotDot Test CA")
+	_, _ = Bake(root, caPEM) // the clamped target is absent inside the rootfs; skip
+
+	if got, _ := os.ReadFile(secret); string(got) != string(hostPEM) {
+		t.Fatal("host file reached through ../../ was modified")
+	}
+	// The symlink must not have become a regular file with host content.
+	if info, err := os.Lstat(filepath.Join(certs, "ca-certificates.crt")); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("bundle symlink was replaced by a regular file (host content baked in)")
+	}
+}
+
+// TestBakeDotRootStillWorks pins exsz's S9: Bake(".") must still work
+// after the resolveUnderRootfs changes. containedInRoot compares strings,
+// so a "." root needs filepath.Abs before the resolution.
+func TestBakeDotRootStillWorks(t *testing.T) {
+	root := t.TempDir()
+	bundle := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundle, []byte("-----BEGIN CERTIFICATE-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	caPEM, _ := makeCA(t, "Dot Root Test CA")
+	res, err := Bake(".", caPEM)
+	if err != nil {
+		t.Fatalf("Bake(\".\") regressed: %v", err)
+	}
+	if !res.Baked {
+		t.Fatalf("expected Baked=true, got %+v", res)
+	}
+}
+
+// TestResolveUnderRootfsFailsClosed pins exsz's blocking fix: when the
+// rootfs cannot be resolved (deleted between Bake's Stat and the walk,
+// or a broken symlink in the path), resolveUnderRootfs must return an
+// error. The previous fail-open fallback returned the raw join, which
+// would let seedBundle's MkdirAll traverse image symlinks onto the host.
+func TestResolveUnderRootfsFailsClosed(t *testing.T) {
+	_, err := resolveUnderRootfs("/nonexistent/path/for/this/test", "etc")
+	if err == nil {
+		t.Fatal("resolveUnderRootfs must fail closed when the rootfs cannot be resolved")
+	}
+}
