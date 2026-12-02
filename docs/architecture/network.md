@@ -163,7 +163,7 @@ Every outbound packet from a sandbox must be rewritten with a routable source ad
 
 **IP selection** is deterministic per sandbox: `index = jhash(sandbox_ip) % 4`. All connections from the same sandbox therefore use the same SNAT IP, which simplifies external firewall rules and logging.
 
-**Port allocation** works as a monotonically increasing waterline per SNAT IP entry, starting at port 30000. The entry is protected by a BPF spin lock so concurrent allocations on different CPUs do not race. If the chosen `SNAT-IP:port` collides with an existing entry in `ingress_sessions`, the allocator bumps the port and retries a bounded number of times before dropping the packet.
+**Port allocation** uses a separate cursor for each SNAT IP slot, even when slots share an address. The cursor starts at 30000 and supplies the candidate for the first probe. If the reverse-flow key is already in `ingress_sessions`, each retry picks a random port from 30000 through 65535. Each probe advances the cursor under a BPF spin lock to the port after its candidate, wrapping from 65535 to 30000. If all 10 probes fail, the packet is dropped.
 
 After a successful allocation, `from_cube` updates the IP and transport headers in place and redirects the packet to the host NIC.
 
