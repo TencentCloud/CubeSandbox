@@ -45,6 +45,10 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	if runReq.Annotations == nil {
 		runReq.Annotations = map[string]string{}
 	}
+	// Pause snapshot captures the sandbox at its current resized spec, so clear
+	// any prior template snapshot boot-spec override before packing.
+	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotCPU)
+	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotMemoryMB)
 	if runReq.InstanceType == "" {
 		runReq.InstanceType = cubebox.InstanceType_cubebox.String()
 	}

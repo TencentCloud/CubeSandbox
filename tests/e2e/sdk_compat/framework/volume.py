@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 import uuid
@@ -205,31 +206,47 @@ def wait_delete_volume_status(
     )
 
 
+_DELETE_RETRY_INTERVAL = 2
+_DEFAULT_DELETE_ATTEMPTS = 5
+
+
 def _delete_volume_with_retries(
-    api: ApiClient, volume_id: str, *, attempts: int = 5
+    api: ApiClient, volume_id: str, *, attempts: int = _DEFAULT_DELETE_ATTEMPTS
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
-    for _ in range(attempts):
+    for attempt in range(attempts):
         try:
             status = api.delete_volume(volume_id)
         except Exception as exc:  # noqa: BLE001 - cleanup must continue
             errors.append(f"DELETE /volumes/{volume_id} failed: {exc}")
-            time.sleep(2)
+            if attempt + 1 < attempts:
+                time.sleep(_DELETE_RETRY_INTERVAL)
             continue
         if status in (204, 404):
             return True, errors
         if status == 409:
-            time.sleep(2)
+            if attempt + 1 < attempts:
+                time.sleep(_DELETE_RETRY_INTERVAL)
             continue
         errors.append(f"DELETE /volumes/{volume_id} returned HTTP {status}")
-        time.sleep(2)
+        if attempt + 1 < attempts:
+            time.sleep(_DELETE_RETRY_INTERVAL)
     errors.append(f"DELETE /volumes/{volume_id} did not reach 204/404")
     return False, errors
 
 
-def safe_delete_volume(api: ApiClient, volume_id: str, *, attempts: int = 5) -> list[str]:
+def safe_delete_volume(
+    api: ApiClient, volume_id: str, *, attempts: int = _DEFAULT_DELETE_ATTEMPTS
+) -> list[str]:
     _, errors = _delete_volume_with_retries(api, volume_id, attempts=attempts)
     return errors
+
+
+def _cleanup_attempts(config: SdkE2EConfig) -> int:
+    wait = getattr(config, "volume_refcount_wait", None)
+    if wait is None or wait <= 0:
+        return _DEFAULT_DELETE_ATTEMPTS
+    return max(1, math.ceil(wait / _DELETE_RETRY_INTERVAL))
 
 
 @contextmanager
@@ -239,17 +256,35 @@ def managed_volume(
     name: str | None = None,
     driver: str | None = None,
 ) -> Iterator[tuple[str, ApiClient]]:
-    """Create a volume and best-effort delete it on exit."""
+    """Create a volume and delete it on exit, failing if cleanup cannot remove it.
+
+    Callers must kill any sandboxes referencing the volume before exiting the
+    context so a leaked refcount (HTTP 409) fails the test instead of being
+    silently ignored. When the test body already raised, cleanup remains
+    best-effort so the original failure is never masked.
+    """
     api = ApiClient(config)
     volume_name = name or f"vol-e2e-{uuid.uuid4().hex[:12]}"
     volume_driver = driver if driver is not None else config.volume_driver
     created: str | None = None
+    body_failed = False
     try:
         # create_volume raises with a plugin-misconfigured hint on failure.
         payload = api.create_volume(volume_name, driver=volume_driver or None)
         created = volume_id_from_payload(payload)
         yield created, api
+    except BaseException:
+        body_failed = True
+        raise
     finally:
+        cleanup_errors: list[str] = []
         if created is not None:
-            safe_delete_volume(api, created)
+            attempts = (
+                _DEFAULT_DELETE_ATTEMPTS if body_failed else _cleanup_attempts(config)
+            )
+            cleanup_errors = safe_delete_volume(api, created, attempts=attempts)
         api.close()
+        if cleanup_errors and not body_failed:
+            raise AssertionError(
+                f"managed_volume cleanup failed for {created}: {'; '.join(cleanup_errors)}"
+            )

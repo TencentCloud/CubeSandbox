@@ -1867,6 +1867,20 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/TemplateLifecycle'
             description: Commands run inside sandboxes created from this template.
+        maxCpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+          minimum: 1000
+        maxMemory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug memory ceiling in MiB, e.g. 8192.
+          minimum: 1
         memory:
           type:
           - integer
@@ -2415,6 +2429,13 @@ components:
           - string
           - 'null'
           description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+        cpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+          minimum: 1
         distributionScope:
           type:
           - array
@@ -2452,6 +2473,13 @@ components:
             type: object
           propertyNames:
             type: string
+        memory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+          minimum: 1
         metadata:
           oneOf:
           - type: 'null'

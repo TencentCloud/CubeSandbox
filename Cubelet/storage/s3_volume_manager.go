@@ -199,7 +199,7 @@ func (m *S3Cow) CommitTemplateMemory(ctx context.Context, sourceName, templateID
 	}
 	actual := info.SizeBytes
 	if actual < sizeBytes {
-		sizeErr := fmt.Errorf("cloned memory volume %s size %d is smaller than requested %d", volumeName, actual, sizeBytes)
+		sizeErr := fmt.Errorf("%w: cloned memory volume %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, volumeName, actual, sizeBytes)
 		if cleanupErr := m.DeleteByKind(ctx, volumeName, cowKindVolume); cleanupErr != nil {
 			return nil, fmt.Errorf("%w (cleanup failed: %v)", sizeErr, cleanupErr)
 		}

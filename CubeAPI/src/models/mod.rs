@@ -565,6 +565,16 @@ pub struct NewSandbox {
         skip_serializing_if = "Option::is_none"
     )]
     pub liveness_probe: Option<LivenessProbe>,
+
+    /// Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu: Option<u32>,
+
+    /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory: Option<u32>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -2178,6 +2188,14 @@ pub struct CreateTemplateRequest {
     /// Memory in MiB, e.g. 2000.
     #[serde(default)]
     pub memory: Option<u32>,
+    /// Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+    #[serde(rename = "maxCpu", alias = "max_cpu", default)]
+    #[schema(minimum = 1000)]
+    pub max_cpu: Option<u32>,
+    /// Maximum hotplug memory ceiling in MiB, e.g. 8192.
+    #[serde(rename = "maxMemory", alias = "max_memory", default)]
+    #[schema(minimum = 1)]
+    pub max_memory: Option<u32>,
     /// Environment variables as "KEY=VALUE" strings.
     #[serde(default)]
     pub env: Option<Vec<String>>,

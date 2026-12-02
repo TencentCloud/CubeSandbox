@@ -421,6 +421,17 @@ message OnlineCPUMemRequest {
 
 	// CpuOnly specifies whether only online CPU or not.
 	bool cpu_only = 3;
+
+	// TargetCpus specifies the expected total online vCPU count after resize.
+	// When > 0, the agent waits until total online CPUs >= target_cpus so
+	// guest-side auto-onlining (kernel/udev) cannot cause a false failure.
+	uint32 target_cpus = 4;
+
+	// TargetMemoryMb specifies the expected total guest RAM in MiB after resize.
+	// When > 0, the agent waits until online sysfs memory blocks cover at least
+	// target_memory_mb so delayed ACPI memory-add workqueues cannot cause an
+	// early exit before new DIMMs appear.
+	uint64 target_memory_mb = 5;
 }
 
 message ReseedRandomDevRequest {

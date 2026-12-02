@@ -143,6 +143,9 @@ type CommonConf struct {
 	MaxNICQueue                     int             `yaml:"max_nic_queue"`
 	DisableCreateImageCluster       map[string]bool `yaml:"disable_create_image_cluster"`
 	EnableAGSColdStartSwitch        bool            `yaml:"enable_ags_cold_start_switch"`
+
+	// MaxProcs optionally lowers GOMAXPROCS; 0 keeps the runtime default.
+	MaxProcs int `yaml:"max_procs"`
 }
 
 type AuthConf struct {
@@ -855,27 +858,57 @@ func (l *listener) OnEvent(data interface{}) {
 		CubeLog.Fatalf("validate Config:%v fail:%v", data, err)
 		return
 	}
+	previous := cfg
 	cfg = conf
+	prev, now := conf.ApplyMaxProcs()
+	logMaxProcsReload(previous, conf, prev, now)
 	notify(conf)
+}
+
+// logMaxProcsReload logs a max_procs reload. A smaller value is applied
+// immediately; any other change leaves the current width until restart.
+func logMaxProcsReload(previous, conf *Config, prev, now int) {
+	if prev != now {
+		CubeLog.Infof("config reload: gomaxprocs %d -> %d (max_procs=%d)", prev, now, conf.Common.MaxProcs)
+		return
+	}
+	if previous == nil || previous.Common == nil {
+		return
+	}
+	if previous.Common.MaxProcs == conf.Common.MaxProcs || conf.Common.MaxProcs == now {
+		return
+	}
+	CubeLog.Warnf("config reload: max_procs=%d not applied (gomaxprocs stays %d until restart)",
+		conf.Common.MaxProcs, now)
+}
+
+// ApplyMaxProcs lowers GOMAXPROCS when max_procs is smaller.
+// 0 keeps the runtime default.
+func (c *Config) ApplyMaxProcs() (prev, now int) {
+	prev = runtime.GOMAXPROCS(0)
+	n := c.Common.MaxProcs
+	if n <= 0 || n >= prev {
+		return prev, prev
+	}
+	runtime.GOMAXPROCS(n)
+	return prev, n
 }
 
 func preHandle(config *Config) (*Config, error) {
 	if config == nil {
 		return nil, errors.New("config is nil")
 	}
-	if preComHandleConf(config) != nil {
-		return nil, errors.New("preComHandleConf fail")
+	if err := preComHandleConf(config); err != nil {
+		return nil, fmt.Errorf("preComHandleConf fail: %w", err)
 	}
-
-	if preHandleCubeletConf(config) != nil {
-		return nil, errors.New("preHandleCubeletConf fail")
+	if err := preHandleCubeletConf(config); err != nil {
+		return nil, fmt.Errorf("preHandleCubeletConf fail: %w", err)
 	}
-
-	if preHandleScheduler(config) != nil {
-		return nil, errors.New("preHandleScheduler failed")
+	if err := preHandleScheduler(config); err != nil {
+		return nil, fmt.Errorf("preHandleScheduler failed: %w", err)
 	}
-	if preHandleAuthConf(config) != nil {
-		return nil, errors.New("preHandleAuthConf failed")
+	if err := preHandleAuthConf(config); err != nil {
+		return nil, fmt.Errorf("preHandleAuthConf failed: %w", err)
 	}
 	return config, nil
 }
@@ -885,6 +918,9 @@ func preComHandleConf(config *Config) error {
 	}
 	if config.Common == nil {
 		return errors.New("config.Common is nil")
+	}
+	if config.Common.MaxProcs < 0 {
+		return errors.New("common.max_procs must be >= 0")
 	}
 	if config.Common.HttpPort == 0 {
 		config.Common.HttpPort = 8089

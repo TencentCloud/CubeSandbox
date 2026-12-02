@@ -838,6 +838,9 @@ pub struct CreateSandboxRequest {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liveness_probe: Option<CubeLivenessProbe>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<CreateTemplateResources>,
 }
 
 /// Wire shape of cubebox.RestartBackoffConfig (proto JSON names).
@@ -2422,6 +2425,12 @@ pub struct CreateTemplateFromImageReq {
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<TemplateLifecycleCommands>,
+    /// Maximum hotplug vCPU ceiling, e.g. "8000m".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpu: Option<String>,
+    /// Maximum hotplug memory ceiling, e.g. "8192Mi".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2510,8 +2519,8 @@ pub struct TemplateSecurityContext {
     pub run_as_username: Option<String>,
 }
 
-/// CPU / memory resources for template container.
-#[derive(Debug, Serialize)]
+/// CPU / memory resources for template container or sandbox override.
+#[derive(Debug, Serialize, Clone)]
 pub struct CreateTemplateResources {
     /// CPU in millicores, e.g. "2000m".
     #[serde(skip_serializing_if = "Option::is_none")]

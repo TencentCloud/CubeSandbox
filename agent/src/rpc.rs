@@ -1653,11 +1653,18 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
         req: protocols::agent::OnlineCPUMemRequest,
     ) -> ttrpc::Result<Empty> {
         is_allowed!(req);
-        let s = Arc::clone(&self.sandbox);
-        let sandbox = s.lock().await;
+        let logger = {
+            let sandbox = self.sandbox.lock().await;
+            sandbox.logger.clone()
+        };
 
+        crate::sandbox::online_cpu_memory_resources(&logger, &req)
+            .await
+            .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, e))?;
+
+        let sandbox = self.sandbox.lock().await;
         sandbox
-            .online_cpu_memory(&req)
+            .apply_online_cpu_memory_to_containers(&req)
             .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, e))?;
 
         Ok(Empty::new())
