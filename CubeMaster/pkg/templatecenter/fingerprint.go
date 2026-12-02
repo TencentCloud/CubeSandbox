@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func unmarshalTemplateImageJobRequest(payload string) (*types.CreateTemplateFromImageReq, error) {
@@ -62,52 +61,32 @@ func buildTemplateSpecFingerprintWithCA(req *types.CreateTemplateFromImageReq, s
 	return buildTemplateSpecFingerprintWithEnvdSHA(req, sourceImageDigest, cubeEgressCAFingerprint, "")
 }
 
-// fingerprintContainerOverrides retains only ContainerOverrides fields that
-// participate in rootfs artifact identity (DnsConfig, SecurityContext,
-// Annotations), dropping runtime-only overrides (Resources, Command, Args,
-// WorkingDir, Envs, Probe, VolumeMounts, RLimit). Returns nil when none of the
-// retained fields are set so runtime-only or empty overrides match nil.
-func fingerprintContainerOverrides(in *types.ContainerOverrides) *types.ContainerOverrides {
-	if in == nil || (in.DnsConfig == nil && in.SecurityContext == nil && len(in.Annotations) == 0) {
-		return nil
-	}
-	kept := &types.ContainerOverrides{
-		DnsConfig:       in.DnsConfig,
-		SecurityContext: in.SecurityContext,
-	}
-	if len(in.Annotations) > 0 {
-		kept.Annotations = in.Annotations
-	}
-	return kept
-}
-
+// buildTemplateSpecFingerprintWithEnvdSHA hashes only what goes into the rootfs
+// bytes: the image, the baked CubeEgress CA and the injected envd. Everything
+// else in the request (writable layer size, ports, instance and network type,
+// DNS, annotations, lifecycle, runtime overrides) is applied per template from
+// that template's own request, so templates that differ only there share one
+// artifact.
 func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint, envdSHA string) string {
 	type fingerprintPayload struct {
-		SourceImageDigest       string                    `json:"source_image_digest"`
-		WritableLayerSize       string                    `json:"writable_layer_size"`
-		ExposedPorts            []int32                   `json:"exposed_ports,omitempty"`
-		InstanceType            string                    `json:"instance_type"`
-		NetworkType             string                    `json:"network_type"`
-		ContainerOverrides      *types.ContainerOverrides `json:"container_overrides,omitempty"`
-		CubeEgressCAFingerprint string                    `json:"cube_egress_ca_fingerprint,omitempty"`
-		EnvdBinarySHA256        string                    `json:"envd_binary_sha256,omitempty"`
-		RuntimeCATrustVersion   string                    `json:"runtime_ca_trust_version,omitempty"`
-
-		// Artifact metadata also stores the generated create request used by
-		// replica backfill, so templates with different hooks cannot share it.
-		Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
+		SourceImageDigest string `json:"source_image_digest"`
+		// The template user is resolved against this rootfs and stored with
+		// the artifact; templates that reuse the artifact inherit it.
+		SecurityContext         *types.ContainerSecurityContext `json:"security_context,omitempty"`
+		CubeEgressCAFingerprint string                          `json:"cube_egress_ca_fingerprint,omitempty"`
+		EnvdBinarySHA256        string                          `json:"envd_binary_sha256,omitempty"`
+		RuntimeCATrustVersion   string                          `json:"runtime_ca_trust_version,omitempty"`
+	}
+	var securityContext *types.ContainerSecurityContext
+	if req.ContainerOverrides != nil {
+		securityContext = req.ContainerOverrides.SecurityContext
 	}
 	payload, _ := json.Marshal(fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
-		WritableLayerSize:       req.WritableLayerSize,
-		ExposedPorts:            req.ExposedPorts,
-		InstanceType:            req.InstanceType,
-		NetworkType:             req.NetworkType,
-		ContainerOverrides:      fingerprintContainerOverrides(req.ContainerOverrides),
+		SecurityContext:         securityContext,
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
 		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
-		Lifecycle:               req.Lifecycle,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])

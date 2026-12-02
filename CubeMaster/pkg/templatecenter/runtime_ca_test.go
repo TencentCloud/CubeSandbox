@@ -14,22 +14,20 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-func TestRuntimeCAFingerprintRetainsLifecycleIdentity(t *testing.T) {
+func TestRuntimeCAFingerprintIgnoresLifecycleAndEnvOptOut(t *testing.T) {
+	baked := buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{
+		Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-a"}},
+	}, "image", "ca")
+	other := buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{
+		Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-b"}},
+	}, "image", "ca")
+	if baked != other {
+		t.Fatal("lifecycle hooks are per template and must not split the CA-baked artifact identity")
+	}
 	no := false
-	seen := map[string]bool{}
-	for _, command := range []string{"/bin/flush-a", "/bin/flush-b"} {
-		req := &types.CreateTemplateFromImageReq{
-			Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{command}},
-		}
-		fingerprint := buildTemplateSpecFingerprintWithCA(req, "image", "ca")
-		if seen[fingerprint] {
-			t.Fatal("different lifecycle reused the same artifact identity")
-		}
-		seen[fingerprint] = true
-		req.WithCubeCAEnv = &no
-		if got := buildTemplateSpecFingerprintWithCA(req, "image", "ca"); got != fingerprint {
-			t.Fatal("env opt-out changed the CA-baked artifact identity")
-		}
+	optOut := &types.CreateTemplateFromImageReq{WithCubeCAEnv: &no}
+	if got := buildTemplateSpecFingerprintWithCA(optOut, "image", "ca"); got != baked {
+		t.Fatal("env opt-out changed the CA-baked artifact identity")
 	}
 }
 

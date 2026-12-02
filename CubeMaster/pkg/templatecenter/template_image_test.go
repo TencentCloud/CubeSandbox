@@ -422,7 +422,7 @@ func TestBuildTemplateSpecFingerprintUsesDigest(t *testing.T) {
 	}
 }
 
-func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
+func TestBuildTemplateSpecFingerprintIgnoresExposedPorts(t *testing.T) {
 	reqA := &types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
@@ -441,8 +441,8 @@ func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
 		NetworkType:       reqA.NetworkType,
 		ExposedPorts:      []int32{8080, 9000},
 	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when exposed ports change")
+	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA != gotB {
+		t.Fatalf("exposed ports are per template and must not change the fingerprint")
 	}
 }
 
@@ -503,8 +503,8 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 		PreStop:   []string{"/bin/flush"},
 	}
 	withHooks := buildTemplateSpecFingerprint(req, "sha256:image")
-	if withoutHooks == withHooks {
-		t.Fatal("artifact requests with different lifecycle commands must not share a fingerprint")
+	if withoutHooks != withHooks {
+		t.Fatal("lifecycle commands are applied per template and must not split the artifact")
 	}
 	generated, err := generateTemplateCreateRequest(context.Background(), req, &models.RootfsArtifact{}, DockerImageConfig{}, "")
 	if err != nil {
@@ -518,46 +518,6 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 	if !reflect.DeepEqual(hooks.GetPostStart(), req.Lifecycle.GetPostStart()) ||
 		!reflect.DeepEqual(hooks.GetPreStop(), req.Lifecycle.GetPreStop()) {
 		t.Fatalf("stored lifecycle commands = %v, want %v", hooks, req.Lifecycle)
-	}
-}
-
-func TestBuildTemplateSpecFingerprintUsesDNSConfig(t *testing.T) {
-	reqA := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
-		NetworkType:       cubeboxv1.NetworkType_tap.String(),
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}},
-		},
-	}
-	reqB := &types.CreateTemplateFromImageReq{
-		Request:           reqA.Request,
-		SourceImageRef:    reqA.SourceImageRef,
-		TemplateID:        reqA.TemplateID,
-		WritableLayerSize: reqA.WritableLayerSize,
-		InstanceType:      reqA.InstanceType,
-		NetworkType:       reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"1.1.1.1"}},
-		},
-	}
-	reqC := &types.CreateTemplateFromImageReq{
-		Request:            reqA.Request,
-		SourceImageRef:     reqA.SourceImageRef,
-		TemplateID:         reqA.TemplateID,
-		WritableLayerSize:  reqA.WritableLayerSize,
-		InstanceType:       reqA.InstanceType,
-		NetworkType:        reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{},
-	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when DNS config changes")
-	}
-	if gotA, gotC := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqC, "repo@sha256:aaa"); gotA == gotC {
-		t.Fatalf("fingerprint should change when DNS config is removed")
 	}
 }
 
