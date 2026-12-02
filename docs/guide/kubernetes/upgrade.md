@@ -2,7 +2,12 @@
 
 The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. On the same healthy node, `cube-net-init` and Cubelet move the existing sandbox TAPs into the replacement Pod's network namespace. A fixed Pod IP (see `values-tke.yaml` for TKE) lets an established L4 TCP connection recover by retransmitting, but the replacement Pod can receive and reset packets before the datapath is ready. Do not rely on connection preservation; drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
 
-`cubeNode.statefulSet.upgradeStrategy.type` supports only `migrate-tap` (the default). The interface index floor is built into `cube-net-init`.
+Choose `cubeNode.statefulSet.upgradeStrategy.type`:
+
+- `pause-resume` (default) requires CubeOps and CubeMaster. It blocks new placement during drain, pauses running sandboxes, and resumes only those paused by the upgrade after the replacement Pod is healthy. Existing connections are not preserved. Snapshots with a ready remote copy can restore to another compatible node if the original is unavailable to the scheduler.
+- `migrate-tap` keeps sandboxes running and migrates their TAPs.
+
+For `pause-resume`, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `cubeNode.statefulSet.upgradeStrategy.pauseResume`, along with the Helm rollout timeout, for high-density nodes. A drain timeout blocks Pod replacement. To cancel an active rollout, reapply the previous settings with a chart and operator that support `pause-resume` so the operator can restore the paused sandboxes and remove its isolation.
 
 ## Migrating from legacy DaemonSets
 

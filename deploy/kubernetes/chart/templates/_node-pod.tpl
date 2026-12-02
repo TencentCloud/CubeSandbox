@@ -63,7 +63,9 @@
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
           command: ["/usr/local/bin/cube-net-init"]
           args:
+            {{- if eq $strategy "migrate-tap" }}
             - --sandbox-cidr={{ .Values.cubeNode.network.cidr | default "192.168.0.0/18" }}
+            {{- end }}
             - --upgrade-strategy={{ $strategy }}
           securityContext:
             privileged: true
@@ -82,6 +84,8 @@
               value: run
             - name: CUBELET_DEPLOYED_IN_BIG_POD
               value: "true"
+            - name: CUBE_UPGRADE_STRATEGY
+              value: {{ $strategy | quote }}
             - name: CUBELET_SHARED_MNT_PATHS
               value: {{ printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube | quote }}
             {{- with .Values.cubeNode.env }}

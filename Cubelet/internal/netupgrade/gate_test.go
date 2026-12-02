@@ -1,4 +1,4 @@
-package netnsgate
+package netupgrade
 
 import (
 	"errors"
@@ -32,7 +32,7 @@ func TestGateLifecycle(t *testing.T) {
 		t.Fatalf("add pre-existing rule: %v: %s", err, output)
 	}
 	t.Cleanup(func() {
-		_, _ = Remove()
+		_, _ = update(false, "", run)
 		_ = exec.Command("iptables", "-D", "INPUT", "-i", "lo", "-j", "ACCEPT").Run()
 	})
 	for _, step := range []struct {
@@ -40,10 +40,10 @@ func TestGateLifecycle(t *testing.T) {
 		run  func() (bool, error)
 		want bool
 	}{
-		{"install", func() (bool, error) { return Install("eth0") }, true},
-		{"retry install", func() (bool, error) { return Install("eth0") }, false},
-		{"remove", Remove, true},
-		{"retry remove", Remove, false},
+		{"install", func() (bool, error) { return update(true, "eth0", run) }, true},
+		{"retry install", func() (bool, error) { return update(true, "eth0", run) }, false},
+		{"remove", func() (bool, error) { return update(false, "", run) }, true},
+		{"retry remove", func() (bool, error) { return update(false, "", run) }, false},
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			changed, err := step.run()

@@ -745,6 +745,19 @@ func TestNewNetworkControllerFromDepsInjectsRuntimeDependencies(t *testing.T) {
 	}
 }
 
+func TestStartupAfterRecover(t *testing.T) {
+	controller := newCreateTestController(t, &createOrderRecorder{})
+	hookError := errors.New("post-recovery hook failed")
+	calls := 0
+	controller.cfg.AfterRecover = func() error {
+		calls++
+		return hookError
+	}
+	if err := controller.startControllerRuntime(); !errors.Is(err, hookError) || calls != 1 {
+		t.Fatalf("successful recovery must run the hook and propagate its error: calls=%d err=%v", calls, err)
+	}
+}
+
 func TestNewNetworkControllerFromDepsRequiresAdapters(t *testing.T) {
 	store, err := newStateStore(t.TempDir())
 	if err != nil {

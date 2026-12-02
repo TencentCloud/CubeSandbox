@@ -10,6 +10,7 @@ import (
 
 const (
 	migrateTap         = "migrate-tap"
+	pauseResume        = "pause-resume"
 	upgradeStrategyKey = "cube.tencent.com/upgrade-strategy"
 	upgradePhaseKey    = "cube.tencent.com/upgrade-phase"
 	preparingPhase     = "preparing"
@@ -17,43 +18,40 @@ const (
 )
 
 type upgradeStrategyConfig struct {
-	Type string `json:"type"`
+	Type        string            `json:"type"`
+	PauseResume pauseResumeConfig `json:"pauseResume"`
+}
+
+type pauseResumeConfig struct {
+	DrainTimeoutSeconds int `json:"drainTimeoutSeconds"`
+	PauseConcurrency    int `json:"pauseConcurrency"`
+	ResumeConcurrency   int `json:"resumeConcurrency"`
 }
 
 type upgradeStrategy interface {
 	Name() string
-	// When ready, a nonempty phase requests finalization.
-	Prepare(context.Context, *core.Node, *apps.StatefulSet, *apps.StatefulSet) (ready bool, phase string, err error)
+	Prepare(context.Context, *core.Node, *apps.StatefulSet) (ready bool, phase string, err error)
 	Finalize(context.Context, *core.Node, *apps.StatefulSet) (done bool, phase string, err error)
-	Abort(context.Context, *core.Node, *apps.StatefulSet) error
+	Abort(ctx context.Context, set *apps.StatefulSet, retiring bool) (done bool, err error)
 }
 
-func newUpgradeStrategy(config upgradeStrategyConfig) (upgradeStrategy, error) {
-	if config.Type == migrateTap {
+func (c *controller) newUpgradeStrategy(options settings) (upgradeStrategy, error) {
+	switch options.UpgradeStrategy.Type {
+	case migrateTap:
 		return migrateTapStrategy{}, nil
+	case pauseResume:
+		return newPauseResumeStrategy(c, options)
+	default:
+		return nil, fmt.Errorf("unsupported upgrade strategy %q (supported: migrate-tap, pause-resume)", options.UpgradeStrategy.Type)
 	}
-	return nil, fmt.Errorf("unsupported upgrade strategy %q (supported: %s)", config.Type, migrateTap)
 }
 
-type migrateTapStrategy struct{}
-
-func (migrateTapStrategy) Name() string { return migrateTap }
-
-func (migrateTapStrategy) Prepare(context.Context, *core.Node, *apps.StatefulSet, *apps.StatefulSet) (bool, string, error) {
-	return true, "", nil
-}
-
-func (migrateTapStrategy) Finalize(context.Context, *core.Node, *apps.StatefulSet) (bool, string, error) {
-	return true, "", nil
-}
-
-func (migrateTapStrategy) Abort(context.Context, *core.Node, *apps.StatefulSet) error { return nil }
-
-func strategyForSet(configured upgradeStrategy, set *apps.StatefulSet) (upgradeStrategy, error) {
-	if name := set.Annotations[upgradeStrategyKey]; name != "" && name != configured.Name() {
-		return newUpgradeStrategy(upgradeStrategyConfig{Type: name})
+func (c *controller) strategyForSet(options settings, set *apps.StatefulSet) (upgradeStrategy, error) {
+	if name := set.Annotations[upgradeStrategyKey]; name != options.strategy.Name() {
+		options.UpgradeStrategy.Type = name
+		return c.newUpgradeStrategy(options)
 	}
-	return configured, nil
+	return options.strategy, nil
 }
 
 func strategyPhase(stage, detail string) string {

@@ -40,10 +40,11 @@ const (
 var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
 
 type controller struct {
-	client       kubernetes.Interface
-	dynamic      dynamic.Interface
-	namespace    string
-	templateName string
+	client        kubernetes.Interface
+	dynamic       dynamic.Interface
+	namespace     string
+	templateName  string
+	upgradeActive bool
 }
 
 type settings struct {
@@ -55,6 +56,8 @@ type settings struct {
 	IPClaimCleanup        string                `json:"ipClaimCleanup"`
 	PrepullTimeoutSeconds int64                 `json:"prepullTimeoutSeconds"`
 	UpgradeStrategy       upgradeStrategyConfig `json:"upgradeStrategy"`
+	OpsEndpoint           string                `json:"opsEndpoint"`
+	MasterEndpoint        string                `json:"masterEndpoint"`
 	strategy              upgradeStrategy
 }
 
@@ -85,9 +88,8 @@ func (c *controller) run(ctx context.Context) {
 		}
 		go watcher.RunWithContext(ctx)
 	}
-	tick := time.NewTicker(5 * time.Second)
+	tick := time.NewTimer(0)
 	defer tick.Stop()
-	signal()
 	for {
 		select {
 		case <-ctx.Done():
@@ -98,11 +100,16 @@ func (c *controller) run(ctx context.Context) {
 		if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("reconcile: %v", err)
 		}
+		delay := 5 * time.Second
+		if c.upgradeActive {
+			delay = time.Second
+		}
+		tick.Reset(delay)
 	}
 }
 
 func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings, *core.PodTemplateSpec, error) {
-	options := settings{PrepullTimeoutSeconds: 300, UpgradeStrategy: upgradeStrategyConfig{Type: migrateTap}}
+	var options settings
 	config, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, c.templateName, metav1.GetOptions{})
 	if err != nil {
 		return nil, options, nil, err
@@ -110,7 +117,7 @@ func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings,
 	if err := json.Unmarshal([]byte(config.Data["settings.json"]), &options); err != nil {
 		return nil, options, nil, err
 	}
-	options.strategy, err = newUpgradeStrategy(options.UpgradeStrategy)
+	options.strategy, err = c.newUpgradeStrategy(options)
 	if err != nil {
 		return nil, options, nil, err
 	}
@@ -125,6 +132,7 @@ func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings,
 }
 
 func (c *controller) reconcile(ctx context.Context) error {
+	c.upgradeActive = false
 	config, options, template, err := c.loadConfig(ctx)
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -161,7 +169,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		pulling[pod.Name] = pod
 	}
 	active := make(map[string]*apps.StatefulSet)
-	var retireErr error
+	var reconcileErr error
 	unavailable := 0
 	for index := range existing.Items {
 		set := &existing.Items[index]
@@ -170,15 +178,18 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 		name := set.Annotations[targetNode]
 		node := targets[name]
+		if set.Annotations[upgradePhaseKey] != "" {
+			c.upgradeActive = true
+		}
 		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
 			var err error
 			if set.Annotations[upgradePhaseKey] != "" {
-				err = c.abortUpgrade(ctx, options.strategy, node, set)
+				err = c.abortUpgrade(ctx, options, set, true)
 			} else {
 				err = c.retire(ctx, set, node, options.IPClaimCleanup)
 			}
 			if err != nil {
-				retireErr = errors.Join(retireErr, fmt.Errorf("retire %s: %w", set.Name, err))
+				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("retire %s: %w", set.Name, err))
 			}
 			continue
 		}
@@ -196,7 +207,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			if current != nil {
 				c.cleanupPrepull(ctx, current, pendingPrepull(current, pulling))
 				if current.Annotations[upgradePhaseKey] != "" {
-					retireErr = errors.Join(retireErr, c.abortUpgrade(ctx, options.strategy, node, current))
+					reconcileErr = errors.Join(reconcileErr, c.abortUpgrade(ctx, options, current, false))
 				}
 			}
 			continue
@@ -226,14 +237,14 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		pull := pendingPrepull(current, pulling)
 		phase := current.Annotations[upgradePhaseKey]
 		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
-		cancelPreparation := preparing && currentHash == desiredHash
-		cancelFinalization := phase != "" && !preparing && currentHash != desiredHash
+		cancelPreparation := preparing && (currentHash == desiredHash || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
+		cancelFinalization := phase != "" && !preparing && currentHash != desiredHash && stable(current)
 		if cancelPreparation || cancelFinalization {
 			if cancelPreparation {
 				c.cleanupPrepull(ctx, current, pull)
 			}
-			if err := c.abortUpgrade(ctx, options.strategy, node, current); err != nil {
-				return errors.Join(retireErr, err)
+			if err := c.abortUpgrade(ctx, options, current, false); err != nil {
+				reconcileErr = errors.Join(reconcileErr, err)
 			}
 			continue
 		}
@@ -241,12 +252,13 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {
-					return errors.Join(retireErr, err)
+					return errors.Join(reconcileErr, err)
 				}
 			} else if phase != "" {
-				strategy, err := strategyForSet(options.strategy, current)
+				strategy, err := c.strategyForSet(options, current)
 				if err != nil {
-					return errors.Join(retireErr, err)
+					reconcileErr = errors.Join(reconcileErr, err)
+					continue
 				}
 				done, detail, err := strategy.Finalize(ctx, node, current)
 				if err == nil {
@@ -257,7 +269,12 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 					err = c.updateUpgradePhase(ctx, current, next)
 				}
 				if err != nil {
-					return errors.Join(retireErr, err)
+					reconcileErr = errors.Join(reconcileErr, err)
+				}
+			} else if current.Annotations[lastReadyKey] == "" {
+				current.Annotations[lastReadyKey] = currentHash
+				if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+					return errors.Join(reconcileErr, err)
 				}
 			}
 			continue
@@ -265,7 +282,8 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		wasStable := stable(current)
 		lastReady := current.Annotations[lastReadyKey]
 		needsSlot := wasStable && phase == ""
-		if (needsSlot && unavailable+warming >= options.MaxUnavailable) || (!wasStable && lastReady != "" && lastReady != desiredHash) {
+		firstBoot := lastReady == "" && current.Status.ReadyReplicas == 0
+		if (needsSlot && unavailable+warming >= options.MaxUnavailable) || (!wasStable && !firstBoot && lastReady != desiredHash) {
 			continue
 		}
 		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds)
@@ -278,16 +296,41 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		ready, detail, err := options.strategy.Prepare(ctx, node, current, desired)
-		if err != nil {
-			return errors.Join(retireErr, err)
+		if !preparing && (phase != "" || !wasStable) {
+			current.Spec.Template = desired.Spec.Template
+			current.Annotations[hashKey] = desiredHash
+			if phase == "" {
+				current.Annotations[upgradeStrategyKey] = options.strategy.Name()
+			}
+			if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+				return errors.Join(reconcileErr, err)
+			}
+			continue
 		}
-		if needsSlot {
+		ready, detail, err := options.strategy.Prepare(ctx, node, current)
+		if needsSlot && (ready || detail != "" || err != nil) {
 			unavailable++
 		}
+		if err == nil && !ready && phase == "" && detail != "" {
+			current.Annotations[upgradeStrategyKey] = options.strategy.Name()
+			current.Annotations[upgradePhaseKey] = strategyPhase(preparingPhase, detail)
+			current, err = sets.Update(ctx, current, metav1.UpdateOptions{})
+			if err != nil {
+				return errors.Join(reconcileErr, err)
+			}
+			phase = current.Annotations[upgradePhaseKey]
+			c.upgradeActive = true
+			ready, detail, err = options.strategy.Prepare(ctx, node, current)
+		}
+		if err != nil {
+			reconcileErr = errors.Join(reconcileErr, err)
+			continue
+		}
 		if !ready {
-			if err := c.updateUpgradePhase(ctx, current, strategyPhase(preparingPhase, detail)); err != nil {
-				return errors.Join(retireErr, err)
+			if phase != "" {
+				if err := c.updateUpgradePhase(ctx, current, strategyPhase(preparingPhase, detail)); err != nil {
+					return errors.Join(reconcileErr, err)
+				}
 			}
 			continue
 		}
@@ -305,7 +348,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			return err
 		}
 	}
-	return retireErr
+	return reconcileErr
 }
 
 func (c *controller) updateUpgradePhase(ctx context.Context, set *apps.StatefulSet, phase string) error {
@@ -321,12 +364,12 @@ func (c *controller) updateUpgradePhase(ctx context.Context, set *apps.StatefulS
 	return err
 }
 
-func (c *controller) abortUpgrade(ctx context.Context, configured upgradeStrategy, node *core.Node, set *apps.StatefulSet) error {
-	strategy, err := strategyForSet(configured, set)
+func (c *controller) abortUpgrade(ctx context.Context, options settings, set *apps.StatefulSet, retiring bool) error {
+	strategy, err := c.strategyForSet(options, set)
 	if err != nil {
 		return err
 	}
-	if err := strategy.Abort(ctx, node, set); err != nil {
+	if done, err := strategy.Abort(ctx, set, retiring); !done || err != nil {
 		return err
 	}
 	return c.updateUpgradePhase(ctx, set, "")

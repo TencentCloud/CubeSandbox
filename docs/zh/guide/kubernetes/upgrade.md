@@ -2,7 +2,12 @@
 
 Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。在同一个健康节点上，`cube-net-init` 和 Cubelet 将存量沙箱的 TAP 迁入新 Pod 的网络命名空间。固定 Pod IP（TKE 见 `values-tke.yaml`）让存量 L4 TCP 连接有机会靠重传恢复，但新 Pod 的数据面就绪前仍可能收到报文并返回 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
 
-`cubeNode.statefulSet.upgradeStrategy.type` 当前只支持 `migrate-tap`（默认）。网卡编号水位由 `cube-net-init` 内置。
+通过 `cubeNode.statefulSet.upgradeStrategy.type` 选择策略：
+
+- `pause-resume`（默认）：依赖 CubeOps 和 CubeMaster。排空期间阻止新沙箱落入节点，新 Pod 健康后只恢复本次升级暂停的沙箱，不保留既有连接。如果有可用的远端快照而原节点不可调度，沙箱可能恢复到其他兼容节点。
+- `migrate-tap`：沙箱继续运行，仅迁移 TAP。
+
+高密度节点可在 `cubeNode.statefulSet.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，同时调整 Helm 滚动超时。排空超时不会重建 Pod。取消进行中的暂停恢复升级时，请使用支持 `pause-resume` 的 Chart 和 Operator 恢复旧配置，让 Operator 恢复沙箱并撤销本次隔离。
 
 ## 从旧 DaemonSet 迁移
 

@@ -36,7 +36,11 @@ metadata:
     {{- include "cube.labels" . | nindent 4 }}
 data:
   settings.json: |
-    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tke) "upgradeStrategy" $sts.upgradeStrategy | toJson }}
+    {{- $master := include "cube.masterEndpoint" . }}
+    {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
+    {{- $master = printf "http://%s" $master }}
+    {{- end }}
+    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tke) "upgradeStrategy" $sts.upgradeStrategy "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
   pod-template.yaml: |
 {{ include "cube.nodePodTemplate" . }}
 ---
@@ -78,7 +82,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: [{{ $template | quote }}]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "create", "delete"]

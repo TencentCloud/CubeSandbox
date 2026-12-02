@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +17,7 @@ import (
 
 func rolloutFixture() (*core.ConfigMap, *core.Node) {
 	return &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "template", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"}}`,
 		"pod-template.yaml": `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`,
 	}}, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 }
@@ -122,5 +124,108 @@ func TestRepairFirstBootAndReplaceOnlyStuckRevision(t *testing.T) {
 	reconcile()
 	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("stuck wrong-revision Pod still present: %v", err)
+	}
+}
+
+func TestPauseResumeRepairsUnavailablePod(t *testing.T) {
+	for _, scenario := range []struct {
+		name            string
+		currentRevision string
+		rollback        bool
+		finalizing      bool
+	}{
+		{name: "first boot before observing a revision"},
+		{name: "first boot with an assigned revision", currentRevision: "bad"},
+		{name: "rollback without drain state", currentRevision: "fixed", rollback: true},
+		{name: "rollback during finalization", currentRevision: "fixed", rollback: true, finalizing: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			config, node := rolloutFixture()
+			peer := node.DeepCopy()
+			peer.Name = "worker-peer"
+			client := fake.NewSimpleClientset(config, node, peer)
+			ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+			_, options, template, err := ctrl.loadConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+				t.Errorf("repair must not call the lifecycle APIs: %s %s", req.Method, req.URL.Path)
+				writer.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+			options.OpsEndpoint, options.MasterEndpoint = server.URL, server.URL
+			options.UpgradeStrategy = upgradeStrategyConfig{Type: pauseResume, PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 600, PauseConcurrency: 8, ResumeConcurrency: 8}}
+			options.strategy, err = newPauseResumeStrategy(ctrl, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			desired := desiredSet(config, options, template, node.Name)
+			badTemplate := template.DeepCopy()
+			badTemplate.Spec.Containers[0].Image = "cubelet:bad"
+			set := desiredSet(config, options, badTemplate, node.Name)
+			set.UID, set.Generation = "broken-set", 2
+			set.Status = apps.StatefulSetStatus{ObservedGeneration: 2, CurrentRevision: scenario.currentRevision, UpdateRevision: "bad"}
+			if scenario.rollback {
+				set.Annotations[lastReadyKey] = desired.Annotations[hashKey]
+			}
+			if scenario.finalizing {
+				set.Annotations[upgradePhaseKey] = "finalizing:resuming"
+			}
+			peerSet := desiredSet(config, options, badTemplate, peer.Name)
+			peerSet.Status = apps.StatefulSetStatus{CurrentRevision: "bad", UpdateRevision: "bad", ReadyReplicas: 1, UpdatedReplicas: 1}
+			sets, pods := client.AppsV1().StatefulSets(config.Namespace), client.CoreV1().Pods(config.Namespace)
+			for _, input := range []*apps.StatefulSet{set, peerSet} {
+				if _, err := sets.Create(ctx, input, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", UID: "bad-pod", Labels: map[string]string{revisionLabel: "bad"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}}
+			if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func(candidate *core.PodTemplateSpec) {
+				t.Helper()
+				if err := ctrl.reconcileNodes(ctx, config, options, candidate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario.rollback {
+				unverified := template.DeepCopy()
+				unverified.Spec.Containers[0].Image = "cubelet:unverified"
+				reconcile(unverified)
+				unchanged, err := sets.Get(ctx, set.Name, metav1.GetOptions{})
+				if err != nil || unchanged.Annotations[hashKey] != set.Annotations[hashKey] {
+					t.Fatalf("unverified template replaced the bad revision: %v, %v", unchanged, err)
+				}
+			}
+			reconcile(template)
+			updated, err := sets.Get(ctx, set.Name, metav1.GetOptions{})
+			if err != nil || updated.Annotations[hashKey] != desired.Annotations[hashKey] || updated.Annotations[upgradePhaseKey] != set.Annotations[upgradePhaseKey] {
+				t.Fatalf("repair did not apply the desired template and preserve the phase: %v, %v", updated, err)
+			}
+			peerAfter, err := sets.Get(ctx, peerSet.Name, metav1.GetOptions{})
+			if err != nil || peerAfter.Annotations[hashKey] != peerSet.Annotations[hashKey] || peerAfter.Annotations[upgradePhaseKey] != "" {
+				t.Fatalf("healthy peer used an unavailable slot: %v, %v", peerAfter, err)
+			}
+			updated.Generation++
+			if _, err := sets.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile(template)
+			if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("deleted Pod before observing the new revision: %v", err)
+			}
+			updated.Status.ObservedGeneration = updated.Generation
+			updated.Status.UpdateRevision = "fixed"
+			if _, err := sets.UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile(template)
+			if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("stuck wrong-revision Pod still present: %v", err)
+			}
+		})
 	}
 }

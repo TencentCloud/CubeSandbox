@@ -1,10 +1,14 @@
-package netnsgate
+package netupgrade
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"os/exec"
 	"strings"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -13,18 +17,33 @@ const (
 	ports       = "20000:65535"
 )
 
-func Install(device string) (bool, error) {
+func installStartupGate(device string) error {
+	var current unix.Stat_t
+	if err := unix.Stat("/proc/thread-self/ns/net", &current); err != nil {
+		return err
+	}
+	if _, err := checkedHostNetNS(current.Ino); err != nil {
+		return err
+	}
+	if device == "" {
+		device = "eth0"
+		if routes, err := netlink.RouteGet(net.IPv4(1, 1, 1, 1)); err == nil && len(routes) > 0 {
+			if link, err := netlink.LinkByIndex(routes[0].LinkIndex); err == nil {
+				device = link.Attrs().Name
+			}
+		}
+	}
 	if strings.ContainsAny(device, "+\"'\\ \t\r\n") {
-		return false, fmt.Errorf("invalid startup gate interface %q", device)
+		return fmt.Errorf("invalid startup gate interface %q", device)
 	}
 	if _, err := net.InterfaceByName(device); err != nil {
-		return false, err
+		return err
 	}
-	return update(true, device, run)
-}
-
-func Remove() (bool, error) {
-	return update(false, "", run)
+	if _, err := update(true, device, run); err != nil {
+		return err
+	}
+	log.Printf("Pod startup gate installed on %s", device)
+	return nil
 }
 
 func update(install bool, device string, command func(string, string, ...string) (string, error)) (bool, error) {

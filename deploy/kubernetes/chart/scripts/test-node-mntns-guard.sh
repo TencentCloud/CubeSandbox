@@ -171,10 +171,12 @@ if render "$TMP_DIR/invalid.yaml" --set cubeNode.hostNetwork=true 2>"$TMP_DIR/in
   exit 1
 fi
 grep -Fq 'hostNetwork=false' "$TMP_DIR/invalid.err"
-if render "$TMP_DIR/invalid.yaml" --set cubeNode.workloadMode=daemonset 2>"$TMP_DIR/invalid.err"; then
-  echo 'FAIL: legacy DaemonSet mode must be rejected' >&2
-  exit 1
-fi
-grep -Fq 'daemonset is no longer supported' "$TMP_DIR/invalid.err"
+for mode in daemonset statefulset; do
+  if render "$TMP_DIR/invalid.yaml" --set "cubeNode.workloadMode=$mode" 2>"$TMP_DIR/invalid.err"; then
+    echo 'FAIL: workloadMode must be rejected' >&2
+    exit 1
+  fi
+  grep -Fq "cubeNode.workloadMode=$mode is no longer supported" "$TMP_DIR/invalid.err"
+done
 
 echo "ok: cubelet Big Pod mntns guard passed"

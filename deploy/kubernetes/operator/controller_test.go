@@ -20,7 +20,7 @@ import (
 func TestReconcileRolloutAndRetirement(t *testing.T) {
 	ctx := context.Background()
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
 		"pod-template.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
 	}}
 	first := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"compute": "true"}}}

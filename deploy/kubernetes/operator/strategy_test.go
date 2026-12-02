@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,16 +16,59 @@ import (
 type fakeStrategy struct {
 	prepareReady, finalizeDone   bool
 	prepared, finalized, aborted []string
+	failPrepare                  string
 }
 
 func (*fakeStrategy) Name() string { return migrateTap }
 
-func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, _, _ *apps.StatefulSet) (bool, string, error) {
+func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet) (bool, string, error) {
+	if !s.prepareReady && set.Annotations[upgradePhaseKey] == "" {
+		return false, "pausing", nil
+	}
 	s.prepared = append(s.prepared, node.Name)
+	if node.Name == s.failPrepare {
+		return false, "pausing", errors.New("drain blocked")
+	}
 	if !s.prepareReady {
 		return false, "pausing", nil
 	}
 	return true, "resuming", nil
+}
+
+func TestStrategyErrorKeepsOtherNodesMoving(t *testing.T) {
+	ctx := context.Background()
+	config, first := rolloutFixture()
+	second := first.DeepCopy()
+	second.Name += "-second"
+	client := fake.NewSimpleClientset(config, first, second)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	for _, node := range []string{first.Name, second.Name} {
+		set := desiredSet(config, options, template, node)
+		set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "latest", UpdateRevision: "latest"}
+		set.Annotations[upgradePhaseKey] = "preparing:pausing"
+		if _, err := sets.Create(ctx, set, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	template.Annotations = map[string]string{"rollout": "new"}
+	strategy := &fakeStrategy{failPrepare: first.Name, prepareReady: true}
+	options.strategy = strategy
+	options.MaxUnavailable = 2
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err == nil || !strings.Contains(err.Error(), "drain blocked") {
+		t.Fatalf("must report the failed drain: %v", err)
+	}
+	if !slices.Equal(strategy.prepared, []string{first.Name, second.Name}) {
+		t.Fatalf("another in-progress node was blocked: %v", strategy.prepared)
+	}
+	set, err := sets.Get(ctx, desiredSet(config, options, template, second.Name).Name, metav1.GetOptions{})
+	if err != nil || set.Annotations[upgradePhaseKey] != "finalizing:resuming" {
+		t.Fatalf("second node must finish preparation: %v %v", set, err)
+	}
 }
 
 func (s *fakeStrategy) Finalize(_ context.Context, node *core.Node, _ *apps.StatefulSet) (bool, string, error) {
@@ -31,9 +76,9 @@ func (s *fakeStrategy) Finalize(_ context.Context, node *core.Node, _ *apps.Stat
 	return s.finalizeDone, "waiting", nil
 }
 
-func (s *fakeStrategy) Abort(_ context.Context, _ *core.Node, set *apps.StatefulSet) error {
+func (s *fakeStrategy) Abort(_ context.Context, set *apps.StatefulSet, _ bool) (bool, error) {
 	s.aborted = append(s.aborted, set.Annotations[targetNode])
-	return nil
+	return true, nil
 }
 
 func TestStrategyRollout(t *testing.T) {
@@ -137,7 +182,7 @@ func TestStrategyRollout(t *testing.T) {
 
 func TestRejectUnsupportedStrategy(t *testing.T) {
 	config, node := rolloutFixture()
-	config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"maxUnavailable":1`, `"maxUnavailable":1,"upgradeStrategy":{"type":"local-pause-resume"}`, 1)
+	config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"migrate-tap"`, `"local-pause-resume"`, 1)
 	ctrl := &controller{client: fake.NewSimpleClientset(config, node), namespace: config.Namespace, templateName: config.Name}
 	if err := ctrl.reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "supported: migrate-tap") {
 		t.Fatalf("expected unsupported strategy error, got %v", err)

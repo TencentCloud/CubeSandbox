@@ -20,7 +20,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	const newImage = "cubelet:new"
 	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-net-gate","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"}}`,
 		"pod-template.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
 	}}
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}

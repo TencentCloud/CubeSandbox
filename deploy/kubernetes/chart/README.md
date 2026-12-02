@@ -895,8 +895,12 @@ replica on each selected compute node and rolls at most
 `cubeNode.statefulSet.maxUnavailable` nodes at a time. `ops-agent` moves into
 the Big Pod when enabled. Use a Cubelet image that contains `cube-net-init`;
 the chart ships `images.cubeNodeOperator` at the same version.
-`cubeNode.statefulSet.upgradeStrategy.type` defaults to `migrate-tap`, currently
-the only supported strategy. The network init uses a built-in ifindex floor.
+`cubeNode.statefulSet.upgradeStrategy.type` defaults to `pause-resume`, which snapshots running
+sandboxes before Pod replacement and restores them afterward. It requires
+CubeOps and CubeMaster, does not migrate TAPs, and leaves already-paused
+sandboxes alone. It does not preserve active connections. Its drain timeout
+and pause/resume concurrency settings live under `cubeNode.statefulSet.upgradeStrategy.pauseResume`.
+Set the strategy to `migrate-tap` to keep guests running and migrate their TAPs instead.
 
 Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
@@ -904,7 +908,7 @@ the pre-pull succeeds. If it is stuck, check the pre-pull Pod events for image
 or registry errors. Use an immutable tag or digest with `IfNotPresent` so the
 replacement reuses the cached image without querying the registry.
 
-Fixed Pod IPs are required but do not guarantee that established L4 connections
+For `migrate-tap`, fixed Pod IPs are required but do not guarantee that established L4 connections
 survive a rollout. On TKE, enable shared-ENI VPC-CNI static IPs —
 `values-tke.yaml` requests fixed Pod IPs for cube-node by default.
 The first init container installs a temporary IPv4 firewall gate on the Pod's
@@ -917,7 +921,8 @@ Migrating an existing DaemonSet release is a one-time drain-and-switch; see the
 Do not roll back to a DaemonSet revision.
 
 To retire a compute node while keeping the release, drain its sandboxes and
-remove its compute label. With `deleteOnUnlabel: true`, the operator scales the
+remove its compute label. Retirement does not automatically restore sandboxes
+paused by an interrupted upgrade. With `deleteOnUnlabel: true`, the operator scales the
 node's StatefulSet to zero and waits for the Pod to disappear. On TKE it
 releases the IP claim only while the Node reports Ready. Cordoning alone does
 not retire a node. If a node is

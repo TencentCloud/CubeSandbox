@@ -837,7 +837,11 @@ cubeNode:
     rolloutTimeoutSeconds: 900
     deleteOnUnlabel: true
     upgradeStrategy:
-      type: migrate-tap
+      type: pause-resume
+      pauseResume:
+        drainTimeoutSeconds: 600
+        pauseConcurrency: 8
+        resumeConcurrency: 8
     operator:
       replicas: 2
       resources:

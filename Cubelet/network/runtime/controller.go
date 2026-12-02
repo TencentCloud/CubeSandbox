@@ -18,7 +18,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/netnsgate"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
@@ -445,13 +444,9 @@ func (s *NetworkController) startControllerRuntime() error {
 	if err := s.recover(); err != nil {
 		return err
 	}
-	if os.Getenv("CUBELET_DEPLOYED_IN_BIG_POD") == "true" {
-		removed, err := netnsgate.Remove()
-		if err != nil {
-			return fmt.Errorf("remove Pod startup gate: %w", err)
-		}
-		if removed {
-			CubeLog.WithContext(context.Background()).Info("Pod startup gate removed after network recovery")
+	if s.cfg.AfterRecover != nil {
+		if err := s.cfg.AfterRecover(); err != nil {
+			return fmt.Errorf("network post-recovery hook: %w", err)
 		}
 	}
 	// Stale HashOfMaps cleanup is part of startup reconciliation. Complete it
