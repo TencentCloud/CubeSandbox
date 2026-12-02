@@ -55,6 +55,11 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 	const digest = "repo@sha256:aaa"
 
 	fpNil := buildTemplateSpecFingerprint(base(nil), digest)
+	otherSize := base(nil)
+	otherSize.WritableLayerSize = "2Gi"
+	if got := buildTemplateSpecFingerprint(otherSize, digest); got != fpNil {
+		t.Fatalf("writable layer size should not affect fingerprint: got=%q want=%q", got, fpNil)
+	}
 	cases := []struct {
 		name      string
 		overrides *types.ContainerOverrides

@@ -140,7 +140,13 @@ template_status:           READY
 | `distribution` | `N/M ready` — 已收到 artifact 的集群节点数。 |
 | `artifact_id` | 构建出的 rootfs artifact 的稳定 ID。 |
 | `artifact_sha256` | rootfs artifact 的 SHA-256 摘要，用于完整性校验。 |
-| `template_spec_fingerprint` | 判断能否复用 artifact 的确定性指纹。不包含 `--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、工作目录、volume 挂载、rlimit，仅这些字段不同的模板共享同一 artifact（相同 `artifact_id`）。`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、`--instance-type`、`--user` 仍会改变指纹。 |
+| `template_spec_fingerprint` | 判断能否复用 artifact 的确定性指纹。可写盘大小（`--writable-layer-size`）不影响只读 rootfs 内容，因此不计入指纹。指纹也不包含 `--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、工作目录、volume 挂载、rlimit，仅这些字段不同的模板共享同一 artifact（相同 `artifact_id`）。`--expose-port`、`--network-type`、`--dns`、`--instance-type`、`--user` 仍会改变指纹。 |
+
+`tpl status --json` 中的 `job.writable_layer_size` 是模板申请的可写盘大小。`job.artifact.writable_layer_size` 是构建该共享产物时记录的大小，重建产物时可能更新。
+
+升级 CubeTemplateCenter 后，同一规格的首次构建可能无法命中旧缓存。已有模板仍引用旧 ext4，新旧两份文件可能共存，直到旧模板删除且产物 GC 清理旧文件。
+
+同一指纹的失败产物记录可能延迟所有共享该指纹的模板注册，涉及各个可写盘规格，直到产物 GC 清除该记录。
 
 ### Status（单次查询）
 

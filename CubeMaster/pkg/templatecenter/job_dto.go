@@ -24,6 +24,7 @@ func jobModelToInfo(ctx context.Context, record *models.TemplateImageJob) (*type
 		RedoMode:                record.RedoMode,
 		RedoScope:               unmarshalRedoScope(record.RedoScopeJSON),
 		ResumePhase:             record.ResumePhase,
+		WritableLayerSize:       record.WritableLayerSize,
 		ArtifactID:              record.ArtifactID,
 		TemplateSpecFingerprint: record.TemplateSpecFingerprint,
 		Status:                  record.Status,
