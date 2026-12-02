@@ -221,6 +221,42 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 	}
 	defer releaseMarker()
 
+	// Layer-stream build: no rootfs directory, no mount, no privilege. Falls
+	// through to the paths below on any error that is not permanent.
+	if layerStreamEnabled() && source.ExportMode == ExportModeNative && mke2fsReadsTar() {
+		if estimated, err := estimateImageSizeFromInspect(ctx, source); err == nil {
+			if err := checkDiskSpace(ctx, storeDir, estimated); err != nil {
+				return BuildResult{}, err
+			}
+			streamCtx, streamSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageStreamExt4,
+				trace.WithAttributes(
+					attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
+					attribute.String(telemetry.AttrExportMode, "layer-stream"),
+				))
+			streamErr := createExt4FromLayers(streamCtx, source, workDir, tmpExt4Path, estimated, opts.PostRootfsExport)
+			if streamErr == nil {
+				streamErr = os.Rename(tmpExt4Path, ext4Path) // NOCC:Path Traversal()
+			}
+			if streamErr == nil {
+				shaValue, sizeBytes, err := computeFileSHA256(ctx, ext4Path)
+				telemetry.End(streamSpan, err)
+				if err != nil {
+					return BuildResult{}, err
+				}
+				_ = os.RemoveAll(workDir)
+				keepStoreDir = true
+				return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
+			}
+			telemetry.End(streamSpan, streamErr)
+			_ = os.RemoveAll(workDir)
+			_ = os.Remove(tmpExt4Path)
+			if errors.Is(streamErr, ErrPostExportPermanent) {
+				return BuildResult{}, streamErr
+			}
+			log.G(ctx).Warnf("layer-stream ext4 build failed, falling back: %v", streamErr)
+		}
+	}
+
 	// Phase 2: loop-mount streaming build (optional, auto-detects capability).
 	// Passes PostRootfsExport down to be executed before unmounting the loop device.
 	// Streaming Phase 2 is currently only implemented for docker and native modes.
