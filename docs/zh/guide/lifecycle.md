@@ -210,7 +210,7 @@ CubeProxy 从 Redis 读到路由后缓存 `timeout_min`–`timeout_max` 秒（�
 
 **CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，resume 失败；CubeProxy 会继续把请求转发到暂停前的地址，直到缓存条目过期。
 
-pause 完成后，沙箱路由在 resume 之前不再带任何地址：CubeProxy 返回 502 "The sandbox was not found"（未开启自动恢复时由暂停网关返回 503），`GET /sandboxes/{id}/exposed-ports/{port}` 返回 404。运行中的沙箱如果主机端口或沙箱 IP 被 Cubelet 分给了新沙箱（例如节点重启后），表现相同；这类情况计入 `cube_route_owner_evictions_total`。
+Cubelet 完成暂停后，即使 Master 随后记录暂停元数据失败，沙箱路由在 resume 之前也不再带任何地址：CubeProxy 返回 502 "The sandbox was not found"（未开启自动恢复时由暂停网关返回 503），`GET /sandboxes/{id}/exposed-ports/{port}` 返回 404。运行中的沙箱如果主机端口或沙箱 IP 被 Cubelet 分给了新沙箱（例如节点重启后），表现相同；这类情况计入 `cube_route_owner_evictions_total`。
 
 Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理是尽力而为，失败不会导致操作失败。漏掉清理的副本在缓存过期前（最长 `timeout_max` 秒）可能把这个沙箱的流量转发给地址的新主人。请对 `cube_route_owner_purge_failures_total` 配置告警；如果这个窗口对你很重要，请保持较小的 `timeout_max`。
 

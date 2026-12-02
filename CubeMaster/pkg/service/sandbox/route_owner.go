@@ -31,13 +31,14 @@ func publishSandboxProxyMap(ctx context.Context, proxy *proxytypes.SandboxProxyM
 	return err
 }
 
-// releasePausedSandboxRoute removes the dial fields of a sandbox whose pause
-// has completed. Cubelet released its host ports and sandbox IP during the
-// pause and may hand them to another sandbox; until Resume writes fresh ones,
+// releasePausedSandboxRoute removes the dial fields of a sandbox that Cubelet
+// has paused. Cubelet released its host ports and sandbox IP during the pause
+// and may hand them to another sandbox; until Resume writes fresh ones,
 // CubeProxy must answer 502 "The sandbox was not found" instead of dialing
-// those addresses. Failures are
-// logged only: the claim check on the next sandbox to receive an address
-// still evicts this route.
+// those addresses. It runs as soon as Cubelet reports success, before the
+// pause metadata is recorded. A timed-out pause RPC does not call it: the
+// sandbox may still be running. Failures are logged only: the claim check on
+// the next sandbox to receive an address still evicts this route.
 func releasePausedSandboxRoute(ctx context.Context, sandboxID, nodeIP string) {
 	stripped, err := stripSandboxProxyDialFieldsFn(ctx, sandboxID, nodeIP)
 	if err != nil {

@@ -26,22 +26,38 @@ func recordPauseRouteStrips(t *testing.T, stripped bool, stripErr error) *[]stri
 	return &calls
 }
 
-func TestPauseReleasesRouteOnlyAfterSuccess(t *testing.T) {
-	for _, failure := range []string{"", "node", "timeout", "complete"} {
-		t.Run("failure="+failure, func(t *testing.T) {
+// The route is released once Cubelet has paused the sandbox, whether or not
+// Master then records the pause: Cubelet has already freed its addresses.
+// A Cubelet failure or timed-out RPC may leave the sandbox running, so its
+// route stays.
+func TestPauseReleasesRouteOnceCubeletPaused(t *testing.T) {
+	for _, tc := range []struct {
+		failure     string
+		wantSuccess bool
+		wantRelease bool
+	}{
+		{failure: "", wantSuccess: true, wantRelease: true},
+		{failure: "complete", wantRelease: true},
+		{failure: "node"},
+		{failure: "timeout"},
+	} {
+		t.Run("failure="+tc.failure, func(t *testing.T) {
 			lifecycleBuffer(t)
-			patchPauseDependencies(t, failure, "xfs")
+			patchPauseDependencies(t, tc.failure, "xfs")
 			calls := recordPauseRouteStrips(t, false, nil)
 
 			rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
 
-			if failure == "" {
+			if tc.wantSuccess {
 				require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
-				require.Equal(t, []string{"sb@127.0.0.1"}, *calls)
-				return
+			} else {
+				require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 			}
-			require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
-			require.Empty(t, *calls, "a failed pause may leave the sandbox running; its route must stay")
+			if tc.wantRelease {
+				require.Equal(t, []string{"sb@127.0.0.1"}, *calls)
+			} else {
+				require.Empty(t, *calls, "a failed pause may leave the sandbox running; its route must stay")
+			}
 		})
 	}
 }

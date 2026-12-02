@@ -165,6 +165,10 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		// Pause itself succeeded — same-node Resume does not need uuids;
 		// Complete records remote_status=failed when uuids are empty.
 	}
+	// Cubelet has released the host ports and sandbox IP, so stop routing to
+	// them now. Waiting for Complete would keep the route alive when the
+	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
+	releasePausedSandboxRoute(ctx, req.SandboxID, hostIP)
 	if s := updateStagesFrom(ctx); s != nil {
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}
@@ -174,7 +178,6 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
 		return rsp
 	}
-	releasePausedSandboxRoute(ctx, req.SandboxID, hostIP)
 	if pauseNeedsRemoteStatusWatch(req.Backend) {
 		remotestatus.WatchPause(ctx, snapID, nodeID, hostIP, req.Backend)
 	}
