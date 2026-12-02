@@ -69,6 +69,23 @@ func TestArtifactDirectDownloadURL(t *testing.T) {
 			t.Fatalf("got %q, want empty for local-disk artifact", got)
 		}
 	})
+	t.Run("artifact recorded on another backend stays on the master route", func(t *testing.T) {
+		stubStoreBackend(t, "s3")
+		stubPresign(t, mustNotSign(t))
+		artifact := s3Artifact()
+		artifact.StorageBackend = "fs"
+		if got := artifactDirectDownloadURL(context.Background(), artifact); got != "" {
+			t.Fatalf("got %q, want empty for an fs-recorded artifact", got)
+		}
+	})
+	t.Run("artifact with only a stored s3 url gets a presigned url", func(t *testing.T) {
+		stubStoreBackend(t, "s3")
+		stubPresign(t, signedOK)
+		artifact := &models.RootfsArtifact{ArtifactID: "rfs-old", ArtifactURL: "http://minio.example/cube-volumes/rfs-old.ext4?X-Amz-Signature=old"}
+		if got := artifactDirectDownloadURL(context.Background(), artifact); got != signed {
+			t.Fatalf("got %q, want %q for a row written before storage_backend existed", got, signed)
+		}
+	})
 	t.Run("signing failure means no direct url", func(t *testing.T) {
 		stubStoreBackend(t, "s3")
 		stubPresign(t, func(context.Context, *models.RootfsArtifact) (string, error) { return "", errors.New("boom") })

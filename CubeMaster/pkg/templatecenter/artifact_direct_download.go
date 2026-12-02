@@ -40,6 +40,9 @@ func artifactDirectDownloadURL(ctx context.Context, artifact *models.RootfsArtif
 	if artifactDirectDownloadDisabled() || currentArtifactStoreBackend() != "s3" || !ArtifactUsesObjectStore(artifact) {
 		return ""
 	}
+	if backend := strings.TrimSpace(artifact.StorageBackend); backend != "" && backend != "s3" {
+		return ""
+	}
 	u, err := presignArtifactGetURL(ctx, artifact)
 	if err != nil {
 		log.G(ctx).Warnf("presign direct download url for artifact %s failed, cubelets use the CubeMaster route: %v", artifact.ArtifactID, err)
