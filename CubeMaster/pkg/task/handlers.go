@@ -265,15 +265,12 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		return nil
 	}
 
-	nodeID := ""
 	nodeLost := false
 	if t.NodeID != "" {
 		if n, ok := localcache.GetNode(t.NodeID); ok && n != nil {
-			nodeID = n.ID()
 			nodeLost = n.IsMarkedDown()
 		}
 	} else if n, ok := localcache.GetNodesByIp(strings.Split(t.CallEp, ":")[0]); ok && n != nil {
-		nodeID = n.ID()
 		nodeLost = n.IsMarkedDown()
 	}
 	killReason := webhook.KillReasonFromContext(ctx)
@@ -292,9 +289,8 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			_, nodeOK = localcache.GetNodesByIp(hostIP)
 		}
 		if nodeLost {
-			// The node cannot be reached. Release its volume references now and
-			// finish the control-plane half; the node is never contacted.
-			releaseNodeLostResources(ctx, req.GetSandboxID(), nodeID)
+			// Node unreachable: drop the pause binding; finish cleanup without contacting it.
+			releaseNodeLostPauseBinding(ctx, req.GetSandboxID())
 		} else {
 			handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
 			if err != nil {

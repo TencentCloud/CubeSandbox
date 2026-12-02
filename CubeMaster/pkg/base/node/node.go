@@ -168,8 +168,6 @@ func (n *Node) SchedulingDisabled() bool {
 	return n != nil && n.schedulingDisabled.Load()
 }
 
-// SchedulingAllowed reports whether this node may receive new sandboxes based
-// solely on cordon state (health / metrics are orthogonal).
 // IsMarkedDown reports whether the node carries the down disposition label.
 // An absent label is a healthy node.
 func (n *Node) IsMarkedDown() bool {
@@ -179,6 +177,8 @@ func (n *Node) IsMarkedDown() bool {
 	return strings.EqualFold(strings.TrimSpace(n.NodeLabels[constants.NodeDispositionLabel]), constants.NodeDispositionDown)
 }
 
+// SchedulingAllowed reports whether this node may receive new sandboxes based
+// solely on cordon state (health / metrics are orthogonal).
 func (n *Node) SchedulingAllowed() bool {
 	return n != nil && !n.schedulingDisabled.Load()
 }

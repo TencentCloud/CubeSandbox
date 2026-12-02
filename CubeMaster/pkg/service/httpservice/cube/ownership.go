@@ -7,6 +7,7 @@ package cube
 import (
 	"context"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 )
 
@@ -131,6 +134,23 @@ type nodeDestroyResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// nodeLostVolumeCandidates returns plugin volumes for successfully destroyed
+// sandboxes. Paused sandboxes are skipped; a missing spec aborts the release.
+func nodeLostVolumeCandidates(selected []string, paused map[string]struct{}, reqs map[string]*sandboxtypes.CreateCubeSandboxReq) (map[string][]string, bool) {
+	out := make(map[string][]string, len(selected))
+	for _, id := range selected {
+		if _, skip := paused[id]; skip {
+			continue
+		}
+		req := reqs[id]
+		if req == nil {
+			return nil, false
+		}
+		out[id] = sandboxspec.VolumeIDs(req)
+	}
+	return out, true
+}
+
 // handleNodeDestroySandboxes destroys sandboxes that live on a lost node
 // without calling the node. It is intentionally not gated on Cubelet
 // capability: the disposition label is the only precondition.
@@ -169,11 +189,40 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		}
 	}
 	selected := make([]string, 0, len(rows))
+	allIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
+		allIDs = append(allIDs, row.SandboxID)
 		if len(wantIDs) > 0 && !wantIDs[row.SandboxID] {
 			continue
 		}
 		selected = append(selected, row.SandboxID)
+	}
+
+	// Volume refs are node-level. Read pause bindings before the task deletes
+	// them so paused sandboxes are skipped by the synthetic release.
+	pauseRecords, pauseErr := pausesnap.ListBySandboxes(ctx, allIDs)
+	pausedIDs := make([]string, 0, len(pauseRecords))
+	paused := make(map[string]struct{}, len(pauseRecords))
+	if pauseErr == nil {
+		for id, rec := range pauseRecords {
+			if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
+				continue
+			}
+			paused[id] = struct{}{}
+			pausedIDs = append(pausedIDs, id)
+		}
+	}
+	sort.Strings(pausedIDs)
+
+	var volumesBySandbox map[string][]string
+	releaseOK := pauseErr == nil
+	if releaseOK && len(selected) > 0 {
+		reqs, reqErr := sandboxspec.GetMany(ctx, selected)
+		if reqErr != nil {
+			releaseOK = false
+		} else {
+			volumesBySandbox, releaseOK = nodeLostVolumeCandidates(selected, paused, reqs)
+		}
 	}
 
 	results := make([]nodeDestroyResult, len(selected))
@@ -194,6 +243,25 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		}(i, id)
 	}
 	wg.Wait()
+	if releaseOK {
+		candidateSet := make(map[string]struct{})
+		for i, id := range selected {
+			if !results[i].OK {
+				continue
+			}
+			for _, vol := range volumesBySandbox[id] {
+				candidateSet[vol] = struct{}{}
+			}
+		}
+		if len(candidateSet) > 0 {
+			candidates := make([]string, 0, len(candidateSet))
+			for id := range candidateSet {
+				candidates = append(candidates, id)
+			}
+			sort.Strings(candidates)
+			task.ReleaseUnreferencedNodeVolumes(context.WithoutCancel(ctx), nodeID, candidates, pausedIDs)
+		}
+	}
 	succeeded := 0
 	for _, r := range results {
 		if r.OK {

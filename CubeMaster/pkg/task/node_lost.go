@@ -17,36 +17,39 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-// releaseNodeLostResources releases the control-plane volume references of a
-// sandbox whose node cannot be reached. The dead node will never report its
-// final detach, so the control plane applies the 1→0 transition now.
-func releaseNodeLostResources(ctx context.Context, sandboxID, nodeID string) {
+// releaseNodeLostPauseBinding removes the pause binding of a sandbox on an
+// unreachable node. Volume refs are released once per node-volume elsewhere.
+func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return
 	}
-	seen := map[string]struct{}{}
-	add := func(ids []string) {
-		for _, id := range ids {
-			if id = strings.TrimSpace(id); id != "" {
-				seen[id] = struct{}{}
-			}
-		}
+	pause, err := pausesnap.GetBySandbox(ctx, sandboxID)
+	if err != nil || pause == nil || strings.TrimSpace(pause.SnapshotID) == "" {
+		return
 	}
-	if pause, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && pause != nil && strings.TrimSpace(pause.SnapshotID) != "" {
-		add(pause.PluginVolumeIDs)
-		if err := pausesnap.Delete(ctx, pause.SnapshotID); err != nil {
-			log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)
-		}
-	} else if spec, err := sandboxspec.Get(ctx, sandboxID); err == nil {
-		add(sandboxspec.VolumeIDs(spec))
+	if err := pausesnap.Delete(ctx, pause.SnapshotID); err != nil {
+		log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)
 	}
-	events := make([]volrefcount.Event, 0, len(seen))
-	for id := range seen {
+}
+
+// ReleaseUnreferencedNodeVolumes applies one node-level 1→0 per candidate
+// volume no remaining spec on nodeID references. Paused sandboxes do not count.
+func ReleaseUnreferencedNodeVolumes(ctx context.Context, nodeID string, candidates, ignoredSandboxIDs []string) {
+	ids, err := sandboxspec.UnreferencedVolumeIDs(ctx, nodeID, candidates, ignoredSandboxIDs)
+	if err != nil {
+		log.G(ctx).Warnf("node volume release: node=%s: %v", nodeID, err)
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	events := make([]volrefcount.Event, 0, len(ids))
+	for _, id := range ids {
 		events = append(events, volrefcount.Event{VolumeID: id, Referenced: 0})
 	}
 	volrefcount.ApplyEvents(ctx, dao.Default(), events)
-	log.G(ctx).Warnf("node-lost destroy: sandbox=%s node=%s released_volumes=%d", sandboxID, nodeID, len(events))
+	log.G(ctx).Infof("node volume release: node=%s released_volumes=%d", nodeID, len(events))
 }
 
 // DestroyNodeLostNow runs the node-lost destroy path synchronously for one

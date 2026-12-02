@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -626,4 +627,56 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 		}
 	}
 	return out
+}
+
+// UnreferencedVolumeIDs returns candidates not referenced by any remaining
+// spec on hostID. ignoredSandboxIDs are paused sandboxes and do not count.
+func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string) ([]string, error) {
+	if getDB() == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	hostID = strings.TrimSpace(hostID)
+	candidates = uniqueTrimmedIDs(candidates)
+	if hostID == "" || len(candidates) == 0 {
+		return nil, nil
+	}
+	rows, err := ListByHost(ctx, hostID)
+	if err != nil {
+		return nil, err
+	}
+	ignored := make(map[string]struct{}, len(ignoredSandboxIDs))
+	for _, id := range ignoredSandboxIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ignored[id] = struct{}{}
+		}
+	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if _, skip := ignored[row.SandboxID]; !skip {
+			ids = append(ids, row.SandboxID)
+		}
+	}
+	referenced := make(map[string]struct{})
+	if len(ids) > 0 {
+		reqs, err := GetMany(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		if len(reqs) != len(ids) {
+			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable specs on %s", hostID)
+		}
+		for _, req := range reqs {
+			for _, id := range VolumeIDs(req) {
+				referenced[id] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(candidates))
+	for _, id := range candidates {
+		if _, ok := referenced[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

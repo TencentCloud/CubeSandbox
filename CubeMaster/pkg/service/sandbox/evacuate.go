@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 )
 
 // EvacuateOptions selects what one evacuation run does.
@@ -113,8 +114,9 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 
 	result := &EvacuateResult{SourceNodeID: sourceID, DryRun: opts.DryRun}
 	toProcess := make([]sandboxspec.SpecRow, 0, len(specs))
+	filtering := len(wanted) > 0
 	for _, spec := range specs {
-		if len(wanted) > 0 {
+		if filtering {
 			if _, ok := wanted[spec.SandboxID]; !ok {
 				continue
 			}
@@ -177,7 +179,73 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 			SandboxID: id, State: EvacuateSkipped, Reason: "not_on_node",
 		})
 	}
+	if !opts.DryRun {
+		releaseEvacuatedSourceVolumes(ctx, sourceID, items, prefetched, specs)
+	}
 	return result, nil
+}
+
+// releaseEvacuatedSourceVolumes releases the source node's 1→0 for moved
+// sandboxes no remaining source spec references; paused sandboxes are skipped.
+func releaseEvacuatedSourceVolumes(
+	ctx context.Context,
+	sourceID string,
+	items []EvacuateItem,
+	prefetched *dispositionPrefetch,
+	specs []sandboxspec.SpecRow,
+) {
+	candidates := make(map[string]struct{})
+	for _, item := range items {
+		if item.State != EvacuateSucceeded {
+			continue
+		}
+		for _, id := range sandboxspec.VolumeIDs(prefetched.reqs[item.SandboxID]) {
+			candidates[id] = struct{}{}
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	ignored := make(map[string]struct{})
+	for id, rec := range prefetched.pauses {
+		if rec != nil && strings.TrimSpace(rec.SnapshotID) != "" {
+			ignored[id] = struct{}{}
+		}
+	}
+	for id, st := range prefetched.statuses {
+		if st != nil && isPausedState(st.Phase) {
+			ignored[id] = struct{}{}
+		}
+	}
+	// A partial run prefetched only selected sandboxes; load all source pause
+	// bindings so unselected paused specs do not block the release.
+	allIDs := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		allIDs = append(allIDs, spec.SandboxID)
+	}
+	pauses, err := pausesnap.ListBySandboxes(ctx, allIDs)
+	if err != nil {
+		log.G(ctx).Warnf("evacuate %s: load pause bindings for volume release: %v", sourceID, err)
+		return
+	}
+	for id, rec := range pauses {
+		if rec != nil && strings.TrimSpace(rec.SnapshotID) != "" {
+			ignored[id] = struct{}{}
+		}
+	}
+
+	candidateIDs := make([]string, 0, len(candidates))
+	for id := range candidates {
+		candidateIDs = append(candidateIDs, id)
+	}
+	sort.Strings(candidateIDs)
+	ignoredIDs := make([]string, 0, len(ignored))
+	for id := range ignored {
+		ignoredIDs = append(ignoredIDs, id)
+	}
+	sort.Strings(ignoredIDs)
+	task.ReleaseUnreferencedNodeVolumes(context.WithoutCancel(ctx), sourceID, candidateIDs, ignoredIDs)
 }
 
 // healthyNodeList is a seam for tests; production asks the local cache for
@@ -335,7 +403,7 @@ func evacuateOne(
 	case !crossNodeBackend(backend):
 		item.State, item.Reason = EvacuateSkipped, "backend_not_shared"
 		return item
-	case hasHostDirMount(req):
+	case createRequestHasHostMount(req):
 		item.State, item.Reason = EvacuateSkipped, "host_mount"
 		return item
 	}
@@ -418,13 +486,6 @@ func isTerminalRestartState(state string) bool {
 	}
 }
 
-func hasHostDirMount(req *types.CreateCubeSandboxReq) bool {
-	if req == nil || req.Annotations == nil {
-		return false
-	}
-	return strings.TrimSpace(req.Annotations[AnnotationHostDirMount]) != ""
-}
-
 // evacuateToTarget rebuilds one sandbox under its lock with one create
 // attempt. The scheduler chooses the target; an already-moved sandbox is
 // skipped so a re-run is idempotent.
@@ -453,6 +514,12 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 				host = strings.TrimSpace(placement.HostIP)
 			}
 			if host != "" && host != sourceNodeID {
+				// Repair a status row left behind by a failed status update.
+				if st != nil && strings.TrimSpace(st.HostID) != host {
+					if err := sandboxstatus.UpdateHost(ctx, sandboxID, host, current.RestartPolicy); err != nil {
+						return fmt.Errorf("repair status host: %w", err)
+					}
+				}
 				out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 				return nil
 			}
@@ -488,11 +555,11 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 		if targetID == sourceNodeID {
 			return fmt.Errorf("create landed on the source node; refusing to record the move")
 		}
-		if err := sandboxstatus.UpdateHost(ctx, sandboxID, targetID, current.RestartPolicy); err != nil {
-			return fmt.Errorf("update status host: %w", err)
-		}
 		if err := sandboxspec.UpdatePlacement(ctx, sandboxID, targetID, targetIP); err != nil {
 			return fmt.Errorf("update spec placement: %w", err)
+		}
+		if err := sandboxstatus.UpdateHost(ctx, sandboxID, targetID, current.RestartPolicy); err != nil {
+			return fmt.Errorf("update status host: %w", err)
 		}
 		localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 			SandboxID: sandboxID,

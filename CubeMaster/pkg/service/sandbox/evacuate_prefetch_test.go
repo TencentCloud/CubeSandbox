@@ -52,6 +52,40 @@ func TestEvacuateNodeAbortsOnPrefetchFailure(t *testing.T) {
 	require.ErrorContains(t, err, "db down")
 }
 
+func TestEvacuateNodeFiltersRequestedSandboxes(t *testing.T) {
+	newEvacuationSpecStore(t)
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		require.NoError(t, sandboxspec.Put(context.Background(), id, &types.CreateCubeSandboxReq{
+			InstanceType:  "cubebox",
+			RestartPolicy: "OnFailure",
+			Backend:       "jfs",
+		}, sandboxspec.PutOptions{HostID: "node-a"}))
+	}
+	origList := listEvacuationSnapshotsFn
+	origGet := getEvacuationSnapshotsFn
+	t.Cleanup(func() {
+		listEvacuationSnapshotsFn = origList
+		getEvacuationSnapshotsFn = origGet
+	})
+	listEvacuationSnapshotsFn = func(context.Context, []string) (map[string][]snapshotsource.Snapshot, error) {
+		return map[string][]snapshotsource.Snapshot{}, nil
+	}
+	getEvacuationSnapshotsFn = func(context.Context, []string) (map[string]*snapshotsource.Snapshot, error) {
+		return map[string]*snapshotsource.Snapshot{}, nil
+	}
+
+	result, err := EvacuateNode(context.Background(), EvacuateOptions{
+		SourceNodeID: "node-a",
+		SandboxIDs:   []string{"sb-1"},
+		DryRun:       true,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.Items, 1)
+	require.Equal(t, "sb-1", result.Items[0].SandboxID)
+	require.Equal(t, 1, result.Planned)
+	require.Equal(t, 0, result.Skipped)
+}
+
 func TestEvacuateNodeDryRunCountsPlanned(t *testing.T) {
 	newEvacuationSpecStore(t)
 	origList := listEvacuationSnapshotsFn

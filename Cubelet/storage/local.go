@@ -1481,10 +1481,8 @@ func (l *local) allocateSnapshotRootfs(ctx context.Context, opts *workflow.Creat
 	// is already clean, and every other create has no snapshot rootfs at all.
 	if rootfsOnlySnapshotRestore(opts) {
 		if err := repairSnapshotRootfs(ctx, volume.FilePath); err != nil {
-			// The image itself is unusable: Master must move to the next
-			// snapshot candidate rather than blame the target node. Delete the
-			// artifact under this attempt's unique generation so the next
-			// candidate cannot inherit it.
+			// Unusable image: report failure and delete this attempt's artifact
+			// so a retry cannot inherit it.
 			if delErr := store.DeleteByKind(ctx, volume.VolumeName, cowKindVolume); delErr != nil {
 				log.G(ctx).Warnf("snapshot rootfs cleanup %s after repair failure: %v", volume.VolumeName, delErr)
 			}

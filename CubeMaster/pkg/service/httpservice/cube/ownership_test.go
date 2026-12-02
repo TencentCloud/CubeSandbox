@@ -79,3 +79,25 @@ func TestDecideOwnershipVerdicts(t *testing.T) {
 	require.Equal(t, "revoked", v.Verdict)
 	require.Equal(t, "moved", v.Reason)
 }
+
+func TestNodeLostVolumeCandidates(t *testing.T) {
+	reqs := map[string]*sandboxtypes.CreateCubeSandboxReq{
+		"sb-run": {Volumes: []*sandboxtypes.Volume{
+			{Name: "vol-a"},
+			{Name: "host-dir", VolumeSource: &sandboxtypes.VolumeSource{
+				HostDirVolumeSources: &sandboxtypes.HostDirVolumeSources{},
+			}},
+		}},
+		"sb-paused": {Volumes: []*sandboxtypes.Volume{{Name: "vol-b"}}},
+	}
+	paused := map[string]struct{}{"sb-paused": {}}
+
+	out, ok := nodeLostVolumeCandidates([]string{"sb-run", "sb-paused"}, paused, reqs)
+	require.True(t, ok)
+	require.Equal(t, []string{"vol-a"}, out["sb-run"])
+	_, hasPaused := out["sb-paused"]
+	require.False(t, hasPaused)
+
+	_, ok = nodeLostVolumeCandidates([]string{"sb-run", "sb-missing"}, paused, reqs)
+	require.False(t, ok, "an unreadable selected spec must skip the release")
+}

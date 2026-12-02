@@ -178,6 +178,15 @@ func TestEvacuateOneSkipsIneligible(t *testing.T) {
 		{"xfs", &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "xfs"}, nil, nil, "backend_not_shared"},
 		{"host-mount", &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs",
 			Annotations: map[string]string{AnnotationHostDirMount: "/host:/mnt"}}, nil, nil, "host_mount"},
+		{"host-dir-volume", &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs",
+			Volumes: []*types.Volume{{
+				Name: "host-dir",
+				VolumeSource: &types.VolumeSource{
+					HostDirVolumeSources: &types.HostDirVolumeSources{
+						VolumeSources: []*types.HostDirSource{{Name: "host-dir", HostPath: "/data"}},
+					},
+				},
+			}}}, nil, nil, "host_mount"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
