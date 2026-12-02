@@ -58,7 +58,10 @@ func createExt4ImageStreaming(ctx context.Context, source *PreparedSource, workD
 		return fmt.Errorf("truncate ext4 image for streaming: %w", err)
 	}
 	// Journaling is unnecessary for the published read-only overlay lower layer.
-	if err := runCommand(ctx, "", "mkfs.ext4", "-F", "-b", "4096", "-O", "^has_journal", ext4Path); err != nil {
+	// The image starts at a deliberately generous estimate; with flex_bg,
+	// resize2fs -M cannot drop the unused tail groups cleanly and the result
+	// stays larger than the mkfs -d image of the same rootfs.
+	if err := runCommand(ctx, "", "mkfs.ext4", "-F", "-b", "4096", "-O", "^has_journal,^flex_bg", ext4Path); err != nil {
 		return fmt.Errorf("mkfs.ext4 for streaming: %w", err)
 	}
 
