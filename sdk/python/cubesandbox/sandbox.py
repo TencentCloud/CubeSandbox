@@ -282,6 +282,8 @@ class Sandbox:
         lifecycle: Dict[str, Any] | None = None,
         volume_mounts: VolumeMountsArg | None = None,
         mcp: Dict[str, Any] | None = None,
+        cpu_count: int | None = None,
+        memory_mb: int | None = None,
         config: Config | None = None,
         **kwargs: Any,
     ) -> "Sandbox":
@@ -352,6 +354,13 @@ class Sandbox:
                 the sandbox after creation; use :meth:`get_mcp_url` and
                 :meth:`get_mcp_token` to connect. The template must ship the
                 ``mcp-gateway`` binary.
+            cpu_count: Optional requested CPU in **millicores** (NOT vCPU
+                count — e.g. ``4000`` = 4 vCPUs; must be a positive multiple of
+                ``1000`` within template ``[cpu, maxCpu]``, x86_64 only). Sent as
+                CubeAPI ``cpu``.
+            memory_mb: Optional requested memory in MiB (within template
+                ``[memory, maxMemory]`` in 128 MiB steps, x86_64 only). Sent as
+                CubeAPI ``memory``.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -409,6 +418,10 @@ class Sandbox:
             payload["volumeMounts"] = _serialize_volume_mounts(volume_mounts)
         if mcp is not None:
             payload["mcp"] = mcp
+        if cpu_count is not None:
+            payload["cpu"] = cpu_count
+        if memory_mb is not None:
+            payload["memory"] = memory_mb
         s = requests.Session()
         for tpl in templates:
             resp = s.post(
