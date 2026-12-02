@@ -61,6 +61,8 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 	}{
 		{name: "empty", overrides: &types.ContainerOverrides{}},
 		{name: "empty-annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{}}},
+		{name: "annotations", overrides: &types.ContainerOverrides{Annotations: map[string]string{"k": "v"}}},
+		{name: "dns", overrides: &types.ContainerOverrides{DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}}}},
 		{name: "resources-1c1g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "1000m", Mem: "1024Mi"}}},
 		{name: "resources-4c8g", overrides: &types.ContainerOverrides{Resources: &types.Resource{Cpu: "4000m", Mem: "8192Mi"}}},
 		{
@@ -83,63 +85,58 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		}
 	}
 
-	// Build-time/retained overrides must still affect the fingerprint and remain
-	// insensitive to accompanying runtime-only overrides.
-	uid := &types.Int64Value{Value: 1000}
-	retained := []struct {
-		name      string
-		only      *types.ContainerOverrides
-		withExtra *types.ContainerOverrides
+	// Per-template request fields outside ContainerOverrides do not change the
+	// rootfs either.
+	perTemplate := []struct {
+		name string
+		mut  func(*types.CreateTemplateFromImageReq)
 	}{
-		{
-			name: "dns",
-			only: &types.ContainerOverrides{DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}}},
-			withExtra: &types.ContainerOverrides{
-				DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}},
-				Resources: &types.Resource{Cpu: "2000m", Mem: "2048Mi"},
-				Command:   []string{"/bin/sh"},
-			},
-		},
-		{
-			name: "security-context",
-			only: &types.ContainerOverrides{SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid}},
-			withExtra: &types.ContainerOverrides{
-				SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid},
-				Envs:            []*types.KeyValue{{Key: "A", Value: "1"}},
-			},
-		},
-		{
-			name: "annotations",
-			only: &types.ContainerOverrides{Annotations: map[string]string{"k": "v"}},
-			withExtra: &types.ContainerOverrides{
-				Annotations: map[string]string{"k": "v"},
-				WorkingDir:  "/app",
-			},
-		},
+		{"writable-layer-size", func(r *types.CreateTemplateFromImageReq) { r.WritableLayerSize = "50Gi" }},
+		{"exposed-ports", func(r *types.CreateTemplateFromImageReq) { r.ExposedPorts = []int32{8080, 9000} }},
+		{"instance-type", func(r *types.CreateTemplateFromImageReq) { r.InstanceType = "other" }},
+		{"network-type", func(r *types.CreateTemplateFromImageReq) { r.NetworkType = "other" }},
+		{"lifecycle", func(r *types.CreateTemplateFromImageReq) {
+			r.Lifecycle = &cubeboxv1.TemplateLifecycleCommands{PostStart: []string{"/bin/init"}}
+		}},
 	}
-	for _, tc := range retained {
-		fpOnly := buildTemplateSpecFingerprint(base(tc.only), digest)
-		fpExtra := buildTemplateSpecFingerprint(base(tc.withExtra), digest)
-		if fpOnly != fpExtra {
-			t.Fatalf("%s: runtime overrides should not alter fingerprint: %q vs %q", tc.name, fpOnly, fpExtra)
+	for _, tc := range perTemplate {
+		req := base(nil)
+		tc.mut(req)
+		if got := buildTemplateSpecFingerprint(req, digest); got != fpNil {
+			t.Fatalf("%s should not affect fingerprint: got=%q want=%q", tc.name, got, fpNil)
 		}
-		if fpOnly == fpNil {
-			t.Fatalf("%s must still affect fingerprint: %q", tc.name, fpOnly)
-		}
+	}
+
+	// The template user is resolved against the rootfs and stored with the
+	// artifact, so it must still split artifacts, regardless of runtime extras.
+	uid := &types.Int64Value{Value: 1000}
+	fpUser := buildTemplateSpecFingerprint(base(&types.ContainerOverrides{
+		SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid},
+	}), digest)
+	fpUserExtra := buildTemplateSpecFingerprint(base(&types.ContainerOverrides{
+		SecurityContext: &types.ContainerSecurityContext{RunAsUser: uid},
+		Envs:            []*types.KeyValue{{Key: "A", Value: "1"}},
+		DnsConfig:       &types.DNSConfig{Servers: []string{"8.8.8.8"}},
+	}), digest)
+	if fpUser != fpUserExtra {
+		t.Fatalf("runtime overrides should not alter fingerprint: %q vs %q", fpUser, fpUserExtra)
+	}
+	if fpUser == fpNil {
+		t.Fatalf("security context must still affect fingerprint: %q", fpUser)
 	}
 }
 
-// TestFingerprintContainerOverridesClassifiesAllFields guards the allowlist in
-// fingerprintContainerOverrides: adding a new field to types.ContainerOverrides
-// fails this test until the author explicitly decides whether it affects the
-// rootfs artifact (retained) or is runtime-only (excluded).
+// TestFingerprintContainerOverridesClassifiesAllFields guards the fingerprint
+// payload: adding a new field to types.ContainerOverrides fails this test until
+// the author explicitly decides whether it affects the rootfs artifact
+// (retained) or is applied per template (excluded).
 func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
 	retained := map[string]bool{
-		"DnsConfig":       true,
 		"SecurityContext": true,
-		"Annotations":     true,
 	}
 	excluded := map[string]bool{
+		"DnsConfig":    true,
+		"Annotations":  true,
 		"Command":      true,
 		"Args":         true,
 		"WorkingDir":   true,
@@ -156,7 +153,7 @@ func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
 		name := typ.Field(i).Name
 		seen[name] = true
 		if retained[name] == excluded[name] {
-			t.Fatalf("types.ContainerOverrides.%s must be classified in exactly one of retained or excluded (update fingerprintContainerOverrides if it affects rootfs)", name)
+			t.Fatalf("types.ContainerOverrides.%s must be classified in exactly one of retained or excluded (update buildTemplateSpecFingerprintWithEnvdSHA if it affects rootfs)", name)
 		}
 	}
 	for name := range retained {
