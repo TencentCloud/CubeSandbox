@@ -209,9 +209,10 @@ rules = [
 - 工作负载发请求时**不带** `Authorization` header；CubeEgress
   接到请求、走完 match、再按 inject 列表追加
   `Authorization: Bearer sk_xxxxxxxx`，再 forward 给上游。
-- `format` 默认 `"${SECRET}"`（即 raw secret 作为 header 整值）；
-  非 bearer 方案使用 `"Bearer ${SECRET}"` 或任何含
-  `${SECRET}` 占位符的模板。
+- `format` 默认为 `"${SECRET}"`，此时整个请求头的值就是密钥。
+  如需添加 Bearer 前缀，可使用 `"Bearer ${SECRET}"`。
+  CubeEgress 只替换模板中第一个 `${SECRET}`，后续的 `${SECRET}`
+  会原样转发给上游。
 - inject 仅在 `action.allow=true` 时生效；deny 规则带
   `inject=[…]` 是配置错误，会被忽略。
 
