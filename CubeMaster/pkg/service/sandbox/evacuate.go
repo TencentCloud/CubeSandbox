@@ -68,6 +68,7 @@ type EvacuateResult struct {
 	SourceNodeID string         `json:"source_node_id"`
 	DryRun       bool           `json:"dry_run"`
 	Items        []EvacuateItem `json:"items"`
+	Planned      int            `json:"planned,omitempty"`
 	Succeeded    int            `json:"succeeded"`
 	Failed       int            `json:"failed"`
 	Skipped      int            `json:"skipped"`
@@ -122,7 +123,10 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 		toProcess = append(toProcess, spec)
 	}
 
-	prefetched := prefetchDispositionData(ctx, toProcess)
+	prefetched, err := prefetchDispositionData(ctx, toProcess)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]EvacuateItem, len(toProcess))
 	if opts.DryRun || len(toProcess) <= 1 {
 		for i, spec := range toProcess {
@@ -153,6 +157,8 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 			result.Succeeded++
 		case EvacuateFailed:
 			result.Failed++
+		case EvacuatePlanned:
+			result.Planned++
 		default:
 			result.Skipped++
 		}
@@ -211,7 +217,7 @@ func isPausedRecord(rec *pausesnap.Record) bool {
 var listEvacuationSnapshotsFn = snapshotsource.ListByOrigins
 var getEvacuationSnapshotsFn = snapshotsource.BatchGetByIDs
 
-func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) *dispositionPrefetch {
+func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) (*dispositionPrefetch, error) {
 	p := &dispositionPrefetch{
 		reqs:        make(map[string]*types.CreateCubeSandboxReq, len(specs)),
 		statuses:    make(map[string]*models.SandboxStatus, len(specs)),
@@ -220,26 +226,36 @@ func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) *
 		originSnaps: make(map[string]*snapshotsource.Snapshot),
 	}
 	if len(specs) == 0 {
-		return p
+		return p, nil
 	}
 	ids := make([]string, 0, len(specs))
 	for _, s := range specs {
 		ids = append(ids, s.SandboxID)
 	}
-	if reqs, err := sandboxspec.GetMany(ctx, ids); err == nil {
-		p.reqs = reqs
+	reqs, err := sandboxspec.GetMany(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("evacuate: load sandbox specs: %w", err)
 	}
-	if statuses, err := sandboxstatus.BatchGet(ctx, ids); err == nil {
+	p.reqs = reqs
+	statuses, err := sandboxstatus.BatchGet(ctx, ids)
+	if err != nil && !errors.Is(err, sandboxstatus.ErrNotReady) {
+		return nil, fmt.Errorf("evacuate: load sandbox statuses: %w", err)
+	}
+	if statuses != nil {
 		p.statuses = statuses
 	}
-	if pauses, err := pausesnap.ListBySandboxes(ctx, ids); err == nil {
+	pauses, err := pausesnap.ListBySandboxes(ctx, ids)
+	if err != nil && !errors.Is(err, pausesnap.ErrNotReady) {
+		return nil, fmt.Errorf("evacuate: load pause bindings: %w", err)
+	}
+	if pauses != nil {
 		p.pauses = pauses
 	}
-	if snapsByOrigin, err := listEvacuationSnapshotsFn(ctx, ids); err != nil {
-		if !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("prefetch snapshots: %v", err)
-		}
-	} else {
+	snapsByOrigin, err := listEvacuationSnapshotsFn(ctx, ids)
+	if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
+		return nil, fmt.Errorf("evacuate: load snapshots: %w", err)
+	}
+	if snapsByOrigin != nil {
 		p.snaps = snapsByOrigin
 	}
 	// Resolve distinct original launch sources in one query so sandboxes
@@ -266,7 +282,7 @@ func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) *
 		}
 		originSnaps, err := getEvacuationSnapshotsFn(ctx, originIDs)
 		if err != nil && !errors.Is(err, snapshotsource.ErrStoreNotReady) {
-			log.G(ctx).Warnf("prefetch origin snapshots: %v", err)
+			return nil, fmt.Errorf("evacuate: load origin snapshots: %w", err)
 		}
 		for id, srcID := range originOf {
 			if snap := originSnaps[srcID]; snap != nil {
@@ -274,7 +290,7 @@ func prefetchDispositionData(ctx context.Context, specs []sandboxspec.SpecRow) *
 			}
 		}
 	}
-	return p
+	return p, nil
 }
 
 func evacuateOne(
@@ -325,6 +341,7 @@ func evacuateOne(
 	}
 
 	originSnap := prefetched.originSnaps[spec.SandboxID]
+	launchSource := strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 	candidates := filterSnapshotCandidates(
 		appendOriginSnapshot(prefetched.snaps[spec.SandboxID], originSnap), backend)
 	var snap *snapshotsource.Snapshot
@@ -332,6 +349,16 @@ func evacuateOne(
 		snap = &candidates[0]
 		item.RestoreSource = restoreSourceSnapshot
 		item.SnapshotID = snap.SnapshotID
+	} else if originSnap != nil || hasSnapshotIDPrefix(launchSource) {
+		// A sandbox launched from a snapshot has no template to fall back to.
+		// Rebuilding it as a template would silently replace its disk state.
+		item.State = EvacuateSkipped
+		if originSnap == nil {
+			item.Reason = "origin_snapshot_unavailable"
+		} else {
+			item.Reason = "origin_snapshot_" + snapshotUnusableReason(*originSnap, backend)
+		}
+		return item
 	} else {
 		item.RestoreSource = restoreSourceTemplate
 	}
@@ -361,6 +388,12 @@ func restartPolicyKeeps(policy string) bool {
 	default:
 		return true
 	}
+}
+
+// hasSnapshotIDPrefix reports whether the launch source is a snapshot rather
+// than a template. Snapshot IDs are generated with the snap- prefix.
+func hasSnapshotIDPrefix(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "snap-")
 }
 
 func crossNodeBackend(backend string) bool {

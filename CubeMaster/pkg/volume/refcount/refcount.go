@@ -111,8 +111,7 @@ func EventsFromExtInfo(ctx context.Context, extInfo map[string][]byte) []Event {
 	return out
 }
 
-// ApplyEvents applies events on a caller-owned transaction, so a reclaim ack
-// can delete its claim and adjust the counts atomically.
+// ApplyEvents applies refcount transition events on the given DB handle.
 func ApplyEvents(ctx context.Context, tx *gorm.DB, events []Event) {
 	if tx == nil {
 		return

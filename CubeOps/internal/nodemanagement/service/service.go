@@ -40,6 +40,7 @@ type NodeService struct {
 
 	sandboxCheckerFn SandboxInventoryChecker
 	opsAgentPusher   OpsAgentPusher
+	masterDisp       MasterDispositionClient
 }
 
 func NewNodeService(s store.NodeStore, declared DeclaredVersionInfo) *NodeService {
@@ -655,9 +656,8 @@ func labelChangeDetail(before, after map[string]string) string {
 
 // UpdateControlPlaneLabel writes (or, with an empty value, removes) a label
 // owned by CubeOps. The generic label API rejects these keys; in-process
-// control-plane components (the node-down watcher and disposition actions)
-// use this method instead.
-func (svc *NodeService) UpdateControlPlaneLabel(ctx context.Context, nodeID, key, value, operator string) error {
+// disposition actions use this method instead.
+func (svc *NodeService) UpdateControlPlaneLabel(ctx context.Context, nodeID, key, value string) error {
 	if nodeID == "" {
 		return ErrNodeIDRequired
 	}
@@ -690,10 +690,6 @@ func (svc *NodeService) UpdateControlPlaneLabel(ctx context.Context, nodeID, key
 		return nil
 	}
 	svc.syncRegistrationLabelsToRedis(ctx, nodeID)
-	detail := fmt.Sprintf("control-plane label %s=%s", key, value)
-	if err := svc.recordOperation(ctx, nodeID, model.OpSetLabels, operator, truncateOperationDetail(detail)); err != nil {
-		logging.G(ctx).Warnf("nodemgmt: control-plane label record operation failed: node=%s: %v", nodeID, err)
-	}
 	return nil
 }
 
@@ -826,13 +822,7 @@ func (svc *NodeService) persistVersions(ctx context.Context, nodeID string, vers
 // GuestAgentVersionChanged is a hook for template compatibility management.
 var GuestAgentVersionChanged func(nodeID string)
 
-// RecordOperation appends an operator action to the node operation log. It is
-// the exported form of the audit write every mutating action goes through, so
-// callers outside this package share the same table and shape.
-func (svc *NodeService) RecordOperation(ctx context.Context, nodeID, opType, operator, detail string) error {
-	return svc.recordOperation(ctx, nodeID, opType, operator, detail)
-}
-
+// recordOperation appends an operator action to the node operation log.
 func (svc *NodeService) recordOperation(ctx context.Context, nodeID, opType, operator, detail string) error {
 	return svc.store.CreateOperation(ctx, &store.NodeOperation{
 		NodeID:   nodeID,

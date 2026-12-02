@@ -336,9 +336,16 @@ test('evacuation previews without confirmation and destroy returns counts', asyn
   resetMockState();
   const preview = await call('POST', 'cube-edge-01', 'evacuations', { dry_run: true });
   assert.equal(preview.status, 200);
-  const plan = (await preview.json()) as { dry_run: boolean; items: { state: string }[] };
+  const plan = (await preview.json()) as {
+    dry_run: boolean;
+    items: { state: string }[];
+    planned: number;
+    skipped: number;
+  };
   assert.equal(plan.dry_run, true);
   assert.equal(plan.items[0]?.state, 'planned');
+  assert.equal(plan.planned, 1);
+  assert.equal(plan.skipped, 0);
 
   const wrongConfirm = await call('POST', 'cube-edge-01', 'evacuations', {
     confirm_node_id: 'cube-edge-02',

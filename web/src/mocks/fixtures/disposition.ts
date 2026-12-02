@@ -19,9 +19,10 @@ export function evacuationResult(nodeID: string, dryRun: boolean) {
         state: dryRun ? 'planned' : 'succeeded',
       },
     ],
+    planned: dryRun ? 1 : 0,
     succeeded: dryRun ? 0 : 1,
     failed: 0,
-    skipped: dryRun ? 1 : 0,
+    skipped: 0,
   };
 }
 

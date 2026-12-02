@@ -242,6 +242,62 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 	})
 }
 
+// A sandbox launched from a snapshot has no template to rebuild from. Its
+// unusable or expired origin snapshot must skip the sandbox, not silently
+// replace its disk with the template.
+func TestEvacuateOneRefusesTemplateFallbackForSnapshotLaunch(t *testing.T) {
+	spec := sandboxspec.SpecRow{SandboxID: "sb", Backend: "jfs"}
+
+	t.Run("unusable origin snapshot", func(t *testing.T) {
+		origin := candidate(snapshotmode.Full, snapshotmode.CaptureLive, "jfs")
+		origin.SnapshotID = "snap-origin-live"
+		orig := &types.CreateCubeSandboxReq{
+			RestartPolicy: "OnFailure",
+			Backend:       "jfs",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: origin.SnapshotID,
+			},
+		}
+		prefetch := onePrefetch(orig, nil, nil, nil)
+		prefetch.originSnaps["sb"] = &origin
+
+		item := evacuateOne(context.Background(), spec, "node-a", true, prefetch)
+		require.Equal(t, EvacuateSkipped, item.State)
+		require.Equal(t, "origin_snapshot_rootfs_capture_live", item.Reason)
+		require.Empty(t, item.RestoreSource)
+	})
+
+	t.Run("missing origin snapshot", func(t *testing.T) {
+		orig := &types.CreateCubeSandboxReq{
+			RestartPolicy: "OnFailure",
+			Backend:       "jfs",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "snap-expired",
+			},
+		}
+		item := evacuateOne(context.Background(), spec, "node-a", true, onePrefetch(orig, nil, nil, nil))
+		require.Equal(t, EvacuateSkipped, item.State)
+		require.Equal(t, "origin_snapshot_unavailable", item.Reason)
+	})
+
+	t.Run("own newer snapshot wins", func(t *testing.T) {
+		own := candidate(snapshotmode.FsOnly, "", "jfs")
+		own.SnapshotID = "snap-self-ok"
+		orig := &types.CreateCubeSandboxReq{
+			RestartPolicy: "OnFailure",
+			Backend:       "jfs",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "snap-expired",
+			},
+		}
+		item := evacuateOne(context.Background(), spec, "node-a", true,
+			onePrefetch(orig, nil, nil, []snapshotsource.Snapshot{own}))
+		require.Equal(t, EvacuatePlanned, item.State)
+		require.Equal(t, restoreSourceSnapshot, item.RestoreSource)
+		require.Equal(t, "snap-self-ok", item.SnapshotID)
+	})
+}
+
 // TestBindJFSTemplateVariantFallsBackForRootfsOnly verifies that a
 // heterogeneous target without a matching host-facts variant still resolves
 // any READY variant when doing a rootfs-only cold boot, while memory restores

@@ -1,0 +1,76 @@
+// Copyright (c) 2026 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
+)
+
+func newEvacuationSpecStore(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "evac.db")), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.SandboxSpec{}))
+	require.NoError(t, db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sandbox_spec_sandbox_id ON t_cube_sandbox_spec (sandbox_id)").Error)
+	require.NoError(t, sandboxspec.Init(db))
+	t.Cleanup(func() { _ = sandboxspec.Init(nil) })
+	require.NoError(t, sandboxspec.Put(context.Background(), "sb", &types.CreateCubeSandboxReq{
+		InstanceType:  "cubebox",
+		RestartPolicy: "OnFailure",
+		Backend:       "jfs",
+	}, sandboxspec.PutOptions{HostID: "node-a"}))
+	return db
+}
+
+func TestEvacuateNodeAbortsOnPrefetchFailure(t *testing.T) {
+	newEvacuationSpecStore(t)
+	orig := listEvacuationSnapshotsFn
+	t.Cleanup(func() { listEvacuationSnapshotsFn = orig })
+	listEvacuationSnapshotsFn = func(context.Context, []string) (map[string][]snapshotsource.Snapshot, error) {
+		return nil, errors.New("db down")
+	}
+
+	_, err := EvacuateNode(context.Background(), EvacuateOptions{SourceNodeID: "node-a", DryRun: true})
+	require.ErrorContains(t, err, "load snapshots")
+	require.ErrorContains(t, err, "db down")
+}
+
+func TestEvacuateNodeDryRunCountsPlanned(t *testing.T) {
+	newEvacuationSpecStore(t)
+	origList := listEvacuationSnapshotsFn
+	origGet := getEvacuationSnapshotsFn
+	t.Cleanup(func() {
+		listEvacuationSnapshotsFn = origList
+		getEvacuationSnapshotsFn = origGet
+	})
+	listEvacuationSnapshotsFn = func(context.Context, []string) (map[string][]snapshotsource.Snapshot, error) {
+		return map[string][]snapshotsource.Snapshot{}, nil
+	}
+	getEvacuationSnapshotsFn = func(context.Context, []string) (map[string]*snapshotsource.Snapshot, error) {
+		return map[string]*snapshotsource.Snapshot{}, nil
+	}
+
+	result, err := EvacuateNode(context.Background(), EvacuateOptions{SourceNodeID: "node-a", DryRun: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Planned)
+	require.Equal(t, 0, result.Skipped)
+	require.Equal(t, 0, result.Succeeded)
+	require.Equal(t, EvacuatePlanned, result.Items[0].State)
+}

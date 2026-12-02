@@ -54,6 +54,7 @@ export function DispositionSection({
     mutationFn: () => clusterApi.recoverNode(nodeID),
     onSuccess: () => {
       showToast(t('disposition.recovered'), 'success');
+      setPlan(null);
       refresh();
     },
     onError: (e: Error) => showToast(e.message, 'warn'),
@@ -62,6 +63,7 @@ export function DispositionSection({
     mutationFn: () => clusterApi.markNodeDown(nodeID),
     onSuccess: () => {
       showToast(t('disposition.markedDown'), 'success');
+      setPlan(null);
       refresh();
     },
     onError: (e: Error) => showToast(e.message, 'warn'),
@@ -70,8 +72,14 @@ export function DispositionSection({
     mutationFn: () => clusterApi.destroyNodeSandboxes(nodeID, []),
     onSuccess: () => {
       showToast(t('disposition.destroyed'), 'success');
+      setPlan(null);
       refresh();
     },
+    onError: (e: Error) => showToast(e.message, 'warn'),
+  });
+  const preview = useMutation({
+    mutationFn: () => clusterApi.evacuateNode(nodeID, { dryRun: true }),
+    onSuccess: (p) => setPlan(p as EvacuationPlan),
     onError: (e: Error) => showToast(e.message, 'warn'),
   });
   const evacuate = useMutation({
@@ -80,6 +88,7 @@ export function DispositionSection({
       showToast(t('disposition.evacuated'), 'success');
       setConfirm('');
       setEvacuateInput('');
+      setPlan(null);
       refresh();
     },
     onError: (e: Error) => showToast(e.message, 'warn'),
@@ -149,12 +158,8 @@ export function DispositionSection({
           <Button
             size="sm"
             variant="outline"
-            onClick={() =>
-              clusterApi
-                .evacuateNode(nodeID, { dryRun: true })
-                .then((p) => setPlan(p as EvacuationPlan))
-                .catch((e: Error) => showToast(e.message, 'warn'))
-            }
+            onClick={() => preview.mutate()}
+            disabled={preview.isPending}
           >
             {t('disposition.plan')}
           </Button>

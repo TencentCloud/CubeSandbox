@@ -20,7 +20,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
-	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/disposition"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/opsagent"
@@ -42,8 +41,6 @@ type Server struct {
 	importer *warehouse.Importer
 	blobs    warehouse.BlobStore
 	cancel   context.CancelFunc
-
-	dispHandler *disposition.Handler
 }
 
 // New creates a new CubeOps server. blobs may be nil; warehouse routes then
@@ -83,6 +80,7 @@ func (s *Server) Start() error {
 	}
 	// Enable sandbox verification on node deletion via CubeMaster.
 	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.
 	if s.cfg.OpsAgent.Port > 0 {
@@ -90,8 +88,6 @@ func (s *Server) Start() error {
 		logging.G(nodeCtx).Infof("ops-agent push enabled: port=%d", s.cfg.OpsAgent.Port)
 	}
 	s.nodeSvc = nodeSvc
-
-	s.startDisposition()
 
 	engine := s.buildRouter()
 
@@ -135,12 +131,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpSrv.Shutdown(ctx)
 }
 
-// startDisposition wires the operator-facing node failure workflow. There is
-// no background watcher: the operator marks a node down explicitly.
-func (s *Server) startDisposition() {
-	s.dispHandler = disposition.NewHandler(disposition.NewService(s.nodeSvc, s.cm))
-}
-
 // buildRouter configures all routes on a gin engine.
 func (s *Server) buildRouter() *gin.Engine {
 	// We use gin.New() rather than gin.Default() so we can attach our own
@@ -173,9 +163,6 @@ func (s *Server) buildRouter() *gin.Engine {
 	sdkH := handler.NewSDKHandler(s.cm).WithAgentHubService(agenthubH.AgentHubService())
 
 	internalH := nmhandler.NewInternalHandler(s.nodeSvc)
-	if s.dispHandler != nil {
-		s.dispHandler.Register(r.Group("/internal/v1"))
-	}
 	agentH := nmhandler.NewAgentHandler(s.nodeSvc)
 	quotaH := nmhandler.NewQuotaHandler(s.nodeSvc)
 	opsAgentH := nmhandler.NewOpsAgentHandler(s.nodeSvc)
@@ -190,9 +177,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	authH.RegisterAuthed(authed)
 
 	clusterH.Register(authed)
-	if s.dispHandler != nil {
-		s.dispHandler.Register(authed)
-	}
+	internalH.RegisterDisposition(authed)
 	configH.Register(authed)
 	storeH.Register(authed)
 	agenthubH.Register(authed)

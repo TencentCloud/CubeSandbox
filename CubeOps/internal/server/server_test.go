@@ -282,9 +282,9 @@ func TestCubeopsRecovery_NoDoubleWriteWhenHandlerAlreadyWrote(t *testing.T) {
 	}
 }
 
-// TestStartDisposition_WiresOperatorAPI: the disposition API is the only
-// surface of the node failure workflow; there is no background watcher.
-func TestStartDisposition_WiresOperatorAPI(t *testing.T) {
+// TestDispositionRoutesRegistered: the node failure workflow exposes four
+// actions on both the internal and authenticated API.
+func TestDispositionRoutesRegistered(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{}
 
@@ -293,25 +293,17 @@ func TestStartDisposition_WiresOperatorAPI(t *testing.T) {
 		t.Fatalf("node service: %v", err)
 	}
 	s := &Server{cfg: cfg, store: &store.Store{}, nodeSvc: nodeSvc}
-	s.startDisposition()
-
-	if s.dispHandler == nil {
-		t.Fatal("disposition handler was not wired")
-	}
 
 	routes := make(map[string]bool)
 	for _, route := range s.buildRouter().Routes() {
 		routes[route.Method+" "+route.Path] = true
 	}
-	for _, want := range []string{
-		"POST /internal/v1/nodes/:nodeID/recovery",
-		"POST /internal/v1/nodes/:nodeID/down",
-		"POST /internal/v1/nodes/:nodeID/evacuations",
-		"POST /internal/v1/nodes/:nodeID/sandboxes/destroy",
-		"POST /api/v1/nodes/:nodeID/recovery",
-	} {
-		if !routes[want] {
-			t.Fatalf("route %q not registered; got %v", want, routes)
+	for _, prefix := range []string{"/internal/v1", "/api/v1"} {
+		for _, suffix := range []string{"down", "recovery", "sandboxes/destroy", "evacuations"} {
+			want := "POST " + prefix + "/nodes/:nodeID/" + suffix
+			if !routes[want] {
+				t.Fatalf("route %q not registered; got %v", want, routes)
+			}
 		}
 	}
 }

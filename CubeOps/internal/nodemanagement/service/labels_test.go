@@ -164,7 +164,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1"}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "down", "operator"); err != nil {
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "down"); err != nil {
 		t.Fatalf("control-plane write: %v", err)
 	}
 
@@ -209,7 +209,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	}
 
 	// The control-plane method can remove it again.
-	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "", "watcher"); err != nil {
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, ""); err != nil {
 		t.Fatalf("control-plane delete: %v", err)
 	}
 	snap, err = svc.GetNode(ctx, "node-1")
@@ -221,7 +221,7 @@ func TestDispositionLabelProtection(t *testing.T) {
 	}
 
 	// Reject control-plane writes for non-control-plane keys.
-	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", "team", "infra", "watcher"); !errors.Is(err, service.ErrReservedLabel) {
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", "team", "infra"); !errors.Is(err, service.ErrReservedLabel) {
 		t.Fatalf("UpdateControlPlaneLabel(team) = %v, want ErrReservedLabel", err)
 	}
 }

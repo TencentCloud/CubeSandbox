@@ -130,23 +130,16 @@ func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) er
 	if sandboxID == "" || hostID == "" {
 		return errors.New("sandboxstatus.UpdateHost: sandbox_id and host_id are required")
 	}
-	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
-		Updates(map[string]any{
-			"host_id":       hostID,
-			"status_seq":    int64(-1),
-			"restart_count": gorm.Expr("restart_count + 1"),
-			"reported_at":   time.Now(),
-		})
-	if tx.Error != nil {
-		return tx.Error
+	rows, err := applyHostUpdate(ctx, client, sandboxID, hostID)
+	if err != nil {
+		return err
 	}
-	if tx.RowsAffected > 0 {
+	if rows > 0 {
 		return nil
 	}
 
 	var existing models.SandboxStatus
-	err := client.WithContext(ctx).Unscoped().
+	err = client.WithContext(ctx).Unscoped().
 		Where("sandbox_id = ?", sandboxID).
 		First(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -162,8 +155,24 @@ func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) er
 			RestartPolicy: policy,
 			ReportedAt:    time.Now(),
 		}
-		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil && !isDuplicateKey(cerr) {
-			return cerr
+		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil {
+			if !isDuplicateKey(cerr) {
+				return cerr
+			}
+			// A concurrent writer created the row after the missing check.
+			// Move that row instead of leaving it on the previous host.
+			if rows, err := applyHostUpdate(ctx, client, sandboxID, hostID); err != nil || rows > 0 {
+				return err
+			}
+			if err := client.WithContext(ctx).Unscoped().
+				Where("sandbox_id = ?", sandboxID).
+				First(&existing).Error; err != nil {
+				return err
+			}
+			if existing.DeletedAt.Valid {
+				return errors.New("sandbox status is deleted; refusing to revive it")
+			}
+			return nil
 		}
 		return nil
 	}
@@ -174,6 +183,21 @@ func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) er
 		return errors.New("sandbox status is deleted; refusing to revive it")
 	}
 	return nil
+}
+
+func applyHostUpdate(ctx context.Context, client *gorm.DB, sandboxID, hostID string) (int64, error) {
+	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
+		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
+		Updates(map[string]any{
+			"host_id":       hostID,
+			"status_seq":    int64(-1),
+			"restart_count": gorm.Expr("restart_count + 1"),
+			"reported_at":   time.Now(),
+		})
+	if tx.Error != nil {
+		return 0, tx.Error
+	}
+	return tx.RowsAffected, nil
 }
 
 func exitCodeColumn(code *int32) any {

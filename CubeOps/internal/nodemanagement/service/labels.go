@@ -85,8 +85,8 @@ var replaceProtectedLabelKeys = map[string]struct{}{
 
 // IsReservedLabelKey reports whether key cannot be written through the generic
 // label API. Machine-type membership is changed by the machine type API; the
-// disposition mirror is written by the node-down watcher and operator actions
-// through UpdateControlPlaneLabel.
+// disposition mirror is written by operator actions through
+// UpdateControlPlaneLabel.
 func IsReservedLabelKey(key string) bool {
 	return IsSystemLabelKey(key) || key == model.LabelMachineType || key == model.LabelDisposition
 }
