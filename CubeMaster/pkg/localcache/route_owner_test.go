@@ -297,72 +297,54 @@ func TestStripSandboxProxyDialFieldsLeavesOtherNodeRoute(t *testing.T) {
 	}
 }
 
-// A rewrite to a smaller port set must drop the dial fields the new route no
-// longer carries. Leaving them in the Hash while releasing their owner index
-// would let CubeProxy keep serving an unguarded address.
+// A rewrite that drops a port must remove its dial field and release its owner
+// index, on the same node and when the route moves to another node. A field
+// left in the Hash after its index is released is an address CubeProxy keeps
+// dialing (cross-node: newNodeIP:oldHostPort) that no index guards.
 func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
-	mr := setupRouteOwnerTest(t)
-	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
-		"8080": "20000", "49983": "20001",
-	}))
-
-	// Resume with fewer ports (e.g. a failed pause strip left 8080 behind).
-	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
-		"8080": "20000",
-	}))
-
-	fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
-	if _, ok := fields["49983"]; ok {
-		t.Fatalf("dropped port field 49983 survived the rewrite: %#v", fields)
-	}
-	if mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001")) {
-		t.Fatal("owner index of the dropped port 20001 was not released")
-	}
-	if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000")) {
-		t.Fatal("owner index of the retained port 20000 was released")
-	}
-	if got := mr.HGet(rediskey.SandboxProxy("sb-a"), "8080"); got != "20000" {
-		t.Fatalf("retained port field changed: 8080=%q", got)
-	}
-}
-
-// A rewrite that moves the route to another node and drops a port must still
-// remove the dropped field; otherwise CubeProxy dials newNodeIP:oldHostPort,
-// an address no index guards.
-func TestClaimSandboxProxyMapDropsRemovedDialFieldsAcrossNodes(t *testing.T) {
-	mr := setupRouteOwnerTest(t)
-	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
-		"8080": "20000", "49983": "20001",
-	}))
-
-	// Resume on another node with fewer ports.
-	moved := restrictedRoute("sb-a", "192.168.0.9", map[string]string{"8080": "20005"})
-	moved.HostIP = "10.0.0.2"
-	mustClaim(t, moved)
-
-	fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
-	if _, ok := fields["49983"]; ok {
-		t.Fatalf("dropped port field 49983 survived a cross-node rewrite: %#v", fields)
-	}
-	if fields["HostIP"] != "10.0.0.2" || fields["8080"] != "20005" || fields["SandboxIP"] != "192.168.0.9" {
-		t.Fatalf("route not rewritten to the new node: %#v", fields)
-	}
-	for _, key := range []string{
-		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
-		rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001"),
-		rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+	for _, tc := range []struct {
+		name, hostIP, sandboxIP, hostPort string
+	}{
+		{"same node", testNodeIP, "192.168.0.5", "20000"},
+		{"other node", "10.0.0.2", "192.168.0.9", "20005"},
 	} {
-		if mr.Exists(key) {
-			t.Fatalf("old-node owner index %s was not released", key)
-		}
-	}
-	for _, key := range []string{
-		rediskey.SandboxRouteOwnerHostPort("10.0.0.2", "20005"),
-		rediskey.SandboxRouteOwnerVMIP("10.0.0.2", "192.168.0.9"),
-	} {
-		if !mr.Exists(key) {
-			t.Fatalf("new-node owner index %s was not claimed", key)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			mr := setupRouteOwnerTest(t)
+			mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
+				"8080": "20000", "49983": "20001",
+			}))
+
+			rewrite := restrictedRoute("sb-a", tc.sandboxIP, map[string]string{"8080": tc.hostPort})
+			rewrite.HostIP = tc.hostIP
+			mustClaim(t, rewrite)
+
+			fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
+			if _, ok := fields["49983"]; ok {
+				t.Fatalf("dropped port field 49983 survived the rewrite: %#v", fields)
+			}
+			if fields["HostIP"] != tc.hostIP || fields["8080"] != tc.hostPort || fields["SandboxIP"] != tc.sandboxIP {
+				t.Fatalf("route not rewritten: %#v", fields)
+			}
+			if mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001")) {
+				t.Fatal("owner index of the dropped port 20001 was not released")
+			}
+			if !mr.Exists(rediskey.SandboxRouteOwnerHostPort(tc.hostIP, tc.hostPort)) {
+				t.Fatalf("owner index of the kept port %s:%s is missing", tc.hostIP, tc.hostPort)
+			}
+			if !mr.Exists(rediskey.SandboxRouteOwnerVMIP(tc.hostIP, tc.sandboxIP)) {
+				t.Fatalf("vmip owner index %s:%s is missing", tc.hostIP, tc.sandboxIP)
+			}
+			if tc.hostIP != testNodeIP {
+				for _, key := range []string{
+					rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20000"),
+					rediskey.SandboxRouteOwnerVMIP(testNodeIP, "192.168.0.5"),
+				} {
+					if mr.Exists(key) {
+						t.Fatalf("old-node owner index %s was not released", key)
+					}
+				}
+			}
+		})
 	}
 }
 

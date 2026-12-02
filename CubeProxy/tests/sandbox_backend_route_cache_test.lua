@@ -1,11 +1,15 @@
 package.path = "./lua/?.lua;" .. package.path
 
+-- How CubeProxy's route cache follows route changes.
+--
 -- A cached route lives at most timeout_max seconds after its fill: a hit does
 -- not renew it. CubeMaster purges a route whose addresses may go to another
 -- sandbox, but a purge can fail, and a renewed entry would then keep a busy
 -- sandbox's traffic on the new owner of its address until the proxy restarts.
 -- When Redis cannot be read, an expired (not purged) entry is still served so
--- a Redis outage does not take down sandboxes that were reachable.
+-- a Redis outage does not take down sandboxes that were reachable. And a route
+-- whose dial fields CubeMaster stripped (pause, eviction) answers 502 once it
+-- is purged, without ever dialing an address the route no longer names.
 
 -- ngx.shared.DICT with a fake clock: get honours expiry, get_stale does not,
 -- and delete removes the item for both.
@@ -53,6 +57,7 @@ function cache:delete(key)
 end
 
 local response_status
+local response_body
 local logs = {}
 
 ngx = {
@@ -70,7 +75,9 @@ ngx = {
     log = function(level, ...)
         logs[#logs + 1] = { level = level, message = table.concat({ ... }) }
     end,
-    say = function() end,
+    say = function(body)
+        response_body = body
+    end,
     exit = function(status)
         response_status = status
         error({ status = status }, 0)
@@ -99,7 +106,7 @@ package.loaded["redis_iresty"] = {
                 if redis_down then
                     return nil, "connection refused"
                 end
-                return ({ ["node-remote"] = "10.0.0.9" })[field], nil
+                return ({ ["node-remote"] = "10.0.0.9", ["node-local"] = "10.0.0.1" })[field], nil
             end,
             hgetall = function(_, key)
                 if redis_down then
@@ -118,9 +125,9 @@ package.loaded["redis_iresty"] = {
 local backend = require "sandbox_backend"
 local backend_cache = require "backend_cache"
 
-local function resolve(sandbox_id)
-    response_status = nil
-    local ok, host, port = pcall(backend.resolve_backend, sandbox_id, "8080")
+local function resolve(sandbox_id, container_port)
+    response_status, response_body = nil, nil
+    local ok, host, port = pcall(backend.resolve_backend, sandbox_id, container_port or "8080")
     if not ok then
         return nil, nil, response_status
     end
@@ -184,4 +191,50 @@ assert(host == "10.0.0.9" and port == "30002", "a stale entry must serve with th
 host, port, status = resolve("never-seen")
 assert(host == nil and status == 503)
 
-print("sandbox_backend cache lifetime tests passed")
+-- 8. Pause or eviction strips SandboxIP and every port field, then purges the
+-- route. Both the same-host and the cross-node path answer 502 "The sandbox
+-- was not found" and reload on every request. invalidate_sandbox leaves the
+-- earlier fill's per-port host-port key behind, but without SandboxIP the read
+-- gate never serves it.
+redis_down = false
+ngx.var.http_e2b_traffic_access_token = nil
+now = 3000
+local function identity_only(host_id, host_ip)
+    return { "HostID", host_id, "HostIP", host_ip, "AllowPublicTraffic", "true" }
+end
+local function expect_sandbox_gone(sandbox_id, container_port)
+    host, port, status = resolve(sandbox_id, container_port)
+    assert(host == nil and status == 502,
+        sandbox_id .. ":" .. container_port .. " must answer 502, got " .. tostring(status))
+    assert(response_body == '{"sandboxId":"' .. sandbox_id .. '","message":"The sandbox was not found","code":502}',
+        "unexpected 502 body: " .. tostring(response_body))
+end
+
+routes.same = {
+    "HostID", "node-local", "HostIP", "10.0.0.1",
+    "SandboxIP", "192.168.0.10", "AllowPublicTraffic", "true", "8080", "20000",
+}
+host, port = resolve("same")
+assert(host == "192.168.0.10" and port == "8080", "running same-host route must dial the sandbox IP")
+routes.same = identity_only("node-local", "10.0.0.1")
+backend_cache.invalidate_sandbox("same")
+assert(items["same:8080"] ~= nil, "precondition: the per-port key survives invalidation")
+expect_sandbox_gone("same", "8080")
+expect_sandbox_gone("same", "49983")
+
+routes.cross = {
+    "HostID", "node-remote", "HostIP", "10.0.0.9",
+    "SandboxIP", "192.168.0.11", "AllowPublicTraffic", "true", "8080", "30001",
+}
+host, port = resolve("cross")
+assert(host == "10.0.0.9" and port == "30001", "running cross-node route must dial the host port")
+routes.cross = identity_only("node-remote", "10.0.0.9")
+backend_cache.invalidate_sandbox("cross")
+assert(items["cross:8080"] ~= nil, "precondition: the stale host-port key survives invalidation")
+local calls_before = redis_calls
+for _ = 1, 3 do
+    expect_sandbox_gone("cross", "8080")
+end
+assert(redis_calls == calls_before + 3, "every request for a stripped route must reload, not hit")
+
+print("sandbox_backend route cache tests passed")

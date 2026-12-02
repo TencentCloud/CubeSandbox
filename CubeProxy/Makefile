@@ -47,8 +47,7 @@ test:
 		lua tests/backend_cache_test.lua; \
 		lua tests/sandbox_backend_cache_test.lua; \
 		lua tests/sandbox_route_lookup_test.lua; \
-		lua tests/sandbox_backend_dial_fields_test.lua; \
-		lua tests/sandbox_backend_cache_lifetime_test.lua; \
+		lua tests/sandbox_backend_route_cache_test.lua; \
 		lua tests/sandbox_state_test.lua; \
 		lua tests/request_host_test.lua; \
 		lua tests/rewrite_phase_route_test.lua; \
@@ -61,8 +60,7 @@ test:
 		luajit tests/backend_cache_test.lua; \
 		luajit tests/sandbox_backend_cache_test.lua; \
 		luajit tests/sandbox_route_lookup_test.lua; \
-		luajit tests/sandbox_backend_dial_fields_test.lua; \
-		luajit tests/sandbox_backend_cache_lifetime_test.lua; \
+		luajit tests/sandbox_backend_route_cache_test.lua; \
 		luajit tests/sandbox_state_test.lua; \
 		luajit tests/request_host_test.lua; \
 		luajit tests/rewrite_phase_route_test.lua; \
@@ -70,7 +68,7 @@ test:
 		luajit tests/activity_test.lua; \
 		luajit tests/metrics_test.lua; \
 	else \
-		echo "lua or luajit is required: redis_iresty_sentinel_test.lua redis_cluster_test.lua backend_cache_test.lua sandbox_backend_cache_test.lua sandbox_route_lookup_test.lua sandbox_backend_dial_fields_test.lua sandbox_backend_cache_lifetime_test.lua sandbox_state_test.lua request_host_test.lua rewrite_phase_route_test.lua path_rewrite_phase_route_test.lua activity_test.lua metrics_test.lua" >&2; \
+		echo "lua or luajit is required: redis_iresty_sentinel_test.lua redis_cluster_test.lua backend_cache_test.lua sandbox_backend_cache_test.lua sandbox_route_lookup_test.lua sandbox_backend_route_cache_test.lua sandbox_state_test.lua request_host_test.lua rewrite_phase_route_test.lua path_rewrite_phase_route_test.lua activity_test.lua metrics_test.lua" >&2; \
 		exit 1; \
 	fi
 
