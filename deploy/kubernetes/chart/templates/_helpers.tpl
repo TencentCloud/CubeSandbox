@@ -390,8 +390,8 @@ http {
             proxy_read_timeout 1800s;
             proxy_send_timeout 1800s;
 
-            rewrite ^/cubeapi/v1/(.*)$ /api/v1/sdk/$1 break;
             set $ops_upstream_v1 "{{ $opsUpstream }}";
+            rewrite ^/cubeapi/v1/(.*)$ /api/v1/sdk/$1 break;
             proxy_pass $ops_upstream_v1;
         }
 
