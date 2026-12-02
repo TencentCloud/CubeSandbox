@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
@@ -58,10 +59,10 @@ var decidePauseResumePlacementFn = restoreplace.Decide
 // Called under sandboxlock. Returns only after READY or FAILED is recorded so
 // resume/delete cannot interleave. Never CleanupTemplate / delete the sandbox record.
 func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP string) *types.Res {
-	return pauseSandboxAttempt(ctx, req, hostID, hostIP, true)
+	return pauseSandboxAttempt(ctx, req, hostID, hostIP, true, time.Now().Add(sandboxlock.PauseTTL))
 }
 
-func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, hostIP string, allowReroute bool) *types.Res {
+func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, hostIP string, allowReroute bool, lockDeadline time.Time) *types.Res {
 	rsp := &types.Res{
 		Ret: &types.Ret{
 			RetCode: int(errorcode.ErrorCode_Success),
@@ -71,7 +72,7 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 	// Resume success + failed pausesnap.Delete must not brick the next Pause.
 	newHostID, newHostIP, redirected, delErr := clearStalePauseBindingIfRunning(ctx, req.RequestID, req.SandboxID, hostIP)
 	if delErr != nil {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 		rsp.Ret.RetMsg = fmt.Sprintf("delete stale pause binding: %v", delErr)
 		return rsp
 	}
@@ -135,7 +136,14 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 		s.annotate(pauseAttrs...)
 		ctx = s.enter(ctx, s.runtime, pauseAttrs...)
 	}
-	cubeRsp, err := cubelet.UpdateWithTimeout(ctx, calleeEndpoint, cubeletReq, pauseCubeletRPCTimeout)
+	rpcTimeout := min(pauseCubeletRPCTimeout, time.Until(lockDeadline))
+	if rpcTimeout <= 0 {
+		pausesnap.Abort(ctx, req.SandboxID, snapID)
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
+		rsp.Ret.RetMsg = "pause lock budget exhausted before cubelet rpc"
+		return rsp
+	}
+	cubeRsp, err := cubelet.UpdateWithTimeout(ctx, calleeEndpoint, cubeletReq, rpcTimeout)
 	if err != nil || cubeRsp == nil || cubeRsp.GetRet() == nil {
 		msg := "cubelet pause response is nil"
 		if err != nil {
@@ -174,7 +182,7 @@ func pauseSandboxAttempt(ctx context.Context, req *types.UpdateRequest, hostID, 
 						HostID:    newHostID,
 						HostIP:    newHostIP,
 					})
-					return pauseSandboxAttempt(ctx, req, newHostID, newHostIP, false)
+					return pauseSandboxAttempt(ctx, req, newHostID, newHostIP, false, lockDeadline)
 				}
 			}
 			return rsp
