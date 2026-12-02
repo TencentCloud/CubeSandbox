@@ -170,8 +170,80 @@ def dashboard(level):
             "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": variables(level)}, "panels": panels}
 
 
+COMPONENT_JOB = 'job="cubesandbox-components"'
+
+
+def components_dashboard():
+    scope = f'{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
+    component_var = variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)
+    templating = [variables("cluster")[0],
+                  variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOB}}}, cluster)"),
+                  variable("node", "Node", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}"}}, node)', True),
+                  component_var]
+    legend = "{{component}} {{node}} {{instance}}"
+    panels = [
+        {"title": "About", "type": "text", "gridPos": {"h": 3, "w": 24, "x": 0, "y": 0},
+         "options": {"mode": "markdown", "content": "### Component metrics\nProcess metrics of the CubeSandbox components that serve `/metrics` "
+                     "(scrape job `cubesandbox-components`). A component appears here once it exposes the endpoint; "
+                     "its logs are in the Logs dashboard under Component logs."}},
+        ("Scrape status (1 = up)", f"up{{{scope}}}", "short", "table", 0, 3, 24, 6),
+        ("Targets up", f"sum by (component) (up{{{scope}}})", "short", "timeseries", 0, 9, 12, 8),
+        ("CPU usage", f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", "cores", "timeseries", 12, 9, 12, 8),
+        ("Resident memory", f"process_resident_memory_bytes{{{scope}}}", "bytes", "timeseries", 0, 17, 12, 8),
+        ("Goroutines", f"go_goroutines{{{scope}}}", "short", "timeseries", 12, 17, 12, 8),
+        ("Open file descriptors", f"process_open_fds{{{scope}}}", "short", "timeseries", 0, 25, 12, 8),
+        ("Uptime", f"time() - process_start_time_seconds{{{scope}}}", "s", "timeseries", 12, 25, 12, 8),
+    ]
+    for ident, panel in enumerate(panels, 1):
+        if isinstance(panel, dict):
+            panel["id"] = ident
+            continue
+        title, expr, unit, kind, x, y, w, h = panel
+        table = kind == "table"
+        panels[ident - 1] = {
+            "id": ident, "title": title, "type": kind, "datasource": DS,
+            "gridPos": {"h": h, "w": w, "x": x, "y": y},
+            "targets": [{"refId": "A", "expr": expr, "legendFormat": "{{component}}" if title == "Targets up" else legend,
+                         "range": not table, "instant": table, "format": "table" if table else "time_series"}],
+            "fieldConfig": {"defaults": {"unit": unit, "noValue": "No sample / not exported", "color": {"mode": "palette-classic"}}, "overrides": []},
+            "options": {"showHeader": True, "cellHeight": "sm"} if table else
+                       {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+        }
+        if table:
+            panels[ident - 1]["transformations"] = [{"id": "organize", "options": {
+                "excludeByName": {name: True for name in ("Time", "__name__", "job", "cubesandbox_cluster_id", "host_name", "service_instance_id", "service_name")},
+                "renameByName": {"Value": "up"}}}]
+    links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}&${component:queryparam}",
+              "includeVars": False, "keepTime": True, "targetBlank": False}]
+    links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
+    return {"id": None, "uid": "cubesandbox-components", "title": "CubeSandbox · Component Metrics",
+            "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
+            "tags": ["cubesandbox", "metrics", "components"], "refresh": "30s", "time": {"from": "now-1h", "to": "now"},
+            "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": templating}, "panels": panels}
+
+
+COMPONENT_LOG_ROW = "Component logs"
+COMPONENT_LOG_PANELS = {"Component log volume", "Component error-like log volume", "Component log query"}
+
+
+def expand_component_logs(document):
+    panels = []
+    for panel in document["panels"]:
+        panels.append(panel)
+        if panel["type"] == "row" and panel["title"].startswith(COMPONENT_LOG_ROW):
+            panel["title"] = COMPONENT_LOG_ROW
+            panel["collapsed"] = False
+            panels.extend(panel.pop("panels", []))
+            panel["panels"] = []
+    for panel in panels:
+        if panel["title"] in COMPONENT_LOG_PANELS:
+            panel["description"] = panel["description"].replace("Component container log", "Component log").replace(" (Helm component logs)", "")
+    document["panels"] = panels
+
+
 def simplify_logs(document, elasticsearch):
-    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", "Component logs (Kubernetes Helm opt-in)"}
+    expand_component_logs(document)
+    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", COMPONENT_LOG_ROW} | COMPONENT_LOG_PANELS
     document["panels"] = [panel for panel in document["panels"] if panel["title"] in keep]
     y = 0
     for panel in document["panels"]:
@@ -181,7 +253,7 @@ def simplify_logs(document, elasticsearch):
             panel["options"]["content"] = (
                 "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. "
                 + ("Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. " if elasticsearch else "Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. ")
-                + "The collapsed component log row requires observability.logs.components.enabled=true (Helm only).")
+                + "Component logs are the CubeSandbox services' own log files and stdout, collected by one-click and by Helm (observability.logs.components.enabled).")
         for child in panel.get("panels", []):
             child["gridPos"]["y"] += y - old_y
         y += panel["gridPos"]["h"]
@@ -202,10 +274,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    for level in LEVELS:
-        content = json.dumps(dashboard(level), ensure_ascii=False, indent=2) + "\n"
+    documents = {f"cubesandbox-{level}.json": dashboard(level) for level in LEVELS}
+    documents["cubesandbox-components.json"] = components_dashboard()
+    for filename, document in documents.items():
+        content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
         for directory in (SOURCE, CHART):
-            path = directory / f"cubesandbox-{level}.json"
+            path = directory / filename
             if args.check:
                 if not path.exists() or path.read_text() != content:
                     raise SystemExit(f"dashboard drift: {path}")

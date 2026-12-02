@@ -47,6 +47,7 @@ spec:
     metadata:
       annotations:
         checksum/runtime-config: {{ tpl (.Files.Get "files/cube-templatecenter/conf.yaml") . | sha256sum }}
+        {{- include "cube.componentMetricsAnnotations" (dict "root" . "port" .Values.controlPlane.templateCenter.service.port) | nindent 8 }}
         {{- if and .Values.trustedCACerts.enabled .Values.trustedCACerts.certs (not .Values.trustedCACerts.existingConfigMap) }}
         # Inline CA changes require a restart; operator-owned ConfigMaps do not
         # have a checksum because their contents are outside the release.
@@ -106,6 +107,7 @@ spec:
             privileged: true
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
+            {{- include "cube.componentLogEnv" . | nindent 12 }}
             {{- if .Values.trustedCACerts.enabled }}
             # Private-CA trust for outbound TLS (image registries behind a
             # private CA). Go reads SSL_CERT_DIR as the directory-candidate
@@ -214,8 +216,7 @@ spec:
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
               readOnly: true
-            - name: cube-templatecenter-log
-              mountPath: /data/log/CubeTemplateCenter
+            {{- include "cube.componentLogMount" (dict "root" . "name" "cube-templatecenter-log" "dir" "CubeTemplateCenter") | nindent 12 }}
             - name: cube-master-storage
               mountPath: /data/CubeMaster/storage
           {{- with .Values.controlPlane.templateCenter.resources }}
@@ -234,8 +235,7 @@ spec:
         - name: cube-egress-ca
           secret:
             secretName: {{ include "cube.egressCASecretName" . }}
-        - name: cube-templatecenter-log
-          emptyDir: {}
+        {{- include "cube.componentLogVolume" (dict "root" . "name" "cube-templatecenter-log" "dir" "CubeTemplateCenter") | nindent 8 }}
         # The SAME volume CubeMaster mounts. hostPath and PVC are both honoured so
         # this follows whatever the master is configured with; an emptyDir here
         # would be pod-local and CubeMaster could never serve the result.

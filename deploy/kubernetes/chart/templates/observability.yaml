@@ -43,6 +43,9 @@
 {{- $componentLogsEnabled := $componentLogs.enabled | default false -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
 {{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
+{{- $dataLog := trimSuffix "/" .Values.hostPaths.dataLog -}}
+{{- /* Log files on the node: CubeMaster and TC write per-Pod directories (see cube.componentLogFiles). */ -}}
+{{- $componentLogFiles := dict "cube-master" "CubeMaster/*/*.log" "cube-templatecenter" "CubeTemplateCenter/*/*.log" "cubelet" "Cubelet/*.log" "cube-proxy" "cube-proxy/*.log" -}}
 {{- if and $componentLogsEnabled (not $obs.logs.enabled) -}}
 {{- fail "observability.logs.components.enabled requires observability.logs.enabled=true" -}}
 {{- end -}}
@@ -480,6 +483,19 @@ data:
             field: resource["cubesandbox.component.name"]
             value: {{ $container | quote }}
 {{- end }}
+{{- range $component, $glob := $componentLogFiles }}
+      filelog/component_file_{{ replace "-" "_" $component }}:
+        include:
+          - {{ printf "%s/%s" $dataLog $glob | quote }}
+        start_at: end
+        storage: file_storage
+        include_file_path: true
+        max_log_size: 1MiB
+        resource:
+          service.name: {{ printf "cubesandbox-%s" $component | quote }}
+          cubesandbox.log.source: "component"
+          cubesandbox.component.name: {{ $component | quote }}
+{{- end }}
     processors:
       memory_limiter:
         check_interval: 1s
@@ -584,6 +600,10 @@ data:
           processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
+        logs/component_files:
+          receivers: [{{ range $i, $component := keys $componentLogFiles | sortAlpha }}{{ if $i }}, {{ end }}filelog/component_file_{{ replace "-" "_" $component }}{{ end }}]
+          processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
+          exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -685,6 +705,9 @@ spec:
             - name: component-logs
               mountPath: {{ $componentLogPath | quote }}
               readOnly: true
+            - name: component-log-files
+              mountPath: {{ $dataLog | quote }}
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -697,6 +720,10 @@ spec:
           hostPath:
             path: {{ $componentLogPath | quote }}
             type: Directory
+        - name: component-log-files
+          hostPath:
+            path: {{ $dataLog | quote }}
+            type: DirectoryOrCreate
 {{- end }}
 {{- if $backendEnabled }}
 {{- if and $promPersistence.enabled (not ($promPersistence.existingClaim | default "")) }}
@@ -801,7 +828,69 @@ data:
         - host.name
         - service.name
         - service.instance.id
-    scrape_configs: []
+    scrape_configs:
+      - job_name: cubesandbox-components
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [{{ .Release.Namespace | quote }}]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            regex: "true"
+            action: keep
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            regex: '([^:]+)(?::\d+)?;(\d+)'
+            replacement: "$1:$2"
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            regex: (.+)
+            target_label: __metrics_path__
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+            regex: (.+)
+            replacement: cube-$1
+            target_label: component
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - target_label: cluster
+            replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullname }}-prometheus
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-prometheus
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-prometheus
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: {{ $fullname }}-prometheus
+    namespace: {{ .Release.Namespace }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -823,7 +912,10 @@ spec:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: prometheus
+      annotations:
+        checksum/prometheus-config: {{ printf "%s-%s-%s" .Release.Namespace ($obs.clusterId | default "cubesandbox") .Chart.Version | sha256sum | quote }}
     spec:
+      serviceAccountName: {{ $fullname }}-prometheus
       securityContext:
         fsGroup: 65534
       {{- with .Values.imagePullSecrets }}
@@ -1241,7 +1333,7 @@ metadata:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: grafana
 data:
-{{- range $dashboard := list "cubesandbox-cluster" "cubesandbox-node" "cubesandbox-sandbox" }}
+{{- range $dashboard := list "cubesandbox-cluster" "cubesandbox-node" "cubesandbox-sandbox" "cubesandbox-components" }}
   {{ $dashboard }}.json: |-
 {{ $.Files.Get (printf "files/cube-observability/grafana/dashboards/%s.json" $dashboard) | indent 4 }}
 {{- end }}

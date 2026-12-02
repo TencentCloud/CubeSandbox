@@ -851,7 +851,7 @@ curl -fsS -X DELETE "http://<API_ADDR>/sandboxes/${SANDBOX_ID}"
 kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 ```
 
-浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志；开启控制面组件日志时同时包含折叠的 **Component logs** 分组）。
+浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）、`cubesandbox-components`（组件进程指标）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志及 **Component logs** 分组）。
 
 上述步骤全部成功，即表明 Kubernetes 控制面与物理机 / 虚拟机数据面的全链路已完全打通。
 

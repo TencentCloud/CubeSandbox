@@ -850,7 +850,7 @@ If you enabled the Kubernetes built-in observability stack, open Grafana via `po
 kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 ```
 
-Open `http://127.0.0.1:3001` (username `admin`, password from Step 1.4) and confirm your cluster (`cluster`), bare-metal / VM nodes (`node`), and sandboxes appear across the 4 pre-provisioned dashboards: `cubesandbox-cluster` (cluster overview), `cubesandbox-node` (per-node overview), `cubesandbox-sandbox` (per-sandbox detail), and `cubesandbox-logs` (sandbox `stdout`/`stderr` logs, plus a collapsed **Component logs** section when control-plane log collection is enabled).
+Open `http://127.0.0.1:3001` (username `admin`, password from Step 1.4) and confirm your cluster (`cluster`), bare-metal / VM nodes (`node`), and sandboxes appear across the 5 pre-provisioned dashboards: `cubesandbox-cluster` (cluster overview), `cubesandbox-node` (per-node overview), `cubesandbox-sandbox` (per-sandbox detail), `cubesandbox-components` (component process metrics), and `cubesandbox-logs` (sandbox `stdout`/`stderr` logs plus a **Component logs** section).
 
 When all steps above succeed, your hybrid cluster is fully operational across control and data planes.
 

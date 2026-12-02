@@ -21,18 +21,18 @@ flowchart LR
     direction TB
     Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/resource"]
     LogsDir["沙箱日志目录<br/>/data/cubelet/log/&lt;sandbox-id&gt;/{stdout,stderr}"]
-    PodLogs["组件容器日志（仅 Helm 可选）<br/>/var/log/pods（允许列表）"]
+    PodLogs["组件日志<br/>/data/log/&lt;组件&gt; 文件 + /var/log/pods（Helm）"]
     OTel["OTel Collector Contrib<br/>prometheus + filelog<br/>（含本地游标与发送队列）"]
     Cubelet --> OTel
     LogsDir --> OTel
-    PodLogs -.->|"独立只读 DaemonSet"| OTel
+    PodLogs -.->|"one-click：同一 Collector；Helm：只读 DaemonSet"| OTel
   end
 
   subgraph Backend["存储与展示层（内置部署或外部平台）"]
     direction TB
     Prom["Prometheus (:9092)<br/>指标存储"]
     LogStore["Loki (:3100，默认)<br/>或 Elasticsearch (:9200)<br/>日志存储（二选一）"]
-    Grafana["Grafana (:3001)<br/>3 张指标看板 + 1 张日志看板"]
+    Grafana["Grafana (:3001)<br/>4 张指标看板 + 1 张日志看板"]
     Prom --> Grafana
     LogStore --> Grafana
   end
@@ -47,7 +47,8 @@ flowchart LR
 | --- | --- | --- | --- |
 | **沙箱资源指标** | 本机 Cubelet `127.0.0.1:9998/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 覆盖沙箱 CPU、内存及节点沙箱计数共 24 个指标族，自动附带 `cluster` / `node` 标签 |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
-| **组件容器日志**（仅 Helm 可选） | `/var/log/pods` 下允许列表内的 CubeSandbox 容器 | 独立只读 `component-otelcol` DaemonSet | 默认关闭，从文件末尾开始采集，不回放历史日志；one-click 暂不支持 |
+| **组件日志** | `/data/log/<组件>/` 下的组件日志文件（CubeMaster、CubeTemplateCenter、Cubelet、CubeAPI、CubeOps、CubeProxy）；Helm 下另含 `/var/log/pods` 中允许列表内的容器 | one-click：节点 Collector 中的 `filelog` receiver（默认开启，`CUBE_LOGS_COMPONENTS_ENABLED=false` 关闭）；Helm：独立只读 `component-otelcol` DaemonSet（需显式开启） | 从文件末尾开始采集，不回放历史日志；不读取轮转后的 `*.log.N` |
+| **组件指标** | 提供 `/metrics` 的组件（CubeMaster、CubeTemplateCenter） | one-click：安装时可访问的目标加入抓取任务 `cubesandbox-components`；Helm：内置 Prometheus 自动发现带 `prometheus.io/scrape` 注解的 Pod | 带 `component`、`node`、`cluster` 标签；组件提供 `/metrics` 后即可纳入 |
 
 每个计算节点上的 OTel Collector 通过独立管道分别上报指标和日志，并将文件读取游标与 OTLP 发送队列持久化到本机磁盘（systemd 为 `/var/lib/cube-sandbox/otelcol/storage`，Helm 为 `/var/lib/cube-sandbox/otelcol-k8s`），进程重启或后端短暂抖动时可续传。
 
@@ -267,7 +268,8 @@ kubectl get secret -n cube-system \
 ```
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
-- **开启组件容器日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动第二个只读 DaemonSet，仅采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的新增日志。开启前请确认组件日志不含明文密钥。
+- **开启组件日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动第二个只读 DaemonSet，从文件末尾采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的日志，以及 `hostPaths.dataLog` 下的组件日志文件（`Cubelet/`、`cube-proxy/`）。同时 CubeMaster 和 CubeTemplateCenter 的日志文件会从 Pod 内的 `emptyDir` 改为写到节点上的 `<hostPaths.dataLog>/<CubeMaster|CubeTemplateCenter>/<Pod 名>/`，供该 DaemonSet 读取；Pod 被替换后这些目录不会自动删除。开启前请确认组件日志不含明文密钥。
+- **组件指标**：`observability.enabled=true` 时，CubeMaster 和 CubeTemplateCenter 的 Pod 带有 `prometheus.io/scrape`、`prometheus.io/port`、`prometheus.io/path` 注解，内置 Prometheus 会在当前 namespace 中自动发现它们（抓取任务 `cubesandbox-components`）。外部 Prometheus 也可以按同样的注解抓取。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查
@@ -283,7 +285,7 @@ kubectl get secret -n cube-system \
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | 外部指标 OTLP/HTTP 或 Remote Write 地址（二选一） |
 | `observability.logs.backend` | `loki` | 日志后端：`loki` 或 `elasticsearch` |
 | `observability.logs.otlpEndpoint` / `esEndpoint` | `""` | 外部日志 OTLP（Loki）或 Elasticsearch 地址（二选一） |
-| `observability.logs.components.enabled` | `false` | 是否启用独立只读 DaemonSet 采集组件 CRI 日志 |
+| `observability.logs.components.enabled` | `false` | 是否启用独立只读 DaemonSet 采集组件日志（CRI 日志及 `hostPaths.dataLog` 下的日志文件） |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
 | `observability.backend.grafana.existingSecret` | `""` | 外部管理的 Grafana 管理员 Secret（`admin-user` / `admin-password`） |
@@ -433,14 +435,15 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 
 ### 内置 Grafana 看板
 
-浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **3 张指标看板 + 1 张日志看板**：
+浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **4 张指标看板 + 1 张日志看板**：
 
 | 看板文件 | 用途 | 核心维度 |
 | --- | --- | --- |
 | `cubesandbox-cluster.json` | 集群级沙箱资源汇总 | `cluster` |
 | `cubesandbox-node.json` | 单节点沙箱资源汇总 | `cluster` → `node` |
 | `cubesandbox-sandbox.json` | 单沙箱 Host Sandbox 与 Guest Workload 详情 | `cluster` → `node` → `sandbox_id` → `container_id` |
-| `cubesandbox-logs.json`（Loki）或 `cubesandbox-logs-elasticsearch.json`（ES） | 沙箱 stdout/stderr 日志趋势与检索，含默认折叠的 **Component logs** 分组 | 统一 UID `cubesandbox-logs` |
+| `cubesandbox-components.json` | 组件抓取状态、CPU、内存、goroutine、文件描述符、运行时长 | `cluster` → `node` → `component` |
+| `cubesandbox-logs.json`（Loki）或 `cubesandbox-logs-elasticsearch.json`（ES） | 沙箱 stdout/stderr 日志趋势与检索，含 **Component logs** 分组 | 统一 UID `cubesandbox-logs` |
 
 ::: tip 看板口径说明
 - 指标看板覆盖 Cubelet 导出的全部 24 个指标族，下拉按 `cluster → node → sandbox_id → container_id` 逐级联动。
@@ -527,6 +530,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY` | `false` | 跳过 ES TLS 校验（仅限临时诊断） |
 | **采集微调** | `CUBE_LOGS_SANDBOX_ID` | `*` | 仅 systemd：限制采集单个沙箱 ID（排障时使用） |
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
+| | `CUBE_LOGS_COMPONENTS_ENABLED` | `true` | 仅 systemd：采集 `/data/log/<组件>/` 下的组件日志文件 |
+| | `CUBE_METRICS_COMPONENT_TARGETS` | `cube-master=127.0.0.1:8089,cube-templatecenter=127.0.0.1:8090` | 仅 systemd：`<组件>=<host>:<port>` 列表；只抓取安装时能访问 `/metrics` 的目标，节点上新增组件后需重新执行安装 |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |
@@ -559,11 +564,11 @@ helm template cube ./deploy/kubernetes/chart \
 | **内存限制与批处理** | Collector `memory_limiter` 固定 `256MiB`（Helm Pod request/limit `128Mi / 512Mi`）；batch 大小 `1024`，超时 `2s`（systemd）/ `5s`（Helm） |
 | **队列与可靠性** | OTLP 使用 `1000` 容量的磁盘队列（`file_storage`）并持续重试；Remote Write 使用 WAL；ES 使用内存队列（`1000`、`10` 消费者、最多重试 `5` 次，持续故障可能丢日志） |
 | **数据保留策略** | 内置 Prometheus 与 Loki 默认保留 `15d`；Elasticsearch 需自行配置 ILM 清理策略 |
-| **日志标准字段** | 沙箱日志包含 `service_name=cubesandbox-sandbox`、`cubesandbox_log_source=sandbox-init`、`cubesandbox_cluster_id`、`host_name`、`cubesandbox_sandbox_id`、`log_iostream`（`stdout`/`stderr`）、`log_file_path`；Helm 组件日志使用 `service_name=cubesandbox-<container>`、`cubesandbox_log_source=component`、`cubesandbox_component_name=<container>` |
+| **日志标准字段** | 沙箱日志包含 `service_name=cubesandbox-sandbox`、`cubesandbox_log_source=sandbox-init`、`cubesandbox_cluster_id`、`host_name`、`cubesandbox_sandbox_id`、`log_iostream`（`stdout`/`stderr`）、`log_file_path`；组件日志使用 `service_name=cubesandbox-<组件>`、`cubesandbox_log_source=component`、`cubesandbox_component_name=<组件>` |
 
 ### 扩展采集其他组件日志
 
-Helm 已内置允许列表内的组件容器日志采集（见 [Kubernetes Helm 部署](#kubernetes-helm-部署)），参考实现位于 `deploy/kubernetes/chart/templates/observability.yaml`；one-click/systemd 当前仅采集沙箱日志。
+两种安装方式都会采集[采集范围与数据流](#采集范围与数据流)中列出的组件日志。提供 Prometheus `/metrics` 的组件，加入 `CUBE_METRICS_COMPONENT_TARGETS`（one-click）并给 Pod 加上 `cube.componentMetricsAnnotations` 注解（Helm）后即纳入组件指标。
 
 如需扩展新组件日志，请修改配置生成器而非运行态文件：
 - systemd：`deploy/one-click/observability/otelcol/install.sh` 中的 `write_otel_config()`；

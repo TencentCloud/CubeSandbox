@@ -1781,3 +1781,50 @@ true
 {{- printf "%s-ops-blobs" (include "cube.fullname" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+With component log collection on, CubeMaster and CubeTemplateCenter write their
+log files to <hostPaths.dataLog>/<dir>/<pod> on the node, where the component
+log Collector reads them. Otherwise they stay on a Pod-local emptyDir.
+*/}}
+{{- define "cube.componentLogFiles" -}}
+{{- $obs := .Values.observability -}}
+{{- if and $obs.enabled $obs.logs.enabled ($obs.logs.components | default dict).enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "cube.componentLogEnv" -}}
+{{- if eq (include "cube.componentLogFiles" .) "true" }}
+- name: CUBE_POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+{{- end }}
+{{- end -}}
+
+{{- define "cube.componentLogMount" -}}
+- name: {{ .name }}
+  mountPath: {{ printf "/data/log/%s" .dir }}
+{{- if eq (include "cube.componentLogFiles" .root) "true" }}
+  subPathExpr: $(CUBE_POD_NAME)
+{{- end }}
+{{- end -}}
+
+{{- define "cube.componentLogVolume" -}}
+- name: {{ .name }}
+{{- if eq (include "cube.componentLogFiles" .root) "true" }}
+  hostPath:
+    path: {{ printf "%s/%s" .root.Values.hostPaths.dataLog .dir | quote }}
+    type: DirectoryOrCreate
+{{- else }}
+  emptyDir: {}
+{{- end }}
+{{- end -}}
+
+{{/* Pods serving Prometheus /metrics; the bundled Prometheus scrapes them. */}}
+{{- define "cube.componentMetricsAnnotations" -}}
+{{- if .root.Values.observability.enabled }}
+prometheus.io/scrape: "true"
+prometheus.io/port: {{ .port | quote }}
+prometheus.io/path: /metrics
+{{- end }}
+{{- end -}}

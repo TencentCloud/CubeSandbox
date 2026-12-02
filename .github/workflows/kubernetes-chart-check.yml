@@ -124,7 +124,7 @@ jobs:
           for dashboard in deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/*.json; do
             python3 -m json.tool "${dashboard}" >/dev/null
           done
-          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
+          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
             cmp \
               "CubeObservability/grafana/dashboards/${dashboard}" \
               "deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/${dashboard}"

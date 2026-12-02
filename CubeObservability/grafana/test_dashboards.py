@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, dashboard
+from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard
 
 
 class DashboardTests(unittest.TestCase):
@@ -70,17 +70,28 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual((SOURCE / filename).read_bytes(), (CHART / filename).read_bytes())
             self.assertFalse(any("stderr share" in p["title"] or "Top sandboxes" in p["title"] for p in doc["panels"]))
             self.assertTrue(any(p["type"] == "logs" for p in doc["panels"]))
-            self.assertTrue(any(p["title"] == "Component logs (Kubernetes Helm opt-in)" and p["collapsed"] for p in doc["panels"]))
+            self.assertTrue(any(p["title"] == "Component logs" and not p["collapsed"] for p in doc["panels"]))
+            self.assertTrue(any(p["title"] == "Component log query" and p["type"] == "logs" for p in doc["panels"]))
         variables = {v["name"]: v for v in doc["templating"]["list"]}
         self.assertIn("${cluster:lucene}", variables["node"]["query"])
         self.assertIn("${cluster:lucene}", variables["sandbox_id"]["query"])
         self.assertIn("${node:lucene}", variables["sandbox_id"]["query"])
 
+    def test_components_dashboard(self):
+        doc = json.loads((SOURCE / "cubesandbox-components.json").read_text())
+        self.assertEqual(doc, components_dashboard())
+        self.assertEqual((SOURCE / "cubesandbox-components.json").read_bytes(), (CHART / "cubesandbox-components.json").read_bytes())
+        self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "cluster", "node", "component"])
+        for panel in doc["panels"]:
+            for target in panel.get("targets", []):
+                self.assertIn('job="cubesandbox-components"', target["expr"])
+                self.assertIn('component=~"${component:regex}"', target["expr"])
+
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",
                          "deploy/one-click/observability/grafana/install.sh", "deploy/kubernetes/chart/templates/observability.yaml"):
             content = (ROOT / filename).read_text()
-            for level in LEVELS:
+            for level in list(LEVELS) + ["components"]:
                 self.assertIn("cubesandbox-" + level, content, filename)
         self.assertFalse((SOURCE / "cubesandbox-host-sandbox.json").exists())
 
