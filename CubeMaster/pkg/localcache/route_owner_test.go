@@ -298,8 +298,8 @@ func TestStripSandboxProxyDialFieldsLeavesOtherNodeRoute(t *testing.T) {
 }
 
 // A rewrite to a smaller port set must drop the dial fields the new route no
-// longer carries. Leaving them in the HSET-merged Hash while releasing their
-// owner index would let CubeProxy keep serving an unguarded address.
+// longer carries. Leaving them in the Hash while releasing their owner index
+// would let CubeProxy keep serving an unguarded address.
 func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 	mr := setupRouteOwnerTest(t)
 	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
@@ -313,7 +313,7 @@ func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 
 	fields := routeFields(t, mr, rediskey.SandboxProxy("sb-a"))
 	if _, ok := fields["49983"]; ok {
-		t.Fatalf("dropped port field 49983 survived the HSET merge: %#v", fields)
+		t.Fatalf("dropped port field 49983 survived the rewrite: %#v", fields)
 	}
 	if mr.Exists(rediskey.SandboxRouteOwnerHostPort(testNodeIP, "20001")) {
 		t.Fatal("owner index of the dropped port 20001 was not released")
@@ -327,9 +327,9 @@ func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 }
 
 // A rewrite that moves the route to another node and drops a port must still
-// remove the dropped field. The CAS delete is guarded by the old HostIP, so it
-// has to run before the write replaces HostIP; otherwise the field stays and
-// CubeProxy dials newNodeIP:oldHostPort, an address no index guards.
+// remove the dropped field; otherwise CubeProxy dials newNodeIP:oldHostPort,
+// an address no index guards. (A delete guarded by the old HostIP and run
+// after the write used to miss exactly this case.)
 func TestClaimSandboxProxyMapDropsRemovedDialFieldsAcrossNodes(t *testing.T) {
 	mr := setupRouteOwnerTest(t)
 	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{
@@ -391,36 +391,6 @@ func TestClaimSandboxProxyMapKeepsPreviousClaimsWhenWriteFails(t *testing.T) {
 	}
 	if got := mr.HGet(routeKey, "8080"); got != "20000" {
 		t.Fatalf("route changed by a failed write: 8080=%q", got)
-	}
-}
-
-// casDeleteRouteField must not remove a dial field whose value changed after
-// the caller read it: the owner index has to keep guarding the new address.
-func TestCasDeleteRouteFieldRequiresUnchangedValue(t *testing.T) {
-	mr := setupRouteOwnerTest(t)
-	key := rediskey.SandboxProxy("sb-a")
-	mr.HSet(key, "HostIP", testNodeIP, "SandboxIP", "192.168.0.5", "49983", "20001")
-
-	// The caller verified 49983=20000, but the route has since moved.
-	if removed, err := casDeleteRouteField(key, testNodeIP, "49983", "20000"); err != nil || removed {
-		t.Fatalf("CAS delete with stale value = %v, %v", removed, err)
-	}
-	if got := mr.HGet(key, "49983"); got != "20001" {
-		t.Fatalf("route changed by a refused CAS delete: 49983=%q", got)
-	}
-	// Or moved to another node.
-	if removed, err := casDeleteRouteField(key, "10.0.0.2", "49983", "20001"); err != nil || removed {
-		t.Fatalf("CAS delete with stale host = %v, %v", removed, err)
-	}
-	if got := mr.HGet(key, "49983"); got != "20001" {
-		t.Fatalf("route changed by a refused CAS delete: 49983=%q", got)
-	}
-	// With current values the field is removed.
-	if removed, err := casDeleteRouteField(key, testNodeIP, "49983", "20001"); err != nil || !removed {
-		t.Fatalf("CAS delete with current values = %v, %v", removed, err)
-	}
-	if mr.HGet(key, "49983") != "" && mr.Exists(key) {
-		t.Fatalf("field survived CAS delete: %#v", routeFields(t, mr, key))
 	}
 }
 
