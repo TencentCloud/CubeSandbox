@@ -418,7 +418,10 @@ func findRunningRerouteHost(ctx context.Context, sandboxID, currentHostIP string
 	return strings.TrimSpace(pm.HostID), targetIP, true
 }
 
-const stalePauseProbeTimeout = 5 * time.Second
+const (
+	stalePauseProbeTimeout     = 5 * time.Second
+	maxStalePauseProbeDuration = 3 * stalePauseProbeTimeout
+)
 
 // clearStalePauseBindingIfRunning drops a leftover pause binding when the
 // sandbox is already RUNNING (typical: Resume succeeded but pausesnap.Delete
@@ -467,10 +470,12 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	running := false
 	var redirectedHostID, redirectedHostIP string
 	var redirected bool
-	probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
-	defer cancel()
+	loopCtx, loopCancel := context.WithTimeout(ctx, maxStalePauseProbeDuration)
+	defer loopCancel()
 	for _, c := range candidates {
+		probeCtx, cancel := context.WithTimeout(loopCtx, stalePauseProbeTimeout)
 		ok := cubeletReportsRunningWithTimeout(probeCtx, c.hostIP, sandboxID, stalePauseProbeTimeout)
+		cancel()
 		if !ok {
 			continue
 		}
