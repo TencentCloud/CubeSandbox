@@ -144,6 +144,82 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 		return fmt.Errorf("native export failed to get layers: %w", err)
 	}
 
+	// Step 1: Concurrently prefetch layers to disk to maximize network throughput.
+	// Temp directory is created in destDir's workspace to utilize the same fast disk.
+	prefetchDir, err := os.MkdirTemp(filepath.Dir(destDir), "native-prefetch-*")
+	if err != nil {
+		return fmt.Errorf("native export failed to create prefetch dir: %w", err)
+	}
+	defer os.RemoveAll(prefetchDir)
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	fetches := startLayerPrefetch(egCtx, eg, source, layers, prefetchDir)
+
+	// Step 2: Sequentially apply and immediately delete layers as they finish downloading.
+	eg.Go(func() error {
+		var br *bufio.Reader
+
+		buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
+		for i := 0; i < len(layers); i++ {
+			select {
+			case <-egCtx.Done():
+				return egCtx.Err()
+			case <-fetches[i].done:
+			}
+
+			if fetches[i].err != nil {
+				return fetches[i].err
+			}
+
+			path := fetches[i].path
+			f, err := os.Open(path)
+			if err != nil {
+				return fmt.Errorf("native export failed to open prefetched layer %d: %w", i, err)
+			}
+
+			// Reuse the same large buffer across all layers since extraction is strictly sequential.
+			if br == nil {
+				br = bufio.NewReaderSize(f, nativeCopyBufferSize)
+			} else {
+				br.Reset(f)
+			}
+
+			decompressed, err := compression.DecompressStream(br)
+			if err != nil {
+				_ = f.Close()
+				return fmt.Errorf("native export failed to decompress layer %d: %w", i, err)
+			}
+			// WithNoSameOwner,it squashes all uid/gid to the
+			// unpacking user (root), breaking images with non-root-owned files.
+			_, applyErr := archive.Apply(egCtx, destDir, decompressed)
+			_ = decompressed.Close()
+			_ = f.Close() // safe to double close, ensures FD is freed immediately
+
+			if applyErr != nil {
+				return fmt.Errorf("native export failed to apply layer %d to %q (Hint: this might require root privileges, CAP_MKNOD, or a destination filesystem that supports xattrs/capabilities): %w", i, destDir, applyErr)
+			}
+
+			// TODO: Cache layers securely per-tenant.
+			// Delete temp file immediately to save disk space.
+			_ = os.Remove(path)
+			buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, int64(i+1), int64(len(layers)))
+		}
+		return nil
+	})
+
+	return eg.Wait()
+}
+
+type layerFetch struct {
+	path string
+	err  error
+	done chan struct{}
+}
+
+// startLayerPrefetch downloads every layer blob into prefetchDir on eg, with
+// bounded concurrency, the optional layer cache and pull-progress reporting.
+// Each fetch's done channel closes when its path or err is set.
+func startLayerPrefetch(egCtx context.Context, eg *errgroup.Group, source *PreparedSource, layers []v1.Layer, prefetchDir string) []*layerFetch {
 	var (
 		downloadedBytes int64
 		completedLayers int32
@@ -204,32 +280,17 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 
 	reportProgress(true)
 
-	// Step 1: Concurrently prefetch layers to disk to maximize network throughput.
-	// Temp directory is created in destDir's workspace to utilize the same fast disk.
-	prefetchDir, err := os.MkdirTemp(filepath.Dir(destDir), "native-prefetch-*")
-	if err != nil {
-		return fmt.Errorf("native export failed to create prefetch dir: %w", err)
-	}
-	defer os.RemoveAll(prefetchDir)
-
 	// Layer cache (optional): shared blobs across related images are served
 	// from local disk instead of re-downloading. Nil when disabled.
-	cache := getLayerCache(ctx)
+	cache := getLayerCache(egCtx)
 
 	jobs := nativeExportConcurrency()
 	sem := make(chan struct{}, jobs)
 
-	type layerFetch struct {
-		path string
-		err  error
-		done chan struct{}
-	}
 	fetches := make([]*layerFetch, len(layers))
 	for i := range fetches {
 		fetches[i] = &layerFetch{done: make(chan struct{})}
 	}
-
-	eg, egCtx := errgroup.WithContext(ctx)
 
 	// Schedule concurrent downloads.
 	for i, l := range layers {
@@ -356,60 +417,7 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			return nil
 		})
 	}
-
-	// Step 2: Sequentially apply and immediately delete layers as they finish downloading.
-	eg.Go(func() error {
-		var br *bufio.Reader
-
-		buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
-		for i := 0; i < len(layers); i++ {
-			select {
-			case <-egCtx.Done():
-				return egCtx.Err()
-			case <-fetches[i].done:
-			}
-
-			if fetches[i].err != nil {
-				return fetches[i].err
-			}
-
-			path := fetches[i].path
-			f, err := os.Open(path)
-			if err != nil {
-				return fmt.Errorf("native export failed to open prefetched layer %d: %w", i, err)
-			}
-
-			// Reuse the same large buffer across all layers since extraction is strictly sequential.
-			if br == nil {
-				br = bufio.NewReaderSize(f, nativeCopyBufferSize)
-			} else {
-				br.Reset(f)
-			}
-
-			decompressed, err := compression.DecompressStream(br)
-			if err != nil {
-				_ = f.Close()
-				return fmt.Errorf("native export failed to decompress layer %d: %w", i, err)
-			}
-			// WithNoSameOwner,it squashes all uid/gid to the
-			// unpacking user (root), breaking images with non-root-owned files.
-			_, applyErr := archive.Apply(egCtx, destDir, decompressed)
-			_ = decompressed.Close()
-			_ = f.Close() // safe to double close, ensures FD is freed immediately
-
-			if applyErr != nil {
-				return fmt.Errorf("native export failed to apply layer %d to %q (Hint: this might require root privileges, CAP_MKNOD, or a destination filesystem that supports xattrs/capabilities): %w", i, destDir, applyErr)
-			}
-
-			// TODO: Cache layers securely per-tenant.
-			// Delete temp file immediately to save disk space.
-			_ = os.Remove(path)
-			buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, int64(i+1), int64(len(layers)))
-		}
-		return nil
-	})
-
-	return eg.Wait()
+	return fetches
 }
 
 func nativeImageForSource(ctx context.Context, source *PreparedSource) (v1.Image, error) {

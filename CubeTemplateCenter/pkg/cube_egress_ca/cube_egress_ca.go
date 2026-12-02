@@ -132,6 +132,12 @@ var anchorDirs = []string{
 // seed pass then creates it.
 const seedBundlePath = "etc/ssl/certs/ca-certificates.crt"
 
+// BundleFiles returns the rootfs-relative bundle paths Bake appends to.
+func BundleFiles() []string { return append([]string(nil), bundleFiles...) }
+
+// AnchorDirs returns the rootfs-relative directories Bake drops an anchor into.
+func AnchorDirs() []string { return append([]string(nil), anchorDirs...) }
+
 // Bake runs against rootfsDir, applying caPEM to every bundle/anchor
 // location it finds. Returns the structured Result plus an error iff
 // the bake encountered a *hard* failure: i.e. either some target had a
