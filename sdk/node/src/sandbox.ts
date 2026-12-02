@@ -785,23 +785,19 @@ export class Sandbox {
    * identically for off-node, host-side, and in-sandbox callers (same-node
    * sandbox callers are served by CubeVS hairpin).
    *
-   * Resolves to `null` while the port has no endpoint, e.g. while the
-   * sandbox is paused. Resume (or connect) and ask again: the endpoint
-   * changes on every pause/resume and after a node restart, so do not cache
-   * it. Dialing the endpoint directly bypasses CubeProxy's routing and
-   * traffic-token checks; authenticate at the application layer.
+   * Rejects with a not-found error while the sandbox has no endpoint (paused,
+   * or its address was reassigned). The endpoint changes on every
+   * pause/resume and after a node restart, so do not cache it. Dialing it
+   * directly bypasses CubeProxy's routing and traffic-token checks;
+   * authenticate at the application layer.
    */
-  async getExposedPortEndpoint(port: number): Promise<string | null> {
+  async getExposedPortEndpoint(port: number): Promise<string> {
     const resp = await controlFetch(
       this.config,
       `${this.config.apiUrl}/sandboxes/${this.sandboxId}/exposed-ports/${port}`,
     );
     await checkControlResponse(resp);
-    const body = (await resp.json()) as { available?: boolean; endpoint?: string };
-    if (body.available === false) {
-      return null;
-    }
-    return body.endpoint || null;
+    return ((await resp.json()) as { endpoint: string }).endpoint;
   }
 
   /** POST /sandboxes/:id/pause — pause a sandbox (preserves memory snapshot). */

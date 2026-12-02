@@ -7,13 +7,10 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
@@ -85,10 +82,6 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	// identity fields. A shimless binding whose node cannot be asked is
 	// rendered from the persisted create spec.
 	if applyPauseBindingToInfo(ctx, req, rsp, rec, locatedHost) {
-		if err := markPausedExposedPort(ctx, req, rsp); err != nil {
-			setError(errorcode.ErrorCode_MasterParamsError, rsp)
-			rsp.Ret.RetMsg = err.Error()
-		}
 		return
 	}
 	if len(rsp.Data) == 0 {
@@ -302,19 +295,6 @@ func decorateSandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq, rsp 
 		return nil
 	}
 	endpoint, err := ResolveExposedPortEndpoint(constants.GetHostIP(ctx), proxyMap, req.ContainerPort)
-	if errors.Is(err, ErrExposedPortUnavailable) {
-		// The route lost its dial fields (pause or eviction). Only a port the
-		// sandbox actually exposed gets the additive 200/available=false
-		// answer; an unexposed port must keep returning the 404 path.
-		if exposed, known := specExposesPort(loadSandboxSpec(ctx, req.SandboxID), req.ContainerPort); known && !exposed {
-			return fmt.Errorf("container port %d is not exposed by sandbox %s", req.ContainerPort, req.SandboxID)
-		}
-		for _, item := range rsp.Data {
-			item.RequestedContainerPort = req.ContainerPort
-			item.ExposedPortUnavailableReason = ExposedPortUnavailable
-		}
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -524,60 +504,6 @@ func pauseBindingOnHost(rec *pausesnap.Record, hostID string) bool {
 		return false
 	}
 	return rec.NodeID == hostID || rec.NodeIP == hostID
-}
-
-// markPausedExposedPort answers an exposed-port lookup for a sandbox whose
-// pause binding decided the view. A paused sandbox has released its host
-// ports and sandbox IP, so an exposed port is reported unavailable instead of
-// missing. A port the persisted spec does not expose is still an error.
-func markPausedExposedPort(ctx context.Context, req *types.GetCubeSandboxReq, rsp *types.GetCubeSandboxRes) error {
-	if req == nil || rsp == nil || req.ContainerPort <= 0 {
-		return nil
-	}
-	item := findSandboxData(rsp.Data, req.SandboxID)
-	if item == nil {
-		return nil
-	}
-	if exposed, known := specExposesPort(loadSandboxSpec(ctx, req.SandboxID), req.ContainerPort); known && !exposed {
-		return fmt.Errorf("container port %d is not exposed by sandbox %s", req.ContainerPort, req.SandboxID)
-	}
-	item.RequestedContainerPort = req.ContainerPort
-	switch item.Status {
-	case int32(cubebox.ContainerState_CONTAINER_PAUSED), int32(cubebox.ContainerState_CONTAINER_PAUSING):
-		item.ExposedPortUnavailableReason = ExposedPortUnavailablePaused
-	default:
-		item.ExposedPortUnavailableReason = ExposedPortUnavailable
-	}
-	return nil
-}
-
-// specExposesPort reports whether the sandbox exposes port, by the rules of
-// the create-time getExposedPorts: with CubeletConf.EnableExposedPort off no
-// port is exposed, and otherwise the com.exposed_ports annotation wins over
-// CubeletConf.ExposedPortList. known is false only when neither the spec nor
-// the config can be read.
-func specExposesPort(spec *types.CreateCubeSandboxReq, port int32) (exposed, known bool) {
-	if spec == nil {
-		return false, false
-	}
-	cfg := config.GetConfig()
-	if cfg == nil || cfg.CubeletConf == nil {
-		return false, false
-	}
-	if !cfg.CubeletConf.EnableExposedPort {
-		return false, true
-	}
-	ports := cfg.CubeletConf.ExposedPortList
-	if raw, ok := spec.Annotations[constants.AnnotationsExposedPort]; ok && strings.TrimSpace(raw) != "" {
-		ports = strings.Split(raw, ":")
-	}
-	portStr := strconv.Itoa(int(port))
-	for _, p := range ports {
-		if strings.TrimSpace(p) == portStr {
-			return true, true
-		}
-	}
-	return false, true
 }
 
 func findSandboxData(items []*types.SandboxData, sandboxID string) *types.SandboxData {

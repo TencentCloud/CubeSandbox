@@ -1092,32 +1092,6 @@ class TestGetInfo:
         # No caller-IP parameter is ever sent.
         assert "callerHostIP" not in url
 
-    def test_get_exposed_port_endpoint_unavailable_returns_none(self):
-        sb = make_sandbox()
-        for reason in ("paused", "unavailable"):
-            body = {
-                "sandboxID": SANDBOX_ID,
-                "containerPort": 8080,
-                "available": False,
-                "reason": reason,
-                "mode": "",
-                "endpoint": "",
-            }
-            with patch.object(sb._session, "get", return_value=mock_response(body)):
-                assert sb.get_exposed_port_endpoint(8080) is None
-
-    def test_get_exposed_port_endpoint_available_flag(self):
-        sb = make_sandbox()
-        body = {
-            "sandboxID": SANDBOX_ID,
-            "containerPort": 8080,
-            "available": True,
-            "mode": "host_port",
-            "endpoint": "9.135.152.214:20006",
-        }
-        with patch.object(sb._session, "get", return_value=mock_response(body)):
-            assert sb.get_exposed_port_endpoint(8080) == "9.135.152.214:20006"
-
     def test_get_exposed_port_endpoint_not_exposed(self):
         sb = make_sandbox()
         resp = mock_response({"message": "port 8081 is not exposed"}, status=404)

@@ -673,21 +673,6 @@ func TestGetExposedPortEndpoint(t *testing.T) {
 		}
 	})
 
-	t.Run("unavailable endpoint returns empty without error", func(t *testing.T) {
-		for _, reason := range []string{"paused", "unavailable"} {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"sandboxID":"sb-x","containerPort":8080,"available":false,"reason":%q,"mode":"","endpoint":""}`, reason)
-			}))
-			sb := &Sandbox{client: NewClient(Config{APIURL: server.URL}), SandboxID: "sb-x"}
-			endpoint, err := sb.GetExposedPortEndpoint(context.Background(), 8080)
-			server.Close()
-			if err != nil || endpoint != "" {
-				t.Fatalf("reason %s: endpoint=%q err=%v, want empty and nil", reason, endpoint, err)
-			}
-		}
-	})
-
 	t.Run("not exposed maps to not found", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"port 8081 is not exposed"}`, http.StatusNotFound)

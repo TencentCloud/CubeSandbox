@@ -186,7 +186,7 @@ HTTP fallback (CubeAPI forwards to CubeMaster):
 
 ```bash
 curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
-# → {"sandboxID":"<B>","containerPort":8080,"available":true,"mode":"host_port",
+# → {"sandboxID":"<B>","containerPort":8080,"mode":"host_port",
 #    "endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006}
 ```
 
@@ -195,10 +195,9 @@ curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
 The host port is not a stable identity of the sandbox:
 
 - **A paused sandbox has no endpoint.** Pausing releases its host ports and
-  sandbox IP. The API then answers HTTP 200 with
-  `{"available": false, "reason": "paused", "endpoint": ""}`, and the SDKs
-  return `None` (Python) / `""` (Go) / `null` (Node). Resume or connect the
-  sandbox, then query again.
+  sandbox IP, so the lookup answers **404** and the SDKs raise their
+  not-found error. The same happens when the sandbox's address was handed to
+  another sandbox. Resume or connect the sandbox, then query again.
 - **The endpoint changes** on every pause/resume and after a node restart. A
   released host port can be handed to another sandbox, so query the endpoint
   right before use and do not cache it.

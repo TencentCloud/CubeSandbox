@@ -394,19 +394,6 @@ impl SandboxService {
             .into_iter()
             .next()
             .ok_or_else(|| AppError::NotFound(format!("sandbox {} not found", sandbox_id)))?;
-        if !item.exposed_port_unavailable_reason.is_empty() {
-            return Ok(crate::models::ExposedPortEndpoint {
-                sandbox_id: sandbox_id.to_string(),
-                container_port,
-                available: false,
-                reason: Some(item.exposed_port_unavailable_reason),
-                mode: String::new(),
-                endpoint: String::new(),
-                host_ip: None,
-                host_port: None,
-                sandbox_ip: None,
-            });
-        }
         if item.exposed_port_endpoint.is_empty() {
             return Err(AppError::NotFound(format!(
                 "sandbox {} has no exposed-port mapping for container port {}",
@@ -417,8 +404,6 @@ impl SandboxService {
         Ok(crate::models::ExposedPortEndpoint {
             sandbox_id: sandbox_id.to_string(),
             container_port,
-            available: true,
-            reason: None,
             mode: item.exposed_port_mode,
             endpoint: item.exposed_port_endpoint,
             host_ip: is_host_port
@@ -1311,8 +1296,10 @@ fn map_exposed_port_err(
         CubeMasterError::Api { ret_msg, .. }
             if ret_msg.contains("container port") || ret_msg.contains("proxy metadata") =>
         {
+            // The port is not exposed, or the sandbox has no address right
+            // now (paused, or its address was reassigned to another sandbox).
             AppError::NotFound(format!(
-                "sandbox {} container port {} is not exposed: {}",
+                "sandbox {} has no endpoint for container port {}: {}",
                 sandbox_id, container_port, ret_msg
             ))
         }
@@ -2233,10 +2220,11 @@ mod tests {
 
     use super::{
         build_cube_network_config, from_cubemaster_info, map_delete_cubemaster_err,
-        map_volume_mounts, parse_metadata_filter, parse_state_filter, resolve_lifecycle_flags,
-        sandbox_state_from_status, sandbox_state_from_str, template_alias_from_annotations,
-        validate_mask_request_host, SandboxService, RET_CODE_CONFLICT, RET_CODE_NOT_FOUND,
-        RET_CODE_TASK_RESUME_FAILED, RET_CODE_TASK_STATE_INVALID,
+        map_exposed_port_err, map_volume_mounts, parse_metadata_filter, parse_state_filter,
+        resolve_lifecycle_flags, sandbox_state_from_status, sandbox_state_from_str,
+        template_alias_from_annotations, validate_mask_request_host, SandboxService,
+        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_TASK_RESUME_FAILED,
+        RET_CODE_TASK_STATE_INVALID,
     };
     use crate::constants::TEMPLATE_ALIAS_ANNOTATION;
     use crate::cubemaster::{
@@ -2293,109 +2281,24 @@ mod tests {
         }))
     }
 
-    fn exposed_port_info_envelope(item: Value) -> Json<Value> {
-        let mut item = item;
-        item["sandbox_id"] = serde_json::json!("sbx-1");
-        item["status"] = serde_json::json!(1);
-        Json(serde_json::json!({
-            "RequestID": "req-1",
-            "ret": { "ret_code": 200, "ret_msg": "success" },
-            "data": [item]
-        }))
-    }
-
-    async fn exposed_port_service(item: Value) -> SandboxService {
-        let app = Router::new().route(
-            "/cube/sandbox/info",
-            get(move || {
-                let item = item.clone();
-                async move { exposed_port_info_envelope(item) }
-            }),
+    // A paused or displaced sandbox has no endpoint; CubeMaster reports it as
+    // a container-port error, which must reach the caller as 404, not 500.
+    #[test]
+    fn exposed_port_without_endpoint_is_not_found() {
+        let map = map_exposed_port_err("sbx-1", 8080);
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "container port 8080 has no endpoint: the sandbox is paused or its address was reassigned".into(),
+        });
+        assert!(
+            matches!(err, AppError::NotFound(ref m) if m.contains("has no endpoint for container port 8080")),
+            "got {err:?}"
         );
-        spawn_fake_cubemaster(app).await
-    }
-
-    #[tokio::test]
-    async fn exposed_port_endpoint_reports_available_endpoint() {
-        let service = exposed_port_service(serde_json::json!({
-            "host_ip": "10.0.0.1",
-            "sandbox_ip": "192.168.0.2",
-            "exposed_port_endpoint": "10.0.0.1:20003",
-            "exposed_port_mode": "host_port",
-            "exposed_port_host_port": 20003
-        }))
-        .await;
-
-        let got = service
-            .get_exposed_port_endpoint("sbx-1", 8080)
-            .await
-            .unwrap();
-        assert!(got.available);
-        assert_eq!(got.reason, None);
-        assert_eq!(got.endpoint, "10.0.0.1:20003");
-        assert_eq!(got.host_port, Some(20003));
-
-        let body = serde_json::to_value(&got).unwrap();
-        assert_eq!(body["available"], true);
-        assert!(body.get("reason").is_none());
-    }
-
-    #[tokio::test]
-    async fn exposed_port_endpoint_of_paused_sandbox_is_unavailable_not_error() {
-        for reason in ["paused", "unavailable"] {
-            let service = exposed_port_service(serde_json::json!({
-                "host_ip": "10.0.0.1",
-                "exposed_port_unavailable_reason": reason
-            }))
-            .await;
-
-            let got = service
-                .get_exposed_port_endpoint("sbx-1", 8080)
-                .await
-                .unwrap_or_else(|e| panic!("reason {reason} must not be an error: {e:?}"));
-            assert!(!got.available);
-            assert_eq!(got.reason.as_deref(), Some(reason));
-            assert!(got.endpoint.is_empty());
-            assert!(got.mode.is_empty());
-            assert_eq!(got.host_ip, None);
-            assert_eq!(got.host_port, None);
-
-            let body = serde_json::to_value(&got).unwrap();
-            assert_eq!(body["available"], false);
-            assert_eq!(body["reason"], reason);
-            assert_eq!(body["endpoint"], "");
-        }
-    }
-
-    #[tokio::test]
-    async fn exposed_port_endpoint_without_mapping_is_not_found() {
-        let service = exposed_port_service(serde_json::json!({ "host_ip": "10.0.0.1" })).await;
-
-        let err = service
-            .get_exposed_port_endpoint("sbx-1", 8080)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::NotFound(_)), "got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn exposed_port_endpoint_maps_unexposed_port_to_not_found() {
-        let app = Router::new().route(
-            "/cube/sandbox/info",
-            get(|| async {
-                ret_envelope(
-                    130400,
-                    "container port 9000 is not exposed by sandbox sbx-1",
-                )
-            }),
-        );
-        let service = spawn_fake_cubemaster(app).await;
-
-        let err = service
-            .get_exposed_port_endpoint("sbx-1", 9000)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::NotFound(_)), "got {err:?}");
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "redis down".into(),
+        });
+        assert!(matches!(err, AppError::Internal(_)), "got {err:?}");
     }
 
     fn params_error_reason() -> &'static str {

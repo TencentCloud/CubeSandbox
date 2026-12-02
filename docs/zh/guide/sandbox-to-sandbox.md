@@ -168,7 +168,7 @@ HTTP 兜底（CubeAPI 转发到 CubeMaster）：
 
 ```bash
 curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
-# → {"sandboxID":"<B>","containerPort":8080,"available":true,"mode":"host_port",
+# → {"sandboxID":"<B>","containerPort":8080,"mode":"host_port",
 #    "endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006}
 ```
 
@@ -176,10 +176,9 @@ curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
 
 hostPort 不是沙箱的稳定标识：
 
-- **暂停中的沙箱没有端点。** pause 会释放沙箱的 hostPort 和沙箱 IP。此时接口
-  返回 HTTP 200 和 `{"available": false, "reason": "paused", "endpoint": ""}`，
-  SDK 返回 `None`（Python）/ `""`（Go）/ `null`（Node）。请先 resume 或
-  connect 沙箱，再重新查询。
+- **暂停中的沙箱没有端点。** pause 会释放沙箱的 hostPort 和沙箱 IP，此时查询
+  返回 **404**，SDK 抛出 not found 错误。沙箱地址被分配给其他沙箱时也是如此。
+  请先 resume 或 connect 沙箱，再重新查询。
 - **端点会变化。** 每次 pause/resume、节点重启后都会重新分配。释放的 hostPort
   可能分给其他沙箱，因此请在使用前现查端点，不要缓存。
 - **直接拨号不受 CubeProxy 保护。** 发往 `<节点IP>:<hostPort>` 的流量直接进入

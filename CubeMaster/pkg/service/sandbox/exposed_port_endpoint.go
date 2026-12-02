@@ -5,7 +5,6 @@
 package sandbox
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -17,18 +16,7 @@ import (
 const (
 	ExposedPortModeTapIP    = "tap_ip"
 	ExposedPortModeHostPort = "host_port"
-
-	// ExposedPortUnavailablePaused: the sandbox is paused; Resume assigns a
-	// new endpoint.
-	ExposedPortUnavailablePaused = "paused"
-	// ExposedPortUnavailable: the sandbox route has no dial address for the
-	// caller (e.g. its addresses were reassigned after a node restart).
-	ExposedPortUnavailable = "unavailable"
 )
-
-// ErrExposedPortUnavailable reports that the route carries no address the
-// caller could dial; the port itself may well be exposed.
-var ErrExposedPortUnavailable = errors.New("exposed port endpoint is unavailable")
 
 type ExposedPortEndpoint struct {
 	Address       string
@@ -46,17 +34,20 @@ func ResolveExposedPortEndpoint(callerHostIP string, proxyMap *proxytypes.Sandbo
 	if containerPort <= 0 {
 		return nil, fmt.Errorf("container port %d is invalid", containerPort)
 	}
-	sandboxIP := strings.TrimSpace(proxyMap.SandboxIP)
-	if sandboxIP == "" && len(proxyMap.ContainerToHostPorts) == 0 {
-		// Every dial field is gone: the route was released by a pause or
-		// displaced by another sandbox that now owns its addresses.
-		return nil, ErrExposedPortUnavailable
+
+	// Pause and displacement remove every dial field (SandboxIP and every
+	// port mapping) at once: the sandbox has no address right now, and the
+	// one it had may belong to another sandbox. Errors name the container
+	// port so CubeAPI answers 404 rather than 500.
+	if strings.TrimSpace(proxyMap.SandboxIP) == "" && len(proxyMap.ContainerToHostPorts) == 0 {
+		return nil, fmt.Errorf("container port %d has no endpoint: the sandbox is paused or its address was reassigned", containerPort)
 	}
 
 	containerPortStr := strconv.Itoa(int(containerPort))
 	if callerHostIP != "" && callerHostIP == proxyMap.HostIP {
+		sandboxIP := strings.TrimSpace(proxyMap.SandboxIP)
 		if sandboxIP == "" {
-			return nil, fmt.Errorf("%w: sandbox ip is empty for local endpoint resolution", ErrExposedPortUnavailable)
+			return nil, fmt.Errorf("container port %d has no endpoint: sandbox ip is empty for local endpoint resolution", containerPort)
 		}
 		return &ExposedPortEndpoint{
 			Address:       net.JoinHostPort(sandboxIP, containerPortStr),
@@ -68,7 +59,7 @@ func ResolveExposedPortEndpoint(callerHostIP string, proxyMap *proxytypes.Sandbo
 	}
 
 	if proxyMap.HostIP == "" {
-		return nil, fmt.Errorf("%w: host ip is empty for host-port endpoint resolution", ErrExposedPortUnavailable)
+		return nil, fmt.Errorf("host ip is empty for host-port endpoint resolution")
 	}
 	hostPortStr, ok := proxyMap.ContainerToHostPorts[containerPortStr]
 	if !ok || strings.TrimSpace(hostPortStr) == "" {
