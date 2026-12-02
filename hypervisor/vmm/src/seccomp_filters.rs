@@ -1077,6 +1077,76 @@ mod tests {
     }
 
     #[test]
+    fn strict_virtio_console_filter_allows_tty_epoll_operations() {
+        let event_fd = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let parent_filter =
+            get_seccomp_filter(&SeccompAction::Trap, Thread::Vmm, HypervisorType::Kvm).unwrap();
+        let child_filter =
+            get_virtio_filter(&SeccompAction::Trap, VirtioThread::VirtioConsole).unwrap();
+        // SAFETY: Test-only fork; child executes only raw syscalls / `apply_filter`
+        // and exits immediately via `SYS_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+
+        if pid == 0 {
+            let exit_raw = |code: libc::c_long| -> ! {
+                // SAFETY: `SYS_exit` terminates only the forked child process.
+                unsafe { libc::syscall(libc::SYS_exit, code) };
+                unreachable!()
+            };
+
+            if apply_filter(&parent_filter).is_err() || apply_filter(&child_filter).is_err() {
+                exit_raw(3);
+            }
+            // SAFETY: FFI call to `epoll_create1`.
+            let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if epoll_fd < 0 {
+                exit_raw(10);
+            }
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: 1,
+            };
+            // SAFETY: `epoll_fd` and `event_fd` are valid descriptors.
+            if unsafe {
+                libc::epoll_ctl(
+                    epoll_fd,
+                    libc::EPOLL_CTL_ADD,
+                    event_fd.as_raw_fd(),
+                    &mut event,
+                )
+            } != 0
+            {
+                exit_raw(11);
+            }
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }];
+            // SAFETY: `epoll_fd` is valid and `events` has capacity 1.
+            if unsafe { libc::epoll_wait(epoll_fd, events.as_mut_ptr(), 1, 0) } != 0 {
+                exit_raw(12);
+            }
+            // SAFETY: `epoll_fd` and `event_fd` are valid descriptors.
+            if unsafe {
+                libc::epoll_ctl(
+                    epoll_fd,
+                    libc::EPOLL_CTL_DEL,
+                    event_fd.as_raw_fd(),
+                    &mut event,
+                )
+            } != 0
+            {
+                exit_raw(13);
+            }
+            exit_raw(0);
+        }
+
+        let status = wait_for_child(pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "inherited VirtioConsole filter rejected epoll operations: wait status {status:#x}"
+        );
+    }
+
+    #[test]
     fn strict_vmm_parent_filter_allows_vsock_peer_credentials() {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let parent_filter =
