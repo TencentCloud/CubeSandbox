@@ -44,7 +44,12 @@ pub struct ServerConfig {
     #[serde(default = "default_cubemaster_url")]
     pub cubemaster_url: String,
 
-    /// Default instance_type sent to CubeMaster ("cubebox")
+    /// Default instance_type for template and snapshot operations sent to
+    /// CubeMaster ("cubebox").
+    ///
+    /// Sandbox operations do not use it: an operation addressed by sandbox ID
+    /// lets CubeMaster resolve the sandbox's own pool, and sandbox list omits
+    /// the field so it covers every pool.
     #[serde(default = "default_instance_type")]
     pub instance_type: String,
 

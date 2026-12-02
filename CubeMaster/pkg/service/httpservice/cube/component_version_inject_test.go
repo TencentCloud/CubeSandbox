@@ -8,7 +8,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -27,6 +26,29 @@ func TestInjectReplicaComponentVersionAnnotationsIncludesShim(t *testing.T) {
 	require.Equal(t, "agent-1", annotations[constants.CubeAnnotationComponentCubeAgentVersion])
 	require.Equal(t, "kern-1", annotations[constants.CubeAnnotationComponentCubeKernelVersion])
 	require.Equal(t, "shim-1", annotations[constants.CubeAnnotationComponentCubeShimVersion])
+}
+
+// The template-level pins refreshed after a redo (templatecenter) and the
+// per-replica pins merged at Create (injectReplicaComponentVersionAnnotations)
+// must describe the same components. Drift makes one side silently stale: a
+// component injected here but absent from the template pin list keeps its
+// first-build value forever, and vice versa.
+func TestComponentVersionAnnotationSetMatchesTemplatePins(t *testing.T) {
+	injected := map[string]string{}
+	injectReplicaComponentVersionAnnotations(injected, templatecenter.ReplicaStatus{
+		GuestImageVersion: "img-1",
+		AgentVersion:      "agent-1",
+		KernelVersion:     "kern-1",
+		ShimVersion:       "shim-1",
+	})
+	pins := templatecenter.TemplateComponentPinAnnotations()
+	require.Len(t, injected, len(pins), "injector and template pins must cover the same annotations")
+	for _, key := range pins {
+		_, ok := injected[key]
+		require.True(t, ok, "template pin %q is not injected at Create", key)
+		delete(injected, key)
+	}
+	require.Empty(t, injected, "injected annotations without a template pin: %v", injected)
 }
 
 func TestLocalTemplateShimPinOverridesCaller(t *testing.T) {
@@ -49,20 +71,24 @@ func TestMasterShimBindingCreateFlow(t *testing.T) {
 		{"snapshot_unbound", templatecenter.TemplateKindSnapshot, "saved-shim", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			patches := gomonkey.NewPatches()
-			defer patches.Reset()
 			key := constants.CubeAnnotationComponentCubeShimVersion
-			patches.ApplyFunc(templatecenter.GetTemplateRequest, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
-				return &types.CreateCubeSandboxReq{Backend: "xfs", Annotations: map[string]string{key: tc.pin}}, nil
-			})
-			patches.ApplyFunc(templatecenter.GetTemplateKind, func(context.Context, string) (string, error) { return tc.kind, nil })
-			patches.ApplyFunc(templatecenter.EnsureTemplateLocalityReady, func(context.Context, string, string) error { return nil })
+			oldGetTemplateRequest := getTemplateRequestFn
+			oldGetTemplateKind := createSandboxGetTemplateKindFn
+			oldEnsureLocality := ensureTemplateLocalityReadyFn
 			oldSource, oldReady := getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn
 			oldSnapshot, oldTemplate := resolveSnapshotReadyReplicaFn, resolveTemplateReadyReplicaFn
 			defer func() {
+				getTemplateRequestFn = oldGetTemplateRequest
+				createSandboxGetTemplateKindFn = oldGetTemplateKind
+				ensureTemplateLocalityReadyFn = oldEnsureLocality
 				getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn = oldSource, oldReady
 				resolveSnapshotReadyReplicaFn, resolveTemplateReadyReplicaFn = oldSnapshot, oldTemplate
 			}()
+			getTemplateRequestFn = func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+				return &types.CreateCubeSandboxReq{Backend: "xfs", Annotations: map[string]string{key: tc.pin}}, nil
+			}
+			createSandboxGetTemplateKindFn = func(context.Context, string) (string, error) { return tc.kind, nil }
+			ensureTemplateLocalityReadyFn = func(context.Context, string, string) error { return nil }
 			getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 				return &templatecenter.RestoreSource{Backend: "xfs", OriginNodeID: "node-a", OriginNodeIP: "127.0.0.1"}, nil
 			}

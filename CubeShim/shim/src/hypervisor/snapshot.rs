@@ -57,6 +57,17 @@ pub struct Pmem {
     pub placeholder: bool,
 }
 
+/// Snapshot metadata version written before `nested_state` was added to the
+/// vCPU state. New VMMs can restore these snapshots (there is no nested state
+/// to lose). A VMM still running this old version keeps the exact comparison
+/// and therefore refuses newer snapshots, which prevents a silent loss of the
+/// nested KVM state during a mixed-version restore.
+const PRE_NESTED_STATE_SNAPSHOT_VERSION: &str = "1.0.3";
+
+fn snapshot_version_compatible(stored: &str, current: &str) -> bool {
+    stored == current || stored == PRE_NESTED_STATE_SNAPSHOT_VERSION
+}
+
 impl SnapshotInfo {
     pub fn load(base: &str, cpu: u32, memory: u64) -> CResult<Self> {
         let pfile = Utils::get_snapshot_metadata_file(base, cpu, memory);
@@ -160,7 +171,7 @@ impl SnapshotInfo {
     }
 
     pub fn eq(&self, o: &Self) -> CResult<()> {
-        if self.ch_version != o.ch_version {
+        if !snapshot_version_compatible(&self.ch_version, &o.ch_version) {
             return Err(format!(
                 "ch version not eq:{} {}",
                 &self.ch_version, &o.ch_version
@@ -264,6 +275,27 @@ mod tests {
         b.image_version = "img2".to_string();
         let err = a.eq(&b).unwrap_err();
         assert!(err.contains("image version not eq"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn eq_accepts_pre_nested_snapshot_version() {
+        let mut stored = base_info();
+        stored.ch_version = "1.0.3".to_string();
+        let mut current = base_info();
+        current.ch_version = "1.0.4".to_string();
+        stored
+            .eq(&current)
+            .expect("new VMM must restore snapshots written before nested_state");
+    }
+
+    #[test]
+    fn eq_rejects_newer_unknown_snapshot_version() {
+        let mut stored = base_info();
+        stored.ch_version = "1.0.5".to_string();
+        let mut current = base_info();
+        current.ch_version = "1.0.4".to_string();
+        let err = stored.eq(&current).unwrap_err();
+        assert!(err.contains("ch version not eq"), "unexpected: {err}");
     }
 }
 

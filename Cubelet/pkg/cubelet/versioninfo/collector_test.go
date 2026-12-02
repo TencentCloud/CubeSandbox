@@ -5,6 +5,8 @@
 package versioninfo
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -91,6 +93,41 @@ func mkKernelLayout(t *testing.T, base, active string) {
 	}
 	if err := os.Symlink(active, link); err != nil {
 		t.Fatalf("symlink active kernel: %v", err)
+	}
+}
+
+func TestKernelVersionReportsKVMVariant(t *testing.T) {
+	dir := t.TempDir()
+	kernelDir := filepath.Join(dir, "cube-kernel-scf")
+	if err := os.MkdirAll(kernelDir, 0o755); err != nil {
+		t.Fatalf("mkdir kernel dir: %v", err)
+	}
+	content := []byte("kvm-kernel")
+	if err := os.WriteFile(filepath.Join(kernelDir, "vmlinux-kvm"), content, 0o644); err != nil {
+		t.Fatalf("write vmlinux-kvm: %v", err)
+	}
+	if err := os.Symlink("vmlinux-kvm", filepath.Join(kernelDir, "vmlinux")); err != nil {
+		t.Fatalf("symlink active kernel: %v", err)
+	}
+
+	c := NewCollectorWithDirs(dir, filepath.Join(dir, "bootstrap"))
+	if v := c.activeKernelVariantLocked(); v != "kvm" {
+		t.Fatalf("active variant = %q, want kvm (base=%q)", v, c.baseDir)
+	}
+	if d := c.kernelFileDigestLocked(); d == "" {
+		t.Fatalf("kernel file digest is empty (base=%q, path=%q)", c.baseDir, filepath.Join(c.baseDir, kernelVmlinuxPath))
+	}
+	got := c.kernelVersionLocked(&releaseManifest{})
+	if got.Variant != "kvm" {
+		t.Fatalf("variant = %q, want kvm", got.Variant)
+	}
+	if got.Source != SourceFile {
+		t.Fatalf("source = %v, want SourceFile", got.Source)
+	}
+	sum := sha256.Sum256(content)
+	want := templatetypes.ContentAddressedKernelIdentity("sha256:" + hex.EncodeToString(sum[:]))
+	if got.Version != want {
+		t.Fatalf("version = %q, want %q (file digest, not the manifest bm digest)", got.Version, want)
 	}
 }
 

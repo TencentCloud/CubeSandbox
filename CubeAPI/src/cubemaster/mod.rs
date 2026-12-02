@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const TEMPLATE_ID_LABEL_KEY: &str = "cube.master.appsnapshot.template.id";
+/// Label CubeMaster stamps with the sandbox's scheduling pool.
+const INSTANCE_TYPE_LABEL_KEY: &str = "cube.master.instance.type";
 
 // ─── Client ────────────────────────────────────────────────────────────────
 
@@ -115,17 +117,19 @@ impl CubeMasterClient {
     // These APIs are not yet available on CubeMaster; structs are pre-defined for future integration.
 
     /// GET /cube/sandbox/info — fetch a single sandbox's real-time status.
-    /// Query: sandbox_id, instance_type. See CubeMaster pkg/service/sandbox/types.
+    ///
+    /// The sandbox is addressed by ID, and CubeMaster locates its node from
+    /// persisted state, so no instance type is sent: an unset pool must not
+    /// turn into the deployment default and misdirect the lookup.
     pub async fn get_sandbox(
         &self,
         sandbox_id: &str,
-        instance_type: &str,
     ) -> Result<GetSandboxResponse, CubeMasterError> {
         let url = format!("{}/cube/sandbox/info", self.base_url);
         let resp = self
             .inner
             .get(&url)
-            .query(&[("sandbox_id", sandbox_id), ("instance_type", instance_type)])
+            .query(&[("sandbox_id", sandbox_id)])
             .send()
             .await
             .map_err(CubeMasterError::Http)?;
@@ -772,7 +776,13 @@ pub struct CreateSandboxRequest {
     #[serde(rename = "RequestID", alias = "requestID")]
     pub request_id: String,
 
-    pub instance_type: String,
+    /// Scheduling pool for the new sandbox. Omitted from the wire when None so
+    /// CubeMaster inherits the template's instance type (see
+    /// `CubeMaster/.../cubeboxutil.inheritTemplateInstanceType`). Sending a
+    /// deployment-level default here would mark the choice explicit and make
+    /// CubeMaster reject templates that belong to a different pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
@@ -1167,7 +1177,10 @@ pub struct DeleteSandboxRequest {
     #[serde(rename = "RequestID", alias = "requestID")]
     pub request_id: String,
     pub sandbox_id: String,
-    pub instance_type: String,
+    /// Omitted when unset: CubeMaster resolves the pool from the sandbox's
+    /// persisted spec.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<DeleteFilter>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1197,7 +1210,10 @@ pub struct DeleteSandboxResponse {
 pub struct ListSandboxRequest {
     #[serde(rename = "RequestID", alias = "requestID")]
     pub request_id: String,
-    pub instance_type: String,
+    /// Omitted when unset: CubeMaster then lists every pool. Sending a
+    /// deployment default would hide sandboxes from other pools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1622,8 +1638,17 @@ pub(crate) fn extract_template_id(
 
 impl GetSandboxResponse {
     /// Take the first item from `data` and convert to SandboxDetail. Returns None if data is empty.
-    pub fn into_first_sandbox(self, instance_type: &str) -> Option<SandboxDetail> {
+    ///
+    /// The sandbox's pool is read from its instance-type label; CubeAPI no
+    /// longer echoes a deployment-wide default here.
+    pub fn into_first_sandbox(self) -> Option<SandboxDetail> {
         let item = self.data.into_iter().next()?;
+        let instance_type = item
+            .labels
+            .get(INSTANCE_TYPE_LABEL_KEY)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
         let primary_container = item
             .containers
             .iter()
@@ -1660,7 +1685,7 @@ impl GetSandboxResponse {
             sandbox_id: sid.clone(),
             host_id: item.host_id,
             error_reason: item.error_reason.filter(|reason| !reason.trim().is_empty()),
-            instance_type: instance_type.to_string(),
+            instance_type,
             status,
             template_id,
             started_at: datetime_from_unix_nanos(item.create_at)
@@ -1698,8 +1723,10 @@ pub struct SandboxUpdateRequest {
     pub request_id: String,
     #[serde(rename = "sandbox_id")]
     pub sandbox_id: String,
-    #[serde(rename = "instance_type")]
-    pub instance_type: String,
+    /// Omitted when unset: CubeMaster resolves the pool from the sandbox's
+    /// persisted spec (pause/resume already prefer it over the request value).
+    #[serde(rename = "instance_type", skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     /// "pause" | "resume"
     #[serde(rename = "action")]
     pub action: String,
@@ -1723,8 +1750,9 @@ pub struct SandboxNetworkRequest {
     pub request_id: String,
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
-    #[serde(rename = "instanceType")]
-    pub instance_type: String,
+    /// Omitted when unset; CubeMaster derives the pool from the sandbox.
+    #[serde(rename = "instanceType", skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     /// Complete desired policy. Always sent, even when empty, because an empty
     /// policy is a meaningful request: it clears every egress rule.
     pub cube_network_config: CubeNetworkConfig,
@@ -1749,8 +1777,9 @@ pub struct SandboxTimeoutRequest {
     pub request_id: String,
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
-    #[serde(rename = "instanceType")]
-    pub instance_type: String,
+    /// Omitted when unset; CubeMaster derives the pool from the sandbox.
+    #[serde(rename = "instanceType", skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     /// New TTL in seconds from now.
     pub timeout: i32,
 }
@@ -1776,8 +1805,9 @@ pub struct SandboxRefreshRequest {
     pub request_id: String,
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
-    #[serde(rename = "instanceType")]
-    pub instance_type: String,
+    /// Omitted when unset; CubeMaster derives the pool from the sandbox.
+    #[serde(rename = "instanceType", skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     /// Seconds to add onto the current endAt.
     pub duration: i32,
 }
@@ -2653,6 +2683,92 @@ mod tests {
         assert!(serde_json::from_str::<super::SandboxLogsResponse>(body).is_err());
     }
 
+    /// Operations addressed by sandbox ID must not fall back to a
+    /// deployment-wide instance type: CubeMaster resolves the pool from
+    /// persisted state, and `list` treats an unset value as every pool.
+    #[test]
+    fn non_create_requests_omit_unset_instance_type() {
+        let list = super::ListSandboxRequest {
+            request_id: "r".to_string(),
+            instance_type: None,
+            host_id: None,
+            start_idx: None,
+            size: None,
+            filter: None,
+        };
+        let delete = super::DeleteSandboxRequest {
+            request_id: "r".to_string(),
+            sandbox_id: "s".to_string(),
+            instance_type: None,
+            filter: None,
+            sync: None,
+            annotations: None,
+        };
+        let update = super::SandboxUpdateRequest {
+            request_id: "r".to_string(),
+            sandbox_id: "s".to_string(),
+            instance_type: None,
+            action: "pause".to_string(),
+            timeout: None,
+        };
+        let network = super::SandboxNetworkRequest {
+            request_id: "r".to_string(),
+            sandbox_id: "s".to_string(),
+            instance_type: None,
+            cube_network_config: Default::default(),
+        };
+        let timeout = super::SandboxTimeoutRequest {
+            request_id: "r".to_string(),
+            sandbox_id: "s".to_string(),
+            instance_type: None,
+            timeout: 60,
+        };
+        let refresh = super::SandboxRefreshRequest {
+            request_id: "r".to_string(),
+            sandbox_id: "s".to_string(),
+            instance_type: None,
+            duration: 60,
+        };
+
+        for (name, value, key) in [
+            (
+                "list",
+                serde_json::to_value(&list).unwrap(),
+                "instance_type",
+            ),
+            (
+                "delete",
+                serde_json::to_value(&delete).unwrap(),
+                "instance_type",
+            ),
+            (
+                "update",
+                serde_json::to_value(&update).unwrap(),
+                "instance_type",
+            ),
+            (
+                "network",
+                serde_json::to_value(&network).unwrap(),
+                "instanceType",
+            ),
+            (
+                "timeout",
+                serde_json::to_value(&timeout).unwrap(),
+                "instanceType",
+            ),
+            (
+                "refresh",
+                serde_json::to_value(&refresh).unwrap(),
+                "instanceType",
+            ),
+        ] {
+            assert!(
+                value.get(key).is_none(),
+                "{name} without an instance type must omit {key}, got: {value}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn exposed_port_info_uses_explicit_host_port_sentinel() {
         use axum::{extract::Request, routing::get, Router};
@@ -2940,9 +3056,7 @@ mod tests {
 
         let response: GetSandboxResponse =
             serde_json::from_value(payload).expect("response should deserialize");
-        let detail = response
-            .into_first_sandbox("cubebox")
-            .expect("detail should exist");
+        let detail = response.into_first_sandbox().expect("detail should exist");
 
         assert_eq!(detail.host_id, "host-1");
         assert_eq!(detail.error_reason.as_deref(), Some("OOMKilled"));
@@ -2992,9 +3106,7 @@ mod tests {
 
         let response: GetSandboxResponse =
             serde_json::from_value(payload).expect("response should deserialize");
-        let detail = response
-            .into_first_sandbox("cubebox")
-            .expect("detail should exist");
+        let detail = response.into_first_sandbox().expect("detail should exist");
 
         assert_eq!(detail.cpu_count, 0);
         assert_eq!(detail.error_reason, None);
@@ -3023,9 +3135,7 @@ mod tests {
 
         let response: GetSandboxResponse =
             serde_json::from_value(payload).expect("response should deserialize");
-        let detail = response
-            .into_first_sandbox("cubebox")
-            .expect("detail should exist");
+        let detail = response.into_first_sandbox().expect("detail should exist");
 
         assert_eq!(detail.cpu_milli, 500);
         assert_eq!(detail.error_reason, None);
@@ -3171,7 +3281,7 @@ mod tests {
         let update_request = SandboxUpdateRequest {
             request_id: "req-1".to_string(),
             sandbox_id: "sb-1".to_string(),
-            instance_type: "cubebox".to_string(),
+            instance_type: None,
             action: "pause".to_string(),
             timeout: None,
         };
@@ -3226,7 +3336,7 @@ mod tests {
         let update_request = SandboxUpdateRequest {
             request_id: "req-1".to_string(),
             sandbox_id: "sb-1".to_string(),
-            instance_type: "cubebox".to_string(),
+            instance_type: None,
             action: "resume".to_string(),
             timeout: None,
         };

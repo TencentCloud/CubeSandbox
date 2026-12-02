@@ -51,15 +51,18 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 	}
 	rsp.SandboxID = req.SandboxID
 
+	// Delete is addressed by sandbox ID, so the pool recorded for the sandbox
+	// wins over the caller's hint. The HTTP layer fills an unspecified value
+	// with the product default, which would otherwise route a sandbox from a
+	// dedicated pool (for example cubebox-kvm) through the wrong pool in the
+	// destroy filter and task.
+	spec := loadSandboxSpecForDestroy(ctx, req.SandboxID)
+	req.InstanceType = resolveDestroyInstanceType(req.InstanceType, spec)
+
 	destroyReq := &cubebox.DestroyCubeSandboxRequest{
 		RequestID:   req.RequestID,
 		SandboxID:   req.SandboxID,
-		Annotations: req.Annotations,
-	}
-
-	if req.Annotations == nil {
-		destroyReq.Annotations = make(map[string]string)
-		destroyReq.Annotations[constants.CubeAnnotationsInsType] = req.InstanceType
+		Annotations: destroyBaseAnnotations(req.Annotations, req.InstanceType),
 	}
 	reason := req.KillReason
 	if reason == "" {
@@ -67,7 +70,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 	}
 	destroyReq.Annotations[constants.CubeAnnotationsKillReason] = reason
 	collectMemoryOption(req, destroyReq)
-	stampDestroyStorageBackend(ctx, req.SandboxID, destroyReq)
+	stampDestroyStorageBackend(spec, destroyReq)
 	if config.GetConfig().Common.CubeDestroyCheckFilter {
 
 		if req.Filter == nil || req.Filter.LabelSelector == nil {
@@ -111,23 +114,23 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		return
 	}
 
-	switch req.InstanceType {
-	case cubebox.InstanceType_cubebox.String():
-		if !dealScfSandbox(ctx, req, t) {
-			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
-			rsp.Ret.RetMsg = "no such sandbox"
-			return
-		}
-		if req.Sync {
-			if err := callCubelet(ctx, t.CallEp, destroyReq); err != nil {
-				setSyncDestroyFailure(rsp, err)
-			} else if lifecyclePublisher.Enabled() {
-				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.SandboxID, "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
-			}
-			return
-		}
-	default:
+	// Instance type is a scheduling pool; the cubebox-kvm pool still runs the
+	// cubebox product and uses the same destroy path.
+	if !constants.IsCubeboxProductInstanceType(req.InstanceType) {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+		return
+	}
+	if !dealScfSandbox(ctx, req, t) {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
+		rsp.Ret.RetMsg = "no such sandbox"
+		return
+	}
+	if req.Sync {
+		if err := callCubelet(ctx, t.CallEp, destroyReq); err != nil {
+			setSyncDestroyFailure(rsp, err)
+		} else if lifecyclePublisher.Enabled() {
+			lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.SandboxID, "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
+		}
 		return
 	}
 	t.Ctx = log.WithLogger(ctx, log.G(ctx).WithFields(map[string]interface{}{"CalleeEndpoint": t.CallEp}))
@@ -248,20 +251,59 @@ func callCubelet(ctx context.Context, callEp string, req *cubebox.DestroyCubeSan
 	})
 }
 
+// destroyBaseAnnotations copies the caller's annotations and stamps the
+// Cubelet-facing product instance type, so a scheduling-pool name can never
+// cross the RPC boundary even when the caller supplies its own annotations.
+// The caller's map is never mutated.
+func destroyBaseAnnotations(annotations map[string]string, instanceType string) map[string]string {
+	out := make(map[string]string, len(annotations)+1)
+	for key, value := range annotations {
+		out[key] = value
+	}
+	out[constants.CubeAnnotationsInsType] = constants.CubeletProductInstanceType(instanceType)
+	return out
+}
+
+// loadSandboxSpecForDestroy reads the persisted create spec that supplies the
+// sandbox's pool and storage backend. Best effort: destroy still proceeds from
+// the caller's values when the spec store is unavailable.
+func loadSandboxSpecForDestroy(ctx context.Context, sandboxID string) *types.CreateCubeSandboxReq {
+	if strings.TrimSpace(sandboxID) == "" {
+		return nil
+	}
+	spec, err := sandboxspec.Get(ctx, sandboxID)
+	if err != nil {
+		return nil
+	}
+	return spec
+}
+
+// resolveDestroyInstanceType prefers the sandbox's persisted pool over the
+// caller's hint, then falls back to the product default. Instance type is a
+// scheduling partition, and a delete addressed by sandbox ID must use the pool
+// the sandbox actually lives in.
+func resolveDestroyInstanceType(requested string, spec *types.CreateCubeSandboxReq) string {
+	if spec != nil {
+		if v := strings.TrimSpace(spec.InstanceType); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(requested); v != "" {
+		return v
+	}
+	return constants.CubeboxInstanceType
+}
+
 // stampDestroyStorageBackend copies the sandbox's persisted CoW backend onto
 // the Cubelet Destroy request so S3 sandboxes delete on the S3 Store.
-func stampDestroyStorageBackend(ctx context.Context, sandboxID string, req *cubebox.DestroyCubeSandboxRequest) {
-	if req == nil {
+func stampDestroyStorageBackend(spec *types.CreateCubeSandboxReq, req *cubebox.DestroyCubeSandboxRequest) {
+	if req == nil || spec == nil {
 		return
 	}
 	if req.Annotations == nil {
 		req.Annotations = map[string]string{}
 	}
 	if strings.TrimSpace(req.Annotations[constants.CubeAnnotationStorageBackend]) != "" {
-		return
-	}
-	spec, err := sandboxspec.Get(ctx, sandboxID)
-	if err != nil || spec == nil {
 		return
 	}
 	if b, ok, err := constants.OptionalSnapshotBackend(spec.Backend); err == nil && ok {

@@ -33,7 +33,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
-	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 var (
@@ -43,6 +42,7 @@ var (
 	getSnapshotRestoreSourceFn      = templatecenter.GetSnapshotRestoreSource
 	decideRestorePlacementFn        = restoreplace.Decide
 	ensureSnapshotReadyForNewUseFn  = templatecenter.EnsureSnapshotReadyForNewUse
+	ensureTemplateLocalityReadyFn   = templatecenter.EnsureTemplateLocalityReady
 )
 
 func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
@@ -61,7 +61,7 @@ func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
 
 //go:noinline
 func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) error {
-	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
+	if !constants.IsCubeboxProductInstanceType(reqInOut.InstanceType) {
 		return nil
 	}
 
@@ -439,7 +439,7 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 		telemetry.End(span, err)
 	}()
 
-	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
+	if !constants.IsCubeboxProductInstanceType(reqInOut.InstanceType) {
 		return nil
 	}
 	constants.NormalizeAppSnapshotAnnotations(reqInOut.Annotations)
@@ -499,6 +499,34 @@ func handleColdStartCompatibility(reqInOut *types.CreateCubeSandboxReq) error {
 	return nil
 }
 
+// inheritTemplateInstanceType keeps a template-based create in the template's
+// pool. Instance type is a hard scheduling partition (a dedicated cubebox-kvm
+// pool uses a different guest kernel), and Master's create DTO defaults the
+// field to cubebox, so without this a caller that omits instance_type would
+// silently pull a KVM template into the standard pool.
+//
+// An explicit client choice is honoured but must match the template when the
+// template records one; otherwise placement, template locality and snapshot
+// restore would all target the wrong pool.
+func inheritTemplateInstanceType(reqInOut, templateReq *types.CreateCubeSandboxReq) error {
+	if reqInOut == nil || templateReq == nil {
+		return nil
+	}
+	want := strings.TrimSpace(templateReq.InstanceType)
+	if want == "" {
+		return nil
+	}
+	got := strings.TrimSpace(reqInOut.InstanceType)
+	if reqInOut.InstanceTypeExplicit() && got != "" && !strings.EqualFold(got, want) {
+		return fmt.Errorf("template belongs to instance type %q, not %q", want, got)
+	}
+	reqInOut.InstanceType = want
+	if reqInOut.Labels != nil {
+		reqInOut.Labels[constants.CubeAnnotationsInsType] = want
+	}
+	return nil
+}
+
 //go:noinline
 func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq) (err error) {
 	start := time.Now()
@@ -511,17 +539,20 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart := time.Now()
 	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
 		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
+	templateReq, err := getTemplateRequestFn(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
 	telemetry.End(requestSpan, err)
 	if err != nil {
 		return fmt.Errorf("failed to get template param from store: %w", err)
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
+	if err := inheritTemplateInstanceType(reqInOut, templateReq); err != nil {
+		return err
+	}
 	stageStart = time.Now()
 	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
 		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
+	templateKind, err := createSandboxGetTemplateKindFn(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
 	telemetry.End(kindSpan, err)
 	if err != nil {
@@ -536,7 +567,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	} else {
 		localityCtx, localitySpan := telemetry.Start(ctx, telemetry.SpanTemplateLocality,
 			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
+		err = ensureTemplateLocalityReadyFn(localityCtx, templateID, reqInOut.InstanceType)
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
 		telemetry.End(localitySpan, err)
 		if err != nil {

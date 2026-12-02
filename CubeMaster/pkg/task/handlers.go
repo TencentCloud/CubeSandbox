@@ -301,7 +301,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
 		}
 
-		if t.InsType() == cubebox.InstanceType_cubebox.String() {
+		if constants.IsCubeboxProductInstanceType(t.InsType()) {
 			err := localcache.DeleteSandboxProxyMap(ctx, req.GetSandboxID())
 			if err != nil {
 
@@ -318,7 +318,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 	if err != nil {
 		return err
 	}
-	if lifecyclePublisher.Enabled() && t.InsType() == cubebox.InstanceType_cubebox.String() {
+	if lifecyclePublisher.Enabled() && constants.IsCubeboxProductInstanceType(t.InsType()) {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
 	}
 	return nil

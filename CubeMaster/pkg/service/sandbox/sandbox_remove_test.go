@@ -13,7 +13,6 @@ import (
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -114,25 +113,52 @@ func TestSetSyncDestroyFailureKeepsTypedConnectionFailureInternal(t *testing.T) 
 }
 
 func TestStampDestroyStorageBackendFromSpec(t *testing.T) {
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-	patches.ApplyFunc(sandboxspec.Get, func(_ context.Context, sandboxID string) (*types.CreateCubeSandboxReq, error) {
-		assert.Equal(t, "sb-s3", sandboxID)
-		return &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}, nil
-	})
-
+	spec := &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}
 	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: "sb-s3"}
-	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
+	stampDestroyStorageBackend(spec, req)
 	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
 func TestStampDestroyStorageBackendKeepsExistingAnnotation(t *testing.T) {
+	spec := &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}
 	req := &cubebox.DestroyCubeSandboxRequest{
 		SandboxID: "sb-s3",
 		Annotations: map[string]string{
 			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
 		},
 	}
-	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
+	stampDestroyStorageBackend(spec, req)
 	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+}
+
+func TestDestroyBaseAnnotationsCollapsesPoolAndCopies(t *testing.T) {
+	src := map[string]string{
+		constants.CubeAnnotationsInsType: "cubebox-kvm",
+		"custom":                         "x",
+	}
+	got := destroyBaseAnnotations(src, "cubebox-kvm")
+	assert.Equal(t, "cubebox", got[constants.CubeAnnotationsInsType])
+	assert.Equal(t, "x", got["custom"])
+	assert.Equal(t, "cubebox-kvm", src[constants.CubeAnnotationsInsType], "source map must not be mutated")
+
+	got = destroyBaseAnnotations(nil, "cubebox-kvm")
+	assert.Equal(t, "cubebox", got[constants.CubeAnnotationsInsType])
+}
+
+func TestResolveDestroyInstanceTypePrefersPersistedPool(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested string
+		spec      *types.CreateCubeSandboxReq
+		want      string
+	}{
+		{"persisted pool wins", "cubebox", &types.CreateCubeSandboxReq{InstanceType: "cubebox-kvm"}, "cubebox-kvm"},
+		{"requested fallback without spec", "cubebox-kvm", nil, "cubebox-kvm"},
+		{"blank spec falls back to request", "cubebox-kvm", &types.CreateCubeSandboxReq{InstanceType: "  "}, "cubebox-kvm"},
+		{"product default when both empty", "  ", nil, constants.CubeboxInstanceType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, resolveDestroyInstanceType(tc.requested, tc.spec))
+		})
+	}
 }

@@ -10,9 +10,15 @@
 #   kernel_bm_amd64  → vmlinux-amd64 (+ kernel-metadata.json)
 #   kernel_bm_arm64  → vmlinux-arm64 (+ kernel-metadata.json)
 #   kernel_pvm       → vmlinux-pvm-amd64 + PVM host deb/rpm (+ kernel-metadata.json)
+#   kernel_kvm_amd64 → vmlinux-kvm-amd64 (+ kernel-metadata.json), optional
 #
 # Each pinned kernel-release-* must include kernel-metadata.json so product
 # releases can record BM/PVM source tags in release-manifest.json.
+#
+# kernel_kvm_amd64 is optional. Leave it empty until a kernel-release-* with
+# vmlinux-kvm-amd64 is published; one-click then builds without the KVM
+# variant instead of failing. Set it to the first such release to enable the
+# nested-KVM one-click bundle.
 #
 # Update these after publishing dedicated Releases, for example:
 #   git tag kernel-release-v1.0.0 && git push origin kernel-release-v1.0.0
@@ -20,4 +26,5 @@
 kernel_bm_amd64: kernel-release-261012-1
 kernel_bm_arm64: kernel-release-261012-1
 kernel_pvm: kernel-release-261012-1
+kernel_kvm_amd64: ""
 guest_image: guest-image-260820-1

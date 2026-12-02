@@ -123,7 +123,14 @@ func collectClusterNodes(n int, product string, requireSchedulable bool) node.No
 	clusterNodes, exists := l.sortedNodesByClusters[product]
 	l.lockSortedNodes.RUnlock()
 	if !exists {
-		return collectCacheNodes(n, requireSchedulable)
+		// An empty product means "all pools" for the list API. Any other
+		// unknown name is a misconfiguration and must not silently widen the
+		// scheduling/search scope to every node: instance types are a hard
+		// partition.
+		if strings.TrimSpace(product) == "" {
+			return collectCacheNodes(n, requireSchedulable)
+		}
+		return node.NodeList{}
 	}
 
 	nodes := node.NodeList{}
@@ -355,13 +362,25 @@ func DeleteTemplateImageJobPullProgress(ctx context.Context, jobID string) error
 	return l.deleteKeyFromRedis(ctx, templateImageJobPullProgressKey(jobID))
 }
 
+// RangeDBHost returns one window of healthy nodes. An empty product is the
+// "unset" value of the list API and pages every pool, matching
+// GetHealthyNodesByInstanceType(-1, ""), which already falls back to the whole
+// healthy cache. Without this branch an unset request would silently page only
+// the default cluster's nodes and never list sandboxes from other pools.
 func RangeDBHost(index, size int, product string) ([]*node.Node, int) {
+	if strings.TrimSpace(product) == "" {
+		nodes := GetHealthyNodes(-1)
+		nodes.AllSortByIndex()
+		return nodes.IndexByPage(index, size)
+	}
 	l.lockSortedNodes.RLock()
 	defer l.lockSortedNodes.RUnlock()
 	clusterNodes, exists := l.sortedNodesByClusters[product]
 	if !exists {
-
-		clusterNodes = l.sortedNodesByClusters[constants.DefaultInstanceTypeName]
+		// Only the empty product is "all pools". A typo or an unconfigured
+		// instance type must page nothing instead of falling back to the
+		// default cluster, which would hide a broken hard partition.
+		return nil, 0
 	}
 	if clusterNodes == nil {
 		return nil, 0

@@ -79,19 +79,13 @@ const FORBIDDEN_ENV_NAMES: &[&str] = &[
 #[derive(Clone)]
 pub struct SandboxService {
     cubemaster: CubeMasterClient,
-    instance_type: String,
     sandbox_domain: String,
 }
 
 impl SandboxService {
-    pub fn new(
-        cubemaster: CubeMasterClient,
-        instance_type: String,
-        sandbox_domain: String,
-    ) -> Self {
+    pub fn new(cubemaster: CubeMasterClient, sandbox_domain: String) -> Self {
         Self {
             cubemaster,
-            instance_type,
             sandbox_domain,
         }
     }
@@ -104,7 +98,7 @@ impl SandboxService {
     ) -> AppResult<Vec<crate::models::ListedSandbox>> {
         let req = ListSandboxRequest {
             request_id: new_request_id(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             start_idx: Some(0),
             size: Some(limit.max(1)),
             host_id: None,
@@ -198,7 +192,7 @@ impl SandboxService {
         loop {
             let req = ListSandboxRequest {
                 request_id: new_request_id(),
-                instance_type: self.instance_type.clone(),
+                instance_type: None,
                 // `start_idx` is 1-based over nodes; CubeMaster rewrites a 0
                 // into 1 and rejects a negative one.
                 start_idx: Some(node_window_start),
@@ -419,6 +413,7 @@ impl SandboxService {
     pub async fn create_sandbox(&self, body: NewSandbox) -> AppResult<Sandbox> {
         let NewSandbox {
             template_id,
+            instance_type: request_instance_type,
             timeout,
             lifecycle,
             auto_pause: flat_auto_pause,
@@ -436,6 +431,13 @@ impl SandboxService {
             liveness_probe,
             ..
         } = body;
+        // Normalise the optional pool override. None is meaningful: it tells
+        // CubeMaster to inherit the instance type recorded on the template, so
+        // a template from any pool keeps working without the caller having to
+        // know that pool's name.
+        let instance_type = request_instance_type
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
         }
@@ -528,7 +530,7 @@ impl SandboxService {
 
         let req = CreateSandboxRequest {
             request_id: new_request_id(),
-            instance_type: self.instance_type.clone(),
+            instance_type,
             // Pass the client's timeout through as-is: None → field omitted so
             // CubeMaster applies its server default; Some(0) → immediate
             // timeout; Some(n) → explicit TTL. No SDK/API-side default fill.
@@ -582,7 +584,7 @@ impl SandboxService {
         let req = DeleteSandboxRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             filter: None,
             sync: Some(true),
             annotations: None,
@@ -949,7 +951,7 @@ impl SandboxService {
         let req = SandboxTimeoutRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             timeout,
         };
 
@@ -985,7 +987,7 @@ impl SandboxService {
         let req = SandboxNetworkRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             cube_network_config,
         };
 
@@ -1006,7 +1008,7 @@ impl SandboxService {
         let req = SandboxRefreshRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             duration,
         };
 
@@ -1029,7 +1031,7 @@ impl SandboxService {
     ) -> AppResult<crate::cubemaster::SandboxDetail> {
         let resp = self
             .cubemaster
-            .get_sandbox(sandbox_id, &self.instance_type)
+            .get_sandbox(sandbox_id)
             .await
             .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
 
@@ -1046,7 +1048,7 @@ impl SandboxService {
             return Err(AppError::Internal(anyhow::anyhow!("{}", resp.ret.ret_msg)));
         }
 
-        resp.into_first_sandbox(&self.instance_type)
+        resp.into_first_sandbox()
             .ok_or_else(|| AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
     }
 
@@ -1082,7 +1084,7 @@ impl SandboxService {
         SandboxUpdateRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
-            instance_type: self.instance_type.clone(),
+            instance_type: None,
             action: action.to_string(),
             timeout,
         }
@@ -2250,7 +2252,6 @@ mod tests {
                 crate::services::test_support::serve(app).await,
                 reqwest::Client::new(),
             ),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         )
     }
@@ -2352,6 +2353,7 @@ mod tests {
     fn probe_sandbox() -> NewSandbox {
         NewSandbox {
             template_id: "tpl-1".to_string(),
+            instance_type: None,
             timeout: Some(30),
             lifecycle: None,
             auto_pause: None,
@@ -3596,7 +3598,6 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(format!("http://{address}"), reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
@@ -3718,7 +3719,6 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(format!("http://{address}"), reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
@@ -3788,7 +3788,6 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(format!("http://{address}"), reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
@@ -4726,7 +4725,7 @@ mod tests {
     fn create_sandbox_request_serializes_lifecycle_flags() {
         let mut req = CreateSandboxRequest {
             request_id: "req-1".to_string(),
-            instance_type: "cubebox".to_string(),
+            instance_type: Some("cubebox".to_string()),
             timeout: Some(60),
             annotations: HashMap::new(),
             labels: None,
@@ -4766,6 +4765,55 @@ mod tests {
             json.get("auto_resume"),
             Some(&serde_json::Value::Bool(true))
         );
+    }
+
+    /// A create request without an explicit instance type must omit the field:
+    /// CubeMaster only inherits the template's pool when instance_type is
+    /// absent. Sending a deployment default marks the choice explicit and makes
+    /// CubeMaster reject templates that belong to another pool.
+    #[test]
+    fn create_sandbox_request_omits_unset_instance_type() {
+        let req = empty_create_request();
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("instance_type").is_none(),
+            "unset instance_type must be omitted, got: {json}"
+        );
+
+        let req = CreateSandboxRequest {
+            instance_type: Some("cubebox-kvm".to_string()),
+            ..empty_create_request()
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            json.get("instance_type"),
+            Some(&serde_json::Value::String("cubebox-kvm".to_string()))
+        );
+    }
+
+    /// `instanceType` is the canonical request field; `instance_type` is
+    /// accepted as an alias for curl/CLI callers.
+    #[test]
+    fn new_sandbox_accepts_instance_type_aliases() {
+        for field in ["instanceType", "instance_type"] {
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "templateID".to_string(),
+                serde_json::Value::String("tpl-1".to_string()),
+            );
+            body.insert(
+                field.to_string(),
+                serde_json::Value::String("cubebox-kvm".to_string()),
+            );
+            let sandbox: NewSandbox = serde_json::from_value(serde_json::Value::Object(body))
+                .expect("create body should deserialize");
+            assert_eq!(sandbox.instance_type.as_deref(), Some("cubebox-kvm"));
+        }
+
+        let sandbox: NewSandbox =
+            serde_json::from_value(serde_json::json!({"templateID": "tpl-1"}))
+                .expect("create body should deserialize");
+        assert!(sandbox.instance_type.is_none());
     }
 
     /// The e2b Python SDK does not put `lifecycle` on the wire. It flattens
@@ -4851,7 +4899,7 @@ mod tests {
     fn empty_create_request() -> CreateSandboxRequest {
         CreateSandboxRequest {
             request_id: "req-1".to_string(),
-            instance_type: "cubebox".to_string(),
+            instance_type: None,
             timeout: None,
             annotations: HashMap::new(),
             labels: None,
@@ -4907,7 +4955,7 @@ mod tests {
         let req = SandboxUpdateRequest {
             request_id: "req-1".to_string(),
             sandbox_id: "sb-1".to_string(),
-            instance_type: "cubebox".to_string(),
+            instance_type: None,
             action: "resume".to_string(),
             timeout: None,
         };
@@ -4921,7 +4969,7 @@ mod tests {
             let req = SandboxUpdateRequest {
                 request_id: "req-1".to_string(),
                 sandbox_id: "sb-1".to_string(),
-                instance_type: "cubebox".to_string(),
+                instance_type: None,
                 action: "resume".to_string(),
                 timeout: Some(value),
             };
@@ -5058,13 +5106,13 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                instance_type: None,
                 timeout: Some(30),
                 lifecycle: None,
                 auto_pause: Some(true),
@@ -5144,7 +5192,6 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
@@ -5155,6 +5202,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                instance_type: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -5229,13 +5277,13 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                instance_type: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -5302,13 +5350,13 @@ mod tests {
 
         let service = SandboxService::new(
             CubeMasterClient::new(format!("http://{addr}"), reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 
         service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                instance_type: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -5384,7 +5432,6 @@ mod tests {
             spawn_server(Router::new().route("/cube/sandbox", delete(delete_handler))).await;
         let service = SandboxService::new(
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
-            "cubebox".to_string(),
             "cube.app".to_string(),
         );
 

@@ -19,6 +19,23 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestPreferRecordInstanceType(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested, recorded, want string
+	}{
+		{"record wins", "cubebox", "cubebox-kvm", "cubebox-kvm"},
+		{"request fallback", "cubebox-kvm", "", "cubebox-kvm"},
+		{"blank record falls back", "cubebox-kvm", "  ", "cubebox-kvm"},
+		{"both empty", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := preferRecordInstanceType(tc.requested, tc.recorded); got != tc.want {
+				t.Fatalf("preferRecordInstanceType(%q, %q) = %q, want %q", tc.requested, tc.recorded, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDeleteTemplateWithTargetsAllowsJobOnlyCleanup(t *testing.T) {
 	origReplicaCleanup := runReplicaCleanup
 	origArtifactCleanup := runArtifactCleanup

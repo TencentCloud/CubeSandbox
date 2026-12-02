@@ -909,6 +909,167 @@ func persistTemplateEnvdVersion(ctx context.Context, templateID, version string)
 	})
 }
 
+// templateComponentPins describes how a replica's captured component versions
+// map onto the template-level annotations that Create merges into each sandbox
+// request. Keep this list aligned with
+// cubeboxutil.injectReplicaComponentVersionAnnotations.
+var templateComponentPins = []struct {
+	annotation string
+	version    func(ReplicaStatus) string
+}{
+	{constants.CubeAnnotationComponentCubeImageVersion, func(r ReplicaStatus) string { return r.GuestImageVersion }},
+	{constants.CubeAnnotationComponentCubeAgentVersion, func(r ReplicaStatus) string { return r.AgentVersion }},
+	{constants.CubeAnnotationComponentCubeKernelVersion, func(r ReplicaStatus) string { return r.KernelVersion }},
+	{constants.CubeAnnotationComponentCubeShimVersion, func(r ReplicaStatus) string { return r.ShimVersion }},
+}
+
+// TemplateComponentPinAnnotations returns the annotation keys that
+// persistTemplateComponentPins refreshes. Create merges exactly the pins
+// injectReplicaComponentVersionAnnotations writes, so the two lists must stay
+// identical: a pin missing here is merged at Create but never refreshed after a
+// redo, and a pin here with no injector would be written with no source.
+// The cube package asserts the match in its component-version test.
+func TemplateComponentPinAnnotations() []string {
+	keys := make([]string, 0, len(templateComponentPins))
+	for _, pin := range templateComponentPins {
+		keys = append(keys, pin.annotation)
+	}
+	return keys
+}
+
+// convergeComponentPin returns the component version shared by every
+// schedulable replica. seen=false means no replica reported a version (the
+// caller decides whether to remove the pin); seen && !converged means the
+// replicas disagree, or at least one schedulable replica stayed silent, so
+// there is no single correct template-level pin.
+func convergeComponentPin(replicas []ReplicaStatus, version func(ReplicaStatus) string) (value string, converged, seen bool) {
+	converged = true
+	total := 0
+	for _, replica := range replicas {
+		if !isReplicaSchedulable(replica) {
+			continue
+		}
+		total++
+		v := normalizeComponentVersion(version(replica))
+		if v == "" {
+			// A silent replica cannot certify a template-wide pin: older
+			// Cubelets may omit a component. Let the per-replica pins govern
+			// instead of pinning the value some other replica happened to
+			// report.
+			converged = false
+			continue
+		}
+		if !seen {
+			value, seen = v, true
+			continue
+		}
+		if v != value {
+			converged = false
+		}
+	}
+	return value, seen && converged && total > 0, seen
+}
+
+// persistTemplateComponentPins converges the template definition's request_json
+// component-version annotations with the replicas a redo just rebuilt.
+//
+// Create merges the template request_json annotations into the sandbox request
+// first and only fills a component pin when the key is still empty
+// (cubeboxutil.injectReplicaComponentVersionAnnotations). A pin captured when
+// the template was first built therefore wins over the replica's actual version
+// forever; after a redo onto another node (for example the bm side of a KVM/bm
+// pair) it points at an artifact that node no longer has, and sandboxes created
+// from the template request the stale kernel/shim/image/agent.
+//
+// Every newly created replica records the component versions it actually
+// captured. This helper writes the converged value back, and removes the pin
+// when replicas disagree so the per-replica pins govern placement instead.
+//
+// Convergence must consider every schedulable replica, not only the subset a
+// partial redo rebuilt: a failed_only redo that rebuilt node B would otherwise
+// overwrite the template pin with B's versions and strand node A.
+func persistTemplateComponentPins(ctx context.Context, templateID string) error {
+	if templateID == "" {
+		return nil
+	}
+	return withTemplateWriteLock(templateID, func() error {
+		replicasByTemplate, err := ListReplicasForTemplates(ctx, []string{templateID})
+		if err != nil {
+			return err
+		}
+		replicas := replicasByTemplate[templateID]
+		schedulable := false
+		for _, replica := range replicas {
+			if isReplicaSchedulable(replica) {
+				schedulable = true
+				break
+			}
+		}
+		updates := make(map[string]string, len(templateComponentPins))
+		for _, pin := range templateComponentPins {
+			value, converged, seen := convergeComponentPin(replicas, pin.version)
+			switch {
+			case !seen && !schedulable:
+				// No schedulable replica to report against: leave the existing
+				// annotation untouched rather than guessing.
+			case !seen:
+				// Schedulable replicas exist but none reports this component:
+				// the pin cannot be certified, so remove it.
+				updates[pin.annotation] = ""
+			case converged:
+				updates[pin.annotation] = value
+			default:
+				// Diverged or partially silent replicas: an empty value means
+				// "remove the pin", letting per-replica pins govern placement.
+				updates[pin.annotation] = ""
+			}
+		}
+		if len(updates) == 0 {
+			return nil
+		}
+		def, err := GetDefinition(ctx, templateID)
+		if err != nil {
+			if errors.Is(err, ErrTemplateNotFound) {
+				return nil
+			}
+			return err
+		}
+		req := &sandboxtypes.CreateCubeSandboxReq{}
+		if err := json.Unmarshal([]byte(def.RequestJSON), req); err != nil {
+			return err
+		}
+		changed := false
+		for annotation, value := range updates {
+			if value == "" {
+				if _, ok := req.Annotations[annotation]; ok {
+					delete(req.Annotations, annotation)
+					changed = true
+				}
+				continue
+			}
+			if req.Annotations == nil {
+				req.Annotations = make(map[string]string)
+			}
+			if req.Annotations[annotation] != value {
+				req.Annotations[annotation] = value
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		payload, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		if err := updateDefinitionFields(ctx, templateID, map[string]any{"request_json": string(payload)}); err != nil {
+			return err
+		}
+		templateDefinitionCache.Delete(templateID)
+		return nil
+	})
+}
+
 func createReplicaOnNode(ctx context.Context, target *node.Node, templateID string, req *sandboxtypes.CreateCubeSandboxReq, opts replicaRunOptions) (ReplicaStatus, string) {
 	replica := ReplicaStatus{
 		NodeID:          target.ID(),

@@ -394,6 +394,41 @@ func TestConstructCubeletReqStripsForgedPauseLabels(t *testing.T) {
 	}
 }
 
+func TestConstructCubeletReqUsesCubeboxProductInstanceType(t *testing.T) {
+	ensureSandboxTestConfig(t)
+	newReq := func(instanceType string) *types.CreateCubeSandboxReq {
+		return &types.CreateCubeSandboxReq{
+			Request:      &types.Request{RequestID: "req-instance-type"},
+			InstanceType: instanceType,
+			Annotations:  map[string]string{},
+			Containers: []*types.Container{{
+				Name: "ctr-1",
+				Resources: &types.Resource{
+					Cpu: "1",
+					Mem: "1Gi",
+				},
+				Image: &types.ImageSpec{Image: "busybox:latest"},
+			}},
+		}
+	}
+
+	out, err := ConstructCubeletReq(context.Background(), newReq("cubebox-kvm"))
+	if err != nil {
+		t.Fatalf("ConstructCubeletReq: %v", err)
+	}
+	if out.GetInstanceType() != "cubebox" {
+		t.Fatalf("pool type must collapse to the product type, got %q", out.GetInstanceType())
+	}
+
+	out, err = ConstructCubeletReq(context.Background(), newReq("other-product"))
+	if err != nil {
+		t.Fatalf("ConstructCubeletReq: %v", err)
+	}
+	if out.GetInstanceType() != "other-product" {
+		t.Fatalf("non-cubebox products must pass through, got %q", out.GetInstanceType())
+	}
+}
+
 func TestCheckAndGetAnnotationPreservesTemplateBlockQos(t *testing.T) {
 	cfg := ensureSandboxTestConfig(t)
 	origExtraConf := cfg.ExtraConf

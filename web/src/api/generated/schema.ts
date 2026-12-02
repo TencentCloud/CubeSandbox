@@ -619,6 +619,11 @@ export interface components {
             /** @description Snapshot artifact mode: full | fs-only | filesystem (E2B alias). */
             mode?: string | null;
             name?: string | null;
+            /**
+             * Format: int64
+             * @description Lifetime from READY in seconds; omitted or zero means no expiration.
+             */
+            ttlSeconds?: number | null;
         };
         /** @description Body for POST /templates (create from image). */
         CreateTemplateRequest: {
@@ -945,6 +950,16 @@ export interface components {
             backend?: string | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
+            /**
+             * @description Optional instance type (scheduling pool) for the new sandbox.
+             *
+             *     When omitted — the normal case, including all E2B SDK callers — CubeAPI
+             *     does not send the field to CubeMaster, so the sandbox inherits the
+             *     template's instance type and stays in the template's pool. Supplying it
+             *     is an explicit choice and must match the template's pool; CubeMaster
+             *     rejects a mismatch rather than silently moving the sandbox.
+             */
+            instanceType?: string | null;
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             livenessProbe?: null | components["schemas"]["LivenessProbe"];
             /**
@@ -1370,6 +1385,8 @@ export interface components {
             expiresAt?: string | null;
             /** @description CoW backend that produced this snapshot (xfs | s3). */
             backend?: string | null;
+            /** Format: date-time */
+            expiresAt?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
@@ -1385,6 +1402,8 @@ export interface components {
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
+            /** Format: date-time */
+            expiresAt?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];

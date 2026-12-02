@@ -110,10 +110,13 @@ struct Cli {
     #[arg(long, value_name = "N")]
     rate_limit_per_sec: Option<u32>,
 
-    /// Default sandbox instance type sent to CubeMaster (default: "cubebox").
+    /// Default instance type for template and snapshot operations sent to
+    /// CubeMaster (default: "cubebox").
     ///
     /// Valid values: "cubebox"
-    /// Overrides the INSTANCE_TYPE environment variable.
+    /// Overrides the INSTANCE_TYPE environment variable. Sandbox operations
+    /// ignore it: by-ID operations resolve the pool from the sandbox, and list
+    /// covers every pool.
     #[arg(long, value_name = "TYPE")]
     instance_type: Option<String>,
 

@@ -126,7 +126,6 @@ impl AppServices {
         Self {
             sandboxes: sandboxes::SandboxService::new(
                 cubemaster.clone(),
-                config.instance_type.clone(),
                 config.sandbox_domain.clone(),
             ),
             snapshots: snapshots::SnapshotService::new(

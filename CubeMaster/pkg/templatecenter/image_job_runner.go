@@ -195,7 +195,17 @@ func finishTemplateImageJobAfterArtifact(
 	finalizeCtx := ctx
 	if persistErr != nil {
 		err = persistErr
-	} else {
+	} else if jobRecord.Operation == JobOperationRedo {
+		// A redo rebuilt the replicas, so the component pins captured when the
+		// template was first created may no longer describe them. Refresh the
+		// template-level annotations before publishing READY; otherwise Create
+		// keeps merging the stale kernel/shim/image/agent pins into new
+		// sandboxes. Create jobs already define a fresh template with no pins.
+		if pinErr := persistTemplateComponentPins(ctx, req.TemplateID); pinErr != nil {
+			err = fmt.Errorf("refresh template component pins: %w", pinErr)
+		}
+	}
+	if err == nil {
 		finalizeCtx, finalizeSpan = telemetry.StartIfTraced(ctx, telemetry.SpanTemplateFinalize,
 			trace.WithAttributes(
 				attribute.String(telemetry.AttrJobID, jobID),
