@@ -158,7 +158,7 @@ For production deployments, or to adjust related configuration, see [8.2 Compute
 **Compute node networking**
 
 ::: warning Fixed Pod IPs require CNI support
-The operator deploys one `cube-node` StatefulSet per compute node on the Pod network. Established L4 connections survive a rollout only when the CNI keeps fixed Pod IPs — see [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
+The operator deploys one `cube-node` StatefulSet per compute node. The default is Pod networking; host networking is available with `pause-resume`. See [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
 
 :::
 
@@ -305,9 +305,9 @@ bootstrap:
 
 ### 8.3 cube-node networking and Pod recreation
 
-The `cube-node` operator creates one StatefulSet per selected compute node. Big Pods use the Pod network, not the host network. On the same healthy node, `cube-net-init` and Cubelet move sandbox TAP devices into the new Pod network namespace and restore forwarding policy during recreation.
+Set `cubeNode.hostNetwork: true` to use the node IP. Host networking requires `pause-resume` and does not use the Pod-network TAP migration or startup gate. Verify node ports and CIDRs before enabling it. See [Upgrade](./upgrade.md#switching-the-big-pod-network-mode) for switching an existing release.
 
-Use a CNI that retains StatefulSet Pod IPs if established L4 connections must survive a rollout. `values-tke.yaml` requests fixed Pod IPs for `cube-node` by default and requires a TKE cluster with shared-ENI VPC-CNI and fixed Pod IP support enabled. Without stable Pod IPs, TAP recovery alone cannot preserve established connections. See [Upgrade](./upgrade.md) for legacy DaemonSet migration and when to drain.
+In Pod network mode, `migrate-tap` moves sandbox TAP devices into the new Pod's network namespace and restores forwarding on the same healthy node. A fixed Pod IP is necessary but does not guarantee that established L4 connections survive. The TKE profile requests fixed IPs only in Pod network mode and requires shared-ENI VPC-CNI with fixed Pod IP support.
 
 ### 8.4 Tracing configuration
 

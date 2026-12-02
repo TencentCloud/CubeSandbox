@@ -12,7 +12,7 @@
 {{- $template := include "cube.nodeTemplateName" . }}
 {{- $headless := include "cube.nodeHeadlessName" . }}
 {{- $sts := .Values.cubeNode.statefulSet }}
-{{- $tke := eq .Values.global.platform "tke" }}
+{{- $tkePodNetwork := and (eq .Values.global.platform "tke") (not .Values.cubeNode.hostNetwork) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -40,7 +40,7 @@ data:
     {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
     {{- $master = printf "http://%s" $master }}
     {{- end }}
-    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tke) "upgradeStrategy" $sts.upgradeStrategy "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
+    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
   pod-template.yaml: |
 {{ include "cube.nodePodTemplate" . }}
 ---
@@ -96,7 +96,7 @@ rules:
     resources: ["leases"]
     resourceNames: [{{ $template | quote }}]
     verbs: ["get", "update"]
-  {{- if $tke }}
+  {{- if $tkePodNetwork }}
   - apiGroups: ["networking.tke.cloud.tencent.com"]
     resources: ["vpcipclaims"]
     verbs: ["get", "delete"]

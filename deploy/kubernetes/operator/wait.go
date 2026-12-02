@@ -43,8 +43,16 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 		return false, err
 	}
 	if len(nodes.Items) == 0 {
-		return false, fmt.Errorf("no compute nodes match placement.compute.nodeSelector")
+		if once {
+			return false, fmt.Errorf("no compute nodes match placement.compute.nodeSelector")
+		}
+		if progress[""] == "" {
+			log.Print("waiting for compute nodes to match placement.compute.nodeSelector")
+			progress[""] = "waiting"
+		}
+		return false, nil
 	}
+	delete(progress, "")
 	sets, err := c.client.AppsV1().StatefulSets(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: managedLabel + "=" + managedValue})
 	if err != nil {
 		return false, err

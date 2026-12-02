@@ -156,7 +156,7 @@ Cube 会在宿主机 `/data/cubelet`下写入数据，且该路径必须是 **XF
 **计算节点网络**
 
 ::: warning 固定 Pod IP 依赖 CNI 支持
-Operator 为每个计算节点创建一个 StatefulSet，`cube-node` 仅使用 Pod 网络。存量 L4 连接能跨滚动存活的前提是 CNI 保留固定 Pod IP——见[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
+Operator 为每个计算节点创建一个 `cube-node` StatefulSet，默认使用 Pod 网络；`pause-resume` 也支持宿主网络。见[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
 
 :::
 
@@ -304,9 +304,9 @@ bootstrap:
 
 ### 8.3 cube-node 网络与 Pod 重建
 
-`cube-node` Operator 为每个符合条件的计算节点创建一个 StatefulSet。Big Pod 只使用 Pod 网络。在同一个健康节点上，`cube-net-init` 和 Cubelet 在 Pod 重建时将沙箱 TAP 迁到新的 Pod 网络命名空间，并恢复转发策略。
+设置 `cubeNode.hostNetwork: true` 可使用节点 IP。宿主网络仅支持 `pause-resume`，不执行 TAP 迁移，也不安装 Pod 网络启动门闩。启用前请确认宿主机端口和 CIDR 无冲突。已有 release 切换模式见[升级](./upgrade.md#切换-big-pod-网络模式)。
 
-如果要求 L4 存量连接跨滚动存活，需要 CNI 为 StatefulSet 保留 Pod IP。`values-tke.yaml` 默认给 `cube-node` 配置固定 Pod IP，要求 TKE 集群已开启共享网卡 VPC-CNI 和固定 Pod IP 支持。没有固定 Pod IP 时，恢复 TAP 不等于保住存量连接。旧 DaemonSet 的迁移与排空步骤见[升级](./upgrade.md)。
+在 Pod 网络下，`migrate-tap` 会在同一健康节点上把沙箱 TAP 迁入新 Pod 的网络命名空间，并恢复转发。固定 Pod IP 是保留 L4 存量连接的必要条件，但不保证连接存活。TKE 配置仅在 Pod 网络模式下请求固定 Pod IP，要求启用共享网卡 VPC-CNI 和固定 Pod IP 支持。
 
 ### 8.4 链路追踪配置
 

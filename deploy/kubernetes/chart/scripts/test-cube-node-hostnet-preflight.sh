@@ -27,6 +27,7 @@ assert_migration() (
         if [[ "$legacy" == pod ]]; then echo 'pod/old-cube-node'; fi ;;
       *'get configmap cube-node-template '*)
         if [[ "$template" == true ]]; then echo 'configmap/cube-node-template'; fi ;;
+      *'get statefulsets -l '*|*'get pods -l '*',cube.tencent.com/node-key '*) ;;
       *) return 1 ;;
     esac
   }
@@ -45,6 +46,34 @@ assert_migration false true agent false 'legacy DaemonSets or Pods still exist'
 assert_migration false true pod false 'legacy DaemonSets or Pods still exist'
 assert_migration false true forbidden true 'cannot check the legacy DaemonSets'
 assert_migration false true none false pass
+
+assert_network_mode() (
+  local desired="$1" fixture_sets="$2" fixture_pods="$3" expected="$4" output
+  CUBE_RELEASE_INSTANCE=cube
+  kubectl() {
+    case "$*" in
+      *'get statefulsets -l app.kubernetes.io/instance=cube,cube.tencent.com/managed-by=cube-node-operator '*)
+        printf '%s\n' "$fixture_sets" ;;
+      *'get pods -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=cube-node,cube.tencent.com/node-key '*)
+        [[ "$fixture_pods" != forbidden ]] || return 1
+        printf '%s\n' "$fixture_pods" ;;
+      *) return 1 ;;
+    esac
+  }
+  if output="$(check_network_mode cube-system "$desired" 2>&1)"; then
+    [[ "$expected" == pass ]] || { echo "unexpected network mode success: $desired/$fixture_sets/$fixture_pods" >&2; exit 1; }
+  else
+    [[ "$expected" != pass && "$output" == *"$expected"* ]] || { echo "$output" >&2; exit 1; }
+  fi
+)
+
+assert_network_mode true '' '' pass
+assert_network_mode true 'node=true' 'node-0=true' pass
+assert_network_mode false 'node=' 'node-0=false' pass
+assert_network_mode true 'node=' '' 'cube-system/node still uses hostNetwork=false'
+assert_network_mode false '' 'node-0=true' 'cube-system/node-0 still uses hostNetwork=true'
+assert_network_mode false 'node=false' 'node-0=true' 'cube-system/node-0 still uses hostNetwork=true'
+assert_network_mode true '' forbidden 'cannot check cube-node Pods'
 
 assert_juicefs() {
   local expected="$1"
@@ -79,4 +108,4 @@ if grep -q 'app.kubernetes.io/component: cube-node-hostnet-preflight' "$TEMP_DIR
   echo 'migration hook must not render with cube-node disabled' >&2
   exit 1
 fi
-echo 'cube-node legacy migration and JuiceFS preflight passed'
+echo 'cube-node network mode, legacy migration and JuiceFS preflight passed'

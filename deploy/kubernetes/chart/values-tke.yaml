@@ -26,7 +26,7 @@
 #      blackholing node registration and in-cluster DNS. See the
 #      cubeNode.network / cubeEgress.network sections below. Override in your
 #      runtime values if your VPC/LAN uses 192.168.x.
-#   6. Retains cube-node Pod IPs across recreation using shared-ENI VPC-CNI.
+#   6. Keeps cube-node Pod IPs stable in Pod network mode.
 #
 # Nothing else about the release is TKE-specific — Cube-owned images default
 # to TCR int (cube-sandbox-int.tencentcloudcr.com/cube-sandbox/...). Users in

@@ -197,7 +197,7 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 
 #### Big Pod: `cube-node`
 
-- `hostNetwork: false`: the operator-managed Big Pod uses the Pod network.
+- `hostNetwork: false` by default: the operator-managed Big Pod uses the Pod network. Host networking is available with `pause-resume`.
 - **initContainer**: `wait-node-prep` (**exits 0** when the fingerprint matches; not a long-running sidecar).
 - Pod template changes recreate the Big Pod. Stable Pod IPs and TAP migration allow established L4 TCP flows to survive a brief pause; see [Upgrade](./upgrade.md).
 - **NodeID** = `spec.nodeName` (`CUBE_SANDBOX_NODE_ID`); **Endpoint** = `status.podIP` (`CUBE_SANDBOX_ENDPOINT_IP`). Control-plane and proxy traffic resolve the current endpoint by NodeID, which stays stable on the same node.
@@ -314,7 +314,7 @@ Main validations:
 - `configureClusterDNS=true` requires `cubeProxy.domain`.
 - compute-only requires `externalControlPlane.masterEndpoint`.
 - When `pvmHostKernel.enabled=true`, `placement.pvm` must include `allow-pvm-bootstrap`, and it **must not** be written under `placement.compute`.
-- `security.hostNetwork` has been removed; Big Pods only support Pod networking.
+- Use `cubeNode.hostNetwork` to configure Big Pod networking; `security.hostNetwork` has been removed.
 
 Scheduling: control plane uses `placement.controlPlane`; `cube-node` / installer / bootstrap use `placement.compute`; `cube-node-pvm` uses `placement.pvm`. Chart-managed containers get `TZ` injected via `global.timezone` (default `Asia/Shanghai`).
 
@@ -481,7 +481,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `cubeProxy.configureClusterDNS` | `true` | Whether to write cluster CoreDNS |
 | `cubeNode.dns.sandbox.followNodeDns` | `true` | guest follows node DNS |
 | `cubeNode.pvmGuestKernel.enabled` | `true` | Whether first-install default prefers PVM guest |
-| `cubeNode.hostNetwork` | `false` | Only Pod networking is supported |
+| `cubeNode.hostNetwork` | `false` | Host networking is supported with `pause-resume`; drain before switching modes |
 | `cubeNode.hostNetworkChangeAck` | `false` | One-time acknowledgement for legacy DaemonSet migration |
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap (may reboot nodes) |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | Hard NoSchedule node taint gate when PVM is not ready |

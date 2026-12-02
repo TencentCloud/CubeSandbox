@@ -4,7 +4,7 @@ This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources.
 
 Current compute-plane shape (per compute node):
 
-- **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node, on the Pod network. `wait-node-prep` and `cube-net-init` run before Cubelet and its sidecars. Existing DaemonSet releases must drain before migrating.
+- **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node. Pod networking is the default; `pause-resume` also supports host networking. Existing DaemonSet releases must drain before migrating.
 - **`cube-node-installer`**: native DaemonSet that stages shim / kernel / guest into the host toolbox tree.
 - **`cube-node-bootstrap`**: native DaemonSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
 - **`cube-node-pvm`**: native `apps/v1` DaemonSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
@@ -174,7 +174,7 @@ can set it to `false`.
 
 - runtime tools are available through `/usr/local/bin/containerd-shim-cube-rs`, `/usr/local/bin/cube-runtime`, `/usr/local/bin/cubecli`, and `/usr/local/bin/cubevsmapdump`;
 - `cubeNode.network.autoDetectEthName=true` detects the primary NIC of the Big Pod and sets Cubelet `eth_name`.
-- Big Pods use Pod networking. Configure fixed Pod IPs if established L4 connections must survive recreation.
+- To use the node IP, set `cubeNode.hostNetwork: true` with `pause-resume`. Switching an existing release requires [draining and retiring the old workloads](../../../docs/guide/kubernetes/upgrade.md#switching-the-big-pod-network-mode).
 - `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. Do not point it at `/dev/shm/cube-s3lvol`. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
 - `cubeNode.network.cidr` patches Cubelet cubevs/sandbox CIDR (default `172.16.0.0/18`, chosen to avoid common cluster Service CIDR `192.168.0.0/16` while keeping a /18 pool). A Helm `pre-install`/`pre-upgrade` Hook fails fast when this range overlaps the cluster Service CIDR or existing ClusterIPs; set `cubeNode.network.cidrSkipConflictCheck=true` only if you accept that risk. On a cluster whose Service CIDR is `172.16.0.0/16` (e.g. TKE) layer the provider preset, such as `values-tke.yaml`.
 - `cubeNode.network.mtu` patches Cubelet `mvm_mtu`, the MTU the sandbox tap is created with and, via `VIRTIO_NET_F_MTU`, the MTU the guest configures. It must not exceed the MTU of the interface the traffic leaves through — the CNI interface, which encapsulates below 1500 (Flannel VXLAN is 1450; Calico's documented IPIP default is 1480). A guest on a 1500 tap emits frames the CNI drops, and it cannot recover on its own, because inbound ICMP fragmentation-needed is not forwarded into it, so connections stall rather than fail. The default `auto` lowers `mvm_mtu` to the detected NIC's MTU and never raises it, so it is a no-op wherever the CNI interface is already >= the packaged value; set an integer in `1280`..`65535` to pin it, or `0` to keep the packaged Cubelet `config.toml` value.
@@ -667,7 +667,7 @@ kubectl -n <namespace> get secret <fullname>-proxy-certs \
 
 `cube-proxy` uses `placement.controlPlane`. The chart does not create node labels.
 
-CubeProxy and the Big Pod run on the **Pod network**. Traffic path:
+CubeProxy runs on the **Pod network**, regardless of the Big Pod's network mode. Traffic path:
 
 1. External clients → Ingress Controller → ClusterIP Service → CubeProxy Pod
 2. In-cluster clients / sandbox guests → CoreDNS rewrite → same ClusterIP Service
@@ -900,7 +900,7 @@ sandboxes before Pod replacement and restores them afterward. It requires
 CubeOps and CubeMaster, does not migrate TAPs, and leaves already-paused
 sandboxes alone. It does not preserve active connections. Its drain timeout
 and pause/resume concurrency settings live under `cubeNode.statefulSet.upgradeStrategy.pauseResume`.
-Set the strategy to `migrate-tap` to keep guests running and migrate their TAPs instead.
+On the Pod network, set the strategy to `migrate-tap` to keep guests running and migrate their TAPs instead.
 
 Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
@@ -910,7 +910,7 @@ replacement reuses the cached image without querying the registry.
 
 For `migrate-tap`, fixed Pod IPs are required but do not guarantee that established L4 connections
 survive a rollout. On TKE, enable shared-ENI VPC-CNI static IPs —
-`values-tke.yaml` requests fixed Pod IPs for cube-node by default.
+`values-tke.yaml` requests fixed Pod IPs for cube-node only in Pod network mode.
 The first init container installs a temporary IPv4 firewall gate on the Pod's
 primary interface before waiting for node preparation. Cubelet removes it after
 CubeVS and active TAP recovery succeed. The gate does not cover the interval

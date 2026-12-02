@@ -123,6 +123,22 @@ check_legacy_workloads() {
   fi
 }
 
+check_network_mode() {
+  local ns="$1" desired="$2" sets pods name mode
+  local instance="app.kubernetes.io/instance=${CUBE_RELEASE_INSTANCE}"
+  local -a get=(kubectl "${kubectl_opts[@]}" -n "${ns}" get)
+  sets="$("${get[@]}" statefulsets -l "${instance},cube.tencent.com/managed-by=cube-node-operator" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.spec.template.spec.hostNetwork}{"\n"}{end}')" || fail 'cannot check cube-node StatefulSets'
+  pods="$("${get[@]}" pods -l "${instance},app.kubernetes.io/component=cube-node,cube.tencent.com/node-key" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.spec.hostNetwork}{"\n"}{end}')" || fail 'cannot check cube-node Pods'
+  while IFS='=' read -r name mode; do
+    [[ -n "$name" ]] || continue
+    if [[ "$(normalize_bool "$mode")" != "$desired" ]]; then
+      fail "${ns}/${name} still uses hostNetwork=$(normalize_bool "$mode"); drain and retire the old cube-node StatefulSets and Pods before changing cubeNode.hostNetwork"
+    fi
+  done <<< "$sets"$'\n'"$pods"
+}
+
 main() {
   local ns ds ack
 
@@ -134,6 +150,7 @@ main() {
   [[ -n "${ds}" ]] || fail "CUBE_NODE_DS_NAME is required"
 
   check_legacy_workloads "${ns}" "${ds}" "${ack}"
+  check_network_mode "${ns}" "$(normalize_bool "${CUBE_NODE_HOST_NETWORK:-false}")"
   if [[ -n "${CUBE_JUICEFS_DS_NAME:-}" ]]; then
     check_juicefs_existing_release "${ns}" "${CUBE_RELEASE_IS_INSTALL:-false}"
   fi

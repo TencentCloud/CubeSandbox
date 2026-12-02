@@ -125,8 +125,11 @@ func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings,
 	if err := yaml.UnmarshalStrict([]byte(config.Data["pod-template.yaml"]), &template); err != nil {
 		return nil, options, nil, err
 	}
-	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || options.PrepullTimeoutSeconds < 1 || template.Spec.HostNetwork || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
+	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || options.PrepullTimeoutSeconds < 1 || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
 		return nil, options, nil, fmt.Errorf("invalid StatefulSet settings or Pod template")
+	}
+	if template.Spec.HostNetwork && options.strategy.Name() != pauseResume {
+		return nil, options, nil, fmt.Errorf("cube-node host networking requires pause-resume")
 	}
 	return config, options, &template, nil
 }

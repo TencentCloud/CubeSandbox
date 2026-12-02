@@ -3,8 +3,8 @@
 {{- fail (printf "cubeNode.workloadMode=%v is no longer supported; remove this setting (drain and remove any legacy DaemonSets before upgrading)" .Values.cubeNode.workloadMode) }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
-{{- if or .Values.cubeNode.hostNetwork (not .Values.security.hostPID) (not .Values.security.privileged) }}
-{{- fail "cube-node requires Pod networking (cubeNode.hostNetwork=false), security.hostPID=true and security.privileged=true" }}
+{{- if or (not .Values.security.hostPID) (not .Values.security.privileged) }}
+{{- fail "cube-node requires security.hostPID=true and security.privileged=true" }}
 {{- end }}
 {{- $settings := .Values.cubeNode.statefulSet }}
 {{- if or (not $computeSelector) (lt (int $settings.maxUnavailable) 1) (lt (int $settings.operator.replicas) 1) }}
@@ -13,6 +13,9 @@
 {{- $strategy := $settings.upgradeStrategy }}
 {{- if not (has $strategy.type (list "migrate-tap" "pause-resume")) }}
 {{- fail "unsupported cubeNode.statefulSet.upgradeStrategy.type (supported: migrate-tap, pause-resume)" }}
+{{- end }}
+{{- if and .Values.cubeNode.hostNetwork (ne $strategy.type "pause-resume") }}
+{{- fail "cubeNode.hostNetwork=true requires cubeNode.statefulSet.upgradeStrategy.type=pause-resume" }}
 {{- end }}
 {{- if or (hasKey $strategy "drainTimeoutSeconds") (hasKey $strategy "pauseConcurrency") (hasKey $strategy "resumeConcurrency") }}
 {{- fail "pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume" }}
@@ -256,7 +259,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "cubeNode.placeholderSlots was removed; Big Pod no longer reserves cube-slot-1..6. Remove cubeNode.placeholderSlots from your values." }}
 {{- end }}
 {{- if hasKey .Values.security "hostNetwork" }}
-{{- fail "security.hostNetwork was removed; cube-node uses Pod networking. Remove security.hostNetwork from your values." }}
+{{- fail "security.hostNetwork was removed; use cubeNode.hostNetwork instead." }}
 {{- end }}
 {{- if hasKey .Values.cubeNode "useAdvancedDaemonSet" }}
 {{- fail "cubeNode.useAdvancedDaemonSet was removed; cube-node uses StatefulSets. Remove cubeNode.useAdvancedDaemonSet from your values." }}

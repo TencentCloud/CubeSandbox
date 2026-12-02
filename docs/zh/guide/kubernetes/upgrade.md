@@ -1,11 +1,11 @@
 # 升级
 
-Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。在同一个健康节点上，`cube-net-init` 和 Cubelet 将存量沙箱的 TAP 迁入新 Pod 的网络命名空间。固定 Pod IP（TKE 见 `values-tke.yaml`）让存量 L4 TCP 连接有机会靠重传恢复，但新 Pod 的数据面就绪前仍可能收到报文并返回 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
+Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。保持网络模式不变时，可使用标准 `helm upgrade` 滚动升级。
 
 通过 `cubeNode.statefulSet.upgradeStrategy.type` 选择策略：
 
 - `pause-resume`（默认）：依赖 CubeOps 和 CubeMaster。排空期间阻止新沙箱落入节点，新 Pod 健康后只恢复本次升级暂停的沙箱，不保留既有连接。如果有可用的远端快照而原节点不可调度，沙箱可能恢复到其他兼容节点。
-- `migrate-tap`：沙箱继续运行，仅迁移 TAP。
+- `migrate-tap`（仅 Pod 网络）：沙箱继续运行，TAP 在同一健康节点上迁入新 Pod。固定 Pod IP 让存量 L4 TCP 有机会靠重传恢复，但数据面就绪前仍可能收到 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
 
 高密度节点可在 `cubeNode.statefulSet.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，同时调整 Helm 滚动超时。排空超时不会重建 Pod。取消进行中的暂停恢复升级时，请使用支持 `pause-resume` 的 Chart 和 Operator 恢复旧配置，让 Operator 恢复沙箱并撤销本次隔离。
 
@@ -13,10 +13,20 @@ Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板
 
 1. 隔离计算节点，等待在途调度结束并排空沙箱，见[节点运维](../node-operations.md)。
 2. 删除旧 `cube-node` 和独立 `ops-agent` DaemonSet，等待旧 Pod 退出。在已排空节点上以旧沙箱网段作为 `CUBE_NETWORK_CIDR` 执行 `cleanup-node-host.sh`。
-3. 删除 values 中的 `cubeNode.workloadMode: daemonset` 和 `cubeNode.hostNetwork: true`，如设置了 `cubeNode.updateStrategy`，改用 `cubeNode.statefulSet.maxUnavailable`。本次升级设置 `cubeNode.hostNetworkChangeAck: true`，完成后移除；确认项本身不会改变 Pod 模板。
+3. 删除 values 中的 `cubeNode.workloadMode: daemonset`，通过 `cubeNode.hostNetwork` 选择网络模式；如设置了 `cubeNode.updateStrategy`，改用 `cubeNode.statefulSet.maxUnavailable`。本次升级设置 `cubeNode.hostNetworkChangeAck: true`，完成后移除；确认项本身不会改变 Pod 模板。
 4. 用 `helm test` 核验 Operator 和受管 StatefulSet，再恢复调度。
 
 首次迁移不是热迁移。不要用 `helm rollback` 或 `--atomic` 回到 DaemonSet revision：回滚会重放旧 Chart，可能绕过迁移检查。已完成迁移的集群正常滚动不需要确认项。去掉计算标签前仍须排空沙箱；只 `cordon` 不会下线 StatefulSet。
+
+## 切换 Big Pod 网络模式
+
+`cubeNode.hostNetwork` 默认为 `false`。设为 `true` 时使用节点 IP，仅支持 `pause-resume`。启用前确认宿主机的运行时端口没有冲突，沙箱 CIDR 与宿主路由不重叠。
+
+1. 保持原网络配置，停止新沙箱调度并排空计算节点。移除计算标签，让 Operator 下线 `cube-node` StatefulSet。如果 `cubeNode.statefulSet.deleteOnUnlabel=false`，先在**原网络模式**下将其启用。
+2. 确认旧 StatefulSet 和 Pod 已删除。TKE 上切出 Pod 网络时，还要确认旧 `VpcIPClaim` 已清理。复用节点前检查 Cube 网络残留，如有残留只清理网络状态，不删除运行时数据。
+3. 用新的 `cubeNode.hostNetwork` 值执行 `helm upgrade`。在 Helm 等待期间，确认 release 的 `cube-node-template` ConfigMap 已显示新模式，再恢复计算标签。等待升级完成且节点已注册，再执行 `helm test` 并恢复沙箱调度。
+
+切换网络模式不是滚动升级。不要用旧 DaemonSet 的宿主清理脚本切换 StatefulSet 的网络模式：它会删除运行时数据。要切回原模式，重复排空和下线步骤，不要跨模式使用 `helm rollback` 或 `--atomic`，尤其是回滚到没有此检查的旧版本。
 
 ## 恢复卡住的 Big Pod 滚动
 

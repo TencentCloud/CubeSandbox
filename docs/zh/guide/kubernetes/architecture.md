@@ -185,7 +185,7 @@ Big Pod 由 Operator 通过 StatefulSet 管理；installer、bootstrap 和 PVM �
 
 #### Big Pod：`cube-node`
 
-- `hostNetwork: false`：Big Pod 只使用 Pod 网络，由 Operator 管理。
+- `hostNetwork: false`（默认）：Operator 管理的 Big Pod 使用 Pod 网络。`pause-resume` 也支持宿主网络。
 - **initContainer**：`wait-node-prep`（指纹匹配后 **exit 0**，不作为常驻 sidecar）。
 - Pod 模板变更会重建 Big Pod。固定 Pod IP 和 TAP 迁移可使 L4 TCP 连接跨过短暂停顿，见[升级](./upgrade.md)。
 - **NodeID** = `spec.nodeName`（`CUBE_SANDBOX_NODE_ID`）；**Endpoint** = `status.podIP`（`CUBE_SANDBOX_ENDPOINT_IP`）。同一节点的 NodeID 不变，控制面和代理用它解析当前 Endpoint。
@@ -302,7 +302,7 @@ flowchart TD
 - `configureClusterDNS=true` 须配置 `cubeProxy.domain`。
 - compute-only 须配置 `externalControlPlane.masterEndpoint`。
 - `pvmHostKernel.enabled=true` 时 `placement.pvm` 须含 `allow-pvm-bootstrap`，且 **不得** 写在 `placement.compute`。
-- 已移除 `security.hostNetwork`；Big Pod 仅支持 Pod 网络。
+- 通过 `cubeNode.hostNetwork` 配置 Big Pod 网络；已移除 `security.hostNetwork`。
 
 调度：控制面用 `placement.controlPlane`；`cube-node` / installer / bootstrap 用 `placement.compute`；`cube-node-pvm` 用 `placement.pvm`。Chart 管理的容器经 `global.timezone` 注入 `TZ`（默认 `Asia/Shanghai`）。
 
@@ -468,7 +468,7 @@ externalControlPlane:
 | `cubeProxy.configureClusterDNS` | `true` | 是否写入集群 CoreDNS |
 | `cubeNode.dns.sandbox.followNodeDns` | `true` | guest 跟随节点 DNS |
 | `cubeNode.pvmGuestKernel.enabled` | `true` | 首次安装默认是否倾向 PVM guest |
-| `cubeNode.hostNetwork` | `false` | 只支持 Pod 网络 |
+| `cubeNode.hostNetwork` | `false` | `pause-resume` 支持宿主网络；切换模式前需排空 |
 | `cubeNode.hostNetworkChangeAck` | `false` | 旧 DaemonSet 迁移的一次性确认 |
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap（可能重启节点） |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | PVM 未就绪时使用 Node NoSchedule 污点硬门闩 |

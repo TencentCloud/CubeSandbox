@@ -1,11 +1,11 @@
 # Upgrade
 
-The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. On the same healthy node, `cube-net-init` and Cubelet move the existing sandbox TAPs into the replacement Pod's network namespace. A fixed Pod IP (see `values-tke.yaml` for TKE) lets an established L4 TCP connection recover by retransmitting, but the replacement Pod can receive and reset packets before the datapath is ready. Do not rely on connection preservation; drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
+The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. Use standard `helm upgrade` for rollouts that keep the same network mode.
 
 Choose `cubeNode.statefulSet.upgradeStrategy.type`:
 
 - `pause-resume` (default) requires CubeOps and CubeMaster. It blocks new placement during drain, pauses running sandboxes, and resumes only those paused by the upgrade after the replacement Pod is healthy. Existing connections are not preserved. Snapshots with a ready remote copy can restore to another compatible node if the original is unavailable to the scheduler.
-- `migrate-tap` keeps sandboxes running and migrates their TAPs.
+- `migrate-tap` (Pod networking only) keeps sandboxes running and moves their TAPs into the replacement Pod on the same healthy node. A fixed Pod IP lets L4 TCP recover by retransmitting, but packets can still be reset before the datapath is ready. Drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
 
 For `pause-resume`, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `cubeNode.statefulSet.upgradeStrategy.pauseResume`, along with the Helm rollout timeout, for high-density nodes. A drain timeout blocks Pod replacement. To cancel an active rollout, reapply the previous settings with a chart and operator that support `pause-resume` so the operator can restore the paused sandboxes and remove its isolation.
 
@@ -13,10 +13,20 @@ For `pause-resume`, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeC
 
 1. Isolate the compute nodes, wait for in-flight scheduling to stop, and drain all sandboxes. See [Node Operations](../node-operations.md).
 2. Remove the legacy `cube-node` and standalone `ops-agent` DaemonSets and wait for their Pods to exit. Run `cleanup-node-host.sh` on the drained nodes with `CUBE_NETWORK_CIDR` set to the old sandbox CIDR.
-3. Remove `cubeNode.workloadMode: daemonset` and `cubeNode.hostNetwork: true` from your values, and replace any `cubeNode.updateStrategy` setting with `cubeNode.statefulSet.maxUnavailable`. Upgrade once with `cubeNode.hostNetworkChangeAck: true`, then remove the acknowledgement. It does not change the Pod template.
+3. Remove `cubeNode.workloadMode: daemonset` from your values, choose the network mode with `cubeNode.hostNetwork`, and replace any `cubeNode.updateStrategy` setting with `cubeNode.statefulSet.maxUnavailable`. Upgrade once with `cubeNode.hostNetworkChangeAck: true`, then remove the acknowledgement. It does not change the Pod template.
 4. Run `helm test` and verify the operator-managed StatefulSets before restoring scheduling.
 
 The migration is not a live network migration. Do not use `helm rollback` or `--atomic` to return to a DaemonSet revision: a rollback replays the old chart and may bypass the migration check. Already-migrated releases do not need the acknowledgement for normal upgrades. Drain before removing a compute label; cordoning alone does not retire a StatefulSet.
+
+## Switching the Big Pod network mode
+
+`cubeNode.hostNetwork` defaults to `false`. `true` uses the node IP and requires `pause-resume`. Make sure the host's runtime ports are free and the sandbox CIDR does not overlap host routes.
+
+1. Keep the old network settings active. Stop new sandbox placement and drain the compute nodes. Remove their compute labels so the Operator retires their `cube-node` StatefulSets. If `cubeNode.statefulSet.deleteOnUnlabel=false`, first enable it with the **old** network settings.
+2. Wait for the old StatefulSets and their Pods to disappear. On TKE, also verify retained `VpcIPClaim`s from Pod network mode are gone. Before reusing the nodes, check for stale Cube networking state and remove any leftovers without deleting runtime data.
+3. Run `helm upgrade` with the new `cubeNode.hostNetwork` value. While Helm waits, confirm the release's `cube-node-template` ConfigMap shows the new mode, then restore the compute labels. Wait for the upgrade to finish and nodes to register, then run `helm test` and restore sandbox placement.
+
+Changing modes is not a rolling upgrade. Do not use the legacy host cleanup script for a StatefulSet mode switch: it removes runtime data. To switch back, repeat the drain and retirement; do not use a cross-mode `helm rollback` or `--atomic`, particularly with older revisions that do not have the guard.
 
 ## Recovering a stalled Big Pod rollout
 

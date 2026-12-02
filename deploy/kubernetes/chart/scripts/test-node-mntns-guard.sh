@@ -106,6 +106,9 @@ render "$TMP_DIR/podnet.yaml" \
   --set bootstrap.nodeInit.checkHostPorts=false
 assert_big_pod_mntns "$TMP_DIR/podnet.yaml" pod-network "$DEFAULT_PATHS"
 
+render "$TMP_DIR/hostnet.yaml" --set cubeNode.hostNetwork=true
+assert_big_pod_mntns "$TMP_DIR/hostnet.yaml" host-network "$DEFAULT_PATHS"
+
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
 assert_big_pod_mntns "$TMP_DIR/s3lvol.yaml" s3lvol "$DEFAULT_PATHS"
 
@@ -166,11 +169,6 @@ assert '"ipClaimCleanup":"none"' in default
 assert any('name: cube-node-statefulsets' in doc for doc in docs)
 assert any(re.search(r'image: "[^"\n]*/cube-node-operator:[^"\n]+"', doc) for doc in docs), 'operator image requires a tag'
 PY
-if render "$TMP_DIR/invalid.yaml" --set cubeNode.hostNetwork=true 2>"$TMP_DIR/invalid.err"; then
-  echo 'FAIL: statefulset with hostNetwork=true must be rejected' >&2
-  exit 1
-fi
-grep -Fq 'hostNetwork=false' "$TMP_DIR/invalid.err"
 for mode in daemonset statefulset; do
   if render "$TMP_DIR/invalid.yaml" --set "cubeNode.workloadMode=$mode" 2>"$TMP_DIR/invalid.err"; then
     echo 'FAIL: workloadMode must be rejected' >&2

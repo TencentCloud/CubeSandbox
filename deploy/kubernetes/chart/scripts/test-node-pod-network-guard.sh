@@ -48,6 +48,8 @@ PY
 render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=12
 render "$TMP_DIR/migrate.yaml" --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap
+render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
+render "$TMP_DIR/tke.yaml" --set global.platform=tke
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
@@ -55,6 +57,8 @@ render "$TMP_DIR/podnet.yaml" \
 extract_big_pod "$TMP_DIR/base.yaml" "$TMP_DIR/base-node.yaml"
 extract_big_pod "$TMP_DIR/pause.yaml" "$TMP_DIR/pause-node.yaml"
 extract_big_pod "$TMP_DIR/migrate.yaml" "$TMP_DIR/migrate-node.yaml"
+extract_big_pod "$TMP_DIR/host.yaml" "$TMP_DIR/host-node.yaml"
+extract_big_pod "$TMP_DIR/tke.yaml" "$TMP_DIR/tke-node.yaml"
 extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
 extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
 
@@ -66,6 +70,34 @@ grep -qx '      hostNetwork: false' "$TMP_DIR/podnet-node.yaml" \
   || fail "cubeNode.hostNetwork=false must render the Pod network"
 grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/podnet-node.yaml" \
   || fail "the Pod network must render ClusterFirst"
+grep -qx '      hostNetwork: true' "$TMP_DIR/host-node.yaml" \
+  || fail "host networking must be applied to the Big Pod"
+grep -qx '      dnsPolicy: ClusterFirstWithHostNet' "$TMP_DIR/host-node.yaml" \
+  || fail "host networking must preserve cluster DNS"
+host_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/host-node.yaml" | sed -n 's/^        - name: //p')"
+[[ "$host_init_order" == wait-node-prep ]] || fail "unexpected host networking init containers: $host_init_order"
+grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/host-node.yaml" | grep -q 'value: "false"$' \
+  || fail "CubeEgress must tear down its rules on the host network"
+[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 5 ]] \
+  || fail "host mode must reach preflight and node preparation"
+grep -q 'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never' "$TMP_DIR/tke-node.yaml" \
+  || fail "TKE Pod mode must retain the fixed-IP annotation"
+[[ "$(grep -c 'tke.cloud.tencent.com/eni-ip:' "$TMP_DIR/tke-node.yaml")" == 2 ]] \
+  || fail "TKE Pod mode must request an ENI IP"
+grep -q '"ipClaimCleanup":"tke-vpcipclaim"' "$TMP_DIR/tke-node.yaml" \
+  || fail "TKE Pod mode must clean up the installed claim"
+grep -q 'resources: \["vpcipclaims"\]' "$TMP_DIR/tke.yaml" \
+  || fail "TKE Pod mode must grant claim cleanup permissions"
+if grep -Eq 'tke.cloud.tencent.com/(vpc-ip-claim-delete-policy|eni-ip)|resources: \["vpcipclaims"\]' "$TMP_DIR/host.yaml"; then
+  fail "host mode must not request or manage TKE fixed Pod IPs"
+fi
+grep -q '"ipClaimCleanup":"none"' "$TMP_DIR/host-node.yaml" || fail "host mode must disable claim cleanup"
+if render "$TMP_DIR/host-migrate.yaml" --set cubeNode.hostNetwork=true \
+    --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap 2> "$TMP_DIR/host-migrate.log"; then
+  fail "the chart accepted migrate-tap on the host network"
+fi
+grep -Fq 'cubeNode.hostNetwork=true requires cubeNode.statefulSet.upgradeStrategy.type=pause-resume' "$TMP_DIR/host-migrate.log" \
+  || fail "the chart must explain why migrate-tap is not supported in host mode"
 init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/migrate-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
 [[ "$init_order" == 'cube-net-gate wait-node-prep cube-net-init' ]] \
   || fail "startup gate must precede node preparation and TAP migration, got: $init_order"
@@ -363,4 +395,26 @@ sed -n '/^check_cidr_conflict()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scr
   | grep -q 'cidr_ip -o -4' \
   || fail "check_cidr_conflict must list addrs/routes via cidr_ip"
 
-echo "cube-node Pod network guard passed"
+(
+  STATE_DIR="$TMP_DIR/sentinel"
+  PREP_GENERATION=test
+  PREP_MODE=noop
+  PVM_ENABLED=0
+  NODE_INIT_ENABLED=0
+  . "$NODE_PREP_LIB"
+  mkdir -p "$STATE_DIR"
+  ready_file="$(node_prep_ready_path)"
+  CUBE_NODE_HOST_NETWORK=false
+  node_prep_compute_fingerprint > "$ready_file"
+  if grep -q '^host_network=' "$ready_file"; then fail "Pod mode must retain the existing sentinel format"; fi
+  node_prep_host_sentinel_is_ready || fail "the existing Pod mode sentinel must be accepted"
+  CUBE_NODE_HOST_NETWORK=true
+  if node_prep_host_sentinel_is_ready; then fail "a Pod mode sentinel must not admit a host mode Pod"; fi
+  node_prep_compute_fingerprint > "$ready_file"
+  grep -qx 'host_network=true' "$ready_file" || fail "host mode must be recorded in the sentinel"
+  node_prep_host_sentinel_is_ready || fail "host mode must accept the matching sentinel"
+  CUBE_NODE_HOST_NETWORK=false
+  if node_prep_host_sentinel_is_ready; then fail "a host mode sentinel must not admit a Pod mode Pod"; fi
+)
+
+echo "cube-node network guard passed"

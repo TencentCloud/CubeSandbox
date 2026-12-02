@@ -2,7 +2,8 @@
 {{- $annotations := .Values.cubeNode.podAnnotations | default dict | deepCopy -}}
 {{- $resources := .Values.cubeNode.resources | deepCopy -}}
 {{- $strategy := .Values.cubeNode.statefulSet.upgradeStrategy.type -}}
-{{- if eq .Values.global.platform "tke" -}}
+{{- $hostNetwork := .Values.cubeNode.hostNetwork -}}
+{{- if and (eq .Values.global.platform "tke") (not $hostNetwork) -}}
 {{- $_ := set $annotations "tke.cloud.tencent.com/vpc-ip-claim-delete-policy" "Never" -}}
 {{- $eniIP := dict "tke.cloud.tencent.com/eni-ip" "1" -}}
 {{- $resources = mergeOverwrite $resources (dict "requests" $eniIP "limits" $eniIP) -}}
@@ -19,9 +20,9 @@
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: true
       hostPID: {{ .Values.security.hostPID }}
-      hostNetwork: false
+      hostNetwork: {{ $hostNetwork }}
       terminationGracePeriodSeconds: {{ include "cube.nodeTerminationGracePeriodSeconds" . }}
-      dnsPolicy: ClusterFirst
+      dnsPolicy: {{ ternary "ClusterFirstWithHostNet" "ClusterFirst" $hostNetwork }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -51,6 +52,10 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            {{- if $hostNetwork }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: "true"
+            {{- end }}
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}
@@ -58,6 +63,7 @@
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if not $hostNetwork }}
         - name: cube-net-init
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
@@ -69,6 +75,7 @@
             - --upgrade-strategy={{ $strategy }}
           securityContext:
             privileged: true
+        {{- end }}
       containers:
         # cube-node-installer installs runtime artifacts.
         - name: cubelet
@@ -257,7 +264,7 @@
             - name: CUBE_EGRESS_NET_INITIAL_WAIT_SECONDS
               value: {{ .Values.cubeEgress.network.initialWaitSeconds | quote }}
             - name: CUBE_EGRESS_NET_SKIP_TEARDOWN
-              value: "true"
+              value: {{ not $hostNetwork | quote }}
             - name: CUBE_EGRESS_NET_REAPPLY_INTERVAL_SECONDS
               value: {{ .Values.cubeEgress.network.reapplyIntervalSeconds | quote }}
           {{- if .Values.cubeEgress.network.probes.readiness.enabled }}

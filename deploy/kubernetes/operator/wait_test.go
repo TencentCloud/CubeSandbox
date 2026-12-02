@@ -22,6 +22,44 @@ func rolloutFixture() (*core.ConfigMap, *core.Node) {
 	}}, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 }
 
+func TestLoadConfigNetworkMode(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		strategy    string
+		hostNetwork bool
+		wantError   bool
+	}{
+		{name: "pod network with migrate-tap", strategy: migrateTap},
+		{name: "pod network with pause-resume", strategy: pauseResume},
+		{name: "host network with pause-resume", strategy: pauseResume, hostNetwork: true},
+		{name: "host network rejects migrate-tap", strategy: migrateTap, hostNetwork: true, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config, _ := rolloutFixture()
+			if test.strategy == pauseResume {
+				config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"upgradeStrategy":{"type":"migrate-tap"}`, `"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}`, 1)
+			}
+			if test.hostNetwork {
+				config.Data["pod-template.yaml"] = strings.Replace(config.Data["pod-template.yaml"], `"hostPID":true`, `"hostPID":true,"hostNetwork":true`, 1)
+			}
+			ctrl := &controller{client: fake.NewSimpleClientset(config), namespace: config.Namespace, templateName: config.Name}
+			_, options, template, err := ctrl.loadConfig(context.Background())
+			if test.wantError {
+				if err == nil || !strings.Contains(err.Error(), "host networking requires pause-resume") {
+					t.Fatalf("expected a host networking strategy error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if template.Spec.HostNetwork != test.hostNetwork || options.strategy.Name() != test.strategy {
+				t.Fatalf("unexpected hostNetwork=%t strategy=%s", template.Spec.HostNetwork, options.strategy.Name())
+			}
+		})
+	}
+}
+
 func TestRolloutStatus(t *testing.T) {
 	ctx := context.Background()
 	config, node := rolloutFixture()
@@ -75,7 +113,10 @@ func TestRolloutStatus(t *testing.T) {
 	if err := client.CoreV1().Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	assert(false, "no compute nodes", "")
+	assert(false, "", "")
+	if _, err := ctrl.rolloutStatus(ctx, progress, failures, now, true); err == nil || !strings.Contains(err.Error(), "no compute nodes") {
+		t.Fatalf("expected one-shot check to fail without compute nodes, got %v", err)
+	}
 }
 
 func TestRepairFirstBootAndReplaceOnlyStuckRevision(t *testing.T) {

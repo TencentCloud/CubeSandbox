@@ -858,7 +858,7 @@ cubeNode:
   # cubelet pidfile; containerd-shim-cube-rs / microVMs are left alone.
   terminationGracePeriodSeconds: 30
 
-  # cube-node requires Pod networking.
+  # Host networking requires pause-resume. Mode changes require a cold switch.
   hostNetwork: false
   # Acknowledge migration only after draining and removing the legacy DaemonSets.
   hostNetworkChangeAck: false

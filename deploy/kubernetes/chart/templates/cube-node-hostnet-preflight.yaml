@@ -1,6 +1,6 @@
 {{- if .Values.cubeNode.enabled }}
 {{/*
-Pre-install/pre-upgrade/pre-rollback gate on legacy cube-node migration; rules in
+Pre-install/pre-upgrade/pre-rollback gate on cube-node network changes; rules in
 files/cube-node-hostnet-preflight.sh. Like the cubevs CIDR preflight it is a Job
 on a control-plane node — it only needs the API, and Helm surfaces its failure
 message in the Hook logs. pre-rollback covers helm rollback / --atomic when the
@@ -36,6 +36,9 @@ rules:
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["list"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get"]
@@ -131,6 +134,8 @@ spec:
               value: {{ .Release.IsInstall | quote }}
             - name: CUBE_NODE_HOSTNETWORK_CHANGE_ACK
               value: {{ ternary "true" "false" .Values.cubeNode.hostNetworkChangeAck | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
             - name: CUBE_JUICEFS_DS_NAME
               value: {{ include "cube.juicefsName" . | quote }}
             - name: CUBE_JUICEFS_DESIRED_ENABLED
