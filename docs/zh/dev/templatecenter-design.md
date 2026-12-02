@@ -135,6 +135,13 @@ CubeMaster 上对外暴露的 `/cube/template*` 路由：
 | GET / HEAD `/cube/template/artifact/download` | 反代到 TC | 文件服务 / S3 重定向 |
 | GET `/cube/rootfs-artifact?...` 等元数据接口 | CubeMaster（本地） | 返回的是 master 维护的 artifact 行与模板元数据 |
 
+当 artifact 存储后端为 `s3` 且 artifact 位于其中时，分发还会在
+`cube.master.rootfs.artifact.direct_url` 中给 Cubelet 一个对象存储预签名 URL，
+原有的 CubeMaster URL 与 token 保持不变。Cubelet 先用直连 URL 下载，不携带 Cube
+token；任何失败都会回退一次到 CubeMaster URL，并在那里续传已下载的部分；两条路径都由
+sha256 校验把关。在 CubeMaster 上设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`
+可让所有下载都走 CubeMaster。
+
 `RegisterTemplateRoutes`（TC 进程）只注册**无缓存纯 DB 路由**与**artifact 下载 / 内部 API**子集。两份清单由合同测试钉住，保证“模板写路由不漂移到 TC”。
 
 ## 5. 配置
@@ -279,85 +286,11 @@ TC 写 ext4，CubeMaster 通过 `/cube/template/artifact/download` 把它提供�
 目录，文件本身就是持久副本；以及上传成功但没能记录下载 URL 时，Master 对这类记录
 返回 502（并不会回退读 TC 的磁盘），保留字节是此时唯一的可恢复副本。
 
-### 9.8 直连下载的灰度开关与存储身份
-
-artifact 行上记录 `storage_backend` / `bucket` / `object_key` 三元组，作为 artifact
-字节的稳定身份；`bucket` 列由迁移
-`20261119140000_rootfs_artifact_store_identity.sql` 添加。历史行**故意**不回填
-`bucket`：它们的真实 bucket 只能由当初上传的那套部署决定，用当前默认值回填会把
-"身份未知"伪造成"身份已确认"。因此复用与删除逻辑把空字段当作"未知"处理，既不会
-因为比不上而强制重建，也不会因为比不上而永远删不掉。
-
-**直连注解是追加的，不是替换的**。每次 per-node `CreateImage` 只会选出一个*直连*源，
-但它是和稳定的 CubeMaster URL **一起**下发，而不是取而代之：旧的那对注解始终存在，选出
-直连源时再附加直连的那对。新版 Cubelet 优先用直连、失败回退旧的；老版 Cubelet 只看得见
-旧的那对。正是这份冗余让下面的回退和混版本灰度成为可能。
-
-因此 capability **不是** per-node 凭据：HMAC 消息只覆盖 artifact id 和过期时间，同一秒内
-下发的所有节点拿到的 token 是完全相同的。签发动作仍放在 per-node 循环内，因为分发并发度
-受 `common.distribution_workers` 限制——排在队尾的节点若用分发开始时签的那一个 token，拿到
-手时可能已经接近或超过 TTL。签名是纯 CPU（约 1.4us、不走网络），按节点签不产生可测量开销。
-
-**直连失败回退**：直连端点是优化，永远不是拿到字节的唯一途径。当直连失败的原因可归因于端点
-本身时，Cubelet 会用同一份 spec 里的 legacy CubeMaster URL 重试一次：
-
-- 连接/DNS 失败，或 HTTP 401、403、404、408、429 以及任意 5xx；
-- `expires_at` 已过期的 capability——在发请求**之前**就识别出来，免得过期凭据表现为一个
-  难以归因的 403，或者错误页被当成 artifact 字节后报成大小不符。
-
-完整性失败（sha256 或大小不符）**故意不回退**：端点已经应答了，换地方重试只会掩盖一个损坏
-的 artifact。凭据跟随所选源，所以 Cube capability 绝不会被发给 S3。
-
-没有这套回退，节点到 S3/TC 的出口被封、混版本下的 404、或者 TTL 过期，任何一个都会把一套
-原本可用的部署变成"模板创建失败"，且只能靠回滚解决。
-
-**运维前置条件**：有三个环境事实决定直连路径是否*可用*。它们都不是正确性的前提——每一条
-缺失只是让优化失效，因为代理路径始终有效、上面的回退会兜住失败。把它们当作"下载还在走
-CubeMaster 时该查什么"，而不是安装阻塞项：
-
-| 事实 | 缺失时的后果 |
-| --- | --- |
-| CubeMaster 持有 artifact bucket 的 `CUBE_S3_*` 凭据 | Master 签不出 presign，S3 直连永不被选中。TC 上报的归一化降级为告警而不是让 job 失败，构建仍然成功（这也是旧的"Master 必须持有 S3 凭据"要求不再成立的原因）。 |
-| 每个 Cubelet 都能访问 TC 的 node-facing 地址（`common.template_center_node_addr` / `CUBE_TEMPLATE_CENTER_NODE_ADDR`） | TC 端点被下发但不可达；每个节点失败一次后回退到 CubeMaster。loopback/通配地址会被提前识别，根本不会下发 TC 直连。 |
-| Master 与 TC 在**两边都配了 S3** 时 `CUBE_S3_*` 必须一致 | 上报的 bucket 与 Master 配置的 bucket 不同属于确定性冲突，仍然拒绝该回调。只有这一种情况是致命的；**无法验证**的 bucket（Master 没配 S3）按上报值记录。 |
-
-**两条下载路由接受的凭据不同**，因为它们位于用户 API-key 中间件的两侧：
-
-| 路由 | 挂载位置 | 接受的凭据 |
-| --- | --- | --- |
-| `/cube/template/artifact/download` | API-key 鉴权之内 | 长期 `DownloadToken` 或 capability |
-| `/cube/template/artifact/direct-download` | API-key 鉴权之外 | 仅 capability |
-
-长期 `DownloadToken` 是一个没有有效期的 bearer 凭据：明文存在 artifact 行上、发给过
-每一个拉取过该 artifact 的 Cubelet、只有重新 finalize 才会轮换。在 API-key 中间件后
-面这是可以接受的，因为调用方已经通过鉴权。但在 `direct-download` 上没有第二因子，接受
-它意味着一次泄漏就等于永久拿到 artifact 字节，因此该路由拒绝它——
-`CubeMaster/pkg/service/httpservice/cube/routes.go` 把请求标记为 capability-only，
-`validRootfsArtifactDownloadToken` 据此判定。CubeTemplateCenter 复用同一个注册函数，
-所以直连路径的两端都生效。这不会造成回退：capability 签不出来时 CubeMaster 会返回
-`ArtifactSourceLegacy` 并清掉全部直连注解，Cubelet 根本不会拿长期 token 去打
-`direct-download`。
-
-**构建竞争败者的对象回收**：输掉 fingerprint 竞争的那次构建已经用自己的 artifact id
-上传了对象，而 adopt 胜者意味着这个 id 永远不会有行。artifact GC 是按行扫描的，没有
-行的对象永远不会成为 GC 候选——每输一次竞争就泄漏一整个 rootfs。因此 Master 只在
-adopt 之后请求 TC 删除上报的那个对象。几道判断故意是不对称的，因为误删会毁掉一个在用
-的模板，而漏删只是浪费存储：胜者自己的字节绝不碰（同一 artifact id 或同一 object
-key）、上报里存储身份不完整就当作"没上传过"、artifact id 仍存在任何状态的行就交给
-拥有它的 GC。回收失败只记录 object key 供人工清理，绝不让 job 失败。
-
-`common.artifact_download_direct_enabled`（默认 true，可由
-`CUBEMASTER_ARTIFACT_DOWNLOAD_DIRECT_ENABLED` 覆盖）是直连下载的灰度总开关。置为
-false 时 CubeMaster 既不签发 presigned URL 也不下发 TC/Master 直连端点，只写旧的
-代理注解，等价于本特性之前的行为，cubelet 侧无需感知。由于代理路径始终可用，关掉
-它只是用 Master 的带宽换安全性，不会导致模板创建失败。开关对重启后新分发的
-artifact 生效，已经下发出去的 URL 不受影响。
-
 ## 10. 已知限制与后续项
 
 以下问题在当前版本里仍然存在：
 
-- ~~**37 天预签名 URL 不刷新。**~~ 已解决：cubelet 下载的不再是构建时记录的那个 URL。每次 `CreateImage` 都会按 `common.artifact_download_capability_ttl` 重新签发短时效 presigned URL，模板再老也不需要 redo 换 URL。artifact 行上保存的是 `storage_backend` / `bucket` / `object_key` 这组稳定身份，而不是凭据。
+- **37 天预签名 URL 不刷新。** 上传到 S3 的 artifact 在构建时记录长时效 presigned URL；没有单独的刷新任务，超过时效后需要 redo 或重新 merge / rebuild 才会得到新 URL。
 - **`hasActiveJob` 不含 `BUILT`。** 幂等窗口覆盖 `PENDING` / `RUNNING`；已 `BUILT` 但 resume 流水线还在分发时，重复创建可能发起第二次分发，而不是挂到第一次上。
 - **envd 时代的 redo 直接 `FAILED`。** 对旧版进程内构建器产出的模板，若缺少可复用 artifact 记录，redo 会快速失败而不是自动重建；这类模板请从源镜像重新创建。
 - **TC 仍依赖 CubeMaster 包。** TC 复用 CubeMaster 的 config loader、log、recovery、nodemeta 与 templatecenter store 包，所以当前 `go.mod` 里仍需要 `replace`。把共享部分抽到 `pkgs/` 仍是后续工作。

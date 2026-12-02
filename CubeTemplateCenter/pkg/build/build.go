@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -285,7 +284,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		if existing, ok := reuseExistingArtifact(ctx, db, fingerprint, s3CfgEnabled, s3Client); ok {
 			waitSpan.SetAttributes(attribute.Bool(telemetry.AttrReused, true))
 			telemetry.End(waitSpan, nil)
-			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, artifactStoreOrNil(s3Client), logger)
+			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 
 		select {
@@ -343,7 +342,7 @@ func runBuildLocked(
 			// The reused ext4 already contains the CA baked at build time; report
 			// the fingerprint we resolved so CubeMaster records it consistently.
 			trace.SpanFromContext(ctx).SetAttributes(attribute.Bool(telemetry.AttrReused, true))
-			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, artifactStoreOrNil(s3Client), logger)
+			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 	}
 
@@ -408,11 +407,15 @@ func runBuildLocked(
 	}
 
 	// Step 8: Upload to the configured blob backend, then report BUILT.
-	// Fail the build if publishing to the configured store fails. A local
-	// fallback on a remote TC replica may be unreadable from CubeMaster.
+	// A failed Put now fails the build in every backend. The old s3 branch
+	// fell back to reporting BUILT with no storage backend, which serves the
+	// artifact from TC's disk -- and that only works when CubeMaster happens to
+	// share THIS replica's artifact directory. With a remote Master, or with a
+	// second TC replica, the row then points at a file that is not there.
+	// Failing keeps the outcome independent of topology, lets the job retry,
+	// and stops the ext4 leaking on every failed upload.
 	artifactURL := ""
 	uploaded := false
-	objectKey := ""
 	if s3CfgEnabled && s3Client != nil {
 		publishCtx, publishSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
 			trace.WithAttributes(
@@ -420,7 +423,7 @@ func runBuildLocked(
 				attribute.String(telemetry.AttrArtifactID, artifactID),
 				attribute.String(telemetry.AttrStorageBackend, s3Client.BackendName()),
 			))
-		_, err := uploadBuiltArtifact(publishCtx, s3Client, artifactID, &result, logger)
+		url, err := uploadBuiltArtifact(publishCtx, s3Client, artifactID, &result, logger)
 		telemetry.End(publishSpan, err)
 		if err != nil {
 			logger.Errorf("%v", err)
@@ -428,14 +431,17 @@ func runBuildLocked(
 			return err
 		}
 		uploaded = true
-		objectKey = s3Client.FullObjectKey(artifactID)
-		artifactURL = blobstore.ObjectLocator(s3Client.BackendName(), objectKey)
+		artifactURL = url
+		if artifactURL == "" && s3Client.BackendName() == "s3" {
+			// PUT established the durable copy even if HEAD or presigning failed.
+			artifactURL = blobstore.ObjectLocator("s3", s3Client.FullObjectKey(artifactID))
+		}
 	}
 
 	// Step 9: Report BUILT. CubeMaster persists the payload into result_json
 	// and resumes the job: finalize rootfs_artifacts, distribute to Cubelet
 	// nodes, register template_definitions.
-	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, source, reporter, caBakeResult, uploaded, artifactStoreOrNil(s3Client), objectKey, resolvedUser, logger); err != nil {
+	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, source, reporter, caBakeResult, artifactURL, uploaded, s3Client, "", resolvedUser, logger); err != nil {
 		return err
 	}
 
@@ -454,67 +460,6 @@ func runBuildLocked(
 	return nil
 }
 
-type artifactBuildStore interface {
-	Stat(ctx context.Context, artifactID string) (bool, error)
-	BackendName() string
-	Bucket() string
-	FullObjectKey(artifactID string) string
-}
-
-// artifactStoreOrNil adapts the concrete client to artifactBuildStore without
-// producing a typed nil. Passing a nil *s3store.Client straight into the
-// interface yields a non-nil interface holding a nil pointer, so a `store !=
-// nil` guard passes and the first method call dereferences nil -- which is
-// exactly what happens in local-storage mode, where s3Client is nil.
-func artifactStoreOrNil(client *s3store.Client) artifactBuildStore {
-	if client == nil {
-		return nil
-	}
-	return client
-}
-
-// artifactStoreAbsent reports whether store carries no usable client, covering
-// both an untyped nil and a typed nil from an earlier conversion.
-func artifactStoreAbsent(store artifactBuildStore) bool {
-	if store == nil {
-		return true
-	}
-	value := reflect.ValueOf(store)
-	switch value.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
-// artifactMatchesStore reports whether an object-store artifact row may refer
-// to the store this replica is configured with.
-//
-// Rows created before the bucket column existed carry an empty bucket, and the
-// migration deliberately does not backfill one. Reading "empty" as "a different
-// bucket" would permanently refuse both reuse and deletion for every
-// pre-upgrade artifact, so an empty backend, bucket or object key means
-// "unknown" and only a populated value that disagrees is a real mismatch.
-// Callers still confirm the object with a HEAD probe before trusting the row,
-// and the object key is derived from the unique artifact ID, so an "unknown"
-// row can only ever resolve to this artifact's own object.
-func artifactMatchesStore(artifact *models.RootfsArtifact, store artifactBuildStore) (bool, string) {
-	if artifactStoreAbsent(store) {
-		return false, "artifact store is not configured"
-	}
-	if backend := strings.TrimSpace(artifact.StorageBackend); backend != "" && backend != store.BackendName() {
-		return false, fmt.Sprintf("storage backend %q does not match the configured %q", backend, store.BackendName())
-	}
-	if bucket := strings.TrimSpace(artifact.Bucket); bucket != "" && bucket != store.Bucket() {
-		return false, fmt.Sprintf("bucket %q does not match the configured %q", bucket, store.Bucket())
-	}
-	if key := strings.TrimSpace(artifact.ObjectKey); key != "" && key != store.FullObjectKey(artifact.ArtifactID) {
-		return false, fmt.Sprintf("object key %q does not match the configured layout %q", key, store.FullObjectKey(artifact.ArtifactID))
-	}
-	return true, ""
-}
-
 func reportExistingArtifact(
 	ctx context.Context,
 	jobID string,
@@ -524,25 +469,20 @@ func reportExistingArtifact(
 	reporter *Reporter,
 	caPEM []byte,
 	caFingerprint string,
-	s3Client artifactBuildStore,
+	s3CfgEnabled bool,
+	s3Client *s3store.Client,
 	logger *cubelog.Entry,
 ) error {
 	inStore := false
 	objectKey := ""
-	if ok, reason := artifactMatchesStore(existing, s3Client); ok {
+	if s3Client != nil {
 		exists, err := s3Client.Stat(ctx, existing.ArtifactID)
 		if err == nil && exists {
 			inStore = true
-			// A pre-upgrade row has no object key; report the canonical one so
-			// the adopted row stops being ambiguous.
 			objectKey = strings.TrimSpace(existing.ObjectKey)
-			if objectKey == "" {
-				objectKey = s3Client.FullObjectKey(existing.ArtifactID)
-			}
 		}
-	} else if logger != nil {
-		logger.Infof("artifact %s is not served from the configured store: %s", existing.ArtifactID, reason)
 	}
+	artifactURL := artifactPresignedURL(ctx, s3CfgEnabled, s3Client, existing.ArtifactID, logger)
 	return reportArtifactBuilt(ctx, jobID, &image.BuildResult{
 		Ext4Path:  existing.Ext4Path,
 		SHA256:    existing.Ext4SHA256,
@@ -550,7 +490,7 @@ func reportExistingArtifact(
 	}, existing.ArtifactID, fingerprint, source, reporter, cube_egress_ca.Result{
 		Baked:       len(caPEM) > 0,
 		Fingerprint: caFingerprint,
-	}, inStore, s3Client, objectKey, nil, logger)
+	}, artifactURL, inStore, s3Client, objectKey, nil, logger)
 }
 
 // reportArtifactBuilt emits the BUILT callback to CubeMaster.
@@ -563,8 +503,9 @@ func reportArtifactBuilt(
 	source *image.PreparedSource,
 	reporter *Reporter,
 	caResult cube_egress_ca.Result,
+	artifactURL string,
 	inStore bool,
-	s3Client artifactBuildStore,
+	s3Client *s3store.Client,
 	objectKey string,
 	resolvedUser *templatecenter.ResolvedTemplateUser,
 	logger *cubelog.Entry,
@@ -599,28 +540,24 @@ func reportArtifactBuilt(
 		"cube_egress_ca_fingerprint":     caResult.Fingerprint,
 		"cube_egress_ca_targets_written": caResult.TargetsWritten,
 	}
+	if artifactURL != "" {
+		payload["artifact_url"] = artifactURL
+	}
 	if resolvedUser != nil {
 		payload["resolved_user"] = resolvedUser
 	}
-	// Only report stable metadata after a successful upload or verified reuse;
-	// never persist a presigned URL in the BUILT callback.
-	if inStore && !artifactStoreAbsent(s3Client) {
-		backend := strings.TrimSpace(s3Client.BackendName())
+	// Only stamp backend/key after a successful upload (or reuse of an
+	// already-stored object). Local-only builds leave these fields empty.
+	if inStore && s3Client != nil {
+		payload["storage_backend"] = s3Client.BackendName()
 		if objectKey == "" {
 			objectKey = s3Client.FullObjectKey(artifactID)
 		}
-		objectKey = strings.TrimSpace(objectKey)
-		if backend == "" || objectKey == "" {
-			return fmt.Errorf("artifact %s was uploaded but stable backend/key metadata is empty", artifactID)
-		}
-		bucket := strings.TrimSpace(s3Client.Bucket())
-		if (backend == "s3") != (bucket != "") {
-			return fmt.Errorf("artifact %s has inconsistent backend/bucket metadata", artifactID)
-		}
-		payload["artifact_url"] = blobstore.ObjectLocator(backend, objectKey)
-		payload["storage_backend"] = backend
 		payload["object_key"] = objectKey
-		payload["bucket"] = bucket
+		if s3Client.BackendName() == "s3" && strings.TrimSpace(artifactURL) == "" {
+			// Both a completed upload and a verified reused object are durable.
+			payload["artifact_url"] = blobstore.ObjectLocator("s3", objectKey)
+		}
 	}
 	callbackCtx, callbackSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
 		trace.WithAttributes(
@@ -636,17 +573,16 @@ func reportArtifactBuilt(
 	return nil
 }
 
-// artifactS3Ops is the subset of s3store.Client artifactDownloadURL needs;
+// artifactS3Ops is the subset of s3store.Client artifactPresignedURL needs;
 // an interface so tests can fake the bucket.
 type artifactS3Ops interface {
 	Stat(ctx context.Context, artifactID string) (bool, error)
 	PresignedGetURL(ctx context.Context, artifactID string) (string, error)
 }
 
-// artifactDownloadURL returns a presigned URL for an S3-backed artifact, or an
-// empty string when S3 is disabled, the object is missing, or URL generation
-// fails. It distinguishes a confirmed missing object from a failed HEAD or
-// presign request: only a confirmed absence contradicts a successful PUT.
+// artifactPresignedURL returns a presigned URL for an S3-backed artifact, or
+// an empty string when S3 is disabled, the object is missing, or URL
+// generation fails.
 //
 // The Stat guard matters on the REUSE path: reuseExistingArtifact can match a
 // legacy artifact that predates S3 (built local-only, artifact_url empty,
@@ -655,6 +591,13 @@ type artifactS3Ops interface {
 // all, because the row then looks S3-backed and the local-file serving path
 // is skipped. Returning "" keeps the artifact on the local-disk download path
 // (and `tpl merge` can migrate it to S3 later).
+func artifactPresignedURL(ctx context.Context, s3CfgEnabled bool, s3Client artifactS3Ops, artifactID string, logger *cubelog.Entry) string {
+	url, _ := artifactDownloadURL(ctx, s3CfgEnabled, s3Client, artifactID, logger)
+	return url
+}
+
+// artifactDownloadURL distinguishes a confirmed missing object from a failed
+// HEAD or presign request. Only a confirmed absence contradicts a successful PUT.
 func artifactDownloadURL(ctx context.Context, s3CfgEnabled bool, s3Client artifactS3Ops, artifactID string, logger *cubelog.Entry) (url string, missing bool) {
 	if !s3CfgEnabled || s3Client == nil {
 		return "", false
@@ -862,12 +805,6 @@ func reuseExistingArtifact(ctx context.Context, db *gorm.DB, fingerprint string,
 		return nil, false
 	}
 
-	if templatecenter.ArtifactUsesObjectStore(&artifact) {
-		if ok, reason := artifactMatchesStore(&artifact, s3Client); !ok {
-			log.G(ctx).Warnf("reuse check: refusing artifact %s: %s", artifact.ArtifactID, reason)
-			return nil, false
-		}
-	}
 	var statS3 func() (bool, error)
 	if s3CfgEnabled && s3Client != nil {
 		statS3 = func() (bool, error) { return s3Client.Stat(ctx, artifact.ArtifactID) }

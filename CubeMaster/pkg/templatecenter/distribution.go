@@ -329,7 +329,7 @@ func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTempl
 func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
 	// Always give Cubelets the CubeMaster download endpoint. That keeps the
 	// node-facing address uniform across local-disk and S3-backed artifacts and
-	// avoids per-node dependence on the object-store endpoint's reachability.
+	// stays valid on nodes that cannot reach the object-store endpoint.
 	downloadURL := buildDownloadURL(effectiveArtifactDownloadBaseURL("", artifact), artifact.ArtifactID, artifact.DownloadToken)
 	spec := &imagev1.ImageSpec{
 		Image:        artifact.ArtifactID,
@@ -344,6 +344,11 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
 			constants.CubeAnnotationsInsType:                req.InstanceType,
 		},
+	}
+	// Optional fast path: newer Cubelets try this presigned S3 URL first and
+	// fall back to the CubeMaster URL above; older ones ignore it.
+	if directURL := artifactDirectDownloadURL(ctx, artifact); directURL != "" {
+		spec.Annotations[constants.CubeAnnotationRootfsArtifactDirectURL] = directURL
 	}
 	expected := int32(len(targets))
 	ready := int32(0)

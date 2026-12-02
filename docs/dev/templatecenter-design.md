@@ -105,9 +105,17 @@ Public `/cube/template*` routes on CubeMaster:
 | POST `/cube/template`, `/from-image`, `/redo`; DELETE; GET; PUT alias | CubeMaster (local) | cubelet RPCs, process-local caches, or forward-build env |
 | GET `/cube/template/build/:id/status`, GET `/from-image` | CubeMaster (local) | plain DB reads on master-owned rows; proxying made create-200/poll-502 when TC was down |
 | GET/POST `/cube/template/compat` | proxied to TC | uncached DB read/write |
-| GET/HEAD `/cube/template/artifact/download` | proxied to TC | user-facing file serving / S3 proxy |
-| GET/HEAD `/cube/template/artifact/direct-download` | CubeMaster or TC, outside API-key middleware | Cubelet-only artifact pull authenticated by a short-lived artifact capability |
+| GET/HEAD `/cube/template/artifact/download` | proxied to TC | file serving / S3 redirect |
 | GET `/cube/template/artifact/...` (rootfs, CA) | CubeMaster (local) | cubelet pulls from the shared disk via master |
+
+When the artifact store backend is `s3` and the artifact lives in it,
+distribution also hands Cubelet a presigned object-store URL in
+`cube.master.rootfs.artifact.direct_url`, next to the unchanged CubeMaster URL
+and token. Cubelet tries the direct URL first, without the Cube token, and falls
+back once to the CubeMaster URL on any failure, resuming a partial file there;
+the sha256 check gates both. Set
+`CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` on CubeMaster to keep every
+download on the CubeMaster route.
 
 `RegisterTemplateRoutes` (the TC process) registers only the uncached pure-DB
 and file-serving subset. The two lists are pinned by contract tests
@@ -131,10 +139,6 @@ Everything TC reads is spelled `CUBE_TEMPLATE_CENTER_*`. CubeMaster reads
 - one-click: `cubemaster-start.sh` defaults `CUBE_TEMPLATE_CENTER_ADDR` to
   `http://127.0.0.1:8090`; TC's conf.yaml gets `__CUBETEMPLATECENTER_*__`
   placeholders resolved at install.
-- Direct artifact pulls use `CUBE_TEMPLATE_CENTER_NODE_ADDR` or
-  `common.template_center_node_addr` when the node-reachable TC address differs
-  from the Master-to-TC build address. If unset, CubeMaster falls back to
-  `CUBE_TEMPLATE_CENTER_ADDR`; operators must ensure Cubelet nodes can reach it.
 
 ### 5.3 Backward compatibility window
 
@@ -170,122 +174,6 @@ TC's internal `/tc/api/v1/*` endpoints require the same shared token (see
 §6.1) and must additionally stay on a cluster-internal / VPC-internal address
 (the chart renders the optional CLB as internal-only; one-click binds TC to
 loopback by default).
-
-### 6.3 Cubelet artifact delivery
-
-Before each per-node `CreateImage`, CubeMaster selects exactly one *direct*
-data source, and sends it **alongside** the stable CubeMaster URL — not
-instead of it. Both sets of annotations are always present (the legacy pair
-plus, when a direct source was selected, the direct pair); a new Cubelet
-prefers the direct one and falls back to the legacy one, and an old Cubelet
-only ever sees the legacy one. That redundancy is what makes the fallback in
-"Direct failure fallback" below and the mixed-version rollout possible.
-
-S3-backed artifacts use a fresh presigned GET URL when Master can sign the
-object. When TC's node-facing address is configured and the artifact is
-eligible for TC, CubeMaster selects that direct endpoint after S3 presigning
-turns out to be unavailable. Otherwise the selected source is Master's own
-compatible download endpoint.
-
-S3/TC/Master direct URLs use a configurable short-lived authorization.
-`common.artifact_download_capability_ttl` defaults to one hour and is bounded
-to 24 hours; the one-hour default allows large artifacts on slower node links
-while keeping leaked links time-limited. The TC/Master HMAC capability is
-bound to artifact ID and expiry, uses the shared callback secret with a
-separate domain separator, and is sent only in `X-Cube-Artifact-Token`, never
-in the URL.
-
-It is therefore **not** a per-node credential: the HMAC message covers the
-artifact id and the expiry, nothing else, so all nodes served within the same
-second carry an identical token. Signing still happens inside the per-node
-loop, because distribution concurrency is bounded by
-`common.distribution_workers`: a node at the back of the queue would otherwise
-receive a token minted when the distribution started and already near its TTL.
-
-#### Direct failure fallback
-
-A direct endpoint is an optimization, never the only way to reach the bytes.
-When a direct attempt fails for a reason attributable to the endpoint itself,
-Cubelet retries once against the legacy CubeMaster URL from the same spec:
-
-- connection/DNS failure, or HTTP 401, 403, 404, 408, 429 and any 5xx;
-- a capability whose `expires_at` has already passed — detected before the
-  request is sent, so a spent capability does not surface as an opaque 403 or
-  as a size mismatch once an error page is counted as artifact bytes.
-
-An integrity failure (sha256 or size mismatch) deliberately does **not** fall
-back: the endpoint answered, and retrying elsewhere would mask a corrupt
-artifact. Credentials follow the selected source, so the Cube capability is
-never sent to S3.
-
-Without this, a node whose egress to S3/TC is blocked, a mixed-version 404 or
-an expired TTL would each turn a previously working deployment into "template
-creation fails", with a rollback as the only remedy.
-
-#### Route credentials
-
-The two download routes accept deliberately different credentials, because
-they sit on different sides of the user API-key middleware:
-
-| Route | Mounted | Accepts |
-| --- | --- | --- |
-| `/cube/template/artifact/download` | inside API-key auth | long-lived `DownloadToken` or a capability |
-| `/cube/template/artifact/direct-download` | outside API-key auth | capability only |
-
-The long-lived `DownloadToken` is a bearer credential with no expiry: it is
-stored in plaintext on the artifact row, handed to every Cubelet that ever
-pulled that artifact, and only rotates on re-finalize. Behind the API-key
-middleware that is acceptable, since the caller is already authenticated.
-Accepting it on `direct-download` would mean a single leaked token grants
-permanent access to the artifact's bytes with no second factor, so the route
-refuses it — `CubeMaster/pkg/service/httpservice/cube/routes.go` marks the
-request capability-only, and `validRootfsArtifactDownloadToken` honors the
-mark. CubeTemplateCenter mounts the same registration function, so both ends
-of the direct path enforce this. Nothing regresses: when capability signing is
-unavailable CubeMaster emits `ArtifactSourceLegacy` and strips the direct
-annotations entirely, so a Cubelet never presents a long-lived token to
-`direct-download` in the first place.
-
-CubeMaster always preserves the stable Master artifact URL and legacy query
-token in the existing annotations, and adds the selected S3/TC/Master direct
-endpoint and short capability in separate additive annotations. New Cubelets
-prefer the direct endpoint when present. Older Cubelets ignore the unknown
-annotations and continue downloading from CubeMaster, so a partial Cubelet
-rollout needs no version threshold. S3 remains selectable independently. TC
-direct-download is selected from the existing node-facing TC address and
-artifact storage metadata. S3 and TC remain mutually exclusive per-node
-choices.
-
-`common.artifact_download_direct_enabled` (default true, overridable by
-`CUBEMASTER_ARTIFACT_DOWNLOAD_DIRECT_ENABLED`) is the single rollout switch for
-all of it. When false, CubeMaster skips both the presign and the TC/Master
-direct endpoint and emits only the legacy proxied annotations, which is the
-pre-feature behavior; a Cubelet never has to be aware of the switch. Because
-the proxied route is always valid, the switch is a bandwidth/safety trade and
-not a functional toggle. Artifact store identity does require one additive
-column (`bucket`, migration `20261119140000_rootfs_artifact_store_identity`);
-historical rows are deliberately left empty there, so they stay reusable and
-deletable without inheriting the current deployment's bucket.
-
-Cubelet downloads the ext4 directly from the selected source, then verifies
-both the expected SHA-256 and byte size before atomically publishing the cache
-file. Expired presigns/capability tokens are renewed by a new Master
-distribution attempt. Legacy persisted requests keep the stable Master
-download path for compatibility.
-
-#### Operational prerequisites
-
-Three environment facts decide whether the direct path is *usable*. None of
-them is required for correctness — each one only costs the optimization,
-because the proxied route stays valid and the fallback above catches the
-failure. Treat them as "what to fix if downloads are still going through
-CubeMaster", not as install blockers:
-
-| Fact | If absent |
-| --- | --- |
-| CubeMaster holds the `CUBE_S3_*` credentials for the artifact bucket | Master cannot presign, so S3 direct is never selected. Normalization of a TC report degrades to a warning instead of failing the job, so builds still succeed (this is why the old "Master must hold S3 credentials" requirement no longer applies). |
-| Every Cubelet can reach TC's node-facing address (`common.template_center_node_addr` / `CUBE_TEMPLATE_CENTER_NODE_ADDR`) | The TC endpoint is handed out but unreachable; each node fails once and falls back to CubeMaster. A loopback/wildcard address is detected up front and TC direct is not offered at all. |
-| Master and TC agree on `CUBE_S3_*` when **both** have S3 configured | A reported bucket that differs from Master's configured bucket is a definite mismatch and still rejects the callback. Only this case is fatal; an *unverifiable* bucket (Master has no S3 config) is recorded as reported. |
 
 ## 7. Reconciliation
 
@@ -514,30 +402,13 @@ upload succeeded but no download URL could be recorded, CubeMaster answers 502
 for that row (it never falls back to TC's disk), so the bytes are kept as the
 only recoverable copy instead of being deleted into nothing.
 
-#### Reclaiming the loser of a build race
-
-A build that loses the fingerprint race has already uploaded its object under
-its own artifact id, and adopting the winner means that id never gets a row.
-Since the artifact GC walks rows, an object with no row would never become a GC
-candidate — one full rootfs leaked per lost race. Master therefore asks TC to
-delete the reported object after an adopt, and only then. The guards are
-deliberately asymmetric, because a wrong delete destroys a live template while
-a skipped delete only wastes storage: the winner's own bytes are never touched
-(same artifact id or same object key), a report without a complete store
-identity is treated as "nothing was uploaded", and an artifact id that still
-has a row in any state is left to the GC that owns it. A failed reclaim is
-logged with the object key for manual cleanup and never fails the job.
-
 ## 10. Known limitations and follow-ups
 
 Released with full awareness; each item lists the planned follow-up.
 
-- ~~**37-day presigned URLs are not refreshed.**~~ Resolved by §6.3: the URL
-  recorded at build time is no longer what a Cubelet downloads. Each
-  `CreateImage` mints a fresh presign bounded by
-  `common.artifact_download_capability_ttl`, so a template older than any
-  presign TTL no longer needs a redo. What remains stored on the row is the
-  stable `storage_backend` / `bucket` / `object_key` identity, not a credential.
+- **37-day presigned URLs are not refreshed.** Artifacts uploaded to S3 get a
+  long-lived presigned URL recorded at build time; there is no refresh job, so
+  a template older than the presign TTL needs a redo to mint a new URL.
 - **envd-era redo goes straight to FAILED.** Redoing a template built by the
   legacy in-process builder has no reusable artifact record and fails fast
   rather than rebuilding; recreate such templates from the source image.

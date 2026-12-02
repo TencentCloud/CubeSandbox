@@ -256,17 +256,6 @@ controlPlane:
     # for higher API throughput and availability. Also feeds CubeMaster's
     # cluster-wide concurrency estimate.
     replicas: 1
-    # Short-lived artifact download URL/capability TTL. The CubeMaster default
-    # is one hour; accepted range is up to 24h.
-    artifactDownloadCapabilityTTL: 1h
-    # Rollout kill switch for direct artifact distribution (S3 presign and the
-    # TC/Master direct-download endpoint). Set to false to make every Cubelet
-    # download the rootfs artifact through CubeMaster again: the proxied route
-    # is always a valid source, so rolling back costs bandwidth on the Master
-    # node rather than the ability to create templates. Takes effect for
-    # artifacts distributed after the restart; URLs already handed to a running
-    # distribution are unaffected.
-    artifactDownloadDirectEnabled: true
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
@@ -398,18 +387,6 @@ controlPlane:
     # bypass a real content drift (a migration edited after being applied), which
     # stays fatal by design.
     skipMigrationFingerprintCheck: false
-    # Address Cubelet nodes use to download artifacts straight from TC, skipping
-    # CubeMaster's streaming proxy. Empty (the default) means "reuse the
-    # in-cluster Service DNS already rendered into template_center_addr", which
-    # is reachable from Big Pods in the same cluster, so TC direct-download
-    # works out of the box and this value exists only for overrides.
-    #
-    # Set it when TC is reached through something the Service DNS does not
-    # cover: a dedicated NodePort/LB, a different cluster domain, or compute
-    # nodes outside the cluster network. A loopback or wildcard address is
-    # rejected at startup (it has no listener from another node) and CubeMaster
-    # falls back to serving artifacts itself.
-    nodeAddr: ""
     command: []
     args: []
     env: []

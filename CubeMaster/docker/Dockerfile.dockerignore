@@ -10,8 +10,6 @@
 !pkgs
 !pkgs/CubeLog
 !pkgs/CubeLog/**
-!pkgs/artifactsource
-!pkgs/artifactsource/**
 !pkgs/blobstore
 !pkgs/blobstore/**
 !pkgs/cubedb

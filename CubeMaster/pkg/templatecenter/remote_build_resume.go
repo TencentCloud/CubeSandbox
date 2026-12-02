@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +20,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
-	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/configenv"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
@@ -98,13 +95,10 @@ type RemoteBuildResult struct {
 	// This is why TC and CubeMaster must share the artifact directory (one CBS
 	// disk / PVC): the file is written by TC and served by CubeMaster.
 	MasterNodeIP string
-	// ArtifactURL is a stable blobstore:<backend>:<key> locator on new writes.
-	// Historical presigned URLs are accepted only as legacy callback input and
-	// normalized to backend/key before persistence.
+	// ArtifactURL is the S3/MinIO presigned download URL or a blobstore: locator.
 	ArtifactURL             string
 	StorageBackend          string
 	ObjectKey               string
-	Bucket                  string
 	CubeEgressCABaked       bool
 	CubeEgressCAFingerprint string
 	CubeEgressCATargets     int
@@ -139,31 +133,6 @@ func (r *RemoteBuildResult) Validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("remote build result is missing required field(s): %s", strings.Join(missing, ", "))
 	}
-	backend := strings.TrimSpace(r.StorageBackend)
-	objectKey := strings.TrimSpace(r.ObjectKey)
-	if (backend == "") != (objectKey == "") {
-		return fmt.Errorf("remote build result must provide both storage_backend and object_key")
-	}
-	if r.Bucket != "" && backend != "s3" {
-		return fmt.Errorf("remote build result bucket requires s3 backend")
-	}
-	if backend != "" {
-		if backend != "s3" && backend != "fs" {
-			return fmt.Errorf("remote build result has unsupported storage_backend %q", backend)
-		}
-		if err := blobstore.ValidateKey(objectKey); err != nil {
-			return fmt.Errorf("remote build result has invalid object_key: %w", err)
-		}
-	}
-	if locator := strings.TrimSpace(r.ArtifactURL); blobstore.IsObjectLocator(locator) {
-		locatorBackend, locatorKey, err := blobstore.ParseObjectLocator(locator)
-		if err != nil {
-			return fmt.Errorf("remote build result has invalid artifact locator: %w", err)
-		}
-		if backend != "" && (backend != locatorBackend || objectKey != locatorKey) {
-			return fmt.Errorf("remote build result artifact locator conflicts with storage_backend/object_key")
-		}
-	}
 	// Path-traversal guard: the status callback is unauthenticated, so
 	// ext4_path is attacker-controlled. It must resolve to a file INSIDE one of
 	// the controlled artifact root directories, or Cubelet could be told to
@@ -172,152 +141,6 @@ func (r *RemoteBuildResult) Validate() error {
 	// the artifact dir.
 	if err := r.validateExt4PathWithinStore(); err != nil {
 		return err
-	}
-	return nil
-}
-
-// NormalizeRemoteBuildArtifactStore converts callback-era presigned URLs into
-// stable blobstore metadata before the payload is persisted. New callbacks
-// already provide storage_backend/object_key (and may provide a blobstore:
-// locator); old callbacks that only contain a presigned URL are accepted only
-// when this CubeMaster can resolve and HEAD the corresponding configured object.
-// No presigned URL is written back to the artifact row or job result_json.
-func NormalizeRemoteBuildArtifactStore(ctx context.Context, result *RemoteBuildResult) error {
-	if result == nil {
-		return fmt.Errorf("remote build result is nil")
-	}
-	result.ArtifactID = strings.TrimSpace(result.ArtifactID)
-	result.ArtifactURL = strings.TrimSpace(result.ArtifactURL)
-	result.StorageBackend = strings.TrimSpace(result.StorageBackend)
-	result.ObjectKey = strings.TrimSpace(result.ObjectKey)
-	result.Bucket = strings.TrimSpace(result.Bucket)
-
-	if blobstore.IsObjectLocator(result.ArtifactURL) {
-		backend, key, err := blobstore.ParseObjectLocator(result.ArtifactURL)
-		if err != nil {
-			return fmt.Errorf("parse artifact locator: %w", err)
-		}
-		if result.StorageBackend != "" && result.StorageBackend != backend {
-			return fmt.Errorf("artifact locator backend %q conflicts with storage_backend %q", backend, result.StorageBackend)
-		}
-		if result.ObjectKey != "" && result.ObjectKey != key {
-			return fmt.Errorf("artifact locator key conflicts with object_key")
-		}
-		result.StorageBackend = backend
-		result.ObjectKey = key
-	}
-
-	if result.StorageBackend != "" && result.ObjectKey != "" {
-		if result.StorageBackend != "s3" && result.StorageBackend != "fs" {
-			return fmt.Errorf("unsupported artifact storage_backend %q", result.StorageBackend)
-		}
-		if err := blobstore.ValidateKey(result.ObjectKey); err != nil {
-			return fmt.Errorf("invalid artifact object_key: %w", err)
-		}
-		if result.StorageBackend == "fs" && result.Bucket != "" {
-			return fmt.Errorf("fs artifact cannot have an S3 bucket")
-		}
-		// Compare the bucket only when this CubeMaster actually has the S3
-		// configuration to compare against. In a split deployment where only
-		// TC holds credentials, ParseArtifactS3() is a zero struct, so an
-		// unconditional comparison would reject every BUILT callback and the
-		// reporter would retry until the job times out.
-		s3cfg := configenv.ParseArtifactS3()
-		if result.StorageBackend == "s3" && result.Bucket != "" {
-			switch {
-			case !s3cfg.Enabled:
-				log.G(ctx).Warnf("artifact %s reports bucket %q but this CubeMaster has no S3 configuration to verify it against; recording it as reported", result.ArtifactID, result.Bucket)
-			case result.Bucket != s3cfg.Bucket:
-				return fmt.Errorf("callback bucket does not match configured S3 bucket")
-			}
-		}
-		if result.Bucket == "" && result.StorageBackend == "s3" && strings.HasPrefix(result.ArtifactURL, "http") {
-			switch {
-			case !s3cfg.Enabled:
-				log.G(ctx).Warnf("artifact %s reports a historical S3 URL that this CubeMaster cannot attribute without S3 configuration; keeping the stable backend/key only", result.ArtifactID)
-			default:
-				if err := validateHistoricalArtifactURL(result.ArtifactURL, result.ObjectKey); err != nil {
-					return err
-				}
-				result.Bucket = s3cfg.Bucket
-			}
-		}
-		result.ArtifactURL = blobstore.ObjectLocator(result.StorageBackend, result.ObjectKey)
-		return nil
-	}
-
-	if result.ArtifactURL == "" {
-		if result.Bucket != "" {
-			return fmt.Errorf("local artifact cannot specify an S3 bucket")
-		}
-		return nil
-	}
-
-	// Compatibility for an older TC callback that reports only a signed URL.
-	// Never persist that expiring URL: infer the configured artifact key and
-	// verify the object exists before replacing it with a stable locator.
-	backend, key := artifactStoreColumns(result.ArtifactID)
-	if backend == "" || key == "" {
-		// This Master cannot resolve the configured object layout, which is
-		// the normal state for a remote-TC deployment where only TC holds S3
-		// credentials and Master used to just proxy downloads. Keep the
-		// reported payload as provenance and let TC serve the artifact;
-		// failing here would 500 every callback and wedge the build.
-		log.G(ctx).Warnf("artifact %s reports a legacy artifact_url that cannot be normalized because this CubeMaster has no artifact store configured; keeping the reported payload", result.ArtifactID)
-		return nil
-	}
-	if err := validateHistoricalArtifactURL(result.ArtifactURL, key); err != nil {
-		return err
-	}
-	result.Bucket = configenv.ParseArtifactS3().Bucket
-	exists, err := statArtifactObjectInS3(ctx, &models.RootfsArtifact{
-		ArtifactID:     result.ArtifactID,
-		StorageBackend: backend,
-		ObjectKey:      key,
-		Bucket:         result.Bucket,
-	})
-	switch {
-	case err != nil:
-		// A failed HEAD is not evidence that the object is wrong, so do not
-		// reject the build over it; only a confirmed absence contradicts the
-		// report.
-		log.G(ctx).Warnf("artifact %s could not be verified in the configured %s store before normalization (%v); keeping the reported payload", result.ArtifactID, backend, err)
-		result.Bucket = ""
-		return nil
-	case !exists:
-		return fmt.Errorf("legacy artifact URL cannot be persisted because object %q is absent from the configured %s store", key, backend)
-	}
-	result.StorageBackend = backend
-	result.ObjectKey = key
-	result.ArtifactURL = blobstore.ObjectLocator(backend, key)
-	return nil
-}
-
-// validateHistoricalArtifactURL uses the old URL only as an identity clue.
-// It never sends an HTTP request to that URL or treats its signature as valid.
-func validateHistoricalArtifactURL(raw, key string) error {
-	cfg := configenv.ParseArtifactS3()
-	if !cfg.Enabled {
-		return fmt.Errorf("historical artifact URL cannot be attributed: S3 is not configured")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return fmt.Errorf("historical artifact URL has no verifiable storage identity")
-	}
-	endpoint := cfg.Endpoint
-	if !strings.Contains(endpoint, "://") {
-		endpoint = "https://" + endpoint
-	}
-	base, err := url.Parse(endpoint)
-	if err != nil || base.Host == "" {
-		return fmt.Errorf("configured S3 endpoint cannot be parsed")
-	}
-	pathStyle := strings.EqualFold(u.Hostname(), base.Hostname()) && u.Port() == base.Port() &&
-		u.Path == "/"+cfg.Bucket+"/"+key
-	virtualHost := strings.EqualFold(u.Hostname(), cfg.Bucket+"."+base.Hostname()) && u.Port() == base.Port() &&
-		u.Path == "/"+key
-	if !pathStyle && !virtualHost {
-		return fmt.Errorf("historical artifact URL does not match configured bucket, key and endpoint")
 	}
 	return nil
 }
@@ -396,17 +219,6 @@ func mergeRemoteBuildReport(prior string, finalResult []byte) []byte {
 	// Defensive: never nest a report inside a report, which would grow the
 	// column on every finalize.
 	delete(priorPayload, remoteBuildReportKey)
-	// Older job rows may still contain a signed artifact URL. Keep the
-	// diagnostic payload, but replace it with a stable locator when backend/key
-	// are available; otherwise drop the URL instead of perpetuating an expiring
-	// credential in result_json.
-	backend, _ := priorPayload["storage_backend"].(string)
-	objectKey, _ := priorPayload["object_key"].(string)
-	if backend != "" && objectKey != "" && blobstore.ValidateKey(objectKey) == nil && (backend == "s3" || backend == "fs") {
-		priorPayload["artifact_url"] = blobstore.ObjectLocator(backend, objectKey)
-	} else {
-		delete(priorPayload, "artifact_url")
-	}
 
 	var merged map[string]any
 	if err := json.Unmarshal(finalResult, &merged); err != nil || merged == nil {
@@ -453,9 +265,6 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 	}
 	if result == nil {
 		return nil, fmt.Errorf("remote build result is nil")
-	}
-	if err := NormalizeRemoteBuildArtifactStore(ctx, result); err != nil {
-		return nil, err
 	}
 	if err := result.Validate(); err != nil {
 		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
@@ -774,10 +583,6 @@ func registerRemoteBuiltArtifactOnSession(ctx context.Context, sess *gorm.DB, re
 	}
 
 	if adopted {
-		// The losing build already uploaded its own object under its own
-		// artifact id, and adopting the winner means no row will ever
-		// reference those bytes again. Reclaim them before returning.
-		reclaimAdoptedArtifactUpload(ctx, record, result)
 		// Reuse the winner's finalized row verbatim; only the per-job create
 		// request is derived fresh, from the winner's metadata and THIS job's
 		// request (template_id differs between the two jobs).
@@ -799,82 +604,9 @@ func registerRemoteBuiltArtifactOnSession(ctx context.Context, sess *gorm.DB, re
 	return record, generatedReq, false, nil
 }
 
-// reclaimAdoptedArtifactUpload deletes the object a losing remote build
-// uploaded before Master adopted a different winner for the same fingerprint.
-//
-// Two builds of one template spec can race: TC uploads an object keyed by its
-// own artifact id, then reports BUILT. If the fingerprint row is already READY
-// under ANOTHER artifact id, Master adopts the winner and the loser's artifact
-// id never gets a row. Without this, those bytes are unreachable forever: the
-// artifact GC walks rows, so an object with no row is never a GC candidate,
-// and the leak is one full rootfs per lost race.
-//
-// Deliberately conservative — a wrong delete destroys a live template, while a
-// skipped delete only wastes storage:
-//   - the winner's own bytes are never touched (same id or same object key);
-//   - a report without a complete store identity means nothing was uploaded to
-//     a shared store, so there is nothing to reclaim;
-//   - an artifact id that still has a row (any state, including soft-deleted)
-//     is left to the GC, which owns that row's data;
-//   - the delete itself is delegated to TC. Master never removes artifact
-//     bytes directly (see requestTemplateCenterArtifactDelete).
-//
-// Failures are logged, not propagated: the adopted artifact is READY and the
-// job must succeed. A leak that is reported is recoverable; a failed template
-// creation is not.
-// lookupArtifactRowUnscoped is the row-existence seam used by
-// reclaimAdoptedArtifactUpload, indirected so the reclaim decision matrix is
-// testable without a database.
-var lookupArtifactRowUnscoped = getRootfsArtifactByIDUnscoped
-
-func reclaimAdoptedArtifactUpload(ctx context.Context, winner *models.RootfsArtifact, result *RemoteBuildResult) {
-	if winner == nil || result == nil {
-		return
-	}
-	loserID := strings.TrimSpace(result.ArtifactID)
-	loserKey := strings.TrimSpace(result.ObjectKey)
-	if loserID == "" || loserKey == "" || strings.TrimSpace(result.StorageBackend) == "" {
-		return
-	}
-	if loserID == strings.TrimSpace(winner.ArtifactID) || loserKey == strings.TrimSpace(winner.ObjectKey) {
-		// Adopting our own row (replay/redo or a lost finalize CAS): the
-		// reported object IS the adopted artifact's object.
-		return
-	}
-	logger := log.G(ctx).WithFields(map[string]any{
-		"artifact_id":         loserID,
-		"adopted_artifact_id": winner.ArtifactID,
-		"object_key":          loserKey,
-	})
-	if _, err := lookupArtifactRowUnscoped(ctx, loserID); err == nil {
-		// A row exists (possibly soft-deleted), so the artifact GC is the
-		// owner of these bytes. Deleting them here would pull the data out
-		// from under a row that may still be serving or awaiting cleanup.
-		logger.Infof("remote build adopted a different artifact; leaving the reported upload to the artifact GC because its row still exists")
-		return
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		logger.Warnf("remote build adopted a different artifact but the reported upload could not be reclaimed: row lookup failed: %v", err)
-		return
-	}
-	if err := requestTemplateCenterArtifactDelete(ctx, loserID); err != nil {
-		logger.Errorf("remote build adopted a different artifact and the reported upload is now orphaned (no row references it, so the artifact GC will not find it); manual cleanup of object %q may be required: %v", loserKey, err)
-		return
-	}
-	logger.Infof("reclaimed the upload of a lost remote build race after adopting artifact %s", winner.ArtifactID)
-}
-
 // finalizeRemoteArtifact mirrors finalizeArtifact but sources its values from
 // TC's report rather than a local *image.PreparedSource. Keep the persisted
 // column set identical to finalizeArtifact.
-//
-// PRECONDITION: result must already have gone through
-// NormalizeRemoteBuildArtifactStore. Both registration paths
-// (registerRemoteBuiltArtifact and registerRemoteBuiltArtifactWhileTCBuildLocked)
-// reach this only via prepareTemplateImageJobAfterRemoteBuild, which
-// normalizes before invoking the registrar. Normalizing again here would be a
-// no-op for an already-normalized payload, but in the degraded path (a store
-// this Master cannot verify) it repeats the S3 HEAD on the template-creation
-// critical path.
 func finalizeRemoteArtifact(
 	ctx context.Context,
 	record *models.RootfsArtifact,
@@ -892,7 +624,6 @@ func finalizeRemoteArtifact(
 	record.ArtifactURL = result.ArtifactURL
 	record.StorageBackend = result.StorageBackend
 	record.ObjectKey = result.ObjectKey
-	record.Bucket = result.Bucket
 	record.Status = ArtifactStatusReady
 	record.GCDeadline = time.Now().Add(defaultTemplateArtifactTTL).Unix()
 	record.CubeEgressCABaked = result.CubeEgressCABaked
@@ -929,7 +660,6 @@ func finalizeRemoteArtifact(
 		"artifact_url":                   record.ArtifactURL,
 		"storage_backend":                record.StorageBackend,
 		"object_key":                     record.ObjectKey,
-		"bucket":                         record.Bucket,
 		"status":                         record.Status,
 		"gc_deadline":                    record.GCDeadline,
 		"last_error":                     "",
