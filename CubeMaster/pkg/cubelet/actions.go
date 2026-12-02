@@ -185,9 +185,10 @@ func listContext(ctx context.Context, timeout time.Duration) (context.Context, c
 	return context.WithTimeout(ctx, timeout)
 }
 
-// ListWithTimeout queries Cubelet with a deadline derived from ctx and bounded
-// by timeout so callers and bounded probes (such as stale-pause and reroute
-// checks) enforce cancellation and combined Dial+RPC deadlines cleanly.
+// ListWithTimeout queries Cubelet with an RPC deadline derived from ctx and
+// bounded by timeout so bounded probes (such as stale-pause and reroute
+// checks) honor caller cancellation and deadlines without altering List's
+// detached timeout behavior for other callers.
 func ListWithTimeout(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
 	rpcCtx, cancel := listContext(ctx, timeout)
@@ -203,7 +204,8 @@ func ListWithTimeout(ctx context.Context, calleeEp string,
 
 func List(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
-	return ListWithTimeout(ctx, calleeEp, req,
+	// Keep existing List callers detached from parent cancellation/deadline while preserving trace/metadata.
+	return ListWithTimeout(context.WithoutCancel(ctx), calleeEp, req,
 		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
 }
 

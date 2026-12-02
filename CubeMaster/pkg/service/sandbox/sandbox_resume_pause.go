@@ -467,10 +467,10 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	running := false
 	var redirectedHostID, redirectedHostIP string
 	var redirected bool
+	probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
+	defer cancel()
 	for _, c := range candidates {
-		probeCtx, cancel := context.WithTimeout(ctx, stalePauseProbeTimeout)
 		ok := cubeletReportsRunningWithTimeout(probeCtx, c.hostIP, sandboxID, stalePauseProbeTimeout)
-		cancel()
 		if !ok {
 			continue
 		}
