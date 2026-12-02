@@ -8,7 +8,6 @@
 
 local utils = require "utils"
 local redis_keys = require "redis_keys"
-local backend_cache = require "backend_cache"
 
 local _M = { _VERSION = "0.01" }
 
@@ -216,16 +215,37 @@ end
 -- for the whole sandbox (HostIP / SandboxIP / the per-port host-port mapping),
 -- resolved for the caller's host. A single fill writes every port's mapping at
 -- once, so after an invalidate all ports converge on fresh data from one
--- reload. On a hit the TTLs are refreshed.
-local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, timeout)
-    local target_host_id = cache:get(ins_id .. ":HostID")
-    local target_host_ip = cache:get(ins_id .. ":HostIP")
-    local target_sandbox_ip = cache:get(ins_id .. ":SandboxIP")
-    local mapped_port = cache:get(ins_id .. ":" .. container_port)
-    local allow_public = cache:get(ins_id .. ":AllowPublicTraffic")
-    local traffic_token = cache:get(ins_id .. ":TrafficAccessToken")
-    local mask_request_host = cache:get(ins_id .. ":MaskRequestHost")
-    local ports = cache:get(backend_cache.ports_key(ins_id))
+-- reload.
+--
+-- A hit does not renew the TTLs: every entry is re-read from Redis at most
+-- timeout_max seconds after its fill. CubeMaster purges a route when its
+-- addresses may go to another sandbox, but a purge can fail; renewing on hits
+-- would then keep a busy stale entry, and its traffic on the new owner of the
+-- address, alive until the proxy restarts.
+--
+-- With stale set, expired entries are read too (ngx.shared.DICT:get_stale).
+-- Used only when Redis cannot be read, so a Redis outage does not take down
+-- sandboxes that were reachable a moment ago. A purged entry is deleted, not
+-- expired, so it is never served this way.
+local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, stale)
+    local get = function(key)
+        return cache:get(key)
+    end
+    if stale then
+        if not cache.get_stale then
+            return nil
+        end
+        get = function(key)
+            return (cache:get_stale(key))
+        end
+    end
+    local target_host_id = get(ins_id .. ":HostID")
+    local target_host_ip = get(ins_id .. ":HostIP")
+    local target_sandbox_ip = get(ins_id .. ":SandboxIP")
+    local mapped_port = get(ins_id .. ":" .. container_port)
+    local allow_public = get(ins_id .. ":AllowPublicTraffic")
+    local traffic_token = get(ins_id .. ":TrafficAccessToken")
+    local mask_request_host = get(ins_id .. ":MaskRequestHost")
 
     if not (target_host_ip and target_sandbox_ip
             and target_host_id ~= nil
@@ -240,11 +260,7 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     -- Same-host callers dial the sandbox IP + container port directly; only a
     -- cross-host caller needs the mapped host port.
     local same_host = not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip
-    -- Serve a host-port key only while the last fill listed its port: a port
-    -- the route dropped keeps its old key until deleted, and that host port
-    -- may now belong to another sandbox.
-    if not same_host and (mapped_port == nil
-            or not backend_cache.ports_contain(ports, container_port)) then
+    if not same_host and mapped_port == nil then
         return nil
     end
 
@@ -261,19 +277,6 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     else
         host_ip = resolved_host_ip
         host_port = mapped_port
-    end
-
-    cache:set(ins_id .. ":HostID", target_host_id, timeout)
-    cache:set(ins_id .. ":HostIP", target_host_ip, timeout)
-    cache:set(ins_id .. ":SandboxIP", target_sandbox_ip, timeout)
-    if not same_host then
-        cache:set(ins_id .. ":" .. container_port, mapped_port, timeout)
-    end
-    cache:set(ins_id .. ":AllowPublicTraffic", allow_public, timeout)
-    cache:set(ins_id .. ":TrafficAccessToken", traffic_token, timeout)
-    cache:set(ins_id .. ":MaskRequestHost", mask_request_host, timeout)
-    if ports ~= nil then
-        cache:set(backend_cache.ports_key(ins_id), ports, timeout)
     end
 
     return host_ip, host_port, decode_optional_cache_value(mask_request_host)
@@ -298,7 +301,7 @@ function _M.resolve_backend(ins_id, container_port)
     local timeout = get_cache_timeout()
 
     local host_ip, host_port, mask_request_host =
-        read_cached_backend(cache, ins_id, container_port, caller_host_ip, timeout)
+        read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
     if host_ip then
         return host_ip, host_port, mask_request_host
     end
@@ -306,6 +309,14 @@ function _M.resolve_backend(ins_id, container_port)
     local metadata, err = load_sandbox_proxy_metadata(ins_id)
     if err then
         ngx.log(ngx.ERR, "LEVEL_ERROR||", err)
+        host_ip, host_port, mask_request_host =
+            read_cached_backend(cache, ins_id, container_port, caller_host_ip, true)
+        if host_ip then
+            ngx.log(ngx.ERR, "LEVEL_WARN||",
+                string.format("request %s serving instance %s from an expired cache entry: Redis unavailable",
+                    ngx.var.http_x_cube_request_id, ins_id))
+            return host_ip, host_port, mask_request_host
+        end
         utils:respond_unavailable()
     end
     if not metadata then
@@ -320,23 +331,15 @@ function _M.resolve_backend(ins_id, container_port)
     -- then sees every served field present, which is the completeness signal.
     local metadata_map = {}
     local has_port_mapping = false
-    local ports, port_set = {}, {}
     for i = 1, #metadata, 2 do
         local k = metadata[i]
         local v = metadata[i + 1]
         metadata_map[k] = v
         if k:match("^%d+$") then
             has_port_mapping = true
-            ports[#ports + 1] = k
-            port_set[k] = true
         end
         cache:set(ins_id .. ":" .. k, v, timeout)
     end
-    -- Drop the host-port keys of ports the previous fill cached but this
-    -- route no longer carries, then record this fill's ports for the read gate.
-    local ports_key = backend_cache.ports_key(ins_id)
-    backend_cache.drop_listed_ports(cache, ins_id, cache:get(ports_key), port_set)
-    cache:set(ports_key, backend_cache.encode_ports(ports), timeout)
     -- Optional fields must be re-written with encode_optional_cache_value so a
     -- missing Redis key becomes an explicit false negative-cache sentinel
     -- (ngx.shared.DICT returns nil for both "missing" and "evicted").

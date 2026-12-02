@@ -206,7 +206,9 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 
 Resume 会重建 guest NIC／主机端口，并重写 Redis 沙箱代理路由。CubeMaster 随后调用 CubeProxy 的 `POST /admin/backend_cache/delete` 清理 `local_cache`，避免流量继续打到 pause 前的旧 IP；清理失败时，Resume 会直接返回错误。
 
-**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，旧路由不会自行过期，沙箱将一直不可达。
+CubeProxy 从 Redis 读到路由后缓存 `timeout_min`–`timeout_max` 秒（默认 55–65；one-click 在 `global.conf`，Helm 为 `cubeProxy.timeout.min/max`）。命中缓存不会延长这个时间，所以即使清理失败，路由变化也会在 `timeout_max` 秒内同步到所有副本。Redis 不可达期间，CubeProxy 会继续使用已过期（但未被清理）的条目，保证运行中的沙箱仍可访问。调小这两个值可以缩短这个窗口，代价是 Redis 读取增多：每个副本对每个活跃沙箱，每个缓存周期读一次路由。
+
+**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，resume 失败；CubeProxy 会继续把请求转发到暂停前的地址，直到缓存条目过期。
 
 Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理失败不会导致操作失败，而是在后台按退避（1s 起翻倍，上限 30s）重试，最长一小时。重试成功前，仍持有该缓存的 CubeProxy 副本可能把这个沙箱的流量转发给地址的新主人。请对 `cube_route_owner_purge_failures_total` 配置告警；若 `cube_route_owner_purge_abandoned_total` 增长，请重启 CubeMaster 无法访问的 CubeProxy 副本。重试状态只保存在 CubeMaster 内存中，CubeMaster 重启后会丢失。
 
