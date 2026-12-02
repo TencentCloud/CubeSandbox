@@ -32,6 +32,59 @@ grep -Fq 'job_name: cubesandbox-network' "$TMP_DIR/default.yaml"
 grep -Fq 'metrics_path: /v1/metrics/network' "$TMP_DIR/default.yaml"
 echo "OK default probes, generated Grafana secret, component-log opt-in, and network-metrics scrape"
 
+# scrape_interval/scrape_timeout of the named job in a rendered file.
+job_cadence() {
+  awk -v job="$2" '
+    $0 ~ "job_name: " { in_job = ($NF == job) }
+    in_job && $1 == "scrape_interval:" { interval = $2 }
+    in_job && $1 == "scrape_timeout:" { print interval, $2; exit }
+  ' "$1"
+}
+[ "$(job_cadence "$TMP_DIR/default.yaml" cubesandbox-resource)" = '"15s" "10s"' ] || {
+  echo "resource job must keep observability.otelCollector.scrapeInterval" >&2; exit 1; }
+[ "$(job_cadence "$TMP_DIR/default.yaml" cubesandbox-network)" = '"30s" "10s"' ] || {
+  echo "network job must default to its own 30s/10s cadence" >&2; exit 1; }
+render --set-string observability.otelCollector.networkScrapeInterval=1m \
+  --set-string observability.otelCollector.networkScrapeTimeout=20s > "$TMP_DIR/network-cadence.yaml"
+[ "$(job_cadence "$TMP_DIR/network-cadence.yaml" cubesandbox-network)" = '"1m" "20s"' ] || {
+  echo "networkScrapeInterval/networkScrapeTimeout must reach the network job" >&2; exit 1; }
+for bad in "networkScrapeInterval=30" "networkScrapeInterval=0s" "networkScrapeTimeout=40s"; do
+  if render --set-string "observability.otelCollector.$bad" \
+    > "$TMP_DIR/bad-cadence.yaml" 2> "$TMP_DIR/bad-cadence.err"; then
+    echo "invalid network scrape cadence must fail Helm rendering: $bad" >&2
+    exit 1
+  fi
+  grep -Fq 'observability.otelCollector.networkScrape' "$TMP_DIR/bad-cadence.err"
+done
+echo "OK network job cadence is independent, configurable, and validated"
+
+# The Collector does not hot-reload its mounted config, so checksum/config must
+# follow the rendered otelcol.yaml: a template-only change (same values, same
+# chart version) has to roll the node-otelcol Pods on helm upgrade.
+node_otel_checksum() {
+  awk '/app.kubernetes.io\/component: node-otelcol/ { seen = 1 }
+       seen && $1 == "checksum/config:" { print $2; exit }' "$1"
+}
+render > "$TMP_DIR/checksum-a.yaml"
+[ "$(node_otel_checksum "$TMP_DIR/checksum-a.yaml")" = "$(node_otel_checksum "$TMP_DIR/default.yaml")" ] || {
+  echo "node-otelcol checksum/config must be deterministic" >&2; exit 1; }
+CHART_COPY="$TMP_DIR/chart-copy"
+cp -R "$CHART_DIR" "$CHART_COPY"
+sed 's/limit_mib: 256/limit_mib: 257/' "$CHART_DIR/templates/_observability.tpl" \
+  > "$CHART_COPY/templates/_observability.tpl"
+ORIGINAL_CHART_DIR="$CHART_DIR"
+CHART_DIR="$CHART_COPY"
+render > "$TMP_DIR/checksum-b.yaml"
+CHART_DIR="$ORIGINAL_CHART_DIR"
+grep -Fq 'limit_mib: 257' "$TMP_DIR/checksum-b.yaml"
+[ -n "$(node_otel_checksum "$TMP_DIR/checksum-a.yaml")" ] || {
+  echo "could not locate the node-otelcol checksum/config annotation" >&2; exit 1; }
+if [ "$(node_otel_checksum "$TMP_DIR/checksum-a.yaml")" = "$(node_otel_checksum "$TMP_DIR/checksum-b.yaml")" ]; then
+  echo "node-otelcol checksum/config must change when the rendered otelcol.yaml changes" >&2
+  exit 1
+fi
+echo "OK node-otelcol checksum/config follows the rendered Collector config"
+
 if render --set-string observability.backend.grafana.adminPassword=short \
   > "$TMP_DIR/short-grafana-password.yaml" 2> "$TMP_DIR/short-grafana-password.err"; then
   echo "short Grafana admin passwords must fail Helm rendering" >&2

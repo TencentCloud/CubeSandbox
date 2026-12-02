@@ -23,9 +23,39 @@ BIN_PATH="/usr/local/bin/otelcol-contrib"
 UNIT_NAME="cube-sandbox-otelcol.service"
 UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
+CUBELET_NETWORK_METRICS_URL="http://127.0.0.1:9998/v1/metrics/network"
 
 log() { echo "[cube-otelcol] $*" >&2; }
 die() { echo "[cube-otelcol] ERROR: $*" >&2; exit 1; }
+
+# Milliseconds for a single-unit Prometheus duration ("500ms", "30s", "1m").
+duration_ms() {
+  local name="$1" value="$2" scale
+  [[ "${value}" =~ ^([1-9][0-9]*)(ms|s|m|h)$ ]] || \
+    die "${name} must be a positive duration such as 30s or 1m (got '${value}')"
+  case "${BASH_REMATCH[2]}" in
+    ms) scale=1 ;;
+    s) scale=1000 ;;
+    m) scale=60000 ;;
+    h) scale=3600000 ;;
+  esac
+  printf '%s' "$(( BASH_REMATCH[1] * scale ))"
+}
+
+# /v1/metrics/network is higher-cardinality than the resource endpoint and
+# Cubelet serves at most two concurrent scrapes of it (extra ones get 503), so
+# it has its own, slower cadence instead of the resource job's 5s/3s.
+NETWORK_SCRAPE_INTERVAL=""
+NETWORK_SCRAPE_TIMEOUT=""
+resolve_network_scrape_settings() {
+  local interval_ms timeout_ms
+  NETWORK_SCRAPE_INTERVAL="${CUBE_METRICS_NETWORK_SCRAPE_INTERVAL:-30s}"
+  NETWORK_SCRAPE_TIMEOUT="${CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT:-10s}"
+  interval_ms="$(duration_ms CUBE_METRICS_NETWORK_SCRAPE_INTERVAL "${NETWORK_SCRAPE_INTERVAL}")"
+  timeout_ms="$(duration_ms CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT "${NETWORK_SCRAPE_TIMEOUT}")"
+  (( timeout_ms <= interval_ms )) || \
+    die "CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT (${NETWORK_SCRAPE_TIMEOUT}) must not exceed CUBE_METRICS_NETWORK_SCRAPE_INTERVAL (${NETWORK_SCRAPE_INTERVAL})"
+}
 
 yaml_dquote() {
   local value="$1"
@@ -228,6 +258,34 @@ check_cubelet_metrics() {
   fi
   rm -f "${body}"
   log "cubelet metrics endpoint returned 200"
+  check_cubelet_network_metrics
+}
+
+# The network job must not fail silently, but an older Cubelet without the
+# endpoint should still get resource metrics, so problems are warnings.
+check_cubelet_network_metrics() {
+  local body http_code
+  body="$(mktemp)"
+  http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_NETWORK_METRICS_URL}" || true)"
+  case "${http_code}" in
+    200)
+      if grep -q '^cubesandbox_network_exporter_up' "${body}"; then
+        log "cubelet network metrics endpoint returned 200"
+      else
+        log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 200 without cubesandbox_network_exporter_up; the cubesandbox-network job will export no network series"
+      fi
+      ;;
+    404)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 404; this Cubelet predates network metrics, so the cubesandbox-network job scrapes nothing until Cubelet is upgraded"
+      ;;
+    503)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 503 (two network scrapes already running); check for duplicate Prometheus jobs scraping this node"
+      ;;
+    *)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned ${http_code:-curl-failed}; network metrics will be missing until it serves 200"
+      ;;
+  esac
+  rm -f "${body}"
 }
 
 arch_name() {
@@ -306,6 +364,7 @@ write_otel_config() {
   if [[ "${logs_enabled}" == "true" || -n "${metrics_otlp_endpoint}" ]]; then
     need_file_storage="true"
   fi
+  resolve_network_scrape_settings
   mkdir -p "$(dirname "${destination}")"
   {
     printf 'receivers:\n'
@@ -322,8 +381,8 @@ write_otel_config() {
           static_configs:
             - targets: ["127.0.0.1:9998"]
         - job_name: cubesandbox-network
-          scrape_interval: 5s
-          scrape_timeout: 3s
+          scrape_interval: ${NETWORK_SCRAPE_INTERVAL}
+          scrape_timeout: ${NETWORK_SCRAPE_TIMEOUT}
           metrics_path: /v1/metrics/network
           static_configs:
             - targets: ["127.0.0.1:9998"]
@@ -625,6 +684,7 @@ install_collector() {
   node="$(node_ip)"
   [[ -n "${node}" ]] || die "CUBE_SANDBOX_NODE_IP is empty and the node address could not be read from the route table"
   require_safe_label "node" "${node}"
+  resolve_network_scrape_settings
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
     check_cubelet_metrics
   fi
@@ -660,10 +720,10 @@ EOF
   systemctl is-active --quiet "${UNIT_NAME}" || die "collector failed to start; journalctl -u ${UNIT_NAME}"
   curl -fsS --max-time 5 http://127.0.0.1:13133/ >/dev/null
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and remote-writing as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} (every ${NETWORK_SCRAPE_INTERVAL}) and remote-writing as node=${node}"
   fi
   if [[ -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} (every ${NETWORK_SCRAPE_INTERVAL}) and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
   fi
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
   if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]]; then

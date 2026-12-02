@@ -1,10 +1,10 @@
 # 沙箱可观测性部署（CubeObservability）
 
-CubeObservability 为 CubeSandbox 提供开箱即用的**沙箱资源指标**与**沙箱日志**可观测性方案。该能力在 one-click（CVM / 裸金属）和 Kubernetes Helm 安装流程中均**默认关闭**，通过一个环境变量或 Helm Value 即可按需开启，既支持部署内置的 Prometheus + Loki（或 Elasticsearch）+ Grafana 全栈，也支持直接对接团队已有的外部监控与日志平台。
+CubeObservability 为 CubeSandbox 提供开箱即用的**沙箱资源指标**、**节点网络指标**与**沙箱日志**可观测性方案。该能力在 one-click（CVM / 裸金属）和 Kubernetes Helm 安装流程中均**默认关闭**，通过一个环境变量或 Helm Value 即可按需开启，既支持部署内置的 Prometheus + Loki（或 Elasticsearch）+ Grafana 全栈，也支持直接对接团队已有的外部监控与日志平台。
 
 ::: tip 能力定位
 本文聚焦**指标（Metrics）与日志（Logs）**的采集、存储和看板展示：
-- 详细指标口径见 [沙箱资源指标](./resource-metrics.md)；
+- 详细指标口径见 [沙箱资源指标](./resource-metrics.md) 与 [网络指标](./network-metrics.md)；
 - 单机日志读取工具见 [沙箱日志](./sandbox-logs.md)；
 - 端到端请求耗时分析见 [分布式链路追踪](./tracing.md)。
 :::
@@ -19,7 +19,7 @@ CubeObservability 采用**节点侧轻量采集 + 中心侧集中存储与展示
 flowchart LR
   subgraph Node["计算节点（每台节点部署）"]
     direction TB
-    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/resource"]
+    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/{resource,network}"]
     LogsDir["沙箱日志目录<br/>/data/cubelet/log/&lt;sandbox-id&gt;/{stdout,stderr}"]
     PodLogs["组件容器日志（仅 Helm 可选）<br/>/var/log/pods（允许列表）"]
     OTel["OTel Collector Contrib<br/>prometheus + filelog<br/>（含本地游标与发送队列）"]
@@ -46,6 +46,7 @@ flowchart LR
 | 数据类型 | 数据源 | 采集方式 | 关键特性 |
 | --- | --- | --- | --- |
 | **沙箱资源指标** | 本机 Cubelet `127.0.0.1:9998/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 覆盖沙箱 CPU、内存及节点沙箱计数共 24 个指标族，自动附带 `cluster` / `node` 标签 |
+| **节点网络指标** | 本机 Cubelet `127.0.0.1:9998/v1/metrics/network` | 同一 `prometheus` receiver 中独立的 `cubesandbox-network` 抓取任务 | SNAT 端口压力、各沙箱流量与丢包，以及 `cubesandbox_network_exporter_up`；该端点基数更高且最多同时处理两个抓取请求，因此默认每 `30s` 抓取一次 |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
 | **组件容器日志**（仅 Helm 可选） | `/var/log/pods` 下允许列表内的 CubeSandbox 容器 | 独立只读 `component-otelcol` DaemonSet | 默认关闭，从文件末尾开始采集，不回放历史日志；one-click 暂不支持 |
 
@@ -99,7 +100,7 @@ flowchart LR
 | --- | --- | --- |
 | **宿主机环境** | 64 位 Linux（`amd64` / `arm64`）、`systemd` | 无需宿主机预装监控相关二进制 |
 | **基础命令工具** | `curl`、`tar`、`python3`（用于安全解包并校验 Loki 安装包） | `helm`、`kubectl` |
-| **Cubelet 要求** | Cubelet 正常运行并暴露 `127.0.0.1:9998/v1/metrics/resource` | 需保持默认 `cubeNode.hostNetwork=true`，以便同节点 Collector 访问 `127.0.0.1:9998` |
+| **Cubelet 要求** | Cubelet 正常运行并暴露 `127.0.0.1:9998/v1/metrics/resource`（采集网络指标还需 `/v1/metrics/network`；旧版 Cubelet 缺少该端点时安装器给出警告并继续） | 需保持默认 `cubeNode.hostNetwork=true`，以便同节点 Collector 访问 `127.0.0.1:9998` |
 | **持久化存储** | 宿主机本地磁盘（`/var/lib/cube-sandbox/*`） | 内置后端默认启用 PVC，需集群具备可用 `StorageClass`（仅临时验证可设 `persistence.enabled=false`） |
 | **Grafana 密码** | 必须显式配置 `CUBE_GRAFANA_ADMIN_PASSWORD`，**至少 16 个字符**且首尾不含空白 | 留空时自动生成 release 级随机 Secret；手工指定内联密码同样需至少 16 个字符 |
 
@@ -129,7 +130,11 @@ sudo systemctl is-active cube-sandbox-cubelet.service
 curl -fsS http://127.0.0.1:9998/v1/metrics/resource | \
   grep -E '^cubesandbox_(host_sandbox|guest_workload|node_sandbox_)'
 
-# 3. 如有运行中的沙箱，检查其 stdout/stderr 日志路径
+# 3. 检查网络指标接口（各 source 均应为 1）
+curl -fsS http://127.0.0.1:9998/v1/metrics/network | \
+  grep '^cubesandbox_network_exporter_up'
+
+# 4. 如有运行中的沙箱，检查其 stdout/stderr 日志路径
 SANDBOX_ID=<替换为实际沙箱ID>
 ls -l "/data/cubelet/log/${SANDBOX_ID}"/{stdout,stderr}
 ```
@@ -277,7 +282,8 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | 可观测性总开关 |
 | `observability.clusterId` | `cubesandbox` | 写入指标与日志的集群标签 |
 | `observability.backend.enabled` | `true` | 是否部署集群内 Prometheus、日志后端与 Grafana |
-| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 抓取周期（不得小于固定的 `10s` 超时） |
+| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 资源指标抓取周期（不得小于固定的 `10s` 超时） |
+| `observability.otelCollector.networkScrapeInterval` / `networkScrapeTimeout` | `30s` / `10s` | Cubelet 网络指标抓取周期与超时（超时不得大于周期） |
 | `observability.otelCollector.cubeletMetricsTarget` | `127.0.0.1:9998` | 本机 Cubelet 地址（要求 `cubeNode.hostNetwork=true`） |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | 节点持久状态目录（游标、队列、WAL） |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | 外部指标 OTLP/HTTP 或 Remote Write 地址（二选一） |
@@ -446,6 +452,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 - 指标看板覆盖 Cubelet 导出的全部 24 个指标族，下拉按 `cluster → node → sandbox_id → container_id` 逐级联动。
 - CPU 速率单位为使用核数；内存限额为已导出有限限额之和，不等同于物理机容量。
 - Host Sandbox 与 Guest Workload 记账口径不同，**不可直接相加**；缺样本不等于 `0`。
+- 内置看板暂未展示网络指标。可在 Grafana Explore 中查询 `cubesandbox_network_*`，指标说明与 PromQL 示例见 [网络指标](./network-metrics.md)。
 - Loki 仅将低基数字段 `service_name`、`cubesandbox_cluster_id`、`host_name` 建为索引 label，`cubesandbox_sandbox_id` 与 `log_iostream` 保留为 structured metadata，避免产生高基数 stream。
 :::
 
@@ -525,7 +532,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_ES_API_KEY` | 空 | ES API Key 鉴权（与 Basic Auth 二选一） |
 | | `CUBE_LOGS_ES_USER` / `CUBE_LOGS_ES_PASSWORD` | 空 | ES Basic Auth 凭据（必须成对设置） |
 | | `CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY` | `false` | 跳过 ES TLS 校验（仅限临时诊断） |
-| **采集微调** | `CUBE_LOGS_SANDBOX_ID` | `*` | 仅 systemd：限制采集单个沙箱 ID（排障时使用） |
+| **采集微调** | `CUBE_METRICS_NETWORK_SCRAPE_INTERVAL` / `CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT` | `30s` / `10s` | 节点 Collector 与 `prometheus scrape-job` 输出中 Cubelet 网络指标的抓取周期与超时（超时不得大于周期） |
+| | `CUBE_LOGS_SANDBOX_ID` | `*` | 仅 systemd：限制采集单个沙箱 ID（排障时使用） |
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
@@ -555,7 +563,7 @@ helm template cube ./deploy/kubernetes/chart \
 
 | 项目 | 默认行为与调优建议 |
 | --- | --- |
-| **抓取周期 / 超时** | systemd：`5s / 3s`；Helm：`15s / 10s`（Helm 周期不得小于固定超时 `10s`，较大规模建议保持 `15s`） |
+| **抓取周期 / 超时** | 资源指标：systemd `5s / 3s`，Helm `15s / 10s`（Helm 周期不得小于固定超时 `10s`，较大规模建议保持 `15s`）。网络指标：两者均为 `30s / 10s`（`CUBE_METRICS_NETWORK_SCRAPE_*` / `observability.otelCollector.networkScrape*`） |
 | **内存限制与批处理** | Collector `memory_limiter` 固定 `256MiB`（Helm Pod request/limit `128Mi / 512Mi`）；batch 大小 `1024`，超时 `2s`（systemd）/ `5s`（Helm） |
 | **队列与可靠性** | OTLP 使用 `1000` 容量的磁盘队列（`file_storage`）并持续重试；Remote Write 使用 WAL；ES 使用内存队列（`1000`、`10` 消费者、最多重试 `5` 次，持续故障可能丢日志） |
 | **数据保留策略** | 内置 Prometheus 与 Loki 默认保留 `15d`；Elasticsearch 需自行配置 ILM 清理策略 |

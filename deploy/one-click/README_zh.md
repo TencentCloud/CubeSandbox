@@ -249,7 +249,7 @@ curl -fsSL https://raw.githubusercontent.com/tencentcloud/CubeSandbox/master/dep
 `CUBE_METRICS_OTLP_HTTP_ENDPOINT` / `CUBE_LOGS_OTLP_HTTP_ENDPOINT` /
 `CUBE_LOGS_ES_ENDPOINT` 只配置数据去向，不会独立
 开启监控。本地解压安装请直接修改 `.env` 中的开关；在线管道安装则按上例通过
-`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标和
+`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标、网络指标和
 `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
 
 日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
