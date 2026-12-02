@@ -38,9 +38,9 @@ import (
 	imagesv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
-// purgeDeletedRouteFn drops the CubeProxy caches of a destroyed sandbox and
-// retries a failure in the background. Overridable in tests.
-var purgeDeletedRouteFn = cubeproxy.PurgeBackendCacheOrQueue
+// purgeDeletedRouteFn drops the CubeProxy caches of a destroyed sandbox, best
+// effort. Overridable in tests.
+var purgeDeletedRouteFn = cubeproxy.PurgeRouteCache
 
 type taskHandler interface {
 	HandleTask(ctx context.Context, t *Task) error
@@ -317,7 +317,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			// sandbox's addresses may go to another sandbox, and nothing else
 			// purges a cache entry of a route that no longer exists.
 			if err := purgeDeletedRouteFn(ctx, req.GetSandboxID(), hostIP); err != nil {
-				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s (queued for retry): %v", req.GetSandboxID(), err)
+				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s: %v", req.GetSandboxID(), err)
 			}
 			localcache.DeleteSandboxCache(req.GetSandboxID())
 			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {

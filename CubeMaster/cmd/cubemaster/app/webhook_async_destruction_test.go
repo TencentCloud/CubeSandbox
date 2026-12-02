@@ -85,7 +85,7 @@ func TestAppPublisherRealAsyncDelete(t *testing.T) {
 		}
 		return nil
 	})
-	p.ApplyFunc(cubeproxy.PurgeBackendCacheOrQueue, func(context.Context, string, string) error { return nil })
+	p.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
 	entered, release := make(chan int32, 2), make(chan struct{})
 	p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 		entered <- nodeCalls.Add(1)

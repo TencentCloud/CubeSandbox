@@ -166,7 +166,7 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
 	// Patching the function itself covers both the sync (sandbox) and async
 	// (task) destroy paths, which hold it in package variables.
-	p.ApplyFunc(cubeproxy.PurgeBackendCacheOrQueue, func(_ context.Context, sandboxID, nodeIP string) error {
+	p.ApplyFunc(cubeproxy.PurgeRouteCache, func(_ context.Context, sandboxID, nodeIP string) error {
 		f.order = append(f.order, "proxy-purge")
 		f.purges = append(f.purges, sandboxID+"@"+nodeIP)
 		return nil

@@ -70,7 +70,7 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 				require.Equal(t, "127.0.0.1", nodeIP)
 				require.Equal(t, proxyDeletes, purges+1, "purge only after the route is deleted")
 				purges++
-				return errors.New("proxy unreachable: retried in the background, destroy still succeeds")
+				return errors.New("proxy unreachable: best effort, destroy still succeeds")
 			}
 			p.ApplyFunc(localcache.DeleteSandboxCache, func(string) { cacheDeletes++ })
 			p.ApplyFunc(runAfterDestroyTaskSuccessHook, func(context.Context, string) error { hooks++; return nil })
