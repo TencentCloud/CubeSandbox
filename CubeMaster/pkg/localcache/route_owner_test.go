@@ -395,6 +395,24 @@ func TestStripSandboxProxyDialFieldsReleasesClaims(t *testing.T) {
 	}
 }
 
+// Pause names the node by ID and its current IP. The route still carries the
+// IP it was written with; the same node ID is enough to find it even when
+// this replica's node cache does not know the node yet.
+func TestStripSandboxProxyDialFieldsMatchesNodeID(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
+
+	if stripped, err := StripSandboxProxyDialFields(context.Background(), "sb-a", testHostID, "10.0.0.9"); err != nil || !stripped {
+		t.Fatalf("strip through the node ID = %v, %v", stripped, err)
+	}
+	assertDialFieldsStripped(t, mr, "sb-a")
+	for _, key := range portKeys("20000") {
+		if mr.Exists(key) {
+			t.Fatalf("owner index %s survived the pause", key)
+		}
+	}
+}
+
 func TestStripSandboxProxyDialFieldsLeavesOtherNodeRoute(t *testing.T) {
 	mr := setupRouteOwnerTest(t)
 	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
