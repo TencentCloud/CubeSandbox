@@ -113,6 +113,8 @@ const FSFREEZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ANNOTATION_K_ROOTFS_WL_PATH: &str = "cube.rootfs.wlayer.path";
 const PROC_PATH_NFS_CLIENT_IDENT: &str = "/sys/fs/nfs/net/nfs_client/identifier";
 const CONTAINER_CUSTOM_FILE_BASE: &str = "/run/custom_file";
+const CONTAINER_HOSTNAME_FILE: &str = "/etc/hostname";
+const CONTAINER_HOSTS_FILE: &str = "/etc/hosts";
 
 // Convenience macro to obtain the scope logger
 macro_rules! sl {
@@ -1395,6 +1397,40 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
                         )
                     ));
                 }
+
+                // Containers are not recreated on restore, so their
+                // /etc/hostname and /etc/hosts still carry the snapshot
+                // hostname and /etc/hosts no longer resolves the UTS name.
+                // Best effort: the UTS hostname is already correct, so a
+                // failed file refresh must not fail the restore.
+                let cids: Vec<String> = {
+                    let sandbox = self.sandbox.clone();
+                    let s = sandbox.lock().await;
+                    s.containers.keys().cloned().collect()
+                };
+                for cid in cids {
+                    match refresh_container_hostname_files(
+                        Path::new(CONTAINER_CUSTOM_FILE_BASE),
+                        &cid,
+                        &req.hostname,
+                    ) {
+                        Ok(Some(old)) => info!(
+                            sl!(),
+                            "restore hostname files refreshed";
+                            "container" => &cid,
+                            "old" => old,
+                            "new" => &req.hostname
+                        ),
+                        Ok(None) => {}
+                        Err(e) => warn!(
+                            sl!(),
+                            "restore hostname files refresh failed";
+                            "container" => &cid,
+                            "new" => &req.hostname,
+                            "error" => format!("{:?}", e)
+                        ),
+                    }
+                }
             }
 
             let duration_storage = start.elapsed().as_millis();
@@ -2484,6 +2520,90 @@ pub fn mount_custom_file(
     Ok(())
 }
 
+/// Point a restored container's /etc/hostname and /etc/hosts at `hostname`.
+///
+/// Both are bind mounts of the custom-file sources written by
+/// `mount_custom_file`, so rewriting the sources in place is enough for the
+/// container to see the change. Returns the old hostname when files were
+/// refreshed, or None when it is unchanged (pause/resume).
+///
+/// /etc/hosts is rewritten before /etc/hostname: the old name is only known
+/// from /etc/hostname, so a failure part way must leave it intact for a retry.
+fn refresh_container_hostname_files(
+    base: &Path,
+    cid: &str,
+    hostname: &str,
+) -> Result<Option<String>> {
+    let dir = base.join(cid);
+    let hostname_src = dir.join(CONTAINER_HOSTNAME_FILE.trim_start_matches('/'));
+    let hosts_src = dir.join(CONTAINER_HOSTS_FILE.trim_start_matches('/'));
+
+    let old = fs::read_to_string(&hostname_src)
+        .with_context(|| format!("read {}", hostname_src.display()))?
+        .trim()
+        .to_string();
+    if old == hostname {
+        return Ok(None);
+    }
+
+    if !old.is_empty() {
+        let hosts = fs::read_to_string(&hosts_src)
+            .with_context(|| format!("read {}", hosts_src.display()))?;
+        let updated = replace_hostname_in_hosts(&hosts, &old, hostname);
+        if updated != hosts {
+            rewrite_in_place(&hosts_src, updated.as_bytes())?;
+        }
+    }
+    rewrite_in_place(&hostname_src, hostname.as_bytes())?;
+    Ok(Some(old))
+}
+
+/// Truncate and rewrite an existing file. The container bind mount pins the
+/// inode, so the file must be neither created, unlinked nor renamed here.
+fn rewrite_in_place(path: &Path, content: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Replace `old` with `new` in the hostname fields of an /etc/hosts body.
+/// Addresses, other names, comments and untouched lines are kept as is.
+fn replace_hostname_in_hosts(hosts: &str, old: &str, new: &str) -> String {
+    let mut out = String::with_capacity(hosts.len() + new.len());
+    for line in hosts.split_inclusive('\n') {
+        let (body, eol) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let (entry, comment) = body.split_at(body.find('#').unwrap_or(body.len()));
+        let mut fields = entry.split_whitespace();
+        let addr = fields.next();
+        let names: Vec<&str> = fields.collect();
+        match addr {
+            Some(addr) if names.contains(&old) => {
+                let names: Vec<&str> = names
+                    .into_iter()
+                    .map(|n| if n == old { new } else { n })
+                    .collect();
+                out.push_str(addr);
+                out.push(' ');
+                out.push_str(&names.join(" "));
+                if !comment.is_empty() {
+                    out.push(' ');
+                    out.push_str(comment);
+                }
+            }
+            _ => out.push_str(body),
+        }
+        out.push_str(eol);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use nix::mount;
@@ -3363,5 +3483,120 @@ COMMIT
                 .contains("INPUT -s 2001:db8:100::1/128 -i sit+ -p tcp -m tcp --sport 512:65535"),
             "We should see the resulting rule"
         );
+    }
+
+    #[test]
+    fn test_replace_hostname_in_hosts() {
+        let old = "tpl-cd1c0123";
+        let new = "711be366a1b2";
+
+        // Cubelet layout: hostname line plus host aliases.
+        let hosts = "127.0.0.1 localhost tpl-cd1c0123\n10.0.0.2 db\n";
+        assert_eq!(
+            replace_hostname_in_hosts(hosts, old, new),
+            "127.0.0.1 localhost 711be366a1b2\n10.0.0.2 db\n"
+        );
+
+        // Only whole hostname fields change; comments and other lines stay.
+        let hosts = "# tpl-cd1c0123 built\n\
+                     127.0.0.1\tlocalhost tpl-cd1c0123 # self\n\
+                     10.0.0.3 tpl-cd1c0123x\n\
+                     \n\
+                     10.0.0.4 tpl-cd1c0123";
+        assert_eq!(
+            replace_hostname_in_hosts(hosts, old, new),
+            "# tpl-cd1c0123 built\n\
+             127.0.0.1 localhost 711be366a1b2 # self\n\
+             10.0.0.3 tpl-cd1c0123x\n\
+             \n\
+             10.0.0.4 711be366a1b2"
+        );
+
+        // No match leaves the content byte-identical.
+        let hosts = "127.0.0.1 localhost other\n";
+        assert_eq!(replace_hostname_in_hosts(hosts, old, new), hosts);
+    }
+
+    #[test]
+    fn test_refresh_container_hostname_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let etc = base.join("c1/etc");
+        fs::create_dir_all(&etc).unwrap();
+        let (hostname_src, hosts_src) = (etc.join("hostname"), etc.join("hosts"));
+        fs::write(&hostname_src, "tpl-cd1c0123").unwrap();
+        fs::write(
+            &hosts_src,
+            "127.0.0.1 localhost tpl-cd1c0123\n10.0.0.2 db\n",
+        )
+        .unwrap();
+        let inodes = |p: &Path| fs::metadata(p).unwrap().ino();
+        let (hostname_ino, hosts_ino) = (inodes(&hostname_src), inodes(&hosts_src));
+
+        let refreshed = refresh_container_hostname_files(base, "c1", "711be366a1b2").unwrap();
+        assert_eq!(refreshed.as_deref(), Some("tpl-cd1c0123"));
+        assert_eq!(fs::read_to_string(&hostname_src).unwrap(), "711be366a1b2");
+        assert_eq!(
+            fs::read_to_string(&hosts_src).unwrap(),
+            "127.0.0.1 localhost 711be366a1b2\n10.0.0.2 db\n"
+        );
+        // Rewritten in place: existing bind mounts keep seeing the files.
+        assert_eq!(inodes(&hostname_src), hostname_ino);
+        assert_eq!(inodes(&hosts_src), hosts_ino);
+
+        // Same hostname again (pause/resume) is a no-op.
+        let refreshed = refresh_container_hostname_files(base, "c1", "711be366a1b2").unwrap();
+        assert_eq!(refreshed, None);
+
+        // Missing sources are an inconsistent state, not something to create.
+        assert!(refresh_container_hostname_files(base, "c2", "711be366a1b2").is_err());
+        assert!(!base.join("c2").exists());
+    }
+
+    #[test]
+    fn test_refresh_container_hostname_files_through_ro_bind() {
+        skip_if_not_root!();
+        // unshare(CLONE_NEWNS) and mount need CAP_SYS_ADMIN.
+        skip_if_no_cap!(Cap::SYS_ADMIN);
+
+        let dir = tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let etc = base.join("c1/etc");
+        fs::create_dir_all(&etc).unwrap();
+        let hostname_src = etc.join("hostname");
+        fs::write(&hostname_src, "tpl-cd1c0123").unwrap();
+        fs::write(etc.join("hosts"), "127.0.0.1 localhost tpl-cd1c0123\n").unwrap();
+        let target = dir.path().join("container_hostname");
+        fs::write(&target, "").unwrap();
+
+        // A thread in its own mount ns stands in for the container: the
+        // target is a read-only bind of the source, as mount_custom_file sets up.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (src_c, target_c) = (hostname_src.clone(), target.clone());
+        let container = std::thread::spawn(move || {
+            unshare(CloneFlags::CLONE_FS | CloneFlags::CLONE_NEWNS).unwrap();
+            let none = None::<&str>;
+            mount::mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none).unwrap();
+            mount::mount(Some(&src_c), &target_c, none, MsFlags::MS_BIND, none).unwrap();
+            mount::mount(
+                none,
+                &target_c,
+                none,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                none,
+            )
+            .unwrap();
+            ready_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            fs::read_to_string(&target_c).unwrap()
+        });
+
+        ready_rx.recv().unwrap();
+        refresh_container_hostname_files(&base, "c1", "711be366a1b2").unwrap();
+        done_tx.send(()).unwrap();
+        assert_eq!(container.join().unwrap(), "711be366a1b2");
     }
 }
