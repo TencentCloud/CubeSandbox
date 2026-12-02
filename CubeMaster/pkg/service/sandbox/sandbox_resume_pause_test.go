@@ -877,3 +877,50 @@ func TestPauseRerouteCapsRPCTimeoutToRemainingLockBudget(t *testing.T) {
 	require.LessOrEqual(t, timeouts[1], 45*time.Second)
 	require.Greater(t, timeouts[1], 30*time.Second)
 }
+
+func TestClearStalePauseBindingPreservesReadyBindingWhenAllCandidatesReportPaused(t *testing.T) {
+	sandboxID := "sb-pause-ready-paused"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{
+			SandboxID:    sandboxID,
+			SnapshotID:   "snap-ready-paused",
+			NodeID:       "node-3",
+			NodeIP:       "10.0.0.3",
+			Status:       "READY",
+			Backend:      "s3",
+			RemoteStatus: "ready",
+		}, nil
+	})
+	deleteCalled := false
+	patches.ApplyFunc(pausesnap.Delete, func(context.Context, string) error {
+		deleteCalled = true
+		return nil
+	})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-2", HostIP: "10.0.0.2"}, true
+	}
+
+	var probed []string
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.ListWithTimeout, func(_ context.Context, addr string, _ *cubebox.ListCubeSandboxRequest, _ time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
+		probed = append(probed, addr)
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_PAUSED}},
+		}}}, nil
+	})
+
+	newHostID, newHostIP, ok, clearErr := clearStalePauseBindingIfRunning(context.Background(), "req-ready-paused", sandboxID, "10.0.0.1")
+	require.NoError(t, clearErr)
+	require.False(t, ok)
+	require.Empty(t, newHostID)
+	require.Empty(t, newHostIP)
+	require.False(t, deleteCalled)
+	require.Equal(t, []string{"10.0.0.2", "10.0.0.1", "10.0.0.3"}, probed)
+}
