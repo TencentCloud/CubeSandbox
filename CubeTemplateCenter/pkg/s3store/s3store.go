@@ -117,28 +117,30 @@ func (c *Client) FullObjectKey(artifactID string) string {
 	return blobstore.ArtifactExt4Key(c.cfg.ArtifactPrefix, artifactID)
 }
 
-// Upload uploads a local ext4 file and returns the object key.
-// sha256 is optional; when set it is written as UserMetadata on the original PUT.
-func (c *Client) Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, error) {
+// Upload uploads a local ext4 file and returns the object key and the SHA-256
+// the store computed over the uploaded bytes.
+// sha256 is optional; when set it is verified and written as UserMetadata on
+// the original PUT.
+func (c *Client) Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, string, error) {
 	key := c.ObjectKey(artifactID)
 	f, err := os.Open(localPath)
 	if err != nil {
-		return "", fmt.Errorf("open %s: %w", localPath, err)
+		return "", "", fmt.Errorf("open %s: %w", localPath, err)
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return "", fmt.Errorf("stat %s: %w", localPath, err)
+		return "", "", fmt.Errorf("stat %s: %w", localPath, err)
 	}
-	_, err = c.store.Put(ctx, key, f, blobstore.PutOptions{
+	info, err := c.store.Put(ctx, key, f, blobstore.PutOptions{
 		ContentType: "application/octet-stream",
 		Size:        st.Size(),
 		SHA256:      sha256,
 	})
 	if err != nil {
-		return "", fmt.Errorf("put object %s: %w", key, err)
+		return "", "", fmt.Errorf("put object %s: %w", key, err)
 	}
-	return c.FullObjectKey(artifactID), nil
+	return c.FullObjectKey(artifactID), info.SHA256, nil
 }
 
 // PresignedGetURL generates a download URL for the artifact.
