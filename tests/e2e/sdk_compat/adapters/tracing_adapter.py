@@ -381,7 +381,7 @@ class TracingSandboxAdapter(SandboxAdapter):
             lambda: self._wrapped.get_host(port),
         )
 
-    def get_exposed_port_endpoint(self, port: int) -> str | None:
+    def get_exposed_port_endpoint(self, port: int) -> str:
         return self._trace.capture(
             "get_exposed_port_endpoint",
             {

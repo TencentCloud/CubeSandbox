@@ -297,7 +297,7 @@ class CubeSandboxAdapter(SandboxAdapter):
     def get_host(self, port: int) -> str:
         return str(self._sandbox.get_host(port))
 
-    def get_exposed_port_endpoint(self, port: int) -> str | None:
+    def get_exposed_port_endpoint(self, port: int) -> str:
         return self._sandbox.get_exposed_port_endpoint(port)
 
     def traffic_access_token(self) -> str | None:

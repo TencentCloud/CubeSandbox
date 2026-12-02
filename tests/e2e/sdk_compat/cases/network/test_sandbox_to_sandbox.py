@@ -583,7 +583,7 @@ def test_host_port_mapping_respects_egress_policy(
 
 def _exposed_port_raw(config: SdkE2EConfig, sandbox_id: str, port: int) -> requests.Response:
     """GET /sandboxes/{id}/exposed-ports/{port} without the SDK, to pin the
-    wire contract (status code and the available/reason fields)."""
+    wire contract (status code and body)."""
     return requests.get(
         f"{config.cube_api_url.rstrip('/')}/sandboxes/{sandbox_id}/exposed-ports/{port}",
         headers=auth_headers(),
@@ -623,9 +623,10 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
     """A paused sandbox has no host-port endpoint; resume publishes a new one.
 
     Pause releases the sandbox's host ports and sandbox IP and strips them from
-    its route, so the exposed-port API must answer 200 with available=false
-    (the SDK returns None) instead of an error, still 404 for a port the
-    sandbox never exposed, and a working endpoint again after resume.
+    its route, so the exposed-port API must answer 404 (the SDK raises its
+    not-found error) rather than hand out an address another sandbox may now
+    own, keep 404 for a port the sandbox never exposed, and publish a working
+    endpoint again after resume.
     """
     require_capabilities(sdk_backend, PAUSE_RESUME)
     if not s2s_expose_template_id:
@@ -659,16 +660,17 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
 
             def check_paused_endpoint() -> None:
                 resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, SERVICE_PORT)
-                assert resp.status_code == 200, (
-                    f"exposed-port of a paused sandbox must not be an error; "
+                assert resp.status_code == 404, (
+                    f"a paused sandbox has no endpoint and must answer 404; "
                     f"status={resp.status_code} body={resp.text[:200]!r}"
                 )
-                payload = resp.json()
-                assert payload.get("available") is False, payload
-                assert payload.get("reason") == "paused", payload
-                assert payload.get("endpoint") == "", payload
 
-                assert sandbox_b.get_exposed_port_endpoint(SERVICE_PORT) is None
+                with pytest.raises(Exception) as excinfo:
+                    sandbox_b.get_exposed_port_endpoint(SERVICE_PORT)
+                assert getattr(excinfo.value, "status_code", None) == 404, (
+                    f"the SDK must raise its not-found error for a paused sandbox, "
+                    f"got {type(excinfo.value).__name__}: {excinfo.value}"
+                )
 
                 resp = _exposed_port_raw(sdk_e2e_config, sandbox_b.sandbox_id, unexposed_port)
                 assert resp.status_code == 404, (
@@ -680,11 +682,6 @@ def test_host_port_endpoint_unavailable_while_paused_and_renewed_on_resume(
                 sandbox_b, sdk_e2e_config, while_paused=check_paused_endpoint
             )
 
-            resp = _exposed_port_raw(sdk_e2e_config, resumed_b.sandbox_id, SERVICE_PORT)
-            assert resp.status_code == 200 and resp.json().get("available") is True, (
-                f"resumed sandbox should publish its endpoint; "
-                f"status={resp.status_code} body={resp.text[:200]!r}"
-            )
             new_endpoint = _wait_host_port_endpoint(resumed_b, sdk_e2e_config)
             rc, code, body = _curl_until_ready(
                 sandbox_a, sdk_e2e_config, f"http://{new_endpoint}/"
@@ -771,7 +768,6 @@ def _route_addresses(config: SdkE2EConfig, sandbox_id: str) -> tuple[str, str, i
         f"exposed-port of {sandbox_id}: status={resp.status_code} body={resp.text[:200]!r}"
     )
     payload = resp.json()
-    assert payload.get("available") is True, payload
     return payload.get("hostIP") or "", payload.get("sandboxIP") or "", int(payload.get("hostPort") or 0)
 
 
@@ -874,7 +870,7 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
         # The route itself no longer names any address, so the 502 fallback
         # holds even if the pause gate lets the request through.
         resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
-        assert resp.status_code == 200 and resp.json().get("available") is False, (
+        assert resp.status_code == 404, (
             f"paused A must not publish an address now owned by B; "
             f"status={resp.status_code} body={resp.text[:200]!r}"
         )
