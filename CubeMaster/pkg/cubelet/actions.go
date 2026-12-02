@@ -178,22 +178,26 @@ func GetStorageMetrics(ctx context.Context, calleeEp string,
 	return c.GetStorageMetrics(ctx, req)
 }
 
-// ListWithTimeout queries Cubelet with an explicit RPC deadline so bounded
-// probes (such as stale-pause and reroute checks) stay within the pause lock
-// budget without altering List's timeout behavior for other callers.
+func listContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec) * time.Second
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// ListWithTimeout queries Cubelet with a deadline derived from ctx and bounded
+// by timeout so callers and bounded probes (such as stale-pause and reroute
+// checks) enforce cancellation and combined Dial+RPC deadlines cleanly.
 func ListWithTimeout(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
-	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	rpcCtx, cancel := listContext(ctx, timeout)
+	defer cancel()
+	conn, err := grpcconn.GetWorkerConn(rpcCtx, calleeEp)
 	if err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	if timeout <= 0 {
-		timeout = time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec) * time.Second
-	}
-	rpcCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 	return c.List(rpcCtx, req)
 }
 

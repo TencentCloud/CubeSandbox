@@ -43,3 +43,44 @@ func TestAppSnapshotContextPreservesEarlierParentDeadline(t *testing.T) {
 		t.Fatal("AppSnapshot context did not preserve parent cancellation")
 	}
 }
+
+func TestListContextUsesTimeoutAndPreservesCallerDeadline(t *testing.T) {
+	start := time.Now()
+	ctx, cancel := listContext(context.Background(), 2*time.Second)
+	defer cancel()
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("listContext has no deadline")
+	}
+	remaining := deadline.Sub(start)
+	if remaining < 1500*time.Millisecond || remaining > 3*time.Second {
+		t.Fatalf("listContext deadline offset = %v, want ~2s", remaining)
+	}
+
+	parent, cancelParent := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelParent()
+	bounded, cancelBounded := listContext(parent, 5*time.Second)
+	defer cancelBounded()
+
+	boundedDeadline, ok := bounded.Deadline()
+	if !ok {
+		t.Fatal("bounded listContext has no deadline")
+	}
+	if boundedDeadline.Sub(start) > 500*time.Millisecond {
+		t.Fatalf("listContext did not preserve earlier parent deadline: %v", boundedDeadline.Sub(start))
+	}
+
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	canceledCtx, cancelChild := listContext(canceled, 5*time.Second)
+	defer cancelChild()
+	select {
+	case <-canceledCtx.Done():
+		if !errors.Is(canceledCtx.Err(), context.Canceled) {
+			t.Fatalf("canceledCtx error = %v, want context.Canceled", canceledCtx.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listContext did not propagate parent cancellation")
+	}
+}
