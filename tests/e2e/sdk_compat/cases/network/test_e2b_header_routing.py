@@ -12,7 +12,7 @@ without wildcard DNS. This module exercises that fallback against envd:
     the envd port 49983 by default
   - a request with neither Host routing attributes nor E2b headers is
     rejected with 400
-  - an unknown sandbox id resolves no route and is rejected with 404
+  - an unknown sandbox id resolves no route and is rejected with 502
 
 Requires CUBE_PROXY_NODE_IP (the test dials CubeProxy by IP). Skips when it
 is unset — deployments reached through wildcard DNS keep covering the
@@ -65,7 +65,12 @@ def test_e2b_header_routing_envd_via_fixed_address(
         )
 
         unknown = client.get(url, headers={"E2b-Sandbox-Id": "0" * 32})
-        assert unknown.status_code == 404, (
-            f"unknown sandbox id should resolve no route (404); got "
+        assert unknown.status_code == 502, (
+            f"unknown sandbox id should resolve no route (502); got "
             f"{unknown.status_code}: {unknown.text[:200]!r}"
+        )
+        # The E2B SDKs key on the message, not the bare status.
+        assert "The sandbox was not found" in unknown.text, (
+            f"502 body must carry the E2B message; got "
+            f"{unknown.text[:200]!r}"
         )

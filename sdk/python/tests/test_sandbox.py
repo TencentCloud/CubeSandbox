@@ -203,6 +203,20 @@ class TestCreate:
         body = m.call_args.kwargs["json"]
         assert "distributionScope" not in body
 
+    def test_create_sends_cpu_and_memory(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, status=201)) as m:
+            Sandbox.create(cpu_count=4000, memory_mb=2048, config=make_config())
+        body = m.call_args.kwargs["json"]
+        assert body["cpu"] == 4000
+        assert body["memory"] == 2048
+
+    def test_create_omits_cpu_and_memory_when_none(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, status=201)) as m:
+            Sandbox.create(config=make_config())
+        body = m.call_args.kwargs["json"]
+        assert "cpu" not in body
+        assert "memory" not in body
+
     def test_create_template_not_found(self):
         with patch("requests.Session.post",
                    return_value=mock_response({"message": "template not found"}, status=404)):
@@ -2273,6 +2287,30 @@ class TestFilesystem:
         with patch.object(sb, "_build_data_client", return_value=client):
             assert sb.files.exists("/tmp/missing.txt") is False
 
+    def test_exists_raises_on_proxy_sandbox_not_found(self):
+        sb = make_sandbox()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(502, json={
+                "sandboxId": "sb-test", "message": "The sandbox was not found", "code": 502,
+            })
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(SandboxNotFoundError, match="The sandbox was not found"):
+                sb.files.exists("/tmp/f.txt")
+
+    def test_exists_raises_on_404_without_envd_code(self):
+        sb = make_sandbox()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"error": "not found"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(IOError, match="Filesystem Stat failed"):
+                sb.files.exists("/tmp/f.txt")
+
     def test_remove_success(self):
         sb = make_sandbox()
         seen = {}
@@ -3335,6 +3373,8 @@ class TestTemplateAPI:
                 probe_path="/health",
                 cpu_count=2000,
                 memory_mb=2048,
+                max_cpu_count=8000,
+                max_memory_mb=4096,
                 envs={"A": "1"},
                 allow_internet_access=True,
                 config=config,
@@ -3351,6 +3391,8 @@ class TestTemplateAPI:
                 "probePath": "/health",
                 "cpu": 2000,
                 "memory": 2048,
+                "maxCpu": 8000,
+                "maxMemory": 4096,
                 "env": ["A=1"],
                 "allowInternetAccess": True,
             },

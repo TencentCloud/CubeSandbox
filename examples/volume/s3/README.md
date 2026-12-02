@@ -4,7 +4,7 @@ Bring any S3-compatible object store (AWS S3, Tencent Cloud COS, Cloudflare R2, 
 
 > **This page is an operator reference** for those who need to **deploy the plugin manually / connect external S3**.
 >
-> **If you're on the default install (one-click or Helm defaults)** — the installer already started MinIO, installed the plugin, and wrote the credentials. **You don't need this page** — see the user tutorial: [S3 Volumes](../../../docs/guide/s3-volume.md).
+> **If you're on the default install (one-click or Helm defaults)** — the installer already started MinIO, installed the plugin, and wrote the credentials. **You don't need this page** — see the user tutorial: [S3 Volumes](../../../docs/guide/volume.md).
 
 中文文档：[README.zh.md](README.zh.md)
 
@@ -27,7 +27,7 @@ The plugin is a single static Go binary with a built-in S3 client, so the contro
 
 | Your situation | Go to |
 |----------------|-------|
-| Default install (one-click / Helm defaults), want to use S3 Volume | [User tutorial](../../../docs/guide/s3-volume.md) — just use the SDK, no config |
+| Default install (one-click / Helm defaults), want to use S3 Volume | [User tutorial](../../../docs/guide/volume.md) — just use the SDK, no config |
 | Want to swap the bundled MinIO for external S3 | This page from [§2](#2-install-plugin-and-credentials) — just edit `volume-s3.conf` |
 | Each user brings their own bucket / credentials, no redeploy | [Dynamic buckets and credential references](#dynamic-buckets-and-credential-references) |
 | Deploying the S3 Volume plugin from scratch | This whole page |
@@ -369,6 +369,7 @@ python3 verify_volume.py
 | `no plugin registered for driver "s3"` | Cubelet missing the same-name plugin, or not restarted |
 | Attach fails, `s3fs mount failed` | `ls /dev/fuse`; credentials and `ENDPOINT` in `volume-s3.conf`; run the manual attach in [§5](#5-restart-services-and-verify) to see the s3fs error |
 | Attach fails, s3fs log `NoSuchKey` for `volumes/<id>/` | Create must PUT the trailing-slash directory object (s3fs mkdir). A `.keep` file under the prefix is a different key. Upgrade the plugin if an older copy still writes `.keep`. |
+| Attach fails with `process exited 0 but path is not a mountpoint`; `journalctl -t s3fs` shows `Remote mountpath /<prefix> not found` (`/volumes/<id>` for a legacy volume) | s3fs 1.96+ only mounts a subdirectory whose `<prefix>/` object has `Content-Type: application/x-directory` and `x-amz-meta-{mode,uid,gid,atime,ctime,mtime}`. A volume created by an older plugin has a bare marker. For legacy volumes (created without `private_data`), upgrade the plugin, then rewrite each marker with `cube-volume-s3 --op create --volume-id <id>` (idempotent, touches only the empty marker object). This does not repair a dynamic volume: without `--private-data` it writes `volumes/<id>/` in the global `BUCKET`, not the volume's prefix, and with the volume's `private_data` it refuses a prefix that already holds data (`prefix "..." already contains objects`). For dynamic volumes, add `-ocompat_dir` to `S3FS_EXTRA_OPTS` on every Cubelet node. That option works for both kinds of volume and needs no plugin upgrade, but s3fs 1.90 does not understand it. |
 | `open config ...: no such file or directory` | `volume-s3.conf` must sit next to the plugin binary, or `CUBE_S3_CONFIG` must point at it |
 | `InvalidAccessKeyId` / `SignatureDoesNotMatch` | Key pair wrong, lacks bucket permission, or `REGION` doesn't match what the endpoint expects for SigV4 |
 | `bucket "..." does not exist` on a dynamic create | Dynamic buckets are never auto-created: create the bucket first, or fix `bucket` in `private_data` |
@@ -512,7 +513,7 @@ make cube-volume-s3-test
 
 | Doc | Content |
 |-----|---------|
-| [S3 Volumes (user tutorial)](../../../docs/guide/s3-volume.md) | End-user quick start |
+| [S3 Volumes (user tutorial)](../../../docs/guide/volume.md) | End-user quick start |
 | [Volume Plugin framework](../../../docs/guide/volume-plugin.md) | Protocol, RefCount, Hook semantics |
 | [COS example](../cos/README.md) | The reference plugin this one is modelled on |
 | [s3fs-fuse](https://github.com/s3fs-fuse/s3fs-fuse) | Mount driver options and behavior |

@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/containers"
@@ -818,7 +819,17 @@ func normalizeSnapshotRestorePath(path string) string {
 }
 
 func inferSnapshotResDirFromRequest(req *cubebox.RunCubeSandboxRequest) (string, error) {
-	if req == nil || len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
+	if req == nil {
+		return "", fmt.Errorf("local snapshot not exist")
+	}
+	if ann := req.GetAnnotations(); ann != nil {
+		snapCPU, errCPU := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotCPU]))
+		snapMem, errMem := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotMemoryMB]))
+		if errCPU == nil && errMem == nil && snapCPU > 0 && snapMem > 0 {
+			return fmt.Sprintf("%dC%dM", snapCPU, snapMem), nil
+		}
+	}
+	if len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
 		return "", fmt.Errorf("local snapshot not exist")
 	}
 

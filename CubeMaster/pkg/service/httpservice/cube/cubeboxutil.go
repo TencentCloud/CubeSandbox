@@ -24,6 +24,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
@@ -137,7 +139,11 @@ func applyTemplateToContainer(ctr *types.Container, templateCtr *types.Container
 
 	ctr.Syscalls = templateCtr.Syscalls
 	ctr.Sysctls = templateCtr.Sysctls
-	ctr.SecurityContext = templateCtr.SecurityContext
+	// A request's security context replaces the template's as a whole: its bool
+	// fields cannot tell "unset" from false, so a field-level merge is unsound.
+	if ctr.SecurityContext == nil {
+		ctr.SecurityContext = templateCtr.SecurityContext
+	}
 
 	ctr.Envs = append(ctr.Envs, templateCtr.Envs...)
 	applyTemplateVolumeMounts(templateCtr, ctr)
@@ -163,6 +169,9 @@ func applyTemplateToContainer(ctr *types.Container, templateCtr *types.Container
 	}
 	if ctr.LivenessProbe == nil {
 		ctr.LivenessProbe = templateCtr.LivenessProbe
+	}
+	if ctr.Lifecycle == nil {
+		ctr.Lifecycle = templateCtr.Lifecycle
 	}
 
 	return nil
@@ -552,7 +561,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}()
 	if strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
-		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, pinToOrigin)
+		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, templateReq, pinToOrigin)
 		if err != nil {
 			return err
 		}
@@ -596,6 +605,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 
+	requestedRes := requestedSandboxResources(reqInOut)
 	for i, templateCtr := range templateReq.Containers {
 		if len(reqInOut.Containers) <= i {
 
@@ -605,6 +615,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		if err := applyTemplateToContainer(reqInOut.Containers[i], templateCtr, i); err != nil {
 			return err
 		}
+	}
+	if err := applySandboxResourceOverride(templateReq, reqInOut, requestedRes); err != nil {
+		return err
 	}
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
@@ -876,14 +889,14 @@ func bindSnapshotCreateReplica(ctx context.Context, snapshotID string, reqInOut 
 }
 
 func bindSnapshotCreateReplicaWithHostMount(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) error {
-	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, pinToOrigin)
+	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, nil, pinToOrigin)
 	return err
 }
 
 // bindSnapshotCreateReplicaForCreate places the sandbox and returns the
 // restore source it used; nil on the legacy local fallback. A filesystem-only
 // source is never pinned to its origin.
-func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
+func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
 	delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	if err := ensureSnapshotReadyForNewUseFn(ctx, snapshotID); err != nil {
 		return nil, err
@@ -894,7 +907,7 @@ func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, 
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, src, pinToOrigin)
+		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, templateReq, src, pinToOrigin)
 	} else if err != nil && !errors.Is(err, templatecenter.ErrSnapshotNotFound) &&
 		!errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized) {
 		return nil, err
@@ -917,7 +930,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	if !restoreplace.CanCrossNode(src.Backend, src.RemoteStatus) {
 		home := &restoreplace.Placement{
 			NodeID: strings.TrimSpace(src.OriginNodeID),
-			NodeIP: strings.TrimSpace(src.OriginNodeIP),
+			NodeIP: localcache.ResolveNodeIP(src.OriginNodeID, strings.TrimSpace(src.OriginNodeIP)),
 		}
 		if home.NodeID == "" && home.NodeIP == "" {
 			return nil, fmt.Errorf("snapshot %s: origin node unknown and snapshot cannot restore cross-node", snapshotID)
@@ -933,6 +946,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		kind = restoreplace.FilesystemColdBoot
 	}
 	return decideRestorePlacementFn(ctx, restoreplace.Input{
+		SourceMachineType:   nodemeta.NodeMachineType(src.OriginNodeID, src.OriginNodeIP),
 		SnapshotID:          src.SnapshotID,
 		Backend:             src.Backend,
 		RemoteStatus:        src.RemoteStatus,
@@ -947,12 +961,16 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	})
 }
 
-func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+	effectiveReq, err := effectiveRequestForSnapshotPlacement(templateReq, reqInOut)
+	if err != nil {
+		return err
+	}
 	var reqRes *selctx.RequestResource
-	if config.GetConfig() != nil {
-		if r, err := sandbox.RequestResources(reqInOut); err == nil {
-			reqRes = r
-		}
+	if r, err := sandbox.RequestResources(effectiveReq); err == nil {
+		reqRes = r
+	} else if templateReq != nil {
+		return err
 	}
 	instanceType := strings.TrimSpace(reqInOut.InstanceType)
 	if instanceType == "" {

@@ -179,6 +179,23 @@ One-click does not create an extra global `configs/` layer on the target machine
 
 `Cubelet` uses the existing `dynamicconf/conf.yaml` from the repository as-is, and its embedded network runtime reads the network plugin configuration from `Cubelet/config/config.toml` directly. `cube-api` and `cubeops` read environment variables from `.one-click.env` on startup. CubeOps warehouse knobs are `CUBE_OPS_WAREHOUSE_*` (timeouts, GitHub/CNB allow-lists and tokens) plus `CUBE_OPS_S3_*`; by default the warehouse reuses the volume MinIO/S3 connection with a dedicated `cube-ops` bucket, so no extra S3 setup is needed. There is no CubeOps YAML file in the one-click layout. `cube-api` listens on `0.0.0.0:3000` by default and forwards to the local `cubemaster`. MySQL/Redis are always deployed to `/usr/local/services/cubetoolbox/support` and run in Docker containers managed by dedicated systemd services on the target machine. `cube proxy` is always deployed to `/usr/local/services/cubetoolbox/cubeproxy`, built locally from the bundled build context, and managed by systemd. WebUI is deployed to `/usr/local/services/cubetoolbox/webui`, listens on `12088` by default, serves the packaged `webui/dist` directory through a standard nginx container, and proxies `/cubeapi` to CubeAPI through Docker `host-gateway` under systemd management.
 
+For COS/OBS endpoints that require virtual-hosted addressing, set
+`CUBE_S3_ADDRESSING_STYLE=virtual` in `.env`. CubeMaster and CubeTemplateCenter use
+the shared setting. CubeOps inherits it unless `CUBE_OPS_S3_ADDRESSING_STYLE`
+has a non-empty value after trimming whitespace. `virtual` requires an
+external DNS endpoint that supports bucket subdomains; the installer rejects
+bundled MinIO and IP endpoints before stopping services.
+
+Both keys accept `auto`, `path`, or `virtual` and default to unset. Assign a
+literal mode with one `KEY=VALUE` per line, optionally prefixed by `export`. The installer
+saves the keys that are set to `.one-click.env`. On upgrades, `.env` takes
+precedence over the installer environment, and an explicit empty value
+clears a previous setting. Omitted keys retain their previous runtime value.
+An empty `CUBE_OPS_S3_ADDRESSING_STYLE` inherits the shared style.
+The existing upgrade merge requires `python3`. The warehouse keeps its separate
+`cube-ops` bucket. The addressing style does not configure the S3 volume
+plugin or S3lvol. Their connection settings still come from `CUBE_S3_*`.
+
 ### OpenTelemetry tracing (optional)
 
 Tracing is off by default. Configure it **before install** by setting
@@ -931,6 +948,74 @@ runs without prompting — running `destroy.sh` itself confirms the teardown.
 The same files are also embedded inside `assets/package/sandbox-package.tar.gz`
 (consumed by the jumpserver-side `build_images.sh`); the top-level copy simply
 makes the deployer reachable without first extracting the inner package.
+
+### Private-CA registry trust (trusted CA certificates)
+
+If the image registries the TemplateCenter pod pulls from sit behind a private
+CA, pass the certificates as Terraform variables. They are **not** read from or
+written to `.env`, so put them in `terraform/tencentcloud/terraform.tfvars`
+(recommended so they persist across reruns) or export `TF_VAR_` before every
+`create.sh` run:
+
+```hcl
+# deploy/one-click/terraform/tencentcloud/terraform.tfvars
+templatecenter_trusted_ca_certs = [
+  <<-EOT
+  -----BEGIN CERTIFICATE-----
+  <replace with your PEM CA certificate>
+  -----END CERTIFICATE-----
+  EOT
+]
+```
+
+Or for a single run via environment variable:
+
+```bash
+export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM body>\n-----END CERTIFICATE-----"]'
+./terraform/tencentcloud/create.sh
+```
+
+- **Lifecycle on rerun:** the variable must be supplied on every `create.sh`
+  run (using `terraform.tfvars` avoids forgetting it). Rerunning without it
+  removes the mount and `SSL_CERT_DIR` from `cube-templatecenter` **and**
+  destroys the terraform-managed ConfigMap (`cube-templatecenter-trusted-ca`)
+  during the targeted addons apply because the Deployment's `volume` block
+  holds a static dependency edge on it. Supplying the variable again recreates
+  the ConfigMap.
+- **How it works & boundaries:** each entry may hold one or several
+  certificates (a chain); entries are rendered as `ca-N.crt` keys mounted
+  read-only at `/etc/cube/trusted-ca` and exposed through `SSL_CERT_DIR`, which
+  Go reads **in addition to** the system bundle — publicly-trusted registries
+  keep working. Note that `SSL_CERT_DIR` applies to all outbound TLS
+  connections made by the `cube-templatecenter` pod, not only registry pulls.
+- **Validation:** complete, uppercase PEM `CERTIFICATE` blocks with base64
+  bodies only; malformed blocks and non-certificate blocks (such as private
+  keys) fail the first plan, and lines are whitespace-trimmed on write so
+  indented YAML blocks work. Terraform cannot decode DER/X.509 at plan time —
+  corrupted DER inside an otherwise valid PEM block is ignored by Go at
+  runtime.
+- **Operator-managed ConfigMap (alternative):** set
+  `templatecenter_trusted_ca_existing_config_map` (mutually exclusive with
+  `templatecenter_trusted_ca_certs`) to mount a ConfigMap you manage in the
+  `cubesandbox` namespace instead:
+  1. On a first deployment, run `./terraform/tencentcloud/create.sh` with
+     defaults first so the `cubesandbox` namespace is created cleanly.
+  2. SSH to the jumpserver (which holds `/root/.kube/config`) and create the
+     ConfigMap (do not use the reserved name `cube-templatecenter-trusted-ca`,
+     which plan rejects; keys must hold standard column-0 PEM because this path
+     does not trim indentation):
+     ```bash
+     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
+     ```
+  3. Re-run `create.sh` with
+     `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca` (or
+     set it in `terraform.tfvars`).
+- **Rollout & verification:** inline certificate changes roll the pod via a
+  checksum annotation; changes to an operator-managed ConfigMap require a
+  manual restart on the jumpserver:
+  `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`. To
+  verify the mount from the jumpserver, run
+  `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca`.
 
 ### Environment requirements & how Terraform is used
 

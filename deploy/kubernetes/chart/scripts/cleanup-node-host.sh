@@ -15,8 +15,11 @@ DATA_CUBELET="${DATA_CUBELET:-/data/cubelet}"
 DEV_SHM="${DEV_SHM:-/dev/shm}"
 DATA_CUBE_SHIM="${DATA_CUBE_SHIM:-/data/cube-shim}"
 DATA_CUBE_SHARED="${DATA_CUBE_SHARED:-/data/cube-shared}"
+DATA_SHARED="${DATA_SHARED:-/data/shared}"
 TMP_CUBE="${TMP_CUBE:-/tmp/cube}"
 BOOTSTRAP_STATE="${BOOTSTRAP_STATE:-/var/lib/cube-node-bootstrap}"
+ANCHOR_PIN_DIR="${ANCHOR_PIN_DIR:-/run/cube-node-mntns}"
+ANCHOR_PIN_FILE="${ANCHOR_PIN_FILE:-${ANCHOR_PIN_DIR}/anchor}"
 DRY_RUN="${DRY_RUN:-0}"
 
 log() { printf '[cleanup-node-host] %s\n' "$*"; }
@@ -29,13 +32,48 @@ run() {
   fi
 }
 
+unmount_path() {
+  local target="$1"
+  local attempt
+  for attempt in 1 2 3 4; do
+    if ! mountpoint -q "${target}" 2>/dev/null; then
+      return 0
+    fi
+    run "umount '${target}'"
+    if [[ "${DRY_RUN}" == "1" ]]; then
+      return 0
+    fi
+  done
+}
+
+# Returns 0 only when the topmost mount at $1 is a self-bind (root == mountpoint),
+# such as the shared peer mountpoints created by cube-mntns-init. Avoids
+# unmounting a dedicated operator disk/NFS filesystem mounted on DATA_SHARED.
+is_self_bind() {
+  local target="$1"
+  awk -v p="${target}" '$5 == p { root = $4 } END { exit !(root == p) }' /proc/self/mountinfo 2>/dev/null
+}
+
 [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+
+log "unmounting Big Pod anchor mount namespace ${ANCHOR_PIN_DIR}"
+unmount_path "${ANCHOR_PIN_FILE}"
+unmount_path "${ANCHOR_PIN_DIR}"
+run "rm -rf '${ANCHOR_PIN_DIR}'"
 
 log "removing toolbox hostPath ${TOOLBOX_ROOT}"
 run "rm -rf '${TOOLBOX_ROOT}'"
 
 log "removing bootstrap state ${BOOTSTRAP_STATE}"
 run "rm -rf '${BOOTSTRAP_STATE}'"
+
+log "unmounting dataplane host mounts created for Big Pod"
+for dir in "${DATA_CUBELET}" "${DATA_CUBE_SHIM}" "${DATA_CUBE_SHARED}" "${TMP_CUBE}"; do
+  unmount_path "${dir}"
+done
+if is_self_bind "${DATA_SHARED}"; then
+  unmount_path "${DATA_SHARED}"
+fi
 
 log "removing data dirs ${DATA_CUBELET} ${DATA_CUBE_SHIM} ${DATA_CUBE_SHARED} ${TMP_CUBE}"
 run "rm -rf '${DATA_CUBELET}' '${DATA_CUBE_SHIM}' '${DATA_CUBE_SHARED}' '${TMP_CUBE}'"

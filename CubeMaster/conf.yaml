@@ -22,6 +22,8 @@ common:
   artifact_download_capability_ttl: 1h
   # Per-call max concurrency for rootfs artifact distribution. Default 4.
   # distribution_workers: 4
+  # Optional GOMAXPROCS cap for abnormally high-core hosts; 0 = default.
+  # max_procs: 32
 
 log:
   module: "cubemaster"

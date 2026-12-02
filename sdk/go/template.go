@@ -66,15 +66,20 @@ type TemplateBuildStatus struct {
 }
 
 type BuildTemplateOptions struct {
-	Image               string
-	Name                string
-	InstanceType        string
-	WritableLayerSize   string
-	ExposedPorts        []uint16
-	ProbePort           *uint16
-	ProbePath           string
-	CPU                 *uint32
-	Memory              *uint32
+	Image             string
+	Name              string
+	InstanceType      string
+	WritableLayerSize string
+	ExposedPorts      []uint16
+	ProbePort         *uint16
+	ProbePath         string
+	CPU               *uint32
+	Memory            *uint32
+	// MaxCPU is the maximum hotplug vCPU ceiling in millicores (NOT vCPU count
+	// — e.g. 8000 = 8 vCPUs; positive multiple of 1000, x86_64 only).
+	MaxCPU *uint32
+	// MaxMemory is the maximum hotplug memory ceiling in MiB (128 MiB delta alignment, x86_64 only).
+	MaxMemory           *uint32
 	Env                 map[string]string
 	AllowInternetAccess *bool
 	NetworkType         string
@@ -211,6 +216,12 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 	}
 	if opts.Memory != nil {
 		payload["memory"] = *opts.Memory
+	}
+	if opts.MaxCPU != nil {
+		payload["maxCpu"] = *opts.MaxCPU
+	}
+	if opts.MaxMemory != nil {
+		payload["maxMemory"] = *opts.MaxMemory
 	}
 	if env := templateEnvList(opts.Env); len(env) > 0 {
 		payload["env"] = env

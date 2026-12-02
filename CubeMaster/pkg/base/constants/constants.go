@@ -137,6 +137,13 @@ const (
 	CubeAnnotationEnableIvshmem     = "cube.master.enable_ivshmem"
 	CubeAnnotationCgroupMode        = "cube.master.cgroup_mode"
 
+	// VM hotplug capacity and snapshot boot-spec annotations for dynamic
+	// sandbox CPU/memory resize after snapshot restore.
+	CubeAnnotationVMMaxCPU           = "cube.master.vm.max_cpu"
+	CubeAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
+	CubeAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
+	CubeAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
+
 	CubeAnnotationsVirtiofsCache = "cube.master.virtiofs.cache"
 
 	CubeAnnotationsInjectEnvd      = "cube.master.inject_envd"
@@ -333,6 +340,12 @@ const (
 	LabelSchedulingDisabled = "cube.cloud.tencentcloud.com/scheduling-disabled"
 	// LabelSchedulingDisabledValue is the only legal value for LabelSchedulingDisabled.
 	LabelSchedulingDisabledValue = "true"
+
+	// LabelMachineType groups nodes into an operator-declared machine type.
+	// The restore layer reads it: same value + same cpuid_hash lets a
+	// cross-node memory restore skip the host kernel release comparison.
+	// CubeOps owns writing it.
+	LabelMachineType = "cube.cubesandbox.io/machine-type"
 )
 
 const (

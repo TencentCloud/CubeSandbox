@@ -356,6 +356,10 @@ controlPlane:
   #     attach on several nodes anyway) unless the claim is ReadWriteMany.
   artifactStore:
     s3Backed: false
+    # Optional CUBE_S3_ADDRESSING_STYLE for Master and TC when s3Backed=true.
+    # auto, path, or virtual overrides the legacy path-style setting; empty
+    # preserves it. global.env or service env can override it.
+    s3AddressingStyle: ""
     # Durable blob backend for template rootfs artifacts. Default s3 keeps
     # today's behaviour (incomplete CUBE_S3_* falls back to local disk).
     # Set backend=fs to store objects on the shared artifact PVC via
@@ -589,6 +593,9 @@ cubeOps:
     bucket: cube-ops
     region: us-east-1
     pathStyle: true
+    # Optional auto, path, or virtual; nonempty overrides pathStyle.
+    # Empty preserves pathStyle (false uses SDK automatic selection).
+    addressingStyle: ""
     createBucket: true
   # Blob backend for the component warehouse. Default s3 keeps today's
   # behaviour (no S3 credentials → warehouse APIs return 501).
@@ -1159,6 +1166,12 @@ cubeProxy:
   # rewrites this so cube-lifecycle-manager can reach /admin/* from other Pods.
   adminListen: "0.0.0.0"
   adminPort: 8082
+  # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
+  metrics:
+    enabled: false
+    # Listener bind address. Default loopback is Pod-local; set a Prometheus-
+    # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
+    listen: "127.0.0.1:18082"
   # Redis registry so cube-lifecycle-manager can discover each proxy replica.
   registry:
     enabled: true
@@ -1451,6 +1464,10 @@ bootstrap:
       priorityClassName: ""
       priorityClassCreate: true
       priorityValue: 1000000
+      # requirePreflight=true installs the pre-install/pre-upgrade Hook that
+      # verifies PVM fingerprint/CNI before the compute DaemonSets roll. With
+      # no matching placement.pvm nodes the Hook logs and exits successfully;
+      # nodes that join later are gated by the PVM DaemonSet.
       requirePreflight: true
       preflightTimeoutSeconds: 900
       drainTimeoutSeconds: 300

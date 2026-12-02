@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
@@ -48,6 +47,36 @@ func buildReplicaForDistribution(target *node.Node, req *types.CreateCubeSandbox
 		LastJobID:       jobID,
 		LastErrorPhase:  ReplicaPhaseDistributing,
 		CleanupRequired: true,
+	}
+}
+
+// replicaWrite selects how a distribution persists per-node replica rows.
+type replicaWrite int
+
+const (
+	// replicaWriteNone skips replica rows (jfs: placement rows carry coverage).
+	replicaWriteNone replicaWrite = iota
+	// replicaWriteOwner is create/redo/resume: the job owns its rows.
+	replicaWriteOwner
+	// replicaWriteRepair is the backfill sweep: never downgrade a clean READY row.
+	replicaWriteRepair
+)
+
+// persist records the replica row for one distribution outcome; write errors are
+// logged, since distribution already reports per-node failures via its results.
+func (w replicaWrite) persist(ctx context.Context, templateID string, req *types.CreateCubeSandboxReq, replica ReplicaStatus) {
+	if templateID == "" || req == nil {
+		return
+	}
+	var err error
+	switch w {
+	case replicaWriteOwner:
+		err = UpsertReplica(ctx, templateID, req.InstanceType, replica)
+	case replicaWriteRepair:
+		err = upsertReplicaKeepingReady(ctx, templateID, req.InstanceType, replica)
+	}
+	if err != nil {
+		log.G(ctx).Warnf("persist template replica %s on node %s failed: %v", templateID, replica.NodeID, err)
 	}
 }
 
@@ -213,16 +242,15 @@ func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFrom
 	// scope, the locality caches, and the UI all read those rows. Artifact
 	// placement rows are still recorded for every node so cleanup reaches
 	// all ext4 copies and the backfill sweep can tell coverage from gaps.
-	trackReplicas := distributionTracksReplicas(backend)
-	return distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, trackReplicas)
+	return distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, jobReplicaWrite(backend))
 }
 
-// distributionTracksReplicas reports whether a distribution should write
-// per-node replica rows. On jfs a replica row means "built the shared
-// package", which only the build step does; every other backend equates
-// "holds the ext4 artifact" with "has the replica" and keeps both rows.
-func distributionTracksReplicas(backend string) bool {
-	return !constants.IsJFSBackend(backend)
+// jobReplicaWrite maps a backend to the job pipeline's replica write mode.
+func jobReplicaWrite(backend string) replicaWrite {
+	if constants.IsJFSBackend(backend) {
+		return replicaWriteNone
+	}
+	return replicaWriteOwner
 }
 
 func distributeSpanAttrs(artifact *models.RootfsArtifact, templateID, jobID string) []attribute.KeyValue {
@@ -289,23 +317,27 @@ func distributionWorkerCount() int {
 // exactly the nodes that lack a READY replica instead of re-resolving the
 // full healthy-node set. Callers must run ensureArtifactDistributable first.
 //
-// trackReplicas=false (jfs) skips the per-node replica bookkeeping: on jfs a
-// replica row means "built the shared package", which only the build step
-// writes. Artifact placement rows are still recorded for every node either
-// way, so cleanup and the backfill sweep see the true ext4 coverage.
-func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, trackReplicas bool) ([]*node.Node, int32, int32, int32, error) {
+// write selects how per-node replica rows are persisted; placement rows are always
+// recorded, so cleanup and the sweep see the real ext4 coverage.
+func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
 	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateDistribute, trace.WithAttributes(distributeSpanAttrs(artifact, templateID, jobID)...))
-	readyTargets, expected, ready, failed, err := distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, trackReplicas)
+	readyTargets, expected, ready, failed, err := distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, write)
 	telemetry.End(span, err)
 	return readyTargets, expected, ready, failed, err
 }
 
-func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, trackReplicas bool) ([]*node.Node, int32, int32, int32, error) {
+func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
+	// Always give Cubelets the CubeMaster download endpoint. That keeps the
+	// node-facing address uniform across local-disk and S3-backed artifacts and
+	// avoids per-node dependence on the object-store endpoint's reachability.
+	downloadURL := buildDownloadURL(effectiveArtifactDownloadBaseURL("", artifact), artifact.ArtifactID, artifact.DownloadToken)
 	spec := &imagev1.ImageSpec{
 		Image:        artifact.ArtifactID,
 		StorageMedia: imagev1.ImageStorageMediaType_ext4.String(),
 		Annotations: map[string]string{
 			constants.CubeAnnotationRootfsArtifactID:        artifact.ArtifactID,
+			constants.CubeAnnotationRootfsArtifactURL:       downloadURL,
+			constants.CubeAnnotationRootfsArtifactToken:     artifact.DownloadToken,
 			constants.CubeAnnotationRootfsArtifactSHA256:    artifact.Ext4SHA256,
 			constants.CubeAnnotationRootfsArtifactSizeBytes: strconv.FormatInt(artifact.Ext4SizeBytes, 10),
 			constants.CubeAnnotationWritableLayerSize:       req.WritableLayerSize,
@@ -321,7 +353,6 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 	sem := make(chan struct{}, distributionWorkerCount())
 	var wg sync.WaitGroup
 	readyTargets := make([]*node.Node, 0, len(targets))
-	masterArtifactBaseURL := effectiveArtifactDownloadBaseURL("", artifact)
 	for _, target := range targets {
 		target := target
 		wg.Add(1)
@@ -345,58 +376,12 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 					attribute.String(telemetry.AttrTemplateID, templateID),
 				))
 			var replica ReplicaStatus
-			if trackReplicas {
+			if write != replicaWriteNone {
 				replica = buildReplicaForDistribution(target, generatedReq, artifact.ArtifactID, jobID)
-			}
-			// Issued per node, but NOT a per-node credential: the capability
-			// binds artifact id + expiry only, so every node whose request is
-			// issued in the same second legitimately carries an identical
-			// token. Scoping it per node would need the node identity inside
-			// the HMAC message on both signer and verifier -- deliberately
-			// not done, because the artifact bytes are the same for every
-			// node and a node-scoped token buys nothing here.
-			//
-			// Signing stays inside the loop because `sem` bounds concurrency
-			// to distributionWorkerCount(): with a large target set a node at
-			// the back of the queue can wait a long time, and a single token
-			// minted up front would already be close to (or past) its TTL by
-			// the time that node is served. Signing is ~1.4us of pure CPU
-			// (no network), so doing it per node costs nothing measurable.
-			downloadSource, sourceErr := IssueArtifactDownloadSource(rpcCtx, artifact, masterArtifactBaseURL, time.Now())
-			if sourceErr != nil {
-				lock.Lock()
-				failed++
-				if firstErr == nil {
-					firstErr = fmt.Errorf("issue rootfs artifact download source: %w", sourceErr)
-				}
-				if trackReplicas && templateID != "" && generatedReq != nil {
-					replica.Phase = ReplicaPhaseFailed
-					replica.ErrorMessage = sourceErr.Error()
-					_ = UpsertReplica(ctx, templateID, generatedReq.InstanceType, replica)
-				}
-				lock.Unlock()
-				telemetry.End(rpcSpan, sourceErr)
-				return
-			}
-			// Build a brand-new ImageSpec per node instead of `nodeSpec := *spec`:
-			// imagev1.ImageSpec is a generated proto message carrying an internal
-			// protoimpl.MessageState (which embeds a sync.Mutex), so copying the
-			// struct by value trips `go vet`'s lock-copy check and risks sharing
-			// that internal state across concurrent per-node goroutines.
-			nodeAnnotations := make(map[string]string, len(spec.Annotations)+3)
-			for key, value := range spec.Annotations {
-				nodeAnnotations[key] = value
-			}
-			legacyURL := buildDownloadURL(masterArtifactBaseURL, artifact.ArtifactID, artifact.DownloadToken)
-			setArtifactDownloadAnnotations(nodeAnnotations, legacyURL, artifact.DownloadToken, downloadSource)
-			nodeSpec := &imagev1.ImageSpec{
-				Image:        spec.Image,
-				StorageMedia: spec.StorageMedia,
-				Annotations:  nodeAnnotations,
 			}
 			rsp, err := cubelet.CreateImage(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &imagev1.CreateImageRequest{
 				RequestID: uuid.New().String(),
-				Spec:      nodeSpec,
+				Spec:      spec,
 			})
 			if err != nil {
 				telemetry.End(rpcSpan, err)
@@ -412,9 +397,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 				if firstErr == nil {
 					firstErr = err
 				}
-				if trackReplicas && templateID != "" && generatedReq != nil {
-					_ = UpsertReplica(ctx, templateID, generatedReq.InstanceType, replica)
-				}
+				write.persist(ctx, templateID, generatedReq, replica)
 				return
 			}
 			if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
@@ -432,9 +415,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 				} else {
 					replica.ErrorMessage = "empty create image response"
 				}
-				if trackReplicas && templateID != "" && generatedReq != nil {
-					_ = UpsertReplica(ctx, templateID, generatedReq.InstanceType, replica)
-				}
+				write.persist(ctx, templateID, generatedReq, replica)
 				return
 			}
 			replica.Phase = ReplicaPhaseDistributed
@@ -443,9 +424,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			replica.ErrorMessage = ""
 			ready++
 			readyTargets = append(readyTargets, target)
-			if trackReplicas && templateID != "" && generatedReq != nil {
-				_ = UpsertReplica(ctx, templateID, generatedReq.InstanceType, replica)
-			}
+			write.persist(ctx, templateID, generatedReq, replica)
 			// Record physical placement independently of the replica lifecycle so
 			// last-owner-cleanup / GC can later reach this node even after the
 			// replica row is removed (FIX-1).

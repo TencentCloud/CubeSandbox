@@ -364,7 +364,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(template, *, timeout, env_vars, envs, metadata, distribution_scope, volume_mounts, config)` | `POST /sandboxes` — create a new sandbox (optionally restricted to specified compute nodes or mounting volumes); `envs` is the E2B-compatible alias for `env_vars` |
+| `Sandbox.create(template, *, timeout, env_vars, envs, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, config)` | `POST /sandboxes` — create a new sandbox (optionally scaling up `cpu_count` in **millicores** — e.g. `4000` = 4 vCPUs — and/or `memory_mb` in MiB within template `[cpu, maxCpu]` / `[memory, maxMemory]`, restricting compute nodes, or mounting volumes); `envs` is the E2B-compatible alias for `env_vars` |
 | `Sandbox.connect(sandbox_id, timeout=None, *, config)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) and optionally reset the idle timeout |
 | `Sandbox.list(config)` | `GET /sandboxes` — list running sandboxes (v1) |
 | `Sandbox.list_v2(config)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
@@ -392,7 +392,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.files.write_files(files)` | Batch write `[(path, data), ...]`, stops on first error |
 | `sb.files.list(path)` | List directory entries → `list[dict]` |
 | `sb.files.stat(path)` | File/directory metadata → `dict` |
-| `sb.files.exists(path)` | `True` if path exists (stat + 404 check) |
+| `sb.files.exists(path)` | `True` if path exists (stat; envd `not_found` returns `False`, a killed sandbox raises `SandboxNotFoundError`) |
 | `sb.files.make_dir(path)` | Create directory → `dict` |
 | `sb.files.rename(old, new)` | Move/rename → `dict` |
 | `sb.files.remove(path)` | Delete file or directory |

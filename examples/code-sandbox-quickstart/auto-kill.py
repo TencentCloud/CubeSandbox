@@ -107,7 +107,8 @@ IDLE_TIMEOUT_SECONDS = args.idle_timeout
 
 # Once the platform decides a sandbox is over its idle window with
 # on_timeout="kill", any subsequent request to it should fail fast — typically
-# with 410 Gone surfaced through the SDK as a generic exception. We classify
+# with a 502 "sandbox not found" surfaced through the SDK as a generic
+# exception. We classify
 # *anything* non-success as "destruction confirmed" rather than trying to match
 # a specific exception subclass: the SDK's exception hierarchy isn't part of
 # Cube's public contract, but the *failure* is.
@@ -167,7 +168,9 @@ def fetch_state(sandbox):
         info = sandbox.get_info()
         return info.get("state") or "unknown"
     except Exception as exc:  # noqa: BLE001
-        # Once the sandbox is killed, get_info() typically raises (410 Gone).
+        # Once the sandbox is killed, get_info() typically raises. The status
+        # differs by call path (CubeAPI answers 404, the proxy answers 502), so
+        # keep this status-agnostic.
         # We surface that as a synthetic terminal state so the rest of the
         # demo can pattern-match uniformly.
         return f"unreachable ({type(exc).__name__})"
@@ -316,7 +319,7 @@ try:
     )
     console.print(
         f"  Unlike [{PAL['ok']}]auto_resume=True[/], a kill is final. The "
-        f"next call should fail fast — typically with [bold]410 Gone[/] "
+        f"next call should fail fast — typically with [bold]502 sandbox not found[/] "
         f"propagated as an SDK exception. We're verifying *failure*, not "
         f"transparency.\n"
     )
@@ -386,7 +389,7 @@ try:
     audits = [
         (
             "next request to original",
-            "raises (410 Gone)",
+            "raises (502 sandbox not found)",
             failure_reason or "succeeded",
             resume_failed,
         ),

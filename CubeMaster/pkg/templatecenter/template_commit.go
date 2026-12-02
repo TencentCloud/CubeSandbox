@@ -210,11 +210,15 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 		// them from the sandbox spec; failing that lookup must fail the
 		// commit instead of silently producing an unthrottled template.
 		inheritTemplateManagedQosAnnotations(source, base)
+		// Hotplug capacity ceilings are baked into the captured VM snapshot
+		// metadata (cpu_max / memory_max) and must match the live sandbox.
+		inheritVMHotplugLimitAnnotations(source, base)
 	}
 	if source.Request == nil {
 		source.Request = &sandboxtypes.Request{}
 	}
 	source.RequestID = requestID
+	source.Resources = nil
 	if source.Annotations == nil {
 		source.Annotations = map[string]string{}
 	}
@@ -223,7 +227,29 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 	// committed template from reporting the source template's alias.
 	delete(source.Annotations, constants.CubeAnnotationAppSnapshotTemplateAlias)
 	delete(source.Labels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+	// The committed template snapshot's boot spec is the sandbox's current spec.
+	delete(source.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(source.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	return source, nil
+}
+
+func inheritVMHotplugLimitAnnotations(dst, src *sandboxtypes.CreateCubeSandboxReq) {
+	if dst == nil || src == nil {
+		return
+	}
+	if dst.Annotations == nil {
+		dst.Annotations = make(map[string]string)
+	}
+	for _, key := range []string{
+		constants.CubeAnnotationVMMaxCPU,
+		constants.CubeAnnotationVMMaxMemoryMB,
+	} {
+		if value := strings.TrimSpace(src.Annotations[key]); value != "" {
+			dst.Annotations[key] = value
+		} else {
+			delete(dst.Annotations, key)
+		}
+	}
 }
 
 func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandboxReq) {
@@ -244,6 +270,7 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 }
 
 func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP string, createReq, storedReq *sandboxtypes.CreateCubeSandboxReq) {
+	nodeIP = localcache.ResolveNodeIP(nodeID, nodeIP)
 	var jobErr error
 	templateID := createReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
 	logger := log.G(ctx).WithFields(map[string]any{

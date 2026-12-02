@@ -33,6 +33,7 @@ func OpenS3(cfg config.S3Config, putTimeout time.Duration) (BlobStore, error) {
 		Bucket:          cfg.Bucket,
 		Region:          cfg.Region,
 		PathStyle:       cfg.UsePathStyle(),
+		AddressingStyle: cfg.AddressingStyle,
 		CreateBucket:    cfg.ShouldCreateBucket(),
 		PutTimeout:      putTimeout,
 		PresignExpiry:   5 * time.Minute,
@@ -56,6 +57,7 @@ func OpenFS(cfg config.StoreFSBackendConfig, presignTTL time.Duration) (BlobStor
 		MountPath:        ObjectMountPath,
 		Shared:           cfg.Shared,
 	}.Config(cfg.Root, "")
+	c.Retention = warehouseRetention()
 	return openAdapted(c)
 }
 
@@ -72,7 +74,6 @@ func decodeFSSigningKey(raw string) ([]byte, error) {
 }
 
 func openAdapted(c blobstore.Config) (BlobStore, error) {
-	c.Retention = warehouseRetention()
 	st, err := blobstore.Open(context.Background(), c)
 	if err != nil {
 		return nil, err

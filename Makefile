@@ -151,6 +151,8 @@ help:
 	@printf "  cube-proxy-sidecar Build cube-proxy-sidecar (developer-only; not in 'all')\n"
 	@printf "  cube-volume-s3 Build the S3-compatible Volume plugin in Docker\n"
 	@printf "  cube-volume-s3-test Run S3 Volume plugin unit tests in Docker\n"
+	@printf "  cube-volume-nfs Build the NFS Volume plugin in Docker\n"
+	@printf "  cube-volume-nfs-test Run NFS Volume plugin unit tests in Docker\n"
 	@printf "  cube-volume-cos-rpc-test Run COS RPC Volume plugin unit tests in Docker\n"
 	@printf "  agent         Build cube-agent in Docker\n"
 	@printf "  cube-init     Build cube-init (guest PID1) in Docker (alias: guest-init)\n"
@@ -424,6 +426,11 @@ cube-volume-s3: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
 	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/s3 && go mod download && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-s3 ./cmd/cube-volume-s3"
 
+.PHONY: cube-volume-nfs
+cube-volume-nfs: builder-image
+	@mkdir -p "$(OUTPUT_DIR)"
+	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/nfs && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-nfs ./cmd/cube-volume-nfs"
+
 .PHONY: cube-proxy-sidecar
 cube-proxy-sidecar: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
@@ -493,6 +500,10 @@ ops-agent-test: builder-image
 cube-volume-s3-test: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/s3 && go mod download && go vet ./... && go test ./...'
 
+.PHONY: cube-volume-nfs-test
+cube-volume-nfs-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/nfs && go vet ./... && go test ./...'
+
 # COS RPC Volume plugin (examples/volume/cos/rpc): the reference gRPC volume
 # plugin and the only example consuming pkgs/proto. Standalone Go module (its
 # own go.mod), so it is not covered by any component test target above.
@@ -538,7 +549,7 @@ cubelet-test-fast: builder-image
 # cleanup or a later unprivileged builder may require ownership repair.
 .PHONY: cubelet-mount-test
 cubelet-mount-test: builder-image
-	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_tmpfs.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_tmpfs_test.go cmd/cubelet/root_shared_mount_test.go'
+	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_tmpfs.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_tmpfs_test.go cmd/cubelet/root_shared_mount_test.go'
 
 .PHONY: cube-proxy-test
 cube-proxy-test:
@@ -552,12 +563,10 @@ cube-api-test: builder-image
 shim-test: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace/CubeShim && make test'
 
-# cubelog/cubedb run on the host: both are pure Go with no CGO and no
-# builder-only deps, so the host toolchain is sufficient and skipping the
-# container is faster.
+# cubelog runs on the host with -race (needs CGO + gcc); cubedb is pure Go.
 .PHONY: cubelog-test
 cubelog-test:
-	cd pkgs/CubeLog && go test -short ./...
+	cd pkgs/CubeLog && CGO_ENABLED=1 go test -short -race ./...
 
 .PHONY: cubedb-test
 cubedb-test:
@@ -596,6 +605,10 @@ proto-test:
 .PHONY: cubebench-test
 cubebench-test:
 	bash tests/perf/cubebench_test.sh
+
+.PHONY: cubeegress-test
+cubeegress-test:
+	bash CubeEgress/tests/cube-egress-iptables-init_test.sh
 
 .PHONY: cube-lifecycle-manager-test
 cube-lifecycle-manager-test: builder-image
@@ -740,6 +753,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C examples/cube-bench fmt
 	@printf '  %-8s %s\n' "FMT" "examples/volume/s3"
 	@$(MAKE) -C examples/volume/s3 fmt
+	@printf '  %-8s %s\n' "FMT" "examples/volume/nfs"
+	@cd examples/volume/nfs && go fmt ./...
 else
 	@$(MAKE) builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make fmt'

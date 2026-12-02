@@ -20,15 +20,18 @@
 ///   - POST   /cube/sandbox/{sandbox_id}/fork         fork sandbox into N copies (server-side, one snapshot)
 ///   - GET    /cube/operation/{operation_id}          query operation/audit record (not required for snapshot completion)
 ///
-/// New APIs required (❌ not yet on CubeMaster — pending implementation):
-///   - POST   /cube/sandbox/timeout    set absolute TTL
-///   - POST   /cube/sandbox/refresh    extend TTL by delta
-///   - POST   /cube/sandbox/logs       fetch sandbox logs
-///   - POST   /cube/sandbox/commit     commit sandbox → template image
-///   - GET    /cube/template/build/{id}/status  build status poll
-///   - DELETE /cube/template           delete template
-///   - POST   /cube/template/list      list templates
-///   - GET    /cube/template/{id}      get single template
+/// Implemented on CubeMaster (sandbox TTL / commit, template build + CRUD):
+///   - POST   /cube/sandbox/timeout              set absolute TTL
+///   - POST   /cube/sandbox/refresh              extend TTL by delta
+///   - POST   /cube/sandbox/commit               commit sandbox → template image
+///   - GET    /cube/template/build/{id}/status   build status poll
+///   - DELETE /cube/template                     delete template
+///   - GET    /cube/template                     list templates (paginated)
+///   - GET    /cube/template?template_id={id}    get single template
+///
+/// The authoritative route table is
+/// `CubeMaster/pkg/service/httpservice/cube/routes.go`; keep this list in sync
+/// with it rather than tracking implementation status here.
 use chrono::{DateTime, Utc};
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -174,7 +177,6 @@ impl CubeMasterClient {
     }
 
     /// POST /cube/sandbox/timeout — set absolute TTL for a sandbox.
-    /// ❌ New API required on CubeMaster.
     pub async fn set_sandbox_timeout(
         &self,
         req: &SandboxTimeoutRequest,
@@ -207,7 +209,6 @@ impl CubeMasterClient {
     }
 
     /// POST /cube/sandbox/refresh — extend TTL by a delta (seconds).
-    /// ❌ New API required on CubeMaster.
     pub async fn refresh_sandbox(
         &self,
         req: &SandboxRefreshRequest,
@@ -224,7 +225,6 @@ impl CubeMasterClient {
     }
 
     /// POST /cube/sandbox/logs — fetch sandbox stdout/stderr logs.
-    /// ❌ New API required on CubeMaster.
     pub async fn get_sandbox_logs(
         &self,
         req: &SandboxLogsRequest,
@@ -838,6 +838,9 @@ pub struct CreateSandboxRequest {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liveness_probe: Option<CubeLivenessProbe>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<CreateTemplateResources>,
 }
 
 /// Wire shape of cubebox.RestartBackoffConfig (proto JSON names).
@@ -893,7 +896,7 @@ pub struct CubeTCPSocket {
 }
 
 /// Network egress control sent to CubeMaster.
-#[derive(Debug, Serialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct CubeNetworkConfig {
     /// Allow internet (public) access. Maps to CubeMaster allowInternetAccess.
     #[serde(
@@ -916,27 +919,34 @@ pub struct CubeNetworkConfig {
     pub mask_request_host: Option<String>,
 
     /// Allowed outbound CIDRs whitelist.
-    #[serde(rename = "allowOut", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, rename = "allowOut", skip_serializing_if = "Vec::is_empty")]
     pub allow_out: Vec<String>,
 
     /// Denied outbound CIDRs blacklist.
-    #[serde(rename = "denyOut", skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, rename = "denyOut", skip_serializing_if = "Vec::is_empty")]
     pub deny_out: Vec<String>,
 
     /// L7 egress rules, evaluated first-match-wins in list order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<CubeEgressRule>,
+    /// Set by CubeMaster when the persisted config carried rules (which are
+    /// scrubbed from this same payload).
+    #[serde(default, rename = "rules_present")]
+    pub rules_present: Option<bool>,
 }
 
 /// L7 egress rule forwarded to CubeMaster (camelCase wire keys).
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CubeEgressRule {
     pub name: String,
+    // types.EgressRule marks these omitempty; persisted template rules may lack either.
+    #[serde(default)]
     pub r#match: CubeEgressRuleMatch,
+    #[serde(default)]
     pub action: CubeEgressRuleAction,
 }
 
-#[derive(Debug, Serialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct CubeEgressRuleMatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sni: Option<String>,
@@ -952,7 +962,7 @@ pub struct CubeEgressRuleMatch {
     pub port: Option<i32>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct CubeEgressRuleAction {
     pub allow: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -961,7 +971,7 @@ pub struct CubeEgressRuleAction {
     pub inject: Option<Vec<CubeEgressRuleInject>>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CubeEgressRuleInject {
     pub header: String,
     pub secret: String,
@@ -1301,6 +1311,14 @@ pub struct SandboxInfo {
     pub volume_mounts: Vec<CubeVolumeMount>,
     #[serde(default)]
     pub restart_status: Option<CubeRestartStatus>,
+    #[serde(default)]
+    pub auto_pause: Option<bool>,
+    #[serde(default)]
+    pub auto_resume: Option<bool>,
+    #[serde(default)]
+    pub cube_network_config: Option<CubeNetworkConfig>,
+    #[serde(default)]
+    pub end_at_status: Option<String>,
 }
 
 // ─── Get single sandbox ────────────────────────────────────────────────────
@@ -1349,6 +1367,14 @@ pub struct GetSandboxDataItem {
     pub volume_mounts: Vec<CubeVolumeMount>,
     #[serde(default)]
     pub restart_status: Option<CubeRestartStatus>,
+    #[serde(default)]
+    pub auto_pause: Option<bool>,
+    #[serde(default)]
+    pub auto_resume: Option<bool>,
+    #[serde(default)]
+    pub cube_network_config: Option<CubeNetworkConfig>,
+    #[serde(default)]
+    pub end_at_status: Option<String>,
     #[serde(default)]
     pub host_ip: String,
     #[serde(default)]
@@ -1409,6 +1435,10 @@ pub struct SandboxDetail {
     pub volume_mounts: Vec<CubeVolumeMount>,
     pub restart_status: Option<CubeRestartStatus>,
     pub configured_qos: Option<CubeQosConfig>,
+    pub auto_pause: Option<bool>,
+    pub auto_resume: Option<bool>,
+    pub cube_network_config: Option<CubeNetworkConfig>,
+    pub end_at_status: Option<String>,
 }
 
 fn parse_cpu_millicores(s: &str) -> i32 {
@@ -1648,6 +1678,10 @@ impl GetSandboxResponse {
             volume_mounts: item.volume_mounts,
             restart_status: item.restart_status,
             configured_qos: item.configured_qos,
+            auto_pause: item.auto_pause,
+            auto_resume: item.auto_resume,
+            cube_network_config: item.cube_network_config,
+            end_at_status: item.end_at_status,
         })
     }
 }
@@ -1778,8 +1812,19 @@ pub struct SandboxLogsRequest {
 #[derive(Debug, Deserialize)]
 pub struct SandboxLogsResponse {
     pub ret: RetCode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub logs: Vec<SandboxLogLine>,
+}
+
+/// A bare `#[serde(default)]` only covers a *missing* field, so an explicit
+/// `null` would fail with `invalid type: null, expected a sequence`. See the
+/// invariant documented on `SandboxLogsRes.Logs` in CubeMaster.
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2378,6 +2423,14 @@ pub struct CreateTemplateFromImageReq {
     /// CoW backend ("xfs" | "s3"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<TemplateLifecycleCommands>,
+    /// Maximum hotplug vCPU ceiling, e.g. "8000m".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpu: Option<String>,
+    /// Maximum hotplug memory ceiling, e.g. "8192Mi".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2438,6 +2491,14 @@ pub struct CreateTemplateContainerOverrides {
     pub security_context: Option<TemplateSecurityContext>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct TemplateLifecycleCommands {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_start: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_stop: Option<Vec<String>>,
+}
+
 /// Numeric uid/gid wrapper expected by CubeMaster `Int64Value`.
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct TemplateInt64Value {
@@ -2458,8 +2519,8 @@ pub struct TemplateSecurityContext {
     pub run_as_username: Option<String>,
 }
 
-/// CPU / memory resources for template container.
-#[derive(Debug, Serialize)]
+/// CPU / memory resources for template container or sandbox override.
+#[derive(Debug, Serialize, Clone)]
 pub struct CreateTemplateResources {
     /// CPU in millicores, e.g. "2000m".
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2562,6 +2623,45 @@ mod tests {
         GetSandboxResponse, SandboxInfo, TemplateResponse, TemplateSummaryItem,
     };
 
+    // CubeMaster answers a sandbox with no log entries with `"logs": null`.
+    // That has to decode to an empty list, not fail the whole response, or
+    // GET /sandboxes/{id}/logs and /v2/sandboxes/{id}/logs return 500.
+    #[test]
+    fn sandbox_logs_response_accepts_null_logs() {
+        let body = r#"{"ret":{"ret_code":0,"ret_msg":""},"logs":null,"hasMore":false}"#;
+        let response: super::SandboxLogsResponse =
+            serde_json::from_str(body).expect("null logs must decode to an empty list");
+        assert!(response.logs.is_empty());
+        assert_eq!(response.ret.ret_code, 0);
+    }
+
+    #[test]
+    fn sandbox_logs_response_accepts_missing_logs() {
+        let body = r#"{"ret":{"ret_code":0,"ret_msg":""}}"#;
+        let response: super::SandboxLogsResponse =
+            serde_json::from_str(body).expect("missing logs must decode to an empty list");
+        assert!(response.logs.is_empty());
+    }
+
+    #[test]
+    fn sandbox_logs_response_keeps_entries() {
+        let body = r#"{"ret":{"ret_code":0,"ret_msg":""},"logs":[
+            {"timestamp":"2026-11-24T06:03:55.455501721Z","message":"create req start","level":"info"}
+        ],"hasMore":false}"#;
+        let response: super::SandboxLogsResponse =
+            serde_json::from_str(body).expect("non-empty logs must decode");
+        assert_eq!(response.logs.len(), 1);
+        assert_eq!(response.logs[0].message, "create req start");
+    }
+
+    // A wrong payload type must still be rejected: the null tolerance must not
+    // silently swallow a malformed response.
+    #[test]
+    fn sandbox_logs_response_rejects_wrong_type() {
+        let body = r#"{"ret":{"ret_code":0,"ret_msg":""},"logs":"nope"}"#;
+        assert!(serde_json::from_str::<super::SandboxLogsResponse>(body).is_err());
+    }
+
     #[tokio::test]
     async fn exposed_port_info_uses_explicit_host_port_sentinel() {
         use axum::{extract::Request, routing::get, Router};
@@ -2604,6 +2704,28 @@ mod tests {
         assert!(response.data.is_empty());
         assert_eq!(seen.lock().unwrap().as_deref(), Some("0.0.0.0"));
         server.abort();
+    }
+
+    #[test]
+    fn sandbox_info_tolerates_egress_rules_without_match_or_action() {
+        // Go's types.EgressRule marks match/action omitempty, so a persisted
+        // template rule can carry neither; strict decode would 500 the response.
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "sandbox_id": "sb-1",
+            "status": 1,
+            "cube_network_config": {
+                "rules": [
+                    {"name": "tpl-rule"},
+                    {"name": "host-rule", "match": {"host": "api.example.com"}}
+                ]
+            }
+        }))
+        .expect("rules without match/action must not fail the whole decode");
+
+        let config = info.cube_network_config.expect("network config");
+        assert_eq!(config.rules.len(), 2);
+        assert!(config.rules[0].r#match.sni.is_none());
+        assert!(!config.rules[0].action.allow);
     }
 
     #[test]
@@ -3197,7 +3319,15 @@ pub struct GetVolumeResponse {
     #[serde(rename = "RequestID", alias = "requestID", default)]
     pub request_id: String,
     pub ret: RetCode,
+    pub volume: CubeMasterVolumeDetails,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CubeMasterVolumeDetails {
+    #[serde(flatten)]
     pub volume: CubeMasterVolume,
+    pub in_flight_creates: Option<i64>,
+    pub deleting: Option<bool>,
 }
 
 /// DELETE /cube/volume/{volume_id} — response.

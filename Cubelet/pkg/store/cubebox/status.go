@@ -30,9 +30,16 @@ type Status struct {
 
 	Unknown bool `json:"-"`
 
+	// ExitUnobserved marks a run whose FinishedAt was synthesized during recovery
+	// without observing a real exit (treated as SandboxCrashed, not exit code 0).
+	ExitUnobserved bool `json:"-"`
+
 	Removing               bool `json:"-"`
 	PostStop               bool `json:"-"`
 	LifeTimeMetricReported bool `json:"-"`
+
+	// Persisted across restarts so a retried delete never re-runs an attempted hook.
+	TemplatePreStopStarted bool `json:",omitempty"`
 
 	// RollingBack signals that a snapshot rollback is in flight against this
 	// sandbox. While set, the shim holds its sandbox mutex doing

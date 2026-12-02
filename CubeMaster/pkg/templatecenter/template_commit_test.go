@@ -262,6 +262,48 @@ func TestPrepareTemplateCommitRequestInheritsTemplateManagedQos(t *testing.T) {
 	}
 }
 
+func TestPrepareTemplateCommitRequestInheritsVMHotplugLimitsOnOverride(t *testing.T) {
+	origLoad := loadSandboxCreateRequestFn
+	defer func() { loadSandboxCreateRequestFn = origLoad }()
+
+	loadSandboxCreateRequestFn = func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{
+			Annotations: map[string]string{
+				constants.CubeAnnotationVMMaxCPU:           "8",
+				constants.CubeAnnotationVMMaxMemoryMB:      "4096",
+				constants.CubeAnnotationVMSnapshotCPU:      "2",
+				constants.CubeAnnotationVMSnapshotMemoryMB: "1024",
+			},
+		}, nil
+	}
+
+	override := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Resources:    &types.Resource{Cpu: "4000m", Mem: "2048Mi"},
+		Annotations: map[string]string{
+			// Caller override omits VMMaxMemoryMB and tries to alter VMMaxCPU.
+			constants.CubeAnnotationVMMaxCPU: "16",
+		},
+	}
+	got, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override)
+	if err != nil {
+		t.Fatalf("prepareTemplateCommitRequest: %v", err)
+	}
+	if got.Annotations[constants.CubeAnnotationVMMaxCPU] != "8" ||
+		got.Annotations[constants.CubeAnnotationVMMaxMemoryMB] != "4096" {
+		t.Fatalf("expected VM hotplug ceilings inherited from base, got %v", got.Annotations)
+	}
+	if _, ok := got.Annotations[constants.CubeAnnotationVMSnapshotCPU]; ok {
+		t.Fatalf("expected snapshot_cpu scrubbed, got %v", got.Annotations)
+	}
+	if _, ok := got.Annotations[constants.CubeAnnotationVMSnapshotMemoryMB]; ok {
+		t.Fatalf("expected snapshot_memory_mb scrubbed, got %v", got.Annotations)
+	}
+	if got.Resources != nil {
+		t.Fatalf("expected top-level Resources cleared, got %+v", got.Resources)
+	}
+}
+
 // TestPrepareTemplateCommitRequestScrubsInheritedAlias verifies the commit
 // path strips the source template's alias annotation and label.
 func TestPrepareTemplateCommitRequestScrubsInheritedAlias(t *testing.T) {

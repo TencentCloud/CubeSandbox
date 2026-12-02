@@ -40,14 +40,16 @@
 //
 // Call RecoverRefCounts with all StorageInfo records loaded from the sandbox
 // DB on startup to reconcile any mismatch between persisted ref-counts and
-// the actual set of live sandboxes.  Sandboxes that are no longer present
-// (host reboot, crash, …) are removed from every record; records that reach
-// zero are deleted.
+// the actual set of live sandboxes.  Sandboxes whose StorageInfo is gone are
+// removed from every record; records that reach zero are deleted.  Holders
+// that survive a host reboot are kept; the record's BootID tells Acquire that
+// their host mount is gone and must be set up again.
 package refcount
 
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	bolt "go.etcd.io/bbolt"
@@ -59,6 +61,8 @@ const (
 
 	// keySep separates namespace from volumeID inside the bbolt key.
 	keySep = "\x00"
+
+	bootIDPath = "/proc/sys/kernel/random/boot_id"
 )
 
 // RefCountRecord is the value stored per volume.
@@ -72,12 +76,23 @@ type RefCountRecord struct {
 
 	// Driver is stored for informational / recovery purposes.
 	Driver string `json:"driver"`
+
+	// ReportPending starts true and becomes false when a successful Create
+	// claims the +1. Nil identifies a legacy mount.
+	ReportPending *bool `json:"report_pending,omitempty"`
+
+	// BootID is the host boot of the last successful plugin Attach. Host
+	// mounts do not survive a reboot, so a record from an earlier boot must
+	// not tell the plugin the volume is already mounted. Records written
+	// before this field existed have none and are trusted as before.
+	BootID string `json:"boot_id,omitempty"`
 }
 
 // Store is a persistent reference-count store backed by a bbolt database.
 // Obtain one via New; share a single instance across the whole cubelet process.
 type Store struct {
-	db *bolt.DB
+	db     *bolt.DB
+	bootID string
 }
 
 // New opens (or creates) the bbolt bucket inside the given *bolt.DB.
@@ -89,7 +104,23 @@ func New(db *bolt.DB) (*Store, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("refcount: create bucket: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, bootID: currentBootID()}, nil
+}
+
+// BootID returns the host boot id read at startup, or "" if it was unreadable.
+func (s *Store) BootID() string { return s.bootID }
+
+func currentBootID() string {
+	b, err := os.ReadFile(bootIDPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// staleMount reports whether rec's host mount belongs to an earlier boot.
+func (s *Store) staleMount(rec RefCountRecord) bool {
+	return rec.Count > 0 && rec.BootID != "" && s.bootID != "" && rec.BootID != s.bootID
 }
 
 // key encodes the (namespace, volumeID) pair as a bbolt key.
@@ -125,7 +156,9 @@ func putRecord(b *bolt.Bucket, k []byte, rec RefCountRecord) error {
 // AcquireResult is returned by Acquire.
 type AcquireResult struct {
 	// Before is the ref-count BEFORE this sandbox was added.
-	// 0 means this is the first sandbox to attach the volume.
+	// 0 means the plugin must set up the host mount: either this is the first
+	// sandbox to attach the volume, or the existing holders' mount was made
+	// before the last host reboot and is gone.
 	Before int64
 	// After is the ref-count AFTER this sandbox was added (always ≥ 1).
 	After int64
@@ -140,7 +173,19 @@ type AcquireResult struct {
 // The caller should pass Before to the plugin as MountRequest.RefCount so
 // the plugin can detect first-attach (Before == 0).
 func (s *Store) Acquire(namespace, volumeID, sandboxID, driver string) (AcquireResult, error) {
+	pending := true
+	return s.acquire(namespace, volumeID, sandboxID, driver, &pending, nil)
+}
 
+// Restore undoes a failed Detach without starting a new report obligation.
+// bootID is ReleaseResult.BootID: a rollback mounts nothing, so the record
+// keeps the boot of its last mount instead of being stamped with this one.
+func (s *Store) Restore(namespace, volumeID, sandboxID, driver string, reportPending *bool, bootID string) error {
+	_, err := s.acquire(namespace, volumeID, sandboxID, driver, reportPending, &bootID)
+	return err
+}
+
+func (s *Store) acquire(namespace, volumeID, sandboxID, driver string, reportPending *bool, restoreBootID *string) (AcquireResult, error) {
 	var res AcquireResult
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(BucketName))
@@ -150,7 +195,14 @@ func (s *Store) Acquire(namespace, volumeID, sandboxID, driver string) (AcquireR
 			return err
 		}
 
+		// A mount from an earlier boot is gone: have the plugin mount again,
+		// but keep the old BootID until MarkMounted so a failed remount is
+		// retried. CubeMaster reporting still follows rec.Count.
+		stale := s.staleMount(rec)
 		res.Before = rec.Count
+		if stale {
+			res.Before = 0
+		}
 
 		// Idempotent: already registered.
 		if _, already := rec.SandboxIDs[sandboxID]; already {
@@ -160,6 +212,19 @@ func (s *Store) Acquire(namespace, volumeID, sandboxID, driver string) (AcquireR
 		}
 
 		rec.SandboxIDs[sandboxID] = struct{}{}
+		if rec.Count == 0 {
+			rec.ReportPending = reportPending
+		}
+		switch {
+		case restoreBootID != nil:
+			// Rollback of a Detach: put back the boot of the last mount.
+			if rec.BootID == "" {
+				rec.BootID = *restoreBootID
+			}
+		case !stale && s.bootID != "":
+			// An unreadable current boot id must not wipe the stored one.
+			rec.BootID = s.bootID
+		}
 		rec.Count = int64(len(rec.SandboxIDs))
 		rec.Driver = driver
 		res.After = rec.Count
@@ -168,13 +233,66 @@ func (s *Store) Acquire(namespace, volumeID, sandboxID, driver string) (AcquireR
 	return res, err
 }
 
+// MarkMounted stamps (namespace, volumeID) with the current boot after the
+// plugin has mounted it.
+func (s *Store) MarkMounted(namespace, volumeID string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(BucketName))
+		k := key(namespace, volumeID)
+		rec, err := getRecord(b, k)
+		if err != nil || rec.Count == 0 || s.bootID == "" || rec.BootID == s.bootID {
+			return err
+		}
+		rec.BootID = s.bootID
+		return putRecord(b, k, rec)
+	})
+}
+
+// TakeCreateReports claims the pending transitions for a successful holder.
+// Claim all volumes atomically so a failed write cannot lose part of a reply.
+func (s *Store) TakeCreateReports(namespace, sandboxID string, volumeIDs []string) ([]string, error) {
+	var reports []string
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(BucketName))
+		for _, id := range volumeIDs {
+			k := key(namespace, id)
+			rec, err := getRecord(b, k)
+			if err != nil {
+				return err
+			}
+			if _, held := rec.SandboxIDs[sandboxID]; !held {
+				return fmt.Errorf("refcount: successful sandbox %q does not hold volume %q", sandboxID, id)
+			}
+			if rec.ReportPending != nil && *rec.ReportPending {
+				*rec.ReportPending = false
+				if err := putRecord(b, k, rec); err != nil {
+					return err
+				}
+				reports = append(reports, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return reports, nil
+}
+
 // ReleaseResult is returned by Release.
 type ReleaseResult struct {
 	// After is the ref-count AFTER this sandbox was removed (≥ 0).
 	// 0 means this was the last sandbox; host-level cleanup is appropriate.
 	After int64
 	// NotHeld is true when sandboxID was not in the set (idempotent call).
-	NotHeld bool
+	NotHeld       bool
+	ReportPending *bool
+	// BootID is the record's boot id before the release; pass it to Restore.
+	BootID string
+}
+
+func (r ReleaseResult) LastReportedDetach() bool {
+	return r.After == 0 && !r.NotHeld && (r.ReportPending == nil || !*r.ReportPending)
 }
 
 // Release removes sandboxID from the holder set of (namespace, volumeID).
@@ -203,6 +321,8 @@ func (s *Store) Release(namespace, volumeID, sandboxID string) (ReleaseResult, e
 		}
 
 		delete(rec.SandboxIDs, sandboxID)
+		res.ReportPending = rec.ReportPending
+		res.BootID = rec.BootID
 		rec.Count = int64(len(rec.SandboxIDs))
 		res.After = rec.Count
 

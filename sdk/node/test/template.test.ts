@@ -204,9 +204,30 @@ describe("Template.build", () => {
       const body = JSON.parse(req.body.toString());
       expect(body.backend).toBeUndefined();
       expect(body.user).toBeUndefined();
+      expect(body.maxCpu).toBeUndefined();
+      expect(body.maxMemory).toBeUndefined();
       return { status: 200, json: { jobID: "j", templateID: "t" } };
     };
     await Template.build({ image: "python:3.11-slim", config: makeConfig() });
+  });
+
+  it("forwards maxCpuCount and maxMemoryMb into maxCpu and maxMemory", async () => {
+    handler = (req) => {
+      const body = JSON.parse(req.body.toString());
+      expect(body.cpu).toBe(2000);
+      expect(body.memory).toBe(1024);
+      expect(body.maxCpu).toBe(8000);
+      expect(body.maxMemory).toBe(4096);
+      return { status: 200, json: { jobID: "job-resize", templateID: "tpl-resize" } };
+    };
+    await Template.build({
+      image: "python:3.11-slim",
+      cpuCount: 2000,
+      memoryMb: 1024,
+      maxCpuCount: 8000,
+      maxMemoryMb: 4096,
+      config: makeConfig(),
+    });
   });
 });
 
