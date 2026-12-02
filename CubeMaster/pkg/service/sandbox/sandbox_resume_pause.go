@@ -156,19 +156,24 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		volumeIDs = volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
 	}
 	exportUUIDs := ""
+	exportsInflight := false
 	if constants.IsRemoteTrackedBackend(req.Backend) {
 		exportUUIDs = strings.TrimSpace(cubeRsp.GetRemoteUuids())
 		if exportUUIDs == "" {
 			exportUUIDs = remoteUUIDsFromExtInfo(cubeRsp.GetExtInfo())
 		}
 		// Empty uuids means export failed or still pending on Cubelet.
-		// Pause itself succeeded — same-node Resume does not need uuids;
-		// Complete records remote_status=failed when uuids are empty.
+		// Pause itself succeeded — same-node Resume does not need uuids.
+		// Cubelet marks still-pending via ext_info remote_exports_inflight
+		// (exports accepted, responses delayed by the s3lvol drain), which
+		// keeps remote_status inprogress so WatchPause can settle it and
+		// backfill export_uuids; anything else is a failed export.
+		exportsInflight = remoteExportsInflight(cubeRsp.GetExtInfo())
 	}
 	if s := updateStagesFrom(ctx); s != nil {
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}
-	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
+	if err := pausesnap.CompleteWithExportState(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs, exportsInflight); err != nil {
 		pausesnap.MarkFailed(ctx, req.SandboxID, snapID, err.Error())
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
@@ -928,9 +933,21 @@ func pauseResumePlacementInput(rec *pausesnap.Record, instanceType string, creat
 
 const extInfoRemoteUUIDs = "remote_uuids"
 
+// extInfoExportsInflight mirrors Cubelet storage.ExtInfoExportsInflight.
+const extInfoExportsInflight = "remote_exports_inflight"
+
 func remoteUUIDsFromExtInfo(extInfo map[string][]byte) string {
 	if len(extInfo) == 0 {
 		return ""
 	}
 	return strings.TrimSpace(string(extInfo[extInfoRemoteUUIDs]))
+}
+
+// remoteExportsInflight reports Cubelet's ExtInfoExportsInflight marker: the
+// Pause response went out while the export RPCs were still waiting.
+func remoteExportsInflight(extInfo map[string][]byte) bool {
+	if len(extInfo) == 0 {
+		return false
+	}
+	return strings.TrimSpace(string(extInfo[extInfoExportsInflight])) != ""
 }

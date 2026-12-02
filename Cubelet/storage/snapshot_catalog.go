@@ -84,6 +84,13 @@ type SnapshotCatalogEntry struct {
 // ExtInfoRemoteUUIDs is the Update/Pause ext_info key carrying remote_uuids JSON.
 const ExtInfoRemoteUUIDs = "remote_uuids"
 
+// ExtInfoExportsInflight is the Pause ext_info key set when the package's
+// object-store exports were still running when the pause response was
+// assembled. CubeMaster's WatchPause settles remote_status and backfills
+// export_uuids from the sandbox Status message once they finish, so the
+// pause response does not pay the export drain.
+const ExtInfoExportsInflight = "remote_exports_inflight"
+
 // Catalog entry kinds. See SnapshotCatalogEntry.Kind.
 const (
 	// CatalogKindRuntimeSnapshot is produced by CommitSandbox (taking a

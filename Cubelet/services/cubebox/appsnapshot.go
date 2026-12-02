@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -967,10 +968,35 @@ func deactivateCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrappe
 	if cow.IsReflinkBackend(backend) {
 		return nil
 	}
-	if err := deactivateCowSnapshotObjectOn(ctx, stepLog, backend, "rootfs snapshot", rootfsObject); err != nil {
-		return err
+	// The two objects are disjoint lvols; each deactivate is an RPC plus a
+	// sync index persist, so run them concurrently and join the errors.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		} else {
+			firstErr = fmt.Errorf("%v; %v", firstErr, err)
+		}
+		mu.Unlock()
 	}
-	return deactivateCowSnapshotObjectOn(ctx, stepLog, backend, "memory volume", memoryObject)
+	for _, obj := range []*storage.CowSnapshotObject{rootfsObject, memoryObject} {
+		if obj == nil || obj.Name == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(o *storage.CowSnapshotObject) {
+			defer wg.Done()
+			record(deactivateCowSnapshotObjectOn(ctx, stepLog, backend, "cow snapshot", o))
+		}(obj)
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func deactivateCowSnapshotObjectOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend, objectLabel string, object *storage.CowSnapshotObject) error {

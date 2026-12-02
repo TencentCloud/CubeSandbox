@@ -217,6 +217,7 @@ func init() {
 				events:                ep.(*exchange.Exchange),
 				numaNodeIndex:         0,
 				sandboxLifecycleLocks: utils.NewResourceLocks(),
+				pauseDestroyBarrier:   newPauseDestroyBarrier(),
 				otherRuntime: &ociRuntime{
 					cubeboxMgr: cb,
 				},
@@ -263,6 +264,7 @@ type service struct {
 	cubebox.UnimplementedCubeboxMgrServer
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
+	pauseDestroyBarrier   *pauseDestroyBarrier
 	restarts              *restartMgr
 
 	otherRuntime *ociRuntime
@@ -420,6 +422,12 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			return rsp, nil
 		}
 		defer unlock()
+		// Pause returns before its keep_tombstone Destroy finishes; that
+		// background destroy is what frees this sandbox's storage bucket and
+		// runtime records. Wait for it here, under the lifecycle lock, before
+		// allocating anything, so a fast same-sandbox resume cannot collide on
+		// the bucket or fail a paused-replace into destroying the snapshot.
+		s.pauseDestroyBarrier.wait(ctx, sid)
 	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
@@ -917,6 +925,11 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			return rsp, nil
 		}
 		defer unlock()
+		// Pause returns before its keep_tombstone destroy finishes; a same-
+		// sandbox DELETE can grab the lock right after and would race the
+		// background teardown (both enter engine.Destroy). Wait for the
+		// barrier under the lock, same as Resume does, before destroying.
+		s.pauseDestroyBarrier.wait(lockCtx, req.SandboxID)
 
 		sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
 		ctx = log.WithLogger(ctx, stepLog)

@@ -76,6 +76,10 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		return rsp, restartLockBusy, nil
 	}
 	defer unlock()
+	// Pause returns before its keep_tombstone destroy finishes; a same-sandbox
+	// Restart must not begin while that background teardown is still freeing
+	// the live volumes. Wait for the barrier under the lock, same as Resume.
+	s.pauseDestroyBarrier.wait(ctx, sandboxID)
 
 	old, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil || old == nil {

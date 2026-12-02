@@ -1024,36 +1024,67 @@ impl Engine for ReflinkEngine {
 
     fn delete_snapshot(&self, snapshot_name: &str) -> CubecowResult<()> {
         let _ = self.lookup_existing_name(snapshot_name)?;
-        let mut idx = self
-            .name_index
-            .write()
-            .expect("reflink name_index lock poisoned");
-        let origin = match idx.get(snapshot_name) {
-            Some(NameKind::Snapshot { origin_volume }) => origin_volume.clone(),
-            Some(NameKind::Volume) => {
-                return Err(CubecowError::InvalidArg(format!(
-                    "'{snapshot_name}' is a volume; use delete_volume instead"
-                )));
-            }
-            None => {
-                return Err(CubecowError::NotFound(format!(
-                    "snapshot '{snapshot_name}'"
-                )));
+        // Unpublish the name under the lock, then do the filesystem work
+        // with the lock released. remove_file and fsync_dir are disk I/O
+        // that can take milliseconds; holding the index write lock across
+        // them serialises every other cubecow operation on this engine
+        // (including concurrent snapshot clones on the pause path) behind
+        // one delete.
+        //
+        // Order is safe: the name leaves the index first, so a concurrent
+        // create of the same name is either rejected by the index or by the
+        // on-disk probe in reserve_new_name (the file still exists until
+        // remove_file below). A crash in between leaves an unreferenced
+        // file; that is the same state a crash after remove_file but before
+        // fsync_dir already leaves, and the reaper / orphan scan handles it.
+        let origin = {
+            let mut idx = self
+                .name_index
+                .write()
+                .expect("reflink name_index lock poisoned");
+            match idx.remove(snapshot_name) {
+                Some(NameKind::Snapshot { origin_volume }) => origin_volume,
+                Some(kind @ NameKind::Volume) => {
+                    // Not a snapshot: restore the entry and refuse.
+                    idx.insert(snapshot_name.to_string(), kind);
+                    return Err(CubecowError::InvalidArg(format!(
+                        "'{snapshot_name}' is a volume; use delete_volume instead"
+                    )));
+                }
+                None => {
+                    return Err(CubecowError::NotFound(format!(
+                        "snapshot '{snapshot_name}'"
+                    )));
+                }
             }
         };
+        self.metrics.dec(METRIC_SNAPSHOT_COUNT);
 
         let path = self.snap_file(&origin, snapshot_name);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(CubecowError::IoError(e)),
+            Err(e) => {
+                // The name is already unpublished; do not republish it. The
+                // caller sees the error and may retry (the retry hits
+                // NotFound, which is idempotent), and the orphan scan reaps
+                // the file if it does not.
+                warn!(
+                    snapshot = snapshot_name,
+                    origin_volume = %origin,
+                    error = %e,
+                    "reflink: snapshot file remove failed after index unpublish"
+                );
+                return Err(CubecowError::IoError(e));
+            }
         }
         let _ = fsync_dir(&self.vol_dir(&origin));
 
-        idx.remove(snapshot_name);
-        self.metrics.dec(METRIC_SNAPSHOT_COUNT);
-
         let should_try_reap = if self.clone_method == CloneMethod::Ficlone {
+            let idx = self
+                .name_index
+                .read()
+                .expect("reflink name_index lock poisoned");
             let origin_alive = idx.contains_key(&origin);
             let still_has_siblings = idx.iter().any(|(_, kind)| match kind {
                 NameKind::Snapshot { origin_volume } => origin_volume == &origin,

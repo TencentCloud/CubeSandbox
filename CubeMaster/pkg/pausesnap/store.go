@@ -178,6 +178,19 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 // S3 requires export_uuids; JFS tracks writeback readiness without UUIDs
 // because its namespace is shared. CubeMaster does not query Cubelet here.
 func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string, exportUUIDs string) error {
+	return complete(ctx, sandboxID, snapshotID, nodeID, nodeIP, instanceType, pluginVolumeIDs, exportUUIDs, false)
+}
+
+// CompleteWithExportState is Complete with the exportsInflight flag: when the
+// Pause response went out while the package's export_snapshot RPCs were still
+// waiting (Cubelet marks ext_info remote_exports_inflight), empty uuids mean
+// "still running", not "failed" — remote_status stays inprogress and
+// WatchPause settles it, backfilling export_uuids from the Status message.
+func CompleteWithExportState(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string, exportUUIDs string, exportsInflight bool) error {
+	return complete(ctx, sandboxID, snapshotID, nodeID, nodeIP, instanceType, pluginVolumeIDs, exportUUIDs, exportsInflight)
+}
+
+func complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string, exportUUIDs string, exportsInflight bool) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady
@@ -212,6 +225,12 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 			updates["remote_status"] = constants.RemoteStatusInProgress
 		} else if raw := strings.TrimSpace(exportUUIDs); raw != "" {
 			updates["export_uuids"] = raw
+			updates["remote_status"] = constants.RemoteStatusInProgress
+		} else if exportsInflight {
+			// The exports were accepted but their RPC responses had not
+			// arrived when the Pause response went out; they keep running on
+			// the Cubelet side. inprogress, not failed: the watch settles it.
+			updates["export_uuids"] = ""
 			updates["remote_status"] = constants.RemoteStatusInProgress
 		} else {
 			updates["export_uuids"] = ""

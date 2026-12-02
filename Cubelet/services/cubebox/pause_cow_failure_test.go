@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -254,8 +255,10 @@ func TestPauseFinalizeDeferredCleanupKeepsPackage(t *testing.T) {
 		return storage.PackageFinalizeResult{CleanupErr: errors.New("resetDir EBUSY")}, nil
 	}
 	destroyCalled := false
+	var destroySeen atomic.Bool
 	pauseDestroyLive = func(*service, context.Context, *cubebox.UpdateCubeSandboxRequest, *cubeboxstore.CubeBox, bool) (map[string][]byte, error) {
 		destroyCalled = true
+		destroySeen.Store(true)
 		return map[string][]byte{}, nil
 	}
 	cleanupReleaseS3Metadata = func(context.Context, string, string) error {
@@ -276,6 +279,10 @@ func TestPauseFinalizeDeferredCleanupKeepsPackage(t *testing.T) {
 	}, sb)
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+	// The destroy is fire-and-forget: it runs in a background goroutine
+	// spawned before the response is assembled, so the test must wait for
+	// it rather than assert it has already run.
+	require.Eventually(t, func() bool { return destroySeen.Load() }, 5*time.Second, 2*time.Millisecond)
 	require.True(t, destroyCalled)
 	require.DirExists(t, home)
 	entry, err := storage.GetLocalSnapshotFor(context.Background(), cow.BackendS3, id)

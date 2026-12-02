@@ -56,6 +56,19 @@ type pauseStageTimings struct {
 	SpecWriteMS         float64 `json:"spec_write_ms"`
 	RootfsSpecWallMS    float64 `json:"rootfs_spec_wall_ms"`
 	PackageFinalizeMS   float64 `json:"package_finalize_ms"`
+	PFDeactivateMS      float64 `json:"pf_deactivate_ms"`
+	PFRenameMS          float64 `json:"pf_rename_ms"`
+	PFCatalogMS         float64 `json:"pf_catalog_ms"`
+	PFSealTotalMS       float64 `json:"pf_seal_total_ms"`
+	PFSealCatalogMS     float64 `json:"pf_seal_catalog_ms"`
+	PFSealUmountMS      float64 `json:"pf_seal_umount_ms"`
+	PFSealSealMS        float64 `json:"pf_seal_seal_ms"`
+	PFSealCleanupMS     float64 `json:"pf_seal_cleanup_ms"`
+	PFSealDropDerivedMS float64 `json:"pf_seal_drop_derived_ms"`
+	PFStateSyncMS       float64 `json:"pf_state_sync_ms"`
+	PFUploadMS          float64 `json:"pf_upload_ms"`
+	PFUploadWaitMS      float64 `json:"pf_upload_wait_ms"`
+	PFUploadDeferred    bool    `json:"pf_upload_deferred"`
 	DestroyLiveMS       float64 `json:"destroy_live_ms"`
 	CubeletTotalMS      float64 `json:"cubelet_total_ms"`
 	RecordedAt          string  `json:"recorded_at"`
@@ -734,9 +747,14 @@ func (s *service) updateWithPauseCow(
 	}
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
-	if err := pauseDeactivateObjects(workCtx, stepLog, backend, memoryObject, rootfsObject); err != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to deactivate pause snapshot objects: %v", err))
-	}
+	// Seal-first: the seal works on active volumes — rcow's derive does not
+	// check activation state, and a CoW snapshot is immutable regardless of
+	// whether its parent stays active. The pre-seal deactivate of the work
+	// volumes was reactor-serialized RPCs on the pause critical path; the
+	// background destroy below already deactivates and deletes them.
+	pfDeactivateStarted := time.Now()
+	stageTimings.PFDeactivateMS = durationMS(time.Since(pfDeactivateStarted))
+	pfRenameStarted := time.Now()
 	if err := layout.publish(); err != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to move pause snapshot: %v", err))
 	}
@@ -744,6 +762,8 @@ func (s *service) updateWithPauseCow(
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
+	stageTimings.PFRenameMS = durationMS(time.Since(pfRenameStarted))
+	pfCatalogStarted := time.Now()
 
 	if err := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
 		SnapshotID:      snapID,
@@ -765,11 +785,15 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown,
 			fmt.Sprintf("failed to persist pause snapshot catalog for %s: %v", snapID, err))
 	}
+	stageTimings.PFCatalogMS = durationMS(time.Since(pfCatalogStarted))
 	// Post-publish packaging: no-op on XFS/JFS, seal on S3.
-	if finalizeRes, err := pauseFinalizePackage(workCtx, backend, snapID); err != nil {
+	pfSealStarted := time.Now()
+	finalizeRes, sealErr := pauseFinalizePackage(workCtx, backend, snapID)
+	stageTimings.PFSealTotalMS = durationMS(time.Since(pfSealStarted))
+	if sealErr != nil {
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 		return failPause(errorcode.ErrorCode_Unknown,
-			fmt.Sprintf("failed to finalize pause package snapshots for %s: %v", snapID, err))
+			fmt.Sprintf("failed to finalize pause package snapshots for %s: %v", snapID, sealErr))
 	} else if finalizeRes.CleanupErr != nil {
 		if finalizeRes.Sealed {
 			stepLog.Warnf("pause package %s sealed with deferred post-seal cleanup: %v", snapID, finalizeRes.CleanupErr)
@@ -797,38 +821,102 @@ func (s *service) updateWithPauseCow(
 	// for storage hooks. Persist it together with PAUSED instead of issuing a
 	// second store sync immediately inside destroyLiveAfterPause.
 	markPauseDestroyPending(sb, req.RequestID)
+	pfSyncStarted := time.Now()
 	pauseStateSyncErr := s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
+	stageTimings.PFStateSyncMS = durationMS(time.Since(pfSyncStarted))
 	if pauseStateSyncErr != nil {
 		stepLog.Warnf("persist combined PAUSED and destroy marker failed; retrying before Destroy: %v", pauseStateSyncErr)
 	}
 
-	remoteUUIDsJSON := uploadRemoteUUIDs(workCtx, backend, snapID)
+	// The exports only need the snapshots the finalize above sealed; they
+	// share no state with the PAUSED sync, so defer them instead of paying
+	// the export drain inside PackageFinalize. The first export's forced WAL
+	// drain keeps the s3lvol reactor busy for hundreds of milliseconds, and
+	// any RPC issued in that window queues behind it, so the response carries
+	// the ExtInfoExportsInflight marker instead and Master's WatchPause
+	// settles remote_status and backfills export_uuids from the Status
+	// message once they finish.
+	pfUploadStarted := time.Now()
+	pfUploadWaitStarted := time.Now()
+	remoteUUIDsJSON := ""
+	exportsInflight := true
+	stageTimings.PFUploadMS = durationMS(time.Since(pfUploadStarted))
+	stageTimings.PFUploadWaitMS = durationMS(time.Since(pfUploadWaitStarted))
+	stageTimings.PFUploadDeferred = exportsInflight
 	stageTimings.PackageFinalizeMS = durationMS(time.Since(packageFinalizeStarted))
 
-	stepLog.Infof("PauseToSnapshot completed: snapID=%s path=%s; running in-process keep_tombstone Destroy", snapID, snapshotPath)
+	stepLog.Infof("PauseToSnapshot completed: snapID=%s path=%s; firing keep_tombstone Destroy in background", snapID, snapshotPath)
+	// DetachTrace makes the teardown span stand on its own: the pause
+	// response returns before the destroy finishes, so the teardown work must
+	// not hang off the request span.
 	workCtx = telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPauseTeardown,
 		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
 	destroyStarted := time.Now()
-	extInfo, err := pauseDestroyLive(s, workCtx, req, sb, pauseStateSyncErr != nil)
+	// Fire-and-forget: the snapshot is sealed and durable; the destroy is
+	// pure runtime cleanup (containerd task reap, shim exit, work-volume
+	// deactivate+delete). Waiting for it here costs reactor time the pause
+	// caller does not need to pay. Volume ref events are not attached to this
+	// response; Master's reconciliation picks up the sandbox state change on
+	// its next poll, which is the conservative direction (ref counts stay
+	// high until observed, so no premature volume deletion on other nodes).
+	//
+	// Register a barrier under the still-held lifecycle lock so a
+	// same-sandbox resume Create (which takes the same lock) waits for this
+	// background destroy to free the storage bucket before it allocates.
+	// Without it a fast pause->resume races the bucket teardown (409) and can
+	// fail a paused-replace into destroying the snapshot being resumed.
+	destroyBarrier := s.pauseDestroyBarrier.begin(req.SandboxID)
+	go func() {
+		if destroyBarrier != nil {
+			defer s.pauseDestroyBarrier.finish(req.SandboxID, destroyBarrier)
+		}
+		// Own detached context: updateWithPauseCow returns right after this
+		// spawn and its `defer workCancel()` fires, so the destroy must not
+		// observe that cancellation. Derived from workCtx so the teardown
+		// span opened above stays attached to it.
+		destroyCtx, destroyCancel := context.WithTimeout(
+			context.WithoutCancel(workCtx), pauseCowWorkTimeout)
+		defer destroyCancel()
+		if _, destroyErr := pauseDestroyLive(s, destroyCtx, req, sb, pauseStateSyncErr != nil); destroyErr != nil {
+			stepLog.Warnf("background keep_tombstone destroy failed (snapshot is safe): %v", destroyErr)
+		}
+	}()
 	stageTimings.DestroyLiveMS = durationMS(time.Since(destroyStarted))
+	extInfo := map[string][]byte{}
 	// Always attach whatever volume ref events were observed — Detach may have
 	// succeeded (node 1→0) even when later cleanup fails. Master still needs
 	// to apply those deltas on an explicit Pause failure.
-	if remoteUUIDsJSON != "" {
-		if extInfo == nil {
-			extInfo = map[string][]byte{}
+	if remoteUUIDsJSON != "" || exportsInflight {
+		if remoteUUIDsJSON != "" {
+			extInfo[storage.ExtInfoRemoteUUIDs] = []byte(remoteUUIDsJSON)
 		}
-		extInfo[storage.ExtInfoRemoteUUIDs] = []byte(remoteUUIDsJSON)
+		if exportsInflight {
+			extInfo[storage.ExtInfoExportsInflight] = []byte("1")
+		}
 	}
 	rsp.ExtInfo = extInfo
 	rsp.RemoteUuids = remoteUUIDsJSON
-	if err != nil {
-		// Snapshot is on disk; do not wipe it. Master records FAILED (no Resume).
-		markLocalPauseFailed(sb, err)
-		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
+	// No destroy error check here — the destroy is fire-and-forget. A
+	// background destroy failure is a cleanup failure (the snapshot is sealed
+	// and safe); the pause response must not fail because of it.
+	// Start the package exports now, after the Destroy spawn: the sealed
+	// pause snapshots survive it, and the reactor is free again, so neither
+	// the exports nor the response wait on each other.
+	if exportsInflight {
+		go func() {
+			// Own context: workCtx is cancelled by `defer workCancel()` the
+			// moment this function returns (the response is already on its
+			// way). The exports goroutine must outlive that, so it detaches
+			// from the caller's cancellation with its own budget.
+			exportsCtx, exportsCancel := context.WithTimeout(context.WithoutCancel(workCtx), pauseCowWorkTimeout)
+			defer exportsCancel()
+			start := time.Now()
+			if raw := uploadRemoteUUIDs(exportsCtx, backend, snapID); raw != "" {
+				stepLog.Infof("deferred pause exports %s done in %s", snapID, time.Since(start))
+			} else {
+				stepLog.Warnf("deferred pause exports %s failed after %s (remote_status settles via watch)", snapID, time.Since(start))
+			}
+		}()
 	}
 	if volumes, err := pausePackagePluginVolumes(pauseSpec); err != nil {
 		stepLog.Warnf("read plugin volumes from pause spec: %v", err)

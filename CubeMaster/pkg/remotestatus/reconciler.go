@@ -98,6 +98,44 @@ func Start(ctx context.Context, db *gorm.DB) {
 	})
 }
 
+// reconcileDeadline bounds how long a row may stay inprogress before the
+// reconciler declares it failed. inprogress rows have no other terminal
+// path: if the Cubelet died between answering the Pause RPC and starting
+// the exports (or the node became unreachable), WatchPause never settles
+// and every reconcile tick re-queries forever; cross-node resume rejects
+// inprogress rows, so the sandbox silently loses failover. After the
+// deadline the row is failed, which unblocks cross-node resume from the
+// sealed (local) snapshot. The value must comfortably exceed the slowest
+// legitimate export (WAL drain under load, ~minutes) plus node restart.
+const reconcileDeadline = 30 * time.Minute
+
+// failExpired marks inprogress rows whose updated_at is older than
+// reconcileDeadline as failed. Called once per reconcile pass, before the
+// per-item settlement, so a dead-origin row cannot pin the loop or the
+// sandbox's cross-node resume forever.
+func failExpired(ctx context.Context, db *gorm.DB) {
+	cutoff := time.Now().Add(-reconcileDeadline)
+	for _, table := range []string{constants.SnapshotTableName, constants.PauseSnapshotTableName} {
+		res := db.WithContext(ctx).Table(table).
+			Where("backend IN ? AND remote_status = ? AND updated_at < ?",
+				constants.RemoteTrackedBackends(), constants.RemoteStatusInProgress, cutoff).
+			Updates(map[string]any{
+				"remote_status": constants.RemoteStatusFailed,
+				"updated_at":    nowTimestamp(),
+			})
+		if res.Error != nil {
+			log.G(ctx).Warnf("remote_status expire-inprogress on %s failed: %v", table, res.Error)
+			continue
+		}
+		if res.RowsAffected > 0 {
+			log.G(ctx).Warnf(
+				"remote_status expired %d inprogress row(s) on %s older than %s to failed "+
+					"(origin likely lost before exports finished; cross-node resume unblocked)",
+				res.RowsAffected, table, reconcileDeadline)
+		}
+	}
+}
+
 // ReconcileOnce lists inprogress S3 rows on both snapshot tables, queries
 // Cubelet Status, and writes ready／failed only while the row is still
 // inprogress.
@@ -105,6 +143,7 @@ func ReconcileOnce(ctx context.Context, db *gorm.DB) {
 	if db == nil {
 		return
 	}
+	failExpired(ctx, db)
 	items, err := listInProgress(ctx, db)
 	if err != nil {
 		log.G(ctx).Warnf("remote_status list inprogress failed: %v", err)
@@ -230,12 +269,22 @@ func settleItem(ctx context.Context, db *gorm.DB, item workItem, wait time.Durat
 			next = constants.RemoteStatusFailed
 		}
 	}
+	updates := map[string]any{
+		"remote_status": next,
+		"updated_at":    nowTimestamp(),
+	}
+	if next == constants.RemoteStatusReady {
+		// Backfill export_uuids for rows whose Pause response went out while
+		// the exports were still waiting (remote_exports_inflight): the row
+		// was recorded inprogress with empty uuids, and the ready Status
+		// message carries the remote_uuids JSON itself.
+		if uuids := exportUUIDsFromStatusMessage(st.GetMessage()); uuids != "" {
+			updates["export_uuids"] = uuids
+		}
+	}
 	res := db.WithContext(ctx).Table(item.table).
 		Where("snapshot_id = ? AND remote_status = ?", snapshotID, constants.RemoteStatusInProgress).
-		Updates(map[string]any{
-			"remote_status": next,
-			"updated_at":    nowTimestamp(),
-		})
+		Updates(updates)
 	if res.Error != nil {
 		log.G(ctx).Warnf("remote_status update %s %s failed: %v", item.kind, snapshotID, res.Error)
 		return false
@@ -274,6 +323,28 @@ func remotePackageDefect(item workItem) string {
 	}
 	if strings.TrimSpace(uuids.Memory) == "" {
 		return "full package exported no guest memory"
+	}
+	return ""
+}
+
+// exportUUIDsFromStatusMessage extracts the remote_uuids JSON from a ready
+// Status message. Cubelet's Status puts the JSON in the message when the
+// upload is ready; anything that is not a JSON object carrying at least one
+// of the remote_uuids fields (rootfs/memory/metadata) is rejected, so a
+// human-facing message can never be mistaken for the list.
+func exportUUIDsFromStatusMessage(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if len(msg) < 2 || msg[0] != '{' || msg[len(msg)-1] != '}' {
+		return ""
+	}
+	var probe map[string]string
+	if err := json.Unmarshal([]byte(msg), &probe); err != nil {
+		return ""
+	}
+	for _, key := range []string{"rootfs", "memory", "metadata"} {
+		if strings.TrimSpace(probe[key]) != "" {
+			return msg
+		}
 	}
 	return ""
 }

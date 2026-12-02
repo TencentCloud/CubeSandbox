@@ -138,8 +138,14 @@ func (s *service) statusOne(ctx context.Context, requestID, snapshotID, rawBacke
 		rsp.State = cow.RemoteStatePending
 	}
 	rsp.Message = st.Message
-	if st.RemoteUUIDs != nil && !st.RemoteUUIDs.Empty() && rsp.Message == "" {
-		rsp.Message = st.RemoteUUIDs.JSON()
+	if st.RemoteUUIDs != nil && !st.RemoteUUIDs.Empty() {
+		// When the upload is ready, the message becomes the remote_uuids
+		// JSON itself: Master's WatchPause settle step backfills
+		// export_uuids from it when the Pause response had to go out
+		// before the exports finished (see ExtInfoExportsInflight).
+		if rsp.State == cow.RemoteStateReady || rsp.Message == "" {
+			rsp.Message = st.RemoteUUIDs.JSON()
+		}
 	}
 	rsp.RemoteReady = rsp.State == cow.RemoteStateReady
 	if st.RootfsDeletable != nil {

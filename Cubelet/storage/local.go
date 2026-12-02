@@ -1729,35 +1729,61 @@ func (l *local) destroy(ctx context.Context, info *StorageInfo, opts *workflow.D
 		return fmt.Errorf("storage destroy: pre delete storage failed: %w", err)
 	}
 
+	// The recorded volumes (rootfs generation etc.) and the s3 metadata disk
+	// are disjoint lvols, but each teardown costs a deactivate + delete RPC
+	// plus a sync index persist (~20-80 ms while the pause's own drain is
+	// still flushing). Run the two groups concurrently; everything inside a
+	// group keeps its original order (unmount strictly before RemoveAll).
 	var errs error
-	if err := l.destroyCubeBoxTemplateBase(ctx, info, opts); err != nil {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	joinErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
 		errs = errors.Join(errs, err)
+		mu.Unlock()
 	}
 
-	if err := l.destroyDefaultMediumVolumes(ctx, info, opts); err != nil {
-		errs = errors.Join(errs, err)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := l.destroyCubeBoxTemplateBase(ctx, info, opts); err != nil {
+			joinErr(err)
+		}
+		if err := l.destroyDefaultMediumVolumes(ctx, info, opts); err != nil {
+			joinErr(err)
+		}
+	}()
 
-	// Private S3 metadata volume (s3-meta-<sandboxID>) is not always listed in
-	// info.Volumes; release by sandbox id. Also drop the sandbox-owned package
-	// dir used as the cold-start metadata mount point.
-	if l.useCowStorage() && info != nil && strings.TrimSpace(info.SandboxID) != "" {
-		backend := destroyStorageBackend(info, opts)
-		if err := ReleaseS3MetadataVolume(ctx, backend, info.SandboxID); err != nil {
-			log.G(ctx).Warnf("destroy sandbox %s: release s3 metadata: %v", info.SandboxID, err)
-		}
-		// A rollback that was killed mid-flight leaves its copy of the
-		// snapshot metadata behind. It is this sandbox's disk, so it goes here.
-		if err := ReleaseRollbackSnapshotMetadata(ctx, backend, info.SandboxID); err != nil {
-			log.G(ctx).Warnf("destroy sandbox %s: release rollback metadata: %v", info.SandboxID, err)
-		}
-		l.releaseImportedMemoryVol(ctx, backend, info)
-		if home := SnapshotHome(backend, SnapshotKindNormal, info.SandboxID); home != "" {
-			if err := os.RemoveAll(home); err != nil && !os.IsNotExist(err) {
-				log.G(ctx).Warnf("destroy sandbox %s: remove package dir %s: %v", info.SandboxID, home, err)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Private S3 metadata volume (s3-meta-<sandboxID>) is not always
+		// listed in info.Volumes; release by sandbox id. Also drop the
+		// sandbox-owned package dir used as the cold-start metadata mount
+		// point.
+		if l.useCowStorage() && info != nil && strings.TrimSpace(info.SandboxID) != "" {
+			backend := destroyStorageBackend(info, opts)
+			if err := ReleaseS3MetadataVolume(ctx, backend, info.SandboxID); err != nil {
+				log.G(ctx).Warnf("destroy sandbox %s: release s3 metadata: %v", info.SandboxID, err)
+			}
+			// A rollback that was killed mid-flight leaves its copy of the
+			// snapshot metadata behind. It is this sandbox's disk, so it
+			// goes here.
+			if err := ReleaseRollbackSnapshotMetadata(ctx, backend, info.SandboxID); err != nil {
+				log.G(ctx).Warnf("destroy sandbox %s: release rollback metadata: %v", info.SandboxID, err)
+			}
+			l.releaseImportedMemoryVol(ctx, backend, info)
+			if home := SnapshotHome(backend, SnapshotKindNormal, info.SandboxID); home != "" {
+				if err := os.RemoveAll(home); err != nil && !os.IsNotExist(err) {
+					log.G(ctx).Warnf("destroy sandbox %s: remove package dir %s: %v", info.SandboxID, home, err)
+				}
 			}
 		}
-	}
+	}()
+	wg.Wait()
 
 	// plugin_volume: unmount all volumes that were provisioned via VolumePlugin.
 	if err := l.detachPluginVolumes(ctx, info, opts); err != nil {
@@ -1777,6 +1803,23 @@ func (l *local) destroy(ctx context.Context, info *StorageInfo, opts *workflow.D
 func (l *local) destroyDefaultMediumVolumes(ctx context.Context, info *StorageInfo, opts *workflow.DestroyContext) error {
 	var errs error
 	var store cow.Store
+	// Each volume teardown is an independent lvol deactivate+delete RPC pair
+	// plus a sync index persist; run them concurrently (sandbox rootfs gen,
+	// memory, lang layers are disjoint objects).
+	var (
+		vwg     sync.WaitGroup
+		vmu     sync.Mutex
+		verrs   error
+		storeMu sync.Mutex
+	)
+	join := func(err error) {
+		if err == nil {
+			return
+		}
+		vmu.Lock()
+		verrs = errors.Join(verrs, err)
+		vmu.Unlock()
+	}
 	for _, v := range info.Volumes {
 		if v == nil {
 			continue
@@ -1792,21 +1835,30 @@ func (l *local) destroyDefaultMediumVolumes(ctx context.Context, info *StorageIn
 					info.SandboxID, v.VolumeName, v.Kind)
 				continue
 			}
-			if store == nil {
-				selected, err := l.storeForBackend(destroyStorageBackend(info, opts))
-				if err != nil {
-					errs = errors.Join(errs, err)
-					continue
+			volume := v
+			vwg.Add(1)
+			go func() {
+				defer vwg.Done()
+				storeMu.Lock()
+				if store == nil {
+					selected, err := l.storeForBackend(destroyStorageBackend(info, opts))
+					if err != nil {
+						storeMu.Unlock()
+						join(err)
+						return
+					}
+					store = selected
 				}
-				store = selected
-			}
-			err := store.DeleteByKind(ctx, v.VolumeName, v.Kind)
-			if err != nil {
-				// Busy / in-flight export is not a Cubelet leak. The
-				// backend collects the object; leak detection greps
-				// volumeDeleteDeferredLog and ignores this name.
-				warnVolumeDeleteDeferred(ctx, v.VolumeName, v.Kind, err)
-			}
+				s := store
+				storeMu.Unlock()
+				err := s.DeleteByKind(ctx, volume.VolumeName, volume.Kind)
+				if err != nil {
+					// Busy / in-flight export is not a Cubelet leak. The
+					// backend collects the object; leak detection greps
+					// volumeDeleteDeferredLog and ignores this name.
+					warnVolumeDeleteDeferred(ctx, volume.VolumeName, volume.Kind, err)
+				}
+			}()
 			continue
 		}
 		err := atomicDelete(v.FilePath)
@@ -1817,7 +1869,8 @@ func (l *local) destroyDefaultMediumVolumes(ctx context.Context, info *StorageIn
 			l.DecrSize(v.SizeLimit)
 		}
 	}
-	return errs
+	vwg.Wait()
+	return errors.Join(errs, verrs)
 }
 
 func (l *local) destroyCubeBoxTemplateBase(ctx context.Context, info *StorageInfo, opts *workflow.DestroyContext) error {

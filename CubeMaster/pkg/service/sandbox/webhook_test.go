@@ -115,7 +115,9 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	if failure != "real-store" {
 		p.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) { return "snap", nil })
 		p.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {})
-		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string, string) error {
+		// pauseSandbox records the pause through CompleteWithExportState: the
+		// exports may still be running when the Pause response goes out.
+		p.ApplyFunc(pausesnap.CompleteWithExportState, func(context.Context, string, string, string, string, string, []string, string, bool) error {
 			if failure == "complete" {
 				return errors.New("complete")
 			}
