@@ -565,6 +565,16 @@ pub struct NewSandbox {
         skip_serializing_if = "Option::is_none"
     )]
     pub liveness_probe: Option<LivenessProbe>,
+
+    /// Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu: Option<u32>,
+
+    /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory: Option<u32>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -1177,6 +1187,15 @@ pub struct SandboxLogs {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLogsV2Response {
     pub logs: Vec<SandboxLogEntry>,
+    /// Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+    /// Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
+    #[serde(rename = "nextCursorSeq", skip_serializing_if = "Option::is_none")]
+    pub next_cursor_seq: Option<i64>,
+    /// True when more matching entries exist beyond the returned page.
+    #[serde(rename = "hasMore", default)]
+    pub has_more: bool,
 }
 
 /// Query params for v1 sandbox logs.
@@ -1191,14 +1210,23 @@ pub struct SandboxLogsQuery {
 /// Query params for v2 sandbox logs.
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-#[allow(dead_code)]
 pub struct SandboxLogsV2Query {
+    /// Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond.
     pub cursor: Option<i64>,
+    /// Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped.
+    #[serde(rename = "cursorSeq")]
+    pub cursor_seq: Option<i64>,
+    /// Max entries per page (default 1000, max 2000).
     #[serde(default = "default_log_limit")]
     pub limit: i32,
+    /// tail returns the newest entries; mutually exclusive with cursor and cursorSeq.
+    pub tail: Option<bool>,
+    /// Accepted and ignored; kept so existing clients and generated types keep working.
+    #[allow(dead_code)]
     pub direction: Option<String>,
 }
 
+/// Public v2 default; do not "align" it with the internal 200 without a breaking-change note.
 fn default_log_limit() -> i32 {
     1000
 }
@@ -2178,6 +2206,14 @@ pub struct CreateTemplateRequest {
     /// Memory in MiB, e.g. 2000.
     #[serde(default)]
     pub memory: Option<u32>,
+    /// Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+    #[serde(rename = "maxCpu", alias = "max_cpu", default)]
+    #[schema(minimum = 1000)]
+    pub max_cpu: Option<u32>,
+    /// Maximum hotplug memory ceiling in MiB, e.g. 8192.
+    #[serde(rename = "maxMemory", alias = "max_memory", default)]
+    #[schema(minimum = 1)]
+    pub max_memory: Option<u32>,
     /// Environment variables as "KEY=VALUE" strings.
     #[serde(default)]
     pub env: Option<Vec<String>>,

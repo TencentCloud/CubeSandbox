@@ -115,10 +115,10 @@ curl -sS --resolve 8080-<sandboxID-B>.cube.app:80:<proxy节点IP> \
 
 B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指定 B 的容器
 端口：同节点时 CubeProxy 直接拨 `sandboxIP:容器端口`；跨节点时经该端口
-对应的 `hostIP:hostPort` 映射进入 B（未声明的端口跨节点返回 404）。
+对应的 `hostIP:hostPort` 映射进入 B（未声明的端口跨节点返回 502「端口未开放」）。
 
 > 实现细节：同节点时 CubeProxy 的同机直连不检查端口映射，未声明的端口
-> 也能访问——但这是宽松行为，A、B 一旦被调度到不同节点就会 404，
+> 也能访问——但这是宽松行为，A、B 一旦被调度到不同节点就会失败，
 > 不应依赖。
 
 特点：
@@ -184,6 +184,19 @@ curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
 # → {"sandboxID":"<B>","containerPort":8080,"mode":"host_port",
 #    "endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006}
 ```
+
+### 端点的生命周期与暂停中的沙箱
+
+hostPort 不是沙箱的稳定标识：
+
+- **暂停中的沙箱没有端点。** pause 会释放沙箱的 hostPort 和沙箱 IP，此时查询
+  返回 **404**，SDK 抛出 not found 错误。沙箱地址被分配给其他沙箱时也是如此。
+  请先 resume 或 connect 沙箱，再重新查询。
+- **端点会变化。** 每次 pause/resume、节点重启后都会重新分配。释放的 hostPort
+  可能分给其他沙箱，因此请在使用前现查端点，不要缓存。
+- **直接拨号不受 CubeProxy 保护。** 发往 `<节点IP>:<hostPort>` 的流量直接进入
+  沙箱，不经过 CubeProxy 的路由校验和访问令牌校验；使用过期端点可能访问到其他
+  沙箱。请在应用层做鉴权；需要稳定、受保护的访问时，使用 CubeProxy 域名（方式一）。
 
 ### 沙箱 A 访问
 

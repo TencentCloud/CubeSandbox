@@ -104,7 +104,7 @@ Cubelet runs inside an **isolated mount namespace** created via `unshare(CLONE_N
 A Volume may be shared concurrently by multiple sandboxes on the same node or across multiple nodes. CubeSandbox coordinates mounts and delete safety with two levels of reference counting:
 
 - **Node-local RefCount (managed by Cubelet)**: Cubelet persists a per-`(namespace, volumeID)` sandbox count in `refcount.Store`:
-  - Before calling `Attach`, Cubelet calls `Acquire` and passes the **pre-attach count** in `refCount`: `0` means first sandbox on this node (perform backend mount); `> 0` means already mounted (return the existing `hostPath`). If the plugin fails, Cubelet rolls back the local count.
+  - Before calling `Attach`, Cubelet calls `Acquire` and passes the **pre-attach count** in `refCount`: `0` means the volume is not mounted on this node (perform backend mount): either this is the first sandbox here, or the host rebooted since the existing holders mounted it, so the mount is gone; `> 0` means already mounted (return the existing `hostPath`). If the plugin fails, Cubelet rolls back the local count.
   - Before calling `Detach`, Cubelet calls `Release` and passes the **post-detach count** in `refCount`: `0` means last sandbox on this node (tear down host mount while **keeping persistent data**); `> 0` is a no-op. If the plugin fails, Cubelet rolls back the local count.
 - **Cluster-wide RefCount (managed by CubeMaster)**: Only when a node's local count transitions **`0 → 1`** or **`1 → 0`** does Cubelet emit an event in the create/destroy response `ext_info["cube-volume-refcount-events"]` (`referenced=1` or `referenced=0`; create-failure rollbacks never emit events). CubeMaster applies `+1` / `-1` (clamped at 0) to `t_cube_volume.refcount`. While `refcount ≠ 0`, `DELETE /volumes/:id` is rejected with HTTP **409**.
 
@@ -258,7 +258,7 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 | Input | `sandboxID` | string | Sandbox being created |
 | Input | `namespace` | string | containerd namespace |
 | Input | `volumeID` | string | Volume ID (matches `volumeMounts[].name`) |
-| Input | `refCount` | int64 | Sandbox count **on this node before** attach; `0` = first attach on this node |
+| Input | `refCount` | int64 | Sandbox count **on this node before** attach; `0` = mount needed (first attach on this node, or the mount was lost in a host reboot) |
 | Input | `volumeBaseDir` | string | Required parent dir; `hostPath` **must** be strictly inside it |
 | Input | `private_data` | string | Persisted state returned by Create; omitted as `--private-data` when empty |
 | Output | `hostPath` | string | Absolute path in Cubelet mntns (recommended `<volumeBaseDir>/<driver>-<volumeID>`) |
@@ -283,7 +283,7 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 | Input | `sandboxID` | string | Same as Attach |
 | Input | `namespace` | string | Same as Attach |
 | Input | `volumeID` | string | Same as Attach |
-| Input | `refCount` | int64 | Sandbox count **on this node after** detach; `0` = last sandbox on this node |
+| Input | `refCount` | int64 | Sandbox count **on this node after** detach; `0` = last sandbox on this node. Must succeed when the host mount is already gone (e.g. after a host reboot); a failure keeps the sandbox holding the volume |
 | Input | `metadata` | map[string]string | Exact map returned by Attach (JSON object string for binary) |
 | Output | `error` | string | `""` on success (binary stdout JSON only) |
 

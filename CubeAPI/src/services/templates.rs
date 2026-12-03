@@ -167,6 +167,8 @@ impl TemplateService {
             with_cube_ca: body.with_cube_ca,
             backend: non_empty_option(body.backend),
             lifecycle,
+            max_cpu: body.max_cpu.map(|v| format!("{v}m")),
+            max_memory: body.max_memory.map(|v| format!("{v}Mi")),
         };
 
         let resp = self
@@ -870,6 +872,8 @@ mod tests {
             probe_path: Some("/health".to_string()),
             cpu: Some(2000),
             memory: Some(2048),
+            max_cpu: None,
+            max_memory: None,
             env: Some(vec!["A=1".to_string()]),
             allow_internet_access: Some(true),
             network_type: Some("tap".to_string()),

@@ -211,6 +211,9 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 	if len(cloned.Lifecycle.GetPostStart()) == 0 && len(cloned.Lifecycle.GetPreStop()) == 0 {
 		cloned.Lifecycle = nil
 	}
+	if err := validateTemplateMaxResources(&cloned); err != nil {
+		return nil, err
+	}
 	return &cloned, nil
 }
 

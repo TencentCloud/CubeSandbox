@@ -1257,6 +1257,9 @@ func buildSnapshotRequests(req *sandboxtypes.CreateCubeSandboxReq, snapshotID, s
 		delete(createReq.Annotations, constants.CubeAnnotationAppSnapshotTemplateAlias)
 	}
 	delete(createReq.Labels, constants.CubeAnnotationAppSnapshotTemplateAlias)
+	// The newly captured snapshot's boot spec is the sandbox's current spec.
+	delete(createReq.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(createReq.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	if constants.GetAppSnapshotVersion(createReq.Annotations) == "" {
 		constants.SetAppSnapshotVersion(createReq.Annotations, DefaultTemplateVersion)
 	}

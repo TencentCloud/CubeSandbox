@@ -132,7 +132,7 @@ At request completion, CubeProxy reads the method, the final status, and the tim
 
 The following applies only to the tracked `sandbox_exec` and `sandbox_files` routes.
 
-**Counted requests:** every request whose target sandbox CubeProxy can identify is counted. This includes errors CubeProxy returns directly because the sandbox does not exist, is forbidden, has been deleted, or is temporarily unavailable (404, 403, 410, 503), and the 503 returned when no backend is available. Each request is counted once.
+**Counted requests:** every request whose target sandbox CubeProxy can identify is counted. This includes errors CubeProxy returns directly because the sandbox does not exist, is forbidden, has been deleted, or is temporarily unavailable (502, 404, 403, 503), and the 503 returned when no backend is available. Each request is counted once.
 
 **Requests that are not counted:** if the target sandbox cannot be identified from the request (neither the `Host` header nor the `E2b-Sandbox-*` headers carry routing attributes, or the `/sandbox/<sandbox-id>/<container-port>` path is malformed), CubeProxy returns HTTP 400 directly. These client errors are not counted.
 

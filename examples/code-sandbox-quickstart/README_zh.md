@@ -208,7 +208,7 @@ sandbox.kill()
 
 `auto-resume.py` 的孪生销毁版本。`on_timeout="kill"`（不传 `lifecycle`
 时的默认值）告诉平台：沙箱空闲超过 `timeout` 后直接拆除 VM，不
-保留快照，下一次请求会以 **410 Gone** 快速失败：
+保留快照，下一次请求会以 **502「The sandbox was not found」** 快速失败：
 
 ```python
 sandbox = Sandbox.create(

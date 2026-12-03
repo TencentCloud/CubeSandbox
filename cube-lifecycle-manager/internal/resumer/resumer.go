@@ -360,7 +360,7 @@ func (r *Resumer) acquireResumeOwnership(ctx context.Context, sandboxID string) 
 var errAlreadyRunning = errors.New("sandbox already running")
 
 // errSandboxKilled is returned when a racing timeout-kill owns the sandbox.
-// CubeProxy maps killing/killed to 410; CLM must fail the resume RPC the
+// CubeProxy maps killing/killed to 502; CLM must fail the resume RPC the
 // same way instead of waiting out the caller's deadline.
 var errSandboxKilled = errors.New("peer killed sandbox during resume")
 

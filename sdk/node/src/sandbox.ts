@@ -119,6 +119,13 @@ export interface CreateOptions {
    * Connect with {@link Sandbox.getMcpUrl} and {@link Sandbox.getMcpToken}.
    */
   mcp?: McpServer;
+  /**
+   * Optional requested CPU in **millicores** (NOT vCPU count — e.g. `4000` = 4 vCPUs;
+   * must be a whole vCPU multiple of `1000` within template `[cpu, maxCpu]`, x86_64 only).
+   */
+  cpuCount?: number;
+  /** Optional requested memory in MiB (within template `[memory, maxMemory]`, 128 MiB step, x86_64 only). */
+  memoryMb?: number;
   config?: Config | ConfigOptions;
   /** Extra fields forwarded verbatim into the create request body. */
   extra?: Record<string, unknown>;
@@ -498,6 +505,12 @@ export class Sandbox {
     if (options.mcp !== undefined) {
       payload.mcp = options.mcp;
     }
+    if (options.cpuCount !== undefined) {
+      payload.cpu = options.cpuCount;
+    }
+    if (options.memoryMb !== undefined) {
+      payload.memory = options.memoryMb;
+    }
     let resp: Response | undefined;
     for (const tpl of templates) {
       const attempt = await controlFetch(cfg, `${cfg.apiUrl}/sandboxes`, {
@@ -786,6 +799,12 @@ export class Sandbox {
    * sandbox callers are served by CubeVS hairpin). The deployment must enable
    * host-port endpoint lookup (CUBE_API_ALLOW_GET_HOST_PORT=true); it is off by
    * default and the call then throws AuthenticationError (HTTP 403).
+   * sandbox callers are served by CubeVS hairpin). 
+   * Rejects with a not-found error while the sandbox has no endpoint (paused,
+   * or its address was reassigned). The endpoint changes on every
+   * pause/resume and after a node restart, so do not cache it. Dialing it
+   * directly bypasses CubeProxy's routing and traffic-token checks;
+   * authenticate at the application layer.
    */
   async getExposedPortEndpoint(port: number): Promise<string> {
     const resp = await controlFetch(

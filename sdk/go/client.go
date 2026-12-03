@@ -247,6 +247,12 @@ func (c *Client) createPayload(opts CreateOptions) (map[string]any, error) {
 	if opts.MCP != nil {
 		payload["mcp"] = opts.MCP
 	}
+	if opts.CPU != nil {
+		payload["cpu"] = *opts.CPU
+	}
+	if opts.Memory != nil {
+		payload["memory"] = *opts.Memory
+	}
 
 	for key, value := range opts.Extra {
 		payload[key] = value

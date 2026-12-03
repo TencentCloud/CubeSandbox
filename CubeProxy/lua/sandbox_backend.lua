@@ -18,11 +18,11 @@ local _M = { _VERSION = "0.01" }
 --
 -- Both args are the raw values stored in Redis (string form). expected_token
 -- being empty while allow_public is "false" indicates a server-side
--- inconsistency. Both failure paths return 403 (not the collapsed 404 used
+-- inconsistency. Both failure paths return 403 (not the 502 used
 -- for "sandbox not found") to preserve E2B behavioral compatibility — E2B's
 -- restrict-public-access contract, our public docs, and the SDK all promise
 -- that unauthenticated / mismatched tokens are rejected with 403. This does
--- leak the fact that the sandbox exists (vs. non-existent → 404), but the
+-- leak the fact that the sandbox exists (vs. non-existent → 502), but the
 -- sandbox ID space is already unguessable and the wire compatibility win
 -- outweighs the enumeration signal.
 local function enforce_traffic_token(allow_public, expected_token, ins_id)
@@ -215,15 +215,38 @@ end
 -- for the whole sandbox (HostIP / SandboxIP / the per-port host-port mapping),
 -- resolved for the caller's host. A single fill writes every port's mapping at
 -- once, so after an invalidate all ports converge on fresh data from one
--- reload. On a hit the TTLs are refreshed.
-local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, timeout)
-    local target_host_id = cache:get(ins_id .. ":HostID")
-    local target_host_ip = cache:get(ins_id .. ":HostIP")
-    local target_sandbox_ip = cache:get(ins_id .. ":SandboxIP")
-    local mapped_port = cache:get(ins_id .. ":" .. container_port)
-    local allow_public = cache:get(ins_id .. ":AllowPublicTraffic")
-    local traffic_token = cache:get(ins_id .. ":TrafficAccessToken")
-    local mask_request_host = cache:get(ins_id .. ":MaskRequestHost")
+-- reload.
+--
+-- A hit does not renew the TTLs: every entry is re-read from Redis at most
+-- timeout_max seconds after its fill. CubeMaster purges a route when its
+-- addresses may go to another sandbox, but a purge can fail; renewing on hits
+-- would then keep a busy stale entry, and its traffic on the new owner of the
+-- address, alive until the proxy restarts.
+--
+-- With stale set, expired entries are read too (ngx.shared.DICT:get_stale).
+-- Used only when Redis cannot be read, so a Redis outage does not take down
+-- sandboxes that were reachable a moment ago. A purged entry is deleted, not
+-- expired, so it is never served this way. There is no age limit: a replica
+-- that missed a purge before the outage serves that route until Redis is back.
+local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, stale)
+    local get = function(key)
+        return cache:get(key)
+    end
+    if stale then
+        if not cache.get_stale then
+            return nil
+        end
+        get = function(key)
+            return (cache:get_stale(key))
+        end
+    end
+    local target_host_id = get(ins_id .. ":HostID")
+    local target_host_ip = get(ins_id .. ":HostIP")
+    local target_sandbox_ip = get(ins_id .. ":SandboxIP")
+    local mapped_port = get(ins_id .. ":" .. container_port)
+    local allow_public = get(ins_id .. ":AllowPublicTraffic")
+    local traffic_token = get(ins_id .. ":TrafficAccessToken")
+    local mask_request_host = get(ins_id .. ":MaskRequestHost")
 
     if not (target_host_ip and target_sandbox_ip
             and target_host_id ~= nil
@@ -257,16 +280,6 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
         host_port = mapped_port
     end
 
-    cache:set(ins_id .. ":HostID", target_host_id, timeout)
-    cache:set(ins_id .. ":HostIP", target_host_ip, timeout)
-    cache:set(ins_id .. ":SandboxIP", target_sandbox_ip, timeout)
-    if not same_host then
-        cache:set(ins_id .. ":" .. container_port, mapped_port, timeout)
-    end
-    cache:set(ins_id .. ":AllowPublicTraffic", allow_public, timeout)
-    cache:set(ins_id .. ":TrafficAccessToken", traffic_token, timeout)
-    cache:set(ins_id .. ":MaskRequestHost", mask_request_host, timeout)
-
     return host_ip, host_port, decode_optional_cache_value(mask_request_host)
 end
 
@@ -289,7 +302,7 @@ function _M.resolve_backend(ins_id, container_port)
     local timeout = get_cache_timeout()
 
     local host_ip, host_port, mask_request_host =
-        read_cached_backend(cache, ins_id, container_port, caller_host_ip, timeout)
+        read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
     if host_ip then
         return host_ip, host_port, mask_request_host
     end
@@ -297,23 +310,35 @@ function _M.resolve_backend(ins_id, container_port)
     local metadata, err = load_sandbox_proxy_metadata(ins_id)
     if err then
         ngx.log(ngx.ERR, "LEVEL_ERROR||", err)
+        host_ip, host_port, mask_request_host =
+            read_cached_backend(cache, ins_id, container_port, caller_host_ip, true)
+        if host_ip then
+            ngx.log(ngx.ERR, "LEVEL_WARN||",
+                string.format("request %s serving instance %s from an expired cache entry: Redis unavailable",
+                    ngx.var.http_x_cube_request_id, ins_id))
+            return host_ip, host_port, mask_request_host
+        end
         utils:respond_unavailable()
     end
     if not metadata then
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no Redis route",
                 ngx.var.http_x_cube_request_id, ins_id))
-        utils:respond_not_found()
+        utils:respond_sandbox_not_found(ins_id)
     end
 
     -- Fill path: mirror every metadata key (including every port's host-port
     -- mapping), so one fill refreshes the whole sandbox's route. The read gate
     -- then sees every served field present, which is the completeness signal.
     local metadata_map = {}
+    local has_port_mapping = false
     for i = 1, #metadata, 2 do
         local k = metadata[i]
         local v = metadata[i + 1]
         metadata_map[k] = v
+        if k:match("^%d+$") then
+            has_port_mapping = true
+        end
         cache:set(ins_id .. ":" .. k, v, timeout)
     end
     -- Optional fields must be re-written with encode_optional_cache_value so a
@@ -339,12 +364,27 @@ function _M.resolve_backend(ins_id, container_port)
 
     local target_host_ip = metadata_map["HostIP"]
     local target_sandbox_ip = metadata_map["SandboxIP"]
+    local mapped_port = metadata_map[container_port]
     if utils:is_null(target_host_ip) then
         ngx.log(ngx.ERR, "LEVEL_WARN||",
             string.format("request %s using instance %s misses HostIP",
                 ngx.var.http_x_cube_request_id, ins_id))
         utils:respond_not_found()
     end
+
+    -- Pause and displacement remove every dial field at once, so a route that
+    -- kept neither SandboxIP nor any port mapping has no address left. Answer
+    -- it like a missing route: the E2B SDK reads only a 502 as "not running".
+    -- Key off the whole route, not the requested port: a legacy route without
+    -- SandboxIP that still maps other ports has an address, and the port it
+    -- does not map is the ordinary "port is not open" case below.
+    if utils:is_null(target_sandbox_ip) and not has_port_mapping then
+        ngx.log(ngx.WARN, "LEVEL_WARN||",
+            string.format("request %s using instance %s has no dial fields",
+                ngx.var.http_x_cube_request_id, ins_id))
+        utils:respond_sandbox_not_found(ins_id)
+    end
+
     local resolved_host_ip = resolve_node_ip(cache, target_host_id, target_host_ip)
 
     if not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip then
@@ -358,12 +398,12 @@ function _M.resolve_backend(ins_id, container_port)
         host_port = container_port
     else
         host_ip = resolved_host_ip
-        host_port = metadata_map[container_port]
+        host_port = mapped_port
         if utils:is_null(host_port) then
             ngx.log(ngx.ERR, "LEVEL_ERROR||",
                 string.format("request %s instance %s misses host port mapping for container_port %s",
                     ngx.var.http_x_cube_request_id, ins_id, container_port))
-            utils:respond_not_found()
+            utils:respond_port_not_open(ins_id, container_port)
         end
     end
 

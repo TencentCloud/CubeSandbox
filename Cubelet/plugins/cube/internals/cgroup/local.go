@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,9 @@ type CgPlugin struct {
 	poolV2Handle handle.Interface
 	pool         *cgPool
 	db           *utils.CubeStore
+
+	// resolvedPoolSize is the startup-resolved prewarm budget reused by initPool.
+	resolvedPoolSize int
 
 	vmSnapshotSpecs VMSnapshotSpecsByProduct
 	vmSpecLock      sync.RWMutex
@@ -84,14 +88,15 @@ var (
 func (l *CgPlugin) init() error {
 	l.poolV1Handle = getDefaultCgroupHandle(1)
 	l.poolV2Handle = getDefaultCgroupHandle(2)
-	if l.config.PoolSize <= 0 {
-		l.config.PoolSize = defaultPoolSize
+	poolSize, err := l.config.resolvePoolSize(log.L)
+	if err != nil {
+		return err
 	}
+	l.resolvedPoolSize = poolSize
 	if l.config.PoolTriggerIntervalInMs <= 0 {
 		l.config.PoolTriggerIntervalInMs = defaultPoolTriggerIntervalInMs
 	}
 
-	var err error
 	l.overhead, err = parseOverheadConfig(l.config)
 	if err != nil {
 		return err
@@ -230,12 +235,18 @@ func (l *CgPlugin) initDb() error {
 }
 
 func (l *CgPlugin) initPool() error {
+	initialSize := dynamConf.GetPoolSizeForInit(l.resolvedPoolSize)
+	// mvm_limit overrides the resolved budget; log once when the effective size changes.
+	if initialSize != l.resolvedPoolSize && (l.pool == nil || l.pool.initialSize != initialSize) {
+		log.L.Infof("cgroup pool: host.quota.mvm_limit overrides the resolved pool size: initial=%d resolved=%d",
+			initialSize, l.resolvedPoolSize)
+	}
 	if l.pool != nil {
 		// Stop the old pool: the workflow Init path rebuilds it at runtime.
 		l.pool.stop()
 	}
 	p := &cgPool{
-		initialSize:         dynamConf.GetPoolSizeForInit(l.config.PoolSize),
+		initialSize:         initialSize,
 		db:                  l.db,
 		poolV1Handle:        l.poolV1Handle,
 		poolV2Handle:        l.poolV2Handle,
@@ -366,12 +377,17 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
 	l.vmSpecLock.RLock()
 	vmSnapshotSpecs := l.vmSnapshotSpecs[opts.GetInstanceType()]
 	vmSnapshotSpec, resourceQuantity := l.overhead.MatchVMSnapshotSpec(ctx, *resourceQuantity, vmSnapshotSpecs, opts.GetInstanceType())
+	applyVMResizeAnnotations(&vmSnapshotSpec, realReq.GetAnnotations())
 	log.G(ctx).Infof("MatchVMSnapshotSpec result:%s", utils.InterfaceToString(vmSnapshotSpec))
 	if vmSnapshotSpec.PreservedMemory > vmSnapshotSpec.SnapPreservedMemory {
 		log.G(ctx).Errorf("MatchVMSnapshotSpec vmSnapshotSpec.PreservedMemory:%d>vmSnapshotSpec.SnapPreservedMemory:%d",
 			vmSnapshotSpec.PreservedMemory, vmSnapshotSpec.SnapPreservedMemory)
 	}
 	l.vmSpecLock.RUnlock()
+
+	if err := validateVMResizeArch(vmSnapshotSpec, runtime.GOARCH); err != nil {
+		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "%s", err)
+	}
 
 	fullCgID, err = l.pool.Get(ctx, opts.GetSandboxID(), usePoolV2, numa)
 	if err != nil {

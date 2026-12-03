@@ -47,7 +47,7 @@ Each physical machine or VM serving as a compute node must satisfy:
 - **Filesystem (mandatory)**: `/data/cubelet` **must** be on an **XFS** filesystem (`df -T /data/cubelet` reports `xfs`). Otherwise `install-compute.sh` fails fast during preflight. For production, format and mount a dedicated data disk as XFS at `/data/cubelet`.
 - **Container runtime (mandatory)**: **Docker** installed and running (**Snap Docker is not supported** and rejected by preflight). Even though compute nodes run MicroVMs rather than Docker containers for sandboxes, `cube-egress` runs as a host-network Docker container.
 - **Kernel, cgroup & privileges**: Linux kernel **>= 5.4** (`uname -r`), cgroup v2 must have the `cpu` controller enabled (or use cgroup v1), and installation requires **root** privileges.
-- **Version parity**: Use the **same release version** of the one-click bundle (`cube-sandbox-one-click-<version>.tar.gz`) as the Helm Chart component images.
+- **Version parity**: Use the **same release version** of the one-click bundle (`cube-sandbox-one-click-<version>-<arch>.tar.gz`) as the Helm Chart component images.
 
 ### 2.3 Network Connectivity & Port Matrix
 
@@ -283,6 +283,9 @@ cubeOps:
     backend: fs
     fs:
       publicURL: "http://<K8s-CubeOps-Reachable-IP>:<port>"
+      # For test/PoC clusters without a StorageClass, also disable PVC creation so cube-ops does not stay Pending:
+      # persistence:
+      #   enabled: false
 ```
 :::
 
@@ -338,8 +341,18 @@ observability:
   clusterId: "cube-hybrid-prod"
   backend:
     enabled: true
+    # For test/PoC clusters without an available StorageClass, explicitly set persistence.enabled: false
+    # for prometheus, loki (or elasticsearch), and grafana (all default to true) so Pods do not stay Pending:
+    # prometheus:
+    #   persistence:
+    #     enabled: false
+    # loki:
+    #   persistence:
+    #     enabled: false
     grafana:
       serviceType: ClusterIP        # Access via port-forward, or switch to an internal LB
+      # persistence:
+      #   enabled: false
       # For production, manage admin credentials via an external Secret:
       # existingSecret: "cube-grafana-admin-custom"
   logs:
@@ -426,7 +439,7 @@ observability:
 #### 1.3 Install the control plane with Helm
 
 ::: tip Mainland China Users
-Add `-f <chart-dir>/values-cn.yaml` to the command below to pull images from the China-region registry.
+Add `-f <chart-dir>/values-cn.yaml` to the command below to pull Cube-owned images from the China-region registry. Note: `values-cn.yaml` does not currently override `observability.*` or `helmTest.*` helper images (which still reference DockerHub); in environments without direct DockerHub access, also override those images per [Section 5.1](#offline-deployment) when enabling observability or running `helm test`.
 :::
 
 Replace `<chart-dir>` with your local Helm chart directory (for example, `CubeSandbox/deploy/kubernetes/chart`) or a packaged `.tgz` chart archive, and pass the values file created in Step 1.2:
@@ -538,11 +551,11 @@ Proceed only after both health checks succeed.
 
 #### 3.1 Download and extract the release bundle
 
-Download the release bundle (`cube-sandbox-one-click-<version>.tar.gz`, or `*-arm64.tar.gz` for ARM64 bare metal) matching the version deployed in Kubernetes from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases) or [CNB Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases):
+Download the release bundle (`cube-sandbox-one-click-<version>-<arch>.tar.gz`, matching your node architecture `amd64` / `arm64`) with the same version deployed in Kubernetes from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases) or [CNB Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases):
 
 ```bash
-tar -xzf cube-sandbox-one-click-<version>.tar.gz
-cd cube-sandbox-one-click-<version>
+tar -xzf cube-sandbox-one-click-<version>-<arch>.tar.gz
+cd cube-sandbox-one-click-<version>-<arch>
 ```
 
 #### 3.2 Configure `.env`
@@ -632,7 +645,7 @@ In hybrid mode, `install-compute.sh` automatically:
 6. Enables and starts `cube-sandbox-compute.target` and runs `quickcheck.sh`.
 
 ::: details Optional: Enable observability on already-running compute nodes (zero impact on existing sandboxes)
-If a compute node is already running and you want to add the observability Collector later without re-running `install-compute.sh`, run the standalone script as root (for air-gapped nodes, also pass `CUBE_OTELCOL_BIN=/path/to/otelcol-contrib` to avoid downloading from the internet):
+If a compute node is already running and you want to add the observability Collector later without re-running `install-compute.sh`, run the standalone script as root (for air-gapped nodes or hosts without direct GitHub access — even with `MIRROR=cn`, the script still fetches `otelcol-contrib` from `github.com` — pre-stage the binary and pass `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib`; **do not place it directly at `/usr/local/bin/otelcol-contrib`**, which is the install target path):
 
 ```bash
 # Example: Loki + Prometheus OTLP (pass *_AUTHORIZATION / *_TENANT_ID if your backend requires auth)
@@ -684,17 +697,17 @@ kubectl get svc -n cube-system
 3. **Run built-in Helm tests**:
 
 ```bash
-helm test cube -n cube-system --timeout 10m --logs
+helm test cube -n cube-system --timeout 10m
 ```
 
-Expected: All test Pods pass (with `cubeNode.enabled=false`, `health-test` validates CubeMaster, CubeOps, CubeAPI, WebUI, CubeProxy, and built-in MySQL / Redis / DNS while automatically skipping in-cluster `cube-node` checks).
+Expected: All test Pods pass (with `cubeNode.enabled=false`, `health-test` validates CubeMaster, CubeOps, CubeAPI, WebUI, CubeProxy, and built-in MySQL / Redis / DNS while automatically skipping in-cluster `cube-node` checks; hook Pods are automatically deleted on success and retained on failure for `kubectl logs` inspection).
 
 ### 4.2 Data Plane Checks (Each Bare-Metal / VM Node)
 
 1. **Run the compute-node smoke test (`smoke.sh`)**:
 
 ```bash
-cd cube-sandbox-one-click-<version>
+cd cube-sandbox-one-click-<version>-<arch>
 sudo ./smoke.sh
 ```
 
@@ -803,7 +816,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
     --probe 49999'
 ```
 
-Watch the build and distribution job until status becomes `READY` (record `<template_id>`):
+This command blocks by default and streams build/distribution progress until status becomes `READY` (record `<template_id>`). If you passed `--detach` or your terminal disconnected, resume watching the job with:
 
 ```bash
 kubectl exec -n cube-system deploy/cube-cubemastercli -- \
@@ -843,7 +856,9 @@ When all steps above succeed, your hybrid cluster is fully operational across co
 
 ---
 
-## 5. Offline & Private Registry Deployment {#offline-deployment}
+<a id="offline-deployment"></a>
+
+## 5. Offline & Private Registry Deployment
 
 When deploying in an air-gapped environment (no public internet access) or when all container images must be pulled from an internal private registry (such as Harbor), prepare offline artifacts and image overrides for **both** the Kubernetes control plane and the bare-metal / VM compute nodes. The rest of the installation and verification steps remain identical to Sections 3 and 4.
 
@@ -867,7 +882,7 @@ When deploying in an air-gapped environment (no public internet access) or when 
 | --- | --- | --- |
 | **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, `cube-webui`, and `cubemastercli` |
 | **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.lifecycleManager`, `images.webui`, `images.cubemastercli` |
-| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. If you enable built-in observability on Kubernetes, also override `observability.otelCollector.image` and `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
 | **Registry pull credentials** | `imagePullSecrets` | Top-level key (not under `global`). References the `docker-registry` Secret created in `cube-system`, e.g. `imagePullSecrets: [{ name: regcred }]` |
 | **Private / self-signed CA** (optional) | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` or `existingConfigMap` | Enable when `cube-templatecenter` pulls OCI images from a private registry backed by an internal or self-signed CA |
 
@@ -899,6 +914,9 @@ helmTest:
     tag: "1.36"
 
 # Only needed for test/PoC setups using built-in MySQL / Redis StatefulSets:
+# Note: the built-in mysql / redis StatefulSet templates do not currently inject top-level imagePullSecrets.
+# For an authenticated private registry, attach the pull secret to the namespace's default ServiceAccount first:
+#   kubectl patch serviceaccount default -n cube-system -p '{"imagePullSecrets":[{"name":"regcred"}]}'
 # mysql:
 #   image:
 #     repository: "registry.internal.example.com/cube-sandbox/mysql"
@@ -908,7 +926,8 @@ helmTest:
 #     repository: "registry.internal.example.com/cube-sandbox/redis"
 #     tag: "7-alpine"
 
-# Only needed if enabling built-in Kubernetes observability:
+# Required whenever observability.enabled=true on Kubernetes (including component log collection to external backends);
+# additionally override backend.* images below only when observability.backend.enabled=true:
 # observability:
 #   otelCollector:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
@@ -928,7 +947,7 @@ helmTest:
 
 ### 5.2 Bare-Metal / VM Data Plane (Offline Compute-Node Deployment)
 
-The one-click release tarball (`cube-sandbox-one-click-<version>-<arch>.tar.gz`) already bundles all version-locked compute-node binaries and guest assets (`Cubelet`, `CubeShim`, `vmlinux`, guest image, `cube-agent.ext4`, `ops-agent`, `mkcert`, etc.). For offline compute nodes, prepare three items in advance (if also enabling the observability Collector, pre-stage the matching-architecture `otelcol-contrib` binary and set `CUBE_OTELCOL_BIN` in `.env`):
+The one-click release tarball (`cube-sandbox-one-click-<version>-<arch>.tar.gz`) already bundles all version-locked compute-node binaries and guest assets (`Cubelet`, `CubeShim`, `vmlinux`, guest image, `cube-agent.ext4`, `ops-agent`, `mkcert`, etc.). For offline compute nodes, prepare three items in advance (if also enabling the observability Collector, pre-stage the matching-architecture `otelcol-contrib` binary at a staging path such as `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib` — do not place it directly at `/usr/local/bin/otelcol-contrib`):
 
 1. **Offline release bundle (matching the control-plane version)**:
    - Download `cube-sandbox-one-click-<version>-<arch>.tar.gz` matching your node architecture (`amd64` / `arm64`) on a connected machine and transfer it to each compute node.
@@ -936,13 +955,13 @@ The one-click release tarball (`cube-sandbox-one-click-<version>-<arch>.tar.gz`)
 
 2. **Host OS packages (only when no internal apt/dnf mirror is available)**:
    - Skip this if your internal OS repository already provides standard **Docker Engine** (non-Snap).
-   - Otherwise, pre-install **Docker Engine (non-Snap)**, `e2fsprogs`, `util-linux`, `s3fs`, `jq`, and `dnsmasq` (if the host does not use `systemd-resolved`). See [Offline Deployment — 1.3 Pre-install Host OS Packages](./offline-deploy.md#preinstall-os-packages) for the complete package checklist.
+   - Otherwise, pre-install **Docker Engine (non-Snap)**, `e2fsprogs`, `util-linux`, `s3fs`, `jq`, and `dnsmasq` (if the host does not use `systemd-resolved`). See Section 1.3 of the [Offline Deployment Guide](./offline-deploy.md) for the complete package checklist.
 
 3. **Compute-node container image (`cube-egress` required)**:
 
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
-| `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** on every compute node (transparent L7 egress proxy). Run `grep -rhE 'CUBE_EGRESS_IMAGE.*_DEFAULT="' scripts/` inside the extracted bundle to inspect the exact `<tag>` |
+| `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** on every compute node (transparent L7 egress proxy). Run `jq -r '.components["cube-egress"].version' release-manifest.json` (or `grep -A2 '"cube-egress"' release-manifest.json`) in the extracted bundle root to inspect the exact `<tag>` |
 | `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | Only needed when `ONE_CLICK_ENABLE_JFS=1` | Required only if cross-node JuiceFS snapshots are enabled |
 
 Supply the compute-node image using either approach:
@@ -1012,7 +1031,279 @@ For log locations and general troubleshooting, see [Component Log Locations](./t
 
 ---
 
-## 7. Operations & Uninstallation
+<a id="in-place-upgrade"></a>
+
+## 7. In-Place Upgrade
+
+In short: **upgrade the control plane via Kubernetes (Helm), and upgrade compute nodes in blue/green batches after draining them so running sandboxes stay untouched.**
+
+Before starting, check the target release notes and pick the matching upgrade path:
+
+| Your Situation | Recommended Path | Impact on Running Sandboxes | Rollback Speed |
+| --- | --- | --- | --- |
+| New control plane is **compatible** with old compute nodes (most routine upgrades) | **[Option A: In-Cluster Blue/Green Upgrade (Recommended)](#option-a-in-cluster-blue-green)** | Zero disruption | Seconds (switch back to old nodes) |
+| New control plane is **incompatible** with old compute nodes, and **zero downtime is required** | **[Option B: Dual Control-Plane Blue/Green Migration in One K8s Cluster](#option-b-dual-control-plane-blue-green)** | Zero disruption | Seconds (route back to blue cluster) |
+| New control plane is **incompatible** with old compute nodes, and a **maintenance window is acceptable** | **[Option C: Maintenance-Window In-Place Upgrade](#option-c-maintenance-window-upgrade)** | Downtime during window | Minutes |
+
+::: warning Why you should not re-run `install-compute.sh` directly on live compute nodes
+Although `install-compute.sh --mode=upgrade` preserves your configuration and hot-upgrades `CubeS3lvol`, it still stops and restarts `cubelet`, `cube-egress`, `cube-egress-net`, and `juicefs`:
+- During restart, the node cannot handle create, pause, resume, or destroy requests;
+- Restarting `cube-egress` and tearing down TPROXY rules interrupts active L7 outbound connections;
+- If JuiceFS is enabled, restarting the mount container interrupts I/O for JFS-backed sandboxes on that node.
+
+**Never upgrade a production compute node while it is still serving active sandboxes.** Always isolate and drain it first.
+:::
+
+### 7.1 Common Preparation (Required for All Options)
+
+Complete these five checks before upgrading:
+
+1. **Read the release notes**: Verify whether the target version allows the new control plane to coexist with old compute nodes, and whether any database migration requires draining old control-plane instances first (for example, PostgreSQL `ADD COLUMN` migrations when upgrading from `<= v0.8.0`; see the [Kubernetes Upgrade Guide](./kubernetes/upgrade.md)).
+2. **Back up the database and current config**:
+   - Back up MySQL or PostgreSQL;
+   - Keep your current Helm `values.yaml` and record the current release revision:
+     ```bash
+     helm history cube -n cube-system
+     ```
+3. **Prepare matching packages and images**:
+   - Keep the Helm Chart / control-plane image version identical to the compute-node bundle `cube-sandbox-one-click-<new-version>-<arch>.tar.gz`;
+   - In offline or private-registry environments, sync the new control-plane images and compute-node `cube-egress` image in advance.
+4. **Import the new bundle into the CubeOps component warehouse (recommended)**:
+   - Import the new `one-click` tarball in the WebUI Component Warehouse so old and new versions of `cube-shim`, `cube-image`, `cube-agent`, and `cube-kernel-scf` coexist without breaking existing templates or snapshots.
+5. **Plan host kernel changes (only if upgrading the host kernel)**:
+   - If you also upgrade the host kernel (including PVM host kernels), bind nodes with the same CPU to a shared machine type via `cubeopscli machine-type` beforehand so minor kernel version differences do not block cross-node snapshot restore.
+
+<a id="option-a-in-cluster-blue-green"></a>
+
+### 7.2 Option A: In-Cluster Blue/Green Upgrade (Recommended)
+
+Core idea: **Upgrade the K8s control plane first, then split bare-metal/VM compute nodes into a blue pool (old version serving live traffic) and a green pool (upgraded in batches): isolate -> drain -> upgrade in place -> verify -> shift traffic.**
+
+#### Prerequisites
+
+- The new control plane is compatible with existing compute nodes during the transition;
+- You have at least **2 compute nodes** (or a few spare buffer nodes) so the remaining pool can handle live traffic while one batch is isolated;
+- External HA MySQL/PostgreSQL, Redis, and S3 (with `controlPlane.artifactStore.s3Backed: true`) are recommended so control-plane rolling upgrades have no single-point downtime.
+
+#### Step 1: Upgrade the K8s Control Plane
+
+1. Update image tags (or switch to the new Chart) in `hybrid-control-plane-values.yaml`, keeping `cubeNode.enabled: false` and your external dependency settings unchanged.
+2. Run `helm upgrade` (if upgrading from `<= v0.8.0` with a PostgreSQL `ADD COLUMN` migration, drain and stop old control-plane Pods first per the [Kubernetes Upgrade Guide](./kubernetes/upgrade.md)):
+
+```bash
+helm upgrade cube <new-chart-dir> \
+  -n cube-system \
+  -f ~/cube-deploy/hybrid-control-plane-values.yaml \
+  --wait \
+  --timeout 30m
+```
+
+3. Verify all control-plane Pods are Ready and run the built-in health test:
+
+```bash
+kubectl get pods -n cube-system
+helm test cube -n cube-system --timeout 10m
+```
+
+> **Multi-replica note**: Avoid triggering cross-node Resume while `cube-master` replicas are mid-rollout.
+
+#### Step 2: Upgrade Compute Nodes in Blue/Green Batches
+
+Split compute nodes into batches (for example, **1 canary node first**, then 30%-50% per batch). For each green batch, follow these 5 steps:
+
+1. **Isolate and drain the batch** (run from K8s; isolation stops new scheduling without affecting running sandboxes):
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+    node isolate <node-1> <node-2>'
+```
+
+- Wait **at least 60 seconds** for in-flight scheduling requests to settle;
+- Let existing sandboxes finish naturally (for long-lived sandboxes with cross-node snapshots enabled, you can pause them and resume on blue-pool nodes), and confirm no active sandboxes remain before upgrading.
+
+2. **Upgrade the node in place** (as `root` on each target host):
+
+```bash
+tar -xzf cube-sandbox-one-click-<new-version>-<arch>.tar.gz
+cd cube-sandbox-one-click-<new-version>-<arch>
+
+# Note: do NOT overwrite your existing config by copying the new env.example!
+# Put only new or changed keys into .env; the installer automatically merges the existing .one-click.env.
+sudo ./install-compute.sh --mode=upgrade --yes
+```
+
+- Before modifying anything, the installer snapshots your previous config to `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+
+3. **Verify the upgraded node** (on the host):
+
+```bash
+# Run the smoke check
+sudo ./smoke.sh
+
+# Verify the installed bundle version on the host
+cat /usr/local/services/cubetoolbox/VERSION.txt
+
+# Verify CubeEgress CA matches the K8s control plane
+sha256sum /etc/cube/ca/cube-root-ca.crt
+```
+
+On the control plane, confirm the node is healthy in `cubeopscli node list`, and check reported component versions via `cubeopscli node list --json` (or the WebUI Nodes page).
+
+4. **Pre-warm templates (avoid cold-start failures on cutover)**:
+
+While the batch is still isolated, distribute active templates to the upgraded nodes:
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl redo --template-id <template-id> --node <node-ip>'
+```
+
+5. **Unisolate the green batch and monitor**:
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+  sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+    node unisolate <node-1> <node-2>'
+```
+
+- Wait a few seconds after `node unisolate` for CubeMaster's scheduler cache to refresh before sending verification creates (immediate requests may briefly return `no more resource`);
+- If the green pool already has enough capacity for all new traffic (full-pool blue/green), you can immediately `isolate` the remaining blue nodes so old workloads drain out naturally;
+- Once sandbox creation success rate, latency, `CubeProxy` error rate, egress, and metrics look healthy, repeat Steps 1-5 for the remaining blue nodes.
+
+#### Fast Rollback
+
+- **Instant data-plane rollback (highest priority)**: Isolate the green nodes and unisolate the blue nodes so all new sandboxes immediately route back to the proven version:
+  ```bash
+  # Inside the cubemastercli Pod
+  cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node isolate <green-nodes...>
+  cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node unisolate <blue-nodes...>
+  ```
+  To downgrade an upgraded node, run the following from the **previous release bundle directory**:
+  ```bash
+  sudo ./install-compute.sh --mode=upgrade --allow-downgrade --yes
+  ```
+- **Control-plane rollback**: For routine rollbacks, run `helm rollback cube <prev-revision> -n cube-system`.
+
+::: warning Control-plane rollback order across dynamic node IP (`HostID`) changes
+A single `helm rollback` reverts all Deployments at once and cannot guarantee `cube-proxy` rolls back before `cube-master` (see [Node Operations](./node-operations.md#how-control-plane-and-data-plane-track-ip-changes)). When rolling back across `HostID` routing changes, roll back `cube-proxy` first, wait for it to become Ready, and then roll back the release:
+
+```bash
+kubectl rollout undo deploy/cube-proxy -n cube-system
+kubectl rollout status deploy/cube-proxy -n cube-system
+helm rollback cube <prev-revision> -n cube-system
+```
+
+If an irreversible database migration ran, evaluate restoring from the database backup.
+:::
+
+<a id="option-b-dual-control-plane-blue-green"></a>
+
+### 7.3 Option B: Dual Control-Plane Blue/Green Migration in One K8s Cluster
+
+When to use: **The new control plane is incompatible with old compute nodes (cannot coexist), and zero downtime is required.**
+
+Core idea: **Deploy a second (green) control plane in a new Namespace inside the same K8s cluster with its own DB, Redis, and proxy domain, then migrate physical/VM compute nodes in batches from blue to green. You do not need a second K8s cluster or double the compute hardware.**
+
+#### Prerequisites
+
+- **Isolated control-plane storage**: Provision a separate database (at least a separate database/schema; a dedicated instance is recommended in production) and separate Redis for the green control plane so schema migrations, node heartbeats, and leases never collide;
+- **Separate proxy domain**: For example, keep `cube.app` for blue and use `green.cube.app` for green (setting both `cubeProxy.domain` and `controlPlane.api.sandboxDomain`). `CubeAPI` returns the cluster's `domain` on sandbox creation, so SDK traffic for old sandboxes stays on blue `CubeProxy` while new sandboxes go to green `CubeProxy` automatically;
+- **API traffic splitting** (choose one):
+  1. **Application-side routing (recommended)**: Split new sandbox creations across blue/green `CubeAPI` by weight, store which cluster owns each `sandboxID`, and route follow-up calls (`get`/`pause`/`resume`/`delete`) to the owning cluster;
+  2. **Per-tenant cutover**: Switch tenants or business lines as a unit to the green `CubeAPI`;
+  3. **Front-end L7 gateway**: Maintain a `sandboxID -> blue/green` routing map in Nginx, Envoy, or APISIX.
+- **Seed compute capacity**: At least 1-2 drained or temporary buffer compute nodes to bootstrap the green pool.
+
+#### Procedure
+
+1. **Deploy the green control plane in the same K8s cluster**:
+   - Install into a new Namespace (e.g. `cube-system-green`) with its own DB, Redis, and S3 artifact prefix (or dedicated bucket);
+   - **Set both `cubeProxy.domain: "green.cube.app"` and `controlPlane.api.sandboxDomain: "green.cube.app"`** (the Chart does not derive the latter from `cubeProxy.domain`; leaving it at the default `cube.app` causes green `CubeAPI` to point new sandboxes at the blue `CubeProxy`);
+   - **Set `cubeProxy.configureClusterDNS: false`** so the green release does not overwrite CoreDNS rules used by the blue cluster;
+   - Record the green internal endpoints: `MASTER_ADDR_GREEN`, `OPS_ADDR_GREEN`, and `API_ADDR_GREEN`.
+
+2. **Move the first drained batch of compute nodes to green**:
+   - Isolate the nodes on the **blue control plane** (via the blue `cubemastercli` Pod) and wait for active sandboxes to drain:
+     ```bash
+     kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+       sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+         node isolate <node-id>'
+     # Wait >= 60s and confirm no active sandboxes remain
+     ```
+   - Stop and clean up old CubeSandbox runtime state and the preserved toolbox directory on the host (**keep the `/data/cubelet` XFS mount, Docker, and host kernel intact**):
+     ```bash
+     sudo systemctl stop cube-sandbox-compute.target
+     sudo systemctl stop cube-sandbox-s3lvol.service || true
+     # uninstall.sh requires interactive confirmation (no --yes flag yet).
+     # Any "Operation not permitted" on /data/cube-shim/snapshot or "LEFTOVER data /data/cube-shim"
+     # warning is expected and does not block rejoining the green cluster.
+     sudo /usr/local/services/cubetoolbox/scripts/one-click/uninstall.sh
+     # uninstall.sh preserves the old .one-click.env; remove the toolbox dir so the reinstall does not merge blue endpoints back
+     sudo rm -rf /usr/local/services/cubetoolbox
+     ```
+   - Remove the node record from the **blue control plane** (via the blue `cubemastercli` Pod) so blue stops alerting on it (`--force` is required because the stopped node can no longer answer sandbox inventory checks; isolation is still required):
+     ```bash
+     kubectl exec -n cube-system deploy/cube-cubemastercli -- \
+       sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" \
+         node rm --force <node-id>'
+     ```
+   - Configure `.env` in the new release bundle pointing to the green control plane and perform a fresh install:
+     ```bash
+     ONE_CLICK_DEPLOY_ROLE=compute
+     ONE_CLICK_CONTROL_PLANE_IP=
+     ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=<MASTER_ADDR_GREEN>
+     ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<OPS_ADDR_GREEN>
+     ```
+     Run `sudo ./install-compute.sh --mode=install` and verify with `sudo ./smoke.sh`.
+     > On startup, compute nodes automatically pull the green cluster's `CubeEgress` root CA from `MASTER_ADDR_GREEN`; no manual certificate replacement is needed.
+
+3. **Build templates and run end-to-end verification on green**:
+   - Build or register required templates on the green control plane, run `tpl redo` to green nodes, and verify create, proxy access, egress, and volume mounts end to end.
+
+4. **Shift traffic gradually and migrate remaining nodes**:
+   - Ramp new sandbox creation traffic to green (`5% -> 20% -> 50% -> 100%`) while existing sandboxes keep running on blue;
+   - As load drops on blue, drain freed blue nodes in batches and repeat Step 2 to expand the green pool until all hosts are migrated;
+   - For persistent S3 Volumes, confirm a volume is fully detached and unused on blue before attaching it on green. **Never mount the same Volume simultaneously on both clusters.**
+
+5. **Rollback and decommission blue**:
+   - **Instant rollback**: If anything goes wrong during canary rollout, route 100% of new creations back to the blue cluster immediately without affecting running sandboxes;
+   - **Clean up blue**: Once all sandboxes on blue have ended and all compute nodes have migrated, uninstall the blue release:
+     ```bash
+     helm uninstall cube -n cube-system
+     ```
+
+<a id="option-c-maintenance-window-upgrade"></a>
+
+### 7.4 Option C: Maintenance-Window In-Place Upgrade
+
+When to use: **New and old versions are incompatible, the cluster is small (e.g. 1-2 compute nodes), or a brief maintenance window is acceptable.**
+
+#### Prerequisites
+
+- A scheduled maintenance window allowing temporary pause of sandbox creation and access;
+- Database and configuration backups completed.
+
+#### Procedure
+
+1. Isolate all compute nodes (`cubeopscli node isolate ...`), wait at least 60 seconds, and drain or destroy all running sandboxes;
+2. Stop compute services on all hosts: `sudo systemctl stop cube-sandbox-compute.target` (and `sudo systemctl stop cube-sandbox-s3lvol.service` if enabled, only after all sandboxes are gone);
+3. Run `helm upgrade cube <new-chart-dir> -n cube-system -f ~/cube-deploy/hybrid-control-plane-values.yaml --wait --timeout 30m` on K8s and wait until all control-plane Pods are Ready;
+4. Run `sudo ./install-compute.sh --mode=upgrade --yes` and `sudo ./smoke.sh` on all compute nodes;
+5. Verify all nodes are healthy in `cubeopscli node list`, run `tpl redo` as needed, and run `cubeopscli node unisolate ...` to resume traffic.
+
+### 7.5 Common Upgrade Pitfalls
+
+1. **Do not overwrite your config with `cp env.example .env`**: Default values for presence-based toggles in the new template (such as `CUBE_PVM_ENABLE=0`, `ONE_CLICK_ENABLE_S3LVOL=0`, or `ONE_CLICK_ENABLE_JFS=0`) are treated as explicit intent and overwrite existing runtime settings. Put only the keys you want to change into `.env` and let `--mode=upgrade` preserve the rest.
+2. **Nodes where observability Collector was added separately**: Add `ONE_CLICK_ENABLE_OBSERVABILITY=1` and your metrics/logs endpoints to `.env` before upgrading, or the installer will see the default `0` and uninstall `cube-sandbox-otelcol.service`.
+3. **Do not rely on command-line env vars alone for PVM nodes**: Persist `CUBE_PVM_ENABLE=1` in `.env` (or keep it in `.one-click.env`) so it is not overridden by `.env` defaults.
+4. **Run `tpl redo` before `node unisolate`**: Unisolating a node without pre-warmed templates can cause scheduling misses under `template_locality` or first-create timeouts.
+5. **Safe config recovery**: Every `--mode=upgrade` run saves a full config backup and `env-diff.txt` under `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+
+---
+
+## 8. Operations & Uninstallation
 
 ### Removing a Compute Node
 

@@ -484,6 +484,16 @@ Optional:
   prefixes. Unset or blank uses `sdk-e2e/`; use a permitted root such as `ws/sdk-e2e/`.
 - `SDK_E2E_VOLUME_REFCOUNT_WAIT`: seconds to wait for delete-while-bound `409`
   and post-unbind `204`. Defaults to `60`.
+- `SDK_E2E_NODE_RESTART`: set `true` to run
+  `cases/volume/test_node_restart_refcount.py`. The cases restart Cubelet and
+  simulate a host reboot, so they need a single-node deployment and must run as
+  root on the Cubelet host. Unset skips them. They also skip under more than
+  one xdist worker, so run them on their own with `-n 0` or `-n 1`. Override
+  the Cubelet systemd unit, plugin binary and volume base dir with
+  `SDK_E2E_CUBELET_UNIT` (default `cube-sandbox-cubelet`),
+  `SDK_E2E_VOLUME_PLUGIN_BIN` (default
+  `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`) and
+  `SDK_E2E_VOLUME_BASE_DIR` (default `/data/cube-shared/volume`).
 - `SDK_E2E_RESTART_POLICY_WAIT`: seconds to wait for one restart-status
   transition. Defaults to `300`.
 

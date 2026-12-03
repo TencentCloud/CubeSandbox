@@ -76,3 +76,21 @@ func TestDecorateSandboxInfoExposedPortWithoutCallerIP(t *testing.T) {
 		assert.Equal(t, int32(0), item.ExposedPortHostPort)
 	})
 }
+
+// A route without dial fields (paused or displaced sandbox) must not hand out
+// an address, and must fail with a port error CubeAPI answers with 404.
+func TestDecorateSandboxInfoExposedPortWithoutDialFields(t *testing.T) {
+	const sandboxID = "sb-exposed-port-stripped"
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: sandboxID, HostIP: "10.0.0.1"}, true
+	})
+
+	req := &types.GetCubeSandboxReq{SandboxID: sandboxID, ContainerPort: 8080}
+	rsp := &types.GetCubeSandboxRes{Data: []*types.SandboxData{{SandboxID: sandboxID}}}
+	err := decorateSandboxInfo(context.Background(), req, rsp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "container port 8080 has no endpoint")
+	assert.Empty(t, rsp.Data[0].ExposedPortEndpoint)
+}

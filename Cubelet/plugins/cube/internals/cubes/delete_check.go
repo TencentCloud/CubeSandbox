@@ -81,8 +81,10 @@ func (v *vmExistDeleteCubeboxChecker) PreDelete(ctx context.Context, opt *cdp.De
 	if cb.GetStatus() != nil {
 		pid := cb.GetStatus().Get().Pid
 		if pid != 0 {
-			if utils.ProcessExists(ctx, int(pid)) {
-				return fmt.Errorf("cubebox %s process still exists, do not delete it", cb.ID)
+			// Refuse while the recorded process may still hold the
+			// sandbox's resources.
+			if utils.ProcessHeld(int(pid), int(cb.Endpoint.Pid), cb.Endpoint.PidStartTime) {
+				return fmt.Errorf("cubebox %s process %d still exists, do not delete it", cb.ID, pid)
 			}
 		}
 	}

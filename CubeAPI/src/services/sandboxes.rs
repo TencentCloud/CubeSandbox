@@ -9,13 +9,13 @@ use super::validate_allow_out_domains_require_deny_all;
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
-        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest, CubeEgressRule,
-        CubeEgressRuleAction, CubeEgressRuleInject, CubeEgressRuleMatch, CubeHTTPGet,
-        CubeLivenessProbe, CubeMasterClient, CubeMasterError, CubeNetworkConfig, CubeProbeHandler,
-        CubeRestartStatus, CubeTCPSocket, DeleteSandboxRequest, ForkSandboxRequest,
-        ListSandboxRequest, RestartBackoffConfig, SandboxInfo, SandboxLogsRequest,
-        SandboxNetworkRequest, SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest,
-        SandboxUpdateRequest, VolumeSpec,
+        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest,
+        CreateTemplateResources, CubeEgressRule, CubeEgressRuleAction, CubeEgressRuleInject,
+        CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
+        CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
+        DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
+        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
+        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -49,6 +49,8 @@ const MASK_REQUEST_HOST_PORT_PLACEHOLDER: &str = "${PORT}";
 const MCP_MAX_SERVERS: usize = 64;
 const MCP_SERVER_NAME_MAX_LEN: usize = 128;
 const MCP_GITHUB_PREFIX: &str = "github/";
+/// Matches CubeMaster's maxLogLimit / Cubelet's maxEventLimit.
+const MAX_SANDBOX_LOG_LIMIT: i32 = 2000;
 
 /// Environment variable names that may compromise sandbox isolation if injected
 /// at the runtime level (loader overrides, language runtime paths).
@@ -451,6 +453,8 @@ impl SandboxService {
             restart_policy,
             restart_backoff,
             liveness_probe,
+            cpu,
+            memory,
             ..
         } = body;
         if let Some(env_vars) = env_vars.as_ref() {
@@ -543,6 +547,8 @@ impl SandboxService {
         // from the annotation into the template's existing container spec.
         let containers = vec![];
 
+        let resources = build_sandbox_resources(cpu, memory);
+
         let req = CreateSandboxRequest {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
@@ -565,6 +571,7 @@ impl SandboxService {
             restart_policy,
             restart_backoff: restart_backoff.map(to_restart_backoff),
             liveness_probe: liveness_probe.as_ref().map(to_liveness_probe),
+            resources,
         };
 
         let resp = self
@@ -891,7 +898,7 @@ impl SandboxService {
     ) -> AppResult<SandboxLogs> {
         match self
             .cubemaster
-            .get_sandbox_logs(&self.build_logs_request(sandbox_id, start, limit))
+            .get_sandbox_logs(&self.build_logs_request(sandbox_id, start, None, None, limit))
             .await
         {
             Ok(resp) => {
@@ -911,16 +918,10 @@ impl SandboxService {
                     log_entries: resp.logs.into_iter().map(to_log_entry).collect(),
                 })
             }
-            Err(e) if e.is_endpoint_missing() => Ok(SandboxLogs {
-                logs: vec![SandboxLog {
-                    timestamp: chrono::Utc::now(),
-                    line: "(log streaming not yet available — CubeMaster endpoint pending implementation)".to_string(),
-                }],
-                log_entries: vec![],
-            }),
-            Err(e) if e.is_not_found() => {
-                Err(AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
-            }
+            Err(e) if e.is_not_found() => Err(AppError::NotFound(format!(
+                "sandbox {} not found",
+                sandbox_id
+            ))),
             Err(e) => Err(params_error_or_internal(e)),
         }
     }
@@ -929,11 +930,16 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         cursor: Option<i64>,
+        cursor_seq: Option<i64>,
+        tail: Option<bool>,
         limit: i32,
     ) -> AppResult<SandboxLogsV2Response> {
+        validate_log_cursor(cursor, cursor_seq, tail)?;
+        // Cap the upper bound only; limit<=0 is forwarded for the backend default.
+        let limit = limit.min(MAX_SANDBOX_LOG_LIMIT);
         match self
             .cubemaster
-            .get_sandbox_logs(&self.build_logs_request(sandbox_id, cursor, limit))
+            .get_sandbox_logs(&self.build_logs_request(sandbox_id, cursor, cursor_seq, tail, limit))
             .await
         {
             Ok(resp) => {
@@ -943,17 +949,11 @@ impl SandboxService {
 
                 Ok(SandboxLogsV2Response {
                     logs: resp.logs.into_iter().map(to_log_entry).collect(),
+                    next_cursor: (resp.next_cursor > 0).then_some(resp.next_cursor),
+                    next_cursor_seq: (resp.next_cursor > 0).then_some(resp.next_cursor_seq),
+                    has_more: resp.has_more,
                 })
             }
-            Err(e) if e.is_endpoint_missing() => Ok(SandboxLogsV2Response {
-                logs: vec![SandboxLogEntry {
-                    timestamp: chrono::Utc::now(),
-                    message: "(log streaming pending — CubeMaster endpoint not yet implemented)"
-                        .to_string(),
-                    level: ModelLogLevel::Info,
-                    fields: HashMap::new(),
-                }],
-            }),
             Err(e) if e.is_not_found() => Err(AppError::NotFound(format!(
                 "sandbox {} not found",
                 sandbox_id
@@ -1109,14 +1109,41 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         cursor: Option<i64>,
+        cursor_seq: Option<i64>,
+        tail: Option<bool>,
         limit: i32,
     ) -> SandboxLogsRequest {
         SandboxLogsRequest {
             sandbox_id: sandbox_id.to_string(),
             cursor,
+            cursor_seq,
+            tail,
             limit,
         }
     }
+}
+
+/// A bare cursor stays valid (lossy: same-ms events are skipped); cursorSeq needs a cursor; tail takes neither.
+fn validate_log_cursor(
+    cursor: Option<i64>,
+    cursor_seq: Option<i64>,
+    tail: Option<bool>,
+) -> AppResult<()> {
+    let has_cursor = cursor.is_some_and(|c| c > 0);
+    if tail == Some(true) && (has_cursor || cursor_seq.is_some()) {
+        return Err(AppError::BadRequest(
+            "tail is mutually exclusive with cursor and cursorSeq".to_string(),
+        ));
+    }
+    if cursor_seq.is_some_and(|s| s < 0) {
+        return Err(AppError::BadRequest("cursorSeq must be >= 0".to_string()));
+    }
+    if cursor_seq.is_some() && !has_cursor {
+        return Err(AppError::BadRequest(
+            "cursorSeq requires cursor".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn should_extend_connect_timeout(
@@ -1313,8 +1340,10 @@ fn map_exposed_port_err(
         CubeMasterError::Api { ret_msg, .. }
             if ret_msg.contains("container port") || ret_msg.contains("proxy metadata") =>
         {
+            // The port is not exposed, or the sandbox has no address right
+            // now (paused, or its address was reassigned to another sandbox).
             AppError::NotFound(format!(
-                "sandbox {} container port {} is not exposed: {}",
+                "sandbox {} has no endpoint for container port {}: {}",
                 sandbox_id, container_port, ret_msg
             ))
         }
@@ -1648,6 +1677,19 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
     }
 }
 
+fn build_sandbox_resources(
+    cpu: Option<u32>,
+    memory: Option<u32>,
+) -> Option<CreateTemplateResources> {
+    if cpu.is_none() && memory.is_none() {
+        return None;
+    }
+    Some(CreateTemplateResources {
+        cpu: cpu.map(|v| format!("{v}m")),
+        mem: memory.map(|v| format!("{v}Mi")),
+    })
+}
+
 fn map_restart_status(status: Option<CubeRestartStatus>) -> Option<RestartStatus> {
     let status = status?;
     if status.restart_policy.is_empty()
@@ -1959,11 +2001,17 @@ fn to_log_entry(log: crate::cubemaster::SandboxLogLine) -> SandboxLogEntry {
         "error" => ModelLogLevel::Error,
         _ => ModelLogLevel::Info,
     };
+    let mut fields = HashMap::new();
+    if let Some(module) = log.module {
+        if !module.is_empty() {
+            fields.insert("module".to_string(), module);
+        }
+    }
     SandboxLogEntry {
         timestamp: log.timestamp,
         message: log.message,
         level,
-        fields: HashMap::new(),
+        fields,
     }
 }
 
@@ -2235,10 +2283,11 @@ mod tests {
 
     use super::{
         build_cube_network_config, from_cubemaster_info, map_delete_cubemaster_err,
-        map_volume_mounts, parse_metadata_filter, parse_state_filter, resolve_lifecycle_flags,
-        sandbox_state_from_status, sandbox_state_from_str, template_alias_from_annotations,
-        validate_mask_request_host, SandboxService, RET_CODE_CONFLICT, RET_CODE_NOT_FOUND,
-        RET_CODE_TASK_RESUME_FAILED, RET_CODE_TASK_STATE_INVALID,
+        map_exposed_port_err, map_volume_mounts, parse_metadata_filter, parse_state_filter,
+        resolve_lifecycle_flags, sandbox_state_from_status, sandbox_state_from_str,
+        template_alias_from_annotations, validate_mask_request_host, SandboxService,
+        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_TASK_RESUME_FAILED,
+        RET_CODE_TASK_STATE_INVALID,
     };
     use crate::constants::TEMPLATE_ALIAS_ANNOTATION;
     use crate::cubemaster::{
@@ -2293,6 +2342,26 @@ mod tests {
                 "template_id": "tpl-1"
             }]
         }))
+    }
+
+    // A paused or displaced sandbox has no endpoint; CubeMaster reports it as
+    // a container-port error, which must reach the caller as 404, not 500.
+    #[test]
+    fn exposed_port_without_endpoint_is_not_found() {
+        let map = map_exposed_port_err("sbx-1", 8080);
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "container port 8080 has no endpoint: the sandbox is paused or its address was reassigned".into(),
+        });
+        assert!(
+            matches!(err, AppError::NotFound(ref m) if m.contains("has no endpoint for container port 8080")),
+            "got {err:?}"
+        );
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "redis down".into(),
+        });
+        assert!(matches!(err, AppError::Internal(_)), "got {err:?}");
     }
 
     fn params_error_reason() -> &'static str {
@@ -2451,6 +2520,8 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            cpu: None,
+            memory: None,
         }
     }
 
@@ -3373,7 +3444,7 @@ mod tests {
         assert!(logs.log_entries.is_empty());
 
         let logs_v2 = service
-            .get_logs_v2("sbx-1", None, 200)
+            .get_logs_v2("sbx-1", None, None, None, 200)
             .await
             .expect("null logs must not fail GET /v2/sandboxes/{id}/logs");
         assert!(logs_v2.logs.is_empty());
@@ -3398,11 +3469,139 @@ mod tests {
         .await;
 
         let logs_v2 = service
-            .get_logs_v2("sbx-1", None, 200)
+            .get_logs_v2("sbx-1", None, None, None, 200)
             .await
             .expect("populated logs must decode");
         assert_eq!(logs_v2.logs.len(), 1);
         assert_eq!(logs_v2.logs[0].message, "create req start");
+    }
+
+    #[test]
+    fn validate_log_cursor_accepts_complete_bare_and_empty_cursors() {
+        assert!(super::validate_log_cursor(None, None, None).is_ok());
+        assert!(super::validate_log_cursor(None, None, Some(true)).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), None, None).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), Some(0), None).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), Some(7), Some(false)).is_ok());
+    }
+
+    #[test]
+    fn validate_log_cursor_rejects_orphan_or_conflicting_cursors() {
+        for (cursor, seq, tail) in [
+            (None, Some(0), None),
+            (Some(1000), Some(-1), None),
+            (Some(1000), Some(0), Some(true)),
+            (Some(1000), None, Some(true)),
+            (None, Some(0), Some(true)),
+            (Some(0), Some(0), None),
+        ] {
+            let err = super::validate_log_cursor(cursor, seq, tail)
+                .expect_err("invalid cursor combination must be rejected");
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "{cursor:?}/{seq:?}/{tail:?} -> {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_forwards_cursor_seq_zero_and_returns_next_seq_zero() {
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn logs_handler(State(c): State<Capture>, Json(body): Json<Value>) -> Json<Value> {
+            *c.body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-1",
+                "ret": { "ret_code": 0, "ret_msg": "" },
+                "logs": [],
+                "nextCursor": 1784695200000_i64,
+                "nextCursorSeq": 0,
+                "hasMore": true
+            }))
+        }
+
+        let capture = Capture::default();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/logs", post(logs_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let page = service
+            .get_logs_v2("sbx-1", Some(1000), Some(0), None, 10)
+            .await
+            .expect("valid composite cursor should succeed");
+
+        let sent = capture.body.lock().await.clone().expect("request captured");
+        assert_eq!(sent["cursor"], 1000);
+        assert_eq!(
+            sent["cursorSeq"], 0,
+            "seq 0 must be serialized, not dropped"
+        );
+        assert_eq!(page.next_cursor, Some(1784695200000));
+        assert_eq!(
+            page.next_cursor_seq,
+            Some(0),
+            "seq 0 must survive the response"
+        );
+        let json = serde_json::to_value(&page).expect("response serializes");
+        assert_eq!(json["nextCursorSeq"], 0);
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_bare_cursor_keeps_the_ms_only_request() {
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn logs_handler(State(c): State<Capture>, Json(body): Json<Value>) -> Json<Value> {
+            *c.body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-1",
+                "ret": { "ret_code": 0, "ret_msg": "" },
+                "logs": [],
+                "nextCursor": 1784695200000_i64,
+                "nextCursorSeq": 3,
+                "hasMore": false
+            }))
+        }
+
+        let capture = Capture::default();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/logs", post(logs_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let page = service
+            .get_logs_v2("sbx-1", Some(1000), None, None, 10)
+            .await
+            .expect("a bare cursor stays valid");
+
+        let sent = capture.body.lock().await.clone().expect("request captured");
+        assert_eq!(sent["cursor"], 1000);
+        assert!(
+            sent.get("cursorSeq").is_none(),
+            "a bare cursor must not invent a cursorSeq: {sent}"
+        );
+        assert_eq!(page.next_cursor_seq, Some(3), "new fields stay available");
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_rejects_orphan_cursor_seq_before_calling_cubemaster() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+
+        let err = service
+            .get_logs_v2("sbx-1", None, Some(0), None, 10)
+            .await
+            .expect_err("cursorSeq without cursor must be rejected");
+        assert_bad_request(err, "cursorSeq requires cursor");
     }
 
     #[tokio::test]
@@ -4826,6 +5025,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         };
 
         // Both false → both fields are omitted (skip_serializing_if = Not::not).
@@ -4951,6 +5151,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         }
     }
 
@@ -5164,6 +5365,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5254,6 +5457,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5335,6 +5540,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5419,6 +5626,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6718,5 +6927,18 @@ mod tests {
             other => panic!("expected a bad request, got {other:?}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_sandbox_resources_formats_cpu_and_memory() {
+        assert!(super::build_sandbox_resources(None, None).is_none());
+
+        let both = super::build_sandbox_resources(Some(4000), Some(2048)).unwrap();
+        assert_eq!(both.cpu.as_deref(), Some("4000m"));
+        assert_eq!(both.mem.as_deref(), Some("2048Mi"));
+
+        let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
+        assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
+        assert_eq!(cpu_only.mem, None);
     }
 }

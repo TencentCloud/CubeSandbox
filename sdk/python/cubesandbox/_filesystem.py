@@ -19,7 +19,7 @@ from ._commands import (
     _stream_http_error_detail,
     _user_headers,
 )
-from ._exceptions import FilesystemNotFoundError, PartialWriteError
+from ._exceptions import FilesystemNotFoundError, PartialWriteError, SandboxNotFoundError
 
 if TYPE_CHECKING:
     import httpx
@@ -75,8 +75,10 @@ class Filesystem:
             message = body.get("message") or body.get("detail") or message
             if code:
                 message = f"{code}: {message}"
-            if resp.status_code == 404 or code == "not_found":
+            if code == "not_found":
                 raise FilesystemNotFoundError(f"Filesystem {method} failed: {message}", status_code=resp.status_code)
+            if resp.status_code == 502 and "was not found" in message:
+                raise SandboxNotFoundError(f"Filesystem {method} failed: {message}", status_code=resp.status_code)
             raise IOError(f"Filesystem {method} failed: {message}")
         if not resp.text:
             return {}
