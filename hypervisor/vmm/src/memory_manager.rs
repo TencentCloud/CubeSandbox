@@ -700,6 +700,24 @@ impl MemoryManager {
     ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
         let mut memory_regions = Vec::new();
         let mut memory_zones = HashMap::new();
+        let ranges: Vec<(u64, u64)> = saved_regions
+            .regions()
+            .iter()
+            .map(|range| (range.gpa, range.length))
+            .collect();
+        let cow_plan = saved_file
+            .as_ref()
+            .and_then(crate::cow_pages::CowPagePlan::load)
+            .filter(|plan| {
+                let valid = plan.fits_ranges(&ranges);
+                if !valid {
+                    warn!("COW_PREPARE skipped profile outside snapshot ranges");
+                }
+                valid
+            });
+        let mut fault_sample = crate::cow_pages::CowFaultSample::default();
+        let mut prepared_pages = 0;
+        let mut preparation_us = 0;
 
         for zone_config in zones_config {
             memory_zones.insert(zone_config.id.clone(), MemoryZone::default());
@@ -721,6 +739,7 @@ impl MemoryManager {
                             offset += range.length;
                         }
                     }
+                    let snapshot_backed = file.is_some();
                     let region = MemoryManager::create_ram_region(
                         &zone_config.file,
                         guest_ram_mapping.file_offset,
@@ -739,6 +758,17 @@ impl MemoryManager {
                         offset,
                         thp,
                     )?;
+                    if snapshot_backed {
+                        if let Some(plan) = &cow_plan {
+                            let started = std::time::Instant::now();
+                            let single_mapping =
+                                guest_ram_mappings.len() == 1 && saved_regions.regions().len() == 1;
+                            prepared_pages += plan
+                                .prepare(&region, single_mapping, &mut fault_sample)
+                                .len();
+                            preparation_us += started.elapsed().as_micros();
+                        }
+                    }
                     memory_regions.push(Arc::clone(&region));
                     if let Some(memory_zone) = memory_zones.get_mut(&guest_ram_mapping.zone_id) {
                         if guest_ram_mapping.virtio_mem {
@@ -759,6 +789,16 @@ impl MemoryManager {
             }
         }
 
+        if cow_plan.is_some() {
+            info!(
+                "COW_PREPARE pages={} us={} host_page_size={} source=profile prefix_majflt={} singleton_touches={}",
+                prepared_pages,
+                preparation_us,
+                host_page_size(),
+                fault_sample.major_faults.unwrap_or(-1),
+                fault_sample.singleton_pages
+            );
+        }
         memory_regions.sort_by_key(|x| x.start_addr());
 
         Ok((memory_regions, memory_zones))

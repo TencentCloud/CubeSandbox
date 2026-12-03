@@ -322,6 +322,7 @@ track_cubemaster() {
   # Consumes the shared proto module pkgs/proto (generated *.pb.go committed),
   # no longer Cubelet sources; see the dependency notes above.
   go build -ldflags "${CUBEMASTER_LDFLAGS}" -o "${PREBUILT_DIR}/cubemaster" ./cmd/cubemaster
+  (cd /workspace/examples/cube-bench && CGO_ENABLED=0 go build -trimpath -o "${PREBUILT_DIR}/cube-bench" .)
 }
 
 track_templatecenter() {
@@ -487,6 +488,7 @@ make -C "${ROOT_DIR}" builder-run \
 for artifact in \
   cubemaster \
   cubemastercli \
+  cube-bench \
   templatecenter \
   cubelet \
   cubecli \
@@ -511,6 +513,7 @@ ensure_file "${PREBUILT_DIR}/s3lvol/bin/s3lvol_tgt"
 log "packaging one-click release bundle on host with prebuilt artifacts"
 ONE_CLICK_CUBEMASTER_BIN="${PREBUILT_DIR}/cubemaster" \
 ONE_CLICK_CUBEMASTERCLI_BIN="${PREBUILT_DIR}/cubemastercli" \
+ONE_CLICK_CUBE_BENCH_BIN="${PREBUILT_DIR}/cube-bench" \
 ONE_CLICK_TEMPLATECENTER_BIN="${PREBUILT_DIR}/templatecenter" \
 ONE_CLICK_CUBELET_BIN="${PREBUILT_DIR}/cubelet" \
 ONE_CLICK_CUBECLI_BIN="${PREBUILT_DIR}/cubecli" \

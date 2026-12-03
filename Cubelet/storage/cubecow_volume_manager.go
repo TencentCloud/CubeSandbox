@@ -417,12 +417,17 @@ func (m *XfsCow) ensureSnapshotOrigin(sourceName, snapshotName string) error {
 	return fmt.Errorf("%w: name=%s kind=%s origin=%s", ErrCowObjectAlreadyExists, snapshotName, cowKindSnapshot, sourceName)
 }
 
-func (m *XfsCow) DeleteByKind(ctx context.Context, name, kind string) error {
+func (m *XfsCow) DeleteByKind(ctx context.Context, name, kind string) (resultErr error) {
 	_ = ctx
 	deleteFn, err := m.deleteFunc(kind)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if resultErr == nil {
+			resultErr = removeXfsSourceProfileIfGone(name)
+		}
+	}()
 	if err = deleteFn(name); err == nil || isCowSemantic(err, cubecow.SemNotFound) {
 		return nil
 	}
@@ -440,6 +445,12 @@ func (m *XfsCow) DeleteByKind(ctx context.Context, name, kind string) error {
 		return err
 	}
 	if isCowSemantic(err, cubecow.SemIoError) {
+		// A trained volume's main file can already be gone while its
+		// sidecar makes native rmdir fail. Remove only that absent source's
+		// profile, then retain the native retry and its busy/kind checks.
+		if cleanupErr := removeXfsSourceProfileIfGone(name); cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
 		if retryErr := deleteFn(name); retryErr == nil || isCowSemantic(retryErr, cubecow.SemNotFound) {
 			return nil
 		} else {
