@@ -226,7 +226,8 @@ end
 -- With stale set, expired entries are read too (ngx.shared.DICT:get_stale).
 -- Used only when Redis cannot be read, so a Redis outage does not take down
 -- sandboxes that were reachable a moment ago. A purged entry is deleted, not
--- expired, so it is never served this way.
+-- expired, so it is never served this way. There is no age limit: a replica
+-- that missed a purge before the outage serves that route until Redis is back.
 local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, stale)
     local get = function(key)
         return cache:get(key)
