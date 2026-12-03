@@ -17,13 +17,18 @@ import { cn, formatBytes, formatCpu, formatRelative } from '@/lib/utils';
 import { formatSandboxActionError } from '@/lib/sandboxActionError';
 import { SandboxActionErrorBanner } from '@/components/SandboxActionErrorBanner';
 
-// ── Log level colors ────────────────────────────────────────────────────────
-const LEVEL_CLASS: Record<string, string> = {
-  debug: 'text-muted-foreground/50',
-  info: 'text-foreground/60',
-  warn: 'text-cube-warn/70',
-  error: 'text-cube-err/70',
+// ── Log level → badge tone ──────────────────────────────────────────────────
+const LOG_TONE: Record<string, 'info' | 'warn' | 'err' | 'mute'> = {
+  debug: 'mute',
+  info: 'info',
+  warn: 'warn',
+  error: 'err',
 };
+
+// The panel shows only the newest page; always send it, as the API default is 1000.
+const EVENTS_LIMIT = 200;
+// Within this distance (px) of the bottom the view counts as "following".
+const NEAR_BOTTOM_PX = 24;
 
 function isNotFoundError(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
@@ -32,7 +37,16 @@ function isNotFoundError(error: unknown): boolean {
 function formatLogTime(ts: string): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return ts;
-  return d.toLocaleTimeString(undefined, { hour12: false, fractionalSecondDigits: 3 });
+  const p = (n: number, w: number) => String(n).padStart(w, '0');
+  const time = `${p(d.getHours(), 2)}:${p(d.getMinutes(), 2)}:${p(d.getSeconds(), 2)}.${p(d.getMilliseconds(), 3)}`;
+  // Prefix the date for entries from another day so cross-midnight events
+  // cannot look out of order.
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return sameDay ? time : `${p(d.getMonth() + 1, 2)}-${p(d.getDate(), 2)} ${time}`;
 }
 
 // ── Main page ───────────────────────────────────────────────────────────────
@@ -63,15 +77,22 @@ export default function SandboxDetailPage() {
   // ── Logs ────────────────────────────────────────────────────────────────
   const logs = useQuery({
     queryKey: ['sandbox-logs', sandboxID],
-    queryFn: () => sandboxApi.logs(sandboxID),
+    queryFn: () => sandboxApi.logs(sandboxID, { limit: EVENTS_LIMIT, tail: true }),
     enabled: !!sandboxID && !isUnavailable,
     retry: (failureCount, error) => !isNotFoundError(error) && failureCount < 1,
     refetchInterval: (query) => (isNotFoundError(query.state.error) ? false : 10_000),
   });
   const logRef = useRef<HTMLPreElement>(null);
-  // Auto-scroll to bottom whenever new logs arrive
+  const nearBottomRef = useRef(true);
+  // Follow new events only while the user is already near the bottom.
+  const onLogScroll = () => {
+    const el = logRef.current;
+    if (el) {
+      nearBottomRef.current = el.scrollTop + el.clientHeight >= el.scrollHeight - NEAR_BOTTOM_PX;
+    }
+  };
   useEffect(() => {
-    if (logRef.current) {
+    if (nearBottomRef.current && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [logs.data]);
@@ -319,7 +340,8 @@ export default function SandboxDetailPage() {
                 {t('logsDesc')}
                 {entries.length > 0 && (
                   <span className="ml-2 text-muted-foreground">
-                    ({entries.length} {t('logsEntries')})
+                    ({entries.length} {t('logsEntries')} ·{' '}
+                    {t('logsLimitHint', { limit: EVENTS_LIMIT })})
                   </span>
                 )}
               </CardDescription>
@@ -337,6 +359,7 @@ export default function SandboxDetailPage() {
         </CardHeader>
         <pre
           ref={logRef}
+          onScroll={onLogScroll}
           className="max-h-[400px] overflow-auto rounded-md bg-muted/60 p-3 font-mono text-xs leading-relaxed ring-1 ring-border/60"
         >
           {logs.isLoading ? (
@@ -350,14 +373,19 @@ export default function SandboxDetailPage() {
           ) : (
             entries.map((entry, i) => {
               const lvl = (entry.level ?? 'info').toLowerCase();
-              const cls = LEVEL_CLASS[lvl] ?? 'text-foreground';
+              const tone = LOG_TONE[lvl] ?? 'mute';
               return (
-                <div key={i} className="flex gap-2">
-                  <span className="shrink-0 text-muted-foreground/60">
+                <div
+                  key={i}
+                  className="flex items-start gap-2 rounded px-1 py-0.5 hover:bg-muted/80"
+                >
+                  <span className="shrink-0 font-mono text-muted-foreground/60">
                     {formatLogTime(entry.timestamp as unknown as string)}
                   </span>
-                  <span className={cn('shrink-0 w-10 uppercase font-semibold', cls)}>{lvl}</span>
-                  <span className={cn('break-all', cls)}>{entry.message}</span>
+                  <Badge tone={tone} className="shrink-0 w-12 justify-center uppercase">
+                    {lvl}
+                  </Badge>
+                  <span className="break-all text-foreground/80">{entry.message}</span>
                 </div>
               );
             })
