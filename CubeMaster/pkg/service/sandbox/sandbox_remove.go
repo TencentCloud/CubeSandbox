@@ -255,6 +255,7 @@ func callCubelet(ctx context.Context, callEp string, req *cubebox.DestroyCubeSan
 			log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
 			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
 		}
+		purgeDeletedSandboxRoute(ctx, req.GetSandboxID(), hostIP)
 		localcache.DeleteSandboxCache(req.GetSandboxID())
 		if err := runAfterDestroySandboxSuccessHook(ctx, req.GetSandboxID()); err != nil {
 			log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)

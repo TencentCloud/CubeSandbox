@@ -1323,8 +1323,10 @@ fn map_exposed_port_err(
         CubeMasterError::Api { ret_msg, .. }
             if ret_msg.contains("container port") || ret_msg.contains("proxy metadata") =>
         {
+            // The port is not exposed, or the sandbox has no address right
+            // now (paused, or its address was reassigned to another sandbox).
             AppError::NotFound(format!(
-                "sandbox {} container port {} is not exposed: {}",
+                "sandbox {} has no endpoint for container port {}: {}",
                 sandbox_id, container_port, ret_msg
             ))
         }
@@ -2264,10 +2266,11 @@ mod tests {
 
     use super::{
         build_cube_network_config, from_cubemaster_info, map_delete_cubemaster_err,
-        map_volume_mounts, parse_metadata_filter, parse_state_filter, resolve_lifecycle_flags,
-        sandbox_state_from_status, sandbox_state_from_str, template_alias_from_annotations,
-        validate_mask_request_host, SandboxService, RET_CODE_CONFLICT, RET_CODE_NOT_FOUND,
-        RET_CODE_TASK_RESUME_FAILED, RET_CODE_TASK_STATE_INVALID,
+        map_exposed_port_err, map_volume_mounts, parse_metadata_filter, parse_state_filter,
+        resolve_lifecycle_flags, sandbox_state_from_status, sandbox_state_from_str,
+        template_alias_from_annotations, validate_mask_request_host, SandboxService,
+        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_TASK_RESUME_FAILED,
+        RET_CODE_TASK_STATE_INVALID,
     };
     use crate::constants::TEMPLATE_ALIAS_ANNOTATION;
     use crate::cubemaster::{
@@ -2322,6 +2325,26 @@ mod tests {
                 "template_id": "tpl-1"
             }]
         }))
+    }
+
+    // A paused or displaced sandbox has no endpoint; CubeMaster reports it as
+    // a container-port error, which must reach the caller as 404, not 500.
+    #[test]
+    fn exposed_port_without_endpoint_is_not_found() {
+        let map = map_exposed_port_err("sbx-1", 8080);
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "container port 8080 has no endpoint: the sandbox is paused or its address was reassigned".into(),
+        });
+        assert!(
+            matches!(err, AppError::NotFound(ref m) if m.contains("has no endpoint for container port 8080")),
+            "got {err:?}"
+        );
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "redis down".into(),
+        });
+        assert!(matches!(err, AppError::Internal(_)), "got {err:?}");
     }
 
     fn params_error_reason() -> &'static str {

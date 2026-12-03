@@ -208,9 +208,15 @@ class Sandbox:
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
 
+        The endpoint changes on every pause/resume and after a node restart,
+        so query it right before use and do not cache it. Dialing it directly
+        bypasses CubeProxy's routing and traffic-token checks; authenticate at
+        the application layer.
+
         Raises:
-            SandboxNotFoundError: If the sandbox does not exist or the port
-                is not exposed.
+            SandboxNotFoundError: If the sandbox does not exist, the port is
+                not exposed, or the sandbox has no endpoint right now (it is
+                paused, or its address was reassigned).
             ApiError: On unexpected backend error.
         """
         resp = self._session.get(

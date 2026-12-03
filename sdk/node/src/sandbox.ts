@@ -797,6 +797,12 @@ export class Sandbox {
    * endpoint of a template-declared exposed port. The endpoint works
    * identically for off-node, host-side, and in-sandbox callers (same-node
    * sandbox callers are served by CubeVS hairpin).
+   *
+   * Rejects with a not-found error while the sandbox has no endpoint (paused,
+   * or its address was reassigned). The endpoint changes on every
+   * pause/resume and after a node restart, so do not cache it. Dialing it
+   * directly bypasses CubeProxy's routing and traffic-token checks;
+   * authenticate at the application layer.
    */
   async getExposedPortEndpoint(port: number): Promise<string> {
     const resp = await controlFetch(

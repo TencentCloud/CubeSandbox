@@ -55,11 +55,11 @@ var (
 // InvalidateBackendCache asks every live CubeProxy to drop local_cache routing
 // entries for sandboxID, retrying the replicas that refuse.
 //
-// The error is not advisory. A cache hit renews the entry's TTL, so a mapping
-// we fail to purge never expires on its own: every later request keeps landing
-// on the pre-resume backend and the sandbox is unreachable, not slower. One
-// replica left holding a stale entry is enough, so a partial purge is a
-// failure too.
+// The error is not advisory. A mapping we fail to purge keeps every request on
+// the pre-resume backend until the entry expires (timeout_max seconds after
+// the replica cached it), so the sandbox is unreachable for that long, not
+// slower. One replica left holding a stale entry is enough, so a partial purge
+// is a failure too.
 func InvalidateBackendCache(ctx context.Context, sandboxID, fallbackHostIP string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {

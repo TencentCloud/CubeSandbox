@@ -243,10 +243,6 @@ func NotifyEvent(e *Event) error {
 	}
 }
 
-func SetSandboxProxyMap(ctx context.Context, proxyInfo *types.SandboxProxyMap) error {
-	return l.setByPassProsyToRedis(ctx, rediskey.SandboxProxy(proxyInfo.SandboxID), proxyInfo)
-}
-
 func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 	for _, key := range rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		proxyMap, err := l.getByPassProsyFromRedis(ctx, key)
@@ -299,12 +295,35 @@ func DeleteInstanceInfoMap(ctx context.Context, insID string) error {
 	return firstErr
 }
 
+// deleteSandboxRouteKeyFn deletes one proxy route key. Indirection keeps the
+// release-after-delete ordering testable without a live Redis.
+var deleteSandboxRouteKeyFn = func(ctx context.Context, key string) error {
+	return l.deleteKeyFromRedis(ctx, key)
+}
+
+// DeleteSandboxProxyMap removes a sandbox route and releases the owner index
+// entries it still holds. Index release is best effort: a leftover entry only
+// names an owner whose route is gone, which a later claim treats as stale.
 func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
+	// Read the claims before deleting the route, but release them only after
+	// the route key is gone. Releasing first would leave a still-present route
+	// with dial fields and no owner index, so a later sandbox could reuse that
+	// address without evicting it.
+	claims := currentRouteClaims(ctx, sandboxID)
+	routeKey := rediskey.SandboxProxy(sandboxID)
 	var firstErr error
-	for _, key := range rediskey.DeleteKeys(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
-		if err := l.deleteKeyFromRedis(ctx, key); err != nil && firstErr == nil {
+	routeDeleted := false
+	for _, key := range rediskey.DeleteKeys(routeKey, rediskey.LegacySandboxProxy(sandboxID)) {
+		err := deleteSandboxRouteKeyFn(ctx, key)
+		if key == routeKey && err == nil {
+			routeDeleted = true
+		}
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if routeDeleted {
+		releaseRouteClaims(ctx, claims)
 	}
 	return firstErr
 }

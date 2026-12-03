@@ -208,7 +208,15 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 
 Resume 会重建 guest NIC／主机端口，并重写 Redis 沙箱代理路由。CubeMaster 随后调用 CubeProxy 的 `POST /admin/backend_cache/delete` 清理 `local_cache`，避免流量继续打到 pause 前的旧 IP；清理失败时，Resume 会直接返回错误。
 
-**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，旧路由不会自行过期，沙箱将一直不可达。
+CubeProxy 从 Redis 读到路由后缓存 `timeout_min`–`timeout_max` 秒（默认 55–65；one-click 在 `global.conf`，Helm 为 `cubeProxy.timeout.min/max`）。命中缓存不会延长这个时间，所以即使清理失败，路由变化也会在 `timeout_max` 秒内同步到所有副本。Redis 不可达期间，CubeProxy 会继续使用已过期（但未被清理）的条目，保证运行中的沙箱仍可访问。这个兜底没有时长上限：故障前漏掉清理的副本，在 Redis 恢复前会一直使用旧路由，请求可能转发给该地址的新主人。调小这两个值可以缩短这个窗口，代价是 Redis 读取增多：每个副本对每个活跃沙箱，每个缓存周期读一次路由。
+
+**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，resume 失败；CubeProxy 会继续把请求转发到暂停前的地址，直到缓存条目过期。
+
+Cubelet 完成暂停后，即使 Master 随后记录暂停元数据失败，沙箱路由在 resume 之前也不再带任何地址。如果调用 Cubelet 暂停超时，路由保持不变，因为沙箱可能仍在运行；若 Cubelet 实际已暂停并把地址分给了新沙箱，新沙箱的 claim 会驱逐这条路由，窗口约为一次沙箱创建的耗时。路由不带地址时，CubeProxy 返回 502 "The sandbox was not found"（未开启自动恢复时由暂停网关返回 503），`GET /sandboxes/{id}/exposed-ports/{port}` 返回 404。运行中的沙箱如果主机端口或沙箱 IP 被 Cubelet 分给了新沙箱（例如节点重启后），表现相同；这类情况计入 `cube_route_owner_evictions_total`，按地址类型和命中的节点索引（`id` 表示 HostID，`ip` 表示 HostIP）分标签。
+
+Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理是尽力而为，失败不会导致操作失败。漏掉清理的副本，或者清理到达时正在从 Redis 读取路由、并在清理之后才写入旧数据的副本，在缓存过期前（Redis 可用时最长 `timeout_max` 秒；Redis 故障期间见上文）可能把这个沙箱的流量转发给地址的新主人。即使清理成功，只要新路由删掉了某个容器端口，这个上限同样适用：失效操作只删除固定字段，被删端口的 `{sid}:{port}` 会保留到自己的 TTL 到期，跨节点请求该端口仍会拨到之前的 hostPort。整条剥离是安全的——`SandboxIP` 已不存在，读缓存时的完整性检查不会通过；只删部分端口则不然。请对 `cube_route_owner_purge_failures_total` 配置告警；如果这个窗口对你很重要，请保持较小的 `timeout_max`。
+
+**升级。** CubeProxy 需先于 CubeMaster 升级，或与之同时升级：旧版 CubeProxy 每次命中缓存都会续期，漏掉的清理会一直持续到它重启。旧版 CubeMaster 写入的路由没有 owner 索引，新沙箱拿到它们的地址时不会驱逐它们；仍存放在旧 key `bypass_host_proxy:{id}` 下的路由在 pause 时也不会被摘除拨号字段。升级完成后，请对升级前就在运行的每个沙箱执行一次 pause 再 resume（或重建）；升级后创建或 resume 的沙箱不受影响。
 
 轮换 `lifecycleManager.adminToken` 时，master、proxy、lifecycle-manager 会在同一次 `helm upgrade` 中依次滚动；滚动完成前发起的 Resume 可能因旧 token 仍被校验而失败。请等滚动结束后重试。
 

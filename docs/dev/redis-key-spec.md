@@ -59,6 +59,8 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Node resource metrics | `cube:v1:master:node:metric:{nodeID}` | Hash | master | CubeMaster | CubeMaster | refresh-style (heartbeat, default 600s) |
 | Node live endpoint table | `cube:v1:shared:node:endpoint` | Hash | shared | CubeOps | CubeProxy | none (`HSET` on register/heartbeat, `HDEL` on node delete) |
 | Sandbox proxy route | `cube:v1:shared:sandbox:proxy:{sandboxID}` | Hash | shared | CubeMaster | CubeProxy | none (lifecycle via `DEL`) |
+| Sandbox route owner (host port) | `cube:v1:master:sandbox:route-owner:hostport:{id\|ip}:{node}:{hostPort}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
+| Sandbox route owner (VM IP) | `cube:v1:master:sandbox:route-owner:vmip:{id\|ip}:{node}:{sandboxIP}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
 | Instance info | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | none |
 | Describe task result | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / external | 86400s (configurable) |
 | Instance metadata (reserved) | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | none |
@@ -138,7 +140,8 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 | --- | --- | --- |
 | `node:metric` | Refresh-style TTL | `EXPIRE` after each heartbeat write (default 600s); live nodes keep refreshing, offline nodes auto-expire |
 | `node:endpoint` | No TTL | Maintained by CubeOps: `HSET` on node register and every heartbeat, `HDEL` on node deletion. CubeProxy caches lookups in `ngx.shared.local_cache` with a fixed 10s TTL (not renewed on hit) |
-| `sandbox:proxy` | No TTL | Written once at sandbox creation with no refresh path; lifecycle managed by CubeMaster `DEL` on teardown. **Do not** set a TTL shorter than the max sandbox lifetime |
+| `sandbox:proxy` | No TTL | Written by CubeMaster on create and on every resume; pause and eviction remove its dial fields (`SandboxIP` and the port mappings) and keep the rest; lifecycle managed by CubeMaster `DEL` on teardown. **Do not** set a TTL shorter than the max sandbox lifetime |
+| `sandbox:route-owner:*` | No TTL | Every address is indexed twice: under `id:{HostID}` and under `ip:{HostIP}` as written in the route, because CubeProxy dials `node:endpoint[HostID]` and falls back to `HostIP`. A claim through either index evicts the old owner, so a stale route is caught whether the node came back on a new IP or another node took over the old IP. When one live node moves to a new IP and another live node takes over the old one, a sandbox on the first node can be evicted by a claim on the second: it answers 502 until its route is rewritten (pause and resume it, or recreate it), never reaching the wrong sandbox. Indexes written on create/resume; an evicting sandbox overwrites the entry it takes over. Pause, delete, and a resume that drops an address release the sandbox's own entries with a compare-and-delete Lua script. Release is best-effort: a failed DEL is logged, so a claim can survive until the next write or a manual cleanup. No TTL by design — a paused sandbox can outlive any fixed TTL and a stale claim is harmless (the eviction check verifies the owner still routes to the address) |
 | `task:describe` | Fixed TTL | `EXPIRE` on write, default 86400s (`describe_task_expire_time`) |
 | `instance:info` / `instance:meta` | No TTL | Managed per instance lifecycle; may be augmented later |
 | `sandbox:lifecycle:meta` | No TTL | Written on sandbox create, `HDEL` on destroy |
@@ -162,6 +165,7 @@ See the `redis` tags on `InstanceInfoMap` in [`CubeMaster/pkg/base/types/redis.g
 - Business read/write: [`pkg/localcache`](https://github.com/tencentcloud/CubeSandbox/tree/master/CubeMaster/pkg/localcache), [`pkg/instancecache`](https://github.com/tencentcloud/CubeSandbox/tree/master/CubeMaster/pkg/instancecache)
 - Sandbox lifecycle lock: [`pkg/sandboxlock`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/sandboxlock/lock.go)
 - Config (`redis:` block): `node_metric_ttl_sec` (node-metric TTL in seconds)
+- Route writes on every create and resume, eviction, the pause strip and owner-index release run single-key Lua scripts (`EVAL`). Redis must allow scripting: if `EVAL` is disabled or denied by ACL, create and resume fail.
 
 ### CubeProxy (OpenResty / Lua)
 

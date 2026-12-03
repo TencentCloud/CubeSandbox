@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapconcurrent"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/instancecache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -36,6 +37,10 @@ import (
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	imagesv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
+
+// purgeDeletedRouteFn drops the CubeProxy caches of a destroyed sandbox, best
+// effort. Overridable in tests.
+var purgeDeletedRouteFn = cubeproxy.PurgeRouteCache
 
 type taskHandler interface {
 	HandleTask(ctx context.Context, t *Task) error
@@ -307,6 +312,12 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 
 				log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "DeleteSandboxProxyMap failed: %s", err.Error())
+			}
+			// Same reason as sandbox.purgeDeletedSandboxRoute: the destroyed
+			// sandbox's addresses may go to another sandbox, and nothing else
+			// purges a cache entry of a route that no longer exists.
+			if err := purgeDeletedRouteFn(ctx, req.GetSandboxID(), hostIP); err != nil {
+				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s: %v", req.GetSandboxID(), err)
 			}
 			localcache.DeleteSandboxCache(req.GetSandboxID())
 			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
