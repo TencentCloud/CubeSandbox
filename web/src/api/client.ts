@@ -10,6 +10,7 @@ import type {
   ComponentVersionView,
 } from './admin-types';
 import { MACHINE_TYPE_KEY } from '@/lib/nodeLabels';
+import { ALL_SANDBOX_STATES } from '@/lib/sandboxStates';
 
 export type ClusterOverviewDto = ClusterOverviewSchema;
 export type ListedSandboxDto = components['schemas']['ListedSandbox'];
@@ -237,9 +238,6 @@ const DEFAULT_RESUME_BODY: SandboxResumeRequest = {
   timeout: 15,
   autoPause: false,
 };
-
-// Ask for every state so exited (`unknown`) sandboxes stay cleanable and a pausing one keeps its label.
-const ALL_SANDBOX_STATES = 'running,paused,pausing,unknown';
 
 export const sandboxApi = {
   list: async (params?: {
