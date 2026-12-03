@@ -292,7 +292,8 @@ Elasticsearch endpoint variables configure destinations but do not enable
 monitoring on their own. For
 extracted local installs, edit the switch directly in `.env`; for piped online
 installs, pass it through `sudo env` as shown above. The node Collector only
-collects Cubelet sandbox resource metrics and `stdout`/`stderr` logs from
+collects Cubelet sandbox resource metrics, network metrics, and
+`stdout`/`stderr` logs from
 `/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
 
 Select the log backend with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the

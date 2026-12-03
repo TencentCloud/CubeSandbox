@@ -8,6 +8,10 @@ Cubelet 轻量、后端可替换、标准部署默认关闭。
 采集范围：
 
 - Cubelet `/v1/metrics/resource` 暴露的沙箱 CPU、内存和实例计数。
+- Cubelet `/v1/metrics/network` 暴露的 CubeVS 网络指标（SNAT 端口压力、各沙箱
+  流量与丢包），由独立的 `cubesandbox-network` 任务以更慢的默认周期
+  （`30s`/`10s`）抓取，因为该端点基数更高且最多同时处理两个抓取请求
+  （见[网络指标](../guide/network-metrics.md)）。
 - `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
 
 Prometheus、Grafana 和 Loki / Elasticsearch 日志后端可以一键部署，但只存储和

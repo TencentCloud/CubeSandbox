@@ -1590,6 +1590,11 @@ observability:
     image: "otel/opentelemetry-collector-contrib:0.162.0"
     pullPolicy: IfNotPresent
     scrapeInterval: "15s"
+    # Cubelet /v1/metrics/network is higher-cardinality than the resource
+    # endpoint and serves at most two concurrent scrapes (extra ones get 503),
+    # so it gets its own, slower cadence. Timeout must not exceed the interval.
+    networkScrapeInterval: "30s"
+    networkScrapeTimeout: "10s"
     cubeletMetricsTarget: "127.0.0.1:9998"
     # Per-node persistent state for filelog offsets, queued OTLP data, and the
     # Remote Write WAL. Keep this outside the sandbox log directory.

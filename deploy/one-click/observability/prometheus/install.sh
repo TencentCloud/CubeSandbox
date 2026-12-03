@@ -53,6 +53,35 @@ require_safe_label() {
   [[ "${value}" =~ ^[A-Za-z0-9_.:@/-]+$ ]] || die "${name} contains characters that cannot be written into the scrape config"
 }
 
+# Milliseconds for a single-unit Prometheus duration ("500ms", "30s", "1m").
+duration_ms() {
+  local name="$1" value="$2" scale
+  [[ "${value}" =~ ^([1-9][0-9]*)(ms|s|m|h)$ ]] || \
+    die "${name} must be a positive duration such as 30s or 1m (got '${value}')"
+  case "${BASH_REMATCH[2]}" in
+    ms) scale=1 ;;
+    s) scale=1000 ;;
+    m) scale=60000 ;;
+    h) scale=3600000 ;;
+  esac
+  printf '%s' "$(( BASH_REMATCH[1] * scale ))"
+}
+
+# /v1/metrics/network is higher-cardinality than the resource endpoint and
+# Cubelet serves at most two concurrent scrapes of it (extra ones get 503), so
+# it has its own, slower cadence instead of the resource job's 5s/3s.
+NETWORK_SCRAPE_INTERVAL=""
+NETWORK_SCRAPE_TIMEOUT=""
+resolve_network_scrape_settings() {
+  local interval_ms timeout_ms
+  NETWORK_SCRAPE_INTERVAL="${CUBE_METRICS_NETWORK_SCRAPE_INTERVAL:-30s}"
+  NETWORK_SCRAPE_TIMEOUT="${CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT:-10s}"
+  interval_ms="$(duration_ms CUBE_METRICS_NETWORK_SCRAPE_INTERVAL "${NETWORK_SCRAPE_INTERVAL}")"
+  timeout_ms="$(duration_ms CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT "${NETWORK_SCRAPE_TIMEOUT}")"
+  (( timeout_ms <= interval_ms )) || \
+    die "CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT (${NETWORK_SCRAPE_TIMEOUT}) must not exceed CUBE_METRICS_NETWORK_SCRAPE_INTERVAL (${NETWORK_SCRAPE_INTERVAL})"
+}
+
 load_one_click_env() {
   if [[ -f "${ONE_CLICK_ENV_FILE}" ]]; then
     # shellcheck disable=SC1090
@@ -333,57 +362,82 @@ uninstall_service() {
 }
 
 # Emit a scrape job for an already running, externally managed Prometheus that
-# pulls Cubelet /v1/metrics/resource directly. This installs nothing: it is the
-# "bring your own Prometheus" path, as opposed to 'render', which renders the
-# configuration of the Prometheus server installed by this script.
+# pulls Cubelet /v1/metrics/resource and /v1/metrics/network directly. This
+# installs nothing: it is the "bring your own Prometheus" path, as opposed to
+# 'render', which renders the configuration of the Prometheus server installed
+# by this script.
+emit_job_header() {
+  local path="$1" interval="5s" timeout="3s"
+  if [[ "${path}" == /v1/metrics/network ]]; then
+    interval="${NETWORK_SCRAPE_INTERVAL}"
+    timeout="${NETWORK_SCRAPE_TIMEOUT}"
+  fi
+  cat <<EOF
+  - job_name: cubesandbox-${path##*/metrics/}
+    scrape_interval: ${interval}
+    scrape_timeout: ${timeout}
+    metrics_path: ${path}
+    static_configs:
+EOF
+}
+
+emit_cubelet_scrape_job() {
+  local node="$1" path
+  printf 'scrape_configs:\n'
+  for path in /v1/metrics/resource /v1/metrics/network; do
+    emit_job_header "${path}"
+    cat <<EOF
+      - targets: ["${node}:9998"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+EOF
+  done
+}
+
+# Same job pair for a node list read from a file (read per pass: a single
+# stdin stream cannot feed both jobs' target lists).
+emit_cubelet_scrape_jobs() {
+  local list_file="$1" path node
+  for path in /v1/metrics/resource /v1/metrics/network; do
+    emit_job_header "${path}"
+    while IFS= read -r node || [[ -n "${node}" ]]; do
+      [[ -z "${node}" || "${node}" == \#* ]] && continue
+      require_safe_label "node" "${node}"
+      cat <<EOF
+      - targets: ["${node}:9998"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+EOF
+    done < "${list_file}"
+  done
+}
+
 render_scrape_job() {
   local output="${CUBE_METRICS_PROM_CONFIG:-${PWD}/cubesandbox-prometheus-scrape.yml}"
   local cluster="${CUBE_OBSERVABILITY_CLUSTER_ID:-${CUBE_METRICS_CLUSTER_ID:-cubesandbox}}"
   require_safe_label "CUBE_OBSERVABILITY_CLUSTER_ID" "${cluster}"
   if [[ -n "${CUBE_METRICS_NODE_LIST:-}" ]]; then
+    resolve_network_scrape_settings
     [[ -f "${CUBE_METRICS_NODE_LIST}" ]] || die "node list not found: ${CUBE_METRICS_NODE_LIST}"
     {
-      cat <<EOF
-scrape_configs:
-  - job_name: cubesandbox-resource
-    scrape_interval: 5s
-    scrape_timeout: 3s
-    metrics_path: /v1/metrics/resource
-    static_configs:
-EOF
-      while IFS= read -r node || [[ -n "${node}" ]]; do
-        [[ -z "${node}" || "${node}" == \#* ]] && continue
-        require_safe_label "node" "${node}"
-        cat <<EOF
-      - targets: ["${node}:9998"]
-        labels:
-          cluster: $(yaml_dquote "${cluster}")
-          node: $(yaml_dquote "${node}")
-EOF
-      done < "${CUBE_METRICS_NODE_LIST}"
+      printf 'scrape_configs:\n'
+      emit_cubelet_scrape_jobs "${CUBE_METRICS_NODE_LIST}"
     } > "${output}.tmp"
   else
     load_one_click_env
+    resolve_network_scrape_settings
     local node
     node="$(node_ip)"
     [[ -n "${node}" ]] || die "set CUBE_METRICS_NODE_LIST or CUBE_SANDBOX_NODE_IP"
     require_safe_label "node" "${node}"
-    cat > "${output}.tmp" <<EOF
-scrape_configs:
-  - job_name: cubesandbox-resource
-    scrape_interval: 5s
-    scrape_timeout: 3s
-    metrics_path: /v1/metrics/resource
-    static_configs:
-      - targets: ["${node}:9998"]
-        labels:
-          cluster: $(yaml_dquote "${cluster}")
-          node: $(yaml_dquote "${node}")
-EOF
+    emit_cubelet_scrape_job "${node}" > "${output}.tmp"
   fi
   mv "${output}.tmp" "${output}"
-  log "wrote ${output}"
-  log "merge this job into the existing Prometheus"
+  log "wrote ${output} (cubesandbox-resource every 5s, cubesandbox-network every ${NETWORK_SCRAPE_INTERVAL})"
+  log "merge these jobs into the existing Prometheus"
+  log "this file is regenerated on every run; keep custom jobs in a separate scrape config file"
   log "Cubelet listens on all addresses. Allow only the Prometheus server to reach port 9998"
 }
 

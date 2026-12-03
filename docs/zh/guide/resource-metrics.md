@@ -131,7 +131,9 @@ scrape_configs:
 将目标地址替换为各 Cubelet 节点在可信管理网络中的地址。
 
 也可以用 one-click 安装器的 `scrape-job` 模式生成该任务，不必手写。该模式只输出
-文件，不安装任何组件：
+文件，不安装任何组件。生成的文件还包含[网络指标](./network-metrics.md)的
+`cubesandbox-network` 任务（默认每 `30s` 抓取一次），且每次运行都会被重写，
+自定义任务请放在单独的文件中：
 
 ```bash
 # 当前节点，取自 CUBE_SANDBOX_NODE_IP 或默认路由

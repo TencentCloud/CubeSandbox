@@ -1,10 +1,10 @@
 # Sandbox Observability Deployment (CubeObservability)
 
-CubeObservability provides an out-of-the-box **sandbox resource metrics** and **sandbox logs** observability stack for CubeSandbox. It is **opt-in (disabled by default)** in both one-click (CVM / bare-metal) and Kubernetes Helm installations. With a single environment variable or Helm value, you can either deploy the bundled Prometheus + Loki (or Elasticsearch) + Grafana stack, or forward telemetry directly to your existing external observability platform.
+CubeObservability provides an out-of-the-box **sandbox resource metrics**, **node network metrics**, and **sandbox logs** observability stack for CubeSandbox. It is **opt-in (disabled by default)** in both one-click (CVM / bare-metal) and Kubernetes Helm installations. With a single environment variable or Helm value, you can either deploy the bundled Prometheus + Loki (or Elasticsearch) + Grafana stack, or forward telemetry directly to your existing external observability platform.
 
 ::: tip Scope & Related Guides
 This guide focuses on collecting, storing, and visualizing **metrics and logs**:
-- Metric definitions and semantics: [Sandbox Resource Metrics](./resource-metrics.md)
+- Metric definitions and semantics: [Sandbox Resource Metrics](./resource-metrics.md) and [Network Metrics](./network-metrics.md)
 - Node-local sandbox log CLI: [Sandbox Logs](./sandbox-logs.md)
 - End-to-end request latency analysis: [Distributed Tracing](./tracing.md)
 :::
@@ -19,7 +19,7 @@ CubeObservability follows a three-layer architecture—**lightweight per-node co
 flowchart LR
   subgraph Node["Compute Node (per node)"]
     direction TB
-    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/resource"]
+    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/{resource,network}"]
     LogsDir["Sandbox Log Directory<br/>/data/cubelet/log/&lt;sandbox-id&gt;/{stdout,stderr}"]
     PodLogs["Component Container Logs (Helm opt-in)<br/>/var/log/pods (allowlist)"]
     OTel["OTel Collector Contrib<br/>prometheus + filelog<br/>(disk-backed offsets & send queue)"]
@@ -46,6 +46,7 @@ flowchart LR
 | Data Type | Source | Collection Method | Key Characteristics |
 | --- | --- | --- | --- |
 | **Sandbox resource metrics** | Local Cubelet `127.0.0.1:9998/v1/metrics/resource` | `prometheus` receiver periodic scrape | Covers all 24 exported metric families (CPU, memory, node sandbox counts) with `cluster` and `node` labels |
+| **Node network metrics** | Local Cubelet `127.0.0.1:9998/v1/metrics/network` | Separate `cubesandbox-network` scrape job in the same `prometheus` receiver | SNAT port pressure, per-sandbox traffic and drops, and `cubesandbox_network_exporter_up`; scraped every `30s` by default because the endpoint is higher-cardinality and serves at most two concurrent scrapes |
 | **Sandbox stdio logs** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver continuous tail | Parses `sandbox_id` and `stdout`/`stderr` from path; continuous export is required because sandbox removal deletes local log files |
 | **Component container logs** (Helm opt-in) | Allowlisted CubeSandbox containers under `/var/log/pods` | Separate read-only `component-otelcol` DaemonSet | Disabled by default; tails from file end without replaying history; not supported in one-click |
 
@@ -99,7 +100,7 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | --- | --- | --- |
 | **Host OS** | 64-bit Linux (`amd64` / `arm64`), `systemd` | No extra host binaries required |
 | **CLI tools** | `curl`, `tar`, `python3` (used to safely unpack and verify the Loki release archive) | `helm`, `kubectl` |
-| **Cubelet requirement** | Cubelet running and exposing `127.0.0.1:9998/v1/metrics/resource` | Requires default `cubeNode.hostNetwork=true` so the node Collector can scrape `127.0.0.1:9998` |
+| **Cubelet requirement** | Cubelet running and exposing `127.0.0.1:9998/v1/metrics/resource` (and `/v1/metrics/network` for network metrics; the installer warns but continues when an older Cubelet lacks it) | Requires default `cubeNode.hostNetwork=true` so the node Collector can scrape `127.0.0.1:9998` |
 | **Persistent storage** | Local host disk (`/var/lib/cube-sandbox/*`) | Bundled backends use PVCs by default; requires an available `StorageClass` (set `persistence.enabled=false` only for disposable validation) |
 | **Grafana password** | Must set `CUBE_GRAFANA_ADMIN_PASSWORD` with **at least 16 characters** and no leading/trailing whitespace | Empty generates a release-scoped random Secret; inline `adminPassword` also requires at least 16 characters |
 
@@ -129,7 +130,11 @@ sudo systemctl is-active cube-sandbox-cubelet.service
 curl -fsS http://127.0.0.1:9998/v1/metrics/resource | \
   grep -E '^cubesandbox_(host_sandbox|guest_workload|node_sandbox_)'
 
-# 3. If a sandbox is running, check its stdout/stderr log path
+# 3. Check the network metrics endpoint (every source should report 1)
+curl -fsS http://127.0.0.1:9998/v1/metrics/network | \
+  grep '^cubesandbox_network_exporter_up'
+
+# 4. If a sandbox is running, check its stdout/stderr log path
 SANDBOX_ID=<replace-with-active-sandbox-id>
 ls -l "/data/cubelet/log/${SANDBOX_ID}"/{stdout,stderr}
 ```
@@ -277,7 +282,8 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | Observability master switch |
 | `observability.clusterId` | `cubesandbox` | Cluster label written to metrics and logs |
 | `observability.backend.enabled` | `true` | Deploy in-cluster Prometheus, selected log backend, and Grafana |
-| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet scrape interval (must not be shorter than the fixed `10s` timeout) |
+| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet resource-metrics scrape interval (must not be shorter than the fixed `10s` timeout) |
+| `observability.otelCollector.networkScrapeInterval` / `networkScrapeTimeout` | `30s` / `10s` | Cubelet network-metrics scrape interval and timeout (timeout must not exceed the interval) |
 | `observability.otelCollector.cubeletMetricsTarget` | `127.0.0.1:9998` | Node-local Cubelet endpoint (requires `cubeNode.hostNetwork=true`) |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | Per-node persistent directory for offsets, queues, and WAL |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | External metrics OTLP/HTTP or Remote Write URL (choose one) |
@@ -446,6 +452,7 @@ Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service /
 - Metrics selectors cascade from `cluster → node → sandbox_id → container_id` and cover all 24 exported metric families.
 - CPU rates are expressed in cores; memory limits are sums of exported finite limits, not physical host capacity.
 - Host Sandbox and Guest Workload use different accounting boundaries and **must not be added together**; missing data is not zero.
+- The bundled dashboards do not chart network metrics yet. Query `cubesandbox_network_*` in Grafana Explore; see [Network Metrics](./network-metrics.md) for the series and example PromQL.
 - Loki indexes only low-cardinality labels (`service_name`, `cubesandbox_cluster_id`, `host_name`) and keeps `cubesandbox_sandbox_id` and `log_iostream` as structured metadata to avoid high-cardinality streams.
 :::
 
@@ -525,7 +532,8 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | | `CUBE_LOGS_ES_API_KEY` | empty | ES API key (alternative to Basic Auth) |
 | | `CUBE_LOGS_ES_USER` / `CUBE_LOGS_ES_PASSWORD` | empty | ES Basic Auth credentials (both required) |
 | | `CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY` | `false` | Skip ES TLS verification (temporary diagnostics only) |
-| **Collection tuning** | `CUBE_LOGS_SANDBOX_ID` | `*` | systemd only: restrict log collection to a single sandbox ID |
+| **Collection tuning** | `CUBE_METRICS_NETWORK_SCRAPE_INTERVAL` / `CUBE_METRICS_NETWORK_SCRAPE_TIMEOUT` | `30s` / `10s` | Cubelet network-metrics scrape interval and timeout for the node Collector and the `prometheus scrape-job` output (timeout must not exceed the interval) |
+| | `CUBE_LOGS_SANDBOX_ID` | `*` | systemd only: restrict log collection to a single sandbox ID |
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | systemd only: initial file read position (`beginning` or `end`) |
 | **Storage & sizing** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | Bundled Prometheus retention duration and size cap |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | Bundled Loki retention duration |
@@ -555,7 +563,7 @@ helm template cube ./deploy/kubernetes/chart \
 
 | Setting | Built-in Defaults & Guidance |
 | --- | --- |
-| **Scrape interval / timeout** | systemd: `5s / 3s`; Helm: `15s / 10s` (Helm interval must not be shorter than the fixed `10s` timeout; keep `15s` for larger clusters) |
+| **Scrape interval / timeout** | Resource metrics: systemd `5s / 3s`, Helm `15s / 10s` (Helm interval must not be shorter than the fixed `10s` timeout; keep `15s` for larger clusters). Network metrics: `30s / 10s` on both (`CUBE_METRICS_NETWORK_SCRAPE_*` / `observability.otelCollector.networkScrape*`) |
 | **Memory limiter & batching** | Collector `memory_limiter` fixed at `256MiB` (Helm Pod request/limit `128Mi / 512Mi`); batch size `1024`, timeout `2s` (systemd) / `5s` (Helm) |
 | **Queues & reliability** | OTLP uses a disk-backed queue (`1000`, `file_storage`) with continuous retry; Remote Write uses a WAL; Elasticsearch uses an in-memory queue (`1000`, `10` consumers, up to `5` retries—sustained outages can drop logs) |
 | **Retention** | Bundled Prometheus and Loki default to `15d`; configure Elasticsearch ILM separately when using Elasticsearch |

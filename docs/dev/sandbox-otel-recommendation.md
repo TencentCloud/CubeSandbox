@@ -11,6 +11,11 @@ Collected data:
 
 - sandbox CPU, memory, and instance-count metrics exposed by Cubelet
   `/v1/metrics/resource`;
+- CubeVS network metrics exposed by Cubelet `/v1/metrics/network` (SNAT port
+  pressure, per-sandbox traffic and drops), scraped by a separate
+  `cubesandbox-network` job at a slower default cadence (`30s`/`10s`) because
+  the endpoint is higher-cardinality and serves at most two concurrent scrapes
+  (see [Network Metrics](../guide/network-metrics.md));
 - sandbox `stdout`/`stderr` logs under
   `/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
 
