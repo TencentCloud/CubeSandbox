@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
@@ -85,15 +86,67 @@ func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error 
 	return nil
 }
 
-// directDownloadClient bounds connect and response-header time so an
-// unreachable object store fails over to CubeMaster instead of hanging the
-// CreateImage call; the body transfer itself is not time-limited.
+// directDownloadIdleTimeout aborts a direct download whose body stops
+// arriving, so the CubeMaster fallback still has CreateImage time left.
+var directDownloadIdleTimeout = 30 * time.Second
+
+// directDownloadClient bounds connect, response-header and body-idle time so
+// an unreachable or stalled object store fails over to CubeMaster instead of
+// hanging the CreateImage call. A transfer that keeps making progress is not
+// time-limited.
 var directDownloadClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	t.ResponseHeaderTimeout = 10 * time.Second
-	return &http.Client{Transport: t}
+	return &http.Client{Transport: idleTimeoutTransport{base: t}}
 }()
+
+// idleTimeoutTransport cancels a request when one read of its response body
+// waits longer than directDownloadIdleTimeout. Time spent between reads (disk
+// writes, hashing a resumed prefix) does not count. Only that request is
+// canceled, not the caller's context.
+type idleTimeoutTransport struct{ base http.RoundTripper }
+
+func (t idleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	body := &idleTimeoutBody{ReadCloser: resp.Body, idle: directDownloadIdleTimeout, cancel: cancel}
+	body.timer = time.AfterFunc(body.idle, func() {
+		body.fired.Store(true)
+		cancel()
+	})
+	body.timer.Stop()
+	resp.Body = body
+	return resp, nil
+}
+
+type idleTimeoutBody struct {
+	io.ReadCloser
+	idle   time.Duration
+	timer  *time.Timer
+	fired  atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.idle)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && b.fired.Load() {
+		err = fmt.Errorf("no data from object store for %s: %w", b.idle, err)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	b.cancel()
+	return b.ReadCloser.Close()
+}
 
 func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages.ImageSpec) error {
 	if spec == nil || spec.Annotations == nil {
@@ -109,8 +162,9 @@ func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages
 		return err
 	}
 	// Try the presigned object-store URL first. It needs no Cube token, and the
-	// sha256 check is what makes bytes from it trustworthy. Any failure falls
-	// back to CubeMaster once; a partial file left behind is resumed there.
+	// sha256 check is what makes bytes from it trustworthy. Any failure,
+	// including a stalled body, falls back to CubeMaster once; a partial file
+	// left behind is resumed there.
 	if directURL := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactDirectURL]); directURL != "" && expectedSHA != "" {
 		err := downloadArtifact(ctx, directDownloadClient, imagePath, directURL, "", expectedSHA, spec)
 		if err == nil {
@@ -121,14 +175,15 @@ func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages
 	}
 	token := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactToken])
 	if err := downloadArtifact(ctx, http.DefaultClient, imagePath, downloadURL, token, expectedSHA, spec); err != nil {
-		return err
+		return withoutURLQuery(err)
 	}
 	log.G(ctx).Infof("downloaded rootfs artifact %s from CubeMaster", filepath.Base(imagePath))
 	return nil
 }
 
-// withoutURLQuery drops the query from a transport error's URL: for a
-// presigned URL the query is the credential and must not reach the logs.
+// withoutURLQuery drops the query from a transport error's URL: it holds the
+// presigned signature or the CubeMaster artifact token, and the error reaches
+// logs and the replica status.
 func withoutURLQuery(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {

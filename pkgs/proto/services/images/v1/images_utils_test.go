@@ -15,6 +15,7 @@ func TestSafePrintImageSpecMasksCredentials(t *testing.T) {
 			MasterAnnotationsImageUserName:          "user",
 			MasterAnnotationsImagetoken:             "secret-token",
 			MasterAnnotationRootfsArtifactToken:     "artifact-token",
+			MasterAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=url-token",
 			MasterAnnotationRootfsArtifactDirectURL: "https://s3.example/b/rfs.ext4?X-Amz-Signature=secret-sig",
 			"plain.key":                             "visible",
 		},
@@ -25,6 +26,9 @@ func TestSafePrintImageSpecMasksCredentials(t *testing.T) {
 	}
 	if strings.Contains(out, "artifact-token") {
 		t.Errorf("SafePrintImageSpec leaked artifact token: %s", out)
+	}
+	if strings.Contains(out, "url-token") || !strings.Contains(out, "artifact_id=rfs-1") {
+		t.Errorf("SafePrintImageSpec must hide only the token in the artifact url: %s", out)
 	}
 	if strings.Contains(out, "secret-sig") {
 		t.Errorf("SafePrintImageSpec leaked presigned url: %s", out)

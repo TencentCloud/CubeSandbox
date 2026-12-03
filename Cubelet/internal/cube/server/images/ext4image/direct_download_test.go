@@ -12,11 +12,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +87,24 @@ func requireArtifact(t *testing.T, imagePath string, want []byte) {
 	}
 }
 
+// countDirectAttempts counts requests sent through directDownloadClient, for
+// cases where the object store never sees them (connection refused).
+func countDirectAttempts(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var n atomic.Int32
+	old := directDownloadClient
+	directDownloadClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n.Add(1)
+		return old.Transport.RoundTrip(r)
+	})}
+	t.Cleanup(func() { directDownloadClient = old })
+	return &n
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestDirectDownloadUsesObjectStoreWithoutCubeToken(t *testing.T) {
 	ctx, imagePath := setupResumeProbe(t)
 	full, sha := artifactBytes('S')
@@ -115,6 +135,9 @@ func TestDirectDownloadFallsBackToCubeMasterOnHTTPError(t *testing.T) {
 		t.Fatalf("download failed: %v", err)
 	}
 	requireArtifact(t, imagePath, full)
+	if reqs := direct.requests(); len(reqs) != 1 {
+		t.Fatalf("object store requests = %d, want 1", len(reqs))
+	}
 	if reqs := master.requests(); len(reqs) != 1 || reqs[0].token != "cube-token" {
 		t.Fatalf("CubeMaster requests = %+v, want one request carrying the Cube token", reqs)
 	}
@@ -127,11 +150,75 @@ func TestDirectDownloadFallsBackWhenObjectStoreIsUnreachable(t *testing.T) {
 	unreachable := direct.URL
 	direct.Close()
 	master := newRecordingServer(t, serveFull(full))
+	attempts := countDirectAttempts(t)
 
 	if err := tryDownloadPmemFile(ctx, imagePath, directSpec(master.URL, unreachable, sha)); err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
 	requireArtifact(t, imagePath, full)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("direct attempts = %d, want 1", got)
+	}
+	if reqs := master.requests(); len(reqs) != 1 {
+		t.Fatalf("CubeMaster requests = %d, want 1", len(reqs))
+	}
+}
+
+// An object store that sends headers and part of the body, then stops, is
+// abandoned after the idle timeout; CubeMaster resumes the partial file.
+func TestDirectDownloadFallsBackWhenBodyStalls(t *testing.T) {
+	ctx, imagePath := setupResumeProbe(t)
+	// Stands in for the CreateImage deadline the fallback has to fit into.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	full, sha := artifactBytes('B')
+	direct := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request, _ int) {
+		w.Header().Set("Content-Length", "4096")
+		_, _ = w.Write(full[:2048])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	master := newRecordingServer(t, serveFull(full))
+	old := directDownloadIdleTimeout
+	directDownloadIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { directDownloadIdleTimeout = old })
+
+	start := time.Now()
+	if err := tryDownloadPmemFile(ctx, imagePath, directSpec(master.URL, direct.URL, sha)); err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("fallback took %s, want it bounded by the idle timeout", elapsed)
+	}
+	requireArtifact(t, imagePath, full)
+	if reqs := direct.requests(); len(reqs) != 1 {
+		t.Fatalf("object store requests = %d, want 1", len(reqs))
+	}
+	if reqs := master.requests(); len(reqs) != 1 || reqs[0].rangeHeader != "bytes=2048-" {
+		t.Fatalf("CubeMaster requests = %+v, want one resume from byte 2048", reqs)
+	}
+}
+
+// Only time blocked inside a body read counts as idle: a slow consumer
+// (disk writes, hashing a resumed prefix) must not abort the download.
+func TestIdleTimeoutIgnoresTimeBetweenReads(t *testing.T) {
+	old := directDownloadIdleTimeout
+	directDownloadIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { directDownloadIdleTimeout = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte{'x'}, 64))
+	}))
+	t.Cleanup(srv.Close)
+
+	resp, err := directDownloadClient.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	time.Sleep(200 * time.Millisecond)
+	if b, err := io.ReadAll(resp.Body); err != nil || len(b) != 64 {
+		t.Fatalf("read after a pause: len=%d err=%v", len(b), err)
+	}
 }
 
 // A transfer cut mid-stream leaves a verified-later partial that CubeMaster
@@ -237,6 +324,22 @@ func TestDownloadWithoutDirectURLUsesCubeMasterOnly(t *testing.T) {
 	requireArtifact(t, imagePath, full)
 	if reqs := master.requests(); len(reqs) != 1 || reqs[0].token != "cube-token" {
 		t.Fatalf("CubeMaster requests = %+v, want one request carrying the Cube token", reqs)
+	}
+}
+
+// When CubeMaster is unreachable too, the returned error (persisted in the
+// replica status) must not carry the artifact token from the URL query.
+func TestFallbackErrorHidesArtifactToken(t *testing.T) {
+	ctx, imagePath := setupResumeProbe(t)
+	_, sha := artifactBytes('K')
+	err := tryDownloadPmemFile(ctx, imagePath, directSpec(
+		"http://127.0.0.1:1/cube/template/artifact/download?artifact_id=rfs-k&token=secret-token",
+		"http://127.0.0.1:1/cube-volumes/rfs-k.ext4?X-Amz-Signature=secret-sig", sha))
+	if err == nil {
+		t.Fatal("expected both sources to fail")
+	}
+	if msg := err.Error(); strings.Contains(msg, "secret") {
+		t.Fatalf("error leaks a credential: %q", msg)
 	}
 }
 
