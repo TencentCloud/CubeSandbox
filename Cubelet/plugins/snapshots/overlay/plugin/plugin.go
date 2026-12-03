@@ -22,6 +22,7 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/snapshots/overlay/patchoverlay"
+	bolt "go.etcd.io/bbolt"
 )
 
 const (
@@ -39,13 +40,26 @@ type Config struct {
 	SlowChown bool `toml:"slow_chown"`
 
 	MountOptions []string `toml:"mount_options"`
+
+	// NoSync skips the bbolt fdatasync per transaction; the state directory is
+	// durable storage.
+	NoSync bool `toml:"no_sync"`
 }
 
 func defaultConfig() *Config {
 	return &Config{
 		SyncRemove: true,
 		SlowChown:  true,
+		NoSync:     true,
 	}
+}
+
+func noSyncBoltOptions(opts *bolt.Options) error {
+	opts.NoSync = true
+	opts.NoGrowSync = true
+	opts.NoFreelistSync = true
+	opts.FreelistType = bolt.FreelistMapType
+	return nil
 }
 
 func init() {
@@ -79,7 +93,11 @@ func init() {
 			if err := os.MkdirAll(root, 0700); err != nil {
 				return nil, fmt.Errorf("failed to create root directory %q: %w", root, err)
 			}
-			ms, err := storage.NewMetaStore(filepath.Join(root, "metadata.db"))
+			var metaOpts []storage.Opt
+			if config.NoSync {
+				metaOpts = append(metaOpts, noSyncBoltOptions)
+			}
+			ms, err := storage.NewMetaStore(filepath.Join(root, "metadata.db"), metaOpts...)
 			if err != nil {
 				return nil, fmt.Errorf("failed to open metadata store: %w", err)
 			}
