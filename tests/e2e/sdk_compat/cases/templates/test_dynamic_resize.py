@@ -40,6 +40,7 @@ from cubesandbox._exceptions import (
 )
 
 from cases.templates.test_alias import DEFAULT_IMAGE
+from framework.auth import auth_headers
 from framework.build_throttle import template_build_slot
 from framework.parallel import scale_timeout_for_xdist
 from framework.restart_policy import CRASH_COMMAND, restart_status
@@ -983,9 +984,7 @@ def test_resized_sandbox_poststart_hook_uses_resized_cgroup_limits(
             }
         },
     }
-    headers = {"Content-Type": "application/json"}
-    if getattr(sdk_e2e_config, "cube_api_key", None):
-        headers["X-API-Key"] = sdk_e2e_config.cube_api_key
+    headers = {"Content-Type": "application/json", **auth_headers()}
 
     req = urllib.request.Request(
         f"{sdk_e2e_config.cube_api_url.rstrip('/')}/templates",
