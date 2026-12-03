@@ -114,6 +114,23 @@ impl MemorySnapshotFile {
             .map_err(|e| MigratableError::MigrateSend(e.into()))
     }
 
+    fn open_incremental_target(
+        &self,
+        restore_source: Option<(u64, u64)>,
+    ) -> result::Result<File, MigratableError> {
+        let memory_file = self.open_read_write()?;
+        if let Some(source) = restore_source {
+            let target_id = crate::snapshot_resident::regular_file_id(&memory_file)
+                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            if target_id == Some(source) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "incremental snapshot target aliases the live restore source"
+                )));
+            }
+        }
+        Ok(memory_file)
+    }
+
     fn open_for_fresh_write(&self) -> result::Result<File, MigratableError> {
         if self.external {
             return self.open_read_write();
@@ -2583,7 +2600,7 @@ impl MemoryManager {
         captured: Option<&FrozenPagemap>,
         write_resident: bool,
     ) -> result::Result<(), MigratableError> {
-        // Only in-process data from this frozen Pause can replace the mandatory
+        // Only in-process data from this frozen snapshot can replace the mandatory
         // scan. Never derive the write set from optional snapshot metadata.
         let scanned;
         let captured = captured.filter(|p| p.matches(guest_memory, image_layout));
@@ -2630,16 +2647,7 @@ impl MemoryManager {
             "Base snapshot found at {:?}, overwriting anonymous pages in-place",
             memory_file_target.path()
         );
-        let memory_file = memory_file_target.open_read_write()?;
-        if let Some(source) = restore_source {
-            let target_id = crate::snapshot_resident::regular_file_id(&memory_file)
-                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-            if target_id == Some(source) {
-                return Err(MigratableError::MigrateSend(anyhow!(
-                    "incremental snapshot target aliases the live restore source"
-                )));
-            }
-        }
+        let memory_file = memory_file_target.open_incremental_target(restore_source)?;
 
         // Build a GPA-to-file-offset mapping for calculating offsets.
         let mut gpa_to_file_offset: Vec<(u64, u64, u64)> = Vec::new();
@@ -2830,7 +2838,7 @@ impl MemoryManager {
                 memory_file_target.path()
             )));
         }
-        let memory_file = memory_file_target.open_read_write()?;
+        let memory_file = memory_file_target.open_incremental_target(self.restore_source)?;
 
         // Build a GPA-to-file-offset mapping for calculating offsets.
         let mut gpa_to_file_offset: Vec<(u64, u64, u64)> = Vec::new();

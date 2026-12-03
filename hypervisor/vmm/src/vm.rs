@@ -3025,7 +3025,9 @@ impl Vm {
                 include_memory: true,
             };
             let manager = self.memory_manager.lock().unwrap();
-            if let Some(pages) = captured.as_ref().filter(|_| pause && incremental) {
+            // Both memory snapshot requests capture and write while the VM is
+            // paused. Only the Pause request may also write resident pages.
+            if let Some(pages) = captured.as_ref() {
                 manager.send_pagemap_anon_memory(
                     destination_url,
                     &config.memory_vol_url,
