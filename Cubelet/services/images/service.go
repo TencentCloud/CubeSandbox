@@ -225,7 +225,7 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 	defer func() { telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode())) }()
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("CreateImageRequest:%s", utils.InterfaceToString(req))
+	log.G(ctx).Errorf("CreateImageRequest:requestID=%s spec=%s", req.GetRequestID(), cubeimages.SafePrintImageSpec(req.GetSpec()))
 
 	start := time.Now()
 	defer func() {

@@ -483,6 +483,8 @@ CUBE_S3_BUCKET=cube-volumes
 CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 ```
 
+模板分发也会用到这个地址：模板制品存放在 S3 时，CubeMaster 会把基于控制节点 `CUBE_S3_ENDPOINT` 签名的预签名 URL 下发给 Cubelet，由 Cubelet 直接下载。计算节点需要能访问该地址；使用 HTTPS 时还需信任其证书，Cubelet 环境中的代理设置同样生效。访问不到时，Cubelet 会在短暂超时后改为通过 CubeMaster 下载。若希望始终通过 CubeMaster 下载，在控制节点 `.one-click.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` 并重启 `cube-sandbox-cubemaster`。
+
 `cube proxy` 和它的 DNS 解析在 one-click 里是必选能力，`.env` 中这两个值必须保持为 `1`：
 
 ```bash

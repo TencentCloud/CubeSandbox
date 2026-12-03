@@ -123,6 +123,7 @@ const (
 	CubeAnnotationRootfsArtifactJobID       = "cube.master.rootfs.artifact.job_id"
 	CubeAnnotationRootfsArtifactURL         = "cube.master.rootfs.artifact.url"
 	CubeAnnotationRootfsArtifactToken       = "cube.master.rootfs.artifact.token"
+	CubeAnnotationRootfsArtifactDirectURL   = "cube.master.rootfs.artifact.direct_url"
 	CubeAnnotationRootfsArtifactSHA256      = "cube.master.rootfs.artifact.sha256"
 	CubeAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
 	CubeAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"

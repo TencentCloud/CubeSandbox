@@ -102,6 +102,15 @@ To fetch the `CUBE_S3_*` values backfilled on the control node:
 3. Re-run `sudo ./install-compute.sh`.
 
 With the bundled MinIO, also allow TCP 9000 from this node to the control node.
+
+The same endpoint is used for template distribution: when template artifacts are
+stored in S3, CubeMaster gives Cubelet a presigned URL on the control node's
+`CUBE_S3_ENDPOINT`, and Cubelet downloads from it directly. The compute node must
+reach that endpoint and, for HTTPS, trust its certificate; proxy settings in
+Cubelet's environment apply. Otherwise Cubelet falls back to downloading through
+CubeMaster after a short timeout. To always download through CubeMaster, set
+`CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` in the control node's
+`.one-click.env` and restart `cube-sandbox-cubemaster`.
 :::
 
 You can also specify the CubeOps endpoint explicitly if it uses a non-default port:

@@ -639,7 +639,7 @@ sudo ./install-compute.sh
 `install-compute.sh` 在混合模式下会自动完成以下操作：
 
 1. 安装 `Cubelet`（内嵌 network runtime 与 CubeVS）、`CubeShim`、guest 内核（按 `CUBE_PVM_ENABLE` 选择普通版或 PVM 版）、guest 镜像、`cube-agent.ext4`、`ops-agent` 及 `CubeEgress` 运行时脚本。
-2. 将 `Cubelet/dynamicconf/conf.yaml` 中的 `meta_server_endpoint` 指向 K8s `CubeOps`（`OPS_ADDR`），将 `cubemaster_http_addr` 指向 K8s `CubeMaster`（`MASTER_ADDR`）——后续 CubeMaster 下发模板制品下载 URL 时，Cubelet 会自动将域名重写为 `cubemaster_http_addr`，无需计算节点解析 K8s 集群内 DNS。
+2. 将 `Cubelet/dynamicconf/conf.yaml` 中的 `meta_server_endpoint` 指向 K8s `CubeOps`（`OPS_ADDR`），将 `cubemaster_http_addr` 指向 K8s `CubeMaster`（`MASTER_ADDR`）——后续 CubeMaster 下发模板制品下载 URL 时，Cubelet 会自动将域名重写为 `cubemaster_http_addr`，无需计算节点解析 K8s 集群内 DNS。模板制品存放在 S3 时，CubeMaster 还会下发基于其自身 `CUBE_S3_ENDPOINT` 签名的预签名 URL；只有计算节点能访问该地址（HTTPS 时还需信任其证书）才会使用，否则回退到 `cubemaster_http_addr`。若希望始终通过 CubeMaster 下载，在 Helm `global.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`。
 3. 将 `ops-agent` 指向 K8s `CubeOps`，并监听 `0.0.0.0:8890`。
 4. 通过 `cube-egress-prepare.sh` 自动从 K8s `CubeMaster`（`http://<MASTER_ADDR>/cube/ca/...`）拉取与控制面完全一致的 CubeEgress MITM 根 CA，确保 K8s 中构建的模板与计算节点上运行的 `CubeEgress` 信任链一致。
 5. 若在 `.env` 中开启了 `ONE_CLICK_ENABLE_OBSERVABILITY=1`，自动安装并启动本机 OpenTelemetry Collector（`cube-sandbox-otelcol.service`），采集 Cubelet 指标与沙箱 `stdout`/`stderr` 日志并推送至指定后端。
