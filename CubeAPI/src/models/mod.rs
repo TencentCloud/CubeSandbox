@@ -95,6 +95,44 @@ impl SandboxNetworkConfig {
     }
 }
 
+/// Query-response form of [`SandboxNetworkConfig`]. Egress `rules` never
+/// appear here — they carry plaintext inject secrets and are scrubbed before
+/// a response is built — so the response schema must not declare them.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+pub struct SandboxNetworkConfigEcho {
+    #[serde(rename = "allowPublicTraffic", skip_serializing_if = "Option::is_none")]
+    pub allow_public_traffic: Option<bool>,
+    #[serde(
+        rename = "allowOut",
+        alias = "allow_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_out: Option<Vec<String>>,
+    #[serde(
+        rename = "denyOut",
+        alias = "deny_out",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deny_out: Option<Vec<String>>,
+    #[serde(rename = "maskRequestHost", skip_serializing_if = "Option::is_none")]
+    pub mask_request_host: Option<String>,
+    /// True when the persisted config carried egress rules, which never
+    /// appear on the wire (plaintext inject secrets).
+    #[serde(rename = "rulesPresent", skip_serializing_if = "Option::is_none")]
+    pub rules_present: Option<bool>,
+}
+
+impl SandboxNetworkConfigEcho {
+    /// True when there is nothing worth echoing.
+    pub fn is_empty(&self) -> bool {
+        self.allow_public_traffic.is_none()
+            && self.allow_out.is_none()
+            && self.deny_out.is_none()
+            && self.mask_request_host.is_none()
+            && self.rules_present.is_none()
+    }
+}
+
 /// Deserialize CubeSandbox's ordered rule list and E2B's host-keyed rule map
 /// into the same internal representation. E2B uses the map form for
 /// per-host request transforms, while CubeEgress evaluates an ordered list.
@@ -527,6 +565,16 @@ pub struct NewSandbox {
         skip_serializing_if = "Option::is_none"
     )]
     pub liveness_probe: Option<LivenessProbe>,
+
+    /// Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu: Option<u32>,
+
+    /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory: Option<u32>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -802,6 +850,29 @@ pub struct RestartStatus {
     pub next_restart_at: Option<DateTime<Utc>>,
 }
 
+/// 9999-12-31 sentinel for "never expires"; the E2B SDK requires endAt on every response.
+const NEVER_END_AT_TS: i64 = 253_402_300_799;
+
+fn never_timeout_end_at() -> DateTime<Utc> {
+    DateTime::from_timestamp(NEVER_END_AT_TS, 0).expect("9999-12-31T23:59:59Z is a valid timestamp")
+}
+
+fn serialize_end_at<S>(end_at: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_some(&end_at.unwrap_or_else(never_timeout_end_at))
+}
+
+/// Maps the sentinel back to `None`, so `end_at.is_none()` stays trustworthy.
+fn deserialize_end_at<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<DateTime<Utc>>::deserialize(deserializer)?;
+    Ok(value.filter(|v| v.timestamp() != NEVER_END_AT_TS))
+}
+
 /// One entry in GET /sandboxes (RunningSandbox in OpenAPI spec).
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ListedSandbox {
@@ -815,10 +886,31 @@ pub struct ListedSandbox {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Projected next-timeout instant. Omitted for never-timeout sandboxes
-    /// (no deadline) rather than being misreported as equal to startedAt.
-    #[serde(rename = "endAt", skip_serializing_if = "Option::is_none")]
+    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    #[serde(
+        rename = "endAt",
+        default,
+        serialize_with = "serialize_end_at",
+        deserialize_with = "deserialize_end_at"
+    )]
+    #[schema(required = true, nullable = false)]
     pub end_at: Option<DateTime<Utc>>,
+    /// "deadline" | "never" | "unknown"; absent when the backend did not report it.
+    #[serde(rename = "endAtStatus", skip_serializing_if = "Option::is_none")]
+    pub end_at_status: Option<String>,
+    /// Persisted lifecycle config; absent when the spec was not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<SandboxLifecycleConfig>,
+    /// Persisted internet-access flag; absent when the spec was not read.
+    #[serde(
+        rename = "allowInternetAccess",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_internet_access: Option<bool>,
+    /// Persisted egress config; absent when the spec was not read or when it
+    /// carried only egress rules (rules never appear on the wire).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<SandboxNetworkConfigEcho>,
     #[serde(rename = "cpuCount")]
     pub cpu_count: i32,
     /// Exact CPU allocation in millicores. Optional for compatibility with older responses.
@@ -853,14 +945,39 @@ pub struct SandboxDetail {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Projected next-timeout instant. Omitted for never-timeout sandboxes
-    /// (no deadline) rather than being misreported as equal to startedAt.
-    #[serde(rename = "endAt", skip_serializing_if = "Option::is_none")]
+    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    #[serde(
+        rename = "endAt",
+        default,
+        serialize_with = "serialize_end_at",
+        deserialize_with = "deserialize_end_at"
+    )]
+    #[schema(required = true, nullable = false)]
     pub end_at: Option<DateTime<Utc>>,
+    /// "deadline" | "never" | "unknown"; absent when the backend did not report it.
+    #[serde(rename = "endAtStatus", skip_serializing_if = "Option::is_none")]
+    pub end_at_status: Option<String>,
+    /// Persisted lifecycle config; absent when the spec was not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<SandboxLifecycleConfig>,
+    /// Persisted internet-access flag; absent when the spec was not read.
+    #[serde(
+        rename = "allowInternetAccess",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_internet_access: Option<bool>,
+    /// Persisted egress config; absent when the spec was not read or when it
+    /// carried only egress rules (rules never appear on the wire).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<SandboxNetworkConfigEcho>,
     #[serde(rename = "envdVersion")]
     pub envd_version: String,
     #[serde(rename = "envdAccessToken", skip_serializing_if = "Option::is_none")]
     pub envd_access_token: Option<String>,
+    /// Stored status or exit reason for the primary container. Omitted when unavailable.
+    #[serde(rename = "errorReason", skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     #[serde(rename = "cpuCount")]
@@ -903,7 +1020,10 @@ pub struct ResumedSandbox {
 /// Request body for POST /sandboxes/{id}/connect.
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
-    /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry.
+    /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
+    /// and a positive value ensures at least that much remaining lifetime. For an
+    /// already-running sandbox, a shorter positive window is ignored; use
+    /// POST /sandboxes/{id}/timeout to shorten it.
     /// Zero and values below -1 are invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
@@ -914,6 +1034,9 @@ pub struct ConnectSandbox {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateSnapshotRequest {
     pub name: Option<String>,
+    /// Lifetime from READY in seconds; omitted or zero means no expiration.
+    #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
+    pub ttl_seconds: Option<i64>,
     /// CoW backend (xfs | s3). Empty means xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -923,7 +1046,7 @@ pub struct CreateSnapshotRequest {
     /// E2B compatibility alias: false means fs-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
-    /// Deprecated E2B alias for `memory`.
+    /// Deprecated E2B alias for `memory`; false means fs-only.
     #[serde(
         default,
         rename = "keepMemory",
@@ -938,6 +1061,8 @@ pub struct SnapshotInfo {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
     pub names: Vec<String>,
+    #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     /// CoW backend that produced this snapshot (xfs | s3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -972,6 +1097,8 @@ pub struct SnapshotListItem {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
     pub names: Vec<String>,
+    #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     pub status: String,
     #[serde(rename = "originSandboxID", skip_serializing_if = "Option::is_none")]
     pub origin_sandbox_id: Option<String>,
@@ -1246,11 +1373,147 @@ fn default_page_limit() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectSandbox, ConnectSandboxV2, CreateTemplateRequest, NewSandbox, NewSandboxV2,
-        ResumedSandbox, SandboxNetworkConfig, SetTimeoutRequest, TemplateAliasLookupResponse,
-        UpdateSandboxNetworkRequest,
+        ConnectSandbox, ConnectSandboxV2, CreateTemplateRequest, ListedSandbox, NewSandbox,
+        NewSandboxV2, ResumedSandbox, SandboxDetail, SandboxLifecycleConfig, SandboxNetworkConfig,
+        SandboxNetworkConfigEcho, SandboxOnTimeout, SandboxState, SetTimeoutRequest,
+        TemplateAliasLookupResponse, UpdateSandboxNetworkRequest,
     };
+    use chrono::{DateTime, Utc};
     use validator::Validate;
+
+    const SENTINEL: &str = "9999-12-31T23:59:59Z";
+
+    fn ts(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn listed(end_at: Option<DateTime<Utc>>) -> ListedSandbox {
+        ListedSandbox {
+            template_id: "tpl-1".into(),
+            alias: None,
+            sandbox_id: "sb-1".into(),
+            client_id: "host-1".into(),
+            started_at: ts(1_700_000_000),
+            end_at,
+            cpu_count: 2,
+            cpu_milli: None,
+            memory_mb: 1024,
+            disk_size_mb: None,
+            metadata: None,
+            state: SandboxState::Running,
+            envd_version: "v1".into(),
+            volume_mounts: None,
+            restart_status: None,
+            lifecycle: None,
+            allow_internet_access: None,
+            network: None,
+            end_at_status: None,
+        }
+    }
+
+    fn detail(end_at: Option<DateTime<Utc>>) -> SandboxDetail {
+        SandboxDetail {
+            template_id: "tpl-1".into(),
+            alias: None,
+            sandbox_id: "sb-1".into(),
+            client_id: "host-1".into(),
+            started_at: ts(1_700_000_000),
+            end_at,
+            error_reason: None,
+            envd_version: "v1".into(),
+            envd_access_token: None,
+            domain: None,
+            cpu_count: 2,
+            cpu_milli: None,
+            memory_mb: 1024,
+            disk_size_mb: None,
+            metadata: None,
+            state: SandboxState::Running,
+            volume_mounts: None,
+            restart_status: None,
+            configured_qos: None,
+            lifecycle: None,
+            allow_internet_access: None,
+            network: None,
+            end_at_status: None,
+        }
+    }
+
+    #[test]
+    fn never_timeout_serializes_sentinel_end_at() {
+        for value in [
+            serde_json::to_value(listed(None)).unwrap(),
+            serde_json::to_value(detail(None)).unwrap(),
+        ] {
+            assert_eq!(value["endAt"], SENTINEL);
+        }
+    }
+
+    #[test]
+    fn real_end_at_is_preserved() {
+        let deadline = ts(1_800_000_000);
+        for value in [
+            serde_json::to_value(listed(Some(deadline))).unwrap(),
+            serde_json::to_value(detail(Some(deadline))).unwrap(),
+        ] {
+            assert_eq!(value["endAt"], "2027-01-15T08:00:00Z");
+        }
+    }
+
+    #[test]
+    fn missing_end_at_still_deserializes_as_none() {
+        let body = r#"{
+            "templateID": "tpl-1", "sandboxID": "sb-1", "clientID": "host-1",
+            "startedAt": "2023-11-14T22:13:20Z", "cpuCount": 2, "memoryMB": 1024,
+            "envdVersion": "v1", "state": "running"
+        }"#;
+        let parsed: ListedSandbox = serde_json::from_str(body).unwrap();
+        assert!(parsed.end_at.is_none());
+    }
+
+    #[test]
+    fn end_at_round_trips_through_the_sentinel() {
+        let listed_value = serde_json::to_value(listed(None)).unwrap();
+        assert_eq!(listed_value["endAt"], SENTINEL);
+        let parsed: ListedSandbox = serde_json::from_value(listed_value).unwrap();
+        assert!(
+            parsed.end_at.is_none(),
+            "sentinel must deserialize back to None"
+        );
+
+        let detail_value = serde_json::to_value(detail(None)).unwrap();
+        assert_eq!(detail_value["endAt"], SENTINEL);
+        let parsed: SandboxDetail = serde_json::from_value(detail_value).unwrap();
+        assert!(
+            parsed.end_at.is_none(),
+            "sentinel must deserialize back to None"
+        );
+    }
+
+    #[test]
+    fn config_echo_uses_e2b_wire_key_names() {
+        let mut sandbox = listed(None);
+        sandbox.lifecycle = Some(SandboxLifecycleConfig {
+            on_timeout: SandboxOnTimeout::Pause,
+            auto_resume: true,
+        });
+        sandbox.allow_internet_access = Some(false);
+        sandbox.network = Some(SandboxNetworkConfigEcho {
+            deny_out: Some(vec!["1.2.3.4/32".into()]),
+            ..Default::default()
+        });
+        let value = serde_json::to_value(sandbox).unwrap();
+
+        assert_eq!(
+            value["lifecycle"],
+            serde_json::json!({"onTimeout": "pause", "autoResume": true})
+        );
+        assert_eq!(value["allowInternetAccess"], false);
+        assert_eq!(
+            value["network"],
+            serde_json::json!({"denyOut": ["1.2.3.4/32"]})
+        );
+    }
 
     fn update_parts(body: &str) -> Result<(Option<bool>, Option<SandboxNetworkConfig>), String> {
         serde_json::from_str::<UpdateSandboxNetworkRequest>(body)
@@ -1925,6 +2188,14 @@ pub struct CreateTemplateRequest {
     /// Memory in MiB, e.g. 2000.
     #[serde(default)]
     pub memory: Option<u32>,
+    /// Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+    #[serde(rename = "maxCpu", alias = "max_cpu", default)]
+    #[schema(minimum = 1000)]
+    pub max_cpu: Option<u32>,
+    /// Maximum hotplug memory ceiling in MiB, e.g. 8192.
+    #[serde(rename = "maxMemory", alias = "max_memory", default)]
+    #[schema(minimum = 1)]
+    pub max_memory: Option<u32>,
     /// Environment variables as "KEY=VALUE" strings.
     #[serde(default)]
     pub env: Option<Vec<String>>,
@@ -1949,6 +2220,9 @@ pub struct CreateTemplateRequest {
     /// Override container CMD args.
     #[serde(default)]
     pub args: Option<Vec<String>>,
+    /// Commands run inside sandboxes created from this template.
+    #[serde(default)]
+    pub lifecycle: Option<TemplateLifecycle>,
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
@@ -1978,6 +2252,32 @@ pub struct CreateTemplateRequest {
     /// Omitted keeps the default root user.
     #[serde(default)]
     pub user: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TemplateLifecycle {
+    /// Runs before a newly created sandbox becomes ready. Failure or timeout
+    /// aborts creation. All containers in the sandbox share a 10-second hook
+    /// execution budget.
+    pub post_start: Option<TemplateLifecycleHook>,
+    /// Runs during graceful deletion and shares up to 5 seconds with graceful
+    /// shutdown. Failures are logged and deletion continues.
+    pub pre_stop: Option<TemplateLifecycleHook>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateLifecycleHook {
+    pub exec: TemplateLifecycleExec,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateLifecycleExec {
+    /// Executable and arguments. No shell is added implicitly.
+    #[schema(min_items = 1)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -2384,6 +2684,19 @@ pub struct VolumeContentCredentials {
     pub session_token: String,
     /// Unix timestamp in seconds.
     pub expires_at: i64,
+}
+
+/// Single-volume GET response, including admission state when supplied by CubeMaster.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VolumeDetails {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    pub name: String,
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight_creates: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleting: Option<bool>,
 }
 
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.

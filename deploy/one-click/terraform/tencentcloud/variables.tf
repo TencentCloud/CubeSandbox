@@ -272,7 +272,7 @@ variable "use_cfs" {
 variable "image_tag" {
   description = "Shared image tag for the Cube components when per-component image overrides are empty"
   type        = string
-  default     = "v0.8.0-rc1"
+  default     = "v0.8.0"
 }
 
 variable "image_registry" {
@@ -290,43 +290,43 @@ variable "image_namespace" {
 variable "cubemaster_image" {
   description = "Full cubemaster image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master:v0.8.0"
 }
 
 variable "cubeapi_image" {
   description = "Full cube-api image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-api:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-api:v0.8.0"
 }
 
 variable "cubeops_image" {
   description = "Full cube-ops image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-ops:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-ops:v0.8.0"
 }
 
 variable "cubeproxy_image" {
   description = "Full cube-proxy image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
 }
 
 variable "webui_image" {
   description = "Full cube-webui image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui:v0.8.0"
 }
 
 variable "cube_lifecycle_manager_image" {
   description = "Full cube-lifecycle-manager image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0"
 }
 
 variable "templatecenter_image" {
   description = "Full cube-templatecenter image override."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-templatecenter:v0.8.0-rc1"
+  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-templatecenter:v0.8.0"
 }
 
 variable "templatecenter_enabled" {
@@ -348,6 +348,40 @@ variable "templatecenter_replicas" {
   validation {
     condition     = var.templatecenter_replicas >= 1 && floor(var.templatecenter_replicas) == var.templatecenter_replicas
     error_message = "templatecenter_replicas must be an integer >= 1."
+  }
+}
+
+variable "templatecenter_trusted_ca_certs" {
+  description = "Inline PEM CA certificates (CERTIFICATE blocks only) trusted by cube-templatecenter via SSL_CERT_DIR. Supply via terraform.tfvars to persist across reruns; omitting on rerun removes trust and destroys the managed ConfigMap. Mutually exclusive with templatecenter_trusted_ca_existing_config_map."
+  type        = list(string)
+  default     = []
+
+  # Allow complete uppercase PEM CERTIFICATE blocks only; fails on the first plan.
+  # Keep line trimming in sync with tke-addons.tf.
+  validation {
+    condition = alltrue([
+      for norm in [for pem in var.templatecenter_trusted_ca_certs :
+        join("\n", [for line in split("\n", pem) : trimspace(line)])
+      ] :
+      length(regexall("(?m)^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]+\n+)+-----END CERTIFICATE-----$", norm)) > 0 &&
+      length(regexall("(?m)^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]+\n+)+-----END CERTIFICATE-----$", norm)) ==
+      length(regexall("(?i)-----BEGIN", norm)) &&
+      length(regexall("(?i)-----BEGIN", norm)) ==
+      length(regexall("(?i)-----END", norm))
+    ])
+    error_message = "templatecenter_trusted_ca_certs must contain complete, uppercase PEM CERTIFICATE blocks with base64 bodies only; malformed blocks and non-CERTIFICATE blocks (such as private keys) are rejected."
+  }
+}
+
+variable "templatecenter_trusted_ca_existing_config_map" {
+  description = "Name of an operator-managed ConfigMap in the cubesandbox namespace containing column-0 PEM CA certificates for cube-templatecenter (mutually exclusive with templatecenter_trusted_ca_certs; 'cube-templatecenter-trusted-ca' is reserved)."
+  type        = string
+  default     = ""
+
+  # Reserved for the managed ConfigMap so drift reconciliation never deletes an operator-owned one.
+  validation {
+    condition     = var.templatecenter_trusted_ca_existing_config_map != "cube-templatecenter-trusted-ca"
+    error_message = "'cube-templatecenter-trusted-ca' is reserved for the terraform-managed ConfigMap on the inline path; choose a different name for your own ConfigMap."
   }
 }
 # Per-component replica counts. All four default to 1 in env.example / variables.tf
@@ -535,4 +569,16 @@ variable "cube_proxy_heartbeat_interval_ms" {
     condition     = var.cube_proxy_heartbeat_interval_ms >= 1000 && floor(var.cube_proxy_heartbeat_interval_ms) == var.cube_proxy_heartbeat_interval_ms
     error_message = "cube_proxy_heartbeat_interval_ms must be an integer >= 1000."
   }
+}
+
+variable "cube_proxy_metrics_enabled" {
+  description = "Enable CubeProxy Prometheus request metrics (opt-in; disabled by default). When enabled, CubeProxy serves GET /metrics on cube_proxy_metrics_listen."
+  type        = bool
+  default     = false
+}
+
+variable "cube_proxy_metrics_listen" {
+  description = "Address the CubeProxy metrics listener binds to. Default loopback keeps the endpoint off the Pod network; set an address reachable from Prometheus (e.g. \"0.0.0.0:18082\") to scrape it. Ignored when cube_proxy_metrics_enabled is false."
+  type        = string
+  default     = "127.0.0.1:18082"
 }

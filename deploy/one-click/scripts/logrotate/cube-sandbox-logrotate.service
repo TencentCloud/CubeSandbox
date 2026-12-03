@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 [Unit]
-Description=Rotate CubeSandbox CubeShim and CubeVMM logs
+Description=Rotate CubeSandbox host logs
 Documentation=https://cubesandbox.com/guide/service-management.html
 ConditionPathExists=@POLICY@
 

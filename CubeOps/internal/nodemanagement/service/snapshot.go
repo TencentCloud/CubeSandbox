@@ -51,6 +51,9 @@ func buildSnapshotFromStore(reg *store.NodeRegistration, st *store.NodeStatus, v
 		_ = json.Unmarshal([]byte(st.ImagesJSON), &snap.Images)
 		_ = json.Unmarshal([]byte(st.LocalTemplatesJSON), &snap.LocalTemplates)
 		snap.HeartbeatTime = time.Unix(st.HeartbeatUnix, 0)
+		if st.HeartbeatReceivedUnix > 0 {
+			snap.HeartbeatReceivedAt = time.Unix(st.HeartbeatReceivedUnix, 0)
+		}
 		snap.ReportedReady = st.Healthy
 	}
 
@@ -261,6 +264,7 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 		CreateConcurrentNum:   snap.CreateConcurrentNum,
 		MaxMvmLimit:           snap.MaxMvmNum,
 		MetaDataUpdateAt:      snap.HeartbeatTime,
+		HeartbeatReceivedAt:   snap.HeartbeatReceivedAt,
 		QuotaCpu:              quotaCPU,
 		QuotaMem:              quotaMem,
 		MetricUpdate:          snap.MetricUpdate,
@@ -369,6 +373,40 @@ func mergeIncomingHostFacts(prev, incoming *model.HostFacts) *model.HostFacts {
 	if incoming.MemTotalMB == 0 {
 		out.MemTotalMB = prev.MemTotalMB
 	}
+	if incoming.CpuOvercommitFactor == 0 {
+		out.CpuOvercommitFactor = prev.CpuOvercommitFactor
+	}
+	if incoming.MemOvercommitFactor == 0 {
+		out.MemOvercommitFactor = prev.MemOvercommitFactor
+	}
 	out.KVMModuleScanned = false
 	return &out
+}
+
+// applyRegistrationFields makes the stored registration the source of truth for
+// registration-owned fields (HostIP, GRPCPort, and labels) on a snapshot read
+// back from Redis. A heartbeat rewrites the whole Redis snapshot; without this,
+// a heartbeat that read the snapshot just before a label change (for example
+// isolation) or a re-registration with a new IP would write the old values
+// back, and every later heartbeat would carry them forward.
+func applyRegistrationFields(snap *model.NodeSnapshot, reg *store.NodeRegistration) {
+	if snap == nil || reg == nil {
+		return
+	}
+	// Keep endpoint fields aligned with the authoritative registration row so a
+	// concurrent heartbeat cannot revert a newly registered HostIP/GRPCPort.
+	if reg.HostIP != "" {
+		snap.HostIP = reg.HostIP
+	}
+	if reg.GRPCPort > 0 {
+		snap.GRPCPort = reg.GRPCPort
+	}
+	labels, err := store.ParseLabelsJSON(reg.LabelsJSON)
+	if err != nil {
+		snap.Labels = map[string]string{}
+		snap.LabelsJSONCorrupt = true
+		return
+	}
+	snap.Labels = labels
+	snap.LabelsJSONCorrupt = false
 }

@@ -5,18 +5,22 @@
 package storage
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 
+	coremount "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/core/mount"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -66,15 +70,186 @@ type s3MetadataKV interface {
 }
 
 var (
-	formatS3MetadataBaseDevice = formatS3MetadataBaseDeviceImpl
-	mountS3MetadataDevice      = mountS3MetadataDeviceImpl
-	unmountS3MetadataPath      = unmountS3MetadataPathImpl
-	s3MetadataIsMounted        = s3MetadataIsMountedImpl
+	formatS3MetadataBaseDevice   = formatS3MetadataBaseDeviceImpl
+	packS3MetadataDevice         = packS3MetadataDeviceImpl
+	execS3MetadataPack           = utils.ExecV
+	checkMkfsExt4PopulateSupport = checkMkfsExt4PopulateSupportImpl
+	mountS3MetadataDevice        = mountS3MetadataDeviceImpl
+	execS3MetadataMount          = utils.ExecV
+	unmountS3MetadataPath        = unmountS3MetadataPathImpl
+	s3MetadataIsMounted          = s3MetadataIsMountedImpl
+	s3MetadataMountSource        = s3MetadataMountSourceImpl
 
-	s3MetadataMu     sync.Mutex
-	s3MetadataMounts = map[string]string{} // snapshotID → current mount path
-	testS3MetadataKV s3MetadataKV
+	s3MetadataMu              sync.Mutex
+	s3MetadataMounts          = map[string]string{} // snapshotID -> current mount path
+	s3MetadataOperations      = map[string]*s3PackageOperation{}
+	testS3MetadataKV          s3MetadataKV
+	mkfsExt4PopulateSupported atomic.Bool
 )
+
+type s3PackageOperation struct {
+	kind string
+}
+
+type s3PackageWriteContextKey struct{}
+
+// BeginS3PackageWrite excludes heartbeat recovery and unrelated cleanup until
+// capture, sealing, publication and failure cleanup have finished. The returned
+// context lets the writer's own CleanupTemplate call reuse its guard.
+// Cancellation alone must not release the guard while filesystem work runs.
+func BeginS3PackageWrite(ctx context.Context, backend, snapshotID string) (context.Context, func(), error) {
+	operation, release, err := beginS3PackageOperation(ctx, backend, snapshotID, "write")
+	if err != nil || operation == nil {
+		return ctx, release, err
+	}
+	return context.WithValue(ctx, s3PackageWriteContextKey{}, operation), release, nil
+}
+
+// BeginS3PackageCleanup excludes writers and heartbeat recovery throughout
+// CleanupTemplate. A writer cleaning up its own package keeps its existing
+// guard; its deferred release still owns the full operation lifetime.
+// Low-level mount, seal and release helpers remain usable by the guard holder.
+func BeginS3PackageCleanup(ctx context.Context, backend, snapshotID string) (func(), error) {
+	_, release, err := beginS3PackageOperation(ctx, backend, snapshotID, "cleanup")
+	return release, err
+}
+
+func beginS3PackageOperation(ctx context.Context, backend, snapshotID, kind string) (*s3PackageOperation, func(), error) {
+	if !isS3CatalogBackend(backend) {
+		return nil, func() {}, nil
+	}
+	id := strings.TrimSpace(snapshotID)
+	if id == "" {
+		return nil, nil, fmt.Errorf("s3 metadata snapshot_id is required")
+	}
+	s3MetadataMu.Lock()
+	defer s3MetadataMu.Unlock()
+	if active, busy := s3MetadataOperations[id]; busy {
+		if kind == "cleanup" && active.kind == "write" && ctx.Value(s3PackageWriteContextKey{}) == active {
+			return active, func() {}, nil
+		}
+		return nil, nil, fmt.Errorf("s3 metadata package %s has an active %s operation; retry later", id, active.kind)
+	}
+	operation := &s3PackageOperation{kind: kind}
+	s3MetadataOperations[id] = operation
+	var once sync.Once
+	return operation, func() {
+		once.Do(func() {
+			s3MetadataMu.Lock()
+			delete(s3MetadataOperations, id)
+			s3MetadataMu.Unlock()
+		})
+	}, nil
+}
+
+// S3PackageOperationInProgress keeps inventory scans from publishing packages
+// while their metadata is being written or removed.
+func S3PackageOperationInProgress(snapshotID string) bool {
+	s3MetadataMu.Lock()
+	defer s3MetadataMu.Unlock()
+	_, busy := s3MetadataOperations[strings.TrimSpace(snapshotID)]
+	return busy
+}
+
+// ValidateS3PackageMetadata checks staged metadata.json and snapshot JSON before publish.
+func ValidateS3PackageMetadata(backend, metaDir string) error {
+	return ValidateS3PackageMetadataFor(backend, metaDir, true)
+}
+
+// ValidateS3PackageMetadataFor checks staged JSON object files, requiring
+// state.json when requireMemory is true.
+func ValidateS3PackageMetadataFor(backend, metaDir string, requireMemory bool) error {
+	if !isS3CatalogBackend(backend) {
+		return nil
+	}
+	required := []string{"metadata.json", filepath.Join("snapshot", "config.json")}
+	if requireMemory {
+		required = append(required, filepath.Join("snapshot", "state.json"))
+	}
+	for _, rel := range required {
+		if err := validateJSONObjectFile(filepath.Join(metaDir, rel)); err != nil {
+			return fmt.Errorf("validate s3 package %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+func validateJSONObjectFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s must not be a symlink", filepath.Base(path))
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	if obj == nil {
+		return fmt.Errorf("expected JSON object")
+	}
+	return nil
+}
+
+// validateS3MetadataDir checks metaDir is under the S3 root and symlink-free.
+func validateS3MetadataDir(metaDir string) (string, error) {
+	dir := strings.TrimSpace(metaDir)
+	if dir == "" {
+		return "", fmt.Errorf("s3 metadata dir is required")
+	}
+	base := BackendStorageRoot(cow.BackendS3)
+	cleaned, err := pathutil.ValidatePathUnderBase(base, dir)
+	if err != nil {
+		return "", fmt.Errorf("unsafe s3 metadata dir %q: %w", dir, err)
+	}
+	baseAbs, err := filepath.Abs(filepath.Clean(base))
+	if err != nil {
+		return "", fmt.Errorf("resolve s3 storage root %q: %w", base, err)
+	}
+	if cleaned == baseAbs {
+		return "", fmt.Errorf("refuse to use s3 storage root %q as metadata dir", dir)
+	}
+	rel, err := filepath.Rel(baseAbs, cleaned)
+	if err != nil {
+		return "", fmt.Errorf("resolve relative s3 metadata dir %q: %w", dir, err)
+	}
+	cur := baseAbs
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, statErr := os.Lstat(cur)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				break
+			}
+			return "", fmt.Errorf("stat s3 metadata path %s: %w", cur, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("s3 metadata path %s must not traverse symlink %s", cleaned, cur)
+		}
+	}
+	if info, statErr := os.Lstat(cleaned); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("s3 metadata dir %s must not be a symlink", cleaned)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("s3 metadata dir %s is not a directory", cleaned)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return "", fmt.Errorf("stat s3 metadata dir %s: %w", cleaned, statErr)
+	}
+	return cleaned, nil
+}
 
 // S3MetadataVolumeName is the writable cubecow volume for one template /
 // pause / snapshot package metadata disk (cloned from the base snapshot).
@@ -149,11 +324,15 @@ func requireS3Cow() (*S3Cow, error) {
 	return store, nil
 }
 
-// EnsureS3MetadataReady creates (or reconciles) the node-local 8MiB metadata
-// base. Nothing else is done at startup: every package disk is derived and
-// mounted by the request that reads it, and a restarted Cubelet has no way to
-// tell a leftover from a disk a live sandbox is running on.
+// EnsureS3MetadataReady verifies host mkfs.ext4 -d support and creates (or
+// reconciles) the node-local 8MiB metadata base. Nothing else is done at
+// startup: every package disk is derived and mounted by the request that reads
+// it, and a restarted Cubelet has no way to tell a leftover from a disk a live
+// sandbox is running on.
 func EnsureS3MetadataReady(ctx context.Context) error {
+	if err := checkMkfsExt4PopulateSupport(); err != nil {
+		return err
+	}
 	return EnsureS3MetadataBase(ctx)
 }
 
@@ -280,40 +459,40 @@ func ensureS3MetadataBaseSnapshotLocked(ctx context.Context, store *S3Cow, base 
 	return nil
 }
 
-// PrepareS3MetadataMount ensures the node-local base volume+snapshot exist,
-// clones a writable package metadata volume from the base snapshot, and
-// mounts it at mountPath (the designed metadata/ directory). XFS is a no-op.
-func PrepareS3MetadataMount(ctx context.Context, backend, snapshotID, mountPath string) error {
-	if !isS3CatalogBackend(backend) {
-		return nil
+// packS3MetadataVolume encodes dir onto the metadata disk without mounting it.
+// Idempotent: a retry reformats the volume.
+func (m *S3Cow) packS3MetadataVolume(ctx context.Context, volName, dir string) error {
+	volName = strings.TrimSpace(volName)
+	dir = strings.TrimSpace(dir)
+	if volName == "" || dir == "" {
+		return fmt.Errorf("s3 metadata volume name and source dir are required")
 	}
-	id := strings.TrimSpace(snapshotID)
-	mountPath = strings.TrimSpace(mountPath)
-	if id == "" || mountPath == "" {
-		return fmt.Errorf("s3 metadata snapshot_id and mount path are required")
+	if IsS3MetadataBaseName(volName) {
+		return fmt.Errorf("refusing to pack onto node-local s3 metadata base")
 	}
-	if err := EnsureS3MetadataBase(ctx); err != nil {
-		return err
-	}
-	store, err := requireS3Cow()
+	cleanDir, err := validateS3MetadataDir(dir)
 	if err != nil {
 		return err
 	}
-	if store == nil {
-		return fmt.Errorf("s3 cow store is not initialized")
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return fmt.Errorf("stat s3 metadata source dir %s: %w", cleanDir, err)
 	}
-
-	s3MetadataMu.Lock()
-	defer s3MetadataMu.Unlock()
-
-	vol, err := store.deriveMetadataSnapshotLocked(ctx, id, "")
+	if !info.IsDir() {
+		return fmt.Errorf("s3 metadata source dir %s is not a directory", cleanDir)
+	}
+	dev, _, err := m.createOrResolveVolumePath(ctx, volName, s3MetadataBaseSizeBytes)
 	if err != nil {
 		return err
 	}
-	if err := mountS3MetadataLocked(id, vol.FilePath, mountPath); err != nil {
+	if dev, err = requireS3DevicePath(volName, "CreateVolume", dev); err != nil {
 		return err
 	}
-	return persistDerivedLocked(id, vol.VolumeName, mountPath)
+	if err := packS3MetadataDevice(cleanDir, dev); err != nil {
+		_ = deactivateS3Object(ctx, m, volName, cowKindVolume)
+		return err
+	}
+	return nil
 }
 
 // CloneS3MetadataFromParent creates the child package／sandbox metadata disk
@@ -379,6 +558,16 @@ func CloneS3MetadataFromParent(ctx context.Context, backend, parentID, childID, 
 // be a volume under the snap name; that name is used only when cloning
 // into s3-meta-<id> is not possible.
 func MountS3MetadataAt(ctx context.Context, backend, snapshotID, mountPath string) error {
+	return mountS3MetadataAt(ctx, backend, snapshotID, mountPath, false)
+}
+
+// MountS3MetadataForRecovery skips packages being written or cleaned up.
+// The check and mount share the same lock as BeginS3PackageWrite.
+func MountS3MetadataForRecovery(ctx context.Context, backend, snapshotID, mountPath string) error {
+	return mountS3MetadataAt(ctx, backend, snapshotID, mountPath, true)
+}
+
+func mountS3MetadataAt(ctx context.Context, backend, snapshotID, mountPath string, recovery bool) error {
 	if !isS3CatalogBackend(backend) {
 		return nil
 	}
@@ -397,6 +586,10 @@ func MountS3MetadataAt(ctx context.Context, backend, snapshotID, mountPath strin
 
 	s3MetadataMu.Lock()
 	defer s3MetadataMu.Unlock()
+	if operation, busy := s3MetadataOperations[id]; recovery && busy {
+		CubeLog.Debugf("skip s3 metadata recovery for %s: active %s operation", id, operation.kind)
+		return nil
+	}
 
 	name, err := store.ensureS3MetadataRWVolumeLocked(ctx, id)
 	if err != nil {
@@ -427,14 +620,9 @@ func RollbackMetadataOwnerID(sandboxID string) string {
 	return id + rollbackMetadataOwnerSuffix
 }
 
-// MountRollbackSnapshotMetadata clones the snapshot's sealed metadata disk into
-// a volume owned by this sandbox and mounts it, returning the directory holding
-// snapshot/{config,state}.json. Callers pass that directory to the shim instead
-// of the package's own MetaDir, which Finalize left unmounted.
-//
-// XFS returns an empty path and no error: there the package directory is a
-// plain directory that is always readable.
-func MountRollbackSnapshotMetadata(ctx context.Context, backend, snapshotID, sandboxID string) (string, error) {
+// MaterializeRollbackSnapshotMetadata produces a plain metadata directory for
+// the shim from the sealed disk. XFS returns an empty path (no-op).
+func MaterializeRollbackSnapshotMetadata(ctx context.Context, backend, snapshotID, sandboxID string) (string, error) {
 	if !isS3CatalogBackend(backend) {
 		return "", nil
 	}
@@ -443,27 +631,79 @@ func MountRollbackSnapshotMetadata(ctx context.Context, backend, snapshotID, san
 	if snapshotID == "" || sandboxID == "" {
 		return "", fmt.Errorf("rollback metadata snapshot_id and sandbox_id are required")
 	}
-	owner := RollbackMetadataOwnerID(sandboxID)
-	// A rollback that died before its release ran leaves a clone of some other
-	// snapshot's metadata under this name. Reusing it would restore from the
-	// wrong config, so drop it and clone again.
+	if err := pathutil.ValidateSafeID(sandboxID); err != nil {
+		return "", fmt.Errorf("invalid rollback metadata sandbox_id: %w", err)
+	}
+	// Drop any stale metadata copy/mount from an interrupted rollback.
 	if err := ReleaseRollbackSnapshotMetadata(ctx, backend, sandboxID); err != nil {
 		return "", err
 	}
-	mountPath := rollbackMetadataMountPath(sandboxID)
-	if err := CloneS3MetadataFromParent(ctx, backend, snapshotID, owner, mountPath); err != nil {
+	owner := RollbackMetadataOwnerID(sandboxID)
+	dst := rollbackMetadataMountPath(sandboxID)
+	if dst == "" {
+		return "", fmt.Errorf("rollback metadata path for sandbox %s is empty", sandboxID)
+	}
+	mnt := rollbackMetadataTempMountPath(dst)
+	if err := CloneS3MetadataFromParent(ctx, backend, snapshotID, owner, mnt); err != nil {
+		_ = ReleaseS3MetadataDerivedVolume(ctx, backend, owner)
+		_ = os.RemoveAll(mnt) // NOCC:Path Traversal()
 		return "", err
 	}
-	return mountPath, nil
+	copyErr := os.CopyFS(filepath.Join(dst, "snapshot"), os.DirFS(filepath.Join(mnt, "snapshot")))
+	relErr := ReleaseS3MetadataDerivedVolume(ctx, backend, owner)
+	rmErr := os.RemoveAll(mnt) // NOCC:Path Traversal()
+	var validateErr error
+	if copyErr == nil {
+		validateErr = validateRollbackSnapshotDir(dst)
+	}
+	if err := errors.Join(copyErr, validateErr); err != nil {
+		_ = os.RemoveAll(dst) // NOCC:Path Traversal()
+		return "", errors.Join(err, relErr, rmErr)
+	}
+	// A clone-release failure is not fatal; the deferred release retries it.
+	if relErr != nil || rmErr != nil {
+		CubeLog.Warnf("rollback metadata %s materialized; releasing derived clone: %v", dst, errors.Join(relErr, rmErr))
+	}
+	return dst, nil
 }
 
-// ReleaseRollbackSnapshotMetadata unmounts and deletes the copy
-// MountRollbackSnapshotMetadata made. The package's sealed metadata snapshot is
-// left alone: it belongs to the snapshot, which outlives this sandbox.
+func validateRollbackSnapshotDir(dst string) error {
+	for _, name := range []string{"config.json", "state.json"} {
+		rel := filepath.Join("snapshot", name)
+		if err := validateJSONObjectFile(filepath.Join(dst, rel)); err != nil {
+			return fmt.Errorf("validate materialized rollback %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+// ReleaseRollbackSnapshotMetadata removes this sandbox's materialized copy;
+// the package's sealed snapshot is left intact.
 func ReleaseRollbackSnapshotMetadata(ctx context.Context, backend, sandboxID string) error {
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return nil
+	}
+	if err := pathutil.ValidateSafeID(sandboxID); err != nil {
+		return fmt.Errorf("invalid rollback metadata sandbox_id: %w", err)
+	}
 	owner := RollbackMetadataOwnerID(sandboxID)
 	if owner == "" {
 		return nil
+	}
+	if isS3CatalogBackend(backend) {
+		if dst := rollbackMetadataMountPath(sandboxID); dst != "" {
+			// Unmount first to clean up mounts left by crashed/older Cubelets.
+			s3MetadataMu.Lock()
+			umountErr := errors.Join(
+				unmountS3MetadataPathIfMounted(rollbackMetadataTempMountPath(dst)),
+				unmountS3MetadataPathIfMounted(dst),
+			)
+			s3MetadataMu.Unlock()
+			if umountErr != nil {
+				return umountErr
+			}
+		}
 	}
 	if err := ReleaseS3MetadataDerivedVolume(ctx, backend, owner); err != nil {
 		return err
@@ -471,31 +711,56 @@ func ReleaseRollbackSnapshotMetadata(ctx context.Context, backend, sandboxID str
 	if !isS3CatalogBackend(backend) {
 		return nil
 	}
-	if path := rollbackMetadataMountPath(sandboxID); path != "" {
-		if err := os.RemoveAll(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove rollback metadata mount %s: %w", path, err)
+	if dst := rollbackMetadataMountPath(sandboxID); dst != "" {
+		mnt := rollbackMetadataTempMountPath(dst)
+		if err := os.RemoveAll(mnt); err != nil && !os.IsNotExist(err) { // NOCC:Path Traversal()
+			return fmt.Errorf("remove rollback metadata temp mount %s: %w", mnt, err)
+		}
+		if err := os.RemoveAll(dst); err != nil && !os.IsNotExist(err) { // NOCC:Path Traversal()
+			return fmt.Errorf("remove rollback metadata dir %s: %w", dst, err)
 		}
 	}
 	return nil
 }
 
 func rollbackMetadataMountPath(sandboxID string) string {
-	home := SnapshotHome(cow.BackendS3, SnapshotKindNormal, strings.TrimSpace(sandboxID))
+	id := strings.TrimSpace(sandboxID)
+	if id == "" || pathutil.ValidateSafeID(id) != nil {
+		return ""
+	}
+	home := SnapshotHome(cow.BackendS3, SnapshotKindNormal, id)
 	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, rollbackMetadataDirName)
 }
 
-// UnmountS3Metadata unmounts a metadata mount point if it is mounted.
-func UnmountS3Metadata(mountPath string) error {
-	mountPath = strings.TrimSpace(mountPath)
-	if mountPath == "" {
+func rollbackMetadataTempMountPath(dst string) string {
+	return dst + ".mnt"
+}
+
+// UnmountPackageMetadata unmounts a package's metadata disk without deleting it.
+func UnmountPackageMetadata(backend, snapshotID, metaDir string) error {
+	if !isS3CatalogBackend(backend) {
 		return nil
+	}
+	id := strings.TrimSpace(snapshotID)
+	if id == "" {
+		return nil
+	}
+	if err := pathutil.ValidateSafeID(id); err != nil {
+		return fmt.Errorf("invalid s3 metadata snapshot_id: %w", err)
 	}
 	s3MetadataMu.Lock()
 	defer s3MetadataMu.Unlock()
-	return unmountS3MetadataPathIfMounted(mountPath)
+	var unmountErr error
+	if dir := strings.TrimSpace(metaDir); dir != "" {
+		unmountErr = errors.Join(unmountErr, unmountS3MetadataPathIfMounted(dir))
+	}
+	if mountPath := s3MetadataMounts[id]; mountPath != "" {
+		unmountErr = errors.Join(unmountErr, unmountS3MetadataPathIfMounted(mountPath))
+	}
+	return unmountErr
 }
 
 // ReleaseS3MetadataVolume unmounts and deletes the derived metadata volume
@@ -647,18 +912,38 @@ func mountS3MetadataLocked(snapshotID, devicePath, mountPath string) error {
 	if err := pathutil.ValidateNoTraversal(mountPath); err != nil {
 		return fmt.Errorf("invalid s3 metadata mount path: %w", err)
 	}
-	if prev := s3MetadataMounts[snapshotID]; prev != "" && filepath.Clean(prev) != filepath.Clean(mountPath) {
+	if err := os.MkdirAll(mountPath, 0o755); err != nil {
+		return fmt.Errorf("mkdir s3 metadata mount %s: %w", mountPath, err)
+	}
+	canonical, err := coremount.CanonicalizePath(mountPath)
+	if err != nil {
+		return fmt.Errorf("resolve s3 metadata mount %s: %w", mountPath, err)
+	}
+	mountPath = canonical
+	prev := s3MetadataMounts[snapshotID]
+	if prev != "" {
+		if resolved, err := coremount.CanonicalizePath(prev); err == nil {
+			prev = resolved
+		}
+	}
+	if prev != "" && filepath.Clean(prev) != mountPath {
 		if err := unmountS3MetadataPathIfMounted(prev); err != nil {
 			return err
 		}
 	}
-	if err := os.MkdirAll(mountPath, 0o755); err != nil {
-		return fmt.Errorf("mkdir s3 metadata mount %s: %w", mountPath, err)
-	}
 	if s3MetadataIsMounted(mountPath) {
 		src := s3MetadataMountSource(mountPath)
+		if src == "" {
+			return fmt.Errorf("cannot identify mounted s3 metadata source at %s; refusing to unmount", mountPath)
+		}
 		want := filepath.Clean(strings.TrimSpace(devicePath))
-		if src != "" && (src == want || filepath.Base(src) == filepath.Base(want)) {
+		if resolved, err := filepath.EvalSymlinks(src); err == nil {
+			src = resolved
+		}
+		if resolved, err := filepath.EvalSymlinks(want); err == nil {
+			want = resolved
+		}
+		if src == want {
 			s3MetadataMounts[snapshotID] = filepath.Clean(mountPath)
 			return nil
 		}
@@ -676,8 +961,11 @@ func mountS3MetadataLocked(snapshotID, devicePath, mountPath string) error {
 
 func unmountS3MetadataPathIfMounted(mountPath string) error {
 	mountPath = strings.TrimSpace(mountPath)
-	if mountPath == "" {
+	if mountPath == "" || filepath.Clean(mountPath) == "." {
 		return nil
+	}
+	if resolved, err := coremount.CanonicalizePath(mountPath); err == nil {
+		mountPath = resolved
 	}
 	if !s3MetadataIsMounted(mountPath) {
 		return nil
@@ -818,13 +1106,111 @@ func formatS3MetadataBaseDeviceImpl(devicePath string) error {
 	return nil
 }
 
+func mkfsExt4PopulateArgs(dir, dev string, dryRun bool) []string {
+	cmd := []string{"mkfs.ext4"}
+	if dryRun {
+		cmd = append(cmd, "-n")
+	}
+	return append(cmd, "-F", "-O", "^has_journal", "-b", "4096", "-d", dir, dev)
+}
+
+func packS3MetadataDeviceImpl(dir, dev string) error {
+	dir = strings.TrimSpace(dir)
+	dev = strings.TrimSpace(dev)
+	if dir == "" {
+		return fmt.Errorf("s3 metadata source dir is required")
+	}
+	if dev == "" {
+		return errS3EmptyDevicePath("metadata", "CreateVolume")
+	}
+	cmd := mkfsExt4PopulateArgs(dir, dev, false)
+	if _, stderr, err := execS3MetadataPack(cmd, cmdTimeout); err != nil {
+		packErr := fmt.Errorf("mkfs.ext4 -d %s %s: %w", dir, dev, err)
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return fmt.Errorf("%w: %s", packErr, msg)
+		}
+		return packErr
+	}
+	return nil
+}
+
+func s3ProbeTempParent() string {
+	if localStorage == nil || localStorage.config == nil {
+		return ""
+	}
+	if strings.TrimSpace(localStorage.config.DataPath) == "" &&
+		strings.TrimSpace(localStorage.config.RootPath) == "" {
+		return ""
+	}
+	parent := CubeletStorageWorkPath()
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return ""
+	}
+	return parent
+}
+
+// checkMkfsExt4PopulateSupportImpl probes mkfs.ext4 -d support once per process
+// so S3 init fails fast on unsupported hosts.
+func checkMkfsExt4PopulateSupportImpl() error {
+	if mkfsExt4PopulateSupported.Load() {
+		return nil
+	}
+	tmpDir, err := os.MkdirTemp(s3ProbeTempParent(), "cubelet-mkfs-ext4-probe-*")
+	if err != nil {
+		return fmt.Errorf("probe mkfs.ext4 -d support: create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir) // NOCC:Path Traversal()
+
+	rootDir := filepath.Join(tmpDir, "root")
+	if err := os.Mkdir(rootDir, 0o755); err != nil {
+		return fmt.Errorf("probe mkfs.ext4 -d support: create root dir: %w", err)
+	}
+	imgPath := filepath.Join(tmpDir, "probe.img")
+	f, err := os.OpenFile(imgPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("probe mkfs.ext4 -d support: create probe image: %w", err)
+	}
+	truncErr := f.Truncate(s3MetadataBaseSizeBytes)
+	closeErr := f.Close()
+	if err := errors.Join(truncErr, closeErr); err != nil {
+		return fmt.Errorf("probe mkfs.ext4 -d support: size probe image: %w", err)
+	}
+	cmd := mkfsExt4PopulateArgs(rootDir, imgPath, true)
+	if _, stderr, err := execS3MetadataPack(cmd, cmdTimeout); err != nil {
+		probeErr := fmt.Errorf("mkfs.ext4 -d is not supported or unavailable: %w", err)
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return fmt.Errorf("%w: %s", probeErr, msg)
+		}
+		return probeErr
+	}
+	mkfsExt4PopulateSupported.Store(true)
+	return nil
+}
+
 func mountS3MetadataDeviceImpl(devicePath, mountPath string) error {
 	devicePath = strings.TrimSpace(devicePath)
 	if devicePath == "" {
 		return errS3EmptyDevicePath("metadata", "ActivateVolume")
 	}
-	if _, stderr, err := utils.ExecV([]string{"mount", devicePath, mountPath}, cmdTimeout); err != nil {
-		return fmt.Errorf("mount s3 metadata %s at %s failed:%s", devicePath, mountPath, stderr)
+	// The type is fixed: formatS3MetadataBaseDeviceImpl makes every metadata
+	// disk ext4, and package disks are clones of that base. Naming it skips
+	// mount's own filesystem probe, which reads the device from user space
+	// while udev is still probing the same freshly attached namespace. On a
+	// storage target backed by a busy disk those reads, each widened by the
+	// device's readahead, were most of a mount that outran cmdTimeout.
+	start := time.Now()
+	_, stderr, err := execS3MetadataMount([]string{"mount", "-t", "ext4", devicePath, mountPath}, cmdTimeout)
+	if err != nil {
+		// stderr alone is empty when the command is killed at its deadline,
+		// which is exactly when the cause matters most. Keep the exec error
+		// (exit status or signal) and how long the mount ran against its
+		// budget, so a timeout and a refused mount read differently.
+		mountErr := fmt.Errorf("mount s3 metadata %s at %s failed after %s (timeout %s): %w",
+			devicePath, mountPath, time.Since(start).Round(time.Millisecond), cmdTimeout, err)
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return fmt.Errorf("%w: %s", mountErr, msg)
+		}
+		return mountErr
 	}
 	return nil
 }
@@ -839,32 +1225,19 @@ func unmountS3MetadataPathImpl(mountPath string) error {
 }
 
 func s3MetadataIsMountedImpl(mountPath string) bool {
-	mountPath = filepath.Clean(strings.TrimSpace(mountPath))
-	if mountPath == "" || mountPath == "." {
+	mountPath = strings.TrimSpace(mountPath)
+	if mountPath == "" || filepath.Clean(mountPath) == "." {
 		return false
 	}
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return s3MetadataIsMountedByDev(mountPath)
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 5 {
-			continue
-		}
-		if filepath.Clean(fields[4]) == mountPath {
-			return true
-		}
+	if s3MetadataMountSource(mountPath) != "" {
+		return true
 	}
 	return s3MetadataIsMountedByDev(mountPath)
 }
 
-// s3MetadataMountSource returns the mount source device for mountPath (e.g. /dev/nvme6n1), or "".
-func s3MetadataMountSource(mountPath string) string {
-	mountPath = filepath.Clean(strings.TrimSpace(mountPath))
-	if mountPath == "" || mountPath == "." {
+// s3MetadataMountSourceImpl resolves aliases before looking up the kernel mount.
+func s3MetadataMountSourceImpl(mountPath string) string {
+	if strings.TrimSpace(mountPath) == "" {
 		return ""
 	}
 	f, err := os.Open("/proc/self/mountinfo")
@@ -872,26 +1245,23 @@ func s3MetadataMountSource(mountPath string) string {
 		return ""
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		fields := strings.Fields(line)
-		if len(fields) < 5 || filepath.Clean(fields[4]) != mountPath {
-			continue
-		}
-		// mountinfo: ... - fstype source superopts
-		sep := -1
-		for i, f := range fields {
-			if f == "-" {
-				sep = i
-				break
-			}
-		}
-		if sep >= 0 && sep+2 < len(fields) {
-			return filepath.Clean(fields[sep+2])
-		}
+	return s3MetadataMountSourceFrom(f, mountPath)
+}
+
+func s3MetadataMountSourceFrom(reader io.Reader, mountPath string) string {
+	mountPath = strings.TrimSpace(mountPath)
+	if mountPath == "" || filepath.Clean(mountPath) == "." {
+		return ""
 	}
-	return ""
+	mountPath, err := coremount.CanonicalizePath(strings.TrimSpace(mountPath))
+	if err != nil {
+		return ""
+	}
+	mounts, err := mountinfo.GetMountsFromReader(reader, mountinfo.SingleEntryFilter(mountPath))
+	if err != nil || len(mounts) == 0 {
+		return ""
+	}
+	return filepath.Clean(mounts[0].Source)
 }
 
 func s3MetadataIsMountedByDev(mountPath string) bool {

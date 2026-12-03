@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -186,6 +187,19 @@ func cloneNodeWithCurrentHealth(n *node.Node, _ time.Time) *node.Node {
 	return n.Clone()
 }
 
+// NodeIDs returns every node id in the view as cache keys (node.ID()), which
+// is what GetNode accepts; health and absence state are ignored.
+func NodeIDs() []string {
+	elems := l.cache.Items()
+	ids := make([]string, 0, len(elems))
+	for k, v := range elems {
+		if _, ok := v.Object.(*node.Node); ok {
+			ids = append(ids, k)
+		}
+	}
+	return ids
+}
+
 func GetNodesByIp(ip string) (*node.Node, bool) {
 	elems := l.cache.Items()
 	now := time.Now()
@@ -196,6 +210,19 @@ func GetNodesByIp(ip string) (*node.Node, bool) {
 		}
 	}
 	return nil, false
+}
+
+// ResolveNodeIP returns the node's current IP from localcache when nodeID is
+// known, falling back to fallbackIP for legacy entries or unknown nodes.
+func ResolveNodeIP(nodeID, fallbackIP string) string {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return fallbackIP
+	}
+	if n, ok := GetNode(nodeID); ok && n.IP != "" {
+		return n.IP
+	}
+	return fallbackIP
 }
 
 func UpsertNode(n *node.Node) {
@@ -224,6 +251,7 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 	for _, key := range rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		proxyMap, err := l.getByPassProsyFromRedis(ctx, key)
 		if err == nil && proxyMap != nil {
+			proxyMap.HostIP = ResolveNodeIP(proxyMap.HostID, proxyMap.HostIP)
 			return proxyMap, true
 		}
 	}

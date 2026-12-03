@@ -16,14 +16,20 @@ import (
 )
 
 type cgPoolV2 struct {
-	handle    handle.Interface
+	handle handle.Interface
+
+	// enabled records whether this process bootstrapped the per-NUMA pool. Set
+	// once by cgPool.init() and used by every "disabled" branch below.
+	enabled   bool
 	numaPools []cgPoolV2Numa
+	legacySlotSet
 }
 
 type cgPoolV2Numa struct {
-	allocator allocator.Allocator[uint16]
-	cgRanger  *allocator.SimpleLinearRanger
-	numaNode  numa.NumaNode
+	prewarmSize int
+	allocator   allocator.Allocator[uint16]
+	cgRanger    *allocator.SimpleLinearRanger
+	numaNode    numa.NumaNode
 }
 
 func (cgp2n *cgPoolV2Numa) All() []uint32 {
@@ -62,6 +68,11 @@ func (p *cgPoolV2) initialAssign(fullCgID uint32) error {
 }
 
 func (p *cgPoolV2) allocatorRelease(fullCgID uint32) {
+	if !p.enabled {
+		// Nothing was bootstrapped: the slot can only be a legacy one.
+		p.forgetLegacy(fullCgID)
+		return
+	}
 	numa, err := CgroupID2NumaID(fullCgID)
 	if err != nil {
 		log.G(context.Background()).Errorf("poolv2.allocatorRelease: failed to get numa id for cgroup %d: %v", fullCgID, err)
@@ -81,10 +92,13 @@ func (p *cgPoolV2) All() []uint32 {
 	for _, numaPool := range p.numaPools {
 		ids = append(ids, numaPool.All()...)
 	}
-	return ids
+	return append(ids, p.legacyAll()...)
 }
 
 func (p *cgPoolV2) Get(ctx context.Context, sandboxID string, numaNode int32) (*uint16, error) {
+	if !p.enabled {
+		return nil, fmt.Errorf("cgroup pool v2 is not enabled")
+	}
 	if numaNode < 0 || int(numaNode) >= len(p.numaPools) {
 		return nil, fmt.Errorf("invalid numa node: %d", numaNode)
 	}
@@ -103,7 +117,13 @@ func (p *cgPoolV2) Get(ctx context.Context, sandboxID string, numaNode int32) (*
 	return &idInNuma, nil
 }
 
+// AllGroups lists the pool v2 groups this process accounts for: the node
+// directories when bootstrapped, otherwise just the legacy slots. It never walks
+// the pool root while disabled, so startup does not pay for leftover directories.
 func (p *cgPoolV2) AllGroups() ([]uint32, error) {
+	if !p.enabled {
+		return p.legacyAll(), nil
+	}
 	result := make([]uint32, 0)
 	for _, numaPool := range p.numaPools {
 		groups, err := p.handle.ListSubdir(numaPool.cgroupPath())

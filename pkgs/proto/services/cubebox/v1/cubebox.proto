@@ -365,6 +365,12 @@ message HostAlias {
   string ip = 2;
 }
 
+// Commands executed in a sandbox created from a template, as argv vectors.
+message TemplateLifecycleCommands {
+  repeated string post_start = 1;
+  repeated string pre_stop = 2;
+}
+
 message ContainerConfig {
   // Name of the container
   string name = 1;
@@ -416,6 +422,7 @@ message ContainerConfig {
   OCIConfig oci_config = 21;
   // Runtime liveness check. Times are seconds; see LivenessProbe.
   LivenessProbe liveness_probe = 22;
+  TemplateLifecycleCommands lifecycle = 23;
 }
 
 message OCIConfig {
@@ -732,6 +739,10 @@ message CubeSandbox {
   // It is used to store the data of the cubebox store.
   // this field only used with with_cubebox_store option for cubecli command.
   bytes private_cubebox_storage_data = 9;
+  // Stored primary-container status or exit reason for sandbox Info. Kept here
+  // instead of Container to match the sandbox detail response; Status.Message
+  // is deliberately not exposed.
+  string error_reason = 10;
 }
 
 message Container {

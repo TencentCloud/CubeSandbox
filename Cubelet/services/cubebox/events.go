@@ -209,9 +209,6 @@ func (em *eventMonitor) handleEvent(ctx context.Context, any interface{}) error 
 			return nil
 		}
 		CubeLog.Errorf("TaskExit event %+v", e)
-		if strings.HasPrefix(e.ID, "exec-") {
-			return nil
-		}
 		cntr, cb, err = em.c.cubeboxManger.FindContainerOfCubebox(ctx, e.ID)
 		if err != nil && !errdefs.IsNotFound(err) {
 			return fmt.Errorf("failed to find container of cubebox: %w", err)
@@ -253,7 +250,7 @@ func (em *eventMonitor) handleEvent(ctx context.Context, any interface{}) error 
 			ContainerID:  e.ID,
 		}
 		ctx = CubeLog.WithRequestTrace(ctx, rt)
-		if err := em.handleContainerExit(ctx, e, cntr); err != nil {
+		if err := em.handleContainerExit(ctx, e, cntr, cb); err != nil {
 			return fmt.Errorf("failed to handle container TaskExit event: %w", err)
 		}
 		// OnExit records the exit and may lock the cubebox again. Releasing
@@ -287,8 +284,9 @@ func (em *eventMonitor) handleEvent(ctx context.Context, any interface{}) error 
 		CubeLog.WithFields(CubeLog.Fields{"ContainerId": e.ContainerID}).Error("container oom")
 		cntr.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
 			status.ExitCode = 137
-			status.Reason = "OOMKilled"
+			status.Reason = string(restartpolicy.ReasonOOMKilled)
 			status.FinishedAt = time.Now().UnixNano()
+			status.ExitUnobserved = false
 			return status, nil
 		})
 		if err := em.c.cubeboxManger.SyncByID(ctx, cb.ID); err != nil {
@@ -379,7 +377,7 @@ func (em *eventMonitor) handleEvent(ctx context.Context, any interface{}) error 
 	return nil
 }
 
-func (em *eventMonitor) handleContainerExit(ctx context.Context, e *eventtypes.TaskExit, cntr *cubeboxstore.Container) error {
+func (em *eventMonitor) handleContainerExit(ctx context.Context, e *eventtypes.TaskExit, cntr *cubeboxstore.Container, cb *cubeboxstore.CubeBox) error {
 	if cntr.Status != nil && cntr.Status.Get().Removing {
 		return nil
 	}
@@ -428,8 +426,10 @@ func (em *eventMonitor) handleContainerExit(ctx context.Context, e *eventtypes.T
 	}
 	pid := uint32(0)
 	if cntr.IsPod {
-		if utils.ProcessExists(ctx, int(cntr.Status.Get().Pid)) {
-			pid = cntr.Status.Status.Pid
+		// Keep the pid while the recorded process may still hold resources.
+		curPid := cntr.Status.Get().Pid
+		if curPid != 0 && utils.ProcessHeld(int(curPid), int(cb.Endpoint.Pid), cb.Endpoint.PidStartTime) {
+			pid = curPid
 			log.G(ctx).Errorf("sandbox %s still exist", e.ID)
 		}
 	}
@@ -440,8 +440,13 @@ func (em *eventMonitor) handleContainerExit(ctx context.Context, e *eventtypes.T
 	}
 	cntr.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
 		status.Pid = pid
-		status.FinishedAt = exitTime
 		status.ExitCode = int32(e.ExitStatus)
+		// TaskExit can follow TaskOOM; retain OOM only when it marked this run finished.
+		if status.Reason != string(restartpolicy.ReasonOOMKilled) || status.FinishedAt == 0 || status.FinishedAt < status.StartedAt {
+			status.Reason = string(restartpolicy.ReasonForTaskExit(e.Pid, e.ExitStatus))
+		}
+		status.FinishedAt = exitTime
+		status.ExitUnobserved = false
 		return status, nil
 	})
 

@@ -91,9 +91,8 @@ const (
 	ControllerCubeletPlugin plugin.Type = "io.cubelet.controller.cubelet.v1"
 	ControllerPlugin        plugin.Type = "io.cubelet.controller.v1"
 
-	PluginCubelet                       string   = "cubelet"
-	PluginRunTemplateManager            PluginId = "run-template-manager"
-	PluginCubeRuntimeTemplateController PluginId = "cube-runtime-template-controller"
+	PluginCubelet            string   = "cubelet"
+	PluginRunTemplateManager PluginId = "run-template-manager"
 )
 
 const (
@@ -210,6 +209,11 @@ const (
 	// id (same snap-* format as normal Commit snapshots). Cubelet only stores
 	// the local catalog under this id; Kind=pause_snapshot.
 	MasterAnnotationPauseSnapshotID = "cube.master.pause.snapshot.id"
+	// MasterAnnotationPauseAbortedSnapshotID names a pause attempt whose
+	// CoW artifacts could not be cleaned after a pre-freeze busy reject.
+	// The live pause.snapshot.id stamp is restored to the previous base;
+	// Destroy GC also collects this aborted id.
+	MasterAnnotationPauseAbortedSnapshotID = "cube.master.pause.aborted.snapshot.id"
 	// MasterAnnotationLaunchMemorySnapshotID is the template or customer
 	// snapshot the sandbox was first started from. Pause may clone it only
 	// when it is still the VM's last restore (first Pause after
@@ -253,7 +257,29 @@ const (
 	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"
 	MasterAnnotationCreateTimeEnvVars       = "cube.master.internal.create_time_env_vars"
 	MasterAnnotationInstanceType            = "cube.master.instance.type"
+	// MasterAnnotationCgroupMode is the guest cgroup hierarchy selector for
+	// the template and every sandbox created from it: empty = default unified
+	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself
+	// (required by Android init).
+	MasterAnnotationCgroupMode = "cube.master.cgroup_mode"
+
+	// VM hotplug capacity and snapshot boot-spec annotations for dynamic
+	// sandbox CPU/memory resize after snapshot restore.
+	MasterAnnotationVMMaxCPU           = "cube.master.vm.max_cpu"
+	MasterAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
+	MasterAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
+	MasterAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
 )
+
+// GuestAffectingMasterAnnotations lists the cube.master.* request-level
+// annotations that alter the guest environment and therefore must be copied
+// from the sandbox request into the sandbox OCI spec annotations. The
+// annotation map assembled in CreateSandbox otherwise carries only
+// platform-internal keys, so without this passthrough these flags are
+// silently dropped before the shim can see them.
+var GuestAffectingMasterAnnotations = []string{
+	MasterAnnotationCgroupMode,
+}
 
 // Inventory version annotations used by Ensure
 const (

@@ -10,16 +10,37 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
+
+const AttrCreateMode = "cube.create.mode"
+
+func createMode(req *types.CreateCubeSandboxReq) string {
+	ann := req.Annotations
+	switch {
+	case ann[constants.CubeAnnotationPauseSnapshotID] != "":
+		return "pause_resume"
+	case ann[constants.CubeAnnotationRuntimeSnapshotID] != "":
+		return "snapshot"
+	case ann[constants.CubeAnnotationAppSnapshotTemplateID] != "":
+		return "template"
+	default:
+		return "local_config"
+	}
+}
 
 var (
 	createSandboxDealCubeboxCreateReqWithTemplateFn = dealCubeboxCreateReqWithTemplate
@@ -27,6 +48,7 @@ var (
 	createSandboxGetTemplateKindFn                  = templatecenter.GetTemplateKind
 	createSandboxRegisterRuntimeRefFn               = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandbox
 	createSandboxRegisterRuntimeRefWithReplicaFn    = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandboxWithReplica
+	createSandboxPromoteReservedSnapshotRefFn       = templatecenter.PromoteReservedSnapshotCreate
 )
 
 func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
@@ -60,13 +82,27 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	}))
 	resolveResult := &templateResolveResult{}
 	ctx = withTemplateResolveResult(ctx, resolveResult)
+	var metadata webhook.LifecycleFields
+	if sandbox.WebhooksEnabled() {
+		metadata = webhook.UserMetadata(req.Labels)
+	}
+
+	ctx, span := telemetry.Start(ctx, telemetry.SpanCreate, trace.WithAttributes(
+		attribute.String(telemetry.AttrRequestID, req.RequestID),
+		attribute.String(telemetry.AttrInstanceType, req.InstanceType),
+	))
+
+	defer func() {
+		span.SetAttributes(
+			attribute.String(telemetry.AttrTemplateID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]),
+			attribute.String(AttrCreateMode, createMode(req)),
+		)
+		telemetry.EndWithCode(span, int(rt.RetCode))
+	}()
 
 	if err := createSandboxDealCubeboxCreateReqWithTemplateFn(ctx, req); err != nil {
-		retCode := errorcode.ErrorCode_MasterParamsError
-		if errors.Is(err, templatecenter.ErrTemplateNotFound) {
-			retCode = errorcode.ErrorCode_NotFound
-		}
-		rsp.Ret.RetCode = int(retCode)
+		retCode := snapshotErrorCode(err)
+		rsp.Ret.RetCode = retCode
 		rsp.Ret.RetMsg = err.Error()
 		rt.RetCode = int64(retCode)
 		log.G(ctx).Error(err)
@@ -81,8 +117,19 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		log.G(ctx).Error(err)
 		return rsp
 	}
+	if err := reserveCreatedSandboxRuntimeRef(ctx, req); err != nil {
+		rsp.Ret.RetCode = snapshotErrorCode(err)
+		rsp.Ret.RetMsg = err.Error()
+		rt.RetCode = int64(rsp.Ret.RetCode)
+		return rsp
+	}
 	ret := createSandboxRunFn(ctx, req)
+	releaseUndispatchedSnapshotCreate(ctx, req, ret)
 	if ret != nil && ret.Ret != nil && ret.Ret.RetCode == int(errorcode.ErrorCode_Success) {
+		span.SetAttributes(
+			attribute.String(telemetry.AttrSandboxID, ret.SandboxID),
+			attribute.String(telemetry.AttrNodeID, ret.HostID),
+		)
 		if err := registerCreatedSandboxRuntimeRef(ctx, req, ret); err != nil {
 			log.G(ctx).Warnf("register snapshot runtime ref after create failed: %v", err)
 		}
@@ -102,12 +149,16 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			}
 			ret.ExtInfo[constants.CubeAnnotationAppSnapshotTemplateAlias] = v
 		}
+		if sandbox.WebhooksEnabled() {
+			sandbox.PublishCreatedSandbox(ctx, req, ret.SandboxID, resolveResult.TemplateID,
+				strings.EqualFold(resolveResult.Kind, templatecenter.TemplateKindSnapshot), metadata)
+		}
 	}
 	rt.RetCode = int64(ret.Ret.RetCode)
 	return ret
 }
 
-func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCubeSandboxReq, ret *types.CreateCubeSandboxRes) error {
+func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCubeSandboxReq, ret *types.CreateCubeSandboxRes) (err error) {
 	if req == nil || ret == nil {
 		return nil
 	}
@@ -125,14 +176,23 @@ func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCube
 		kind = resolved.Kind
 	}
 	if kind == "" {
-		var err error
-		kind, err = createSandboxGetTemplateKindFn(ctx, templateID)
-		if err != nil {
-			return err
+		var kindErr error
+		kind, kindErr = createSandboxGetTemplateKindFn(ctx, templateID)
+		if kindErr != nil {
+			return kindErr
 		}
 	}
 	if !strings.EqualFold(strings.TrimSpace(kind), templatecenter.TemplateKindSnapshot) {
 		return nil
+	}
+	ctx, span := telemetry.Start(ctx, telemetry.SpanRegisterRef,
+		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	defer func() {
+		telemetry.End(span, err)
+	}()
+	if strings.TrimSpace(req.Annotations[constants.CubeAnnotationRuntimeSnapshotID]) == templateID &&
+		strings.TrimSpace(req.Annotations[constants.CubeAnnotationDesiredSandboxID]) == ret.SandboxID {
+		return createSandboxPromoteReservedSnapshotRefFn(ctx, templateID, ret.SandboxID, ret.HostID, ret.HostIP)
 	}
 	if resolved != nil && resolved.HasChosenReplica &&
 		strings.EqualFold(strings.TrimSpace(resolved.TemplateID), templateID) {
@@ -159,6 +219,14 @@ func constructCreateReq(r *http.Request) (*types.CreateCubeSandboxReq, error) {
 	if req.Annotations == nil {
 		req.Annotations = map[string]string{}
 	}
+	// These bindings are derived by Master, never selected by a public caller.
+	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotID)
+	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
+	delete(req.Annotations, constants.CubeAnnotationDesiredSandboxID)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxMemoryMB)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	// Snapshot mode is a property of the snapshot record, never client input.
 	// Master's internal builders set it after this function returns.
 	req.SnapshotMode = ""

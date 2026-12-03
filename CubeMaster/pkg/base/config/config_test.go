@@ -9,11 +9,14 @@ import (
 	"fmt"
 
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"gopkg.in/yaml.v3"
@@ -53,6 +56,67 @@ func TestInit(t *testing.T) {
 	assert.True(t, expectCpu.Equal(gotCpu))
 }
 
+func TestConfigLogsRedactCredentials(t *testing.T) {
+	const configBody = `common: {http_port: 8089}
+log: {level: info}
+instance_db_config:
+  addr: "127.0.0.1:3306"
+  user: "cube"
+  pwd: "db-secret-sentinel"
+redis:
+  nodes: "127.0.0.1:6379"
+  password: "redis-secret-sentinel"
+  sentinel_password: "sentinel-secret-sentinel"
+auth:
+  enable: true
+  secret_key_map:
+    alice:
+      key: "signing-secret-sentinel"
+cube_proxy_conf:
+  admin_token: "proxy-secret-sentinel"
+`
+	secrets := []string{
+		"db-secret-sentinel",
+		"redis-secret-sentinel",
+		"sentinel-secret-sentinel",
+		"signing-secret-sentinel",
+		"proxy-secret-sentinel",
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(configBody), 0o600))
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestConfigRedactionProcessHelper$")
+	cmd.Env = append(os.Environ(),
+		"CONFIG_REDACTION_HELPER=startup",
+		"CUBE_MASTER_CONFIG_PATH="+configPath,
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	for _, secret := range secrets {
+		require.NotContains(t, string(out), secret,
+			"startup log exposed a configured credential: %s", out)
+	}
+	require.Contains(t, string(out), "[REDACTED]")
+	require.Contains(t, string(out), "127.0.0.1:3306")
+	require.Contains(t, string(out), "127.0.0.1:6379")
+}
+
+func TestConfigRedactionProcessHelper(t *testing.T) {
+	mode := os.Getenv("CONFIG_REDACTION_HELPER")
+	if mode == "" {
+		return
+	}
+
+	conf, err := Init()
+	require.NoError(t, err)
+	require.Equal(t, "db-secret-sentinel", conf.InstanceDBConfig.Pwd)
+	require.Equal(t, "redis-secret-sentinel", conf.RedisConf.Password)
+	require.Equal(t, "sentinel-secret-sentinel", conf.RedisConf.SentinelPassword)
+	require.Equal(t, "signing-secret-sentinel", conf.AuthConf.SecretKeyMap["alice"]["key"])
+	require.Equal(t, "proxy-secret-sentinel", conf.CubeProxyConf.AdminToken)
+}
+
 func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	// Unset (or non-positive) distribution_workers falls back to the built-in
 	// default of 4, matching the historical hardcoded defaultDistributionWorkers.
@@ -68,6 +132,58 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	cfg = &Config{Common: &CommonConf{DistributionWorkers: 16}}
 	assert.NoError(t, preComHandleConf(cfg))
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
+}
+
+func TestPreComHandleConfMaxProcs(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 0, cfg.Common.MaxProcs)
+
+	cfg = &Config{Common: &CommonConf{MaxProcs: 32}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 32, cfg.Common.MaxProcs)
+
+	_, err := preHandle(&Config{Common: &CommonConf{MaxProcs: -1}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_procs")
+}
+
+func TestApplyMaxProcsOnlyLowers(t *testing.T) {
+	orig := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(orig) })
+
+	runtime.GOMAXPROCS(16)
+	prev, now := (&Config{Common: &CommonConf{MaxProcs: 32}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 16, now)
+
+	prev, now = (&Config{Common: &CommonConf{MaxProcs: 4}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 4, now)
+
+	prev, now = (&Config{Common: &CommonConf{}}).ApplyMaxProcs()
+	assert.Equal(t, 4, prev)
+	assert.Equal(t, 4, now)
+}
+
+func TestListenerOnEventAppliesMaxProcs(t *testing.T) {
+	origCfg, origWidth := cfg, runtime.GOMAXPROCS(0)
+	t.Cleanup(func() {
+		cfg = origCfg
+		runtime.GOMAXPROCS(origWidth)
+	})
+
+	runtime.GOMAXPROCS(16)
+	withLog := func(n int) *Config {
+		return &Config{Common: &CommonConf{MaxProcs: n}, Log: &log.Conf{}}
+	}
+
+	cfg = withLog(0)
+	(&listener{}).OnEvent(withLog(8))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
+
+	(&listener{}).OnEvent(withLog(0))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
 }
 
 func TestNestedLogSettingsUseSnakeCaseOnRoundTrip(t *testing.T) {

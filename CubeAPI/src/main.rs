@@ -14,6 +14,7 @@ mod openapi;
 mod routes;
 mod services;
 mod state;
+mod telemetry;
 
 use clap::Parser;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -98,7 +99,12 @@ struct Cli {
     #[arg(long, value_name = "PREFIX")]
     log_prefix: Option<String>,
 
-    /// Rate limit: max requests per second per API key (default: 100).
+    /// Shared rate limit: max requests per second per authenticated credential for requests
+    /// without a dedicated read/write quota (default: 100).
+    ///
+    /// When RATE_LIMIT_READ_PER_SEC and RATE_LIMIT_WRITE_PER_SEC are both
+    /// set, this value only covers unclassified methods and no longer acts
+    /// as a total ceiling.
     ///
     /// Overrides the RATE_LIMIT_PER_SEC environment variable.
     #[arg(long, value_name = "N")]
@@ -226,6 +232,8 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
         "structured event logger started"
     );
 
+    let telemetry_guard = telemetry::init();
+
     // ── App state ─────────────────────────────────────────────────────────
     let state = state::AppState::new(cfg.clone(), logger.clone()).await;
 
@@ -240,6 +248,8 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    telemetry_guard.shutdown();
 
     logging::Logger::flush(&*logger).await;
     tracing::info!("cube-api shut down gracefully");

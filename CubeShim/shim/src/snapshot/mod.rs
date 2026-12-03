@@ -228,6 +228,14 @@ impl Snapshot {
         Ok(body_bytes)
     }
 
+    fn vmm_config(&self) -> vmm_config::VmmConfig {
+        vmm_config::VmmConfig {
+            sandbox_id: self.id.clone(),
+            guest_reset_shutdown: true,
+            ..Default::default()
+        }
+    }
+
     fn launch_vmm(&mut self) -> CResult<()> {
         //launch
         cube_hypervisor::set_runtime_seccomp_rules(vec![
@@ -239,10 +247,7 @@ impl Snapshot {
             (libc::SYS_setsockopt, vec![]),
             (libc::SYS_faccessat2, vec![]),
         ]);
-        let mut vmm_config = vmm_config::VmmConfig {
-            sandbox_id: self.id.clone(),
-            ..Default::default()
-        };
+        let mut vmm_config = self.vmm_config();
         let (sender, receiver) = channel::<NotifyEvent>();
         let notifier = vmm_config::EventNotifyConfig { notifier: sender };
         vmm_config.event_notifier = Some(notifier);
@@ -255,11 +260,14 @@ impl Snapshot {
     }
 
     fn boot_vm(&mut self) -> CResult<()> {
+        self.res.validate_host_arch()?;
         let mut vm_config = VmConfig::default();
         vm_config
             .set_kernel(self.kernel.clone())
             .set_vcpus(self.res.cpu)
-            .set_memory(self.res.memory, true);
+            .set_max_vcpus(self.res.effective_max_cpu())
+            .set_memory(self.res.memory, true)
+            .set_max_memory(self.res.effective_max_memory());
 
         if self.tap {
             let net = Net {
@@ -391,7 +399,12 @@ impl Snapshot {
     }
 
     fn store_metadata(&self) -> CResult<()> {
-        let mut snap_info = SnapshotInfo::new(self.res.cpu, self.res.memory);
+        let mut snap_info = SnapshotInfo::new_with_limits(
+            self.res.cpu,
+            self.res.effective_max_cpu(),
+            self.res.memory,
+            self.res.effective_max_memory(),
+        );
         snap_info.image_version = Utils::get_image_version()?;
         snap_info.agent_version = Some(Utils::get_agent_version(
             crate::hypervisor::config::DEFAULT_AGENT_PATH,
@@ -467,4 +480,19 @@ fn clear_dir_contents(path: &Path) -> CResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+
+    #[test]
+    fn snapshot_vmm_config_shuts_down_on_guest_reset() {
+        let snapshot = Snapshot {
+            id: "test-sandbox".to_string(),
+            ..Default::default()
+        };
+
+        assert!(snapshot.vmm_config().guest_reset_shutdown);
+    }
 }

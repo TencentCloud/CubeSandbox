@@ -82,6 +82,10 @@ const (
 	// Master (same snap-* format as normal snapshots). DB Kind=pause_snapshot;
 	// Cubelet only keeps the local catalog under that id.
 	CubeAnnotationPauseSnapshotID = "cube.master.pause.snapshot.id"
+	// CubeAnnotationPauseAbortedSnapshotID is a Cubelet-local GC handle for a
+	// busy-reject pause attempt whose CoW cleanup failed. User Create must not
+	// set it (see checkAndGetAnnotation).
+	CubeAnnotationPauseAbortedSnapshotID = "cube.master.pause.aborted.snapshot.id"
 	// CubeAnnotationLaunchMemorySnapshotID is the start-image id Cubelet
 	// stamps once. User Create must not set it (see checkAndGetAnnotation).
 	CubeAnnotationLaunchMemorySnapshotID = "cube.master.launch.memory.snapshot.id"
@@ -127,6 +131,14 @@ const (
 	// that CubeMaster passes to cubelet for envd initialization.
 	CubeAnnotationCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"
 	CubeAnnotationEnableIvshmem     = "cube.master.enable_ivshmem"
+	CubeAnnotationCgroupMode        = "cube.master.cgroup_mode"
+
+	// VM hotplug capacity and snapshot boot-spec annotations for dynamic
+	// sandbox CPU/memory resize after snapshot restore.
+	CubeAnnotationVMMaxCPU           = "cube.master.vm.max_cpu"
+	CubeAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
+	CubeAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
+	CubeAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
 
 	CubeAnnotationsVirtiofsCache = "cube.master.virtiofs.cache"
 
@@ -324,6 +336,12 @@ const (
 	LabelSchedulingDisabled = "cube.cloud.tencentcloud.com/scheduling-disabled"
 	// LabelSchedulingDisabledValue is the only legal value for LabelSchedulingDisabled.
 	LabelSchedulingDisabledValue = "true"
+
+	// LabelMachineType groups nodes into an operator-declared machine type.
+	// The restore layer reads it: same value + same cpuid_hash lets a
+	// cross-node memory restore skip the host kernel release comparison.
+	// CubeOps owns writing it.
+	LabelMachineType = "cube.cubesandbox.io/machine-type"
 )
 
 const (

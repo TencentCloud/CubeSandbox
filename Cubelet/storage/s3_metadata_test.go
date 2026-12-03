@@ -6,9 +6,15 @@ package storage
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
@@ -16,8 +22,9 @@ import (
 )
 
 type memS3MetadataKV struct {
-	mu   sync.Mutex
-	data []byte
+	mu     sync.Mutex
+	data   []byte
+	setErr error
 }
 
 func (m *memS3MetadataKV) Get() ([]byte, error) {
@@ -34,6 +41,9 @@ func (m *memS3MetadataKV) Get() ([]byte, error) {
 func (m *memS3MetadataKV) Set(body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.setErr != nil {
+		return m.setErr
+	}
 	m.data = append([]byte(nil), body...)
 	return nil
 }
@@ -42,13 +52,24 @@ func stubS3MetadataMounts(t *testing.T) {
 	t.Helper()
 	mounted := map[string]string{}
 	origFormat := formatS3MetadataBaseDevice
+	origPack := packS3MetadataDevice
+	origExecPack := execS3MetadataPack
+	origProbe := checkMkfsExt4PopulateSupport
 	origMount := mountS3MetadataDevice
 	origUmount := unmountS3MetadataPath
 	origIsMounted := s3MetadataIsMounted
+	origMountSource := s3MetadataMountSource
 	origKV := testS3MetadataKV
 	kv := &memS3MetadataKV{}
 	testS3MetadataKV = kv
+	mkfsExt4PopulateSupported.Store(false)
 	formatS3MetadataBaseDevice = func(string) error {
+		return nil
+	}
+	packS3MetadataDevice = func(string, string) error {
+		return nil
+	}
+	checkMkfsExt4PopulateSupport = func() error {
 		return nil
 	}
 	mountS3MetadataDevice = func(devicePath, mountPath string) error {
@@ -63,16 +84,130 @@ func stubS3MetadataMounts(t *testing.T) {
 		_, ok := mounted[mountPath]
 		return ok
 	}
+	s3MetadataMountSource = func(mountPath string) string { return mounted[mountPath] }
 	t.Cleanup(func() {
 		formatS3MetadataBaseDevice = origFormat
+		packS3MetadataDevice = origPack
+		execS3MetadataPack = origExecPack
+		checkMkfsExt4PopulateSupport = origProbe
 		mountS3MetadataDevice = origMount
 		unmountS3MetadataPath = origUmount
 		s3MetadataIsMounted = origIsMounted
+		s3MetadataMountSource = origMountSource
 		testS3MetadataKV = origKV
+		mkfsExt4PopulateSupported.Store(false)
 		s3MetadataMu.Lock()
 		s3MetadataMounts = map[string]string{}
 		s3MetadataMu.Unlock()
 	})
+}
+
+func writeValidS3PackageMetadata(t *testing.T, metaDir string, withMemory, withPauseSpec bool) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(metaDir, "snapshot"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(metaDir, "metadata.json"), []byte(`{"version":"1"}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(metaDir, "snapshot", "config.json"), []byte(`{"ok":true}`), 0o644))
+	if withMemory {
+		require.NoError(t, os.WriteFile(filepath.Join(metaDir, "snapshot", "state.json"), []byte(`{"ok":true}`), 0o644))
+	}
+	if withPauseSpec {
+		require.NoError(t, os.WriteFile(filepath.Join(metaDir, "sandbox_spec.json"), []byte(`{"sandbox":"sb"}`), 0o644))
+	}
+}
+
+func TestS3MetadataMountAliasDoesNotRemount(t *testing.T) {
+	stubS3MetadataMounts(t)
+	root := t.TempDir()
+	real := filepath.Join(root, "real data", "metadata")
+	require.NoError(t, os.MkdirAll(real, 0o755))
+	alias := filepath.Join(root, "alias")
+	require.NoError(t, os.Symlink(filepath.Dir(real), alias))
+	aliasMount := filepath.Join(alias, "metadata")
+	// The kernel escapes spaces and records the real path, not the alias.
+	fixture := fmt.Sprintf("42 1 259:1 / %s rw - ext4 /dev/nvme42n1 rw\n", strings.ReplaceAll(real, " ", `\040`))
+	s3MetadataMountSource = func(path string) string {
+		return s3MetadataMountSourceFrom(strings.NewReader(fixture), path)
+	}
+	s3MetadataIsMounted = s3MetadataIsMountedImpl
+	mounts, unmounts := 0, 0
+	mountS3MetadataDevice = func(string, string) error { mounts++; return nil }
+	unmountS3MetadataPath = func(string) error { unmounts++; return nil }
+	s3MetadataMounts["tpl-alias"] = aliasMount
+	require.True(t, s3MetadataIsMounted(aliasMount))
+	require.Equal(t, "/dev/nvme42n1", s3MetadataMountSource(aliasMount))
+	require.NoError(t, mountS3MetadataLocked("tpl-alias", "/dev/nvme42n1", real))
+	require.NoError(t, mountS3MetadataLocked("tpl-alias", "/dev/nvme42n1", aliasMount))
+	require.Zero(t, mounts)
+	require.Zero(t, unmounts)
+}
+
+func TestS3MetadataUnknownSourceDoesNotUnmount(t *testing.T) {
+	stubS3MetadataMounts(t)
+	s3MetadataIsMounted = func(string) bool { return true }
+	s3MetadataMountSource = func(string) string { return "" }
+	unmountS3MetadataPath = func(string) error { t.Fatal("must preserve an unidentified mounted disk"); return nil }
+	require.ErrorContains(t, mountS3MetadataLocked("tpl-unknown", "/dev/nvme42n1", t.TempDir()), "refusing to unmount")
+}
+
+func TestS3MetadataRecoverySkipsActivePackageWriter(t *testing.T) {
+	stubS3MetadataMounts(t)
+	id := "tpl-writing"
+	engine := &fakeCowEngine{volumeInfos: map[string]*cubecow.Volume{
+		S3MetadataVolumeName(id): {SizeBytes: 8 << 20, DevicePath: "/dev/mapper/meta-writing"},
+	}}
+	useTestCowStorage(t, engine)
+	_, release, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	require.True(t, S3PackageOperationInProgress(id))
+	_, _, err = BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.Error(t, err)
+	dir := t.TempDir()
+	require.NoError(t, MountS3MetadataForRecovery(context.Background(), cow.BackendS3, id, dir))
+	require.Empty(t, engine.activatedVolumes)
+	require.False(t, s3MetadataIsMounted(dir))
+	release()
+	release()
+	require.False(t, S3PackageOperationInProgress(id))
+	require.NoError(t, MountS3MetadataForRecovery(context.Background(), cow.BackendS3, id, dir))
+	require.True(t, s3MetadataIsMounted(dir))
+}
+
+func TestValidateS3PackageMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeValidS3PackageMetadata(t, dir, true, false)
+	// Plain staged directories pass validation without being mounted.
+	require.NoError(t, ValidateS3PackageMetadata(cow.BackendS3, dir))
+	require.NoError(t, ValidateS3PackageMetadataFor(cow.BackendS3, dir, false))
+
+	// Invalid JSON and non-object JSON values (such as null or arrays) are rejected.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "snapshot", "config.json"), []byte(`not-json`), 0o644))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "invalid JSON")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "snapshot", "config.json"), []byte(`null`), 0o644))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "expected JSON object")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "snapshot", "config.json"), []byte(`[]`), 0o644))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "invalid JSON")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "snapshot", "config.json"), []byte(`{}`), 0o644))
+
+	// Missing metadata.json is rejected for both full and fs-only snapshots.
+	require.NoError(t, os.Remove(filepath.Join(dir, "metadata.json")))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "metadata.json")
+	require.ErrorContains(t, ValidateS3PackageMetadataFor(cow.BackendS3, dir, false), "metadata.json")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(`{}`), 0o644))
+
+	// Missing state.json fails full validation but passes fs-only validation.
+	require.NoError(t, os.Remove(filepath.Join(dir, "snapshot", "state.json")))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "state.json")
+	require.NoError(t, ValidateS3PackageMetadataFor(cow.BackendS3, dir, false))
+
+	// Symlink files are rejected.
+	target := filepath.Join(t.TempDir(), "real-state.json")
+	require.NoError(t, os.WriteFile(target, []byte(`{}`), 0o644))
+	require.NoError(t, os.Symlink(target, filepath.Join(dir, "snapshot", "state.json")))
+	require.ErrorContains(t, ValidateS3PackageMetadata(cow.BackendS3, dir), "symlink")
+
+	// Non-S3 backends are no-op.
+	require.NoError(t, ValidateS3PackageMetadata(cow.BackendXFS, dir))
 }
 
 func TestEnsureS3MetadataBaseCreatesOnce(t *testing.T) {
@@ -118,35 +253,11 @@ func TestEnsureS3MetadataBaseRecreatesWhenMissing(t *testing.T) {
 }
 
 func TestRollbackSnapshotMetadataNoopOnXFS(t *testing.T) {
-	dir, err := MountRollbackSnapshotMetadata(context.Background(), cow.BackendXFS, "snap-1", "sb-1")
+	dir, err := MaterializeRollbackSnapshotMetadata(context.Background(), cow.BackendXFS, "snap-1", "sb-1")
 	require.NoError(t, err)
 	require.Empty(t, dir)
 	require.NoError(t, ReleaseRollbackSnapshotMetadata(context.Background(), cow.BackendXFS, "sb-1"))
 	require.NoError(t, ReleaseS3MetadataVolume(context.Background(), cow.BackendXFS, "snap-1"))
-}
-
-func TestPrepareS3MetadataMountSnapshotsFromBase(t *testing.T) {
-	stubS3MetadataMounts(t)
-	engine := &fakeCowEngine{createVolumePath: "/dev/mapper/" + S3MetadataBaseVolumeName}
-	useTestCowStorage(t, engine)
-
-	mount := t.TempDir()
-	require.NoError(t, PrepareS3MetadataMount(context.Background(), cow.BackendS3, "snap-meta-1", mount))
-	require.Equal(t, [][2]string{{S3MetadataBaseVolumeName, S3MetadataBaseSnapshotName}}, engine.createSnapshots)
-	require.Equal(t, [][2]string{{S3MetadataBaseSnapshotName, S3MetadataVolumeName("snap-meta-1")}}, engine.createVolumeFromSnapshots)
-	require.True(t, s3MetadataIsMounted(mount))
-
-	require.NoError(t, UnmountS3Metadata(mount))
-	final := t.TempDir()
-	require.NoError(t, MountS3MetadataAt(context.Background(), cow.BackendS3, "snap-meta-1", final))
-	require.True(t, s3MetadataIsMounted(final))
-	require.False(t, s3MetadataIsMounted(mount))
-
-	require.NoError(t, ReleaseS3MetadataVolume(context.Background(), cow.BackendS3, "snap-meta-1"))
-	require.Equal(t, []string{S3MetadataVolumeName("snap-meta-1")}, engine.deletedVolumes)
-	require.NotContains(t, engine.deletedVolumes, S3MetadataBaseVolumeName)
-	require.NotContains(t, engine.deletedSnapshots, S3MetadataBaseSnapshotName)
-	require.False(t, s3MetadataIsMounted(final))
 }
 
 func TestMountS3MetadataAtClonesSealedSnap(t *testing.T) {
@@ -167,16 +278,13 @@ func TestMountS3MetadataAtClonesSealedSnap(t *testing.T) {
 	require.Equal(t, [][2]string{{snap, S3MetadataVolumeName(id)}}, engine.createVolumeFromSnapshots)
 	require.True(t, s3MetadataIsMounted(mount))
 	require.NotContains(t, engine.activatedVolumes, snap)
-}
 
-func TestPrepareS3MetadataMountNoOpOnXFS(t *testing.T) {
-	stubS3MetadataMounts(t)
-	engine := &fakeCowEngine{}
-	useTestCowStorage(t, engine)
-
-	require.NoError(t, PrepareS3MetadataMount(context.Background(), cow.BackendXFS, "snap-xfs", t.TempDir()))
-	require.Empty(t, engine.createSnapshots)
-	require.Empty(t, engine.createVolumes)
+	require.NoError(t, ReleaseS3MetadataVolume(context.Background(), cow.BackendS3, id))
+	require.Contains(t, engine.deletedVolumes, S3MetadataVolumeName(id))
+	require.Contains(t, engine.deletedSnapshots, snap)
+	require.NotContains(t, engine.deletedVolumes, S3MetadataBaseVolumeName)
+	require.NotContains(t, engine.deletedSnapshots, S3MetadataBaseSnapshotName)
+	require.False(t, s3MetadataIsMounted(mount))
 }
 
 func TestCloneS3MetadataFromParentUsesParentVolume(t *testing.T) {
@@ -303,6 +411,7 @@ func TestUploadStatusExportStatusFailedIsFailed(t *testing.T) {
 func TestUploadSkipsMetadataBaseAndUploadsDerived(t *testing.T) {
 	stubS3MetadataMounts(t)
 	engine := &fakeCowEngine{
+		createVolumePath: "/dev/mapper/" + S3MetadataVolumeName("snap-1"),
 		volumeInfos: map[string]*cubecow.Volume{
 			"tpl-snap-1-rootfs":            {SizeBytes: 1 << 20},
 			"tpl-snap-1-memory":            {SizeBytes: 64 << 20},
@@ -310,13 +419,16 @@ func TestUploadSkipsMetadataBaseAndUploadsDerived(t *testing.T) {
 			S3MetadataBaseVolumeName:       {SizeBytes: 8 << 20},
 		},
 	}
-	useTestCowStorage(t, engine)
-	home := t.TempDir()
+	useTestCowStorageAt(t, engine)
+	t.Cleanup(func() { DeleteSnapshotCatalogFor(cow.BackendS3, "snap-1") })
+	home := SnapshotHome(cow.BackendS3, SnapshotKindNormal, "snap-1")
 	require.NoError(t, EnsureSnapshotPackage(cow.BackendS3, home))
+	metaDir := filepath.Join(home, SnapshotMetadataDir)
+	writeValidS3PackageMetadata(t, metaDir, true, false)
 	require.NoError(t, WriteSnapshotCatalogFor(cow.BackendS3, &SnapshotCatalogEntry{
 		SnapshotID:   "snap-1",
 		SnapshotPath: home,
-		MetaDir:      filepath.Join(home, SnapshotMetadataDir),
+		MetaDir:      metaDir,
 		RootfsVol:    "tpl-snap-1-rootfs",
 		RootfsKind:   cowKindSnapshot,
 		MemoryVol:    "tpl-snap-1-memory",
@@ -325,7 +437,9 @@ func TestUploadSkipsMetadataBaseAndUploadsDerived(t *testing.T) {
 		MetadataKind: cowKindVolume,
 		Backend:      cow.BackendS3,
 	}))
-	require.NoError(t, FinalizeS3PackageSnapshots(context.Background(), cow.BackendS3, "snap-1"))
+	res, err := FinalizeS3PackageSnapshots(context.Background(), cow.BackendS3, "snap-1")
+	require.NoError(t, err)
+	require.NoError(t, res.CleanupErr)
 	require.Contains(t, engine.deletedVolumes, S3MetadataVolumeName("snap-1"))
 	require.Contains(t, engine.deactivatedVolumes, S3MetadataVolumeName("snap-1"))
 	require.Contains(t, engine.deactivatedVolumes, S3MetadataSnapshotName("snap-1"))
@@ -473,10 +587,13 @@ func TestEnsureS3MetadataReadyLeavesPackageObjectsAlone(t *testing.T) {
 	require.NotEmpty(t, engine.volumeInfos[mem].DevicePath)
 }
 
-func TestMountRollbackSnapshotMetadataIsOwnedBySandbox(t *testing.T) {
+func newRollbackMaterializeFixture(
+	t *testing.T,
+	snapshotID, sandboxID string,
+	populate func(t *testing.T, mountPath string),
+) (*fakeCowEngine, string) {
+	t.Helper()
 	stubS3MetadataMounts(t)
-	snapshotID := "snap-4c0c3e1f"
-	sandboxID := "b1c1d1e1f1"
 	packageSnap := S3MetadataSnapshotName(snapshotID)
 	engine := &fakeCowEngine{
 		volumeInfos: map[string]*cubecow.Volume{
@@ -485,28 +602,391 @@ func TestMountRollbackSnapshotMetadataIsOwnedBySandbox(t *testing.T) {
 			packageSnap:                {SizeBytes: 8 << 20},
 		},
 	}
-	useTestCowStorage(t, engine)
-	localStorage.config.DataPath = t.TempDir()
+	useTestCowStorageAt(t, engine)
+	if populate != nil {
+		origMount := mountS3MetadataDevice
+		mountS3MetadataDevice = func(devicePath, mountPath string) error {
+			if err := origMount(devicePath, mountPath); err != nil {
+				return err
+			}
+			populate(t, mountPath)
+			return nil
+		}
+	}
+	return engine, packageSnap
+}
+
+func TestUnmountPackageMetadata(t *testing.T) {
+	t.Run("non-s3 is a no-op", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		for _, backend := range []string{cow.BackendXFS, cow.BackendJFS} {
+			require.NoError(t, UnmountPackageMetadata(backend, "tpl-x", "/nonexistent/metadata"))
+		}
+	})
+
+	t.Run("empty id is a no-op and unsafe id is rejected", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		require.NoError(t, UnmountPackageMetadata(cow.BackendS3, "", "/nonexistent/metadata"))
+		require.ErrorContains(t, UnmountPackageMetadata(cow.BackendS3, "../escape", "/nonexistent/metadata"), "invalid")
+	})
+
+	t.Run("unmounts the package metadata dir", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		id := "tpl-umount"
+		metaDir := filepath.Join(t.TempDir(), SnapshotMetadataDir)
+		require.NoError(t, os.MkdirAll(metaDir, 0o755))
+		require.NoError(t, mountS3MetadataDevice("/dev/mapper/meta-umount", metaDir))
+		require.True(t, s3MetadataIsMounted(metaDir))
+
+		require.NoError(t, UnmountPackageMetadata(cow.BackendS3, id, metaDir))
+		require.False(t, s3MetadataIsMounted(metaDir), "stale metadata mount must be gone")
+	})
+
+	t.Run("unmounts a recorded mount path", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		id := "tpl-umount-alias"
+		alias := filepath.Join(t.TempDir(), "alias")
+		require.NoError(t, os.MkdirAll(alias, 0o755))
+		require.NoError(t, mountS3MetadataDevice("/dev/mapper/meta-alias", alias))
+		s3MetadataMu.Lock()
+		s3MetadataMounts[id] = alias
+		s3MetadataMu.Unlock()
+
+		require.NoError(t, UnmountPackageMetadata(cow.BackendS3, id, ""))
+		require.False(t, s3MetadataIsMounted(alias), "recorded mount must be released")
+	})
+
+	t.Run("propagates unmount failure", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		id := "tpl-umount-busy"
+		metaDir := filepath.Join(t.TempDir(), SnapshotMetadataDir)
+		require.NoError(t, os.MkdirAll(metaDir, 0o755))
+		require.NoError(t, mountS3MetadataDevice("/dev/mapper/meta-busy", metaDir))
+		unmountS3MetadataPath = func(string) error { return errors.New("umount busy") }
+
+		require.ErrorContains(t, UnmountPackageMetadata(cow.BackendS3, id, metaDir), "umount busy")
+	})
+}
+
+func TestMaterializeRollbackMetadataReleaseFailureKeepsCopy(t *testing.T) {
+	snapshotID := "snap-relfail"
+	sandboxID := "sb-relfail"
+	newRollbackMaterializeFixture(t, snapshotID, sandboxID, func(t *testing.T, mountPath string) {
+		snapDir := filepath.Join(mountPath, "snapshot")
+		require.NoError(t, os.MkdirAll(snapDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, "config.json"), []byte(`{"vm":"cfg"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, "state.json"), []byte(`{"vm":"state"}`), 0o644))
+	})
+	unmountS3MetadataPath = func(string) error { return errors.New("umount busy") }
+
+	// A clone-release failure must not fail the rollback.
+	dir, err := MaterializeRollbackSnapshotMetadata(context.Background(), cow.BackendS3, snapshotID, sandboxID)
+	require.NoError(t, err)
+	require.NotEmpty(t, dir)
+	require.FileExists(t, filepath.Join(dir, "snapshot", "config.json"))
+	require.FileExists(t, filepath.Join(dir, "snapshot", "state.json"))
+}
+
+func TestMaterializeRollbackMetadataReturnsPlainDir(t *testing.T) {
+	snapshotID := "snap-4c0c3e1f"
+	sandboxID := "b1c1d1e1f1"
+	engine, packageSnap := newRollbackMaterializeFixture(t, snapshotID, sandboxID, func(t *testing.T, mountPath string) {
+		snapDir := filepath.Join(mountPath, "snapshot")
+		require.NoError(t, os.MkdirAll(snapDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, "config.json"), []byte(`{"vm":"cfg"}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, "state.json"), []byte(`{"vm":"state"}`), 0o644))
+	})
+	origUmount := unmountS3MetadataPath
+	unmountS3MetadataPath = func(mountPath string) error {
+		if err := os.RemoveAll(filepath.Join(mountPath, "snapshot")); err != nil {
+			return err
+		}
+		return origUmount(mountPath)
+	}
 
 	ctx := context.Background()
-	dir, err := MountRollbackSnapshotMetadata(ctx, cow.BackendS3, snapshotID, sandboxID)
+	dir, err := MaterializeRollbackSnapshotMetadata(ctx, cow.BackendS3, snapshotID, sandboxID)
 	require.NoError(t, err)
 
 	owned := S3MetadataVolumeName(RollbackMetadataOwnerID(sandboxID))
+	mnt := dir + ".mnt"
 	require.Equal(t, [][2]string{{packageSnap, owned}}, engine.createVolumeFromSnapshots)
-	require.True(t, s3MetadataIsMounted(dir))
-	// Neither the sandbox's own metadata disk nor the package's sealed snap is
-	// what a rollback reads through.
-	require.NotContains(t, engine.volumeInfos, S3MetadataVolumeName(sandboxID))
-
-	require.NoError(t, ReleaseRollbackSnapshotMetadata(ctx, cow.BackendS3, sandboxID))
-	// Mount drops a leftover clone before making a new one, so delete runs
-	// twice for the same name. The package snap must still be untouched.
+	require.False(t, s3MetadataIsMounted(dir), "returned dir must be a plain directory, not a mount")
+	require.False(t, s3MetadataIsMounted(mnt), "temporary mount must already be unmounted")
+	require.NoDirExists(t, mnt, "temporary mount dir must be removed before returning")
 	require.NotEmpty(t, engine.deletedVolumes)
 	for _, name := range engine.deletedVolumes {
 		require.Equal(t, owned, name)
 	}
 	require.NotContains(t, engine.deletedSnapshots, packageSnap)
-	require.False(t, s3MetadataIsMounted(dir))
+	require.NotContains(t, engine.volumeInfos, S3MetadataVolumeName(sandboxID))
+
+	gotCfg, err := os.ReadFile(filepath.Join(dir, "snapshot", "config.json"))
+	require.NoError(t, err)
+	require.Equal(t, `{"vm":"cfg"}`, string(gotCfg))
+	gotState, err := os.ReadFile(filepath.Join(dir, "snapshot", "state.json"))
+	require.NoError(t, err)
+	require.Equal(t, `{"vm":"state"}`, string(gotState))
+
+	require.NoError(t, ReleaseRollbackSnapshotMetadata(ctx, cow.BackendS3, sandboxID))
 	require.NoDirExists(t, dir)
+}
+
+func TestMaterializeRollbackMetadataErrorsAndCleanup(t *testing.T) {
+	cases := []struct {
+		name      string
+		cloneErr  error
+		populate  func(t *testing.T, mountPath string)
+		wantErr   string
+		wantClone bool
+	}{
+		{
+			name:     "clone failure cleans up dirs",
+			cloneErr: errors.New("clone rpc timeout"),
+			wantErr:  "clone rpc timeout",
+		},
+		{
+			name:      "missing snapshot dir fails copy and cleans up",
+			wantErr:   "no such file or directory",
+			wantClone: true,
+		},
+		{
+			name: "empty snapshot dir rejected before delete_vm",
+			populate: func(t *testing.T, mountPath string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(mountPath, "snapshot"), 0o755))
+			},
+			wantErr:   "config.json",
+			wantClone: true,
+		},
+		{
+			name: "missing state.json rejected",
+			populate: func(t *testing.T, mountPath string) {
+				snapDir := filepath.Join(mountPath, "snapshot")
+				require.NoError(t, os.MkdirAll(snapDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(snapDir, "config.json"), []byte(`{"ok":true}`), 0o644))
+			},
+			wantErr:   "state.json",
+			wantClone: true,
+		},
+		{
+			name: "null json payload rejected",
+			populate: func(t *testing.T, mountPath string) {
+				snapDir := filepath.Join(mountPath, "snapshot")
+				require.NoError(t, os.MkdirAll(snapDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(snapDir, "config.json"), []byte(`null`), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(snapDir, "state.json"), []byte(`{"ok":true}`), 0o644))
+			},
+			wantErr:   "expected JSON object",
+			wantClone: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshotID := "snap-rb-err"
+			sandboxID := "sb-rb-err"
+			engine, packageSnap := newRollbackMaterializeFixture(t, snapshotID, sandboxID, tc.populate)
+			engine.createVolumeFromSnapshotErr = tc.cloneErr
+
+			dir, err := MaterializeRollbackSnapshotMetadata(context.Background(), cow.BackendS3, snapshotID, sandboxID)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Empty(t, dir)
+
+			dst := rollbackMetadataMountPath(sandboxID)
+			require.False(t, s3MetadataIsMounted(dst+".mnt"))
+			require.NoDirExists(t, dst)
+			require.NoDirExists(t, dst+".mnt")
+			require.NotContains(t, engine.deletedSnapshots, packageSnap)
+			if tc.wantClone {
+				require.Contains(t, engine.deletedVolumes, S3MetadataVolumeName(RollbackMetadataOwnerID(sandboxID)))
+			}
+		})
+	}
+
+	t.Run("release unmounts and removes crash-leftover mnt", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		useTestCowStorageAt(t, &fakeCowEngine{})
+		sandboxID := "sb-crash-leftover"
+		dst := rollbackMetadataMountPath(sandboxID)
+		mnt := dst + ".mnt"
+		require.NoError(t, os.MkdirAll(mnt, 0o755))
+		require.NoError(t, os.MkdirAll(dst, 0o755))
+		require.NoError(t, mountS3MetadataDevice("/dev/nvme9n1", mnt))
+		require.True(t, s3MetadataIsMounted(mnt))
+
+		require.NoError(t, ReleaseRollbackSnapshotMetadata(context.Background(), cow.BackendS3, sandboxID))
+		require.False(t, s3MetadataIsMounted(mnt))
+		require.NoDirExists(t, mnt)
+		require.NoDirExists(t, dst)
+	})
+}
+
+func TestMkfsExt4PopulateProbe(t *testing.T) {
+	t.Run("fails fast before base volume creation when unsupported", func(t *testing.T) {
+		stubS3MetadataMounts(t)
+		checkMkfsExt4PopulateSupport = func() error {
+			return errors.New("mkfs.ext4 -d is not supported")
+		}
+		engine := &fakeCowEngine{createVolumePath: "/dev/mapper/" + S3MetadataBaseVolumeName}
+		useTestCowStorage(t, engine)
+
+		err := EnsureS3MetadataReady(context.Background())
+		require.ErrorContains(t, err, "mkfs.ext4 -d")
+		require.Empty(t, engine.createVolumes)
+	})
+
+	t.Run("real mkfs.ext4 -n -d probe caches success", func(t *testing.T) {
+		if _, err := exec.LookPath("mkfs.ext4"); err != nil {
+			t.Skip(err.Error())
+		}
+		mkfsExt4PopulateSupported.Store(false)
+		t.Cleanup(func() { mkfsExt4PopulateSupported.Store(false) })
+		require.NoError(t, checkMkfsExt4PopulateSupportImpl())
+
+		origExec := execS3MetadataPack
+		t.Cleanup(func() { execS3MetadataPack = origExec })
+		execS3MetadataPack = func([]string, time.Duration) (string, string, error) {
+			return "", "", errors.New("cached probe must not invoke mkfs.ext4 again")
+		}
+		require.NoError(t, checkMkfsExt4PopulateSupportImpl())
+	})
+}
+
+func TestPackS3MetadataDeviceImplBuildsValidExt4Image(t *testing.T) {
+	for _, bin := range []string{"mkfs.ext4", "e2fsck", "debugfs"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(err.Error())
+		}
+	}
+	srcDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(srcDir, "snapshot"), 0o755))
+	wantCatalog := `{"snapshot_id":"snap-real","metadata_vol":"s3-meta-snap-real-snap"}`
+	wantConfig := `{"vm":"real-cfg"}`
+	wantState := `{"vm":"real-state"}`
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "catalog.json"), []byte(wantCatalog), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "snapshot", "config.json"), []byte(wantConfig), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "snapshot", "state.json"), []byte(wantState), 0o644))
+
+	imgPath := filepath.Join(t.TempDir(), "metadata.ext4")
+	f, err := os.Create(imgPath)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(s3MetadataBaseSizeBytes))
+	require.NoError(t, f.Close())
+
+	require.NoError(t, packS3MetadataDeviceImpl(srcDir, imgPath))
+
+	out, err := exec.Command("e2fsck", "-fn", imgPath).CombinedOutput()
+	require.NoError(t, err, "e2fsck failed: %s", string(out))
+
+	readFromImage := func(imagePath string) string {
+		t.Helper()
+		cmd := exec.Command("debugfs", "-R", "cat "+imagePath, imgPath)
+		body, err := cmd.Output()
+		require.NoError(t, err)
+		return string(body)
+	}
+	require.Equal(t, wantCatalog, readFromImage("/catalog.json"))
+	require.Equal(t, wantConfig, readFromImage("/snapshot/config.json"))
+	require.Equal(t, wantState, readFromImage("/snapshot/state.json"))
+}
+
+func TestS3MetadataInvalidMountPaths(t *testing.T) {
+	stubS3MetadataMounts(t)
+	s3MetadataIsMounted = func(string) bool { t.Fatal("invalid path reached mount lookup"); return true }
+	s3MetadataMountSource = func(string) string { t.Fatal("invalid path reached source lookup"); return "/dev/root" }
+	unmountS3MetadataPath = func(string) error { t.Fatal("invalid path reached unmount"); return nil }
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	fixture := fmt.Sprintf("42 1 259:1 / %s rw - ext4 /dev/root rw\n", strings.ReplaceAll(cwd, " ", `\040`))
+	for _, path := range []string{"", " ", ".", "./", "child/.."} {
+		require.NoError(t, unmountS3MetadataPathIfMounted(path), path)
+		require.False(t, s3MetadataIsMountedImpl(path), path)
+		require.Empty(t, s3MetadataMountSourceFrom(strings.NewReader(fixture), path), path)
+	}
+}
+
+func TestS3MetadataCleanupExcludesWritersAndRecovery(t *testing.T) {
+	stubS3MetadataMounts(t)
+	id := "tpl-cleaning"
+	engine := &fakeCowEngine{volumeInfos: map[string]*cubecow.Volume{
+		S3MetadataVolumeName(id): {SizeBytes: 8 << 20, DevicePath: "/dev/mapper/meta-cleaning"},
+	}}
+	useTestCowStorage(t, engine)
+	release, err := BeginS3PackageCleanup(context.Background(), cow.BackendS3, id)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	_, _, err = BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.ErrorContains(t, err, "active cleanup")
+	_, err = BeginS3PackageCleanup(context.Background(), cow.BackendS3, id)
+	require.ErrorContains(t, err, "active cleanup")
+	dir := t.TempDir()
+	require.NoError(t, MountS3MetadataForRecovery(context.Background(), cow.BackendS3, id, dir))
+	require.Empty(t, engine.activatedVolumes)
+	require.False(t, s3MetadataIsMounted(dir))
+	_, otherRelease, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, "other-package")
+	require.NoError(t, err)
+	otherRelease()
+	release()
+	release()
+	_, writerRelease, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.NoError(t, err)
+	t.Cleanup(writerRelease)
+	_, err = BeginS3PackageCleanup(context.Background(), cow.BackendS3, id)
+	require.ErrorContains(t, err, "active write")
+	writerRelease()
+	require.NoError(t, MountS3MetadataForRecovery(context.Background(), cow.BackendS3, id, dir))
+	require.True(t, s3MetadataIsMounted(dir))
+}
+
+func TestS3MetadataCleanupRequiresCurrentWriterContext(t *testing.T) {
+	id := "tpl-owned-cleanup"
+	ctx, release, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.NoError(t, err)
+	t.Cleanup(release)
+	cleanupRelease, err := BeginS3PackageCleanup(ctx, cow.BackendS3, id)
+	require.NoError(t, err)
+	cleanupRelease()
+	require.True(t, S3PackageOperationInProgress(id), "nested cleanup must not release the writer")
+	_, err = BeginS3PackageCleanup(context.Background(), cow.BackendS3, id)
+	require.ErrorContains(t, err, "retry later")
+
+	_, otherRelease, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, "another-package")
+	require.NoError(t, err)
+	t.Cleanup(otherRelease)
+	_, err = BeginS3PackageCleanup(ctx, cow.BackendS3, "another-package")
+	require.ErrorContains(t, err, "active write")
+
+	release()
+	_, nextRelease, err := BeginS3PackageWrite(context.Background(), cow.BackendS3, id)
+	require.NoError(t, err)
+	t.Cleanup(nextRelease)
+	_, err = BeginS3PackageCleanup(ctx, cow.BackendS3, id)
+	require.ErrorContains(t, err, "active write", "a stale context must not own the next writer")
+}
+
+func TestRollbackMetadataRejectsUnsafeSandboxID(t *testing.T) {
+	stubS3MetadataMounts(t)
+	engine := &fakeCowEngine{}
+	useTestCowStorageAt(t, engine)
+
+	for _, unsafeID := range []string{"../escape", "a/b", `a\b`, ".."} {
+		require.Empty(t, rollbackMetadataMountPath(unsafeID), "unsafe sandboxID %q must yield empty path", unsafeID)
+		_, err := MaterializeRollbackSnapshotMetadata(context.Background(), cow.BackendS3, "snap-1", unsafeID)
+		require.ErrorContains(t, err, "invalid rollback metadata sandbox_id")
+	}
+	require.Empty(t, engine.createVolumes)
+	require.Empty(t, engine.createVolumeFromSnapshots)
+
+	// Place a sentinel file where an unvalidated "../victim" join would point
+	// and verify ReleaseRollbackSnapshotMetadata rejects it without deleting.
+	normalRoot := filepath.Dir(SnapshotHome(cow.BackendS3, SnapshotKindNormal, "anchor"))
+	victimDir := filepath.Join(filepath.Dir(normalRoot), "victim", rollbackMetadataDirName)
+	require.NoError(t, os.MkdirAll(victimDir, 0o755))
+	sentinel := filepath.Join(victimDir, "keep.txt")
+	require.NoError(t, os.WriteFile(sentinel, []byte("keep"), 0o644))
+
+	err := ReleaseRollbackSnapshotMetadata(context.Background(), cow.BackendS3, "../victim")
+	require.ErrorContains(t, err, "invalid rollback metadata sandbox_id")
+	require.FileExists(t, sentinel)
+	require.Empty(t, engine.deletedVolumes)
 }

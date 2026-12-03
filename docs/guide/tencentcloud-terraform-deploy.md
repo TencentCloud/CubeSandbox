@@ -292,7 +292,7 @@ export TENCENTCLOUD_TKE_NODE_COUNT=2                 # TKE worker nodes (control
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
 export TENCENTCLOUD_USE_TCR=false                    # default: public pre-built images
 export TENCENTCLOUD_USE_CFS=false                    # default: no CFS
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0-rc1
+export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
 export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
 ```
 
@@ -646,6 +646,10 @@ If `destroy.sh` cannot remove every resource (for example MySQL/Redis stuck in t
 - **By default**, `create.sh` generates a **self-signed** pair on the jumpserver with the bundled `mkcert` (SANs: `cube.app`, `*.cube.app`, `localhost`, `127.0.0.1`), downloads it to `terraform/tencentcloud/cubeproxy-certs/`, and Terraform packs every file in that directory into the `cubeproxy-certs` Secret (a Secret, not a ConfigMap, because it holds the TLS private key), mounted read-only into the cube-proxy pod at `/usr/local/openresty/nginx/certs/`.
 - **Bring your own certificate:** before running `create.sh`, drop your PEM cert + key into `terraform/tencentcloud/cubeproxy-certs/`, named exactly `cube.app+3.pem` and `cube.app+3-key.pem` (the names nginx expects) and covering the `cube.app` and `*.cube.app` SANs. `create.sh` reuses existing files instead of generating new ones, so a CA-signed certificate is used as-is, with no self-signed warning.
 - **Rotate a certificate:** replace the two files and re-run `create.sh`; the deploy stage refreshes the `cubeproxy-certs` Secret and restarts cube-proxy to pick up the new material. The self-signed default trips browsers/clients with an "untrusted CA" warning, so replace it for any non-throwaway use.
+
+## Advanced: Trusting Private-CA Image Registries
+
+If `cube-templatecenter` pulls base images from a registry signed by a private CA, provide the CA bundle via Terraform variables (`templatecenter_trusted_ca_certs` for a Terraform-managed ConfigMap, or `templatecenter_trusted_ca_existing_config_map` for an operator-managed ConfigMap in `cubesandbox`). Placing the variable in `deploy/one-click/terraform/tencentcloud/terraform.tfvars` persists it across `create.sh` reruns; see the [one-click README — Private-CA registry trust](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#private-ca-registry-trust-trusted-ca-certificates) for full usage, validation rules, and verification commands.
 
 ## Troubleshooting
 

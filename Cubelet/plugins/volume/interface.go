@@ -50,7 +50,8 @@ type VolumePlugin interface {
 	// Must be idempotent: calling Attach twice with the same
 	// (SandboxID, VolumeID) must not create duplicate resources.
 	//
-	// req.RefCount is the pre-attach count (0 = first attach).
+	// req.RefCount is the pre-attach count (0 = host mount must be set up:
+	// first attach on this node, or the mount was lost in a host reboot).
 	Attach(ctx context.Context, req *AttachRequest) (*AttachResult, error)
 
 	// Detach tears down the volume attachment for sandboxID.
@@ -58,6 +59,8 @@ type VolumePlugin interface {
 	// so the plugin can locate its resources.
 	//
 	// req.RefCount is the post-detach count (0 = last detach).
+	// Must succeed when the host mount is already gone (e.g. after a host
+	// reboot); a failure keeps the sandbox holding the volume.
 	Detach(ctx context.Context, req *DetachRequest) error
 
 	// Close is called on cubelet shutdown.  Release all resources (subprocess,

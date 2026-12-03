@@ -45,11 +45,10 @@ var requestTemplateCenterArtifactDelete = func(ctx context.Context, artifactID s
 	return tcclient.NewClient(endpoint).DeleteArtifact(callCtx, artifactID)
 }
 
-// countArtifactReferencesTx counts the live references to artifactID inside the
-// given transaction: surviving template replicas, active (PENDING/RUNNING)
-// build jobs, template definitions, and snapshots indexed by rootfs_artifact_id. When
-// excludeTemplateID is non-empty its own rows are excluded so the caller can
-// decide based on "everyone else" while deleting that template.
+// countArtifactReferencesTx counts live references to artifactID: replicas,
+// in-flight jobs (PENDING/RUNNING/BUILT), definitions, and snapshots. Rows of
+// excludeTemplateID are ignored. BUILT counts because registration and
+// distribution are still pending.
 func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, excludeTemplateID string) (int64, error) {
 	_ = ctx
 	artifactID = strings.TrimSpace(artifactID)
@@ -61,10 +60,15 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 	}
 	excludeTemplateID = strings.TrimSpace(excludeTemplateID)
 
+	// A cleanup tombstone (cleanup_required, template record already gone) only
+	// tracks node-side data for the orphan sweep; it no longer owns the artifact.
 	var replicaCount int64
-	q := tx.Table(constants.TemplateReplicaTableName).Where("artifact_id = ?", artifactID)
+	q := tx.Table(constants.TemplateReplicaTableName+" AS r").Where("r.artifact_id = ?", artifactID).
+		Where("NOT (r.cleanup_required = ? AND NOT EXISTS (SELECT 1 FROM "+constants.TemplateDefinitionTableName+
+			" d WHERE d.template_id = r.template_id AND d.deleted_at IS NULL) AND NOT EXISTS (SELECT 1 FROM "+
+			constants.SnapshotTableName+" s WHERE s.snapshot_id = r.template_id AND s.deleted_at IS NULL))", true)
 	if excludeTemplateID != "" {
-		q = q.Where("template_id <> ?", excludeTemplateID)
+		q = q.Where("r.template_id <> ?", excludeTemplateID)
 	}
 	if err := q.Count(&replicaCount).Error; err != nil {
 		return 0, err
@@ -72,7 +76,8 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 
 	var jobCount int64
 	jq := tx.Table(constants.TemplateImageJobTableName).
-		Where("artifact_id = ? AND status IN ?", artifactID, []string{JobStatusPending, JobStatusRunning})
+		Where("artifact_id = ? AND status IN ?", artifactID,
+			[]string{JobStatusPending, JobStatusRunning, JobStatusBuilt})
 	if excludeTemplateID != "" {
 		jq = jq.Where("template_id <> ?", excludeTemplateID)
 	}
@@ -149,12 +154,8 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 			return err
 		}
 		if excludeTemplateID != "" {
-			// Rows with cleanup_required=true are kept: their cubelet-side
-			// cleanup failed earlier in the delete flow and the orphan-replica
-			// sweep retries it using the row's node identity. Deleting them
-			// here would lose the only durable record that the node still
-			// holds the template's data (same filter as
-			// cleanupTemplateMetadata).
+			// Flagged rows are kept: they are the only record that a node may
+			// still hold this template's data awaiting confirmed cleanup.
 			if err := tx.Unscoped().Table(constants.TemplateReplicaTableName).
 				Where("template_id = ? AND artifact_id = ? AND cleanup_required = ?", excludeTemplateID, artifactID, false).
 				Delete(&models.TemplateReplica{}).Error; err != nil {
@@ -196,7 +197,23 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 
 	// ── Phase 2 (no lock) ──────────────────────────────────────────────────────
 	allPhysicalOK := true
+	var deferredNodeIDs []string
+	phase2Now := time.Now()
 	for i := range nodes {
+		// Deferred rows are owned by the GC retry step, not re-attempted here.
+		// A node absent past the grace period joins them so this artifact can
+		// still finalise and release its pin instead of retrying forever.
+		if nodes[i].DeferredAt > 0 {
+			deferredNodeIDs = append(deferredNodeIDs, nodes[i].NodeID)
+			logger.Infof("artifact cleanup: node %s already deferred, GC will retry it", nodes[i].NodeID)
+			continue
+		}
+		if since, unreachable := placementNodeUnreachableLongEnough(&nodes[i], phase2Now); unreachable {
+			deferredNodeIDs = append(deferredNodeIDs, nodes[i].NodeID)
+			logger.Warnf("artifact cleanup: node %s unreachable past grace (since=%s unreachable_for=%s), node-side destroy deferred",
+				nodes[i].NodeID, since.UTC().Format(time.RFC3339), phase2Now.Sub(since).Round(time.Second))
+			continue
+		}
 		target := placementToNode(&nodes[i])
 		if target == nil {
 			// Can't resolve an address: treat as not-yet-cleaned so GC retries
@@ -205,7 +222,12 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 			logger.Warnf("artifact cleanup: cannot resolve address for placement node %s", nodes[i].NodeID)
 			continue
 		}
-		inUse, err := destroyArtifactOnNode(ctx, artifactID, instanceType, target)
+		nodeType := instanceType
+		if nodeType == "" {
+			// GC has no caller type; the placement records where the files were written.
+			nodeType = nodes[i].InstanceType
+		}
+		inUse, err := destroyArtifactOnNode(ctx, artifactID, nodeType, target)
 		if inUse {
 			allPhysicalOK = false
 			logger.Infof("artifact cleanup deferred: node %s still uses artifact, GC will retry", target.ID())
@@ -262,7 +284,10 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		if remaining > 0 || artifact.Status != ArtifactStatusCleanupPending {
 			return nil
 		}
-		if err := deleteArtifactNodePlacementsTx(tx, artifactID); err != nil {
+		if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, time.Now().Unix()); err != nil {
+			return err
+		}
+		if err := deleteArtifactNodePlacementsTx(tx, artifactID, deferredNodeIDs); err != nil {
 			return err
 		}
 		finalized = true
@@ -289,16 +314,16 @@ func notifyTemplateCenterArtifactDelete(ctx context.Context, artifactID string) 
 	}
 }
 
-// placementToNode resolves a placement row to a node with a usable host ip,
-// falling back to the local node cache when the recorded ip is empty.
+// placementToNode resolves a placement row to a node, preferring the live
+// address by node id (the recorded ip may be stale after re-registration).
 func placementToNode(p *models.ArtifactNodePlacement) *node.Node {
 	if p == nil {
 		return nil
 	}
 	nodeID := strings.TrimSpace(p.NodeID)
 	nodeIP := strings.TrimSpace(p.NodeIP)
-	if nodeIP == "" && nodeID != "" {
-		if cached, ok := localcache.GetNode(nodeID); ok && cached != nil {
+	if nodeID != "" {
+		if cached, ok := localcache.GetNode(nodeID); ok && cached != nil && strings.TrimSpace(cached.HostIP()) != "" {
 			nodeIP = strings.TrimSpace(cached.HostIP())
 		}
 	}

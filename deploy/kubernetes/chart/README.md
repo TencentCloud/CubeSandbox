@@ -175,6 +175,7 @@ can set it to `false`.
 - runtime tools are available through `/usr/local/bin/containerd-shim-cube-rs`, `/usr/local/bin/cube-runtime`, `/usr/local/bin/cubecli`, and `/usr/local/bin/cubevsmapdump`;
 - `cubeNode.network.autoDetectEthName=true` auto-detects the primary NIC of the Pod's netns (the host's under `hostNetwork`) and patches Cubelet `eth_name`;
 - `cubeNode.hostNetwork` (default `true`) puts the Big Pod on the host network: the netns is the host's, so sandbox tap devices and cubevs hooks stay across Pod recreation (drain until cubelet-restart survival is live-validated). Trade-offs: NetworkPolicy cannot govern sandbox traffic, and cubelet / egress / s3lvol bind on the host. `cube-node-init` preflights cubelet's ports and, with `cubeS3lvol.enabled`, its listen port (`bootstrap.nodeInit.checkHostPorts`, independent of `cidrSkipConflictCheck`); CubeEgress ports are not in that check. Set `false` for the Pod network: NetworkPolicy then applies, but a Pod recreate breaks networking for every sandbox on the node.
+- `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. Do not point it at `/dev/shm/cube-s3lvol`. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
 - `cubeNode.network.cidr` patches Cubelet cubevs/sandbox CIDR (default `172.16.0.0/18`, chosen to avoid common cluster Service CIDR `192.168.0.0/16` while keeping a /18 pool). A Helm `pre-install`/`pre-upgrade` Hook fails fast when this range overlaps the cluster Service CIDR or existing ClusterIPs; set `cubeNode.network.cidrSkipConflictCheck=true` only if you accept that risk. Under `hostNetwork` this CIDR becomes a host route, so an overlap also affects the node's own traffic — on a cluster whose Service CIDR is `172.16.0.0/16` (e.g. TKE) layer the provider preset, such as `values-tke.yaml`.
 - `cubeNode.network.mtu` patches Cubelet `mvm_mtu`, the MTU the sandbox tap is created with and, via `VIRTIO_NET_F_MTU`, the MTU the guest configures. It must not exceed the MTU of the interface the traffic leaves through: on the host network that interface is the node uplink, so `auto` is normally a no-op; on the Pod network it is the CNI interface, which encapsulates below 1500 (Flannel VXLAN is 1450; Calico's documented IPIP default is 1480). A guest on a 1500 tap emits frames the uplink drops, and it cannot recover on its own, because inbound ICMP fragmentation-needed is not forwarded into it, so connections stall rather than fail. The default `auto` lowers `mvm_mtu` to the detected NIC's MTU and never raises it, so it is a no-op wherever the uplink is already >= the packaged value; set an integer in `1280`..`65535` to pin it, or `0` to keep the packaged Cubelet `config.toml` value.
 - `cubeNode.hostNetworkChangeAck` (default `false`) is read only by the `cube-node-hostnet-preflight` Hook (`pre-install`/`pre-upgrade`/`pre-rollback`): an existing release may change `cubeNode.hostNetwork` — recreating every Big Pod — only with it set. Remove the key once that upgrade has gone through. See the upgrade guide for the `helm rollback` caveat.
@@ -202,7 +203,7 @@ To **turn off PVM on one node**: remove the `allow-pvm-bootstrap` label. Bootstr
 ## Build and push images
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0-rc1 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Cube-owned images default to `imagePullPolicy: IfNotPresent`. To pick up a
@@ -255,6 +256,23 @@ The chart installs the `cube-redis` StatefulSet only when `redis.enabled=true` a
 Set `redis.host` to use an existing Redis service; the chart will not install `cube-redis`.
 CubeProxy registry heartbeats resolve Redis by hostname, so a redis Pod IP change self-heals.
 Use an FQDN or IP literal: nginx's `resolver` does not apply search domains.
+
+## S3 addressing for artifacts and warehouse
+
+| Value | Consumer |
+| --- | --- |
+| `controlPlane.artifactStore.s3AddressingStyle` | CubeMaster and CubeTemplateCenter with `s3Backed=true` |
+| `cubeOps.s3.addressingStyle` | CubeOps warehouse |
+
+Both accept `auto`, `path`, and `virtual`, ignoring case and surrounding
+whitespace. Leave the value empty to keep the existing path-style setting.
+Helm checks the effective literal value after environment overrides. The
+bundled MinIO guard covers literal styles and endpoints for CubeOps and for
+the artifact store with `s3Backed=true`. Values supplied through `valueFrom`
+are resolved at runtime. With `s3Backed=false`, a complete `CUBE_S3_*`
+environment can still enable S3 in the artifact services, outside this Helm
+guard. Bundled MinIO only supports `path`; `virtual` fails at render time.
+`virtual` requires an external DNS endpoint that supports bucket subdomains.
 
 ## MinIO and the S3 volume plugin
 
@@ -702,6 +720,11 @@ cubeNode:
 
 ## WebUI and CubeOps
 
+Upgraded CubeOps instances require the `t_cube_node_inventory` table, which
+the default automatic migration creates. See the
+[CubeOps upgrade and rollback instructions](../../../CubeOps/README.md#node-inventory-during-a-rolling-upgrade)
+for schema migration, backup, and binary rollback requirements.
+
 `webui.enabled=true` delivers the one-click WebUI by default and **requires** `cubeOps.enabled=true`:
 
 - `cube-webui` image packages one-click `webui/dist` static assets;
@@ -747,6 +770,20 @@ sh /tmp/cube-diag-k8s.sh cube-system cube
 ```
 
 The script collects Pods, DaemonSets, Deployments, StatefulSets, Services, Endpoints, Events, Helm values/manifests, Pod descriptions, and recent logs for Cube components into a timestamped directory.
+
+## Tracing (optional)
+
+Off by default; the chart never installs a receiver. To export sandbox-lifecycle
+spans, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the trace-emitting components'
+existing per-component `env` arrays. Full instructions — values paths, per-service
+names, the CubeShim env inheritance, and how to disable — are in
+[Helm Install · Tracing configuration](https://cubesandbox.com/guide/kubernetes/install#_8-4-tracing-configuration).
+
+Chinese: [Helm 安装 · 链路追踪配置](https://cubesandbox.com/zh/guide/kubernetes/install#_8-4-链路追踪配置).
+
+For the traced workflows, the span attributes to query on, and how to read stage
+durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
+[分布式链路追踪](https://cubesandbox.com/zh/guide/tracing).
 
 ## CubeEgress
 

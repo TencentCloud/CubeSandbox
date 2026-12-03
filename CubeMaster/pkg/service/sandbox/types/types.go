@@ -19,6 +19,14 @@ import (
 // See docs/guide/lifecycle.md — Timeout semantics (canonical).
 const NeverTimeout = -1
 
+// endAtStatus values carried on the sandbox query responses, so callers can
+// tell a real never-timeout from a failed deadline lookup.
+const (
+	EndAtStatusDeadline = "deadline"
+	EndAtStatusNever    = "never"
+	EndAtStatusUnknown  = "unknown"
+)
+
 // TimeoutPtr is a convenience constructor for the pointer-typed
 // CreateCubeSandboxReq.Timeout field.
 func TimeoutPtr(v int) *int {
@@ -98,6 +106,10 @@ type CreateCubeSandboxReq struct {
 	// should transparently resume it. Default false means a request hitting a
 	// paused sandbox returns an error instead.
 	AutoResume bool `json:"auto_resume,omitempty"`
+
+	// Resources optionally overrides the template's CPU and/or memory within
+	// the template's [boot, max] hotplug bounds.
+	Resources *Resource `json:"resources,omitempty"`
 }
 
 func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
@@ -126,12 +138,15 @@ func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
 }
 
 type CreateCubeSandboxRes struct {
-	RequestID string
-	Ret       *Ret   `json:"ret,omitempty"`
-	SandboxID string `json:"sandbox_id,omitempty"`
-	SandboxIP string `json:"sandbox_ip,omitempty"`
-	HostID    string `json:"host_id,omitempty"`
-	HostIP    string `json:"host_ip,omitempty"`
+	// CreateNotStarted certifies that no node RPC was issued and none can start
+	// after this response. Internal callers may release pre-create reservations.
+	CreateNotStarted bool `json:"-"`
+	RequestID        string
+	Ret              *Ret   `json:"ret,omitempty"`
+	SandboxID        string `json:"sandbox_id,omitempty"`
+	SandboxIP        string `json:"sandbox_ip,omitempty"`
+	HostID           string `json:"host_id,omitempty"`
+	HostIP           string `json:"host_ip,omitempty"`
 	// TrafficAccessToken is populated only when the request set
 	// CubeNetworkConfig.AllowPublicTraffic = false. Empty otherwise.
 	TrafficAccessToken string            `json:"traffic_access_token,omitempty"`
@@ -165,6 +180,8 @@ type CubeNetworkConfig struct {
 	// MaskRequestHost is an ingress-only Host authority template consumed by
 	// CubeProxy. It is intentionally not forwarded to Cubelet.
 	MaskRequestHost *string `json:"maskRequestHost,omitempty"`
+	// Set when the config carried rules, which are scrubbed from this echo.
+	RulesPresent *bool `json:"rules_present,omitempty"`
 }
 
 // EgressRule is an L7 egress rule, evaluated first-match-wins.
@@ -221,6 +238,7 @@ func (c *CubeNetworkConfig) DeepCopy() *CubeNetworkConfig {
 		AllowOut:            append([]string(nil), c.AllowOut...),
 		DenyOut:             append([]string(nil), c.DenyOut...),
 		MaskRequestHost:     cloneStringPtr(c.MaskRequestHost),
+		RulesPresent:        cloneBoolPtr(c.RulesPresent),
 	}
 	if len(c.Rules) > 0 {
 		out.Rules = make([]*EgressRule, 0, len(c.Rules))
@@ -369,6 +387,8 @@ type Container struct {
 	HostAliases []*HostAlias      `json:"host_aliases,omitempty"`
 	Prestop     *PreStop          `json:"prestop,omitempty"`
 	Poststop    *PostStop         `json:"poststop,omitempty"`
+
+	Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
 
 	Id    string `json:"id,omitempty"`
 	Hooks *Hooks `json:"hooks,omitempty"`
@@ -607,6 +627,24 @@ type SandboxBriefData struct {
 	EndAt           int64              `json:"end_at,omitempty"`
 	VolumeMounts    []*VolumeMountInfo `json:"volume_mounts,omitempty"`
 	RestartStatus   *RestartStatus     `json:"restart_status,omitempty"`
+	// Echo of the persisted spec; pointers distinguish "spec not read" from explicit false.
+	AutoPause         *bool              `json:"auto_pause,omitempty"`
+	AutoResume        *bool              `json:"auto_resume,omitempty"`
+	CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
+	// One of the EndAtStatus* constants; empty when the spec was not read.
+	EndAtStatus string `json:"end_at_status,omitempty"`
+}
+
+// MarshalJSON scrubs egress rules on the wire; see scrubEchoNetworkConfig.
+func (d SandboxBriefData) MarshalJSON() ([]byte, error) {
+	type alias SandboxBriefData
+	return FastestJsoniter.Marshal(&struct {
+		CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
+		*alias
+	}{
+		CubeNetworkConfig: scrubEchoNetworkConfig(d.CubeNetworkConfig),
+		alias:             (*alias)(&d),
+	})
 }
 
 type GetCubeSandboxReq struct {
@@ -628,6 +666,7 @@ type GetCubeSandboxRes struct {
 type SandboxData struct {
 	SandboxID              string            `json:"sandbox_id,omitempty"`
 	Status                 int32             `json:"status,omitempty"`
+	ErrorReason            string            `json:"error_reason,omitempty"`
 	HostID                 string            `json:"host_id,omitempty"`
 	HostIP                 string            `json:"host_ip,omitempty"`
 	SandboxIP              string            `json:"sandbox_ip,omitempty"`
@@ -647,6 +686,33 @@ type SandboxData struct {
 	VolumeMounts        []*VolumeMountInfo `json:"volume_mounts,omitempty"`
 	RestartStatus       *RestartStatus     `json:"restart_status,omitempty"`
 	ConfiguredQos       *qos.Config        `json:"configured_qos,omitempty"`
+	// Echo of the persisted spec; pointers distinguish "spec not read" from explicit false.
+	AutoPause         *bool              `json:"auto_pause,omitempty"`
+	AutoResume        *bool              `json:"auto_resume,omitempty"`
+	CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
+	// One of the EndAtStatus* constants; empty when the spec was not read.
+	EndAtStatus string `json:"end_at_status,omitempty"`
+}
+
+// MarshalJSON scrubs egress rules on the wire; see SandboxBriefData.
+func (d SandboxData) MarshalJSON() ([]byte, error) {
+	type alias SandboxData
+	return FastestJsoniter.Marshal(&struct {
+		CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
+		*alias
+	}{
+		CubeNetworkConfig: scrubEchoNetworkConfig(d.CubeNetworkConfig),
+		alias:             (*alias)(&d),
+	})
+}
+
+func scrubEchoNetworkConfig(cfg *CubeNetworkConfig) *CubeNetworkConfig {
+	if cfg == nil {
+		return nil
+	}
+	out := *cfg
+	out.Rules = nil
+	return &out
 }
 
 // RestartStatus is the control-plane view of node-local restarts. It is
@@ -730,6 +796,8 @@ type CreateTemplateFromImageReq struct {
 	ContainerOverrides *ContainerOverrides `json:"container_overrides,omitempty"`
 	Wait               bool                `json:"wait,omitempty"`
 
+	Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
+
 	// WithCubeCA controls whether CubeMaster bakes the host-side
 	// CubeEgress root CA into the template's rootfs. *bool gives a
 	// three-state wire encoding so the CLI can ship a "default true"
@@ -747,9 +815,21 @@ type CreateTemplateFromImageReq struct {
 	// device topology.
 	EnableIvshmem *bool `json:"enable_ivshmem,omitempty"`
 
+	// CgroupMode selects the cgroup hierarchy for the template and every
+	// sandbox created from it. Empty keeps the default unified (v2)
+	// hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself
+	// (required by Android init).
+	CgroupMode *string `json:"cgroup_mode,omitempty"`
+
 	// Backend is the CoW store (xfs｜s3) for this template and every
 	// sandbox / pause-snap / commit snapshot created from it. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+
+	// MaxCPU and MaxMemory declare the upper vCPU and memory hotplug ceilings
+	// reserved in the template VM snapshot (e.g. "8000m" / "8192Mi"). Sandboxes
+	// created from this template may request specs within [boot, max].
+	MaxCPU    string `json:"max_cpu,omitempty"`
+	MaxMemory string `json:"max_memory,omitempty"`
 }
 
 type RedoTemplateFromImageReq struct {
@@ -799,6 +879,7 @@ type TemplateImageJobInfo struct {
 	FailedNodeCount         int32               `json:"failed_node_count,omitempty"`
 	TemplateStatus          string              `json:"template_status,omitempty"`
 	ArtifactStatus          string              `json:"artifact_status,omitempty"`
+	NeedsFullRebuild        bool                `json:"-"`
 	PullTotalBytes          int64               `json:"pull_total_bytes,omitempty"`
 	PullDownloadedBytes     int64               `json:"pull_downloaded_bytes,omitempty"`
 	PullTotalLayers         int32               `json:"pull_total_layers,omitempty"`

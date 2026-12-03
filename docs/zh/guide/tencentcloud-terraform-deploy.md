@@ -291,7 +291,7 @@ export TENCENTCLOUD_TKE_NODE_COUNT=2                 # TKE worker 节点数（�
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
 export TENCENTCLOUD_USE_TCR=false                    # 默认：公网预置镜像
 export TENCENTCLOUD_USE_CFS=false                    # 默认：无 CFS
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0-rc1
+export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
 export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
 ```
 
@@ -645,6 +645,10 @@ ssh -i terraform/tencentcloud/.ssh/id_rsa -p 443 -o StrictHostKeyChecking=no roo
 - **默认**：`create.sh` 在跳板机上用内置 `mkcert` 生成**自签名**证书对（SAN：`cube.app`、`*.cube.app`、`localhost`、`127.0.0.1`），下载到 `terraform/tencentcloud/cubeproxy-certs/`，Terraform 将该目录下所有文件打包进 `cubeproxy-certs` Secret（因含 TLS 私钥，用 Secret 而非 ConfigMap），以只读方式挂载到 cube-proxy pod 的 `/usr/local/openresty/nginx/certs/`。
 - **自带证书**：运行 `create.sh` 前，把你的 PEM 证书 + 私钥放入 `terraform/tencentcloud/cubeproxy-certs/`，文件名必须正好是 `cube.app+3.pem` 与 `cube.app+3-key.pem`（nginx 期望的名字），并覆盖 `cube.app` 与 `*.cube.app` 这两个 SAN。`create.sh` 会复用已有文件而不重新生成，因此 CA 签发的证书会被原样使用，不再有自签名告警。
 - **轮换证书**：替换这两个文件并重跑 `create.sh`；部署阶段会刷新 `cubeproxy-certs` Secret 并重启 cube-proxy 以加载新证书。自签名默认证书会在浏览器/客户端触发"不受信任 CA"告警，任何非用完即弃的场景都应替换它。
+
+## 高级：信任私有 CA 镜像仓库
+
+若 `cube-templatecenter` 需要从私有 CA 签发的镜像仓库拉取基础镜像，可通过 Terraform 变量传入 CA 证书（`templatecenter_trusted_ca_certs` 由 Terraform 托管 ConfigMap，或 `templatecenter_trusted_ca_existing_config_map` 引用 `cubesandbox` 中自建的 ConfigMap）。推荐写入 `deploy/one-click/terraform/tencentcloud/terraform.tfvars` 以跨次重跑持久化；完整用法、校验规则与验证命令见 [one-click 部署说明 — 私有 CA 镜像仓库信任](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#私有-ca-镜像仓库信任可信-ca-证书)。
 
 ## 故障排查
 

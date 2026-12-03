@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,12 +23,15 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type pauseSnapshotConfig struct {
@@ -139,6 +144,79 @@ func stampedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
 	return strings.TrimSpace(sb.Annotations[constants.MasterAnnotationPauseSnapshotID])
 }
 
+// restorePauseSnapshotStamp rolls the pause.snapshot.id stamp back after a
+// pre-freeze busy reject so the CubeBox still names the live restore base
+// (prevLiveSnap). An empty prevLiveSnap clears the stamp entirely.
+func restorePauseSnapshotStamp(sb *cubeboxstore.CubeBox, prevLiveSnap string) {
+	if sb == nil {
+		return
+	}
+	prevLiveSnap = strings.TrimSpace(prevLiveSnap)
+	if prevLiveSnap != "" {
+		stampPauseSnapshotID(sb, prevLiveSnap)
+		return
+	}
+	clearPauseSnapshotStamp(sb)
+}
+
+func clearPauseSnapshotStamp(sb *cubeboxstore.CubeBox) {
+	clearCubeBoxMetaKey(sb, constants.MasterAnnotationPauseSnapshotID)
+}
+
+// stampAbortedPauseSnapshotID records a busy-reject pause attempt whose CoW
+// cleanup failed, so Destroy can still GC tpl-<snapID>-memory after the live
+// pause.snapshot.id stamp is rolled back to the restore base.
+func stampAbortedPauseSnapshotID(sb *cubeboxstore.CubeBox, snapID string) {
+	snapID = strings.TrimSpace(snapID)
+	if sb == nil || snapID == "" {
+		return
+	}
+	sb.AddLabels(map[string]string{constants.MasterAnnotationPauseAbortedSnapshotID: snapID})
+	sb.AddAnnotations(map[string]string{constants.MasterAnnotationPauseAbortedSnapshotID: snapID})
+}
+
+func clearAbortedPauseSnapshotStamp(sb *cubeboxstore.CubeBox) {
+	clearCubeBoxMetaKey(sb, constants.MasterAnnotationPauseAbortedSnapshotID)
+}
+
+func abortedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
+	if sb == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(sb.Labels[constants.MasterAnnotationPauseAbortedSnapshotID]); id != "" {
+		return id
+	}
+	return strings.TrimSpace(sb.Annotations[constants.MasterAnnotationPauseAbortedSnapshotID])
+}
+
+func clearCubeBoxMetaKey(sb *cubeboxstore.CubeBox, key string) {
+	if sb == nil || key == "" {
+		return
+	}
+	sb.MetaLock.Lock()
+	defer sb.MetaLock.Unlock()
+	if sb.Labels != nil {
+		next := make(map[string]string, len(sb.Labels))
+		for k, v := range sb.Labels {
+			if k == key {
+				continue
+			}
+			next[k] = v
+		}
+		sb.Labels = next
+	}
+	if sb.Annotations != nil {
+		next := make(map[string]string, len(sb.Annotations))
+		for k, v := range sb.Annotations {
+			if k == key {
+				continue
+			}
+			next[k] = v
+		}
+		sb.Annotations = next
+	}
+}
+
 func (s *service) listCubeboxes() []*cubeboxstore.CubeBox {
 	if listCubeboxesForTest != nil {
 		return listCubeboxesForTest()
@@ -159,6 +237,7 @@ var listCubeboxesForTest func() []*cubeboxstore.CubeBox
 func rejectUserCubeMasterLabel(key string) bool {
 	switch strings.TrimSpace(key) {
 	case constants.MasterAnnotationPauseSnapshotID,
+		constants.MasterAnnotationPauseAbortedSnapshotID,
 		constants.MasterAnnotationLaunchMemorySnapshotID,
 		constants.MasterAnnotationRuntimeRestoreSnapshotID,
 		constants.MasterAnnotationRuntimeRestoreSnapshotAttachedAt:
@@ -276,6 +355,21 @@ func replacedLivePauseSnapshotID(prev, newID string) string {
 	return prev
 }
 
+// Runtime and storage boundaries for pause failure-path regression tests.
+var (
+	pauseSnapshotSpec      = (*service).getCubeboxSnapshotSpec
+	pauseSnapshotLayout    = prepareSnapshotWorkLayout
+	pauseSnapshotRootfs    = storage.GetSandboxRootfsFor
+	pauseSnapshotMemory    = preparePauseMemoryArtifact
+	pausePrepareMetadata   = snapshotWorkLayout.prepareWork
+	pauseReleaseMetadata   = snapshotWorkLayout.releaseMetadata
+	pauseCleanupObjects    = cleanupCowSnapshotObjectsOn
+	pauseCommitRootfs      = storage.CommitRootfsFor
+	pauseDeactivateObjects = deactivateCowSnapshotObjectsOn
+	pauseFinalizePackage   = storage.FinalizePublishedPackage
+	pauseDestroyLive       = (*service).destroyLiveAfterPause
+)
+
 // updateWithPauseCow pauses a running sandbox into a CubeCow-backed catalog
 // snapshot (same layout as CommitSandbox), packs sandbox_spec.json beside the
 // snapshot files, asks the shim to exit, then fully destroys the live sandbox.
@@ -294,6 +388,37 @@ func (s *service) updateWithPauseCow(
 		"step":      "pauseCow",
 		"sandboxID": req.SandboxID,
 	})
+
+	rootCtx := ctx
+	var stageSpan trace.Span
+	var stageCtx context.Context
+	endStage := func(code int) {
+		if stageSpan == nil {
+			return
+		}
+		telemetry.EndWithCode(stageSpan, code)
+		stageSpan = nil
+	}
+	startStage := func(name string, attrs ...attribute.KeyValue) context.Context {
+		endStage(int(rsp.GetRet().GetRetCode()))
+		c, active := telemetry.StartIfTraced(rootCtx, name, trace.WithAttributes(attrs...))
+		stageSpan = active
+		stageCtx = c
+		return c
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if stageSpan != nil {
+				telemetry.End(stageSpan, errors.New("pause panicked"))
+				stageSpan = nil
+			}
+			panic(r)
+		}
+		endStage(int(rsp.GetRet().GetRetCode()))
+	}()
+
+	ctx = startStage(telemetry.SpanPausePrepare,
+		attribute.String(telemetry.AttrSandboxID, req.SandboxID))
 
 	snapID, err := resolvePauseSnapshotID(req)
 	if err != nil {
@@ -338,7 +463,24 @@ func (s *service) updateWithPauseCow(
 		}()
 	}
 
-	spec, err := s.getCubeboxSnapshotSpec(ctx, req.SandboxID)
+	// Cheap exec preflight before layout / memory clone / preStop. Open exec
+	// sessions make PauseToSnapshot fail with the same busy wording; CLM
+	// retries about every 5s and must not redo JuiceFS clone work each cycle.
+	// Skip the preflight when the shim declares it does not route the action.
+	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
+		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
+			if isPauseBusyReject(busyErr.Error()) {
+				restorePauseSnapshotStamp(sb, prevLiveSnap)
+				_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, sb.ID)
+				rsp.Ret.RetCode = errorcode.ErrorCode_TaskPauseFailed
+				rsp.Ret.RetMsg = busyErr.Error()
+				return rsp, nil
+			}
+			stepLog.Warnf("CheckPauseAllowed preflight unavailable; continuing to PauseToSnapshot: %v", busyErr)
+		}
+	}
+
+	spec, err := pauseSnapshotSpec(s, ctx, req.SandboxID)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to get cubebox spec: %v", err)
@@ -357,19 +499,25 @@ func (s *service) updateWithPauseCow(
 	}
 
 	specDir := fmt.Sprintf("%dC%dM", resourceSpec.CPU, resourceSpec.Memory)
-	layout, err := prepareSnapshotWorkLayout(backend, storage.SnapshotKindPause, snapID, "", specDir)
+	layout, err := pauseSnapshotLayout(backend, storage.SnapshotKindPause, snapID, "", specDir)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = fmt.Sprintf("invalid pause snapshot path: %v", err)
 		return rsp, nil
 	}
+	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, snapID)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	defer releaseMetadataWrite()
 	snapshotPath := layout.Home
-	tmpSnapshotPath := layout.TmpHome
 
 	memorySizeBytes := snapshotMemorySizeBytes(resourceSpec.Memory)
 	// Resolve live rootfs now; CommitRootfs runs *after* PauseToSnapshot so the
 	// disk snapshot matches the frozen memory (guest cannot write after pause).
-	sourceRootfs, err := storage.GetSandboxRootfsFor(ctx, backend, req.SandboxID, rootVolumeName)
+	sourceRootfs, err := pauseSnapshotRootfs(ctx, backend, req.SandboxID, rootVolumeName)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resolve sandbox rootfs: %v", err)
@@ -379,16 +527,13 @@ func (s *service) updateWithPauseCow(
 	// Metadata layout creation and the memory base clone touch independent
 	// objects. Run them together so JuiceFS metadata latency is paid once on
 	// the pause critical path.
-	cleanupPreparedLayout := func() {
-		layout.releaseMetadata(ctx)
+	cleanupPreparedLayout := func(cleanupCtx context.Context) {
+		pauseReleaseMetadata(layout, cleanupCtx)
 		layout.discardTmpDir()
-		if !layout.usesTmpRename() {
-			_ = os.RemoveAll(layout.Home) // NOCC:Path Traversal()
-		}
 	}
 	stageTimings.SetupMS = durationMS(time.Since(pauseStarted))
 	prepareStarted := time.Now()
-	layout.resetTmpDir()
+	layout.discardTmpDir()
 	type layoutPrepareResult struct {
 		err      error
 		duration time.Duration
@@ -396,19 +541,19 @@ func (s *service) updateWithPauseCow(
 	layoutReady := make(chan layoutPrepareResult, 1)
 	go func() {
 		start := time.Now()
-		layoutReady <- layoutPrepareResult{err: layout.prepareWork(ctx), duration: time.Since(start)}
+		layoutReady <- layoutPrepareResult{err: pausePrepareMetadata(layout, ctx), duration: time.Since(start)}
 	}()
 
 	// Own volume if this sandbox has one; otherwise the start template/snapshot.
 	memoryCloneStarted := time.Now()
-	memoryObject, snapshotType, err := preparePauseMemoryArtifact(ctx, stepLog, sb, snapID, prevLiveSnap, memorySizeBytes, backend)
+	memoryObject, snapshotType, err := pauseSnapshotMemory(ctx, stepLog, sb, snapID, prevLiveSnap, memorySizeBytes, backend)
 	stageTimings.MemoryCloneMS = durationMS(time.Since(memoryCloneStarted))
 	layoutResult := <-layoutReady
 	layoutErr := layoutResult.err
 	stageTimings.LayoutPrepareMS = durationMS(layoutResult.duration)
 	stageTimings.PrepareWallMS = durationMS(time.Since(prepareStarted))
 	if err != nil {
-		cleanupPreparedLayout()
+		cleanupPreparedLayout(ctx)
 		if errors.Is(err, storage.ErrCowObjectAlreadyExists) {
 			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 			rsp.Ret.RetMsg = fmt.Sprintf("pause memory object already exists: %v", err)
@@ -421,8 +566,8 @@ func (s *service) updateWithPauseCow(
 		return rsp, nil
 	}
 	if err := validateSnapshotMemoryObject(memoryObject, memorySizeBytes); err != nil {
-		cleanupPreparedLayout()
-		cleanupCowSnapshotObjectsOn(ctx, stepLog, backend, memoryObject, nil)
+		cleanupPreparedLayout(ctx)
+		pauseCleanupObjects(ctx, stepLog, backend, memoryObject, nil)
 		s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = err.Error()
@@ -430,14 +575,16 @@ func (s *service) updateWithPauseCow(
 	}
 
 	var rootfsObject *storage.CowSnapshotObject
-	cleanupArtifacts := func() {
-		cleanupPreparedLayout()
-		cleanupCowSnapshotObjectsOn(ctx, stepLog, backend, memoryObject, rootfsObject)
-		s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
+	cleanupArtifacts := func(base context.Context) bool {
+		c := telemetry.DetachTrace(base, stageCtx)
+		cleanupPreparedLayout(c)
+		objectsOK := pauseCleanupObjects(c, stepLog, backend, memoryObject, rootfsObject)
+		catalogOK := s.bestEffortCleanupPauseSnapshot(c, req.RequestID, snapID, backend)
+		return objectsOK && catalogOK
 	}
 
 	if layoutErr != nil {
-		cleanupArtifacts()
+		cleanupArtifacts(ctx)
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to create pause snapshot dir: %v", layoutErr)
 		return rsp, nil
@@ -465,7 +612,7 @@ func (s *service) updateWithPauseCow(
 	defer workCancel()
 
 	failPause := func(code errorcode.ErrorCode, msg string) (*cubebox.UpdateCubeSandboxResponse, error) {
-		cleanupArtifacts()
+		cleanupArtifacts(ctx)
 		markLocalPauseFailed(sb, errors.New(msg))
 		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
 		rsp.Ret.RetCode = code
@@ -481,6 +628,7 @@ func (s *service) updateWithPauseCow(
 				// FinishedAt while PausingAt is set (State prefers PausingAt).
 				status.FinishedAt = 0
 				status.Unknown = false
+				status.ExitUnobserved = false
 				status.Reason = ""
 				status.Message = ""
 				return status, nil
@@ -516,16 +664,26 @@ func (s *service) updateWithPauseCow(
 
 	stepLog.Infof("PauseToSnapshot destination=%s memory_vol=%s snapID=%s snapshot_type=%s",
 		layout.MetaWork, memURL, snapID, pauseCfg.SnapshotType)
+	captureCtx := telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPauseCapture,
+		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
 	// Shim returns Update OK and stays alive (Paused). Any error is Pause
 	// failure — do not treat ttrpc closed as success (shim no longer self-exits
 	// on PauseToSnapshot). Cubelet reaps the shim via keep_tombstone Delete below.
 	vmmPauseStarted := time.Now()
-	if err := task.Update(workCtx, containerd.WithAnnotations(map[string]string{
+	if err := task.Update(captureCtx, containerd.WithAnnotations(map[string]string{
 		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
 		shimUpdatePauseSnapshotAnnotation: string(cfgJSON),
 	})); err != nil {
-		cleanupArtifacts()
-		markLocalPauseFailed(sb, err)
+		cleanupOK := cleanupArtifacts(ctx)
+		// Shim rejects Pause while exec sessions are open *before* freezing
+		// the VM. That is retryable: clear the in-flight PausingAt markers,
+		// restore the previous pause.snapshot.id stamp (so lineage/GC still
+		// name the live restore base), and leave the sandbox RUNNING.
+		if isPauseBusyReject(err.Error()) {
+			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
+		} else {
+			markLocalPauseFailed(sb, err)
+		}
 		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskPauseFailed
 		rsp.Ret.RetMsg = err.Error()
@@ -535,6 +693,8 @@ func (s *service) updateWithPauseCow(
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
 	// Pause fails and the sandbox is not Resume-able (delete only).
+	workCtx = telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPausePublish,
+		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
 	type rootfsCommitResult struct {
 		object   *storage.CowSnapshotObject
 		err      error
@@ -544,11 +704,14 @@ func (s *service) updateWithPauseCow(
 	rootfsReady := make(chan rootfsCommitResult, 1)
 	go func() {
 		start := time.Now()
-		object, commitErr := storage.CommitRootfsFor(workCtx, backend, sourceRootfs, snapID)
+		object, commitErr := pauseCommitRootfs(workCtx, backend, sourceRootfs, snapID)
 		rootfsReady <- rootfsCommitResult{object: object, err: commitErr, duration: time.Since(start)}
 	}()
 	specWriteStarted := time.Now()
 	specErr := writePauseSandboxSpec(layout.MetaWork, pauseSpec)
+	if specErr == nil {
+		specErr = recordWritableLayer(layout.MetaWork, effectiveSandboxWritableLayer(sb))
+	}
 	stageTimings.SpecWriteMS = durationMS(time.Since(specWriteStarted))
 	rootfsResult := <-rootfsReady
 	stageTimings.RootfsCloneMS = durationMS(rootfsResult.duration)
@@ -566,18 +729,19 @@ func (s *service) updateWithPauseCow(
 	if specErr != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
 	}
+	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
+		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("invalid pause snapshot metadata: %v", err))
+	}
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
-	if err := deactivateCowSnapshotObjectsOn(workCtx, stepLog, backend, memoryObject, rootfsObject); err != nil {
+	if err := pauseDeactivateObjects(workCtx, stepLog, backend, memoryObject, rootfsObject); err != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to deactivate pause snapshot objects: %v", err))
 	}
-	if layout.usesTmpRename() {
-		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
-		if err := os.Rename(tmpSnapshotPath, snapshotPath); err != nil {
-			return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to move pause snapshot: %v", err))
-		}
+	if err := layout.publish(); err != nil {
+		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to move pause snapshot: %v", err))
 	}
 	if err := storage.EnsureShimSpecDirLink(layout.Home, specDir); err != nil {
+		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
@@ -591,25 +755,27 @@ func (s *service) updateWithPauseCow(
 		RootfsKind:      rootfsObject.Kind,
 		MemoryVol:       memoryObject.Name,
 		MemoryKind:      memoryObject.Kind,
-		MetadataVol:     storage.S3MetadataCatalogVol(backend, snapID),
-		MetadataKind:    storage.S3MetadataCatalogKind(backend),
 		RootfsSizeBytes: rootfsObject.SizeBytes,
 		Kind:            storage.CatalogKindPauseSnapshot,
 		Backend:         backend,
 	}); err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
-		_ = storage.UnmountS3Metadata(layout.MetaDir)
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 		return failPause(errorcode.ErrorCode_Unknown,
 			fmt.Sprintf("failed to persist pause snapshot catalog for %s: %v", snapID, err))
 	}
-	// S3: seal memory/metadata work volumes to RO snapshots before Upload.
-	if err := storage.FinalizeS3PackageSnapshots(workCtx, backend, snapID); err != nil {
-		_ = storage.UnmountS3Metadata(layout.MetaDir)
+	// Post-publish packaging: no-op on XFS/JFS, seal on S3.
+	if finalizeRes, err := pauseFinalizePackage(workCtx, backend, snapID); err != nil {
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 		return failPause(errorcode.ErrorCode_Unknown,
-			fmt.Sprintf("failed to seal s3 pause package snapshots for %s: %v", snapID, err))
+			fmt.Sprintf("failed to finalize pause package snapshots for %s: %v", snapID, err))
+	} else if finalizeRes.CleanupErr != nil {
+		if finalizeRes.Sealed {
+			stepLog.Warnf("pause package %s sealed with deferred post-seal cleanup: %v", snapID, finalizeRes.CleanupErr)
+		} else {
+			stepLog.Warnf("pause package %s left unsealed, keeping it for cleanup: %v", snapID, finalizeRes.CleanupErr)
+		}
 	}
 
 	// Mark PAUSED before keep_tombstone Destroy so the destroy path takes the
@@ -622,6 +788,7 @@ func (s *service) updateWithPauseCow(
 				status.PausingAt = 0
 				status.FinishedAt = 0
 				status.Unknown = false
+				status.ExitUnobserved = false
 				return status, nil
 			})
 		}
@@ -639,8 +806,10 @@ func (s *service) updateWithPauseCow(
 	stageTimings.PackageFinalizeMS = durationMS(time.Since(packageFinalizeStarted))
 
 	stepLog.Infof("PauseToSnapshot completed: snapID=%s path=%s; running in-process keep_tombstone Destroy", snapID, snapshotPath)
+	workCtx = telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPauseTeardown,
+		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
 	destroyStarted := time.Now()
-	extInfo, err := s.destroyLiveAfterPause(workCtx, req, sb, pauseStateSyncErr != nil)
+	extInfo, err := pauseDestroyLive(s, workCtx, req, sb, pauseStateSyncErr != nil)
 	stageTimings.DestroyLiveMS = durationMS(time.Since(destroyStarted))
 	// Always attach whatever volume ref events were observed — Detach may have
 	// succeeded (node 1→0) even when later cleanup fails. Master still needs
@@ -660,6 +829,14 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
+	}
+	if volumes, err := pausePackagePluginVolumes(pauseSpec); err != nil {
+		stepLog.Warnf("read plugin volumes from pause spec: %v", err)
+	} else if len(volumes) != 0 {
+		if rsp.ExtInfo == nil {
+			rsp.ExtInfo = make(map[string][]byte)
+		}
+		rsp.ExtInfo[cubebox.ExtPausePluginVolumeIDs], _ = json.Marshal(slices.Sorted(maps.Keys(volumes)))
 	}
 	stageTimings.CubeletTotalMS = durationMS(time.Since(pauseStarted))
 	stageTimings.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -758,6 +935,85 @@ func markPauseDestroyPending(sb *cubeboxstore.CubeBox, requestID string) bool {
 	return true
 }
 
+// pauseBusyRejectMessage is the pre-capability pause-busy wording.
+// Coded messages emit it behind shim_error_pause_busy.
+const pauseBusyRejectMessage = "sandbox pause forbidding, terminate exec tasks first"
+
+// pauseFailedReason is stamped by markLocalPauseFailed and cleared by
+// clearLocalPauseAttempt on a retryable busy reject.
+const pauseFailedReason = "PauseFailed"
+
+// preflightPauseNotBusy asks the shim whether open exec sessions would block
+// Pause, before Cubelet clones the memory volume or runs preStop.
+func (s *service) preflightPauseNotBusy(ctx context.Context, sb *cubeboxstore.CubeBox) error {
+	if preflightPauseNotBusyForTest != nil {
+		return preflightPauseNotBusyForTest(ctx, sb)
+	}
+	if sb == nil {
+		return nil
+	}
+	first := sb.FirstContainer()
+	if first == nil || first.Container == nil {
+		return nil
+	}
+	ns := sb.Namespace
+	if ns == "" {
+		ns = namespaces.Default
+	}
+	ctx = namespaces.WithNamespace(ctx, ns)
+	task, err := first.Container.Task(ctx, nil)
+	if err != nil {
+		// Let the later Pause path surface the missing-task error.
+		return nil
+	}
+	return task.Update(ctx, containerd.WithAnnotations(map[string]string{
+		shimUpdateActionAnnotation: shimUpdateCheckPauseAllowedAction,
+	}))
+}
+
+// preflightPauseNotBusyForTest, when set, replaces the shim Update preflight
+// so busy-path unit tests do not need a live containerd task.
+var preflightPauseNotBusyForTest func(ctx context.Context, sb *cubeboxstore.CubeBox) error
+
+// applyPauseBusyRejectLocalState rolls local pause bookkeeping back after a
+// pre-freeze busy reject. cleanupOK false means CoW/catalog delete failed, so
+// the aborted snap id is retained for Destroy GC while the live stamp returns
+// to prevLiveSnap for lineage.
+func applyPauseBusyRejectLocalState(sb *cubeboxstore.CubeBox, prevLiveSnap, snapID string, cleanupOK bool) {
+	clearLocalPauseAttempt(sb)
+	restorePauseSnapshotStamp(sb, prevLiveSnap)
+	if !cleanupOK {
+		stampAbortedPauseSnapshotID(sb, snapID)
+		return
+	}
+	clearAbortedPauseSnapshotStamp(sb)
+}
+
+// clearLocalPauseAttempt rolls back in-flight pause bookkeeping when Pause
+// never left the sandbox running (busy reject). Unlike markLocalPauseFailed,
+// this does not stamp Unknown / PauseFailed.
+func clearLocalPauseAttempt(sb *cubeboxstore.CubeBox) {
+	if sb == nil {
+		return
+	}
+	for _, c := range sb.AllContainers() {
+		if c == nil || c.Status == nil {
+			continue
+		}
+		_ = c.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
+			status.PausingAt = 0
+			status.PausedAt = 0
+			status.Unknown = false
+			status.ExitUnobserved = false
+			if status.Reason == pauseFailedReason {
+				status.Reason = ""
+				status.Message = ""
+			}
+			return status, nil
+		})
+	}
+}
+
 // markLocalPauseFailed records a terminal Pause failure without EXITED.
 // Master keeps the sandbox proxy + FAILED pausesnap for user visibility.
 func markLocalPauseFailed(sb *cubeboxstore.CubeBox, cause error) {
@@ -777,7 +1033,7 @@ func markLocalPauseFailed(sb *cubeboxstore.CubeBox, cause error) {
 			status.PausedAt = 0
 			status.FinishedAt = 0
 			status.Unknown = true
-			status.Reason = "PauseFailed"
+			status.Reason = pauseFailedReason
 			status.Message = msg
 			return status, nil
 		})
@@ -890,10 +1146,11 @@ func pauseSnapIDToGCOnDestroy(req *cubebox.DestroyCubeSandboxRequest, sb *cubebo
 // bestEffortCleanupPauseSnapshot removes a pause catalog. After Pause
 // succeeds Cubelet GCs the previous live pause snap here; Destroy is the
 // leftover / failed-pause fallback. Master is not in this path.
-func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID, snapID, backend string) {
+// Returns false when cleanup was attempted and failed.
+func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID, snapID, backend string) bool {
 	snapID = strings.TrimSpace(snapID)
 	if snapID == "" {
-		return
+		return true
 	}
 	cleanupRsp, err := s.cleanupTemplate(ctx, &cubebox.CleanupTemplateRequest{
 		RequestID:  requestID,
@@ -902,11 +1159,13 @@ func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID,
 	}, false)
 	if err != nil {
 		log.G(ctx).Warnf("pause-snap GC after destroy failed snap=%s: %v", snapID, err)
-		return
+		return false
 	}
 	if cleanupRsp != nil && cleanupRsp.GetRet() != nil &&
 		cleanupRsp.GetRet().GetRetCode() != errorcode.ErrorCode_Success {
 		log.G(ctx).Warnf("pause-snap GC after destroy snap=%s ret=%v msg=%s",
 			snapID, cleanupRsp.GetRet().GetRetCode(), cleanupRsp.GetRet().GetRetMsg())
+		return false
 	}
+	return true
 }

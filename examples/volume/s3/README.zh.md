@@ -4,7 +4,7 @@
 
 > **本页是"操作参考"**：面向需要**手动部署插件 / 接入外部 S3** 的运维人员。
 >
-> **如果你用的是默认安装（one-click 或 Helm 默认值）** —— 安装脚本已经自动起好 MinIO、装好插件、写好凭证，你**不需要看本页**，直接看用户教程：[S3 持久卷](../../../docs/zh/guide/s3-volume.md)。
+> **如果你用的是默认安装（one-click 或 Helm 默认值）** —— 安装脚本已经自动起好 MinIO、装好插件、写好凭证，你**不需要看本页**，直接看用户教程：[S3 持久卷](../../../docs/zh/guide/volume.md)。
 
 English: [README.md](README.md)
 
@@ -27,7 +27,7 @@ CubeSandbox 的沙箱默认是临时的，销毁即丢数据。Volume 插件给�
 
 | 你的情况 | 去哪 |
 |----------|------|
-| 默认安装（one-click / Helm 默认），想用 S3 Volume | [用户教程](../../../docs/zh/guide/s3-volume.md) —— 直接用 SDK，无需配置 |
+| 默认安装（one-click / Helm 默认），想用 S3 Volume | [用户教程](../../../docs/zh/guide/volume.md) —— 直接用 SDK，无需配置 |
 | 想把后端从捆绑 MinIO 换成外部 S3 | 本页 [§2](#2-安装插件与凭证) 起，改 `volume-s3.conf` 即可 |
 | 每个用户自带桶和凭证，不希望重新部署 | [动态桶与凭证引用](#动态桶与凭证引用) |
 | 从零手动部署 S3 Volume 插件 | 本页全文 |
@@ -365,11 +365,12 @@ python3 verify_volume.py
 | `no plugin registered for driver "s3"` | Cubelet 缺少同名插件，或未重启 |
 | attach 失败，提示 `s3fs mount failed` | 检查 `ls /dev/fuse`、`volume-s3.conf` 中的凭证与 `ENDPOINT`；执行 [§5](#5-重启服务并验证) 的手动 attach 查看 s3fs 报错 |
 | attach 失败，s3fs 日志对 `volumes/<id>/` 报 `NoSuchKey` | Create 必须 PUT 带尾斜杠的目录对象（等同 s3fs mkdir）。前缀下的 `.keep` 是另一个 key。若机器上还是旧插件（只写 `.keep`），需要升级 |
+| attach 失败，提示 `process exited 0 but path is not a mountpoint`，`journalctl -t s3fs` 里有 `Remote mountpath /<prefix> not found`（旧版卷为 `/volumes/<id>`） | s3fs 1.96+ 只挂载满足以下条件的子目录：`<prefix>/` 对象带 `Content-Type: application/x-directory` 和 `x-amz-meta-{mode,uid,gid,atime,ctime,mtime}`。插件升级前创建的卷只有一个裸 marker。旧版卷（创建时未传 `private_data`）：升级插件后，对每个旧版卷执行 `cube-volume-s3 --op create --volume-id <id>` 重写 marker（幂等，只改这个空对象）。动态卷不能这样修：不传 `--private-data` 时，它写的是全局 `BUCKET` 下的 `volumes/<id>/`，不是该卷的前缀；传入该卷的 `private_data` 时，只要前缀里已有数据，create 就会拒绝（`prefix "..." already contains objects`）。动态卷请在每台 Cubelet 节点的 `S3FS_EXTRA_OPTS` 里加 `-ocompat_dir`。这个选项对两类卷都有效，不用升级插件，但 s3fs 1.90 不认这个选项 |
 | `open config ...: no such file or directory` | `volume-s3.conf` 必须与插件二进制同目录，或用 `CUBE_S3_CONFIG` 指向它 |
 | `InvalidAccessKeyId` / `SignatureDoesNotMatch` | 密钥对错误、缺少桶权限，或 `REGION` 与 Endpoint 期望的 SigV4 地域不匹配 |
 | 动态创建报 `bucket "..." does not exist` | 动态桶从不自动创建：先建桶，或修正 `private_data` 中的 `bucket` |
 | 报 `credential reference "x" is unreadable` | `<x>.conf` 必须同时存在于 CubeMaster **和** Cubelet 主机的 `CREDENTIALS_DIR` 中，由 root 所有、权限 `0600` |
-| 报 `dynamic private_data requires cred_ref` | 任何非空动态描述都必须带合法 `cred_ref`；全局凭证只用于旧版 Volume |
+| 报 `cred_ref is required` / `cred_ref has an invalid format` | 动态 Create 必须带合法 `cred_ref`；全局凭证只用于旧版 Volume。缺少、留空或格式错误的引用在支持 `error_kind` 的 CubeMaster 与插件组合中返回 400；旧部署可能仍返回 500。 |
 | 报 `prefix "..." already contains objects` | 动态卷要求空前缀，否则创建回滚会删掉已有数据。换一个空前缀，或在创建完成后再导入数据 |
 | 前缀重叠或删除期间复用前缀 | 插件不协调不同卷的前缀。平台必须分配互不重叠、互不嵌套的前缀，并等 Destroy 完成后再复用 |
 | 动态 Volume 挂载到了错误的桶/前缀 | Cubelet 版本较旧，没有把 `private_data` 转发给 Attach；先升级 Cubelet |
@@ -410,6 +411,10 @@ python3 verify_volume.py
 ```
 
 CubeMaster 只保存这个值；Attach 与 Destroy 接收的也是它。调用方最初的描述不会再被使用，且无论是描述还是状态都不会通过 Volume API 返回。
+
+**Create 错误分类。** 描述选择了桶或前缀却缺少 `cred_ref` 或将其留空时，插件会在对象存储请求前拒绝。格式错误的非空字符串引用（例如 `../x` 或超过 64 字符）也会在同一阶段被拒绝。插件输出 `{"error":"...","error_kind":"invalid_argument"}` 并退出 1。支持该 kind 的 CubeMaster 内部返回 HTTP 200、`ret_code=130400`，CubeAPI 对外返回 HTTP 400。其它插件描述校验错误、宿主配置或凭据文件错误、存储故障和无类型插件错误保持当前通用失败行为（CubeMaster `130593`，CubeAPI 500）。框架已有的 `private_data` 校验不变。本次不分类 Destroy/Attach/Detach 错误；空输入和既有 legacy 默认对象行为保持不变。
+
+协议只支持 `invalid_argument`，未知种类回退为 500。详见 [binary Create 错误](../../../docs/zh/guide/volume-plugin.md#create)。缺少引用的固定公开提示为 `cred_ref is required`，字符串引用格式错误时为 `cred_ref has an invalid format`。提示不回显调用方提供的引用，类型化响应也不会追加 stderr 或凭据路径。要获得新的 400 映射，需要同时升级 CubeMaster 和插件：旧 Master 仍安全地拒绝退出 1 的响应，但通常仍返回 500；新 Master 继续兼容旧的无类型插件。
 
 **凭证引用。** 在每台 CubeMaster 和 Cubelet 主机上，为每个用户放一个文件：`/etc/cube/s3-credentials/<cred_ref>.conf`（可用 `CREDENTIALS_DIR` 或 `CUBE_S3_CREDENTIALS_DIR` 修改目录）。文件由 root 所有、权限 `0600`：
 
@@ -504,7 +509,7 @@ make cube-volume-s3-test
 
 | 文档 | 内容 |
 |------|------|
-| [S3 持久卷（用户教程）](../../../docs/zh/guide/s3-volume.md) | 面向最终用户的快速上手 |
+| [S3 持久卷（用户教程）](../../../docs/zh/guide/volume.md) | 面向最终用户的快速上手 |
 | [Volume 插件开发框架](../../../docs/zh/guide/volume-plugin.md) | 协议、RefCount、Hook 语义 |
 | [COS 示例](../cos/README.zh.md) | 本插件所参照的参考实现 |
 | [s3fs-fuse](https://github.com/s3fs-fuse/s3fs-fuse) | 挂载驱动选项与行为 |

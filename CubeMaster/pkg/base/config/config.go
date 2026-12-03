@@ -32,6 +32,7 @@ import (
 var cfg *Config
 
 type Config struct {
+	Webhooks         WebhookConf           `yaml:"webhooks"`
 	Common           *CommonConf           `yaml:"common"`
 	AuthConf         *AuthConf             `yaml:"auth"`
 	Log              *log.Conf             `yaml:"log"`
@@ -142,6 +143,9 @@ type CommonConf struct {
 	MaxNICQueue                     int             `yaml:"max_nic_queue"`
 	DisableCreateImageCluster       map[string]bool `yaml:"disable_create_image_cluster"`
 	EnableAGSColdStartSwitch        bool            `yaml:"enable_ags_cold_start_switch"`
+
+	// MaxProcs optionally lowers GOMAXPROCS; 0 keeps the runtime default.
+	MaxProcs int `yaml:"max_procs"`
 }
 
 type AuthConf struct {
@@ -831,7 +835,7 @@ func Init() (*Config, error) {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
 	cfg = newCfg
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	fmt.Printf("cfg:%s\n", configForLog(cfg))
 	return newCfg, nil
 }
 
@@ -854,27 +858,57 @@ func (l *listener) OnEvent(data interface{}) {
 		CubeLog.Fatalf("validate Config:%v fail:%v", data, err)
 		return
 	}
+	previous := cfg
 	cfg = conf
+	prev, now := conf.ApplyMaxProcs()
+	logMaxProcsReload(previous, conf, prev, now)
 	notify(conf)
+}
+
+// logMaxProcsReload logs a max_procs reload. A smaller value is applied
+// immediately; any other change leaves the current width until restart.
+func logMaxProcsReload(previous, conf *Config, prev, now int) {
+	if prev != now {
+		CubeLog.Infof("config reload: gomaxprocs %d -> %d (max_procs=%d)", prev, now, conf.Common.MaxProcs)
+		return
+	}
+	if previous == nil || previous.Common == nil {
+		return
+	}
+	if previous.Common.MaxProcs == conf.Common.MaxProcs || conf.Common.MaxProcs == now {
+		return
+	}
+	CubeLog.Warnf("config reload: max_procs=%d not applied (gomaxprocs stays %d until restart)",
+		conf.Common.MaxProcs, now)
+}
+
+// ApplyMaxProcs lowers GOMAXPROCS when max_procs is smaller.
+// 0 keeps the runtime default.
+func (c *Config) ApplyMaxProcs() (prev, now int) {
+	prev = runtime.GOMAXPROCS(0)
+	n := c.Common.MaxProcs
+	if n <= 0 || n >= prev {
+		return prev, prev
+	}
+	runtime.GOMAXPROCS(n)
+	return prev, n
 }
 
 func preHandle(config *Config) (*Config, error) {
 	if config == nil {
 		return nil, errors.New("config is nil")
 	}
-	if preComHandleConf(config) != nil {
-		return nil, errors.New("preComHandleConf fail")
+	if err := preComHandleConf(config); err != nil {
+		return nil, fmt.Errorf("preComHandleConf fail: %w", err)
 	}
-
-	if preHandleCubeletConf(config) != nil {
-		return nil, errors.New("preHandleCubeletConf fail")
+	if err := preHandleCubeletConf(config); err != nil {
+		return nil, fmt.Errorf("preHandleCubeletConf fail: %w", err)
 	}
-
-	if preHandleScheduler(config) != nil {
-		return nil, errors.New("preHandleScheduler failed")
+	if err := preHandleScheduler(config); err != nil {
+		return nil, fmt.Errorf("preHandleScheduler failed: %w", err)
 	}
-	if preHandleAuthConf(config) != nil {
-		return nil, errors.New("preHandleAuthConf failed")
+	if err := preHandleAuthConf(config); err != nil {
+		return nil, fmt.Errorf("preHandleAuthConf failed: %w", err)
 	}
 	return config, nil
 }
@@ -884,6 +918,9 @@ func preComHandleConf(config *Config) error {
 	}
 	if config.Common == nil {
 		return errors.New("config.Common is nil")
+	}
+	if config.Common.MaxProcs < 0 {
+		return errors.New("common.max_procs must be >= 0")
 	}
 	if config.Common.HttpPort == 0 {
 		config.Common.HttpPort = 8089
@@ -1372,6 +1409,66 @@ func validate(cfg *Config) error {
 //go:noinline
 func GetConfig() *Config {
 	return cfg
+}
+
+const redactedConfigValue = "[REDACTED]"
+
+// redactedForLog returns a shallow configuration copy with credential-bearing
+// fields replaced. The original stays intact because it is still used to open
+// database, Redis, and authenticated service connections.
+func (c *Config) redactedForLog() *Config {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.InstanceDBConfig != nil {
+		db := *c.InstanceDBConfig
+		db.Pwd = redactConfigValue(db.Pwd)
+		out.InstanceDBConfig = &db
+	}
+	if c.RedisConf != nil {
+		redisConf := *c.RedisConf
+		redisConf.Password = redactConfigValue(redisConf.Password)
+		redisConf.SentinelPassword = redactConfigValue(redisConf.SentinelPassword)
+		out.RedisConf = &redisConf
+	}
+	if c.AuthConf != nil {
+		authConf := *c.AuthConf
+		authConf.SecretKeyMap = redactSecretKeyMap(authConf.SecretKeyMap)
+		out.AuthConf = &authConf
+	}
+	if c.CubeProxyConf != nil {
+		proxyConf := *c.CubeProxyConf
+		proxyConf.AdminToken = redactConfigValue(proxyConf.AdminToken)
+		out.CubeProxyConf = &proxyConf
+	}
+	return &out
+}
+
+func redactConfigValue(value string) string {
+	if value == "" {
+		return ""
+	}
+	return redactedConfigValue
+}
+
+func redactSecretKeyMap(secretMap map[string]map[string]string) map[string]map[string]string {
+	if secretMap == nil {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(secretMap))
+	for userID, secrets := range secretMap {
+		redacted := make(map[string]string, len(secrets))
+		for name, secret := range secrets {
+			redacted[name] = redactConfigValue(secret)
+		}
+		out[userID] = redacted
+	}
+	return out
+}
+
+func configForLog(c *Config) string {
+	return utils.InterfaceToString(c.redactedForLog())
 }
 
 // EnvMasterAddr is the deployment-wide "how to reach CubeMaster" address.

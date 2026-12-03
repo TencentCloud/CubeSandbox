@@ -88,7 +88,8 @@ type AttachRequest struct {
 	VolumeBaseDir string `protobuf:"bytes,5,opt,name=volume_base_dir,json=volumeBaseDir,proto3" json:"volume_base_dir,omitempty"`
 	// ref_count is the number of sandboxes already attached to this volume
 	// BEFORE this call (i.e. the pre-attach count).
-	// 0 → first attach; plugin should perform host-level setup.
+	// 0 → not mounted on the host (first attach on this node, or the mount
+	// was lost in a host reboot); plugin should perform host-level setup.
 	RefCount int64 `protobuf:"varint,6,opt,name=ref_count,json=refCount,proto3" json:"ref_count,omitempty"`
 	// private_data is opaque plugin state returned by Create and persisted in
 	// t_cube_volume. CubeMaster forwards it on sandbox create so Attach can

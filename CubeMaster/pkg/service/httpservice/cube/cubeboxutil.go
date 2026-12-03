@@ -16,16 +16,23 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -132,7 +139,11 @@ func applyTemplateToContainer(ctr *types.Container, templateCtr *types.Container
 
 	ctr.Syscalls = templateCtr.Syscalls
 	ctr.Sysctls = templateCtr.Sysctls
-	ctr.SecurityContext = templateCtr.SecurityContext
+	// A request's security context replaces the template's as a whole: its bool
+	// fields cannot tell "unset" from false, so a field-level merge is unsound.
+	if ctr.SecurityContext == nil {
+		ctr.SecurityContext = templateCtr.SecurityContext
+	}
 
 	ctr.Envs = append(ctr.Envs, templateCtr.Envs...)
 	applyTemplateVolumeMounts(templateCtr, ctr)
@@ -158,6 +169,9 @@ func applyTemplateToContainer(ctr *types.Container, templateCtr *types.Container
 	}
 	if ctr.LivenessProbe == nil {
 		ctr.LivenessProbe = templateCtr.LivenessProbe
+	}
+	if ctr.Lifecycle == nil {
+		ctr.Lifecycle = templateCtr.Lifecycle
 	}
 
 	return nil
@@ -248,13 +262,25 @@ func applyTemplateImageSpec(imageSpecIn *types.ImageSpec, imageSpecOut *types.Im
 // applySnapshotTemplateAnnotationsAndLabels preserves the placement-selected
 // shim while copying the saved snapshot request. Static operator configuration
 // uses the ordinary merge and keeps its component override precedence.
+//
+// The saved request carries the source sandbox's labels, its user metadata
+// included. When the create request brings user metadata, the new sandbox
+// gets exactly that metadata: none of the source's is kept, and Cube's own
+// labels still come from the snapshot (a request cannot override them). A
+// request without user metadata keeps inheriting the source's.
 func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSandboxReq) {
 	key := constants.CubeAnnotationComponentCubeShimVersion
 	selected, bound := reqOut.Annotations[key]
+	requested := maps.Clone(reqOut.Labels)
+	maps.DeleteFunc(requested, func(k, _ string) bool { return !webhook.IsUserMetadataKey(k) })
 	applyTemplateAnnotationsAndLabels(reqIn, reqOut)
 	delete(reqOut.Annotations, key)
 	if bound {
 		reqOut.Annotations[key] = selected
+	}
+	if len(requested) > 0 {
+		maps.DeleteFunc(reqOut.Labels, func(k, _ string) bool { return webhook.IsUserMetadataKey(k) })
+		maps.Copy(reqOut.Labels, requested)
 	}
 }
 
@@ -407,7 +433,11 @@ func isContainerReqWhiteTag(tag string) bool {
 }
 
 //go:noinline
-func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) error {
+func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
+	defer func() {
+		telemetry.End(span, err)
+	}()
 
 	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
 		return nil
@@ -470,7 +500,7 @@ func handleColdStartCompatibility(reqInOut *types.CreateCubeSandboxReq) error {
 }
 
 //go:noinline
-func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq) error {
+func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq) (err error) {
 	start := time.Now()
 	defer func() {
 		templatecenter.ReportResolveMetric(ctx, time.Since(start))
@@ -479,28 +509,39 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		return errors.New("templateID is empty")
 	}
 	stageStart := time.Now()
-	templateReq, err := templatecenter.GetTemplateRequest(ctx, templateID)
+	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
+		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
+	telemetry.End(requestSpan, err)
 	if err != nil {
 		return fmt.Errorf("failed to get template param from store: %w", err)
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
 	stageStart = time.Now()
-	templateKind, err := templatecenter.GetTemplateKind(ctx, templateID)
+	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
+		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
+	telemetry.End(kindSpan, err)
 	if err != nil {
 		return fmt.Errorf("failed to resolve template kind: %w", err)
 	}
 	shared := sharedJFSTemplate(templateReq, templateKind)
 	stageStart = time.Now()
-	if !shared && !skipTemplateLocalityReady(ctx, templateID) {
-		err = templatecenter.EnsureTemplateLocalityReady(ctx, templateID, reqInOut.InstanceType)
+	if shared || skipTemplateLocalityReady(ctx, templateID) {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
+		trace.SpanFromContext(ctx).SetAttributes(
+			attribute.Bool(telemetry.AttrLocalitySkipped, true))
+	} else {
+		localityCtx, localitySpan := telemetry.Start(ctx, telemetry.SpanTemplateLocality,
+			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
+		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
+		telemetry.End(localitySpan, err)
 		if err != nil {
 			return fmt.Errorf("template %s is not ready on any healthy node: %w", templateID, err)
 		}
-	} else {
-		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
 	}
 	// Pause-produced snaps (Kind=pause_snapshot) are internal Resume artifacts:
 	// invisible on Snapshot List/Info and not usable to create a new sandbox.
@@ -512,12 +553,15 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		resolved.Kind = templateKind
 	}
 	bindStart := time.Now()
+	_, bindSpan := telemetry.Start(ctx, telemetry.SpanTemplateBind,
+		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
 	defer func() {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
+		telemetry.End(bindSpan, err)
 	}()
 	if strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
-		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, pinToOrigin)
+		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, templateReq, pinToOrigin)
 		if err != nil {
 			return err
 		}
@@ -561,6 +605,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 
+	requestedRes := requestedSandboxResources(reqInOut)
 	for i, templateCtr := range templateReq.Containers {
 		if len(reqInOut.Containers) <= i {
 
@@ -570,6 +615,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		if err := applyTemplateToContainer(reqInOut.Containers[i], templateCtr, i); err != nil {
 			return err
 		}
+	}
+	if err := applySandboxResourceOverride(templateReq, reqInOut, requestedRes); err != nil {
+		return err
 	}
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
@@ -841,14 +889,14 @@ func bindSnapshotCreateReplica(ctx context.Context, snapshotID string, reqInOut 
 }
 
 func bindSnapshotCreateReplicaWithHostMount(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) error {
-	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, pinToOrigin)
+	_, err := bindSnapshotCreateReplicaForCreate(ctx, snapshotID, reqInOut, nil, pinToOrigin)
 	return err
 }
 
 // bindSnapshotCreateReplicaForCreate places the sandbox and returns the
 // restore source it used; nil on the legacy local fallback. A filesystem-only
 // source is never pinned to its origin.
-func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
+func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, pinToOrigin bool) (*templatecenter.RestoreSource, error) {
 	delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	if err := ensureSnapshotReadyForNewUseFn(ctx, snapshotID); err != nil {
 		return nil, err
@@ -859,7 +907,7 @@ func bindSnapshotCreateReplicaForCreate(ctx context.Context, snapshotID string, 
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, src, pinToOrigin)
+		return src, bindSnapshotCreateReplicaWithPlacement(ctx, snapshotID, reqInOut, templateReq, src, pinToOrigin)
 	} else if err != nil && !errors.Is(err, templatecenter.ErrSnapshotNotFound) &&
 		!errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized) {
 		return nil, err
@@ -882,7 +930,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	if !restoreplace.CanCrossNode(src.Backend, src.RemoteStatus) {
 		home := &restoreplace.Placement{
 			NodeID: strings.TrimSpace(src.OriginNodeID),
-			NodeIP: strings.TrimSpace(src.OriginNodeIP),
+			NodeIP: localcache.ResolveNodeIP(src.OriginNodeID, strings.TrimSpace(src.OriginNodeIP)),
 		}
 		if home.NodeID == "" && home.NodeIP == "" {
 			return nil, fmt.Errorf("snapshot %s: origin node unknown and snapshot cannot restore cross-node", snapshotID)
@@ -898,6 +946,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		kind = restoreplace.FilesystemColdBoot
 	}
 	return decideRestorePlacementFn(ctx, restoreplace.Input{
+		SourceMachineType:   nodemeta.NodeMachineType(src.OriginNodeID, src.OriginNodeIP),
 		SnapshotID:          src.SnapshotID,
 		Backend:             src.Backend,
 		RemoteStatus:        src.RemoteStatus,
@@ -912,12 +961,16 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 	})
 }
 
-func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID string, reqInOut, templateReq *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, pinToOrigin bool) error {
+	effectiveReq, err := effectiveRequestForSnapshotPlacement(templateReq, reqInOut)
+	if err != nil {
+		return err
+	}
 	var reqRes *selctx.RequestResource
-	if config.GetConfig() != nil {
-		if r, err := sandbox.RequestResources(reqInOut); err == nil {
-			reqRes = r
-		}
+	if r, err := sandbox.RequestResources(effectiveReq); err == nil {
+		reqRes = r
+	} else if templateReq != nil {
+		return err
 	}
 	instanceType := strings.TrimSpace(reqInOut.InstanceType)
 	if instanceType == "" {

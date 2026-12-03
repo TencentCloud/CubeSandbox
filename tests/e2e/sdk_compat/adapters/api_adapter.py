@@ -185,15 +185,42 @@ class ApiClient:
         )
         return resp.status_code, _json_body(resp)
 
-    def create_volume(self, name: str = "", *, driver: str | None = None) -> dict:
+    def list_volumes_raw(self) -> requests.Response:
+        """Return the raw list response for Volume API capability probes."""
+        return self._session.get(
+            f"{self._config.cube_api_url}/volumes",
+            timeout=self._config.api_timeout,
+        )
+
+    def create_volume_raw(
+        self,
+        name: str = "",
+        *,
+        driver: str | None = None,
+        private_data: str | None = None,
+    ) -> requests.Response:
+        """Return one create response, preserving invalid input for API tests."""
         payload: dict = {"name": name}
         if driver:
             payload["driver"] = driver
-        resp = self._session.post(
-            f"{self._config.cube_api_url}/volumes",
+        path = "/volumes"
+        if private_data is not None:
+            path = "/v2/volumes"
+            payload["private_data"] = private_data
+        return self._session.post(
+            f"{self._config.cube_api_url}{path}",
             json=payload,
             timeout=self._config.api_timeout,
         )
+
+    def create_volume(
+        self,
+        name: str = "",
+        *,
+        driver: str | None = None,
+        private_data: str | None = None,
+    ) -> dict:
+        resp = self.create_volume_raw(name, driver=driver, private_data=private_data)
         if resp.status_code != 201:
             raise RuntimeError(
                 f"failed to create volume name={name!r}: "
@@ -206,10 +233,7 @@ class ApiClient:
         return body
 
     def list_volumes(self) -> list[dict]:
-        resp = self._session.get(
-            f"{self._config.cube_api_url}/volumes",
-            timeout=self._config.api_timeout,
-        )
+        resp = self.list_volumes_raw()
         resp.raise_for_status()
         payload = resp.json()
         return payload if isinstance(payload, list) else []

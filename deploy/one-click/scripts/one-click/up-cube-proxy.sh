@@ -35,14 +35,14 @@ COMPOSE_FILE="${PROXY_DIR}/docker-compose.yaml"
 #   3. default    → int.tencentcloudcr.com (overseas/international)
 #
 # The image is published by CubeProxy/Makefile's `make push` to both
-# registries under the same :v0.8.0-rc1 tag; either default resolves
+# registries under the same :v0.8.0 tag; either default resolves
 # to whatever the operator most recently published.
 #
 # Compatibility: CUBE_PROXY_IMAGE_TAG is deprecated (local compose build era).
 # A non-default leftover value is honored once with a warning; the old default
 # cube-proxy:one-click is ignored so upgrades adopt the pre-published image.
-CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0-rc1"
-CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0-rc1"
+CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
+CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
 if [[ -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" && -n "${CUBE_PROXY_IMAGE_TAG:-}" ]]; then
   if [[ "${CUBE_PROXY_IMAGE_TAG}" == "cube-proxy:one-click" ]]; then
     log "CUBE_PROXY_IMAGE_TAG=cube-proxy:one-click is deprecated and ignored; set CUBE_SANDBOX_CUBE_PROXY_IMAGE or MIRROR to select the pre-published cube-proxy image"
@@ -101,6 +101,10 @@ CUBE_SIDECAR_NGX_ADDR="${CUBE_SIDECAR_NGX_ADDR:-${CUBE_LCM_HOST}:${CUBE_LCM_PORT
 # admin listens on the node IP (default), setting this to a non-empty
 # value gates loopback-bypass abuse; leave empty for single-host dev.
 CUBE_ADMIN_TOKEN="${CUBE_ADMIN_TOKEN:-}"
+
+# CubeProxy Prometheus request metrics (opt-in).
+CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-0}"
+CUBE_PROXY_METRICS_LISTEN="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
 
 # ── CubeProxy service registration for cube-lifecycle-manager discovery ──
 # Enabled by default now that CLM owns lifecycle coordination.
@@ -242,6 +246,8 @@ render_template_atomic \
   -e "s#__CUBE_PROXY_CERT_DIR__#$(escape_sed "${CERT_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_GLOBAL_CONF__#$(escape_sed "${GLOBAL_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \
+  -e "s#__CUBE_PROXY_METRICS_ENABLE__#$(escape_sed "${CUBE_PROXY_METRICS_ENABLE}" '#')#g" \
+  -e "s#__CUBE_PROXY_METRICS_LISTEN__#$(escape_sed "${CUBE_PROXY_METRICS_LISTEN}" '#')#g" \
   -e "s#__CUBE_PROXY_REGISTRY_ENABLE__#$(escape_sed "${CUBE_PROXY_REGISTRY_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_ID__#$(escape_sed "${CUBE_PROXY_ID}" '#')#g" \
   -e "s#__CUBE_PROXY_ADMIN_URL__#$(escape_sed "${CUBE_PROXY_ADMIN_URL}" '#')#g" \
@@ -280,17 +286,15 @@ for entry in "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT" \
   fi
 done
 
-# Pull explicitly so the failure mode (registry unreachable / not logged in /
-# image not pushed yet) surfaces here instead of midway through `compose up`.
-# If the image already exists locally and the registry is unreachable, fall
-# back to the cached copy (airgap / CUBE_SANDBOX_CUBE_PROXY_IMAGE preload).
-log "pulling ${CUBE_PROXY_IMAGE}"
-if ! docker pull "${CUBE_PROXY_IMAGE}" >/dev/null; then
-  if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
-    log "WARN: pull failed but local image exists; using cached copy"
-  else
+# Prefer an exact local image reference. This supports preloaded/offline images
+# and avoids blocking startup on a registry lookup for operator overrides such
+# as CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-proxy:<local-tag>.
+if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
+  log "using local image ${CUBE_PROXY_IMAGE}"
+else
+  log "local image not found; pulling ${CUBE_PROXY_IMAGE}"
+  docker pull "${CUBE_PROXY_IMAGE}" >/dev/null || \
     die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_PROXY_IMAGE)"
-  fi
 fi
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then

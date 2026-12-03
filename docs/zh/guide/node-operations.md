@@ -5,11 +5,13 @@ lang: zh-CN
 
 # 节点相关操作
 
-本页说明 CubeSandbox 集群的三类主要计算节点操作：增加节点、隔离节点和删除节点。
+日常节点管理建议使用控制节点上的 `cubeopscli` 命令行工具，也可以使用 WebUI 节点详情页（12088 端口）。
 
-日常节点管理可以使用控制节点上的 `cubeopscli` 或 WebUI 节点详情页。以下示例默认 CubeOps 地址为 `127.0.0.1:3010`；多机部署时请替换为控制面 IP。
+本页说明 CubeSandbox 集群的主要计算节点操作：查看节点兼容性、管理机型与节点标签，以及增加、隔离、删除节点。
 
-操作前后可以通过以下命令确认节点 ID 和当前状态：
+> cubeopscli 默认访问本地 127.0.0.1:3010 的 CubeOps 服务，对于 Terraform 集群版等分离部署的方案，可以使用 `--address` 和 `--port` 参数指定控制面地址。
+
+可以通过以下命令确认节点 ID 和当前状态：
 
 ```bash
 cubeopscli node list
@@ -18,9 +20,44 @@ cubeopscli node list
 cubeopscli node list --hostid <node_id>
 ```
 
-## 按宿主机特征给节点分组
+## 节点标识与动态 IP 解析
 
-跨机恢复（暂停/恢复、从快照创建）要求源节点和目标节点的 `cpuid_hash` 与 `host_kernel_release` 完全一致——这是恢复兼容性策略中两个严格比较的维度。在异构集群（混合 CPU 型号或宿主内核）中，节点会因此划分为若干"恢复兼容类别"，在一类节点上产生的内存快照只能恢复到同类节点上。
+CubeSandbox 将计算节点的稳定身份标识（`node_id` / `InstanceID`）与可拨号地址（`HostIP` / Endpoint IP）解耦，使计算节点 IP 变更后控制面与数据面链路仍能自动跟随新 IP。
+
+### `node_id` 与 Endpoint IP 的选择规则
+
+`cubelet` 启动时按以下优先级解析自身身份（见 `Cubelet/pkg/utils/cloud.go`）：
+
+1. **`node_id`（稳定节点标识）**：
+   1. `CUBE_SANDBOX_NODE_ID`——最高优先级，可为任意稳定标识。在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `spec.nodeName`，因此同一宿主机上 `cube-node` Pod 重启或重建后 `node_id` 保持不变。
+   2. `CUBE_SANDBOX_NODE_IP`——当未设置 `CUBE_SANDBOX_NODE_ID` 时使用（一键安装 / systemd / Terraform 物理机部署默认走此路径，节点静态 IP 直接作为 `node_id`）。
+   3. 自动探测的主网卡非回环 IPv4（默认路由网卡 → 出站探测 IPv4 → 首个非回环 IPv4）——以上两个环境变量均未设置时的兜底。
+2. **Endpoint IP（可拨号的 `HostIP`）**：
+   1. `CUBE_SANDBOX_ENDPOINT_IP`——在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `status.podIP`。
+   2. 若未设置，且 `node_id` 本身是合法的非回环 IPv4，则直接复用 `node_id`。
+   3. 否则兜底使用自动探测的主网卡非回环 IPv4。
+
+> **动态 IP 跟随的前提**：要使节点 IP 变更后控制面和数据面无感切换，`node_id` 在 IP 变更前后必须保持稳定（显式配置 `CUBE_SANDBOX_NODE_ID`，或使用 Kubernetes Helm Chart 默认注入的 `spec.nodeName`）。若未设置 `CUBE_SANDBOX_NODE_ID` 而由 IP 兜底作为 `node_id`，IP 变化会被视为一个新节点。
+
+### 控制面与数据面如何跟随节点 IP 变更
+
+当计算节点以相同 `node_id`、新 `HostIP` 重新注册时：
+
+- **CubeOps**：更新节点注册信息中的 `HostIP`，并在注册与每次心跳时将 `node_id -> host_ip` 同步写入共享 Redis Hash `cube:v1:shared:node:endpoint`（节点删除时同步移除）；后续心跳保持最新注册的 `HostIP` 不被旧值覆盖。
+- **CubeMaster**：在沙箱代理路由、本地缓存、暂停快照、异步任务和状态对账器中同时保存 `HostID` 与 `HostIP`，向 `cubelet` 发起调用前按 `node_id` 动态解析最新 `HostIP`；检测到节点 IP 变更时自动关闭旧 IP 对应的 gRPC 连接池。
+- **CubeProxy**：在本地路由缓存中保存 `HostID`，通过 `cube:v1:shared:node:endpoint` 解析节点实时上游 IP（本地缓存 10s 刷新 TTL，并发刷新单飞合并，Redis 异常时优先回退到最近一次查到的实时 IP 并启用 1s 错误退避，无需清理存量沙箱路由缓存）。
+
+**兼容性与滚动升级顺序**：
+
+- 存量不含 `HostID` 的 `sandbox:proxy:{sandboxID}` 路由，在 CubeMaster 和 CubeProxy 中都会自动降级使用静态 `HostIP`，无需数据迁移。
+- 推荐滚动升级顺序：先升级 **CubeOps**（节点心跳约 10s 内自动补齐 `cube:v1:shared:node:endpoint`），再升级 **CubeProxy** 和 **CubeMaster**（先升级 CubeMaster 再升级 CubeProxy 同样安全，旧版 CubeProxy 会忽略 `HostID` 并继续使用静态 `HostIP`）。
+- **多副本 CubeMaster 滚动升级注意事项**：在所有 CubeMaster 副本完成升级前，请避免执行跨节点 Resume。新旧版本混跑期间，旧版 CubeMaster 不识别 `HostID`，跨节点恢复时仅改写 `HostIP` 而不会清除新版写入的 `HostID`，可能导致该沙箱继续解析到旧节点。
+- **回滚注意事项**：若将 **CubeMaster** 从新版回滚到旧版，Redis 中已写入的 `HostID` 字段不会被旧版清理；后续旧版 CubeMaster 跨节点 Resume 时只改写 `HostIP`，而新版 CubeProxy 仍会按旧 `HostID` 解析并把流量导回原节点。回滚时请**先回滚 CubeProxy**，或清理受影响 `sandbox:proxy:{sandboxID}` 中的 `HostID` 字段。
+- **CubeProxy 平滑重载说明**：升级后通过 nginx 平滑重载保留的旧路由缓存项不含 `HostID` 字段，首次命中时会集中从 Redis 重新加载一次。
+
+## 节点分组
+
+沙箱的跨机恢复要求源节点和目标节点的 CPU 和 Kernel 完全一致，对于这种机器我们称为同一机型。在一类机型上产生的内存快照只能恢复到同类机型上。
 
 查看集群的节点类别及每组的成员：
 
@@ -34,29 +71,78 @@ cubeopscli node groups
 GROUP    CPU_VENDOR     CPU_MODEL             COUNT  NODES
 type-1   GenuineIntel   Intel(R) Xeon(R) ...  3      node-1,node-2,node-3
 type-2   AMD            AMD EPYC 7B13 ...     2      node-4,node-5(cordoned)
-unknown  -              -                     1      node-6
-
-6 node(s) in 2 host-fact group(s) (1 unclassified)
-warning: 1 node(s) reported no cpuid_hash/host_kernel_release; their class is unknown and cross-node restore fails closed for them
 ```
 
 - 同组节点之间可以互相跨机恢复内存快照，不同组之间不可以。
 - 节点状态标记：`(down)` 不健康、`(cordoned)` 已隔离（停止调度）、`(tainted)` 宿主机 KVM 模块带有可疑污染标志。
 - `unknown` 组汇集了未上报 `cpuid_hash`/`host_kernel_release` 的节点（例如旧版本 Cubelet 未采集）。这类节点的类别无法确认，跨机恢复对其按失败处理。
-- 表格默认隐藏 `cpuid_hash`/`host_kernel_release` 的原始值；加 `--detail` 参数可增加这两列（哈希仍会截断便于阅读）。`cubeopscli node groups --json` 始终输出完整哈希及每个节点的状态，便于自动化处理。
 
 在构建共享存储后端的模板、执行跨机恢复、规划宿主内核滚动升级之前，都可以先用该命令确认集群里混用了几种节点类型。
 
+## 机型配置
+
+机型用于声明一组可以互相恢复内存快照的节点。
+
+默认的跨机恢复规则要求源、目标节点 CPU 相同**且**宿主内核版本完全一致。宿主内核滚动升级之后，同一批机器的内核小版本常常不一致，本可以互相恢复的机器因此被挡在门外。把这组机器绑定到同一个机型，即可豁免内核一致性要求：
+
+- 在 WebUI 的「节点 → 机型管理」或用 `cubeopscli machine-type` 创建机型，并把节点绑定到机型上。
+- 绑定后的节点会带上标签 `cube.cubesandbox.io/machine-type=<机型名>`；没有该标签就是未绑定，不需要逐节点开关。
+- 机型只放宽内核比较，CPU 仍必须相同。
+
+绑定机型后，跨机恢复的判定变为：
+
+| 源节点 | 目标节点须满足 |
+|---|---|
+| 未绑定机型 | `cpuid_hash` 和 `host_kernel_release` 都相等（不变） |
+| 绑定机型 `<T>` | 同为机型 `<T>` 且 `cpuid_hash` 相同；不再比较宿主内核 |
+
+绑定机型后，节点只能恢复到同一机型、`cpuid_hash` 相同的节点；未绑定节点即使 CPU、内核一致也会被排除。给一组原本可互相恢复的节点启用机型时，要整组一起绑定。
+
+一个机型里混入多种 CPU 时只会得到告警——这些节点之间依然无法跨机恢复。查看机型内的 CPU、内核分布用 `cubeopscli machine-type get <name>`。
+
+删除仍绑定着节点的机型时必须同时解绑（CLI 加 `--unbind`）。
+
+```bash
+# 创建机型并绑定首批节点
+cubeopscli machine-type create intel-oc9-k66 \
+  --display-name "Intel OC9" \
+  --description "same CPU, mixed host kernel" \
+  --nodes node-1,node-2
+
+# 查看机型：成员、CPU 与内核分布、告警
+cubeopscli machine-type list
+cubeopscli machine-type get intel-oc9-k66
+
+# 之后随时绑定、解绑；bind 会把节点从原机型迁出
+cubeopscli machine-type bind intel-oc9-k66 node-3
+cubeopscli machine-type unbind node-3
+
+# 按机型查找节点
+cubeopscli node list --machine-type intel-oc9-k66
+cubeopscli node list --unassigned-machine-type
+
+# 删除仍绑定节点的机型需要 --unbind
+cubeopscli machine-type delete intel-oc9-k66 --unbind
+```
+
+以上命令同样可以写成 `cubeopscli node machine-type …`。
+
+## 节点标签
+
+节点支持自由格式的标签，便于做自己的记录，例如 `team=infra`、`zone=gz`：
+
+```bash
+cubeopscli node label list node-1
+cubeopscli node label set node-1 team=infra
+cubeopscli node label replace node-1 team=infra zone=gz
+cubeopscli node label delete node-1 team
+```
+
+`set` 增加或更新单个标签；`replace` 安装完整标签集，命令里没写的标签会被删除。系统标签——机型、隔离状态、Cubelet 上报的数据面标签（`kubernetes.io/*`、`beta.kubernetes.io/*`、`cube.cloud.tencentcloud.com/*`）——不会被标签命令改动。机型由上面的机型命令管理；隔离状态只能用 `node isolate` / `node unisolate` 修改。
+
 ## 增加节点
 
-增加计算节点的过程是安装计算面组件，并让 Cubelet 向 CubeOps 注册。系统没有单独的 `node add` 命令；计算节点服务启动后会自动完成注册。
-
-### 前置条件
-
-- 已有使用相同 CubeSandbox 发布包安装的可用控制节点。
-- 计算节点满足硬件和软件要求。
-- 计算节点可以访问 CubeOps 的 `3010` 端口。
-- 计算节点可以访问集群的 S3 兼容存储。使用内置 MinIO 时，需要能够访问控制节点的 `9000` 端口。
+增加计算节点的过程是安装计算面组件，并让 Cubelet 向 CubeOps 注册。系统没有单独的 `node add` 命令；**计算节点服务启动后会自动完成注册**。
 
 ### 操作步骤
 
@@ -101,22 +187,9 @@ warning: 1 node(s) reported no cpuid_hash/host_kernel_release; their class is un
 
 ## 隔离节点
 
-隔离会临时阻止 CubeMaster 向指定计算节点调度新沙箱，行为类似 Kubernetes `cordon`：节点仍可保持健康，已有沙箱继续运行。
+**隔离会临时阻止 CubeMaster 向指定计算节点调度新沙箱**，行为类似 Kubernetes `cordon`：节点仍可保持健康，已有沙箱继续运行。
 
-| 维度 | 隔离后的行为 |
-| --- | --- |
-| 新沙箱调度 | 不再选择该节点；如果没有其他可调度节点，创建会失败。 |
-| 已有沙箱 | 不受影响，不会自动销毁或迁移。 |
-| 节点健康状态 | 与隔离相互独立，隔离节点仍可显示 `healthy=true`。 |
-| Cubelet 心跳 | 继续正常，节点侧不能自行清除隔离状态。 |
-
-CubeOps 使用以下保留 label 记录隔离状态：
-
-```text
-cube.cloud.tencentcloud.com/scheduling-disabled=true
-```
-
-普通 labels API 和 Cubelet 注册都不能设置或清除该 label。
+对于隔离后的节点，后续的新沙箱调度不再选择该节点；如果没有其他可调度节点，创建会失败。而对于已有沙箱则不受影响，不会自动销毁或迁移。
 
 ::: warning 隔离不等于清空节点
 隔离不会驱逐已有沙箱。执行会中断进程或网络的维护操作前，需要先隔离节点，再主动销毁该节点上的沙箱。

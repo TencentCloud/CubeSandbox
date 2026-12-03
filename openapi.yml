@@ -231,6 +231,63 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds a client should wait before retrying connect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/exposed-ports/{containerPort}:
+    get:
+      tags:
+      - handlers::sandboxes
+      operationId: get_sandbox_exposed_port
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox ID
+        required: true
+        schema:
+          type: string
+      - name: containerPort
+        in: path
+        description: Container port declared via the template's expose-port list
+        required: true
+        schema:
+          type: integer
+          format: int32
+      responses:
+        '200':
+          description: Exposed port endpoint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExposedPortEndpoint'
+        '400':
+          description: Invalid container port
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox not found or port not exposed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/fork:
     post:
       tags:
@@ -491,6 +548,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds a client should wait before retrying resume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/rollback:
     post:
       tags:
@@ -554,7 +624,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SnapshotInfo'
         '400':
-          description: Snapshot name starts with a reserved tpl-/snap- prefix
+          description: Snapshot name starts with a reserved tpl-/snap- prefix, or the requested snapshot mode is invalid
           content:
             application/json:
               schema:
@@ -571,14 +641,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
-        '503':
-          description: Filesystem-only support could not be verified; retry
+        '500':
+          description: Unexpected backend error
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
-        '500':
-          description: Unexpected backend error
+        '503':
+          description: Filesystem-only support could not be verified; retry
           content:
             application/json:
               schema:
@@ -649,7 +719,7 @@ paths:
           type: string
       - name: name
         in: query
-        description: Filter by snapshot name or ID.
+        description: Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
         required: false
         schema:
           type: string
@@ -910,7 +980,7 @@ paths:
           type: string
       - name: sync
         in: query
-        description: Wait for deletion to complete before returning
+        description: Wait for the delete to finish before returning; nodes unreachable past the 15-minute grace period are still cleaned in the background
         required: false
         schema:
           type: boolean
@@ -922,7 +992,7 @@ paths:
           type: boolean
       responses:
         '204':
-          description: Template or snapshot deleted
+          description: Template or snapshot deleted; data on nodes unreachable past the 15-minute grace period is cleaned in the background once they return
         '404':
           description: Template or snapshot not found
           content:
@@ -1255,6 +1325,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds a client should wait before retrying connect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /v2/sandboxes/{sandboxID}/logs:
     get:
       tags:
@@ -1418,7 +1501,7 @@ paths:
       tags:
       - handlers::volumes
       summary: Get info for a single volume (includes auth token).
-      description: Returns `200 OK` with `VolumeAndToken` on success.
+      description: Returns `200 OK` with `VolumeDetails` on success.
       operationId: get_volume
       parameters:
       - name: volumeID
@@ -1433,7 +1516,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VolumeAndToken'
+                $ref: '#/components/schemas/VolumeDetails'
         '401':
           description: Authentication error
           content:
@@ -1503,6 +1586,110 @@ components:
           format: int32
         message:
           type: string
+    BlockIoQosConfig:
+      type: object
+      properties:
+        iops:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 1
+        throughputMiBps:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 1
+      additionalProperties: false
+    ClusterOverview:
+      type: object
+      required:
+      - nodeCount
+      - healthyNodes
+      - totalCpuMilli
+      - allocatableCpuMilli
+      - totalMemoryMB
+      - allocatableMemoryMB
+      - maxMvmSlots
+      properties:
+        allocatableCpuMilli:
+          type: integer
+          format: int64
+          description: Currently-allocatable CPU in millicpu.
+        allocatableMemoryMB:
+          type: integer
+          format: int64
+          description: Currently-allocatable memory in MiB.
+        healthyNodes:
+          type: integer
+          minimum: 0
+        maxMvmSlots:
+          type: integer
+          format: int64
+          description: Sum of every node's maximum MVM slots.
+        nodeCount:
+          type: integer
+          minimum: 0
+        totalCpuMilli:
+          type: integer
+          format: int64
+          description: Total CPU across the cluster, expressed in millicpu.
+        totalMemoryMB:
+          type: integer
+          format: int64
+          description: Total memory in MiB.
+    ComponentMatrixRowView:
+      type: object
+      description: Per-component aggregation across all nodes.
+      required:
+      - component
+      - consistent
+      - versions
+      properties:
+        component:
+          type: string
+        consistent:
+          type: boolean
+        declaredVersion:
+          type: string
+        declaredVersions:
+          type: array
+          items:
+            type: string
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComponentVersionGroupView'
+    ComponentVersionGroupView:
+      type: object
+      description: A group of nodes that report the same version of a component.
+      required:
+      - version
+      - nodes
+      properties:
+        nodes:
+          type: array
+          items:
+            type: string
+        version:
+          type: string
+    ComponentVersionView:
+      type: object
+      description: One component's version on a node.
+      required:
+      - component
+      properties:
+        buildTime:
+          type: string
+        commit:
+          type: string
+        component:
+          type: string
+        source:
+          type: string
+        version:
+          type: string
     ConnectSandbox:
       type: object
       description: Request body for POST /sandboxes/{id}/connect.
@@ -1512,7 +1699,12 @@ components:
           - integer
           - 'null'
           format: int32
-          description: Idle timeout in seconds; omitted to keep the current value, -1 for no expiry, and a positive value ensures at least that much remaining lifetime. For an already-running sandbox, a shorter positive window is ignored; use POST /sandboxes/{id}/timeout to shorten it. Zero and values below -1 are invalid.
+          description: |-
+            Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
+            and a positive value ensures at least that much remaining lifetime. For an
+            already-running sandbox, a shorter positive window is ignored; use
+            POST /sandboxes/{id}/timeout to shorten it.
+            Zero and values below -1 are invalid.
     ConnectSandboxV2:
       allOf:
       - $ref: '#/components/schemas/ConnectSandbox'
@@ -1531,10 +1723,28 @@ components:
         Reuses the v1 [`ConnectSandbox`] shape and adds the v2-only `memory` flag.
         CubeSandbox always resumes from the memory snapshot, so `memory=false`
         (cold-boot from disk) is rejected by the handler.
+    ControlPlaneVersionView:
+      type: object
+      description: Control-plane reference version (the cluster's target version).
+      required:
+      - version
+      properties:
+        buildTime:
+          type: string
+        commit:
+          type: string
+        version:
+          type: string
     CreateSnapshotRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/snapshots.
       properties:
+        ttlSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Lifetime from READY in seconds; omitted or zero means no expiration.
         backend:
           type:
           - string
@@ -1544,7 +1754,7 @@ components:
           type:
           - boolean
           - 'null'
-          description: 'Deprecated E2B compatibility alias: false means fs-only.'
+          description: Deprecated E2B alias for `memory`; false means fs-only.
         memory:
           type:
           - boolean
@@ -1593,7 +1803,9 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend for this template and its sandboxes/snapshots (xfs | s3). Omitted keeps the historical xfs path.
+          description: |-
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+            Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
           - array
@@ -1650,6 +1862,25 @@ components:
           type:
           - string
           - 'null'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycle'
+            description: Commands run inside sandboxes created from this template.
+        maxCpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+          minimum: 1000
+        maxMemory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug memory ceiling in MiB, e.g. 8192.
+          minimum: 1
         memory:
           type:
           - integer
@@ -1688,6 +1919,13 @@ components:
           format: int32
           description: HTTP probe port.
           minimum: 0
+        qos:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/QosConfig'
+            description: |-
+              Optional template-level QoS. Every sandbox created from this template
+              receives the same independent ingress and egress network ceilings.
         registryPassword:
           type:
           - string
@@ -1893,6 +2131,43 @@ components:
 
         A JSON array and a JSON object cannot be confused, so the shape alone
         discriminates.
+    ExposedPortEndpoint:
+      type: object
+      description: |-
+        Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.
+
+        `mode` selects the address family of `endpoint`: "host_port" (endpoint is
+        hostIP:hostPort, usable from any caller) or "tap_ip" (endpoint is
+        sandboxIP:containerPort, only meaningful for callers on the sandbox's own
+        node).
+      required:
+      - sandboxID
+      - containerPort
+      - mode
+      - endpoint
+      properties:
+        containerPort:
+          type: integer
+          format: int32
+        endpoint:
+          type: string
+        hostIP:
+          type:
+          - string
+          - 'null'
+        hostPort:
+          type:
+          - integer
+          - 'null'
+          format: int32
+        mode:
+          type: string
+        sandboxID:
+          type: string
+        sandboxIP:
+          type:
+          - string
+          - 'null'
     ForkError:
       type: object
       description: |-
@@ -1961,6 +2236,7 @@ components:
       - sandboxID
       - clientID
       - startedAt
+      - endAt
       - cpuCount
       - memoryMB
       - state
@@ -1987,13 +2263,9 @@ components:
           - 'null'
           format: int32
         endAt:
-          type:
-          - string
-          - 'null'
+          type: string
           format: date-time
-          description: |-
-            Projected next-timeout instant. Omitted for never-timeout sandboxes
-            (no deadline) rather than being misreported as equal to startedAt.
+          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
         envdVersion:
           type: string
         memoryMB:
@@ -2023,6 +2295,28 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/SandboxVolumeMount'
+        allowInternetAccess:
+          type:
+          - boolean
+          - 'null'
+          description: Persisted internet-access flag; absent when the spec was not read.
+        endAtStatus:
+          type:
+          - string
+          - 'null'
+          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxLifecycleConfig'
+            description: Persisted lifecycle config; absent when the spec was not read.
+        network:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
+            description: |-
+              Persisted egress config; absent when the spec was not read or when it
+              carried only egress rules (rules never appear on the wire).
     LivenessHTTPGet:
       type: object
       required:
@@ -2082,6 +2376,22 @@ components:
       - info
       - warn
       - error
+    NetworkQosConfig:
+      type: object
+      properties:
+        bandwidthMbps:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 1
+        packetsPerSecond:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 1
+      additionalProperties: false
     NewSandbox:
       type: object
       description: |-
@@ -2119,6 +2429,13 @@ components:
           - string
           - 'null'
           description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+        cpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+          minimum: 1
         distributionScope:
           type:
           - array
@@ -2129,11 +2446,6 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
-        livenessProbe:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/LivenessProbe'
-            description: Runtime health check applied to the sandbox. Times are seconds.
         lifecycle:
           oneOf:
           - type: 'null'
@@ -2142,6 +2454,11 @@ components:
               Sandbox lifecycle configuration. Maps to e2b's `lifecycle` object so
               callers that already speak e2b can pass through unchanged. Absent
               (None) means today's behaviour: idle sandboxes are killed.
+        livenessProbe:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LivenessProbe'
+            description: Runtime health check applied to the sandbox. Times are seconds.
         mcp:
           type:
           - object
@@ -2156,6 +2473,13 @@ components:
             type: object
           propertyNames:
             type: string
+        memory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+          minimum: 1
         metadata:
           oneOf:
           - type: 'null'
@@ -2212,23 +2536,6 @@ components:
         `autoPauseMemory` flag. CubeSandbox always keeps the full memory snapshot
         on pause, so `autoPauseMemory=false` (filesystem-only snapshot) is rejected
         by the handler rather than silently ignored.
-    NewVolumeV2:
-      allOf:
-      - $ref: '#/components/schemas/NewVolume'
-      - type: object
-        properties:
-          private_data:
-            type:
-            - string
-            - 'null'
-            description: |-
-              Opaque input forwarded unchanged to the volume plugin's Create hook.
-              Valid UTF-8, at most 1024 bytes, with no NUL or characters outside
-              the Basic Multilingual Plane. Use credential references, never
-              plaintext credentials. This field is not included in volume responses.
-      description: |-
-        Request body for POST /v2/volumes, extending the legacy creation request
-        with opaque plugin input. Existing /volumes callers keep using NewVolume.
     NewVolume:
       type: object
       description: |-
@@ -2251,6 +2558,165 @@ components:
           description: |-
             Human-readable name for the volume. Optional;
             if omitted a UUIDv4 is generated and used as both name and volume_id.
+    NewVolumeV2:
+      allOf:
+      - $ref: '#/components/schemas/NewVolume'
+      - type: object
+        properties:
+          private_data:
+            type:
+            - string
+            - 'null'
+            description: |-
+              Opaque input forwarded unchanged to the volume plugin's Create hook.
+              Valid UTF-8, at most 1024 bytes, with no NUL or characters outside the
+              Basic Multilingual Plane. Use credential references, never plaintext
+              credentials. This field is not included in volume responses.
+      description: |-
+        Request body for POST /v2/volumes, extending the legacy creation request
+        with opaque plugin input. Existing /volumes callers keep using NewVolume.
+    NodeComponentEntryView:
+      type: object
+      description: A single component version on a single node, with release declaration membership.
+      required:
+      - component
+      - version
+      - declared
+      properties:
+        component:
+          type: string
+        declared:
+          type: boolean
+        version:
+          type: string
+    NodeConditionView:
+      type: object
+      required:
+      - type
+      - status
+      properties:
+        lastHeartbeatTime:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        message:
+          type: string
+        reason:
+          type: string
+        status:
+          type: string
+        type:
+          type: string
+    NodeResourcesView:
+      type: object
+      required:
+      - cpuMilli
+      - memoryMB
+      properties:
+        cpuMilli:
+          type: integer
+          format: int64
+          description: CPU capacity or availability expressed in millicpu.
+        memoryMB:
+          type: integer
+          format: int64
+          description: Memory in MiB. The MB suffix is retained for API compatibility.
+    NodeVersionRowView:
+      type: object
+      description: Per-node view of the version matrix.
+      required:
+      - nodeID
+      - healthy
+      - components
+      properties:
+        components:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeComponentEntryView'
+        healthy:
+          type: boolean
+        nodeID:
+          type: string
+    NodeView:
+      type: object
+      required:
+      - nodeID
+      - hostIP
+      - healthy
+      - capacity
+      - allocatable
+      - cpuSaturation
+      - memorySaturation
+      - maxMvmSlots
+      - quotaCpu
+      - quotaMemMB
+      - createConcurrentNum
+      properties:
+        allocatable:
+          $ref: '#/components/schemas/NodeResourcesView'
+        capacity:
+          $ref: '#/components/schemas/NodeResourcesView'
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeConditionView'
+        cpuSaturation:
+          type: number
+          format: float
+          description: Percentage (0-100) of CPU currently in use.
+        createConcurrentNum:
+          type: integer
+          format: int64
+          description: Max concurrent sandbox-create operations on this node.
+        healthy:
+          type: boolean
+        heartbeatTime:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        hostIP:
+          type: string
+        instanceType:
+          type: string
+        localTemplates:
+          type: array
+          items:
+            type: string
+        maxMvmSlots:
+          type: integer
+          format: int64
+        memorySaturation:
+          type: number
+          format: float
+          description: Percentage (0-100) of memory currently in use.
+        nodeID:
+          type: string
+        quotaCpu:
+          type: integer
+          format: int64
+          description: CPU quota in millicores assigned to this node.
+        quotaMemMB:
+          type: integer
+          format: int64
+          description: Memory quota in MiB assigned to this node.
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComponentVersionView'
+    QosConfig:
+      type: object
+      properties:
+        blockIo:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BlockIoQosConfig'
+        network:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/NetworkQosConfig'
+      additionalProperties: false
     RebuildTemplateRequest:
       type: object
       description: Body for POST /templates/:id (rebuild).
@@ -2301,6 +2767,14 @@ components:
           - integer
           - 'null'
           format: int32
+          description: |-
+            Seconds of uninterrupted uptime after which the restart count is
+            reset. Zero or omitted uses the node default (600). The clock starts
+            when the current run starts being up -- on create, on a successful
+            restart, or on resume -- and a failed attempt does not restart it.
+            The reset is applied as soon as the window elapses; it does not wait
+            for the next exit, and it never revives a sandbox that already
+            reached maxRestarts.
     RestartStatus:
       type: object
       description: |-
@@ -2354,7 +2828,10 @@ components:
           - integer
           - 'null'
           format: int32
-          description: Idle timeout in seconds; omitted or 0 keeps the current value, -1 disables expiry, and a positive value starts a new window after resume.
+          description: |-
+            Idle timeout in seconds; None keeps the current value, 0 keeps the
+            current value for this deprecated endpoint, -1 disables expiry, and a
+            positive value starts a new window after resume.
     RollbackRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/rollback.
@@ -2442,6 +2919,7 @@ components:
       - sandboxID
       - clientID
       - startedAt
+      - endAt
       - envdVersion
       - cpuCount
       - memoryMB
@@ -2453,6 +2931,10 @@ components:
           - 'null'
         clientID:
           type: string
+        configuredQos:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/QosConfig'
         cpuCount:
           type: integer
           format: int32
@@ -2472,19 +2954,18 @@ components:
           - string
           - 'null'
         endAt:
-          type:
-          - string
-          - 'null'
+          type: string
           format: date-time
-          description: |-
-            Projected next-timeout instant. Omitted for never-timeout sandboxes
-            (no deadline) rather than being misreported as equal to startedAt.
+          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
         envdAccessToken:
           type:
           - string
           - 'null'
         envdVersion:
           type: string
+        errorReason:
+          type: string
+          description: Stored status or exit reason for the primary container. Omitted when unavailable.
         memoryMB:
           type: integer
           format: int32
@@ -2512,6 +2993,28 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/SandboxVolumeMount'
+        allowInternetAccess:
+          type:
+          - boolean
+          - 'null'
+          description: Persisted internet-access flag; absent when the spec was not read.
+        endAtStatus:
+          type:
+          - string
+          - 'null'
+          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxLifecycleConfig'
+            description: Persisted lifecycle config; absent when the spec was not read.
+        network:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
+            description: |-
+              Persisted egress config; absent when the spec was not read or when it
+              carried only egress rules (rules never appear on the wire).
     SandboxLifecycleConfig:
       type: object
       description: |-
@@ -2626,6 +3129,41 @@ components:
               L7 egress rules. Accepts CubeSandbox's ordered rule array and E2B's
               host-keyed transform map for compatibility. Both are normalized to the
               ordered internal rule model.
+
+    SandboxNetworkConfigEcho:
+      type: object
+      description: |-
+        Query-response form of [`SandboxNetworkConfig`]. Egress `rules` never
+        appear here — they carry plaintext inject secrets and are scrubbed before
+        a response is built — so the response schema must not declare them.
+      properties:
+        allowOut:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        allowPublicTraffic:
+          type:
+          - boolean
+          - 'null'
+        denyOut:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        maskRequestHost:
+          type:
+          - string
+          - 'null'
+        rulesPresent:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            True when the persisted config carried egress rules, which never
+            appear on the wire (plaintext inject secrets).
     SandboxNetworkRulesInput:
       oneOf:
       - type: array
@@ -2703,6 +3241,11 @@ components:
       - names
       - mode
       properties:
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
         backend:
           type:
           - string
@@ -2731,6 +3274,11 @@ components:
       - status
       - mode
       properties:
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
         backend:
           type:
           - string
@@ -2741,6 +3289,9 @@ components:
           - string
           - 'null'
           format: date-time
+        mode:
+          $ref: '#/components/schemas/SnapshotMode'
+          description: Snapshot artifact mode. Always one of full | fs-only.
         names:
           type: array
           items:
@@ -2758,9 +3309,6 @@ components:
           type: string
         status:
           type: string
-        mode:
-          $ref: '#/components/schemas/SnapshotMode'
-          description: Snapshot artifact mode. Always one of full | fs-only.
         updatedAt:
           type:
           - string
@@ -2911,6 +3459,10 @@ components:
           - boolean
           - 'null'
           description: Whether public internet access is allowed for sandboxes from this template.
+        configuredQos:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/QosConfig'
         createRequest: {}
         createdAt:
           type:
@@ -2947,6 +3499,45 @@ components:
           type:
           - string
           - 'null'
+    TemplateLifecycle:
+      type: object
+      properties:
+        postStart:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycleHook'
+            description: |-
+              Runs before a newly created sandbox becomes ready. Failure or timeout
+              aborts creation. All containers in the sandbox share a 10-second hook
+              execution budget.
+        preStop:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycleHook'
+            description: |-
+              Runs during graceful deletion and shares up to 5 seconds with graceful
+              shutdown. Failures are logged and deletion continues.
+      additionalProperties: false
+    TemplateLifecycleExec:
+      type: object
+      required:
+      - command
+      properties:
+        command:
+          type: array
+          items:
+            type: string
+          description: Executable and arguments. No shell is added implicitly.
+          minItems: 1
+      additionalProperties: false
+    TemplateLifecycleHook:
+      type: object
+      required:
+      - exec
+      properties:
+        exec:
+          $ref: '#/components/schemas/TemplateLifecycleExec'
+      additionalProperties: false
     TemplateNodeCompatView:
       type: object
       required:
@@ -3087,6 +3678,24 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/EgressRulesInput'
       additionalProperties: false
+    VersionMatrixView:
+      type: object
+      description: Full node x component version matrix.
+      required:
+      - controlPlane
+      - components
+      - nodes
+      properties:
+        components:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComponentMatrixRowView'
+        controlPlane:
+          $ref: '#/components/schemas/ControlPlaneVersionView'
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeVersionRowView'
     Volume:
       type: object
       description: Volume descriptor returned in list responses (no token).
@@ -3101,7 +3710,7 @@ components:
     VolumeAndToken:
       type: object
       description: |-
-        Volume descriptor with auth token — returned on create / get-single.
+        Volume descriptor with auth token — returned on create.
         E2B SDK requires `token` to always be present (non-optional); use empty
         string when the plugin does not return a token.
       required:
@@ -3113,6 +3722,29 @@ components:
         token:
           type: string
           description: Auth token returned by the volume plugin. Empty string when not applicable.
+        volumeID:
+          type: string
+    VolumeDetails:
+      type: object
+      description: Single-volume GET response, including admission state when supplied by CubeMaster.
+      required:
+      - volumeID
+      - name
+      - token
+      properties:
+        deleting:
+          type:
+          - boolean
+          - 'null'
+        in_flight_creates:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        name:
+          type: string
+        token:
+          type: string
         volumeID:
           type: string
   securitySchemes:

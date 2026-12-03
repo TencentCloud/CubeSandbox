@@ -12,15 +12,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -28,6 +32,8 @@ import (
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestCreateSnapshotSuccessResponse(t *testing.T) {
@@ -50,7 +56,7 @@ func TestCreateSnapshotSuccessResponse(t *testing.T) {
 		}
 		return "node-a", "10.0.0.1", nil
 	}
-	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode) (*types.TemplateImageJobInfo, error) {
+	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode, _ int64) (*types.TemplateImageJobInfo, error) {
 		return &types.TemplateImageJobInfo{
 			JobID:        "op-1",
 			TemplateID:   "snap-1",
@@ -109,7 +115,7 @@ func TestCreateSnapshotRejectsReservedPrefixNameAsParamsError(t *testing.T) {
 	resolveSnapshotHostFn = func(context.Context, string, string) (string, string, error) {
 		return "node-a", "10.0.0.1", nil
 	}
-	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode) (*types.TemplateImageJobInfo, error) {
+	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode, _ int64) (*types.TemplateImageJobInfo, error) {
 		return nil, fmt.Errorf("%w: %q", templatecenter.ErrInvalidSnapshotName, displayName)
 	}
 
@@ -125,6 +131,117 @@ func TestCreateSnapshotRejectsReservedPrefixNameAsParamsError(t *testing.T) {
 		t.Fatalf("unexpected response type %T", resp)
 	}
 	assert.Equal(t, int(errorcode.ErrorCode_MasterParamsError), got.Ret.RetCode)
+}
+
+// Business failures return HTTP 200, so the route span must carry the real ret_code.
+func TestCreateSnapshotHandlerReportsRouteSpanBusinessStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		stub     func(*gomonkey.Patches)
+		wantCode int
+	}{
+		{
+			name:     "missing sandbox id",
+			body:     `{"request_id":"req-1"}`,
+			stub:     func(*gomonkey.Patches) {},
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
+			name: "sandbox not found",
+			body: `{"request_id":"req-1","sandbox_id":"sb-missing"}`,
+			stub: func(p *gomonkey.Patches) {
+				p.ApplyFunc(sandbox.ResolveSandboxID, func(context.Context, string) (string, error) {
+					return "", sandboxid.ErrNotFound
+				})
+			},
+			wantCode: int(errorcode.ErrorCode_NotFound),
+		},
+	}
+
+	const unknownSandboxRequestID = "req-1"
+	const unknownSandboxID = "sb-missing"
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, flush := setupSpanRecorder(t)
+			patches := gomonkey.NewPatches()
+			t.Cleanup(patches.Reset)
+			tc.stub(patches)
+
+			rootCtx, rootSpan := telemetry.Start(context.Background(), "test.root")
+			req := httptest.NewRequest(http.MethodPost, "/cube/snapshot", strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = req.WithContext(rootCtx)
+			createSnapshotGinHandler(c)
+			rootSpan.End()
+			flush()
+
+			var got snapshotResponse
+			require.NoError(t, common.FastestJsoniter.Unmarshal(w.Body.Bytes(), &got))
+			require.NotNil(t, got.Res)
+			require.NotNil(t, got.Res.Ret)
+			assert.Equal(t, tc.wantCode, got.Res.Ret.RetCode)
+
+			routes := rec.named("test.root")
+			require.Len(t, routes, 1)
+			if routes[0].Status().Code != codes.Error {
+				t.Errorf("route span status = %v, want Error on a business failure", routes[0].Status().Code)
+			}
+			if got := attrInt(t, routes[0].Attributes(), telemetry.AttrRetCode); got != int64(tc.wantCode) {
+				t.Errorf("route span %s = %d, want %d", telemetry.AttrRetCode, got, tc.wantCode)
+			}
+			if tc.name == "sandbox not found" {
+				attrs := routes[0].Attributes()
+				assert.Equal(t, unknownSandboxRequestID, attrString(attrs, telemetry.AttrRequestID))
+				assert.Equal(t, unknownSandboxID, attrString(attrs, telemetry.AttrSandboxID))
+				assert.Empty(t, rec.named(telemetry.SpanSnapshotCreateCapture))
+			}
+		})
+	}
+}
+
+func TestCreateSnapshotHandlerPopulatesRouteSpanIdentifiers(t *testing.T) {
+	registerKnownSandboxTestID(t)
+	rec, flush := setupSpanRecorder(t)
+
+	origCreateSnapshotFn := createSnapshotFn
+	origGetSnapshotInfoFn := getSnapshotInfoFn
+	origResolveSnapshotHostFn := resolveSnapshotHostFn
+	t.Cleanup(func() {
+		createSnapshotFn = origCreateSnapshotFn
+		getSnapshotInfoFn = origGetSnapshotInfoFn
+		resolveSnapshotHostFn = origResolveSnapshotHostFn
+	})
+
+	resolveSnapshotHostFn = func(ctx context.Context, requestID, sandboxID string) (string, string, error) {
+		return "node-a", "10.0.0.1", nil
+	}
+	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode, _ int64) (*types.TemplateImageJobInfo, error) {
+		return &types.TemplateImageJobInfo{JobID: "op-1", TemplateID: "snap-1", RequestID: requestID, Status: "READY"}, nil
+	}
+	getSnapshotInfoFn = func(ctx context.Context, snapshotID string, includeRequest bool) (*templatecenter.SnapshotInfo, error) {
+		return &templatecenter.SnapshotInfo{SnapshotID: snapshotID, Status: "READY"}, nil
+	}
+
+	rootCtx, rootSpan := telemetry.Start(context.Background(), "test.root")
+	body := `{"request_id":"req-span","sandbox_id":"` + knownSandboxTestID + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/cube/snapshot", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req.WithContext(CubeLog.WithRequestTrace(rootCtx, &CubeLog.RequestTrace{}))
+	createSnapshotGinHandler(c)
+	rootSpan.End()
+	flush()
+
+	routes := rec.named("test.root")
+	require.Len(t, routes, 1)
+	attrs := routes[0].Attributes()
+	assert.Equal(t, "req-span", attrString(attrs, telemetry.AttrRequestID))
+	assert.Equal(t, knownSandboxTestID, attrString(attrs, telemetry.AttrSandboxID))
+	assert.Equal(t, "snap-1", attrString(attrs, telemetry.AttrSnapshotID))
+	assert.Equal(t, "op-1", attrString(attrs, telemetry.AttrJobID))
 }
 
 func TestSnapshotErrorCodeMapsMySQLLockErrorsToDBError(t *testing.T) {
@@ -192,7 +309,8 @@ func TestCreateSnapshotAcceptsSnakeCaseRequestID(t *testing.T) {
 	resolveSnapshotHostFn = func(ctx context.Context, requestID, sandboxID string) (string, string, error) {
 		return "node-a", "10.0.0.1", nil
 	}
-	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode) (*types.TemplateImageJobInfo, error) {
+
+	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode, _ int64) (*types.TemplateImageJobInfo, error) {
 		return &types.TemplateImageJobInfo{JobID: "op-2", TemplateID: "snap-2", RequestID: requestID}, nil
 	}
 	getSnapshotInfoFn = func(ctx context.Context, snapshotID string, includeRequest bool) (*templatecenter.SnapshotInfo, error) {
@@ -232,7 +350,7 @@ func TestCreateSnapshotDetachesExecutionFromCanceledRequest(t *testing.T) {
 		}
 		return "node-a", "10.0.0.1", nil
 	}
-	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode) (*types.TemplateImageJobInfo, error) {
+	createSnapshotFn = func(ctx context.Context, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, _ snapshotmode.Mode, _ int64) (*types.TemplateImageJobInfo, error) {
 		select {
 		case <-ctx.Done():
 			t.Fatalf("snapshot execution context should not be canceled with the HTTP request: %v", ctx.Err())
@@ -269,16 +387,38 @@ func TestCreateSnapshotDetachesExecutionFromCanceledRequest(t *testing.T) {
 }
 
 func TestSnapshotExecutionContextDetachesFromParentCancellation(t *testing.T) {
-	parent, cancelParent := context.WithCancel(context.Background())
+	setupSpanRecorder(t)
+
+	parentBase, cancelParent := context.WithCancel(context.Background())
+	parentCtx, parentSpan := telemetry.Start(parentBase, "test.parent")
+	defer parentSpan.End()
 	cancelParent()
 
-	ctx, cancel := snapshotExecutionContext(parent, map[string]any{"RequestId": "req-ctx"})
+	before := time.Now()
+	ctx, cancel := snapshotExecutionContext(parentCtx, map[string]any{"RequestId": "req-ctx"})
 	defer cancel()
 
 	select {
 	case <-ctx.Done():
 		t.Fatalf("snapshot HTTP execution context should not inherit parent cancellation: %v", ctx.Err())
 	default:
+	}
+
+	sc := trace.SpanContextFromContext(ctx)
+	if sc.TraceID() != parentSpan.SpanContext().TraceID() {
+		t.Errorf("detached trace id = %s, want the request trace %s", sc.TraceID(), parentSpan.SpanContext().TraceID())
+	}
+	if sc.SpanID() != parentSpan.SpanContext().SpanID() {
+		t.Errorf("detached parent span id = %s, want the request span %s", sc.SpanID(), parentSpan.SpanContext().SpanID())
+	}
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("detached context must carry the independent snapshot operation deadline")
+	}
+	want := before.Add(templatecenter.SnapshotOperationTimeout())
+	if deadline.Before(want.Add(-time.Second)) || deadline.After(want.Add(time.Second)) {
+		t.Errorf("detached deadline = %s, want ~%s (independent operation budget)", deadline, want)
 	}
 }
 
@@ -390,6 +530,191 @@ func TestHandleSandboxRollbackActionUsesPathSandboxID(t *testing.T) {
 	assert.Equal(t, "req-rb", got.RequestID)
 	assert.Equal(t, "op-rb", got.Operation.OperationID)
 	assert.Equal(t, "READY", got.Operation.Status)
+}
+
+func TestHandleSandboxRollbackActionPopulatesRouteSpanIdentifiers(t *testing.T) {
+	registerKnownSandboxTestID(t)
+	rec, flush := setupSpanRecorder(t)
+
+	origRollbackSnapshotFn := rollbackSnapshotFn
+	t.Cleanup(func() {
+		rollbackSnapshotFn = origRollbackSnapshotFn
+	})
+	rollbackSnapshotFn = func(ctx context.Context, requestID, sandboxID, snapshotID, instanceType, backend string) (*types.TemplateImageJobInfo, error) {
+		return &types.TemplateImageJobInfo{
+			JobID:      "op-rb",
+			RequestID:  requestID,
+			SandboxID:  sandboxID,
+			ResourceID: snapshotID,
+			Status:     "READY",
+		}, nil
+	}
+
+	rootCtx, rootSpan := telemetry.Start(context.Background(), "test.root")
+	req := httptest.NewRequest(http.MethodPost, "/cube/sandbox/"+knownSandboxTestID+"/rollback", strings.NewReader(`{
+		"request_id":"req-rb",
+		"snapshot_id":"snap-1"
+	}`))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req.WithContext(CubeLog.WithRequestTrace(rootCtx, &CubeLog.RequestTrace{}))
+	c.Params = gin.Params{{Key: "sandbox_id", Value: knownSandboxTestID}}
+	handleSandboxRollbackAction(c)
+	rootSpan.End()
+	flush()
+
+	routes := rec.named("test.root")
+	require.Len(t, routes, 1)
+	attrs := routes[0].Attributes()
+	assert.Equal(t, "req-rb", attrString(attrs, telemetry.AttrRequestID))
+	assert.Equal(t, knownSandboxTestID, attrString(attrs, telemetry.AttrSandboxID))
+	assert.Equal(t, "snap-1", attrString(attrs, telemetry.AttrSnapshotID))
+	assert.Equal(t, "op-rb", attrString(attrs, telemetry.AttrJobID))
+}
+
+func TestHandleSandboxRollbackActionReportsBusinessStatus(t *testing.T) {
+	registerKnownSandboxTestID(t)
+	rec, flush := setupSpanRecorder(t)
+
+	origRollbackSnapshotFn := rollbackSnapshotFn
+	t.Cleanup(func() {
+		rollbackSnapshotFn = origRollbackSnapshotFn
+	})
+	rollbackSnapshotFn = func(context.Context, string, string, string, string, string) (*types.TemplateImageJobInfo, error) {
+		return nil, errors.New("rollback boom")
+	}
+
+	rootCtx, rootSpan := telemetry.Start(context.Background(), "test.root")
+	req := httptest.NewRequest(http.MethodPost, "/cube/sandbox/"+knownSandboxTestID+"/rollback", strings.NewReader(`{
+		"request_id":"req-rb",
+		"snapshot_id":"snap-1"
+	}`))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req.WithContext(CubeLog.WithRequestTrace(rootCtx, &CubeLog.RequestTrace{}))
+	c.Params = gin.Params{{Key: "sandbox_id", Value: knownSandboxTestID}}
+	handleSandboxRollbackAction(c)
+	rootSpan.End()
+	flush()
+
+	var got operationResponse
+	require.NoError(t, common.FastestJsoniter.Unmarshal(w.Body.Bytes(), &got))
+	require.NotNil(t, got.Res)
+	require.NotNil(t, got.Res.Ret)
+	require.NotEqual(t, int(errorcode.ErrorCode_Success), got.Res.Ret.RetCode)
+
+	routes := rec.named("test.root")
+	require.Len(t, routes, 1)
+	if routes[0].Status().Code != codes.Error {
+		t.Errorf("route span status = %v, want Error on a business failure", routes[0].Status().Code)
+	}
+	if got := attrInt(t, routes[0].Attributes(), telemetry.AttrRetCode); got == 0 {
+		t.Error("rollback route span must carry the business ret_code")
+	}
+}
+
+func TestHandleSandboxRollbackActionReportsRouteSpanRejections(t *testing.T) {
+	const rollbackPath = "/cube/sandbox/:sandbox_id/rollback"
+	const legacyPath = "/cube/sandbox/rollback"
+	const otherSandboxID = "ffffffffffffffffffffffffffffffff"
+
+	cases := []struct {
+		name     string
+		route    string
+		reqPath  string
+		body     string
+		stub     func(*gomonkey.Patches)
+		wantCode int
+	}{
+		{
+			name:     "malformed body",
+			route:    rollbackPath,
+			reqPath:  "/cube/sandbox/" + knownSandboxTestID + "/rollback",
+			body:     `{"request_id":`,
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
+			name:     "missing request id",
+			route:    rollbackPath,
+			reqPath:  "/cube/sandbox/" + knownSandboxTestID + "/rollback",
+			body:     `{"sandbox_id":"` + knownSandboxTestID + `","snapshot_id":"snap-1"}`,
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
+			name:     "missing snapshot id",
+			route:    rollbackPath,
+			reqPath:  "/cube/sandbox/" + knownSandboxTestID + "/rollback",
+			body:     `{"request_id":"req-1","sandbox_id":"` + knownSandboxTestID + `"}`,
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
+			name:     "missing sandbox id",
+			route:    legacyPath,
+			reqPath:  legacyPath,
+			body:     `{"request_id":"req-1","snapshot_id":"snap-1"}`,
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
+			name:    "unresolvable sandbox id",
+			route:   rollbackPath,
+			reqPath: "/cube/sandbox/sb-missing/rollback",
+			body:    `{"request_id":"req-1","sandbox_id":"sb-missing","snapshot_id":"snap-1"}`,
+			stub: func(p *gomonkey.Patches) {
+				p.ApplyFunc(sandbox.ResolveSandboxID, func(context.Context, string) (string, error) {
+					return "", sandboxid.ErrNotFound
+				})
+			},
+			wantCode: int(errorcode.ErrorCode_NotFound),
+		},
+		{
+			name:    "path body mismatch",
+			route:   rollbackPath,
+			reqPath: "/cube/sandbox/" + knownSandboxTestID + "/rollback",
+			body:    `{"request_id":"req-1","sandbox_id":"` + otherSandboxID + `","snapshot_id":"snap-1"}`,
+			stub: func(p *gomonkey.Patches) {
+				p.ApplyFunc(sandbox.ResolveSandboxID, func(_ context.Context, id string) (string, error) {
+					return id, nil
+				})
+			},
+			wantCode: int(errorcode.ErrorCode_MasterParamsError),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, flush := setupSpanRecorder(t)
+			patches := gomonkey.NewPatches()
+			t.Cleanup(patches.Reset)
+			if tc.stub != nil {
+				tc.stub(patches)
+			}
+
+			router := gin.New()
+			router.Use(telemetry.GinMiddleware())
+			router.POST(legacyPath, handleSandboxRollbackAction)
+			router.POST(rollbackPath, handleSandboxRollbackAction)
+
+			req := httptest.NewRequest(http.MethodPost, tc.reqPath, strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			flush()
+
+			var got operationResponse
+			require.NoError(t, common.FastestJsoniter.Unmarshal(w.Body.Bytes(), &got))
+			require.NotNil(t, got.Res)
+			require.NotNil(t, got.Res.Ret)
+			assert.Equal(t, tc.wantCode, got.Res.Ret.RetCode)
+
+			spans := rec.named("POST " + tc.route)
+			require.Len(t, spans, 1)
+			if spans[0].Status().Code != codes.Error {
+				t.Errorf("route span status = %v, want Error on a rejected rollback", spans[0].Status().Code)
+			}
+			if got := attrInt(t, spans[0].Attributes(), telemetry.AttrRetCode); got != int64(tc.wantCode) {
+				t.Errorf("route span %s = %d, want %d", telemetry.AttrRetCode, got, tc.wantCode)
+			}
+		})
+	}
 }
 
 func TestConstrainSnapshotCreateScopeIntersectsRequestedScope(t *testing.T) {
@@ -1174,4 +1499,99 @@ func TestCapabilitiesResponseKeepsTheFlatEnvelope(t *testing.T) {
 	assert.NotContains(t, body, `"filesystem_only_snapshot"`,
 		"a feature switch is not part of the contract; the build supports both modes")
 	assert.Contains(t, body, `"requestID":"req-1"`)
+}
+
+func TestBindSnapshotCreateReplicaEvaluatesEffectiveResizedResourcesForCrossNodePlacement(t *testing.T) {
+	stubSnapshotReadyForNewUse(t)
+	origSource := getSnapshotRestoreSourceFn
+	origDecide := decideRestorePlacementFn
+	t.Cleanup(func() {
+		getSnapshotRestoreSourceFn = origSource
+		decideRestorePlacementFn = origDecide
+	})
+
+	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
+		return &templatecenter.RestoreSource{
+			SnapshotID:          snapshotID,
+			Backend:             constants.SnapshotBackendS3,
+			RemoteStatus:        constants.RemoteStatusReady,
+			OriginNodeID:        "node-small-origin",
+			OriginNodeIP:        "10.0.0.1",
+			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
+			InstanceType:        "cubebox",
+			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
+		}, nil
+	}
+
+	// Simulate cross-node capacity evaluation: origin has only 2C / 2Gi free,
+	// while peer node-large has 8C / 8Gi free.
+	type capNode struct {
+		id         string
+		ip         string
+		freeCPUMil int64
+		freeMemMiB int64
+	}
+	originNode := capNode{id: "node-small-origin", ip: "10.0.0.1", freeCPUMil: 2000, freeMemMiB: 2048}
+	peerNode := capNode{id: "node-large-peer", ip: "10.0.0.2", freeCPUMil: 8000, freeMemMiB: 8192}
+
+	var observedCPU, observedMem int64
+	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
+		require.NotNil(t, in.ReqRes, "placement must receive effective ReqRes")
+		observedCPU = in.ReqRes.Cpu.MilliValue()
+		observedMem = in.ReqRes.Mem.Value() / (1024 * 1024)
+		if observedCPU <= originNode.freeCPUMil && observedMem <= originNode.freeMemMiB {
+			return &restoreplace.Placement{NodeID: originNode.id, NodeIP: originNode.ip, CrossNode: false}, nil
+		}
+		if observedCPU <= peerNode.freeCPUMil && observedMem <= peerNode.freeMemMiB {
+			return &restoreplace.Placement{NodeID: peerNode.id, NodeIP: peerNode.ip, CrossNode: true}, nil
+		}
+		return nil, errors.New("no node with sufficient capacity")
+	}
+
+	templateReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Annotations: map[string]string{
+			constants.CubeAnnotationVMMaxCPU:      "8",
+			constants.CubeAnnotationVMMaxMemoryMB: "4096",
+		},
+		Containers: []*types.Container{{
+			Name:      "main",
+			Resources: &types.Resource{Cpu: "2000m", Mem: "1024Mi"},
+		}},
+	}
+
+	// SDK sends empty Containers and top-level Resources override (4C / 4096Mi).
+	resizedReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Resources:    &types.Resource{Cpu: "4000m", Mem: "4096Mi"},
+	}
+	_, err := bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", resizedReq, templateReq, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4000), observedCPU, "placement must evaluate overridden CPU, not 0")
+	assert.Equal(t, int64(4096), observedMem, "placement must evaluate overridden memory, not 0")
+	assert.Equal(t, []string{peerNode.id}, resizedReq.DistributionScope,
+		"origin lacks 4C/4Gi capacity so cross-node placement must pick peer node")
+	assert.Equal(t, "true", resizedReq.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
+
+	// Without override, placement must still evaluate template boot resources (2C / 1024Mi), not 0/0.
+	baselineReq := &types.CreateCubeSandboxReq{InstanceType: "cubebox"}
+	_, err = bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", baselineReq, templateReq, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2000), observedCPU)
+	assert.Equal(t, int64(1024), observedMem)
+	assert.Equal(t, []string{originNode.id}, baselineReq.DistributionScope)
+
+	// Invalid override (exceeds max_cpu) must fail before invoking placement.
+	called := false
+	decideRestorePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		called = true
+		return nil, errors.New("must not be called")
+	}
+	invalidReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Resources:    &types.Resource{Cpu: "16000m"},
+	}
+	_, err = bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", invalidReq, templateReq, false)
+	require.Error(t, err)
+	assert.False(t, called, "invalid resource override must be rejected before placement")
 }

@@ -63,6 +63,12 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 	if req.EnableIvshmem != nil && *req.EnableIvshmem {
 		annotations[constants.CubeAnnotationEnableIvshmem] = "true"
 	}
+	if req.CgroupMode != nil && *req.CgroupMode != "" {
+		annotations[constants.CubeAnnotationCgroupMode] = *req.CgroupMode
+	}
+	if err := applyTemplateMaxResourceAnnotations(req, annotations); err != nil {
+		return nil, err
+	}
 	rootVolume := &types.Volume{
 		Name: rootfsWritableVolumeName,
 		VolumeSource: &types.VolumeSource{
@@ -152,6 +158,7 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		SecurityContext: securityContext,
 		Probe:           probeOrNil(req.ContainerOverrides),
 		Annotations:     containerAnnotations,
+		Lifecycle:       req.Lifecycle,
 	}
 	out := &types.CreateCubeSandboxReq{
 		Request:           &types.Request{RequestID: req.RequestID},

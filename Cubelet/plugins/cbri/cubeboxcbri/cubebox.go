@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/containers"
@@ -299,6 +300,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		annotations[constants.AnnotationAppSnapshotRestore] = "true"
 
 		annotations[constants.AnnotationAppSnapshotContainerID] = snapshotRestoreContainerID(templateID, snapSpecPath)
+		// Keep the layer the restored guest is already using.
+		if layer := snapshotRestoreWritableLayer(templateID, snapSpecPath, flowOpts.PriorWritableLayer, realReq); layer != "" {
+			flowOpts.SnapshotWritableLayer = layer
+		}
 
 		// Pause / FromSnap: guest virtiofs + container binds are already live
 		// in restored memory. Stamp pause.snapshot.id on the sandbox OCI spec
@@ -365,6 +370,13 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		}
 	} else {
 
+		// Restart bypasses the branches above, so re-apply the guest artifact
+		// pin: the toolbox default would make the next snapshot disagree with
+		// the catalog and fail to restore.
+		if flowOpts.IsRestart {
+			e.applyPinnedGuestArtifacts(annotations, flowOpts.LocalRunTemplate)
+		}
+
 		annotations[constants.AnnotationSnapshotDisable] = "true"
 		sandbox := cubeboxstore.GetCubeBox(ctx)
 		if sandbox != nil && sandbox.FirstContainer() != nil {
@@ -380,6 +392,13 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		logEntry.WithFields(CubeLog.Fields{
 			"annotations": annotations,
 		}).Debugf("create sandbox annotations")
+	}
+	// Passthrough: guest-affecting sandbox annotations must reach the shim's
+	// OCI spec; the assembled map above only carries platform-internal keys.
+	for _, key := range constants.GuestAffectingMasterAnnotations {
+		if v := strings.TrimSpace(realReq.GetAnnotations()[key]); v != "" {
+			annotations[key] = v
+		}
 	}
 	specOpts = append(specOpts, oci.WithAnnotations(annotations))
 
@@ -591,6 +610,29 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 	return kernelPath, imagePath, nil
 }
 
+// applyPinnedGuestArtifacts repoints the guest artifact annotations at the
+// pinned inventory paths. Unpinned components keep the caller's toolbox default.
+func (e *cubeboxInstancePlugin) applyPinnedGuestArtifacts(
+	annotations map[string]string, localTemplate *templatetypes.LocalRunTemplate,
+) {
+	if annotations == nil {
+		return
+	}
+	pinned := []struct {
+		annotation string
+		component  templatetypes.CubeComponent
+	}{
+		{constants.AnnotationsVMKernelPath, templatetypes.CubeComponentCubeKernel},
+		{constants.AnnotationsVMOSImagePath, templatetypes.CubeComponentCubeImage},
+		{constants.AnnotationsVMAgentPath, templatetypes.CubeComponentCubeAgent},
+	}
+	for _, item := range pinned {
+		if componentPath := resolveTemplateComponentPath(localTemplate, item.component); componentPath != "" {
+			annotations[item.annotation] = componentPath
+		}
+	}
+}
+
 func resolveTemplateComponentPath(localTemplate *templatetypes.LocalRunTemplate, name templatetypes.CubeComponent) string {
 	if localTemplate == nil || localTemplate.Componts == nil {
 		return ""
@@ -777,7 +819,17 @@ func normalizeSnapshotRestorePath(path string) string {
 }
 
 func inferSnapshotResDirFromRequest(req *cubebox.RunCubeSandboxRequest) (string, error) {
-	if req == nil || len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
+	if req == nil {
+		return "", fmt.Errorf("local snapshot not exist")
+	}
+	if ann := req.GetAnnotations(); ann != nil {
+		snapCPU, errCPU := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotCPU]))
+		snapMem, errMem := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotMemoryMB]))
+		if errCPU == nil && errMem == nil && snapCPU > 0 && snapMem > 0 {
+			return fmt.Sprintf("%dC%dM", snapCPU, snapMem), nil
+		}
+	}
+	if len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
 		return "", fmt.Errorf("local snapshot not exist")
 	}
 

@@ -6,7 +6,8 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-18%2B-blue" alt="Node.js 18+" />
-  <img src="https://img.shields.io/badge/version-0.7.3-orange" alt="v0.7.3" />
+  <img src="https://img.shields.io/badge/version-0.8.0-orange" alt="v0.8.0" />
+  <a href="https://www.npmjs.com/package/@cubesandbox/sdk"><img src="https://img.shields.io/npm/v/%40cubesandbox/sdk" alt="npm version" /></a>
 </p>
 
 ---
@@ -18,7 +19,9 @@ manage files, and control the full sandbox lifecycle — including pause/resume
 with memory snapshot. It matches the Python SDK's surface with idiomatic
 JavaScript naming (camelCase, `async`/`await`).
 
-## Installation
+## Install from npm
+
+Install the published [`@cubesandbox/sdk` package](https://www.npmjs.com/package/@cubesandbox/sdk):
 
 ```bash
 npm install @cubesandbox/sdk
@@ -478,7 +481,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox |
+| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`) |
 | `Sandbox.connect(sandboxId, options?)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) |
 | `Sandbox.list(config?)` | `GET /sandboxes` — list running sandboxes (v1) |
 | `Sandbox.listV2(config?)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
@@ -524,7 +527,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `writeFiles(files, options?)` | Batch write, stops on first error, returns count |
 | `list(path)` | List directory entries |
 | `stat(path)` | File/directory metadata |
-| `exists(path)` | `true` if path exists (stat + 404 check) |
+| `exists(path)` | `true` if path exists (stat; envd `not_found` returns `false`, a killed sandbox throws `SandboxNotFoundError`) |
 | `makeDir(path)` | Create directory |
 | `rename(old, new)` | Move/rename |
 | `remove(path)` | Delete file or directory |

@@ -6,7 +6,7 @@
 #
 # Usage:
 #   OUTPUT_DIR=/path/to/cube-agent [ONE_CLICK_CUBE_AGENT_BIN=/path/to/cube-agent] \
-#     CUBE_VERSION=v0.8.0-rc1 ./deploy/one-click/build-agent-ext4.sh
+#     CUBE_VERSION=v0.8.0 ./deploy/one-click/build-agent-ext4.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +53,13 @@ build_agent_ext4_artifacts \
   "${AGENT_BIN}" \
   "${OUTPUT_DIR}/cube-agent.ext4" \
   "${OUTPUT_DIR}/version"
+
+# Generate the declaration from the binary that went into the image, then validate
+# it: the agent's freeze support is fixed at build time.
+log "generating cube-agent capability declaration"
+"${AGENT_BIN}" --print-capabilities > "${OUTPUT_DIR}/capabilities.json" \
+  || die "cube-agent --print-capabilities failed"
+assert_component_capabilities "${OUTPUT_DIR}/capabilities.json" cube-agent
 
 # Verify 2 MiB alignment.
 img_size="$(stat -c '%s' "${OUTPUT_DIR}/cube-agent.ext4" 2>/dev/null || stat -f '%z' "${OUTPUT_DIR}/cube-agent.ext4")"

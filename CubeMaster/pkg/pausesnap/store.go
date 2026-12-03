@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"gorm.io/gorm"
 )
@@ -77,6 +78,10 @@ func GenerateSnapshotID() string {
 }
 
 // Record is the Master-side pause snapshot binding.
+// Note: NodeIP returned by store reads is resolved to the node's live IP via
+// localcache.ResolveNodeIP(row.NodeID, row.NodeIP), whereas ListOptions.HostID
+// filters against the persisted columns (node_id = ? OR node_ip = ?); callers
+// should pass the stable node_id when node IPs can change.
 type Record struct {
 	SandboxID           string
 	SnapshotID          string
@@ -294,9 +299,11 @@ func MarkDeleteFailed(ctx context.Context, sandboxID, snapshotID, errMsg string)
 	}
 }
 
-// Abort removes a CREATING pause binding. Prefer MarkFailed for user-visible
-// Pause failures; Abort is only for clearing stale bindings when the sandbox is
-// already RUNNING again (see clearStalePauseBindingIfRunning).
+// Abort removes a CREATING pause binding. Prefer MarkFailed for terminal
+// Pause failures where Cubelet work may have started. Abort is for cases where
+// the sandbox is still RUNNING and Pause can be retried: stale bindings after
+// resume (see clearStalePauseBindingIfRunning), and busy rejects (open exec
+// sessions) before the MicroVM is frozen.
 func Abort(ctx context.Context, sandboxID, snapshotID string) {
 	client := getDB()
 	if client == nil {
@@ -370,7 +377,7 @@ func recordFromModel(row *models.PauseSnapshotRecord) *Record {
 		SandboxID:           row.SandboxID,
 		SnapshotID:          row.SnapshotID,
 		NodeID:              row.NodeID,
-		NodeIP:              row.NodeIP,
+		NodeIP:              localcache.ResolveNodeIP(row.NodeID, row.NodeIP),
 		InstanceType:        row.InstanceType,
 		Status:              row.Status,
 		LastError:           strings.TrimSpace(row.LastError),

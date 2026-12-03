@@ -20,8 +20,9 @@ use crate::{
         SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo, SnapshotListItem,
         TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
-        TemplateCompatSummaryView, TemplateDetail, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentCredentials,
+        TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
+        TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentCredentials, VolumeDetails,
     },
 };
 
@@ -53,6 +54,10 @@ impl Modify for SecurityAddon {
         version = "0.1.0",
         description = "E2B-compatible sandbox API server."
     ),
+    servers((
+        url = "/cubeapi/v1",
+        description = "CubeAPI SDK/dashboard surface (source of truth generated via `cube-api --export-openapi`)"
+    )),
     paths(
         handlers::health::health,
         handlers::templates::list_templates,
@@ -98,12 +103,20 @@ impl Modify for SecurityAddon {
     components(schemas(
         ApiError,
         handlers::health::HealthResponse,
+        // Web type generation needs these dashboard models without CubeAPI routes.
+        crate::models::ClusterOverview,
+        crate::models::NodeView,
+        crate::models::ComponentVersionView,
+        crate::models::VersionMatrixView,
         TemplateSummary,
         TemplateDetail,
         TemplateAliasLookupResponse,
         TemplateBuildJob,
         TemplateBuildStatus,
         CreateTemplateRequest,
+        TemplateLifecycle,
+        TemplateLifecycleHook,
+        TemplateLifecycleExec,
         QosConfig,
         NetworkQosConfig,
         BlockIoQosConfig,
@@ -142,7 +155,8 @@ impl Modify for SecurityAddon {
         NewVolumeV2,
         Volume,
         VolumeAndToken,
-        VolumeContentCredentials
+        VolumeContentCredentials,
+        VolumeDetails
     )),
     modifiers(&SecurityAddon),
     tags(

@@ -9,13 +9,13 @@ use super::validate_allow_out_domains_require_deny_all;
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
-        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest, CubeEgressRule,
-        CubeEgressRuleAction, CubeEgressRuleInject, CubeEgressRuleMatch, CubeHTTPGet,
-        CubeLivenessProbe, CubeMasterClient, CubeMasterError, CubeNetworkConfig, CubeProbeHandler,
-        CubeRestartStatus, CubeTCPSocket, DeleteSandboxRequest, ForkSandboxRequest,
-        ListSandboxRequest, RestartBackoffConfig, SandboxInfo, SandboxLogsRequest,
-        SandboxNetworkRequest, SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest,
-        SandboxUpdateRequest, VolumeSpec,
+        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest,
+        CreateTemplateResources, CubeEgressRule, CubeEgressRuleAction, CubeEgressRuleInject,
+        CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
+        CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
+        DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
+        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
+        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -23,7 +23,7 @@ use crate::{
         ForkResult, LivenessProbe, LogLevel as ModelLogLevel, NewSandbox, RestartBackoff,
         RestartStatus, Sandbox, SandboxAutoResume, SandboxDetail, SandboxLifecycleConfig,
         SandboxLog, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxNetworkConfig,
-        SandboxOnTimeout, SandboxState, SandboxVolumeMount, SnapshotMode,
+        SandboxNetworkConfigEcho, SandboxOnTimeout, SandboxState, SandboxVolumeMount, SnapshotMode,
     },
 };
 
@@ -336,6 +336,8 @@ impl SandboxService {
         // no end instant) instead of collapsing it onto started_at, which
         // would read as "already expired".
         let end_at = d.end_at;
+        let (lifecycle, allow_internet_access, network) =
+            config_echo(d.auto_pause, d.auto_resume, d.cube_network_config.as_ref());
 
         let envd_version = envd_version_from_annotations(&d.annotations);
         let alias = template_alias_from_annotations(&d.annotations);
@@ -348,6 +350,7 @@ impl SandboxService {
             end_at,
             envd_version,
             envd_access_token: None,
+            error_reason: d.error_reason,
             domain: Some(self.sandbox_domain.clone()),
             cpu_count: d.cpu_count,
             cpu_milli: (d.cpu_milli > 0).then_some(d.cpu_milli),
@@ -358,6 +361,10 @@ impl SandboxService {
             volume_mounts: map_volume_mounts(&d.volume_mounts),
             restart_status: map_restart_status(d.restart_status),
             configured_qos: d.configured_qos.map(Into::into),
+            lifecycle,
+            allow_internet_access,
+            network,
+            end_at_status: d.end_at_status,
         })
     }
 
@@ -427,6 +434,8 @@ impl SandboxService {
             restart_policy,
             restart_backoff,
             liveness_probe,
+            cpu,
+            memory,
             ..
         } = body;
         if let Some(env_vars) = env_vars.as_ref() {
@@ -519,6 +528,8 @@ impl SandboxService {
         // from the annotation into the template's existing container spec.
         let containers = vec![];
 
+        let resources = build_sandbox_resources(cpu, memory);
+
         let req = CreateSandboxRequest {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
@@ -541,6 +552,7 @@ impl SandboxService {
             restart_policy,
             restart_backoff: restart_backoff.map(to_restart_backoff),
             liveness_probe: liveness_probe.as_ref().map(to_liveness_probe),
+            resources,
         };
 
         let resp = self
@@ -614,11 +626,34 @@ impl SandboxService {
         sandbox_id: &str,
         timeout: Option<i32>,
     ) -> AppResult<Sandbox> {
-        let resp = self
+        let resp = match self
             .cubemaster
             .update_sandbox(&self.build_update_request(sandbox_id, "resume", timeout))
             .await
-            .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
+        {
+            Ok(resp) => resp,
+            // 130490 means "already running" only if the sandbox really is;
+            // Cubelet also returns it on a lifecycle-lock conflict while the
+            // sandbox is still paused, which must stay retryable.
+            Err(CubeMasterError::Api { ret_code, ret_msg })
+                if ret_code == RET_CODE_TASK_STATE_INVALID =>
+            {
+                let d = self.fetch_sandbox_detail(sandbox_id).await?;
+                if d.status == SandboxStatus::Running {
+                    return Err(AppError::Conflict(ret_msg));
+                }
+                return Err(AppError::ServiceUnavailable {
+                    message: format!(
+                        "sandbox {} is still {}; retry resume after 2 seconds ({})",
+                        sandbox_id,
+                        sandbox_status_label(&d.status),
+                        ret_msg
+                    ),
+                    retry_after: 2,
+                });
+            }
+            Err(e) => return Err(map_update_cubemaster_err(e, sandbox_id)),
+        };
 
         ensure_update_result(
             resp.ret.ret_code,
@@ -665,18 +700,52 @@ impl SandboxService {
             let resume_timeout = timeout.filter(|timeout| {
                 should_extend_connect_timeout(d.end_at.clone(), *timeout, chrono::Utc::now())
             });
-            let resp = self
+            // A concurrent resume (CLM auto-resume on dataplane traffic, or
+            // another connect) may win the race; CubeMaster then reports the
+            // sandbox as already running, which is exactly what connect wants.
+            match self
                 .cubemaster
                 .update_sandbox(&self.build_update_request(sandbox_id, "resume", resume_timeout))
                 .await
-                .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
-
-            ensure_update_result(
-                resp.ret.ret_code,
-                resp.ret.ret_msg,
-                sandbox_id,
-                "is already running",
-            )?;
+            {
+                Ok(resp) => ensure_update_result(
+                    resp.ret.ret_code,
+                    resp.ret.ret_msg,
+                    sandbox_id,
+                    "is already running",
+                )?,
+                Err(CubeMasterError::Api { ret_code, ret_msg })
+                    if ret_code == RET_CODE_TASK_STATE_INVALID =>
+                {
+                    // 130490 also covers a transient lifecycle-lock conflict
+                    // on Cubelet, where the sandbox is still paused. Only the
+                    // live state tells the two apart.
+                    d = self.fetch_sandbox_detail(sandbox_id).await?;
+                    if d.status != SandboxStatus::Running {
+                        return Err(AppError::ServiceUnavailable {
+                            message: format!(
+                                "sandbox {} is still {} after a concurrent lifecycle operation; retry connect after 2 seconds ({})",
+                                sandbox_id,
+                                sandbox_status_label(&d.status),
+                                ret_msg
+                            ),
+                            retry_after: 2,
+                        });
+                    }
+                    // The winning resume did not carry our timeout, but it may
+                    // have set a longer deadline of its own; never shorten it.
+                    if let Some(timeout) = timeout {
+                        if should_extend_connect_timeout(
+                            d.end_at.clone(),
+                            timeout,
+                            chrono::Utc::now(),
+                        ) {
+                            self.set_timeout(sandbox_id, timeout).await?;
+                        }
+                    }
+                }
+                Err(e) => return Err(map_update_cubemaster_err(e, sandbox_id)),
+            }
 
             d = self.fetch_sandbox_detail(sandbox_id).await?;
         } else if d.status == SandboxStatus::Running {
@@ -1483,6 +1552,43 @@ pub(crate) fn template_alias_from_annotations(
         .map(|v| v.to_string())
 }
 
+/// Echo the persisted lifecycle/network config; `Some(auto_pause)` means the spec was read.
+fn config_echo(
+    auto_pause: Option<bool>,
+    auto_resume: Option<bool>,
+    network: Option<&CubeNetworkConfig>,
+) -> (
+    Option<SandboxLifecycleConfig>,
+    Option<bool>,
+    Option<SandboxNetworkConfigEcho>,
+) {
+    let lifecycle = auto_pause.map(|pause| SandboxLifecycleConfig {
+        on_timeout: if pause {
+            SandboxOnTimeout::Pause
+        } else {
+            SandboxOnTimeout::Kill
+        },
+        auto_resume: auto_resume.unwrap_or_default(),
+    });
+    let allow_internet_access = network.and_then(|n| n.allow_internet_access);
+    // Rules carry plaintext inject secrets and are never echoed.
+    let network = network
+        .map(|n| SandboxNetworkConfigEcho {
+            allow_public_traffic: n.allow_public_traffic,
+            allow_out: (!n.allow_out.is_empty()).then(|| n.allow_out.clone()),
+            deny_out: (!n.deny_out.is_empty()).then(|| n.deny_out.clone()),
+            mask_request_host: n.mask_request_host.clone(),
+            // Rules themselves are never echoed (inject secrets); CubeMaster
+            // sets the marker before scrubbing. The raw-rules fallback only
+            // covers hand-rolled backends that skip the scrub.
+            rules_present: n
+                .rules_present
+                .or_else(|| (!n.rules.is_empty()).then_some(true)),
+        })
+        .filter(|n| !n.is_empty());
+    (lifecycle, allow_internet_access, network)
+}
+
 pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandbox {
     use crate::models::ListedSandbox;
 
@@ -1490,6 +1596,8 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
     let template_id = extract_template_id(&s.template_id, &s.annotations, &s.labels);
     let envd_version = envd_version_from_annotations(&s.annotations);
     let alias = template_alias_from_annotations(&s.annotations);
+    let (lifecycle, allow_internet_access, network) =
+        config_echo(s.auto_pause, s.auto_resume, s.cube_network_config.as_ref());
 
     // Prefer explicit started_at; fall back to create_at (Unix nanos from Cubelet); last resort: now
     let started_at = s
@@ -1521,7 +1629,24 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         envd_version,
         volume_mounts: map_volume_mounts(&s.volume_mounts),
         restart_status: map_restart_status(s.restart_status),
+        lifecycle,
+        allow_internet_access,
+        network,
+        end_at_status: s.end_at_status,
     }
+}
+
+fn build_sandbox_resources(
+    cpu: Option<u32>,
+    memory: Option<u32>,
+) -> Option<CreateTemplateResources> {
+    if cpu.is_none() && memory.is_none() {
+        return None;
+    }
+    Some(CreateTemplateResources {
+        cpu: cpu.map(|v| format!("{v}m")),
+        mem: memory.map(|v| format!("{v}Mi")),
+    })
 }
 
 fn map_restart_status(status: Option<CubeRestartStatus>) -> Option<RestartStatus> {
@@ -1978,6 +2103,9 @@ pub(crate) fn build_cube_network_config(
         mask_request_host,
         allow_out,
         deny_out,
+        // Create carries the full rules; the marker travels with them so the
+        // echo derived from the persisted spec can report it after the scrub.
+        rules_present: (!rules.is_empty()).then_some(true),
         rules,
     }))
 }
@@ -2172,6 +2300,73 @@ mod tests {
         r#""host-mount" entry[0]: hostPath "/tmp" is not within an allowed mount prefix"#
     }
 
+    #[tokio::test]
+    async fn sandbox_detail_serializes_error_reason() {
+        for (status, reason, expected) in [
+            (2, Some(serde_json::json!("OOMKilled")), Some("OOMKilled")),
+            (2, Some(serde_json::json!("Error")), Some("Error")),
+            (2, Some(serde_json::json!("Completed")), Some("Completed")),
+            (
+                2,
+                Some(serde_json::json!("SandboxCrashed")),
+                Some("SandboxCrashed"),
+            ),
+            (
+                3,
+                Some(serde_json::json!("PauseFailed")),
+                Some("PauseFailed"),
+            ),
+            (
+                1,
+                Some(serde_json::json!("PauseFailed")),
+                Some("PauseFailed"),
+            ),
+            (2, Some(serde_json::json!("")), None),
+            (2, Some(serde_json::json!(" \t\n")), None),
+            (2, Some(Value::Null), None),
+            (2, None, None),
+            (1, None, None),
+        ] {
+            let mut info = sandbox_detail_envelope(status).0;
+            if let Some(reason) = &reason {
+                info["data"][0]["error_reason"] = reason.clone();
+            }
+            let service = spawn_fake_cubemaster(
+                Router::new()
+                    .route(
+                        "/cube/sandbox/info",
+                        get(move || {
+                            let info = info.clone();
+                            async move { Json(info) }
+                        }),
+                    )
+                    .route(
+                        "/cube/sandbox/list",
+                        post(|| async { ret_envelope(0, "ok") }),
+                    ),
+            )
+            .await;
+
+            let detail = service.get_sandbox("sbx-1").await.expect("sandbox detail");
+            let response = Json(detail).into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            let wire: Value = serde_json::from_slice(&body).expect("JSON response");
+            if let Some(reason) = expected {
+                assert_eq!(wire["errorReason"], reason);
+            } else {
+                assert!(wire.get("errorReason").is_none());
+            }
+            assert_eq!(
+                wire["state"],
+                if status == 1 { "running" } else { "unknown" }
+            );
+            assert!(wire.get("error_reason").is_none());
+        }
+    }
+
     fn probe_sandbox() -> NewSandbox {
         NewSandbox {
             template_id: "tpl-1".to_string(),
@@ -2191,6 +2386,8 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            cpu: None,
+            memory: None,
         }
     }
 
@@ -2378,6 +2575,192 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Another resume (CLM auto-resume on dataplane traffic) won the race, so
+    // CubeMaster answers ours with TaskStateInvalid "already running". Connect
+    // must succeed and still apply its timeout; plain resume keeps its 409.
+    #[tokio::test]
+    async fn connect_treats_lost_resume_race_as_success() {
+        #[derive(Clone)]
+        struct Fake {
+            status: Arc<Mutex<i32>>,
+            timeouts: Arc<Mutex<Vec<Value>>>,
+        }
+        let fake = Fake {
+            status: Arc::new(Mutex::new(5)),
+            timeouts: Arc::new(Mutex::new(Vec::new())),
+        };
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|State(f): State<Fake>| async move {
+                        let mut body = sandbox_detail_envelope(*f.status.lock().await).0;
+                        body["data"][0]["end_at"] = Value::from(
+                            (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+                        );
+                        Json(body)
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|State(f): State<Fake>| async move {
+                        *f.status.lock().await = 1;
+                        ret_envelope(
+                            RET_CODE_TASK_STATE_INVALID,
+                            "sandbox sbx-1 is already running",
+                        )
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(
+                        |State(f): State<Fake>, Json(body): Json<Value>| async move {
+                            f.timeouts.lock().await.push(body);
+                            ret_envelope(0, "ok")
+                        },
+                    ),
+                )
+                .with_state(fake.clone()),
+        )
+        .await;
+
+        let sandbox = service
+            .connect_sandbox("sbx-1", Some(120))
+            .await
+            .expect("connect should succeed when a concurrent resume already won");
+        assert_eq!(sandbox.sandbox_id, "sbx-1");
+        let timeouts = fake.timeouts.lock().await;
+        assert_eq!(timeouts.len(), 1);
+        assert_eq!(timeouts[0]["timeout"], 120);
+        drop(timeouts);
+
+        // Explicit resume on a sandbox that is already running: the fake
+        // reports 130490 and the re-read sees running, so this is 409. The
+        // still-paused (lock conflict) case is 503, covered below.
+        *fake.status.lock().await = 1;
+        let err = service
+            .resume_sandbox("sbx-1", None)
+            .await
+            .expect_err("explicit resume of a running sandbox stays an error");
+        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
+    }
+
+    // The winning resume may have set a longer deadline (for example
+    // connect(3600) or never-timeout) than the one seen while paused. The
+    // losing connect must not cut it back.
+    #[tokio::test]
+    async fn connect_lost_resume_race_does_not_shorten_winner_timeout() {
+        #[derive(Clone)]
+        struct Fake {
+            status: Arc<Mutex<i32>>,
+            end_secs: Arc<Mutex<i64>>,
+            timeouts: Arc<Mutex<Vec<Value>>>,
+        }
+        let fake = Fake {
+            status: Arc::new(Mutex::new(5)),
+            end_secs: Arc::new(Mutex::new(10)),
+            timeouts: Arc::new(Mutex::new(Vec::new())),
+        };
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|State(f): State<Fake>| async move {
+                        let mut body = sandbox_detail_envelope(*f.status.lock().await).0;
+                        body["data"][0]["end_at"] = Value::from(
+                            (chrono::Utc::now()
+                                + chrono::Duration::seconds(*f.end_secs.lock().await))
+                            .to_rfc3339(),
+                        );
+                        Json(body)
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|State(f): State<Fake>| async move {
+                        // The winner resumed it with connect(3600).
+                        *f.status.lock().await = 1;
+                        *f.end_secs.lock().await = 3600;
+                        ret_envelope(
+                            RET_CODE_TASK_STATE_INVALID,
+                            "sandbox sbx-1 is already running",
+                        )
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(
+                        |State(f): State<Fake>, Json(body): Json<Value>| async move {
+                            f.timeouts.lock().await.push(body);
+                            ret_envelope(0, "ok")
+                        },
+                    ),
+                )
+                .with_state(fake.clone()),
+        )
+        .await;
+
+        service
+            .connect_sandbox("sbx-1", Some(60))
+            .await
+            .expect("connect should succeed when a concurrent resume already won");
+        assert!(fake.timeouts.lock().await.is_empty());
+    }
+
+    // Cubelet also answers 130490 when its per-sandbox lifecycle lock is
+    // busy; the sandbox is still paused. Connect must not report success or
+    // apply the timeout, and must stay retryable.
+    #[tokio::test]
+    async fn connect_does_not_succeed_when_130490_leaves_sandbox_paused() {
+        let timeouts = Arc::new(Mutex::new(0usize));
+        let t = timeouts.clone();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(5) }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|| async {
+                        ret_envelope(
+                            RET_CODE_TASK_STATE_INVALID,
+                            "sandbox lifecycle operation is in progress; retry Resume after 2 seconds",
+                        )
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(move || {
+                        let t = t.clone();
+                        async move {
+                            *t.lock().await += 1;
+                            ret_envelope(0, "ok")
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let err = service
+            .connect_sandbox("sbx-1", Some(120))
+            .await
+            .expect_err("connect must not succeed while the sandbox is still paused");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "2");
+        assert_eq!(*timeouts.lock().await, 0);
+
+        // Explicit resume must not claim "already running" (409) either.
+        let err = service
+            .resume_sandbox("sbx-1", None)
+            .await
+            .expect_err("resume must not succeed while the sandbox is still paused");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "2");
     }
 
     #[tokio::test]
@@ -2595,6 +2978,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_sandbox_echoes_lifecycle_and_network_config() {
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-1",
+                    "host_id": "host-1",
+                    "template_id": "tpl-1",
+                    "status": 1,
+                    "create_at": 1_700_000_000_000_000_000i64,
+                    "auto_pause": true,
+                    "auto_resume": true,
+                    "end_at_status": "never",
+                    "cube_network_config": {
+                        "allowInternetAccess": false,
+                        "denyOut": ["1.2.3.4/32"]
+                    }
+                }]
+            }))
+        }
+        let service =
+            spawn_fake_cubemaster(Router::new().route("/cube/sandbox/info", get(info_handler)))
+                .await;
+        let detail = service
+            .get_sandbox("sb-1")
+            .await
+            .expect("detail should succeed");
+
+        let wire = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            wire["lifecycle"],
+            serde_json::json!({"onTimeout": "pause", "autoResume": true})
+        );
+        assert_eq!(wire["allowInternetAccess"], false);
+        assert_eq!(wire["endAtStatus"], "never");
+        assert_eq!(
+            wire["network"]["denyOut"],
+            serde_json::json!(["1.2.3.4/32"])
+        );
+
+        let lifecycle = detail.lifecycle.expect("lifecycle echo");
+        assert!(matches!(lifecycle.on_timeout, SandboxOnTimeout::Pause));
+        assert!(lifecycle.auto_resume);
+        assert_eq!(detail.allow_internet_access, Some(false));
+        let network = detail.network.expect("network echo");
+        assert_eq!(network.deny_out, Some(vec!["1.2.3.4/32".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn get_sandbox_omits_config_when_master_has_none() {
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-1",
+                    "host_id": "host-1",
+                    "template_id": "tpl-1",
+                    "status": 1,
+                    "create_at": 1_700_000_000_000_000_000i64
+                }]
+            }))
+        }
+        let service =
+            spawn_fake_cubemaster(Router::new().route("/cube/sandbox/info", get(info_handler)))
+                .await;
+        let detail = service
+            .get_sandbox("sb-1")
+            .await
+            .expect("detail should succeed");
+
+        assert!(detail.lifecycle.is_none());
+        assert!(detail.allow_internet_access.is_none());
+        assert!(detail.network.is_none());
+    }
+
+    #[test]
+    fn from_cubemaster_info_maps_config_echo() {
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "sandbox_id": "sb-1",
+            "status": 1,
+            "auto_pause": false,
+            "cube_network_config": {
+                "allowInternetAccess": true,
+                "denyOut": ["1.2.3.4/32"],
+                "maskRequestHost": "masked.example.com"
+            }
+        }))
+        .unwrap();
+        let listed = from_cubemaster_info(info);
+
+        let lifecycle = listed.lifecycle.expect("lifecycle echo");
+        assert!(matches!(lifecycle.on_timeout, SandboxOnTimeout::Kill));
+        assert!(!lifecycle.auto_resume);
+        assert_eq!(listed.allow_internet_access, Some(true));
+        let network = listed.network.expect("network echo");
+        assert_eq!(network.deny_out, Some(vec!["1.2.3.4/32".to_string()]));
+        assert_eq!(
+            network.mask_request_host.as_deref(),
+            Some("masked.example.com")
+        );
+    }
+
+    #[test]
+    fn from_cubemaster_info_marks_rules_only_policy() {
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "sandbox_id": "sb-1",
+            "status": 1,
+            "end_at_status": "unknown",
+            "cube_network_config": { "rules_present": true }
+        }))
+        .unwrap();
+        let listed = from_cubemaster_info(info);
+
+        assert_eq!(listed.end_at_status.as_deref(), Some("unknown"));
+        let wire = serde_json::to_value(&listed).unwrap();
+        assert_eq!(wire["network"], serde_json::json!({"rulesPresent": true}));
+        let network = listed
+            .network
+            .expect("rules-only policy must still surface");
+        assert_eq!(network.rules_present, Some(true));
+    }
+
+    #[test]
+    fn from_cubemaster_info_omits_empty_network_echo() {
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "sandbox_id": "sb-1",
+            "status": 1,
+            "auto_pause": false,
+            "cube_network_config": { "allowInternetAccess": true }
+        }))
+        .unwrap();
+        let listed = from_cubemaster_info(info);
+
+        assert_eq!(listed.allow_internet_access, Some(true));
+        assert!(listed.network.is_none());
+    }
+
+    #[tokio::test]
     async fn list_sandboxes_maps_cubemaster_params_error_to_bad_request() {
         let reason = "limit is out of range";
         let service = spawn_fake_cubemaster(Router::new().route(
@@ -2760,6 +3283,63 @@ mod tests {
             .await
             .expect_err("rejected logs request should not succeed");
         assert_bad_request(err, reason);
+    }
+
+    // CubeMaster serialises a sandbox without log entries as `"logs": null`.
+    // Both log endpoints must surface that as an empty list, not a 500.
+    #[tokio::test]
+    async fn get_logs_treats_null_logs_as_empty() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/logs",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "" },
+                    "logs": null,
+                    "hasMore": false
+                }))
+            }),
+        ))
+        .await;
+
+        let logs = service
+            .get_logs("sbx-1", None, 200)
+            .await
+            .expect("null logs must not fail GET /sandboxes/{id}/logs");
+        assert!(logs.logs.is_empty());
+        assert!(logs.log_entries.is_empty());
+
+        let logs_v2 = service
+            .get_logs_v2("sbx-1", None, 200)
+            .await
+            .expect("null logs must not fail GET /v2/sandboxes/{id}/logs");
+        assert!(logs_v2.logs.is_empty());
+    }
+
+    // Populated responses are untouched by the null tolerance.
+    #[tokio::test]
+    async fn get_logs_v2_keeps_populated_entries() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/logs",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "" },
+                    "logs": [
+                        {"timestamp": "2026-11-24T06:03:55.455501721Z", "message": "create req start", "level": "info"}
+                    ],
+                    "hasMore": false
+                }))
+            }),
+        ))
+        .await;
+
+        let logs_v2 = service
+            .get_logs_v2("sbx-1", None, 200)
+            .await
+            .expect("populated logs must decode");
+        assert_eq!(logs_v2.logs.len(), 1);
+        assert_eq!(logs_v2.logs[0].message, "create req start");
     }
 
     #[tokio::test]
@@ -3981,6 +4561,10 @@ mod tests {
             labels: HashMap::new(),
             volume_mounts: vec![],
             restart_status: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
         });
 
         assert_eq!(listed.cpu_count, 2);
@@ -4033,6 +4617,10 @@ mod tests {
             labels: HashMap::new(),
             volume_mounts: vec![],
             restart_status: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
         });
 
         assert_eq!(listed.alias.as_deref(), Some("python-runtime"));
@@ -4056,6 +4644,10 @@ mod tests {
             labels: HashMap::new(),
             volume_mounts: vec![],
             restart_status: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
         });
 
         assert_eq!(listed.cpu_count, 0);
@@ -4171,6 +4763,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         };
 
         // Both false → both fields are omitted (skip_serializing_if = Not::not).
@@ -4296,6 +4889,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         }
     }
 
@@ -4509,6 +5103,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -4599,6 +5195,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -4680,6 +5278,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -4764,6 +5364,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6063,5 +6665,18 @@ mod tests {
             other => panic!("expected a bad request, got {other:?}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_sandbox_resources_formats_cpu_and_memory() {
+        assert!(super::build_sandbox_resources(None, None).is_none());
+
+        let both = super::build_sandbox_resources(Some(4000), Some(2048)).unwrap();
+        assert_eq!(both.cpu.as_deref(), Some("4000m"));
+        assert_eq!(both.mem.as_deref(), Some("2048Mi"));
+
+        let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
+        assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
+        assert_eq!(cpu_only.mem, None);
     }
 }

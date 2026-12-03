@@ -156,6 +156,21 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 	if cloned.EnableIvshmem != nil && !*cloned.EnableIvshmem {
 		cloned.EnableIvshmem = nil
 	}
+	if cloned.CgroupMode != nil {
+		mode := strings.TrimSpace(*cloned.CgroupMode)
+		switch mode {
+		case "":
+			cloned.CgroupMode = nil
+		case "legacy":
+			cloned.CgroupMode = &mode
+		default:
+			// Fail fast: an unrecognized mode would otherwise build a
+			// template that silently boots under the default unified v2
+			// hierarchy — the exact failure --cgroup-mode exists to
+			// prevent.
+			return nil, fmt.Errorf("invalid cgroup_mode %q: supported values are \"\" (default, unified v2) and \"legacy\"", *cloned.CgroupMode)
+		}
+	}
 	if strings.TrimSpace(cloned.Backend) != "" {
 		backend, err := constants.NormalizeSnapshotBackend(cloned.Backend)
 		if err != nil {
@@ -167,6 +182,36 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 		return nil, err
 	}
 	if err := validateTemplateContainerUser(cloned.ContainerOverrides); err != nil {
+		return nil, err
+	}
+	for _, hook := range []struct {
+		name string
+		argv []string
+	}{
+		{"post_start", cloned.Lifecycle.GetPostStart()},
+		{"pre_stop", cloned.Lifecycle.GetPreStop()},
+	} {
+		// The JSON endpoint preserves an explicit [] as a non-nil slice.
+		// A nil slice is an omitted hook, so either hook can remain optional.
+		if hook.argv == nil {
+			continue
+		}
+		if len(hook.argv) == 0 || strings.TrimSpace(hook.argv[0]) == "" {
+			return nil, fmt.Errorf("lifecycle.%s requires a non-blank executable", hook.name)
+		}
+		if strings.TrimSpace(hook.argv[0]) != hook.argv[0] {
+			return nil, fmt.Errorf("lifecycle.%s executable must not contain surrounding whitespace", hook.name)
+		}
+		for _, arg := range hook.argv {
+			if strings.ContainsRune(arg, 0) {
+				return nil, fmt.Errorf("lifecycle.%s arguments must not contain NUL", hook.name)
+			}
+		}
+	}
+	if len(cloned.Lifecycle.GetPostStart()) == 0 && len(cloned.Lifecycle.GetPreStop()) == 0 {
+		cloned.Lifecycle = nil
+	}
+	if err := validateTemplateMaxResources(&cloned); err != nil {
 		return nil, err
 	}
 	return &cloned, nil

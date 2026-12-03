@@ -135,6 +135,7 @@ defaults.
 | `CUBE_OPS_S3_NODE_ENDPOINT` | same as endpoint | Host signed into presigned GET URLs |
 | `CUBE_OPS_S3_ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` | empty | Object-store credentials (never given to nodes) |
 | `CUBE_OPS_S3_BUCKET` | `cube-ops` | CubeOps dedicated bucket, separate from `cube-volumes` / `cube-s3lvol` |
+| `CUBE_OPS_S3_ADDRESSING_STYLE` | empty | Optional S3 addressing mode: `auto`, `path`, or `virtual`. A nonempty style overrides the legacy `s3.path_style` / `CUBE_OPS_S3_PATH_STYLE` boolean; leaving the style unset preserves that boolean's behavior (default: path style). `virtual` requires a DNS endpoint; IP literals are rejected. See [S3 bucket addressing](../pkgs/blobstore/README.md#s3-bucket-addressing). |
 | `CUBE_OPS_WAREHOUSE_PRESIGN_TTL` | `5m` | Presigned GET TTL (clamped 1m–15m) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_REPOS` | `TencentCloud/CubeSandbox` | Comma-separated GitHub owner/repo allow-list (`warehouse.github_repos`) |
 | `CUBE_OPS_WAREHOUSE_CNB_REPOS` | `CubeSandbox/CubeSandbox` | Comma-separated CNB owner/repo allow-list (`warehouse.cnb_repos`) |
@@ -173,6 +174,49 @@ with inline comments. One-click does not install this file.
 
 **Redis connection priority**: `REDIS_URL` > Sentinel settings > split `REDIS_HOST`/`REDIS_PORT`/`REDIS_DB`/`REDIS_PASSWORD` settings.
 
+### Node inventory during a rolling upgrade
+
+Upgraded CubeOps readers require `t_cube_node_inventory`. If automatic migration
+is disabled (`CUBE_AUTO_MIGRATION=false`), apply the node inventory migration
+before starting the first upgraded CubeOps instance.
+
+Each heartbeat upserts the status row and, in the same transaction, writes
+inventory to `t_cube_node_inventory` only when its contents changed. The first
+report from an upgraded instance sets `t_cube_node_status.images_json` and
+`local_templates_json` to SQL NULL; the digest of the stored inventory decides
+whether another inventory write is needed. This trades one digest read per
+heartbeat for avoiding large-field rewrites.
+
+Upgraded readers use each inline field while it is populated and fall back to
+the separate table when that field is NULL. Nodes that have not reported since
+the upgrade remain readable from their inline fields, and an older instance
+that is still running continues to populate them.
+
+During a rolling upgrade, a request served by an older instance may read NULL
+inline fields if its Redis snapshot cache misses, and sees empty image and
+template lists until the node reports again. Every heartbeat refreshes that
+snapshot, so the exposure is limited to the overlap between old and new
+instances.
+
+Clients should treat the image and local template lists as unordered. A cached
+report can retain the node's original order, while inventory read from the
+database can be in the order used to compute the digest.
+
+To revert the database and binary, stop CubeOps writers and roll back the node
+inventory migration before starting the older version. The down migration
+restores inline inventories, including those for nodes that are offline.
+Rolling back the binary without restoring inline data makes older database
+readers see empty inventories for nodes whose inline fields are still NULL,
+including offline nodes. MySQL restores data with UPDATE and then drops the
+table in a separate, implicitly committed statement. Writers must remain
+stopped throughout the downgrade; the migration lock does not block heartbeat
+writes.
+
+External SQL queries, dashboards, and exports that read the old fields must use
+the same inline-first fallback to the inventory table. Back up and restore
+`t_cube_node_inventory` together with `t_cube_node_status` from a consistent
+database snapshot.
+
 ## Authentication
 
 CubeOps uses JWT-based authentication:
@@ -200,6 +244,11 @@ RBAC is reserved for future use — currently any valid JWT grants full access.
 - `GET /api/v1/nodes/{nodeID}` — Node detail
 
 ### Warehouse
+
+CubeOps leaves S3 bucket lifecycle configuration to the bucket owner. It
+cleans up abandoned temporary uploads under `warehouse/uploads/` and
+aborts stale multipart uploads under `warehouse/`. When upgrading an
+existing bucket, review any lifecycle rules installed by older versions.
 
 The warehouse catalog is a closed set of four components (`cube-shim`,
 `cube-image`, `cube-agent`, `cube-kernel-scf`). Artifacts stay keyed by

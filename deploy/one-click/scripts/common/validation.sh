@@ -16,19 +16,57 @@ if ! type die >/dev/null 2>&1; then
   }
 fi
 
+normalize_s3_addressing_style() {
+  local value="$1"
+  local LC_ALL=C
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value,,}"
+}
+
+is_ipv4_literal() {
+  local value="${1:-}"
+  local a b c d octet
+  [[ "${value}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  IFS=. read -r a b c d <<< "${value}"
+  for octet in "${a}" "${b}" "${c}" "${d}"; do
+    [[ "${octet}" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#${octet} >= 0 && 10#${octet} <= 255 )) || return 1
+  done
+  return 0
+}
+
 validate_ipv4_literal() {
   local value="$1"
   local name="${2:-IPv4 address}"
-  local a b c d
-  [[ "${value}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  is_ipv4_literal "${value}" \
     || die "invalid ${name}: ${value} (expected IPv4 address)"
-  IFS=. read -r a b c d <<< "${value}"
-  local octet
-  for octet in "${a}" "${b}" "${c}" "${d}"; do
-    [[ "${octet}" =~ ^[0-9]{1,3}$ ]] || die "invalid ${name}: ${value}"
-    (( 10#${octet} >= 0 && 10#${octet} <= 255 )) \
-      || die "invalid ${name}: ${value} (octet out of range)"
-  done
+}
+
+# True when the value is an IPv4/IPv6 endpoint literal.
+is_ip_endpoint() {
+  local value="${1:-}" host
+  local LC_ALL=C
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  value="${value,,}"
+  value="${value#*://}"
+  value="${value%%[/?#]*}"
+  value="${value##*@}"
+  if [[ "${value}" == \[*\]* ]]; then
+    host="${value#[}"
+    host="${host%%]*}"
+  elif [[ "${value}" == *:*:* ]]; then
+    host="${value}"
+  elif [[ "${value}" == *:* ]]; then
+    host="${value%:*}"
+  else
+    host="${value}"
+  fi
+  host="${host%.}"
+  is_ipv4_literal "${host}" && return 0
+  [[ "${host}" == *:* ]] && return 0
+  return 1
 }
 
 validate_host_port() {

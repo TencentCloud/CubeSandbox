@@ -15,6 +15,9 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
@@ -27,6 +30,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow/provider"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -117,8 +121,9 @@ type InitInfo struct {
 // 0→1) and Referenced=0 when it stopped (1→0). Repeat references on the same
 // node (count 1→2, 2→1, …) do NOT produce an event.
 type VolumeRefEvent struct {
-	VolumeID   string `json:"volume_id"`
-	Referenced int    `json:"referenced"`
+	VolumeID            string `json:"volume_id"`
+	Referenced          int    `json:"referenced"`
+	CreateReportClaimed bool   `json:"create_report_claimed,omitempty"`
 }
 
 type CreateContext struct {
@@ -143,30 +148,54 @@ type CreateContext struct {
 
 	LocalRunTemplate *templatetypes.LocalRunTemplate
 
-	// VolumeRefEvents collects node-level plugin_volume ref-count transitions
-	// (0→1) observed during this create, to be reported to CubeMaster in the
-	// create response ext_info on success.
-	VolumeRefEvents []VolumeRefEvent
+	// PluginVolumeIDs are the holders installed for this Create. Only the
+	// successful response can take responsibility for a pending +1.
+	PluginVolumeIDs             []string
+	PluginVolumeAttachAttempted bool
+	PluginVolumeAttachUncertain bool
+	// A non-nil rollback slice confirms all holds were released. It can be
+	// empty when this rollback did not end a reported node reference.
+	PluginVolumeRollback []VolumeRefEvent
 
 	// SnapshotMode is the artifact mode of the snapshot this sandbox is
 	// created from. It is empty for ordinary creates and is always full for
 	// pause/resume. Master supplies it through the typed proto field.
 	SnapshotMode snapshotmode.Mode
 
-	// SnapshotWritableLayer names the overlay upper directory the snapshot's
-	// rootfs was written by ("disk/<container id>"). A cold boot boots the
-	// captured disk, so it must mount that layer instead of deriving a fresh
-	// one from this sandbox's own ids -- a fresh name would be empty and the
-	// guest would see the base image alone. The CBRI plugin fills this from the
-	// snapshot package while resolving the boot artifacts, and only for a cold
-	// boot; ordinary creates leave it empty.
+	// SnapshotWritableLayer is the overlay upper ("disk/<id>") this create must mount.
 	SnapshotWritableLayer string
+
+	// PriorWritableLayer is the layer on the paused row Resume is replacing.
+	PriorWritableLayer string
 
 	// IsRestart rebuilds a sandbox that already has an ID, disk and network.
 	// Plugins consult Retain and WantsSnapshotRestore instead of guessing.
 	IsRestart         bool
 	SavedContainerIDs map[int]string
 	RestartPrior      *RestartPrior
+
+	// PausedTombstone is the clean PAUSED row a Create-from-pause is about to
+	// replace. The create flow deletes that row before the new one is saved, so
+	// failover carries the snapshot into DestroyContext and puts it back: a
+	// retry must still see a local PAUSED record, otherwise it is mistaken for
+	// a cross-node restore and skips both resume admission and the shim
+	// liveness gate.
+	PausedTombstone *cubeboxstore.CubeBox
+
+	// PausedTombstoneGuard tracks the store rows and epoch owned by this
+	// PAUSED-replacement Create attempt so a late rollback leaves a newer
+	// retry's row and resources alone.
+	PausedTombstoneGuard *PausedTombstoneGuard
+}
+
+// PausedTombstoneGuard records the store rows belonging to one
+// Create-from-pause attempt. All fields are read and written under
+// cubebox's pausedTombstoneMu.
+type PausedTombstoneGuard struct {
+	Epoch       uint64
+	OrigRow     *cubeboxstore.CubeBox
+	CreatedRow  *cubeboxstore.CubeBox
+	RestoredRow *cubeboxstore.CubeBox
 }
 
 func (b *CreateContext) GetInstanceType() string {
@@ -350,10 +379,28 @@ type DestroyContext struct {
 	// What is kept is decided only by Retain.
 	IsRestartDestroy bool
 
+	// CreateVolumeRollback is set only while a failed Create is waiting for
+	// its own cleanup. Storage sets PluginVolumeRollback once it proves release.
+	CreateVolumeRollback *CreateContext
+
 	// VolumeRefEvents collects node-level plugin_volume ref-count transitions
 	// (1→0) observed during this destroy, to be reported to CubeMaster in the
 	// destroy response ext_info.
 	VolumeRefEvents []VolumeRefEvent
+
+	// RestorePausedTombstone is set only by create failover. When non-nil, the
+	// rollback must put this PAUSED row back instead of deleting the partially
+	// created one.
+	RestorePausedTombstone *cubeboxstore.CubeBox
+
+	// PausedTombstoneGuard is the ownership guard of the failed Create this
+	// rollback belongs to; see CreateContext.PausedTombstoneGuard.
+	PausedTombstoneGuard *PausedTombstoneGuard
+
+	// StalePausedTombstoneRollback is set by the cubebox destroy step when a
+	// newer Create attempt already owns the sandbox ID. Remaining destroy steps
+	// must be skipped so the live retry's network, storage and cgroup survive.
+	StalePausedTombstoneRollback bool
 }
 
 func (b *DestroyContext) GetInstanceType() string {
@@ -457,8 +504,24 @@ func (e *Engine) AddFlow(k string, f *Workflow) {
 	e.workflows[k] = f
 }
 
-func (e *Engine) run(do string, ctx context.Context, opts ReqContext) error {
+func tracesFlow(do string, ctx context.Context) bool {
+	return do == flow_create || constants.IsFailoverOperation(ctx)
+}
+
+func startFlowSpan(do, name string, ctx context.Context, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
+	if !tracesFlow(do, ctx) {
+		return ctx, noop.Span{}
+	}
+	return telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
+}
+
+func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error) {
 	if flow, ok := e.workflows[do]; ok {
+		ctx, span := startFlowSpan(do, telemetry.SpanWorkflow, ctx,
+			attribute.String(telemetry.AttrWorkflow, flow.ID()))
+		defer func() {
+			telemetry.End(span, err)
+		}()
 
 		start := time.Now()
 		if !flow.Limiter.TryAcquire() {
@@ -489,27 +552,26 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) error {
 				}
 
 				if flow_create == do {
-					rOpts := opts.(*CreateContext)
-					if rOpts.Failover {
-						go e.failover(ctx, opts)
-					}
+					e.failCreate(ctx, opts.(*CreateContext))
 				}
 
-				if flow_destroy == do && !restartDestroyKeepsResources(opts) {
+				if flow_destroy == do && !restartDestroyKeepsResources(opts) && !pausedTombstoneRollbackKeepsRow(opts) {
 					e.cleanUp(ctx, opts)
 				}
 
 				return err
+			}
+			if flow_destroy == do {
+				if dOpts, ok := opts.(*DestroyContext); ok && dOpts != nil && dOpts.StalePausedTombstoneRollback {
+					return nil
+				}
 			}
 			select {
 			case <-ctx.Done():
 
 				if ctx.Err() == context.Canceled || ctx.Err() == context.DeadlineExceeded {
 					if flow_create == do {
-						rOpts := opts.(*CreateContext)
-						if rOpts.Failover {
-							go e.failover(ctx, opts)
-						}
+						e.failCreate(ctx, opts.(*CreateContext))
 					}
 					// A restart destroy that spent its deadline inside an earlier
 					// step still has to release cgroup and netfile before create.
@@ -540,6 +602,15 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) error {
 func restartDestroyKeepsResources(opts ReqContext) bool {
 	d, ok := opts.(*DestroyContext)
 	return ok && RetainFor(d).Storage
+}
+
+// pausedTombstoneRollbackKeepsRow is true when this destroy is rolling back a
+// failed Create-from-pause. Enqueuing the sandbox ID into background GC would
+// stamp UserMarkDeletedTime and delete the restored PAUSED tombstone (or tear
+// down a later retry).
+func pausedTombstoneRollbackKeepsRow(opts ReqContext) bool {
+	d, ok := opts.(*DestroyContext)
+	return ok && d != nil && d.IsRollBack && d.RestorePausedTombstone != nil
 }
 
 // restartDestroyContinueTimeout is a fresh window for destroy steps that did
@@ -586,15 +657,25 @@ func (e *Engine) cleanUp(ctx context.Context, opts ReqContext) {
 
 func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContext, step *Step) error {
 
-	eg, ctxWithCancel := errgroup.WithContext(ctx)
 	rt := CubeLog.GetTraceInfo(ctx)
 	if rt == nil {
 		return fmt.Errorf("missing trace info in context")
 	}
+	stepCtx, stepSpan := startFlowSpan(do, telemetry.SpanStep, ctx,
+		attribute.String(telemetry.AttrStep, step.ID()))
+	eg, ctxWithCancel := errgroup.WithContext(stepCtx)
 	for i := range step.Actions {
 		flow := step.Actions[i]
 		startGo := time.Now()
 		eg.Go(func() (err error) {
+			// Registered before HandleCrash so it runs after it on panic
+			// unwinding, and records the error HandleCrash synthesised.
+			actionCtx, actionSpan := startFlowSpan(do, telemetry.SpanAction, ctxWithCancel,
+				attribute.String(telemetry.AttrWorkflow, do),
+				attribute.String(telemetry.AttrAction, flow.ID()))
+			defer func() {
+				telemetry.End(actionSpan, err)
+			}()
 			defer recov.HandleCrash(func(panicError interface{}) {
 				err = ret.Errorf(errorcode.ErrorCode_Unknown, "flow[%v] do %s panic :%v %v", flow.ID(), do, panicError, string(debug.Stack()))
 			})
@@ -604,7 +685,7 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 			if opts != nil {
 				sRt.InstanceID = opts.GetSandboxID()
 			}
-			ctxTmp := CubeLog.WithRequestTrace(ctxWithCancel, sRt)
+			ctxTmp := CubeLog.WithRequestTrace(actionCtx, sRt)
 			ctxTmp = log.ReNewLogger(ctxTmp)
 			switch do {
 			case flow_init:
@@ -641,13 +722,35 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 		})
 	}
 	if err := eg.Wait(); err != nil {
+		telemetry.End(stepSpan, err)
 		return err
 
 	}
+	telemetry.End(stepSpan, nil)
 	return nil
 }
 
-func (e *Engine) failover(ctx context.Context, opts ReqContext) {
+func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
+	if !opts.Failover {
+		return
+	}
+	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
+		e.failover(ctx, opts, true)
+		return
+	}
+	if opts.PausedTombstone != nil {
+		// Same-node resume reuses the paused sandbox's ID. Finish rolling back
+		// its partial allocations and restoring the PAUSED tombstone before
+		// service.Create releases the per-sandbox lifecycle lock and resume
+		// reservation, so an immediate retry neither collides with leftover
+		// per-ID state nor races this rollback.
+		e.failover(ctx, opts, false)
+		return
+	}
+	go e.failover(ctx, opts, false)
+}
+
+func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolumeRelease bool) {
 	sandboxID := opts.GetSandboxID()
 	namespace, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
@@ -667,8 +770,15 @@ func (e *Engine) failover(ctx context.Context, opts ReqContext) {
 	failoverRt.Callee = e.ID()
 	failoverRt.InstanceID = sandboxID
 
+	// Use a fresh deadline for rollback while retaining the create trace parent.
+	createCtx := ctx
 	ctx = namespaces.WithNamespace(context.Background(), namespace)
-	ctx, cancel := context.WithTimeout(ctx, config.GetCommon().CommonTimeout)
+	ctx = telemetry.DetachTrace(ctx, createCtx)
+	timeout := config.GetCommon().CommonTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ctx = CubeLog.WithRequestTrace(ctx, failoverRt)
@@ -679,6 +789,9 @@ func (e *Engine) failover(ctx context.Context, opts ReqContext) {
 		},
 	}
 	destroyOpt.IsRollBack = true
+	if reportVolumeRelease {
+		destroyOpt.CreateVolumeRollback = opts
+	}
 	if failoverRt.RequestID != "" {
 		destroyOpt.DestroyInfo.RequestID = failoverRt.RequestID
 	}
@@ -689,20 +802,27 @@ func (e *Engine) failover(ctx context.Context, opts ReqContext) {
 	}
 	ctx = context.WithValue(ctx, KDestroyContext, destroyOpt)
 	ctx = constants.WithFailoverOperation(ctx)
-	rOpts := opts.(*CreateContext)
-	if rOpts.CubeBoxCreated {
+	if opts.CubeBoxCreated {
 		ctx = constants.WithCubeboxCreated(ctx)
 	}
+	// Hand the PAUSED tombstone and attempt guard to rollback so a failed
+	// resume keeps its local record without clobbering a newer retry.
+	destroyOpt.RestorePausedTombstone = opts.PausedTombstone
+	destroyOpt.PausedTombstoneGuard = opts.PausedTombstoneGuard
 	// A failed restart must not delete the disk and network the next attempt
 	// (or the still-kept cubebox row) depends on.
-	if rOpts.IsRestart {
+	if opts.IsRestart {
 		destroyOpt.IsRestartDestroy = true
 	}
 	log.G(ctx).Warnf("fail over doing SandboxID:%v", sandboxID)
 	defer func() {
 		if err != nil {
-			if rOpts != nil && rOpts.IsRestart {
+			if opts.IsRestart {
 				log.G(ctx).Warnf("restart failover keeps sandbox %s: %v", sandboxID, err)
+				return
+			}
+			if opts.PausedTombstone != nil {
+				log.G(ctx).Warnf("paused-resume failover keeps tombstone %s: %v", sandboxID, err)
 				return
 			}
 			e.cleanUp(ctx, opts)

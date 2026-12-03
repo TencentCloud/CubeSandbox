@@ -15,9 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
@@ -25,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -37,6 +41,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -56,15 +61,25 @@ func SetJFSTemplateVariantResolver(resolver JFSTemplateVariantResolver) {
 	jfsTemplateVariantResolver = resolver
 }
 
+const (
+	createDispatchPending int32 = iota
+	createDispatchStarted
+	createDispatchAborted
+)
+
 type createSandboxContext struct {
-	selctx           *selctx.SelectorCtx
-	directHost       bool
-	selectHost       *node.Node
-	startTime        time.Time
-	endTime          time.Time
-	cubeletStartTime time.Time
-	cubeletEndTime   time.Time
-	startHandleTime  time.Time
+	volumeGuarded         bool
+	volumeAdmissionFailed bool
+	failoverTask          *task.Task
+	dispatchState         atomic.Int32
+	selctx                *selctx.SelectorCtx
+	directHost            bool
+	selectHost            *node.Node
+	startTime             time.Time
+	endTime               time.Time
+	cubeletStartTime      time.Time
+	cubeletEndTime        time.Time
+	startHandleTime       time.Time
 
 	retryCost time.Duration
 	ctx       context.Context
@@ -92,6 +107,16 @@ type createSandboxContext struct {
 	// paths and we only emit a trace when the corresponding op ran.
 	redisCost time.Duration
 	specCost  time.Duration
+
+	queueSpan    trace.Span
+	queueSpanEnd sync.Once
+}
+
+func (c *createSandboxContext) endQueueSpan() {
+	if c.queueSpan == nil {
+		return
+	}
+	c.queueSpanEnd.Do(func() { c.queueSpan.End() })
 }
 
 type createOriginRequestKey struct{}
@@ -133,6 +158,9 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 		reschedule: true,
 		retryCost:  time.Duration(0),
 	}
+	// Seal queued work before handing the response to callers. A cancellation
+	// alone cannot prove that a scheduler worker has not crossed the RPC boundary.
+	defer func() { rsp.CreateNotStarted = createCtx.abortUndispatchedCreate() }()
 	// Record the create attempt on every return path (mock / param failure
 	// included); endTime stays zero on early returns and the helper falls
 	// back to now. The profile label reflects the pipeline that actually
@@ -177,7 +205,10 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	if config.GetConfig().Common.MockCreateDirectHandle {
 		createCtx.Handle()
 	} else {
-
+		_, createCtx.queueSpan = telemetry.Start(ctx, telemetry.SpanCreateQueue,
+			trace.WithAttributes(attribute.String(telemetry.AttrInstanceType, req.InstanceType)))
+		// The worker ends this span; the defer covers cancellation before pickup.
+		defer createCtx.endQueueSpan()
 		scheduler.AddBufferTask(createCtx, req.InstanceType)
 	}
 	createCtx.Wait()
@@ -203,6 +234,7 @@ func (c *createSandboxContext) Wait() {
 
 func (c *createSandboxContext) Handle() {
 	c.startHandleTime = time.Now()
+	c.endQueueSpan()
 	defer func() {
 		if r := recover(); r != nil {
 			log.G(c.ctx).Fatalf("Handle panic:%+v", string(debug.Stack()))
@@ -267,6 +299,9 @@ func (c *createSandboxContext) handleCubelet() {
 		}
 
 		retry := c.callCubelet()
+		if c.volumeAdmissionFailed {
+			return
+		}
 		if retry {
 			c.retryCost += c.cubeletEndTime.Sub(c.cubeletStartTime)
 			c.retryTimes++
@@ -365,7 +400,22 @@ func admitSelectedHost(selected *node.Node, getNode func(string) (*node.Node, bo
 	return current, nil
 }
 
+// abortUndispatchedCreate and beginCreateDispatch race on the same state. Once
+// an RPC may have reached a node, subsequent retries cannot make its result known.
+func (c *createSandboxContext) abortUndispatchedCreate() bool {
+	c.dispatchState.CompareAndSwap(createDispatchPending, createDispatchAborted)
+	return c.dispatchState.Load() == createDispatchAborted
+}
+
+func (c *createSandboxContext) beginCreateDispatch() bool {
+	c.dispatchState.CompareAndSwap(createDispatchPending, createDispatchStarted)
+	return c.dispatchState.Load() == createDispatchStarted
+}
+
 func (c *createSandboxContext) callCubelet() bool {
+	if !c.beginCreateDispatch() {
+		return false
+	}
 
 	localcache.IncrNodeConcurrent(c.selectHost)
 	defer func() {
@@ -377,14 +427,51 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.cubeletEndTime = time.Now()
 	}()
 
-	var err error
 	calleeEndpoint := cubelet.GetCubeletAddr(c.selectHost.HostIP())
+	rpcCtx, rpcSpan := telemetry.Start(c.ctx, telemetry.SpanCreateCubelet,
+		trace.WithAttributes(
+			attribute.Int(telemetry.AttrAttempt, int(c.retryTimes)+1),
+			attribute.String(telemetry.AttrNodeID, c.selectHost.ID()),
+		))
 	c.cubeletStartTime = time.Now()
-	c.cubeletRsp, err = cubelet.Create(c.ctx, calleeEndpoint, c.cubeletReq)
+	result, err := createWithVolumeAdmission(rpcCtx, calleeEndpoint, c.cubeletReq, nil)
+	c.cubeletRsp, c.volumeGuarded = result.rsp, result.guarded
+	reportFailed := volumeCreateReportFailed(c.cubeletRsp)
+	if result.createdSandboxID != "" && (err != nil || reportFailed) {
+		c.failoverTask = c.newCreateFailoverTask(calleeEndpoint, result.createdSandboxID)
+	}
+	if reportFailed || (c.volumeGuarded && !result.failureSettled &&
+		(err != nil || c.cubeletRsp.GetRet() == nil || c.cubeletRsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success)) {
+		c.volumeAdmissionFailed = true
+		switch {
+		case err != nil:
+			telemetry.End(rpcSpan, err)
+			if status, ok := ret.FromError(err); ok {
+				c.setMasterRsp(int(status.Code()), status.Message())
+			} else {
+				c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "plugin volume Create outcome unknown")
+			}
+		case c.cubeletRsp.GetRet() == nil:
+			telemetry.EndWithCode(rpcSpan, int(errorcode.ErrorCode_Unknown))
+			c.setMasterRsp(int(errorcode.ErrorCode_Unknown), "missing plugin volume Create result")
+		default:
+			status := c.cubeletRsp.GetRet()
+			telemetry.EndWithCode(rpcSpan, int(status.GetRetCode()))
+			c.setMasterRsp(int(status.GetRetCode()), status.GetRetMsg())
+		}
+		return false
+	}
 	if err != nil {
+		telemetry.End(rpcSpan, err)
 		return c.errRetry(err)
 	}
-	return c.errorCodeRetry()
+	telemetry.EndWithCode(rpcSpan, int(c.cubeletRsp.GetRet().GetRetCode()))
+	retry := c.errorCodeRetry()
+	if result.failureSettled && !retry {
+		status := c.cubeletRsp.GetRet()
+		c.setMasterRsp(int(status.GetRetCode()), status.GetRetMsg())
+	}
+	return retry
 }
 
 func (c *createSandboxContext) dealSuccResult() {
@@ -403,7 +490,9 @@ func (c *createSandboxContext) dealSuccResult() {
 		}
 		// Apply any node-level volume ref-count transitions (0→1) reported by
 		// Cubelet so the volume DB knows how many nodes reference each volume.
-		volrefcount.ApplyFromExtInfo(c.ctx, c.cubeletRsp.GetExtInfo())
+		if !c.volumeGuarded {
+			volrefcount.ApplyFromExtInfo(c.ctx, c.cubeletRsp.GetExtInfo())
+		}
 		if config.GetConfig().CubeletConf.EnableExposedPort {
 			if c.cubeletRsp.GetPortMappings() != nil {
 				c.cubeletRspPorts = make(map[string]string)
@@ -428,12 +517,18 @@ func (c *createSandboxContext) dealSuccResult() {
 		var redisErr error
 		g.Go(func() error {
 			redisStart := time.Now()
+			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateRedis)
+			defer func() {
+				telemetry.End(span, redisErr)
+			}()
 			redisErr = c.setProxyToRedis()
 			c.redisCost = time.Since(redisStart)
 			return redisErr
 		})
 		g.Go(func() error {
 			specStart := time.Now()
+			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSpec)
+			defer span.End()
 			c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
 			return nil
@@ -465,34 +560,52 @@ func (c *createSandboxContext) persistSandboxSpec() {
 	}
 }
 
-func (c *createSandboxContext) failover() {
-
-	if c.masterRsp.Ret.RetCode != int(errorcode.ErrorCode_Success) && c.masterRsp.SandboxID != "" {
-		rt := CubeLog.GetTraceInfo(c.ctx).DeepCopy()
-		rt.Action = string(task.DestroySandbox)
-		rt.CalleeAction = string(task.DestroySandbox)
-		rt.CalleeEndpoint = cubelet.GetCubeletAddr(c.selectHost.HostIP())
-		t := &task.Task{
-			BaseInfo: task.BaseInfo{
+func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string) *task.Task {
+	return &task.Task{
+		BaseInfo: task.BaseInfo{
+			InstanceType: c.cubeletReq.GetInstanceType(),
+			SandboxID:    sandboxID,
+		},
+		RequestId: c.masterRsp.RequestID,
+		Request: &cubebox.DestroyCubeSandboxRequest{
+			RequestID: c.cubeletReq.GetRequestID(),
+			SandboxID: sandboxID,
+			Filter: &cubebox.CubeSandboxFilter{
 				InstanceType: c.cubeletReq.GetInstanceType(),
-				SandboxID:    c.cubeletRsp.GetSandboxID(),
 			},
-			Ctx:       CubeLog.WithRequestTrace(c.ctx, rt),
-			RequestId: c.masterRsp.RequestID,
-			Request: &cubebox.DestroyCubeSandboxRequest{
-				RequestID: c.cubeletRsp.GetRequestID(),
-				SandboxID: c.cubeletRsp.GetSandboxID(),
-				Filter: &cubebox.CubeSandboxFilter{
-					InstanceType: c.cubeletReq.GetInstanceType(),
-				},
-			},
-			TaskType: task.DestroySandbox,
-			CallEp:   rt.CalleeEndpoint,
-		}
+		},
+		TaskType:       task.DestroySandbox,
+		CallEp:         endpoint,
+		NodeID:         c.selectHost.ID(),
+		CreateFailover: true,
+	}
+}
 
-		if err := task.AddAsyncTask(t); err != nil {
-			log.G(c.ctx).Fatalf("failover_DestroySandbox error:%+v", err.Error())
+func (c *createSandboxContext) failover() {
+	if c.masterRsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
+		return
+	}
+	t := c.failoverTask
+	if t == nil {
+		sandboxID := c.masterRsp.SandboxID
+		if sandboxID == "" || sandboxID != c.cubeletRsp.GetSandboxID() ||
+			c.cubeletRsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success ||
+			!matchesCreateResponse(c.cubeletReq, c.cubeletRsp) {
+			return
 		}
+		t = c.newCreateFailoverTask(cubelet.GetCubeletAddr(c.selectHost.HostIP()), sandboxID)
+	}
+
+	rt := CubeLog.GetTraceInfo(c.ctx).DeepCopy()
+	rt.Action = string(task.DestroySandbox)
+	rt.CalleeAction = string(task.DestroySandbox)
+	rt.CalleeEndpoint = t.CallEp
+	t.Ctx = CubeLog.WithRequestTrace(context.WithoutCancel(c.ctx), rt)
+	if lifecyclePublisher.Enabled() {
+		t.Ctx = webhook.WithOrigin(t.Ctx, webhook.OriginCreateFailover)
+	}
+	if err := task.AddAsyncTask(t); err != nil {
+		log.G(c.ctx).Fatalf("failover_DestroySandbox error:%+v", err.Error())
 	}
 }
 
@@ -561,6 +674,11 @@ func (c *createSandboxContext) schedule() (err error) {
 		return nil
 	}
 
+	_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSchedule)
+	defer func() {
+		telemetry.End(span, err)
+	}()
+
 	c.selectHost, err = scheduler.Select(c.selctx)
 	if err != nil {
 		return err
@@ -583,7 +701,10 @@ func (c *createSandboxContext) backoffRetryDelay() {
 	}
 
 	if c.delay > 0 {
+		_, span := telemetry.Start(c.ctx, telemetry.SpanCreateBackoff,
+			trace.WithAttributes(attribute.Int64(telemetry.AttrWaitMS, c.delay.Milliseconds())))
 		time.Sleep(c.delay)
+		span.End()
 	}
 }
 
@@ -685,6 +806,7 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		}
 
 		proxy := &proxytypes.SandboxProxyMap{
+			HostID:             c.selectHost.ID(),
 			HostIP:             c.selectHost.HostIP(),
 			SandboxID:          c.masterRsp.SandboxID,
 			SandboxIP:          c.masterRsp.SandboxIP,

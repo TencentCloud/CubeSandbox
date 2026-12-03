@@ -5,14 +5,11 @@
 package cubelet
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	goruntime "runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -35,18 +32,22 @@ import (
 	taintutil "k8s.io/kubernetes/pkg/util/taints"
 )
 
-const (
-	defaultHostQuotaCPUOvercommitFactor = 2
-	defaultHostQuotaMemNumerator        = 5
-	defaultHostQuotaMemDenominator      = 4
-	defaultHostMemPerMVMMB              = 512
-)
+const defaultHostMemPerMVMMB = 512
 
+// The host quota resolution itself lives in pkg/config so resume admission can
+// reuse exactly the same fallbacks. These two variables remain here only as
+// test seams for the node-registration tests.
 var (
 	hostCPUCount = func() int {
 		return goruntime.NumCPU()
 	}
-	readHostMemoryTotalMB = detectHostMemoryTotalMB
+	readHostMemoryTotalMB = func() (int64, error) {
+		memMB, err := config.DetectHostMemoryTotalMB()
+		if err != nil {
+			klog.ErrorS(err, "Failed to detect host memory for default quota")
+		}
+		return memMB, err
+	}
 )
 
 func (kl *Cubelet) registerWithAPIServer() {
@@ -521,11 +522,12 @@ func (kl *Cubelet) buildRegisterRequest(node *cubeletnodemeta.Node, hostCfg *con
 	versions, incomplete := kl.collectVersionReport()
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
-	req.HostFacts = collectHostFactsReport()
+	req.HostFacts = collectHostFactsReport(hostCfg)
 	return req
 }
 
 func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.UpdateNodeStatusRequest {
+	hostCfg := hostConfig()
 	req := &masterclient.UpdateNodeStatusRequest{
 		Conditions:     append([]corev1.NodeCondition(nil), node.Status.Conditions...),
 		Images:         append([]cubeletnodemeta.ContainerImage(nil), node.Status.CubeImages...),
@@ -533,11 +535,11 @@ func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.
 		HeartbeatTime:  kl.clock.Now(),
 	}
 	attachResourceReport(req, kl.clock.Now())
-	req.Quota = buildQuotaReport(hostConfig())
+	req.Quota = buildQuotaReport(hostCfg)
 	versions, incomplete := kl.collectVersionReport()
 	req.Versions = versions
 	req.InventoryIncomplete = incomplete
-	req.HostFacts = collectHostFactsReport()
+	req.HostFacts = collectHostFactsReport(hostCfg)
 	return req
 }
 
@@ -572,7 +574,10 @@ func buildQuotaReport(hostCfg *config.HostConf) *masterclient.QuotaReport {
 // collectHostFactsReport maps the cached host facts into the master transport
 // type. Returns nil when nothing meaningful was collected so the master treats
 // this heartbeat as carrying no host-facts update.
-func collectHostFactsReport() *masterclient.HostFacts {
+// hostCfg must be the same config used to resolve QuotaCPU/QuotaMemMB so the
+// reported factors cannot disagree with the derived quota (which would look
+// like permanent drift in CubeOps).
+func collectHostFactsReport(hostCfg *config.HostConf) *masterclient.HostFacts {
 	f := versioninfo.CollectHostFacts()
 	out := &masterclient.HostFacts{
 		CPUVendor:             f.CPUVendor,
@@ -591,6 +596,8 @@ func collectHostFactsReport() *masterclient.HostFacts {
 	if memMB, err := readHostMemoryTotalMB(); err == nil {
 		out.MemTotalMB = memMB
 	}
+	out.CpuOvercommitFactor = effectiveCPUOvercommitFactor(hostCfg)
+	out.MemOvercommitFactor = effectiveMemOvercommitFactor(hostCfg)
 	if out.CPUVendor == "" && out.CPUModel == "" && out.CPUIDHash == "" &&
 		out.HostKernelRelease == "" && out.HostKernelFingerprint == "" && out.KVMAPIVersion == 0 &&
 		out.KVMModuleFingerprint == "" && out.KVMModuleTaint == "" &&
@@ -684,41 +691,42 @@ func applyHostQuotaWithConfig(node *cubeletnodemeta.Node, hostCfg *config.HostCo
 }
 
 func resolveHostQuotaCPUMilli(hostCfg *config.HostConf, fallbacks ...int64) int64 {
-	if hostCfg != nil && hostCfg.Quota.Cpu > 0 {
-		return int64(hostCfg.Quota.Cpu)
+	var q config.HostConfigQuota
+	if hostCfg != nil {
+		q = hostCfg.Quota
 	}
-	for _, fallback := range fallbacks {
-		if fallback > 0 {
-			return fallback
-		}
-	}
-	cpuCount := hostCPUCount()
-	if cpuCount <= 0 {
-		return 0
-	}
-	return int64(cpuCount) * 1000 * defaultHostQuotaCPUOvercommitFactor
+	return config.CPUQuotaMilli(q, hostCPUCount, fallbacks...)
 }
 
 func resolveHostQuotaMemMB(hostCfg *config.HostConf, fallbacks ...int64) int64 {
+	var q config.HostConfigQuota
 	if hostCfg != nil {
-		if memMB := parseMemMB(hostCfg.Quota.Mem); memMB > 0 {
-			return memMB
-		}
+		q = hostCfg.Quota
 	}
-	for _, fallback := range fallbacks {
-		if fallback > 0 {
-			return fallback
-		}
+	return config.MemQuotaMB(q, readHostMemoryTotalMB, fallbacks...)
+}
+
+// The quota resolution itself lives in pkg/config so node registration and
+// resume admission cannot drift. These wrappers keep the hostCfg-shaped API
+// used by host-facts reporting (and its tests); they are deliberately thin.
+func scaleCeilMB(memMB int64, factor float64) int64 {
+	return config.ScaleCeilMB(memMB, factor)
+}
+
+func effectiveCPUOvercommitFactor(hostCfg *config.HostConf) float64 {
+	var q config.HostConfigQuota
+	if hostCfg != nil {
+		q = hostCfg.Quota
 	}
-	memMB, err := readHostMemoryTotalMB()
-	if err != nil {
-		klog.ErrorS(err, "Failed to detect host memory for default quota")
-		return 0
+	return config.EffectiveCPUOvercommitFactor(q)
+}
+
+func effectiveMemOvercommitFactor(hostCfg *config.HostConf) float64 {
+	var q config.HostConfigQuota
+	if hostCfg != nil {
+		q = hostCfg.Quota
 	}
-	if memMB <= 0 {
-		return 0
-	}
-	return roundUpFraction(memMB, defaultHostQuotaMemNumerator, defaultHostQuotaMemDenominator)
+	return config.EffectiveMemOvercommitFactor(q)
 }
 
 func resolveHostMaxMvmNum(hostCfg *config.HostConf, quotaMemMB int64) int64 {
@@ -733,17 +741,6 @@ func resolveHostMaxMvmNum(hostCfg *config.HostConf, quotaMemMB int64) int64 {
 		return 1
 	}
 	return maxMVMNum
-}
-
-func parseMemMB(value string) int64 {
-	if value == "" {
-		return 0
-	}
-	q, err := resource.ParseQuantity(value)
-	if err != nil {
-		return 0
-	}
-	return q.Value() / (1024 * 1024)
 }
 
 func toResourceSnapshot(in map[corev1.ResourceName]resource.Quantity) masterclient.ResourceSnapshot {
@@ -783,40 +780,4 @@ func cloneResourceList(in map[corev1.ResourceName]resource.Quantity) map[corev1.
 		out[k] = v.DeepCopy()
 	}
 	return out
-}
-
-func detectHostMemoryTotalMB() (int64, error) {
-	file, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "MemTotal:") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return 0, fmt.Errorf("unexpected MemTotal format: %q", line)
-		}
-		memKB, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("parse MemTotal failed: %w", err)
-		}
-		return roundUpFraction(memKB, 1, 1024), nil
-	}
-	if err := scanner.Err(); err != nil {
-		return 0, err
-	}
-	return 0, fmt.Errorf("MemTotal not found in /proc/meminfo")
-}
-
-func roundUpFraction(value int64, numerator int64, denominator int64) int64 {
-	if value <= 0 || numerator <= 0 || denominator <= 0 {
-		return 0
-	}
-	return (value*numerator + denominator - 1) / denominator
 }

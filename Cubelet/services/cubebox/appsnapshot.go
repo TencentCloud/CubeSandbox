@@ -27,12 +27,15 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -74,6 +77,19 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 
 	createReq := req.GetCreateRequest()
+	ctx = telemetry.ExtractGRPC(ctx)
+	ctx, span := telemetry.Start(ctx, telemetry.SpanImageAppSnapshot,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			attribute.String(telemetry.AttrRequestID, createReq.GetRequestID()),
+			attribute.String(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+		))
+	// Defer before recovery so it records the recovered response code.
+	defer func() {
+		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
+	}()
+
 	if createReq == nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = "create_request is required"
@@ -142,6 +158,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		AppID:        getAppID(createReq.Annotations),
 		Qualifier:    getUserAgent(ctx),
 	}
+
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 
 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
@@ -159,6 +176,13 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	})
 
 	stepLog.Info("Step 1: Creating cubebox...")
+	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, templateID)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	defer releaseMetadataWrite()
 	createRsp, err := s.Create(ctx, createReq)
 	if err != nil {
 		stepLog.Errorf("Failed to create cubebox: %v", err)
@@ -285,20 +309,16 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 	snapshotPath := layout.Home
 	rsp.SnapshotPath = snapshotPath
-	tmpSnapshotPath := layout.TmpHome
-	prevCleanupSnapshotObjects := cleanupSnapshotObjects
-	cleanupSnapshotObjects = func() {
-		layout.releaseMetadata(ctx)
-		prevCleanupSnapshotObjects()
+	cleanupSnapshotObjectsOn := func(c context.Context) {
+		layout.releaseMetadata(c)
+		cleanupCowSnapshotObjectsOn(c, stepLog, backend, memoryObject, rootfsObject)
 		layout.discardTmpDir()
-		if !layout.usesTmpRename() {
-			_ = os.RemoveAll(layout.Home) // NOCC:Path Traversal()
-		}
 	}
+	cleanupSnapshotObjects = func() { cleanupSnapshotObjectsOn(ctx) }
 	memorySizeBytes := snapshotMemorySizeBytes(resourceSpec.Memory)
 	stepLog.Infof("Step 3: Creating snapshot at path: %s", layout.Home)
 
-	layout.resetTmpDir()
+	layout.discardTmpDir()
 	if err := layout.prepareWork(ctx); err != nil {
 		stepLog.Errorf("Failed to create snapshot dir: %v", err)
 		cleanupSnapshotObjects()
@@ -343,7 +363,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 	var snapshotErr, rootfsErr, resumeErr error
-	shimCapability := resolveShimSnapshotCapability(cb)
+	shimCapability := s.resolveSandboxShimCapabilities(frozenCtx, cb)
 
 	// Run the template's declared readiness probe immediately before the
 	// snapshot transaction. Templates without a probe preserve the existing
@@ -371,7 +391,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		)
 	}
 
-	if shimCapability.Coordinated {
+	if capturePathDecision(stepLog, shimCapability) {
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() error {
@@ -380,13 +400,16 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 				frozenCtx, cb, templateID, layout.MetaWork,
 				memoryObject.DevPath, snapshotTypeFull, "", snapshotmode.Full,
 			)
-			if shimSnapshotUnsupported(captureErr) {
+			if captureErr == nil {
+				captureErr = recordWritableLayer(layout.MetaWork, effectiveSandboxWritableLayer(cb))
+			}
+			if shimRejectsCapture(captureErr, shimCapability) {
 				captureStarted = false
 			}
 			if captureErr == nil {
 				freezeLease = s.startSnapshotLeaseRenewal(frozenCtx, cb, templateID, frozenCancel)
 			}
-			return snapshotCaptureError(captureErr)
+			return snapshotCaptureError(captureErr, shimCapability)
 		}, func() error {
 			var commitErr error
 			rootfsObject, commitErr = storage.CommitRootfsFromBuildFor(frozenCtx, backend, templateID)
@@ -406,19 +429,14 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 			defer cancel()
 			return errors.Join(leaseErr, s.resumeSnapshotWithShim(resumeCtx, cb, templateID))
 		})
-		// A shim whose recorded pin is at or above the boundary but which rejects
-		// the action means the version gate guessed wrong about it. The shim
-		// rejects an unknown action at update_route's match arm, before entering
-		// any handler (CubeShim/shim/src/service/update_ext.rs), so the VM was
-		// never frozen and no artifact was committed -- the whole transaction can
-		// safely be redone on the legacy path. The legacy path never re-enters
-		// the coordinated one, so this retries at most once.
-		if shouldRetryWithLegacy(snapshotErr, rootfsErr, snapshotmode.Full) {
-			logShimDegradedToLegacy(stepLog, shimCapability.Version)
+		// The declaration was wrong for this shim: it rejected the action before
+		// freezing the VM, so the transaction can be redone on the legacy path.
+		// The legacy path never re-enters the coordinated one, so this retries once.
+		if shouldRetryWithLegacy(snapshotErr, rootfsErr, snapshotmode.Full, shimCapability) {
+			logShimDegradedToLegacy(stepLog, shimCapability)
 			snapshotErr, rootfsErr = runLegacy()
 		}
 	} else {
-		logSnapshotPathSelection(stepLog, shimCapability)
 		snapshotErr, rootfsErr = runLegacy()
 	}
 	if snapshotErr != nil || rootfsErr != nil {
@@ -457,6 +475,12 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
+	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
+		cleanupSnapshotObjects()
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = fmt.Sprintf("invalid snapshot metadata: %v", err)
+		return rsp, nil
+	}
 	destroyCtx, destroyCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer destroyCancel()
 	destroyCtx = inheritIncomingMetadata(destroyCtx, ctx)
@@ -497,22 +521,13 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
-	if layout.usesTmpRename() {
-		stepLog.Info("Step 6: Moving snapshot to final path...")
-
-		// NOCC:Path Traversal()
-		if err := os.RemoveAll(snapshotPath); err != nil {
-			stepLog.Warnf("Failed to remove existing snapshot directory: %v", err)
-		}
-
-		if err := os.Rename(tmpSnapshotPath, snapshotPath); err != nil {
-			stepLog.Errorf("Failed to move snapshot to final path: %v", err)
-			os.RemoveAll(tmpSnapshotPath) // NOCC:Path Traversal()
-			cleanupSnapshotObjects()
-			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-			rsp.Ret.RetMsg = fmt.Sprintf("failed to move snapshot: %v", err)
-			return rsp, nil
-		}
+	stepLog.Info("Step 6: Moving snapshot to final path...")
+	if err := layout.publish(); err != nil {
+		stepLog.Errorf("Failed to move snapshot to final path: %v", err)
+		cleanupSnapshotObjects()
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to move snapshot: %v", err)
+		return rsp, nil
 	}
 	if err := storage.EnsureShimSpecDirLink(layout.Home, specDir); err != nil {
 		stepLog.Errorf("Failed to expose shim spec dir: %v", err)
@@ -544,7 +559,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	// CleanupTemplate calls can resolve physical refs locally. The build
 	// rootfs name is deterministic on cubelet side; we record it so cleanup
 	// works even if the live volume has already been removed by other paths.
-	if err := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
+	catalogErr := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
 		SnapshotID:        templateID,
 		InstanceType:      "cubebox",
 		SpecDir:           specDir,
@@ -554,27 +569,31 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		RootfsKind:        rootfsObject.Kind,
 		MemoryVol:         memoryObject.Name,
 		MemoryKind:        memoryObject.Kind,
-		MetadataVol:       storage.S3MetadataCatalogVol(backend, templateID),
-		MetadataKind:      storage.S3MetadataCatalogKind(backend),
 		BuildRootfsVol:    storage.TemplateBuildRootfsName(templateID),
 		BuildRootfsKind:   storage.CowKindVolume,
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: frozenVersions,
 		Kind:              storage.CatalogKindTemplate,
-	}); err != nil {
+	})
+	if catalogErr != nil {
 		if backend == cow.BackendJFS {
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist jfs template catalog: %v", err)
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist jfs template catalog: %v", catalogErr)
 			return rsp, nil
 		}
 		// Catalog write failures do not invalidate the snapshot: master will
 		// still receive the physical references in the response and the
 		// deterministic-name cleanup fallback keeps working. Log loudly so
 		// operators notice drift between master and cubelet local view.
-		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", templateID, err)
+		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", templateID, catalogErr)
 	}
-	if err := storage.FinalizeS3PackageSnapshots(ctx, backend, templateID); err != nil {
-		stepLog.Warnf("s3 finalize package snapshots %s failed: %v", templateID, err)
+	if err := finalizePublishedPackage(
+		ctx, stepLog, backend, templateID, snapshotPath, catalogErr == nil,
+		cleanupSnapshotObjectsOn, nil,
+	); err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
 	}
 
 	// JFS templates become eligible for cross-node use when this call succeeds.
@@ -621,6 +640,12 @@ func validateAppSnapshotAnnotations(req *cubebox.RunCubeSandboxRequest) error {
 }
 
 func (s *service) getCubeboxSnapshotSpec(ctx context.Context, sandboxID string) (*CubeboxSnapshotSpec, error) {
+	if s == nil || s.cubeboxMgr == nil || s.cubeboxMgr.cubeboxManger == nil {
+		return nil, fmt.Errorf("cubebox manager is not initialized")
+	}
+	if s.cubeboxMgr.client == nil {
+		return nil, fmt.Errorf("containerd client is not initialized")
+	}
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil {
@@ -901,18 +926,22 @@ func alignUp(value, alignment uint64) uint64 {
 	return value + alignment - value%alignment
 }
 
-func cleanupCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperLogEntry, memoryObject, rootfsObject *storage.CowSnapshotObject) {
-	cleanupCowSnapshotObjectsOn(ctx, stepLog, "", memoryObject, rootfsObject)
+func cleanupCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperLogEntry, memoryObject, rootfsObject *storage.CowSnapshotObject) bool {
+	return cleanupCowSnapshotObjectsOn(ctx, stepLog, "", memoryObject, rootfsObject)
 }
 
-func cleanupCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject, rootfsObject *storage.CowSnapshotObject) {
-	cleanupCowSnapshotObjectOn(ctx, stepLog, backend, "memory volume", memoryObject)
-	cleanupCowSnapshotObjectOn(ctx, stepLog, backend, "rootfs snapshot", rootfsObject)
+func cleanupCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject, rootfsObject *storage.CowSnapshotObject) bool {
+	memOK := cleanupCowSnapshotObjectOn(ctx, stepLog, backend, "memory volume", memoryObject)
+	rootOK := cleanupCowSnapshotObjectOn(ctx, stepLog, backend, "rootfs snapshot", rootfsObject)
+	return memOK && rootOK
 }
 
-func cleanupCowSnapshotObjectOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend, objectLabel string, object *storage.CowSnapshotObject) {
+// cleanupCowSnapshotObjectOn deletes one CoW object. Returns false when the
+// delete was attempted and failed (callers that need a GC handle should keep
+// naming the object). Nil / empty objects count as success (nothing to do).
+func cleanupCowSnapshotObjectOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend, objectLabel string, object *storage.CowSnapshotObject) bool {
 	if object == nil || object.Name == "" {
-		return
+		return true
 	}
 	var cleanupErr error
 	if strings.TrimSpace(backend) == "" {
@@ -922,7 +951,9 @@ func cleanupCowSnapshotObjectOn(ctx context.Context, stepLog *log.CubeWrapperLog
 	}
 	if cleanupErr != nil {
 		stepLog.Warnf("failed to cleanup %s %s: %v", objectLabel, object.Name, cleanupErr)
+		return false
 	}
+	return true
 }
 
 func deactivateCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperLogEntry, memoryObject, rootfsObject *storage.CowSnapshotObject) error {

@@ -115,10 +115,10 @@ curl -sS --resolve 8080-<sandboxID-B>.cube.app:80:<proxy节点IP> \
 
 B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指定 B 的容器
 端口：同节点时 CubeProxy 直接拨 `sandboxIP:容器端口`；跨节点时经该端口
-对应的 `hostIP:hostPort` 映射进入 B（未声明的端口跨节点返回 404）。
+对应的 `hostIP:hostPort` 映射进入 B（未声明的端口跨节点返回 502「端口未开放」）。
 
 > 实现细节：同节点时 CubeProxy 的同机直连不检查端口映射，未声明的端口
-> 也能访问——但这是宽松行为，A、B 一旦被调度到不同节点就会 404，
+> 也能访问——但这是宽松行为，A、B 一旦被调度到不同节点就会失败，
 > 不应依赖。
 
 特点：
@@ -241,4 +241,4 @@ ECONNREFUSED（退出码 2），`sandbox-port-mapping.py` 会打印排查清单
 
 - [网络策略](./network-policy.md) —— 沙箱出站白/黑名单与 L7 规则。
 - [限制公开访问](./restrict-public-access.md) —— CubeProxy 入口的 per-sandbox token。
-- [安全代理](./security-proxy.md) —— 出站 HTTP/HTTPS 的域名过滤与凭证注入。
+- [出网安全代理（过滤与凭证注入）](./security-proxy.md) —— 出站 HTTP/HTTPS 的域名过滤与凭证注入。

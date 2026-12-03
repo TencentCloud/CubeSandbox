@@ -80,8 +80,15 @@ type CreateOptions struct {
 	// Without TemplateID, Config.MCPTemplateID is tried first and
 	// Config.TemplateID is used only if that template does not exist. Connect
 	// with Sandbox.GetMCPURL and Sandbox.GetMCPToken.
-	MCP   MCPServers
-	Extra map[string]any
+	MCP MCPServers
+	// CPU is the optional requested CPU in millicores (NOT vCPU count — e.g.
+	// 4000 = 4 vCPUs; positive multiple of 1000 within template [cpu, maxCpu],
+	// x86_64 only).
+	CPU *uint32
+	// Memory is the optional requested memory in MiB (within template
+	// [memory, maxMemory] in 128 MiB steps, x86_64 only).
+	Memory *uint32
+	Extra  map[string]any
 }
 
 // UpdateNetworkOptions is the desired egress policy for Sandbox.UpdateNetwork.
@@ -114,6 +121,13 @@ func IntPtr(i int) *int {
 	return &i
 }
 
+// Uint32Ptr returns a pointer to v, for optional uint32 fields such as
+// CreateOptions.CPU, CreateOptions.Memory, BuildTemplateOptions.MaxCPU,
+// and BuildTemplateOptions.MaxMemory.
+func Uint32Ptr(v uint32) *uint32 {
+	return &v
+}
+
 // NeverTimeout requests a sandbox that never idle-times-out. See docs/guide/lifecycle.md.
 const NeverTimeout time.Duration = -1
 
@@ -141,6 +155,13 @@ type CommandOptions struct {
 	// User authenticates the envd process call (Basic auth). Empty defaults to
 	// "root" to match the Python SDK and avoid old-envd "no user specified".
 	User string
+
+	// OnStdout and OnStderr receive decoded output chunks while Run is reading
+	// the command stream. They run synchronously, in stream order, before Run
+	// returns, so callbacks should not block. Chunks are not necessarily lines.
+	// Output is still collected in CommandResult when callbacks are set.
+	OnStdout func(string)
+	OnStderr func(string)
 }
 
 type CommandResult struct {

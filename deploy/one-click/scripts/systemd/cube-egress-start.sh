@@ -27,10 +27,10 @@ require_cmd docker
 #   3. default    → int.tencentcloudcr.com (overseas/international)
 #
 # Production-pushed by CubeEgress/Makefile's `make push` to BOTH repos
-# under the :v0.8.0-rc1 tag, so either default resolves to the same digest
+# under the :v0.8.0 tag, so either default resolves to the same digest
 # the operator most recently published.
-CUBE_EGRESS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:v0.8.0-rc1"
-CUBE_EGRESS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress:v0.8.0-rc1"
+CUBE_EGRESS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:v0.8.0"
+CUBE_EGRESS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-egress:v0.8.0"
 if [[ -n "${CUBE_SANDBOX_CUBE_EGRESS_IMAGE:-}" ]]; then
   CUBE_EGRESS_IMAGE="${CUBE_SANDBOX_CUBE_EGRESS_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then
@@ -64,17 +64,14 @@ ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
 ensure_file "${CA_DIR}/placeholder.key"
 
-# Pull explicitly so the failure mode (registry unreachable / not
-# logged in / image not pushed yet) surfaces here instead of midway
-# through `docker create`. If the image already exists locally and
-# the registry is unreachable, fall back to the cached copy.
-log "pulling image ${CUBE_EGRESS_IMAGE}"
-if ! docker pull "${CUBE_EGRESS_IMAGE}" >/dev/null; then
-  if docker_image_exists "${CUBE_EGRESS_IMAGE}"; then
-    log "WARN: pull failed but local image exists; using cached copy"
-  else
+# Prefer an exact local image reference. This supports preloaded/offline images
+# and avoids unnecessary registry access for CUBE_SANDBOX_CUBE_EGRESS_IMAGE.
+if docker_image_exists "${CUBE_EGRESS_IMAGE}"; then
+  log "using local image ${CUBE_EGRESS_IMAGE}"
+else
+  log "local image not found; pulling ${CUBE_EGRESS_IMAGE}"
+  docker pull "${CUBE_EGRESS_IMAGE}" >/dev/null || \
     die "pull failed for ${CUBE_EGRESS_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn for the China-region registry)"
-  fi
 fi
 
 docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"

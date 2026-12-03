@@ -1,0 +1,120 @@
+---
+title: 分布式链路追踪
+lang: zh-CN
+---
+
+# 分布式链路追踪
+
+日志和指标能告诉你某次沙箱操作**慢或失败了**，却很少告诉你**卡在哪一步**。分布式链路追踪为每次操作记录一条 trace，经过的每个组件、每个已插桩的阶段各有一个 span。
+
+创建沙箱、从镜像构建模板、暂停与恢复沙箱都要依次经过多个组件，追踪能展示时间花在这些阶段的哪些地方。
+
+## 被追踪的工作流
+
+沙箱生命周期操作已实现端到端追踪：
+
+| 工作流 | 入口 | trace 展示的内容 |
+|---|---|---|
+| 创建沙箱（含从快照创建） | `POST /sandboxes` | 入队与调度、节点选择、创建容器，恢复场景下还有快照准备与 VM 恢复 |
+| 镜像转模板 | `POST /templates` | 镜像构建、rootfs/ext4、产物发布、分发 |
+| 沙箱转模板（commit） | `POST /cube/sandbox/commit` | 横跨 CubeMaster 与 Cubelet 的大致阶段：Master 上的提交、运行、快照与注册，Cubelet 上的抓取与发布 |
+| 创建快照 | `POST /sandboxes/:sandboxID/snapshots` | 准备、抓取、注册 |
+| 回滚 | `POST /sandboxes/:sandboxID/rollback` | 准备、恢复、注册 |
+| 暂停 / 恢复 | `POST /sandboxes/:sandboxID/pause`、`.../resume` | 准备、抓取或运行时、收尾 |
+
+Span 来自五个上报服务：
+
+| 服务 | 在 trace 中的角色 |
+|---|---|
+| `cube-api` | 经 CubeAPI 发起的请求的 HTTP 入口 span |
+| `cubemaster` | 编排：调度、派发、异步任务生命周期 |
+| `cubetemplatecenter` | 模板镜像构建与产物处理 |
+| `cubelet` | 单节点运行时工作流与生命周期锁 |
+| `cube-shim` | 单沙箱 VMM 启动、引导或恢复、容器启动 |
+
+containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方服务的身份上报。
+
+有几点边界值得了解：
+
+- 绕过 CubeAPI 时，trace 可以从 CubeMaster 开始；此时入口 span 是 CubeMaster 自己的 HTTP `POST /cube/...` span，未必带有具名的 `cubemaster.*` 业务名称。
+- 传播协议是 W3C Trace Context。未传播上下文的 SDK 发来的请求仍会在服务端被追踪——你拿到的是服务端 trace，只是缺少客户端自身的 span。
+- 克隆等由 SDK 组合的多种操作不会合并成同一条 trace。启用 Guest 追踪后，支持的 Guest RPC 会在相应的 `cube-shim` span 下显示。
+
+## 启用追踪
+
+追踪默认关闭。把各组件各自的 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端——取值为 `http://<receiver-host>:<OTLP-gRPC-port>`。
+
+也可以设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`；同时设置时 traces 专用地址优先。仅当两个值都为空时关闭追踪。
+
+启用追踪后，本次集成使用 SDK 默认的基于父级、始终采样的策略：根请求和本地启动的生命周期 Trace 以 100% 采样，已采样的父级会跨服务继续采样。本 PR 尚不支持配置采样率，请据此规划 Collector 和后端容量。试点中的一次沙箱创建产生了 52 个 Span；按相似流程估算，1,000 次创建约产生 52,000 个 Span，尚未计入暂停、恢复、快照和模板流量。实际数量取决于流程与部署。当前若需降低流量，可关闭相关组件的追踪；调整采样策略需要另行实现并完成跨服务验证。
+
+接收端和查询后端需要单独部署。各组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
+
+配置走环境变量，随安装方式而异：
+
+- **裸金属 / one-click**：安装或升级前，在 `install.sh` 同级 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT=http://<receiver-host>:<OTLP-gRPC-port>`（关闭时置空 `OTEL_EXPORTER_OTLP_ENDPOINT=` 并重跑安装脚本），详见 [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)。
+- **Kubernetes**：加到各组件的 `env` 数组中，参见 [Helm 安装 · 链路追踪配置](./kubernetes/install.md)中的「8.4 链路追踪配置」。
+
+Cubelet 为每个沙箱启动一个全新的 CubeShim 进程；该进程在启动时继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置。
+
+Cubelet 在 `task.Start` 前注册 containerd 的 `task.Wait`。任务启动后，等待会有意持续到任务退出；创建请求取消或超时不会丢失退出事件。等待上下文只保留 containerd 命名空间，不继承请求取消、日志字段或已结束的创建 Span。若任务启动失败，则取消等待。
+
+### cube-agent Guest 追踪
+
+Guest RPC 追踪默认关闭。要启用，请在 CubeShim 继承的工作节点服务环境中设置 `CUBE_GUEST_TRACE=1`，并配置 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。
+
+CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 连接上报。默认每 15 秒轮询一次。在同一工作节点环境中设置 `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` 可调整间隔，取值为 5 到 300 的整数，单位为秒。无效值回退到 15 秒。没有待拉取的 Guest span 或业务客户端正忙时，CubeShim 跳过本轮请求。Guest 最多缓存 256 条，每批最多返回 32 条。沙箱初始化、容器创建和启动这三种 RPC 在收到已采样的 Shim 父上下文时生成 `cube-agent` span。Span 仅包含追踪标识、操作名称、时间和由 Shim 附加的沙箱 ID。
+
+使用包含新版 Cube Agent 的模板。旧版 Agent 不支持拉取接口时，CubeShim 会停止轮询。Guest Span 采用尽力上报，沙箱在下一次轮询前退出时，缓存中的 span 可能丢失。
+
+### Rust envd REST 追踪
+
+要启用 Rust envd 追踪，请在 envd 启动时读取的沙箱环境中设置
+`CUBE_ENVD_OTEL_ENDPOINT`。取值是沙箱内可访问的完整 OTLP/HTTP protobuf
+追踪地址，例如 `http://<receiver>:4318/v1/traces`。控制面的 OTLP 地址变量
+不会启用 envd 追踪。
+
+携带已采样 W3C `traceparent` 的 REST 请求会生成 `envd` Server Span，
+并接在对应的父 Span 下。父上下文可以由 CubeProxy 传入。后台上报失败会写入
+envd 日志，REST 请求照常处理。
+
+## 查询与解读耗时
+
+可以按 trace ID 查询，也可以用接口返回的某个 ID。响应里的标识与 span 属性并不总是同一个字符串，而且它们都不是 trace ID：
+
+| 你手上的标识 | span 属性 |
+|---|---|
+| 创建沙箱响应中的 `clientID`（该次创建的业务请求 ID） | `cube.request_id`（仅创建场景） |
+| 沙箱 ID | `cube.sandbox_id` |
+| 模板 ID | `cube.template_id` |
+| 快照 ID | `cube.snapshot_id` |
+| 异步任务 ID（`jobID` / `job_id`） | `cube.job_id` |
+
+只有创建响应是这样映射的：详情或列表响应里的 `clientID` 可能是宿主机 ID，不要一概而论。HTTP 请求头 `x-request-id` 是另一回事——它对应 CubeAPI 入口 span 上的 `cube.http_request_id`。
+
+属性只需存在于**部分** span 上就能找到整条 trace：只要任一个 span 匹配，整条 trace 就会被返回。下面示例使用 Tempo 的 TraceQL，其他后端有各自的查询语言。
+
+```traceql
+{ span.cube.request_id = "<creation-client-id>" }
+```
+
+```traceql
+{ span.cube.sandbox_id = "<sandbox-id>" }
+```
+
+```traceql
+{ span.cube.job_id = "<job-id>" }
+```
+
+同一个沙箱 ID 可能对应保留期内的多次操作，可按操作发生时间缩小查询范围。
+
+查不到时，先确认查询时间范围覆盖了操作时间。失败请求可能尚未生成沙箱或快照 ID，这时可用已有的 `cube.request_id` 查询。
+
+拿到 trace 后，按以下规则解读耗时：
+
+- 父 span 的耗时一般**包含**其嵌套工作，因此不要在它之上再累加嵌套耗时。脱离请求生命周期的异步子 span 可能超出父 span；父子重叠属于正常的嵌套——只有时间上重叠的兄弟任务才提示存在并行。
+- 子 span 的耗时之和不一定等于父 span 的耗时；阶段间的空隙可能包含等待或尚未单独埋点的工作。
+- 异步模板任务的存活时间超过提交它的 API span。提交 span 只度量提交动作，构建与运行的 span 记录后台执行，但整个「提交到就绪」的任务未必是单个 span——是否成功要以任务状态为准，不能只看 span。
+- 业务失败仍可能返回 HTTP 200。要一并检查 span 状态与业务属性（`cube.ret_code`）以及 HTTP 状态码，而不是只相信后者。
+
+追踪回答的是「卡在哪一步」，不是「为什么」。当某个偏慢或失败的 span 指向某个组件的某个阶段后，原因通常就在该组件的日志里——参见 [沙箱日志](./sandbox-logs.md) 与 [服务管理与日志](./service-management.md)。

@@ -31,10 +31,10 @@ COMPOSE_FILE="${CUBE_LCM_DIR}/docker-compose.yaml"
 #   3. default    → int.tencentcloudcr.com (overseas/international)
 #
 # The image is published by cube-lifecycle-manager/Makefile's `make push`
-# to both registries under the same :v0.8.0-rc1 tag; either default resolves
+# to both registries under the same :v0.8.0 tag; either default resolves
 # to whatever the operator most recently published.
-CUBE_LCM_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0-rc1"
-CUBE_LCM_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0-rc1"
+CUBE_LCM_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0"
+CUBE_LCM_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0"
 if [[ -n "${CUBE_SANDBOX_CUBE_LCM_IMAGE:-}" ]]; then
   CUBE_LCM_IMAGE="${CUBE_SANDBOX_CUBE_LCM_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then
@@ -130,17 +130,14 @@ if command_output_contains_fixed_string "LISTEN" ss -lnt "( sport = :${CUBE_LCM_
   die "port ${CUBE_LCM_LISTEN_PORT} is already in use; cube-lifecycle-manager uses host networking and requires it to be free"
 fi
 
-# Pull explicitly so the failure mode (registry unreachable / not logged in /
-# image not pushed yet) surfaces here instead of midway through `compose up`.
-# If the image already exists locally and the registry is unreachable, fall
-# back to the cached copy (airgap / CUBE_SANDBOX_CUBE_LCM_IMAGE preload).
-log "pulling ${CUBE_LCM_IMAGE}"
-if ! docker pull "${CUBE_LCM_IMAGE}" >/dev/null; then
-  if docker_image_exists "${CUBE_LCM_IMAGE}"; then
-    log "WARN: pull failed but local image exists; using cached copy"
-  else
+# Prefer an exact local image reference. This supports preloaded/offline images
+# and avoids unnecessary registry access for CUBE_SANDBOX_CUBE_LCM_IMAGE.
+if docker_image_exists "${CUBE_LCM_IMAGE}"; then
+  log "using local image ${CUBE_LCM_IMAGE}"
+else
+  log "local image not found; pulling ${CUBE_LCM_IMAGE}"
+  docker pull "${CUBE_LCM_IMAGE}" >/dev/null || \
     die "pull failed for ${CUBE_LCM_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_LCM_IMAGE)"
-  fi
 fi
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then

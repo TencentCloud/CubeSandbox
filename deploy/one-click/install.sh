@@ -49,6 +49,7 @@ ENV_FILE="${ONE_CLICK_ENV_FILE:-${SCRIPT_DIR}/.env}"
 snapshot_one_click_toggles "${ENV_FILE}"
 snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
+snapshot_one_click_rcow_log_intent "${ENV_FILE}"
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
   # CLI flags must win over .env values: load_env_file uses `set -a; source`,
@@ -59,6 +60,9 @@ if [[ -f "${ENV_FILE}" ]]; then
   # Preserve shell-interpreted observability values, including empty values
   # used to clear settings inherited from a previous runtime.
   capture_one_click_observability_dotenv_values
+  capture_one_click_toggle_dotenv_values
+  # Only non-default storage log values; template defaults are not intent.
+  capture_one_click_rcow_log_dotenv_values
   case "${ONE_CLICK_MODE}" in
     ""|install|upgrade|auto) ;;
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
@@ -273,9 +277,11 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   MERGE_OLD_BASELINE=""
   [[ -f "${INSTALL_PREFIX}/env.example" ]] && MERGE_OLD_BASELINE="${INSTALL_PREFIX}/env.example"
 
+  # The three-way merger reads plain KEY=VALUE lines.
+  normalize_s3_addressing_env "${RUNTIME_ENV_OLD}" > "${WORK_DIR}/runtime.env"
   merge_env_three_way \
     "${SCRIPT_DIR}/env.example" \
-    "${RUNTIME_ENV_OLD}" \
+    "${WORK_DIR}/runtime.env" \
     "${MERGE_OLD_BASELINE}" \
     "${MERGE_NEW_DOTENV}" \
     "${MERGED_ENV}" \
@@ -295,9 +301,15 @@ fi
 # env.example default, which would otherwise ignore an explicit flip back.
 apply_one_click_toggles
 apply_one_click_observability_intent
+# A copied env.example (or the merge output) must not undo
+# `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
+apply_one_click_rcow_log_intent
 # Re-apply this-run DB engine intent so upgrade merge cannot keep a stale
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
+
+# Check the effective values before stopping services or replacing files.
+validate_s3_addressing_styles
 
 # Old packages had no unified knob. Preserve a previous non-zero Master /
 # per-component DB instead of silently resetting all consumers to DB 0.
@@ -1500,10 +1512,18 @@ systemd_target_for_role() {
   esac
 }
 
-# CubeS3lvol's own version, as its VERSION file records it. Empty when the file
-# is not there.
+# CubeS3lvol version from make_release's VERSION stanza (`version: X`).
+# Must not abort under set -euo pipefail when VERSION is missing: a bare
+# `sed … | head` used to kill install with no ERROR line. Empty return is
+# fine; callers die loudly when a packaged tree lacks the stanza.
 s3lvol_component_version() {
-  sed -n 's/^version:[[:space:]]*//p' "$1/VERSION" 2>/dev/null | head -1
+  local src="$1" v=""
+  if [[ -f "${src}/VERSION" ]]; then
+    v="$(sed -n 's/^version:[[:space:]]*//p' "${src}/VERSION" 2>/dev/null | head -1 || true)"
+    v="$(printf '%s' "${v}" | tr -d '[:space:]')"
+  fi
+  printf '%s' "${v}"
+  return 0
 }
 
 # Install CubeS3lvol under a versioned directory, with the bare name as a
@@ -1528,8 +1548,12 @@ s3lvol_component_version() {
 install_cubes3lvol_versioned() {
   local src="$1" version prev prev_dir base stage nonce lock_fd
 
+  if [[ ! -f "${src}/VERSION" ]]; then
+    die "CubeS3lvol package is missing VERSION file (expected make_release output); refusing to stage"
+  fi
   version="$(s3lvol_component_version "${src}")"
-  [[ -n "${version}" ]] || version="legacy-$(date +%Y%m%d-%H%M%S)"
+  [[ -n "${version}" ]] ||
+    die "CubeS3lvol VERSION has no 'version: <tag>' stanza; refusing to stage"
   base="CubeS3lvol-${version}"
   nonce="$(date +%s%N)-$$-${RANDOM}"
   stage="${INSTALL_PREFIX}/.CubeS3lvol.stage.${nonce}"
@@ -1572,7 +1596,7 @@ install_cubes3lvol_versioned() {
      [[ ! -f "${stage}/VERSION" ]]; then
     rm -rf "${stage}"
     exec {lock_fd}>&-
-    die "CubeS3lvol: staged package validation failed"
+    die "CubeS3lvol: staged package validation failed (need scripts/rcow_common.sh and VERSION)"
   fi
   if ! mv -T "${stage}" "${INSTALL_PREFIX}/${S3LVOL_STAGED_DIR}"; then
     rm -rf "${stage}"
@@ -1633,12 +1657,8 @@ switch_cubes3lvol_bare_to() {
 }
 
 stop_existing_systemd_deployment() {
-  # Disable + stop the targets first; PartOf= on each child service is
-  # supposed to cascade the stop. In practice, units that are stuck in
-  # `failed` or `activating` state don't always get cleaned up by the
-  # target stop alone — typically `cube-sandbox-cube-egress-net.service`
-  # blocked on a missing cube-dev interface, leaving its requirer
-  # `cube-sandbox-cube-egress.service` perpetually inactive.
+  # PartOf= should cascade the stop, but units stuck in `failed`/`activating`
+  # (e.g. egress-net waiting for cube-dev) are not always cleaned up.
   #
   # So we belt-and-suspenders explicitly stop every cube-sandbox-*
   # service afterwards, which both forces failed units back to inactive
@@ -1709,7 +1729,7 @@ remove_obsolete_templatecenter_unit() {
   systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
 }
 
-# Ship CubeShim/VMM host logrotate (#1290). Keep this unconditional: the
+# Ship host logrotate policies. Keep this unconditional: the
 # default one-click machine is a control+compute node, and
 # cube-sandbox-control.target also starts cubelet, so control-role nodes can
 # write these logs too. Soft-fail: never block the role target.
@@ -1719,8 +1739,8 @@ install_cubeshim_logrotate() {
     log "WARN: logrotate installer missing (${install_script}); skipping"
     return 0
   fi
-  bash "${install_script}" \
-    || log "WARN: cube-shim/vmm log rotation was not installed; continuing without it"
+  ONE_CLICK_ENABLE_S3LVOL="${ONE_CLICK_ENABLE_S3LVOL}" bash "${install_script}" \
+    || log "WARN: host log rotation was not installed; continuing without it"
 }
 
 install_systemd_units() {
@@ -1882,6 +1902,7 @@ if [[ "${CUBE_OPS_STORE_BACKEND}" == "fs" ]]; then
 fi
 export CUBE_ARTIFACT_STORE_BACKEND CUBE_OPS_STORE_BACKEND
 fill_s3_from_local_minio
+validate_s3_addressing_endpoints
 CUBE_SANDBOX_ETH_NAME="${CUBE_SANDBOX_ETH_NAME:-$(detect_primary_interface || true)}"
 if [[ -n "${CUBE_SANDBOX_ETH_NAME}" ]]; then
   export CUBE_SANDBOX_ETH_NAME
@@ -1997,6 +2018,10 @@ CUBE_JFS_ROOT="${CUBE_JFS_ROOT:-.}"
 CUBE_JFS_CACHE_DIR="${CUBE_JFS_CACHE_DIR:-/data/cubelet/jfs-cache}"
 CUBE_JFS_CACHE_SIZE_MB="${CUBE_JFS_CACHE_SIZE_MB:-102400}"
 CUBE_JFS_MOUNT_OPTS="${CUBE_JFS_MOUNT_OPTS:---writeback}"
+# Volume-level layout, fixed at format time: `juicefs mount` takes both from the
+# volume metadata, so they cannot be set as mount options.
+CUBE_JFS_BLOCK_SIZE="${CUBE_JFS_BLOCK_SIZE:-1M}"
+CUBE_JFS_COMPRESS="${CUBE_JFS_COMPRESS:-lz4}"
 if [[ "${ONE_CLICK_ENABLE_JFS}" == "1" && -z "${CUBE_JFS_META_URL}" ]]; then
   if [[ "${DEPLOY_ROLE}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
     CUBE_JFS_META_URL="redis://${ONE_CLICK_CONTROL_PLANE_IP}:6380/0"
@@ -2047,6 +2072,13 @@ case "${S3LVOL_WRITEBACK_TOTAL_MB}" in
   *) (( S3LVOL_WRITEBACK_TOTAL_MB >= RCOW_WRITEBACK_MB &&
          S3LVOL_WRITEBACK_TOTAL_MB <= 1048576 )) ||
        die "S3LVOL_WRITEBACK_TOTAL_MB must be between RCOW_WRITEBACK_MB and 1048576" ;;
+esac
+# Restart-archive retention for rcow_start.sh. Only an unset key gets the
+# default; an explicit empty value keeps every restart archive.
+RCOW_LOG_RESTART_RETAIN="${RCOW_LOG_RESTART_RETAIN-8}"
+case "${RCOW_LOG_RESTART_RETAIN}" in
+  '') ;;
+  0*|*[!0-9]*) die "RCOW_LOG_RESTART_RETAIN must be empty or a positive integer" ;;
 esac
 # Leave RCOW_TGT_CPUMASK unset unless the operator (or a previous
 # .one-click.env) set it. rcow_common.sh derives last-two at service start
@@ -2291,7 +2323,8 @@ if [[ "${INSTALL_MODE}" == "upgrade" && -n "${MERGED_ENV}" ]]; then
   # Upgrade: write the config-preserving merged env as the runtime env.
   cp -f "${MERGED_ENV}" "${RUNTIME_ENV_FILE}"
 elif [[ -f "${ENV_FILE}" ]]; then
-  cp -f "${ENV_FILE}" "${RUNTIME_ENV_FILE}"
+  normalize_s3_addressing_env "${ENV_FILE}" > "${WORK_DIR}/runtime.env"
+  install -m 600 "${WORK_DIR}/runtime.env" "${RUNTIME_ENV_FILE}"
 else
   : > "${RUNTIME_ENV_FILE}"
 fi
@@ -2301,6 +2334,7 @@ fi
 # mktemp+mv, which replaces the inode; it sets 0600 on its temp file so this
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
+persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
 
 # Install version files so the installed system can report its version.
 if [[ -f "${SCRIPT_DIR}/VERSION.txt" ]]; then
@@ -2324,6 +2358,8 @@ elif [[ -f "${SCRIPT_DIR}/release-manifest.json" ]]; then
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_DEPLOY_ROLE" "${DEPLOY_ROLE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
 MIRROR="${MIRROR:-}"
 case "${MIRROR}" in
   ""|cn) ;;
@@ -2376,6 +2412,11 @@ if [[ -n "${CUBE_SANDBOX_CUBE_ROUTER_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_ROUTER_CIDR" "${CUBE_SANDBOX_CUBE_ROUTER_CIDR}"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_ADMIN_PORT" "${CUBE_EGRESS_ADMIN_PORT}"
+# The unit reads only .one-click.env; persist these so process-env-only
+# values also reach it.
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_WAIT_TIMEOUT" "${CUBE_EGRESS_NET_WAIT_TIMEOUT:-300}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_POLL_INTERVAL" "${CUBE_EGRESS_NET_POLL_INTERVAL:-1}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_INIT_RETRIES" "${CUBE_EGRESS_NET_INIT_RETRIES:-3}"
 if [[ -n "${CUBE_SANDBOX_CUBE_EGRESS_IMAGE:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_EGRESS_IMAGE" "${CUBE_SANDBOX_CUBE_EGRESS_IMAGE}"
 fi
@@ -2443,6 +2484,8 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_ROOT" "${CUBE_JFS_ROOT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_CACHE_DIR" "${CUBE_JFS_CACHE_DIR}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_CACHE_SIZE_MB" "${CUBE_JFS_CACHE_SIZE_MB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_MOUNT_OPTS" "${CUBE_JFS_MOUNT_OPTS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_BLOCK_SIZE" "${CUBE_JFS_BLOCK_SIZE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_COMPRESS" "${CUBE_JFS_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
@@ -2464,6 +2507,13 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_CAPACITY_GB" "${RCOW_CAPACITY_GB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_CACHE_HOT_BUFS" "${RCOW_CACHE_HOT_BUFS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_WRITEBACK_MB" "${RCOW_WRITEBACK_MB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "S3LVOL_WRITEBACK_TOTAL_MB" "${S3LVOL_WRITEBACK_TOTAL_MB}"
+# The storage logrotate policy is rendered from this installer's environment,
+# while the storage service reads the runtime env. Persist the same values so
+# the two never disagree about which file is the active log.
+for rcow_log_key in RCOW_LOG_DIR RCOW_LOG RCOW_LOG_ARCHIVE_DIR \
+    RCOW_LOG_RESERVE_BYTES RCOW_LOG_RESTART_RETAIN; do
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "${rcow_log_key}" "${!rcow_log_key:-}"
+done
 if [[ -n "${RCOW_TGT_CPUMASK:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "RCOW_TGT_CPUMASK" "${RCOW_TGT_CPUMASK}"
 fi

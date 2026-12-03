@@ -364,8 +364,11 @@ func TestCreateAcceptsAllowOutDomainWhenInternetAccessDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if got["allowInternetAccess"] != false {
-		t.Fatalf("allowInternetAccess=%#v, want false", got["allowInternetAccess"])
+	if got["allow_internet_access"] != false {
+		t.Fatalf("allow_internet_access=%#v, want false", got["allow_internet_access"])
+	}
+	if _, ok := got["allowInternetAccess"]; ok {
+		t.Fatalf("the create body must not carry camelCase allowInternetAccess: %#v", got)
 	}
 	network, ok := got["network"].(map[string]any)
 	if !ok {
@@ -449,6 +452,36 @@ func TestSnapshotLifecycle(t *testing.T) {
 	result, err := sb.Rollback(ctx, "snap-1")
 	if err != nil || result["status"] != "success" {
 		t.Fatalf("Rollback=%#v err=%v", result, err)
+	}
+}
+
+func TestSnapshotTTLContract(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if body["ttlSeconds"] != float64(60) {
+			t.Errorf("TTL body = %#v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"snapshotID":"snap-ttl","expiresAt":"2030-01-01T00:00:00Z"}`)
+	}))
+	defer server.Close()
+	sb := &Sandbox{client: NewClient(Config{APIURL: server.URL}), SandboxID: testSandboxID}
+	info, err := sb.CreateSnapshot(context.Background(), "", CreateSnapshotOptions{TTLSeconds: 60})
+	if err != nil || info.ExpiresAt != "2030-01-01T00:00:00Z" {
+		t.Fatalf("info=%#v err=%v", info, err)
+	}
+	for _, ttl := range []int64{-1, 9_223_372_037} {
+		if _, err := sb.CreateSnapshot(context.Background(), "", CreateSnapshotOptions{TTLSeconds: ttl}); err == nil {
+			t.Fatalf("invalid TTL %d accepted", ttl)
+		}
+	}
+	if requests != 1 {
+		t.Fatalf("invalid TTL reached server: %d requests", requests)
 	}
 }
 

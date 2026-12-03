@@ -18,32 +18,21 @@ import (
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
-// resumeArtifactLocks serializes concurrent resume attempts for the same
-// template-spec fingerprint. A resume can be triggered from two sources at
-// once: the internal status callback goroutine (TC reports BUILT) and the
-// image-job reconciler (which replays jobs stuck in BUILT). Without a mutex
-// both would run the register/distribute pipeline concurrently and
-// regenerate the artifact's DownloadToken -- the in-flight download from the
-// first attempt then 404s.
-//
-// Keyed by FINGERPRINT, not artifact_id or job_id: buildArtifactID mints a
-// UUID-suffixed artifact_id per build, so two concurrent same-spec builds
-// report BUILT with DIFFERENT artifact_ids, and the resource they collide on
-// is the fingerprint unique index (idx_artifact_fingerprint) — the second
-// registration's insert fails with Error 1062. Locking by fingerprint
-// serializes exactly that collision (and matches the cluster-wide DB lock
-// withArtifactRegisterLock takes inside registerRemoteBuiltArtifact, which
-// covers the cross-process case this mutex cannot).
-//
-// Entries are reference-counted and removed once no goroutine holds/awaits
-// the lock for that artifact_id. Without this, resumeArtifactLocks used to
-// grow by one entry for EVERY artifact_id ever processed over the process
-// lifetime and never shrink -- an unbounded map (memory leak) on a
-// long-running Master.
+// resumeArtifactLocks serializes in-process artifact registration per
+// template-spec fingerprint. Two sources can resume the same spec at once
+// (BUILT callback and image-job reconciler); without the mutex they re-register
+// concurrently, regenerating DownloadToken and 404ing the in-flight download.
+// Keyed by fingerprint because concurrent same-spec builds mint different
+// artifact_ids but collide on idx_artifact_fingerprint; the cross-process case
+// is covered by withArtifactRegisterLock. Entries are reference-counted, so the
+// map stays bounded.
 var (
 	resumeArtifactLocksMu sync.Mutex
 	resumeArtifactLocks   = map[string]*refCountedMutex{}
@@ -57,12 +46,12 @@ type refCountedMutex struct {
 // acquireResumeArtifactLock locks (creating the entry on first use) and
 // returns a release function that must be called exactly once to unlock and,
 // once no other goroutine references the entry, remove it from the map.
-func acquireResumeArtifactLock(artifactID string) func() {
+func acquireResumeArtifactLock(fingerprint string) func() {
 	resumeArtifactLocksMu.Lock()
-	entry, ok := resumeArtifactLocks[artifactID]
+	entry, ok := resumeArtifactLocks[fingerprint]
 	if !ok {
 		entry = &refCountedMutex{}
-		resumeArtifactLocks[artifactID] = entry
+		resumeArtifactLocks[fingerprint] = entry
 	}
 	entry.ref++
 	resumeArtifactLocksMu.Unlock()
@@ -80,7 +69,7 @@ func acquireResumeArtifactLock(artifactID string) func() {
 		resumeArtifactLocksMu.Lock()
 		entry.ref--
 		if entry.ref == 0 {
-			delete(resumeArtifactLocks, artifactID)
+			delete(resumeArtifactLocks, fingerprint)
 		}
 		resumeArtifactLocksMu.Unlock()
 	}
@@ -243,20 +232,14 @@ func mergeRemoteBuildReport(prior string, finalResult []byte) []byte {
 	return combined
 }
 
-// DetachRemoteBuildResumeContext derives the context the resume goroutine runs
-// on. It must be detached from the HTTP request (returning the callback
-// response must not cancel a cross-node distribution) but it must still carry a
-// CubeLog.RequestTrace, exactly like every other detached template job.
-//
-// This is not cosmetic: log.G(ctx) on a context without a trace loses the
-// request labels and the trace-scoped log sink, which is what made a failing
-// resume look completely silent in templatecenter-req.log.
+// DetachRemoteBuildResumeContext preserves logging and trace context without request cancellation.
 func DetachRemoteBuildResumeContext(ctx context.Context, jobID, artifactID string) context.Context {
-	return detachTemplateImageJobContext(ctx, "template_image_resume_remote", map[string]any{
-		"job_id":      jobID,
-		"artifact_id": artifactID,
-		"build_mode":  "remote",
-	})
+	return telemetry.DetachTrace(
+		detachTemplateImageJobContext(ctx, "template_image_resume_remote", map[string]any{
+			"job_id":      jobID,
+			"artifact_id": artifactID,
+			"build_mode":  "remote",
+		}), ctx)
 }
 
 // RemoteBuildContinuation is the post-registration portion of a remote build.
@@ -344,7 +327,14 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		"build_mode":  "remote",
 	})
 	logger.Infof("resume step 1/3: register remote-built artifact")
-	artifact, generatedReq, adopted, err := register(ctx, req, result)
+	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageRegister,
+		trace.WithAttributes(
+			attribute.String(telemetry.AttrJobID, jobID),
+			attribute.String(telemetry.AttrArtifactID, result.ArtifactID),
+			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
+		))
+	artifact, generatedReq, adopted, err := register(registerCtx, req, result)
+	telemetry.End(registerSpan, err)
 	if err != nil {
 		if leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable) {
 			// The live callback returns 500 so TC retries while retaining the

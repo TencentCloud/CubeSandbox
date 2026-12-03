@@ -168,6 +168,48 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
 
+若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
+`CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
+若 `CUBE_OPS_S3_ADDRESSING_STYLE` 去掉首尾空白后为空，CubeOps 会继承共享值。
+`virtual` 需要支持存储桶子域名的外部 DNS 端点；安装器会在停服务前拒绝内置 MinIO 和 IP 端点。
+
+两个配置项均接受 `auto`、`path` 或 `virtual`，默认不设置。请直接填写模式，
+每行写一条 `KEY=VALUE`，可以加 `export`。安装器将已设置的键写入 `.one-click.env`。升级时，
+`.env` 优先于安装器进程环境，显式空值会清除旧配置，省略的键保留旧值。
+`CUBE_OPS_S3_ADDRESSING_STYLE` 为空时继承共享值。
+原有升级合并流程需要 `python3`。仓库仍使用独立的 `cube-ops` 存储桶，
+新的寻址方式不作用于 S3 Volume 插件和 S3lvol；它们的连接信息仍来自 `CUBE_S3_*`。
+
+### OpenTelemetry 链路追踪（可选）
+
+链路追踪默认关闭。请在**安装前**在 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT`，然后（重新）执行 `install.sh` 生效——全新安装与升级同样适用。
+
+也可设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。两者同时设置时，traces 专用地址优先；两个值都为空时才关闭追踪。
+
+接收端是外部自备的 OTLP/**gRPC** 接收器——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端。明文场景下取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，其中 `receiver-host` 与 `OTLP-gRPC-port` 是接收端实际的 IP 或 DNS 名以及 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。例如：
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+```
+
+Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
+
+安装器会把 endpoint 持久化到 `.one-click.env`，各单元通过 `EnvironmentFile` 加载；重新执行安装后，CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet 会读到新值，因此已有沙箱的请求 span 也会导出。
+
+CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
+
+由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行安装——`cp env.example .env` 的注意事项见 [CubeS3lvol 的停止与升级语义](#cubes3lvol-的停止与升级语义) 中的 `ONE_CLICK_ENABLE_S3LVOL` 说明。
+
+one-click 不会安装任何接收端。
+
+要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
+
+```traceql
+{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
+```
+
+被追踪的工作流以及如何解读 trace，见 [分布式链路追踪](../../docs/zh/guide/tracing.md)。
+
 ## 目标机安装
 
 把 `cube-sandbox-one-click-<version>.tar.gz` 拷到目标机后：
@@ -690,7 +732,7 @@ export TENCENTCLOUD_TKE_NODE_COUNT=2              # TKE worker 节点数（默�
 export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
 export TENCENTCLOUD_USE_TCR=false                 # 默认使用公网预置镜像
 export TENCENTCLOUD_USE_CFS=false                 # 默认无 CFS，cubemaster 单副本
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0-rc1
+export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.8.0
 ```
 
 非交互 / CI 运行时建议显式设置以下变量（没有 TTY 时交互菜单会回退到默认值，显式设置可避免意外）。密码变量是例外：非交互运行会拒绝使用仓库中公开可见的内置演示密码并要求显式设置；如需在临时沙箱中使用不安全的默认密码，可设置 `TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS=1`。
@@ -722,6 +764,40 @@ export TENCENTCLOUD_BUILD_IMAGES=0          # 复用已推送的镜像
 > 当某个销毁步骤失败或回收站清理未确认成功时，`destroy.sh` 也会打印这些链接进行提醒。
 
 上述文件也内嵌在 `assets/package/sandbox-package.tar.gz` 中（供跳板机侧的 `build_images.sh` 使用）；顶层副本只是让部署器无需先解压内层包即可访问。
+
+### 私有 CA 镜像仓库信任（可信 CA 证书）
+
+若 TemplateCenter 拉取镜像的仓库使用私有 CA 签发的证书，请以 Terraform 变量形式传入证书。这些值**不会**读入或写入 `.env`，推荐写入 `terraform/tencentcloud/terraform.tfvars`（可跨次运行持久生效），或在每次运行 `create.sh` 前通过 `TF_VAR_` 环境变量导出：
+
+```hcl
+# deploy/one-click/terraform/tencentcloud/terraform.tfvars
+templatecenter_trusted_ca_certs = [
+  <<-EOT
+  -----BEGIN CERTIFICATE-----
+  <替换为真实的 PEM CA 证书>
+  -----END CERTIFICATE-----
+  EOT
+]
+```
+
+或单次运行时通过环境变量传入：
+
+```bash
+export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM 正文>\n-----END CERTIFICATE-----"]'
+./terraform/tencentcloud/create.sh
+```
+
+- **重跑生命周期：** 每次运行 `create.sh` 都必须提供该变量（写入 `terraform.tfvars` 可避免遗忘）。重跑时若未提供，不仅会移除 `cube-templatecenter` 的挂载与 `SSL_CERT_DIR`，由于 Deployment 的 `volume` 块对托管 ConfigMap（`cube-templatecenter-trusted-ca`）存在静态依赖边，该 ConfigMap 也会在同一次 targeted addons apply 中**一并被销毁**；后续重新提供变量时会自动重建。
+- **机制与边界：** 每个条目可含一或多个证书（证书链），渲染为 `ca-N.crt` key 并以只读方式挂载到 `/etc/cube/trusted-ca`，通过 `SSL_CERT_DIR` 暴露给 Go——Go 在系统信任库**之外追加**读取该目录，公共 CA 仓库不受影响。注意 `SSL_CERT_DIR` 会对 `cube-templatecenter` pod 的**全部出站 TLS 连接**生效，不仅限于镜像仓库拉取。
+- **校验规则：** 仅接受完整的大写 PEM `CERTIFICATE` 块（含 base64 正文）；畸形块或非证书块（如私钥）会在首次 plan 时被拒绝，写入时会逐行去除首尾空白，因此从 YAML 复制出来的缩进块也能正常生效。Terraform 无法在 plan 期解码校验 DER/X.509 语义，若 PEM 封装合法但 DER 损坏，Go 会在运行期静默跳过。
+- **自建 ConfigMap（备选路径）：** 可设置 `templatecenter_trusted_ca_existing_config_map`（与 `templatecenter_trusted_ca_certs` 互斥），挂载你在 `cubesandbox` namespace 中自行维护的 ConfigMap：
+  1. 首次部署时先按默认配置正常运行 `./terraform/tencentcloud/create.sh`，以便先创建 `cubesandbox` namespace。
+  2. 登录跳板机（内置 `/root/.kube/config`）创建 ConfigMap（不要使用为 inline 路径保留的名称 `cube-templatecenter-trusted-ca`，plan 会拒绝；且 key 内容须为列 0 标准 PEM，此路径不做缩进清理）：
+     ```bash
+     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
+     ```
+  3. 设置 `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca`（或写入 `terraform.tfvars`）后重跑 `create.sh`。
+- **滚动与验证：** inline 证书内容变更会通过 checksum 注解自动滚动 pod；自建 ConfigMap 内容变更需在跳板机手动执行 `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`。可在跳板机执行 `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca` 验证挂载生效。
 
 ### 运行环境要求与 Terraform 说明
 

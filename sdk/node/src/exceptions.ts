@@ -15,7 +15,7 @@ export class CubeSandboxError extends Error {
   }
 }
 
-/** Raised when a sandbox is not found (HTTP 404). */
+/** Raised when a sandbox is not found (HTTP 404, or a proxy 502). */
 export class SandboxNotFoundError extends CubeSandboxError {}
 
 /** Raised when a template is not found (HTTP 404). */

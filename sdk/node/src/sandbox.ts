@@ -119,6 +119,13 @@ export interface CreateOptions {
    * Connect with {@link Sandbox.getMcpUrl} and {@link Sandbox.getMcpToken}.
    */
   mcp?: McpServer;
+  /**
+   * Optional requested CPU in **millicores** (NOT vCPU count — e.g. `4000` = 4 vCPUs;
+   * must be a whole vCPU multiple of `1000` within template `[cpu, maxCpu]`, x86_64 only).
+   */
+  cpuCount?: number;
+  /** Optional requested memory in MiB (within template `[memory, maxMemory]`, 128 MiB step, x86_64 only). */
+  memoryMb?: number;
   config?: Config | ConfigOptions;
   /** Extra fields forwarded verbatim into the create request body. */
   extra?: Record<string, unknown>;
@@ -174,6 +181,11 @@ export interface ListSnapshotsOptions {
   nextToken?: string;
   name?: string;
   config?: Config | ConfigOptions;
+}
+
+export interface CreateSnapshotOptions {
+  /** Lifetime from READY, in seconds. Zero or omitted means no expiration. */
+  ttlSeconds?: number;
 }
 
 const VALID_ON_TIMEOUT = ["kill", "pause"] as const;
@@ -492,6 +504,12 @@ export class Sandbox {
     }
     if (options.mcp !== undefined) {
       payload.mcp = options.mcp;
+    }
+    if (options.cpuCount !== undefined) {
+      payload.cpu = options.cpuCount;
+    }
+    if (options.memoryMb !== undefined) {
+      payload.memory = options.memoryMb;
     }
     let resp: Response | undefined;
     for (const tpl of templates) {
@@ -894,8 +912,14 @@ export class Sandbox {
   }
 
   /** POST /sandboxes/:id/snapshots — create a snapshot; name must not start with tpl-/snap-. */
-  async createSnapshot(name?: string): Promise<SnapshotInfo> {
+  async createSnapshot(name?: string, options: CreateSnapshotOptions = {}): Promise<SnapshotInfo> {
     const payload: Record<string, unknown> = {};
+    if (options.ttlSeconds !== undefined) {
+      if (!Number.isSafeInteger(options.ttlSeconds) || options.ttlSeconds < 0 || options.ttlSeconds > 9_223_372_036) {
+        throw new RangeError("ttlSeconds must be an integer between 0 and 9223372036");
+      }
+      payload.ttlSeconds = options.ttlSeconds;
+    }
     if (name !== undefined) {
       payload.name = name;
     }
