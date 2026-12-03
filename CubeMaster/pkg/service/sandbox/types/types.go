@@ -106,6 +106,10 @@ type CreateCubeSandboxReq struct {
 	// should transparently resume it. Default false means a request hitting a
 	// paused sandbox returns an error instead.
 	AutoResume bool `json:"auto_resume,omitempty"`
+
+	// Resources optionally overrides the template's CPU and/or memory within
+	// the template's [boot, max] hotplug bounds.
+	Resources *Resource `json:"resources,omitempty"`
 }
 
 func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
@@ -820,6 +824,12 @@ type CreateTemplateFromImageReq struct {
 	// Backend is the CoW store (xfs｜s3) for this template and every
 	// sandbox / pause-snap / commit snapshot created from it. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+
+	// MaxCPU and MaxMemory declare the upper vCPU and memory hotplug ceilings
+	// reserved in the template VM snapshot (e.g. "8000m" / "8192Mi"). Sandboxes
+	// created from this template may request specs within [boot, max].
+	MaxCPU    string `json:"max_cpu,omitempty"`
+	MaxMemory string `json:"max_memory,omitempty"`
 }
 
 type RedoTemplateFromImageReq struct {

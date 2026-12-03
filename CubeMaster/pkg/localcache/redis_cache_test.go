@@ -7,6 +7,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
@@ -80,6 +81,64 @@ func TestSandboxProxyMapMaskRequestHostRoundTrip(t *testing.T) {
 	}
 }
 
+// The route writer replaces the dial fields in one step: a port or SandboxIP
+// the new route no longer carries is deleted, identity and access fields are
+// kept, HostID is cleared when absent, and the safety TTL is refreshed.
+func TestSetByPassProsyToRedisReplacesDialFields(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	cfg := config.GetConfig()
+	oldTTL := cfg.RedisConf.SandboxProxyTTLSec
+	cfg.RedisConf.SandboxProxyTTLSec = 3600
+	t.Cleanup(func() { cfg.RedisConf.SandboxProxyTTLSec = oldTTL })
+
+	cache := &local{}
+	key := "test:sandbox:proxy:sandbox-replace"
+	if err := cache.setByPassProsyToRedis(context.Background(), key, &proxytypes.SandboxProxyMap{
+		HostID:               "node-1",
+		HostIP:               "10.0.0.1",
+		SandboxIP:            "192.168.0.2",
+		CreatedAt:            "123",
+		TrafficAccessToken:   "tok",
+		ContainerToHostPorts: map[string]string{"8080": "20000", "49983": "20001"},
+	}); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := cache.setByPassProsyToRedis(context.Background(), key, &proxytypes.SandboxProxyMap{
+		HostIP:               "10.0.0.2",
+		CreatedAt:            "124",
+		ContainerToHostPorts: map[string]string{"8080": "20005"},
+	}); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+
+	fields, err := mr.HKeys(key)
+	if err != nil {
+		t.Fatalf("HKEYS: %v", err)
+	}
+	got := map[string]string{}
+	for _, f := range fields {
+		got[f] = mr.HGet(key, f)
+	}
+	want := map[string]string{
+		"HostIP":             "10.0.0.2",
+		"CreatedAt":          "124",
+		"AllowPublicTraffic": "false",
+		"TrafficAccessToken": "tok", // access field: kept when the new route omits it
+		"8080":               "20005",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("route = %#v, want %#v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("route[%s] = %q, want %q (route %#v)", k, got[k], v, got)
+		}
+	}
+	if ttl := mr.TTL(key); ttl != time.Hour {
+		t.Fatalf("TTL = %s, want 1h", ttl)
+	}
+}
+
 func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 	setupIsolatedNodeCache(t)
 	ensureTestMiniredis(t)
@@ -102,8 +161,8 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 		},
 	}
 
-	if err := SetSandboxProxyMap(context.Background(), want); err != nil {
-		t.Fatalf("SetSandboxProxyMap failed: %v", err)
+	if _, err := ClaimSandboxProxyMap(context.Background(), want); err != nil {
+		t.Fatalf("ClaimSandboxProxyMap failed: %v", err)
 	}
 
 	// Simulate BigPod recreate with a new Pod IP under the same NodeID.
@@ -142,8 +201,8 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 			"8080": "28081",
 		},
 	}
-	if err := SetSandboxProxyMap(context.Background(), rewritten); err != nil {
-		t.Fatalf("rewrite SetSandboxProxyMap failed: %v", err)
+	if _, err := ClaimSandboxProxyMap(context.Background(), rewritten); err != nil {
+		t.Fatalf("rewrite ClaimSandboxProxyMap failed: %v", err)
 	}
 	got2, ok := GetSandboxProxyMap(context.Background(), "sandbox-hostid-1")
 	if !ok || got2 == nil {

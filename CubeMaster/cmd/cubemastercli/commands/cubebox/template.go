@@ -205,6 +205,15 @@ func applyCreateFromImageCgroupModeFlag(c *cli.Context, req *types.CreateTemplat
 	req.CgroupMode = &mode
 }
 
+func applyCreateFromImageMaxResourceFlags(c *cli.Context, req *types.CreateTemplateFromImageReq) {
+	if c.IsSet("max-cpu") {
+		req.MaxCPU = fmt.Sprintf("%dm", c.Int("max-cpu"))
+	}
+	if c.IsSet("max-memory") {
+		req.MaxMemory = fmt.Sprintf("%dMi", c.Int("max-memory"))
+	}
+}
+
 func parseCreateFromImageExtraNetworkFlags(c *cli.Context) (*createFromImageExtraNetworkFlags, error) {
 	extraArgs := make([]string, 0, c.NArg())
 	for i := 0; i < c.NArg(); i++ {
@@ -922,6 +931,8 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
 		cli.IntFlag{Name: "cpu", Value: 2000, Usage: "CPU millicores for the template container (default: 2000, i.e. 2 cores)"},
 		cli.IntFlag{Name: "memory", Value: 2000, Usage: "Memory for the template container in MB (default: 2000 MB)"},
+		cli.IntFlag{Name: "max-cpu", Usage: "Maximum hotplug vCPU ceiling in millicores (whole vCPUs >= --cpu, e.g. 8000 for 8 cores)"},
+		cli.IntFlag{Name: "max-memory", Usage: "Maximum hotplug memory ceiling in MiB (>= --memory, delta must be a multiple of 128 MiB)"},
 		cli.BoolTFlag{Name: "with-cube-ca", Usage: "bake the CubeEgress root CA at /etc/cube/ca/cube-root-ca.crt into the template rootfs so sandboxes trust CubeEgress's MITM. Pass --with-cube-ca=false to skip (default: true)"},
 		cli.BoolFlag{Name: "enable-inject-envd", Usage: "enable cubesandbox-envd injection for this template build"},
 		cli.StringFlag{Name: "envd-path", Usage: "local envd binary path to upload when --enable-inject-envd is set; defaults to the CLI-embedded envd if available"},
@@ -977,6 +988,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		req.WithCubeCA = &withCubeCA
 		applyCreateFromImageIvshmemFlag(c, req)
 		applyCreateFromImageCgroupModeFlag(c, req)
+		applyCreateFromImageMaxResourceFlags(c, req)
 		req.CubeNetworkConfig, err = mergeCreateFromImageCubeNetworkConfigFlags(c, req.CubeNetworkConfig)
 		if err != nil {
 			return err

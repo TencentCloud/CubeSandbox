@@ -40,9 +40,9 @@ func DestroyWithTimeout(ctx context.Context, calleeEp string,
 	if timeout <= 0 {
 		timeout = time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec) * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	rpcCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.Destroy(ctx, req)
+	return c.Destroy(telemetry.InjectGRPC(telemetry.DetachTrace(rpcCtx, ctx)), req)
 }
 
 func Create(ctx context.Context, calleeEp string,
@@ -176,6 +176,22 @@ func GetStorageMetrics(ctx context.Context, calleeEp string,
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
 	return c.GetStorageMetrics(ctx, req)
+}
+
+// GetSandboxEvents fetches events from the Cubelet owning the sandbox.
+func GetSandboxEvents(ctx context.Context, calleeEp string,
+	req *cubebox.GetSandboxEventsRequest) (*cubebox.GetSandboxEventsResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := cubebox.NewCubeboxMgrClient(conn.Value())
+	ctx, cancel := context.WithTimeout(ctx,
+		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	defer cancel()
+
+	return c.GetSandboxEvents(ctx, req)
 }
 
 func listContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

@@ -104,7 +104,7 @@ Cubelet 启动时通过 `unshare(CLONE_NEWNS)` 运行在**独立的 mount namesp
 同一 Volume 可同时挂载到同一节点或多个节点上的多个沙箱，平台通过**节点本地 + 集群级**两级引用计数协调挂载与删除保护：
 
 - **节点本地 RefCount（Cubelet 维护）**：Cubelet 持久化维护 `(namespace, volumeID)` 在本节点上的沙箱引用计数（`refcount.Store`）：
-  - `Attach` 前先 `Acquire`，并将 **Attach 之前的计数**作为 `refCount` 传给插件：`0` 表示本节点首次挂载，需要建立后端挂载；`> 0` 表示已有挂载，直接返回既有 `hostPath`。若插件返回失败，Cubelet 自动回滚本地计数。
+  - `Attach` 前先 `Acquire`，并将 **Attach 之前的计数**作为 `refCount` 传给插件：`0` 表示本节点上没有挂载，需要建立后端挂载：可能是本节点首次挂载，也可能是已有沙箱挂载之后主机重启过、挂载已丢失；`> 0` 表示已有挂载，直接返回既有 `hostPath`。若插件返回失败，Cubelet 自动回滚本地计数。
   - `Detach` 前先 `Release`，并将 **Detach 之后的计数**作为 `refCount` 传给插件：`0` 表示本节点最后一个沙箱退出，可以卸载共享后端（**不得删除持久数据**）；`> 0` 则 no-op。若插件返回失败，Cubelet 自动回滚本地计数。
 - **集群级 RefCount（CubeMaster 维护）**：只有当某节点本地计数发生 **`0 → 1`** 或 **`1 → 0`** 跳变时，Cubelet 才在沙箱创建/销毁响应的 `ext_info["cube-volume-refcount-events"]` 中上报事件（`referenced=1` 或 `referenced=0`；创建失败回滚不触发上报）。CubeMaster 将其累加到 `t_cube_volume.refcount`（最小钳位为 0）。当 `refcount ≠ 0` 时，管理面拒绝 `DELETE /volumes/:id` 并返回 **409**。
 
@@ -258,7 +258,7 @@ sequenceDiagram
 | 输入 | `sandboxID` | string | 正在创建的沙箱 ID |
 | 输入 | `namespace` | string | containerd namespace |
 | 输入 | `volumeID` | string | 卷 ID（与 `volumeMounts[].name` 一致） |
-| 输入 | `refCount` | int64 | **本节点挂载前**的沙箱数；`0` 表示本节点首次挂载 |
+| 输入 | `refCount` | int64 | **本节点挂载前**的沙箱数；`0` 表示需要挂载（本节点首次挂载，或主机重启后挂载已丢失） |
 | 输入 | `volumeBaseDir` | string | 平台要求的父目录；`hostPath` **必须**严格位于其内 |
 | 输入 | `private_data` | string | Create 返回并落库的私有状态；为空时 binary 不传 `--private-data` |
 | 输出 | `hostPath` | string | Cubelet mntns 内的绝对路径（推荐 `<volumeBaseDir>/<driver>-<volumeID>`） |
@@ -283,7 +283,7 @@ sequenceDiagram
 | 输入 | `sandboxID` | string | 同 Attach |
 | 输入 | `namespace` | string | 同 Attach |
 | 输入 | `volumeID` | string | 同 Attach |
-| 输入 | `refCount` | int64 | **本节点卸载后**剩余沙箱数；`0` 表示本节点最后一个沙箱 |
+| 输入 | `refCount` | int64 | **本节点卸载后**剩余沙箱数；`0` 表示本节点最后一个沙箱。宿主机挂载已不存在时（如主机重启后）也必须返回成功，否则该沙箱会一直占用此卷 |
 | 输入 | `metadata` | map[string]string | Attach 返回的 `metadata`，原样回传（binary 为 JSON 字符串） |
 | 输出 | `error` | string | 成功时为 `""`（仅 binary stdout JSON） |
 

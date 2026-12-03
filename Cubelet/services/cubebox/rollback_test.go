@@ -294,7 +294,7 @@ func TestHandleContainerExitSkipsRollingBack(t *testing.T) {
 		ExitStatus:  4294967295,
 	}
 
-	err := em.handleContainerExit(context.Background(), exit, cntr)
+	err := em.handleContainerExit(context.Background(), exit, cntr, nil)
 	require.NoError(t, err, "handler must short-circuit cleanly when RollingBack is set")
 
 	got := cntr.Status.Get()
@@ -339,7 +339,7 @@ func TestHandleContainerExitSkipsPauseLifecycle(t *testing.T) {
 				ID:          "ctr-pause",
 				Pid:         99,
 				ExitStatus:  0,
-			}, cntr)
+			}, cntr, nil)
 			require.NoError(t, err)
 			got := cntr.Status.Get()
 			assert.Equal(t, int64(0), got.FinishedAt)

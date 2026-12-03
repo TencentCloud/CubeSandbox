@@ -39,6 +39,8 @@ pub struct VmRes {
     pub cpu: u32,
     pub cpu_max: u32,
     pub memory: u64,
+    #[serde(default)]
+    pub memory_max: u64,
     pub disks: Vec<Disk>,
     pub pmems: Vec<Pmem>,
 }
@@ -78,11 +80,16 @@ impl SnapshotInfo {
     }
 
     pub fn new(cpu: u32, memory: u64) -> Self {
+        Self::new_with_limits(cpu, cpu, memory, memory)
+    }
+
+    pub fn new_with_limits(cpu: u32, cpu_max: u32, memory: u64, memory_max: u64) -> Self {
         SnapshotInfo {
             vm_res: VmRes {
                 cpu,
-                cpu_max: cpu,
+                cpu_max: if cpu_max > 0 { cpu_max } else { cpu },
                 memory,
+                memory_max: if memory_max > 0 { memory_max } else { memory },
                 disks: Vec::<Disk>::new(),
                 pmems: Vec::<Pmem>::new(),
             },
@@ -265,6 +272,28 @@ mod tests {
         let err = a.eq(&b).unwrap_err();
         assert!(err.contains("image version not eq"), "unexpected: {err}");
     }
+
+    #[test]
+    fn eq_memory_max_checks_and_preserves_legacy_compat() {
+        let mut a = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        let mut b = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        a.eq(&b).expect("matching limits should pass");
+
+        b.vm_res.memory_max = 8192;
+        let err = a.eq(&b).unwrap_err();
+        assert!(err.contains("mem max size not eq"), "unexpected: {err}");
+
+        // Legacy metadata with memory_max=0 defaults to its own memory (1024):
+        // matches a non-hotplug request (1024) and rejects a mismatched ceiling (4096).
+        a.vm_res.memory_max = 0;
+        b.vm_res.memory_max = 1024;
+        a.eq(&b)
+            .expect("legacy metadata without memory_max should match memory");
+
+        b.vm_res.memory_max = 4096;
+        let err = a.eq(&b).unwrap_err();
+        assert!(err.contains("mem max size not eq"), "unexpected: {err}");
+    }
 }
 
 impl Disk {
@@ -294,6 +323,23 @@ impl VmRes {
 
         if self.memory != o.memory {
             return Err(format!("mem size not eq: {} {}", self.memory, o.memory));
+        }
+
+        let self_mem_max = if self.memory_max > 0 {
+            self.memory_max
+        } else {
+            self.memory
+        };
+        let o_mem_max = if o.memory_max > 0 {
+            o.memory_max
+        } else {
+            o.memory
+        };
+        if self_mem_max != o_mem_max {
+            return Err(format!(
+                "mem max size not eq: {} {}",
+                self_mem_max, o_mem_max
+            ));
         }
 
         if self.disks.len() != o.disks.len() {

@@ -1082,9 +1082,12 @@ cubeProxy:
     # Overrides must be an FQDN or IP literal (nginx resolver has no search domains).
     host: ""
     port: ""
+  # Route cache lifetime in seconds (random in [min, max]). A hit does not
+  # renew it, so a route change is picked up within max even if CubeMaster's
+  # purge failed. Smaller values mean more Redis reads per active sandbox.
   timeout:
-    min: 500
-    max: 700
+    min: 55
+    max: 65
   tls:
     # CubeProxy nginx.conf expects these file names inside the container:
     #   /usr/local/openresty/nginx/certs/cube.app+3.pem

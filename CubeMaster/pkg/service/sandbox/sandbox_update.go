@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -153,17 +154,8 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
-		var hostID, hostIP string
-		if v := localcache.GetSandboxCache(req.SandboxID); v != nil {
-			hostID = v.HostID
-			hostIP = v.HostIP
-		} else if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, req.SandboxID); ok {
-			hostID = proxyMap.HostID
-			hostIP = proxyMap.HostIP
-		} else if id, ip, ok := resolvePauseHost(ctx, req.SandboxID); ok {
-			hostID = id
-			hostIP = ip
-		} else {
+		hostID, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -274,8 +266,8 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		hostIP, ok := resolveSandboxHostIP(ctx, req.SandboxID)
-		if !ok {
+		_, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -346,14 +338,34 @@ func persistSandboxNetworkSpec(ctx context.Context, req *types.UpdateNetworkRequ
 	}
 }
 
-// resolveSandboxHostIP finds the node currently hosting the sandbox, trying the
-// same sources as the pause/resume path.
-func resolveSandboxHostIP(ctx context.Context, sandboxID string) (string, bool) {
-	if v := localcache.GetSandboxCache(sandboxID); v != nil {
-		return v.HostIP, true
+// hostSource reports which backing store answered a host resolution.
+type hostSource int
+
+const (
+	hostSourceNone hostSource = iota
+	hostSourceCache
+	hostSourceProxy
+	hostSourcePause
+)
+
+// resolveSandboxHost tries cache, then proxy map, then pause snapshot.
+func resolveSandboxHost(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
+	if v := localcache.GetSandboxCache(sandboxID); v != nil && v.HostIP != "" {
+		return v.HostID, v.HostIP, hostSourceCache
 	}
-	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok {
-		return proxyMap.HostIP, true
+	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok && proxyMap != nil && proxyMap.HostIP != "" {
+		return proxyMap.HostID, proxyMap.HostIP, hostSourceProxy
 	}
-	return resolvePauseHostIP(ctx, sandboxID)
+	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil && rec.NodeIP != "" {
+		return rec.NodeID, rec.NodeIP, hostSourcePause
+	}
+	return "", "", hostSourceNone
+}
+
+// ResolveEventHostIP returns the sandbox's node. Not inlined for gomonkey tests.
+//
+//go:noinline
+func ResolveEventHostIP(ctx context.Context, sandboxID string) (hostIP string, fromPause bool) {
+	_, hostIP, source := resolveSandboxHost(ctx, sandboxID)
+	return hostIP, source == hostSourcePause
 }

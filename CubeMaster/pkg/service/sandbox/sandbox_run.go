@@ -47,7 +47,7 @@ import (
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
-var setSandboxProxyMapFn = localcache.SetSandboxProxyMap
+var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
 
 // JFSTemplateVariantResolver verifies that the variant selected for a

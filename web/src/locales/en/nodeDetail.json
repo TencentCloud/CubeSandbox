@@ -7,8 +7,15 @@
     "versions": "Component Versions",
     "localTemplates": "Local Templates",
     "localTemplatesDesc": "Template replicas cached on this node. Click to view template details.",
-    "sandboxes": "Running Sandboxes",
-    "sandboxesDesc": "Sandbox instances currently scheduled on this node."
+    "sandboxes": "Node Sandboxes",
+    "sandboxesDesc": "Sandbox instances currently scheduled on this node.",
+    "total": "Total",
+    "states": {
+      "running": "Running",
+      "paused": "Paused",
+      "pausing": "Pausing",
+      "unknown": "Unknown"
+    }
   },
   "fields": {
     "cpu": "CPU",

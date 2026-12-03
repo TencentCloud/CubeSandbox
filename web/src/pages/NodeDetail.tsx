@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { cn, formatRelative } from '@/lib/utils';
 import { NodeLabelsSection } from '@/components/nodes/NodeLabelsSection';
+import { SANDBOX_STATES } from '@/lib/sandboxStates';
 
 // ── Resource bar ──────────────────────────────────────────────────────────────
 
@@ -765,6 +766,13 @@ export default function NodeDetailPage() {
 
   const nodeSandboxes = (allSandboxes ?? []).filter((sb) => sb.clientID === data?.nodeID);
 
+  // Per-state breakdown shown next to the section title. Zero-count states are
+  // dropped so only the states this node actually holds are listed.
+  const sandboxStateCounts = SANDBOX_STATES.map((state) => ({
+    state,
+    count: nodeSandboxes.filter((sb) => sb.state === state).length,
+  })).filter(({ count }) => count > 0);
+
   if (isLoading) {
     return (
       <div className="space-y-6">
@@ -1114,7 +1122,15 @@ export default function NodeDetailPage() {
         title={t('section.sandboxes')}
         action={
           nodeSandboxes.length > 0 ? (
-            <span className="text-sm text-muted-foreground">{nodeSandboxes.length} running</span>
+            <span className="text-sm text-muted-foreground">
+              {t('section.total')} <span className="text-num">{nodeSandboxes.length}</span>
+              {sandboxStateCounts.map(({ state, count }) => (
+                <span key={state}>
+                  {' · '}
+                  {t(`section.states.${state}`)} <span className="text-num">{count}</span>
+                </span>
+              ))}
+            </span>
           ) : undefined
         }
       >

@@ -208,9 +208,15 @@ class Sandbox:
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
 
+        The endpoint changes on every pause/resume and after a node restart,
+        so query it right before use and do not cache it. Dialing it directly
+        bypasses CubeProxy's routing and traffic-token checks; authenticate at
+        the application layer.
+
         Raises:
-            SandboxNotFoundError: If the sandbox does not exist or the port
-                is not exposed.
+            SandboxNotFoundError: If the sandbox does not exist, the port is
+                not exposed, or the sandbox has no endpoint right now (it is
+                paused, or its address was reassigned).
             ApiError: On unexpected backend error.
         """
         resp = self._session.get(
@@ -282,6 +288,8 @@ class Sandbox:
         lifecycle: Dict[str, Any] | None = None,
         volume_mounts: VolumeMountsArg | None = None,
         mcp: Dict[str, Any] | None = None,
+        cpu_count: int | None = None,
+        memory_mb: int | None = None,
         config: Config | None = None,
         **kwargs: Any,
     ) -> "Sandbox":
@@ -352,6 +360,13 @@ class Sandbox:
                 the sandbox after creation; use :meth:`get_mcp_url` and
                 :meth:`get_mcp_token` to connect. The template must ship the
                 ``mcp-gateway`` binary.
+            cpu_count: Optional requested CPU in **millicores** (NOT vCPU
+                count — e.g. ``4000`` = 4 vCPUs; must be a positive multiple of
+                ``1000`` within template ``[cpu, maxCpu]``, x86_64 only). Sent as
+                CubeAPI ``cpu``.
+            memory_mb: Optional requested memory in MiB (within template
+                ``[memory, maxMemory]`` in 128 MiB steps, x86_64 only). Sent as
+                CubeAPI ``memory``.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -409,6 +424,10 @@ class Sandbox:
             payload["volumeMounts"] = _serialize_volume_mounts(volume_mounts)
         if mcp is not None:
             payload["mcp"] = mcp
+        if cpu_count is not None:
+            payload["cpu"] = cpu_count
+        if memory_mb is not None:
+            payload["memory"] = memory_mb
         s = requests.Session()
         for tpl in templates:
             resp = s.post(

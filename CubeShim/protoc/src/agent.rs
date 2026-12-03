@@ -11003,6 +11003,8 @@ pub struct OnlineCPUMemRequest {
     pub wait: bool,
     pub nb_cpus: u32,
     pub cpu_only: bool,
+    pub target_cpus: u32,
+    pub target_memory_mb: u64,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -11065,6 +11067,36 @@ impl OnlineCPUMemRequest {
     pub fn set_cpu_only(&mut self, v: bool) {
         self.cpu_only = v;
     }
+
+    // uint32 target_cpus = 4;
+
+
+    pub fn get_target_cpus(&self) -> u32 {
+        self.target_cpus
+    }
+    pub fn clear_target_cpus(&mut self) {
+        self.target_cpus = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_target_cpus(&mut self, v: u32) {
+        self.target_cpus = v;
+    }
+
+    // uint64 target_memory_mb = 5;
+
+
+    pub fn get_target_memory_mb(&self) -> u64 {
+        self.target_memory_mb
+    }
+    pub fn clear_target_memory_mb(&mut self) {
+        self.target_memory_mb = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_target_memory_mb(&mut self, v: u64) {
+        self.target_memory_mb = v;
+    }
 }
 
 impl ::protobuf::Message for OnlineCPUMemRequest {
@@ -11097,6 +11129,20 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
                     let tmp = is.read_bool()?;
                     self.cpu_only = tmp;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.target_cpus = tmp;
+                },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.target_memory_mb = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -11118,6 +11164,12 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
         if self.cpu_only != false {
             my_size += 2;
         }
+        if self.target_cpus != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.target_cpus, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.target_memory_mb != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.target_memory_mb, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -11132,6 +11184,12 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
         }
         if self.cpu_only != false {
             os.write_bool(3, self.cpu_only)?;
+        }
+        if self.target_cpus != 0 {
+            os.write_uint32(4, self.target_cpus)?;
+        }
+        if self.target_memory_mb != 0 {
+            os.write_uint64(5, self.target_memory_mb)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -11186,6 +11244,16 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
                 |m: &OnlineCPUMemRequest| { &m.cpu_only },
                 |m: &mut OnlineCPUMemRequest| { &mut m.cpu_only },
             ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "target_cpus",
+                |m: &OnlineCPUMemRequest| { &m.target_cpus },
+                |m: &mut OnlineCPUMemRequest| { &mut m.target_cpus },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "target_memory_mb",
+                |m: &OnlineCPUMemRequest| { &m.target_memory_mb },
+                |m: &mut OnlineCPUMemRequest| { &mut m.target_memory_mb },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<OnlineCPUMemRequest>(
                 "OnlineCPUMemRequest",
                 fields,
@@ -11205,6 +11273,8 @@ impl ::protobuf::Clear for OnlineCPUMemRequest {
         self.wait = false;
         self.nb_cpus = 0;
         self.cpu_only = false;
+        self.target_cpus = 0;
+        self.target_memory_mb = 0;
         self.unknown_fields.clear();
     }
 }
@@ -16707,72 +16777,74 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     dataB\0:\0\"G\n\x12SetIPTablesRequest\x12\x19\n\x07is_ipv6\x18\x01\x20\
     \x01(\x08R\x06isIpv6B\0\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04dataB\
     \0:\0\"-\n\x13SetIPTablesResponse\x12\x14\n\x04data\x18\x01\x20\x01(\x0c\
-    R\x04dataB\0:\0\"e\n\x13OnlineCPUMemRequest\x12\x14\n\x04wait\x18\x01\
-    \x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\x02\x20\x01(\rR\x06nb\
-    CpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08R\x07cpuOnlyB\0:\0\"0\
-    \n\x16ReseedRandomDevRequest\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04\
-    dataB\0:\0\"\xd4\x01\n\x0cAgentDetails\x12\x1a\n\x07version\x18\x01\x20\
-    \x01(\tR\x07versionB\0\x12!\n\x0binit_daemon\x18\x02\x20\x01(\x08R\ninit\
-    DaemonB\0\x12)\n\x0fdevice_handlers\x18\x03\x20\x03(\tR\x0edeviceHandler\
-    sB\0\x12+\n\x10storage_handlers\x18\x04\x20\x03(\tR\x0fstorageHandlersB\
-    \0\x12+\n\x10supports_seccomp\x18\x05\x20\x01(\x08R\x0fsupportsSeccompB\
-    \0:\0\"m\n\x13GuestDetailsRequest\x12&\n\x0emem_block_size\x18\x01\x20\
-    \x01(\x08R\x0cmemBlockSizeB\0\x12,\n\x11mem_hotplug_probe\x18\x02\x20\
-    \x01(\x08R\x0fmemHotplugProbeB\0:\0\"\x81\x02\n\x14GuestDetailsResponse\
-    \x121\n\x14mem_block_size_bytes\x18\x01\x20\x01(\x04R\x11memBlockSizeByt\
-    esB\0\x129\n\ragent_details\x18\x02\x20\x01(\x0b2\x12.grpc.AgentDetailsR\
-    \x0cagentDetailsB\0\x12;\n\x19support_mem_hotplug_probe\x18\x03\x20\x01(\
-    \x08R\x16supportMemHotplugProbeB\0\x12<\n\x19support_filesystem_freeze\
-    \x18\x04\x20\x01(\x08R\x17supportFilesystemFreezeB\0:\0\":\n\x13FreezeRo\
-    otfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\
-    \"2\n\x14FreezeRootfsResponse\x12\x18\n\x06device\x18\x01\x20\x01(\x04R\
-    \x06deviceB\0:\0\"8\n\x11ThawRootfsRequest\x12!\n\x0bmount_point\x18\x01\
-    \x20\x01(\tR\nmountPointB\0:\0\"P\n\x18MemHotplugByProbeRequest\x122\n\
-    \x13memHotplugProbeAddr\x18\x01\x20\x03(\x04R\x13memHotplugProbeAddrB\0:\
-    \0\"E\n\x17SetGuestDateTimeRequest\x12\x12\n\x03Sec\x18\x01\x20\x01(\x03\
-    R\x03SecB\0\x12\x14\n\x04Usec\x18\x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\
-    \x07FSGroup\x12\x1b\n\x08group_id\x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\
-    \n\x13group_change_policy\x18\x03\x20\x01(\x0e2\x1a.types.FSGroupChangeP\
-    olicyR\x11groupChangePolicyB\0:\0\"\xb3\x02\n\x07Storage\x12\x18\n\x06dr\
-    iver\x18\x01\x20\x01(\tR\x06driverB\0\x12'\n\x0edriver_options\x18\x02\
-    \x20\x03(\tR\rdriverOptionsB\0\x12\x18\n\x06source\x18\x03\x20\x01(\tR\
-    \x06sourceB\0\x12\x18\n\x06fstype\x18\x04\x20\x01(\tR\x06fstypeB\0\x12\
-    \x1a\n\x07options\x18\x05\x20\x03(\tR\x07optionsB\0\x12!\n\x0bmount_poin\
-    t\x18\x06\x20\x01(\tR\nmountPointB\0\x12*\n\x08fs_group\x18\x07\x20\x01(\
-    \x0b2\r.grpc.FSGroupR\x07fsGroupB\0\x12!\n\x0bneed_format\x18\x08\x20\
-    \x01(\x08R\nneedFormatB\0\x12!\n\x0bneed_resize\x18\t\x20\x01(\x08R\nnee\
-    dResizeB\0:\0\"\x92\x01\n\x06Device\x12\x10\n\x02id\x18\x01\x20\x01(\tR\
-    \x02idB\0\x12\x14\n\x04type\x18\x02\x20\x01(\tR\x04typeB\0\x12\x19\n\x07\
-    vm_path\x18\x03\x20\x01(\tR\x06vmPathB\0\x12'\n\x0econtainer_path\x18\
-    \x04\x20\x01(\tR\rcontainerPathB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\
-    \tR\x07optionsB\0:\0\"`\n\nStringUser\x12\x12\n\x03uid\x18\x01\x20\x01(\
-    \tR\x03uidB\0\x12\x12\n\x03gid\x18\x02\x20\x01(\tR\x03gidB\0\x12(\n\x0ea\
-    dditionalGids\x18\x03\x20\x03(\tR\x0eadditionalGidsB\0:\0\"\xdc\x01\n\
-    \x0fCopyFileRequest\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\x12\
-    \x1d\n\tfile_size\x18\x02\x20\x01(\x03R\x08fileSizeB\0\x12\x1d\n\tfile_m\
-    ode\x18\x03\x20\x01(\rR\x08fileModeB\0\x12\x1b\n\x08dir_mode\x18\x04\x20\
-    \x01(\rR\x07dirModeB\0\x12\x12\n\x03uid\x18\x05\x20\x01(\x05R\x03uidB\0\
-    \x12\x12\n\x03gid\x18\x06\x20\x01(\x05R\x03gidB\0\x12\x18\n\x06offset\
-    \x18\x07\x20\x01(\x03R\x06offsetB\0\x12\x14\n\x04data\x18\x08\x20\x01(\
-    \x0cR\x04dataB\0:\0\"\x16\n\x12GetOOMEventRequest:\0\"1\n\x08OOMEvent\
-    \x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0:\0\".\n\
-    \x0eAddSwapRequest\x12\x1a\n\x07PCIPath\x18\x01\x20\x03(\rR\x07PCIPathB\
-    \0:\0\"\x15\n\x11GetMetricsRequest:\0\"'\n\x07Metrics\x12\x1a\n\x07metri\
-    cs\x18\x01\x20\x01(\tR\x07metricsB\0:\0\"D\n\x12VolumeStatsRequest\x12,\
-    \n\x11volume_guest_path\x18\x01\x20\x01(\tR\x0fvolumeGuestPathB\0:\0\"[\
-    \n\x13ResizeVolumeRequest\x12,\n\x11volume_guest_path\x18\x01\x20\x01(\t\
-    R\x0fvolumeGuestPathB\0\x12\x14\n\x04size\x18\x02\x20\x01(\x04R\x04sizeB\
-    \0:\0\"@\n\nCustomFile\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\
-    \x12\x1a\n\x07content\x18\x02\x20\x01(\tR\x07contentB\0:\0\"\xe6\x01\n\
-    \x0eGuestTraceSpan\x12\x1b\n\x08trace_id\x18\x01\x20\x01(\x0cR\x07traceI\
-    dB\0\x12\x19\n\x07span_id\x18\x02\x20\x01(\x0cR\x06spanIdB\0\x12&\n\x0ep\
-    arent_span_id\x18\x03\x20\x01(\x0cR\x0cparentSpanIdB\0\x12\x1e\n\toperat\
-    ion\x18\x04\x20\x01(\tR\toperationB\0\x12*\n\x10start_unix_nanos\x18\x05\
-    \x20\x01(\x04R\x0estartUnixNanosB\0\x12&\n\x0eend_unix_nanos\x18\x06\x20\
-    \x01(\x04R\x0cendUnixNanosB\0:\0\"A\n\x0fGuestTraceBatch\x12,\n\x05spans\
-    \x18\x01\x20\x03(\x0b2\x14.grpc.GuestTraceSpanR\x05spansB\0:\0*3\n\tStar\
-    tMode\x12\t\n\x05START\x10\0\x12\x0c\n\x08SNAPSHOT\x10\x01\x12\x0b\n\x07\
-    RESTORE\x10\x02\x1a\0B\0b\x06proto3\
+    R\x04dataB\0:\0\"\xb4\x01\n\x13OnlineCPUMemRequest\x12\x14\n\x04wait\x18\
+    \x01\x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\x02\x20\x01(\rR\
+    \x06nbCpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08R\x07cpuOnlyB\0\
+    \x12!\n\x0btarget_cpus\x18\x04\x20\x01(\rR\ntargetCpusB\0\x12*\n\x10targ\
+    et_memory_mb\x18\x05\x20\x01(\x04R\x0etargetMemoryMbB\0:\0\"0\n\x16Resee\
+    dRandomDevRequest\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04dataB\0:\0\
+    \"\xd4\x01\n\x0cAgentDetails\x12\x1a\n\x07version\x18\x01\x20\x01(\tR\
+    \x07versionB\0\x12!\n\x0binit_daemon\x18\x02\x20\x01(\x08R\ninitDaemonB\
+    \0\x12)\n\x0fdevice_handlers\x18\x03\x20\x03(\tR\x0edeviceHandlersB\0\
+    \x12+\n\x10storage_handlers\x18\x04\x20\x03(\tR\x0fstorageHandlersB\0\
+    \x12+\n\x10supports_seccomp\x18\x05\x20\x01(\x08R\x0fsupportsSeccompB\0:\
+    \0\"m\n\x13GuestDetailsRequest\x12&\n\x0emem_block_size\x18\x01\x20\x01(\
+    \x08R\x0cmemBlockSizeB\0\x12,\n\x11mem_hotplug_probe\x18\x02\x20\x01(\
+    \x08R\x0fmemHotplugProbeB\0:\0\"\x81\x02\n\x14GuestDetailsResponse\x121\
+    \n\x14mem_block_size_bytes\x18\x01\x20\x01(\x04R\x11memBlockSizeBytesB\0\
+    \x129\n\ragent_details\x18\x02\x20\x01(\x0b2\x12.grpc.AgentDetailsR\x0ca\
+    gentDetailsB\0\x12;\n\x19support_mem_hotplug_probe\x18\x03\x20\x01(\x08R\
+    \x16supportMemHotplugProbeB\0\x12<\n\x19support_filesystem_freeze\x18\
+    \x04\x20\x01(\x08R\x17supportFilesystemFreezeB\0:\0\":\n\x13FreezeRootfs\
+    Request\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\"2\n\
+    \x14FreezeRootfsResponse\x12\x18\n\x06device\x18\x01\x20\x01(\x04R\x06de\
+    viceB\0:\0\"8\n\x11ThawRootfsRequest\x12!\n\x0bmount_point\x18\x01\x20\
+    \x01(\tR\nmountPointB\0:\0\"P\n\x18MemHotplugByProbeRequest\x122\n\x13me\
+    mHotplugProbeAddr\x18\x01\x20\x03(\x04R\x13memHotplugProbeAddrB\0:\0\"E\
+    \n\x17SetGuestDateTimeRequest\x12\x12\n\x03Sec\x18\x01\x20\x01(\x03R\x03\
+    SecB\0\x12\x14\n\x04Usec\x18\x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\x07FSG\
+    roup\x12\x1b\n\x08group_id\x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\n\x13g\
+    roup_change_policy\x18\x03\x20\x01(\x0e2\x1a.types.FSGroupChangePolicyR\
+    \x11groupChangePolicyB\0:\0\"\xb3\x02\n\x07Storage\x12\x18\n\x06driver\
+    \x18\x01\x20\x01(\tR\x06driverB\0\x12'\n\x0edriver_options\x18\x02\x20\
+    \x03(\tR\rdriverOptionsB\0\x12\x18\n\x06source\x18\x03\x20\x01(\tR\x06so\
+    urceB\0\x12\x18\n\x06fstype\x18\x04\x20\x01(\tR\x06fstypeB\0\x12\x1a\n\
+    \x07options\x18\x05\x20\x03(\tR\x07optionsB\0\x12!\n\x0bmount_point\x18\
+    \x06\x20\x01(\tR\nmountPointB\0\x12*\n\x08fs_group\x18\x07\x20\x01(\x0b2\
+    \r.grpc.FSGroupR\x07fsGroupB\0\x12!\n\x0bneed_format\x18\x08\x20\x01(\
+    \x08R\nneedFormatB\0\x12!\n\x0bneed_resize\x18\t\x20\x01(\x08R\nneedResi\
+    zeB\0:\0\"\x92\x01\n\x06Device\x12\x10\n\x02id\x18\x01\x20\x01(\tR\x02id\
+    B\0\x12\x14\n\x04type\x18\x02\x20\x01(\tR\x04typeB\0\x12\x19\n\x07vm_pat\
+    h\x18\x03\x20\x01(\tR\x06vmPathB\0\x12'\n\x0econtainer_path\x18\x04\x20\
+    \x01(\tR\rcontainerPathB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\tR\x07o\
+    ptionsB\0:\0\"`\n\nStringUser\x12\x12\n\x03uid\x18\x01\x20\x01(\tR\x03ui\
+    dB\0\x12\x12\n\x03gid\x18\x02\x20\x01(\tR\x03gidB\0\x12(\n\x0eadditional\
+    Gids\x18\x03\x20\x03(\tR\x0eadditionalGidsB\0:\0\"\xdc\x01\n\x0fCopyFile\
+    Request\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\x12\x1d\n\tfile\
+    _size\x18\x02\x20\x01(\x03R\x08fileSizeB\0\x12\x1d\n\tfile_mode\x18\x03\
+    \x20\x01(\rR\x08fileModeB\0\x12\x1b\n\x08dir_mode\x18\x04\x20\x01(\rR\
+    \x07dirModeB\0\x12\x12\n\x03uid\x18\x05\x20\x01(\x05R\x03uidB\0\x12\x12\
+    \n\x03gid\x18\x06\x20\x01(\x05R\x03gidB\0\x12\x18\n\x06offset\x18\x07\
+    \x20\x01(\x03R\x06offsetB\0\x12\x14\n\x04data\x18\x08\x20\x01(\x0cR\x04d\
+    ataB\0:\0\"\x16\n\x12GetOOMEventRequest:\0\"1\n\x08OOMEvent\x12#\n\x0cco\
+    ntainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0:\0\".\n\x0eAddSwapReque\
+    st\x12\x1a\n\x07PCIPath\x18\x01\x20\x03(\rR\x07PCIPathB\0:\0\"\x15\n\x11\
+    GetMetricsRequest:\0\"'\n\x07Metrics\x12\x1a\n\x07metrics\x18\x01\x20\
+    \x01(\tR\x07metricsB\0:\0\"D\n\x12VolumeStatsRequest\x12,\n\x11volume_gu\
+    est_path\x18\x01\x20\x01(\tR\x0fvolumeGuestPathB\0:\0\"[\n\x13ResizeVolu\
+    meRequest\x12,\n\x11volume_guest_path\x18\x01\x20\x01(\tR\x0fvolumeGuest\
+    PathB\0\x12\x14\n\x04size\x18\x02\x20\x01(\x04R\x04sizeB\0:\0\"@\n\nCust\
+    omFile\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\x12\x1a\n\x07con\
+    tent\x18\x02\x20\x01(\tR\x07contentB\0:\0\"\xe6\x01\n\x0eGuestTraceSpan\
+    \x12\x1b\n\x08trace_id\x18\x01\x20\x01(\x0cR\x07traceIdB\0\x12\x19\n\x07\
+    span_id\x18\x02\x20\x01(\x0cR\x06spanIdB\0\x12&\n\x0eparent_span_id\x18\
+    \x03\x20\x01(\x0cR\x0cparentSpanIdB\0\x12\x1e\n\toperation\x18\x04\x20\
+    \x01(\tR\toperationB\0\x12*\n\x10start_unix_nanos\x18\x05\x20\x01(\x04R\
+    \x0estartUnixNanosB\0\x12&\n\x0eend_unix_nanos\x18\x06\x20\x01(\x04R\x0c\
+    endUnixNanosB\0:\0\"A\n\x0fGuestTraceBatch\x12,\n\x05spans\x18\x01\x20\
+    \x03(\x0b2\x14.grpc.GuestTraceSpanR\x05spansB\0:\0*3\n\tStartMode\x12\t\
+    \n\x05START\x10\0\x12\x0c\n\x08SNAPSHOT\x10\x01\x12\x0b\n\x07RESTORE\x10\
+    \x02\x1a\0B\0b\x06proto3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

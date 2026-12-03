@@ -412,6 +412,15 @@ cp env.example .env
   未设置或仅空白时用 `sdk-e2e/`，受限凭证可使用允许的根，如 `ws/sdk-e2e/`；
 - `SDK_E2E_VOLUME_REFCOUNT_WAIT`：等待绑定中删除 `409` / 解绑后 `204`
   的秒数，默认 `60`；
+- `SDK_E2E_NODE_RESTART`：设为 `true` 才运行
+  `cases/volume/test_node_restart_refcount.py`。用例会重启 Cubelet 并模拟
+  主机重启，只支持单节点部署，且须以 root 在 Cubelet 所在主机上运行；未设置则跳过。
+  多个 xdist worker 并发时也会跳过，请用 `-n 0` 或 `-n 1` 单独运行。
+  可用 `SDK_E2E_CUBELET_UNIT`（默认 `cube-sandbox-cubelet`）、
+  `SDK_E2E_VOLUME_PLUGIN_BIN`（默认
+  `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`）和
+  `SDK_E2E_VOLUME_BASE_DIR`（默认 `/data/cube-shared/volume`）覆盖 Cubelet
+  systemd 单元、插件二进制和卷挂载根目录；
 - `SDK_E2E_RESTART_POLICY_WAIT`：每次等待重启状态变化的秒数，默认 `300`。
   用例随 `--run-e2e` 执行。模板需暴露 envd 49983，guest 里 root 可以写
   `/proc/sysrq-trigger`。

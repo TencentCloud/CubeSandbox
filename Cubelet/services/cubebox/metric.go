@@ -258,36 +258,43 @@ func (l *local) CollectAllocated() *resourcesource.AllocatedResources {
 }
 
 // CollectDiskUsage produces filesystem-level fill ratios for the dimensions
-// the scheduler filters care about. The cubecow pool feeds storage_disk;
-// the data and system filesystems are observed via statfs on canonical
-// paths chosen to match the cubelet config defaults. Per-dimension errors
-// are logged but never propagated, because a missing mount must not stop
-// CPU/Memory accounting from reaching cubemaster.
+// the scheduler filters care about. Data and storage are measured where
+// Cubelet actually writes, following config.toml: the data disk at the
+// cubebox root directory (under root, /data/cubelet/root by default) and
+// the storage disk at the storage work path (data_path, /data/cubelet/storage
+// by default), or the cubecow pool when it reports. The system disk ("/") is
+// reported too, but CubeMaster never excludes a node on it. Per-dimension
+// errors are logged but never propagated, because a missing mount must not
+// stop CPU/Memory accounting from reaching cubemaster.
 func (l *local) CollectDiskUsage() *resourcesource.DiskUsage {
 	out := &resourcesource.DiskUsage{}
 	out.SysDiskUsagePer = filesystemFillPercent("/")
-	out.DataDiskUsagePer = filesystemFillPercent(cubeletDataDiskPath)
+	out.DataDiskUsagePer = filesystemFillPercent(l.dataDiskPath())
+	storagePath := storage.CubeletStorageWorkPath()
 	if storage.IsCowBackend() {
 		if pct, ok := cubecowFillPercent(); ok {
 			out.StorageDiskUsagePer = pct
 		} else {
-			out.StorageDiskUsagePer = filesystemFillPercent(cubeletStorageDiskPath)
+			out.StorageDiskUsagePer = filesystemFillPercent(storagePath)
 		}
 	} else {
-		out.StorageDiskUsagePer = filesystemFillPercent(cubeletStorageDiskPath)
+		out.StorageDiskUsagePer = filesystemFillPercent(storagePath)
 	}
 	return out
 }
 
-// Canonical fallback paths. These mirror the values shipped in
-// Cubelet/config/config.toml (root="/data/cubelet/root",
-// storage data_path="/data/cubelet/storage"). When the operator overrides
-// them the statfs simply falls back to the parent mount, which is still a
-// reasonable proxy.
-const (
-	cubeletDataDiskPath    = "/data/cubelet"
-	cubeletStorageDiskPath = "/data/cubelet/storage"
-)
+// cubeletDataDiskPath is the data-disk fallback when the cubebox root path
+// is not known yet; it matches the shipped config.toml.
+const cubeletDataDiskPath = "/data/cubelet"
+
+// dataDiskPath is the cubebox plugin's root directory, which follows root in
+// config.toml.
+func (l *local) dataDiskPath() string {
+	if l != nil && l.config != nil && l.config.RootPath != "" {
+		return l.config.RootPath
+	}
+	return cubeletDataDiskPath
+}
 
 func filesystemFillPercent(path string) float64 {
 	if path == "" {

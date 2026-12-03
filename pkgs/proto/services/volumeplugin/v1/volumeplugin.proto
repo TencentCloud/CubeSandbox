@@ -46,7 +46,8 @@ message AttachRequest {
   string volume_base_dir = 5;
   // ref_count is the number of sandboxes already attached to this volume
   // BEFORE this call (i.e. the pre-attach count).
-  // 0 → first attach; plugin should perform host-level setup.
+  // 0 → not mounted on the host (first attach on this node, or the mount
+  // was lost in a host reboot); plugin should perform host-level setup.
   int64  ref_count   = 6;
   // private_data is opaque plugin state returned by Create and persisted in
   // t_cube_volume. CubeMaster forwards it on sandbox create so Attach can

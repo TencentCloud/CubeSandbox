@@ -15,6 +15,9 @@ import (
 )
 
 type cgPoolV1 struct {
+	enabled     bool
+	prewarmSize int
+	legacySlotSet
 	handle    handle.Interface
 	allocator allocator.Allocator[uint16]
 	cgRanger  *allocator.SimpleLinearRanger
@@ -41,6 +44,9 @@ func (cgp1 *cgPoolV1) initialAssign(inuseCgIdInt uint32) error {
 }
 
 func (cgp1 *cgPoolV1) Get(ctx context.Context, sandboxID string) (*uint16, error) {
+	if !cgp1.enabled {
+		return nil, fmt.Errorf("cgroup pool v1 is not enabled")
+	}
 	cgId, err := cgp1.allocator.Allocate(func() error {
 		_, err0 := cgp1.cgRanger.Expand()
 		if err0 != nil {
@@ -56,10 +62,17 @@ func (cgp1 *cgPoolV1) Get(ctx context.Context, sandboxID string) (*uint16, error
 }
 
 func (cgp1 *cgPoolV1) allocatorRelease(id uint16) {
+	if !cgp1.enabled {
+		cgp1.forgetLegacy(uint32(id))
+		return
+	}
 	cgp1.allocator.Release(id)
 }
 
 func (cgp1 *cgPoolV1) All() []uint32 {
+	if !cgp1.enabled {
+		return cgp1.legacyAll()
+	}
 	allV1 := cgp1.allocator.All()
 	all := make([]uint32, len(allV1))
 	for i, v := range allV1 {
@@ -69,6 +82,9 @@ func (cgp1 *cgPoolV1) All() []uint32 {
 }
 
 func (cgp1 *cgPoolV1) AllGroups() ([]uint32, error) {
+	if !cgp1.enabled {
+		return cgp1.legacyAll(), nil
+	}
 	groups, err := cgp1.handle.List()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list cgPoolV1: %w", err)

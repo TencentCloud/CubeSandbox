@@ -85,9 +85,12 @@ impl CubeMasterClient {
         req: &DeleteSandboxRequest,
     ) -> Result<DeleteSandboxResponse, CubeMasterError> {
         let url = format!("{}/cube/sandbox", self.base_url);
+        let mut headers = reqwest::header::HeaderMap::new();
+        crate::telemetry::inject(&mut headers);
         let resp = self
             .inner
             .delete(&url)
+            .headers(headers)
             .json(req)
             .send()
             .await
@@ -224,7 +227,8 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
-    /// POST /cube/sandbox/logs — fetch sandbox stdout/stderr logs.
+    /// POST /cube/sandbox/logs — fetch sandbox event logs.
+    /// ✅ Implemented on CubeMaster (proxied to the owning Cubelet).
     pub async fn get_sandbox_logs(
         &self,
         req: &SandboxLogsRequest,
@@ -838,6 +842,9 @@ pub struct CreateSandboxRequest {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liveness_probe: Option<CubeLivenessProbe>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<CreateTemplateResources>,
 }
 
 /// Wire shape of cubebox.RestartBackoffConfig (proto JSON names).
@@ -1803,6 +1810,11 @@ pub struct SandboxLogsRequest {
     pub sandbox_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<i64>,
+    /// Some(0) is a valid index and is serialized; None keeps the ms-only cursor.
+    #[serde(rename = "cursorSeq", skip_serializing_if = "Option::is_none")]
+    pub cursor_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<bool>,
     pub limit: i32,
 }
 
@@ -1811,6 +1823,12 @@ pub struct SandboxLogsResponse {
     pub ret: RetCode,
     #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub logs: Vec<SandboxLogLine>,
+    #[serde(default, rename = "nextCursor")]
+    pub next_cursor: i64,
+    #[serde(default, rename = "nextCursorSeq")]
+    pub next_cursor_seq: i64,
+    #[serde(default, rename = "hasMore")]
+    pub has_more: bool,
 }
 
 /// A bare `#[serde(default)]` only covers a *missing* field, so an explicit
@@ -1830,6 +1848,8 @@ pub struct SandboxLogLine {
     pub message: String,
     #[serde(default)]
     pub level: String,
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 // ─── Snapshot APIs ─────────────────────────────────────────────────────
@@ -2422,6 +2442,12 @@ pub struct CreateTemplateFromImageReq {
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<TemplateLifecycleCommands>,
+    /// Maximum hotplug vCPU ceiling, e.g. "8000m".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpu: Option<String>,
+    /// Maximum hotplug memory ceiling, e.g. "8192Mi".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2510,8 +2536,8 @@ pub struct TemplateSecurityContext {
     pub run_as_username: Option<String>,
 }
 
-/// CPU / memory resources for template container.
-#[derive(Debug, Serialize)]
+/// CPU / memory resources for template container or sandbox override.
+#[derive(Debug, Serialize, Clone)]
 pub struct CreateTemplateResources {
     /// CPU in millicores, e.g. "2000m".
     #[serde(skip_serializing_if = "Option::is_none")]
