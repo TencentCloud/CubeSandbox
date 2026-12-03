@@ -46,7 +46,8 @@ if grep -Fq 'app.kubernetes.io/component: grafana-admin' "$TMP_DIR/external-graf
 fi
 echo "OK external Grafana admin Secret supported"
 
-render --set observability.logs.components.enabled=true > "$TMP_DIR/components.yaml"
+render --set observability.logs.components.enabled=true \
+  --set cubeNode.hostNetwork=false > "$TMP_DIR/components.yaml"
 for container in cube-master cube-api cube-ops cube-templatecenter cubelet cube-proxy cube-lifecycle-manager; do
   grep -Fq "/var/log/pods/cube-system_*_*/${container}/*.log" "$TMP_DIR/components.yaml"
   grep -Fq "value: \"cubesandbox-${container}\"" "$TMP_DIR/components.yaml"
@@ -97,6 +98,8 @@ for f in node-cm node-ds component-cm component-ds; do
   [ -s "$TMP_DIR/$f.yaml" ] || { echo "could not locate rendered $f document" >&2; exit 1; }
 done
 grep -Fq 'endpoint: 127.0.0.1:13133' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'label: "app.kubernetes.io/instance=obs,app.kubernetes.io/component=cube-node"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'field: "spec.nodeName=${env:CUBE_NODE_NAME}"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/components.yaml"

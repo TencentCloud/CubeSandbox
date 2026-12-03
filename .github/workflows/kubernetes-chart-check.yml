@@ -111,12 +111,6 @@ jobs:
             echo "::error::conflicting Loki/Elasticsearch settings were accepted"
             exit 1
           fi
-          if helm template observability-invalid-host-network "${chart}" "${common[@]}" \
-            --set cubeNode.hostNetwork=false \
-            -s templates/observability.yaml >/dev/null 2>&1; then
-            echo "::error::loopback Cubelet metrics target was accepted with cubeNode.hostNetwork=false"
-            exit 1
-          fi
       - name: Check observability dashboards
         shell: bash
         run: |

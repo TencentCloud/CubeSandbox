@@ -1,5 +1,6 @@
 {{- if .Values.cubeNode.enabled }}
-{{- $name := printf "%s-node-rollout-wait" (include "cube.fullname" . | trunc 45 | trimSuffix "-") }}
+{{- $base := include "cube.fullname" . | trunc 34 | trimSuffix "-" }}
+{{- $name := printf "%s-node-rollout-wait-%s" $base (include "cube.releaseIdentityHash" .) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -37,7 +38,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $name }}
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
@@ -46,11 +47,11 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $name }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $name }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}
