@@ -29,6 +29,11 @@ const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const TMPCLONE_PREFIX: &str = "__cbc_tmpclone_";
 const INDEX_FILE_NAME: &str = "index.json";
 const INDEX_TMP_FILE_NAME: &str = "index.json.tmp";
+/// Minimum per-call RPC read timeout for `rcow_create_snapshot`. s3lvol now
+/// publishes the snapshot's dirty chunks and blobstore metadata to S3 before
+/// replying (server publish budget is 30 s), which exceeds the 10 s default
+/// `rpc_timeout_ms` used for metadata-only RPCs.
+const CREATE_SNAPSHOT_RPC_MIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BdevInfo {
@@ -64,6 +69,13 @@ enum NameKind {
         /// pre-existing `index.json` files load cleanly.
         #[serde(default)]
         export_uuid: String,
+        /// True while `rcow_create_snapshot` has not completed cleanly (for
+        /// example after a client timeout or server publish failure where
+        /// s3lvol kept the snapshot). Keeping the entry in `name_index` lets
+        /// a same-name retry from the same origin reach s3lvol's idempotent
+        /// publish-retry path and lets `delete_snapshot` clean it up later.
+        #[serde(default)]
+        pending_publish: bool,
     },
 }
 
@@ -181,7 +193,14 @@ impl S3Engine {
         for kind in cleaned_index.values() {
             match kind {
                 NameKind::Volume { .. } => volume_count += 1,
-                NameKind::Snapshot { .. } => snapshot_count += 1,
+                NameKind::Snapshot {
+                    pending_publish: false,
+                    ..
+                } => snapshot_count += 1,
+                NameKind::Snapshot {
+                    pending_publish: true,
+                    ..
+                } => {}
             }
         }
         metrics.set(METRIC_VOLUME_COUNT, volume_count);
@@ -313,6 +332,7 @@ impl S3Engine {
                 created_at,
                 activated,
                 export_uuid,
+                ..
             } => Ok(Snapshot {
                 name: name.to_string(),
                 size_bytes: *size_bytes,
@@ -695,44 +715,85 @@ impl Engine for S3Engine {
         };
 
         // Reserve the snapshot name so a concurrent create cannot race.
-        {
+        // If an earlier attempt timed out or failed during publish, its
+        // `pending_publish` reservation stays in `name_index` so a same-name
+        // retry from the same origin can reach s3lvol's idempotent
+        // `snapshot_retry_matches()` path instead of failing locally with
+        // AlreadyExists.
+        let was_pending = {
             let mut idx = self
                 .name_index
                 .write()
                 .expect("s3 name_index lock poisoned");
-            if idx.contains_key(snapshot_name) {
-                return Err(CubecowError::AlreadyExists(format!(
-                    "name '{snapshot_name}' already exists in s3 namespace"
-                )));
+            match idx.get(snapshot_name) {
+                Some(NameKind::Snapshot {
+                    origin_volume,
+                    pending_publish: true,
+                    ..
+                }) if origin_volume == &ultimate_origin => true,
+                Some(_) => {
+                    return Err(CubecowError::AlreadyExists(format!(
+                        "name '{snapshot_name}' already exists in s3 namespace"
+                    )));
+                }
+                None => {
+                    idx.insert(
+                        snapshot_name.to_string(),
+                        NameKind::Snapshot {
+                            origin_volume: ultimate_origin.clone(),
+                            size_bytes,
+                            created_at: Utc::now().to_rfc3339(),
+                            activated: None,
+                            export_uuid: String::new(),
+                            pending_publish: true,
+                        },
+                    );
+                    false
+                }
             }
-            idx.insert(
-                snapshot_name.to_string(),
-                NameKind::Snapshot {
-                    origin_volume: ultimate_origin.clone(),
-                    size_bytes,
-                    created_at: Utc::now().to_rfc3339(),
-                    activated: None,
-                    export_uuid: String::new(),
-                },
-            );
-        }
+        };
 
         let rpc_res = self
             .rpc
-            .call_typed(
+            .call_typed_with_timeout(
                 "rcow_create_snapshot",
                 &serde_json::json!({
                     "lvol_name": source_name,
                     "snapshot_name": snapshot_name,
                 }),
+                self.rpc.create_snapshot_timeout,
             )
             .map(|_| ());
         if let Err(e) = rpc_res {
+            let definite_pre_create = matches!(
+                e,
+                CubecowError::NotFound(_)
+                    | CubecowError::InvalidArg(_)
+                    | CubecowError::AlreadyExists(_)
+            );
             let mut idx = self
                 .name_index
                 .write()
                 .expect("s3 name_index lock poisoned");
-            idx.remove(snapshot_name);
+            if definite_pre_create {
+                if !was_pending {
+                    idx.remove(snapshot_name);
+                }
+            } else {
+                warn!(
+                    snapshot = snapshot_name,
+                    source = source_name,
+                    error = %e,
+                    "s3 snapshot creation/publish did not complete cleanly; keeping pending_publish entry for same-name retry"
+                );
+                if let Err(pe) = self.persist(&idx) {
+                    warn!(
+                        snapshot = snapshot_name,
+                        error = %pe,
+                        "failed to persist pending_publish snapshot entry"
+                    );
+                }
+            }
             return Err(e);
         }
 
@@ -743,13 +804,10 @@ impl Engine for S3Engine {
                     warn!(
                         snapshot = snapshot_name,
                         error = %e,
-                        "s3 snapshot activation failed; leaving snapshot for retry"
+                        "s3 snapshot activation failed; keeping pending_publish entry for retry"
                     );
-                    let mut idx = self
-                        .name_index
-                        .write()
-                        .expect("s3 name_index lock poisoned");
-                    idx.remove(snapshot_name);
+                    let idx = self.name_index.read().expect("s3 name_index lock poisoned");
+                    let _ = self.persist(&idx);
                     return Err(e);
                 }
             }
@@ -763,6 +821,7 @@ impl Engine for S3Engine {
             created_at: Utc::now().to_rfc3339(),
             activated: bdev,
             export_uuid: String::new(),
+            pending_publish: false,
         };
         {
             let mut idx = self
@@ -802,6 +861,14 @@ impl Engine for S3Engine {
         // the s3lvol `rcow_create_clone` semantics (its `snapshot_name`
         // parameter is required to name an existing snapshot).
         let size_bytes = match idx.get(source_snapshot) {
+            Some(NameKind::Snapshot {
+                pending_publish: true,
+                ..
+            }) => {
+                return Err(CubecowError::PreconditionFailed(format!(
+                    "snapshot '{source_snapshot}' publish is incomplete; retry create_snapshot first"
+                )));
+            }
             Some(NameKind::Snapshot { size_bytes, .. }) => *size_bytes,
             Some(NameKind::Volume { .. }) => {
                 return Err(CubecowError::InvalidArg(format!(
@@ -879,8 +946,10 @@ impl Engine for S3Engine {
             .name_index
             .write()
             .expect("s3 name_index lock poisoned");
-        match idx.get(snapshot_name) {
-            Some(NameKind::Snapshot { .. }) => {}
+        let was_pending = match idx.get(snapshot_name) {
+            Some(NameKind::Snapshot {
+                pending_publish, ..
+            }) => *pending_publish,
             Some(NameKind::Volume { .. }) => {
                 return Err(CubecowError::InvalidArg(format!(
                     "'{snapshot_name}' is a volume; use delete_volume instead"
@@ -891,7 +960,7 @@ impl Engine for S3Engine {
                     "snapshot '{snapshot_name}'"
                 )));
             }
-        }
+        };
 
         // Lifecycle rule: a snapshot may have been directly activated
         // as a block device (`activate_volume` supports snapshots
@@ -914,7 +983,9 @@ impl Engine for S3Engine {
 
         idx.remove(snapshot_name);
         self.persist(&idx)?;
-        self.metrics.dec(METRIC_SNAPSHOT_COUNT);
+        if !was_pending {
+            self.metrics.dec(METRIC_SNAPSHOT_COUNT);
+        }
         info!(snapshot = snapshot_name, "s3 snapshot deleted");
         Ok(())
     }
@@ -1055,6 +1126,14 @@ impl Engine for S3Engine {
         {
             let idx = self.name_index.read().expect("s3 name_index lock poisoned");
             match idx.get(snapshot_name) {
+                Some(NameKind::Snapshot {
+                    pending_publish: true,
+                    ..
+                }) => {
+                    return Err(CubecowError::PreconditionFailed(format!(
+                        "snapshot '{snapshot_name}' publish is incomplete; retry create_snapshot first"
+                    )));
+                }
                 Some(NameKind::Snapshot { .. }) => {}
                 Some(NameKind::Volume { .. }) => {
                     return Err(CubecowError::InvalidArg(format!(
@@ -1262,6 +1341,7 @@ impl Engine for S3Engine {
 struct JsonRpcClient {
     socket_path: PathBuf,
     timeout: Duration,
+    create_snapshot_timeout: Duration,
     connect_budget: Duration,
     next_id: AtomicU64,
     conn: Mutex<Option<UnixStream>>,
@@ -1272,10 +1352,17 @@ impl JsonRpcClient {
         Self {
             socket_path,
             timeout,
+            create_snapshot_timeout: timeout.max(CREATE_SNAPSHOT_RPC_MIN_TIMEOUT),
             connect_budget,
             next_id: AtomicU64::new(1),
             conn: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_create_snapshot_timeout(mut self, create_snapshot_timeout: Duration) -> Self {
+        self.create_snapshot_timeout = create_snapshot_timeout;
+        self
     }
 
     /// Wire-level call: returns the JSON-RPC `result` field on success.
@@ -1283,6 +1370,16 @@ impl JsonRpcClient {
         &self,
         method: &str,
         params: &serde_json::Value,
+    ) -> CubecowResult<serde_json::Value> {
+        self.call_raw_with_timeout(method, params, self.timeout)
+    }
+
+    /// Wire-level call with an explicit per-call read timeout.
+    fn call_raw_with_timeout(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        read_timeout: Duration,
     ) -> CubecowResult<serde_json::Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = serde_json::json!({
@@ -1327,6 +1424,14 @@ impl JsonRpcClient {
                 }
             }
             let stream = guard.as_mut().unwrap();
+            if read_timeout != self.timeout {
+                if let Err(e) = stream.set_read_timeout(Some(read_timeout)) {
+                    *guard = None;
+                    return Err(CubecowError::PreconditionFailed(format!(
+                        "s3lvol rpc: set read timeout {method}: {e}"
+                    )));
+                }
+            }
 
             let mut framed = serde_json::to_vec(&req).map_err(|e| {
                 CubecowError::PreconditionFailed(format!("s3lvol rpc: encode: {e}"))
@@ -1355,6 +1460,7 @@ impl JsonRpcClient {
                     continue;
                 }
                 Err(e) => {
+                    *guard = None;
                     return Err(CubecowError::PreconditionFailed(format!(
                         "s3lvol rpc: write {method}: {e}"
                     )));
@@ -1385,11 +1491,20 @@ impl JsonRpcClient {
                     continue;
                 }
                 Err(e) => {
+                    // Drop the stream on read timeout or I/O error so a late
+                    // reply from this RPC cannot desynchronize the next call.
+                    *guard = None;
                     return Err(CubecowError::PreconditionFailed(format!(
                         "s3lvol rpc: read {method}: {e}"
                     )));
                 }
             };
+
+            if read_timeout != self.timeout {
+                if stream.set_read_timeout(Some(self.timeout)).is_err() {
+                    *guard = None;
+                }
+            }
 
             let resp: serde_json::Value = serde_json::from_slice(&response_bytes).map_err(|e| {
                 CubecowError::PreconditionFailed(format!("s3lvol rpc: decode {method}: {e}"))
@@ -1446,6 +1561,15 @@ impl JsonRpcClient {
         params: &serde_json::Value,
     ) -> CubecowResult<serde_json::Value> {
         self.call_raw(method, params)
+    }
+
+    fn call_typed_with_timeout(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        read_timeout: Duration,
+    ) -> CubecowResult<serde_json::Value> {
+        self.call_raw_with_timeout(method, params, read_timeout)
     }
 
     fn dial(&self) -> std::io::Result<UnixStream> {
@@ -1814,6 +1938,7 @@ mod tests {
                 created_at: "2026-08-13T21:05:00+00:00".to_string(),
                 activated: None,
                 export_uuid: String::new(),
+                pending_publish: false,
             },
         );
         persist_index(&tmp, &idx).unwrap();
@@ -2031,6 +2156,7 @@ mod tests {
                     created_at: "2026-11-13T00:00:00Z".into(),
                     activated: None,
                     export_uuid: String::new(),
+                    pending_publish: false,
                 },
             );
             engine.persist(&engine.name_index.read().unwrap()).unwrap();
@@ -2072,5 +2198,192 @@ mod tests {
             server.join().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn create_snapshot_default_timeout_is_at_least_60s() {
+        let short = JsonRpcClient::new(
+            PathBuf::from("/tmp/unused.sock"),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        );
+        assert_eq!(short.timeout, Duration::from_secs(10));
+        assert!(
+            short.create_snapshot_timeout >= Duration::from_secs(60),
+            "create_snapshot timeout must cover s3lvol's 30 s publish budget"
+        );
+
+        let long = JsonRpcClient::new(
+            PathBuf::from("/tmp/unused.sock"),
+            Duration::from_secs(90),
+            Duration::from_secs(60),
+        );
+        assert_eq!(long.create_snapshot_timeout, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn create_snapshot_timeout_keeps_name_index_and_allows_same_name_retry() {
+        use crate::engine::Engine;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("cc-snap-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rpc");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let cfg = S3Config {
+            socket_path: sock.clone(),
+            state_dir: dir.clone(),
+            rpc_timeout_ms: 2_000,
+            rpc_connect_budget_ms: 2_000,
+            size_policy: "round_up".into(),
+        };
+        let engine = S3Engine {
+            rpc: Arc::new(
+                JsonRpcClient::new(sock, Duration::from_secs(2), Duration::from_secs(2))
+                    .with_create_snapshot_timeout(Duration::from_millis(150)),
+            ),
+            cfg,
+            name_index: RwLock::new(HashMap::new()),
+            metrics: Arc::new(MetricsCollector::new()),
+        };
+        {
+            let mut idx = engine.name_index.write().unwrap();
+            idx.insert(
+                "vol-1".into(),
+                NameKind::Volume {
+                    size_bytes: BYTES_PER_GIB,
+                    created_at: "2026-11-30T00:00:00Z".into(),
+                    activated: None,
+                },
+            );
+            idx.insert(
+                "vol-other".into(),
+                NameKind::Volume {
+                    size_bytes: BYTES_PER_GIB,
+                    created_at: "2026-11-30T00:00:00Z".into(),
+                    activated: None,
+                },
+            );
+            engine.persist(&idx).unwrap();
+        }
+
+        let server = std::thread::spawn(move || {
+            // Attempt 1: stall past the client's 150 ms snapshot read timeout,
+            // then reply late on the abandoned socket.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["method"], "rcow_create_snapshot");
+                std::thread::sleep(Duration::from_millis(300));
+                let late = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"bool_value": true, "string_value": "snap-1"}
+                });
+                let _ = writeln!(stream, "{late}");
+            }
+
+            // Attempt 2: client must have dropped the timed-out stream and
+            // reconnected cleanly for the same-name retry.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["method"], "rcow_create_snapshot");
+                assert_eq!(req["params"]["lvol_name"], "vol-1");
+                assert_eq!(req["params"]["snapshot_name"], "snap-1");
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"bool_value": true, "string_value": "snap-1"}
+                });
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        // Attempt 1 times out.
+        let err = engine
+            .create_snapshot_from_volume("vol-1", "snap-1", false)
+            .unwrap_err();
+        assert!(
+            matches!(err, CubecowError::PreconditionFailed(_)),
+            "{err:?}"
+        );
+
+        // Entry stays in name_index and on disk as pending_publish so the
+        // snapshot is never orphaned.
+        assert!(matches!(
+            engine.name_index.read().unwrap().get("snap-1"),
+            Some(NameKind::Snapshot {
+                pending_publish: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_index_file(&dir).unwrap().get("snap-1"),
+            Some(NameKind::Snapshot {
+                pending_publish: true,
+                ..
+            })
+        ));
+
+        // Cloning or exporting an unpublished snapshot is refused until retry
+        // completes, and a different origin still gets AlreadyExists.
+        assert!(matches!(
+            engine.create_volume_from_snapshot("snap-1", "clone-1"),
+            Err(CubecowError::PreconditionFailed(_))
+        ));
+        assert!(matches!(
+            engine.export_snapshot("snap-1"),
+            Err(CubecowError::PreconditionFailed(_))
+        ));
+        assert!(matches!(
+            engine.create_snapshot_from_volume("vol-other", "snap-1", false),
+            Err(CubecowError::AlreadyExists(_))
+        ));
+
+        // Same-name retry from the same origin reaches s3lvol and clears
+        // pending_publish on success.
+        let snap = engine
+            .create_snapshot_from_volume("vol-1", "snap-1", false)
+            .unwrap();
+        assert_eq!(snap.name, "snap-1");
+        assert!(matches!(
+            engine.name_index.read().unwrap().get("snap-1"),
+            Some(NameKind::Snapshot {
+                pending_publish: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_index_file(&dir).unwrap().get("snap-1"),
+            Some(NameKind::Snapshot {
+                pending_publish: false,
+                ..
+            })
+        ));
+
+        // Once published, a further same-name create returns AlreadyExists.
+        assert!(matches!(
+            engine.create_snapshot_from_volume("vol-1", "snap-1", false),
+            Err(CubecowError::AlreadyExists(_))
+        ));
+
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
