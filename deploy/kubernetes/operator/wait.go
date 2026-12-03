@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -23,7 +25,7 @@ func (c *controller) waitRollout(ctx context.Context, once bool) error {
 			return err
 		}
 		if once {
-			return fmt.Errorf("not all compute nodes are Ready at the desired revision")
+			return fmt.Errorf("compute rollout or node health checks have not converged")
 		}
 		select {
 		case <-ctx.Done():
@@ -38,11 +40,25 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 	if err != nil {
 		return false, err
 	}
-	nodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(options.NodeSelector).String()})
+	allNodes, err := c.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return false, err
 	}
-	if len(nodes.Items) == 0 {
+	selector := labels.SelectorFromSet(options.NodeSelector)
+	knownNodes := make(map[string]*core.Node, len(allNodes.Items))
+	var nodes []core.Node
+	for index := range allNodes.Items {
+		node := &allNodes.Items[index]
+		knownNodes[node.Name] = node
+		if selector.Matches(labels.Set(node.Labels)) {
+			nodes = append(nodes, *node)
+		}
+	}
+	scope := evaluateRolloutScope(nodes, options.Rollout)
+	if len(scope.UnmatchedRefs) != 0 || (options.Rollout.enabled() && options.Rollout.scoped() && len(scope.TargetNodes) == 0) {
+		return false, fmt.Errorf("invalid rollout scope: targets=%d unmatched rollout.nodes=%v; available compute nodes: [%s]", len(scope.TargetNodes), scope.UnmatchedRefs, computeNodeList(nodes))
+	}
+	if len(nodes) == 0 && (options.Rollout.enabled() || once) {
 		if once {
 			return false, fmt.Errorf("no compute nodes match placement.compute.nodeSelector")
 		}
@@ -53,17 +69,35 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 		return false, nil
 	}
 	delete(progress, "")
+	summary := fmt.Sprintf("rollout scope: enabled=%t target=%d/%d skipped=%d", options.Rollout.enabled(), len(scope.TargetNodes), len(nodes), len(nodes)-len(scope.TargetNodes))
+	if progress["/scope"] != summary {
+		log.Print(summary)
+		progress["/scope"] = summary
+	}
 	sets, err := c.client.AppsV1().StatefulSets(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: managedLabel + "=" + managedValue})
 	if err != nil {
 		return false, err
 	}
 	byNode := make(map[string]*apps.StatefulSet)
+	var unavailable []string
+	allReady := true
 	for index := range sets.Items {
 		set := &sets.Items[index]
 		if metav1.IsControlledBy(set, config) {
-			byNode[set.Annotations[targetNode]] = set
+			name := set.Annotations[targetNode]
+			byNode[name] = set
+			node := knownNodes[name]
+			phase := set.Annotations[upgradePhaseKey]
+			compute := node != nil && selector.Matches(labels.Set(node.Labels))
+			if !compute && phase != "" {
+				allReady = false
+			}
+			if node != nil && (compute || (!options.DeleteOnUnlabel && node.Annotations[allowDelete] != "true")) && (!stable(set) || phase != "") {
+				unavailable = append(unavailable, name)
+			}
 		}
 	}
+	slices.Sort(unavailable)
 	listed, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return false, err
@@ -73,28 +107,48 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 		pod := &listed.Items[index]
 		pods[pod.Name] = pod
 	}
-	allReady := true
 	seenFailures := make(map[string]bool)
-	for _, node := range nodes.Items {
+	for _, node := range nodes {
 		desired := desiredSet(config, options, template, node.Name).Annotations[hashKey]
 		stage, actual := "creating", "-"
+		target := scope.TargetNodes[node.Name]
+		mustWait := target || once
+		scopeName, prefix := "skipped", ""
+		if target {
+			scopeName = "target"
+		}
 		var pod, pull *core.Pod
 		if set := byNode[node.Name]; set != nil {
 			pod = pods[set.Name+"-0"]
 			actual, stage = set.Annotations[hashKey], "updating"
-			if actual == desired {
+			healthy := stable(set) && pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && pod.Labels[revisionLabel] == set.Status.UpdateRevision && podReady(pod)
+			if !target {
+				mustWait = mustWait || (actual == desired && set.Annotations[lastReadyKey] == "")
+				stage = "skipped(unhealthy)"
+				if healthy {
+					stage = "skipped(ready)"
+				}
+			} else if actual == desired {
 				stage = "waiting-ready"
-				if stable(set) && pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && pod.Labels[revisionLabel] == set.Status.UpdateRevision && podReady(pod) {
+				if healthy {
 					stage = "ready"
 				}
 			} else if candidate := pendingPrepull(set, pods); candidate != nil && ownsPrepull(set, candidate) && candidate.DeletionTimestamp == nil && candidate.Annotations[hashKey] == desired {
 				pull, stage = candidate, "prepull"
+			} else if stable(set) && len(unavailable) >= options.MaxUnavailable {
+				stage = fmt.Sprintf("blocked(maxUnavailable=%d occupiedBy=%s)", options.MaxUnavailable, strings.Join(unavailable, ","))
 			}
 			if phase := set.Annotations[upgradePhaseKey]; phase != "" {
 				stage = phase
+				mustWait = true
 			}
+		} else if !target {
+			stage = "skipped(unhealthy)"
 		}
-		line := fmt.Sprintf("node=%s stage=%s stsHash=%.8s/%.8s pod=%s prepull=%s", node.Name, stage, actual, desired, describePod(pod), describePod(pull))
+		if stage == "skipped(unhealthy)" {
+			prefix = "WARNING: "
+		}
+		line := fmt.Sprintf("%snode=%s ip=%s scope=%s stage=%s stsHash=%.8s/%.8s pod=%s prepull=%s", prefix, node.Name, strings.Join(nodeInternalIPs(node), ","), scopeName, stage, actual, desired, describePod(pod), describePod(pull))
 		if progress[node.Name] != line {
 			log.Print(line)
 			progress[node.Name] = line
@@ -118,7 +172,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 				return false, fmt.Errorf("node=%s stage=prepull images=%v: %s: %s", node.Name, podImages(pull), describePod(pull), pull.Status.Message)
 			}
 		}
-		allReady = allReady && stage == "ready"
+		allReady = allReady && (!mustWait || stage == "ready" || stage == "skipped(ready)")
 	}
 	for key := range failingSince {
 		if !seenFailures[key] {

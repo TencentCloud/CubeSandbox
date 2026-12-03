@@ -40,7 +40,7 @@ data:
     {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
     {{- $master = printf "http://%s" $master }}
     {{- end }}
-    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
+    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
   pod-template.yaml: |
 {{ include "cube.nodePodTemplate" . }}
 ---

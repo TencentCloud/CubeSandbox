@@ -56,6 +56,19 @@ External control plane:
 Cube Node StatefulSets (one per compute node):
   Operator: {{ include "cube.nodeOperatorName" . }}
   Network: {{ ternary "Host" "Pod" .Values.cubeNode.hostNetwork }}. Rollouts pause and resume sandboxes; clients must reconnect.
+{{- if .Values.cubeNode.enabled }}
+{{- $rollout := include "cube.nodeRollout" . | fromJson }}
+{{- if or (not $rollout.enabled) $rollout.nodes $rollout.nodeSelector $rollout.excludeNodes }}
+  Rollout scope: {{ ternary "SCOPED" "FROZEN" $rollout.enabled }} (nodes={{ $rollout.nodes | toJson }}, nodeSelector={{ $rollout.nodeSelector | toJson }}, excludeNodes={{ $rollout.excludeNodes | toJson }})
+  Unselected compute nodes keep their current revision.
+  To resume full compute rollout, replace <chart> with the same chart reference:
+    helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --wait \
+      --set cubeNode.statefulSet.rollout.enabled=true \
+      --set 'cubeNode.statefulSet.rollout.nodes={}' \
+      --set cubeNode.statefulSet.rollout.nodeSelector=null \
+      --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+{{- end }}
+{{- end }}
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
   NOTE: Remove cubeNode.hostNetworkChangeAck after migrating from the legacy DaemonSets.
 {{- end }}

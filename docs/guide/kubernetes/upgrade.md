@@ -6,6 +6,63 @@ The chart runs one `cube-node` StatefulSet per compute node. Big Pod template ch
 
 For `pause-resume`, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `cubeNode.statefulSet.upgradeStrategy.pauseResume`, along with the Helm rollout timeout, for high-density nodes. A drain timeout blocks Pod replacement. To cancel an active rollout, reapply the previous settings with a chart and operator that support `pause-resume` so the operator can restore the paused sandboxes and remove its isolation.
 
+## Control-plane-only and canary upgrades
+
+Use `cubeNode.statefulSet.rollout` to control whether `helm upgrade` rolls compute nodes and which nodes it targets (defaults to all compute nodes):
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `enabled` | `true` | Set to `false` to freeze existing compute nodes (no Big Pod restarts), ideal for control-plane-only upgrades |
+| `nodes` | `[]` | Target specific nodes by Kubernetes node name (also the CubeSandbox node ID) or `InternalIP` |
+| `nodeSelector` | `{}` | Select a canary batch by node labels; intersected with `nodes` when both are set |
+| `excludeNodes` | `[]` | Skip specific nodes; takes precedence over both `nodes` and `nodeSelector` |
+
+### Control-plane-only upgrade
+
+Disable compute rollouts and clear any leftover filters (prefer component-specific control-plane image tags so auxiliary DaemonSets are not touched):
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set-string images.api.tag=<tag> \
+  --set cubeNode.statefulSet.rollout.enabled=false \
+  --set 'cubeNode.statefulSet.rollout.nodes={}' \
+  --set cubeNode.statefulSet.rollout.nodeSelector=null \
+  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+```
+
+### Canary upgrade for compute nodes
+
+Start with a small set of nodes:
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set-string images.cubelet.tag=<tag> \
+  --set cubeNode.statefulSet.rollout.enabled=true \
+  --set 'cubeNode.statefulSet.rollout.nodes={worker-01}'
+```
+
+To expand the rollout, replace `nodes` with the next batch. Once verified, clear all filters to resume a full rollout (nodes already on the target template are not restarted):
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set cubeNode.statefulSet.rollout.enabled=true \
+  --set 'cubeNode.statefulSet.rollout.nodes={}' \
+  --set cubeNode.statefulSet.rollout.nodeSelector=null \
+  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+```
+
+### Rolling back a canary
+
+- If the target historical revision had compute rollouts enabled and included the canary node, run `helm rollback` directly (nodes already on that revision are not restarted).
+- If that revision was frozen or excluded the canary node, use `helm upgrade` to reapply the previous image tags with an explicit canary target so the node is not left frozen.
+
+### Notes
+
+- **Persisted filters**: Helm remembers the previous rollout scope; with `--reuse-values`, explicitly clear any filters you no longer need.
+- **Verify node entries**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails the rollout hook. However, valid entries in a mixed valid/invalid list can still begin rolling, so double-check names and IPs beforehand.
+- **Cancellation and scaling**: Freezing cancels upgrades still in preparation, while an already-replaced Pod still finishes resuming its sandboxes. Newly added nodes still join on the desired template, and node retirement continues as usual. This gate does not govern auxiliary DaemonSets.
+- **Verification and first rollout**: `helm upgrade --wait` waits only for target nodes and in-progress recovery; `helm test` also verifies that unselected nodes remain healthy at their current revision, and unhealthy nodes still count toward the global `maxUnavailable` budget. When first adopting this feature, upgrade the Chart and Operator together before relying on the rollout gate.
+
 ## Migrating from legacy DaemonSets
 
 1. Isolate the compute nodes, wait for in-flight scheduling to stop, and drain all sandboxes. See [Node Operations](../node-operations.md).

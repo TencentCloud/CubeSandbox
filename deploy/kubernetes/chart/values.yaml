@@ -836,6 +836,13 @@ cubeNode:
     prepullTimeoutSeconds: 300
     rolloutTimeoutSeconds: 900
     deleteOnUnlabel: true
+    # Scope replacement of existing compute Pods; new nodes still join.
+    rollout:
+      enabled: true
+      # Node names or InternalIP addresses; combined with nodeSelector by intersection.
+      nodes: []
+      nodeSelector: {}
+      excludeNodes: []
     upgradeStrategy:
       type: pause-resume
       pauseResume:

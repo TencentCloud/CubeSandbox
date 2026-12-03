@@ -40,11 +40,12 @@ const (
 var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
 
 type controller struct {
-	client        kubernetes.Interface
-	dynamic       dynamic.Interface
-	namespace     string
-	templateName  string
-	upgradeActive bool
+	client         kubernetes.Interface
+	dynamic        dynamic.Interface
+	namespace      string
+	templateName   string
+	upgradeActive  bool
+	rolloutWarning string
 }
 
 type settings struct {
@@ -52,6 +53,7 @@ type settings struct {
 	ServiceName           string                `json:"serviceName"`
 	NodeSelector          map[string]string     `json:"nodeSelector"`
 	MaxUnavailable        int                   `json:"maxUnavailable"`
+	Rollout               rolloutOptions        `json:"rollout"`
 	DeleteOnUnlabel       bool                  `json:"deleteOnUnlabel"`
 	IPClaimCleanup        string                `json:"ipClaimCleanup"`
 	PrepullTimeoutSeconds int64                 `json:"prepullTimeoutSeconds"`
@@ -150,10 +152,23 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 	}
 	selector := labels.SelectorFromSet(options.NodeSelector)
 	targets := make(map[string]*core.Node)
+	var computeNodes []core.Node
 	for index := range nodes.Items {
 		node := &nodes.Items[index]
 		targets[node.Name] = node
+		if selector.Matches(labels.Set(node.Labels)) {
+			computeNodes = append(computeNodes, *node)
+		}
 	}
+	scope := evaluateRolloutScope(computeNodes, options.Rollout)
+	warning := ""
+	if len(scope.UnmatchedRefs) != 0 {
+		warning = fmt.Sprintf("rollout.nodes entries matched no compute node: %v", scope.UnmatchedRefs)
+	}
+	if warning != c.rolloutWarning && warning != "" {
+		log.Printf("WARNING: %s", warning)
+	}
+	c.rolloutWarning = warning
 	sets := c.client.AppsV1().StatefulSets(c.namespace)
 	existing, err := sets.List(ctx, metav1.ListOptions{LabelSelector: managedLabel + "=" + managedValue})
 	if err != nil {
@@ -225,9 +240,11 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 {
 			current.Spec.Replicas = desired.Spec.Replicas
-			current.Spec.Template = desired.Spec.Template
-			current.Annotations[hashKey] = desired.Annotations[hashKey]
-			current.Annotations[upgradeStrategyKey] = options.strategy.Name()
+			if scope.TargetNodes[node.Name] {
+				current.Spec.Template = desired.Spec.Template
+				current.Annotations[hashKey] = desired.Annotations[hashKey]
+				current.Annotations[upgradeStrategyKey] = options.strategy.Name()
+			}
 			if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 				return err
 			}
@@ -236,9 +253,10 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
 		phase := current.Annotations[upgradePhaseKey]
+		inScope := scope.TargetNodes[node.Name]
 		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
-		cancelPreparation := preparing && (currentHash == desiredHash || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
-		cancelFinalization := phase != "" && !preparing && currentHash != desiredHash && stable(current)
+		cancelPreparation := preparing && (!inScope || currentHash == desiredHash || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
+		cancelFinalization := inScope && phase != "" && !preparing && currentHash != desiredHash && stable(current)
 		if cancelPreparation || cancelFinalization {
 			if cancelPreparation {
 				c.cleanupPrepull(ctx, current, pull)
@@ -248,7 +266,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		if currentHash == desiredHash {
+		if currentHash == desiredHash || (!inScope && phase != "") {
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {
@@ -277,6 +295,10 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 					return errors.Join(reconcileErr, err)
 				}
 			}
+			continue
+		}
+		if !inScope {
+			c.cleanupPrepull(ctx, current, pull)
 			continue
 		}
 		wasStable := stable(current)

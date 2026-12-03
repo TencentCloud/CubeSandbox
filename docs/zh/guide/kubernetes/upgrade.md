@@ -6,6 +6,63 @@ Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板
 
 高密度节点可在 `cubeNode.statefulSet.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，同时调整 Helm 滚动超时。排空超时不会重建 Pod。取消进行中的暂停恢复升级时，请使用支持 `pause-resume` 的 Chart 和 Operator 恢复旧配置，让 Operator 恢复沙箱并撤销本次隔离。
 
+## 仅升级控制面与计算节点灰度
+
+通过 `cubeNode.statefulSet.rollout` 可以控制本次 `helm upgrade` 是否滚动计算节点，以及具体滚动哪些节点（默认全量滚动）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 设为 `false` 时冻结所有已有计算节点（不重启 Big Pod），适合仅升级控制面 |
+| `nodes` | `[]` | 指定要灰度的节点，支持 K8s 节点名（即节点 ID）或 `InternalIP` |
+| `nodeSelector` | `{}` | 按节点标签筛选灰度批次；与 `nodes` 同时指定时取交集 |
+| `excludeNodes` | `[]` | 排除暂不升级的节点，优先级高于 `nodes` 和 `nodeSelector` |
+
+### 仅升级控制面
+
+关闭计算节点滚动，并清空之前可能残留的筛选条件（建议只修改控制面镜像 tag，避免顺带触发辅助 DaemonSet 更新）：
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set-string images.api.tag=<tag> \
+  --set cubeNode.statefulSet.rollout.enabled=false \
+  --set 'cubeNode.statefulSet.rollout.nodes={}' \
+  --set cubeNode.statefulSet.rollout.nodeSelector=null \
+  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+```
+
+### 灰度升级计算节点
+
+先指定少量节点验证：
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set-string images.cubelet.tag=<tag> \
+  --set cubeNode.statefulSet.rollout.enabled=true \
+  --set 'cubeNode.statefulSet.rollout.nodes={worker-01}'
+```
+
+后续放量只需替换为下一批节点；验证完成后清空过滤条件即可恢复全量滚动（已升到目标版本的节点不会重复重启）：
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+  --set cubeNode.statefulSet.rollout.enabled=true \
+  --set 'cubeNode.statefulSet.rollout.nodes={}' \
+  --set cubeNode.statefulSet.rollout.nodeSelector=null \
+  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+```
+
+### 回滚灰度
+
+- 若历史版本原本开启了滚动且覆盖本次灰度节点，直接 `helm rollback` 即可（原本就在旧版本的节点不会重启）。
+- 若历史版本处于冻结态或未包含该灰度节点，请改用 `helm upgrade` 填回旧版镜像并显式指定灰度节点，避免回滚后节点仍被冻结。
+
+### 注意事项
+
+- **清理残留参数**：Helm 会保存上一次的滚动范围，使用 `--reuse-values` 时需显式清空不再需要的过滤条件。
+- **核对节点名单**：`nodes` 包含无效节点或筛选结果为空时，升级检查会报错；但如果名单中混有有效节点，有效节点仍可能开始滚动，执行前请先核对。
+- **中断与扩缩容**：冻结会中止准备阶段的升级，已替换的 Pod 仍会完成沙箱恢复；新扩容节点照常按新模板拉起，节点下线不受影响。该开关不控制辅助 DaemonSet。
+- **验收与前置条件**：`helm upgrade --wait` 只等待目标节点和进行中的恢复；`helm test` 还会检查未灰度节点的当前版本健康度，且异常节点仍占用全局 `maxUnavailable`。首次引入此能力时，需先将 Chart 与 Operator 一同升级，再使用滚动开关。
+
 ## 从旧 DaemonSet 迁移
 
 1. 隔离计算节点，等待在途调度结束并排空沙箱，见[节点运维](../node-operations.md)。
