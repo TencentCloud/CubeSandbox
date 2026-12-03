@@ -87,9 +87,9 @@ PENDING  ─┬─→ READY             所有副本均 READY
 
 **create** 时副本落库失败（persistErr），定义会以脱敏信息发布为 FAILED，但前提是该 job 仍是这个模板当前未结束的 CREATE（`publishCreateFailedIfJobActive` 在同一事务里检查 job 行）。如果期间模板被强制删除并以同一 ID 重新创建，新一代的定义不会被改动。如果该 job 新构建了 artifact，随后会清理该 artifact 及其副本行（`cleanupArtifactFully` 只删除 `cleanup_required=false` 的行；`cleanup_required=true` 的行会保留给副本清理 reconciler）。redo 等其他操作不受影响：persistErr 时仍只把 job 标为失败（后续处理）。
 
-已知遗留（后续处理）：TC 的超时 job 清扫（`failStaleJobs`）会把超过一小时没有进展的 RUNNING job 标为 FAILED，不区分阶段，包括 DISTRIBUTING 和 CREATING_TEMPLATE。如果分发或副本创建超过这个时间，随后又遇到 persistErr，此时 job 已经结束，`publishCreateFailedIfJobActive` 不会写入，定义会和改动前一样停留在 PENDING，而 job 为 FAILED。
+已知遗留（后续处理）：TC 的超时 job 清扫（`failStaleJobs`）会把处于 RUNNING 且不在 PULLING 阶段、超过一小时没有进展的 job 标为 FAILED，包括 DISTRIBUTING 和 CREATING_TEMPLATE（PENDING 和 PULLING 的阈值更短；BUILT 不会被清扫）。如果分发或副本创建超过这个时间，随后又遇到 persistErr，此时 job 已经结束，`publishCreateFailedIfJobActive` 不会写入，定义会和改动前一样停留在 PENDING，而 job 为 FAILED。
 
-注意：副本行是逐节点写入的，persistErr 可能只是部分失败。如果 create 复用了已有 artifact（`builtFreshArtifact == false`），或者清理失败，写入成功的节点的 READY 副本行可能与 FAILED 的定义并存。因此 FAILED 的定义并不保证没有可用副本。为保证删除安全，只要还有 READY 副本行，`shouldCheckInUse` 对 FAILED 的定义仍会执行使用中检查；没有 READY 副本行的 FAILED 定义则与以前一样跳过该检查。这一保护只覆盖删除路径。`submitTemplateFromImage` / `SubmitTemplateCommit` 中对 FAILED 定义重新提交的分支会在没有使用中检查的情况下清理副本，但正常 API 走不到这个分支：请求校验总会生成新的模板 ID（`request_validation.go`）。
+注意：副本行是逐节点写入的，persistErr 可能只是部分失败。如果 create 复用了已有 artifact（`builtFreshArtifact == false`），或者清理失败，写入成功的节点的 READY 副本行可能与 FAILED 的定义并存。因此 FAILED 的定义并不保证没有可用副本。为保证删除安全，只要还有 READY 副本行，`shouldCheckInUse` 对 FAILED 的定义仍会执行使用中检查；没有 READY 副本行的 FAILED 定义则与以前一样跳过该检查。这一保护是有意保守的：`cleanup_required=true` 的 READY 行调度不会使用，但这里也会计入，因此这类删除可能多做一次并非必需的使用中检查。这一保护只覆盖删除路径。`submitTemplateFromImage` / `SubmitTemplateCommit` 中对 FAILED 定义重新提交的分支会在没有使用中检查的情况下清理副本，但正常 API 走不到这个分支：请求校验总会生成新的模板 ID（`request_validation.go`）。
 
 不变式：
 
@@ -98,10 +98,11 @@ PENDING  ─┬─→ READY             所有副本均 READY
   - 定义 PENDING + job FAILED：定义原本仍是 PENDING（与 create 的 finalize 发布失败时情形相同）；
   - 定义 READY + job FAILED：模板原本是 READY。这比卡在 PENDING 更糟：模板看起来仍然可用，也仍能调度沙箱；
   - 定义不受影响：`prepareRedoTemplateReplicas` 在写定义之前就失败了。
-- 并发删除不会被演变成第二次失败。定义行被物理删除后，两个写入方（`publishTemplateStatusWithAlias` 和 `publishCreateFailedIfJobActive`）都会得到 `ErrTemplateNotFound`。强制删除会先把 job 标为 FAILED，再删除定义；在这段时间里 `publishCreateFailedIfJobActive` 看到的是已结束的 job，返回 `published=false` 且不报错，不改动定义。两者也会拒绝 DELETING 的定义，但这只是防御性检查：目前没有任何写入方会把定义设为 DELETING。
+- 并发的强制删除不会被演变成第二次失败（job 活跃期间普通删除会被拒绝）。定义行被物理删除后，两个写入方（`publishTemplateStatusWithAlias` 和 `publishCreateFailedIfJobActive`）都会得到 `ErrTemplateNotFound`。强制删除会先把 PENDING/RUNNING 的 job 标为 FAILED，再删除定义；在这段时间里 `publishCreateFailedIfJobActive` 看到的是已结束的 job，返回 `published=false` 且不报错，不改动定义。两者也会拒绝 DELETING 的定义，但这只是防御性检查：目前没有任何写入方会把定义设为 DELETING。
+  已知遗留（后续处理）：上述保证只对 PENDING/RUNNING 的 job 成立。`failActiveTemplateWork` 不会把 BUILT 的 job 标为 FAILED，而 `templateJobTerminal` 把 BUILT 视为活跃。如果定义删除后 `cleanupTemplateMetadata` 失败，`deleteTemplateWithTargets` 会在 `cleanupTemplateJobs` 之前返回，BUILT 的 job 行可能残留，image-job reconciler 可能把它重放到以同一模板 ID 重新创建的新一代上。要彻底解决，需要在写入方增加"是否为最新 job"的检查，或在强制删除时把 BUILT 的 job 也标为失败。
 - 发布时的别名认领条件是 `status != FAILED`：READY 和 PARTIALLY_READY 会认领请求的别名，FAILED 跳过认领。跳过认领不会释放模板已经持有的别名。手动设置别名（`SetTemplateAlias`）更严格，要求 READY。
-- 创建沙箱不检查定义状态，只要求某个健康节点上有 READY 副本（`EnsureTemplateLocalityReady`）。因此定义状态是面向用户的汇总信息，而不是调度闸门。
-- 两处错误文本都是公开的：定义的 `last_error` 由 `GET /templates/:id` 以 `last_error` 字段返回，job 行的 `error_message` 列由 `GET /templates/:id/builds/:bid/status` 以 `message` 字段返回。只有 create 的 persistErr 路径做了脱敏：它向 job 行写入用户可读的文本，发布成功时定义也写入同样的文本（发布失败时只更新 job 行，且除定义已不存在外会追加 "; template status could not be updated"），其原始错误只进 CubeMaster 日志。`finishTemplateImageJobAfterArtifact` 的其他失败分支（分发失败、重新加载 job、redo 准备、定义注册，以及 redo 的 persistErr）仍会把原始错误写进 job 行（后续处理）。
+- 创建沙箱不检查定义状态，只要求某个健康节点上有可调度的副本（`EnsureTemplateLocalityReady`）：副本为 READY 且不是 `cleanup_required`（`isReplicaSchedulableNow`）。因此定义状态是面向用户的汇总信息，而不是调度闸门。
+- 两处错误文本都是公开的：定义的 `last_error` 列由 CubeOps 路由 `GET /templates/:id` 以 `lastError` 字段返回（CubeOps 会把顶层字段转为驼峰），由 CubeMaster 原生接口 `GET /cube/template` 以 `last_error` 字段返回；job 行的 `error_message` 列由 `GET /templates/:id/builds/:bid/status` 以 `message` 字段返回。只有 create 的 persistErr 路径做了脱敏：它向 job 行写入用户可读的文本，发布成功时定义也写入同样的文本（发布失败时只更新 job 行，且除定义已不存在外会追加 "; template status could not be updated"），其原始错误只进 CubeMaster 日志。`finishTemplateImageJobAfterArtifact` 的其他失败分支（分发失败、重新加载 job、redo 准备、定义注册、redo 的 persistErr，以及没有 persistErr 时 `finalizeTemplateReplicas` / 状态发布失败）仍会把原始错误写进 job 行（后续处理）。
 
 ### 3.3 `tpl merge` / migrate job
 

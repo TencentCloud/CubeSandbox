@@ -286,14 +286,15 @@ func finishTemplateImageJobAfterArtifact(
 //
 // It returns two values:
 //   - userMsg: a sanitized, user-readable message. The definition's
-//     last_error is returned by GET /templates/:id, and the job row's
+//     last_error is returned as lastError by GET /templates/:id (CubeOps) and
+//     as last_error by GET /cube/template, and the job row's
 //     error_message column is returned as `message` by
 //     GET /templates/:id/builds/:bid/status, so callers must write only
 //     userMsg to the job row.
 //   - err: the raw error chain (persistErr, joined with the publish error if
 //     any) for logs and for the caller's return value only.
 //
-// ErrTemplateNotFound from the publish is suppressed: a concurrent normal
+// ErrTemplateNotFound from the publish is suppressed: a concurrent force
 // delete must not be turned into a second failure. The job row still gets the
 // sanitized userMsg; persistErr only reaches the return value.
 func markDefinitionFailedOnPersistErr(

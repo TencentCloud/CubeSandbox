@@ -112,8 +112,10 @@ func TestPublishCreateFailedIfJobActive_DoesNotDemoteNewGeneration(t *testing.T)
 			status, lastErr := definitionStatus(t, db, "tpl-1")
 			require.Equal(t, StatusReady, status)
 			require.Empty(t, lastErr)
-			_, ok := getCachedTemplateInfo("tpl-1")
-			require.True(t, ok, "caches must be kept when nothing was written")
+			_, ok := getCachedTemplateList()
+			require.True(t, ok, "list cache must be kept when nothing was written")
+			_, ok = getCachedTemplateInfo("tpl-1")
+			require.True(t, ok, "info cache must be kept when nothing was written")
 		})
 	}
 }

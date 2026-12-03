@@ -1686,13 +1686,20 @@ func claimTemplateAliasByJobOrderTx(tx *gorm.DB, templateID string, claimantJobR
 // builds.
 //
 // published is false (with a nil error) when the job row is gone, terminal or
-// not a CREATE: the definition is left alone. Known residual (follow-up): the
-// TC stale-job sweep (failStaleJobs) marks a RUNNING job FAILED after an hour
-// without progress, whatever its phase. If distribution / replica creation
-// runs past that and then hits a persist error, the job is already terminal
-// here and the definition stays PENDING. A missing definition (hard
-// deleted by a concurrent delete) returns ErrTemplateNotFound. FAILED never
-// claims an alias, so no alias handling is needed here.
+// not a CREATE: the definition is left alone. A missing definition (hard
+// deleted by a concurrent force delete) returns ErrTemplateNotFound. FAILED
+// never claims an alias, so no alias handling is needed here.
+//
+// Known residuals (follow-up):
+//   - The TC stale-job sweep (failStaleJobs) marks a job that is RUNNING and
+//     not PULLING FAILED after an hour without progress. If distribution /
+//     replica creation runs past that and then hits a persist error, the job
+//     is already terminal here and the definition stays PENDING.
+//   - templateJobTerminal treats BUILT as active, but force delete
+//     (failActiveTemplateWork) only fails PENDING/RUNNING jobs. A BUILT job
+//     row that survives a failed metadata cleanup still passes this check
+//     against a same-ID new generation. Closing it needs a latest-job check
+//     here or failing BUILT jobs on force delete.
 func publishCreateFailedIfJobActive(ctx context.Context, templateID, jobID, lastError string) (published bool, err error) {
 	if !isReady() {
 		return false, ErrTemplateStoreNotInitialized

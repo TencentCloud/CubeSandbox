@@ -118,8 +118,9 @@ and other operations are not changed by this: on persistErr they still fail
 only the job (follow-up).
 
 Known residual (follow-up): TC's stale-job sweep (`failStaleJobs`) marks a
-RUNNING job FAILED after an hour without progress, whatever its phase,
-including DISTRIBUTING and CREATING_TEMPLATE. If distribution or replica
+job that is RUNNING and not PULLING FAILED after an hour without progress,
+including in DISTRIBUTING and CREATING_TEMPLATE (PENDING and PULLING have
+shorter tiers; BUILT is not swept). If distribution or replica
 creation runs past that and then hits persistErr, the job is already terminal,
 `publishCreateFailedIfJobActive` does not write, and the definition stays
 PENDING with the job FAILED, as before this change.
@@ -130,7 +131,10 @@ cleanup fails, READY rows of the nodes that did persist can remain next to the
 FAILED definition. A FAILED definition therefore does not guarantee that no
 usable replica exists. To keep deletes safe, `shouldCheckInUse` still runs
 the in-use check for a FAILED definition while any READY replica row remains;
-a FAILED definition with no READY row skips it, as before. This guard covers
+a FAILED definition with no READY row skips it, as before. The guard is
+deliberately conservative: it also counts READY rows with
+`cleanup_required=true`, which the scheduler does not use, so such a delete
+may run an in-use check it does not strictly need. This guard covers
 the delete path only. The re-submit branch over a FAILED definition in
 `submitTemplateFromImage` / `SubmitTemplateCommit` cleans up replicas without
 an in-use check, but it is not reachable through the normal API: request
@@ -155,32 +159,46 @@ Invariants:
     schedule sandboxes;
   - definition untouched: `prepareRedoTemplateReplicas` fails before the
     definition is written at all.
-- A concurrent delete is not turned into a second failure. Once it has
-  hard-deleted the definition row, both writers (`publishTemplateStatusWithAlias`
-  and `publishCreateFailedIfJobActive`) get `ErrTemplateNotFound`. A force
-  delete first marks the job FAILED and only then removes the definition; in
-  that window `publishCreateFailedIfJobActive` sees a terminal job and returns
-  `published=false` with no error, leaving the definition alone. Both writers
-  also reject a DELETING definition, but that check is defensive: no current
-  writer sets a definition to DELETING.
+- A concurrent force delete is not turned into a second failure (a normal
+  delete is rejected while the job is active). Once it has hard-deleted the
+  definition row, both writers (`publishTemplateStatusWithAlias` and
+  `publishCreateFailedIfJobActive`) get `ErrTemplateNotFound`. A force delete
+  first marks PENDING/RUNNING jobs FAILED and only then removes the
+  definition; in that window `publishCreateFailedIfJobActive` sees a terminal
+  job and returns `published=false` with no error, leaving the definition
+  alone. Both writers also reject a DELETING definition, but that check is
+  defensive: no current writer sets a definition to DELETING.
+  Known residual (follow-up): this holds for PENDING/RUNNING jobs only.
+  `failActiveTemplateWork` does not mark BUILT jobs FAILED, while
+  `templateJobTerminal` treats BUILT as active. If `cleanupTemplateMetadata`
+  fails after the definition is deleted, `deleteTemplateWithTargets` returns
+  before `cleanupTemplateJobs`, so a BUILT job row can survive and the
+  image-job reconciler can replay it against a new generation re-created
+  under the same template ID. Closing this needs a latest-job check in the
+  writer or failing BUILT jobs on force delete.
 - Alias claim on publish is gated on `status != FAILED`: READY and
   PARTIALLY_READY claim the requested alias, FAILED skips the claim. Skipping
   the claim does not release an alias the template already holds. A manual
   alias set (`SetTemplateAlias`) is stricter and requires READY.
-- Sandbox creation does not check the definition status. It only requires a
-  READY replica on a healthy node (`EnsureTemplateLocalityReady`), so the
-  definition status is a user-visible summary and not a scheduling gate.
-- Both error texts are public: the definition's `last_error` is returned as
-  `last_error` by `GET /templates/:id`, and the job row's `error_message`
-  column is returned as `message` by `GET /templates/:id/builds/:bid/status`.
+- Sandbox creation does not check the definition status. It requires a
+  schedulable replica on a healthy node (`EnsureTemplateLocalityReady`): a
+  replica that is READY and not `cleanup_required` (`isReplicaSchedulableNow`).
+  The definition status is therefore a user-visible summary and not a
+  scheduling gate.
+- Both error texts are public: the definition's `last_error` column is
+  returned as `lastError` by the CubeOps route `GET /templates/:id` (CubeOps
+  camel-cases top-level keys) and as `last_error` by CubeMaster's native
+  `GET /cube/template`; the job row's `error_message` column is returned as
+  `message` by `GET /templates/:id/builds/:bid/status`.
   Only the create persistErr path is sanitized: it writes user-readable text
   to the job row, and to the definition when the publish
   succeeds (if the publish fails, only the job row is updated, with
   "; template status could not be updated" appended unless the definition is
   gone), and its raw error goes to CubeMaster logs only. Other failure
   branches of `finishTemplateImageJobAfterArtifact` (distribution failure,
-  job reload, redo prepare, definition registration, and redo persistErr)
-  still write the raw error to the job row (follow-up).
+  job reload, redo prepare, definition registration, redo persistErr, and a
+  `finalizeTemplateReplicas` / status-publish failure when there is no
+  persistErr) still write the raw error to the job row (follow-up).
 
 ### 3.3 Error mapping
 

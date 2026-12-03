@@ -431,8 +431,10 @@ func (t *templateCleanupTargets) shouldCheckInUse() bool {
 	// FAILED normally means no replica is usable, so the in-use check is
 	// skipped. A partial replica persistence failure on create can leave
 	// READY rows behind a FAILED definition (e.g. an adopted artifact is not
-	// cleaned up), and sandbox scheduling only needs a READY replica, so keep
-	// the check while any READY row remains.
+	// cleaned up), and such a replica can still be scheduled, so keep the
+	// check while any READY row remains. This is deliberately conservative:
+	// it also counts READY rows with CleanupRequired set, which
+	// isReplicaSchedulableNow excludes.
 	for _, replica := range t.Replicas {
 		if strings.EqualFold(strings.TrimSpace(replica.Status), ReplicaStatusReady) {
 			return true

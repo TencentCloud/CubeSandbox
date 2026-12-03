@@ -275,7 +275,11 @@ func patchPersistErrCommon(patches *gomonkey.Patches, rec *persistErrCallChainRe
 	patches.ApplyFunc(publishCreateFailedIfJobActive, func(ctx context.Context, templateID, jobID, lastError string) (bool, error) {
 		rec.publishCalls = append(rec.publishCalls, templateID+"/"+jobID)
 		rec.publishedErrors = append(rec.publishedErrors, lastError)
-		return true, rec.publishErr
+		// Mirror the real contract: published is false whenever err != nil.
+		if rec.publishErr != nil {
+			return false, rec.publishErr
+		}
+		return true, nil
 	})
 	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
 }
