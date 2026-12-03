@@ -11,16 +11,12 @@
 {{- fail "StatefulSet mode requires a compute selector and positive maxUnavailable and operator replicas" }}
 {{- end }}
 {{- $strategy := $settings.upgradeStrategy }}
-{{- if not (has $strategy.type (list "migrate-tap" "pause-resume")) }}
-{{- fail "unsupported cubeNode.statefulSet.upgradeStrategy.type (supported: migrate-tap, pause-resume)" }}
-{{- end }}
-{{- if and .Values.cubeNode.hostNetwork (ne $strategy.type "pause-resume") }}
-{{- fail "cubeNode.hostNetwork=true requires cubeNode.statefulSet.upgradeStrategy.type=pause-resume" }}
+{{- if ne $strategy.type "pause-resume" }}
+{{- fail "unsupported cubeNode.statefulSet.upgradeStrategy.type (supported: pause-resume)" }}
 {{- end }}
 {{- if or (hasKey $strategy "drainTimeoutSeconds") (hasKey $strategy "pauseConcurrency") (hasKey $strategy "resumeConcurrency") }}
 {{- fail "pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume" }}
 {{- end }}
-{{- if eq $strategy.type "pause-resume" }}
 {{- $external := .Values.externalControlPlane }}
 {{- if not (or (and $external.enabled $external.opsEndpoint $external.masterEndpoint) (and (not $external.enabled) (eq (include "cube.opsEnabled" .) "true") .Values.controlPlane.enabled .Values.controlPlane.master.enabled)) }}
 {{- fail "pause-resume requires CubeOps and CubeMaster endpoints" }}
@@ -28,7 +24,6 @@
 {{- $pause := $strategy.pauseResume | default dict }}
 {{- if or (lt (int $pause.drainTimeoutSeconds) 1) (lt (int $pause.pauseConcurrency) 1) (lt (int $pause.resumeConcurrency) 1) }}
 {{- fail "pause-resume requires a positive drain timeout and pause/resume concurrency" }}
-{{- end }}
 {{- end }}
 {{- end }}
 {{- $controlPlaneSelector := .Values.placement.controlPlane.nodeSelector -}}

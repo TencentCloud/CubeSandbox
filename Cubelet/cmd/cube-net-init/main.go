@@ -1,30 +1,72 @@
 package main
 
 import (
-	"flag"
+	"errors"
+	"fmt"
 	"log"
-	"os"
+	"strconv"
+	"strings"
 
-	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/netupgrade"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	padPrefix    = "_cube_pad"
+	padGroup     = 0x43554245
+	ifindexFloor = 64
 )
 
 func main() {
-	var opts netupgrade.InitOptions
-	flag.StringVar(&opts.PinDir, "pin-dir", "/run/cube-node-netns", "host mount namespace directory")
-	flag.StringVar(&opts.SandboxCIDR, "sandbox-cidr", os.Getenv("CUBE_SANDBOX_NETWORK_CIDR"), "sandbox IPv4 CIDR")
-	flag.IntVar(&opts.IfindexFloor, "ifindex-floor", netupgrade.IfindexFloor, "minimum automatic ifindex allocation watermark")
-	strategy := flag.String("upgrade-strategy", "", "CubeNode upgrade strategy (required)")
-	gateOnly := flag.Bool("startup-gate", false, "only install the Pod startup firewall gate")
-	gateDevice := flag.String("startup-gate-interface", "", "Pod interface for the startup gate (default: auto-detect)")
-	flag.Parse()
-
-	if *gateOnly {
-		if err := netupgrade.RunGate(*strategy, *gateDevice); err != nil {
-			log.Fatal(err)
-		}
-		return
+	if err := padIfindexes(); err != nil {
+		log.Fatalf("advance Pod ifindex watermark: %v", err)
 	}
-	if err := netupgrade.RunInit(*strategy, opts); err != nil {
-		log.Fatal(err)
+}
+
+func padIfindexes() (err error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return err
+	}
+	names := make(map[string]bool, len(links))
+	var havePads bool
+	for _, link := range links {
+		attrs := link.Attrs()
+		names[attrs.Name] = true
+		if attrs.Group != padGroup {
+			continue
+		}
+		if _, ok := link.(*netlink.Dummy); !ok || !strings.HasPrefix(attrs.Name, padPrefix) {
+			return fmt.Errorf("ifindex padding group contains unexpected link %s", attrs.Name)
+		}
+		havePads = true
+	}
+	defer func() {
+		if havePads {
+			req := nl.NewNetlinkRequest(unix.RTM_DELLINK, unix.NLM_F_ACK)
+			req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+			req.AddData(nl.NewRtAttr(unix.IFLA_GROUP, nl.Uint32Attr(padGroup)))
+			if _, cleanupErr := req.Execute(unix.NETLINK_ROUTE, 0); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("delete ifindex padding group: %w", cleanupErr))
+			}
+		}
+	}()
+	for seq := 0; ; seq++ {
+		name := padPrefix + strconv.FormatInt(int64(seq), 36)
+		if names[name] {
+			continue
+		}
+		pad := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Group: padGroup}}
+		if err := netlink.LinkAdd(pad); err != nil {
+			return err
+		}
+		havePads = true
+		if pad.Index == 0 {
+			return fmt.Errorf("failed to resolve ifindex for %s", name)
+		}
+		if pad.Index >= ifindexFloor {
+			return nil
+		}
 	}
 }

@@ -20,7 +20,6 @@ TMP_CUBE="${TMP_CUBE:-/tmp/cube}"
 BOOTSTRAP_STATE="${BOOTSTRAP_STATE:-/var/lib/cube-node-bootstrap}"
 ANCHOR_PIN_DIR="${ANCHOR_PIN_DIR:-/run/cube-node-mntns}"
 ANCHOR_PIN_FILE="${ANCHOR_PIN_FILE:-${ANCHOR_PIN_DIR}/anchor}"
-NETNS_PIN_DIR="${NETNS_PIN_DIR:-/run/cube-node-netns}"
 CUBE_NETWORK_CIDR="${CUBE_NETWORK_CIDR:-172.16.0.0/18}"
 CUBE_NETWORK_DEVICE="${CUBE_NETWORK_DEVICE:-eth0}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -71,25 +70,6 @@ network_address="$(ipv4_number "${CUBE_NETWORK_CIDR%/*}")" || { echo 'invalid CU
 network_bits="${CUBE_NETWORK_CIDR#*/}"
 [[ "${network_bits}" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || { echo 'invalid CUBE_NETWORK_CIDR prefix length' >&2; exit 1; }
 host_bits=$((32 - network_bits))
-
-if [[ -d "${NETNS_PIN_DIR}" ]]; then
-  (
-    if [[ "${DRY_RUN}" != "1" ]]; then
-      exec 9>"${NETNS_PIN_DIR}/.lock"
-      flock -x 9
-    fi
-    log "unmounting Big Pod network namespace anchors ${NETNS_PIN_DIR}"
-    for anchor in "${NETNS_PIN_DIR}"/netns-*; do
-      [[ -e "${anchor}" ]] || continue
-      unmount_path "${anchor}"
-    done
-    if [[ "${DRY_RUN}" != "1" ]]; then
-      exec 9>&-
-    fi
-    unmount_path "${NETNS_PIN_DIR}"
-    run "rm -rf '${NETNS_PIN_DIR}'"
-  )
-fi
 
 log "unmounting Big Pod anchor mount namespace ${ANCHOR_PIN_DIR}"
 unmount_path "${ANCHOR_PIN_FILE}"

@@ -444,11 +444,6 @@ func (s *NetworkController) startControllerRuntime() error {
 	if err := s.recover(); err != nil {
 		return err
 	}
-	if s.cfg.AfterRecover != nil {
-		if err := s.cfg.AfterRecover(); err != nil {
-			return fmt.Errorf("network post-recovery hook: %w", err)
-		}
-	}
 	// Stale HashOfMaps cleanup is part of startup reconciliation. Complete it
 	// before starting the reaper, background pool creation, or returning the
 	// controller to request-serving code so it cannot race a new TAP lifecycle.

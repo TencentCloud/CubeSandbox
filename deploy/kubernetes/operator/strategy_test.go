@@ -17,9 +17,10 @@ type fakeStrategy struct {
 	prepareReady, finalizeDone   bool
 	prepared, finalized, aborted []string
 	failPrepare                  string
+	prepareDetail                string
 }
 
-func (*fakeStrategy) Name() string { return migrateTap }
+func (*fakeStrategy) Name() string { return "test-strategy" }
 
 func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet) (bool, string, error) {
 	if !s.prepareReady && set.Annotations[upgradePhaseKey] == "" {
@@ -32,7 +33,7 @@ func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.Sta
 	if !s.prepareReady {
 		return false, "pausing", nil
 	}
-	return true, "resuming", nil
+	return true, s.prepareDetail, nil
 }
 
 func TestStrategyErrorKeepsOtherNodesMoving(t *testing.T) {
@@ -47,6 +48,9 @@ func TestStrategyErrorKeepsOtherNodesMoving(t *testing.T) {
 		t.Fatal(err)
 	}
 	sets := client.AppsV1().StatefulSets(config.Namespace)
+	strategy := &fakeStrategy{failPrepare: first.Name, prepareReady: true, prepareDetail: "resuming"}
+	options.strategy = strategy
+	options.UpgradeStrategy.Type = strategy.Name()
 	for _, node := range []string{first.Name, second.Name} {
 		set := desiredSet(config, options, template, node)
 		set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "latest", UpdateRevision: "latest"}
@@ -56,8 +60,6 @@ func TestStrategyErrorKeepsOtherNodesMoving(t *testing.T) {
 		}
 	}
 	template.Annotations = map[string]string{"rollout": "new"}
-	strategy := &fakeStrategy{failPrepare: first.Name, prepareReady: true}
-	options.strategy = strategy
 	options.MaxUnavailable = 2
 	if err := ctrl.reconcileNodes(ctx, config, options, template); err == nil || !strings.Contains(err.Error(), "drain blocked") {
 		t.Fatalf("must report the failed drain: %v", err)
@@ -90,7 +92,7 @@ func TestStrategyRollout(t *testing.T) {
 	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
 	sets := client.AppsV1().StatefulSets(config.Namespace)
 	configs := client.CoreV1().ConfigMaps(config.Namespace)
-	strategy := &fakeStrategy{}
+	strategy := &fakeStrategy{prepareDetail: "resuming"}
 	oldTemplate := config.Data["pod-template.yaml"]
 	newTemplate := strings.ReplaceAll(oldTemplate, "cubelet:old", "cubelet:new")
 	apply := func(template string) {
@@ -107,6 +109,7 @@ func TestStrategyRollout(t *testing.T) {
 			t.Fatal(err)
 		}
 		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
 		if err := ctrl.reconcileNodes(ctx, currentConfig, options, template); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +137,7 @@ func TestStrategyRollout(t *testing.T) {
 	assert := func(node *core.Node, image, phase string) {
 		t.Helper()
 		set := get(node)
-		if set.Annotations[upgradeStrategyKey] != migrateTap || set.Annotations[upgradePhaseKey] != phase || set.Spec.Template.Spec.Containers[0].Image != image {
+		if set.Annotations[upgradeStrategyKey] != strategy.Name() || set.Annotations[upgradePhaseKey] != phase || set.Spec.Template.Spec.Containers[0].Image != image {
 			t.Fatalf("%s: image=%s annotations=%v", node.Name, set.Spec.Template.Spec.Containers[0].Image, set.Annotations)
 		}
 	}
@@ -182,9 +185,9 @@ func TestStrategyRollout(t *testing.T) {
 
 func TestRejectUnsupportedStrategy(t *testing.T) {
 	config, node := rolloutFixture()
-	config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"migrate-tap"`, `"local-pause-resume"`, 1)
+	config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"type":"pause-resume"`, `"type":"migrate-tap"`, 1)
 	ctrl := &controller{client: fake.NewSimpleClientset(config, node), namespace: config.Namespace, templateName: config.Name}
-	if err := ctrl.reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "supported: migrate-tap") {
+	if err := ctrl.reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), `unsupported upgrade strategy "migrate-tap" (supported: pause-resume)`) {
 		t.Fatalf("expected unsupported strategy error, got %v", err)
 	}
 }

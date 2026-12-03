@@ -304,9 +304,9 @@ bootstrap:
 
 ### 8.3 cube-node 网络与 Pod 重建
 
-设置 `cubeNode.hostNetwork: true` 可使用节点 IP。宿主网络仅支持 `pause-resume`，不执行 TAP 迁移，也不安装 Pod 网络启动门闩。启用前请确认宿主机端口和 CIDR 无冲突。已有 release 切换模式见[升级](./upgrade.md#切换-big-pod-网络模式)。
+设置 `cubeNode.hostNetwork: true` 可使用节点 IP。启用前请确认宿主机端口和 CIDR 无冲突。已有 release 切换模式见[升级](./upgrade.md#切换-big-pod-网络模式)。
 
-在 Pod 网络下，`migrate-tap` 会在同一健康节点上把沙箱 TAP 迁入新 Pod 的网络命名空间，并恢复转发。固定 Pod IP 是保留 L4 存量连接的必要条件，但不保证连接存活。TKE 配置仅在 Pod 网络模式下请求固定 Pod IP，要求启用共享网卡 VPC-CNI 和固定 Pod IP 支持。
+两种网络模式都用 `pause-resume` 滚动升级。升级不要求固定 Pod IP；沙箱恢复后，客户端需要重连。TKE 配置仅在 Pod 网络模式下请求固定 Pod IP，要求启用共享网卡 VPC-CNI 和固定 Pod IP 支持。
 
 ### 8.4 链路追踪配置
 

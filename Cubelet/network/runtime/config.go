@@ -22,8 +22,6 @@ const (
 
 // Config keeps the embedded network runtime settings aligned with Cubelet.
 type Config struct {
-	AfterRecover func() error
-
 	// OperatorAllowOut is layered onto every installed policy, never persisted as caller state.
 	OperatorAllowOut []string
 

@@ -14,7 +14,6 @@ import (
 
 	"github.com/containerd/plugin"
 	"github.com/google/uuid"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/netupgrade"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
 	. "github.com/tencentcloud/CubeSandbox/Cubelet/network/types"
@@ -123,9 +122,8 @@ func initTapPlugin(ic *plugin.InitContext) (*local, error) {
 		return nil, err
 	}
 
-	runtimeConfig := networkRuntimeConfigFromPluginConfig(config, tapInitNum)
-	runtimeConfig.AfterRecover = netupgrade.StartupHookFromEnv()
-	networkRuntime, err := networkruntime.NewNetworkController(runtimeConfig)
+	networkRuntime, err := networkruntime.NewNetworkController(
+		networkRuntimeConfigFromPluginConfig(config, tapInitNum))
 	if err != nil {
 		return nil, err
 	}

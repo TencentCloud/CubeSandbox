@@ -213,9 +213,9 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## 计算面 / PVM / 沙箱
 
-### `cube-net-init` 报网卡编号冲突
+### `cube-net-init` 启动失败
 
-先查 init 日志中的设备名和 ifindex，再检查新 Pod 网络命名空间中占用该编号的接口及节点上 `/run/cube-node-netns/netns-*` 保留的旧命名空间。如果 CNI 每次都抢占同一编号，反复删 Pod 也不会释放它。不要手工删除仍有活跃 TAP 的锚点；先解决冲突，无法解决时安排排空后的维护窗口。
+先查看 init 容器日志。它在当前 Pod 网络命名空间内用临时 dummy 接口推进 ifindex 自动分配水位，并在 Cubelet 启动前清理这些接口。
 
 ### `pvm-host-bootstrap` 反复重启 / 节点 reboot
 
@@ -264,13 +264,13 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c cubelet 
 
 ### 某个节点上所有沙箱同时断网
 
-先对比 `cube-node` Pod 的 AGE / UID 与故障时间。如果刚重建，确认新 Pod 已 Ready、保留了预期的固定 IP，并检查 `cube-net-init` 和 Cubelet 的恢复日志：
+先对比 `cube-node` Pod 的 AGE / UID 与故障时间。如果刚重建，确认新 Pod 已 Ready，且沙箱已恢复：
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
 ```
 
-- 如果只有已有 TCP 连接断开，尝试重连并确认 Pod IP 是否变化。滚动限制和排空条件见[升级](./upgrade.md)。
+- 如果只有已有 TCP 连接断开，尝试重连。滚动限制和排空条件见[升级](./upgrade.md)。
 
 ### 如何在 Kubernetes 部署中运行 `cubecli`？
 
@@ -417,7 +417,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### `helm upgrade` 会不会中断存量沙箱？Pod IP 会变吗？
 
-**升 Big Pod 运行时镜像 / 改 Pod template 会 recreate Pod（UID 会变）。** 在同一个健康节点上，沙箱 TAP 会迁入新 Pod 的网络命名空间。配置固定 Pod IP（TKE 见 `values-tke.yaml`）时，已建立的 L4 TCP 连接可通过重传跨过短暂停顿，Pod IP 保持不变；没有固定 IP 时请先 drain——见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。只升 Installer / Bootstrap / PVM 且不动 Big Pod template 时，Big Pod 可保持不变。步骤与红线见 [升级](./upgrade.md)。
+**升级 Big Pod 运行时镜像或修改 Pod 模板会重建 Pod（UID 会变）。** Operator 暂停运行中的沙箱，替换 Pod 后再恢复。Pod IP 可能变化；即使配置了固定 IP，客户端也需要重连。只升级 Installer、Bootstrap 或 PVM 镜像且不改 Big Pod 模板，不会重建 Big Pod。详见[升级](./upgrade.md)。
 
 会 recreate Big Pod 的典型操作：bump `images.cubelet` 等运行时镜像、增删容器、改 volumeMount / securityContext / 容器名 / env。
 

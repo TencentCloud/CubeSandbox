@@ -1,7 +1,6 @@
 {{- define "cube.nodePodTemplate" -}}
 {{- $annotations := .Values.cubeNode.podAnnotations | default dict | deepCopy -}}
 {{- $resources := .Values.cubeNode.resources | deepCopy -}}
-{{- $strategy := .Values.cubeNode.statefulSet.upgradeStrategy.type -}}
 {{- $hostNetwork := .Values.cubeNode.hostNetwork -}}
 {{- if and (eq .Values.global.platform "tke") (not $hostNetwork) -}}
 {{- $_ := set $annotations "tke.cloud.tencent.com/vpc-ip-claim-delete-policy" "Never" -}}
@@ -29,22 +28,6 @@
       {{- end }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       initContainers:
-        {{- if eq $strategy "migrate-tap" }}
-        - name: cube-net-gate
-          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
-          imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
-          command: ["/usr/local/bin/cube-net-init"]
-          args:
-            - --startup-gate
-            - --upgrade-strategy={{ $strategy }}
-            {{- if .Values.cubeNode.network.ethName }}
-            - {{ printf "--startup-gate-interface=%s" .Values.cubeNode.network.ethName | quote }}
-            {{- else if not .Values.cubeNode.network.autoDetectEthName }}
-            - --startup-gate-interface=eth0
-            {{- end }}
-          securityContext:
-            privileged: true
-        {{- end }}
         # Start CubeNode only after node preparation is ready.
         - name: wait-node-prep
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
@@ -68,11 +51,6 @@
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubelet "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubelet.pullPolicy }}
           command: ["/usr/local/bin/cube-net-init"]
-          args:
-            {{- if eq $strategy "migrate-tap" }}
-            - --sandbox-cidr={{ .Values.cubeNode.network.cidr | default "192.168.0.0/18" }}
-            {{- end }}
-            - --upgrade-strategy={{ $strategy }}
           securityContext:
             privileged: true
         {{- end }}
@@ -91,8 +69,6 @@
               value: run
             - name: CUBELET_DEPLOYED_IN_BIG_POD
               value: "true"
-            - name: CUBE_UPGRADE_STRATEGY
-              value: {{ $strategy | quote }}
             - name: CUBELET_SHARED_MNT_PATHS
               value: {{ printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube | quote }}
             {{- with .Values.cubeNode.env }}

@@ -2,10 +2,7 @@
 
 Chart 为每个计算节点运行一个 `cube-node` StatefulSet。Big Pod 模板变更会重建 Pod，Operator 用 `cubeNode.statefulSet.maxUnavailable` 限制同时更新的节点数。保持网络模式不变时，可使用标准 `helm upgrade` 滚动升级。
 
-通过 `cubeNode.statefulSet.upgradeStrategy.type` 选择策略：
-
-- `pause-resume`（默认）：依赖 CubeOps 和 CubeMaster。排空期间阻止新沙箱落入节点，新 Pod 健康后只恢复本次升级暂停的沙箱，不保留既有连接。如果有可用的远端快照而原节点不可调度，沙箱可能恢复到其他兼容节点。
-- `migrate-tap`（仅 Pod 网络）：沙箱继续运行，TAP 在同一健康节点上迁入新 Pod。固定 Pod IP 让存量 L4 TCP 有机会靠重传恢复，但数据面就绪前仍可能收到 RST；不能接受连接重置时，请先排空沙箱。七层代理终止的连接、节点故障和跨节点迁移不在此恢复范围内。
+`cubeNode.statefulSet.upgradeStrategy.type` 默认为 `pause-resume`，依赖 CubeOps 和 CubeMaster。排空期间阻止新沙箱落入节点，新 Pod 健康后只恢复本次升级暂停的沙箱。不要求固定 Pod IP，也不保留既有连接。如果有可用的远端快照而原节点不可调度，沙箱可能恢复到其他兼容节点。
 
 高密度节点可在 `cubeNode.statefulSet.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，同时调整 Helm 滚动超时。排空超时不会重建 Pod。取消进行中的暂停恢复升级时，请使用支持 `pause-resume` 的 Chart 和 Operator 恢复旧配置，让 Operator 恢复沙箱并撤销本次隔离。
 
@@ -100,7 +97,7 @@ images:
 **⚠️警告：** 在生产环境中执行升级时，请逐个节点、组件进行灰度升级。全量操作是非常危险的！
 
 ::: warning Preview 版本警告
-升级 Big Pod 运行时镜像会重建 Pod。若无固定 Pod IP，或业务不能容忍短暂停包，升级前请先排空。
+升级 Big Pod 运行时镜像会重建 Pod。若业务不能容忍暂停或重连，升级前请先排空。
 :::
 
 ```bash

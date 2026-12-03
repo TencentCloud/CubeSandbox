@@ -17,7 +17,7 @@ import (
 
 func rolloutFixture() (*core.ConfigMap, *core.Node) {
 	return &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "template", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"}}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
 		"pod-template.yaml": `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`,
 	}}, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 }
@@ -25,35 +25,22 @@ func rolloutFixture() (*core.ConfigMap, *core.Node) {
 func TestLoadConfigNetworkMode(t *testing.T) {
 	for _, test := range []struct {
 		name        string
-		strategy    string
 		hostNetwork bool
-		wantError   bool
 	}{
-		{name: "pod network with migrate-tap", strategy: migrateTap},
-		{name: "pod network with pause-resume", strategy: pauseResume},
-		{name: "host network with pause-resume", strategy: pauseResume, hostNetwork: true},
-		{name: "host network rejects migrate-tap", strategy: migrateTap, hostNetwork: true, wantError: true},
+		{name: "pod network"},
+		{name: "host network", hostNetwork: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, _ := rolloutFixture()
-			if test.strategy == pauseResume {
-				config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"upgradeStrategy":{"type":"migrate-tap"}`, `"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}`, 1)
-			}
 			if test.hostNetwork {
 				config.Data["pod-template.yaml"] = strings.Replace(config.Data["pod-template.yaml"], `"hostPID":true`, `"hostPID":true,"hostNetwork":true`, 1)
 			}
 			ctrl := &controller{client: fake.NewSimpleClientset(config), namespace: config.Namespace, templateName: config.Name}
 			_, options, template, err := ctrl.loadConfig(context.Background())
-			if test.wantError {
-				if err == nil || !strings.Contains(err.Error(), "host networking requires pause-resume") {
-					t.Fatalf("expected a host networking strategy error, got %v", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if template.Spec.HostNetwork != test.hostNetwork || options.strategy.Name() != test.strategy {
+			if template.Spec.HostNetwork != test.hostNetwork || options.strategy.Name() != pauseResume {
 				t.Fatalf("unexpected hostNetwork=%t strategy=%s", template.Spec.HostNetwork, options.strategy.Name())
 			}
 		})

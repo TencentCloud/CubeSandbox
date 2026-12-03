@@ -18,9 +18,9 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	const oldImage = "cubelet:old"
 	const missingImage = "cubelet:missing"
 	const newImage = "cubelet:new"
-	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-net-gate","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
+	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-net-init","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"}}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
 		"pod-template.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
 	}}
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
@@ -31,9 +31,16 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	nodeName, _ := nodeIdentity(node.Name)
 	setName := "cube-node-" + nodeName
 	pullName := setName + prepullSuffix
+	strategy := &fakeStrategy{prepareReady: true}
 	reconcile := func() {
 		t.Helper()
-		if err := ctrl.reconcile(ctx); err != nil {
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		if err := ctrl.reconcileNodes(ctx, currentConfig, options, template); err != nil {
 			t.Fatal(err)
 		}
 	}

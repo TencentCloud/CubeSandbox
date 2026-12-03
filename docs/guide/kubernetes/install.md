@@ -305,9 +305,9 @@ bootstrap:
 
 ### 8.3 cube-node networking and Pod recreation
 
-Set `cubeNode.hostNetwork: true` to use the node IP. Host networking requires `pause-resume` and does not use the Pod-network TAP migration or startup gate. Verify node ports and CIDRs before enabling it. See [Upgrade](./upgrade.md#switching-the-big-pod-network-mode) for switching an existing release.
+Set `cubeNode.hostNetwork: true` to use the node IP. Verify node ports and CIDRs before enabling it. See [Upgrade](./upgrade.md#switching-the-big-pod-network-mode) for switching an existing release.
 
-In Pod network mode, `migrate-tap` moves sandbox TAP devices into the new Pod's network namespace and restores forwarding on the same healthy node. A fixed Pod IP is necessary but does not guarantee that established L4 connections survive. The TKE profile requests fixed IPs only in Pod network mode and requires shared-ENI VPC-CNI with fixed Pod IP support.
+Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is not required, and clients must reconnect after the sandbox resumes. The TKE profile requests fixed IPs only in Pod network mode and requires shared-ENI VPC-CNI with fixed Pod IP support.
 
 ### 8.4 Tracing configuration
 

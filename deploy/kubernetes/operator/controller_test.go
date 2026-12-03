@@ -20,7 +20,7 @@ import (
 func TestReconcileRolloutAndRetirement(t *testing.T) {
 	ctx := context.Background()
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"upgradeStrategy":{"type":"migrate-tap"},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
 		"pod-template.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
 	}}
 	first := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"compute": "true"}}}
@@ -32,9 +32,19 @@ func TestReconcileRolloutAndRetirement(t *testing.T) {
 	firstKey, _ := nodeIdentity(first.Name)
 	secondKey, _ := nodeIdentity(second.Name)
 	firstName, secondName := "cube-node-"+firstKey, "cube-node-"+secondKey
+	strategy := &fakeStrategy{prepareReady: true}
+	runReconcile := func() error {
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			return err
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		return ctrl.reconcileNodes(ctx, currentConfig, options, template)
+	}
 	reconcile := func() {
 		t.Helper()
-		if err := ctrl.reconcile(ctx); err != nil {
+		if err := runReconcile(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -159,7 +169,7 @@ func TestReconcileRolloutAndRetirement(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	if err := ctrl.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "claim API offline") {
+	if err := runReconcile(); err == nil || !strings.Contains(err.Error(), "claim API offline") {
 		t.Fatalf("expected retirement error, got %v", err)
 	}
 	if get(firstName).Spec.Template.Spec.Containers[0].Image != "fixed" {

@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	migrateTap         = "migrate-tap"
 	pauseResume        = "pause-resume"
 	upgradeStrategyKey = "cube.tencent.com/upgrade-strategy"
 	upgradePhaseKey    = "cube.tencent.com/upgrade-phase"
@@ -37,12 +36,10 @@ type upgradeStrategy interface {
 
 func (c *controller) newUpgradeStrategy(options settings) (upgradeStrategy, error) {
 	switch options.UpgradeStrategy.Type {
-	case migrateTap:
-		return migrateTapStrategy{}, nil
 	case pauseResume:
 		return newPauseResumeStrategy(c, options)
 	default:
-		return nil, fmt.Errorf("unsupported upgrade strategy %q (supported: migrate-tap, pause-resume)", options.UpgradeStrategy.Type)
+		return nil, fmt.Errorf("unsupported upgrade strategy %q (supported: %s)", options.UpgradeStrategy.Type, pauseResume)
 	}
 }
 

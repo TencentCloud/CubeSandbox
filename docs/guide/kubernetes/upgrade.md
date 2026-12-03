@@ -2,10 +2,7 @@
 
 The chart runs one `cube-node` StatefulSet per compute node. Big Pod template changes recreate Pods; the operator limits concurrent recreation with `cubeNode.statefulSet.maxUnavailable`. Use standard `helm upgrade` for rollouts that keep the same network mode.
 
-Choose `cubeNode.statefulSet.upgradeStrategy.type`:
-
-- `pause-resume` (default) requires CubeOps and CubeMaster. It blocks new placement during drain, pauses running sandboxes, and resumes only those paused by the upgrade after the replacement Pod is healthy. Existing connections are not preserved. Snapshots with a ready remote copy can restore to another compatible node if the original is unavailable to the scheduler.
-- `migrate-tap` (Pod networking only) keeps sandboxes running and moves their TAPs into the replacement Pod on the same healthy node. A fixed Pod IP lets L4 TCP recover by retransmitting, but packets can still be reset before the datapath is ready. Drain first if resets are unacceptable. L7 proxy-terminated connections, node failures, and cross-node migrations are outside this recovery path.
+`cubeNode.statefulSet.upgradeStrategy.type` defaults to `pause-resume`, which requires CubeOps and CubeMaster. It blocks new placement during drain, pauses running sandboxes, and resumes only those paused by the upgrade after the replacement Pod is healthy. Fixed Pod IPs are not required, and existing connections are not preserved. Snapshots with a ready remote copy can restore to another compatible node if the original is unavailable to the scheduler.
 
 For `pause-resume`, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `cubeNode.statefulSet.upgradeStrategy.pauseResume`, along with the Helm rollout timeout, for high-density nodes. A drain timeout blocks Pod replacement. To cancel an active rollout, reapply the previous settings with a chart and operator that support `pause-resume` so the operator can restore the paused sandboxes and remove its isolation.
 
@@ -101,7 +98,7 @@ Only change the keys you truly need to bump; leave other images alone. Full key 
 **⚠️ Warning:** In production, canary-upgrade node by node and component by component. A full-fleet upgrade is very dangerous!
 
 ::: warning Preview version warning
-Big Pod runtime image changes recreate Pods. Drain first if fixed Pod IPs are unavailable or the workload cannot tolerate a brief pause.
+Big Pod runtime image changes recreate Pods. Drain first if the workload cannot tolerate the pause or reconnect.
 :::
 
 ```bash

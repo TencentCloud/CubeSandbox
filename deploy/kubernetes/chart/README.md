@@ -900,7 +900,6 @@ sandboxes before Pod replacement and restores them afterward. It requires
 CubeOps and CubeMaster, does not migrate TAPs, and leaves already-paused
 sandboxes alone. It does not preserve active connections. Its drain timeout
 and pause/resume concurrency settings live under `cubeNode.statefulSet.upgradeStrategy.pauseResume`.
-On the Pod network, set the strategy to `migrate-tap` to keep guests running and migrate their TAPs instead.
 
 Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
@@ -908,13 +907,9 @@ the pre-pull succeeds. If it is stuck, check the pre-pull Pod events for image
 or registry errors. Use an immutable tag or digest with `IfNotPresent` so the
 replacement reuses the cached image without querying the registry.
 
-For `migrate-tap`, fixed Pod IPs are required but do not guarantee that established L4 connections
-survive a rollout. On TKE, enable shared-ENI VPC-CNI static IPs —
-`values-tke.yaml` requests fixed Pod IPs for cube-node only in Pod network mode.
-The first init container installs a temporary IPv4 firewall gate on the Pod's
-primary interface before waiting for node preparation. Cubelet removes it after
-CubeVS and active TAP recovery succeed. The gate does not cover the interval
-between CNI network setup and the first init container installing the rules.
+Fixed Pod IPs are not required for `pause-resume`. The TKE profile still requests
+fixed IPs for cube-node in Pod network mode and requires shared-ENI VPC-CNI with
+fixed Pod IP support.
 
 Migrating an existing DaemonSet release is a one-time drain-and-switch; see the
 [Upgrade guide](https://cubesandbox.com/guide/kubernetes/upgrade#migrating-from-legacy-daemonsets).
@@ -936,9 +931,8 @@ operator and managed sets with `helm test cube -n cube-system`.
 
 `cube-node` runs as one StatefulSet per compute node. Bumping Big Pod runtime images
 (`images.cubelet`, `images.waitNodePrep`, …) or changing the Pod template
-**recreates** the Big Pod (Pod UID change). Existing TAPs are moved to the new
-Pod network namespace on the same node. Stable Pod IPs are required to retain
-established L4 connections.
+**recreates** the Big Pod (Pod UID change). The operator pauses running sandboxes
+before replacement and resumes them afterward. Clients must reconnect.
 Artifact images bump only `cube-node-installer`; node-init
 images bump `cube-node-bootstrap`; PVM host image bumps only `cube-node-pvm`.
 See [Upgrade](https://cubesandbox.com/guide/kubernetes/upgrade).

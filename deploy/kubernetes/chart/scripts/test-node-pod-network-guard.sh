@@ -47,7 +47,6 @@ PY
 
 render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=12
-render "$TMP_DIR/migrate.yaml" --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap
 render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
@@ -56,7 +55,6 @@ render "$TMP_DIR/podnet.yaml" \
   --set bootstrap.nodeInit.checkHostPorts=false
 extract_big_pod "$TMP_DIR/base.yaml" "$TMP_DIR/base-node.yaml"
 extract_big_pod "$TMP_DIR/pause.yaml" "$TMP_DIR/pause-node.yaml"
-extract_big_pod "$TMP_DIR/migrate.yaml" "$TMP_DIR/migrate-node.yaml"
 extract_big_pod "$TMP_DIR/host.yaml" "$TMP_DIR/host-node.yaml"
 extract_big_pod "$TMP_DIR/tke.yaml" "$TMP_DIR/tke-node.yaml"
 extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
@@ -92,41 +90,30 @@ if grep -Eq 'tke.cloud.tencent.com/(vpc-ip-claim-delete-policy|eni-ip)|resources
   fail "host mode must not request or manage TKE fixed Pod IPs"
 fi
 grep -q '"ipClaimCleanup":"none"' "$TMP_DIR/host-node.yaml" || fail "host mode must disable claim cleanup"
+pod_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/base-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
+[[ "$pod_init_order" == 'wait-node-prep cube-net-init' ]] \
+  || fail "unexpected Pod networking init containers: $pod_init_order"
+grep -Fq 'command: ["/usr/local/bin/cube-net-init"]' "$TMP_DIR/base-node.yaml" \
+  || fail "Pod networking must run cube-net-init"
 if render "$TMP_DIR/host-migrate.yaml" --set cubeNode.hostNetwork=true \
     --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap 2> "$TMP_DIR/host-migrate.log"; then
   fail "the chart accepted migrate-tap on the host network"
 fi
-grep -Fq 'cubeNode.hostNetwork=true requires cubeNode.statefulSet.upgradeStrategy.type=pause-resume' "$TMP_DIR/host-migrate.log" \
-  || fail "the chart must explain why migrate-tap is not supported in host mode"
-init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/migrate-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
-[[ "$init_order" == 'cube-net-gate wait-node-prep cube-net-init' ]] \
-  || fail "startup gate must precede node preparation and TAP migration, got: $init_order"
-grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8},"type":"migrate-tap"}' "$TMP_DIR/migrate-node.yaml" \
-  || fail "the operator must receive the selected upgrade strategy"
-[[ "$(grep -Fc 'command: ["/usr/local/bin/cube-net-init"]' "$TMP_DIR/migrate-node.yaml")" == 2 ]] \
-  || fail "network init and gate must use cube-net-init"
-[[ "$(grep -c -- '--upgrade-strategy=migrate-tap$' "$TMP_DIR/migrate-node.yaml")" == 2 ]] \
-  || fail "network init and gate must receive the selected strategy"
-if grep -Fq -- '--ifindex-floor' "$TMP_DIR/migrate-node.yaml"; then
-  fail "the network init must use its built-in ifindex floor"
-fi
-for unsupported in local-pause-resume drain; do
+grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/host-migrate.log" \
+  || fail "the chart must identify supported strategies in host mode"
+for unsupported in migrate-tap drain; do
   if render "$TMP_DIR/invalid-strategy.yaml" --set-string "cubeNode.statefulSet.upgradeStrategy.type=$unsupported" 2> "$TMP_DIR/invalid-strategy.log"; then
     fail "the chart accepted $unsupported"
   fi
-  grep -Fq 'upgradeStrategy.type (supported: migrate-tap, pause-resume)' "$TMP_DIR/invalid-strategy.log" \
+  grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/invalid-strategy.log" \
     || fail "the chart must identify supported upgrade strategies"
 done
 grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":12,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/pause-node.yaml" \
   || fail "the operator must receive pause-resume"
 grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/base-node.yaml" \
   || fail "the operator must default to pause-resume"
-grep -q -- '--upgrade-strategy=pause-resume$' "$TMP_DIR/base-node.yaml" \
-  || fail "network init must receive pause-resume"
-grep -A1 'name: CUBE_UPGRADE_STRATEGY$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "pause-resume"$' \
-  || fail "cubelet must receive pause-resume"
-if grep -Eq 'name: cube-net-gate$|--sandbox-cidr=|--ifindex-floor' "$TMP_DIR/base-node.yaml"; then
-  fail "pause-resume must not install the gate or run TAP migration"
+if grep -Eq 'name: (cube-net-gate|CUBE_UPGRADE_STRATEGY)$|--(upgrade-strategy|startup-gate|sandbox-cidr|pin-dir|ifindex-floor)' "$TMP_DIR/base-node.yaml" "$TMP_DIR/host-node.yaml"; then
+  fail "the Pod template must not include TAP migration settings"
 fi
 if render "$TMP_DIR/no-ops.yaml" --set cubeOps.enabled=false 2> "$TMP_DIR/no-ops.log"; then
   fail "pause-resume without CubeOps must be rejected"
@@ -143,8 +130,6 @@ if render "$TMP_DIR/flat-concurrency.yaml" --set cubeNode.statefulSet.upgradeStr
 fi
 grep -Fq 'pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume' "$TMP_DIR/flat-concurrency.log" \
   || fail "the chart must identify the pauseResume settings block"
-grep -qx '            - --startup-gate' "$TMP_DIR/migrate-node.yaml" \
-  || fail "the first init must only install the startup gate"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "true"' \
   || fail "Pod network egress must preserve rules on shutdown"
 grep -q '"helm.sh/hook": post-install,post-upgrade,post-rollback' "$TMP_DIR/base.yaml" \

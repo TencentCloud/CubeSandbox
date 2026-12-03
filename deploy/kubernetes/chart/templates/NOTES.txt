@@ -55,7 +55,7 @@ External control plane:
 
 Cube Node StatefulSets (one per compute node):
   Operator: {{ include "cube.nodeOperatorName" . }}
-  Network: Pod. Configure fixed Pod IPs to preserve established L4 connections on recreation.
+  Network: {{ ternary "Host" "Pod" .Values.cubeNode.hostNetwork }}. Rollouts pause and resume sandboxes; clients must reconnect.
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
   NOTE: Remove cubeNode.hostNetworkChangeAck after migrating from the legacy DaemonSets.
 {{- end }}

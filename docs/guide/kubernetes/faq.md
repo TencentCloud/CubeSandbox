@@ -213,9 +213,9 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## Compute / PVM / sandbox
 
-### `cube-net-init` reports an interface index collision
+### `cube-net-init` fails
 
-Check the init logs for the device name and ifindex, then inspect the device occupying that index in the replacement Pod's network namespace and the old namespaces pinned under `/run/cube-node-netns/netns-*` on the node. If the CNI repeatedly assigns the occupied index, recreating the Pod will not free it. Do not remove anchors containing live TAPs; resolve the conflict or coordinate a drained maintenance window.
+Check the init container logs. It uses temporary dummy interfaces to advance automatic ifindex allocation in the Pod's network namespace and removes them before Cubelet starts.
 
 ### `pvm-host-bootstrap` keeps restarting / node reboots
 
@@ -264,13 +264,13 @@ A common cause is inability to reach CubeMaster (network / DNS).
 
 ### All sandboxes on one node lost network at the same time
 
-Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready, kept its expected fixed IP, and completed `cube-net-init` and Cubelet recovery:
+Compare the `cube-node` Pod's age and UID with the incident time. If the Pod was recreated, confirm the replacement is Ready and the sandboxes resumed:
 
 ```bash
 kubectl get pods -n cube-system -l app.kubernetes.io/component=cube-node -o wide
 ```
 
-- If only existing TCP connections broke, reconnect and check whether the Pod IP changed. See [Upgrade](./upgrade.md) for rollout limits and when to drain.
+- If only existing TCP connections broke, reconnect. See [Upgrade](./upgrade.md) for rollout limits and when to drain.
 
 ### How do I run `cubecli` in a Kubernetes deployment?
 
@@ -417,7 +417,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### Will `helm upgrade` interrupt existing sandboxes? Will Pod IP change?
 
-**Bumping Big Pod runtime images / changing the Pod template recreates the Pod (the UID changes).** On the same healthy node, the sandbox TAPs move into the replacement Pod's network namespace. With fixed Pod IPs (see `values-tke.yaml` for TKE), established L4 TCP connections survive a short pause by retransmitting and the Pod IP stays; without fixed Pod IPs, drain first — see [Install · cube-node networking and Pod recreation](./install.md#_8-3-cube-node-networking-and-pod-recreation). Bumping only Installer / Bootstrap / PVM while leaving the Big Pod template untouched can leave the Big Pod unchanged. Steps and red lines: [Upgrade](./upgrade.md).
+**Bumping Big Pod runtime images or changing the Pod template recreates the Pod (the UID changes).** The operator pauses running sandboxes and resumes them after replacement. The Pod IP can change; clients must reconnect even with fixed Pod IPs. Updating only Installer, Bootstrap, or PVM images does not recreate the Big Pod if its template stays unchanged. See [Upgrade](./upgrade.md).
 
 Typical Big Pod recreate triggers: bump `images.cubelet` and other runtime images, add/remove containers, change volumeMount / securityContext / container name / env.
 
