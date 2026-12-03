@@ -26,6 +26,9 @@ import (
 const (
 	volumeContentTokenTTL = time.Hour
 	volumeContentMaxDepth = 3
+	// volumeContentMaxEntries bounds what one listing holds in CubeMaster's
+	// memory; the E2B listing has no pagination.
+	volumeContentMaxEntries = 10000
 	// volumeContentIdleTimeout bounds each write of a download instead of the
 	// server-wide write timeout, which would cut off large files.
 	volumeContentIdleTimeout = time.Minute
@@ -38,6 +41,7 @@ const (
 var (
 	errVolumeContentNotFound    = errors.New("path not found")
 	errVolumeContentNotDir      = errors.New("path is not a directory")
+	errVolumeContentTooMany     = errors.New("directory listing exceeds 10000 entries; list a narrower path or a lower depth")
 	errVolumeContentUnsupported = errors.New("volume content is not supported for this volume")
 )
 
@@ -267,8 +271,8 @@ func writeVolumeContentErr(c *gin.Context, volumeID string, err error) {
 	switch {
 	case errors.Is(err, errVolumeContentNotFound):
 		volumeContentError(c, http.StatusNotFound, errVolumeContentNotFound.Error())
-	case errors.Is(err, errVolumeContentNotDir):
-		volumeContentError(c, http.StatusBadRequest, errVolumeContentNotDir.Error())
+	case errors.Is(err, errVolumeContentNotDir), errors.Is(err, errVolumeContentTooMany):
+		volumeContentError(c, http.StatusBadRequest, err.Error())
 	default:
 		log.G(c.Request.Context()).Errorf("volume content: storage error for %s: %v", volumeID, err)
 		volumeContentError(c, http.StatusBadGateway, "volume storage error")

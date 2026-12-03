@@ -133,7 +133,7 @@ new one).
 | Method | HTTP | Returns |
 |---|---|---|
 | `vol.read_file(path, format="text"\|"bytes"\|"stream")` | `GET /volumecontent/{id}/file` | `str` / `bytes` / `Iterator[bytes]` |
-| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]` (`depth` 1-3) |
+| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]` (`depth` 1-3, at most 10,000 entries) |
 | `vol.get_info(path)` | `GET /volumecontent/{id}/path` | `VolumeEntryStat` |
 | `vol.exists(path)` | `GET /volumecontent/{id}/path` | `bool` |
 | `vol.write_file` / `make_dir` / `update_metadata` / `remove` | — | raise `NotImplementedError` (the HTTP routes return 501) |
@@ -142,14 +142,20 @@ new one).
 volumes. Paths are relative to the volume root (a leading `/` is allowed);
 `..` is rejected. `mode` / `uid` / `gid` / times come from s3fs metadata when
 present; otherwise they are s3fs's defaults (files `0640`, directories `0750`,
-owned by root), which is also the case for the volume root and directories
-without a marker object. Symlinks are reported as files. Per-call connection
-options other than `request_timeout` are not supported.
+owned by root). The volume root uses the metadata the s3 plugin writes on its
+`volumes/<id>/` marker (`0755` since the plugin's s3fs marker change). Nodes
+with s3fs older than 1.93 ignore that metadata for the mount root and show
+`0777` inside the sandbox. Symlinks are reported as files. A
+listing larger than 10,000 entries returns HTTP 400; list a narrower path or a
+lower `depth`. Per-call connection options other than `request_timeout` are
+not supported.
 
 Supported volumes: the `s3` driver with its default layout
-(`volumes/<volume_id>/`, no `private_data`). Other drivers return HTTP 501.
-CubeMaster needs `CUBE_S3_*` (the same bucket as the s3 plugin) and
-`CUBE_TEMPLATE_CALLBACK_TOKEN`, which signs the token; one-click sets both.
+(`volumes/<volume_id>/`, no `private_data`) and static keys. Other drivers, and
+`CREDENTIALS=instance_role`, return HTTP 501. CubeMaster reads the store from
+the s3 plugin's own `volume-s3.conf` (`$CUBE_S3_CONFIG`, else next to the
+plugin binary) and signs the token with `CUBE_TEMPLATE_CALLBACK_TOKEN`;
+one-click and the Helm chart provide both.
 
 ```python
 vol = Volume.connect("my-data")

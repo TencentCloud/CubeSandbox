@@ -5,16 +5,20 @@ package cube
 
 import (
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
 	pathpkg "path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
-	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore/configenv"
 	s3driver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/s3"
 )
 
@@ -26,7 +30,7 @@ const (
 )
 
 // s3fsBackend reads volumes created by the s3 volume plugin: one object per
-// file under volumes/<volume_id>/ in the CUBE_S3_* bucket, with s3fs metadata
+// file under volumes/<volume_id>/ in the plugin's bucket, with s3fs metadata
 // headers (x-amz-meta-mode/uid/gid/mtime/atime/ctime) when s3fs wrote them.
 // Symlinks are reported as files.
 type s3fsBackend struct {
@@ -37,22 +41,71 @@ type s3fsBackend struct {
 
 // newS3fsBackend serves only the plugin's default layout. Volumes created
 // with their own bucket or credential reference keep that state in
-// private_data, which CubeMaster cannot read with CUBE_S3_* credentials.
+// private_data, with credentials CubeMaster does not hold.
 func newS3fsBackend(rec *models.VolumeRecord) (contentBackend, error) {
 	state := strings.Trim(strings.TrimSpace(rec.PrivateData), `"/`)
 	prefix := "volumes/" + rec.VolumeID
 	if state != "" && state != prefix {
 		return nil, errVolumeContentUnsupported
 	}
-	cfg := configenv.ParseArtifactS3()
-	if !cfg.Enabled {
-		return nil, errVolumeContentUnsupported
-	}
-	client, err := s3driver.NewClient(cfg.Options())
+	opts, err := s3PluginStore(rec.Driver)
 	if err != nil {
 		return nil, err
 	}
-	return &s3fsBackend{client: client, bucket: cfg.Bucket, prefix: prefix + "/"}, nil
+	client, err := s3driver.NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &s3fsBackend{client: client, bucket: opts.Bucket, prefix: prefix + "/"}, nil
+}
+
+// s3PluginStore reads the store the s3 volume plugin writes to from its own
+// volume-s3.conf, found the way the plugin finds it: $CUBE_S3_CONFIG, else
+// next to the plugin binary. The artifact store's CUBE_S3_* may point at a
+// different bucket, or be unset (Helm with artifactStore.s3Backed=false).
+func s3PluginStore(driver string) (s3driver.Options, error) {
+	path := os.Getenv("CUBE_S3_CONFIG")
+	if cfg := config.GetConfig(); path == "" && cfg != nil {
+		for _, p := range cfg.VolumePlugins {
+			if p.Name == driver && p.BinaryPath != "" {
+				path = filepath.Join(filepath.Dir(p.BinaryPath), "volume-s3.conf")
+			}
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if path == "" || errors.Is(err, fs.ErrNotExist) {
+		return s3driver.Options{}, errVolumeContentUnsupported
+	}
+	if err != nil {
+		return s3driver.Options{}, err
+	}
+	v := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		key, val, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(key), "export "))
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[len(val)-1] == val[0] {
+			val = val[1 : len(val)-1]
+		}
+		v[key] = val
+	}
+	if v["CREDENTIALS"] == "instance_role" || v["ENDPOINT"] == "" || v["BUCKET"] == "" ||
+		v["ACCESS_KEY_ID"] == "" || v["SECRET_ACCESS_KEY"] == "" {
+		return s3driver.Options{}, errVolumeContentUnsupported
+	}
+	return s3driver.Options{
+		Endpoint:        v["ENDPOINT"],
+		AccessKeyID:     v["ACCESS_KEY_ID"],
+		SecretAccessKey: v["SECRET_ACCESS_KEY"],
+		Bucket:          v["BUCKET"],
+		Region:          v["REGION"],
+		AddressingStyle: v["ADDRESSING_STYLE"],
+		PathStyle:       strings.Contains(v["S3FS_EXTRA_OPTS"], "use_path_request_style"),
+	}, nil
 }
 
 func (b *s3fsBackend) Open(ctx context.Context, path string) (io.ReadCloser, int64, error) {
@@ -73,7 +126,13 @@ func (b *s3fsBackend) Open(ctx context.Context, path string) (io.ReadCloser, int
 
 func (b *s3fsBackend) Stat(ctx context.Context, path string) (VolumeEntryStat, error) {
 	if path == "" {
-		return s3fsEntry("", minio.ObjectInfo{}, true), nil
+		// The plugin's volumes/<id>/ marker carries the root's s3fs metadata
+		// since #2335; older markers have none and get the defaults.
+		info, err := b.client.StatObject(ctx, b.bucket, b.prefix, minio.StatObjectOptions{})
+		if err != nil && s3fsErr(err) != errVolumeContentNotFound {
+			return VolumeEntryStat{}, s3fsErr(err)
+		}
+		return s3fsEntry("", info, true), nil
 	}
 	info, err := b.client.StatObject(ctx, b.bucket, b.prefix+path, minio.StatObjectOptions{})
 	if err == nil {
@@ -121,6 +180,9 @@ func (b *s3fsBackend) list(ctx context.Context, dir string, depth int, out *[]Vo
 		}
 		if obj.Key == prefix {
 			continue
+		}
+		if len(*out) >= volumeContentMaxEntries {
+			return errVolumeContentTooMany
 		}
 		rel := strings.TrimPrefix(obj.Key, b.prefix)
 		if !strings.HasSuffix(rel, "/") {

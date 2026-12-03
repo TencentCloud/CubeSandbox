@@ -7,9 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -236,11 +239,49 @@ func TestVolumeContentDownloadOutlivesServerWriteTimeout(t *testing.T) {
 	assert.Equal(t, "xxxx", string(body))
 }
 
+func writeS3PluginConf(t *testing.T, body string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "volume-s3.conf")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	t.Setenv("CUBE_S3_CONFIG", path)
+}
+
+func TestS3PluginStoreReadsThePluginConfig(t *testing.T) {
+	// The artifact store's CUBE_S3_* must not be used for volume data.
+	t.Setenv("CUBE_S3_ENDPOINT", "http://artifacts:9000")
+	t.Setenv("CUBE_S3_BUCKET", "artifacts")
+	writeS3PluginConf(t, `# rendered by one-click
+export ACCESS_KEY_ID='ak'
+SECRET_ACCESS_KEY="sk"
+BUCKET=cube-volumes # inline comment
+ENDPOINT='http://minio:9000'
+S3FS_EXTRA_OPTS='-ouse_path_request_style -oallow_other'
+`)
+	opts, err := s3PluginStore("s3")
+	require.NoError(t, err)
+	assert.Equal(t, "http://minio:9000", opts.Endpoint)
+	assert.Equal(t, "cube-volumes", opts.Bucket)
+	assert.Equal(t, "ak", opts.AccessKeyID)
+	assert.Equal(t, "sk", opts.SecretAccessKey)
+	assert.True(t, opts.PathStyle)
+
+	for name, body := range map[string]string{
+		"instance role":  "CREDENTIALS=instance_role\nBUCKET=b\nENDPOINT=https://s3.amazonaws.com\n",
+		"no credentials": "BUCKET=b\nENDPOINT=http://minio:9000\n",
+		"no bucket":      "ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nENDPOINT=http://minio:9000\n",
+	} {
+		writeS3PluginConf(t, body)
+		_, err := s3PluginStore("s3")
+		assert.ErrorIs(t, err, errVolumeContentUnsupported, name)
+	}
+
+	t.Setenv("CUBE_S3_CONFIG", filepath.Join(t.TempDir(), "missing.conf"))
+	_, err = s3PluginStore("s3")
+	assert.ErrorIs(t, err, errVolumeContentUnsupported)
+}
+
 func TestS3fsBackendServesOnlyTheDefaultLayout(t *testing.T) {
-	t.Setenv("CUBE_S3_ENDPOINT", "http://127.0.0.1:9000")
-	t.Setenv("CUBE_S3_BUCKET", "cube-volumes")
-	t.Setenv("CUBE_S3_ACCESS_KEY_ID", "ak")
-	t.Setenv("CUBE_S3_SECRET_ACCESS_KEY", "sk")
+	writeS3PluginConf(t, "ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nBUCKET=cube-volumes\nENDPOINT=http://127.0.0.1:9000\n")
 	for state, supported := range map[string]bool{
 		"":                 true,
 		"volumes/vol-1/":   true,
@@ -256,10 +297,70 @@ func TestS3fsBackendServesOnlyTheDefaultLayout(t *testing.T) {
 		require.NoError(t, err, state)
 		assert.Equal(t, "volumes/vol-1/", b.(*s3fsBackend).prefix)
 	}
+}
 
-	t.Setenv("CUBE_S3_ENDPOINT", "")
-	_, err := newS3fsBackend(&models.VolumeRecord{VolumeID: "vol-1", Driver: "s3"})
-	assert.ErrorIs(t, err, errVolumeContentUnsupported)
+func TestS3fsRootUsesTheVolumeMarker(t *testing.T) {
+	for name, tc := range map[string]struct {
+		marker bool
+		mode   uint32
+		uid    uint32
+	}{
+		"marker with s3fs metadata": {true, 0o755, 1000},
+		"no marker":                 {false, s3fsDefaultDirMode, 0},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead || r.URL.Path != "/cube-volumes/volumes/v/" || !tc.marker {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-directory")
+			w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+			w.Header().Set("X-Amz-Meta-Mode", "16877") // S_IFDIR | 0755
+			w.Header().Set("X-Amz-Meta-Uid", "1000")
+		}))
+		writeS3PluginConf(t, "ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nBUCKET=cube-volumes\nREGION=us-east-1\nADDRESSING_STYLE=path\nENDPOINT="+srv.URL+"\n")
+		b, err := newS3fsBackend(&models.VolumeRecord{VolumeID: "v", Driver: "s3"})
+		require.NoError(t, err)
+		root, err := b.Stat(context.Background(), "")
+		require.NoError(t, err, name)
+		assert.Equal(t, "directory", root.Type, name)
+		assert.Equal(t, tc.mode, root.Mode, name)
+		assert.Equal(t, tc.uid, root.UID, name)
+		srv.Close()
+	}
+}
+
+// fakeListS3 answers ListObjectsV2 for one bucket with n files under prefix.
+func fakeListS3(t *testing.T, prefix string, n int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b strings.Builder
+		b.WriteString(`<ListBucketResult><Name>cube-volumes</Name><IsTruncated>false</IsTruncated>`)
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, `<Contents><Key>%sf%05d</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>`, prefix, i)
+		}
+		b.WriteString(`</ListBucketResult>`)
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(b.String()))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestS3fsListStopsAtTheEntryLimit(t *testing.T) {
+	for n, wantErr := range map[int]bool{3: false, volumeContentMaxEntries: false, volumeContentMaxEntries + 1: true} {
+		srv := fakeListS3(t, "volumes/v/", n)
+		writeS3PluginConf(t, "ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nBUCKET=cube-volumes\nREGION=us-east-1\nADDRESSING_STYLE=path\nENDPOINT="+srv.URL+"\n")
+		b, err := newS3fsBackend(&models.VolumeRecord{VolumeID: "v", Driver: "s3"})
+		require.NoError(t, err)
+		entries, err := b.List(context.Background(), "", 1)
+		if wantErr {
+			assert.ErrorIs(t, err, errVolumeContentTooMany, n)
+			continue
+		}
+		require.NoError(t, err, n)
+		assert.Len(t, entries, n)
+	}
 }
 
 func TestS3fsEntryMetadata(t *testing.T) {

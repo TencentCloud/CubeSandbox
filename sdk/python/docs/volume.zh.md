@@ -136,19 +136,23 @@ Sandbox.create(
 | 方法 | HTTP | 返回 |
 |---|---|---|
 | `vol.read_file(path, format="text"\|"bytes"\|"stream")` | `GET /volumecontent/{id}/file` | `str` / `bytes` / `Iterator[bytes]` |
-| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]`（`depth` 取 1-3） |
+| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]`（`depth` 取 1-3，最多 10000 条） |
 | `vol.get_info(path)` | `GET /volumecontent/{id}/path` | `VolumeEntryStat` |
 | `vol.exists(path)` | `GET /volumecontent/{id}/path` | `bool` |
 | `vol.write_file` / `make_dir` / `update_metadata` / `remove` | — | 抛出 `NotImplementedError`（对应 HTTP 接口返回 501） |
 
 在类上调用的 `Volume.list()` / `Volume.get_info(volume_id)` 仍用于管理卷。路径相对于卷根目录
 （允许以 `/` 开头），拒绝 `..`。`mode` / `uid` / `gid` 和时间在有 s3fs 元数据时取元数据，否则为 s3fs 的默认值
-（文件 `0640`、目录 `0750`、属主 root），卷根目录和没有目录标记对象的目录也是如此。
-符号链接按普通文件返回。除 `request_timeout` 外，不支持按次传入其他连接参数。
+（文件 `0640`、目录 `0750`，属主 root）。卷根目录取 s3 插件写在 `volumes/<id>/` 目录标记上的
+元数据（插件写入 s3fs 目录标记之后为 `0755`）。节点上的 s3fs 低于 1.93 时，挂载根目录不使用这些
+元数据，沙箱内显示为 `0777`。符号链接按普通文件返回。
+列出的条目超过 10000 条时返回 HTTP 400，请缩小路径或降低 `depth`。除 `request_timeout` 外，
+不支持按次传入其他连接参数。
 
-支持范围：`s3` 驱动的默认布局（`volumes/<volume_id>/`，未传 `private_data`），其他驱动返回
-HTTP 501。CubeMaster 需要配置 `CUBE_S3_*`（与 s3 插件同一个 bucket）和用于签发 token 的
-`CUBE_TEMPLATE_CALLBACK_TOKEN`，one-click 会自动配置这两项。
+支持范围：`s3` 驱动的默认布局（`volumes/<volume_id>/`，未传 `private_data`）且使用静态密钥。
+其他驱动和 `CREDENTIALS=instance_role` 返回 HTTP 501。CubeMaster 从 s3 插件自己的
+`volume-s3.conf` 读取存储配置（优先 `$CUBE_S3_CONFIG`，否则取插件二进制同目录），并用
+`CUBE_TEMPLATE_CALLBACK_TOKEN` 签发 token；one-click 和 Helm chart 都会提供这两项。
 
 ```python
 vol = Volume.connect("my-data")
