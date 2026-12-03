@@ -120,7 +120,9 @@ download on the CubeMaster route.
 The direct URL is signed with CubeMaster's `CUBE_S3_*` endpoint, so Cubelet
 must be able to reach that endpoint. If it cannot, the download falls back to
 CubeMaster after the 5-second connect timeout or the 10-second
-response-header timeout instead of failing.
+response-header timeout instead of failing. A body that stops arriving for 30
+seconds falls back the same way. Operator-facing notes are in the one-click
+README and the multi-node and hybrid deployment guides.
 
 `RegisterTemplateRoutes` (the TC process) registers only the uncached pure-DB
 and file-serving subset. The two lists are pinned by contract tests
