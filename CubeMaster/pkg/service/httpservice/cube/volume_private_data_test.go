@@ -66,7 +66,7 @@ func TestVolumeItemFromRecordOmitsPrivateData(t *testing.T) {
 		CreatedAt:   time.Unix(1700000000, 0).UTC(),
 	}
 	item := volumeItemFromRecord(rec)
-	if item.VolumeID != "vol-1" || item.Token != "secret-token" || item.Driver != "cos" {
+	if item.VolumeID != "vol-1" || item.Token != "" || item.Driver != "cos" {
 		t.Fatalf("unexpected item: %+v", item)
 	}
 

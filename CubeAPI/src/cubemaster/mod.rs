@@ -565,6 +565,28 @@ impl CubeMasterClient {
     }
 
     /// GET /cube/volume/{volume_id} — get a single volume (with token).
+    /// GET /cube/volumecontent/{id}/{op}. The response (status, headers and
+    /// streamed body) is returned unparsed; CubeMaster checks the token.
+    pub async fn volume_content(
+        &self,
+        volume_id: &str,
+        op: &str,
+        query: Option<&str>,
+        authorization: Option<&reqwest::header::HeaderValue>,
+    ) -> Result<reqwest::Response, CubeMasterError> {
+        validate_volume_id(volume_id)?;
+        let mut url = format!("{}/cube/volumecontent/{}/{}", self.base_url, volume_id, op);
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
+        let mut req = self.inner.get(&url);
+        if let Some(authorization) = authorization {
+            req = req.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        req.send().await.map_err(CubeMasterError::Http)
+    }
+
     pub async fn get_volume(&self, volume_id: &str) -> Result<GetVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
         let url = format!("{}/cube/volume/{}", self.base_url, volume_id);
@@ -584,26 +606,6 @@ impl CubeMasterClient {
         let resp = self
             .inner
             .get(&url)
-            .send()
-            .await
-            .map_err(CubeMasterError::Http)?;
-        parse_response(resp).await
-    }
-
-    /// POST /cube/volume/{volume_id}/content-token — issue direct-storage credentials.
-    pub async fn issue_volume_content_credentials(
-        &self,
-        volume_id: &str,
-    ) -> Result<IssueVolumeContentCredentialsResponse, CubeMasterError> {
-        validate_volume_id(volume_id)?;
-        let url = format!(
-            "{}/cube/volume/{}/content-token",
-            self.base_url,
-            volume_id
-        );
-        let resp = self
-            .inner
-            .post(&url)
             .send()
             .await
             .map_err(CubeMasterError::Http)?;
@@ -3291,7 +3293,7 @@ pub struct CubeMasterVolume {
     pub volume_id: String,
     #[serde(default)]
     pub name: String,
-    /// Legacy Create-hook token retained in the volume response for compatibility.
+    /// Auth token used by volume-content service; present on create/get.
     #[serde(default)]
     pub token: String,
 }
@@ -3351,25 +3353,6 @@ pub struct CubeMasterVolumeDetails {
     pub volume: CubeMasterVolume,
     pub in_flight_creates: Option<i64>,
     pub deleting: Option<bool>,
-}
-
-/// POST /cube/volume/{volume_id}/content-token — response.
-#[derive(Debug, Deserialize)]
-pub struct IssueVolumeContentCredentialsResponse {
-    #[serde(rename = "RequestID", alias = "requestID", default)]
-    pub request_id: String,
-    pub ret: RetCode,
-    pub provider: String,
-    pub endpoint: String,
-    pub bucket: String,
-    pub region: String,
-    pub prefix: String,
-    #[serde(default)]
-    pub addressing_style: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: String,
-    pub expires_at: i64,
 }
 
 /// DELETE /cube/volume/{volume_id} — response.

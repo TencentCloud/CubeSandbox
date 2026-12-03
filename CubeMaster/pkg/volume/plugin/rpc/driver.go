@@ -26,17 +26,13 @@ func init() {
 	plugin.SetRPCFactory(func(name, socketPath string) (plugin.ControllerPlugin, error) {
 		return New(name, socketPath)
 	})
-	plugin.SetRPCContentFactory(func(name, socketPath string) (plugin.ContentPlugin, error) {
-		return NewContent(name, socketPath)
-	})
 }
 
 // Plugin is a ControllerPlugin backed by an external gRPC server.
 type Plugin struct {
-	name     string
-	conn     *grpc.ClientConn
-	client   vpb.VolumeControllerServiceClient
-	ownsConn bool
+	name   string
+	conn   *grpc.ClientConn
+	client vpb.VolumeControllerServiceClient
 }
 
 // New dials the gRPC server and returns a Plugin.
@@ -54,10 +50,9 @@ func New(name, socketPath string) (*Plugin, error) {
 	}
 
 	return &Plugin{
-		name:     name,
-		conn:     conn,
-		client:   vpb.NewVolumeControllerServiceClient(conn),
-		ownsConn: true,
+		name:   name,
+		conn:   conn,
+		client: vpb.NewVolumeControllerServiceClient(conn),
 	}, nil
 }
 
@@ -94,10 +89,10 @@ func (p *Plugin) Destroy(ctx context.Context, volumeID, privateData string) erro
 	return nil
 }
 
-// Close closes the gRPC connection when this object owns it.
+// Close closes the gRPC connection.
 func (p *Plugin) Close() error {
-	if !p.ownsConn || p.conn == nil {
-		return nil
+	if p.conn != nil {
+		return p.conn.Close()
 	}
-	return p.conn.Close()
+	return nil
 }

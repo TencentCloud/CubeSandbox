@@ -52,7 +52,13 @@ func GinRequestMiddleware() gin.HandlerFunc {
 
 		var dump []byte
 		if log.IsDebug() {
+			// Keep bearer tokens (volume content tokens) out of the debug log.
+			auth := c.Request.Header.Values("Authorization")
+			c.Request.Header.Del("Authorization")
 			dump, _ = httputil.DumpRequest(c.Request, config.GetConfig().Common.DebugDumpHttpBody)
+			if len(auth) > 0 {
+				c.Request.Header["Authorization"] = auth
+			}
 		}
 
 		defer func() {
