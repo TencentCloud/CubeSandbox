@@ -141,8 +141,12 @@ func (b *s3fsBackend) Stat(ctx context.Context, path string) (VolumeEntryStat, e
 	if err = s3fsErr(err); err != errVolumeContentNotFound {
 		return VolumeEntryStat{}, err
 	}
-	if info, err := b.client.StatObject(ctx, b.bucket, b.prefix+path+"/", minio.StatObjectOptions{}); err == nil {
+	info, err = b.client.StatObject(ctx, b.bucket, b.prefix+path+"/", minio.StatObjectOptions{})
+	if err == nil {
 		return s3fsEntry(path, info, true), nil
+	}
+	if err = s3fsErr(err); err != errVolumeContentNotFound {
+		return VolumeEntryStat{}, err
 	}
 	for obj := range b.client.ListObjects(ctx, b.bucket, minio.ListObjectsOptions{Prefix: b.prefix + path + "/", MaxKeys: 1}) {
 		if obj.Err != nil {

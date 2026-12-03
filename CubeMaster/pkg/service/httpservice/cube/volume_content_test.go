@@ -330,6 +330,35 @@ func TestS3fsRootUsesTheVolumeMarker(t *testing.T) {
 	}
 }
 
+func TestS3fsStatDirectoryMarkerErrors(t *testing.T) {
+	for name, markerStatus := range map[string]int{"implicit directory": http.StatusNotFound, "marker denied": http.StatusForbidden} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodHead && r.URL.Path == "/cube-volumes/volumes/v/d/":
+				w.WriteHeader(markerStatus)
+			case r.Method == http.MethodHead:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<ListBucketResult><Name>cube-volumes</Name><IsTruncated>false</IsTruncated>` +
+					`<Contents><Key>volumes/v/d/a.txt</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents></ListBucketResult>`))
+			}
+		}))
+		writeS3PluginConf(t, "ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nBUCKET=cube-volumes\nREGION=us-east-1\nADDRESSING_STYLE=path\nENDPOINT="+srv.URL+"\n")
+		b, err := newS3fsBackend(&models.VolumeRecord{VolumeID: "v", Driver: "s3"})
+		require.NoError(t, err)
+		st, err := b.Stat(context.Background(), "d")
+		if markerStatus == http.StatusNotFound {
+			require.NoError(t, err, name)
+			assert.Equal(t, "directory", st.Type, name)
+		} else {
+			require.Error(t, err, name)
+			assert.NotErrorIs(t, err, errVolumeContentNotFound, name)
+		}
+		srv.Close()
+	}
+}
+
 // fakeListS3 answers ListObjectsV2 for one bucket with n files under prefix.
 func fakeListS3(t *testing.T, prefix string, n int) *httptest.Server {
 	t.Helper()

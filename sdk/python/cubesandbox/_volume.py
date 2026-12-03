@@ -383,24 +383,18 @@ class Volume:
             f"token={'***' if self._token else ''!r})"
         )
 
+    # The token is left out: it is re-issued with a new expiry on every
+    # create/connect, and Volume.list() returns none.
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Volume):
-            return (
-                self._volume_id == other._volume_id
-                and self._name == other._name
-                and self._token == other._token
-            )
+            return self._volume_id == other._volume_id and self._name == other._name
         # Allow comparison against VolumeInfo for ergonomic parity.
         if isinstance(other, VolumeInfo):
-            return (
-                self._volume_id == other.volume_id
-                and self._name == other.name
-                and self._token == other.token
-            )
+            return self._volume_id == other.volume_id and self._name == other.name
         return NotImplemented
 
     def __hash__(self) -> int:
-        return hash((self._volume_id, self._name, self._token))
+        return hash((self._volume_id, self._name))
 
     @classmethod
     def _from_info(cls, info: VolumeInfo, config: Config) -> "Volume":
@@ -760,7 +754,7 @@ class Volume:
 
             return chunks()
         resp = self._content("file", path, request_timeout=request_timeout)
-        return resp.content if format == "bytes" else resp.content.decode("utf-8")
+        return resp.content if format == "bytes" else resp.content.decode("utf-8", errors="replace")
 
     def write_file(self, path, data, uid=None, gid=None, mode=None, force=None, **opts) -> VolumeEntryStat:
         _read_only("write_file")

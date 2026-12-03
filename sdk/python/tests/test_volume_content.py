@@ -8,7 +8,9 @@ import pytest
 from cubesandbox import (
     AuthenticationException,
     Volume,
+    VolumeException,
     VolumeFileType,
+    VolumeInfo,
     VolumeNotFoundException,
     VolumePathNotFoundException,
 )
@@ -102,9 +104,26 @@ def test_errors_distinguish_volume_and_path():
         with pytest.raises(VolumeNotFoundException) as err:
             vol.read_file("/a")
     assert isinstance(err.value, VolumePathNotFoundException)
+    assert not isinstance(err.value, VolumeException)
+    with patch("requests.Session.get", return_value=_response(400, json={"code": "400", "message": "invalid path"})):
+        with pytest.raises(VolumeException):
+            vol.read_file("/a")
     expired = _response(401, json={"code": "401", "message": "invalid or expired volume token"})
     with patch("requests.Session.get", return_value=expired), pytest.raises(AuthenticationException):
         vol.list("/")
+
+
+def test_read_text_replaces_invalid_utf8():
+    resp = _response()
+    resp.content = b"a\xffb"
+    with patch("requests.Session.get", return_value=resp):
+        assert _volume().read_file("/a") == "a\ufffdb"
+
+
+def test_equality_ignores_the_reissued_token():
+    assert _volume("tok-a") == _volume("tok-b")
+    assert hash(_volume("tok-a")) == hash(_volume("tok-b"))
+    assert _volume("tok-a") == VolumeInfo(volume_id="vol-1", name="vol-1")
 
 
 def test_content_requires_a_token():
