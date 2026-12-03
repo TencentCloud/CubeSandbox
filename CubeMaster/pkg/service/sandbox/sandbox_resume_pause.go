@@ -621,11 +621,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	// Drop CubeProxy local_cache so the new SandboxIP is used immediately
-	// (cache hits renew TTL and would otherwise keep routing to the old NIC).
-	// A purge that fails leaves the sandbox unreachable for good, so it has
-	// to reach the caller — but only after the bookkeeping below, which
-	// describes a sandbox that is by now running whatever the proxy thinks.
+	// Drop CubeProxy local_cache so the new SandboxIP is used immediately.
+	// A failed purge keeps the sandbox on its pre-resume address until the
+	// cache entry expires (timeout_max seconds), so it has to reach the
+	// caller — but only after the bookkeeping below, which describes a
+	// sandbox that is by now running whatever the proxy thinks.
 	purgeErr := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP)
 
 	// After Create the sandbox has a private rootfs, while reflink memory
