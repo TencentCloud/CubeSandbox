@@ -32,7 +32,8 @@ func (l *backofffilter) ID() string {
 // fails): it returns an empty list when no backoff affinity selector is
 // configured or the instance type disables backoff filtering; otherwise it
 // re-picks nodes under relaxed conditions, checking only backoff affinity,
-// the MVM cap and the three disk usage thresholds.
+// the MVM cap and the storage and data disk usage thresholds (the system
+// disk never excludes a node; see the disk filter).
 func (l *backofffilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	sconf := config.GetConfig().Scheduler
 	if sconf == nil {
@@ -72,13 +73,6 @@ func (l *backofffilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error
 				"CalleeCluster": n.ClusterLabel,
 			}).Fatalf("%v select:%v, StorageDiskUsagePer:%v, DiskUsageMaxPercent:%v",
 				l.ID(), n.ID(), n.StorageDiskUsagePer, sconf.DiskUsageMaxPercent)
-			continue
-		}
-		if n.SysDiskUsagePer >= sconf.DiskUsageMaxPercent {
-			log.G(selCtx.Ctx).WithFields(map[string]any{
-				"CalleeCluster": n.ClusterLabel,
-			}).Fatalf("%v select:%v, SysDiskUsagePer:%v, DiskUsageMaxPercent:%v",
-				l.ID(), n.ID(), n.SysDiskUsagePer, sconf.DiskUsageMaxPercent)
 			continue
 		}
 		if n.DataDiskUsagePer >= sconf.DiskUsageMaxPercent {
