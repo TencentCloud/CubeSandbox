@@ -271,8 +271,8 @@ cubeopscli node recover <node>                         # node is back and health
    reconciliation asks CubeMaster which sandboxes still belong to this node and
    destroys local leftovers, including the old rootfs. Wait for the node
    heartbeat to become fresh, then `recover` clears the down label and deletes
-   nothing. Re-enable scheduling separately with `cubeopscli node unisolate
-   <node>` once the node is back in service.
+   nothing. Re-enable scheduling separately with
+   `cubeopscli node unisolate <node>` once the node is back in service.
 
 - The sandbox's own newest qualifying snapshot is used first, then its original
   launch source (historical full / fs-only snapshot or template). A snapshot
