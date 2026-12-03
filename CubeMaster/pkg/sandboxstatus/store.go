@@ -125,6 +125,18 @@ func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) er
 	if client == nil {
 		return ErrNotReady
 	}
+	return updateHostWithDB(ctx, client, sandboxID, hostID, restartPolicy)
+}
+
+// UpdateHostTx applies UpdateHost on a caller-owned transaction.
+func UpdateHostTx(ctx context.Context, tx *gorm.DB, sandboxID, hostID, restartPolicy string) error {
+	if tx == nil {
+		return ErrNotReady
+	}
+	return updateHostWithDB(ctx, tx, sandboxID, hostID, restartPolicy)
+}
+
+func updateHostWithDB(ctx context.Context, client *gorm.DB, sandboxID, hostID, restartPolicy string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostID = strings.TrimSpace(hostID)
 	if sandboxID == "" || hostID == "" {

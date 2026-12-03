@@ -484,11 +484,23 @@ func UpdatePlacement(ctx context.Context, sandboxID, hostID, hostIP string) erro
 	if client == nil {
 		return ErrSandboxSpecStoreNotReady
 	}
+	return updatePlacementWithDB(ctx, client, sandboxID, hostID, hostIP)
+}
+
+// UpdatePlacementTx applies UpdatePlacement on a caller-owned transaction.
+func UpdatePlacementTx(ctx context.Context, tx *gorm.DB, sandboxID, hostID, hostIP string) error {
+	if tx == nil {
+		return ErrSandboxSpecStoreNotReady
+	}
+	return updatePlacementWithDB(ctx, tx, sandboxID, hostID, hostIP)
+}
+
+func updatePlacementWithDB(ctx context.Context, db *gorm.DB, sandboxID, hostID, hostIP string) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return errors.New("sandboxspec.UpdatePlacement: sandbox_id is required")
 	}
-	return client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+	return db.WithContext(ctx).Table(constants.SandboxSpecTableName).
 		Where("sandbox_id = ?", sandboxID).
 		Updates(map[string]any{
 			"host_id": strings.TrimSpace(hostID),
@@ -629,19 +641,33 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	return out
 }
 
-// UnreferencedVolumeIDs returns candidates not referenced by any remaining
-// spec on hostID. ignoredSandboxIDs are paused sandboxes and do not count.
-func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string) ([]string, error) {
-	if getDB() == nil {
+// UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
+// ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
+func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
+	client := getDB()
+	if client == nil {
 		return nil, ErrSandboxSpecStoreNotReady
 	}
+	return unreferencedVolumeIDs(ctx, client, hostID, candidates, ignoredSandboxIDs, ignoredVolumes)
+}
+
+// UnreferencedVolumeIDsTx is UnreferencedVolumeIDs on a caller-owned transaction.
+func UnreferencedVolumeIDsTx(ctx context.Context, tx *gorm.DB, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
+	if tx == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	return unreferencedVolumeIDs(ctx, tx, hostID, candidates, ignoredSandboxIDs, ignoredVolumes)
+}
+
+func unreferencedVolumeIDs(ctx context.Context, db *gorm.DB, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
 	hostID = strings.TrimSpace(hostID)
 	candidates = uniqueTrimmedIDs(candidates)
 	if hostID == "" || len(candidates) == 0 {
 		return nil, nil
 	}
-	rows, err := ListByHost(ctx, hostID)
-	if err != nil {
+	var rows []models.SandboxSpec
+	if err := db.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("host_id = ? AND deleted_at IS NULL", hostID).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	ignored := make(map[string]struct{}, len(ignoredSandboxIDs))
@@ -650,25 +676,21 @@ func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignor
 			ignored[id] = struct{}{}
 		}
 	}
-	ids := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if _, skip := ignored[row.SandboxID]; !skip {
-			ids = append(ids, row.SandboxID)
-		}
-	}
 	referenced := make(map[string]struct{})
-	if len(ids) > 0 {
-		reqs, err := GetMany(ctx, ids)
+	for i := range rows {
+		id := rows[i].SandboxID
+		if _, skip := ignored[id]; skip {
+			continue
+		}
+		req, err := decodeSpec(&rows[i])
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s", id, hostID)
 		}
-		if len(reqs) != len(ids) {
-			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable specs on %s", hostID)
-		}
-		for _, req := range reqs {
-			for _, id := range VolumeIDs(req) {
-				referenced[id] = struct{}{}
+		for _, vol := range VolumeIDs(req) {
+			if _, skip := ignoredVolumes[id][vol]; skip {
+				continue
 			}
+			referenced[vol] = struct{}{}
 		}
 	}
 	out := make([]string, 0, len(candidates))

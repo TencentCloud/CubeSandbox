@@ -135,18 +135,34 @@ type nodeDestroyResult struct {
 }
 
 // nodeLostVolumeCandidates returns plugin volumes for successfully destroyed
-// sandboxes. Paused sandboxes are skipped; a missing spec aborts the release.
-func nodeLostVolumeCandidates(selected []string, paused map[string]struct{}, reqs map[string]*sandboxtypes.CreateCubeSandboxReq) (map[string][]string, bool) {
+// sandboxes, excluding READY and already-released pauses; a missing spec aborts.
+func nodeLostVolumeCandidates(selected []string, pauses map[string]*pausesnap.Record, reqs map[string]*sandboxtypes.CreateCubeSandboxReq) (map[string][]string, bool) {
 	out := make(map[string][]string, len(selected))
 	for _, id := range selected {
-		if _, skip := paused[id]; skip {
-			continue
-		}
 		req := reqs[id]
 		if req == nil {
 			return nil, false
 		}
-		out[id] = sandboxspec.VolumeIDs(req)
+		vols := sandboxspec.VolumeIDs(req)
+		if rec := pauses[id]; rec != nil {
+			switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
+			case pausesnap.StatusReady:
+				continue
+			case pausesnap.StatusFailed:
+				released := make(map[string]struct{}, len(rec.PluginVolumeIDs))
+				for _, vol := range rec.PluginVolumeIDs {
+					released[vol] = struct{}{}
+				}
+				kept := vols[:0]
+				for _, vol := range vols {
+					if _, skip := released[vol]; !skip {
+						kept = append(kept, vol)
+					}
+				}
+				vols = kept
+			}
+		}
+		out[id] = vols
 	}
 	return out, true
 }
@@ -198,21 +214,9 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		selected = append(selected, row.SandboxID)
 	}
 
-	// Volume refs are node-level. Read pause bindings before the task deletes
-	// them so paused sandboxes are skipped by the synthetic release.
+	// Volume refs are node-level; read pause bindings before the task deletes them.
 	pauseRecords, pauseErr := pausesnap.ListBySandboxes(ctx, allIDs)
-	pausedIDs := make([]string, 0, len(pauseRecords))
-	paused := make(map[string]struct{}, len(pauseRecords))
-	if pauseErr == nil {
-		for id, rec := range pauseRecords {
-			if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
-				continue
-			}
-			paused[id] = struct{}{}
-			pausedIDs = append(pausedIDs, id)
-		}
-	}
-	sort.Strings(pausedIDs)
+	ignoredSandboxIDs, ignoredVolumes := pausesnap.VolumeReleaseIgnores(pauseRecords)
 
 	var volumesBySandbox map[string][]string
 	releaseOK := pauseErr == nil
@@ -221,7 +225,7 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		if reqErr != nil {
 			releaseOK = false
 		} else {
-			volumesBySandbox, releaseOK = nodeLostVolumeCandidates(selected, paused, reqs)
+			volumesBySandbox, releaseOK = nodeLostVolumeCandidates(selected, pauseRecords, reqs)
 		}
 	}
 
@@ -259,7 +263,7 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 				candidates = append(candidates, id)
 			}
 			sort.Strings(candidates)
-			task.ReleaseUnreferencedNodeVolumes(context.WithoutCancel(ctx), nodeID, candidates, pausedIDs)
+			task.ReleaseUnreferencedNodeVolumes(context.WithoutCancel(ctx), nodeID, candidates, ignoredSandboxIDs, ignoredVolumes)
 		}
 	}
 	succeeded := 0

@@ -99,6 +99,17 @@ func TestSnapshotCreateReservationFencesCleanup(t *testing.T) {
 	require.ErrorIs(t, ReserveSnapshotCreate(ctx, "snap-pin", "too-late", "node", ""), ErrSnapshotNotFound)
 }
 
+func TestEnsureSnapshotCreateReservationIsIdempotent(t *testing.T) {
+	db := snapshotReservationTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-a", Status: StatusReady}).Error)
+	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-b", Status: StatusReady}).Error)
+
+	require.NoError(t, EnsureSnapshotCreateReservation(ctx, "snap-a", "sb", "node-a", ""))
+	require.NoError(t, EnsureSnapshotCreateReservation(ctx, "snap-a", "sb", "node-a", ""))
+	require.Error(t, EnsureSnapshotCreateReservation(ctx, "snap-b", "sb", "node-a", ""))
+}
+
 func TestPromoteReservedSnapshotCreate(t *testing.T) {
 	db := snapshotReservationTestDB(t)
 	ctx := context.Background()

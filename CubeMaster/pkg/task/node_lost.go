@@ -33,10 +33,9 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
 	}
 }
 
-// ReleaseUnreferencedNodeVolumes applies one node-level 1→0 per candidate
-// volume no remaining spec on nodeID references. Paused sandboxes do not count.
-func ReleaseUnreferencedNodeVolumes(ctx context.Context, nodeID string, candidates, ignoredSandboxIDs []string) {
-	ids, err := sandboxspec.UnreferencedVolumeIDs(ctx, nodeID, candidates, ignoredSandboxIDs)
+// ReleaseUnreferencedNodeVolumes applies one 1→0 per unreferenced candidate volume.
+func ReleaseUnreferencedNodeVolumes(ctx context.Context, nodeID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) {
+	ids, err := sandboxspec.UnreferencedVolumeIDs(ctx, nodeID, candidates, ignoredSandboxIDs, ignoredVolumes)
 	if err != nil {
 		log.G(ctx).Warnf("node volume release: node=%s: %v", nodeID, err)
 		return

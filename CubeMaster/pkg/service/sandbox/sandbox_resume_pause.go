@@ -29,7 +29,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
@@ -148,7 +147,8 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// (node 1→0). Timeout / nil-response paths have no ext_info (do not adjust).
 	volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg)
+		released := volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
+		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg, released)
 		return rsp
 	}
 
@@ -174,7 +174,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}
 	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
-		pausesnap.MarkFailed(ctx, req.SandboxID, snapID, err.Error())
+		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
 		return rsp
@@ -209,15 +209,23 @@ func isPauseBusyReject(msg string) bool {
 // finalizePauseCubeletFailure records a definitive Cubelet Pause failure.
 // Busy rejects are retryable (VM still running): drop the CREATING binding so
 // CLM/auto-pause can try again. Any other failure stays terminal FAILED.
-func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string) {
+func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string, released ...[]string) {
 	if isPauseBusyReject(msg) {
 		log.G(ctx).Infof("pause busy reject; aborting binding sandbox=%s snap=%s: %s",
 			sandboxID, snapID, strings.TrimSpace(msg))
 		pausesnap.Abort(ctx, sandboxID, snapID)
 		return
 	}
-	// Definitive Cubelet failure after work may have started: cannot Resume
-	// (delete only).
+	// Definitive Cubelet failure: cannot Resume (delete only). Record volumes
+	// whose 1→0 was already applied.
+	var volumeIDs []string
+	if len(released) > 0 {
+		volumeIDs = released[0]
+	}
+	if len(volumeIDs) > 0 {
+		pausesnap.MarkFailedWithVolumes(ctx, sandboxID, snapID, msg, volumeIDs)
+		return
+	}
 	pausesnap.MarkFailed(ctx, sandboxID, snapID, msg)
 }
 
@@ -634,11 +642,10 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		if createReq != nil {
 			restartPolicy = createReq.RestartPolicy
 		}
-		if err := sandboxspec.UpdatePlacement(ctx, req.SandboxID, resumeNodeID, targetIP); err != nil {
-			log.G(ctx).Warnf("resume %s: update spec placement: %v", req.SandboxID, err)
-		}
-		if err := sandboxstatus.UpdateHost(ctx, req.SandboxID, resumeNodeID, restartPolicy); err != nil {
-			log.G(ctx).Warnf("resume %s: update status host: %v", req.SandboxID, err)
+		if err := commitSandboxMove(ctx, req.SandboxID, resumeNodeID, targetIP, restartPolicy, "", nil, nil, nil); err != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", targetIP, err)
+			return rsp
 		}
 	}
 	if err := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP); err != nil {

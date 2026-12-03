@@ -139,6 +139,22 @@ func createOriginRequestFromContext(ctx context.Context) *types.CreateCubeSandbo
 	return v
 }
 
+type evacuationReplayKey struct{}
+
+func withEvacuationReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, evacuationReplayKey{}, true)
+}
+
+// IsEvacuationReplay reports an evacuation rebuild, which must not rewrite
+// the durable spec or lifecycle timeout.
+func IsEvacuationReplay(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(evacuationReplayKey{}).(bool)
+	return v
+}
+
 func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *types.CreateCubeSandboxRes) {
 	ctx = withCreateOriginRequest(ctx, req)
 	rsp = &types.CreateCubeSandboxRes{

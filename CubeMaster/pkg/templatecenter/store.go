@@ -532,6 +532,10 @@ func configureSnapshotRuntimeRefHooks() {
 // still surface them here so future callers of the hook can react.
 func configureSandboxSpecHooks() {
 	sandbox.SetAfterCreateSandboxSuccessHook(func(ctx context.Context, sandboxID, hostID, hostIP string, req *sandboxtypes.CreateCubeSandboxReq) error {
+		if sandbox.IsEvacuationReplay(ctx) {
+			// Keep the original launch source for later fallback.
+			return nil
+		}
 		storedReq, err := cloneCreateRequest(req)
 		if err != nil {
 			return err

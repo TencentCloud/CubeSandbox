@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -90,14 +91,35 @@ func TestNodeLostVolumeCandidates(t *testing.T) {
 		}},
 		"sb-paused": {Volumes: []*sandboxtypes.Volume{{Name: "vol-b"}}},
 	}
-	paused := map[string]struct{}{"sb-paused": {}}
+	pauses := map[string]*pausesnap.Record{
+		"sb-paused": {SnapshotID: "snap", Status: pausesnap.StatusReady},
+	}
 
-	out, ok := nodeLostVolumeCandidates([]string{"sb-run", "sb-paused"}, paused, reqs)
+	out, ok := nodeLostVolumeCandidates([]string{"sb-run", "sb-paused"}, pauses, reqs)
 	require.True(t, ok)
 	require.Equal(t, []string{"vol-a"}, out["sb-run"])
 	_, hasPaused := out["sb-paused"]
 	require.False(t, hasPaused)
 
-	_, ok = nodeLostVolumeCandidates([]string{"sb-run", "sb-missing"}, paused, reqs)
+	_, ok = nodeLostVolumeCandidates([]string{"sb-run", "sb-missing"}, pauses, reqs)
 	require.False(t, ok, "an unreadable selected spec must skip the release")
+}
+
+func TestNodeLostVolumeCandidatesPauseStates(t *testing.T) {
+	reqs := map[string]*sandboxtypes.CreateCubeSandboxReq{
+		"sb-failed":   {Volumes: []*sandboxtypes.Volume{{Name: "vol-b"}, {Name: "vol-d"}}},
+		"sb-creating": {Volumes: []*sandboxtypes.Volume{{Name: "vol-c"}}},
+	}
+	pauses := map[string]*pausesnap.Record{
+		"sb-failed": {
+			SnapshotID: "snap-b", Status: pausesnap.StatusFailed,
+			PluginVolumeIDs: []string{"vol-b"},
+		},
+		"sb-creating": {SnapshotID: "snap-c", Status: pausesnap.StatusCreating},
+	}
+
+	out, ok := nodeLostVolumeCandidates([]string{"sb-failed", "sb-creating"}, pauses, reqs)
+	require.True(t, ok)
+	require.Equal(t, []string{"vol-d"}, out["sb-failed"])
+	require.Equal(t, []string{"vol-c"}, out["sb-creating"])
 }

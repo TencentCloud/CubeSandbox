@@ -92,7 +92,7 @@ func ListByOrigins(ctx context.Context, sandboxIDs []string) (map[string][]Snaps
 		err := conn.WithContext(ctx).Table(constants.SnapshotTableName).
 			Where("origin_sandbox_id IN ?", chunk).
 			Where("status = ?", snapshotStatusReady).
-			Where("expires_at IS NULL OR expires_at > ?", time.Now()).
+			Where("(expires_at IS NULL OR expires_at > ?)", time.Now()).
 			Order("created_at desc, id desc").
 			Limit(snapshotLimit * len(chunk)).
 			Find(&rows).Error
@@ -134,7 +134,7 @@ func BatchGetByIDs(ctx context.Context, snapshotIDs []string) (map[string]*Snaps
 	if err := conn.WithContext(ctx).Table(constants.SnapshotTableName).
 		Where("snapshot_id IN ?", snapshotIDs).
 		Where("status = ?", snapshotStatusReady).
-		Where("expires_at IS NULL OR expires_at > ?", time.Now()).
+		Where("(expires_at IS NULL OR expires_at > ?)", time.Now()).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}

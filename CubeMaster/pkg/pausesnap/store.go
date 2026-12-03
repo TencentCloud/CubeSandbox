@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -234,6 +235,11 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 // asking Cubelet to drop local snap/sandbox rows. Used when Pause RPC fails or
 // times out: do not undo in-flight Cubelet work.
 func MarkFailed(ctx context.Context, sandboxID, snapshotID, errMsg string) {
+	MarkFailedWithVolumes(ctx, sandboxID, snapshotID, errMsg, nil)
+}
+
+// MarkFailedWithVolumes records a Pause failure and its already-released volumes.
+func MarkFailedWithVolumes(ctx context.Context, sandboxID, snapshotID, errMsg string, volumeIDs []string) {
 	client := getDB()
 	if client == nil {
 		return
@@ -251,14 +257,20 @@ func MarkFailed(ctx context.Context, sandboxID, snapshotID, errMsg string) {
 	if len(errMsg) > 1024 {
 		errMsg = errMsg[:1024]
 	}
+	updates := map[string]any{
+		"status":     statusFailed,
+		"last_error": errMsg,
+		"updated_at": gorm.Expr("CURRENT_TIMESTAMP"),
+	}
+	if ids := uniqueNonEmpty(volumeIDs); len(ids) > 0 {
+		if raw, err := json.Marshal(ids); err == nil {
+			updates["plugin_volume_ids"] = string(raw)
+		}
+	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
 		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?",
 			snapshotID, sandboxID, []string{statusCreating, statusFailed}).
-		Updates(map[string]any{
-			"status":     statusFailed,
-			"last_error": errMsg,
-			"updated_at": gorm.Expr("CURRENT_TIMESTAMP"),
-		})
+		Updates(updates)
 	if res.Error != nil {
 		log.G(ctx).Warnf("pausesnap.MarkFailed sandbox=%s snap=%s: %v", sandboxID, snapshotID, res.Error)
 	}
@@ -439,6 +451,31 @@ func pluginVolumeIDsFromJSON(raw string) []string {
 		return nil
 	}
 	return uniqueNonEmpty(ids)
+}
+
+// VolumeReleaseIgnores returns the pause-based exclusions for a node volume release.
+func VolumeReleaseIgnores(records map[string]*Record) ([]string, map[string]map[string]struct{}) {
+	var ignoredSandboxes []string
+	ignoredVolumes := make(map[string]map[string]struct{})
+	for id, rec := range records {
+		if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
+		case StatusReady:
+			ignoredSandboxes = append(ignoredSandboxes, id)
+		case StatusFailed:
+			if ids := uniqueNonEmpty(rec.PluginVolumeIDs); len(ids) > 0 {
+				set := make(map[string]struct{}, len(ids))
+				for _, vol := range ids {
+					set[vol] = struct{}{}
+				}
+				ignoredVolumes[id] = set
+			}
+		}
+	}
+	sort.Strings(ignoredSandboxes)
+	return ignoredSandboxes, ignoredVolumes
 }
 
 func uniqueNonEmpty(ids []string) []string {

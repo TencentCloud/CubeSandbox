@@ -33,33 +33,44 @@ func TestUnreferencedVolumeIDs(t *testing.T) {
 	putSpecWithVolumes(t, "sb-c", "node-b", "vol-c")
 
 	// vol-b is still referenced; vol-c is not.
-	got, err := UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-a", "vol-b", "vol-c", "vol-a"}, nil)
+	got, err := UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-a", "vol-b", "vol-c", "vol-a"}, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"vol-c"}, got)
 
 	// Moving sb-a away releases only vol-a.
 	require.NoError(t, UpdatePlacement(ctx, "sb-a", "node-b", ""))
-	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-a", "vol-b"}, nil)
+	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-a", "vol-b"}, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"vol-a"}, got)
 
 	// An ignored paused spec does not count.
-	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-b"}, []string{"sb-b"})
+	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-b"}, []string{"sb-b"}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"vol-b"}, got)
 
 	// The last live spec releases the shared volume.
 	require.NoError(t, UpdatePlacement(ctx, "sb-b", "node-b", ""))
-	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-b"}, nil)
+	got, err = UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-b"}, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"vol-b"}, got)
 
-	empty, err := UnreferencedVolumeIDs(ctx, "", []string{"vol-a"}, nil)
+	empty, err := UnreferencedVolumeIDs(ctx, "", []string{"vol-a"}, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, empty)
-	empty, err = UnreferencedVolumeIDs(ctx, "node-a", nil, nil)
+	empty, err = UnreferencedVolumeIDs(ctx, "node-a", nil, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, empty)
+}
+
+func TestUnreferencedVolumeIDsIgnoresSelectedVolumes(t *testing.T) {
+	setupSpecStore(t)
+	ctx := context.Background()
+	putSpecWithVolumes(t, "sb-a", "node-a", "vol-a", "vol-b")
+
+	got, err := UnreferencedVolumeIDs(ctx, "node-a", []string{"vol-a", "vol-b"}, nil,
+		map[string]map[string]struct{}{"sb-a": {"vol-a": {}}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vol-a"}, got)
 }
 
 func TestUnreferencedVolumeIDsRequiresStore(t *testing.T) {
@@ -74,6 +85,6 @@ func TestUnreferencedVolumeIDsRequiresStore(t *testing.T) {
 		dbMu.Unlock()
 	})
 
-	_, err := UnreferencedVolumeIDs(context.Background(), "node-a", []string{"vol-a"}, nil)
+	_, err := UnreferencedVolumeIDs(context.Background(), "node-a", []string{"vol-a"}, nil, nil)
 	require.ErrorIs(t, err, ErrSandboxSpecStoreNotReady)
 }

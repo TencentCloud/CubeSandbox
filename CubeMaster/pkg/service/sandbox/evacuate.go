@@ -29,7 +29,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 )
 
 // EvacuateOptions selects what one evacuation run does.
@@ -129,6 +128,19 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 	if err != nil {
 		return nil, err
 	}
+	sourceIDs := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		sourceIDs = append(sourceIDs, spec.SandboxID)
+	}
+	sourcePauses, pauseErr := pausesnap.ListBySandboxes(ctx, sourceIDs)
+	if pauseErr != nil {
+		if !errors.Is(pauseErr, pausesnap.ErrNotReady) {
+			log.G(ctx).Warnf("evacuate %s: load source pause bindings: %v", sourceID, pauseErr)
+		}
+		prefetched.skipVolumeRelease = true
+	} else {
+		prefetched.ignoredSandboxIDs, prefetched.ignoredVolumes = pausesnap.VolumeReleaseIgnores(sourcePauses)
+	}
 	items := make([]EvacuateItem, len(toProcess))
 	if opts.DryRun || len(toProcess) <= 1 {
 		for i, spec := range toProcess {
@@ -179,73 +191,7 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 			SandboxID: id, State: EvacuateSkipped, Reason: "not_on_node",
 		})
 	}
-	if !opts.DryRun {
-		releaseEvacuatedSourceVolumes(ctx, sourceID, items, prefetched, specs)
-	}
 	return result, nil
-}
-
-// releaseEvacuatedSourceVolumes releases the source node's 1→0 for moved
-// sandboxes no remaining source spec references; paused sandboxes are skipped.
-func releaseEvacuatedSourceVolumes(
-	ctx context.Context,
-	sourceID string,
-	items []EvacuateItem,
-	prefetched *dispositionPrefetch,
-	specs []sandboxspec.SpecRow,
-) {
-	candidates := make(map[string]struct{})
-	for _, item := range items {
-		if item.State != EvacuateSucceeded {
-			continue
-		}
-		for _, id := range sandboxspec.VolumeIDs(prefetched.reqs[item.SandboxID]) {
-			candidates[id] = struct{}{}
-		}
-	}
-	if len(candidates) == 0 {
-		return
-	}
-
-	ignored := make(map[string]struct{})
-	for id, rec := range prefetched.pauses {
-		if rec != nil && strings.TrimSpace(rec.SnapshotID) != "" {
-			ignored[id] = struct{}{}
-		}
-	}
-	for id, st := range prefetched.statuses {
-		if st != nil && isPausedState(st.Phase) {
-			ignored[id] = struct{}{}
-		}
-	}
-	// A partial run prefetched only selected sandboxes; load all source pause
-	// bindings so unselected paused specs do not block the release.
-	allIDs := make([]string, 0, len(specs))
-	for _, spec := range specs {
-		allIDs = append(allIDs, spec.SandboxID)
-	}
-	pauses, err := pausesnap.ListBySandboxes(ctx, allIDs)
-	if err != nil {
-		log.G(ctx).Warnf("evacuate %s: load pause bindings for volume release: %v", sourceID, err)
-		return
-	}
-	for id, rec := range pauses {
-		if rec != nil && strings.TrimSpace(rec.SnapshotID) != "" {
-			ignored[id] = struct{}{}
-		}
-	}
-
-	candidateIDs := make([]string, 0, len(candidates))
-	for id := range candidates {
-		candidateIDs = append(candidateIDs, id)
-	}
-	sort.Strings(candidateIDs)
-	ignoredIDs := make([]string, 0, len(ignored))
-	for id := range ignored {
-		ignoredIDs = append(ignoredIDs, id)
-	}
-	sort.Strings(ignoredIDs)
-	task.ReleaseUnreferencedNodeVolumes(context.WithoutCancel(ctx), sourceID, candidateIDs, ignoredIDs)
 }
 
 // healthyNodeList is a seam for tests; production asks the local cache for
@@ -272,6 +218,11 @@ type dispositionPrefetch struct {
 	pauses      map[string]*pausesnap.Record
 	snaps       map[string][]snapshotsource.Snapshot
 	originSnaps map[string]*snapshotsource.Snapshot
+
+	// Source pause state for volume release.
+	ignoredSandboxIDs []string
+	ignoredVolumes    map[string]map[string]struct{}
+	skipVolumeRelease bool
 }
 
 func isPausedRecord(rec *pausesnap.Record) bool {
@@ -435,7 +386,8 @@ func evacuateOne(
 		return item
 	}
 
-	out, err := evacuateToTarget(ctx, sourceID, spec, item.RestoreSource, snap)
+	out, err := evacuateToTarget(ctx, sourceID, spec, item.RestoreSource, snap,
+		!prefetched.skipVolumeRelease, prefetched.ignoredSandboxIDs, prefetched.ignoredVolumes)
 	if err != nil {
 		item.State, item.Reason = EvacuateFailed, err.Error()
 		return item
@@ -489,7 +441,16 @@ func isTerminalRestartState(state string) bool {
 // evacuateToTarget rebuilds one sandbox under its lock with one create
 // attempt. The scheduler chooses the target; an already-moved sandbox is
 // skipped so a re-run is idempotent.
-func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec.SpecRow, restoreSource string, snap *snapshotsource.Snapshot) (*EvacuateItem, error) {
+func evacuateToTarget(
+	ctx context.Context,
+	sourceNodeID string,
+	spec sandboxspec.SpecRow,
+	restoreSource string,
+	snap *snapshotsource.Snapshot,
+	releaseSourceVolumes bool,
+	ignoredSandboxIDs []string,
+	ignoredVolumes map[string]map[string]struct{},
+) (*EvacuateItem, error) {
 	sandboxID := spec.SandboxID
 	var out *EvacuateItem
 	err := sandboxlock.WithLock(ctx, sandboxID, sandboxlock.Options{
@@ -540,11 +501,29 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 		if err != nil {
 			return err
 		}
-		rsp := evacuateCreateFn(ctx, req)
+		if snap != nil && strings.TrimSpace(snap.SnapshotID) != "" {
+			nodeID, nodeIP := sourceNodeID, strings.TrimSpace(spec.HostIP)
+			if nodeID == "" {
+				nodeID, nodeIP = nodeIP, ""
+			}
+			if evacuationSnapshotHooks == nil {
+				return fmt.Errorf("reserve snapshot: snapshot hooks are not configured")
+			}
+			if err := evacuationSnapshotHooks.Reserve(ctx, snap.SnapshotID, sandboxID, nodeID, nodeIP); err != nil {
+				return fmt.Errorf("reserve snapshot: %w", err)
+			}
+		}
+		rsp := evacuateCreateFn(withEvacuationReplay(ctx), req)
 		if rsp == nil || rsp.Ret == nil {
 			return fmt.Errorf("create returned no result")
 		}
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+			if rsp.CreateNotStarted && snap != nil && evacuationSnapshotHooks != nil {
+				if derr := evacuationSnapshotHooks.ReleaseReservation(ctx, sandboxID,
+					"evacuation create not started"); derr != nil {
+					log.G(ctx).Warnf("evacuate %s: release snapshot reservation: %v", sandboxID, derr)
+				}
+			}
 			return fmt.Errorf("create rejected: code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
 		}
 		targetID := strings.TrimSpace(rsp.HostID)
@@ -555,11 +534,19 @@ func evacuateToTarget(ctx context.Context, sourceNodeID string, spec sandboxspec
 		if targetID == sourceNodeID {
 			return fmt.Errorf("create landed on the source node; refusing to record the move")
 		}
-		if err := sandboxspec.UpdatePlacement(ctx, sandboxID, targetID, targetIP); err != nil {
-			return fmt.Errorf("update spec placement: %w", err)
+		var sourceVolumes []string
+		if releaseSourceVolumes {
+			sourceVolumes = sandboxspec.VolumeIDs(current)
 		}
-		if err := sandboxstatus.UpdateHost(ctx, sandboxID, targetID, current.RestartPolicy); err != nil {
-			return fmt.Errorf("update status host: %w", err)
+		if err := commitSandboxMove(ctx, sandboxID, targetID, targetIP, current.RestartPolicy,
+			sourceNodeID, sourceVolumes, ignoredSandboxIDs, ignoredVolumes); err != nil {
+			return fmt.Errorf("commit move: %w", err)
+		}
+		if snap != nil && strings.TrimSpace(snap.SnapshotID) != "" && evacuationSnapshotHooks != nil {
+			// Registers the runtime ref and drops the create pin.
+			if err := evacuationSnapshotHooks.Register(ctx, snap.SnapshotID, sandboxID, targetID, targetIP); err != nil {
+				log.G(ctx).Warnf("evacuate %s: register snapshot runtime ref: %v", sandboxID, err)
+			}
 		}
 		localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 			SandboxID: sandboxID,
@@ -650,11 +637,15 @@ func buildEvacuationRequest(
 	if snap != nil {
 		applyEvacuationSnapshot(req, *snap)
 	} else if strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]) != "" {
-		// Template fallback: cold-boot from the template's rootfs alone so any
-		// healthy peer (including heterogeneous hosts) can rebuild the sandbox
-		// without matching CPU/kernel memory snapshots.
+		// Template fallback cold-boots rootfs only; S3 templates keep locality.
 		req.Annotations[constants.CubeAnnotationRestoreRootfsOnly] = "true"
-		req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
+		backend := strings.TrimSpace(req.Backend)
+		if backend == "" {
+			backend = strings.TrimSpace(req.Annotations[constants.CubeAnnotationStorageBackend])
+		}
+		if !constants.IsS3Backend(backend) {
+			req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
+		}
 	}
 
 	if gen == 0 {

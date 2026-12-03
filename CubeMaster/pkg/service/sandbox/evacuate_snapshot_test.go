@@ -234,6 +234,20 @@ func TestUnifiedRootfsOnlyColdBootAcrossLaunchSources(t *testing.T) {
 		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
 	})
 
+	t.Run("s3 template keeps locality", func(t *testing.T) {
+		orig := &types.CreateCubeSandboxReq{
+			RestartPolicy: "OnFailure",
+			Backend:       "s3",
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "tpl-s3",
+			},
+		}
+		req, err := buildEvacuationRequest(orig, "sb", 1, nil)
+		require.NoError(t, err)
+		require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
+		require.NotContains(t, req.Annotations, constants.CubeAnnotationSnapshotAllowNonLocal)
+	})
+
 	t.Run("plain image sandbox does not set rootfs_only", func(t *testing.T) {
 		orig := &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", Backend: "jfs"}
 		req, err := buildEvacuationRequest(orig, "sb", 1, nil)

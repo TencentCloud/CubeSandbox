@@ -64,6 +64,28 @@ func PromoteReservedSnapshotCreate(ctx context.Context, snapshotID, sandboxID, n
 	})
 }
 
+// EnsureSnapshotCreateReservation reserves the snapshot; a retry may reuse the pin.
+func EnsureSnapshotCreateReservation(ctx context.Context, snapshotID, sandboxID, nodeID, nodeIP string) error {
+	origErr := ReserveSnapshotCreate(ctx, snapshotID, sandboxID, nodeID, nodeIP)
+	if origErr == nil || !isReady() {
+		return origErr
+	}
+	var ref models.SnapshotRuntimeActive
+	err := store.db.WithContext(ctx).Table(constants.SnapshotRuntimeActiveTableName).
+		Where("sandbox_id = ? AND binding_type = ?", strings.TrimSpace(sandboxID), SnapshotRuntimeBindingCreatePending).
+		First(&ref).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return origErr
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(ref.SnapshotID) != strings.TrimSpace(snapshotID) {
+		return fmt.Errorf("reserve snapshot create: sandbox already reserved for another snapshot")
+	}
+	return nil
+}
+
 // ReserveSnapshotCreate pins the source before issuing a create RPC. The caller
 // gives Cubelet this exact sandbox ID. Unlike a process-local lock, the pin
 // survives a lost response or a Master restart. Registration or authoritative

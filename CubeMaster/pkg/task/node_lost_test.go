@@ -61,21 +61,21 @@ func TestReleaseUnreferencedNodeVolumesOnce(t *testing.T) {
 	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
 
 	// Still referenced by another source spec.
-	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil)
+	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil, nil)
 	require.Equal(t, int64(2), volumeRefCount(t, db, "vol-a"))
 
 	// One move is not enough.
 	require.NoError(t, sandboxspec.UpdatePlacement(ctx, "sb-a", "node-b", ""))
-	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil)
+	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil, nil)
 	require.Equal(t, int64(2), volumeRefCount(t, db, "vol-a"))
 
 	// The last source spec releases one node contribution.
 	require.NoError(t, sandboxspec.UpdatePlacement(ctx, "sb-b", "node-b", ""))
-	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil)
+	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-a"}, nil, nil)
 	require.Equal(t, int64(1), volumeRefCount(t, db, "vol-a"))
 
 	// No candidates is a no-op.
-	ReleaseUnreferencedNodeVolumes(ctx, "node-a", nil, nil)
+	ReleaseUnreferencedNodeVolumes(ctx, "node-a", nil, nil, nil)
 	require.Equal(t, int64(1), volumeRefCount(t, db, "vol-a"))
 }
 
@@ -91,6 +91,6 @@ func TestReleaseUnreferencedNodeVolumesIgnoresPausedSpec(t *testing.T) {
 	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
 
 	require.NoError(t, sandboxspec.UpdatePlacement(ctx, "sb-running", "node-b", ""))
-	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-b"}, []string{"sb-paused"})
+	ReleaseUnreferencedNodeVolumes(ctx, "node-a", []string{"vol-b"}, []string{"sb-paused"}, nil)
 	require.Equal(t, int64(1), volumeRefCount(t, db, "vol-b"))
 }

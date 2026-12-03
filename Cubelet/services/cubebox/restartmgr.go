@@ -446,9 +446,7 @@ func (m *restartMgr) Recover() {
 	if m == nil || m.store == nil {
 		return
 	}
-	if restartDisabled() {
-		return
-	}
+	restartsAllowed := !restartDisabled()
 	// Every row is a reclaim candidate, including Never sandboxes and paused
 	// ones: they own disks and network names just like a restartable sandbox.
 	// Only restartable, non-paused sandboxes can additionally be restarted.
@@ -463,7 +461,7 @@ func (m *restartMgr) Recover() {
 		// restart it. Including it makes a failed reclaim retry on the next
 		// boot instead of leaking the instance forever.
 		req, err := cb.CopyOriginalRequest()
-		restartable := cb.UserMarkDeletedTime == nil && err == nil && req != nil &&
+		restartable := restartsAllowed && cb.UserMarkDeletedTime == nil && err == nil && req != nil &&
 			!cb.IsPaused() && restartpolicy.KeepsRequest(req.GetRestartPolicy())
 		switch cb.RestartState {
 		case restartpolicy.StateGaveUp, restartpolicy.StateSucceeded, restartpolicy.StateFailed:
