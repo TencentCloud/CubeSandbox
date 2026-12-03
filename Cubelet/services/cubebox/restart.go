@@ -88,6 +88,11 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rsp.Ret.RetMsg = "sandbox is paused"
 		return rsp, restartStop, nil
 	}
+	if old.UserMarkDeletedTime != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+		rsp.Ret.RetMsg = "sandbox is being deleted"
+		return rsp, restartStop, nil
+	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
@@ -161,14 +166,20 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		if stderrors.Is(err, storage.ErrExt4RepairUnrecoverable) {
 			class = restartDestroyUnrecoverable
 		}
+		if isConcurrencyRejection(rerr.Code()) {
+			// Concurrency limit rejection must not spend the destroy retry budget.
+			class = restartLockBusy
+		}
 		return rsp, class, nil
 	}
 
 	// Failover stays off. A failed cold start must not start engine.failover:
 	// that Destroy runs beside the restart loop, and the loop is the only
 	// owner of the next destroy and create. Normal Create still sets Failover.
+	restartReq := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	stripRestartVMSnapshotAnnotations(restartReq)
 	createInfo := &workflow.CreateContext{
-		ReqInfo:               proto.Clone(req).(*cubebox.RunCubeSandboxRequest),
+		ReqInfo:               restartReq,
 		Failover:              false,
 		IsRestart:             true,
 		SavedContainerIDs:     ids,
@@ -191,6 +202,11 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
 		rsp.Ret.RetCode = rerr.Code()
+		if isConcurrencyRejection(rerr.Code()) {
+			// Concurrency limit rejection must not spend maxRestarts.
+			log.G(base).Warnf("restart create %s deferred by the node create limit: %s", sandboxID, rerr.Message())
+			return rsp, restartLockBusy, nil
+		}
 		// Destroy already finished. A guest that did not become ready used
 		// this restart attempt.
 		s.noteRestartFailure(sandboxID, oldCount)
@@ -199,6 +215,22 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	s.noteRestartSuccess(sandboxID)
 	log.G(ctx).Infof("restarted sandbox %s", sandboxID)
 	return rsp, restartOK, nil
+}
+
+// stripRestartVMSnapshotAnnotations clears template snapshot boot-spec overrides
+// before a cold-boot Restart so the restarted VM is treated as booted directly
+// at its current CPU/memory spec.
+func stripRestartVMSnapshotAnnotations(req *cubebox.RunCubeSandboxRequest) {
+	if req == nil || len(req.Annotations) == 0 {
+		return
+	}
+	delete(req.Annotations, constants.MasterAnnotationVMSnapshotCPU)
+	delete(req.Annotations, constants.MasterAnnotationVMSnapshotMemoryMB)
+}
+
+// isConcurrencyRejection reports whether the workflow engine rejected the call due to concurrency limits.
+func isConcurrencyRejection(code errorcode.ErrorCode) bool {
+	return code == errorcode.ErrorCode_ConcurrentFailed
 }
 
 func restartRequestTrace(req *cubebox.RunCubeSandboxRequest, sandboxID, callee, action string) *CubeLog.RequestTrace {
@@ -249,6 +281,10 @@ func markResumedAfterPause(box *cubeboxstore.CubeBox) {
 	}
 	box.DestroyFailCount = 0
 	box.RestartState = restartpolicy.StateRunning
+	// A resume starts a fresh run, so the stability window restarts with it.
+	// pause() is not a restart, but the time before the pause must not count:
+	// the guest was frozen, so it was not demonstrably stable.
+	box.StableSince = time.Now().UnixNano()
 	box.StatusSeq++
 }
 
@@ -270,7 +306,11 @@ type restartTransition struct {
 	bumpSeq           bool
 	resetCount        bool
 	clearDestroyFails bool
-	now               int64
+	// stableSince anchors the current run. Callers set it when a run starts
+	// being up (create, successful restart, resume), never on a failed attempt.
+	stableSince    int64
+	setStableSince bool
+	now            int64
 }
 
 func applyRestartTransition(box *cubeboxstore.CubeBox, t restartTransition) {
@@ -304,6 +344,9 @@ func applyRestartTransition(box *cubeboxstore.CubeBox, t restartTransition) {
 	}
 	if t.setNext {
 		box.NextRestartAt = t.nextRestartAt
+	}
+	if t.setStableSince {
+		box.StableSince = t.stableSince
 	}
 	if t.bumpSeq {
 		box.StatusSeq++
@@ -354,14 +397,21 @@ func (s *service) noteRestartSuccess(sandboxID string) {
 	}
 	cb.Lock()
 	defer cb.Unlock()
+	now := time.Now().UnixNano()
 	applyRestartTransition(cb, restartTransition{
 		markSuccess:       true,
-		now:               time.Now().UnixNano(),
+		now:               now,
 		setState:          true,
 		state:             restartpolicy.StateRunning,
 		setNext:           true,
 		nextRestartAt:     0,
 		clearDestroyFails: true,
+		// The rebuilt sandbox becomes a brand-new CubeBox that inherits only
+		// workflow.RestartPrior, which has no StableSince. Writing it here is
+		// what gives a restarted sandbox a usable stability anchor; without it
+		// StableSince would stay 0 and the streak could never clear.
+		setStableSince: true,
+		stableSince:    now,
 	})
 	if err := s.cubeboxMgr.cubeboxManger.Save(context.Background(), cb); err != nil {
 		log.G(context.Background()).Warnf("restart: save success for %s: %v", sandboxID, err)

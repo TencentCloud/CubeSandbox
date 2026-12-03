@@ -10,8 +10,16 @@ from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
 
 logger = logging.getLogger(__name__)
 
-from ._commands import DEFAULT_ENVD_USER, ENVD_PORT, MAX_CONNECT_ENVELOPE_SIZE, _user_headers
-from ._exceptions import FilesystemNotFoundError, PartialWriteError
+from ._commands import (
+    DEFAULT_ENVD_USER,
+    ENVD_PORT,
+    MAX_CONNECT_ENVELOPE_SIZE,
+    _connect_header_error,
+    _html_response_error,
+    _stream_http_error_detail,
+    _user_headers,
+)
+from ._exceptions import FilesystemNotFoundError, PartialWriteError, SandboxNotFoundError
 
 if TYPE_CHECKING:
     import httpx
@@ -67,8 +75,10 @@ class Filesystem:
             message = body.get("message") or body.get("detail") or message
             if code:
                 message = f"{code}: {message}"
-            if resp.status_code == 404 or code == "not_found":
+            if code == "not_found":
                 raise FilesystemNotFoundError(f"Filesystem {method} failed: {message}", status_code=resp.status_code)
+            if resp.status_code == 502 and "was not found" in message:
+                raise SandboxNotFoundError(f"Filesystem {method} failed: {message}", status_code=resp.status_code)
             raise IOError(f"Filesystem {method} failed: {message}")
         if not resp.text:
             return {}
@@ -267,8 +277,16 @@ class Filesystem:
             stream=True,
         )
         if resp.status_code >= 400:
+            try:
+                detail = _stream_http_error_detail(resp)
+            finally:
+                resp.close()
+            suffix = f": {detail}" if detail else ""
+            raise IOError(f"WatchDir failed: HTTP {resp.status_code}{suffix}")
+        html_error = _html_response_error(resp)
+        if html_error:
             resp.close()
-            raise IOError(f"WatchDir failed: HTTP {resp.status_code}")
+            raise IOError(f"WatchDir failed: {html_error}")
         return Watcher(resp)
 
 
@@ -332,6 +350,9 @@ class Watcher:
             if not self._fill(5):
                 return None
 
+            header_error = _connect_header_error(self._buf)
+            if header_error:
+                raise IOError(header_error)
             flags = self._buf[0]
             size = struct.unpack(">I", self._buf[1:5])[0]
 

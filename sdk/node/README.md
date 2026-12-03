@@ -481,7 +481,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox |
+| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`) |
 | `Sandbox.connect(sandboxId, options?)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) |
 | `Sandbox.list(config?)` | `GET /sandboxes` — list running sandboxes (v1) |
 | `Sandbox.listV2(config?)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
@@ -527,7 +527,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `writeFiles(files, options?)` | Batch write, stops on first error, returns count |
 | `list(path)` | List directory entries |
 | `stat(path)` | File/directory metadata |
-| `exists(path)` | `true` if path exists (stat + 404 check) |
+| `exists(path)` | `true` if path exists (stat; envd `not_found` returns `false`, a killed sandbox throws `SandboxNotFoundError`) |
 | `makeDir(path)` | Create directory |
 | `rename(old, new)` | Move/rename |
 | `remove(path)` | Delete file or directory |

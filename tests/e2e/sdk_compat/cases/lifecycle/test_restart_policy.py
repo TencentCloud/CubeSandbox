@@ -122,11 +122,19 @@ _FAST_PROBE = {
 # After the terminal state is visible, a wrongful restart would already be in
 # BackOff, so a short hold proves the sandbox stays down.
 _TERMINAL_HOLD_SECONDS = 15
+# restartCount is the retry budget already spent, so a single exit may show more
+# than one (a rebuild that failed still counts). Wait for at least the expected
+# number and then hold, so a further attempt queued right after a successful
+# rebuild cannot be mistaken for a sandbox that settled.
+_RESTART_HOLD_SECONDS = 10
 # Past the default probe window (30s initial delay + 3 * 10s period) so the run
 # covers a full detection cycle with the default probe.
 _HEALTHY_WINDOW_SECONDS = 62
 _KILL_WINDOW_SECONDS = 20
 _MARKER = "cube-e2e-restart-marker"
+# Room for the stabilizer sweep plus control-plane reporting latency, on top of
+# one full stable window.
+_STABLE_CLEAR_SLACK_SECONDS = 30
 
 
 @pytest.fixture(autouse=True)
@@ -183,12 +191,14 @@ def _assert_backoff(
     multiplier: float,
     cap: float,
     jitter: float,
-    slack: float = 4,
+    slack: float = 5,
 ) -> None:
     """Delay is initial * multiplier^count, capped, plus up to jitter.
 
     nextRestartAt is compared with the API Date header. That header is whole
-    seconds, so the upper bound allows two extra seconds.
+    seconds, so the upper bound allows two extra seconds. The lower bound also
+    allows one status-report request deadline: BackOff is scheduled on the node
+    before the asynchronously reported status becomes visible through CubeAPI.
     """
     count = _count(status)
     raw = float(initial)
@@ -468,15 +478,30 @@ def test_max_restarts_gives_up(sdk_sandbox, sdk_e2e_config):
     )
 
 
-def _assert_restarted(sdk_sandbox, sdk_e2e_config, sandbox_id: str, address: str, *, reason: str, code: int | None, count: int = 1):
+def _assert_restarted(
+    sdk_sandbox,
+    sdk_e2e_config,
+    sandbox_id: str,
+    address: str,
+    *,
+    reason: str,
+    code: int | None,
+    count: int = 1,
+):
+    # count is a floor, not an equality: restartCount is the retry budget already
+    # spent, so a rebuild that failed still leaves one behind (lifecycle.md).
+    # The hold rejects a status that is only momentarily true because the next
+    # attempt was queued the moment this rebuild succeeded.
     status = wait_for_restart_status(
         sdk_sandbox,
         lambda item: bool(item)
         and item.get("restartState") == "Running"
-        and _count(item) == count
+        and _count(item) >= count
         and item.get("lastExitReason") == reason
         and _exit_code(item) == code,
         timeout=sdk_e2e_config.restart_policy_wait,
+        interval=1,
+        hold=_RESTART_HOLD_SECONDS,
     )
     assert sdk_sandbox.sandbox_id == sandbox_id
     assert status is not None
@@ -760,6 +785,73 @@ def test_stable_period_resets_count_and_backoff(sdk_sandbox, sdk_e2e_config):
 @pytest.mark.p2
 @pytest.mark.slow
 @pytest.mark.requires_capability(COMMANDS)
+@pytest.mark.sandbox_create_options(
+    restartPolicy="OnFailure",
+    restartBackoff=_STABLE,
+    livenessProbe=_FAST_PROBE,
+    timeout=1800,
+)
+def test_stable_period_clears_count_without_another_exit(sdk_sandbox, sdk_e2e_config):
+    """The streak clears while the sandbox keeps running, not when it exits.
+
+    test_stable_period_resets_count_and_backoff crashes the guest a second time
+    and only then expects restartCount == 0. That shape cannot tell the two
+    implementations apart: the old one also cleared the count, because it
+    re-evaluated the window at the top of the restart loop, i.e. after that
+    crash.
+
+    This case removes the second crash. It crashes once, waits for the restart
+    to land so restartCount is 1, and then stays quiet for longer than the
+    stable window. Only a node that evaluates stability on its own clock returns
+    the budget here; one that waits for the next exit keeps restartCount == 1
+    forever and this times out.
+    """
+    sandbox_id = sdk_sandbox.sandbox_id
+    wait_until_data_plane_ready(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.default_timeout,
+        command_timeout=sdk_e2e_config.command_timeout,
+    )
+
+    crash_guest(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    restarted = wait_for_restart_status(
+        sdk_sandbox,
+        lambda item: bool(item)
+        and item.get("restartState") == "Running"
+        and _count(item) == 1,
+        timeout=sdk_e2e_config.restart_policy_wait,
+    )
+    assert _count(restarted) == 1, f"sandbox={sandbox_id} restarted={restarted!r}"
+
+    # No further crash from here on. The count must reach 0 purely because time
+    # passed, which is what the stabilizer is for.
+    # The node sweeps once a second, so 30s past the window is generous. Keeping
+    # this bounded (rather than reusing restart_policy_wait) makes a node that
+    # never evaluates stability fail in half a minute instead of five.
+    cleared = wait_for_restart_status(
+        sdk_sandbox,
+        lambda item: bool(item)
+        and item.get("restartState") == "Running"
+        and _count(item) == 0,
+        timeout=_STABLE["stableDurationSecond"] + _STABLE_CLEAR_SLACK_SECONDS,
+        interval=1,
+    )
+    assert _count(cleared) == 0, (
+        f"sandbox={sandbox_id} streak was not cleared while the guest stayed up: {cleared!r}"
+    )
+
+    # The guest must still be up. A count that fell to 0 because the sandbox
+    # crashed again would be a different (and wrong) reason for this assertion
+    # to hold, so rule it out.
+    state = fetch_state(sdk_sandbox)
+    assert state == "running", (
+        f"sandbox={sandbox_id} state={state} after the reset status={cleared!r}"
+    )
+
+
+@pytest.mark.p2
+@pytest.mark.slow
+@pytest.mark.requires_capability(COMMANDS)
 @pytest.mark.requires_capability(PAUSE_RESUME)
 @pytest.mark.sandbox_create_options(
     restartPolicy="OnFailure",
@@ -943,7 +1035,7 @@ def test_delete_during_backoff_does_not_restart(sdk_sandbox, sdk_backend, sdk_e2
         ),
     ],
 )
-def test_liveness_probe_failure_restarts(sdk_sandbox, sdk_e2e_config, policy):
+def test_liveness_probe_failure_recovers_in_one_restart(sdk_sandbox, sdk_e2e_config, policy):
     """Stop envd and let the default probe restart the sandbox.
 
     This case intentionally keeps the default liveness probe so it covers the
@@ -959,7 +1051,9 @@ def test_liveness_probe_failure_restarts(sdk_sandbox, sdk_e2e_config, policy):
     address = guest_ipv4(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
     write_durable_marker(sdk_sandbox, _MARKER, timeout=sdk_e2e_config.command_timeout)
     stop_liveness_endpoint(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
-    _assert_restarted(
+    # One induced probe failure must consume exactly one restart. A failed
+    # replacement is a production regression, not test variance to accept.
+    status = _assert_restarted(
         sdk_sandbox,
         sdk_e2e_config,
         sandbox_id,
@@ -967,3 +1061,4 @@ def test_liveness_probe_failure_restarts(sdk_sandbox, sdk_e2e_config, policy):
         reason="LivenessProbeFailed",
         code=None,
     )
+    assert _count(status) == 1, f"sandbox={sandbox_id} status={status!r}"

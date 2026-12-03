@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from framework.volume import probe_volume_plugin
+from framework.volume import managed_volume, probe_volume_plugin
 
 pytestmark = pytest.mark.framework
 
@@ -320,3 +320,80 @@ def test_probe_accepts_cleanup_after_transient_failure(monkeypatch, config):
 
     assert result.available
     assert len(deleted) == 2
+
+
+def test_managed_volume_fails_when_cleanup_hits_leaked_refcount(monkeypatch, config):
+    cfg = SimpleNamespace(volume_driver=config.volume_driver, volume_refcount_wait=12)
+    closed = []
+    deleted = []
+    api = SimpleNamespace(
+        create_volume=lambda name, driver=None: {"volumeID": name},
+        delete_volume=lambda volume_id: deleted.append(volume_id) or 409,
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr("framework.volume.ApiClient", lambda unused: api)
+    monkeypatch.setattr("framework.volume.time.sleep", lambda unused: None)
+
+    with pytest.raises(AssertionError, match="managed_volume cleanup failed for vol-leaked"):
+        with managed_volume(cfg, name="vol-leaked") as (volume_id, _api):
+            assert volume_id == "vol-leaked"
+
+    assert len(deleted) == 6
+    assert closed == [True]
+
+
+def test_managed_volume_waits_for_slow_refcount_release_within_budget(monkeypatch, config):
+    cfg = SimpleNamespace(volume_driver=config.volume_driver, volume_refcount_wait=20)
+    statuses = iter([409] * 7 + [204])
+    deleted = []
+    closed = []
+    api = SimpleNamespace(
+        create_volume=lambda name, driver=None: {"volumeID": name},
+        delete_volume=lambda volume_id: deleted.append(volume_id) or next(statuses),
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr("framework.volume.ApiClient", lambda unused: api)
+    monkeypatch.setattr("framework.volume.time.sleep", lambda unused: None)
+
+    with managed_volume(cfg, name="vol-slow") as (volume_id, _api):
+        assert volume_id == "vol-slow"
+
+    assert len(deleted) == 8
+    assert closed == [True]
+
+
+def test_managed_volume_preserves_body_failure_when_cleanup_also_fails(monkeypatch, config):
+    closed = []
+    deleted = []
+    api = SimpleNamespace(
+        create_volume=lambda name, driver=None: {"volumeID": name},
+        delete_volume=lambda volume_id: deleted.append(volume_id) or 409,
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr("framework.volume.ApiClient", lambda unused: api)
+    monkeypatch.setattr("framework.volume.time.sleep", lambda unused: None)
+
+    with pytest.raises(RuntimeError, match="body boom"):
+        with managed_volume(config, name="vol-body-err"):
+            raise RuntimeError("body boom")
+
+    assert len(deleted) == 5
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("status_code", [204, 404])
+def test_managed_volume_succeeds_when_cleanup_deletes_or_already_deleted(
+    monkeypatch, config, status_code
+):
+    closed = []
+    api = SimpleNamespace(
+        create_volume=lambda name, driver=None: {"volumeID": name},
+        delete_volume=lambda volume_id: status_code,
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr("framework.volume.ApiClient", lambda unused: api)
+
+    with managed_volume(config, name="vol-ok") as (volume_id, _api):
+        assert volume_id == "vol-ok"
+
+    assert closed == [True]

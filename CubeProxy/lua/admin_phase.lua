@@ -133,7 +133,7 @@ end
 -- POST /admin/state
 --   body: {"sandbox_id": "...", "state": "running|pausing|paused|killing|killed"}
 --   CLM's sweeper pushes "killing" before the timeout-kill RPC; the Lua gate
---   maps killing/killed to 410 Gone so in-flight requests fail fast.
+--   maps killing/killed to 502 "sandbox not found" so in-flight requests fail fast.
 local function handle_state()
     local obj, err = read_json_body()
     if not obj then return reply_error(ngx.HTTP_BAD_REQUEST, err) end

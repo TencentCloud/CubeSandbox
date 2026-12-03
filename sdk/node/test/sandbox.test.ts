@@ -134,6 +134,22 @@ describe("Sandbox.create", () => {
     const body = JSON.parse(requests[0].body.toString());
     expect(body.templateID).toBe("tpl-foo");
     expect(body.timeout).toBe(600);
+    expect(body.cpu).toBeUndefined();
+    expect(body.memory).toBeUndefined();
+    sb.close();
+  });
+
+  it("sends cpu and memory when cpuCount and memoryMb are provided", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb = await Sandbox.create({
+      template: "tpl-foo",
+      cpuCount: 4000,
+      memoryMb: 2048,
+      config: makeConfig(),
+    });
+    const body = JSON.parse(requests[0].body.toString());
+    expect(body.cpu).toBe(4000);
+    expect(body.memory).toBe(2048);
     sb.close();
   });
 

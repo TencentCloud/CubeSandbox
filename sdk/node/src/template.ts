@@ -162,8 +162,13 @@ export interface TemplateBuildOptions {
   exposedPorts?: number[];
   probePort?: number;
   probePath?: string;
+  /** CPU in **millicores** (NOT vCPU count — e.g. `2000` = 2 vCPUs). */
   cpuCount?: number;
   memoryMb?: number;
+  /** Maximum hotplug vCPU ceiling in **millicores** (NOT vCPU count — e.g. `8000` = 8 vCPUs; x86_64 only). */
+  maxCpuCount?: number;
+  /** Maximum hotplug memory ceiling in MiB (128 MiB delta alignment, x86_64 only). */
+  maxMemoryMb?: number;
   envs?: Record<string, string>;
   allowInternetAccess?: boolean;
   networkType?: string;
@@ -244,6 +249,8 @@ export class Template {
     if (options.probePath !== undefined) payload.probePath = options.probePath;
     if (options.cpuCount !== undefined) payload.cpu = options.cpuCount;
     if (options.memoryMb !== undefined) payload.memory = options.memoryMb;
+    if (options.maxCpuCount !== undefined) payload.maxCpu = options.maxCpuCount;
+    if (options.maxMemoryMb !== undefined) payload.maxMemory = options.maxMemoryMb;
     if (options.envs !== undefined) {
       payload.env = Object.entries(options.envs).map(([k, v]) => `${k}=${v}`);
     }

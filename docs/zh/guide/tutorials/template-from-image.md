@@ -63,6 +63,44 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+### 配置容器生命周期钩子
+
+通过 CubeAPI 的 `POST /templates` 请求体中的可选字段 `lifecycle`，可以在沙箱启动或优雅删除时执行命令。可以只配置一个钩子，也可以同时配置两个。`exec.command` 数组的首项是镜像中可用的可执行程序，其余各项是传给该程序的参数。命令以容器用户身份运行。
+
+```json
+{
+  "image": "registry.example.com/my-app:latest",
+  "writableLayerSize": "1G",
+  "lifecycle": {
+    "postStart": {
+      "exec": { "command": ["/usr/local/bin/init-workspace"] }
+    },
+    "preStop": {
+      "exec": { "command": ["/usr/local/bin/flush-workspace"] }
+    }
+  }
+}
+```
+
+命令会直接执行，不会隐式启动 shell。可执行文件（`command[0]`）不能为空或包含首尾空白，其他参数保持原样。如果需要使用 `&&`、管道、重定向或环境变量展开等 shell 功能，请显式调用 shell。例如，当镜像包含 `/bin/sh` 时，`postStart` 钩子可以这样配置：
+
+```json
+{
+  "postStart": {
+    "exec": {
+      "command": ["/bin/sh", "-c", "mkdir -p /tmp/workspace-cache && echo ready > /tmp/workspace-ready"]
+    }
+  }
+}
+```
+
+- `postStart` 在每个新沙箱就绪前执行，包括从模板快照创建的沙箱。同一沙箱的所有容器共用 10 秒钩子执行预算，容器启动时间不计入该预算。如果命令返回非零退出码或超时，沙箱创建失败并开始清理。
+- `preStop` 在优雅删除期间、guest 仍可执行命令时运行。钩子执行和发送 `SIGTERM` 后等待主进程退出共用最多 5 秒。旧有 HTTP `Poststop` 钩子在 `SIGTERM` 之前执行，其耗时可能用尽剩余终止宽限时间。删除请求剩余时间较短时，这个时限也会缩短。Cubelet 会记录钩子的失败和超时，并继续删除。重试删除时会跳过已尝试执行的钩子。超时钩子进程会获得一次独立且有时限的清理尝试。
+
+构建模板快照或暂停、恢复、重启已有沙箱时会跳过这两个钩子。
+
+`POST /sandboxes` 接受的沙箱级 `lifecycle` 对象通过 `onTimeout` 和 `autoResume` 控制空闲时的行为，与 `POST /templates` 接受的模板容器生命周期钩子是不同的配置。
+
 ## 第三步 — 监控进度
 
 有两种方式跟踪构建任务。
@@ -102,7 +140,7 @@ template_status:           READY
 | `distribution` | `N/M ready` — 已收到 artifact 的集群节点数。 |
 | `artifact_id` | 构建出的 rootfs artifact 的稳定 ID。 |
 | `artifact_sha256` | rootfs artifact 的 SHA-256 摘要，用于完整性校验。 |
-| `template_spec_fingerprint` | 模板规格的确定性指纹（镜像 + 构建参数），相同输入始终产生相同指纹。 |
+| `template_spec_fingerprint` | 判断能否复用 artifact 的确定性指纹。不包含 `--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、工作目录、volume 挂载、rlimit，仅这些字段不同的模板共享同一 artifact（相同 `artifact_id`）。`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、`--instance-type`、`--user` 仍会改变指纹。 |
 
 ### Status（单次查询）
 
@@ -241,7 +279,24 @@ template deleted: tpl-748094d2f2374b0a8a37e6ec
 
 `--force` 只用于清除卡住的构建任务或定义构建，使删除可以继续；它不会覆盖使用中检查：只要仍有运行中的沙箱依赖该模板，后端就会拒绝删除，包括带 `--force` 的请求。
 
-> ⚠️ 删除操作会同时移除模板元数据和所有节点上的 artifact 副本。删除后无法再用该模板创建新沙箱。
+> ⚠️ 删除成功表示模板元数据和所有可达节点上的副本已被移除。删除后无法再用该模板创建新沙箱。
+
+如果模板的 rootfs artifact 与其他模板共享，删除该模板不会立即回收 artifact；要等最后一个引用它的模板被删除后才回收。
+
+**不可达节点**：CubeMaster 超过 15 分钟未收到心跳的节点不会阻塞删除，它会被记为待清理，删除照常返回成功，因此该节点上可能暂时保留模板的本地数据。节点恢复后，CubeMaster 会在后台完成清理，通常在 10 分钟内。节点一直不恢复，待清理记录就一直保留。不可达不足 15 分钟的节点仍会被正常请求，失败时删除返回错误，可稍后重试。
+
+在待清理完成之前，不要复用已删除的模板 ID。
+
+可以在 CubeMaster 日志中查看以下关键字来跟踪待清理进度：
+
+| 日志关键字 | 含义 |
+|------------|------|
+| `unreachable past grace` | 节点被跳过，已记为待清理 |
+| `orphan replica cleanup still failing` | 节点已恢复，但清理仍然失败 |
+| `orphan replica cleanup converged` | 该节点上的模板本地数据已删除 |
+| `deferred placement cleanup converged` | 该节点上的镜像文件已删除 |
+
+CubeMaster 设置了 `CUBE_MASTER_IMAGE_JOB_RECONCILE_DISABLED` 时，恢复节点上的模板本地数据不会被补清理，镜像文件仍会清理。
 
 
 ## 常见问题

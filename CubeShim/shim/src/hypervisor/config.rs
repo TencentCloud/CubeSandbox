@@ -18,8 +18,8 @@ use crate::sandbox::pmem::{Pmem, HYP_AGENT_ID, HYP_OS_IMAGE_ID};
 use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
 use cube_hypervisor::vm_config::{
     BalloonConfig, ConsoleConfig, ConsoleOutputMode, CpuTopology, DiskConfig, FsConfig,
-    IvshmemConfig, MacAddr, NetConfig, PayloadConfig, PmemConfig, RngConfig, VmConfig as VC,
-    VsockConfig,
+    HotplugMethod, IvshmemConfig, MacAddr, NetConfig, PayloadConfig, PmemConfig, RngConfig,
+    VmConfig as VC, VsockConfig,
 };
 use cube_hypervisor::vmm_config::VmmConfig;
 
@@ -49,6 +49,7 @@ impl HypConfig {
             sandbox_id: self.sandbox_id.clone(),
             log_level: self.log_level,
             http_path: self.ch_http_api.clone(),
+            guest_reset_shutdown: true,
             ..Default::default()
         }
     }
@@ -58,7 +59,9 @@ impl HypConfig {
 pub struct VmConfig {
     pub ivshmem: Option<IvshmemConfig>,
     pub vcpus: u32,
+    pub max_vcpus: u32,
     pub memory_size: u64,
+    pub max_memory_size: u64,
     pub dirty_log: bool,
     pub cmdlines: Vec<String>,
     pub kernel: String,
@@ -129,7 +132,9 @@ impl VmConfig {
         VmConfig {
             ivshmem: None,
             vcpus: 0,
+            max_vcpus: 0,
             memory_size: 0,
+            max_memory_size: 0,
             dirty_log: false,
             cmdlines: params,
             kernel: String::default(),
@@ -159,17 +164,26 @@ impl VmConfig {
     pub fn to_vm_config(&self) -> VC {
         let mut vc = VC::default();
 
-        vc.cpus.max_vcpus = self.vcpus as u8;
+        let max_vcpus = if self.max_vcpus > 0 {
+            self.max_vcpus
+        } else {
+            self.vcpus
+        };
+        vc.cpus.max_vcpus = max_vcpus as u8;
         vc.cpus.boot_vcpus = self.vcpus as u8;
         let topology = CpuTopology {
             threads_per_core: 1,
-            cores_per_die: self.vcpus as u8,
+            cores_per_die: max_vcpus as u8,
             dies_per_package: 1,
             packages: 1,
         };
         vc.cpus.topology = Some(topology);
 
         vc.memory.size = self.memory_size * MI_B;
+        if self.max_memory_size > self.memory_size {
+            vc.memory.hotplug_method = HotplugMethod::Acpi;
+            vc.memory.hotplug_size = Some((self.max_memory_size - self.memory_size) * MI_B);
+        }
         vc.memory.dirty_log = self.dirty_log;
         vc.balloon = Some(BalloonConfig {
             size: 0,
@@ -271,9 +285,19 @@ impl VmConfig {
         self
     }
 
+    pub fn set_max_vcpus(&mut self, max_vcpus: u32) -> &mut Self {
+        self.max_vcpus = max_vcpus;
+        self
+    }
+
     pub fn set_memory(&mut self, size: u64, dirty_log: bool) -> &mut Self {
         self.memory_size = size;
         self.dirty_log = dirty_log;
+        self
+    }
+
+    pub fn set_max_memory(&mut self, max_size: u64) -> &mut Self {
+        self.max_memory_size = max_size;
         self
     }
 
@@ -481,15 +505,28 @@ pub struct PciDeviceInfo {
 #[cfg(test)]
 mod tests {
     use cube_hypervisor::vm_config::ConsoleOutputMode;
+    use log::LevelFilter;
     use std::path::PathBuf;
 
     use crate::common::utils::Utils;
     use crate::{
         common::utils::DISK_DEVICE_ID_PRE,
-        hypervisor::config::{VmConfig, DEFAULT_AGENT_PATH, IMAGE_PATH},
+        hypervisor::config::{HypConfig, VmConfig, DEFAULT_AGENT_PATH, IMAGE_PATH},
         sandbox::disk::Disk,
         sandbox::pmem::{HYP_AGENT_ID, HYP_OS_IMAGE_ID},
     };
+    #[test]
+    fn shim_vmm_config_shuts_down_on_guest_reset() {
+        let config = HypConfig {
+            debug: false,
+            log_level: LevelFilter::Info,
+            sandbox_id: "test-sandbox".to_string(),
+            ch_http_api: None,
+        };
+
+        assert!(config.to_vmm_config().guest_reset_shutdown);
+    }
+
     #[test]
     fn utils_config_dft() {
         let config = VmConfig::default();
@@ -647,5 +684,22 @@ mod tests {
         ];
         let conflicts = config.check_cmdline_conflicts(&extra_params);
         assert_eq!(conflicts.len(), 3, "应该检测到3个冲突");
+    }
+
+    #[test]
+    fn test_to_vm_config_sets_hotplug_limits() {
+        let mut cfg = VmConfig::default();
+        cfg.set_vcpus(2)
+            .set_max_vcpus(8)
+            .set_memory(1024, true)
+            .set_max_memory(4096);
+
+        let vc = cfg.to_vm_config();
+        assert_eq!(vc.cpus.boot_vcpus, 2);
+        assert_eq!(vc.cpus.max_vcpus, 8);
+        assert_eq!(vc.cpus.topology.as_ref().unwrap().cores_per_die, 8);
+        assert_eq!(vc.memory.size, 1024 * super::MI_B);
+        assert_eq!(vc.memory.hotplug_method, super::HotplugMethod::Acpi);
+        assert_eq!(vc.memory.hotplug_size, Some(3072 * super::MI_B));
     }
 }

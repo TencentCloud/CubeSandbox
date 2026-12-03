@@ -509,27 +509,12 @@ func checkPoolType(c *Config) {
 	}
 }
 
-// collectLiveSandboxIDs reads all StorageInfo entries from the local DB and
-// returns the set of sandbox IDs that are currently persisted.
-// collectLiveSandboxIDs returns the set of sandbox IDs that are currently
-// alive according to the in-memory cubebox store.  This is authoritative:
-// if a sandbox has been destroyed, its entry is gone from the store even if
-// a stale StorageInfo record remains in the DB.
-//
-// Falls back to reading all StorageInfo entries from the DB if cubeboxAPI
-// is not available (e.g. during early init).
+// collectLiveSandboxIDs returns the IDs of all sandboxes with persisted
+// StorageInfo. It must not use the in-memory cubebox store: storage init runs
+// before that store is recovered, so its list is still empty here. StorageInfo
+// is deleted only after destroy has detached the plugin volumes, so every
+// sandbox listed here may still own a holder.
 func collectLiveSandboxIDs() (map[string]struct{}, error) {
-	if api := localStorage.cubeboxAPI; api != nil {
-		boxes := api.List()
-		live := make(map[string]struct{}, len(boxes))
-		for _, b := range boxes {
-			if b != nil {
-				live[b.SandboxID] = struct{}{}
-			}
-		}
-		return live, nil
-	}
-	// Fallback: use storage DB (may include stale entries from failed destroys).
 	all, err := localStorage.readAllFileInfo()
 	if err != nil {
 		return nil, fmt.Errorf("readAllFileInfo: %w", err)

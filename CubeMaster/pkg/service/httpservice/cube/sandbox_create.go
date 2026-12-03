@@ -48,6 +48,7 @@ var (
 	createSandboxGetTemplateKindFn                  = templatecenter.GetTemplateKind
 	createSandboxRegisterRuntimeRefFn               = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandbox
 	createSandboxRegisterRuntimeRefWithReplicaFn    = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandboxWithReplica
+	createSandboxPromoteReservedSnapshotRefFn       = templatecenter.PromoteReservedSnapshotCreate
 )
 
 func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
@@ -189,6 +190,10 @@ func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCube
 	defer func() {
 		telemetry.End(span, err)
 	}()
+	if strings.TrimSpace(req.Annotations[constants.CubeAnnotationRuntimeSnapshotID]) == templateID &&
+		strings.TrimSpace(req.Annotations[constants.CubeAnnotationDesiredSandboxID]) == ret.SandboxID {
+		return createSandboxPromoteReservedSnapshotRefFn(ctx, templateID, ret.SandboxID, ret.HostID, ret.HostIP)
+	}
 	if resolved != nil && resolved.HasChosenReplica &&
 		strings.EqualFold(strings.TrimSpace(resolved.TemplateID), templateID) {
 		return createSandboxRegisterRuntimeRefWithReplicaFn(
@@ -218,6 +223,10 @@ func constructCreateReq(r *http.Request) (*types.CreateCubeSandboxReq, error) {
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotID)
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
 	delete(req.Annotations, constants.CubeAnnotationDesiredSandboxID)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMMaxMemoryMB)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotCPU)
+	delete(req.Annotations, constants.CubeAnnotationVMSnapshotMemoryMB)
 	// Snapshot mode is a property of the snapshot record, never client input.
 	// Master's internal builders set it after this function returns.
 	req.SnapshotMode = ""

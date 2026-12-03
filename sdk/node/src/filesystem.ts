@@ -12,7 +12,8 @@ import {
   encodeConnectEnvelope,
   readConnectFrames,
 } from "./commands.js";
-import { FilesystemNotFoundError, PartialWriteError } from "./exceptions.js";
+import { htmlResponseError, streamHttpErrorDetail } from "./connect.js";
+import { FilesystemNotFoundError, PartialWriteError, SandboxNotFoundError } from "./exceptions.js";
 import type { Sandbox } from "./sandbox.js";
 
 /** A file or directory entry returned by list/stat/makeDir/rename. */
@@ -76,8 +77,14 @@ export class Filesystem {
       if (code) {
         message = `${code}: ${message}`;
       }
-      if (resp.status === 404 || code === "not_found") {
+      if (code === "not_found") {
         throw new FilesystemNotFoundError(
+          `Filesystem ${method} failed: ${message}`,
+          resp.status,
+        );
+      }
+      if (resp.status === 502 && message.includes("was not found")) {
+        throw new SandboxNotFoundError(
           `Filesystem ${method} failed: ${message}`,
           resp.status,
         );
@@ -278,8 +285,15 @@ export class Filesystem {
       },
     );
     if (resp.status >= 400) {
+      const detail = await streamHttpErrorDetail(resp);
       controller.abort();
-      throw new Error(`WatchDir failed: HTTP ${resp.status}`);
+      const suffix = detail ? `: ${detail}` : "";
+      throw new Error(`WatchDir failed: HTTP ${resp.status}${suffix}`);
+    }
+    const htmlError = htmlResponseError(resp);
+    if (htmlError) {
+      controller.abort();
+      throw new Error(`WatchDir failed: ${htmlError}`);
     }
     if (!resp.body) {
       controller.abort();
