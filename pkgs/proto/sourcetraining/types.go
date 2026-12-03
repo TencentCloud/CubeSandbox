@@ -5,6 +5,7 @@ package sourcetraining
 import "regexp"
 
 const NodePath = "/v1/source-training"
+const OriginTemplateAnnotation = "cube.training.origin-template-id"
 
 var sourcePattern = regexp.MustCompile(`^(tpl|snap)-[A-Za-z0-9]+(-[A-Za-z0-9]+)*$`)
 

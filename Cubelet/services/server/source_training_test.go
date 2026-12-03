@@ -24,7 +24,7 @@ func TestSourceTrainingRejectsDisabledUnauthorizedAndClientPaths(t *testing.T) {
 		{"token", "Bearer token", `{"source_id":"tpl-test"}`, 400},
 		{"token", "Bearer token", `{"source_id":"tpl-test","node_ip":"not-an-ip"}`, 400},
 		{"token", "Bearer token", `{"source_id":"tpl-test","kind":"snapshot","node_ip":"192.0.2.23"}`, 400},
-		{"token", "Bearer token", `{"source_id":"snap-test","node_ip":"192.0.2.23"}`, 400},
+		{"token", "Bearer token", `{"source_id":"snap-test","kind":"template"}`, 400},
 	} {
 		t.Run(tc.body+tc.header, func(t *testing.T) {
 			t.Setenv("CUBE_SOURCE_TRAINING_TOKEN", tc.token)

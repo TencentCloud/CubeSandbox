@@ -59,15 +59,19 @@ func sourceTrainingHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !sourcetraining.ValidSource(req.SourceID) || !strings.HasPrefix(req.SourceID, "tpl-") {
+	if !sourcetraining.ValidSource(req.SourceID) {
 		http.Error(w, "invalid source ID", http.StatusBadRequest)
 		return
 	}
-	if req.Kind != "" && req.Kind != "template" {
+	kind := "template"
+	if strings.HasPrefix(req.SourceID, "snap-") {
+		kind = "snapshot"
+	}
+	if req.Kind != "" && req.Kind != kind {
 		http.Error(w, "source kind differs", http.StatusBadRequest)
 		return
 	}
-	req.Kind = "template"
+	req.Kind = kind
 	result := executeSourceTraining(r.Context(), r.Method, req)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(result)
@@ -107,7 +111,11 @@ func executeSourceTraining(ctx context.Context, method string, req sourcetrainin
 	if len(cfg.RuntimeBinary) == 0 || len(cfg.RuntimeSHA256) != 64 || cfg.ExpectedKernel == "" {
 		return sourcetraining.Failed(req.SourceID, "training runtime identity is not configured")
 	}
-	args := []string{cfg.Script, "discover", "--source-id", req.SourceID, "--section", "3.2", "--registry-root", cfg.RegistryRoot, "--runtime-sha256", cfg.RuntimeSHA256}
+	section := "3.2"
+	if req.Kind == "snapshot" {
+		section = "4.3"
+	}
+	args := []string{cfg.Script, "discover", "--source-id", req.SourceID, "--section", section, "--registry-root", cfg.RegistryRoot, "--runtime-sha256", cfg.RuntimeSHA256}
 	if method == http.MethodPost {
 		args = []string{cfg.Script, "train", "--kind", req.Kind, "--source-id", req.SourceID, "--registry-root", cfg.RegistryRoot, "--volumes-root", cfg.VolumesRoot, "--runtime-sha256", cfg.RuntimeSHA256, "--expected-kernel", cfg.ExpectedKernel, "--cube-bench", cfg.CubeBench}
 		if cfg.MasterIP == "" || cfg.MasterPort < 1 || cfg.MasterPort > 65535 {

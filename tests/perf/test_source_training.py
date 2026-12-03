@@ -5,6 +5,7 @@ import argparse
 import errno
 from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -88,11 +89,11 @@ class SourceTrainingTests(unittest.TestCase):
             dict(
                 schema_version=1,
                 status="VALIDATED_TRAINING",
-                section="3.2",
+                section="4.3" if args.kind == "snapshot" else "3.2",
                 kind=args.kind,
                 source_id=args.source_id,
-                template_id=args.source_id,
-                snapshot_id=None,
+                template_id=args.template_id or args.source_id,
+                snapshot_id=args.source_id if args.kind == "snapshot" else None,
                 memory_file=str(self.memory),
                 host_page_size=os.sysconf("SC_PAGE_SIZE"),
                 source_fingerprint=task.profile_tool().fingerprint(self.memory.stat()),
@@ -117,6 +118,56 @@ class SourceTrainingTests(unittest.TestCase):
         self.assertEqual(
             task.discover("tpl-test", "3.2", self.args.registry_root), Path(result["training_dir"])
         )
+
+    def test_snapshot_worker_checks_catalog_and_only_preserves_its_live_origin(self):
+        self.args.kind, self.args.source_id, self.args.template_id = "snapshot", "snap-test", "tpl-test"
+        self.args.training_node_ip = "192.0.2.23"
+        snapshot = dict(snapshot_id="snap-test", status="READY", origin_sandbox_id="source-sandbox")
+        response = dict(ret={"ret_code": 200}, snapshot=snapshot)
+        query = argparse.Namespace(returncode=0, stdout=json.dumps(response))
+
+        def capture(args, held_lock):
+            command = task.train.training_benchmark_args(args, args.out)
+            self.assertEqual(command[command.index("--training-node-ip") + 1], "192.0.2.23")
+            self.assertEqual(command[command.index("-t") + 1], "snap-test")
+            self.assertEqual(
+                args.origin_sandbox,
+                {"source-sandbox": {"pid": 123, "start_ticks": 42, "tids": [123, 124]}},
+            )
+            self.capture(args, held_lock)
+
+        proc = self.root / "proc"
+        for tid in ("123", "124"):
+            (proc / "123" / "task" / tid).mkdir(parents=True)
+        (proc / "123" / "stat").write_text("123 (shim) S " + "0 " * 18 + "42 0")
+        active_origin = task.train.active_snapshot_origin
+        with ExitStack() as contexts:
+            contexts.enter_context(patch.object(task.train, "vms", return_value=[123]))
+            contexts.enter_context(patch.object(
+                task.train,
+                "active_snapshot_origin",
+                side_effect=lambda args, live: active_origin(args, live, proc),
+            ))
+            lookup = contexts.enter_context(patch.object(task.train.subprocess, "run", return_value=query))
+            for ids, pid in [
+                (["other"], 123),
+                (["source-sandbox", "other"], 123),
+                (["source-sandbox"], 321),
+            ]:
+                with ExitStack() as case_contexts:
+                    case_contexts.enter_context(self.subTest(ids=ids, pid=pid))
+                    case_contexts.enter_context(patch.object(task.train, "sandbox_ids", return_value=ids))
+                    case_contexts.enter_context(patch.object(task.train, "sandbox_pid", return_value=pid))
+                    self.assertEqual(task.train_source(self.args, capture)["status"], "BUSY")
+            with patch.object(task.train, "sandbox_ids", return_value=["source-sandbox"]), \
+                 patch.object(task.train, "sandbox_pid", return_value=123):
+                result = task.train_source(self.args, capture)
+                self.assertEqual(result["status"], "TRAINED", result)
+        self.assertIn("snap-test", lookup.call_args.args[0])
+        self.assertTrue(
+            task.profile_tool().read_profile(task.profile_tool().sidecar(self.memory))["enabled"]
+        )
+        self.assertEqual(self.calls, 1)
 
     def test_explicit_train_reactivates_a_valid_cached_profile(self):
         result = task.train_source(self.args, self.capture)

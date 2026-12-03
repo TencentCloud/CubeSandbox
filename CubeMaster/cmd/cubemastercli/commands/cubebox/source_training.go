@@ -41,18 +41,22 @@ type sourceTrainingResponse struct {
 
 var SourceTrainCommand = cli.Command{
 	Name:  "train",
-	Usage: "train an existing template without recreating it",
+	Usage: "train an existing template or runtime snapshot without recreating it",
 	Flags: []cli.Flag{
-		cli.StringFlag{Name: "source-id", Usage: "existing tpl-* source ID"},
+		cli.StringFlag{Name: "source-id", Usage: "existing tpl-* or snap-* source ID"},
 		cli.BoolFlag{Name: "retry", Usage: "explicitly retry a failed or interrupted training task"},
 		cli.BoolFlag{Name: "json", Usage: "print training status and artifact references as JSON"},
 	},
 	Action: func(c *cli.Context) error {
 		id := strings.TrimSpace(c.String("source-id"))
-		if !strings.HasPrefix(id, "tpl-") || !sourcetraining.ValidSource(id) {
-			return errors.New("source-id must identify an existing tpl-* template")
+		if !sourcetraining.ValidSource(id) {
+			return errors.New("source-id must identify an existing tpl-* or snap-* source")
 		}
-		result := requestSourceTraining(c, id, "template")
+		kind := "template"
+		if strings.HasPrefix(id, "snap-") {
+			kind = "snapshot"
+		}
+		result := requestSourceTraining(c, id, kind)
 		if c.Bool("json") {
 			commands.PrintAsJSON(&sourceTrainingResponse{Training: result})
 		} else {
@@ -219,4 +223,56 @@ func trainTemplateSource(c *cli.Context, rsp *templateResponse) (*sourceTraining
 		*rsp = current
 	}
 	return requestSourceTraining(c, rsp.TemplateID, "template"), nil
+}
+
+func trainSnapshotSource(c *cli.Context, rsp *snapshotResponse) (*sourceTrainingResult, error) {
+	var sourceID string
+	if rsp.Snapshot != nil {
+		sourceID = rsp.Snapshot.SnapshotID
+	}
+	if rsp.Operation != nil && sourceID == "" {
+		sourceID = rsp.Operation.SnapshotID
+	}
+	for rsp.Operation != nil && !operationFinished(rsp.Operation) {
+		time.Sleep(watchInterval(c))
+		current, err := fetchOperationStatus(c, rsp.Operation.OperationID)
+		if err != nil {
+			return trainingReadinessWarning(sourceID, err), nil
+		}
+		if current.Operation == nil || current.Operation.OperationID != rsp.Operation.OperationID || current.Operation.Status == "" ||
+			(sourceID != "" && current.Operation.SnapshotID != "" && current.Operation.SnapshotID != sourceID) {
+			return trainingReadinessWarning(sourceID, errors.New("status response has no matching snapshot operation")), nil
+		}
+		if current.Operation.SnapshotID == "" {
+			current.Operation.SnapshotID = rsp.Operation.SnapshotID
+		} else if sourceID == "" {
+			sourceID = current.Operation.SnapshotID
+		}
+		rsp.Operation = current.Operation
+	}
+	if rsp.Operation != nil && rsp.Operation.Status == "FAILED" {
+		return nil, fmt.Errorf("snapshot creation failed: %s", rsp.Operation.ErrorMessage)
+	}
+	if sourceID == "" {
+		return nil, errors.New("snapshot creation returned no source ID")
+	}
+	for rsp.Snapshot == nil || !strings.EqualFold(rsp.Snapshot.Status, "READY") {
+		if rsp.Snapshot != nil && strings.EqualFold(rsp.Snapshot.Status, "FAILED") {
+			return nil, fmt.Errorf("snapshot creation failed: %s", rsp.Snapshot.LastError)
+		}
+		time.Sleep(watchInterval(c))
+		var current snapshotResponse
+		err := doSnapshotReq(c, http.MethodGet, "/cube/snapshot/"+url.PathEscape(sourceID), uuid.NewString(), nil, &current)
+		if err == nil {
+			err = ensureSuccessRet(current.Ret)
+		}
+		if err != nil {
+			return trainingReadinessWarning(sourceID, err), nil
+		}
+		if current.Snapshot == nil || current.Snapshot.SnapshotID != sourceID || current.Snapshot.Status == "" {
+			return trainingReadinessWarning(sourceID, errors.New("status response has no matching snapshot")), nil
+		}
+		rsp.Snapshot = current.Snapshot
+	}
+	return requestSourceTraining(c, sourceID, "snapshot"), nil
 }

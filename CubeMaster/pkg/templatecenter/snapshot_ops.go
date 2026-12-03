@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/sourcetraining"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -73,16 +75,17 @@ func withSnapshotWriteLocks(keys []string, fn func() error) error {
 // snapshot control-plane refactor) and is loaded on demand. We keep
 // SpecFingerprint so resume can detect if the spec has drifted between attempts.
 type snapshotCreateJobRequest struct {
-	RequestID       string `json:"request_id"`
-	SandboxID       string `json:"sandbox_id"`
-	SnapshotID      string `json:"snapshot_id"`
-	NodeID          string `json:"node_id"`
-	NodeIP          string `json:"node_ip"`
-	DisplayName     string `json:"display_name,omitempty"`
-	Backend         string `json:"backend,omitempty"`
-	Mode            string `json:"mode,omitempty"`
-	SpecFingerprint string `json:"spec_fingerprint,omitempty"`
-	TTLSeconds      int64  `json:"ttl_seconds,omitempty"`
+	RequestID                         string `json:"request_id"`
+	SandboxID                         string `json:"sandbox_id"`
+	SnapshotID                        string `json:"snapshot_id"`
+	NodeID                            string `json:"node_id"`
+	NodeIP                            string `json:"node_ip"`
+	DisplayName                       string `json:"display_name,omitempty"`
+	Backend                           string `json:"backend,omitempty"`
+	Mode                              string `json:"mode,omitempty"`
+	SpecFingerprint                   string `json:"spec_fingerprint,omitempty"`
+	TTLSeconds                        int64  `json:"ttl_seconds,omitempty"`
+	FingerprintIncludesTrainingOrigin bool   `json:"fingerprint_includes_training_origin,omitempty"`
 }
 
 type snapshotRollbackJobRequest struct {
@@ -300,7 +303,7 @@ func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID,
 			}
 			storedReq.Annotations[constants.CubeAnnotationStorageBackend] = normalizedBackend
 			storedReq.Backend = normalizedBackend
-			if !snapshotCreateRequestMatches(existing.RequestJSON, requestID, sandboxID, nodeID, nodeIP, displayName, normalizedBackend, mode, ttlSeconds, storedReq) {
+			if !snapshotCreateRequestMatches(existing.RequestJSON, requestID, sandboxID, nodeID, nodeIP, displayName, normalizedBackend, mode, ttlSeconds, storedReq, originReq.Annotations) {
 				return fmt.Errorf("%w: request %s payload does not match existing snapshot create job", ErrTemplateAttemptInProgress, requestID)
 			}
 			jobID = existing.JobID
@@ -332,16 +335,17 @@ func prepareSnapshotCreateJob(ctx context.Context, requestID, sandboxID, nodeID,
 		storedReq.Backend = normalizedBackend
 		fingerprint := buildCommitTemplateSpecFingerprint(storedReq)
 		requestJSON, err := marshalSnapshotCreateRequest(snapshotCreateJobRequest{
-			RequestID:       requestID,
-			SandboxID:       sandboxID,
-			SnapshotID:      snapshotID,
-			NodeID:          nodeID,
-			NodeIP:          nodeIP,
-			DisplayName:     displayName,
-			Backend:         normalizedBackend,
-			Mode:            mode.String(),
-			SpecFingerprint: fingerprint,
-			TTLSeconds:      ttlSeconds,
+			RequestID:                         requestID,
+			SandboxID:                         sandboxID,
+			SnapshotID:                        snapshotID,
+			NodeID:                            nodeID,
+			NodeIP:                            nodeIP,
+			DisplayName:                       displayName,
+			Backend:                           normalizedBackend,
+			Mode:                              mode.String(),
+			SpecFingerprint:                   fingerprint,
+			TTLSeconds:                        ttlSeconds,
+			FingerprintIncludesTrainingOrigin: true,
 		})
 		if err != nil {
 			return err
@@ -1249,6 +1253,9 @@ func buildSnapshotRequests(req *sandboxtypes.CreateCubeSandboxReq, snapshotID, s
 	if createReq.InstanceType == "" {
 		createReq.InstanceType = cubeboxv1.InstanceType_cubebox.String()
 	}
+	if origin := createReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]; strings.HasPrefix(origin, "tpl-") {
+		createReq.Annotations[sourcetraining.OriginTemplateAnnotation] = origin
+	}
 	createReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID] = snapshotID
 	// Replace the source template's inherited alias with the snapshot's own name.
 	if name := strings.TrimSpace(snapshotName); name != "" {
@@ -1884,7 +1891,7 @@ func snapshotCreateTTLSeconds(ctx context.Context, jobID string) (int64, error) 
 // canonical spec fingerprint. Because the spec is now fetched from sandboxspec
 // on every call instead of being carried in the payload, we compare via
 // fingerprint rather than deep-equal.
-func snapshotCreateRequestMatches(raw, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, mode snapshotmode.Mode, ttlSeconds int64, currentSpec *sandboxtypes.CreateCubeSandboxReq) bool {
+func snapshotCreateRequestMatches(raw, requestID, sandboxID, nodeID, nodeIP, displayName, backend string, mode snapshotmode.Mode, ttlSeconds int64, currentSpec *sandboxtypes.CreateCubeSandboxReq, originAnnotations map[string]string) bool {
 	if strings.TrimSpace(raw) == "" {
 		return true
 	}
@@ -1907,7 +1914,22 @@ func snapshotCreateRequestMatches(raw, requestID, sandboxID, nodeID, nodeIP, dis
 	if existing.SpecFingerprint == "" {
 		return true
 	}
-	return existing.SpecFingerprint == buildCommitTemplateSpecFingerprint(currentSpec)
+	if existing.SpecFingerprint == buildCommitTemplateSpecFingerprint(currentSpec) {
+		return true
+	}
+	if existing.FingerprintIncludesTrainingOrigin || !strings.HasPrefix(originAnnotations[constants.CubeAnnotationAppSnapshotTemplateID], "tpl-") {
+		return false
+	}
+	// Older jobs hashed the original annotation map before snapshot creation
+	// started recording the source template as training provenance.
+	legacySpec := *currentSpec
+	legacySpec.Annotations = maps.Clone(currentSpec.Annotations)
+	if origin, ok := originAnnotations[sourcetraining.OriginTemplateAnnotation]; ok {
+		legacySpec.Annotations[sourcetraining.OriginTemplateAnnotation] = origin
+	} else {
+		delete(legacySpec.Annotations, sourcetraining.OriginTemplateAnnotation)
+	}
+	return existing.SpecFingerprint == buildCommitTemplateSpecFingerprint(&legacySpec)
 }
 
 func snapshotRollbackRequestMatches(raw, requestID, sandboxID, snapshotID string) bool {

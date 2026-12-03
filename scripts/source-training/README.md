@@ -1,4 +1,4 @@
-# Train a template's private-page profile
+# Train a template or snapshot private-page profile
 
 A sandbox restored from a template initially shares file-backed memory. Its first writes copy pages into private memory. Training observes which pages are repeatedly copied, so the VMM can prepare them during later restores. Untrained templates continue to use lazy copies.
 
@@ -23,6 +23,15 @@ same monotonic clock as perf. The collector keeps recording through cleanup
 to verify all events, including faults after Create. Existing profiles and
 older capture archives retain their original whole-benchmark selection window.
 An explicit training request for such a source collects a fresh profile.
+
+## Train a snapshot
+
+```bash
+cubemastercli cubebox snapshot create --sandbox-id "$SANDBOX_ID" --train --json
+cubemastercli cubebox train --source-id "$SNAPSHOT_ID" --json
+```
+
+The first command starts training after the new snapshot is ready. The second trains an existing snapshot. The worker checks the origin template recorded in the catalog and reads the vCPU configuration from the snapshot. During capture, the originating sandbox can continue running or exit. The worker checks its process identity, samples the new training sandboxes and cleans up only their IDs. An unrelated running sandbox makes training return `BUSY`.
 
 ## Inspect and verify
 

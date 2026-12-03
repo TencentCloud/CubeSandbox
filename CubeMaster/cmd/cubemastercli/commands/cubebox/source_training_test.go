@@ -276,3 +276,114 @@ func TestTrainingRequestHasDedicatedCleanupAwareTimeout(t *testing.T) {
 		t.Fatal("ordinary command timeout was changed")
 	}
 }
+
+func TestSnapshotTrainWaitsForOperationBeforeTraining(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		switch r.URL.Path {
+		case "/cube/snapshot":
+			fmt.Fprint(w, `{"ret":{"ret_code":200},"snapshot":{"snapshot_id":"snap-test"},"operation":{"operation_id":"op-test","status":"RUNNING"}}`)
+		case "/cube/operation/op-test":
+			fmt.Fprint(w, `{"ret":{"ret_code":200},"operation":{"operation_id":"op-test","status":"READY"}}`)
+		case "/cube/snapshot/snap-test":
+			fmt.Fprint(w, `{"ret":{"ret_code":200},"snapshot":{"snapshot_id":"snap-test","status":"READY"}}`)
+		case "/cube/source-training":
+			fmt.Fprint(w, `{"ret":{"ret_code":200},"training":{"status":"REUSED","source_id":"snap-test","training_dir":"/training/test","manifest_path":"/training/test/training-manifest.json"}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	host, port := splitHostPort(t, server.URL)
+	var err error
+	output := captureStdout(t, func() {
+		err = trainingCLIApp().Run([]string{"test", "--address", host, "--port", port, "snapshot", "create", "--sandbox-id", "sandbox-test", "--train", "--json", "--interval", "1ns"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(requests, ",") != "/cube/snapshot,/cube/operation/op-test,/cube/snapshot/snap-test,/cube/source-training" {
+		t.Fatalf("requests=%v", requests)
+	}
+	var result snapshotResponse
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Training == nil || result.Training.Status != "REUSED" {
+		t.Fatalf("result=%+v", result)
+	}
+}
+
+func TestSnapshotCreationDoesNotTrainByDefault(t *testing.T) {
+	count := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+		if r.URL.Path != "/cube/snapshot" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		fmt.Fprint(w, `{"ret":{"ret_code":200},"snapshot":{"snapshot_id":"snap-created","status":"CREATING"}}`)
+	}))
+	defer server.Close()
+	host, port := splitHostPort(t, server.URL)
+	var runErr error
+	output := captureStdout(t, func() {
+		runErr = trainingCLIApp().Run([]string{"test", "--address", host, "--port", port, "snapshot", "create", "--sandbox-id", "sandbox", "--json"})
+	})
+	if runErr != nil || count != 1 {
+		t.Fatalf("err=%v requests=%d", runErr, count)
+	}
+	if strings.Contains(output, `"training"`) {
+		t.Fatalf("unexpected training field: %s", output)
+	}
+}
+
+func TestSnapshotTrainingReadinessKeepsSnapshotAndOperation(t *testing.T) {
+	for _, target := range []string{"operation", "snapshot"} {
+		for _, outcome := range []string{"poll unavailable", "creation failed"} {
+			t.Run(target+"/"+outcome, func(t *testing.T) {
+				var methods []string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					methods = append(methods, r.Method)
+					switch r.URL.Path {
+					case "/cube/snapshot":
+						operationStatus := "RUNNING"
+						if target == "snapshot" {
+							operationStatus = "READY"
+						}
+						fmt.Fprintf(w, `{"ret":{"ret_code":200},"snapshot":{"snapshot_id":"snap-test","status":"CREATING"},"operation":{"operation_id":"op-test","status":%q}}`, operationStatus)
+					case "/cube/operation/op-test", "/cube/snapshot/snap-test":
+						if outcome == "poll unavailable" {
+							http.Error(w, "temporary", http.StatusServiceUnavailable)
+							return
+						}
+						fmt.Fprint(w, `{"ret":{"ret_code":200},"snapshot":{"snapshot_id":"snap-test","status":"FAILED","last_error":"cannot capture"},"operation":{"operation_id":"op-test","status":"FAILED","error_message":"cannot capture"}}`)
+					default:
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+						http.Error(w, "unexpected", http.StatusInternalServerError)
+					}
+				}))
+				defer server.Close()
+				host, port := splitHostPort(t, server.URL)
+				var runErr error
+				output := captureStdout(t, func() {
+					runErr = trainingCLIApp().Run([]string{"test", "--address", host, "--port", port, "snapshot", "create", "--sandbox-id", "sandbox", "--train", "--json", "--interval", "1ns"})
+				})
+				var result snapshotResponse
+				if err := json.Unmarshal([]byte(output), &result); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Join(methods, ",") != "POST,GET" || result.Snapshot == nil || result.Snapshot.SnapshotID != "snap-test" || result.Operation == nil || result.Operation.OperationID != "op-test" {
+					t.Fatalf("requests=%v output=%s", methods, output)
+				}
+				if outcome == "poll unavailable" {
+					if runErr != nil || result.Snapshot.Status != "CREATING" || result.Training == nil || result.Training.Status != "FAILED" || result.Training.SourceID != "snap-test" || !strings.Contains(result.Training.Warning, "503") {
+						t.Fatalf("run error=%v output=%s", runErr, output)
+					}
+				} else if runErr == nil || !strings.Contains(runErr.Error(), "cannot capture") || (result.Snapshot.Status != "FAILED" && result.Operation.Status != "FAILED") {
+					t.Fatalf("run error=%v output=%s", runErr, output)
+				}
+			})
+		}
+	}
+}

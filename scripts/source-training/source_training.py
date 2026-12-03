@@ -179,8 +179,12 @@ def _train_source_locked(args, execute, node_lock):
     registry = registry_path(args.registry_root)
     result = dict(source_id=args.source_id, status='FAILED', training_dir=None, manifest_path=None)
     try:
-        if train.vms() or train.K.read_text().strip():
-            return dict(result, status='BUSY', warning='node has running sandboxes or existing kprobes')
+        if train.K.read_text().strip():
+            return dict(result, status='BUSY', warning='node has existing kprobes')
+        live_pids = train.vms()
+        origin = train.active_snapshot_origin(args, live_pids)
+        if live_pids and not origin and train.vms():
+            return dict(result, status='BUSY', warning='node has unrelated running sandboxes')
         memory = Path(args.memory_file).resolve(strict=True) if args.memory_file else resolve_memory(args.source_id, args.volumes_root)
         tool = profile_tool()
         source, source_sha = tool.hash_source(memory)
@@ -213,6 +217,7 @@ def _train_source_locked(args, execute, node_lock):
         directory = task / ('run-' + uuid.uuid4().hex)
         save(task / 'intent.json', dict(binding=binding, status='TRAINING', started=time.time(), training_dir=str(directory)))
         training_args = argparse.Namespace(**vars(args))
+        training_args.origin_sandbox = origin
         training_args.memory_file = memory; training_args.out = directory
         execute(training_args, held_lock=node_lock)
         manifest = read(directory / 'training-manifest.json')
@@ -246,8 +251,8 @@ def _train_source_locked(args, execute, node_lock):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['train', 'discover'])
-    parser.add_argument('--kind', choices=['template'])
-    parser.add_argument('--section', choices=['3.2'])
+    parser.add_argument('--kind', choices=['template', 'snapshot'])
+    parser.add_argument('--section', choices=['3.2', '4.3'])
     parser.add_argument('--source-id', required=True)
     parser.add_argument('--template-id')
     parser.add_argument('--memory-file', type=Path)

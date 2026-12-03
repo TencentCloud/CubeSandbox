@@ -23,14 +23,14 @@ def valid_source_id(source_id, kind=None):
   return False
  return kind is None or (kind,source_id.partition('-')[0]) in (('template','tpl'),('snapshot','snap'))
 
-def source_vcpu_count(source_id,kind,master_ip,master_port):
- """Read the fixed source's CPU configuration, never infer it from live TIDs."""
+def fixed_source_info(source_id,kind,master_ip,master_port):
+ """Return the READY source recorded by CubeMaster."""
  if kind not in ('template','snapshot') or not valid_source_id(source_id,kind):
   raise ValueError('invalid training source kind or ID')
  command=['cubemastercli','--address',master_ip,'--port',str(master_port),
           kind,'info','--'+kind+'-id',source_id,'--include-request','--json']
  result=subprocess.run(command,capture_output=True,text=True,timeout=30)
- if result.returncode:raise RuntimeError('could not query fixed source CPU configuration')
+ if result.returncode:raise RuntimeError('could not query fixed source configuration')
  response=json.loads(result.stdout)
  if (not isinstance(response,dict) or not isinstance(response.get('ret'),dict)
      or response['ret'].get('ret_code')!=200):
@@ -39,6 +39,11 @@ def source_vcpu_count(source_id,kind,master_ip,master_port):
  if (not isinstance(source,dict) or source.get(kind+'_id')!=source_id
      or str(source.get('status','')).upper()!='READY'):
   raise ValueError('fixed source identity or readiness differs')
+ return source
+
+def source_vcpu_count(source_id,kind,master_ip,master_port):
+ """Read the fixed source's CPU configuration, never infer it from live TIDs."""
+ source=fixed_source_info(source_id,kind,master_ip,master_port)
  request=source.get('create_request')
  if not isinstance(request,dict):raise ValueError('fixed source has no stored create request')
  annotations=request.get('annotations') or {}
@@ -205,6 +210,60 @@ def vms():
   # apparently empty one. Only a process disappearing during enumeration is safe.
  return found
 
+def sandbox_ids(master_ip, master_port):
+ command = ['cubemastercli', '--address', master_ip, '--port', str(master_port),
+            'list', '--all', '--size', '1000', '--quiet']
+ return subprocess.check_output(command, text=True, timeout=30).splitlines()
+
+def sandbox_pid(sandbox_id):
+ output = subprocess.check_output(['cubecli', 'cubebox', 'inspect', sandbox_id],
+                                  text=True, timeout=30)
+ pid = json.loads(output)['endpoint']['Pid']
+ if type(pid) is not int or pid <= 0:
+  raise RuntimeError('invalid sandbox shim PID')
+ return pid
+
+def process_start_ticks(pid, proc_root=Path('/proc')):
+ # Field 22 follows the parenthesized comm, which may contain spaces or ')'.
+ try:
+  fields = (proc_root / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+ except (FileNotFoundError, ProcessLookupError):
+  return None
+ return int(fields[19])
+
+def live_origin_pids(live_pids, origin, proc_root=Path('/proc')):
+ # A retired origin PID can be reused by a training VM or an unrelated shim.
+ return {process['pid'] for process in origin.values()
+         if process['pid'] in live_pids
+         and process_start_ticks(process['pid'], proc_root) == process['start_ticks']}
+
+def matches_origin(ids, pids, origin):
+ """Only the known origin may remain; it can also retire during training."""
+ return set(ids) <= origin.keys() and set(pids) == live_origin_pids(pids, origin)
+
+def active_snapshot_origin(args, live_pids, proc_root=Path('/proc')):
+ """Bind the pre-existing process to the READY snapshot's cataloged origin."""
+ if args.kind != 'snapshot' or len(live_pids) != 1:
+  return {}
+ source = fixed_source_info(args.source_id, args.kind, args.master_ip, args.master_port)
+ sid = source.get('origin_sandbox_id')
+ if not isinstance(sid, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]*', sid):
+  return {}
+ if sandbox_ids(args.master_ip, args.master_port) != [sid]:
+  return {}
+ pid = live_pids[0]
+ start = process_start_ticks(pid, proc_root)
+ if start is None:
+  return {}
+ try:
+  inspected_pid = sandbox_pid(sid)
+  tids = sorted(int(task.name) for task in (proc_root / str(pid) / 'task').iterdir())
+ except (subprocess.CalledProcessError, FileNotFoundError, ProcessLookupError):
+  return {}
+ if inspected_pid == pid and tids and process_start_ticks(pid, proc_root) == start:
+  return {sid: {'pid': pid, 'start_ticks': start, 'tids': tids}}
+ return {}
+
 def read_probe_counters(text,names,allow_zero=()):
  counters={}
  for line in text.splitlines():
@@ -256,15 +315,20 @@ def run_child(command,children,stop_children,stdout,stderr,timeout):
  except subprocess.TimeoutExpired:
   stop_children();raise RuntimeError('training command timeout')
 
-def collect_index(owned,fingerprint,runtime_sha256,vcpu_count=2,proc_root=Path('/proc')):
+def collect_index(owned,fingerprint,runtime_sha256,vcpu_count=2,proc_root=Path('/proc'),origin=None):
  if type(vcpu_count) is not int or vcpu_count<=0:raise ValueError('invalid configured vCPU count')
  live=vms()
+ protected=live_origin_pids(live,origin or {},proc_root)
+ live=[pid for pid in live if pid not in protected]
  if len(owned)!=20 or len(set(owned))!=20 or len(live)!=20:raise RuntimeError('training requires20liveuniqueSandboxIDs')
  if len(set(live))!=20:raise RuntimeError('ambiguous training VM ownership')
- index=[];seen_pids=set();seen_tids=set();proc_root=Path(proc_root)
+ # Perf identifies threads by TID. Refuse attribution if a training vCPU
+ # inherited a TID from a source-sandbox thread that exited during capture.
+ seen_tids={tid for process in (origin or {}).values() for tid in process['tids']}
+ index=[];seen_pids=set();proc_root=Path(proc_root)
  for sid in owned:
-  obj=json.loads(subprocess.check_output(['cubecli','cubebox','inspect',sid],text=True,timeout=30));pid=obj['endpoint']['Pid']
-  if type(pid) is not int or pid<=0 or pid not in live or pid in seen_pids:
+  pid=sandbox_pid(sid)
+  if pid not in live or pid in seen_pids:
    raise RuntimeError('ambiguous training VM ownership')
   runtime=runtime_executable(pid,runtime_sha256,proc_root=proc_root)
   tasks=proc_root/str(pid)/'task';threads=[]
@@ -291,7 +355,8 @@ def capture_window(config_path,command):
  """Record until owned vCPUs exit, after the API selection window closes."""
  cfg=json.loads(Path(config_path).read_text());out=Path(cfg['out'])
  cm=['cubemastercli','--address',cfg['master_ip'],'--port',str(cfg['master_port'])]
- def ids():return subprocess.check_output(cm+['list','--all','--size','1000','--quiet'],text=True,timeout=30).splitlines()
+ origin=cfg.get('origin_sandbox', {})
+ def ids():return sandbox_ids(cfg['master_ip'],cfg['master_port'])
  time.sleep(2);start_ns=time.monotonic_ns();epoch=time.time()
  result=subprocess.run(command,env=dict(os.environ,CUBE_TRAINING_OWNED_JOURNAL='guarded-v1'))
  end_ns=time.monotonic_ns()
@@ -305,15 +370,17 @@ def capture_window(config_path,command):
   owned=owned_ids(out/'owned-ids.txt')
   if 'selection_window' in cfg:
    create_return_cutoffs(cfg['selection_window'],report,owned,window)
-  if set(ids())!=set(owned):raise RuntimeError('unexpected sandbox appeared during training')
-  parameters=(owned,cfg['source_fingerprint'],cfg['runtime_sha256'])
-  save(out/'index.json',collect_index(*parameters,vcpu_count=cfg['vcpu_count']) if 'vcpu_count' in cfg else collect_index(*parameters))
+  if origin.keys() & set(owned) or set(ids()) - origin.keys() != set(owned):
+   raise RuntimeError('unexpected sandbox appeared during training')
+  index=collect_index(owned,cfg['source_fingerprint'],cfg['runtime_sha256'],
+                      vcpu_count=cfg.get('vcpu_count',2),origin=origin)
+  save(out/'index.json',index)
  finally:
-  # The parent owns the exclusive lock and established initial emptiness.
+  # Only the journal authorizes destruction. The origin is always protected.
   # Existing guests may still fault after the final API response. Keep perf
   # recording through their teardown so even calls begun inside the benchmark
   # window have a chance to return. Decoder loss/unpaired gates stay strict.
-  owned=owned_ids(out/'owned-ids.txt',cleanup=True);current=[sid for sid in ids() if sid in owned];cleanup=dict(start=time.time(),requested_ids=current)
+  owned=owned_ids(out/'owned-ids.txt',cleanup=True);current=[sid for sid in ids() if sid in owned and sid not in origin];cleanup=dict(start=time.time(),requested_ids=current)
   known_pids={row['host_pid'] for row in json.loads((out/'index.json').read_text())} if (out/'index.json').exists() else None
   if current:
    destroyed=subprocess.run(cm+['cubebox','destroy']+current,capture_output=True,text=True,timeout=120)
@@ -321,8 +388,10 @@ def capture_window(config_path,command):
    if destroyed.returncode:raise RuntimeError('in-capture training cleanup failed')
   deadline=time.monotonic()+180
   while True:
-   remaining=[sid for sid in ids() if sid in owned]
-   processes=[pid for pid in vms() if known_pids is None or pid in known_pids]
+   remaining=[sid for sid in ids() if sid in owned and sid not in origin]
+   live=vms()
+   protected=live_origin_pids(live,origin)
+   processes=[pid for pid in live if pid not in protected and (known_pids is None or pid in known_pids)]
    if not remaining and not processes:break
    if time.monotonic()>=deadline:raise RuntimeError('training vCPUs remain at capture end')
    time.sleep(.2)
@@ -341,7 +410,8 @@ def training_benchmark_args(args, out):
 def execute(args, held_lock=None):
  host_page_size=validate_host_page_size(os.sysconf('SC_PAGE_SIZE'))
  out=args.out.resolve();memory=args.memory_file.resolve();profile=Path(str(memory)+'.cow-pages.json');cm=['cubemastercli','--address',args.master_ip,'--port',str(args.master_port)]
- def ids():return subprocess.check_output(cm+['list','--all','--size','1000','--quiet'],text=True,timeout=30).splitlines()
+ origin=getattr(args,'origin_sandbox',{})
+ def ids():return sandbox_ids(args.master_ip,args.master_port)
  def probe(command):
   fd=os.open(K,os.O_WRONLY|os.O_APPEND)
   try:os.write(fd,(command+'\n').encode())
@@ -360,7 +430,7 @@ def execute(args, held_lock=None):
    return run_child(command,children,stop_children,log,log,timeout)
  with (nullcontext(held_lock) if held_lock is not None else open(args.lock,'a')) as lock:
   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  if ids() or vms():raise RuntimeError('deployment must be empty before training')
+  if not matches_origin(ids(),vms(),origin):raise RuntimeError('deployment contains unexpected sandboxes before training')
   if subprocess.check_output(['uname','-r'],text=True).strip()!=args.expected_kernel:raise RuntimeError('kernel differs from explicitly validated probe ABI')
   if not valid_source_id(args.source_id,args.kind):raise ValueError('invalid training source kind or ID')
   if args.kind=='snapshot' and not valid_source_id(args.template_id,'template'):raise ValueError('snapshot training requires --template-id origin label')
@@ -388,14 +458,14 @@ def execute(args, held_lock=None):
      definitions=probe_definitions(group,layout)
      save(out/'probe-definitions.json',definitions)
      for name,value in definitions.items():probe(value);registered.append(name)
-     save(out/'capture-config.json',dict(out=str(out),selection_window=CREATE_RETURN_WINDOW,vcpu_count=vcpu_count,master_ip=args.master_ip,master_port=args.master_port,training_node_ip=getattr(args,'training_node_ip',None),source_id=args.source_id,source_fingerprint=source_before['fingerprint'],runtime_sha256=args.runtime_sha256,protocol='benchmark window, index live guests, destroy guests, wait for vCPU exit, stop perf'))
+     save(out/'capture-config.json',dict(out=str(out),origin_sandbox=origin,selection_window=CREATE_RETURN_WINDOW,vcpu_count=vcpu_count,master_ip=args.master_ip,master_port=args.master_port,training_node_ip=getattr(args,'training_node_ip',None),source_id=args.source_id,source_fingerprint=source_before['fingerprint'],runtime_sha256=args.runtime_sha256,protocol='benchmark window, index live guests, destroy guests, wait for vCPU exit, stop perf'))
      command=['perf','record','--no-bpf-event','-B','-N','-a','--clockid','mono','-m','512','-e',group+':*','-o',str(out/'training.perf.data'),'--',sys.executable,str(Path(__file__).resolve()),'_capture',str(out/'capture-config.json'),*training_benchmark_args(args, out)]
      perf_exit=run(command,out/'perf-record.log',600)
      if perf_exit:raise RuntimeError('training cube-bench/perf failed; see perf-record.log')
      validate_benchmark(json.loads((out/'benchmark.json').read_text()),args.source_id)
      index=json.loads((out/'index.json').read_text());owned=[row['id'] for row in index]
      closed=json.loads((out/'capture-cleanup.json').read_text())
-     if len(index)!=20 or len(set(owned))!=20 or closed.get('status')!='COMPLETE' or set(closed['requested_ids'])!=set(owned) or closed['remaining_ids'] or closed['remaining_vms'] or ids() or vms():raise RuntimeError('incomplete training capture lifecycle')
+     if len(index)!=20 or len(set(owned))!=20 or closed.get('status')!='COMPLETE' or set(closed['requested_ids'])!=set(owned) or closed['remaining_ids'] or closed['remaining_vms'] or not matches_origin(ids(),vms(),origin):raise RuntimeError('incomplete training capture lifecycle')
      after=Path('/sys/kernel/tracing/kprobe_profile').read_text();(out/'probe-profile-after.txt').write_text(after)
      counters=read_probe_counters(after,definitions,allow_zero=('steal_in','steal_out'))
      decode_command=['perf','script','--guest-code','--ns','--show-lost-events','-i',str(out/'training.perf.data'),'-F','tid,time,event,trace']
@@ -425,15 +495,16 @@ def execute(args, held_lock=None):
     # Only API-returned IDs in the durable journal belong to this task.
     try:
      journal=set(owned_ids(out/'owned-ids.txt',cleanup=True))
-     current=[sid for sid in ids() if sid in journal]
+     current=[sid for sid in ids() if sid in journal and sid not in origin]
      if current:
       result=subprocess.run(cm+['cubebox','destroy']+current,capture_output=True,text=True,timeout=120);save(out/'cleanup-command.json',dict(exit=result.returncode,count=len(current)))
      deadline=time.monotonic()+180
      while time.monotonic()<deadline and any(sid in ids() for sid in current):time.sleep(1)
     except Exception as exc:errors.append('sandbox cleanup '+repr(exc))
     health=deployment_health(args)
-    state=dict(time=time.time(),empty=not ids(),vms=vms(),services=health['services'],deployment_health=health,runtime_binaries={str(p):sha(p) for p in args.runtime_binary},profile_restored=(profile.read_bytes()==profile_before if profile_before is not None else not profile.exists()),probe_group_absent=group not in after_events,errors=errors);save(out/'final-state.json',state)
-    if errors or not state['empty'] or state['vms'] or not health['healthy'] or not state['profile_restored'] or before_events!=after_events or state['runtime_binaries']!=actual:raise RuntimeError('training cleanup/restoration failed')
+    final_ids,final_pids=ids(),vms()
+    state=dict(time=time.time(),empty=not final_ids,vms=final_pids,origin_sandbox=origin,baseline_restored=matches_origin(final_ids,final_pids,origin),services=health['services'],deployment_health=health,runtime_binaries={str(p):sha(p) for p in args.runtime_binary},profile_restored=(profile.read_bytes()==profile_before if profile_before is not None else not profile.exists()),probe_group_absent=group not in after_events,errors=errors);save(out/'final-state.json',state)
+    if errors or not state['baseline_restored'] or not health['healthy'] or not state['profile_restored'] or before_events!=after_events or state['runtime_binaries']!=actual:raise RuntimeError('training cleanup/restoration failed')
   if success:
    frozen=time.time();manifest=dict(vcpu_count=vcpu_count,host_page_size=host_page_size,kvm_gfn_unit_bytes=host_page_size,profile_page_size=PROFILE_PAGE_SIZE,selection_unit='host_page_first_4k_gfn',schema_version=1,status='VALIDATED_TRAINING',section='3.2' if args.kind=='template' else '4.3',kind=args.kind,source_id=args.source_id,template_id=args.source_id if args.kind=='template' else args.template_id,snapshot_id=args.source_id if args.kind=='snapshot' else None,memory_file=str(memory),source_sha256=source_before['sha256'],source_fingerprint=source_before['fingerprint'],pages_file='selected.pages',pages_sha256=summary['selected_sha256'],expected_pages=summary['selected_pages'],probes_closed=True,probes_removed=True,frozen_at_epoch=frozen,registered=False,evidence_sha256={name:sha(out/name) for name in ['config.json','probe-layout.json','probe-definitions.json','capture-config.json','capture-cleanup.json','index.json','window.json','benchmark.json','source-before.json','source-after.json','summary.json','probes-closed.json','base-mode-proof.json','final-state.json','deployment-health-before.json','training.perf.data','events.txt','raw-perf-stats.txt']})
    save(out/'training-manifest.json',manifest)
@@ -443,8 +514,8 @@ def main():
  if len(sys.argv)>1 and sys.argv[1]=='_capture':raise SystemExit(capture_window(sys.argv[2],sys.argv[3:]))
  if len(sys.argv)>1 and sys.argv[1]=='_window':
   time.sleep(2);start=time.monotonic();epoch=time.time();result=subprocess.run(sys.argv[3:]);save(sys.argv[2],dict(mono_start=start,mono_end=time.monotonic(),start=epoch,end=time.time(),exit=result.returncode));raise SystemExit(result.returncode)
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--execute',action='store_true');parser.add_argument('--kind',choices=['template']);parser.add_argument('--source-id');parser.add_argument('--template-id');parser.add_argument('--expected-kernel');parser.add_argument('--memory-file',type=Path);parser.add_argument('--cube-bench',type=Path);parser.add_argument('--out',type=Path);parser.add_argument('--runtime-binary',type=Path,action='append');parser.add_argument('--runtime-sha256');parser.add_argument('--training-node-ip',help='limit training sandboxes to this worker IP');parser.add_argument('--master-ip',default='127.0.0.1');parser.add_argument('--master-port',type=int,default=8089);parser.add_argument('--deployment-role',choices=['control','compute'],default=os.environ.get('CUBE_SOURCE_TRAINING_ROLE','control'));parser.add_argument('--vmm-log',type=Path,default=Path('/data/log/CubeVmm/vmm.log'));parser.add_argument('--lock',default=os.environ.get('CUBE_COW_LOCK','/tmp/cube-cow-benchmark.lock'));args=parser.parse_args()
- if not args.execute:print(json.dumps(dict(mode='PLAN_ONLY',supported_host_page_sizes=[4096,16384,65536],profile_page_size=PROFILE_PAGE_SIZE,samples=20,concurrency=1,warmup=0,threshold=16,max_selected_pages=4096,source_kinds=['template'],output='fresh OUT/selected.pages; never automatically registered',requires='empty deployment; expected runtime SHA; exact fixed source memory file',no_old_artifact_dependencies=True),indent=2));return
+ parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--execute',action='store_true');parser.add_argument('--kind',choices=['template','snapshot']);parser.add_argument('--source-id');parser.add_argument('--template-id');parser.add_argument('--expected-kernel');parser.add_argument('--memory-file',type=Path);parser.add_argument('--cube-bench',type=Path);parser.add_argument('--out',type=Path);parser.add_argument('--runtime-binary',type=Path,action='append');parser.add_argument('--runtime-sha256');parser.add_argument('--training-node-ip',help='limit training sandboxes to this worker IP');parser.add_argument('--master-ip',default='127.0.0.1');parser.add_argument('--master-port',type=int,default=8089);parser.add_argument('--deployment-role',choices=['control','compute'],default=os.environ.get('CUBE_SOURCE_TRAINING_ROLE','control'));parser.add_argument('--vmm-log',type=Path,default=Path('/data/log/CubeVmm/vmm.log'));parser.add_argument('--lock',default=os.environ.get('CUBE_COW_LOCK','/tmp/cube-cow-benchmark.lock'));args=parser.parse_args()
+ if not args.execute:print(json.dumps(dict(mode='PLAN_ONLY',supported_host_page_sizes=[4096,16384,65536],profile_page_size=PROFILE_PAGE_SIZE,samples=20,concurrency=1,warmup=0,threshold=16,max_selected_pages=4096,source_kinds=['template','snapshot'],output='fresh OUT/selected.pages; never automatically registered',requires='dedicated node, with only the snapshot origin optionally running; expected runtime SHA; exact fixed source memory file',no_old_artifact_dependencies=True),indent=2));return
  if not all([args.kind,args.source_id,args.memory_file,args.cube_bench,args.out,args.runtime_binary,args.runtime_sha256,args.expected_kernel]):parser.error('--execute requires kind/source-id/memory-file/cube-bench/out/runtime-binary/runtime-sha256/expected-kernel')
  execute(args)
 if __name__=='__main__':main()

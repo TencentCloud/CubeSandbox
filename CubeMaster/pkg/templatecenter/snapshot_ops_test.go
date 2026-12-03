@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/sourcetraining"
 	"gorm.io/gorm"
 )
 
@@ -155,7 +156,7 @@ func TestSubmitSandboxSnapshotReusesExistingRequest(t *testing.T) {
 			Status:     JobStatusReady,
 		}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 
@@ -244,6 +245,58 @@ func TestSubmitSandboxSnapshotRetryMatchesExistingSnapshotID(t *testing.T) {
 	}
 }
 
+func TestSnapshotCreateRequestMatchesTrainingOriginAcrossUpgrade(t *testing.T) {
+	origin := &sandboxtypes.CreateCubeSandboxReq{
+		Request: &sandboxtypes.Request{RequestID: "req-existing"},
+		Annotations: map[string]string{
+			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-base",
+		},
+	}
+	_, stored, err := buildSnapshotRequests(origin, "snap-existing", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stored.Annotations[sourcetraining.OriginTemplateAnnotation]; got != "tpl-base" {
+		t.Fatalf("stored training origin = %q, want tpl-base", got)
+	}
+	currentFingerprint := buildCommitTemplateSpecFingerprint(stored)
+	delete(stored.Annotations, sourcetraining.OriginTemplateAnnotation)
+	legacyFingerprint := buildCommitTemplateSpecFingerprint(stored)
+	stored.Annotations[sourcetraining.OriginTemplateAnnotation] = "tpl-base"
+
+	for _, tc := range []struct {
+		name                   string
+		fingerprint            string
+		includesTrainingOrigin bool
+		networkType            string
+		want                   bool
+	}{
+		{"before upgrade", legacyFingerprint, false, "", true},
+		{"before upgrade with changed spec", legacyFingerprint, false, "changed", false},
+		{"unmarked job with provenance", currentFingerprint, false, "", true},
+		{"after upgrade", currentFingerprint, true, "", true},
+		{"after upgrade with changed provenance", legacyFingerprint, true, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := marshalSnapshotCreateRequest(snapshotCreateJobRequest{
+				RequestID: "req-existing", SandboxID: "sb-1", SnapshotID: "snap-existing",
+				SpecFingerprint: tc.fingerprint, FingerprintIncludesTrainingOrigin: tc.includesTrainingOrigin,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := *stored
+			retry.NetworkType = tc.networkType
+			if got := snapshotCreateRequestMatches(raw, "req-existing", "sb-1", "", "", "", "", snapshotmode.Full, 0, &retry, origin.Annotations); got != tc.want {
+				t.Fatalf("snapshotCreateRequestMatches = %t, want %t", got, tc.want)
+			}
+			if got := retry.Annotations[sourcetraining.OriginTemplateAnnotation]; got != "tpl-base" {
+				t.Fatalf("retry lost training origin: %q", got)
+			}
+		})
+	}
+}
+
 func TestSubmitSandboxSnapshotResumesPendingExistingRequest(t *testing.T) {
 	oldDB := store.db
 	store.db = &gorm.DB{}
@@ -268,7 +321,7 @@ func TestSubmitSandboxSnapshotResumesPendingExistingRequest(t *testing.T) {
 			Operation: JobOperationSnapshotCreate,
 		}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 	patches.ApplyFunc(GetTemplateImageJobInfo, func(ctx context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
@@ -326,7 +379,7 @@ func TestSubmitSandboxSnapshotReturnsStoredFailureForExistingRequest(t *testing.
 			Operation: JobOperationSnapshotCreate,
 		}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 	patches.ApplyFunc(GetTemplateImageJobInfo, func(ctx context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {

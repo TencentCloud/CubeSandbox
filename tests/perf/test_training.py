@@ -103,6 +103,46 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(closed["status"], "COMPLETE")
             self.assertEqual(closed["requested_ids"], owned)
 
+    def test_snapshot_capture_preserves_source_during_success_and_failure(self):
+        origin = {"source-sandbox": {"pid": 200, "start_ticks": 42}}
+        for scenario in ("running", "retired", "foreign", "overlap"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                directory = pathlib.Path(tmp)
+                cfg, owned = self.capture_fixture(directory)
+                data = json.loads(cfg.read_text())
+                data.update(source_id="snap-test", origin_sandbox=origin)
+                cfg.write_text(json.dumps(data))
+                bench = json.loads((directory / "benchmark.json").read_text())
+                bench["config"]["template"] = "snap-test"
+                (directory / "benchmark.json").write_text(json.dumps(bench))
+                if scenario == "overlap":
+                    (directory / "owned-ids.txt").write_text("\n".join(owned + list(origin)) + "\n")
+
+                existing = [] if scenario == "retired" else list(origin)
+                if scenario == "foreign":
+                    existing.append("foreign-sandbox")
+                listing = owned + existing
+                rows = [dict(id=sid, host_pid=100 + i) for i, sid in enumerate(owned)]
+                with ExitStack() as contexts:
+                    contexts.enter_context(patch.object(train.time, "sleep"))
+                    run = contexts.enter_context(patch.object(
+                        train.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+                    ))
+                    contexts.enter_context(patch.object(train, "sandbox_ids", side_effect=[listing, listing, existing]))
+                    contexts.enter_context(patch.object(train, "vms", return_value=[] if scenario == "retired" else [200]))
+                    contexts.enter_context(patch.object(train, "process_start_ticks", return_value=42))
+                    index = contexts.enter_context(patch.object(train, "collect_index", return_value=rows))
+                    if scenario in ("foreign", "overlap"):
+                        with self.assertRaisesRegex(RuntimeError, "unexpected sandbox"):
+                            train.capture_window(cfg, ["fixture-bench"])
+                        index.assert_not_called()
+                    else:
+                        self.assertEqual(train.capture_window(cfg, ["fixture-bench"]), 0)
+                        self.assertEqual(index.call_args.args[0], owned)
+                        self.assertEqual(index.call_args.kwargs["origin"], origin)
+                destroy = run.call_args_list[-1].args[0]
+                self.assertEqual(destroy[destroy.index("destroy") + 1 :], owned)
+
     def test_capture_index_failure_still_destroys_but_fails_training(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = pathlib.Path(tmp)

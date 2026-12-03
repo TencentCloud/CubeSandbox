@@ -15,20 +15,22 @@ from training_decode import reconstruct
 
 
 class TrainingVcpuTests(unittest.TestCase):
-    def query(self, request):
-        response = {
-            "ret": {"ret_code": 200},
-            "template_id": "tpl-test",
+    def query(self, kind, request, source_id=None):
+        source_id = source_id or ("tpl-test" if kind == "template" else "snap-test")
+        source = {
+            "template_id" if kind == "template" else "snapshot_id": source_id,
             "status": "READY",
             "create_request": request,
         }
+        response = dict(ret={"ret_code": 200})
+        response.update(source if kind == "template" else {"snapshot": source})
         result = SimpleNamespace(returncode=0, stdout=json.dumps(response))
         with patch.object(train.subprocess, "run", return_value=result) as run:
-            count = train.source_vcpu_count("tpl-test", "template", "controller", 8089)
+            count = train.source_vcpu_count(source_id, kind, "controller", 8089)
         command = run.call_args.args[0]
         self.assertEqual(command[:5], ["cubemastercli", "--address", "controller", "--port", "8089"])
         self.assertIn("--include-request", command)
-        self.assertIn("--template-id", command)
+        self.assertIn("--template-id" if kind == "template" else "--snapshot-id", command)
         return count
 
     def test_fixed_source_cpu_quantities_and_rounding(self):
@@ -45,7 +47,16 @@ class TrainingVcpuTests(unittest.TestCase):
         ]:
             with self.subTest(quantities=quantities):
                 request = {"containers": [{"resources": {"cpu": value}} for value in quantities]}
-                self.assertEqual(self.query(request), count)
+                self.assertEqual(self.query("template", request), count)
+
+    def test_snapshot_uses_own_configuration_and_canonical_vm_resources(self):
+        request = {
+            "annotations": {"cube.master.appsnapshot.template.id": "tpl-origin"},
+            "containers": [{"resources": {"cpu": "4"}}],
+        }
+        self.assertEqual(self.query("snapshot", request), 4)
+        request["annotations"]["cube.vmmres"] = json.dumps({"cpu": 1})
+        self.assertEqual(self.query("snapshot", request), 1)
 
     def test_invalid_or_missing_source_cpu_is_not_inferred(self):
         for request in [
@@ -59,7 +70,7 @@ class TrainingVcpuTests(unittest.TestCase):
             {"annotations": {"cube.vmmres": '{"cpu":1.5}'}},
         ]:
             with self.subTest(request=request), self.assertRaises(ValueError):
-                self.query(request)
+                self.query("template", request)
 
     def test_source_query_rejects_wrong_identity_or_failed_response(self):
         for response in [
@@ -110,6 +121,49 @@ class TrainingVcpuTests(unittest.TestCase):
                 self.assertEqual(len(result), 20)
                 self.assertEqual({row["vcpu_count"] for row in result}, {count})
                 self.assertEqual(len({tid for row in result for tid in row["tids"]}), 20 * count)
+
+    def test_snapshot_origin_shim_is_excluded_from_owner_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ids, pids = self.proc_fixture(root, 2)
+            owners = dict(zip(ids, pids))
+            owners["source-sandbox"] = 500
+            (root / "500").mkdir()
+            (root / "500" / "stat").write_text("500 (shim with ) space) " + "S " + "0 " * 18 + "42 0")
+            with ExitStack() as contexts:
+                contexts.enter_context(patch.object(train, "vms", return_value=list(owners.values())))
+                contexts.enter_context(patch.object(train, "sandbox_pid", side_effect=owners.__getitem__))
+                contexts.enter_context(patch.object(train, "runtime_executable", return_value={"sha256": "expected"}))
+                origin = {"source-sandbox": {"pid": 500, "start_ticks": 42, "tids": [500, 501]}}
+                index = train.collect_index(
+                    ids,
+                    dict(dev=os.makedev(8, 1), ino=300),
+                    "expected",
+                    2,
+                    proc_root=root,
+                    origin=origin,
+                )
+                # A retired source thread's events could overlap the same Linux TID
+                # reused by a newly created vCPU. Reject the ambiguous capture.
+                origin["source-sandbox"]["tids"].append(index[0]["tids"][0])
+                with self.assertRaisesRegex(RuntimeError, "vCPU ownership"):
+                    train.collect_index(
+                        ids,
+                        dict(dev=os.makedev(8, 1), ino=300),
+                        "expected",
+                        2,
+                        proc_root=root,
+                        origin=origin,
+                    )
+            self.assertEqual([row["host_pid"] for row in index], pids)
+            self.assertEqual([row["id"] for row in index], ids)
+
+    def test_origin_may_retire_and_a_reused_pid_is_not_exempt(self):
+        origin = {"source-sandbox": {"pid": 500, "start_ticks": 42}}
+        self.assertTrue(train.matches_origin([], [], origin))
+        with patch.object(train, "process_start_ticks", return_value=43):
+            self.assertFalse(train.matches_origin([], [500], origin))
+            self.assertFalse(train.matches_origin(["other-sandbox"], [500], origin))
 
     def test_incomplete_or_mislabeled_threads_fail_instead_of_reducing_count(self):
         for change in ("missing", "duplicate-label", "wrong-label"):

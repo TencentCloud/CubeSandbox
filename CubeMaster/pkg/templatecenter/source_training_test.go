@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/require"
@@ -111,4 +112,46 @@ func TestSourceTrainingChecksStorageOnSelectedReplicaBeforeStarting(t *testing.T
 			require.Equal(t, test.probes, calls)
 		})
 	}
+}
+
+func TestBuildSnapshotRequestsRetainsTrainingOrigin(t *testing.T) {
+	req := &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{RequestID: "req-test"}, Annotations: map[string]string{constants.CubeAnnotationAppSnapshotTemplateID: "tpl-origin"}}
+	created, stored, err := buildSnapshotRequests(req, "snap-new", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []*sandboxtypes.CreateCubeSandboxReq{created, stored} {
+		if value.Annotations[sourcetraining.OriginTemplateAnnotation] != "tpl-origin" {
+			t.Fatal("lost training provenance")
+		}
+		if value.Annotations[constants.CubeAnnotationAppSnapshotTemplateID] != "snap-new" {
+			t.Fatal("restore source changed")
+		}
+	}
+	if req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID] != "tpl-origin" {
+		t.Fatal("mutated origin")
+	}
+}
+
+func TestSourceTrainingChecksStorageOnSnapshotOrigin(t *testing.T) {
+	const id, nodeID, ip = "snap-storage-check", "origin-node", "192.0.2.20"
+	resetSnapshotStorageCachesForTest(t)
+	t.Cleanup(func() { resetSnapshotStorageCachesForTest(t) })
+	cacheSnapshotStorageState(nodeID, ip, snapshotStorageState{NodeID: nodeID, NodeIP: ip, Mode: snapshotStorageModeReject, UsagePct: 91, LastUpdatedAt: time.Now()})
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(GetSnapshotInfo, func(_ context.Context, requested string, includeRequest bool) (*SnapshotInfo, error) {
+		require.Equal(t, id, requested)
+		require.True(t, includeRequest)
+		return &SnapshotInfo{Status: "READY", OriginNodeID: nodeID, OriginNodeIP: ip, Replicas: []ReplicaStatus{{NodeID: "other", NodeIP: "192.0.2.50", Status: "READY"}}, CreateRequest: &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{sourcetraining.OriginTemplateAnnotation: "tpl-origin"}}}, nil
+	})
+	req := sourcetraining.Request{SourceID: id}
+	resolved, addr, err := ResolveSourceTraining(context.Background(), req, false)
+	require.NoError(t, err)
+	require.Equal(t, ip, addr)
+	require.Equal(t, "tpl-origin", resolved.TemplateID)
+	_, addr, err = ResolveSourceTraining(context.Background(), req, true)
+	require.Empty(t, addr)
+	require.ErrorContains(t, err, nodeID)
+	require.ErrorContains(t, err, "usage=91%")
 }
