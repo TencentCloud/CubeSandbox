@@ -142,6 +142,36 @@ func TestClaimSandboxProxyMapEvictsHostPortOwner(t *testing.T) {
 	}
 }
 
+// An evicted route keeps no address, so a later pause or delete cannot find
+// its other owner indexes. Eviction must release them, or the no-TTL keys
+// leak.
+func TestClaimSandboxProxyMapReleasesEvictedOwnerIndexes(t *testing.T) {
+	mr := setupRouteOwnerTest(t)
+	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
+
+	mustClaim(t, restrictedRoute("sb-b", "192.168.0.9", map[string]string{"9000": "20000"}))
+
+	for _, key := range append(portKeys("20001"), vmipKeys("192.168.0.5")...) {
+		if mr.Exists(key) {
+			t.Fatalf("owner index %s of the evicted sandbox leaked", key)
+		}
+	}
+	for _, key := range portKeys("20000") {
+		if got, _ := mr.Get(key); got != "sb-b|9000" {
+			t.Fatalf("claimed index %s = %q, want sb-b|9000", key, got)
+		}
+	}
+	// Deleting the evicted sandbox later has nothing left to release.
+	if err := DeleteSandboxProxyMap(context.Background(), "sb-a"); err != nil {
+		t.Fatalf("DeleteSandboxProxyMap: %v", err)
+	}
+	for _, key := range portKeys("20000") {
+		if got, _ := mr.Get(key); got != "sb-b|9000" {
+			t.Fatalf("delete of the evicted sandbox touched %s: %q", key, got)
+		}
+	}
+}
+
 func TestClaimSandboxProxyMapEvictsVMIPOwner(t *testing.T) {
 	mr := setupRouteOwnerTest(t)
 	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
@@ -173,10 +203,12 @@ func TestClaimSandboxProxyMapWithoutPortsEvictsVMIPOwner(t *testing.T) {
 			t.Fatalf("vmip owner index %s = %q, want sb-b", key, got)
 		}
 	}
-	// sb-b claimed no host port, so sb-a's host-port indexes are untouched;
-	// the next sandbox taking one of them finds sb-a already stripped.
-	if got, _ := mr.Get(ipPortKey(testNodeIP, "20000")); got != "sb-a|8080" {
-		t.Fatalf("hostport owner index = %q, want sb-a|8080", got)
+	// sb-b claimed no host port; eviction released sb-a's host-port indexes,
+	// so the next sandbox taking one of them claims it without evicting.
+	for _, key := range portKeys("20000") {
+		if mr.Exists(key) {
+			t.Fatalf("hostport owner index %s of the evicted sb-a was not released", key)
+		}
 	}
 	if evictions := mustClaim(t, restrictedRoute("sb-c", "192.168.0.9", map[string]string{"9000": "20000"})); len(evictions) != 0 {
 		t.Fatalf("claim of a stripped route's port evicted %#v", evictions)

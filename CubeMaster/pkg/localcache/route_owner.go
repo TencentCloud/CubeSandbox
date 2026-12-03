@@ -37,7 +37,8 @@ import (
 // the old IP. A claim through either index evicts the old owner. The cost:
 // when a live node moves to a new IP and another live node takes over the old
 // one, a sandbox on the first node can be evicted by a claim on the second.
-// It then answers 502 until rewritten; it never reaches the wrong sandbox.
+// It answers 502 until its route is rewritten (pause and resume it, or
+// recreate it); it never reaches the wrong sandbox.
 //
 // When an address is already owned by another sandbox whose route still
 // points at it, that sandbox loses all of its dial fields (every
@@ -274,6 +275,10 @@ func evictRouteOwner(ctx context.Context, owner, field, claimant string, claim r
 		if n > 0 {
 			evicted = true
 			nodeIP = ResolveNodeIP(fields[routeFieldHostID], fields[routeFieldHostIP])
+			// The stripped route no longer names any address, so a later
+			// pause or delete cannot derive these indexes from it. Release
+			// them now; the claimant overwrites the one it takes.
+			releaseRouteClaims(ctx, routeClaimsFromHash(owner, fields))
 		}
 	}
 	if !evicted {
