@@ -117,6 +117,27 @@ func TestUpsertIgnoresAnotherHostAndKeepsRestartCount(t *testing.T) {
 	require.Equal(t, int32(5), got.RestartCount)
 }
 
+func TestUpsertAppliesStablePeriodReset(t *testing.T) {
+	newTestDB(t)
+	ctx := context.Background()
+	_, _, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb", HostID: "host-a", RestartCount: 1, RestartState: "Running",
+		StatusSeq: 3, ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+
+	// The node clears the streak; that decrease must be applied.
+	applied, _, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb", HostID: "host-a", RestartCount: 0, RestartState: "Running",
+		StatusSeq: 4, ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+	require.True(t, applied)
+	got, err := Get(ctx, "sb")
+	require.NoError(t, err)
+	require.Equal(t, int32(0), got.RestartCount)
+}
+
 func TestUpdateHostMovesRowAndCreatesMissing(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()

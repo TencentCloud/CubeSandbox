@@ -101,8 +101,9 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error
 	if existing.StatusSeq >= rec.StatusSeq {
 		return false, existing.RestartState, nil
 	}
-	// Keep restart_count monotonic across a move.
-	if rec.RestartCount < existing.RestartCount {
+	// A move resets status_seq to -1: only the new owner's first report keeps
+	// the pre-move count.
+	if existing.StatusSeq < 0 && rec.RestartCount < existing.RestartCount {
 		rec.RestartCount = existing.RestartCount
 	}
 	// Pin a same-host report and do not overwrite a concurrent destroy.
