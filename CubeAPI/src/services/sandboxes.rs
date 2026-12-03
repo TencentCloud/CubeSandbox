@@ -9,13 +9,13 @@ use super::validate_allow_out_domains_require_deny_all;
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
-        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest, CubeEgressRule,
-        CubeEgressRuleAction, CubeEgressRuleInject, CubeEgressRuleMatch, CubeHTTPGet,
-        CubeLivenessProbe, CubeMasterClient, CubeMasterError, CubeNetworkConfig, CubeProbeHandler,
-        CubeRestartStatus, CubeTCPSocket, DeleteSandboxRequest, ForkSandboxRequest,
-        ListSandboxRequest, RestartBackoffConfig, SandboxInfo, SandboxLogsRequest,
-        SandboxNetworkRequest, SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest,
-        SandboxUpdateRequest, VolumeSpec,
+        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest,
+        CreateTemplateResources, CubeEgressRule, CubeEgressRuleAction, CubeEgressRuleInject,
+        CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
+        CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
+        DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
+        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
+        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -434,6 +434,8 @@ impl SandboxService {
             restart_policy,
             restart_backoff,
             liveness_probe,
+            cpu,
+            memory,
             ..
         } = body;
         if let Some(env_vars) = env_vars.as_ref() {
@@ -526,6 +528,8 @@ impl SandboxService {
         // from the annotation into the template's existing container spec.
         let containers = vec![];
 
+        let resources = build_sandbox_resources(cpu, memory);
+
         let req = CreateSandboxRequest {
             request_id: new_request_id(),
             instance_type: self.instance_type.clone(),
@@ -548,6 +552,7 @@ impl SandboxService {
             restart_policy,
             restart_backoff: restart_backoff.map(to_restart_backoff),
             liveness_probe: liveness_probe.as_ref().map(to_liveness_probe),
+            resources,
         };
 
         let resp = self
@@ -1631,6 +1636,19 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
     }
 }
 
+fn build_sandbox_resources(
+    cpu: Option<u32>,
+    memory: Option<u32>,
+) -> Option<CreateTemplateResources> {
+    if cpu.is_none() && memory.is_none() {
+        return None;
+    }
+    Some(CreateTemplateResources {
+        cpu: cpu.map(|v| format!("{v}m")),
+        mem: memory.map(|v| format!("{v}Mi")),
+    })
+}
+
 fn map_restart_status(status: Option<CubeRestartStatus>) -> Option<RestartStatus> {
     let status = status?;
     if status.restart_policy.is_empty()
@@ -2368,6 +2386,8 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            cpu: None,
+            memory: None,
         }
     }
 
@@ -3263,6 +3283,63 @@ mod tests {
             .await
             .expect_err("rejected logs request should not succeed");
         assert_bad_request(err, reason);
+    }
+
+    // CubeMaster serialises a sandbox without log entries as `"logs": null`.
+    // Both log endpoints must surface that as an empty list, not a 500.
+    #[tokio::test]
+    async fn get_logs_treats_null_logs_as_empty() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/logs",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "" },
+                    "logs": null,
+                    "hasMore": false
+                }))
+            }),
+        ))
+        .await;
+
+        let logs = service
+            .get_logs("sbx-1", None, 200)
+            .await
+            .expect("null logs must not fail GET /sandboxes/{id}/logs");
+        assert!(logs.logs.is_empty());
+        assert!(logs.log_entries.is_empty());
+
+        let logs_v2 = service
+            .get_logs_v2("sbx-1", None, 200)
+            .await
+            .expect("null logs must not fail GET /v2/sandboxes/{id}/logs");
+        assert!(logs_v2.logs.is_empty());
+    }
+
+    // Populated responses are untouched by the null tolerance.
+    #[tokio::test]
+    async fn get_logs_v2_keeps_populated_entries() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/logs",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "" },
+                    "logs": [
+                        {"timestamp": "2026-11-24T06:03:55.455501721Z", "message": "create req start", "level": "info"}
+                    ],
+                    "hasMore": false
+                }))
+            }),
+        ))
+        .await;
+
+        let logs_v2 = service
+            .get_logs_v2("sbx-1", None, 200)
+            .await
+            .expect("populated logs must decode");
+        assert_eq!(logs_v2.logs.len(), 1);
+        assert_eq!(logs_v2.logs[0].message, "create req start");
     }
 
     #[tokio::test]
@@ -4686,6 +4763,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         };
 
         // Both false → both fields are omitted (skip_serializing_if = Not::not).
@@ -4811,6 +4889,7 @@ mod tests {
             restart_policy: None,
             restart_backoff: None,
             liveness_probe: None,
+            resources: None,
         }
     }
 
@@ -5024,6 +5103,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5114,6 +5195,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5195,6 +5278,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5279,6 +5364,8 @@ mod tests {
                 restart_policy: None,
                 restart_backoff: None,
                 liveness_probe: None,
+                cpu: None,
+                memory: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6578,5 +6665,18 @@ mod tests {
             other => panic!("expected a bad request, got {other:?}"),
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_sandbox_resources_formats_cpu_and_memory() {
+        assert!(super::build_sandbox_resources(None, None).is_none());
+
+        let both = super::build_sandbox_resources(Some(4000), Some(2048)).unwrap();
+        assert_eq!(both.cpu.as_deref(), Some("4000m"));
+        assert_eq!(both.mem.as_deref(), Some("2048Mi"));
+
+        let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
+        assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
+        assert_eq!(cpu_only.mem, None);
     }
 }

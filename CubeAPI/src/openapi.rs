@@ -20,8 +20,9 @@ use crate::{
         SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo, SnapshotListItem,
         TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
-        TemplateCompatSummaryView, TemplateDetail, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken,
+        TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
+        TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeDetails,
     },
 };
 
@@ -112,6 +113,9 @@ impl Modify for SecurityAddon {
         TemplateBuildJob,
         TemplateBuildStatus,
         CreateTemplateRequest,
+        TemplateLifecycle,
+        TemplateLifecycleHook,
+        TemplateLifecycleExec,
         QosConfig,
         NetworkQosConfig,
         BlockIoQosConfig,
@@ -149,7 +153,8 @@ impl Modify for SecurityAddon {
         NewVolume,
         NewVolumeV2,
         Volume,
-        VolumeAndToken
+        VolumeAndToken,
+        VolumeDetails
     )),
     modifiers(&SecurityAddon),
     tags(

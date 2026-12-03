@@ -22,6 +22,7 @@ const (
 
 var ErrCowObjectMissing = errors.New("cubecow object missing")
 var ErrCowObjectAlreadyExists = errors.New("cubecow object already exists")
+var ErrMemorySnapshotTooSmall = errors.New("cloned memory snapshot smaller than requested")
 
 type CowObjectMissingError struct {
 	VolumeName string
@@ -146,7 +147,7 @@ func (m *XfsCow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRo
 	if snapshotRootfsVol == "" {
 		return nil, fmt.Errorf("snapshot rootfs volume is required")
 	}
-	snapshotName := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
+	snapshotName := SandboxRootfsName(sandboxID, gen)
 	devPath, err := m.createOrResolveSnapshotPathFromSource(ctx, snapshotRootfsVol, snapshotName)
 	if err != nil {
 		return nil, err
@@ -254,7 +255,7 @@ func (m *XfsCow) CommitTemplateMemory(ctx context.Context, sourceName, templateI
 		devPath = info.DevicePath
 	}
 	if actual < sizeBytes {
-		sizeErr := fmt.Errorf("cloned memory snapshot %s size %d is smaller than requested %d", snapshotName, actual, sizeBytes)
+		sizeErr := fmt.Errorf("%w: %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, snapshotName, actual, sizeBytes)
 		if cleanupErr := m.DeleteByKind(ctx, snapshotName, cowKindSnapshot); cleanupErr != nil {
 			return nil, fmt.Errorf("%w (cleanup failed: %v)", sizeErr, cleanupErr)
 		}

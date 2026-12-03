@@ -102,6 +102,10 @@ CUBE_SIDECAR_NGX_ADDR="${CUBE_SIDECAR_NGX_ADDR:-${CUBE_LCM_HOST}:${CUBE_LCM_PORT
 # value gates loopback-bypass abuse; leave empty for single-host dev.
 CUBE_ADMIN_TOKEN="${CUBE_ADMIN_TOKEN:-}"
 
+# CubeProxy Prometheus request metrics (opt-in).
+CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-0}"
+CUBE_PROXY_METRICS_LISTEN="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+
 # ── CubeProxy service registration for cube-lifecycle-manager discovery ──
 # Enabled by default now that CLM owns lifecycle coordination.
 CUBE_PROXY_REGISTRY_ENABLE="${CUBE_PROXY_REGISTRY_ENABLE:-1}"
@@ -242,6 +246,8 @@ render_template_atomic \
   -e "s#__CUBE_PROXY_CERT_DIR__#$(escape_sed "${CERT_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_GLOBAL_CONF__#$(escape_sed "${GLOBAL_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \
+  -e "s#__CUBE_PROXY_METRICS_ENABLE__#$(escape_sed "${CUBE_PROXY_METRICS_ENABLE}" '#')#g" \
+  -e "s#__CUBE_PROXY_METRICS_LISTEN__#$(escape_sed "${CUBE_PROXY_METRICS_LISTEN}" '#')#g" \
   -e "s#__CUBE_PROXY_REGISTRY_ENABLE__#$(escape_sed "${CUBE_PROXY_REGISTRY_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_ID__#$(escape_sed "${CUBE_PROXY_ID}" '#')#g" \
   -e "s#__CUBE_PROXY_ADMIN_URL__#$(escape_sed "${CUBE_PROXY_ADMIN_URL}" '#')#g" \
@@ -280,17 +286,15 @@ for entry in "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT" \
   fi
 done
 
-# Pull explicitly so the failure mode (registry unreachable / not logged in /
-# image not pushed yet) surfaces here instead of midway through `compose up`.
-# If the image already exists locally and the registry is unreachable, fall
-# back to the cached copy (airgap / CUBE_SANDBOX_CUBE_PROXY_IMAGE preload).
-log "pulling ${CUBE_PROXY_IMAGE}"
-if ! docker pull "${CUBE_PROXY_IMAGE}" >/dev/null; then
-  if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
-    log "WARN: pull failed but local image exists; using cached copy"
-  else
+# Prefer an exact local image reference. This supports preloaded/offline images
+# and avoids blocking startup on a registry lookup for operator overrides such
+# as CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-proxy:<local-tag>.
+if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
+  log "using local image ${CUBE_PROXY_IMAGE}"
+else
+  log "local image not found; pulling ${CUBE_PROXY_IMAGE}"
+  docker pull "${CUBE_PROXY_IMAGE}" >/dev/null || \
     die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_PROXY_IMAGE)"
-  fi
 fi
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then

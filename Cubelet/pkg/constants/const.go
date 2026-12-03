@@ -262,6 +262,13 @@ const (
 	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself
 	// (required by Android init).
 	MasterAnnotationCgroupMode = "cube.master.cgroup_mode"
+
+	// VM hotplug capacity and snapshot boot-spec annotations for dynamic
+	// sandbox CPU/memory resize after snapshot restore.
+	MasterAnnotationVMMaxCPU           = "cube.master.vm.max_cpu"
+	MasterAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
+	MasterAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
+	MasterAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
 )
 
 // GuestAffectingMasterAnnotations lists the cube.master.* request-level

@@ -131,6 +131,14 @@ func (h *cpusetTestHandle) IsExist(context.Context, string) bool { return true }
 
 func (h *cpusetTestHandle) Create(context.Context, string) error { return nil }
 
+func (h *cpusetTestHandle) CleanForReuse(context.Context, string) error { return nil }
+
+func (h *cpusetTestHandle) ListSubdir(string) ([]string, error) { return nil, nil }
+
+func (h *cpusetTestHandle) UsageSnapshot(context.Context, string) (handle.UsageSnapshot, error) {
+	return handle.UsageSnapshot{}, nil
+}
+
 func (h *cpusetTestHandle) CreateWithCpuSet(context.Context, string, string, int) error {
 	return h.createErr
 }
@@ -167,9 +175,10 @@ func newCpusetTestPoolWithCPUs(t *testing.T, h handle.Interface, cpulist string)
 			handle:  h,
 			enabled: true,
 			numaPools: []cgPoolV2Numa{{
-				allocator: allocator.NewAllocator[uint16](ranger),
-				cgRanger:  ranger,
-				numaNode:  numa.NumaNode{NodeId: 0, Cpulist: cpulist},
+				prewarmSize: 2,
+				allocator:   allocator.NewAllocator[uint16](ranger),
+				cgRanger:    ranger,
+				numaNode:    numa.NumaNode{NodeId: 0, Cpulist: cpulist},
 			}},
 		},
 		reparentFileEnabled: func() bool { return false },
@@ -287,10 +296,8 @@ func TestNumaAffinityEnabled(t *testing.T) {
 	}
 }
 
-// numanodes come from os.ReadDir, which sorts lexicographically: on a host with
-// 11+ nodes the slice order is node0, node1, node10, node11, node2, ... The pool
-// has to be indexed by node id, otherwise a node's slots are range-checked with
-// another node's ranger and tidyPoolV2 deletes slots that are in use.
+// numaNodes is not ordered by node ID, so the pool must be indexed by
+// NodeId; otherwise a node gets another node's allocator and cpuset.
 func TestInitPoolV2IndexesByNodeID(t *testing.T) {
 	old := getAllNumaNodes
 	t.Cleanup(func() { getAllNumaNodes = old })

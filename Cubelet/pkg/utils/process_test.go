@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,13 +21,104 @@ import (
 )
 
 func TestProcessExists(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	flag := ProcessExists(ctx, 1)
+	flag := ProcessExists(1)
 	assert.True(t, flag)
 
-	flag = ProcessExists(ctx, 1000000000)
+	flag = ProcessExists(1000000000)
 	assert.False(t, flag)
+}
+
+// TestProcessExistsDoesNotBlock ensures one probe answers a live process.
+func TestProcessExistsDoesNotBlock(t *testing.T) {
+	start := time.Now()
+	flag := ProcessExists(os.Getpid())
+	elapsed := time.Since(start)
+
+	assert.True(t, flag)
+	assert.Less(t, elapsed, 200*time.Millisecond,
+		"ProcessExists must not busy-wait on a live process")
+}
+
+func TestProcessExistsRejectsNonPositivePid(t *testing.T) {
+	orig := processKill
+	t.Cleanup(func() { processKill = orig })
+
+	var probed int32
+	processKill = func(int, syscall.Signal) error {
+		atomic.AddInt32(&probed, 1)
+		return nil
+	}
+
+	assert.False(t, ProcessExists(0))
+	assert.False(t, ProcessExists(-1))
+	assert.Zero(t, atomic.LoadInt32(&probed),
+		"a non-positive pid must never reach kill(2)")
+}
+
+// TestProcessExistsViaKillSeam drives the syscall edge deterministically.
+// EPERM in particular is otherwise not reproducible when the test runner owns
+// every pid it probes (e.g. running as root in CI).
+func TestProcessExistsViaKillSeam(t *testing.T) {
+	orig := processKill
+	t.Cleanup(func() { processKill = orig })
+
+	for _, tc := range []struct {
+		name string
+		ret  error
+		want bool
+	}{
+		{name: "owned by someone", ret: nil, want: true},
+		{name: "eperm still held", ret: syscall.EPERM, want: true},
+		{name: "esrch means free", ret: syscall.ESRCH, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processKill = func(int, syscall.Signal) error { return tc.ret }
+			assert.Equal(t, tc.want, ProcessExists(12345))
+		})
+	}
+}
+
+// TestProcessExistsCountsUnreapedZombieAsHeld: kill(pid, 0) succeeds on a
+// zombie, while the /proc identity reads it as gone.
+func TestProcessExistsCountsUnreapedZombieAsHeld(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait() // reap only at the end of the test
+	})
+	pid := cmd.Process.Pid
+
+	id, err := ReadProcessIdentity(pid)
+	require.NoError(t, err)
+
+	require.NoError(t, cmd.Process.Kill())
+	// Deliberately no Wait() yet: the child is now a zombie. Give the kernel a
+	// moment to settle the state field.
+	require.Eventually(t, func() bool { return id.Status() == LivenessGone },
+		2*time.Second, 5*time.Millisecond, "identity of a zombie must read as gone")
+
+	assert.True(t, ProcessExists(pid), "kill(0) succeeds on a zombie")
+}
+
+// TestProcessHeld pins the release-decision semantics.
+func TestProcessHeld(t *testing.T) {
+	self, err := ReadProcessIdentity(os.Getpid())
+	require.NoError(t, err)
+
+	assert.True(t, ProcessHeld(self.Pid, self.Pid, self.StartTime),
+		"the pinned incarnation is still running")
+
+	// A mismatched start time is a recycled number.
+	assert.False(t, ProcessHeld(self.Pid, self.Pid, self.StartTime+1))
+
+	// Records that do not pin the pid fall back to the bare probe.
+	assert.True(t, ProcessHeld(self.Pid, self.Pid+1, self.StartTime),
+		"a diverged record falls back to the bare probe")
+	assert.True(t, ProcessHeld(self.Pid, self.Pid, 0),
+		"a legacy record falls back to the bare probe")
+
+	assert.False(t, ProcessHeld(1000000000, 1000000000, 1))
 }
 
 func TestReadProcessIdentity(t *testing.T) {

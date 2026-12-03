@@ -565,6 +565,16 @@ pub struct NewSandbox {
         skip_serializing_if = "Option::is_none"
     )]
     pub liveness_probe: Option<LivenessProbe>,
+
+    /// Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu: Option<u32>,
+
+    /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory: Option<u32>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -2178,6 +2188,14 @@ pub struct CreateTemplateRequest {
     /// Memory in MiB, e.g. 2000.
     #[serde(default)]
     pub memory: Option<u32>,
+    /// Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+    #[serde(rename = "maxCpu", alias = "max_cpu", default)]
+    #[schema(minimum = 1000)]
+    pub max_cpu: Option<u32>,
+    /// Maximum hotplug memory ceiling in MiB, e.g. 8192.
+    #[serde(rename = "maxMemory", alias = "max_memory", default)]
+    #[schema(minimum = 1)]
+    pub max_memory: Option<u32>,
     /// Environment variables as "KEY=VALUE" strings.
     #[serde(default)]
     pub env: Option<Vec<String>>,
@@ -2202,6 +2220,9 @@ pub struct CreateTemplateRequest {
     /// Override container CMD args.
     #[serde(default)]
     pub args: Option<Vec<String>>,
+    /// Commands run inside sandboxes created from this template.
+    #[serde(default)]
+    pub lifecycle: Option<TemplateLifecycle>,
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
@@ -2231,6 +2252,32 @@ pub struct CreateTemplateRequest {
     /// Omitted keeps the default root user.
     #[serde(default)]
     pub user: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TemplateLifecycle {
+    /// Runs before a newly created sandbox becomes ready. Failure or timeout
+    /// aborts creation. All containers in the sandbox share a 10-second hook
+    /// execution budget.
+    pub post_start: Option<TemplateLifecycleHook>,
+    /// Runs during graceful deletion and shares up to 5 seconds with graceful
+    /// shutdown. Failures are logged and deletion continues.
+    pub pre_stop: Option<TemplateLifecycleHook>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateLifecycleHook {
+    pub exec: TemplateLifecycleExec,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateLifecycleExec {
+    /// Executable and arguments. No shell is added implicitly.
+    #[schema(min_items = 1)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -2611,7 +2658,7 @@ pub struct Volume {
     pub name: String,
 }
 
-/// Volume descriptor with auth token — returned on create / get-single.
+/// Volume descriptor with auth token — returned on create.
 /// E2B SDK requires `token` to always be present (non-optional); use empty
 /// string when the plugin does not return a token.
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
@@ -2622,6 +2669,19 @@ pub struct VolumeAndToken {
     /// Auth token returned by the volume plugin. Empty string when not applicable.
     #[serde(default)]
     pub token: String,
+}
+
+/// Single-volume GET response, including admission state when supplied by CubeMaster.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct VolumeDetails {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    pub name: String,
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight_creates: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleting: Option<bool>,
 }
 
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.

@@ -238,12 +238,12 @@ func getReqResource(req *types.CreateCubeSandboxReq) (cpu, mem resource.Quantity
 		return cpu, mem, err
 	}
 
-	if config.GetConfig().Scheduler != nil {
-		if cpu.Cmp(config.GetConfig().Scheduler.MaxMvmCPURes()) >= 0 {
+	if cfg := config.GetConfig(); cfg != nil && cfg.Scheduler != nil {
+		if cpu.Cmp(cfg.Scheduler.MaxMvmCPURes()) >= 0 {
 			return cpu, mem, ret.Errorf(errorcode.ErrorCode_MasterParamsError, "request Resources cpu[%dm] is invalid",
 				cpu.MilliValue())
 		}
-		if mem.Cmp(config.GetConfig().Scheduler.MaxMvmMemoryRes()) >= 0 {
+		if mem.Cmp(cfg.Scheduler.MaxMvmMemoryRes()) >= 0 {
 			return cpu, mem, ret.Errorf(errorcode.ErrorCode_MasterParamsError, "request Resources  mem[%dKB] is invalid",
 				mem.Value()/1024)
 		}
@@ -600,6 +600,7 @@ func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 			},
 			Sysctls:     cnt.Sysctls,
 			Annotations: map[string]string{},
+			Lifecycle:   cnt.Lifecycle,
 		}
 		if err := checkAndGetImageSpec(c, cnt); err != nil {
 			return err

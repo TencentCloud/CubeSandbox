@@ -1501,7 +1501,7 @@ paths:
       tags:
       - handlers::volumes
       summary: Get info for a single volume (includes auth token).
-      description: Returns `200 OK` with `VolumeAndToken` on success.
+      description: Returns `200 OK` with `VolumeDetails` on success.
       operationId: get_volume
       parameters:
       - name: volumeID
@@ -1516,7 +1516,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VolumeAndToken'
+                $ref: '#/components/schemas/VolumeDetails'
         '401':
           description: Authentication error
           content:
@@ -1862,6 +1862,25 @@ components:
           type:
           - string
           - 'null'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycle'
+            description: Commands run inside sandboxes created from this template.
+        maxCpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+          minimum: 1000
+        maxMemory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Maximum hotplug memory ceiling in MiB, e.g. 8192.
+          minimum: 1
         memory:
           type:
           - integer
@@ -2410,6 +2429,13 @@ components:
           - string
           - 'null'
           description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+        cpu:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+          minimum: 1
         distributionScope:
           type:
           - array
@@ -2447,6 +2473,13 @@ components:
             type: object
           propertyNames:
             type: string
+        memory:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+          minimum: 1
         metadata:
           oneOf:
           - type: 'null'
@@ -3466,6 +3499,45 @@ components:
           type:
           - string
           - 'null'
+    TemplateLifecycle:
+      type: object
+      properties:
+        postStart:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycleHook'
+            description: |-
+              Runs before a newly created sandbox becomes ready. Failure or timeout
+              aborts creation. All containers in the sandbox share a 10-second hook
+              execution budget.
+        preStop:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/TemplateLifecycleHook'
+            description: |-
+              Runs during graceful deletion and shares up to 5 seconds with graceful
+              shutdown. Failures are logged and deletion continues.
+      additionalProperties: false
+    TemplateLifecycleExec:
+      type: object
+      required:
+      - command
+      properties:
+        command:
+          type: array
+          items:
+            type: string
+          description: Executable and arguments. No shell is added implicitly.
+          minItems: 1
+      additionalProperties: false
+    TemplateLifecycleHook:
+      type: object
+      required:
+      - exec
+      properties:
+        exec:
+          $ref: '#/components/schemas/TemplateLifecycleExec'
+      additionalProperties: false
     TemplateNodeCompatView:
       type: object
       required:
@@ -3638,7 +3710,7 @@ components:
     VolumeAndToken:
       type: object
       description: |-
-        Volume descriptor with auth token — returned on create / get-single.
+        Volume descriptor with auth token — returned on create.
         E2B SDK requires `token` to always be present (non-optional); use empty
         string when the plugin does not return a token.
       required:
@@ -3650,6 +3722,29 @@ components:
         token:
           type: string
           description: Auth token returned by the volume plugin. Empty string when not applicable.
+        volumeID:
+          type: string
+    VolumeDetails:
+      type: object
+      description: Single-volume GET response, including admission state when supplied by CubeMaster.
+      required:
+      - volumeID
+      - name
+      - token
+      properties:
+        deleting:
+          type:
+          - boolean
+          - 'null'
+        in_flight_creates:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        name:
+          type: string
+        token:
+          type: string
         volumeID:
           type: string
   securitySchemes:

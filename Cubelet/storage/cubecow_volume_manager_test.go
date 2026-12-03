@@ -609,6 +609,10 @@ func TestDeactivateByKindCallsEngine(t *testing.T) {
 	assert.Equal(t, []string{"tpl-snap-memory"}, engine.deactivatedVolumes)
 }
 
+// An existing gen derived from the same volume is accepted. The reflink engine
+// lists snapshots only of a volume, so this holds for a volume source only.
+// Template and pause rootfs (tpl-<id>-rootfs) are snapshots; for those see the
+// next test.
 func TestRollbackDeriveNewGenAcceptsExistingSameOrigin(t *testing.T) {
 	engine := &fakeCowEngine{
 		createSnapshotErr: &cubecow.CowError{Code: cubecow.SemAlreadyExists, RawRC: int32(cubecow.SemAlreadyExists)},
@@ -616,17 +620,45 @@ func TestRollbackDeriveNewGenAcceptsExistingSameOrigin(t *testing.T) {
 			"sb-sandbox-rootfs-gen2": {DevicePath: "/dev/mapper/existing", SizeBytes: 4096},
 		},
 		listSnapshots: map[string][]cubecow.Snapshot{
-			"tpl-snap-rootfs": {
-				{Name: "sb-sandbox-rootfs-gen2", OriginVolume: "tpl-snap-rootfs", SizeBytes: 4096, DevicePath: "/dev/mapper/existing"},
+			"base-volume": {
+				{Name: "sb-sandbox-rootfs-gen2", OriginVolume: "base-volume", SizeBytes: 4096, DevicePath: "/dev/mapper/existing"},
 			},
 		},
 	}
 	manager := &CowVolumeManager{engine: engine}
 
-	volume, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 2, 4096)
+	volume, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "base-volume", 2, 4096)
 	require.NoError(t, err)
 	require.NotNil(t, volume)
 	assert.Equal(t, "/dev/mapper/existing", volume.FilePath)
+}
+
+// When the source is itself a snapshot, such as the pause snapshot a resume
+// derives from, the reflink engine lists nothing for it, so an existing gen
+// cannot be confirmed and the derive reports a collision (#1847).
+func TestRollbackDeriveNewGenRejectsExistingFromSnapshotSource(t *testing.T) {
+	engine := &fakeCowEngine{
+		createSnapshotErr: &cubecow.CowError{Code: cubecow.SemAlreadyExists, RawRC: int32(cubecow.SemAlreadyExists)},
+		volumeInfos: map[string]*cubecow.Volume{
+			"sb-sandbox-rootfs-gen0": {DevicePath: "/dev/mapper/existing", SizeBytes: 4096},
+		},
+	}
+	manager := &CowVolumeManager{engine: engine}
+
+	volume, err := manager.RollbackDeriveNewGen(context.Background(), "sandbox", "tpl-snap-rootfs", 0, 4096)
+	require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
+	assert.Nil(t, volume)
+}
+
+// The derived name is the one SandboxRootfsName gives, so a resume retry
+// resolves and deletes the object the derive created.
+func TestRollbackDeriveNewGenUsesSandboxRootfsName(t *testing.T) {
+	engine := &fakeCowEngine{}
+	manager := &CowVolumeManager{engine: engine}
+
+	_, err := manager.RollbackDeriveNewGen(context.Background(), " sandbox ", "tpl-snap-rootfs", 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, [][2]string{{"tpl-snap-rootfs", SandboxRootfsName(" sandbox ", 0)}}, engine.createSnapshots)
 }
 
 func TestRollbackDeriveNewGenRejectsExistingDifferentOrigin(t *testing.T) {

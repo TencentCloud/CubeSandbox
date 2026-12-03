@@ -18,6 +18,8 @@ common:
   # template_center_addr: "http://127.0.0.1:8090"
   # Per-call max concurrency for rootfs artifact distribution. Default 4.
   # distribution_workers: 4
+  # Optional GOMAXPROCS cap for abnormally high-core hosts; 0 = default.
+  # max_procs: 32
 
 log:
   module: "cubemaster"

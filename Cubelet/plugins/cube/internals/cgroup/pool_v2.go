@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"sync"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/allocator"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -23,18 +22,14 @@ type cgPoolV2 struct {
 	// once by cgPool.init() and used by every "disabled" branch below.
 	enabled   bool
 	numaPools []cgPoolV2Numa
-
-	// legacyInUse tracks slots handed out by a previous run that are still in
-	// the DB while the pool is disabled. They are reported by All/AllGroups and
-	// released on destroy, and their cgroups are never touched - see cgPool.Put.
-	legacyMutex sync.Mutex
-	legacyInUse map[uint32]struct{}
+	legacySlotSet
 }
 
 type cgPoolV2Numa struct {
-	allocator allocator.Allocator[uint16]
-	cgRanger  *allocator.SimpleLinearRanger
-	numaNode  numa.NumaNode
+	prewarmSize int
+	allocator   allocator.Allocator[uint16]
+	cgRanger    *allocator.SimpleLinearRanger
+	numaNode    numa.NumaNode
 }
 
 func (cgp2n *cgPoolV2Numa) All() []uint32 {
@@ -48,35 +43,6 @@ func (cgp2n *cgPoolV2Numa) All() []uint32 {
 
 func (cgp2n *cgPoolV2Numa) cgroupPath() string {
 	return fmt.Sprintf("numa%d", cgp2n.numaNode.NodeId)
-}
-
-// trackLegacy records a slot handed out by a previous run. The caller has already
-// split the DB ids by CgPoolV1IdLimit, so this is always a v2 id.
-func (p *cgPoolV2) trackLegacy(fullCgID uint32) {
-	p.legacyMutex.Lock()
-	defer p.legacyMutex.Unlock()
-	if p.legacyInUse == nil {
-		p.legacyInUse = make(map[uint32]struct{})
-	}
-	p.legacyInUse[fullCgID] = struct{}{}
-}
-
-// forgetLegacy drops a slot from the bookkeeping; a no-op if it was never tracked.
-func (p *cgPoolV2) forgetLegacy(fullCgID uint32) {
-	p.legacyMutex.Lock()
-	defer p.legacyMutex.Unlock()
-	delete(p.legacyInUse, fullCgID)
-}
-
-// legacyAll returns a copy of the tracked slots.
-func (p *cgPoolV2) legacyAll() []uint32 {
-	p.legacyMutex.Lock()
-	defer p.legacyMutex.Unlock()
-	all := make([]uint32, 0, len(p.legacyInUse))
-	for id := range p.legacyInUse {
-		all = append(all, id)
-	}
-	return all
 }
 
 func (p *cgPoolV2) initialAssign(fullCgID uint32) error {

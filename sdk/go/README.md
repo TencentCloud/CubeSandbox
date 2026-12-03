@@ -63,6 +63,8 @@ func main() {
 Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to keep the sandbox for a later `Client.Connect`.
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
 
+To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
+
 ## Commands
 
 ```go
@@ -201,7 +203,7 @@ for ev := range watcher.Events {
 | `WriteFiles(ctx, entries)` | Batch write, stops on first error, returns count |
 | `List(ctx, path)` | List directory entries via `ListDir` RPC |
 | `Stat(ctx, path)` | File/directory metadata via `Stat` RPC |
-| `Exists(ctx, path)` | `true` if path exists (Stat + 404 check) |
+| `Exists(ctx, path)` | `true` if path exists (Stat; a proxy 502 for a killed sandbox surfaces as a generic error until the Go SDK mirrors the Python/Node mapping) |
 | `MakeDir(ctx, path)` | Create directory via `MakeDir` RPC |
 | `Rename(ctx, old, new)` | Move/rename via `Move` RPC |
 | `Remove(ctx, path)` | Delete file or directory via `Remove` RPC |

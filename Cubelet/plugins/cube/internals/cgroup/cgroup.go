@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strconv"
+	"strings"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -39,6 +41,55 @@ type CubeVMMResource struct {
 
 	PreservedMemory     int64 `json:"preserve_memory"`
 	SnapPreservedMemory int64 `json:"-"`
+
+	MaxCPU    int64 `json:"max_cpu,omitempty"`
+	MaxMemory int64 `json:"max_memory,omitempty"`
+	SnapCPU   int64 `json:"snap_cpu,omitempty"`
+}
+
+func parsePositiveInt64(raw string) int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+// applyVMResizeAnnotations overlays template hotplug ceilings and snapshot
+// boot specs from CubeMaster annotations onto CubeVMMResource.
+func applyVMResizeAnnotations(res *CubeVMMResource, annotations map[string]string) {
+	if res == nil || len(annotations) == 0 {
+		return
+	}
+	if v := parsePositiveInt64(annotations[constants.MasterAnnotationVMMaxCPU]); v > 0 {
+		res.MaxCPU = v
+	}
+	if v := parsePositiveInt64(annotations[constants.MasterAnnotationVMMaxMemoryMB]); v > 0 {
+		res.MaxMemory = v
+	}
+	if v := parsePositiveInt64(annotations[constants.MasterAnnotationVMSnapshotCPU]); v > 0 {
+		res.SnapCPU = v
+	}
+	if v := parsePositiveInt64(annotations[constants.MasterAnnotationVMSnapshotMemoryMB]); v > 0 {
+		res.SnapMemory = v
+	}
+}
+
+// validateVMResizeArch rejects dynamic VM CPU/memory hotplug limits or
+// post-restore resize requests on non-amd64 hosts, where Cloud Hypervisor
+// direct-kernel boot does not support ACPI CPU/memory hotplug.
+func validateVMResizeArch(res CubeVMMResource, goarch string) error {
+	if goarch == "amd64" {
+		return nil
+	}
+	hasMaxLimits := (res.MaxCPU > 0 && res.MaxCPU > res.CPU) ||
+		(res.MaxMemory > 0 && res.MaxMemory > res.Memory)
+	hasResize := (res.SnapCPU > 0 && res.CPU > res.SnapCPU) ||
+		(res.SnapMemory > 0 && res.Memory > res.SnapMemory)
+	if !hasMaxLimits && !hasResize {
+		return nil
+	}
+	return fmt.Errorf("dynamic VM CPU/memory hotplug resize is only supported on x86_64/amd64 hosts (current arch: %s)", goarch)
 }
 
 type VmSnapshotSpec struct {

@@ -7,6 +7,7 @@ package utils
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 )
 
 // procRootDefault is where the kernel exposes the process table on a normal
@@ -95,10 +94,9 @@ func ReadProcessIdentityAt(procRoot string, pid int) (ProcessIdentity, error) {
 
 // Status reports whether the recorded incarnation is still running.
 //
-// Liveness comes from /proc rather than kill(pid, 0) on purpose: kill fails
-// with EPERM for a process we may not signal, which is indistinguishable from
-// ESRCH at the call site and would report a running process as gone. Reading
-// /proc/<pid>/stat needs no such permission.
+// Liveness comes from /proc rather than kill(pid, 0): /proc reports the
+// process state and start time, which tell a zombie or a recycled number
+// apart from our process.
 //
 // A zero StartTime means the caller never captured one (e.g. a record written
 // by an older version). We cannot prove identity in that case, so a live pid
@@ -214,25 +212,25 @@ func readProcStatAt(procRoot string, pid int) (procStat, error) {
 	return procStat{state: fields[0][0], startTime: startTime}, nil
 }
 
-func ProcessExists(ctx context.Context, pid int) bool {
+// processKill is the syscall edge; tests replace it, never in parallel.
+var processKill = syscall.Kill
+
+// ProcessExists reports whether the pid number is occupied, not whether the
+// process is alive: a zombie and a recycled number both count. Only ESRCH
+// means free; callers releasing resources must use ProcessHeld instead.
+func ProcessExists(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	ctxTmp, cancel := context.WithTimeout(ctx, 1*time.Second)
-	defer cancel()
-	for {
-		select {
-		case <-ctxTmp.Done():
-			log.G(ctx).Warnf("process[%d] check timeout,still exist,%v", pid, ctxTmp.Err())
-			return true
-		default:
+	return !errors.Is(processKill(pid, syscall.Signal(0)), syscall.ESRCH)
+}
 
-			if err := syscall.Kill(pid, syscall.Signal(0)); err != nil {
-				log.G(ctx).Debugf("process[%d] not exist,%v", pid, err)
-				return false
-			}
-
-			time.Sleep(10 * time.Millisecond)
-		}
+// ProcessHeld reports whether pid may still hold resources. A record that
+// pins pid to one incarnation is judged by /proc, where an unreadable read
+// counts as held; otherwise it falls back to ProcessExists.
+func ProcessHeld(pid, recordedPid int, recordedStartTime uint64) bool {
+	if recordedPid == pid && recordedStartTime != 0 {
+		return ProcessIdentity{Pid: pid, StartTime: recordedStartTime}.Status() != LivenessGone
 	}
+	return ProcessExists(pid)
 }

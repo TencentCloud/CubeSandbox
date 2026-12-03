@@ -33,6 +33,7 @@ use super::snapshot_mode::{
     SnapshotMode, ERR_FREEZE_FAILED, ERR_FREEZE_UNSUPPORTED, ERR_ROOTFS_UNSUPPORTED,
     ERR_THAW_FAILED,
 };
+use crate::capabilities;
 use crate::common::types::PropagationMount;
 use crate::common::utils::{self, AsyncUtils, CPath, Utils};
 use crate::common::{
@@ -41,6 +42,7 @@ use crate::common::{
 };
 use crate::container::container_mgr::ContainerInfo;
 use crate::container::{exec::Tty, Container, GUEST_DEV_SHM};
+use crate::guest_trace::TracePuller;
 use crate::hypervisor::config::{HypConfig, VmConfig};
 use crate::hypervisor::cube_hypervisor as CH;
 use crate::hypervisor::snapshot::SnapshotInfo;
@@ -165,6 +167,7 @@ pub struct SandBox {
     monitor_conn: Option<Client>,
     tx_oom_exited: Option<Sender<()>>,
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
+    trace_puller: Arc<Mutex<Option<TracePuller>>>,
 }
 
 impl SandBox {
@@ -207,6 +210,7 @@ impl SandBox {
             monitor_conn: None,
             tx_oom_exited: None,
             oom_handle: None,
+            trace_puller: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -374,9 +378,12 @@ impl SandBox {
 
     async fn connect_agent(&mut self) -> CResult<()> {
         let conn = AsyncUtils::connect_agent(&self.id).await?;
-        let client = agent_ttrpc::AgentServiceClient::new(conn.clone());
+        let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
+            conn.clone(),
+        )));
+        *self.trace_puller.lock().await = TracePuller::spawn(client.clone(), self.id.clone());
         self.conn = Some(Arc::new(Mutex::new(conn)));
-        self.client = Some(Arc::new(Mutex::new(client)));
+        self.client = Some(client);
 
         Ok(())
     }
@@ -423,6 +430,7 @@ impl SandBox {
     /// disconnect (rollback): whatever holds a clone of the agent client must
     /// be stopped before the connection is dealt with.
     async fn stop_watchers(&mut self) {
+        self.trace_puller.lock().await.take();
         //stop monitor
         if let Some(tx) = self.tx_monitor_exited.as_ref() {
             let _ = tx.try_send(());
@@ -629,6 +637,7 @@ impl SandBox {
     }
 
     pub async fn create_sandbox(&mut self, trace: &Trace) -> CResult<()> {
+        self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
         //todo: app snapshot
@@ -645,8 +654,10 @@ impl SandBox {
 
         infof!(self.log, "agent is ready");
 
-        let mut stat = trace
-            .start(telemetry::SPAN_GUEST_INIT)
+        let stage = trace.start(telemetry::SPAN_GUEST_INIT);
+        let mut ctx = self.ctx.clone();
+        stage.inject(&mut ctx.metadata);
+        let mut stat = stage
             .run(async {
                 //add vfio device
                 if !self.app_snapshot_restore() {
@@ -657,8 +668,8 @@ impl SandBox {
                 let dns = self.get_dns()?;
                 let stat = self.new_create_stat(stat_defer::CALLEE_ACT_CREATE_SANDBOX.to_string());
                 let mut req = agent::CreateSandboxRequest {
-                    //hostname: self.id.clone(),
-                    hostname: self.id.chars().take(8).collect::<String>(),
+                    // 12-char sandbox-ID prefix so the prompt matches cubecli ls.
+                    hostname: hostname_from_sandbox_id(&self.id),
                     dns: dns.into(),
                     storages: storages.into(),
                     sandbox_pidns: false,
@@ -673,8 +684,6 @@ impl SandBox {
                 if snapshot {
                     req.cube_preserve_mem_m = self.conf.vm_res.preserve_memory as u32;
                 }
-
-                let mut ctx = self.ctx.clone();
 
                 ctx.timeout_nano = 25 * 1000 * 1000 * 1000;
                 if self.app_snapshot_create() {
@@ -701,6 +710,10 @@ impl SandBox {
                 Ok::<_, String>(stat)
             })
             .await?;
+
+        if snapshot && self.conf.vm_res.needs_resize() {
+            self.apply_post_restore_resize().await?;
+        }
 
         if !self.conf.app_snapshot_create {
             //watch oom
@@ -844,6 +857,11 @@ impl SandBox {
     }
 
     pub async fn destroy_sandbox(&mut self) -> CResult<()> {
+        self.trace_puller.lock().await.take();
+        self.destroy_guest_and_vm().await
+    }
+
+    async fn destroy_guest_and_vm(&mut self) -> CResult<()> {
         infof!(self.log, "destroy sandbox start");
         let req = agent::DestroySandboxRequest {
             ..Default::default()
@@ -917,7 +935,9 @@ impl SandBox {
         let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
         vc.set_kernel(self.conf.kernel.clone())
             .set_vcpus(self.conf.vm_res.cpu)
+            .set_max_vcpus(self.conf.vm_res.effective_max_cpu())
             .set_memory(self.conf.vm_res.memory, false)
+            .set_max_memory(self.conf.vm_res.effective_max_memory())
             .add_nets(&self.conf.net)?
             .add_disks(&self.conf.disk)
             .add_virtiofs(&self.conf.virtiofs)
@@ -1087,15 +1107,19 @@ impl SandBox {
             .start(telemetry::SPAN_PREPARE_RESOURCE)
             .run(self.prepare_resource())
             .await?;
-        let mut ch = self.ch.as_mut().unwrap().lock().await;
-        trace
-            .start(telemetry::SPAN_BOOT_VM)
-            .run(async {
-                ch.create_vm(&config).await?;
-                ch.boot_vm().await?;
-                Self::wait_vsock_ready(&ch, &self.log).await
-            })
-            .await?;
+        {
+            let mut ch = self.ch.as_mut().unwrap().lock().await;
+            trace
+                .start(telemetry::SPAN_BOOT_VM)
+                .run(async {
+                    ch.create_vm(&config).await?;
+                    ch.boot_vm().await?;
+                    Self::wait_vsock_ready(&ch, &self.log).await
+                })
+                .await?;
+        }
+        self.conf.vm_res.snap_cpu = self.conf.vm_res.cpu;
+        self.conf.vm_res.snap_memory = self.conf.vm_res.memory;
         Ok(())
     }
 
@@ -1128,14 +1152,17 @@ impl SandBox {
                     Self::ensure_ivshmem_file(&self.id)?;
                 }
 
-                let ss_file = SnapshotInfo::load(
-                    self.conf.snapshot_base.as_str(),
-                    self.conf.vm_res.cpu,
-                    self.conf.vm_res.snap_memory,
-                )?;
+                let snap_cpu = self.conf.vm_res.effective_snap_cpu();
+                let snap_mem = self.conf.vm_res.effective_snap_memory();
+                let ss_file =
+                    SnapshotInfo::load(self.conf.snapshot_base.as_str(), snap_cpu, snap_mem)?;
 
-                let mut ss_req =
-                    SnapshotInfo::new(self.conf.vm_res.cpu, self.conf.vm_res.snap_memory);
+                let mut ss_req = SnapshotInfo::new_with_limits(
+                    snap_cpu,
+                    self.conf.vm_res.effective_max_cpu(),
+                    snap_mem,
+                    self.conf.vm_res.effective_max_memory(),
+                );
                 ss_req.set_image_version_for_path(self.conf.os_image_path.as_str())?;
                 ss_req.set_agent_version(self.conf.agent_path.as_str())?;
                 ss_req.set_kernel_version(self.conf.kernel.as_str())?;
@@ -1149,11 +1176,8 @@ impl SandBox {
                     .eq(&ss_req)
                     .map_err(|e| format!("snapshot metadata not match:{}", e))?;
 
-                let snapshot = Utils::get_snapshot_dir(
-                    self.conf.snapshot_base.as_str(),
-                    self.conf.vm_res.cpu,
-                    self.conf.vm_res.snap_memory,
-                );
+                let snapshot =
+                    Utils::get_snapshot_dir(self.conf.snapshot_base.as_str(), snap_cpu, snap_mem);
                 infof!(self.log, "snapshot dir:{}", snapshot.clone());
                 let restore_memory_vol_url = self.conf.snapshot_memory_vol_url.clone();
                 let mut fss = vec![];
@@ -1935,7 +1959,7 @@ impl SandBox {
             };
 
             if self.pause_vm_forbidding().await {
-                return Err(format!("sandbox pause forbidding, terminate exec tasks first").into());
+                return Err(capabilities::coded_pause_busy().into());
             }
             *state = SandBoxState::Paused;
         }
@@ -2007,8 +2031,84 @@ impl SandBox {
         Ok(())
     }
 
+    async fn apply_post_restore_resize(&mut self) -> CResult<()> {
+        let snap_cpu = self.conf.vm_res.effective_snap_cpu();
+        let snap_mem = self.conf.vm_res.effective_snap_memory();
+        let desired_vcpus = if self.conf.vm_res.cpu > snap_cpu {
+            Some(u8::try_from(self.conf.vm_res.cpu).map_err(|_| {
+                format!(
+                    "desired vcpus {} exceeds max supported u8::MAX",
+                    self.conf.vm_res.cpu
+                )
+            })?)
+        } else {
+            None
+        };
+        let desired_ram =
+            (self.conf.vm_res.memory > snap_mem).then_some(self.conf.vm_res.memory * 1024 * 1024);
+
+        infof!(
+            self.log,
+            "post-restore resize vm: cpu {}->{}, mem {}->{} MiB",
+            snap_cpu,
+            self.conf.vm_res.cpu,
+            snap_mem,
+            self.conf.vm_res.memory
+        );
+
+        {
+            let ch = self
+                .ch
+                .as_ref()
+                .ok_or_else(|| "hypervisor is None in apply_post_restore_resize".to_string())?
+                .lock()
+                .await;
+            ch.resize_vm(desired_vcpus, desired_ram).await?;
+        }
+
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "client is None in apply_post_restore_resize".to_string())?
+            .lock()
+            .await;
+        let mut ctx = self.ctx.clone();
+        ctx.timeout_nano = 25 * 1000 * 1000 * 1000;
+        let added_cpus = self.conf.vm_res.cpu.saturating_sub(snap_cpu);
+        let req = agent::OnlineCPUMemRequest {
+            wait: true,
+            nb_cpus: added_cpus,
+            cpu_only: desired_ram.is_none(),
+            target_cpus: if added_cpus > 0 {
+                self.conf.vm_res.cpu
+            } else {
+                0
+            },
+            target_memory_mb: if desired_ram.is_some() {
+                self.conf.vm_res.memory
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        client
+            .online_cpu_mem(ctx, &req)
+            .await
+            .map_err(|e| format!("online cpu/mem after resize failed:{}", e))?;
+        drop(client);
+
+        self.conf.vm_res.snap_cpu = self.conf.vm_res.cpu;
+        self.conf.vm_res.snap_memory = self.conf.vm_res.memory;
+        Ok(())
+    }
+
     async fn store_pause_snapshot_metadata(&self, spec_dir: &str) -> CResult<()> {
-        let mut snap_info = SnapshotInfo::new(self.conf.vm_res.cpu, self.conf.vm_res.snap_memory);
+        let mut snap_info = SnapshotInfo::new_with_limits(
+            self.conf.vm_res.cpu,
+            self.conf.vm_res.effective_max_cpu(),
+            self.conf.vm_res.effective_snap_memory(),
+            self.conf.vm_res.effective_max_memory(),
+        );
         snap_info.set_image_version_for_path(self.conf.os_image_path.as_str())?;
         snap_info.set_agent_version(self.conf.agent_path.as_str())?;
         snap_info.set_kernel_version(self.conf.kernel.as_str())?;
@@ -2062,10 +2162,7 @@ impl SandBox {
                         return Err(format!("sandbox not running, cannot rollback").into());
                     }
                     if self.pause_vm_forbidding().await {
-                        return Err(format!(
-                            "sandbox pause forbidding, terminate exec tasks first"
-                        )
-                        .into());
+                        return Err(capabilities::coded_pause_busy().into());
                     }
                     *state = SandBoxState::Paused;
                 }
@@ -2220,6 +2317,15 @@ fn recreate_dir(path: &str, context: &str) -> CResult<()> {
     Ok(())
 }
 
+/// Build the guest hostname from the sandbox ID.
+///
+/// Uses a 12-character prefix so the prompt matches `cubecli ls` truncated
+/// CONTAINER/CUBEBOX IDs. Collisions are fine: each sandbox has its own UTS
+/// namespace.
+fn hostname_from_sandbox_id(id: &str) -> String {
+    id.chars().take(12).collect()
+}
+
 fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
@@ -2274,6 +2380,7 @@ mod tests {
     use super::agent;
     use super::agent_ttrpc;
     use super::config;
+    use super::hostname_from_sandbox_id;
     use super::normalize_dns_for_agent;
     use super::Log;
     use super::RestoreConfig;
@@ -2698,6 +2805,17 @@ mod tests {
             sandbox.guest_container_id("real-task").await.unwrap(),
             "guest-container"
         );
+    }
+
+    #[test]
+    fn test_hostname_from_sandbox_id_uses_short_prefix() {
+        let sandbox_id = "711be366a1b2c3d4e5f60718293a4b5c";
+        assert_eq!(hostname_from_sandbox_id(sandbox_id), "711be366a1b2");
+
+        let template_id = "tpl-cd1c0123456789abcdef0123";
+        assert_eq!(hostname_from_sandbox_id(template_id), "tpl-cd1c0123");
+
+        assert_eq!(hostname_from_sandbox_id("abc"), "abc");
     }
 
     #[test]

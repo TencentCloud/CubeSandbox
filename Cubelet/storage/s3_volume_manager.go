@@ -101,7 +101,7 @@ func (m *S3Cow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRoo
 		return nil, fmt.Errorf("snapshot rootfs is required")
 	}
 	// S3: sandbox rootfs is a RW volume cloned from a RO package snapshot.
-	volumeName := fmt.Sprintf("sb-%s-rootfs-gen%d", sandboxID, gen)
+	volumeName := SandboxRootfsName(sandboxID, gen)
 	devPath, err := m.createOrResolveVolumeFromSnapshot(ctx, snapshotRootfsVol, volumeName)
 	if err != nil {
 		return nil, err
@@ -199,7 +199,7 @@ func (m *S3Cow) CommitTemplateMemory(ctx context.Context, sourceName, templateID
 	}
 	actual := info.SizeBytes
 	if actual < sizeBytes {
-		sizeErr := fmt.Errorf("cloned memory volume %s size %d is smaller than requested %d", volumeName, actual, sizeBytes)
+		sizeErr := fmt.Errorf("%w: cloned memory volume %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, volumeName, actual, sizeBytes)
 		if cleanupErr := m.DeleteByKind(ctx, volumeName, cowKindVolume); cleanupErr != nil {
 			return nil, fmt.Errorf("%w (cleanup failed: %v)", sizeErr, cleanupErr)
 		}

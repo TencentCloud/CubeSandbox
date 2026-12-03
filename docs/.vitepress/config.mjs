@@ -196,6 +196,7 @@ export default withMermaid(defineConfig({
                     { text: 'FAQ', link: '/guide/kubernetes/faq' }
                   ]
                 },
+                { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
                 { text: 'Tencent Cloud Cluster (Terraform)', link: '/guide/tencentcloud-terraform-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
@@ -246,6 +247,7 @@ export default withMermaid(defineConfig({
                 { text: 'Local & Remote Image Practice', link: '/guide/tutorials/template-build-practice' },
                 { text: 'Environment Variables', link: '/guide/environment-variables' },
                 { text: 'Template Aliases', link: '/guide/template-aliases' },
+                { text: 'Dynamic CPU & Memory Resize', link: '/guide/dynamic-cpu-memory-resize' },
                 { text: 'MCP in Sandboxes', link: '/guide/mcp-gateway' }
               ]
             },
@@ -297,6 +299,7 @@ export default withMermaid(defineConfig({
               text: 'Observability & Performance',
               items: [
                 { text: 'Sandbox Observability Deployment', link: '/guide/observability' },
+                { text: 'CubeProxy Request Metrics', link: '/guide/cubeproxy-metrics' },
                 { text: 'Sandbox Resource Metrics', link: '/guide/resource-metrics' },
                 { text: 'Sandbox Network Metrics', link: '/guide/network-metrics' },
                 { text: 'Sandbox Logs', link: '/guide/sandbox-logs' },
@@ -444,6 +447,7 @@ export default withMermaid(defineConfig({
                     { text: '常见问题', link: '/zh/guide/kubernetes/faq' }
                   ]
                 },
+                { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
                 { text: '腾讯云集群（Terraform）', link: '/zh/guide/tencentcloud-terraform-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
@@ -494,6 +498,7 @@ export default withMermaid(defineConfig({
                 { text: '本地与远程镜像实战', link: '/zh/guide/tutorials/template-build-practice' },
                 { text: '环境变量', link: '/zh/guide/environment-variables' },
                 { text: '模板别名', link: '/zh/guide/template-aliases' },
+                { text: '动态调整 CPU 与内存', link: '/zh/guide/dynamic-cpu-memory-resize' },
                 { text: '在沙箱中使用 MCP', link: '/zh/guide/mcp-gateway' }
               ]
             },
@@ -545,6 +550,7 @@ export default withMermaid(defineConfig({
               text: '可观测性与性能',
               items: [
                 { text: '沙箱可观测性部署', link: '/zh/guide/observability' },
+                { text: 'CubeProxy 请求指标', link: '/zh/guide/cubeproxy-metrics' },
                 { text: '沙箱资源指标', link: '/zh/guide/resource-metrics' },
                 { text: '沙箱网络指标', link: '/zh/guide/network-metrics' },
                 { text: '沙箱日志', link: '/zh/guide/sandbox-logs' },

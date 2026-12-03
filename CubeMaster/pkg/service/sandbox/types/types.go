@@ -106,6 +106,10 @@ type CreateCubeSandboxReq struct {
 	// should transparently resume it. Default false means a request hitting a
 	// paused sandbox returns an error instead.
 	AutoResume bool `json:"auto_resume,omitempty"`
+
+	// Resources optionally overrides the template's CPU and/or memory within
+	// the template's [boot, max] hotplug bounds.
+	Resources *Resource `json:"resources,omitempty"`
 }
 
 func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
@@ -383,6 +387,8 @@ type Container struct {
 	HostAliases []*HostAlias      `json:"host_aliases,omitempty"`
 	Prestop     *PreStop          `json:"prestop,omitempty"`
 	Poststop    *PostStop         `json:"poststop,omitempty"`
+
+	Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
 
 	Id    string `json:"id,omitempty"`
 	Hooks *Hooks `json:"hooks,omitempty"`
@@ -790,6 +796,8 @@ type CreateTemplateFromImageReq struct {
 	ContainerOverrides *ContainerOverrides `json:"container_overrides,omitempty"`
 	Wait               bool                `json:"wait,omitempty"`
 
+	Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
+
 	// WithCubeCA controls whether CubeMaster bakes the host-side
 	// CubeEgress root CA into the template's rootfs. *bool gives a
 	// three-state wire encoding so the CLI can ship a "default true"
@@ -816,6 +824,12 @@ type CreateTemplateFromImageReq struct {
 	// Backend is the CoW store (xfs｜s3) for this template and every
 	// sandbox / pause-snap / commit snapshot created from it. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+
+	// MaxCPU and MaxMemory declare the upper vCPU and memory hotplug ceilings
+	// reserved in the template VM snapshot (e.g. "8000m" / "8192Mi"). Sandboxes
+	// created from this template may request specs within [boot, max].
+	MaxCPU    string `json:"max_cpu,omitempty"`
+	MaxMemory string `json:"max_memory,omitempty"`
 }
 
 type RedoTemplateFromImageReq struct {

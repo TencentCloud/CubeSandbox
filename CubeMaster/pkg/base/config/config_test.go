@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -131,6 +132,58 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	cfg = &Config{Common: &CommonConf{DistributionWorkers: 16}}
 	assert.NoError(t, preComHandleConf(cfg))
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
+}
+
+func TestPreComHandleConfMaxProcs(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 0, cfg.Common.MaxProcs)
+
+	cfg = &Config{Common: &CommonConf{MaxProcs: 32}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 32, cfg.Common.MaxProcs)
+
+	_, err := preHandle(&Config{Common: &CommonConf{MaxProcs: -1}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_procs")
+}
+
+func TestApplyMaxProcsOnlyLowers(t *testing.T) {
+	orig := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(orig) })
+
+	runtime.GOMAXPROCS(16)
+	prev, now := (&Config{Common: &CommonConf{MaxProcs: 32}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 16, now)
+
+	prev, now = (&Config{Common: &CommonConf{MaxProcs: 4}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 4, now)
+
+	prev, now = (&Config{Common: &CommonConf{}}).ApplyMaxProcs()
+	assert.Equal(t, 4, prev)
+	assert.Equal(t, 4, now)
+}
+
+func TestListenerOnEventAppliesMaxProcs(t *testing.T) {
+	origCfg, origWidth := cfg, runtime.GOMAXPROCS(0)
+	t.Cleanup(func() {
+		cfg = origCfg
+		runtime.GOMAXPROCS(origWidth)
+	})
+
+	runtime.GOMAXPROCS(16)
+	withLog := func(n int) *Config {
+		return &Config{Common: &CommonConf{MaxProcs: n}, Log: &log.Conf{}}
+	}
+
+	cfg = withLog(0)
+	(&listener{}).OnEvent(withLog(8))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
+
+	(&listener{}).OnEvent(withLog(0))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
 }
 
 func TestNestedLogSettingsUseSnakeCaseOnRoundTrip(t *testing.T) {
