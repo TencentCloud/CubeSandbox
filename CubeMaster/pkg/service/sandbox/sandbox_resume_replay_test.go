@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -26,13 +27,16 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-func TestResumeUsesProxyBreadcrumbAndSkipsCreate(t *testing.T) {
+func TestResumeAdoptsAlreadyRunningTarget(t *testing.T) {
 	db := evacuationVolumeDB(t)
 	ctx := context.Background()
 	const sandboxID = "sb"
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "OnFailure"))
 	localcache.DeleteSandboxCache(sandboxID)
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip"})
 
 	p := gomonkey.NewPatches()
 	defer p.Reset()
@@ -58,11 +62,6 @@ func TestResumeUsesProxyBreadcrumbAndSkipsCreate(t *testing.T) {
 	})
 	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 
-	origGetProxy := getSandboxProxyMapFn
-	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
-	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
-		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-b", HostIP: "node-b-ip"}, true
-	}
 	origSetProxy := setSandboxProxyMapFn
 	t.Cleanup(func() { setSandboxProxyMapFn = origSetProxy })
 	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
@@ -80,7 +79,7 @@ func TestResumeUsesProxyBreadcrumbAndSkipsCreate(t *testing.T) {
 	t.Cleanup(func() { cleanupPausePackageAfterResume = origCleanup })
 	cleanupPausePackageAfterResume = func(context.Context, string, string, string, string, string) {}
 
-	res := resumeFromPauseSnapshot(ctx, &types.UpdateRequest{RequestID: "r", SandboxID: sandboxID}, "origin-ip")
+	res := resumeFromPauseSnapshot(ctx, &types.UpdateRequest{RequestID: "r", SandboxID: sandboxID}, "node-b-ip")
 	require.Equal(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode)
 	require.Zero(t, placementCalls, "an existing instance must not be re-placed")
 	require.Equal(t, 1, deleteCalls)
@@ -103,46 +102,39 @@ func TestExistingCrossNodeResumeTargetGating(t *testing.T) {
 	hostMount := &types.CreateCubeSandboxReq{Annotations: map[string]string{
 		AnnotationHostDirMount: `[{"hostPath":"/data","mountPath":"/mnt"}]`,
 	}}
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip"})
 
 	cases := []struct {
 		name    string
 		rec     *pausesnap.Record
 		req     *types.CreateCubeSandboxReq
-		pm      *proxytypes.SandboxProxyMap
-		havePM  bool
+		hostIP  string
 		running bool
 		want    bool
 		wantErr bool
 	}{
-		{name: "nil record", rec: nil, want: false},
+		{name: "nil record", rec: nil, hostIP: "node-b-ip"},
 		{name: "not cross-node backend", rec: func() *pausesnap.Record {
 			r := baseRec()
 			r.Backend = "xfs"
 			return r
-		}(), want: false},
+		}(), hostIP: "node-b-ip"},
 		{name: "remote not ready", rec: func() *pausesnap.Record {
 			r := baseRec()
 			r.RemoteStatus = "syncing"
 			return r
-		}(), want: false},
-		{name: "host mount pins origin", rec: baseRec(), req: hostMount, want: false},
-		{name: "no proxy entry", rec: baseRec(), havePM: false, want: false},
-		{name: "proxy names origin", rec: baseRec(),
-			pm: &proxytypes.SandboxProxyMap{HostID: "node-a", HostIP: "origin-ip"}, havePM: true, want: false},
-		{name: "proxy host not running", rec: baseRec(),
-			pm: &proxytypes.SandboxProxyMap{HostID: "node-b", HostIP: "node-b-ip"}, havePM: true, want: false},
-		{name: "running peer", rec: baseRec(),
-			pm: &proxytypes.SandboxProxyMap{HostID: "node-b", HostIP: "node-b-ip"}, havePM: true, running: true, want: true},
-		{name: "running peer without node id", rec: baseRec(),
-			pm: &proxytypes.SandboxProxyMap{HostIP: "192.0.2.77"}, havePM: true, running: true, wantErr: true},
+		}(), hostIP: "node-b-ip"},
+		{name: "host mount pins origin", rec: baseRec(), req: hostMount, hostIP: "node-b-ip"},
+		{name: "no host", rec: baseRec()},
+		{name: "host is origin", rec: baseRec(), hostIP: "origin-ip"},
+		{name: "host not running", rec: baseRec(), hostIP: "node-b-ip"},
+		{name: "running peer", rec: baseRec(), hostIP: "node-b-ip", running: true, want: true},
+		{name: "running peer without node id", rec: baseRec(), hostIP: "192.0.2.77", running: true, wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			origGet := getSandboxProxyMapFn
-			t.Cleanup(func() { getSandboxProxyMapFn = origGet })
-			getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
-				return tc.pm, tc.havePM
-			}
 			p := gomonkey.NewPatches()
 			defer p.Reset()
 			p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -157,7 +149,7 @@ func TestExistingCrossNodeResumeTargetGating(t *testing.T) {
 				}}}, nil
 			})
 
-			nodeID, nodeIP, ok, err := existingCrossNodeResumeTarget(context.Background(), tc.rec, tc.req)
+			nodeID, nodeIP, ok, err := existingCrossNodeResumeTarget(context.Background(), tc.rec, tc.req, tc.hostIP)
 			if tc.wantErr {
 				require.Error(t, err)
 				require.False(t, ok)

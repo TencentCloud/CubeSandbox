@@ -426,32 +426,27 @@ func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) str
 }
 
 // existingCrossNodeResumeTarget returns the peer a previous resume created the
-// sandbox on, using the shared proxy map written before its commit.
+// sandbox on. hostIP comes from the request's route resolution, which already
+// follows the shared proxy map written before that attempt's commit.
 func existingCrossNodeResumeTarget(
 	ctx context.Context,
 	rec *pausesnap.Record,
 	createReq *types.CreateCubeSandboxReq,
+	hostIP string,
 ) (nodeID, nodeIP string, ok bool, err error) {
 	if rec == nil || createRequestHasHostMount(createReq) ||
 		!restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
 		return "", "", false, nil
 	}
-	pm, hit := getSandboxProxyMapFn(ctx, rec.SandboxID)
-	if !hit || pm == nil {
-		return "", "", false, nil
-	}
-	nodeIP = strings.TrimSpace(pm.HostIP)
+	nodeIP = strings.TrimSpace(hostIP)
 	if nodeIP == "" || nodeIP == strings.TrimSpace(rec.NodeIP) {
 		return "", "", false, nil
 	}
 	if !cubeletReportsRunning(ctx, nodeIP, rec.SandboxID) {
 		return "", "", false, nil
 	}
-	nodeID = strings.TrimSpace(pm.HostID)
-	if nodeID == "" {
-		if n, ok := localcache.GetNodesByIp(nodeIP); ok && n != nil {
-			nodeID = n.ID()
-		}
+	if n, found := localcache.GetNodesByIp(nodeIP); found && n != nil {
+		nodeID = n.ID()
 	}
 	if nodeID == "" {
 		return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
@@ -512,7 +507,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	createReq := loadResumeSandboxSpec(ctx, req.SandboxID)
 	// A previous attempt may have resumed the sandbox on a peer and only
 	// failed to commit; the shared proxy map names that peer.
-	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq); perr != nil {
+	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq, hostIP); perr != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
 		rsp.Ret.RetMsg = perr.Error()
 		return rsp
