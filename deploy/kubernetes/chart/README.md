@@ -296,6 +296,7 @@ To use an existing S3-compatible store, set `minio.enabled=false` and
 | Built-in MinIO (default) | `minio.enabled: true`, leave `volumeS3.endpoint` empty |
 | External S3 | `minio.enabled: false` plus `volumeS3.endpoint` / `accessKeyId` / `secretAccessKey` / `bucket` |
 | Existing Secret | `minio.enabled: false` plus `volumeS3.existingSecret: <secret with key volume-s3.conf>` |
+| Dynamic S3 `cred_ref` files | `volumeS3.credentialsExistingSecret: <secret with <cred_ref>.conf keys>` (mounted read-only at `/etc/cube/s3-credentials` on CubeMaster and Cubelet) |
 | No S3 backend | `minio.enabled: false` and leave `volumeS3.endpoint` empty |
 
 ```yaml

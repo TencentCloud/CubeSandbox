@@ -222,18 +222,17 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Addressing = addressing
 
-	if v := os.Getenv("CUBE_S3_PASSWD_FILE"); v != "" {
-		cfg.PasswdFile = v
-	} else if cfg.Bucket != "" {
-		cfg.PasswdFile = filepath.Join(DefaultPasswdDir, ".passwd-s3fs-volume-"+cfg.Bucket)
-	}
 	if v := os.Getenv("CUBE_S3_PASSWD_DIR"); v != "" {
 		cfg.PasswdDir = v
 		passwdDirSet = true
-	} else if !passwdDirSet && cfg.PasswdFile != "" {
-		// Keep tests and custom installs that only override the legacy path
-		// working: dynamic passwd files belong next to it.
-		cfg.PasswdDir = filepath.Dir(cfg.PasswdFile)
+	}
+	if v := os.Getenv("CUBE_S3_PASSWD_FILE"); v != "" {
+		cfg.PasswdFile = v
+		if !passwdDirSet {
+			cfg.PasswdDir = filepath.Dir(v)
+		}
+	} else if cfg.Bucket != "" {
+		cfg.PasswdFile = filepath.Join(cfg.PasswdDir, ".passwd-s3fs-volume-"+cfg.Bucket)
 	}
 	return cfg, nil
 }

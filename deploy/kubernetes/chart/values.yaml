@@ -1552,6 +1552,8 @@ volumeCos:
 # Operator-supplied endpoint/existingSecret is mutually exclusive with
 # minio.enabled=true. Leave empty to let the chart fill from MinIO.
 volumeS3:
+  # Existing Secret with <cred_ref>.conf files for dynamic volumes.
+  credentialsExistingSecret: ""
   # Use an existing Secret that contains key "volume-s3.conf". When set,
   # the chart does not create a Secret. Requires minio.enabled=false.
   existingSecret: ""

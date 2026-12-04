@@ -425,7 +425,7 @@ Volume.destroy(dataset.volume_id)
 
 In multi-tenant clusters, each user or workload may need to bind a Volume to its own bucket, prefix, and credentials without reconfiguring or restarting cluster components. Cube ≥ 0.8.0 adds `POST /v2/volumes` and dedicated SDK methods that forward an opaque `private_data` string (up to 1024 UTF-8 bytes) to the plugin at creation time.
 
-With the built-in `s3` plugin, after placing a credential reference file at `/etc/cube/s3-credentials/user-a.conf` (mode `0600`) on each CubeMaster and Cubelet host, you can bind a Volume dynamically:
+With the built-in `s3` plugin, after placing a credential reference file at `/etc/cube/s3-credentials/user-a.conf` (mode `0600`) on each CubeMaster and Cubelet host (on Kubernetes, set `volumeS3.credentialsExistingSecret` to mount a Secret containing `<cred_ref>.conf` keys), you can bind a Volume dynamically:
 
 ```python
 import json

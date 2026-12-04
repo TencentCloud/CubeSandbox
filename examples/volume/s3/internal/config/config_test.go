@@ -582,6 +582,8 @@ func TestLoadHonoursCredentialsDirEnv(t *testing.T) {
 }
 
 func TestLoadHonoursCredentialAndPasswdDirKeys(t *testing.T) {
+	t.Setenv("CUBE_S3_PASSWD_DIR", "")
+	t.Setenv("CUBE_S3_PASSWD_FILE", "")
 	cfg, err := Load(writeConf(t, minimalConf+"CREDENTIALS_DIR=/srv/refs\nPASSWD_DIR=/srv/passwd\n"))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -591,6 +593,9 @@ func TestLoadHonoursCredentialAndPasswdDirKeys(t *testing.T) {
 	}
 	if cfg.PasswdDir != "/srv/passwd" {
 		t.Errorf("PasswdDir = %q, want /srv/passwd", cfg.PasswdDir)
+	}
+	if filepath.Dir(cfg.PasswdFile) != "/srv/passwd" {
+		t.Errorf("PasswdFile = %q, want a file under /srv/passwd", cfg.PasswdFile)
 	}
 }
 
@@ -616,5 +621,8 @@ func TestPasswdDirEnvWinsOverLegacyFileDir(t *testing.T) {
 	}
 	if cfg.PasswdDir != "/env/passwd" {
 		t.Errorf("PasswdDir = %q, want /env/passwd", cfg.PasswdDir)
+	}
+	if filepath.Dir(cfg.PasswdFile) != cfg.PasswdDir || filepath.Dir(cfg.PasswdFileForVolume("example")) != cfg.PasswdDir {
+		t.Fatalf("legacy and dynamic passwd files must use %q", cfg.PasswdDir)
 	}
 }
