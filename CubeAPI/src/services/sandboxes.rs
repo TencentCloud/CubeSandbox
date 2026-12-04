@@ -2610,6 +2610,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resume_metadata_failure_remains_internal() {
+        let reason = "resource admission unavailable: sandbox metadata could not be read or validated";
+        let err = super::ensure_update_result(130553, reason.to_string(), "sandbox", "cannot resume")
+            .expect_err("unreadable admission metadata must not be treated as capacity exhaustion");
+        assert_eq!(err.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     #[tokio::test]
     async fn connect_rejects_exited_sandbox_instead_of_returning_ok() {
         let service = spawn_fake_cubemaster(Router::new().route(

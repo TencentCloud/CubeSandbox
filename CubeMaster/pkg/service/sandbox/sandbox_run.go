@@ -694,6 +694,17 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		}
 	}()
 
+	if c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_HostResourcesNotEnough {
+		c.loopRetry = false
+		c.reschedule = !c.directHost && !errorcode.IsExcludesRetryCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode()))
+		if c.reschedule && c.retryTimes < l.CreateRetryConf.MaxRetry() {
+			c.selctx.AddLastBadNode(c.selectHost)
+			return true
+		}
+		c.setMasterRsp(int(errorcode.ErrorCode_SelectNodesNoRes), c.cubeletRsp.GetRet().GetRetMsg())
+		return false
+	}
+
 	if errorcode.IsExcludesRetryCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode())) {
 		c.loopRetry = false
 		c.reschedule = false

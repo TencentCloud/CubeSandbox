@@ -545,6 +545,10 @@ cubelet-test: builder-image
 cubelet-test-fast: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && make test-fast'
 
+.PHONY: cubelet-admission-race-test
+cubelet-admission-race-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && go test -race -short -gcflags=all=-l -count=1 -p=2 -timeout=5m ./services/cubebox ./plugins/cube/internals/cgroup -run TestAdmission\|TestCreateAndResume\|TestCreateHoldsAdmission\|TestCreateFromPause\|TestCreateRejectsBefore\|TestCreateKeepsAssigned\|TestResumeQuota\|TestAdmittedCreate'
+
 # Keep the ordinary Cubelet gate unprivileged while still exercising tests that
 # call mount(2) in CI. Run every storage test protected by requireRoot; the full
 # package also contains unrelated timing-sensitive tests. Patchoverlay's other

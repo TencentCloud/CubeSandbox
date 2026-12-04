@@ -166,6 +166,21 @@ cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
 
 Standard scale-out order: install node → confirm health and fresh reports → redo needed templates → wait for jobs → open traffic.
 
+## Node-side resource admission
+
+CubeMaster schedules using reported usage, which can lag concurrent creates. For the microVM `Create` RPC (including Create-from-pause), Cubelet now checks and reserves CPU, memory, and sandbox slots before starting the resource workflow. Ordinary creates and resumes share one mutex and one reservation ledger. The mutex covers bookkeeping only; image pulls, storage, networking, runtime startup, and cleanup run outside it.
+
+The early reservation uses the request and, for a local paused sandbox, at least its recorded host demand. Before allocating a cgroup, Cubelet refines it to the resolved host resources, including overhead and snapshot sizing, without a redundant pre-save admission scan. Publication still uses the existing paused-tombstone ownership protection. Each reservation adds only the demand missing from its current store row, so a paused, deleted, or newly persisted row cannot leave a gap or double charge. Failed admitted creates finish workflow rollback before releasing their reservation, including late `PreConditionFailed` errors. An admitted create with rollback disabled is rejected before any workflow step. The independent automatic restart workflow keeps its existing behavior.
+
+- Ordinary node-capacity rejection returns `HostResourcesNotEnough` (`130591`). CubeMaster excludes that node for this request and can reschedule within `cubelet.max_retries` and the request deadline. The retry budget is configurable; it does not guarantee visiting every node. Direct-host creates stay pinned. Once retries are exhausted, excluded by policy, or disabled by pinning, CubeMaster exposes `SelectNodesNoRes` (`130597`) to the client; `130591` is the internal node rejection signal. Rescheduling is counted with the bounded `node_capacity` reason.
+- Resume capacity rejection keeps `Conflict` (`130409`) and the existing paused-resource policy message. With a zero release ratio, the paused row already reserves its full demand; unchanged resumes add no CPU or memory charge.
+- Invalid resource requests return `InvalidParamFormat`; parameter validation and admission use the same nonnegative, byte/millicpu range checks. Zero remains accepted. Store failures or live microVM rows with missing/invalid resource metadata return `UpdateLocalMetaDataFailed` (`130553`, HTTP 500 through CubeAPI), including paused rows with a zero release ratio. The public message is stable; the sandbox ID and underlying error appear only in node logs. They are not reported as node exhaustion; inspect or repair the record instead of increasing the quota.
+- A duplicate ID is rejected before workflow allocation: `TaskStateInvalid` while creation is in flight, `PreConditionFailed` when a non-paused row already exists. Retry a failed attempt after rollback finishes; an existing successful sandbox is not recreated.
+
+Resolved limits are cached per quota configuration outside the admission mutex and refreshed when the configuration changes. Limits use the existing resolved host-quota helpers, including their derived CPU/memory defaults and `mem_limit: "0"` fallback. This does not change scheduler exact-fit filtering or configuration parsing. Cross-node restore must first import and read the snapshot package to obtain the request; admission precedes the subsequent resource workflow, not that prerequisite import. Rows whose recorded runtime type is not prefixed with `io.containerd.cube` are excluded from CPU/memory checks, while the existing all-sandbox count semantics remain unchanged. Legacy rows without runtime metadata are checked conservatively. OCI creates and the separate automatic restart lifecycle are outside this RPC admission change.
+
+Reservations are process-local. After a crash, persisted `CREATED` rows remain charged until the existing DeadGC recovery verifies their runtime state; admission never releases them based on age alone. Incomplete cleanup or malformed historical records can therefore require operator recovery. This is a CPU/memory/count quota guard, not a durable journal or a disk-space admission controller.
+
 ## Troubleshooting
 
 ### Creates fail with no more resource

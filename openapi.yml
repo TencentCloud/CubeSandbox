@@ -158,13 +158,13 @@ paths:
         '408':
           description: The existing standard API request timeout expired before the synchronous delete completed
         '409':
-          description: Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable
+          description: Paused sandbox cannot be admitted for internal resume because node capacity is exhausted
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '500':
-          description: Unexpected backend error
+          description: Unexpected backend error, including unreadable or invalid microVM resource metadata during internal resume
           content:
             application/json:
               schema:

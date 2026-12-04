@@ -1822,7 +1822,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable */
+            /** @description Paused sandbox cannot be admitted for internal resume because node capacity is exhausted */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1831,7 +1831,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Unexpected backend error */
+            /** @description Unexpected backend error, including unreadable or invalid microVM resource metadata during internal resume */
             500: {
                 headers: {
                     [name: string]: unknown;
