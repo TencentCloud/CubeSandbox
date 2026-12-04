@@ -13,6 +13,13 @@ local DEFAULT_MAX_QUEUE = 4096
 local DEFAULT_MAX_BATCH = 512
 local DEFAULT_TIMEOUT_MS = 2000
 local OTLP_CONTENT_TYPE = "application/json"
+local GRPC_STATUS = {
+    [0] = "OK",
+    "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED",
+    "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED",
+    "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
+}
 
 -- Worker-local configuration, filled once by setup() from init_worker_by_lua.
 local cfg = {
@@ -263,6 +270,31 @@ end
 
 -- ── request-phase API ──────────────────────────────────────────────────────
 
+local function new_span(route_mode, trace_id, span_id, parent_id, grpc)
+    local method = ngx.var.request_method
+    if not method or #method > 32 then
+        method = "_OTHER"
+    end
+    local protocol = (ngx.var.server_protocol or ""):match("^HTTP/(%d+%.?%d*)$")
+    if protocol then
+        protocol = protocol:gsub("^([23])%.0$", "%1")
+    end
+    return {
+        trace_id = trace_id,
+        span_id = span_id,
+        parent_id = parent_id,
+        route_mode = route_mode,
+        grpc = grpc,
+        attrs = {
+            ["cube.route_mode"] = route_mode,
+            ["rpc.system.name"] = grpc and "grpc" or nil,
+            ["http.request.method"] = method,
+            ["network.protocol.version"] = protocol,
+        },
+    }
+
+end
+
 --[[
     Begin a server span for this request. Called from the rewrite phase, before
     any routing decision, so that rejects are captured too.
@@ -300,25 +332,13 @@ function _M.start(route_mode)
         return nil
     end
 
-    local method = ngx.var.request_method
-    if not method or #method > 32 then
-        method = "_OTHER"
+    local grpc = ngx.var.cube_ingress_protocol == "grpc"
+    local span = new_span(route_mode, trace_id, span_id, parent_id, grpc)
+    if grpc then
+        -- Named error locations clear ngx.ctx. Keep only the fixed-width
+        -- identifiers in a request-scoped nginx variable for their log phase.
+        ngx.var.cube_grpc_trace_context = trace_id .. span_id .. parent_id
     end
-    local protocol = (ngx.var.server_protocol or ""):match("^HTTP/(%d+%.?%d*)$")
-    if protocol then
-        protocol = protocol:gsub("^([23])%.0$", "%1")
-    end
-    local span = {
-        trace_id = trace_id,
-        span_id = span_id,
-        parent_id = parent_id,
-        route_mode = route_mode,
-        attrs = {
-            ["cube.route_mode"] = route_mode,
-            ["http.request.method"] = method,
-            ["network.protocol.version"] = protocol,
-        },
-    }
 
     ngx.ctx.cube_trace = span
 
@@ -344,9 +364,30 @@ function _M.set(key, value)
     end
 end
 
+local function valid_sandbox_id(id)
+    return id and #id <= 128 and id:match("^[%w_%-]+$")
+end
+
 function _M.set_sandbox_id(id)
-    if id and #id <= 128 and id:match("^[%w_%-]+$") then
+    if valid_sandbox_id(id) then
         _M.set("cube.sandbox_id", id)
+    end
+end
+
+local function grpc_error(span, source)
+    local raw_status = ngx.var.upstream_trailer_grpc_status
+    if source or not raw_status or raw_status == "" then
+        -- Named error locations and trailers-only upstream responses put
+        -- grpc-status in the final response headers.
+        raw_status = ngx.var.sent_http_grpc_status
+    end
+    local status = GRPC_STATUS[tonumber(raw_status)]
+    span.attrs["rpc.status_code"] = status
+    span.attrs["cube.grpc.error_source"] = source
+    if status ~= "OK" then
+        local error_type = status or "grpc_status_missing"
+        span.attrs["error.type"] = error_type
+        return status and ("gRPC " .. status) or "gRPC status unavailable"
     end
 end
 
@@ -357,17 +398,31 @@ end
     ngx.now() is nginx's cached clock, so prefer $request_time (measured by
     nginx itself) for the duration and derive the start from it.
 --]]
-function _M.finish()
+function _M.finish(grpc_error_source)
     if not cfg.enabled then
         return
     end
     local span = ngx.ctx.cube_trace
+    if grpc_error_source then
+        local context = ngx.var.cube_grpc_trace_context
+        if not context or context == "" then
+            return
+        end
+        span = new_span("host", context:sub(1, 32), context:sub(33, 48), context:sub(49), true)
+        local sandbox_id = ngx.var.ins_id
+        if valid_sandbox_id(sandbox_id) then
+            span.attrs["cube.sandbox_id"] = sandbox_id
+        end
+    end
     if not span then
         return
     end
     -- Clear first: log_subrequest is on, and a subrequest that somehow shares
     -- this ctx must not emit the span twice.
     ngx.ctx.cube_trace = nil
+    if span.grpc then
+        ngx.var.cube_grpc_trace_context = ""
+    end
 
     local end_ms = ngx.now() * 1000
     local request_time = tonumber(ngx.var.request_time)
@@ -383,7 +438,9 @@ function _M.finish()
     span.attrs["http.response.status_code"] = status
     span.attrs["http.route"] = route
     local status_message
-    if status >= 500 then
+    if span.grpc then
+        status_message = grpc_error(span, grpc_error_source)
+    elseif status >= 500 then
         -- A matching status alone can be synthesized by nginx on a connect
         -- failure. Require a response-header time for the final attempt too.
         local upstream_status = (ngx.var.upstream_status or ""):match("(%d%d%d)$")
@@ -395,7 +452,7 @@ function _M.finish()
         end
     end
 
-    local name = span.attrs["http.request.method"] .. " " .. route
+    local name = (span.grpc and "gRPC" or span.attrs["http.request.method"]) .. " " .. route
 
     local parts = {
         '{"traceId":' .. json_string(span.trace_id),

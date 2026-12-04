@@ -31,7 +31,7 @@ These services export spans when tracing is enabled:
 | `cubetemplatecenter` | Template image build and artifact handling |
 | `cubelet` | Per-node runtime workflow and lifecycle lock |
 | `cube-shim` | Per-sandbox VMM launch, boot or restore, container start |
-| `cube-proxy` | HTTP data-plane requests carrying a sampled W3C `traceparent` |
+| `cube-proxy` | HTTP and gRPC data-plane requests carrying a sampled W3C `traceparent` |
 
 Containerd instrumentation adds Task, RPC, and transfer spans under the service that performs those calls. CubeOps does not emit spans.
 
@@ -113,7 +113,7 @@ Requirements and limits:
 
 ### CubeProxy and Rust `envd` data-plane tracing
 
-- **CubeProxy**: automatically wired to the Collector when tracing is enabled via the observability stack, recording spans for regular HTTP(S) requests carrying a sampled W3C `traceparent` and forwarding child context to the sandbox (the gRPC listener on port `9090` does not emit CubeProxy spans). To override the Collector and send CubeProxy spans directly to a separate plain `http://` OTLP/HTTP JSON endpoint, set `CUBE_PROXY_OTEL_ENDPOINT` (one-click; set `CUBE_PROXY_OTEL_ENDPOINT=` on upgrade to revert) or `cubeProxy.tracing.endpoint` (Helm, using a full cluster DNS name). Optional tuning keys: `CUBE_PROXY_OTEL_SERVICE_NAME`, `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, `CUBE_PROXY_OTEL_TIMEOUT_MS` (Helm: `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`).
+- **CubeProxy**: automatically wired to the Collector when tracing is enabled via the observability stack, recording spans for both regular HTTP(S) and dedicated gRPC (port `9090`) requests carrying a sampled W3C `traceparent` and forwarding child context to the sandbox. gRPC spans record the final gRPC status from response trailers or headers, set `cube.grpc.error_source` (`proxy` or `upstream_transport`) on proxy-generated errors, and use route templates as span names (omitting raw RPC paths and messages). To override the Collector and send CubeProxy spans directly to a separate plain `http://` OTLP/HTTP JSON endpoint, set `CUBE_PROXY_OTEL_ENDPOINT` (one-click; set `CUBE_PROXY_OTEL_ENDPOINT=` on upgrade to revert) or `cubeProxy.tracing.endpoint` (Helm, using a full cluster DNS name). Optional tuning keys: `CUBE_PROXY_OTEL_SERVICE_NAME`, `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, `CUBE_PROXY_OTEL_TIMEOUT_MS` (Helm: `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`).
 - **Rust `envd`**: not enabled by control-plane switches. Set `CUBE_ENVD_OTEL_ENDPOINT` inside the sandbox environment to a guest-reachable OTLP/HTTP protobuf URL (for example `http://<receiver>:4318/v1/traces`). Sampled `traceparent` headers (such as those forwarded by CubeProxy) attach `envd` server spans under the parent trace.
 
 ### Advanced: Direct export without the Collector
