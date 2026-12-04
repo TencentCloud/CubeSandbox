@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -61,6 +62,7 @@ func TestVolumeContentURL(t *testing.T) {
 		{name: "read root", volume: "vol", body: `{"op":"read","path":"/"}`, code: errorcode.ErrorCode_MasterParamsError},
 		{name: "write op", volume: "vol", body: `{"op":"write","path":"/a"}`, code: errorcode.ErrorCode_MasterParamsError},
 		{name: "plugin error", volume: "vol", body: `{"op":"read","path":"/a"}`, err: errors.New("boom"), code: errorcode.ErrorCode_MasterInternalError},
+		{name: "plugin without presign", volume: "vol", body: `{"op":"read","path":"/a"}`, err: fmt.Errorf("rpc: %w", plugin.ErrContentUnsupported), code: errorcode.ErrorCode_NotImplemented},
 		{name: "expired", volume: "vol", body: `{"op":"read","path":"/a"}`, result: &plugin.ContentURLs{URLs: valid().URLs, ExpiresAt: 1}, code: errorcode.ErrorCode_MasterInternalError},
 		{name: "missing url", volume: "vol", body: `{"op":"list","path":"/"}`, result: valid(), code: errorcode.ErrorCode_MasterInternalError},
 		{name: "signers busy", volume: "vol", body: `{"op":"read","path":"/a"}`, result: valid(), code: errorcode.ErrorCode_TooManyRequests},

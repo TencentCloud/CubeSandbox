@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
 	vpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -26,6 +27,12 @@ type testControllerServer struct {
 	createResponse  *vpb.CreateResponse
 	createErr       error
 	destroyErr      error
+	presignRequest  *vpb.PresignRequest
+	presignResponse *vpb.PresignResponse
+}
+
+type legacyControllerServer struct {
+	vpb.UnimplementedVolumeControllerServiceServer
 }
 
 func (s *testControllerServer) Create(_ context.Context, req *vpb.CreateRequest) (*vpb.CreateResponse, error) {
@@ -41,12 +48,22 @@ func (s *testControllerServer) Destroy(_ context.Context, req *vpb.DestroyReques
 	return &vpb.DestroyResponse{}, nil
 }
 
+func (s *testControllerServer) Presign(_ context.Context, req *vpb.PresignRequest) (*vpb.PresignResponse, error) {
+	s.presignRequest = req
+	return s.presignResponse, nil
+}
+
 // Use a real gRPC client/server so the assertions cover protobuf serialization,
 // rather than just assigning fields on an in-process mock client.
 func newTestPlugin(t *testing.T, server *testControllerServer) *Plugin {
 	t.Helper()
 	server.createRequests = make(chan *vpb.CreateRequest, 1)
 	server.destroyRequests = make(chan *vpb.DestroyRequest, 1)
+	return servePlugin(t, server)
+}
+
+func servePlugin(t *testing.T, server vpb.VolumeControllerServiceServer) *Plugin {
+	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	vpb.RegisterVolumeControllerServiceServer(grpcServer, server)
@@ -145,4 +162,22 @@ func TestRPCErrorPropagation(t *testing.T) {
 		assert.ErrorContains(t, err, `rpc volume plugin "test-rpc" destroy`)
 		assert.ErrorContains(t, err, "destroy unavailable")
 	})
+}
+
+func TestSignContent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server := &testControllerServer{presignResponse: &vpb.PresignResponse{
+		Urls: map[string]string{"list": "https://s3.example.com/b?sig"}, Prefix: "volumes/vol-1/a/", ExpiresAtUnix: 42,
+	}}
+	got, err := newTestPlugin(t, server).SignContent(ctx, "vol-1", "state-b",
+		plugin.ContentRequest{Op: "list", Path: "a", Recursive: true, Continuation: "tok"})
+	require.NoError(t, err)
+	assert.Equal(t, &plugin.ContentURLs{URLs: map[string]string{"list": "https://s3.example.com/b?sig"}, Prefix: "volumes/vol-1/a/", ExpiresAt: 42}, got)
+	req := server.presignRequest
+	assert.Equal(t, []any{"vol-1", "state-b", "list", "a", true, "tok"},
+		[]any{req.GetVolumeId(), req.GetPrivateData(), req.GetOp(), req.GetPath(), req.GetRecursive(), req.GetContinuation()})
+
+	_, err = servePlugin(t, &legacyControllerServer{}).SignContent(ctx, "vol-1", "", plugin.ContentRequest{Op: "read", Path: "f"})
+	assert.ErrorIs(t, err, plugin.ErrContentUnsupported)
 }
