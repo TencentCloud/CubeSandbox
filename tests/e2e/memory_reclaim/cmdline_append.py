@@ -3,7 +3,9 @@
 
 Builds an annotated template through CubeMaster's internal API, then asserts that
 a sandbox restored from it reports the injected params in /proc/cmdline.
-Templates are memory snapshots, so the cmdline is fixed at build time.
+Templates are memory snapshots, so the cmdline is fixed at build time; the
+annotation carries no explicit monitor region, so CubeShim derives one from the
+template RAM at build time.
 """
 
 from __future__ import annotations
@@ -41,9 +43,6 @@ DAMON_PARAMS = (
     "damon_reclaim.min_age=1000000",
     "page_reporting.page_reporting_order=6",
 )
-# monitor_region_start is a physical byte address, not a page number. The E2E is
-# amd64-only and keeps RAM below the 3 GiB PCI hole, so end == RAM size.
-MONITOR_REGION_START = 4096
 KERNEL_PROBES = {
     "none": None,
     # Probe the DAMON module parameter; the SYSFS admin interface may not be enabled.
@@ -236,22 +235,20 @@ def main() -> int:
     }
     try:
         # A full memory snapshot restores the build-time cmdline; the sandbox
-        # inherits the template RAM.
-        want_start = MONITOR_REGION_START
+        # inherits the template RAM. The annotation omits the monitor region, so
+        # CubeShim derives it from the template RAM at build time. The E2E is
+        # amd64-only and keeps RAM <= 3072 MiB (below the 3 GiB PCI hole), so
+        # the derived end is exactly the RAM size.
+        want_start = 4096
         want_end = args.expected_memory_mib << 20
         result["monitor_region_start"] = want_start
         result["monitor_region_end"] = want_end
 
-        annotation = [
-            *DAMON_PARAMS,
-            f"damon_reclaim.monitor_region_start={want_start}",
-            f"damon_reclaim.monitor_region_end={want_end}",
-        ]
         alias = f"cmdline-append-e2e-{int(time.time())}"
         payload = build_template_payload(
             image=args.image,
             alias=alias,
-            annotation=annotation,
+            annotation=list(DAMON_PARAMS),
             memory_mib=args.expected_memory_mib,
             node=args.node,
             request_id=f"cmdline-e2e-{int(time.time() * 1000)}",

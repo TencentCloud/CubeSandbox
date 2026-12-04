@@ -965,19 +965,26 @@ impl SandBox {
         // Add externally passed pmem
         vc.add_pmems(&self.conf.pmem);
 
-        // Check if extra kernel parameters conflict with existing ones
+        // Derive the DAMON monitor region from the guest RAM the VMM is about to
+        // map, then check the resulting list for conflicts.
         if !self.conf.extra_kernel_params.is_empty() {
-            let conflicts = vc.check_cmdline_conflicts(&self.conf.extra_kernel_params);
+            let extra_kernel_params = super::kernel_cmdline::fill_damon_monitor_region(
+                &self.conf.extra_kernel_params,
+                // vm_res.memory is MiB; convert to bytes.
+                self.conf.vm_res.memory << 20,
+            )
+            .map_err(|e| format!("invalid kernel cmdline append: {e}"))?;
+
+            let conflicts = vc.check_cmdline_conflicts(&extra_kernel_params);
             if !conflicts.is_empty() {
                 return Err(format!(
                     "kernel parameter conflicts detected, cannot create container: {}",
                     conflicts.join("; ")
                 ));
             }
-        }
-
-        for param in self.conf.extra_kernel_params.iter() {
-            vc.add_cmdline(param.clone());
+            for param in extra_kernel_params {
+                vc.add_cmdline(param);
+            }
         }
 
         Ok(vc)
