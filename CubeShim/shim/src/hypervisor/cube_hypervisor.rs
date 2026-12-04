@@ -248,6 +248,24 @@ impl CubeHypervisor {
         Ok(String::new())
     }
 
+    /// Remove a PCI device previously hot-added with `add_fs`. `id` is the
+    /// device id, which for virtiofs is the tag.
+    pub async fn remove_device(&self, id: &str) -> CResult<()> {
+        let vmm = self
+            .ch
+            .as_ref()
+            .ok_or_else(|| self.status_err("hypervisor vmm is None".to_string()))?
+            .clone();
+        let ch = vmm.lock_owned().await;
+        let data = Arc::new(VmRemoveDeviceData { id: id.to_string() });
+        tokio::task::spawn_blocking(move || ch.send_request(ApiRequest::VmRemoveDevice(data)))
+            .await
+            .map_err(|e| self.status_err(format!("Remove device join failed:{}", e)))?
+            .map_err(|e| self.status_err(format!("Remove device failed:{}", e)))?
+            .map_err(|e| self.status_err(format!("Remove device failed:{}", e)))?;
+        Ok(())
+    }
+
     pub async fn set_fs(&self, config: FsConfig) -> CResult<()> {
         infof!(self.log, "update fs allow dir start");
         let ch = self.ch.as_ref().unwrap().lock().await;

@@ -7,6 +7,7 @@ package cubeboxcbri
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -192,6 +193,32 @@ func TestLegacyVirtiofsAnnotationsKeepTheChannelDevices(t *testing.T) {
 	require.ElementsMatch(t, []string{constants.PropagationVirtioRo, constants.PropagationVirtioRw}, ids)
 	require.Empty(t, spec.Annotations[constants.AnnotationPropagationMounts])
 	require.Empty(t, spec.Annotations[constants.AnnotationVirtiofsVolumes])
+}
+
+func TestVirtiofsDeviceTag(t *testing.T) {
+	t.Parallel()
+
+	got, err := virtiofsDeviceTag("hostdir-0")
+	require.NoError(t, err)
+	require.Equal(t, "hostdir-0", got)
+
+	uuid := "123e4567-e89b-12d3-a456-426614174000"
+	require.Equal(t, 36, len(uuid))
+	got, err = virtiofsDeviceTag(uuid)
+	require.NoError(t, err)
+	require.Equal(t, uuid, got)
+
+	long := strings.Repeat("a", 37)
+	got, err = virtiofsDeviceTag(long)
+	require.NoError(t, err)
+	require.Equal(t, "v21ec055b38ce759cd4d0f477e9bdec2c", got)
+	require.LessOrEqual(t, len(got), virtiofsTagMaxLen)
+	again, err := virtiofsDeviceTag(long)
+	require.NoError(t, err)
+	require.Equal(t, got, again)
+
+	_, err = virtiofsDeviceTag("a/b")
+	require.Error(t, err)
 }
 
 func hostDirStorage() *storage.StorageInfo {

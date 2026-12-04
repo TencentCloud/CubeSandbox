@@ -2611,14 +2611,37 @@ fn replace_hostname_in_hosts(hosts: &str, old: &str, new: &str) -> String {
     out
 }
 
+/// virtio spec 1.2, 5.11.4: the tag field is 36 bytes.
+const VIRTIOFS_TAG_MAX_LEN: usize = 36;
+
 /// One path segment. `.` and `..` would escape `/run/virtiofs`.
 fn valid_virtiofs_tag(tag: &str) -> bool {
     !tag.is_empty()
+        && tag.len() <= VIRTIOFS_TAG_MAX_LEN
         && !tag.contains('\0')
         && !tag.contains('/')
         && !tag.chars().any(char::is_whitespace)
         && tag != "."
         && tag != ".."
+}
+
+/// Same rule as Cubelet `virtiofsDeviceTag` and the shim copy: keep a tag
+/// that already fits, otherwise `v` plus the first 32 hex characters of the
+/// SHA-256 of the volume id.
+fn resolve_virtiofs_tag(id: &str) -> Result<String> {
+    if id.len() <= VIRTIOFS_TAG_MAX_LEN {
+        if valid_virtiofs_tag(id) {
+            return Ok(id.to_string());
+        }
+        return Err(anyhow!("invalid virtiofs tag {:?}", id));
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        hex.push_str(&format!("{:02x}", byte));
+    }
+    Ok(format!("v{}", hex))
 }
 
 /// Absolute container path that stays below `/`. `.` and repeated slashes
@@ -2650,10 +2673,7 @@ async fn mount_virtiofs_into_container(
     sandbox: &Arc<Mutex<Sandbox>>,
     req: &protocols::agent::MountVirtioFsRequest,
 ) -> Result<()> {
-    let tag = req.tag.trim().to_string();
-    if !valid_virtiofs_tag(&tag) {
-        return Err(anyhow!("invalid virtiofs tag {:?}", req.tag));
-    }
+    let tag = resolve_virtiofs_tag(req.tag.trim())?;
     if !valid_container_mount_path(&req.mount_point) {
         return Err(anyhow!(
             "mount_point must be an absolute path below /: {:?}",
@@ -2716,7 +2736,24 @@ async fn mount_virtiofs_into_container(
 
         let bind_res = (|| -> Result<()> {
             match container_virtiofs_mount(pid, &mount_point, &tag_for_mount)? {
-                ContainerVirtiofsMount::ThisTag => return Ok(()),
+                ContainerVirtiofsMount::ThisTag {
+                    read_only: mounted_ro,
+                } => {
+                    if mounted_ro != read_only {
+                        return Err(anyhow!(
+                            "virtiofs tag {} at {} is {}, refusing a {} mount",
+                            tag_for_mount,
+                            mount_point,
+                            if mounted_ro {
+                                "read-only"
+                            } else {
+                                "read-write"
+                            },
+                            if read_only { "read-only" } else { "read-write" },
+                        ));
+                    }
+                    return Ok(());
+                }
                 ContainerVirtiofsMount::Absent => {}
                 ContainerVirtiofsMount::Other => {
                     return Err(anyhow!(io::Error::from_raw_os_error(libc::EEXIST))).context(
@@ -2802,7 +2839,7 @@ fn resolve_mount_target(s: &Sandbox, container_id: &str) -> Result<(String, pid_
 
 enum ContainerVirtiofsMount {
     Absent,
-    ThisTag,
+    ThisTag { read_only: bool },
     Other,
 }
 
@@ -2822,14 +2859,14 @@ fn container_virtiofs_mount(pid: pid_t, dest: &str, tag: &str) -> Result<Contain
 fn classify_container_mount(mountinfo: &str, dest: &str, tag: &str) -> ContainerVirtiofsMount {
     let dest = normalize_mount_path(dest);
     for line in mountinfo.lines() {
-        let Some((mount_point, fstype, source)) = parse_mountinfo_mount(line) else {
+        let Some((mount_point, fstype, source, read_only)) = parse_mountinfo_mount(line) else {
             continue;
         };
         if normalize_mount_path(&mount_point) != dest {
             continue;
         }
         if fstype == "virtiofs" && source == tag {
-            return ContainerVirtiofsMount::ThisTag;
+            return ContainerVirtiofsMount::ThisTag { read_only };
         }
         return ContainerVirtiofsMount::Other;
     }
@@ -2845,16 +2882,18 @@ fn normalize_mount_path(path: &str) -> &str {
 }
 
 /// `id parent major:minor root mount-point options [optional]* - fstype source super`
-fn parse_mountinfo_mount(line: &str) -> Option<(String, String, String)> {
+fn parse_mountinfo_mount(line: &str) -> Option<(String, String, String, bool)> {
     let fields: Vec<&str> = line.split(' ').collect();
     let separator = fields.iter().position(|field| *field == "-")?;
-    if separator < 5 || separator + 2 >= fields.len() {
+    if separator < 6 || separator + 2 >= fields.len() {
         return None;
     }
+    let read_only = fields[5].split(',').any(|option| option == "ro");
     Some((
         unescape_mountinfo_field(fields[4]),
         fields[separator + 1].to_string(),
         unescape_mountinfo_field(fields[separator + 2]),
+        read_only,
     ))
 }
 
@@ -2905,6 +2944,12 @@ mod tests {
         ));
         assert!(container_virtiofs_mount(0, "/", "hostdir-0").is_err());
         assert!(valid_virtiofs_tag("hostdir-0"));
+        assert_eq!(resolve_virtiofs_tag("hostdir-0").unwrap(), "hostdir-0");
+        let long = "a".repeat(37);
+        assert_eq!(
+            resolve_virtiofs_tag(&long).unwrap(),
+            "v21ec055b38ce759cd4d0f477e9bdec2c"
+        );
         assert!(!valid_virtiofs_tag(""));
         assert!(!valid_virtiofs_tag("."));
         assert!(!valid_virtiofs_tag(".."));
@@ -2920,7 +2965,12 @@ mod tests {
         let same = "36 35 0:42 / /mnt/my\\040vol rw - virtiofs hostdir-0 rw\n";
         assert!(matches!(
             classify_container_mount(same, "/mnt/my vol", "hostdir-0"),
-            ContainerVirtiofsMount::ThisTag
+            ContainerVirtiofsMount::ThisTag { read_only: false }
+        ));
+        let ro = "36 35 0:42 / /mnt/data ro,nosuid - virtiofs hostdir-0 ro\n";
+        assert!(matches!(
+            classify_container_mount(ro, "/mnt/data", "hostdir-0"),
+            ContainerVirtiofsMount::ThisTag { read_only: true }
         ));
         assert!(matches!(
             classify_container_mount(same, "/mnt/my vol", "other-tag"),

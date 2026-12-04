@@ -237,6 +237,9 @@ impl Config {
         let mut virtiofs = Vec::new();
         if let Some(anno) = anno.get(ANNO_VIRTIOFS_VOLUMES) {
             virtiofs = Utils::anno_to_obj::<Vec<VirtioFs>>(anno)?;
+            for fs in &mut virtiofs {
+                fs.id = super::virtiofs_tag::resolve_virtiofs_tag(&fs.id)?;
+            }
         }
         let extra_kernel_params = if let Some(params) = anno.get(ANNO_VM_KERNEL_CMDLINE_APPEND) {
             let params_vec = Utils::anno_to_obj::<Vec<String>>(params)?;

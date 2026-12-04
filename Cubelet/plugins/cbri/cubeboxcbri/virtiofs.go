@@ -6,10 +6,13 @@ package cubeboxcbri
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/containerd/containerd/v2/pkg/oci"
 	jsoniter "github.com/json-iterator/go"
@@ -64,8 +67,12 @@ func virtiofsSpecOpts(ctx context.Context, flowOpts *workflow.CreateContext, con
 		if info == nil {
 			return nil, fmt.Errorf("host-dir backend %q has no volume record", mount.VolumeName)
 		}
+		tag, err := virtiofsDeviceTag(mount.VolumeName)
+		if err != nil {
+			return nil, err
+		}
 		cfg := &virtiofs.VirtiofsConfig{
-			ID: mount.VolumeName,
+			ID: tag,
 			VirtioBackendFsConfig: virtiofs.VirtioBackendFsConfig{
 				SharedDir:   info.BindPath,
 				ReadOnly:    info.ReadOnly,
@@ -93,6 +100,36 @@ func virtiofsSpecOpts(ctx context.Context, flowOpts *workflow.CreateContext, con
 	return []oci.SpecOpts{oci.WithAnnotations(map[string]string{
 		constants.AnnotationVirtiofsVolumes: string(raw),
 	})}, nil
+}
+
+// virtiofsTagMaxLen is the virtio-fs config tag field, in bytes.
+const virtiofsTagMaxLen = 36
+
+// virtiofsDeviceTag is the tag written into cube.virtiofs.volumes.
+// A name that already fits is kept. A longer volume id becomes "v" plus the
+// first 32 hex characters of its SHA-256. The shim and the agent use the
+// same rule.
+func virtiofsDeviceTag(id string) (string, error) {
+	if len(id) <= virtiofsTagMaxLen {
+		if !validVirtiofsTag(id) {
+			return "", fmt.Errorf("invalid virtiofs tag %q", id)
+		}
+		return id, nil
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "v" + hex.EncodeToString(sum[:])[:32], nil
+}
+
+func validVirtiofsTag(tag string) bool {
+	if tag == "" || tag == "." || tag == ".." || strings.ContainsRune(tag, 0) || strings.Contains(tag, "/") {
+		return false
+	}
+	for _, r := range tag {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return len(tag) <= virtiofsTagMaxLen
 }
 
 // legacySandboxVirtiofsOpts is the virtio_ro/virtio_rw device list and the

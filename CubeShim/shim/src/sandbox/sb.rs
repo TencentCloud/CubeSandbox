@@ -166,16 +166,6 @@ pub struct SandBox {
     trace_puller: Arc<Mutex<Option<TracePuller>>>,
 }
 
-/// One path segment. `.` and `..` would escape `/run/virtiofs`.
-fn valid_virtiofs_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && !tag.contains('\0')
-        && !tag.contains('/')
-        && !tag.chars().any(char::is_whitespace)
-        && tag != "."
-        && tag != ".."
-}
-
 /// Absolute container path that stays below `/`. `.` and repeated slashes
 /// are ignored. Any `..` is rejected instead of being resolved.
 fn valid_container_mount_path(path: &str) -> bool {
@@ -1636,10 +1626,10 @@ impl SandBox {
         sandbox: &Arc<Mutex<Self>>,
         req: &protoc::shim_ext::HotplugVirtioFsRequest,
     ) -> CResult<String> {
-        let tag = req.tag.trim().to_string();
-        if !valid_virtiofs_tag(&tag) {
-            return Err(format!("invalid virtiofs tag {:?}", req.tag));
-        }
+        let tag = match super::virtiofs_tag::resolve_virtiofs_tag(req.tag.trim()) {
+            Ok(tag) => tag,
+            Err(e) => return Err(e),
+        };
         if req.shared_dir.trim().is_empty() {
             return Err("shared_dir is empty".to_string());
         }
@@ -1663,7 +1653,9 @@ impl SandBox {
         };
 
         // Hot-add the PCI device outside `sandbox` lock unless a previous call
-        // already registered `tag`.
+        // already registered `tag`. A device created by this call is removed
+        // again if the guest mount fails. A reused device is left in place.
+        let added_now = existing_bdf.is_none();
         let pci_addr = match existing_bdf {
             Some(bdf) => bdf,
             None => {
@@ -1724,10 +1716,23 @@ impl SandBox {
             ..Default::default()
         };
         let ctx = context::with_timeout(25 * 1000 * 1000 * 1000);
-        agent_client
-            .mount_virtio_fs(ctx, &agent_req)
-            .await
-            .map_err(|e| format!("agent mount virtiofs {} failed:{}", tag, e))?;
+        if let Err(e) = agent_client.mount_virtio_fs(ctx, &agent_req).await {
+            if added_now {
+                {
+                    let mut sb = sandbox.lock().await;
+                    sb.conf.virtiofs.retain(|fs| fs.id != tag);
+                }
+                if let Err(remove_err) = ch.lock().await.remove_device(&tag).await {
+                    errf!(
+                        log,
+                        "roll back hot-added virtiofs {} failed:{}",
+                        tag,
+                        remove_err
+                    );
+                }
+            }
+            return Err(format!("agent mount virtiofs {} failed:{}", tag, e));
+        }
 
         Ok(Utils::virtiofs_guest_base(tag))
     }
