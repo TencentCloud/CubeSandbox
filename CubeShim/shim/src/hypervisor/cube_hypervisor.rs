@@ -222,6 +222,32 @@ impl CubeHypervisor {
         Ok(())
     }
 
+    /// Hot-add a virtiofs device to the running VM and return its guest PCI BDF.
+    pub async fn add_fs(&self, config: FsConfig) -> CResult<String> {
+        let vmm = self
+            .ch
+            .as_ref()
+            .ok_or_else(|| self.status_err("hypervisor vmm is None".to_string()))?
+            .clone();
+        let ch = vmm.lock_owned().await;
+        let fs_config = Arc::new(config);
+        // `VmmInstance::send_request` blocks synchronously on an `mpsc::Receiver`
+        // while the VMM thread creates the PCI device. Run it on Tokio's blocking
+        // pool so the shim's 2-worker-thread runtime stays responsive for Task RPCs.
+        let rsp =
+            tokio::task::spawn_blocking(move || ch.send_request(ApiRequest::VmAddFs(fs_config)))
+                .await
+                .map_err(|e| self.status_err(format!("Add fs join failed:{}", e)))?
+                .map_err(|e| self.status_err(format!("Add fs failed:{}", e)))?
+                .map_err(|e| self.status_err(format!("Add fs failed:{}", e)))?;
+        if let ApiResponsePayload::VmAction(Some(payload)) = rsp {
+            let ret = serde_json::from_slice::<PciDeviceInfo>(&payload)
+                .map_err(|e| self.status_err(format!("Decode Add fs response failed:{}", e)))?;
+            return Ok(ret.bdf.to_string());
+        }
+        Ok(String::new())
+    }
+
     pub async fn set_fs(&self, config: FsConfig) -> CResult<()> {
         infof!(self.log, "update fs allow dir start");
         let ch = self.ch.as_ref().unwrap().lock().await;

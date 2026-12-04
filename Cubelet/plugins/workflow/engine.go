@@ -271,9 +271,10 @@ func (b *CreateContext) IsPauseResume() bool {
 }
 
 // IsGuestMountRestore is true when Create restores a VM whose guest already
-// has virtiofs + container binds live in memory: pause resume or FromSnap.
-// Create-from-template only has appsnapshot.template.id — that memory is a
-// clean template and still needs virtio_rw mounted for newly attached volumes.
+// has this sandbox's virtiofs mounts live in memory: pause resume or FromSnap.
+// Create-from-template only has appsnapshot.template.id. That memory does not
+// contain this sandbox's volumes, so Cubelet still sends mounts and the shim
+// open_tree's them.
 func (b *CreateContext) IsGuestMountRestore() bool {
 	if b == nil || b.IsColdBoot() || b.ReqInfo == nil {
 		return false

@@ -837,9 +837,9 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 	return nil
 }
 
-// hostDirRootfsMounts renders the plan as container rootfs mounts, for creates
-// that build new containers; memory restore and template builds use other
-// transports. The source is the volume's channel name, resolved by the shim.
+// hostDirRootfsMounts renders the plan as container rootfs mounts for creates
+// that build a new container. Memory restore and template builds use the
+// propagation annotations instead. The source is the legacy channel name.
 func hostDirRootfsMounts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]virtiofs.CubeRootfsMount, error) {
 	if flowOpts == nil || flowOpts.StorageInfo == nil {
 		return nil, nil
@@ -927,7 +927,7 @@ func WithCubeFsAnnotation(ctx context.Context,
 			return nil, err
 		}
 		if limit != nil {
-			virtiofsConfig.RateLimiter = *limit
+			virtiofsConfig.RateLimiter = limit
 		}
 
 		if sandBox.VirtiofsMap == nil {

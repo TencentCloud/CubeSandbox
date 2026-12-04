@@ -16,24 +16,96 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
-// generateSandboxVirtiofsOpt declares the devices that carry host-dir and
-// plugin volumes. mountIntoSharedDir picks the shared path that memory restore
-// relies on; otherwise each device gets its private path.
-func generateSandboxVirtiofsOpt(ctx context.Context, flowOpts *workflow.CreateContext, mountIntoSharedDir bool) ([]oci.SpecOpts, error) {
-	var specOpts []oci.SpecOpts
-	if flowOpts.StorageInfo == nil {
-		return specOpts, nil
+// virtiofsSpecOpts writes cube.virtiofs.volumes: one device per volume.
+// Current shims open_tree these mounts. Older shims ignore this key and use
+// the legacy cube.virtiofs channels plus the propagation annotations, which
+// legacySandboxVirtiofsOpts and legacyContainerVirtiofsOpts still emit.
+//
+// Hostdir and plugin volumes both arrive as HostDirBackendInfos. When guest
+// memory already has the mounts, remap_filter reconnects the host path and
+// the shim does not mount again.
+func virtiofsSpecOpts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]oci.SpecOpts, error) {
+	if flowOpts == nil || flowOpts.StorageInfo == nil || containerReq == nil {
+		return nil, nil
 	}
 	storageInfo, ok := flowOpts.StorageInfo.(*storage.StorageInfo)
 	if !ok || storageInfo == nil || len(storageInfo.HostDirBackendInfos) == 0 {
-		return specOpts, nil
+		return nil, nil
+	}
+	plan, err := storageInfo.PlanHostDirMounts(ctx, containerReq.GetVolumeMounts())
+	if err != nil {
+		return nil, err
+	}
+	if len(plan) == 0 {
+		return nil, nil
+	}
+
+	byName := make(map[string]*storage.HostDirBackendInfo, len(storageInfo.HostDirBackendInfos))
+	for _, info := range storageInfo.HostDirBackendInfos {
+		if info == nil || info.VolumeName == "" {
+			continue
+		}
+		byName[info.VolumeName] = info
+	}
+	limit, err := flowOpts.GetQos(constants.MasterAnnotationsFSQos)
+	if err != nil {
+		return nil, err
+	}
+
+	guestRestore := flowOpts.IsGuestMountRestore()
+	devices := make([]*virtiofs.VirtiofsConfig, 0, len(plan))
+	for _, mount := range plan {
+		info := byName[mount.VolumeName]
+		if info == nil {
+			return nil, fmt.Errorf("host-dir backend %q has no volume record", mount.VolumeName)
+		}
+		cfg := &virtiofs.VirtiofsConfig{
+			ID: mount.VolumeName,
+			VirtioBackendFsConfig: virtiofs.VirtioBackendFsConfig{
+				SharedDir:   info.BindPath,
+				ReadOnly:    info.ReadOnly,
+				Cache:       constants.VirtiofsCacheNone,
+				RemapFilter: guestRestore,
+			},
+			Mounts: []virtiofs.VirtioFsMount{{
+				ContainerPath: mount.ContainerPath,
+				ReadOnly:      mount.ReadOnly,
+			}},
+		}
+		if limit != nil {
+			cfg.RateLimiter = limit
+		}
+		devices = append(devices, cfg)
+		log.G(ctx).Infof("[hostdir] virtiofs %s -> %s ro=%v remap=%v",
+			cfg.ID, mount.ContainerPath, mount.ReadOnly, guestRestore)
+	}
+
+	raw, err := jsoniter.Marshal(devices)
+	if err != nil {
+		return nil, fmt.Errorf("marshal virtiofs devices: %w", err)
+	}
+	log.G(ctx).Infof("[hostdir] %s annotation set: %s", constants.AnnotationVirtiofsVolumes, string(raw))
+	return []oci.SpecOpts{oci.WithAnnotations(map[string]string{
+		constants.AnnotationVirtiofsVolumes: string(raw),
+	})}, nil
+}
+
+// legacySandboxVirtiofsOpts is the virtio_ro/virtio_rw device list and the
+// propagation mount annotations an older shim requires. mountIntoSharedDir
+// is set on memory restore, where the guest already bind-mounts through the
+// shared channel.
+func legacySandboxVirtiofsOpts(ctx context.Context, flowOpts *workflow.CreateContext, mountIntoSharedDir bool) ([]oci.SpecOpts, error) {
+	if flowOpts == nil || flowOpts.StorageInfo == nil {
+		return nil, nil
+	}
+	storageInfo, ok := flowOpts.StorageInfo.(*storage.StorageInfo)
+	if !ok || storageInfo == nil || len(storageInfo.HostDirBackendInfos) == 0 {
+		return nil, nil
 	}
 
 	type channelKey struct {
@@ -55,9 +127,14 @@ func generateSandboxVirtiofsOpt(ctx context.Context, flowOpts *workflow.CreateCo
 		channels[k].bindPaths = append(channels[k].bindPaths, info.BindPath)
 	}
 
-	var allVirtios []*virtiofs.VirtiofsConfig
+	limit, err := flowOpts.GetQos(constants.MasterAnnotationsFSQos)
+	if err != nil {
+		return nil, err
+	}
+	devices := make([]*virtiofs.VirtiofsConfig, 0, len(channels))
 	for k, v := range channels {
 		cfg := &virtiofs.VirtiofsConfig{
+			ID: virtiofs.Channel(k.readOnly),
 			VirtioBackendFsConfig: virtiofs.VirtioBackendFsConfig{
 				SharedDir:   k.shareDir,
 				AllowedDirs: v.bindPaths,
@@ -66,147 +143,89 @@ func generateSandboxVirtiofsOpt(ctx context.Context, flowOpts *workflow.CreateCo
 				RemapFilter: flowOpts.IsGuestMountRestore(),
 			},
 		}
-		cfg.ID = virtiofs.Channel(k.readOnly)
 		if mountIntoSharedDir {
 			cfg.PropagationMountName = cfg.ID
 		}
-
-		limit, err := flowOpts.GetQos(constants.MasterAnnotationsFSQos)
-		if err != nil {
-			return nil, err
-		}
 		if limit != nil {
-			cfg.RateLimiter = *limit
+			cfg.RateLimiter = limit
 		}
-		allVirtios = append(allVirtios, cfg)
-		log.G(ctx).Infof("[hostdir] generateSandboxVirtiofsOpt: channel id=%s shareDir=%s allowed=%v mountIntoSharedDir=%v",
+		devices = append(devices, cfg)
+		log.G(ctx).Infof("[hostdir] legacy virtiofs id=%s shareDir=%s allowed=%v shared=%v",
 			cfg.ID, k.shareDir, v.bindPaths, mountIntoSharedDir)
 	}
-
-	if len(allVirtios) > 0 {
-		vc, _ := jsoniter.Marshal(allVirtios)
-		specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
-			constants.AnnotationVirtiofs: string(vc),
-		}))
-		log.G(ctx).Infof("[hostdir] %s annotation set: %s", constants.AnnotationVirtiofs, string(vc))
+	raw, err := jsoniter.Marshal(devices)
+	if err != nil {
+		return nil, fmt.Errorf("marshal legacy virtiofs devices: %w", err)
 	}
-	return specOpts, nil
+	return []oci.SpecOpts{oci.WithAnnotations(map[string]string{
+		constants.AnnotationVirtiofs: string(raw),
+	})}, nil
 }
 
-func generateRestoreVirtiofsOpt(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]oci.SpecOpts, error) {
-	var specOpts []oci.SpecOpts
-	// Pause / FromSnap: container /mnt/* binds are already in guest memory.
-	// Re-emitting exec.mounts would re-enter do_exec_mount and fail (ENOENT on
-	// /.container_rw/... or EBUSY on virtio_rw). Create-from-template still
-	// needs these annotations for newly attached volumes.
-	if flowOpts != nil && flowOpts.IsGuestMountRestore() {
-		log.G(ctx).Infof("[hostdir] memory restore: skip propagation exec.mount / umount annotations")
-		return specOpts, nil
+// emptyLegacyVirtiofsAnnotations is what a template build records so an older
+// shim can later attach virtio_ro and virtio_rw.
+func emptyLegacyVirtiofsAnnotations(ctx context.Context) (map[string]string, error) {
+	ro, err := virtiofs.GenEmptyVirtiofsConfig(true, constants.VirtiofsCacheNone)
+	if err != nil {
+		return nil, err
 	}
-	if flowOpts == nil || flowOpts.StorageInfo == nil {
-		return specOpts, nil
+	rw, err := virtiofs.GenEmptyVirtiofsConfig(false, constants.VirtiofsCacheNone)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := jsoniter.Marshal([]*virtiofs.VirtiofsConfig{ro, rw})
+	if err != nil {
+		return nil, err
+	}
+	log.G(ctx).Debugf("%s: %s", constants.AnnotationVirtiofs, string(raw))
+	return map[string]string{
+		constants.AnnotationPropagationMounts:          virtiofs.GenPropagationVirtioDirs(),
+		constants.AnnotationPropagationContainerMounts: virtiofs.GenPropagationContainerDirs(),
+		constants.AnnotationVirtiofs:                   string(raw),
+	}, nil
+}
+
+// legacyContainerVirtiofsOpts is the exec-mount list an older shim applies
+// inside the container. Pause/resume and FromSnap already have those binds.
+func legacyContainerVirtiofsOpts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]oci.SpecOpts, error) {
+	if flowOpts != nil && flowOpts.IsGuestMountRestore() {
+		log.G(ctx).Infof("[hostdir] memory restore: skip propagation exec.mount annotations")
+		return nil, nil
+	}
+	if flowOpts == nil || flowOpts.StorageInfo == nil || containerReq == nil {
+		return nil, nil
 	}
 	storageInfo, ok := flowOpts.StorageInfo.(*storage.StorageInfo)
 	if !ok || storageInfo == nil {
-		return specOpts, nil
+		return nil, nil
 	}
 	plan, err := storageInfo.PlanHostDirMounts(ctx, containerReq.GetVolumeMounts())
 	if err != nil {
 		return nil, err
 	}
 	if len(plan) == 0 {
-		return specOpts, nil
+		return nil, nil
 	}
-
-	allMnts := make([]virtiofs.VirtioMounts, 0, len(plan))
+	mounts := make([]virtiofs.VirtioMounts, 0, len(plan))
 	for _, mount := range plan {
 		containerDir := constants.PropagationContainerDirRw
 		if mount.ReadOnly {
 			containerDir = constants.PropagationContainerDirRo
 		}
-		allMnts = append(allMnts, virtiofs.VirtioMounts{
+		mounts = append(mounts, virtiofs.VirtioMounts{
 			VirtiofsSource: containerDir + "/" + mount.SourceSubdir,
 			Destination:    mount.ContainerPath,
 		})
 	}
-
-	vc, err := jsoniter.Marshal(allMnts)
+	raw, err := jsoniter.Marshal(mounts)
 	if err != nil {
-		return nil, fmt.Errorf("marshal restore virtiofs mounts: %w", err)
+		return nil, fmt.Errorf("marshal legacy virtiofs mounts: %w", err)
 	}
-	specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
-		constants.AnnotationPropagationExecMounts:       string(vc),
+	log.G(ctx).Infof("[hostdir] %s annotation set: %s", constants.AnnotationPropagationExecMounts, string(raw))
+	return []oci.SpecOpts{oci.WithAnnotations(map[string]string{
+		constants.AnnotationPropagationExecMounts:       string(raw),
 		constants.AnnotationPropagationContainerUmounts: virtiofs.GenPropagationContainerUmounts(),
-	}))
-	log.G(ctx).Infof("[hostdir] %s annotation set: %s", constants.AnnotationPropagationExecMounts, string(vc))
-	log.G(ctx).Infof("[hostdir] %s annotation set: %s", constants.AnnotationPropagationContainerUmounts, virtiofs.GenPropagationContainerUmounts())
-	return specOpts, nil
-}
-
-func appendVirtiofsConfig(ctx context.Context, opts *workflow.CreateContext, allVirtios []*virtiofs.VirtiofsConfig,
-	shared []string, readOnly bool, coldStart bool) ([]*virtiofs.VirtiofsConfig, error) {
-	if len(shared) == 0 {
-		return allVirtios, nil
-	}
-	virtiofsConfig, err := genVirtiofsConfig(ctx, opts, shared, readOnly)
-	if err != nil {
-		return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-	}
-	if coldStart {
-		virtiofsConfig.PropagationMountName = ""
-	}
-	allVirtios = append(allVirtios, virtiofsConfig)
-	return allVirtios, nil
-}
-
-func genVirtiofsConfig(ctx context.Context, opts *workflow.CreateContext, shared []string, readOnly bool) (*virtiofs.VirtiofsConfig, error) {
-	_ = ctx
-	virtiofsConfig, err := virtiofs.GenVirtiofsConfig(shared)
-	if err != nil {
-		return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-	}
-	virtiofsConfig.VirtioBackendFsConfig.Cache = constants.VirtiofsCacheNone
-	virtiofsConfig.VirtioBackendFsConfig.ReadOnly = readOnly
-	if readOnly {
-		virtiofsConfig.PropagationMountName = constants.PropagationVirtioRo
-		virtiofsConfig.ID = constants.PropagationVirtioRo
-	} else {
-		virtiofsConfig.PropagationMountName = constants.PropagationVirtioRw
-		virtiofsConfig.ID = constants.PropagationVirtioRw
-	}
-	limit, err := opts.GetQos(constants.MasterAnnotationsFSQos)
-	if err != nil {
-		return nil, err
-	}
-	if limit != nil {
-		virtiofsConfig.RateLimiter = *limit
-	}
-	return virtiofsConfig, nil
-}
-
-func generateEmptyVirtiofsDevices(ctx context.Context) (map[string]string, error) {
-	var allVirtios []*virtiofs.VirtiofsConfig
-
-	roVirtioCfg, err := virtiofs.GenEmptyVirtiofsConfig(true, constants.VirtiofsCacheNone)
-	if err != nil {
-		return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-	}
-	allVirtios = append(allVirtios, roVirtioCfg)
-
-	rwVirtioCfg, err := virtiofs.GenEmptyVirtiofsConfig(false, constants.VirtiofsCacheNone)
-	if err != nil {
-		return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-	}
-	allVirtios = append(allVirtios, rwVirtioCfg)
-
-	log.G(ctx).Debugf("%s: %+v", constants.AnnotationVirtiofs, allVirtios)
-	vc, _ := jsoniter.Marshal(allVirtios)
-
-	return map[string]string{
-		constants.AnnotationPropagationMounts:          virtiofs.GenPropagationVirtioDirs(),
-		constants.AnnotationPropagationContainerMounts: virtiofs.GenPropagationContainerDirs(),
-		constants.AnnotationVirtiofs:                   string(vc),
-	}, nil
+	})}, nil
 }
 
 func (e *cubeboxInstancePlugin) genVideoAnnotationOpt(ctx context.Context, opts *workflow.CreateContext) ([]oci.SpecOpts, error) {

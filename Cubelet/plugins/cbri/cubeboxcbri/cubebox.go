@@ -181,12 +181,11 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	if flowOpts.IsCreateSnapshot() {
 		annotations[constants.AnnotationAppSnapshotCreate] = "true"
-
-		virtiofsAnnotations, err := generateEmptyVirtiofsDevices(ctx)
+		legacy, err := emptyLegacyVirtiofsAnnotations(ctx)
 		if err != nil {
-			return nil, err
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
-		specOpts = append(specOpts, oci.WithAnnotations(virtiofsAnnotations))
+		specOpts = append(specOpts, oci.WithAnnotations(legacy))
 
 	} else if templateID, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.WantsSnapshotRestore() {
 
@@ -305,11 +304,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			flowOpts.SnapshotWritableLayer = layer
 		}
 
-		// Pause / FromSnap: guest virtiofs + container binds are already live
-		// in restored memory. Stamp pause.snapshot.id on the sandbox OCI spec
-		// so shim skips replaying virtio-fs storages to the agent (same signal
-		// Pause uses). Do not emit PropagationExecMounts. Still emit
-		// AnnotationVirtiofs so the hypervisor reconnects host paths.
+		// Pause / FromSnap: guest virtiofs and container binds are already live.
+		// Stamp pause.snapshot.id so an older shim skips replaying virtio-fs
+		// storages. Do not emit exec mounts. Still emit the legacy channel
+		// devices so the hypervisor reconnects the host paths.
 		if flowOpts.IsGuestMountRestore() {
 			pauseID := strings.TrimSpace(realReq.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])
 			if pauseID == "" {
@@ -318,24 +316,19 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			if pauseID != "" {
 				annotations[constants.MasterAnnotationPauseSnapshotID] = pauseID
 			}
-		}
-
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			if !flowOpts.IsGuestMountRestore() {
-				opts, err := generateRestoreVirtiofsOpt(ctx, flowOpts, sandbox.FirstContainer().Config)
-				if err != nil {
-					return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-				}
-				specOpts = append(specOpts, opts...)
-			}
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, true)
+		} else if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
+			opts, err := legacyContainerVirtiofsOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
 			if err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 			}
 			specOpts = append(specOpts, opts...)
-
 		}
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, true)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
+		}
+		specOpts = append(specOpts, opts...)
+
 	} else if flowOpts.IsColdBootFromSnapshot() {
 		// Filesystem-only snapshot: boot a fresh guest from the snapshot
 		// rootfs with locally resolved guest artifacts.
@@ -359,15 +352,12 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			return nil, ret.Err(errorcode.ErrorCode_PreConditionFailed, err.Error())
 		}
 		flowOpts.SnapshotWritableLayer = layer
-
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, false)
-			if err != nil {
-				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-			}
-			specOpts = append(specOpts, opts...)
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, false)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
+		specOpts = append(specOpts, opts...)
+
 	} else {
 
 		// Restart bypasses the branches above, so re-apply the guest artifact
@@ -378,14 +368,19 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		}
 
 		annotations[constants.AnnotationSnapshotDisable] = "true"
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, false)
-			if err != nil {
-				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-			}
-			specOpts = append(specOpts, opts...)
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, false)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
+		specOpts = append(specOpts, opts...)
+	}
+
+	if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
+		opts, err := virtiofsSpecOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
+		}
+		specOpts = append(specOpts, opts...)
 	}
 
 	if log.IsDebug() {
@@ -423,11 +418,9 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 	if flowOpts != nil {
 		if flowOpts.IsCreateSnapshot() {
 			specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
-
 				constants.AnnotationPropagationContainerMounts: virtiofs.GenPropagationContainerDirs(),
 			}))
 		} else if templateID, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.WantsSnapshotRestore() {
-
 			snapshotContainerID := templateID
 			if innerIndex, ok := ctx.Value(constants.KCubeIndexContext).(string); ok {
 				snapshotContainerID += "_" + innerIndex
@@ -435,10 +428,8 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 			specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
 				constants.AnnotationAppSnapshotContainerID: snapshotContainerID,
 			}))
-			// Pause / FromSnap keep existing container mounts; only create-from-
-			// template needs propagation exec.mount annotations for do_exec_mount.
 			if !flowOpts.IsGuestMountRestore() {
-				opts, err := generateRestoreVirtiofsOpt(ctx, flowOpts, c.Config)
+				opts, err := legacyContainerVirtiofsOpts(ctx, flowOpts, c.Config)
 				if err != nil {
 					return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 				}

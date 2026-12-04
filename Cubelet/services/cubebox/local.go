@@ -232,10 +232,10 @@ func init() {
 				return nil, fmt.Errorf("cubebox manager not support recover")
 			}
 
+			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))
 			rootfs.Init(config.RootPath)
-			virtiofs.Init(config.StatePath)
 			return l, nil
 		},
 	})

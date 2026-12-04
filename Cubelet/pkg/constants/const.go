@@ -329,7 +329,12 @@ const (
 	AnnotationContaineRootfsPropagation = "cube.container.rootfs.propagation"
 
 	AnnotationVMKernelCmdlineAppend = "cube.vm.kernel.cmdline.append"
-	AnnotationVirtiofs              = "cube.virtiofs"
+	// AnnotationVirtiofs is the legacy virtio_ro/virtio_rw device list.
+	// Older shims mount volumes through this list and the propagation annotations.
+	AnnotationVirtiofs = "cube.virtiofs"
+	// AnnotationVirtiofsVolumes is one device per volume. Current shims open_tree
+	// these into the container. Older shims ignore the key.
+	AnnotationVirtiofsVolumes = "cube.virtiofs.volumes"
 
 	AnnotationPropagationMounts          = "cube.propagation.mounts"
 	AnnotationPropagationContainerMounts = "cube.propagation.container.mounts"

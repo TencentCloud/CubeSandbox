@@ -7,10 +7,13 @@ use anyhow::{anyhow, Context, Result};
 use nix::mount::MsFlags;
 use nix::sched::{setns, unshare, CloneFlags};
 use nix::unistd::{getpid, gettid};
+use std::ffi::CString;
 use std::fmt;
 use std::fs;
 use std::fs::File;
-use std::os::unix::io::AsRawFd;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use tracing::instrument;
 
@@ -52,6 +55,98 @@ pub fn set_hostname_in_utsns(ns_path: &str, hostname: &str) -> Result<()> {
         Ok(result) => result,
         Err(_) => Err(anyhow!("set_hostname_in_utsns thread panicked")),
     }
+}
+
+// libc only exports the MOVE_MOUNT_* flags for gnu targets; the agent is
+// built against musl.
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+const MOVE_MOUNT_T_SYMLINKS: libc::c_uint = 0x0000_0010;
+const EMPTY_PATH: &[u8] = b"\0";
+
+/// Bind `src` (file or directory) over `dest` inside the mount namespace at
+/// `mnt_ns_path`, read-only when `read_only` is set.
+///
+/// `src` lives in the agent mount namespace and is unreachable by path from
+/// the target namespace, so open_tree clones a detached mount here first and
+/// move_mount attaches it after setns. The new mount stacks on top of `dest`;
+/// `dest` must already exist in the target namespace.
+pub fn bind_mount_in_mntns(
+    mnt_ns_path: &str,
+    src: &Path,
+    dest: &str,
+    read_only: bool,
+) -> Result<()> {
+    let src_c = CString::new(src.as_os_str().as_bytes())?;
+    let dest_c = CString::new(dest)?;
+    let ns = File::open(mnt_ns_path).with_context(|| format!("open mnt ns {}", mnt_ns_path))?;
+
+    // SAFETY: plain syscall; arguments are valid NUL-terminated strings.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("open_tree {:?}", src));
+    }
+    // SAFETY: fd was just returned by open_tree and is owned here.
+    let tree = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+
+    if read_only {
+        let attr = libc::mount_attr {
+            attr_set: libc::MOUNT_ATTR_RDONLY,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        // SAFETY: attr outlives the call and its size is passed alongside.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                tree.as_raw_fd(),
+                EMPTY_PATH.as_ptr() as *const libc::c_char,
+                libc::AT_EMPTY_PATH,
+                &attr as *const libc::mount_attr,
+                std::mem::size_of::<libc::mount_attr>(),
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("mount_setattr ro {:?}", src));
+        }
+    }
+
+    // setns(CLONE_NEWNS) needs a thread that does not share fs attributes,
+    // so do it on a short-lived thread that exits right after.
+    let dest_owned = dest.to_string();
+    let handle = std::thread::spawn(move || -> Result<()> {
+        unshare(CloneFlags::CLONE_FS).context("unshare CLONE_FS")?;
+        setns(ns.as_raw_fd(), CloneFlags::CLONE_NEWNS).context("setns mnt")?;
+        // SAFETY: plain syscall; tree is a valid detached mount fd.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_move_mount,
+                tree.as_raw_fd(),
+                EMPTY_PATH.as_ptr() as *const libc::c_char,
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                // Follow a symlinked dest like `mount --bind` does.
+                MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("move_mount to {:?}", dest_c));
+        }
+        Ok(())
+    });
+    handle
+        .join()
+        .map_err(|_| anyhow!("bind_mount_in_mntns thread panicked"))?
+        .with_context(|| format!("bind {:?} over {} in {}", src, dest_owned, mnt_ns_path))
 }
 
 #[instrument]
@@ -219,10 +314,17 @@ impl fmt::Debug for NamespaceType {
 
 #[cfg(test)]
 mod tests {
-    use super::{set_hostname_in_utsns, Namespace, NamespaceType};
+    use super::{
+        bind_mount_in_mntns, get_current_thread_ns_path, set_hostname_in_utsns, Namespace,
+        NamespaceType,
+    };
     use crate::{mount::remove_mounts, skip_if_no_cap, skip_if_not_root};
     use capctl::caps::Cap;
-    use nix::sched::CloneFlags;
+    use nix::mount::{mount, MsFlags};
+    use nix::sched::{unshare, CloneFlags};
+    use std::fs;
+    use std::sync::mpsc;
+    use std::thread;
     use tempfile::Builder;
 
     #[tokio::test]
@@ -349,6 +451,53 @@ mod tests {
         let ns_root = Namespace::new(&logger).set_root_dir(tmpdir.path().to_str().unwrap());
         assert_eq!(NamespaceType::Ipc, ns_root.ns_type);
         assert_eq!(ns_root.persistent_ns_dir, tmpdir.path().to_str().unwrap());
+    }
+
+    #[test]
+    fn test_bind_mount_in_mntns() {
+        skip_if_not_root!();
+        // unshare(CLONE_NEWNS), mount and setns need CAP_SYS_ADMIN.
+        skip_if_no_cap!(Cap::SYS_ADMIN);
+
+        let dir = Builder::new().prefix("bindns").tempdir().unwrap();
+        let src = dir.path().join("src");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(src.join("hello"), "hotplug").unwrap();
+
+        // A thread in its own mount ns stands in for a running container.
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let target_c = target.clone();
+        let container = thread::spawn(move || {
+            unshare(CloneFlags::CLONE_FS | CloneFlags::CLONE_NEWNS).unwrap();
+            mount(
+                None::<&str>,
+                "/",
+                None::<&str>,
+                MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+                None::<&str>,
+            )
+            .unwrap();
+            ready_tx.send(get_current_thread_ns_path("mnt")).unwrap();
+            done_rx.recv().unwrap();
+            let content = fs::read_to_string(target_c.join("hello")).unwrap();
+            let writable = fs::write(target_c.join("x"), "x").is_ok();
+            (content, writable)
+        });
+
+        let ns_path = ready_rx.recv().unwrap();
+        bind_mount_in_mntns(&ns_path, &src, target.to_str().unwrap(), true).unwrap();
+        done_tx.send(()).unwrap();
+
+        let (content, writable) = container.join().unwrap();
+        assert_eq!(content, "hotplug");
+        assert!(!writable, "read-only bind must not be writable");
+        // The agent mount ns is untouched.
+        assert!(!target.join("hello").exists());
+
+        assert!(bind_mount_in_mntns("/nonexistent/ns", &src, "/data", false).is_err());
     }
 
     #[test]

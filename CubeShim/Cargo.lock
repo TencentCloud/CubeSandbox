@@ -681,6 +681,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cube-shim-ext-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "protoc",
+ "tokio",
+ "ttrpc 0.5.8",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
