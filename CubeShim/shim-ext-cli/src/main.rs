@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Calls CubeShim's extension daemon socket directly
-// (`/run/containerd/s/cube-shim-ext-<sandbox id>.sock`).
+// (`/run/vc/vm/<sandbox id>/shim-ext.sock`).
 
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::UnixStream;
@@ -20,7 +20,7 @@ struct Args {
     #[arg(long)]
     socket: Option<String>,
 
-    /// Sandbox id; resolves to `/run/containerd/s/cube-shim-ext-<id>.sock` when `--socket` is omitted.
+    /// Sandbox id; resolves to `/run/vc/vm/<id>/shim-ext.sock` when `--socket` is omitted.
     #[arg(long)]
     sandbox_id: Option<String>,
 
@@ -59,7 +59,7 @@ fn resolve_socket_path(args: &Args) -> Result<String> {
         if id.is_empty() || id.contains('/') {
             bail!("invalid --sandbox-id {:?}", id);
         }
-        return Ok(format!("/run/containerd/s/cube-shim-ext-{}.sock", id));
+        return Ok(format!("/run/vc/vm/{}/shim-ext.sock", id));
     }
     bail!("either --socket or --sandbox-id is required")
 }

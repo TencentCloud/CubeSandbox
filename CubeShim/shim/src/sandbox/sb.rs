@@ -168,7 +168,12 @@ pub struct SandBox {
 
 /// One path segment. `.` and `..` would escape `/run/virtiofs`.
 fn valid_virtiofs_tag(tag: &str) -> bool {
-    !tag.is_empty() && !tag.contains('\0') && !tag.contains('/') && tag != "." && tag != ".."
+    !tag.is_empty()
+        && !tag.contains('\0')
+        && !tag.contains('/')
+        && !tag.chars().any(char::is_whitespace)
+        && tag != "."
+        && tag != ".."
 }
 
 /// Absolute container path that stays below `/`. `.` and repeated slashes
@@ -1328,7 +1333,7 @@ impl SandBox {
                     pci_addr: fs.pci_bdf.clone(),
                     ..Default::default()
                 };
-                let ctx = context::with_timeout(25 * 1000 * 1000 * 1000);
+                let ctx = context::with_timeout(5 * 1000 * 1000 * 1000);
                 agent_client.mount_virtio_fs(ctx, &req).await.map_err(|e| {
                     format!(
                         "mount virtiofs {} at {} failed:{}",
@@ -3143,7 +3148,7 @@ mod tests {
             .unwrap_err()
             .contains("mount_path"));
 
-        for tag in ["..", ".", "vol\0"] {
+        for tag in ["..", ".", "vol\0", "vol 1"] {
             let mut req = base.clone();
             req.tag = tag.to_string();
             assert!(

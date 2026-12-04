@@ -21,8 +21,8 @@ use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixS
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::common::utils::Utils;
 use async_trait::async_trait;
-use containerd_shim::SOCKET_ROOT;
 use protoc::shim_ext::{HotplugVirtioFsRequest, HotplugVirtioFsResponse};
 use protoc::shim_ext_ttrpc::{create_shim_ext_service, ShimExtService};
 use tokio::sync::Mutex;
@@ -32,8 +32,8 @@ use crate::log::Log;
 use crate::sandbox::sb::SandBox;
 use crate::{errf, infof, warnf};
 
-/// Filesystem socket path for a sandbox's extension service, placed next to
-/// containerd's shim sockets under `/run/containerd/s` (mode 0700).
+/// Filesystem socket path for a sandbox's extension service, next to the
+/// cloud-hypervisor socket in `/run/vc/vm/<sandbox id>/shim-ext.sock`.
 pub fn socket_path(sandbox_id: &str) -> Result<PathBuf, String> {
     let id = sandbox_id.trim();
     if id.is_empty() || id.contains('/') || id == "." || id == ".." {
@@ -42,9 +42,7 @@ pub fn socket_path(sandbox_id: &str) -> Result<PathBuf, String> {
             sandbox_id
         ));
     }
-    Ok(PathBuf::from(SOCKET_ROOT)
-        .join("s")
-        .join(format!("cube-shim-ext-{}.sock", id)))
+    Ok(Utils::shim_ext_socket_path(id))
 }
 
 /// Canonical `unix://` ttrpc address for a sandbox's extension service.

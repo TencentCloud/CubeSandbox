@@ -11,13 +11,14 @@ RPC of CubeShim's extension ttrpc service (`ShimExtService`), defined in
 that file and generates its client from it.
 
 The shim serves the extension service as a companion ttrpc daemon (sharing the
-containerd shim's Tokio runtime) on its own unix domain socket,
-`/run/containerd/s/cube-shim-ext-<sandbox id>.sock` (mode `0600` under
-`/run/containerd/s`). The sandbox id is part of the path so each sandbox shim
-owns its own endpoint, and the containerd task service is unchanged.
+containerd shim's Tokio runtime) on
+`/run/vc/vm/<sandbox id>/shim-ext.sock` (mode `0600`). That directory also
+holds the cloud-hypervisor socket. Cubelet dials this path from the sandbox
+id. Shim exit and `delete_shim` both remove the socket; deleting the VM
+directory removes it again.
 
 ```
-Cubelet ──HotplugVirtioFs (ttrpc, cube-shim-ext-<id>.sock)──▶ CubeShim
+Cubelet ──HotplugVirtioFs (ttrpc, /run/vc/vm/<id>/shim-ext.sock)──▶ CubeShim
                                                             │ hot-add virtiofs (VMM VmAddFs)
                                                             │ MountVirtioFs (cube-agent)
                                                             ▼

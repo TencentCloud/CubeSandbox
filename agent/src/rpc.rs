@@ -2613,7 +2613,12 @@ fn replace_hostname_in_hosts(hosts: &str, old: &str, new: &str) -> String {
 
 /// One path segment. `.` and `..` would escape `/run/virtiofs`.
 fn valid_virtiofs_tag(tag: &str) -> bool {
-    !tag.is_empty() && !tag.contains('\0') && !tag.contains('/') && tag != "." && tag != ".."
+    !tag.is_empty()
+        && !tag.contains('\0')
+        && !tag.contains('/')
+        && !tag.chars().any(char::is_whitespace)
+        && tag != "."
+        && tag != ".."
 }
 
 /// Absolute container path that stays below `/`. `.` and repeated slashes
@@ -2904,6 +2909,7 @@ mod tests {
         assert!(!valid_virtiofs_tag("."));
         assert!(!valid_virtiofs_tag(".."));
         assert!(!valid_virtiofs_tag("a/b"));
+        assert!(!valid_virtiofs_tag("a b"));
         assert!(valid_container_mount_path("/mnt/data"));
         assert!(valid_container_mount_path("/mnt//data/"));
         assert!(!valid_container_mount_path("/"));
