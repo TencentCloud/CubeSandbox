@@ -16,6 +16,8 @@
 !pkgs/sandboxrestart/**
 !pkgs/snapshotmode
 !pkgs/snapshotmode/**
+!pkgs/kernelcmdline
+!pkgs/kernelcmdline/**
 !cubecow
 !cubecow/**
 !CubeNet

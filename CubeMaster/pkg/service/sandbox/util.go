@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeboximages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
@@ -576,9 +577,10 @@ func getExposedPorts(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandbo
 	}
 	return nil
 }
+
 func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 
-	for _, cnt := range req.Containers {
+	for i, cnt := range req.Containers {
 		if cnt.Resources == nil {
 			return errors.New("request Resources nil")
 		}
@@ -632,7 +634,7 @@ func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 		if err := checkAndGetProbe(c, cnt); err != nil {
 			return err
 		}
-		if err := checkAndGetContainerAnnotation(c, cnt); err != nil {
+		if err := checkAndGetContainerAnnotation(c, cnt, i == 0); err != nil {
 			return err
 		}
 		if err := checkAndGetContainerHooks(c, cnt); err != nil {
@@ -669,7 +671,38 @@ func checkAndGetImageSpec(c *cubebox.ContainerConfig, cnt *types.Container) erro
 	return nil
 }
 
-func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container) error {
+// ValidateVMKernelCmdline validates a JSON array of guest kernel cmdline
+// entries against the shared allowlist, size cap, and DAMON monitor_region
+// pair rules, returning the normalized JSON (or "" when there is nothing to
+// pass through). Exported so the CLI can validate at submit time; the policy
+// lives in pkgs/kernelcmdline so CubeMaster and Cubelet cannot drift apart.
+func ValidateVMKernelCmdline(raw string) (string, error) {
+	return kernelcmdline.Validate(raw)
+}
+
+func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container,
+	isFirst bool) error {
+	// This annotation lives outside the cube.master.* namespace but must
+	// reach CubeShim; validate and normalize it before the loop below drops it.
+	// CubeShim appends the validated params to the guest kernel command line.
+	if raw, ok := cnt.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		// The guest kernel command line is sandbox-wide and only the first
+		// container's annotations are copied into the sandbox spec, so an
+		// annotation on any other container would be silently dropped.
+		if !isFirst {
+			return fmt.Errorf("annotation %q must be set on the first container; "+
+				"the guest kernel command line is sandbox-wide",
+				constants.CubeAnnotationVMKernelCmdlineAppend)
+		}
+		filtered, err := ValidateVMKernelCmdline(raw)
+		if err != nil {
+			return err
+		}
+		if filtered != "" {
+			c.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		}
+	}
+
 	for k, v := range cnt.Annotations {
 
 		if !strings.HasPrefix(k, "cube.") &&
@@ -1017,6 +1050,15 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 	if req.Annotations == nil {
 		return errors.New("annotation param is nil")
+	}
+
+	// The guest kernel command line is sandbox-wide, but this annotation has no
+	// passthrough from the sandbox request to the shim; it is read from the
+	// first container's annotations instead. Reject a sandbox-level value so it
+	// is not silently dropped.
+	if _, ok := req.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		return fmt.Errorf("annotation %q must be set on the first container, not the sandbox request",
+			constants.CubeAnnotationVMKernelCmdlineAppend)
 	}
 
 	if out.Annotations == nil {

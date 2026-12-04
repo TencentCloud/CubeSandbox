@@ -56,6 +56,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/uid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
@@ -950,7 +951,14 @@ func WithCubeFsAnnotation(ctx context.Context,
 			s.Annotations = make(map[string]string)
 		}
 		for k, v := range sandBox.FirstContainer().Annotations {
-			s.Annotations[k] = v
+			if k == constants.AnnotationVMKernelCmdlineAppend {
+				if err := kernelcmdline.ValidateUserParams(v); err != nil {
+					return err
+				}
+			}
+			if err := kernelcmdline.MergeAnnotation(s.Annotations, k, v); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
