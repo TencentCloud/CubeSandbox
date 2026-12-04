@@ -1,0 +1,532 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Lean `cubestor` NBD server lifecycle (TCP loopback accept
+//! loop, handshake timeout guard, and clean drain).
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use super::pool::WorkerPool;
+use super::protocol::{negotiate_newstyle, set_socket_timeout};
+use crate::core::{Backend, Error, Frontend, Result};
+use crate::frontend::default_worker_threads;
+use crate::observe;
+
+const HANDSHAKE_TIMEOUT_SECS: i64 = 30;
+const MAX_HANDSHAKES: usize = 64;
+
+static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
+
+struct HandshakePermit;
+
+impl HandshakePermit {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = HANDSHAKES.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_HANDSHAKES {
+                return None;
+            }
+            match HANDSHAKES.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        HANDSHAKES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NbdConfig {
+    pub listen: SocketAddr,
+    pub threads: Option<usize>,
+    pub readonly: bool,
+    /// Requests handled on one connection before it is armed again.
+    pub conn_batch: usize,
+}
+
+pub struct NbdServer {
+    backend: Arc<dyn Backend>,
+    pool: Option<Arc<WorkerPool>>,
+    stop: Arc<AtomicBool>,
+    tcp_addr: SocketAddr,
+    wake_write: Option<OwnedFd>,
+    listener_thread: Option<JoinHandle<()>>,
+}
+
+impl NbdServer {
+    pub fn start(cfg: NbdConfig, backend: Arc<dyn Backend>) -> Result<Self> {
+        if !cfg.listen.ip().is_loopback() {
+            return Err(Error::einval(format!(
+                "nbd tcp listen {} must be loopback",
+                cfg.listen
+            )));
+        }
+        let parts = prepare_runtime(cfg.threads, cfg.conn_batch)?;
+        let listener =
+            TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind nbd tcp", e))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| Error::from_io("set_nonblocking", e))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|e| Error::from_io("nbd local_addr", e))?;
+        observe::info(format_args!(
+            "listening nbd tcp {bound} threads {} conn-batch {} readonly {}",
+            parts.nthreads, parts.conn_batch, cfg.readonly
+        ));
+        let fd = listener.as_raw_fd();
+        Self::spawn(parts, backend, cfg.readonly, bound, fd, move || {
+            listener.accept().map(|(stream, _)| stream)
+        })
+    }
+
+    fn spawn<S, F>(
+        parts: RuntimeParts,
+        backend: Arc<dyn Backend>,
+        readonly: bool,
+        tcp_addr: SocketAddr,
+        listener_fd: RawFd,
+        accept: F,
+    ) -> Result<Self>
+    where
+        S: Read + Write + AsRawFd + Into<OwnedFd> + Send + 'static,
+        F: FnMut() -> io::Result<S> + Send + 'static,
+    {
+        let RuntimeParts {
+            pool,
+            stop,
+            wake_read,
+            wake_write,
+            ..
+        } = parts;
+        let pool_clone = Arc::clone(&pool);
+        let stop_clone = Arc::clone(&stop);
+        let backend_clone = Arc::clone(&backend);
+        let listener_thread = thread::Builder::new()
+            .name("cubestord-accept".to_string())
+            .spawn(move || {
+                accept_loop(
+                    listener_fd,
+                    wake_read,
+                    pool_clone,
+                    backend_clone,
+                    readonly,
+                    stop_clone,
+                    accept,
+                )
+            })
+            .map_err(|e| Error::from_io("spawn accept thread", e))?;
+        Ok(Self {
+            backend,
+            pool: Some(pool),
+            stop,
+            tcp_addr,
+            wake_write: Some(wake_write),
+            listener_thread: Some(listener_thread),
+        })
+    }
+
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.tcp_addr
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(wake) = self.wake_write.take() {
+            let one: u8 = 1;
+            // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 readable byte.
+            unsafe {
+                libc::write(
+                    wake.as_raw_fd(),
+                    &one as *const u8 as *const libc::c_void,
+                    1,
+                );
+            }
+        }
+        if let Some(h) = self.listener_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(pool_arc) = self.pool.take() {
+            pool_arc.shutdown();
+        }
+        self.backend.shutdown();
+    }
+}
+
+impl Frontend for NbdServer {
+    fn shutdown(self: Box<Self>) {
+        (*self).shutdown();
+    }
+
+    fn run_env(&self) -> Vec<(&'static str, String)> {
+        let addr = self.tcp_addr;
+        vec![
+            ("CUBESTOR_FRONTEND", "nbd".to_string()),
+            ("nbd_addr", addr.ip().to_string()),
+            ("nbd_port", addr.port().to_string()),
+            ("uri", format!("nbd://{addr}")),
+        ]
+    }
+
+    fn bound_endpoint(&self) -> Option<String> {
+        Some(self.tcp_addr.to_string())
+    }
+}
+
+struct RuntimeParts {
+    pool: Arc<WorkerPool>,
+    stop: Arc<AtomicBool>,
+    wake_read: OwnedFd,
+    wake_write: OwnedFd,
+    nthreads: usize,
+    conn_batch: usize,
+}
+
+fn prepare_runtime(threads: Option<usize>, conn_batch: usize) -> Result<RuntimeParts> {
+    let nthreads = threads.unwrap_or_else(default_worker_threads).max(1);
+    let conn_batch = conn_batch.max(1);
+    let pool = Arc::new(
+        WorkerPool::start(nthreads, conn_batch)
+            .map_err(|e| Error::from_io("start worker pool", e))?,
+    );
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2` to populate.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(Error::from_io("pipe2", io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded, returning two newly opened fds owned exclusively here.
+    let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok(RuntimeParts {
+        pool,
+        stop: Arc::new(AtomicBool::new(false)),
+        wake_read,
+        wake_write,
+        nthreads,
+        conn_batch,
+    })
+}
+
+impl Drop for NbdServer {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn set_blocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: Kernel validates `fd` for `F_GETFL` / `F_SETFL`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Clearing `O_NONBLOCK` on a valid open socket fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_tcp_nodelay(fd: RawFd) {
+    let mut domain: i32 = 0;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    // SAFETY: `&mut domain` and `&mut len` are valid pointers matching `socklen_t`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            &mut domain as *mut i32 as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || (domain != libc::AF_INET && domain != libc::AF_INET6) {
+        return;
+    }
+    let one: i32 = 1;
+    // SAFETY: `&one` is a valid `i32` with matching `socklen_t`.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &one as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+    }
+}
+
+fn serve_stream<S>(mut stream: S, pool: Arc<WorkerPool>, backend: Arc<dyn Backend>, readonly: bool)
+where
+    S: Read + Write + AsRawFd + Into<OwnedFd>,
+{
+    if let Err(err) = set_blocking(stream.as_raw_fd()) {
+        observe::info(format_args!("set blocking failed: {err}"));
+        return;
+    }
+    set_tcp_nodelay(stream.as_raw_fd());
+    set_socket_timeout(stream.as_raw_fd(), HANDSHAKE_TIMEOUT_SECS);
+    match negotiate_newstyle(&mut stream, backend.as_ref(), readonly) {
+        Ok(Some(neg)) => {
+            set_socket_timeout(stream.as_raw_fd(), 0);
+            if let Err(err) = pool.register(stream, neg) {
+                observe::warn(format_args!("register connection failed: {err}"));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => observe::info(format_args!("handshake failed: {err}")),
+    }
+}
+
+fn accept_loop<S, F>(
+    listener_fd: RawFd,
+    wake_read: OwnedFd,
+    pool: Arc<WorkerPool>,
+    backend: Arc<dyn Backend>,
+    readonly: bool,
+    stop: Arc<AtomicBool>,
+    mut accept: F,
+) where
+    S: Read + Write + AsRawFd + Into<OwnedFd> + Send + 'static,
+    F: FnMut() -> io::Result<S>,
+{
+    let mut seq = 0u64;
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while !stop.load(Ordering::Acquire) {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: `pfds` contains 2 valid `pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, observe::stats_poll_timeout_ms()) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            observe::refresh_stats();
+            continue;
+        }
+        if pfds[1].revents != 0 || stop.load(Ordering::Acquire) {
+            break;
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match accept() {
+                    Ok(stream) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(permit) = HandshakePermit::try_acquire() else {
+                            observe::handshake_rejected();
+                            observe::warn(format_args!(
+                                "handshake limit reached, closing connection"
+                            ));
+                            drop(stream);
+                            continue;
+                        };
+                        let p = Arc::clone(&pool);
+                        let st = Arc::clone(&backend);
+                        let id = seq;
+                        seq = seq.wrapping_add(1);
+                        let _ = thread::Builder::new()
+                            .name(format!("cubestord-hs-{id}"))
+                            .spawn(move || {
+                                let _permit = permit;
+                                serve_stream(stream, p, st, readonly);
+                            });
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::super::protocol::{
+        NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_LIST,
+        NBD_REP_ACK, NBD_REP_MAGIC, NBD_REP_SERVER,
+    };
+    use super::*;
+    use crate::backend::local::{self, LocalBackend};
+
+    fn read_exact(stream: &mut std::net::TcpStream, buf: &mut [u8]) {
+        let mut off = 0;
+        while off < buf.len() {
+            let n = stream.read(&mut buf[off..]).unwrap();
+            assert!(n > 0);
+            off += n;
+        }
+    }
+
+    #[test]
+    fn tcp_loopback_lists_export() {
+        let root = PathBuf::from(format!("/tmp/cubestor-nbd-tcp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 4096 * 4, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        let mut hdr = [0u8; 18];
+        read_exact(&mut sock, &mut hdr);
+        assert_eq!(u64::from_be_bytes(hdr[0..8].try_into().unwrap()), NBD_MAGIC);
+        let flags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&flags.to_be_bytes()).unwrap();
+        let mut opt = [0u8; 16];
+        opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        opt[8..12].copy_from_slice(&NBD_OPT_LIST.to_be_bytes());
+        sock.write_all(&opt).unwrap();
+        let mut saw_disk = false;
+        loop {
+            let mut oh = [0u8; 20];
+            read_exact(&mut sock, &mut oh);
+            assert_eq!(
+                u64::from_be_bytes(oh[0..8].try_into().unwrap()),
+                NBD_REP_MAGIC
+            );
+            let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                read_exact(&mut sock, &mut body);
+            }
+            if reply == NBD_REP_SERVER {
+                let nlen = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+                let name = std::str::from_utf8(&body[4..4 + nlen]).unwrap();
+                if name == "disk" {
+                    saw_disk = true;
+                }
+            }
+            if reply == NBD_REP_ACK {
+                break;
+            }
+        }
+        assert!(saw_disk);
+        drop(sock);
+        drop(server);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_stops_worker_pool_while_handshake_holds_arc() {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-shutdown-hs-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 65536, 0, 4096).unwrap();
+
+        let backend = Arc::new(LocalBackend::open(&root, false).unwrap());
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                readonly: false,
+                conn_batch: 8,
+            },
+            backend,
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+
+        // Keep a TCP client connected mid-handshake so the handshake thread holds
+        // a live Arc<WorkerPool> when server.shutdown() runs.
+        let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+        let mut banner = [0u8; 18];
+        read_exact(&mut stalled, &mut banner);
+        assert_eq!(
+            u64::from_be_bytes(banner[0..8].try_into().unwrap()),
+            NBD_MAGIC
+        );
+
+        let pool_ref = Arc::clone(server.pool.as_ref().unwrap());
+        server.shutdown();
+
+        // Even with the extra Arc alive, shutdown stopped the worker pool and
+        // subsequent registrations must fail immediately.
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let err = pool_ref
+            .register(
+                a,
+                super::super::protocol::NegotiatedExport {
+                    name: "disk".to_string(),
+                    session: Arc::new(LocalBackend::open(&root, false).unwrap())
+                        .open("disk", false)
+                        .unwrap(),
+                    size: 65536,
+                    eflags: 0,
+                    structured_replies: false,
+                    meta_context_base_allocation: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        drop(stalled);
+        drop(pool_ref);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
