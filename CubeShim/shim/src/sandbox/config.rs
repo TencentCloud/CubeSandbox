@@ -231,16 +231,16 @@ impl Config {
             ));
         }
 
-        // This shim is paired with the agent that open_trees per-volume devices.
-        // The legacy cube.virtiofs channel list is for the older shim/agent pair;
-        // Cubelet sends both, and this build reads only the per-volume list.
-        let mut virtiofs = Vec::new();
-        if let Some(anno) = anno.get(ANNO_VIRTIOFS_VOLUMES) {
-            virtiofs = Utils::anno_to_obj::<Vec<VirtioFs>>(anno)?;
-            for fs in &mut virtiofs {
-                fs.id = super::virtiofs_tag::resolve_virtiofs_tag(&fs.id)?;
-            }
-        }
+        // New Cubelet sends cube.virtiofs.volumes. An older Cubelet sends
+        // virtio_ro/virtio_rw; those channels are expanded into one device per
+        // directory. This shim does not create virtio_rw.
+        let virtiofs = super::virtiofs_tag::load_virtiofs_devices(
+            anno.get(ANNO_VIRTIOFS_VOLUMES).map(String::as_str),
+            anno.get(ANNO_VIRTIOFS).map(String::as_str),
+            anno.get(crate::container::rootfs::ANNOTATION_K_ROOTFS_INFO)
+                .map(String::as_str),
+            anno.get("cube.propagation.exec.mounts").map(String::as_str),
+        )?;
         let extra_kernel_params = if let Some(params) = anno.get(ANNO_VM_KERNEL_CMDLINE_APPEND) {
             let params_vec = Utils::anno_to_obj::<Vec<String>>(params)?;
             params_vec
