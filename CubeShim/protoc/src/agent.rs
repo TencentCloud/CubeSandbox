@@ -11294,6 +11294,330 @@ impl ::protobuf::reflect::ProtobufValue for OnlineCPUMemRequest {
 #[derive(PartialEq,Clone,Default)]
 #[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
 #[cfg_attr(feature = "with-serde", serde(default))]
+pub struct MountVirtioFsRequest {
+    // message fields
+    pub container_id: ::std::string::String,
+    pub tag: ::std::string::String,
+    pub mount_point: ::std::string::String,
+    pub read_only: bool,
+    pub pci_addr: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a MountVirtioFsRequest {
+    fn default() -> &'a MountVirtioFsRequest {
+        <MountVirtioFsRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl MountVirtioFsRequest {
+    pub fn new() -> MountVirtioFsRequest {
+        ::std::default::Default::default()
+    }
+
+    // string container_id = 1;
+
+
+    pub fn get_container_id(&self) -> &str {
+        &self.container_id
+    }
+    pub fn clear_container_id(&mut self) {
+        self.container_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_container_id(&mut self, v: ::std::string::String) {
+        self.container_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_container_id(&mut self) -> &mut ::std::string::String {
+        &mut self.container_id
+    }
+
+    // Take field
+    pub fn take_container_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.container_id, ::std::string::String::new())
+    }
+
+    // string tag = 2;
+
+
+    pub fn get_tag(&self) -> &str {
+        &self.tag
+    }
+    pub fn clear_tag(&mut self) {
+        self.tag.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_tag(&mut self, v: ::std::string::String) {
+        self.tag = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_tag(&mut self) -> &mut ::std::string::String {
+        &mut self.tag
+    }
+
+    // Take field
+    pub fn take_tag(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.tag, ::std::string::String::new())
+    }
+
+    // string mount_point = 3;
+
+
+    pub fn get_mount_point(&self) -> &str {
+        &self.mount_point
+    }
+    pub fn clear_mount_point(&mut self) {
+        self.mount_point.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_mount_point(&mut self, v: ::std::string::String) {
+        self.mount_point = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_mount_point(&mut self) -> &mut ::std::string::String {
+        &mut self.mount_point
+    }
+
+    // Take field
+    pub fn take_mount_point(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.mount_point, ::std::string::String::new())
+    }
+
+    // bool read_only = 4;
+
+
+    pub fn get_read_only(&self) -> bool {
+        self.read_only
+    }
+    pub fn clear_read_only(&mut self) {
+        self.read_only = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_read_only(&mut self, v: bool) {
+        self.read_only = v;
+    }
+
+    // string pci_addr = 5;
+
+
+    pub fn get_pci_addr(&self) -> &str {
+        &self.pci_addr
+    }
+    pub fn clear_pci_addr(&mut self) {
+        self.pci_addr.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_pci_addr(&mut self, v: ::std::string::String) {
+        self.pci_addr = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_pci_addr(&mut self) -> &mut ::std::string::String {
+        &mut self.pci_addr
+    }
+
+    // Take field
+    pub fn take_pci_addr(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.pci_addr, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for MountVirtioFsRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.container_id)?;
+                },
+                2 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.tag)?;
+                },
+                3 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.mount_point)?;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.read_only = tmp;
+                },
+                5 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.pci_addr)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.container_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.container_id);
+        }
+        if !self.tag.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.tag);
+        }
+        if !self.mount_point.is_empty() {
+            my_size += ::protobuf::rt::string_size(3, &self.mount_point);
+        }
+        if self.read_only != false {
+            my_size += 2;
+        }
+        if !self.pci_addr.is_empty() {
+            my_size += ::protobuf::rt::string_size(5, &self.pci_addr);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.container_id.is_empty() {
+            os.write_string(1, &self.container_id)?;
+        }
+        if !self.tag.is_empty() {
+            os.write_string(2, &self.tag)?;
+        }
+        if !self.mount_point.is_empty() {
+            os.write_string(3, &self.mount_point)?;
+        }
+        if self.read_only != false {
+            os.write_bool(4, self.read_only)?;
+        }
+        if !self.pci_addr.is_empty() {
+            os.write_string(5, &self.pci_addr)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> MountVirtioFsRequest {
+        MountVirtioFsRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "container_id",
+                |m: &MountVirtioFsRequest| { &m.container_id },
+                |m: &mut MountVirtioFsRequest| { &mut m.container_id },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "tag",
+                |m: &MountVirtioFsRequest| { &m.tag },
+                |m: &mut MountVirtioFsRequest| { &mut m.tag },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "mount_point",
+                |m: &MountVirtioFsRequest| { &m.mount_point },
+                |m: &mut MountVirtioFsRequest| { &mut m.mount_point },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "read_only",
+                |m: &MountVirtioFsRequest| { &m.read_only },
+                |m: &mut MountVirtioFsRequest| { &mut m.read_only },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "pci_addr",
+                |m: &MountVirtioFsRequest| { &m.pci_addr },
+                |m: &mut MountVirtioFsRequest| { &mut m.pci_addr },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<MountVirtioFsRequest>(
+                "MountVirtioFsRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static MountVirtioFsRequest {
+        static instance: ::protobuf::rt::LazyV2<MountVirtioFsRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(MountVirtioFsRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for MountVirtioFsRequest {
+    fn clear(&mut self) {
+        self.container_id.clear();
+        self.tag.clear();
+        self.mount_point.clear();
+        self.read_only = false;
+        self.pci_addr.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for MountVirtioFsRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for MountVirtioFsRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
 pub struct ReseedRandomDevRequest {
     // message fields
     pub data: ::std::vec::Vec<u8>,

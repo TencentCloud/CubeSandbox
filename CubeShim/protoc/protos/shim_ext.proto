@@ -1,0 +1,50 @@
+// Copyright (c) 2026 Tencent Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+syntax = "proto3";
+
+package cube.shim.ext.v1;
+
+option go_package = "github.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1;shimextv1";
+
+// ShimExtService is CubeShim's extension service for operations that do not
+// fit the containerd shim v2 task API. It is served by a companion ttrpc
+// daemon inside the shim process (sharing its Tokio runtime) on its own unix
+// socket `/run/vc/vm/<sandbox id>/shim-ext.sock`, next to the
+// cloud-hypervisor socket. The containerd task service is unchanged.
+// Cubelet is the caller: it imports this file from
+// CubeShim and generates its client from it.
+//
+// New shim extensions go here instead of overloading Task.Update
+// annotations. See CubeShim/docs/shimapi/hotplug-virtiofs.md.
+service ShimExtService {
+	// HotplugVirtioFs hot-adds a virtiofs device backed by a host
+	// directory to a running sandbox and mounts it into a container.
+	// The call is synchronous: on success the mount is visible in the
+	// container. There is no detach RPC in v1.
+	rpc HotplugVirtioFs(HotplugVirtioFsRequest) returns (HotplugVirtioFsResponse);
+}
+
+message HotplugVirtioFsRequest {
+	// Virtiofs tag. Also used as the device id; must be unique within
+	// the sandbox and contain no '/'. Repeating a call with the same
+	// tag, shared_dir and mount_path is a no-op.
+	string tag = 1;
+	// Host directory shared into the guest by the virtiofs backend.
+	string shared_dir = 2;
+	// Target container id. Empty selects the sandbox's only container;
+	// it is an error if the sandbox has more than one.
+	string container_id = 3;
+	// Absolute path inside the container where the share is mounted.
+	string mount_path = 4;
+	// Mount the share read-only in the guest and in the container.
+	bool read_only = 5;
+}
+
+message HotplugVirtioFsResponse {
+	// Guest path where the virtiofs is mounted before it is bound into
+	// the container (/run/virtiofs/<tag>).
+	string guest_mount_point = 1;
+}

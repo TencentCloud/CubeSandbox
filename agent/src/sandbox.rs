@@ -49,6 +49,7 @@ pub struct Sandbox {
     pub shared_ipcns: Namespace,
     pub sandbox_pidns: Option<Namespace>,
     pub storages: HashMap<String, u32>,
+    pub virtiofs_mount_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub running: bool,
     pub no_pivot_root: bool,
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
@@ -79,6 +80,7 @@ impl Sandbox {
             shared_ipcns: Namespace::new(&logger),
             sandbox_pidns: None,
             storages: HashMap::new(),
+            virtiofs_mount_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             running: false,
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
             sender: None,
@@ -109,6 +111,25 @@ impl Sandbox {
                 *count += 1;
                 false
             }
+        }
+    }
+
+    // Register a sandbox storage path against `cid` at most once so
+    // idempotent retries or multiple bind paths in the same container do not
+    // inflate `storages` refcounts, while `do_remove_container` unmounts the
+    // guest share once the last referencing container is removed.
+    pub fn record_container_storage(&mut self, cid: &str, path: &str) {
+        let already_recorded = self
+            .container_mounts
+            .get(cid)
+            .map(|mounts| mounts.iter().any(|m| m == path))
+            .unwrap_or(false);
+        if !already_recorded {
+            self.set_sandbox_storage(path);
+            self.container_mounts
+                .entry(cid.to_string())
+                .or_default()
+                .push(path.to_string());
         }
     }
 
@@ -979,6 +1000,25 @@ mod tests {
             s.unset_sandbox_storage(storage_path).is_err(),
             "Expects false as the reference counter should no exist."
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn record_container_storage_is_idempotent_per_container() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut s = Sandbox::new(&logger).unwrap();
+        let path = "/run/virtiofs/vol1";
+
+        s.record_container_storage("c1", path);
+        s.record_container_storage("c1", path);
+        assert_eq!(s.storages.get(path), Some(&1));
+        assert_eq!(s.container_mounts.get("c1").unwrap().len(), 1);
+
+        s.record_container_storage("c2", path);
+        assert_eq!(s.storages.get(path), Some(&2));
+
+        assert!(!s.unset_sandbox_storage(path).unwrap());
+        assert!(s.unset_sandbox_storage(path).unwrap());
     }
 
     fn create_dummy_opts() -> CreateOpts {

@@ -677,3 +677,21 @@ func TestRollbackDeriveNewGenRejectsExistingDifferentOrigin(t *testing.T) {
 	assert.ErrorIs(t, err, ErrCowObjectAlreadyExists)
 	assert.Nil(t, volume)
 }
+
+func TestResolveS3VolumePathsFillsEmptyDevicePath(t *testing.T) {
+	engine := &fakeCowEngine{activatePaths: map[string]string{
+		"sb-1-rootfs-gen0": "/dev/nvme1n1",
+	}}
+	s := &local{s3CowManager: &S3Cow{engine: engine}}
+	info := &StorageInfo{
+		Backend: cow.BackendS3,
+		Volumes: map[string]*BackendFileInfo{
+			"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
+			"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
+		},
+	}
+	require.NoError(t, s.resolveS3VolumePaths(context.Background(), info))
+	require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
+	require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
+	require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
+}

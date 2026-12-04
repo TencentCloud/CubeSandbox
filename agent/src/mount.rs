@@ -885,16 +885,31 @@ fn parse_mount_flags_and_options(options_vec: Vec<&str>) -> (MsFlags, String) {
     (flags, options)
 }
 
-pub async fn add_virtiofs_storages(logger: Logger, storages: Vec<Storage>) -> Result<()> {
-    for storage in storages {
-        let handler_name = storage.driver.clone();
-        debug!(logger, "handler_name:{}", handler_name);
-        if handler_name != DRIVER_VIRTIOFS_TYPE {
-            continue;
-        }
-        mount_storage(&logger, &storage)?;
+/// Mount one hot-added virtiofs device (identified by its tag) at
+/// `mount_point` in the guest. Used by the MountVirtioFs RPC after the shim
+/// has hot-added the device through the VMM; create-time virtiofs mounts go
+/// through add_storages instead.
+pub fn mount_virtiofs_to_guest(
+    logger: &Logger,
+    tag: &str,
+    mount_point: &str,
+    read_only: bool,
+) -> Result<()> {
+    let mut options = Vec::new();
+    if read_only {
+        options.push("ro".to_string());
     }
-    Ok(())
+    let storage = Storage {
+        driver: DRIVER_VIRTIOFS_TYPE.to_string(),
+        source: tag.to_string(),
+        fstype: "virtiofs".to_string(),
+        options: options.into(),
+        mount_point: mount_point.to_string(),
+        ..Default::default()
+    };
+    // Caller waits for the virtio uevent first, so the tag is already in the
+    // driver's instance list.
+    mount_storage(logger, &storage)
 }
 
 // add_storages takes a list of storages passed by the caller, and perform the

@@ -241,6 +241,38 @@ func (l *local) reinitCowEngine() error {
 	return nil
 }
 
+// resolveS3VolumePaths fills empty S3 device paths for the volumes of one
+// sandbox. Call it from the request that is about to open those disks.
+// Recorded paths stay cleared across restarts; s3lvol reassigns /dev/nvme on
+// every activate.
+func (l *local) resolveS3VolumePaths(ctx context.Context, info *StorageInfo) error {
+	if info == nil || !IsS3Backend(storageBackendFromInfo(info)) {
+		return nil
+	}
+	store, err := l.storeForBackend(storageBackendFromInfo(info))
+	if err != nil {
+		return err
+	}
+	for _, volume := range info.Volumes {
+		if volume == nil || strings.TrimSpace(volume.VolumeName) == "" || strings.TrimSpace(volume.FilePath) != "" {
+			continue
+		}
+		kind := volume.Kind
+		if strings.TrimSpace(kind) == "" {
+			kind = cowKindVolume
+		}
+		path, err := store.ResolveDevPath(ctx, volume.VolumeName, kind)
+		if err != nil {
+			return fmt.Errorf("resolve s3 volume %s: %w", volume.VolumeName, err)
+		}
+		if strings.TrimSpace(path) == "" {
+			return fmt.Errorf("resolve s3 volume %s: empty device path", volume.VolumeName)
+		}
+		volume.FilePath = path
+	}
+	return nil
+}
+
 func (l *local) refreshCowPaths(info *StorageInfo) error {
 	if info == nil || len(info.Volumes) == 0 {
 		return nil
@@ -861,6 +893,13 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 	if workflow.ReuseFor(opts).Storage {
 		info, err := l.readBackendFileInfo(ctx, opts.SandboxID)
 		if err != nil {
+			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
+		}
+		// readBackendFileInfo drops recorded S3 device paths. This restart is
+		// the request that opens those disks, so resolve them before cube.disk
+		// is emitted. An empty path becomes a virtio-block of "" and the VM
+		// fails to boot.
+		if err := l.resolveS3VolumePaths(ctx, info); err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
 		opts.StorageInfo = info

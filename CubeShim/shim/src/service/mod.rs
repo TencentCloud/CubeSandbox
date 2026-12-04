@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+pub mod shim_ext;
 mod srv;
 mod task_srv;
 mod tools;
