@@ -22,8 +22,9 @@ import (
 
 var (
 	volumeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-	exportPattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*:/[a-zA-Z0-9/_.-]+$`)
-	unescapeMount   = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\")
+	// The path after the colon may be empty for the NFSv4 pseudoroot (server:/).
+	exportPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*:(/[a-zA-Z0-9/_.-]*)$`)
+	unescapeMount = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\")
 )
 
 type options struct {
@@ -70,6 +71,10 @@ func run(ctx context.Context, o options) (result, error) {
 	if !volumeIDPattern.MatchString(o.id) {
 		return result{}, &invalidArgumentError{message: "invalid NFS volume ID"}
 	}
+	version, err := nfsVersion()
+	if err != nil {
+		return result{}, err
+	}
 	switch o.op {
 	case "create":
 		binding, err := claimVolume(os.Getenv("CUBE_NFS_CONTROL_ROOT"), o.id)
@@ -85,20 +90,53 @@ func run(ctx context.Context, o options) (result, error) {
 		if !bindingPattern.MatchString(o.privateData) {
 			return result{}, errors.New("NFS volume registration has no valid binding")
 		}
-		return attach(ctx, o)
+		return attach(ctx, o, version)
 	case "detach":
-		return result{}, detach(ctx, o)
+		return result{}, detach(ctx, o, version)
 	default:
 		return result{}, fmt.Errorf("unknown hook operation %q", o.op)
 	}
 }
 
+// nfsVersion resolves CUBE_NFS_VERSION: 3, 4, 4.0, 4.1, or 4.2. The default
+// stays 3 so existing deployments keep their protocol and mount semantics.
+// Pinning the version instead of letting mount.nfs negotiate keeps the
+// mountinfo check able to expect one exact filesystem type and option set.
+func nfsVersion() (string, error) {
+	switch v := os.Getenv("CUBE_NFS_VERSION"); v {
+	case "":
+		return "3", nil
+	case "4":
+		return "4.0", nil
+	case "3", "4.0", "4.1", "4.2":
+		return v, nil
+	default:
+		return "", fmt.Errorf("CUBE_NFS_VERSION must be 3, 4.0, 4.1 or 4.2 (got %q)", v)
+	}
+}
+
+// mountFSType is the filesystem type the kernel registers the mount under.
+// NFSv4.0 and later minors mount as nfs4; v3 mounts as nfs.
+func mountFSType(version string) string {
+	if version == "3" {
+		return "nfs"
+	}
+	return "nfs4"
+}
+
+// mountOptions pins the protocol version; every other flag is shared.
+func mountOptions(version string) string {
+	return "rw,nosuid,nodev,vers=" + version + ",proto=tcp,hard,fg,retry=0"
+}
+
 func volumeSource(export, id string) (string, error) {
-	_, exportPath, _ := strings.Cut(export, ":")
+	server, exportPath, _ := strings.Cut(export, ":")
 	if !exportPattern.MatchString(export) || path.Clean(exportPath) != exportPath {
 		return "", errors.New("CUBE_NFS_EXPORT must be a canonical NFS server:/export path")
 	}
-	return export + "/" + id, nil
+	// path.Join keeps the spelling canonical for the NFSv4 pseudoroot too:
+	// server:/ plus a volume ID mounts server:/<id> below the export.
+	return server + ":" + path.Join(exportPath, id), nil
 }
 
 func mountPath(base, namespace, id string) (string, error) {
@@ -124,7 +162,7 @@ func attachmentPaths(baseDir, namespace, id string) (base, target, hostPath stri
 	return base, target, filepath.Join(logical, dataDirName), err
 }
 
-func attach(ctx context.Context, o options) (_ result, err error) {
+func attach(ctx context.Context, o options, version string) (_ result, err error) {
 	source, err := volumeSource(os.Getenv("CUBE_NFS_EXPORT"), o.id)
 	if err != nil {
 		return result{}, err
@@ -133,7 +171,8 @@ func attach(ctx context.Context, o options) (_ result, err error) {
 	if err != nil {
 		return result{}, err
 	}
-	mounted, err := verifyMount(target, source)
+	fstype := mountFSType(version)
+	mounted, err := verifyMount(target, source, fstype)
 	if err != nil {
 		return result{}, err
 	}
@@ -150,7 +189,7 @@ func attach(ctx context.Context, o options) (_ result, err error) {
 		}
 		// Run the NFS helper directly so a timeout stops the helper itself.
 		// The node mount is shared. Cubelet sets read-only on the per-sandbox bind mount.
-		if err := command(ctx, "mount.nfs", source, target, "-o", "rw,nosuid,nodev,vers=3,proto=tcp,hard,fg,retry=0"); err != nil {
+		if err := command(ctx, "mount.nfs", source, target, "-o", mountOptions(version)); err != nil {
 			return result{}, err
 		}
 		defer func() {
@@ -160,7 +199,7 @@ func attach(ctx context.Context, o options) (_ result, err error) {
 				err = errors.Join(err, command(cleanup, "umount", "-i", "--", target))
 			}
 		}()
-		if ok, err := verifyMount(target, source); err != nil || !ok {
+		if ok, err := verifyMount(target, source, fstype); err != nil || !ok {
 			return result{}, errors.Join(errors.New("NFS mount verification failed"), err)
 		}
 	}
@@ -170,14 +209,14 @@ func attach(ctx context.Context, o options) (_ result, err error) {
 	if err := requireDirectory(filepath.Join(target, dataDirName)); err != nil {
 		return result{}, err
 	}
-	return result{HostPath: hostPath, Metadata: map[string]string{"base_dir": base, "source": source}}, nil
+	return result{HostPath: hostPath, Metadata: map[string]string{"base_dir": base, "source": source, "nfs_vers": version}}, nil
 }
 
-func detach(ctx context.Context, o options) error {
-	return detachWith(ctx, o, verifyMount, command)
+func detach(ctx context.Context, o options, version string) error {
+	return detachWith(ctx, o, mountFSType(version), verifyMount, command)
 }
 
-func detachWith(ctx context.Context, o options, verify func(string, string) (bool, error), unmount func(context.Context, string, ...string) error) error {
+func detachWith(ctx context.Context, o options, fstype string, verify func(string, string, string) (bool, error), unmount func(context.Context, string, ...string) error) error {
 	if o.refCount > 0 {
 		return nil
 	}
@@ -195,12 +234,16 @@ func detachWith(ctx context.Context, o options, verify func(string, string) (boo
 	if strings.HasSuffix(volumeDir, "/"+o.id+"/"+dataDirName) {
 		volumeDir = strings.TrimSuffix(volumeDir, "/"+dataDirName)
 	}
-	export := strings.TrimSuffix(volumeDir, "/"+o.id)
+	// Recover the export by dropping the ID path component. path.Dir keeps
+	// the NFSv4 pseudoroot intact: TrimSuffix would strip its only slash
+	// together with the ID and leave an invalid "server:" spelling behind.
+	server, exportPath, _ := strings.Cut(volumeDir, ":")
+	export := server + ":" + path.Dir(exportPath)
 	source, err := volumeSource(export, o.id)
 	if err != nil || source != volumeDir {
 		return errors.New("invalid NFS attachment source")
 	}
-	mounted, err := verify(target, meta["source"])
+	mounted, err := verify(target, meta["source"], fstype)
 	if err != nil {
 		return err
 	}
@@ -216,15 +259,15 @@ func detachWith(ctx context.Context, o options, verify func(string, string) (boo
 	return nil
 }
 
-func verifyMount(target, source string) (bool, error) {
+func verifyMount(target, source, fstype string) (bool, error) {
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return false, err
 	}
-	return matchMount(string(data), target, source)
+	return matchMount(string(data), target, source, fstype)
 }
 
-func matchMount(data, target, source string) (bool, error) {
+func matchMount(data, target, source, fstype string) (bool, error) {
 	found := false
 	for line := range strings.Lines(data) {
 		before, after, ok := strings.Cut(line, " - ")
@@ -232,7 +275,7 @@ func matchMount(data, target, source string) (bool, error) {
 		if !ok || len(left) < 6 || len(right) < 3 || unescapeMount.Replace(left[4]) != target {
 			continue
 		}
-		if found || right[0] != "nfs" || unescapeMount.Replace(right[1]) != source ||
+		if found || right[0] != fstype || unescapeMount.Replace(right[1]) != source ||
 			!strings.Contains(","+left[5]+",", ",rw,") ||
 			!strings.Contains(","+right[2]+",", ",rw,") {
 			return false, errors.New("NFS mountpoint does not match the expected read-write mount")

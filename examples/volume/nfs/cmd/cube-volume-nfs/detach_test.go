@@ -14,7 +14,7 @@ import (
 )
 
 func TestDetachUsesRecordedMount(t *testing.T) {
-	for _, scenario := range []string{"mounted", "absent", "legacy-source", "references", "bad-json", "bad-base", "bad-source", "verify-failure", "unmount-failure"} {
+	for _, scenario := range []string{"mounted", "absent", "legacy-source", "references", "bad-json", "bad-base", "bad-source", "verify-failure", "unmount-failure", "v4-pseudoroot"} {
 		t.Run(scenario, func(t *testing.T) {
 			base := t.TempDir()
 			const id, namespace = "session-1", "test"
@@ -25,9 +25,14 @@ func TestDetachUsesRecordedMount(t *testing.T) {
 			if err := os.MkdirAll(target, 0700); err != nil {
 				t.Fatal(err)
 			}
-			source := "server:/exports/" + id
+			source, fstype := "server:/exports/"+id, "nfs"
 			if scenario == "legacy-source" {
 				source += "/data"
+			}
+			if scenario == "v4-pseudoroot" {
+				// A v4 mount recorded against the export pseudoroot: the
+				// detached source round-trips through volumeSource(server:/, id).
+				source, fstype = "server:/"+id, "nfs4"
 			}
 			meta := map[string]string{"base_dir": base, "source": source}
 			if scenario == "bad-base" {
@@ -48,10 +53,10 @@ func TestDetachUsesRecordedMount(t *testing.T) {
 				o.refCount = 1
 			}
 			verified, unmounted := false, false
-			verify := func(gotTarget, gotSource string) (bool, error) {
+			verify := func(gotTarget, gotSource, gotFSType string) (bool, error) {
 				verified = true
-				if gotTarget != target || gotSource != source {
-					t.Fatalf("unexpected mount: %q %q", gotTarget, gotSource)
+				if gotTarget != target || gotSource != source || gotFSType != fstype {
+					t.Fatalf("unexpected mount: %q %q %q", gotTarget, gotSource, gotFSType)
 				}
 				if scenario == "verify-failure" {
 					return false, errors.New("mount mismatch")
@@ -68,7 +73,7 @@ func TestDetachUsesRecordedMount(t *testing.T) {
 				}
 				return nil
 			}
-			err = detachWith(t.Context(), o, verify, unmount)
+			err = detachWith(t.Context(), o, fstype, verify, unmount)
 			wantError := scenario == "bad-json" || scenario == "bad-base" || scenario == "bad-source" || scenario == "verify-failure" || scenario == "unmount-failure"
 			if (err != nil) != wantError {
 				t.Fatalf("detach error = %v, want error = %t", err, wantError)
@@ -89,7 +94,7 @@ func TestDetachUsesRecordedMount(t *testing.T) {
 
 func TestMatchMountRejectsDuplicateMounts(t *testing.T) {
 	const line = "12 1 0:20 / /volumes/nfs rw - nfs server:/export/session-1 rw,vers=3\n"
-	if found, err := matchMount(line+line, "/volumes/nfs", "server:/export/session-1"); err == nil || found {
+	if found, err := matchMount(line+line, "/volumes/nfs", "server:/export/session-1", "nfs"); err == nil || found {
 		t.Fatalf("duplicate mount accepted: found=%t err=%v", found, err)
 	}
 }
