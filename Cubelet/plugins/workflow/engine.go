@@ -141,6 +141,11 @@ type CreateContext struct {
 
 	Failover bool
 
+	// ReserveResources refines the early admission with the resolved host
+	// demand before cgroup allocation. A non-nil callback also keeps failed
+	// Create rollback synchronous so its reservation outlives partial resources.
+	ReserveResources func(*cubeboxstore.ResourceWithOverHead) error `json:"-"`
+
 	UserData *cubeboxstore.UserData
 
 	CubeBoxCreated bool
@@ -738,7 +743,8 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 		e.failover(ctx, opts, true)
 		return
 	}
-	if opts.PausedTombstone != nil {
+	if opts.PausedTombstone != nil || opts.ReserveResources != nil {
+		// Admitted creates retain their reservation until rollback completes.
 		// Same-node resume reuses the paused sandbox's ID. Finish rolling back
 		// its partial allocations and restoring the PAUSED tombstone before
 		// service.Create releases the per-sandbox lifecycle lock and resume

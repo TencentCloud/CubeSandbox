@@ -178,10 +178,8 @@ func bytesToMB(b int64) int64 {
 // is identical to the legacy behaviour: paused sandboxes keep their full quota
 // and count as running, so resume is guaranteed.
 func aggregateSandboxResources(sbs []*cubeboxstore.CubeBox, releaseRatio float64) aggregatedSandboxView {
-	// Resolve the ratio once: factor is the paused-quota fraction still counted
-	// (1-ratio), and the policy is active only for a strictly positive ratio.
+	// Resolve the ratio once; the policy is active only for a positive ratio.
 	ratio := clampRatio(releaseRatio)
-	factor := 1 - ratio
 	policyActive := ratio > 0
 	cpuMilli := int64(0)
 	memBytes := int64(0)
@@ -205,16 +203,9 @@ func aggregateSandboxResources(sbs []*cubeboxstore.CubeBox, releaseRatio float64
 				state == cubebox.ContainerState_CONTAINER_PAUSING)
 
 		if sb.ResourceWithOverHead != nil {
-			if paused {
-				// A paused sandbox under the policy keeps only `factor` of its
-				// quota; the rest was handed back to the scheduler and has to
-				// be won again by the resume admission check.
-				cpuMilli += scaleInt64(sb.ResourceWithOverHead.HostCpuQ.MilliValue(), factor)
-				memBytes += scaleInt64(sb.ResourceWithOverHead.HostMemQ.Value(), factor)
-			} else {
-				cpuMilli += sb.ResourceWithOverHead.HostCpuQ.MilliValue()
-				memBytes += sb.ResourceWithOverHead.HostMemQ.Value()
-			}
+			mem, cpu := accountedSandboxResources(sb.ResourceWithOverHead, state, ratio)
+			cpuMilli = saturatedAdd(cpuMilli, cpu)
+			memBytes = saturatedAdd(memBytes, mem)
 			dataDiskMB += sb.ResourceWithOverHead.HostDataDiskMB
 			storageDiskMB += sb.ResourceWithOverHead.HostStorageDiskMB
 		}

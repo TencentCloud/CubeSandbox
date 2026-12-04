@@ -6,6 +6,7 @@ package cubebox
 
 import (
 	"context"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ func pausedForReplace(id string, endpoint sandboxstore.Endpoint) *cubeboxstore.C
 	})
 	sb.SandboxID = id
 	sb.Endpoint = endpoint
+	sb.ResourceWithOverHead = &cubeboxstore.ResourceWithOverHead{HostCpuQ: resource.MustParse("1"), HostMemQ: resource.MustParse("512Mi")}
 	return sb
 }
 
