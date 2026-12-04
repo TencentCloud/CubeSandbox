@@ -319,7 +319,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			if err := purgeDeletedRouteFn(ctx, req.GetSandboxID(), hostIP); err != nil {
 				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s: %v", req.GetSandboxID(), err)
 			}
-			localcache.DeleteSandboxCache(req.GetSandboxID())
+			localcache.TombstoneSandboxCache(req.GetSandboxID())
 			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
 				log.G(ctx).Warnf("release snapshot runtime refs after destroy failed: %v", err)
 			}

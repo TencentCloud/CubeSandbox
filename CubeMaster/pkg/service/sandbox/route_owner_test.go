@@ -64,3 +64,32 @@ func TestPublishSandboxProxyMapIgnoresPurgeFailure(t *testing.T) {
 		t.Fatalf("a purge failure must not fail the route write: %v", err)
 	}
 }
+
+// TestOnlyResumeRewriteInvalidatesPeers covers create staying silent while a
+// resumed route is broadcast.
+func TestOnlyResumeRewriteInvalidatesPeers(t *testing.T) {
+	tests := []struct {
+		name     string
+		write    func(context.Context, *proxytypes.SandboxProxyMap) error
+		id       string
+		wantGone bool
+	}{
+		{name: "create", write: setSandboxProxyMapFn, id: "sb-created"},
+		{name: "resume rewrite", write: rewriteSandboxProxyMapFn, id: "sb-resumed", wantGone: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubRouteOwner(t, nil, nil, nil)
+			ensureSandboxTestConfig(t)
+			localcache.SetSandboxCache(tt.id, &localcache.SandboxCache{SandboxID: tt.id, HostIP: "10.0.0.1"})
+			t.Cleanup(func() { localcache.DeleteSandboxCache(tt.id) })
+
+			if err := tt.write(context.Background(), &proxytypes.SandboxProxyMap{SandboxID: tt.id, HostIP: "10.0.0.1"}); err != nil {
+				t.Fatalf("%s: %v", tt.name, err)
+			}
+			if got := localcache.GetFreshSandboxCache(tt.id) == nil; got != tt.wantGone {
+				t.Fatalf("%s: local entry expired = %v, want %v", tt.name, got, tt.wantGone)
+			}
+		})
+	}
+}

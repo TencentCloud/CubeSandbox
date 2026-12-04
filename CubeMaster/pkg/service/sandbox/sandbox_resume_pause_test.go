@@ -108,9 +108,9 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 		t.Error("thin Resume failure must retain the snapshot binding")
 		return nil
 	})
-	oldSetProxy := setSandboxProxyMapFn
-	t.Cleanup(func() { setSandboxProxyMapFn = oldSetProxy })
-	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+	oldSetProxy := rewriteSandboxProxyMapFn
+	t.Cleanup(func() { rewriteSandboxProxyMapFn = oldSetProxy })
+	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
 		t.Error("thin Resume failure must retain the proxy route")
 		return nil
 	}
