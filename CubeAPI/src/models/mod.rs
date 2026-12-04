@@ -2702,6 +2702,36 @@ pub struct VolumeDetails {
     pub deleting: Option<bool>,
 }
 
+/// Request body of POST /volumes/{volumeID}/content-url.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentRequest {
+    /// `read`, `stat` or `list`.
+    pub op: String,
+    /// Path inside the volume; `/` is the volume root.
+    pub path: String,
+    /// List every key under the path instead of one level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+    /// Continuation token from the previous ListObjectsV2 page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+/// Presigned object-store URLs for one volume path. The client sends them to
+/// the object store itself; volume bytes never pass through Cube.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentUrls {
+    /// `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+    /// marker) and `list` (ListObjectsV2), depending on `op`.
+    pub urls: HashMap<String, String>,
+    /// Key prefix a `list` URL lists under.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// Unix seconds after which the URLs are rejected.
+    #[serde(rename = "expiresAt", alias = "expires_at")]
+    pub expires_at: i64,
+}
+
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.
 ///
 /// `mode` selects the address family of `endpoint`: "host_port" (endpoint is
