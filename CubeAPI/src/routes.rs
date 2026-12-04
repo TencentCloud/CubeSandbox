@@ -231,6 +231,10 @@ fn build_volume_routes(state: &AppState, auth_configured: bool) -> Router<AppSta
         .route(
             "/volumes/:volumeID",
             get(volumes::get_volume).delete(volumes::delete_volume),
+        )
+        .route(
+            "/volumes/:volumeID/content-url",
+            post(volumes::volume_content_url),
         );
 
     with_auth(routes, state, auth_configured)

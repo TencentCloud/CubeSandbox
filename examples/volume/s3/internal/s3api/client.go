@@ -210,6 +210,16 @@ func BucketCreateRegion(region string) string {
 	}
 }
 
+// Presign signs one request on the bucket locally. An empty key signs a
+// bucket-level request such as ListObjectsV2.
+func (c *Client) Presign(ctx context.Context, method, key string, query url.Values, ttl time.Duration) (string, error) {
+	u, err := c.inner.Presign(ctx, method, c.bucket, key, ttl, query)
+	if err != nil {
+		return "", fmt.Errorf("presign %s %q: %w", method, key, err)
+	}
+	return u.String(), nil
+}
+
 // BucketExists reports whether the bucket exists. Dynamic volumes use an
 // existing user bucket, so create fails clearly instead of creating one by
 // mistake when the name is wrong.

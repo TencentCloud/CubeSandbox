@@ -153,6 +153,7 @@ Then edit `volume-s3.conf` on each node:
 | `CREDENTIALS` | `static` (default) or `instance_role`¹ | no |
 | `BUCKET` | Default and legacy bucket; also the fallback for a descriptor without `bucket` | yes² |
 | `ENDPOINT` | S3-compatible endpoint URL (see table below) | yes |
+| `CONTENT_ENDPOINT` | Endpoint the content URLs for SDK reads (`Volume.read_file`, `list`, `get_info`) are signed for; defaults to `ENDPOINT`. SDK clients connect to it directly, so set it when `ENDPOINT` is an internal address they cannot reach. A `cred_ref` file that sets its own `ENDPOINT` uses only its own `CONTENT_ENDPOINT`. | no |
 | `REGION` | SigV4 signing region; default `us-east-1` | no |
 | `S3FS_EXTRA_OPTS` | Extra s3fs mount options, whitespace-separated (e.g. `-ouse_path_request_style` for MinIO). Multi-option values may be quoted so the file stays `source`-compatible; the plugin strips the quotes. Setting `-ouse_path_request_style` also switches the plugin's own S3 client to path-style addressing. | no |
 | `ADDRESSING_STYLE` | `auto` (default), `path`, or `virtual`. Selects the same bucket addressing for the control-plane client and s3fs. If unset, a path-style option in `S3FS_EXTRA_OPTS` implies `path`. An explicit style — including `auto` — together with such an option in the same file is rejected. | no |

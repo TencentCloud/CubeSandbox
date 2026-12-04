@@ -27,6 +27,11 @@ BUCKET=my-cube-volumes
 #   MinIO            http://<minio-host>:9000
 ENDPOINT=https://<your-s3-endpoint>
 
+# Optional. The endpoint SDK content reads (Volume.read_file, list, get_info)
+# are presigned for; SDK clients connect to it directly. Default: ENDPOINT.
+# Set it when ENDPOINT is an address SDK clients cannot reach.
+# CONTENT_ENDPOINT=https://<public-s3-endpoint>
+
 # Optional. Region used for SigV4 signing; default us-east-1.
 # AWS/COS: the bucket's region. R2: auto. MinIO: any value.
 # REGION=us-east-1
@@ -49,6 +54,7 @@ ENDPOINT=https://<your-s3-endpoint>
 #   ACCESS_KEY_ID=...
 #   SECRET_ACCESS_KEY=...
 #   ENDPOINT=...            # optional, defaults to ENDPOINT above
+#   CONTENT_ENDPOINT=...    # optional, see CONTENT_ENDPOINT above
 #   REGION=...              # optional, defaults to REGION above
 #   ADDRESSING_STYLE=path   # optional: auto, path or virtual; see above
 # The same files must exist on every CubeMaster and Cubelet host.

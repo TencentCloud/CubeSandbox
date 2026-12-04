@@ -506,6 +506,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/volumes/{volumeID}/content-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Presign object-store URLs for reading one volume path.
+         * @description The client sends the returned URLs to the object store itself.
+         */
+        post: operations["volume_content_url"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1602,6 +1622,37 @@ export interface components {
             /** @description Auth token returned by the volume plugin. Empty string when not applicable. */
             token?: string;
             volumeID: string;
+        };
+        /** @description Request body of POST /volumes/{volumeID}/content-url. */
+        VolumeContentRequest: {
+            /** @description Continuation token from the previous ListObjectsV2 page. */
+            continuation?: string | null;
+            /** @description `read`, `stat` or `list`. */
+            op: string;
+            /** @description Path inside the volume; `/` is the volume root. */
+            path: string;
+            /** @description List every key under the path instead of one level. */
+            recursive?: boolean;
+        };
+        /**
+         * @description Presigned object-store URLs for one volume path. The client sends them to
+         *     the object store itself; volume bytes never pass through Cube.
+         */
+        VolumeContentUrls: {
+            /**
+             * Format: int64
+             * @description Unix seconds after which the URLs are rejected.
+             */
+            expiresAt: number;
+            /** @description Key prefix a `list` URL lists under. */
+            prefix?: string;
+            /**
+             * @description `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+             *     marker) and `list` (ListObjectsV2), depending on `op`.
+             */
+            urls: {
+                [key: string]: string;
+            };
         };
         /** @description Single-volume GET response, including admission state when supplied by CubeMaster. */
         VolumeDetails: {
@@ -3504,6 +3555,78 @@ export interface operations {
             };
             /** @description Server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    volume_content_url: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifier of the volume */
+                volumeID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeContentRequest"];
+            };
+        };
+        responses: {
+            /** @description Presigned URLs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeContentUrls"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Authentication error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Volume driver does not support content access */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };
