@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"golang.org/x/sys/unix"
 	"io"
 	"os"
@@ -21,16 +22,20 @@ import (
 	"syscall"
 )
 
-func computeFileSHA256(path string) (string, int64, error) {
+func computeFileSHA256(ctx context.Context, path string) (string, int64, error) {
 	f, err := os.Open(path) // NOCC:Path Traversal()
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	var total int64
+	if st, err := f.Stat(); err == nil {
+		total = st.Size()
+	}
 	hasher := sha256.New()
 	// Use a 4 MiB buffer to reduce read syscall count for large files.
 	buf := make([]byte, 4*1024*1024)
-	size, err := io.CopyBuffer(hasher, f, buf)
+	size, err := io.CopyBuffer(hasher, buildstep.Reader(ctx, StepSHA256, f, total), buf)
 	if err != nil {
 		return "", 0, err
 	}

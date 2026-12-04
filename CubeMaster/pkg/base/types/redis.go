@@ -56,4 +56,9 @@ type TemplateImageJobPullProgressMap struct {
 	PullCompletedLayers int32  `json:"PullCompletedLayers,omitempty" redis:"pull_completed_layers"`
 	PullSpeedBPS        int64  `json:"PullSpeedBPS,omitempty" redis:"pull_speed_bps"`
 	UpdatedAtMs         int64  `json:"UpdatedAtMs,omitempty" redis:"updated_at_ms"`
+	// Build step running after the pull (apply, mkfs, e2fsck, upload, ...).
+	BuildStep      string `json:"BuildStep,omitempty" redis:"build_step"`
+	BuildStepUnit  string `json:"BuildStepUnit,omitempty" redis:"build_step_unit"`
+	BuildStepDone  int64  `json:"BuildStepDone,omitempty" redis:"build_step_done"`
+	BuildStepTotal int64  `json:"BuildStepTotal,omitempty" redis:"build_step_total"`
 }
