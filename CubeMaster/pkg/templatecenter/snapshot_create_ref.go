@@ -28,40 +28,75 @@ func PromoteReservedSnapshotCreate(ctx context.Context, snapshotID, sandboxID, n
 	if strings.TrimSpace(snapshotID) == "" || strings.TrimSpace(sandboxID) == "" {
 		return errors.New("snapshot create promotion requires snapshot and sandbox identities")
 	}
-	now := time.Now()
 	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		result := tx.Table(constants.SnapshotRuntimeActiveTableName).
-			Where("snapshot_id = ? AND sandbox_id = ? AND binding_type = ?", snapshotID, sandboxID, SnapshotRuntimeBindingCreatePending).
-			Updates(map[string]any{
-				"binding_type": SnapshotRuntimeBindingMemoryBacking,
-				"node_id":      nodeID, "node_ip": nodeIP,
-				"attached_at": now, "last_seen_at": now, "updated_at": now,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			// Node reconciliation may have observed the VM and converted the
-			// reservation before this create response reached Master.
-			var existing models.SnapshotRuntimeActive
-			err := tx.Table(constants.SnapshotRuntimeActiveTableName).
-				Where("sandbox_id = ? AND binding_type = ? AND snapshot_id = ?", sandboxID, SnapshotRuntimeBindingMemoryBacking, snapshotID).
-				First(&existing).Error
-			if err == nil {
-				return nil
-			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-			return fmt.Errorf("snapshot %s sandbox %s has no create reservation", snapshotID, sandboxID)
-		}
-		history := newActiveSnapshotRuntimeRefModel(SnapshotRuntimeRefInfo{
-			SnapshotID: snapshotID, SandboxID: sandboxID, NodeID: nodeID, NodeIP: nodeIP,
-			BindingType: SnapshotRuntimeBindingMemoryBacking,
-		}, now, &now)
-		history.LastError = "attached runtime ref"
-		return tx.Table(constants.SnapshotRuntimeRefTableName).Create(history).Error
+		return promoteReservedSnapshotCreateTx(tx, snapshotID, sandboxID, nodeID, nodeIP)
 	})
+}
+
+// promoteReservedSnapshotCreateTx publishes the create pin on tx.
+func promoteReservedSnapshotCreateTx(tx *gorm.DB, snapshotID, sandboxID, nodeID, nodeIP string) error {
+	now := time.Now()
+	result := tx.Table(constants.SnapshotRuntimeActiveTableName).
+		Where("snapshot_id = ? AND sandbox_id = ? AND binding_type = ?", snapshotID, sandboxID, SnapshotRuntimeBindingCreatePending).
+		Updates(map[string]any{
+			"binding_type": SnapshotRuntimeBindingMemoryBacking,
+			"node_id":      nodeID, "node_ip": nodeIP,
+			"attached_at": now, "last_seen_at": now, "updated_at": now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		// Node reconciliation may have observed the VM and converted the
+		// reservation before this create response reached Master.
+		var existing models.SnapshotRuntimeActive
+		err := tx.Table(constants.SnapshotRuntimeActiveTableName).
+			Where("sandbox_id = ? AND binding_type = ? AND snapshot_id = ?", sandboxID, SnapshotRuntimeBindingMemoryBacking, snapshotID).
+			First(&existing).Error
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return fmt.Errorf("snapshot %s sandbox %s has no create reservation", snapshotID, sandboxID)
+	}
+	history := newActiveSnapshotRuntimeRefModel(SnapshotRuntimeRefInfo{
+		SnapshotID: snapshotID, SandboxID: sandboxID, NodeID: nodeID, NodeIP: nodeIP,
+		BindingType: SnapshotRuntimeBindingMemoryBacking,
+	}, now, &now)
+	history.LastError = "attached runtime ref"
+	return tx.Table(constants.SnapshotRuntimeRefTableName).Create(history).Error
+}
+
+// PromotePendingSnapshotCreate promotes the create_pending pin of sandboxID,
+// using whichever snapshot it was reserved for. It returns the promoted
+// snapshot id, or ("", nil) when the sandbox has no pending pin.
+func PromotePendingSnapshotCreate(ctx context.Context, sandboxID, nodeID, nodeIP string) (string, error) {
+	if !isReady() {
+		return "", ErrTemplateStoreNotInitialized
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return "", errors.New("snapshot create promotion requires a sandbox id")
+	}
+	var snapshotID string
+	err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var pending models.SnapshotRuntimeActive
+		err := tx.Table(constants.SnapshotRuntimeActiveTableName).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("sandbox_id = ? AND binding_type = ?", sandboxID, SnapshotRuntimeBindingCreatePending).
+			First(&pending).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		snapshotID = pending.SnapshotID
+		return promoteReservedSnapshotCreateTx(tx, pending.SnapshotID, sandboxID, nodeID, nodeIP)
+	})
+	return snapshotID, err
 }
 
 // EnsureSnapshotCreateReservation reserves the snapshot; a retry may reuse the pin.

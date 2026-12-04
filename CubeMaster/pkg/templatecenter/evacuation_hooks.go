@@ -32,3 +32,7 @@ func (evacuationSnapshotHooks) Register(ctx context.Context, snapshotID, sandbox
 func (evacuationSnapshotHooks) ReleaseReservation(ctx context.Context, sandboxID, reason string) error {
 	return DetachSnapshotRuntimeBinding(ctx, sandboxID, SnapshotRuntimeBindingCreatePending, reason)
 }
+
+func (evacuationSnapshotHooks) PromotePending(ctx context.Context, sandboxID, nodeID, nodeIP string) (string, error) {
+	return PromotePendingSnapshotCreate(ctx, sandboxID, nodeID, nodeIP)
+}

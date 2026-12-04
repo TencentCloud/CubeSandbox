@@ -142,6 +142,13 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 	} else {
 		prefetched.ignoredSandboxIDs, prefetched.ignoredVolumes = pausesnap.VolumeReleaseIgnores(sourcePauses)
 	}
+	if !opts.DryRun && len(toProcess) > 0 {
+		wanted := make(map[string]struct{}, len(toProcess))
+		for _, spec := range toProcess {
+			wanted[spec.SandboxID] = struct{}{}
+		}
+		prefetched.existingHosts = existingSandboxHosts(ctx, sourceID, wanted)
+	}
 	items := make([]EvacuateItem, len(toProcess))
 	if opts.DryRun || len(toProcess) <= 1 {
 		for i, spec := range toProcess {
@@ -224,6 +231,9 @@ type dispositionPrefetch struct {
 	ignoredSandboxIDs []string
 	ignoredVolumes    map[string]map[string]struct{}
 	skipVolumeRelease bool
+
+	// Peers that already run one of this run's sandboxes (earlier attempts).
+	existingHosts map[string][]sandboxHost
 }
 
 func isPausedRecord(rec *pausesnap.Record) bool {
@@ -364,6 +374,8 @@ func evacuateOne(
 	launchSource := strings.TrimSpace(req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 	candidates := filterSnapshotCandidates(
 		appendOriginSnapshot(prefetched.snaps[spec.SandboxID], originSnap), backend)
+	existingHosts := prefetched.existingHosts[spec.SandboxID]
+	refuseCreateReason := ""
 	var snap *snapshotsource.Snapshot
 	if len(candidates) > 0 {
 		snap = &candidates[0]
@@ -372,13 +384,17 @@ func evacuateOne(
 	} else if originSnap != nil || hasSnapshotIDPrefix(launchSource) {
 		// A sandbox launched from a snapshot has no template to fall back to.
 		// Rebuilding it as a template would silently replace its disk state.
-		item.State = EvacuateSkipped
 		if originSnap == nil {
-			item.Reason = "origin_snapshot_unavailable"
+			refuseCreateReason = "origin_snapshot_unavailable"
 		} else {
-			item.Reason = "origin_snapshot_" + snapshotUnusableReason(*originSnap, backend)
+			refuseCreateReason = "origin_snapshot_" + snapshotUnusableReason(*originSnap, backend)
 		}
-		return item
+		// A peer may already run the instance even though the restore plan is
+		// unusable; adopt it, but never create without a plan.
+		if dryRun || len(existingHosts) == 0 {
+			item.State, item.Reason = EvacuateSkipped, refuseCreateReason
+			return item
+		}
 	} else {
 		item.RestoreSource = restoreSourceTemplate
 	}
@@ -388,7 +404,8 @@ func evacuateOne(
 	}
 
 	out, err := evacuateToTarget(ctx, sourceID, spec, item.RestoreSource, snap,
-		!prefetched.skipVolumeRelease, prefetched.ignoredSandboxIDs, prefetched.ignoredVolumes)
+		!prefetched.skipVolumeRelease, prefetched.ignoredSandboxIDs, prefetched.ignoredVolumes,
+		existingHosts, refuseCreateReason)
 	if err != nil {
 		item.State, item.Reason = EvacuateFailed, err.Error()
 		return item
@@ -439,6 +456,84 @@ func isTerminalRestartState(state string) bool {
 	}
 }
 
+// adoptRunningPeer records the move when a peer already runs the sandbox.
+// Returns ok=false when no candidate is running, letting the caller fall back
+// to a normal create.
+func adoptRunningPeer(
+	ctx context.Context,
+	sandboxID, sourceNodeID string,
+	current *types.CreateCubeSandboxReq,
+	existingHosts []sandboxHost,
+	releaseSourceVolumes bool,
+	ignoredSandboxIDs []string,
+	ignoredVolumes map[string]map[string]struct{},
+	restoreSource string,
+	plannedSnap *snapshotsource.Snapshot,
+) (*EvacuateItem, bool, error) {
+	if len(existingHosts) == 0 {
+		return nil, false, nil
+	}
+	var host sandboxHost
+	found := false
+	for _, candidate := range existingHosts {
+		if candidate.NodeID == "" || candidate.NodeID == sourceNodeID {
+			continue
+		}
+		if !cubeletReportsRunning(ctx, candidate.NodeIP, sandboxID) {
+			log.G(ctx).Warnf("evacuate %s: peer %s lists the sandbox but it is not running", sandboxID, candidate.NodeID)
+			continue
+		}
+		host, found = candidate, true
+		break
+	}
+	if !found {
+		return nil, false, nil
+	}
+	if len(existingHosts) > 1 {
+		log.G(ctx).Errorf("evacuate %s: sandbox runs on multiple peers %v; adopting %s",
+			sandboxID, existingHosts, host.NodeID)
+	}
+	var sourceVolumes []string
+	if releaseSourceVolumes {
+		sourceVolumes = sandboxspec.VolumeIDs(current)
+	}
+	if err := commitSandboxMove(ctx, sandboxID, host.NodeID, host.NodeIP, current.RestartPolicy,
+		sourceNodeID, sourceVolumes, ignoredSandboxIDs, ignoredVolumes); err != nil {
+		return nil, false, fmt.Errorf("commit existing move: %w", err)
+	}
+	promoted := ""
+	if evacuationSnapshotHooks != nil {
+		id, err := evacuationSnapshotHooks.PromotePending(ctx, sandboxID, host.NodeID, host.NodeIP)
+		if err != nil {
+			log.G(ctx).Warnf("evacuate %s: promote snapshot reservation: %v", sandboxID, err)
+		}
+		promoted = id
+	}
+	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
+		SandboxID: sandboxID,
+		HostID:    host.NodeID,
+		HostIP:    host.NodeIP,
+	})
+	if err := cubeproxy.InvalidateBackendCache(ctx, sandboxID, host.NodeIP); err != nil {
+		log.G(ctx).Warnf("evacuate %s: invalidate proxy cache: %v", sandboxID, err)
+	}
+	log.G(ctx).Infof("evacuate %s: adopting the running instance on %s", sandboxID, host.NodeID)
+	item := &EvacuateItem{
+		SandboxID:     sandboxID,
+		State:         EvacuateSucceeded,
+		TargetNodeID:  host.NodeID,
+		TargetNodeIP:  host.NodeIP,
+		RestoreSource: restoreSource,
+	}
+	if promoted != "" {
+		item.RestoreSource = restoreSourceSnapshot
+		item.SnapshotID = promoted
+	} else if plannedSnap != nil {
+		item.SnapshotID = plannedSnap.SnapshotID
+	}
+	return item, true, nil
+}
+
 // evacuateToTarget rebuilds one sandbox under its lock with one create
 // attempt. The scheduler chooses the target; an already-moved sandbox is
 // skipped so a re-run is idempotent.
@@ -451,6 +546,8 @@ func evacuateToTarget(
 	releaseSourceVolumes bool,
 	ignoredSandboxIDs []string,
 	ignoredVolumes map[string]map[string]struct{},
+	existingHosts []sandboxHost,
+	refuseCreateReason string,
 ) (*EvacuateItem, error) {
 	sandboxID := spec.SandboxID
 	var out *EvacuateItem
@@ -491,6 +588,20 @@ func evacuateToTarget(
 				out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 				return nil
 			}
+		}
+
+		// A previous attempt may have created the sandbox on a peer but failed
+		// to record the move. Adopt that instance instead of creating another.
+		if adopted, ok, aerr := adoptRunningPeer(ctx, sandboxID, sourceNodeID, current, existingHosts,
+			releaseSourceVolumes, ignoredSandboxIDs, ignoredVolumes, restoreSource, snap); aerr != nil {
+			return aerr
+		} else if ok {
+			out = adopted
+			return nil
+		}
+		if refuseCreateReason != "" {
+			out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: refuseCreateReason}
+			return nil
 		}
 
 		// A non-zero generation keeps the rebuilt rootfs name distinct from the source.

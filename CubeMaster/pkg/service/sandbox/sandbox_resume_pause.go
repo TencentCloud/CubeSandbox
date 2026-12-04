@@ -425,6 +425,41 @@ func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) str
 	return ""
 }
 
+// existingCrossNodeResumeTarget returns the peer a previous resume created the
+// sandbox on, using the shared proxy map written before its commit.
+func existingCrossNodeResumeTarget(
+	ctx context.Context,
+	rec *pausesnap.Record,
+	createReq *types.CreateCubeSandboxReq,
+) (nodeID, nodeIP string, ok bool, err error) {
+	if rec == nil || createRequestHasHostMount(createReq) ||
+		!restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
+		return "", "", false, nil
+	}
+	pm, hit := getSandboxProxyMapFn(ctx, rec.SandboxID)
+	if !hit || pm == nil {
+		return "", "", false, nil
+	}
+	nodeIP = strings.TrimSpace(pm.HostIP)
+	if nodeIP == "" || nodeIP == strings.TrimSpace(rec.NodeIP) {
+		return "", "", false, nil
+	}
+	if !cubeletReportsRunning(ctx, nodeIP, rec.SandboxID) {
+		return "", "", false, nil
+	}
+	nodeID = strings.TrimSpace(pm.HostID)
+	if nodeID == "" {
+		if n, ok := localcache.GetNodesByIp(nodeIP); ok && n != nil {
+			nodeID = n.ID()
+		}
+	}
+	if nodeID == "" {
+		return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
+			rec.SandboxID, nodeIP)
+	}
+	return nodeID, nodeIP, true, nil
+}
+
 // resumeFromPauseSnapshot asks Cubelet to Create with only sandboxID + snapID;
 // Cubelet expands sandbox_spec.json (incl. volume mounts) and Attaches volumes.
 func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, hostIP string) *types.Res {
@@ -475,6 +510,33 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	snapID := rec.SnapshotID
 
 	createReq := loadResumeSandboxSpec(ctx, req.SandboxID)
+	// A previous attempt may have resumed the sandbox on a peer and only
+	// failed to commit; the shared proxy map names that peer.
+	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq); perr != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+		rsp.Ret.RetMsg = perr.Error()
+		return rsp
+	} else if ok {
+		restartPolicy := ""
+		if createReq != nil {
+			restartPolicy = createReq.RestartPolicy
+		}
+		if commitErr := commitSandboxMove(ctx, req.SandboxID, nodeID, nodeIP, restartPolicy, "", nil, nil, nil); commitErr != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", nodeIP, commitErr)
+			return rsp
+		}
+		localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
+			SandboxID: req.SandboxID,
+			HostID:    nodeID,
+			HostIP:    nodeIP,
+		})
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s already runs on %s; committing the recorded move",
+			req.SandboxID, nodeIP)
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
+		rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
+		return finishResume(ctx, rsp, req, rec, createReq, snapID, nodeIP)
+	}
 	volumeIDs, err := resumePluginVolumeIDs(rec.PluginVolumeIDs, createReq)
 	if err == nil {
 		err = validatePauseResumeVolumes(volumeIDs)
@@ -652,7 +714,6 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	if placement != nil && strings.TrimSpace(placement.NodeID) != "" {
 		resumeNodeID = strings.TrimSpace(placement.NodeID)
 	}
-	var proxyErr error
 	if crossNode {
 		restartPolicy := ""
 		if createReq != nil {
@@ -668,6 +729,19 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
 		}
 	}
+	return finishResume(ctx, rsp, req, rec, createReq, snapID, targetIP)
+}
+
+// finishResume performs the post-commit resume cleanup and success hooks.
+func finishResume(
+	ctx context.Context,
+	rsp *types.Res,
+	req *types.UpdateRequest,
+	rec *pausesnap.Record,
+	createReq *types.CreateCubeSandboxReq,
+	snapID, targetIP string,
+) *types.Res {
+	var proxyErr error
 	if err := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP); err != nil {
 		log.G(ctx).Warnf("resume %s: invalidate proxy cache: %v", req.SandboxID, err)
 		proxyErr = err

@@ -92,7 +92,7 @@ func TestEvacuateToTargetCommitsExistingInstance(t *testing.T) {
 	})
 
 	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
-		restoreSourceTemplate, nil, false, nil, nil)
+		restoreSourceTemplate, nil, false, nil, nil, nil, "")
 	require.NoError(t, err)
 	require.Equal(t, EvacuateSucceeded, item.State)
 	require.Equal(t, "node-b", item.TargetNodeID)
