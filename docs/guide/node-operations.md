@@ -52,6 +52,7 @@ When a compute node re-registers with the same `node_id` and a new `HostIP`:
 - Existing `sandbox:proxy:{sandboxID}` entries without `HostID` automatically fall back to their static `HostIP` in both CubeMaster and CubeProxy.
 - Recommended rolling upgrade order: upgrade **CubeOps** first (heartbeats populate `cube:v1:shared:node:endpoint` within ~10s), then **CubeProxy** and **CubeMaster**. (Upgrading CubeMaster before CubeProxy is also safe because older CubeProxy ignores `HostID` and continues using static `HostIP`.)
 - **Multi-replica CubeMaster rolling upgrade**: avoid cross-node Resume while old and new CubeMaster replicas coexist. An old replica does not know about `HostID` and would update `HostIP` without clearing a `HostID` written by a new replica, leaving `HostID` pointing at the previous node until all replicas finish upgrading.
+- **Multi-replica CubeMaster rolling upgrade (route cache)**: an old replica does not consume the `sandbox:route:events` stream, so it keeps serving a cached route after another replica invalidates it. A mixed-version cluster can keep routing to a stale host on that replica until its next periodic cache reset (every 2 hours).
 - **Rollback**: rolling back **CubeMaster** from a new version to an old version leaves existing `HostID` fields in Redis intact; if the old CubeMaster later performs a cross-node Resume, it only rewrites `HostIP` while a new CubeProxy keeps resolving the stale `HostID` to the previous node. Roll back **CubeProxy** first (or remove the `HostID` field from affected `sandbox:proxy:{sandboxID}` entries).
 - **CubeProxy reload behavior**: pre-upgrade cached routes in shared memory lack the `HostID` field and will trigger a one-time reload from Redis on first access after an in-place nginx reload.
 
@@ -239,9 +240,60 @@ Confirm that `SCHEDULING_DISABLED` is `false` before returning the node to servi
 
 For a Kubernetes compute-plane upgrade, follow [Kubernetes Upgrade](./kubernetes/upgrade.md) after isolating and emptying the node.
 
+## Handle a down node
+
+Node failure is an operator-initiated workflow; CubeOps does not detect it
+automatically. A node's disposition is a single node label,
+`cube.ops/disposition` (`down`; absent means healthy) that CubeMaster mirrors
+into its node view. While a node is marked down, control-plane destroy and
+evacuation never call the node.
+
+```bash
+cubeopscli node mark-down <node>                       # label down, disable scheduling
+cubeopscli node evacuate <node> --dry-run              # preview the rebuild plan
+cubeopscli node evacuate <node> --confirm-host-down    # assert the host is powered off
+cubeopscli node destroy-sandboxes <node> [--sandbox ...]
+cubeopscli node recover <node>                         # node is back and healthy
+```
+
+1. Mark the node down once its heartbeat has expired. `mark-down` also
+   disables scheduling; it stops and deletes nothing. A node whose heartbeat is
+   still fresh is refused with `409` — stop its Cubelet (or wait for the
+   heartbeat to expire) first, so the control plane never marks a live node as
+   lost. Writing the label by hand through the generic label API is rejected.
+2. Preview the plan with `evacuate --dry-run`, then run it with
+   `--confirm-host-down`. Rebuilding while the old host may still write the same
+   disks corrupts them. Evacuation is idempotent; a sandbox already recorded on
+   another node is skipped.
+3. Evacuation covers only sandboxes with a non-`Never` restart policy on jfs or
+   s3. Never, local-disk and paused sandboxes are skipped and can be destroyed
+   with `destroy-sandboxes` (all leftovers, or the listed `--sandbox` IDs).
+4. When the node is repaired, restart its Cubelet. Startup ownership
+   reconciliation asks CubeMaster which sandboxes still belong to this node and
+   destroys local leftovers, including the old rootfs. Wait for the node
+   heartbeat to become fresh, then `recover` clears the down label and deletes
+   nothing. Re-enable scheduling separately with
+   `cubeopscli node unisolate <node>` once the node is back in service.
+
+- The sandbox's own newest qualifying snapshot is used first, then its original
+  launch source (historical full / fs-only snapshot or template). A snapshot
+  qualifies only when it is `READY`, remotely `ready`, belongs to a shared
+  backend (jfs/s3), came from a single-container sandbox, and — for a full
+  snapshot on jfs — records a quiesced capture (`fs_frozen` / `vm_paused`). A
+  failed create is reported as `failed`; there is no silent template fallback.
+- Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on
+  healthy peers: the target starts a fresh VM on the rootfs (running
+  `e2fsck -y` on full snapshots and templates), never restores guest memory, and
+  works across heterogeneous nodes.
+- Full snapshots created before rootfs-capture provenance existed carry an empty
+  capture; JFS refuses them for cross-node cold boot, while S3 accepts them
+  because its snapshots are point-in-time.
+- Destroying a sandbox on a down node never contacts the node; CubeMaster
+  releases the control-plane volume references directly.
+
 ## Delete a node
 
-Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, or delete a Kubernetes Node object.
+Deleting a node removes its registration, status, component-version metadata, and cached metrics from CubeOps. It does not stop processes, destroy sandboxes, remove disks, delete Kubernetes Node objects, or release shared JFS/S3 artifacts left by a down node.
 
 ::: warning Isolate and empty the node first
 CubeOps only deletes a node that is isolated and has no sandboxes. Deletion does not isolate the node or destroy its workloads.

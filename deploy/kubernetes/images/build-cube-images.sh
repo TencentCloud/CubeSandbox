@@ -104,6 +104,7 @@ ALL_IMAGES=(
   cube-webui
   cube-observability
   cubelet
+  cube-node-operator
   cube-shim
   cube-kernel
   cube-guest
@@ -123,6 +124,7 @@ SOURCE_IMAGES=(
   cube-templatecenter
   cubemastercli
   cubelet
+  cube-node-operator
   cube-shim
   cube-api
   cube-ops
@@ -512,6 +514,14 @@ ensure_source_tree() {
   fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
+    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
+      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
+        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
+      fi
+    done
+  fi
+  if should_build cube-node-operator; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
   fi
   if should_build cube-shim; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeShim hypervisor deploy/one-click/config-cube.toml deploy/kubernetes/images/scripts"
@@ -1284,6 +1294,12 @@ run_selected_builds() {
   if should_build cubelet; then
     ensure_source_tree
     build_cubelet_image
+  fi
+  if should_build cube-node-operator; then
+    ensure_source_tree
+    build_image cube-node-operator "${REPO_ROOT}/deploy/kubernetes/operator" \
+      "${REPO_ROOT}/deploy/kubernetes/operator/Dockerfile" --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}"
+    record_built cube-node-operator
   fi
   if should_build cube-shim; then
     ensure_source_tree

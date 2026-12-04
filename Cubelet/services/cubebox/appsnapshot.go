@@ -401,7 +401,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 				memoryObject.DevPath, snapshotTypeFull, "", snapshotmode.Full,
 			)
 			if captureErr == nil {
-				captureErr = recordWritableLayer(layout.MetaWork, effectiveSandboxWritableLayer(cb))
+				captureErr = recordSnapshotPackage(layout.MetaWork, effectiveSandboxWritableLayer(cb), snapshotmode.CaptureVMPaused)
 			}
 			if shimRejectsCapture(captureErr, shimCapability) {
 				captureStarted = false

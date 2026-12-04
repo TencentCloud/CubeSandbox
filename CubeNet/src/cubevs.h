@@ -173,6 +173,7 @@ const volatile __u16 egress_smacaddr_p2     = 0xfcfc;
 const volatile __u32 egress_dmacaddr_p1     = 0xcf6f9022;	/* 22:90:6f:cf:cf:cf */
 const volatile __u16 egress_dmacaddr_p2     = 0xcfcf;
 const volatile __u64 egress_redirect_flags  = BPF_F_INGRESS;
+const volatile __u32 egress_ifindex = 0;
 
 /* Ifindex, IP and MAC address of Node itself */
 const volatile __u32 nodenic_ip         = 0x020a8709;	/* 9.135.10.2, network byte order */

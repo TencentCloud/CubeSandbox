@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+chart_dir=$(cd "$(dirname "$0")/.." && pwd)
+scope=cubeNode.statefulSet.rollout
+render() {
+  helm template cube "$chart_dir" --show-only templates/node-operator.yaml \
+    --set-string mysql.password=test,mysql.rootPassword=test,redis.password=test "$@"
+}
+
+settings() {
+  render "$@" | sed -n '/^  settings.json: |/{n;p;}' | jq -c .rollout
+}
+
+reject() {
+  local expected=$1 output
+  shift
+  if output=$(render "$@" 2>&1) || [[ $output != *"$expected"* ]]; then
+    printf 'Expected %s, got:\n%s\n' "$expected" "$output" >&2
+    exit 1
+  fi
+}
+
+[[ $(settings) == '{"enabled":true,"excludeNodes":[],"nodeSelector":{},"nodes":[]}' ]]
+[[ $(render | sed -n '/^  settings.json: |/{n;p;}' | jq .releaseRevision) == 1 ]]
+[[ $(settings --set "$scope.enabled=false") == '{"enabled":false,"excludeNodes":[],"nodeSelector":{},"nodes":[]}' ]]
+[[ $(settings --set "$scope.nodes={worker,192.0.2.1}" --set "$scope.excludeNodes={skip}" --set "$scope.nodeSelector.ring=canary") == '{"enabled":true,"excludeNodes":["skip"],"nodeSelector":{"ring":"canary"},"nodes":["worker","192.0.2.1"]}' ]]
+[[ $(settings --set "$scope.nodes={},$scope.excludeNodes={},$scope.nodeSelector=null") == "$(settings)" ]]
+[[ $(settings --set "$scope.nodes=null,$scope.excludeNodes=null" --set-json "$scope.nodeSelector={}") == "$(settings)" ]]
+cmp <(render | sed -n '/^  pod-template.yaml: |/,$p') <(render --set "$scope.nodes={worker}" | sed -n '/^  pod-template.yaml: |/,$p')
+
+for filter in 'nodes={worker}' 'excludeNodes={worker}' 'nodeSelector.ring=canary'; do
+  reject 'enabled=false cannot be combined' --set "$scope.enabled=false,$scope.$filter"
+done
+reject 'nodes and excludeNodes overlap' --set "$scope.nodes={worker},$scope.excludeNodes={worker}"
+reject 'enabled must be a boolean' --set-string "$scope.enabled=false"
+reject 'nodes must be a list' --set "$scope.nodes=worker"
+reject 'nodes must be a list' --set "$scope.nodes={worker,}"
+reject 'excludeNodes must be a list' --set "$scope.excludeNodes={123}"
+reject 'nodeSelector must map' --set "$scope.nodeSelector.ring=true"
+reject 'nodeSelector must be a map' --set "$scope.nodeSelector=canary"
+
+echo 'Compute rollout guard passed.'

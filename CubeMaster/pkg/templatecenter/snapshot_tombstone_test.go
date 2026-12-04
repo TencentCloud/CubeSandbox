@@ -711,6 +711,39 @@ func TestSandboxExistsOnMasterFailClosedOnSpecError(t *testing.T) {
 	}
 }
 
+func TestSandboxExistsOnMasterIgnoresTombstone(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
+		return nil, false
+	})
+	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return nil, sandboxspec.ErrSandboxSpecNotFound
+	})
+
+	const id = "sb-tomb"
+	localcache.DeleteSandboxCache(id)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	localcache.TombstoneSandboxCache(id)
+	if sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("tombstoned sandbox without a spec must count as gone")
+	}
+
+	localcache.SetSandboxCache(id, &localcache.SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
+	if !sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("a live cache entry must count as present")
+	}
+
+	localcache.TombstoneSandboxCache(id)
+	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return &sandboxtypes.CreateCubeSandboxReq{}, nil
+	})
+	if !sandboxExistsOnMaster(context.Background(), id) {
+		t.Fatal("a tombstone with a live spec must still count as present")
+	}
+}
+
 func TestGetTemplateInfoHidesTombstoneDespiteDefinition(t *testing.T) {
 	oldDB := store.db
 	store.db = &gorm.DB{}

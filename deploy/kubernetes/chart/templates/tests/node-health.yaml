@@ -105,10 +105,6 @@ spec:
           {{- end }}
 
           {{- if .Values.cubeNode.enabled }}
-          echo '[health-test] check CubeNode DaemonSet readiness'
-          node_ds="$(kget "{{ include "cube.nodeDaemonSetAPIPath" . }}/${ns}/daemonsets/{{ include "cube.nodeName" . }}")"
-          printf '%s\n' "${node_ds}" | grep -Eq '"numberReady"[[:space:]]*:[[:space:]]*[1-9]'
-          printf '%s\n' "${node_ds}" | grep -Eq '"desiredNumberScheduled"[[:space:]]*:[[:space:]]*[1-9]'
           echo '[health-test] check CubeEgress containers by name in CubeNode pods'
           pods_json="$(kget "/api/v1/namespaces/${ns}/pods?labelSelector=app.kubernetes.io/component%3Dcube-node")"
           # Extract container names precisely instead of grepping the whole JSON,
@@ -131,6 +127,19 @@ spec:
             | awk -F'"' '{print $4}')"
           echo "${container_names}" | grep -qxF 'cube-s3lvol'
           {{- end }}
+    {{- if .Values.cubeNode.enabled }}
+    - name: cube-node-statefulsets
+      image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeNodeOperator "context" $) | quote }}
+      imagePullPolicy: {{ .Values.images.cubeNodeOperator.pullPolicy }}
+      args: ["--check-rollout"]
+      env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: TEMPLATE_NAME
+          value: {{ include "cube.nodeTemplateName" . | quote }}
+    {{- end }}
 {{ if eq (include "cube.cubemastercliEnabled" .) "true" }}
 ---
 apiVersion: v1

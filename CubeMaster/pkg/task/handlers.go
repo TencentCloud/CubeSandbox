@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -264,6 +265,19 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		return nil
 	}
 
+	nodeLost := false
+	if t.NodeID != "" {
+		if n, ok := localcache.GetNode(t.NodeID); ok && n != nil {
+			nodeLost = n.IsMarkedDown()
+		}
+	} else if n, ok := localcache.GetNodesByIp(strings.Split(t.CallEp, ":")[0]); ok && n != nil {
+		nodeLost = n.IsMarkedDown()
+	}
+	killReason := webhook.KillReasonFromContext(ctx)
+	if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
+		killReason = webhook.KillReasonNodeLost
+	}
+
 	err := sandboxlock.WithLock(ctx, req.GetSandboxID(), sandboxlock.Options{
 		Value: "delete",
 		TTL:   sandboxlock.DeleteTTL,
@@ -274,36 +288,41 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		if t.NodeID == "" {
 			_, nodeOK = localcache.GetNodesByIp(hostIP)
 		}
-		handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
-		if err != nil {
-			log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
-			return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
-		}
-		if t.CreateFailover && !handled && !nodeOK {
-			return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
-				"create failover node %s is missing from cache for sandbox %s", hostIP, req.GetSandboxID())
-		}
-		if !handled && nodeOK {
-			rsp, err := cubelet.Destroy(ctx, callEp, req)
-			defer func() {
-				if log.IsDebug() {
-					log.G(ctx).Debugf("Destroy_rsp:%+v", utils.InterfaceToString(rsp))
-				}
-			}()
-
+		if nodeLost {
+			// Node unreachable: drop the pause binding; finish cleanup without contacting it.
+			releaseNodeLostPauseBinding(ctx, req.GetSandboxID())
+		} else {
+			handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
 			if err != nil {
-				log.G(ctx).Errorf("Destroy fail:%+v", err)
-
+				log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
 			}
-			if rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success &&
-				rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_OK {
-				log.G(ctx).Errorf("Destroy error:%+v", rsp)
-				return ret.Errorf(errorcode.MasterCode(rsp.GetRet().GetRetCode()), "%s", rsp.GetRet().GetRetMsg())
+			if t.CreateFailover && !handled && !nodeOK {
+				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+					"create failover node %s is missing from cache for sandbox %s", hostIP, req.GetSandboxID())
 			}
-			// Apply any node-level volume ref-count transitions (1→0) reported by
-			// Cubelet so the volume DB releases the reference held by this node.
-			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+			if !handled && nodeOK {
+				rsp, err := cubelet.Destroy(ctx, callEp, req)
+				defer func() {
+					if log.IsDebug() {
+						log.G(ctx).Debugf("Destroy_rsp:%+v", utils.InterfaceToString(rsp))
+					}
+				}()
+
+				if err != nil {
+					log.G(ctx).Errorf("Destroy fail:%+v", err)
+
+					return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
+				}
+				if rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success &&
+					rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_OK {
+					log.G(ctx).Errorf("Destroy error:%+v", rsp)
+					return ret.Errorf(errorcode.MasterCode(rsp.GetRet().GetRetCode()), "%s", rsp.GetRet().GetRetMsg())
+				}
+				// Apply any node-level volume ref-count transitions (1→0) reported by
+				// Cubelet so the volume DB releases the reference held by this node.
+				volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+			}
 		}
 
 		if t.InsType() == cubebox.InstanceType_cubebox.String() {
@@ -319,7 +338,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			if err := purgeDeletedRouteFn(ctx, req.GetSandboxID(), hostIP); err != nil {
 				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s: %v", req.GetSandboxID(), err)
 			}
-			localcache.DeleteSandboxCache(req.GetSandboxID())
+			localcache.TombstoneSandboxCache(req.GetSandboxID())
 			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
 				log.G(ctx).Warnf("release snapshot runtime refs after destroy failed: %v", err)
 			}
@@ -330,7 +349,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		return err
 	}
 	if lifecyclePublisher.Enabled() && t.InsType() == cubebox.InstanceType_cubebox.String() {
-		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
+		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: killReason})
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -33,6 +34,11 @@ type NodeService interface {
 	// before the limit so the result is not silently truncated.
 	ListOperationsByTypes(ctx context.Context, nodeID string, types []string, limit int) ([]model.NodeOperation, error)
 	DeleteNode(ctx context.Context, nodeID string, force bool) (*model.NodeSnapshot, error)
+
+	MarkNodeDown(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)
+	RecoverNode(ctx context.Context, nodeID, operator string) (*service.NodeDispositionState, error)
+	DestroyNodeSandboxes(ctx context.Context, nodeID, operator string, ids []string) (json.RawMessage, error)
+	EvacuateNode(ctx context.Context, nodeID, operator string, opts service.EvacuateNodeOptions) (json.RawMessage, error)
 
 	GetNodeQuotaView(ctx context.Context, nodeID string) (*model.QuotaView, error)
 	ApplyQuotaPatch(ctx context.Context, nodeID string, patch *model.QuotaSpecPatch, operator string) (*model.QuotaView, *model.PushResult, error)

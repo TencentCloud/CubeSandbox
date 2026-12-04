@@ -117,6 +117,9 @@ type CommonConf struct {
 	EnableGetStatusFromCubelet     bool              `yaml:"enable_get_status_from_cubelet"`
 	DisableHardDelete              bool              `yaml:"disable_hard_delete"`
 
+	// SandboxCacheTTL bounds routing-cache freshness. Default 1m; negative disables.
+	SandboxCacheTTL time.Duration `yaml:"sandbox_cache_ttl"`
+
 	// TemplateCacheTTL is how long template metadata stays in the local cache
 	// before expiring. Default 6 hours, matching the historical behavior.
 	// Shorter values reduce the stale-read window in multi-replica deployments
@@ -241,11 +244,8 @@ type RedisConf struct {
 	// offline node's entry auto-expires; refreshed on every heartbeat write.
 	// A value <= 0 disables the TTL.
 	NodeMetricTTLSec int `yaml:"node_metric_ttl_sec"`
-	// SandboxProxyTTLSec is an OPTIONAL safety TTL (seconds) for sandbox proxy
-	// routing keys. It defaults to 0 (disabled) because the route key has no
-	// refresh path; enabling it is only safe if the TTL exceeds the maximum
-	// sandbox lifetime, otherwise a live route would expire and break routing.
-	// Normal teardown removes the key via DEL.
+	// SandboxProxyTTLSec is an optional safety TTL in seconds; 0 disables it.
+	// Live routes have no keepalive, so a short TTL breaks routing.
 	SandboxProxyTTLSec int `yaml:"sandbox_proxy_ttl_sec"`
 }
 
@@ -960,6 +960,20 @@ func preComHandleConf(config *Config) error {
 		config.Common.CleanSandboxCacheInterval = 2 * time.Hour
 	}
 
+	switch {
+	case config.Common.SandboxCacheTTL == 0:
+		config.Common.SandboxCacheTTL = time.Minute
+	case config.Common.SandboxCacheTTL < 0:
+		// Negative keeps the TTL disabled (host never expires).
+	default:
+		// Sub-second TTLs re-read Redis on every request; clamp to keep routing local.
+		if config.Common.SandboxCacheTTL < time.Second {
+			CubeLog.Warnf("common.sandbox_cache_ttl=%v is below 1s and would put Redis back on the routing hot path; clamping to 1s",
+				config.Common.SandboxCacheTTL)
+			config.Common.SandboxCacheTTL = time.Second
+		}
+	}
+
 	if config.Common.GraceFullStopTimeoutInSec == 0 {
 		config.Common.GraceFullStopTimeoutInSec = 120
 	}
@@ -996,11 +1010,7 @@ func preComHandleConf(config *Config) error {
 			// TTL only auto-cleans offline nodes and never expires live ones.
 			config.RedisConf.NodeMetricTTLSec = 600
 		}
-		// SandboxProxyTTLSec intentionally has no positive default: the proxy
-		// route key is written once at sandbox creation with no refresh path, so
-		// any TTL shorter than the max sandbox lifetime would expire a live
-		// route and break CubeProxy. Lifecycle is managed by explicit DEL.
-		// Leave it 0 (disabled) unless a refresh mechanism is added first.
+		// SandboxProxyTTLSec stays disabled because live routes have no keepalive.
 	}
 	if config.Common.DbMaxRetryCount == 0 {
 		config.Common.DbMaxRetryCount = 5

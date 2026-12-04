@@ -148,10 +148,81 @@ func TestIsSystemLabelKey(t *testing.T) {
 }
 
 func TestValidateLabelKeyRejectsSystemLabels(t *testing.T) {
-	for _, key := range []string{"kubernetes.io/hostname", "cube.cloud.tencentcloud.com/instance-type"} {
+	for _, key := range []string{"kubernetes.io/hostname", "cube.cloud.tencentcloud.com/instance-type", model.LabelDisposition} {
 		if err := service.ValidateLabelKey(key); !errors.Is(err, service.ErrReservedLabel) {
 			t.Errorf("ValidateLabelKey(%q) = %v, want ErrReservedLabel", key, err)
 		}
+	}
+}
+
+// The disposition mirror is control-plane owned: generic writes are rejected,
+// a replace keeps the stored value, and Cubelet registration cannot overwrite
+// it. The in-process control-plane method remains the write path.
+func TestDispositionLabelProtection(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-1"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, "down"); err != nil {
+		t.Fatalf("control-plane write: %v", err)
+	}
+
+	if err := svc.UpdateNodeLabels(ctx, "node-1", map[string]string{model.LabelDisposition: "down"}, "admin"); !errors.Is(err, service.ErrReservedLabel) {
+		t.Fatalf("generic update disposition = %v, want ErrReservedLabel", err)
+	}
+	if err := svc.ReplaceNodeLabels(ctx, "node-1", map[string]string{model.LabelDisposition: "down"}, "admin"); !errors.Is(err, service.ErrReservedLabel) {
+		t.Fatalf("generic replace disposition = %v, want ErrReservedLabel", err)
+	}
+	if err := svc.DeleteNodeLabel(ctx, "node-1", model.LabelDisposition, "admin"); !errors.Is(err, service.ErrReservedLabel) {
+		t.Fatalf("generic delete disposition = %v, want ErrReservedLabel", err)
+	}
+
+	// A user-label replace must preserve the control-plane value.
+	if err := svc.ReplaceNodeLabels(ctx, "node-1", map[string]string{"zone": "gz"}, "admin"); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	snap, err := svc.GetNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	if got := snap.Labels[model.LabelDisposition]; got != "down" {
+		t.Fatalf("replace dropped disposition, got %q", got)
+	}
+
+	// Cubelet registration reports labels it does not own; the stored value wins.
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{
+		NodeID: "node-1",
+		Labels: map[string]string{model.LabelDisposition: "down"},
+	}); err != nil {
+		t.Fatalf("re-register: %v", err)
+	}
+	snap, err = svc.GetNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	if got := snap.Labels[model.LabelDisposition]; got != "down" {
+		t.Fatalf("cubelet overwrote disposition, got %q", got)
+	}
+	if got := service.CountUserLabels(snap.Labels); got != 1 {
+		t.Fatalf("CountUserLabels = %d, want 1 (zone only)", got)
+	}
+
+	// The control-plane method can remove it again.
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", model.LabelDisposition, ""); err != nil {
+		t.Fatalf("control-plane delete: %v", err)
+	}
+	snap, err = svc.GetNode(ctx, "node-1")
+	if err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	if _, ok := snap.Labels[model.LabelDisposition]; ok {
+		t.Fatalf("control-plane delete left label: %v", snap.Labels)
+	}
+
+	// Reject control-plane writes for non-control-plane keys.
+	if err := svc.UpdateControlPlaneLabel(ctx, "node-1", "team", "infra"); !errors.Is(err, service.ErrReservedLabel) {
+		t.Fatalf("UpdateControlPlaneLabel(team) = %v, want ErrReservedLabel", err)
 	}
 }
 

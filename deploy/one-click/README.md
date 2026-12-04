@@ -621,6 +621,15 @@ CUBE_S3_BUCKET=cube-volumes
 CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 ```
 
+The same endpoint is used for template distribution: when template artifacts are
+stored in S3, CubeMaster gives Cubelet a presigned URL on the control node's
+`CUBE_S3_ENDPOINT`, and Cubelet downloads from it directly. The compute node must
+reach that endpoint and, for HTTPS, trust its certificate; proxy settings in
+Cubelet's environment apply. Otherwise Cubelet falls back to downloading through
+CubeMaster after a short timeout. To always download through CubeMaster, set
+`CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` in the control node's
+`.one-click.env` and restart `cube-sandbox-cubemaster`.
+
 `cube proxy` and its DNS resolution are mandatory capabilities in one-click. The following two values in `.env` must remain `1`:
 
 ```bash

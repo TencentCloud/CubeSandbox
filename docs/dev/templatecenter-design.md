@@ -108,6 +108,22 @@ Public `/cube/template*` routes on CubeMaster:
 | GET/HEAD `/cube/template/artifact/download` | proxied to TC | file serving / S3 redirect |
 | GET `/cube/template/artifact/...` (rootfs, CA) | CubeMaster (local) | cubelet pulls from the shared disk via master |
 
+When the artifact store backend is `s3` and the artifact lives in it,
+distribution also hands Cubelet a presigned object-store URL in
+`cube.master.rootfs.artifact.direct_url`, next to the unchanged CubeMaster URL
+and token. Cubelet tries the direct URL first, without the Cube token, and falls
+back once to the CubeMaster URL on any failure, resuming a partial file there;
+the sha256 check gates both. Set
+`CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` on CubeMaster to keep every
+download on the CubeMaster route.
+
+The direct URL is signed with CubeMaster's `CUBE_S3_*` endpoint, so Cubelet
+must be able to reach that endpoint. If it cannot, the download falls back to
+CubeMaster after the 5-second connect timeout or the 10-second
+response-header timeout instead of failing. A body that stops arriving for 30
+seconds falls back the same way. Operator-facing notes are in the one-click
+README and the multi-node and hybrid deployment guides.
+
 `RegisterTemplateRoutes` (the TC process) registers only the uncached pure-DB
 and file-serving subset. The two lists are pinned by contract tests
 (`TestCubeRoutesTemplateWritesStayOnCubeMaster`,

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Guard for cube-node's default network mode and for the host-port preflight that
-# only makes sense under it. No cluster required.
+# Guard for cube-node Pod networking and node-init network checks.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -37,49 +36,119 @@ import sys
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if re.search(r"(?m)^kind:\s*DaemonSet\s*$", doc)
+    if "  pod-template.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
 pathlib.Path(sys.argv[2]).write_text(matches[0] + "\n")
 PY
 }
 
 render "$TMP_DIR/base.yaml"
+render "$TMP_DIR/pause.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=12
+render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
+render "$TMP_DIR/tke.yaml" --set global.platform=tke
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
   --set bootstrap.nodeInit.checkHostPorts=false
 extract_big_pod "$TMP_DIR/base.yaml" "$TMP_DIR/base-node.yaml"
+extract_big_pod "$TMP_DIR/pause.yaml" "$TMP_DIR/pause-node.yaml"
+extract_big_pod "$TMP_DIR/host.yaml" "$TMP_DIR/host-node.yaml"
+extract_big_pod "$TMP_DIR/tke.yaml" "$TMP_DIR/tke-node.yaml"
 extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
 extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
 
-# The default decides whether sandbox tap devices survive Big Pod recreation, so
-# it is asserted rather than left to the values file alone.
-grep -qx '      hostNetwork: true' "$TMP_DIR/base-node.yaml" \
-  || fail "cube-node must default to the host network"
-grep -qx '      dnsPolicy: ClusterFirstWithHostNet' "$TMP_DIR/base-node.yaml" \
-  || fail "host network requires ClusterFirstWithHostNet for in-cluster DNS"
-
-# Opting into the Pod network flips both, so the opt-out stays usable.
+grep -qx '      hostNetwork: false' "$TMP_DIR/base-node.yaml" \
+  || fail "cube-node must use Pod networking"
+grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/base-node.yaml" \
+  || fail "Pod networking requires ClusterFirst"
 grep -qx '      hostNetwork: false' "$TMP_DIR/podnet-node.yaml" \
   || fail "cubeNode.hostNetwork=false must render the Pod network"
 grep -qx '      dnsPolicy: ClusterFirst' "$TMP_DIR/podnet-node.yaml" \
   || fail "the Pod network must render ClusterFirst"
+grep -qx '      hostNetwork: true' "$TMP_DIR/host-node.yaml" \
+  || fail "host networking must be applied to the Big Pod"
+grep -qx '      dnsPolicy: ClusterFirstWithHostNet' "$TMP_DIR/host-node.yaml" \
+  || fail "host networking must preserve cluster DNS"
+host_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/host-node.yaml" | sed -n 's/^        - name: //p')"
+[[ "$host_init_order" == wait-node-prep ]] || fail "unexpected host networking init containers: $host_init_order"
+grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/host-node.yaml" | grep -q 'value: "false"$' \
+  || fail "CubeEgress must tear down its rules on the host network"
+[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 5 ]] \
+  || fail "host mode must reach preflight and node preparation"
+grep -q 'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never' "$TMP_DIR/tke-node.yaml" \
+  || fail "TKE Pod mode must retain the fixed-IP annotation"
+[[ "$(grep -c 'tke.cloud.tencent.com/eni-ip:' "$TMP_DIR/tke-node.yaml")" == 2 ]] \
+  || fail "TKE Pod mode must request an ENI IP"
+grep -q '"ipClaimCleanup":"tke-vpcipclaim"' "$TMP_DIR/tke-node.yaml" \
+  || fail "TKE Pod mode must clean up the installed claim"
+grep -q 'resources: \["vpcipclaims"\]' "$TMP_DIR/tke.yaml" \
+  || fail "TKE Pod mode must grant claim cleanup permissions"
+if grep -Eq 'tke.cloud.tencent.com/(vpc-ip-claim-delete-policy|eni-ip)|resources: \["vpcipclaims"\]' "$TMP_DIR/host.yaml"; then
+  fail "host mode must not request or manage TKE fixed Pod IPs"
+fi
+grep -q '"ipClaimCleanup":"none"' "$TMP_DIR/host-node.yaml" || fail "host mode must disable claim cleanup"
+pod_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TMP_DIR/base-node.yaml" | sed -n 's/^        - name: //p' | paste -sd ' ' -)"
+[[ "$pod_init_order" == 'wait-node-prep cube-net-init' ]] \
+  || fail "unexpected Pod networking init containers: $pod_init_order"
+grep -Fq 'command: ["/usr/local/bin/cube-net-init"]' "$TMP_DIR/base-node.yaml" \
+  || fail "Pod networking must run cube-net-init"
+if render "$TMP_DIR/host-migrate.yaml" --set cubeNode.hostNetwork=true \
+    --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap 2> "$TMP_DIR/host-migrate.log"; then
+  fail "the chart accepted migrate-tap on the host network"
+fi
+grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/host-migrate.log" \
+  || fail "the chart must identify supported strategies in host mode"
+for unsupported in migrate-tap drain; do
+  if render "$TMP_DIR/invalid-strategy.yaml" --set-string "cubeNode.statefulSet.upgradeStrategy.type=$unsupported" 2> "$TMP_DIR/invalid-strategy.log"; then
+    fail "the chart accepted $unsupported"
+  fi
+  grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/invalid-strategy.log" \
+    || fail "the chart must identify supported upgrade strategies"
+done
+grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":12,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/pause-node.yaml" \
+  || fail "the operator must receive pause-resume"
+grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/base-node.yaml" \
+  || fail "the operator must default to pause-resume"
+if grep -Eq 'name: (cube-net-gate|CUBE_UPGRADE_STRATEGY)$|--(upgrade-strategy|startup-gate|sandbox-cidr|pin-dir|ifindex-floor)' "$TMP_DIR/base-node.yaml" "$TMP_DIR/host-node.yaml"; then
+  fail "the Pod template must not include TAP migration settings"
+fi
+if render "$TMP_DIR/no-ops.yaml" --set cubeOps.enabled=false 2> "$TMP_DIR/no-ops.log"; then
+  fail "pause-resume without CubeOps must be rejected"
+fi
+grep -Fq 'pause-resume requires CubeOps and CubeMaster endpoints' "$TMP_DIR/no-ops.log" \
+  || fail "pause-resume must report missing control-plane dependencies"
+if render "$TMP_DIR/invalid-concurrency.yaml" --set cubeNode.statefulSet.upgradeStrategy.type=pause-resume --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=0 2> "$TMP_DIR/invalid-concurrency.log"; then
+  fail "pause-resume must reject non-positive concurrency"
+fi
+grep -Fq 'pause-resume requires a positive drain timeout and pause/resume concurrency' "$TMP_DIR/invalid-concurrency.log" \
+  || fail "pause-resume must identify invalid limits"
+if render "$TMP_DIR/flat-concurrency.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseConcurrency=8 2> "$TMP_DIR/flat-concurrency.log"; then
+  fail "the chart must reject flat pause-resume settings"
+fi
+grep -Fq 'pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume' "$TMP_DIR/flat-concurrency.log" \
+  || fail "the chart must identify the pauseResume settings block"
+grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "true"' \
+  || fail "Pod network egress must preserve rules on shutdown"
+grep -q '"helm.sh/hook": post-install,post-upgrade,post-rollback' "$TMP_DIR/base.yaml" \
+  || fail "rollout check must run on install, upgrade and rollback"
+grep -Fq 'args: ["--wait-rollout"]' "$TMP_DIR/base.yaml" \
+  || fail "rollout hook must use the operator CLI"
+grep -Fq 'args: ["--check-rollout"]' "$TMP_DIR/base.yaml" \
+  || fail "helm test must check the desired version"
 
-# hostNetwork is a Pod field: cube-s3lvol inherits it and must not carry its own
-# copy, which the API server would reject.
+# hostNetwork belongs to the Pod, not its containers.
 if [ "$(grep -c 'hostNetwork:' "$TMP_DIR/s3lvol-node.yaml")" != "1" ]; then
   fail "hostNetwork must be declared once per Pod"
 fi
 grep -q 'name: cube-s3lvol' "$TMP_DIR/s3lvol-node.yaml" \
   || fail "expected the s3lvol sidecar in the same Pod"
-grep -qx '      hostNetwork: true' "$TMP_DIR/s3lvol-node.yaml" \
+grep -qx '      hostNetwork: false' "$TMP_DIR/s3lvol-node.yaml" \
   || fail "the sidecar must inherit the Pod's network mode"
 
-# The host-port preflight runs from cube-node-init, so the Bootstrap DaemonSet
-# has to carry both the switch and the mode that gates it.
+# Bootstrap must pass both host-port preflight settings to node init.
 extract_bootstrap() {
   python3 - "$1" <<'PY'
 import pathlib
@@ -113,8 +182,8 @@ def envs(path):
 base, podnet = envs(sys.argv[1]), envs(sys.argv[2])
 if base.get("CHECK_HOST_PORTS") != "true":
     raise SystemExit(f"CHECK_HOST_PORTS must default to true, got {base.get('CHECK_HOST_PORTS')!r}")
-if base.get("CUBE_NODE_HOST_NETWORK") != "true":
-    raise SystemExit("the default render must tell node-init it is on the host network")
+if base.get("CUBE_NODE_HOST_NETWORK") != "false":
+    raise SystemExit("the default render must tell node-init it is on the Pod network")
 if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966":
     raise SystemExit(f"unexpected default port set: {base.get('HOST_PORT_RESERVED_PORTS')!r}")
 if base.get("PREP_GENERATION") != "2":
@@ -132,9 +201,7 @@ if ! grep -A1 'name: HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" 
   fail "enabling s3lvol must add its listen port to the checked set: $(grep -A1 HOST_PORT_RESERVED_PORTS "$TMP_DIR/s3lvol-bootstrap.yaml")"
 fi
 
-# The sentinel writer (write-node-prep-ready) must see the same reserved-port
-# set as cube-node-init, or its host_ports fingerprint field can never match
-# and SKIP_IF_NODE_PREP_READY is permanently defeated.
+# Node init and the readiness marker must agree on reserved ports.
 python3 - "$TMP_DIR/base-bootstrap.yaml" "$TMP_DIR/s3lvol-bootstrap.yaml" <<'PY' || exit 1
 import pathlib
 import re
@@ -160,10 +227,8 @@ for path in (sys.argv[1], sys.argv[2]):
         raise SystemExit(f"init vs write-node-prep-ready HOST_PORT_RESERVED_PORTS mismatch in {path}")
 PY
 
-# Port resolution is tested against a fixture tree: the real one needs a host.
-# /proc/net/tcp is hex, column 4 is the state (0A = LISTEN), column 10 the inode.
+# Use a fake procfs to test socket ownership.
 [ -f "$NODE_PREP_LIB" ] || fail "missing $NODE_PREP_LIB"
-# 4420 stands in for the s3lvol listen port the chart only adds when it is on.
 HOST_PORT_RESERVED_PORTS="9998 9999 9966 4420"
 export HOST_PORT_RESERVED_PORTS
 # shellcheck disable=SC1090
@@ -197,9 +262,7 @@ cat > "$fixture/1/net/tcp6" <<'EOF'
    0: 00000000000000000000000001000000:270E 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11117 1 0000000000000000 100 0 0 10 0
 EOF
 
-# 9999 is held by our own cubelet (comm only — fallback), 9966 by a foreign
-# nginx, 4420 by a thread whose comm is not in the allow-list but whose exe
-# is, 8080 and 12345 are none of our business. 9998 (tcp6) has no holder.
+# Cover known, foreign, and unknown owners, and ignore unreserved ports.
 printf 'cubelet\n' > "$fixture/4242/comm"
 ln -s 'socket:[11111]' "$fixture/4242/fd/7"
 printf 's3lvol_tgt\n' > "$fixture/5555/comm"
@@ -254,9 +317,7 @@ case "$conflicts" in
   *) ;;
 esac
 
-# check_host_ports gating, extracted from cube-node-init.sh (sourcing the script
-# would run every other check). The port preflight answers to its own switch and
-# the network mode only — the CIDR skip must not turn it off.
+# Host-port preflight is independent of CIDR preflight.
 init_body="$(sed -n '/^check_host_ports()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"
 [ -n "$init_body" ] || fail "could not extract check_host_ports() from cube-node-init.sh"
 eval "$init_body"
@@ -298,8 +359,7 @@ assert_check_runs true true 1
 assert_check_skipped false true 0
 assert_check_skipped true false 0
 
-# CIDR listing must enter the host netns when cube-node is on the host
-# network; bootstrap itself is always on the Pod network.
+# Query host CIDRs in the host network namespace.
 cidr_fn="$(sed -n '/^cidr_ip()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"
 [ -n "$cidr_fn" ] || fail "could not extract cidr_ip() from cube-node-init.sh"
 eval "$cidr_fn"
@@ -320,4 +380,26 @@ sed -n '/^check_cidr_conflict()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scr
   | grep -q 'cidr_ip -o -4' \
   || fail "check_cidr_conflict must list addrs/routes via cidr_ip"
 
-echo "cube-node host-network default guard passed"
+(
+  STATE_DIR="$TMP_DIR/sentinel"
+  PREP_GENERATION=test
+  PREP_MODE=noop
+  PVM_ENABLED=0
+  NODE_INIT_ENABLED=0
+  . "$NODE_PREP_LIB"
+  mkdir -p "$STATE_DIR"
+  ready_file="$(node_prep_ready_path)"
+  CUBE_NODE_HOST_NETWORK=false
+  node_prep_compute_fingerprint > "$ready_file"
+  if grep -q '^host_network=' "$ready_file"; then fail "Pod mode must retain the existing sentinel format"; fi
+  node_prep_host_sentinel_is_ready || fail "the existing Pod mode sentinel must be accepted"
+  CUBE_NODE_HOST_NETWORK=true
+  if node_prep_host_sentinel_is_ready; then fail "a Pod mode sentinel must not admit a host mode Pod"; fi
+  node_prep_compute_fingerprint > "$ready_file"
+  grep -qx 'host_network=true' "$ready_file" || fail "host mode must be recorded in the sentinel"
+  node_prep_host_sentinel_is_ready || fail "host mode must accept the matching sentinel"
+  CUBE_NODE_HOST_NETWORK=false
+  if node_prep_host_sentinel_is_ready; then fail "a host mode sentinel must not admit a Pod mode Pod"; fi
+)
+
+echo "cube-node network guard passed"

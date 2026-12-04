@@ -14,12 +14,15 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -83,6 +86,68 @@ func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error 
 	return nil
 }
 
+// directDownloadIdleTimeout aborts a direct download whose body stops
+// arriving, so the CubeMaster fallback still has CreateImage time left.
+var directDownloadIdleTimeout = 30 * time.Second
+
+// directDownloadClient bounds connect, response-header and body-idle time so
+// an unreachable or stalled object store fails over to CubeMaster instead of
+// hanging the CreateImage call. A transfer that keeps making progress is not
+// time-limited.
+var directDownloadClient = func() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	t.ResponseHeaderTimeout = 10 * time.Second
+	return &http.Client{Transport: idleTimeoutTransport{base: t}}
+}()
+
+// idleTimeoutTransport cancels a request when one read of its response body
+// waits longer than directDownloadIdleTimeout. Time spent between reads (disk
+// writes, hashing a resumed prefix) does not count. Only that request is
+// canceled, not the caller's context.
+type idleTimeoutTransport struct{ base http.RoundTripper }
+
+func (t idleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	body := &idleTimeoutBody{ReadCloser: resp.Body, idle: directDownloadIdleTimeout, cancel: cancel}
+	body.timer = time.AfterFunc(body.idle, func() {
+		body.fired.Store(true)
+		cancel()
+	})
+	body.timer.Stop()
+	resp.Body = body
+	return resp, nil
+}
+
+type idleTimeoutBody struct {
+	io.ReadCloser
+	idle   time.Duration
+	timer  *time.Timer
+	fired  atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.idle)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && b.fired.Load() {
+		err = fmt.Errorf("no data from object store for %s: %w", b.idle, err)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages.ImageSpec) error {
 	if spec == nil || spec.Annotations == nil {
 		return fmt.Errorf("image spec annotations are empty")
@@ -96,6 +161,43 @@ func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages
 	if err := os.MkdirAll(filepath.Dir(imagePath), 0o755); err != nil {
 		return err
 	}
+	// Try the presigned object-store URL first. It needs no Cube token, and the
+	// sha256 check is what makes bytes from it trustworthy. Any failure,
+	// including a stalled body, falls back to CubeMaster once; a partial file
+	// left behind is resumed there.
+	if directURL := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactDirectURL]); directURL != "" && expectedSHA != "" {
+		err := downloadArtifact(ctx, directDownloadClient, imagePath, directURL, "", expectedSHA, spec)
+		if err == nil {
+			log.G(ctx).Infof("downloaded rootfs artifact %s from object store", filepath.Base(imagePath))
+			return nil
+		}
+		log.G(ctx).Warnf("object store download of %s failed, falling back to CubeMaster: %v", filepath.Base(imagePath), withoutURLQuery(err))
+	}
+	token := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactToken])
+	if err := downloadArtifact(ctx, http.DefaultClient, imagePath, downloadURL, token, expectedSHA, spec); err != nil {
+		return withoutURLQuery(err)
+	}
+	log.G(ctx).Infof("downloaded rootfs artifact %s from CubeMaster", filepath.Base(imagePath))
+	return nil
+}
+
+// withoutURLQuery drops the query from a transport error's URL: it holds the
+// presigned signature or the CubeMaster artifact token, and the error reaches
+// logs and the replica status.
+func withoutURLQuery(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			u.RawQuery = ""
+			urlErr.URL = u.String()
+		}
+	}
+	return err
+}
+
+// downloadArtifact fetches one source into imagePath, resuming a partial
+// <imagePath>.download when expectedSHA can validate the assembled file.
+func downloadArtifact(ctx context.Context, client *http.Client, imagePath, downloadURL, token, expectedSHA string, spec *cubeimages.ImageSpec) error {
 	tmpPath := imagePath + ".download"
 	// imagePath is keyed by artifact ID, not by content: leftover bytes may
 	// come from an older build and cannot be trusted without a digest to
@@ -106,7 +208,7 @@ func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages
 		resumeFrom = st.Size()
 		havePartial = true
 	}
-	resp, err := fetchArtifactResp(ctx, downloadURL, spec, havePartial, resumeFrom)
+	resp, err := fetchArtifactResp(ctx, client, downloadURL, token, havePartial, resumeFrom)
 	if err != nil {
 		return err
 	}
@@ -152,7 +254,7 @@ func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages
 		// without Range in the same call so the caller sees no failure.
 		resp.Body.Close()
 		_ = os.Remove(tmpPath)
-		resp, err = fetchArtifactResp(ctx, downloadURL, spec, false, 0)
+		resp, err = fetchArtifactResp(ctx, client, downloadURL, token, false, 0)
 		if err != nil {
 			return err
 		}
@@ -390,7 +492,7 @@ func sparseCopy(dst sparseFile, hasher hash.Hash, src io.Reader, bufSize int, st
 	return totalBytes, nil
 }
 
-func fetchArtifactResp(ctx context.Context, downloadURL string, spec *cubeimages.ImageSpec, withRange bool, resumeFrom int64) (*http.Response, error) {
+func fetchArtifactResp(ctx context.Context, client *http.Client, downloadURL, token string, withRange bool, resumeFrom int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
@@ -398,10 +500,10 @@ func fetchArtifactResp(ctx context.Context, downloadURL string, spec *cubeimages
 	if withRange {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeFrom))
 	}
-	if token := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactToken]); token != "" {
+	if token != "" {
 		req.Header.Set("X-Cube-Artifact-Token", token)
 	}
-	return http.DefaultClient.Do(req)
+	return client.Do(req)
 }
 
 // contentRange is a parsed Content-Range header value. start and end are -1

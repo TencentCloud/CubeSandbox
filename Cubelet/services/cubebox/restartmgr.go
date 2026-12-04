@@ -18,8 +18,10 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/statusclient"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telnet"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"google.golang.org/protobuf/proto"
@@ -39,6 +41,9 @@ type restartMgr struct {
 	abandoned map[string]struct{}
 	httpC     *http.Client
 	reporter  *statusReporter
+	// ownership confirms with CubeMaster that this node still owns the
+	// sandboxes it found on disk. Nil means the gate is disabled.
+	ownership *ownershipGate
 	// slots limits concurrent restart rebuilds; nil means unbounded.
 	slots chan struct{}
 }
@@ -105,6 +110,23 @@ func (m *restartMgr) bind(s *service) {
 		return
 	}
 	m.restarter = s
+	host, _ := utils.GetInstanceID()
+	m.ownership = &ownershipGate{
+		client:  statusclient.NewFromConfig(),
+		hostID:  host,
+		restart: m.restartRecovered,
+		reclaim: s.reclaimOwnedByAnother,
+	}
+}
+
+// restartRecovered puts a sandbox found dead at startup back into the backoff
+// loop, after CubeMaster confirms ownership when the gate is active.
+func (m *restartMgr) restartRecovered(c ownershipCandidate) {
+	if m == nil || c.req == nil {
+		return
+	}
+	m.Start(c.sandboxID, c.req)
+	m.OnExit(c.sandboxID, c.exitCode, c.exitReason)
 }
 
 func restartDisabled() bool {
@@ -421,42 +443,54 @@ func (m *restartMgr) OnExit(sandboxID string, exitCode int32, reason restartpoli
 // Recover reattaches probes after this process restarts. Sandboxes already
 // terminated go back into the backoff loop when the policy says so.
 func (m *restartMgr) Recover() {
-	if m == nil || restartDisabled() || m.store == nil {
+	if m == nil || m.store == nil {
 		return
 	}
+	restartsAllowed := !restartDisabled()
+	// Every row is a reclaim candidate, including Never sandboxes and paused
+	// ones: they own disks and network names just like a restartable sandbox.
+	// Only restartable, non-paused sandboxes can additionally be restarted.
+	cands := make([]ownershipCandidate, 0, len(m.store.List()))
 	for _, cb := range m.store.List() {
-		if cb == nil || cb.IsPaused() {
+		if cb == nil {
 			continue
 		}
-		if cb.UserMarkDeletedTime != nil {
-			continue
-		}
+		cand := ownershipCandidate{sandboxID: cb.ID}
+		// A row marked deleted by a user (or by a half-finished reclaim) is a
+		// reclaim-only candidate: it still owns disks, but nothing may
+		// restart it. Including it makes a failed reclaim retry on the next
+		// boot instead of leaking the instance forever.
 		req, err := cb.CopyOriginalRequest()
-		if err != nil || req == nil || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
-			continue
-		}
-		// Skip terminal restart states.
+		restartable := restartsAllowed && cb.UserMarkDeletedTime == nil && err == nil && req != nil &&
+			!cb.IsPaused() && restartpolicy.KeepsRequest(req.GetRestartPolicy())
 		switch cb.RestartState {
 		case restartpolicy.StateGaveUp, restartpolicy.StateSucceeded, restartpolicy.StateFailed:
+			restartable = false
+		}
+		if restartable {
+			cand.req = req
+			// A crash between restart-destroy and create leaves the cubebox
+			// row with no containers. Treat that the same as an exited one.
+			cand.dead = (cb.MainStatus() != nil && cb.MainStatus().IsTerminated()) ||
+				(len(cb.AllContainers()) == 0 && cb.LastExitReason != "")
+		}
+		if cand.dead {
+			cand.exitCode, cand.exitReason = recoveredExit(cb)
+			cands = append(cands, cand)
 			continue
 		}
-		// A crash between restart-destroy and create leaves the cubebox row
-		// with no containers. Treat that the same as an exited sandbox.
-		dead := (cb.MainStatus() != nil && cb.MainStatus().IsTerminated()) ||
-			(len(cb.AllContainers()) == 0 && cb.LastExitReason != "")
-		if dead {
-			exitCode, reason := recoveredExit(cb)
-			m.Start(cb.ID, req)
-			m.OnExit(cb.ID, exitCode, reason)
-			continue
+		if restartable {
+			// Only backfill the stability anchor for live sandboxes (avoid
+			// persisting invented FinishedAt before exit handling).
+			m.backfillStableAnchor(cb)
+			// A live sandbox keeps its probe; a revoked verdict reclaims it.
+			if !config.RecoverLivenessProbesDisabled() {
+				m.Start(cb.ID, req)
+			}
 		}
-		// Only backfill the stability anchor for live sandboxes (avoid persisting invented FinishedAt before exit handling).
-		m.backfillStableAnchor(cb)
-		if config.RecoverLivenessProbesDisabled() {
-			continue
-		}
-		m.Start(cb.ID, req)
+		cands = append(cands, cand)
 	}
+	m.reconcileOwnership(cands)
 }
 
 // recoveredExit resolves the exit code and reason for a sandbox found stopped at recovery:

@@ -100,6 +100,34 @@
     "invalidInteger": "{{field}}必须是非负整数。",
     "invalidMem": "内存配额格式错误：需为数字（可带小数）+ Ki/Mi/Gi/Ti 单位，如 262144Mi。"
   },
+  "disposition": {
+    "title": "节点处置",
+    "state": {
+      "down": "失联",
+      "unhealthy": "失联"
+    },
+    "recover": "恢复节点",
+    "recoverHint": "恢复只清除失联标签，不会删除任何沙箱。节点重新投用前请另行恢复调度。",
+    "confirm": "确认",
+    "cancel": "取消",
+    "destroy": "销毁全部沙箱",
+    "markDown": "标记失联",
+    "unhealthyHint": "该节点已停止上报。若主机确实不可用，请标记为失联，以便控制面接管其沙箱。",
+    "plan": "迁移计划",
+    "evacuate": "迁移沙箱",
+    "evacuateConfirmHint": "请确认主机已断电，输入 {{nodeID}} 以执行跨机疏散：",
+    "confirmEvacuate": "确认迁移",
+    "recovered": "节点已恢复。",
+    "markedDown": "节点已标记为失联。",
+    "destroyed": "已提交沙箱销毁。",
+    "evacuated": "迁移已执行。",
+    "planEmpty": "没有受影响的沙箱。",
+    "planSandbox": "沙箱",
+    "planSource": "恢复源",
+    "planResult": "结果",
+    "planReason": "原因",
+    "planTarget": "目标节点"
+  },
   "labels": {
     "add": "添加标签",
     "addRow": "添加标签",

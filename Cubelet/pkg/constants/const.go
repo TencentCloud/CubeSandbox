@@ -231,6 +231,12 @@ const (
 	// can know this, so Cubelet takes it as fact and refuses a restore it
 	// cannot satisfy instead of failing later on an unexplained catalog miss.
 	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
+	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"
+	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
+	// to cold-boot from the rootfs artifact alone (no guest memory).
+	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
 	// MasterAnnotationDesiredSandboxID asks createid to use this sandbox ID
 	// instead of generating a new one (Resume-from-pause / same-ID recreate).
 	MasterAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
@@ -250,6 +256,7 @@ const (
 	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
 	MasterAnnotationRootfsArtifactURL       = "cube.master.rootfs.artifact.url"
 	MasterAnnotationRootfsArtifactToken     = "cube.master.rootfs.artifact.token"
+	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
 	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"

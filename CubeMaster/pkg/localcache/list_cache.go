@@ -14,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
+// listCache holds per-process routing hints; expiry keeps the entry, deletion drops it.
 var (
 	listCache = &sync.Map{}
 )
@@ -22,37 +23,163 @@ type SandboxCache struct {
 	SandboxID string
 	HostID    string
 	HostIP    string
+
+	// expireAt bounds routing freshness only; zero means no TTL was applied.
+	expireAt time.Time
 }
 
 func cleanSandboxCache() {
 	listCache = &sync.Map{}
 }
 
-func GetSandboxCache(sandboxID string) *SandboxCache {
+// sandboxCacheTTL returns the configured entry TTL, or 0 when disabled.
+func sandboxCacheTTL() time.Duration {
+	cfg := config.GetConfig()
+	if cfg == nil || cfg.Common == nil {
+		return 0
+	}
+	return cfg.Common.SandboxCacheTTL
+}
+
+// SandboxCacheSnapshot is a version token for a cached entry.
+type SandboxCacheSnapshot struct {
+	entry *SandboxCache
+}
+
+// LoadSandboxCacheSnapshot returns a resolved copy plus its version token.
+func LoadSandboxCacheSnapshot(sandboxID string) (*SandboxCache, SandboxCacheSnapshot) {
 	val, ok := listCache.Load(sandboxID)
 	if !ok {
+		return nil, SandboxCacheSnapshot{}
+	}
+	stored, _ := val.(*SandboxCache)
+	if stored == nil {
+		return nil, SandboxCacheSnapshot{}
+	}
+	cp := *stored
+	cp.HostIP = ResolveNodeIP(cp.HostID, cp.HostIP)
+	return &cp, SandboxCacheSnapshot{entry: stored}
+}
+
+// GetSandboxCache returns a copy of the entry regardless of age, with HostIP
+// resolved by HostID.
+func GetSandboxCache(sandboxID string) *SandboxCache {
+	cache, _ := LoadSandboxCacheSnapshot(sandboxID)
+	return cache
+}
+
+func isSandboxCacheFresh(cache *SandboxCache) bool {
+	return cache != nil && (cache.expireAt.IsZero() || !time.Now().After(cache.expireAt))
+}
+
+// GetFreshSandboxCache returns the entry only within its TTL.
+func GetFreshSandboxCache(sandboxID string) *SandboxCache {
+	cache := GetSandboxCache(sandboxID)
+	if !isSandboxCacheFresh(cache) {
 		return nil
 	}
-	cp := *val.(*SandboxCache)
-	cp.HostIP = ResolveNodeIP(cp.HostID, cp.HostIP)
-	return &cp
+	return cache
 }
 
 func DeleteSandboxCache(sandboxID string) {
 	listCache.Delete(sandboxID)
 }
 
-func SetSandboxCache(sandboxID string, cache *SandboxCache) {
-	if cache == nil {
-		return
+// TombstoneSandboxCache retains the ID without a routable host.
+func TombstoneSandboxCache(sandboxID string) {
+	SetSandboxCache(sandboxID, &SandboxCache{SandboxID: sandboxID})
+}
+
+// TombstoneSandboxCacheIfUnchanged retains the ID if the snapshot is current.
+func TombstoneSandboxCacheIfUnchanged(sandboxID string, snapshot SandboxCacheSnapshot) bool {
+	return SetSandboxCacheIfUnchanged(sandboxID, snapshot, &SandboxCache{SandboxID: sandboxID})
+}
+
+// IsTombstone reports whether an entry counts as deleted: it exists but has no
+// host attached.
+func IsTombstone(cache *SandboxCache) bool {
+	return cache != nil && cache.HostID == "" && cache.HostIP == ""
+}
+
+// HasSandboxRoute reports whether the cache or the proxy map names a host.
+// Expired entries still count as present; tombstones do not.
+func HasSandboxRoute(ctx context.Context, sandboxID string) bool {
+	if cache := GetSandboxCache(sandboxID); cache != nil && !IsTombstone(cache) {
+		return true
 	}
+	_, ok := GetSandboxProxyMap(ctx, sandboxID)
+	return ok
+}
+
+// ExpireSandboxCache marks an entry stale without forgetting the sandbox ID.
+func ExpireSandboxCache(sandboxID string) {
+	for {
+		val, ok := listCache.Load(sandboxID)
+		if !ok {
+			return
+		}
+		stored, _ := val.(*SandboxCache)
+		if stored == nil {
+			return
+		}
+		cp := *stored
+		cp.expireAt = time.Unix(1, 0)
+		if listCache.CompareAndSwap(sandboxID, val, &cp) {
+			return
+		}
+	}
+}
+
+func prepareSandboxCache(cache *SandboxCache) *SandboxCache {
 	cp := *cache
 	if cp.HostID == "" && cp.HostIP != "" {
 		if n, ok := GetNodesByIp(cp.HostIP); ok {
 			cp.HostID = n.ID()
 		}
 	}
-	listCache.Store(sandboxID, &cp)
+	cp.expireAt = time.Time{}
+	if ttl := sandboxCacheTTL(); ttl > 0 {
+		cp.expireAt = time.Now().Add(ttl)
+	}
+	return &cp
+}
+
+func SetSandboxCache(sandboxID string, cache *SandboxCache) {
+	if cache == nil {
+		return
+	}
+	listCache.Store(sandboxID, prepareSandboxCache(cache))
+}
+
+// SetSandboxCacheIfUnchanged writes only if the observed version is current.
+// A zero snapshot requires the key to remain absent.
+func SetSandboxCacheIfUnchanged(sandboxID string, snapshot SandboxCacheSnapshot, cache *SandboxCache) bool {
+	if cache == nil {
+		return false
+	}
+	cp := prepareSandboxCache(cache)
+	if snapshot.entry == nil {
+		_, loaded := listCache.LoadOrStore(sandboxID, cp)
+		return !loaded
+	}
+	return listCache.CompareAndSwap(sandboxID, snapshot.entry, cp)
+}
+
+// SetSandboxCacheIfAbsent keeps List and scan results from overwriting a
+// fresh host or a tombstone.
+func SetSandboxCacheIfAbsent(sandboxID string, cache *SandboxCache) {
+	if cache == nil {
+		return
+	}
+	for {
+		prev, snapshot := LoadSandboxCacheSnapshot(sandboxID)
+		if isSandboxCacheFresh(prev) || IsTombstone(prev) {
+			return
+		}
+		if SetSandboxCacheIfUnchanged(sandboxID, snapshot, cache) {
+			return
+		}
+	}
 }
 
 func ListKnownSandboxIDs() []string {

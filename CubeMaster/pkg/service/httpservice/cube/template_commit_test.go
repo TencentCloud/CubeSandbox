@@ -105,9 +105,7 @@ func TestHandleSandboxCommitActionAllowsMissingCreateRequest(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(localcache.GetSandboxCache, func(sandboxID string) *localcache.SandboxCache {
-		return &localcache.SandboxCache{SandboxID: sandboxID, HostIP: "10.0.0.1"}
-	})
+	seedSandboxRoute(t, "sb-1", "10.0.0.1")
 	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
 		return &node.Node{InsID: "node-1", IP: ip}, true
 	})
@@ -145,9 +143,7 @@ func TestHandleSandboxCommitActionSanitizesInternalErrors(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(localcache.GetSandboxCache, func(sandboxID string) *localcache.SandboxCache {
-		return &localcache.SandboxCache{SandboxID: sandboxID, HostIP: "10.0.0.1"}
-	})
+	seedSandboxRoute(t, "sb-1", "10.0.0.1")
 	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
 		return &node.Node{InsID: "node-1", IP: ip}, true
 	})
@@ -244,7 +240,7 @@ func TestHandleSandboxCommitActionReportsRouteSpanBusinessStatus(t *testing.T) {
 			name: "sandbox not found",
 			body: `{"requestID":"req-1","sandbox_id":"sb-missing"}`,
 			stub: func(p *gomonkey.Patches) {
-				p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return nil })
+				localcache.DeleteSandboxCache("sb-missing")
 				p.ApplyFunc(sandbox.SandboxInfo, func(context.Context, *types.GetCubeSandboxReq) *types.GetCubeSandboxRes {
 					return &types.GetCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_NotFound), RetMsg: "no such sandbox"}}
 				})

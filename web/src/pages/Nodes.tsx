@@ -140,6 +140,17 @@ export default function NodesPage() {
                     {n.hostname && n.hostname !== n.nodeID && (
                       <CardDescription className="font-mono text-xs">{n.nodeID}</CardDescription>
                     )}
+                    {n.labels?.['cube.ops/disposition'] && (
+                      <Badge
+                        tone={n.labels['cube.ops/disposition'] === 'down' ? 'err' : 'warn'}
+                        className="mt-1 font-mono text-[11px]"
+                      >
+                        {t(
+                          `disposition.state.${n.labels['cube.ops/disposition']}`,
+                          n.labels['cube.ops/disposition'],
+                        )}
+                      </Badge>
+                    )}
                     {n.machineType && (
                       <Link
                         to={`/nodes?machineType=${encodeURIComponent(n.machineType)}`}

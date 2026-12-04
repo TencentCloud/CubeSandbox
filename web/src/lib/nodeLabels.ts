@@ -23,6 +23,7 @@
 
 export const MACHINE_TYPE_KEY = 'cube.cubesandbox.io/machine-type';
 export const ISOLATION_KEY = 'cube.cloud.tencentcloud.com/scheduling-disabled';
+export const DISPOSITION_KEY = 'cube.ops/disposition';
 
 const SYSTEM_LABEL_PREFIXES = [
   'kubernetes.io',
@@ -53,12 +54,14 @@ export function isIsolationKey(key: string): boolean {
  * actions on the same page.
  */
 export function isReadOnlyLabelKey(key: string): boolean {
-  return !isIsolationKey(key) && isSystemLabelKey(key);
+  return !isIsolationKey(key) && (isSystemLabelKey(key) || key === DISPOSITION_KEY);
 }
 
 /** Keys a bulk replace keeps at their stored value. */
 export function isReplaceProtectedKey(key: string): boolean {
-  return isIsolationKey(key) || isMachineTypeKey(key) || isSystemLabelKey(key);
+  return (
+    isIsolationKey(key) || isMachineTypeKey(key) || key === DISPOSITION_KEY || isSystemLabelKey(key)
+  );
 }
 
 /** Labels an operator manages: shown as editable in the UI. */

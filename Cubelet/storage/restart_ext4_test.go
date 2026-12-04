@@ -370,3 +370,16 @@ func TestRepairExt4AfterCrashRealCleanImage(t *testing.T) {
 		t.Fatalf("disk not clean after repair: %v %s", err, out)
 	}
 }
+
+// The two repair policies must stay distinguishable: a same-host restart
+// forces a full check, while a snapshot rootfs only replays its journal.
+func TestExt4FsckArgs(t *testing.T) {
+	got := strings.Join(ext4FsckArgs("/dev/x", true), " ")
+	if got != "e2fsck -fy /dev/x" {
+		t.Fatalf("restart args = %q", got)
+	}
+	got = strings.Join(ext4FsckArgs("/dev/x", false), " ")
+	if got != "e2fsck -y /dev/x" {
+		t.Fatalf("snapshot args = %q", got)
+	}
+}
