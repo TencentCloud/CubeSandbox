@@ -253,6 +253,9 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		status = "error"
 	}
 	message := job.Phase
+	if step := job.BuildStepText(); step != "" && status == "building" {
+		message += ": " + step
+	}
 	if job.ErrorMessage != "" {
 		message = job.ErrorMessage
 	}

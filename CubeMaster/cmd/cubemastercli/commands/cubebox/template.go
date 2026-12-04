@@ -1544,6 +1544,9 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	if job.PullTotalLayers > 0 {
 		log.Printf("pull_layers: %d/%d\n", job.PullCompletedLayers, job.PullTotalLayers)
 	}
+	if step := job.BuildStepText(); step != "" {
+		log.Printf("build_step: %s\n", step)
+	}
 	log.Printf("distribution: %d/%d ready, %d failed\n", job.ReadyNodeCount, job.ExpectedNodeCount, job.FailedNodeCount)
 	if job.TemplateSpecFingerprint != "" {
 		log.Printf("template_spec_fingerprint: %s\n", job.TemplateSpecFingerprint)

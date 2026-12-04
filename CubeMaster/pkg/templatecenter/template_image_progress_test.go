@@ -20,6 +20,10 @@ func TestOverlayTemplateImageJobPullProgressUsesRedisForRunningJob(t *testing.T)
 		PullTotalLayers:     5,
 		PullCompletedLayers: 3,
 		PullSpeedBPS:        20,
+		BuildStep:           "apply",
+		BuildStepUnit:       "layers",
+		BuildStepDone:       2,
+		BuildStepTotal:      5,
 	}, true)
 	defer restore()
 
@@ -35,6 +39,9 @@ func TestOverlayTemplateImageJobPullProgressUsesRedisForRunningJob(t *testing.T)
 
 	if info.PullDownloadedBytes != 60 || info.PullCompletedLayers != 3 || info.PullSpeedBPS != 20 {
 		t.Fatalf("live progress was not overlaid: %+v", info)
+	}
+	if got := info.BuildStepText(); got != "apply 2/5 layers (40%)" {
+		t.Fatalf("live build step was not overlaid: %q", got)
 	}
 }
 
