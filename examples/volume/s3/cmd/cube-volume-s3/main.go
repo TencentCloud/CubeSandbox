@@ -10,8 +10,10 @@
 //	destroy — delete that folder from the bucket (control plane)
 //	attach  — mount the bucket folder on the node with s3fs (data plane)
 //	detach  — unmount s3fs when no sandbox uses the volume anymore
+//	presign — sign object-store URLs the SDK uses to read volume content
 //
-// CubeMaster calls create/destroy when users create/delete volumes via API.
+// CubeMaster calls create/destroy when users create/delete volumes via API,
+// and presign when the SDK reads volume content.
 // Cubelet calls attach/detach when sandboxes start/stop using a volume.
 //
 // Calling convention: one process per operation.
@@ -86,6 +88,10 @@ type options struct {
 	volumeBaseDir string
 	privateData   string
 	metadata      string
+	contentOp     string
+	path          string
+	recursive     bool
+	continuation  string
 }
 
 // createResponse is the Controller create hook reply.
@@ -148,7 +154,7 @@ func parseFlags() *options {
 	opts := &options{metadata: "{}"}
 
 	fs := flag.NewFlagSet("cube-volume-s3", flag.ExitOnError)
-	fs.StringVar(&opts.op, "op", "", "operation: create|destroy|attach|detach")
+	fs.StringVar(&opts.op, "op", "", "operation: create|destroy|attach|detach|presign")
 	fs.StringVar(&opts.volumeID, "volume-id", "", "volume ID")
 	fs.StringVar(&opts.name, "name", "", "human-readable volume label")
 	fs.StringVar(&opts.sandboxID, "sandbox-id", "", "sandbox ID")
@@ -157,6 +163,10 @@ func parseFlags() *options {
 	fs.StringVar(&opts.volumeBaseDir, "volume-base-dir", "", "parent dir host_path must live under")
 	fs.StringVar(&opts.privateData, "private-data", "", "opaque state from create")
 	fs.StringVar(&opts.metadata, "metadata", "{}", "opaque map from the matching attach")
+	fs.StringVar(&opts.contentOp, "content-op", "", "presign: read|stat|list")
+	fs.StringVar(&opts.path, "path", "", "presign: volume-relative path")
+	fs.BoolVar(&opts.recursive, "recursive", false, "presign list: no delimiter")
+	fs.StringVar(&opts.continuation, "continuation", "", "presign list: continuation token")
 
 	// CubeMaster and Cubelet always pass flags, never positional arguments.
 	_ = fs.Parse(os.Args[1:])
@@ -175,6 +185,8 @@ func run(ctx context.Context, opts *options) error {
 		return doAttach(ctx, opts)
 	case "detach":
 		return doDetach(opts)
+	case "presign":
+		return doPresign(ctx, opts)
 	default:
 		return fmt.Errorf("unknown op: %s", opts.op)
 	}

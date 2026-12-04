@@ -298,6 +298,31 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 {"error":""}
 ```
 
+#### Presign (optional, binary only)
+
+CubeMaster calls Presign when the SDK reads volume content (`Volume.read_file`, `list`, `get_info`, `exists`). The plugin returns presigned object-store URLs; the SDK sends them to the store itself, so file bytes never pass through Cube. A volume whose driver has no Presign, or is an rpc plugin, returns HTTP 501. Presign must not contact the store: SigV4 signing is local.
+
+| Direction | Field | Type | Description |
+|-----------|-------|------|-------------|
+| Input | `volumeID` | string | Volume to read |
+| Input | `private_data` | string | Persisted state returned by Create; omitted as `--private-data` when empty |
+| Input | `content-op` | string | `read`, `stat` or `list` |
+| Input | `path` | string | Volume-relative path, validated by CubeMaster (no leading `/`, no `.`/`..`/empty segment); omitted for the root. `read` is never called for the root |
+| Input | `recursive` | bool | `list` only: list without a delimiter |
+| Input | `continuation` | string | `list` only: `NextContinuationToken` of the previous page |
+| Output | `urls` | map[string]string | `read`: `file` (GET on the object). `stat`: `file` (HEAD on the object), `dir` (HEAD on `<key>/`), `list` (ListObjectsV2 of `<key>/`, `max-keys=1`); only `dir` (HEAD on the volume prefix) for the root. `list`: `list` (ListObjectsV2) |
+| Output | `prefix` | string | `list` only: the key prefix the list URL lists under |
+| Output | `expires_at` | int64 | Unix seconds; CubeMaster rejects a reply that is already expired |
+| Output | `error` | string | `""` on success |
+
+The plugin chooses the bucket, prefix, credentials, endpoint and lifetime from `private_data`. Never return URLs that reach keys outside the volume.
+
+```bash
+/opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
+
+{"urls":{"file":"https://s3.example.com/bucket/volumes/my-vol/data/a.csv?X-Amz-Signature=..."},"expires_at":1767000000,"error":""}
+```
+
 ### 1.6 `private_data` Contract
 
 - Legacy `POST /volumes` keeps its existing `name` / `driver` schema; `POST /v2/volumes` accepts optional `private_data` and forwards it unchanged to CubeMaster `POST /cube/volume`.
