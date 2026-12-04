@@ -3410,7 +3410,7 @@ class TestTemplateAPI:
                 enable_ivshmem=True,
                 backend="s3",
                 user="1000:1000",
-                cgroup_mode="legacy",
+                cgroup_version="v1",
                 config=config,
             )
 
@@ -3431,7 +3431,7 @@ class TestTemplateAPI:
                 "enableIvshmem": True,
                 "backend": "s3",
                 "user": "1000:1000",
-                "cgroupMode": "legacy",
+                "cgroupVersion": "v1",
             },
             headers={"Content-Type": "application/json"},
             timeout=config.request_timeout,
@@ -3447,7 +3447,7 @@ class TestTemplateAPI:
             Template.build(image="python:3.11-slim", config=make_config())
         assert "backend" not in post.call_args.kwargs["json"]
         assert "user" not in post.call_args.kwargs["json"]
-        assert "cgroupMode" not in post.call_args.kwargs["json"]
+        assert "cgroupVersion" not in post.call_args.kwargs["json"]
 
     def test_build_rejects_allow_out_domain_without_deny_all(self):
         with pytest.raises(ApiError, match="must disable public outbound traffic or include '0.0.0.0/0' in deny_out") as exc:

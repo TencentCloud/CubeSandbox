@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use utoipa::{IntoParams, ToSchema};
 use validator::Validate;
 
-pub mod cgroup_mode;
+pub mod cgroup_version;
 pub mod snapshot_mode;
 pub use snapshot_mode::{normalize_request, SnapshotMode};
 
@@ -1976,37 +1976,21 @@ mod tests {
     }
 
     #[test]
-    fn create_template_request_accepts_cgroup_mode_wire_name() {
-        // The public wire name is camelCase `cgroupMode`: a wrong
-        // #[serde(rename)] would make deserialization silently drop
-        // client input while every struct-level test stays green.
-        let req: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
-            "image": "example.invalid/sandbox:latest",
-            "cgroupMode": "legacy"
-        }))
-        .expect("create template request should deserialize");
+    fn create_template_request_accepts_cgroup_version_spellings() {
+        // `cgroupVersion` is the public wire name and `cgroup_version` its
+        // snake_case spelling, like `ttl_seconds` / `allow_out`. The internal
+        // `cgroup_mode` spelling is accepted too, so an internal-vocabulary
+        // value such as "legacy" reaches the normalizer and is rejected
+        // explicitly instead of being dropped by a wrong `#[serde(rename)]`.
+        for key in ["cgroupVersion", "cgroup_version", "cgroup_mode"] {
+            let req: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
+                "image": "example.invalid/sandbox:latest",
+                (key): "v1"
+            }))
+            .expect("create template request should deserialize");
 
-        assert_eq!(req.cgroup_mode.as_deref(), Some("legacy"));
-    }
-
-    #[test]
-    fn create_template_request_ignores_internal_cgroup_mode_name() {
-        // `cgroup_mode` is the internal CubeMaster/Cubelet field name, not
-        // the public wire name. The request struct does not deny unknown
-        // fields, so the snake_case spelling deserializes fine while the
-        // value is silently dropped — the exact silent failure this
-        // feature exists to prevent. Pinning it here makes the trap
-        // visible in the contract tests.
-        let req: CreateTemplateRequest = serde_json::from_value(serde_json::json!({
-            "image": "example.invalid/sandbox:latest",
-            "cgroup_mode": "legacy"
-        }))
-        .expect("request with an unknown field should still deserialize");
-
-        assert_eq!(
-            req.cgroup_mode, None,
-            "snake_case cgroup_mode is not the public wire name; clients must send cgroupMode"
-        );
+            assert_eq!(req.cgroup_version.as_deref(), Some("v1"), "wire name {key}");
+        }
     }
 
     #[test]
@@ -2165,6 +2149,11 @@ pub struct TemplateDetail {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_internet_access: Option<bool>,
+    /// Cgroup hierarchy version the template was created with: "v1" or "v2".
+    /// Read from the stored create request; "v2" unless the request selects
+    /// the legacy hierarchy.
+    #[serde(rename = "cgroupVersion")]
+    pub cgroup_version: String,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
     /// Latest create/rebuild job id for the template.
@@ -2253,10 +2242,17 @@ pub struct CreateTemplateRequest {
     #[serde(rename = "enableIvshmem", default)]
     pub enable_ivshmem: Option<bool>,
     /// Cgroup hierarchy for the template and every sandbox created from it:
-    /// `""`/omitted (default, unified v2) or `"legacy"` (cgroup v1, required
-    /// by Android-based guests). Validated at the API edge.
-    #[serde(rename = "cgroupMode", default)]
-    pub cgroup_mode: Option<String>,
+    /// "v1" (cgroup v1, required by Android-based guests) or "v2" (unified
+    /// hierarchy, the default when omitted). Translated at the API edge to
+    /// CubeMaster's internal `cgroup_mode` ("v1" → "legacy"). `cgroup_version`
+    /// is accepted as the snake_case spelling.
+    #[serde(
+        rename = "cgroupVersion",
+        alias = "cgroup_version",
+        alias = "cgroup_mode",
+        default
+    )]
+    pub cgroup_version: Option<String>,
     /// Optional template-level QoS. Every sandbox created from this template
     /// receives the same independent ingress and egress network ceilings.
     #[serde(default)]
@@ -2346,6 +2342,9 @@ pub struct BlockIoQosConfig {
 }
 
 /// Body for POST /templates/:id (rebuild).
+///
+/// A rebuild replays the stored create request, so `cgroupVersion` cannot
+/// change here; the field is rejected with a 400 instead of being dropped.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RebuildTemplateRequest {
     #[serde(flatten)]

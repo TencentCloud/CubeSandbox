@@ -15,7 +15,7 @@ use crate::{
     },
     error::{AppError, AppResult},
     models::{
-        cgroup_mode, CreateTemplateRequest, RebuildTemplateRequest, TemplateAliasLookupResponse,
+        cgroup_version, CreateTemplateRequest, RebuildTemplateRequest, TemplateAliasLookupResponse,
         TemplateBuildJob, TemplateBuildStatus, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleHook,
         TemplateNodeCompatView, TemplateSummary,
@@ -142,9 +142,10 @@ impl TemplateService {
         let alias = template_alias_from_request(&body);
         let qos = build_template_qos(&body)?;
         let lifecycle = build_template_lifecycle(body.lifecycle.as_ref())?;
-        // Fail fast at the API edge with the same wording CubeMaster uses,
-        // so an invalid mode never reaches the build job.
-        let cgroup_mode = cgroup_mode::normalize_request(body.cgroup_mode.as_deref())
+        // Fail fast at the API edge so an invalid version never reaches the
+        // build job: "v1" becomes CubeMaster's internal "legacy" selector and
+        // "v2" or an omitted field leaves the default unified hierarchy.
+        let cgroup_mode = cgroup_version::normalize_request(body.cgroup_version.as_deref())
             .map_err(|e| AppError::BadRequest(e.message()))?;
 
         let req = CreateTemplateFromImageReq {
@@ -188,6 +189,18 @@ impl TemplateService {
         template_id: String,
         body: RebuildTemplateRequest,
     ) -> AppResult<TemplateBuildJob> {
+        // CubeMaster's redo replays the stored create request and has no
+        // cgroup field, so a hierarchy cannot change through a rebuild.
+        // Reject it instead of letting it disappear into `extra`.
+        for key in CGROUP_VERSION_REQUEST_KEYS {
+            if body.extra.contains_key(key) {
+                return Err(AppError::BadRequest(format!(
+                    "cgroupVersion cannot be changed by a rebuild; it is inherited from the \
+                     stored template request. Remove {key:?} or create a new template"
+                )));
+            }
+        }
+
         let req = RedoTemplateReq {
             request_id: new_request_id(),
             template_id,
@@ -359,6 +372,8 @@ fn template_detail_from_cubemaster(
         .and_then(|v| v.get("cube_network_config"))
         .and_then(|v| v.get("allowInternetAccess"))
         .and_then(|v| v.as_bool());
+    let cgroup_version =
+        cgroup_version_from_create_request(resp.create_request.as_ref()).to_string();
 
     TemplateDetail {
         template_id: string_or(resp.template_id, fallback_id),
@@ -373,9 +388,29 @@ fn template_detail_from_cubemaster(
         configured_qos: resp.configured_qos.map(Into::into),
         network_type,
         allow_internet_access,
+        cgroup_version,
         job_id: non_empty(resp.job_id),
         aliases: alias_values_from_display_name(&resp.display_name),
     }
+}
+
+/// Every request-body spelling of the cgroup-version field. Used to reject
+/// the field where it cannot take effect.
+const CGROUP_VERSION_REQUEST_KEYS: [&str; 4] = [
+    "cgroupVersion",
+    "cgroup_version",
+    "cgroupMode",
+    "cgroup_mode",
+];
+
+/// Read the public `cgroupVersion` out of the create request CubeMaster
+/// stored for a template.
+fn cgroup_version_from_create_request(create_request: Option<&serde_json::Value>) -> &'static str {
+    cgroup_version::from_stored_mode(
+        create_request
+            .and_then(|v| v.get("cgroup_mode"))
+            .and_then(|v| v.as_str()),
+    )
 }
 
 fn template_summary_from_cubemaster(s: crate::cubemaster::TemplateSummaryItem) -> TemplateSummary {
@@ -888,7 +923,7 @@ mod tests {
             allow_out: Some(vec!["172.67.0.0/16".to_string()]),
             deny_out: Some(vec!["10.0.0.0/8".to_string()]),
             enable_ivshmem: Some(true),
-            cgroup_mode: None,
+            cgroup_version: None,
             qos: None,
             with_cube_ca: Some(false),
             backend: Some("s3".to_string()),
@@ -1263,7 +1298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_template_forwards_cgroup_mode_legacy() {
+    async fn create_template_translates_cgroup_version_v1_to_legacy() {
         use axum::{extract::State, routing::post, Json, Router};
         use serde_json::Value;
         use std::sync::Arc;
@@ -1308,7 +1343,7 @@ mod tests {
             "cubebox".to_string(),
         );
         let mut req = sample_request();
-        req.cgroup_mode = Some("legacy".to_string());
+        req.cgroup_version = Some("v1".to_string());
 
         service
             .create_template(req)
@@ -1325,7 +1360,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_template_rejects_invalid_cgroup_mode_without_forwarding() {
+    async fn create_template_rejects_invalid_cgroup_version_without_forwarding() {
         use axum::{extract::State, routing::post, Json, Router};
         use serde_json::Value;
         use std::sync::Arc;
@@ -1369,26 +1404,32 @@ mod tests {
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
             "cubebox".to_string(),
         );
-        let mut req = sample_request();
-        req.cgroup_mode = Some("v1".to_string());
+        // Public vocabulary only: the internal "legacy" word and an empty
+        // value are rejected just like an unknown version.
+        for version in ["v3", "legacy", "", "V1"] {
+            let mut req = sample_request();
+            req.cgroup_version = Some(version.to_string());
 
-        let err = match service.create_template(req).await {
-            Err(e) => e,
-            Ok(_) => panic!("invalid cgroup_mode must fail fast"),
-        };
-        assert!(matches!(err, AppError::BadRequest(_)));
-        assert!(
-            err.to_string().contains("cgroup_mode_invalid"),
-            "unexpected error: {err}"
-        );
+            let err = match service.create_template(req).await {
+                Err(e) => e,
+                Ok(_) => panic!("invalid cgroupVersion {version:?} must fail fast"),
+            };
+            assert!(matches!(err, AppError::BadRequest(_)), "{version:?}: {err}");
+            let message = err.to_string();
+            assert!(
+                message.contains("cgroup_version_invalid")
+                    && message.contains("supported values are \"v1\" and \"v2\""),
+                "the error must name the public values, got {message}"
+            );
+        }
         assert!(
             capture.body.lock().await.is_none(),
-            "invalid cgroup_mode must not reach CubeMaster"
+            "an invalid cgroupVersion must not reach CubeMaster"
         );
     }
 
     #[tokio::test]
-    async fn create_template_normalizes_blank_cgroup_mode_to_omitted() {
+    async fn create_template_omits_cgroup_mode_for_v2_and_default() {
         use axum::{extract::State, routing::post, Json, Router};
         use serde_json::Value;
         use std::sync::Arc;
@@ -1432,24 +1473,101 @@ mod tests {
             CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
             "cubebox".to_string(),
         );
-        let mut req = sample_request();
-        req.cgroup_mode = Some("   ".to_string());
+        for version in [Some("v2"), None] {
+            let mut req = sample_request();
+            req.cgroup_version = version.map(str::to_string);
 
-        service
-            .create_template(req)
-            .await
-            .expect("blank cgroup_mode means the default unified mode");
+            service
+                .create_template(req)
+                .await
+                .expect("v2 and an omitted field both mean the default unified mode");
 
-        let body = capture
-            .body
-            .lock()
-            .await
-            .clone()
-            .expect("request body should be captured");
-        assert!(
-            body.get("cgroup_mode").is_none(),
-            "blank cgroup_mode must be omitted, got {body}"
+            let body = capture
+                .body
+                .lock()
+                .await
+                .clone()
+                .expect("request body should be captured");
+            assert!(
+                body.get("cgroup_mode").is_none(),
+                "cgroup_mode must be omitted for {version:?}, got {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_template_rejects_cgroup_version_instead_of_dropping_it() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use serde_json::Value;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn redo_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            *capture.body.lock().await = Some(body);
+            Json(serde_json::json!({ "RequestID": "req-1", "ret": { "ret_code": 0 } }))
+        }
+
+        let capture = Capture::default();
+        let cubemaster_url = spawn_server(
+            Router::new()
+                .route("/cube/template/redo", post(redo_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let service = TemplateService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
         );
+        let mut body = RebuildTemplateRequest {
+            extra: serde_json::Map::new(),
+        };
+        body.extra
+            .insert("cgroupVersion".to_string(), serde_json::json!("v1"));
+
+        let err = match service.rebuild_template("tpl-1".to_string(), body).await {
+            Err(e) => e,
+            Ok(_) => panic!("cgroupVersion on a rebuild must fail fast"),
+        };
+        assert!(matches!(err, AppError::BadRequest(_)));
+        assert!(
+            err.to_string().contains("cannot be changed by a rebuild"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            capture.body.lock().await.is_none(),
+            "a rejected rebuild must not reach CubeMaster"
+        );
+    }
+
+    #[test]
+    fn template_detail_reports_cgroup_version_from_the_stored_request() {
+        for (stored, expected) in [
+            (Some(serde_json::json!({ "cgroup_mode": "legacy" })), "v1"),
+            (Some(serde_json::json!({ "cgroup_mode": "" })), "v2"),
+            (Some(serde_json::json!({})), "v2"),
+            (None, "v2"),
+        ] {
+            let resp: crate::cubemaster::TemplateResponse =
+                serde_json::from_value(serde_json::json!({
+                    "template_id": "tpl-1",
+                    "status": "READY",
+                    "ret": { "ret_code": 0, "ret_msg": "success" },
+                    "create_request": stored,
+                }))
+                .expect("template response should deserialize");
+
+            let detail = template_detail_from_cubemaster(resp, "tpl-1");
+            assert_eq!(detail.cgroup_version, expected, "stored request {stored:?}");
+        }
     }
 
     #[tokio::test]
