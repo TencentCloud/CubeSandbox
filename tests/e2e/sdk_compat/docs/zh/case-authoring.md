@@ -58,7 +58,8 @@ pytestmark = [
 - `p3`：发布前长运行或破坏性场景；
 - `slow`：超过常规 PR 时间预算；
 - `requires_internet`：需要稳定公网的网络用例；
-- `requires_cubeproxy`：依赖 CubeProxy 与 lifecycle-manager 的平台路径；
+- `requires_cubeproxy`：需要 CubeProxy 路由；
+- `platform_lifecycle`：需显式启用的节点空闲超时及流量唤醒验收；
 - `requires_code_interpreter`：依赖 stateful Code Interpreter/Jupyter。
 
 环境 marker 不会替代 capability marker。例如网络用例通常同时需要
@@ -281,7 +282,7 @@ finally:
     resumed.close()
 ```
 
-平台生命周期用例应增加 `slow`、`requires_cubeproxy` 与
+平台生命周期用例应增加 `slow`、`platform_lifecycle` 与
 `requires_capability(PLATFORM_LIFECYCLE)`，并使用：
 
 - `wait_for_platform_pause`；
@@ -389,7 +390,7 @@ pytest --run-e2e --sdk-e2e-trace -vv \
 3. `SDK_E2E_REPORT_DIR` 下同一 node ID 的事件（串行为 `events.jsonl`，
    xdist 并行时在 `events-gw*.jsonl` 之一）；
 4. sandbox `info().raw` 中的 state、endAt、metadata；
-5. 平台生命周期场景下的 CubeProxy heartbeat 与 lifecycle-manager 日志。
+5. 空闲超时场景查看所属节点的 Cubelet 和 CubeMaster 日志；流量唤醒失败时检查 CubeProxy 路由与鉴权。
 
 禁止将真实 API key、JWT、私钥、密码或业务敏感输入写入 command、code、metadata
 或自定义断言消息。框架会脱敏常见字段，但不能保证识别任意业务格式。
@@ -405,7 +406,7 @@ pytest --run-e2e --sdk-e2e-trace -vv \
 | 捕获所有异常就通过 | 掩盖 SDK 或环境回归 | 匹配稳定异常类型/消息 |
 | 公网依赖没有 marker | CI 环境失败难以解释 | `requires_internet` 与可配置 target |
 | 自建第二实例没有 cleanup | 泄漏资源 | `managed_control_sandbox` |
-| 只把 `running` 后的数据面失败当作正常延迟 | 掩盖 CLM/后端回归 | `running` 后直接执行数据面操作；失败时保留 trace 并报告为后端故障 |
+| 只把 `running` 后的数据面失败当作正常延迟 | 掩盖恢复链路回归 | `running` 后直接执行数据面操作；失败时保留 trace 并报告为后端故障 |
 
 ## 10. 合入前检查
 

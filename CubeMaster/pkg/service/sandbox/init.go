@@ -10,6 +10,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapconcurrent"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 )
 
 type local struct {
@@ -41,5 +42,6 @@ func Init(ctx context.Context, cfg *config.Config) error {
 		}
 	}
 
+	go pausesnap.RunExpiry(ctx, expirePausedSandbox)
 	return nil
 }

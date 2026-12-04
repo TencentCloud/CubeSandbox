@@ -54,10 +54,11 @@ func readUpdateDestroyEvent(t *testing.T, p *webhook.BufferedPublisher) map[stri
 		return nil
 	}
 }
-func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
+func TestTimeoutWebhookRequiresCommittedDeadline(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
+	runningTimeoutFixture(t, nil)
 	localcache.SetSandboxCache("sb-timeout", &localcache.SandboxCache{SandboxID: "sb-timeout", HostIP: "127.0.0.1"})
 	defer localcache.DeleteSandboxCache("sb-timeout")
 	old := getTimeoutProvider()
@@ -71,17 +72,16 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 		{"finite", timeoutFixture{1700000000123, nil}, 5, true},
 		{"zero", timeoutFixture{1700000000123, nil}, 0, true},
 		{"infinite", timeoutFixture{0, nil}, -1, false},
-		{"provider-error-fallback", timeoutFixture{0, errors.New("read")}, 5, true},
-		{"missing-provider-fallback", nil, 5, true},
-		{"zero-result-fallback", timeoutFixture{0, nil}, 5, true},
+		{"provider-error", timeoutFixture{0, errors.New("read")}, 5, false},
+		{"missing-provider", nil, 5, false},
+		{"unconfirmed-deadline", timeoutFixture{0, nil}, 5, false},
 		{"invalid", timeoutFixture{1700000000123, nil}, -2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := lifecycleBuffer(t)
 			SetTimeoutProvider(tc.provider)
-			before := time.Now().UnixMilli()
 			rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: "sb-timeout", Timeout: tc.value})
-			if tc.value >= -1 {
+			if tc.event || tc.name == "infinite" {
 				require.Equal(t, 200, rsp.Ret.RetCode)
 			} else {
 				require.NotEqual(t, 200, rsp.Ret.RetCode)
@@ -91,9 +91,7 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 				body := readUpdateDestroyEvent(t, p)
 				require.Equal(t, "sb-timeout", body["sandbox_id"])
 				require.Equal(t, time.UnixMilli(rsp.EndAt).UTC().Format(time.RFC3339), body["event_data"].(map[string]any)["set_timeout"])
-				if strings.Contains(tc.name, "fallback") {
-					require.GreaterOrEqual(t, rsp.EndAt, before+5000)
-				}
+				require.EqualValues(t, 1700000000123, rsp.EndAt)
 			}
 			require.Empty(t, p.Events())
 		})
@@ -105,8 +103,6 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 		require.Equal(t, 200, rsp.Ret.RetCode)
 		readUpdateDestroyEvent(t, p)
 	}
-	// Resume's shared refresh helper retains ordinary context and never publishes.
-	refreshTimeoutMeta(context.Background(), "sb-timeout", 5)
 	require.Empty(t, p.Events())
 }
 
@@ -162,6 +158,7 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		f.order = append(f.order, "spec-put")
 		return f.specErr
 	})
+	p.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
 	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
 	// Patching the function itself covers both the sync (sandbox) and async

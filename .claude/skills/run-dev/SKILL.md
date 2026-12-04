@@ -49,7 +49,6 @@ This builds: cubemaster, cubelet, cubevsmapdump, network-agent, agent, cubeapi, 
 | `make shim` | containerd shim + runtime | Rust | ~2min |
 | `make network-agent` | Network management | Go | ~30s |
 | `make cubevsmapdump` | eBPF map dump tool | Go | ~20s |
-| `make cube-proxy-sidecar` | Proxy sidecar (dev only) | Go | ~20s |
 | `make cubecow-smoke` | CubeCoW smoke test | Go + Rust | ~60s |
 | `make cube-init` / `make guest-init` | Guest PID1 (`cube-init`) | Rust (musl) | ~30s |
 | `make agent-ext4` / `make cube-agent-ext4` | Independent `cube-agent.ext4` (+ version) | Rust + e2fsprogs | ~2min |

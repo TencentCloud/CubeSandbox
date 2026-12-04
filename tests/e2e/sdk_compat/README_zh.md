@@ -203,8 +203,7 @@ pytest --collect-only -q cases/lifecycle/test_pause_resume.py
 
 ### 平台生命周期测试
 
-自动 pause、auto-resume 和 auto-kill 依赖 CubeProxy、Redis、
-cube-lifecycle-manager、CubeMaster 和 Cubelet：
+目标节点应能观测沙箱业务入站流量并上报空闲超时；自动唤醒还需要通过 CubeProxy 访问沙箱。启用验收后，未观察到预期状态转换即为失败：
 
 ```bash
 export SDK_E2E_PLATFORM_LIFECYCLE=true
@@ -397,7 +396,6 @@ cp env.example .env
 - `SDK_E2E_PLATFORM_LIFECYCLE_IDLE_TIMEOUT`：平台空闲超时，默认 `30` 秒；
 - `SDK_E2E_PLATFORM_LIFECYCLE_WAIT_MARGIN`：额外等待时间，默认 `20` 秒；
 - `SDK_E2E_PLATFORM_LIFECYCLE_POLL_TIMEOUT`：轮询窗口，默认 `45` 秒；
-- `CUBE_PROXY_ADMIN_PORT`：CubeProxy admin 端口，默认 `8082`；
 - `SDK_E2E_MCP_TEMPLATE_ID`：`cases/mcp` 使用的模板 ID 或别名，基于
   `examples/mcp-gateway/template/Dockerfile` 构建，默认 `mcp-gateway`。该模板不存在时跳过
   `cases/mcp`；
@@ -436,7 +434,7 @@ pytest --run-e2e -vv cases/lifecycle/test_auto_lifecycle.py
 ```
 
 该选项只保留 setup/call 失败的主 sandbox，便于通过 `info()`、CubeAPI、
-CubeProxy 和 lifecycle-manager 日志排查问题。以下情况仍会清理：
+CubeProxy、CubeMaster 和所属 Cubelet 日志排查问题。以下情况仍会清理：
 
 - 测试通过或被跳过；
 - 只有 teardown 阶段失败；
@@ -467,9 +465,6 @@ E2B 后端不会关闭 TLS 证书校验。自托管环境需要通过 `SSL_CERT_
 - CubeAPI `/health` 是否可访问；
 - 目标模板是否存在；
 - 模板状态是否为 ready-like：`ready`、`active` 或 `available`。
-
-启用平台生命周期时，如果设置了 `CUBE_PROXY_NODE_IP`，还会检查
-CubeProxy admin heartbeat。
 
 ## 报告和 Trace
 
@@ -580,8 +575,8 @@ Capability marker：
   `lifecycle` 等 sandbox 创建参数；
 - `@pytest.mark.sandbox_template_id("tpl-...")`：为单个用例或模块级用例集
   覆盖模板 ID；未设置时使用 `CUBE_TEMPLATE_ID` 或 `--cube-template-id`；
-- `@pytest.mark.requires_cubeproxy`：依赖 CubeProxy/lifecycle-manager
-  协调，未设置 `SDK_E2E_PLATFORM_LIFECYCLE=true` 时跳过；
+- `@pytest.mark.requires_cubeproxy`：需要 CubeProxy 路由；
+- `@pytest.mark.platform_lifecycle`：空闲超时与流量唤醒用例，未设置 `SDK_E2E_PLATFORM_LIFECYCLE=true` 时跳过；
 - `@pytest.mark.volume`：Volume 用例，随 `--run-e2e` 执行；设置
   `SDK_E2E_VOLUME_PLUGIN=false` 时跳过；
 - `@pytest.mark.volume_api_only`：保留 `volume` capability 门控但无需执行已配置

@@ -2,7 +2,8 @@
 #
 # Generic Kubernetes (cluster default StorageClass, ClusterIP + Ingress):
 #   cp deploy/kubernetes/chart/runtime-values.example.yaml runtime-values.yaml
-#   # edit passwords / advertiseIP / domain
+#   # Prepare the lifecycle Secret and host token files (README: Lifecycle prerequisites).
+#   # Edit passwords / advertiseIP / domain and pin compatible component images.
 #   helm upgrade --install cube ./deploy/kubernetes/chart \
 #     -n cube-system --create-namespace \
 #     -f runtime-values.yaml
@@ -17,6 +18,13 @@
 #
 # Do NOT commit real passwords or cloud security-group IDs.
 # Local copies named runtime-values.yaml are gitignored.
+
+lifecycle:
+  # Provision this Secret (node-tokens JSON and independent proxy-token) before install.
+  existingSecret: cube-lifecycle-auth
+  # Provision this file separately on every compute host; never distribute the full map.
+  nodeTokenHostPath: /etc/cubesandbox/lifecycle/node-token
+  observationReady: false
 
 cubeProxy:
   advertiseIP: "10.0.0.10"   # control-node HostIP, or LB EXTERNAL-IP on TKE

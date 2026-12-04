@@ -228,7 +228,7 @@ func applyPauseBindings(ctx context.Context, items []*types.SandboxBriefData, re
 		}
 		// CREATING / FAILED leave the shim running, so a row the scan missed
 		// is a sandbox that is gone. DELETE_FAILED has no shim either.
-		if !opts.appendMissing || !isShimlessPauseStatus(rec.Status) {
+		if !opts.appendMissing || !requiresBindingListRow(rec.Status) {
 			continue
 		}
 		spec := opts.specs[rec.SandboxID]
@@ -282,7 +282,7 @@ func missingShimlessBindingIDs(items []*types.SandboxBriefData, records []*pause
 	known := indexBriefs(items)
 	var ids []string
 	for _, rec := range records {
-		if rec == nil || rec.SandboxID == "" || !isShimlessPauseStatus(rec.Status) {
+		if rec == nil || rec.SandboxID == "" || !requiresBindingListRow(rec.Status) {
 			continue
 		}
 		if _, ok := known[rec.SandboxID]; !ok {

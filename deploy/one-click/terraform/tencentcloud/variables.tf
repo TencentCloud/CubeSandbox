@@ -288,9 +288,9 @@ variable "image_namespace" {
 }
 
 variable "cubemaster_image" {
-  description = "Full cubemaster image override."
+  description = "Image containing the authenticated node policy and Proxy wake endpoints. Required unless building the matching bundle in TCR."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-master:v0.8.0"
+  default     = ""
 }
 
 variable "cubeapi_image" {
@@ -306,21 +306,15 @@ variable "cubeops_image" {
 }
 
 variable "cubeproxy_image" {
-  description = "Full cube-proxy image override."
+  description = "Image supporting authenticated Master wake and route-cache purge. Required unless building the matching bundle in TCR."
   type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
+  default     = ""
 }
 
 variable "webui_image" {
   description = "Full cube-webui image override."
   type        = string
   default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-webui:v0.8.0"
-}
-
-variable "cube_lifecycle_manager_image" {
-  description = "Full cube-lifecycle-manager image override."
-  type        = string
-  default     = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:v0.8.0"
 }
 
 variable "templatecenter_image" {
@@ -424,24 +418,13 @@ variable "cube_ops_replicas" {
 }
 
 variable "cube_proxy_replicas" {
-  description = "cube-proxy Deployment replica count. Redis-backed cube-proxy discovery through cube-lifecycle-manager allows multiple replicas without static wiring."
+  description = "cube-proxy replica count. Each replica registers its private route-cache purge endpoint with CubeMaster via Redis."
   type        = number
   default     = 1
 
   validation {
     condition     = var.cube_proxy_replicas >= 1 && floor(var.cube_proxy_replicas) == var.cube_proxy_replicas
     error_message = "cube_proxy_replicas must be an integer >= 1."
-  }
-}
-
-variable "cube_lifecycle_manager_replicas" {
-  description = "cube-lifecycle-manager Deployment replica count. Two replicas run active-standby when cube_lifecycle_manager_leader_election_enabled is true; set to 1 only after also disabling leader election."
-  type        = number
-  default     = 2
-
-  validation {
-    condition     = var.cube_lifecycle_manager_replicas >= 1 && floor(var.cube_lifecycle_manager_replicas) == var.cube_lifecycle_manager_replicas
-    error_message = "cube_lifecycle_manager_replicas must be an integer >= 1."
   }
 }
 
@@ -456,118 +439,14 @@ variable "cube_webui_replicas" {
   }
 }
 
-variable "cube_lifecycle_manager_default_idle_timeout" {
-  description = "Default idle timeout used by cube-lifecycle-manager when lifecycle metadata omits TimeoutSeconds."
-  type        = string
-  default     = "5m"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_default_idle_timeout))
-    error_message = "cube_lifecycle_manager_default_idle_timeout must be a Go duration such as 5m, 30s, or 1h."
-  }
-}
-
-variable "cube_lifecycle_manager_heartbeat_ttl" {
-  description = "TTL for cube-proxy registry heartbeats. Should be a small multiple of cube_proxy_heartbeat_interval_ms."
-  type        = string
-  default     = "15s"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_heartbeat_ttl))
-    error_message = "cube_lifecycle_manager_heartbeat_ttl must be a Go duration such as 15s, 1m, or 1h."
-  }
-}
-
-variable "cube_lifecycle_manager_discovery_refresh" {
-  description = "Redis discovery scan interval for cube-lifecycle-manager."
-  type        = string
-  default     = "3s"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_discovery_refresh))
-    error_message = "cube_lifecycle_manager_discovery_refresh must be a Go duration such as 3s, 1m, or 1h."
-  }
-}
-
-# Leader election. Both replicas consume lifecycle events and serve resume
-# requests; the Redis lease only gates singleton work (idle sweep/kill and
-# stale cube-proxy pruning). Mirrors lifecycleManager.leaderElection in
-# deploy/kubernetes/chart/values.yaml — keep the two in sync.
-#
-# The inter-value constraints (renew < ttl/2, 0 < retry < ttl) are enforced by
-# cube-lifecycle-manager's own config.Validate() at startup, which fails fast
-# with an explicit message. Terraform cannot compare Go duration strings
-# without parsing them, so they are documented rather than re-checked here.
-variable "cube_lifecycle_manager_leader_election_enabled" {
-  description = "Run cube-lifecycle-manager as active-standby using a Redis lease. Requires cube_lifecycle_manager_replicas >= 2."
-  type        = bool
-  default     = true
-}
-
-variable "cube_lifecycle_manager_leader_lease_ttl" {
-  description = "Redis lease TTL for cube-lifecycle-manager leader election. Bounds how long a crashed leader blocks takeover."
-  type        = string
-  default     = "10s"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_leader_lease_ttl))
-    error_message = "cube_lifecycle_manager_leader_lease_ttl must be a Go duration such as 10s, 30s, or 1m."
-  }
-}
-
-variable "cube_lifecycle_manager_leader_renew_interval" {
-  description = "How often the cube-lifecycle-manager leader renews its lease. Must be less than half of cube_lifecycle_manager_leader_lease_ttl."
-  type        = string
-  default     = "3s"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_leader_renew_interval))
-    error_message = "cube_lifecycle_manager_leader_renew_interval must be a Go duration such as 3s, 1s, or 500ms."
-  }
-}
-
-variable "cube_lifecycle_manager_leader_retry_interval" {
-  description = "How often a cube-lifecycle-manager standby retries acquiring the lease. Must be greater than 0 and less than cube_lifecycle_manager_leader_lease_ttl."
-  type        = string
-  default     = "1s"
-
-  validation {
-    condition     = can(regex("^[0-9]+(ns|us|µs|ms|s|m|h)$", var.cube_lifecycle_manager_leader_retry_interval))
-    error_message = "cube_lifecycle_manager_leader_retry_interval must be a Go duration such as 1s, 2s, or 500ms."
-  }
-}
-
-variable "cube_admin_token" {
-  description = "Optional shared token used by cube-lifecycle-manager and cube-proxy admin endpoints. If empty, Terraform auto-generates one."
-  type        = string
-  default     = ""
-  sensitive   = true
-
-  validation {
-    condition     = var.cube_admin_token == "" || length(var.cube_admin_token) >= 16
-    error_message = "cube_admin_token must be empty for auto-generation or at least 16 characters when explicitly set."
-  }
-}
-
 variable "cube_proxy_admin_port" {
-  description = "Port cube-proxy's /admin/* server listens on (auto-pause coordination). Defaults to 8082; override if the port is already taken."
+  description = "Private per-Pod port CubeMaster uses for route-cache invalidation; never exposed by the Service."
   type        = number
   default     = 8082
 
   validation {
-    condition     = var.cube_proxy_admin_port > 0 && var.cube_proxy_admin_port < 65536
-    error_message = "cube_proxy_admin_port must be a valid TCP port between 1 and 65535."
-  }
-}
-
-variable "cube_proxy_heartbeat_interval_ms" {
-  description = "Heartbeat interval in milliseconds for cube-proxy Redis registration."
-  type        = number
-  default     = 5000
-
-  validation {
-    condition     = var.cube_proxy_heartbeat_interval_ms >= 1000 && floor(var.cube_proxy_heartbeat_interval_ms) == var.cube_proxy_heartbeat_interval_ms
-    error_message = "cube_proxy_heartbeat_interval_ms must be an integer >= 1000."
+    condition     = var.cube_proxy_admin_port > 0 && var.cube_proxy_admin_port < 65536 && floor(var.cube_proxy_admin_port) == var.cube_proxy_admin_port
+    error_message = "cube_proxy_admin_port must be a valid TCP port."
   }
 }
 

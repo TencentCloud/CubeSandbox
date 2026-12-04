@@ -67,6 +67,10 @@
               value: cubelet
             - name: CUBE_ROLE
               value: run
+            - name: CUBE_IDLE_NODE_TOKEN_FILE
+              value: "/var/run/cube-idle/node-token"
+            - name: CUBE_IDLE_OBSERVATION_READY
+              value: {{ .Values.lifecycle.observationReady | quote }}
             - name: CUBELET_DEPLOYED_IN_BIG_POD
               value: "true"
             - name: CUBELET_SHARED_MNT_PATHS
@@ -149,6 +153,9 @@
           {{- end }}
           volumeMounts:
             {{- include "cube.nodeDataplaneVolumeMounts" . | nindent 12 }}
+            - name: idle-node-token
+              mountPath: /var/run/cube-idle/node-token
+              readOnly: true
           {{- if .Values.volumeCos.enabled }}
             # Cubelet staging preserves plugin config mounts.
             - name: volume-cos-conf
@@ -389,6 +396,10 @@
 {{ include "cube.opsAgentContainer" . }}
       {{- end }}
       volumes:
+        - name: idle-node-token
+          hostPath:
+            path: {{ .Values.lifecycle.nodeTokenHostPath | quote }}
+            type: File
         - name: host-root
           hostPath:
             path: {{ .Values.hostPaths.root }}

@@ -14,6 +14,25 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func TestWakeRequiresExplicitAccessProof(t *testing.T) {
+	for _, tc := range []struct {
+		route map[string]string
+		token string
+		want  bool
+	}{
+		{nil, "", false},
+		{map[string]string{"AllowPublicTraffic": "false"}, "", false},
+		{map[string]string{"TrafficAccessToken": "t"}, "t", false},
+		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "other", false},
+		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "t", true},
+		{map[string]string{"AllowPublicTraffic": "true"}, "", true},
+	} {
+		if canWakeWithToken(tc.route, tc.token) != tc.want {
+			t.Fatal("unexpected access decision")
+		}
+	}
+}
+
 func TestRefreshProxyMapAfterResumeRewritesSandboxIP(t *testing.T) {
 	origGet := getSandboxProxyMapFn
 	origSet := rewriteSandboxProxyMapFn

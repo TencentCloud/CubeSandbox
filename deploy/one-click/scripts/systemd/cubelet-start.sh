@@ -50,6 +50,7 @@ if [[ -f "${PID_FILE}" ]]; then
   rm -f "${PID_FILE}"
 fi
 
+load_idle_role_env cubelet
 if [[ -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
   (
     export CUBE_SANDBOX_NODE_IP="${CUBE_SANDBOX_NODE_IP}"

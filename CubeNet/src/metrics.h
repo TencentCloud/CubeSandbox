@@ -42,4 +42,38 @@ static __always_inline void update_metrics(__u32 sandbox_ip, __u64 bytes,
 	}
 }
 
+static __always_inline int redirect_inbound(struct __sk_buff *skb, __u32 ifindex,
+					   bool observe)
+{
+	struct activity_sample *sample;
+	bool notify = false;
+	__u64 now;
+	int ret = bpf_redirect(ifindex, 0);
+
+	if (ret != TC_ACT_REDIRECT || !observe)
+		return ret;
+	sample = bpf_map_lookup_elem(&tap_activity, &ifindex);
+	if (!sample)
+		return ret;
+	now = bpf_ktime_get_ns();
+	bpf_spin_lock(&sample->lock);
+	if (now > sample->last_ns) {
+		sample->last_ns = now;
+		if (!sample->notified_ns || now - sample->notified_ns >= NSEC_PER_SEC) {
+			sample->notified_ns = now;
+			notify = true;
+		}
+	}
+	bpf_spin_unlock(&sample->lock);
+	if (notify) {
+		struct {
+			__u64 at_ns;
+			__u32 ifindex, version;
+		} event = {now, ifindex, 2};
+		bpf_perf_event_output(skb, &activity_events, BPF_F_CURRENT_CPU,
+				      &event, sizeof(event));
+	}
+	return ret;
+}
+
 #endif /* __METRICS_H */

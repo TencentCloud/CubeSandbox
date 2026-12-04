@@ -237,12 +237,8 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 
-	// lifecycle wires the auto-pause / auto-resume metadata channel into the
-	// sandbox create/destroy hooks. It is non-fatal: a Redis hiccup must not
-	// block CubeMaster from serving sandboxes, only the sidecar's view goes
-	// stale until the next reconcile.
 	if err := lifecycle.Init(ctx); err != nil {
-		log.G(ctx).Warnf("lifecycle init fail (non-fatal): %v", err)
+		return fmt.Errorf("initialize idle policy store: %w", err)
 	}
 
 	if err := scheduler.InitScheduler(ctx); err != nil {

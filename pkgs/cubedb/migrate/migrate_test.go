@@ -430,11 +430,11 @@ func assertHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "sandbox_id", "node_id", "node_ip",
 				"backend", "remote_status", "origin_host_facts_json",
-				"export_uuids",
+				"export_uuids", "idle_policy_id", "idle_kill_due_at_ms",
 			},
 			indexes: []string{
 				"uniq_pause_snapshot_id",
-				"uniq_pause_sandbox_id",
+				"uniq_pause_sandbox_id", "idx_pause_idle_due",
 			},
 		},
 		{

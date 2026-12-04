@@ -20,6 +20,7 @@ If you already have an x86_64 or aarch64 (ARM64) Linux server with KVM enabled (
 - **Linux kernel ≥ 5.4** (`uname -r`)
 - **Root access**
 - Internet access (for downloading release packages and Docker images)
+- **One-click lifecycle prerequisites:** select a CubeProxy image matching the release and provision the root-only `cubemaster.env`, `cube-proxy.env` and `cubelet.env` role files in `/etc/cubesandbox/lifecycle` on the all-in-one host. The Master needs the node-token map, the Cubelet only its own token; the separate wake credential belongs only to Proxy and Master. Follow the release's [one-click setup](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README.md) for formats and permissions. Leave idle observation off until traffic coverage is verified.
 
 ::: warning ARM64 (aarch64) hosts
 This Quick Start uses **PVM** to enable KVM on standard cloud VMs, and the PVM host kernel is **x86_64-only** (release attachments are `*.x86_64.rpm` / `*_amd64.deb`). PVM does **not** support ARM64.

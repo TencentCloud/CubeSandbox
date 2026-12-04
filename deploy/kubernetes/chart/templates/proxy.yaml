@@ -216,11 +216,13 @@ spec:
               value: {{ .Values.cubeProxy.timeout.min | quote }}
             - name: TIMEOUT_MAX
               value: {{ .Values.cubeProxy.timeout.max | quote }}
-            {{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-            # nginx $cube_sidecar_addr → cube-lifecycle-manager Service (resume callback).
-            - name: CUBE_SIDECAR_LISTEN_ADDR
-              value: {{ include "cube.lifecycleManagerAddr" . | quote }}
-            {{- end }}
+            - name: CUBE_IDLE_MASTER_ADDR
+              value: {{ include "cube.cubemastercliMasterEndpoint" . | quote }}
+            - name: CUBE_IDLE_PROXY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.lifecycle.existingSecret | quote }}
+                  key: proxy-token
             - name: CUBE_PROXY_HTTP_LISTEN_PORT
               value: {{ .Values.cubeProxy.ports.http.containerPort | quote }}
             - name: CUBE_PROXY_HTTPS_LISTEN_PORT
@@ -251,14 +253,12 @@ spec:
             - name: CUBE_PROXY_METRICS_LISTEN
               value: {{ .Values.cubeProxy.metrics.listen | quote }}
             {{- end }}
-            {{- if and .Values.cubeProxy.registry.enabled (eq (include "cube.lifecycleManagerEnabled" .) "true") }}
+            {{- if .Values.cubeProxy.registry.enabled }}
             - name: CUBE_PROXY_REGISTRY_ENABLE
               value: "1"
             - name: CUBE_PROXY_ID
               value: "$(POD_NAME)"
             - name: CUBE_PROXY_ADMIN_URL
-              value: {{ printf "http://$(POD_IP):%v" .Values.cubeProxy.adminPort | quote }}
-            - name: CUBE_PROXY_RESUME_URL
               value: {{ printf "http://$(POD_IP):%v" .Values.cubeProxy.adminPort | quote }}
             - name: CUBE_PROXY_NODE_IP
               valueFrom:

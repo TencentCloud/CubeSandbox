@@ -267,7 +267,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
-- **Collect component container logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a second read-only DaemonSet that tails only allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`, `cube-lifecycle-manager`) under `/var/log/pods` in the release namespace starting from file end. Verify component logs do not contain plaintext secrets before enabling.
+- **Collect component container logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a second read-only DaemonSet that tails only allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`) under `/var/log/pods` in the release namespace starting from file end. Verify component logs do not contain plaintext secrets before enabling.
 - All bundled monitoring Pods include readiness and liveness probes (no Alertmanager rules are installed).
 
 #### Common Helm Values

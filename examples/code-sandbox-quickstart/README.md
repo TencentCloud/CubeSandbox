@@ -203,11 +203,13 @@ so the next request automatically wakes the sandbox up:
 ```python
 sandbox = Sandbox.create(
     template=template_id,
-    timeout=30,             # idle threshold the auto-pause sidecar uses
+    timeout=30,             # seconds without inbound sandbox traffic
     lifecycle={"on_timeout": "pause", "auto_resume": True},
 )
 sandbox.run_code("print('first call')")
-time.sleep(45)              # exceeds the timeout — sidecar pauses the sandbox
+# Poll only the control plane. The full demo also bounds this wait.
+while sandbox.get_info().get("state") != "paused":
+    time.sleep(1)
 sandbox.run_code("print('back from a transparent resume')")
 sandbox.kill()
 ```
@@ -222,11 +224,12 @@ fails fast with **502 "The sandbox was not found"**:
 ```python
 sandbox = Sandbox.create(
     template=template_id,
-    timeout=30,             # idle threshold the sweeper uses
+    timeout=30,             # seconds without inbound sandbox traffic
     lifecycle={"on_timeout": "kill"},
 )
 sandbox.run_code("print('first call')")
-time.sleep(50)              # exceeds the timeout — sweeper kills the sandbox
+while any(s.get("sandboxID") == sandbox.sandbox_id for s in Sandbox.list()):
+    time.sleep(1)
 try:
     sandbox.run_code("print('should never run')")
 except Exception as exc:

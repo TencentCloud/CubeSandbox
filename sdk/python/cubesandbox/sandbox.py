@@ -816,7 +816,7 @@ class Sandbox:
         """Report whether the sandbox is currently running (matches E2B's API).
 
         Checks the control-plane state first so a paused sandbox is answered
-        without a data-plane probe (which would trigger CLM auto-resume). The
+        without a data-plane probe (which could wake it). The
         envd /health probe runs only for running/unknown states.
         """
         try:

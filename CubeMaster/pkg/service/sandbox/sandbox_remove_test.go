@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +22,43 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
+
+func TestPausedExpiryRetriesMasterCleanupWithoutNodeDelete(t *testing.T) {
+	due := time.Now().Add(-time.Minute).UnixMilli()
+	d := pausesnap.DueBinding{SandboxID: "s", NodeID: "n", SnapshotID: "snap", IdlePolicyID: "p", IdleKillDueAtMS: due}
+	r := &pausesnap.Record{SandboxID: "s", NodeID: "n", SnapshotID: "snap", IdlePolicyID: "p", IdleKillDueAtMS: &due, Status: pausesnap.StatusReady}
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	p.ApplyFuncReturn(sandboxlock.HeldFor, true)
+	p.ApplyFuncReturn(pausesnap.GetBySandbox, r, nil)
+	p.ApplyFuncReturn(ValidatePausedExpiry, nil)
+	p.ApplyFuncReturn(localcache.PublishedNodeIP, "127.0.0.1", nil)
+	nodes, attempts, final := 0, 0, 0
+	p.ApplyFunc(pausesnap.RemoveDueOnNode, func(context.Context, pausesnap.DueBinding, *pausesnap.Record, string) error {
+		nodes++
+		return nil
+	})
+	p.ApplyFunc(pausesnap.ConfirmDueBinding, func(context.Context, pausesnap.DueBinding) error { r.Status = "EXPIRY_CONFIRMED"; return nil })
+	p.ApplyFuncReturn(checkConfirmedPausedCleanup, nil)
+	p.ApplyFunc(finishDestroy, func(context.Context, string, string, bool) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("Redis temporarily unavailable")
+		}
+		return nil
+	})
+	p.ApplyFunc(pausesnap.DeleteDueBinding, func(context.Context, pausesnap.DueBinding) error { final++; return nil })
+	assert.Error(t, expirePausedSandbox(t.Context(), d))
+	assert.Equal(t, 0, final, "Redis failure must leave the receipt for the next pass")
+	assert.True(t, r.ExpiryCleanupConfirmed())
+	assert.NoError(t, expirePausedSandbox(t.Context(), d))
+	assert.Equal(t, 1, nodes)
+	assert.Equal(t, 2, attempts)
+	assert.Equal(t, 1, final)
+}
 
 func TestDestroySandboxMissingSandboxReturnsNotFound(t *testing.T) {
 	ResetAfterDestroySandboxSuccessHooks()

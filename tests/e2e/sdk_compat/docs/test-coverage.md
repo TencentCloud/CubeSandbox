@@ -39,11 +39,10 @@ pytest --run-e2e -m "lifecycle and slow"
 | `cases/lifecycle/test_kill.py` | unusable after kill, list removal, idempotent terminal semantics | `lifecycle` | P1 |
 | `cases/lifecycle/test_list_metadata_filter.py` | sandbox list `metadata` filter: values E2B's SDKs percent-encode twice (space, `/`, non-ASCII, `=`, `&`, `%`), multi-key AND, single-encoded values from older callers (as written, `urlencode`, `quote`; an escaped `&` stays in the value), hand-built URL needs the value's `&`/`=` double-encoded, 400 on a value that is not key=value pairs (v1 and v2) | `lifecycle`; SDK cases run on the `e2b` backend only | P1 |
 | `cases/lifecycle/test_list_state_filter.py` | `GET /v2/sandboxes` comma-separated `state`, whole-request 400 on any bad token, default list limited to states E2B can parse, paused/running separation; E2B SDK `SandboxQuery(state=...)` | `lifecycle`; paused cases also `pause_resume`; SDK cases run on the `e2b` backend only | P1 |
-| `cases/lifecycle/test_auto_lifecycle.py` | auto-pause, manual/auto resume, reentrant resume, auto-kill, manual pause before timeout | `platform_lifecycle`, CubeProxy, lifecycle-manager, partially Code Interpreter | P1 + `slow`, daily run |
+| `cases/lifecycle/test_auto_lifecycle.py` | business traffic keeps the sandbox running, idle auto-pause, manual/authorized wake, reentrant resume, auto-kill, manual pause before timeout | `platform_lifecycle`, node idle observation, CubeProxy, partially Code Interpreter | P1 + `slow`, daily run |
 | `cases/lifecycle/test_restart_policy.py` | policy on info, default Never, rejected values, healthy sandbox stays up, guest crash keeps id and durable file, kill does not restart, maxRestarts gives up, exit 0 only restarts Always, non-zero main-process exit, backoff schedule, stable-period reset, pause during backoff, pause and resume after a cold restart, delete during backoff, liveness failure | `restart_policy` (CubeSandbox only). Runs with `--run-e2e`. Cluster needs envd on port 49983. Pause cases also need `pause_resume` | P1 control plane; P2/P3 + `slow` for crash, exit, backoff and give-up |
 
-The current `platform_lifecycle` prerequisite reflects this branch's execution
-configuration: it depends on CubeProxy and lifecycle-manager coordination, but
+`platform_lifecycle` exercises node idle timeouts and traffic-triggered wake via CubeProxy.
 E2B is not enabled yet because its lifecycle create parameters must be aligned
 with the CubeAPI create fields. That compatibility work is tracked by
 [PR #988](https://github.com/TencentCloud/CubeSandbox/pull/988). After that
@@ -175,10 +174,9 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   i.e. pause releases only the route's dial addresses (requires
   `pause_resume`);
 - after A is paused and a new B receives A's released sandbox IP or host
-  port, requests for A through CubeProxy never reach B (the pause gate
-  answers 503 without auto_resume, otherwise routing answers 502 "The sandbox
-  was not found"), A's
-  exposed-port answers 404, and after resume A and B each
+  port, requests for A through CubeProxy never reach B: with auto-resume
+  disabled they return 502 "The sandbox was not found". A's exposed-port
+  answers 404, and after resume A and B each
   serve their own traffic (requires `pause_resume`; skipped when the node
   does not recycle A's address within four creates).
 
@@ -320,7 +318,7 @@ contract maturity, environment reproducibility and CI budget.
 | --- | --- | --- | --- |
 | Adapter contract | Hermetic tests for parameter mapping, result normalization, exception mapping and unsupported capability | Find adapter regressions without a live cluster | `tests/e2e/sdk_compat/tests/` or adapter-near unit tests |
 | Cleanup semantics | running, paused, resume failure, REST fallback and repeated teardown | Prevent leaked sandboxes in online suites | `framework/cleanup` unit tests |
-| Preflight | missing SDK/key, unhealthy API, missing/non-ready template, stale lifecycle heartbeat | Fail configuration errors before creating sandboxes | `framework/preflight` unit tests |
+| Preflight | missing SDK/key, unhealthy API, missing/non-ready template | Fail configuration errors before creating sandboxes | `framework/preflight` unit tests |
 | Lifecycle terminal states | connect, command, list and REST consistency after auto-kill | Prevent “request failed but instance leaked” regressions | `cases/lifecycle/` |
 | Reporting contract | JSONL schema, trace truncation, redaction and file length summaries | Keep CI-consumable diagnostics safe and stable | `framework/trace`, `framework/reporting` unit tests |
 

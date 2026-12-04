@@ -14,6 +14,34 @@ import (
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
+// ReadSandboxActivity resolves the local owner under the same network lock used
+// for release and reassignment. A missing binding is never an idle observation.
+func (s *NetworkController) ReadSandboxActivity(id string) (uint32, uint64, error) {
+	unlock := s.locks.Lock(id)
+	defer unlock()
+	s.mu.Lock()
+	st := s.states[id]
+	if st == nil || st.tap == nil || st.tap.Index <= 0 {
+		s.mu.Unlock()
+		return 0, 0, ErrNetworkNotActive
+	}
+	idx, ip, name := uint32(st.tap.Index), st.tap.IP, st.tap.Name
+	s.mu.Unlock()
+	state, owner, ok := s.tapPool.StateByName(name)
+	if !ok || state != TapPoolActive || owner != id || !s.store.Exists(id, StateFileSuccess) {
+		return 0, 0, ErrNetworkNotActive
+	}
+	tap, err := s.cubevsAdapter.GetTAPDevice(idx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if tap == nil || tap.ID != id || !tap.IP.Equal(ip) || tap.Ifindex != int(idx) {
+		return 0, 0, ErrNetworkNotActive
+	}
+	last, err := cubevs.ReadPortMappingActivity(idx)
+	return idx, last, err
+}
+
 // CubeVSAdapter is the controller's boundary to CubeNet/cubevs. Keeping it as
 // an interface lets unit tests model eBPF map failures without loading programs
 // or requiring privileged kernel state.
@@ -26,6 +54,7 @@ type CubeVSAdapter interface {
 	CleanupTAPPolicy(ifindex uint32) error
 	DeleteTAPDeviceMetadata(ifindex uint32, ip net.IP) error
 	EnsureSandboxTrafficMetrics(ip net.IP) error
+	EnsureTAPActivity(ifindex uint32) error
 	AttachFilter(ifindex uint32) error
 	InstallTAPDefaultDenyPolicy(ifindex uint32) error
 	GCStaleNetPolicyMaps(keep map[uint32]struct{}, stillPresent func(uint32) bool, onConflict func(uint32)) (int, error)
@@ -72,6 +101,10 @@ func (realCubeVSAdapter) DeleteTAPDeviceMetadata(ifindex uint32, ip net.IP) erro
 
 func (realCubeVSAdapter) EnsureSandboxTrafficMetrics(ip net.IP) error {
 	return cubevs.EnsureSandboxTrafficMetrics(ip)
+}
+
+func (realCubeVSAdapter) EnsureTAPActivity(ifindex uint32) error {
+	return cubevs.EnsureTAPActivity(ifindex)
 }
 
 func (realCubeVSAdapter) AttachFilter(ifindex uint32) error {

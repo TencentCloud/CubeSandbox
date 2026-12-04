@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Bring up cube-proxy on the control node from a pre-published image
-# (mirrors up-cube-lifecycle-manager.sh / cube-egress).
+# Bring up cube-proxy on the control node from a release-matched image.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,35 +28,7 @@ GLOBAL_CONF="${PROXY_DIR}/global.conf"
 COMPOSE_TEMPLATE="${PROXY_DIR}/docker-compose.yaml.template"
 COMPOSE_FILE="${PROXY_DIR}/docker-compose.yaml"
 
-# Image resolution priority mirrors up-cube-lifecycle-manager.sh:
-#   1. CUBE_SANDBOX_CUBE_PROXY_IMAGE (explicit operator override)
-#   2. MIRROR=cn  → cn.tencentcloudcr.com (China-region pull-through)
-#   3. default    → int.tencentcloudcr.com (overseas/international)
-#
-# The image is published by CubeProxy/Makefile's `make push` to both
-# registries under the same :v0.8.0 tag; either default resolves
-# to whatever the operator most recently published.
-#
-# Compatibility: CUBE_PROXY_IMAGE_TAG is deprecated (local compose build era).
-# A non-default leftover value is honored once with a warning; the old default
-# cube-proxy:one-click is ignored so upgrades adopt the pre-published image.
-CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
-CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
-if [[ -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" && -n "${CUBE_PROXY_IMAGE_TAG:-}" ]]; then
-  if [[ "${CUBE_PROXY_IMAGE_TAG}" == "cube-proxy:one-click" ]]; then
-    log "CUBE_PROXY_IMAGE_TAG=cube-proxy:one-click is deprecated and ignored; set CUBE_SANDBOX_CUBE_PROXY_IMAGE or MIRROR to select the pre-published cube-proxy image"
-  else
-    log "CUBE_PROXY_IMAGE_TAG is deprecated; using ${CUBE_PROXY_IMAGE_TAG}. Set CUBE_SANDBOX_CUBE_PROXY_IMAGE instead"
-    CUBE_SANDBOX_CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_TAG}"
-  fi
-fi
-if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
-  CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
-elif [[ "${MIRROR:-}" == "cn" ]]; then
-  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_CN_DEFAULT}"
-else
-  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_INT_DEFAULT}"
-fi
+CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?set a matching Master-wake capable Proxy image}"
 CUBE_PROXY_CONTAINER_NAME="${CUBE_PROXY_CONTAINER_NAME:-cube-proxy}"
 CUBE_SANDBOX_NODE_IP="${CUBE_SANDBOX_NODE_IP:-}"
 CUBE_PROXY_REDIS_IP="${CUBE_PROXY_REDIS_IP:-127.0.0.1}"
@@ -77,41 +48,22 @@ CUBE_PROXY_HTTP_PORT="${CUBE_PROXY_HTTP_PORT:-80}"
 CUBE_PROXY_GRPC_PORT="${CUBE_PROXY_GRPC_PORT:-9090}"
 CUBE_PROXY_SSL_CERT="${CUBE_PROXY_SSL_CERT:-cube.app+3.pem}"
 CUBE_PROXY_SSL_KEY="${CUBE_PROXY_SSL_KEY:-cube.app+3-key.pem}"
-# Address the /admin/* server binds to. Defaults to the node's
-# cluster-reachable IP so cube-lifecycle-manager (running on the control
-# node) can push meta / state updates here. Token auth via
-# $cube_admin_token below prevents outside abuse; operators may further
-# tighten this with iptables / security groups.
+# Master must reach this listener to invalidate stale routes. Restrict the
+# admin listener to the trusted control plane.
 CUBE_PROXY_ADMIN_LISTEN="${CUBE_PROXY_ADMIN_LISTEN:-${CUBE_SANDBOX_NODE_IP}}"
 # Port the /admin/* server binds to. cube-proxy uses host networking, so this
 # port must be free on the host; override when 8082 is already taken.
 CUBE_PROXY_ADMIN_PORT="${CUBE_PROXY_ADMIN_PORT:-8082}"
 
-# Address of cube-lifecycle-manager reachable from this cube-proxy replica.
-# Consumed by the Lua $cube_sidecar_addr variable used by the
-# /_sidecar_resume internal sub-location. In the single-control-node
-# deployment CLM lives on the same node as cube-proxy (both use host
-# networking), so the default points at the local node IP. Override when
-# CLM is elsewhere on the intra-cluster network.
-CUBE_LCM_HOST="${CUBE_LCM_HOST:-${CUBE_SANDBOX_NODE_IP}}"
-CUBE_LCM_PORT="${CUBE_LCM_PORT:-8083}"
-CUBE_SIDECAR_NGX_ADDR="${CUBE_SIDECAR_NGX_ADDR:-${CUBE_LCM_HOST}:${CUBE_LCM_PORT}}"
-
-# Optional shared secret accepted by CubeProxy's /admin/* endpoints. When
-# admin listens on the node IP (default), setting this to a non-empty
-# value gates loopback-bypass abuse; leave empty for single-host dev.
-CUBE_ADMIN_TOKEN="${CUBE_ADMIN_TOKEN:-}"
-
 # CubeProxy Prometheus request metrics (opt-in).
 CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-0}"
 CUBE_PROXY_METRICS_LISTEN="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
 
-# ── CubeProxy service registration for cube-lifecycle-manager discovery ──
-# Enabled by default now that CLM owns lifecycle coordination.
+# Master discovers replicas for route-cache invalidation.
+load_idle_role_env cube-proxy
 CUBE_PROXY_REGISTRY_ENABLE="${CUBE_PROXY_REGISTRY_ENABLE:-1}"
 CUBE_PROXY_ID="${CUBE_PROXY_ID:-${CUBE_SANDBOX_NODE_IP}:${CUBE_PROXY_ADMIN_PORT}}"
 CUBE_PROXY_ADMIN_URL="${CUBE_PROXY_ADMIN_URL:-http://${CUBE_SANDBOX_NODE_IP}:${CUBE_PROXY_ADMIN_PORT}}"
-CUBE_PROXY_RESUME_URL="${CUBE_PROXY_RESUME_URL:-${CUBE_PROXY_ADMIN_URL}}"
 CUBE_PROXY_NODE_IP="${CUBE_PROXY_NODE_IP:-${CUBE_SANDBOX_NODE_IP}}"
 CUBE_PROXY_VERSION="${CUBE_PROXY_VERSION:-}"
 CUBE_PROXY_HEARTBEAT_INTERVAL_MS="${CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}"
@@ -220,9 +172,7 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_NODES__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_NODES}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_PASSWORD__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_PASSWORD}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_DB__/$(escape_sed "${CUBE_PROXY_REDIS_DB}" '/')/g" \
-  -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g" \
-  -e "s#__CUBE_SIDECAR_NGX_ADDR__#$(escape_sed "${CUBE_SIDECAR_NGX_ADDR}" '#')#g" \
-  -e "s#__CUBE_ADMIN_TOKEN__#$(escape_sed "${CUBE_ADMIN_TOKEN}" '#')#g"
+  -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g"
 
 NGINX_TEMPLATE="${PROXY_DIR}/nginx.conf.template"
 NGINX_CONF="${PROXY_DIR}/nginx.conf"
@@ -251,7 +201,6 @@ render_template_atomic \
   -e "s#__CUBE_PROXY_REGISTRY_ENABLE__#$(escape_sed "${CUBE_PROXY_REGISTRY_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_ID__#$(escape_sed "${CUBE_PROXY_ID}" '#')#g" \
   -e "s#__CUBE_PROXY_ADMIN_URL__#$(escape_sed "${CUBE_PROXY_ADMIN_URL}" '#')#g" \
-  -e "s#__CUBE_PROXY_RESUME_URL__#$(escape_sed "${CUBE_PROXY_RESUME_URL}" '#')#g" \
   -e "s#__CUBE_PROXY_NODE_IP__#$(escape_sed "${CUBE_PROXY_NODE_IP}" '#')#g" \
   -e "s#__CUBE_PROXY_VERSION__#$(escape_sed "${CUBE_PROXY_VERSION}" '#')#g" \
   -e "s#__CUBE_PROXY_HEARTBEAT_INTERVAL_MS__#$(escape_sed "${CUBE_PROXY_HEARTBEAT_INTERVAL_MS}" '#')#g" \
@@ -294,7 +243,7 @@ if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
 else
   log "local image not found; pulling ${CUBE_PROXY_IMAGE}"
   docker pull "${CUBE_PROXY_IMAGE}" >/dev/null || \
-    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_PROXY_IMAGE)"
+    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability, credentials and CUBE_SANDBOX_CUBE_PROXY_IMAGE"
 fi
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then

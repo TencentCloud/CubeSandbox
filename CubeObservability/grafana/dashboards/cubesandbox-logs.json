@@ -521,7 +521,7 @@
         "type": "textbox"
       },
       {
-        "allValue": "cube-master|cube-api|cube-ops|cube-templatecenter|cubelet|cube-proxy|cube-lifecycle-manager",
+        "allValue": "cube-master|cube-api|cube-ops|cube-templatecenter|cubelet|cube-proxy",
         "current": {
           "selected": true,
           "text": [
@@ -571,14 +571,9 @@
             "selected": false,
             "text": "cube-proxy",
             "value": "cube-proxy"
-          },
-          {
-            "selected": false,
-            "text": "cube-lifecycle-manager",
-            "value": "cube-lifecycle-manager"
           }
         ],
-        "query": "cube-master,cube-api,cube-ops,cube-templatecenter,cubelet,cube-proxy,cube-lifecycle-manager",
+        "query": "cube-master,cube-api,cube-ops,cube-templatecenter,cubelet,cube-proxy",
         "queryValue": "",
         "skipUrlSync": false,
         "type": "custom"

@@ -20,6 +20,8 @@ Complete a Helm install of CubeSandbox on an existing Kubernetes cluster.
 
 ## 1. Prerequisites
 
+Before installing, provision the Secret named by `lifecycle.existingSecret` (default `cube-lifecycle-auth`) in the release namespace. Its `node-tokens` key is a JSON mapping from node ID to a distinct credential for that node; `proxy-token` is a separate Proxy-to-Master wake credential. Provision each compute node's own token at `lifecycle.nodeTokenHostPath` (default `/etc/cubesandbox/lifecycle/node-token`) as a root-owned `0400` file; the mapping key must match the Kubernetes node name (`spec.nodeName`). Do not copy the mapping or the wake credential to compute nodes. Keep `lifecycle.observationReady: false` until mapped TCP ingress covers the required traffic paths in your topology. This disables running-sandbox idle reclamation, not authenticated wake or cleanup of a paused snapshot with a verified deadline. See [Sandbox lifecycle](../lifecycle.md) for verification, upgrades and rollback.
+
 | Item | Requirement |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -371,8 +373,7 @@ depend on a new shim process being created.
 
 Each service exports under its own name
 (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps and the lifecycle manager do not
-emit spans.
+**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
 
 To inspect a trace, look it up in your backend by trace ID or with
 TraceQL, e.g.

@@ -99,12 +99,12 @@ IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh cube-guest cube
 ## Pinning source to a release tag
 
 `cube-master`, `cubemastercli`, `cubelet`, `cube-shim`, `cube-api`, `cube-ops`,
-`cube-proxy`, `cube-egress`, `cube-s3lvol`, `cube-lifecycle-manager`, and `cube-webui` are
+`cube-proxy`, `cube-egress`, `cube-s3lvol`, and `cube-webui` are
 compiled from repository source (rather than binaries in the release tarball).
 By default the script pins those source trees to `${SOURCE_REF}` (defaulting to
 `${VERSION}`, so `v0.8.0` for the default build). It exports `CubeMaster/`,
 `CubeAPI/`, `CubeProxy/`, `CubeEgress/`,
-`cube-lifecycle-manager/`, `web/`, and `deploy/one-click/webui/` at that git
+`web/`, and `deploy/one-click/webui/` at that git
 ref into `${BUILD_ROOT}/source-tree/` via `git archive` and points `REPO_ROOT`
 there for the duration of the build. When building `cube-master` or
 `cubemastercli`, it also exports the trees those Dockerfiles COPY.
@@ -234,8 +234,7 @@ behavior.
   the adjacent `Dockerfile.cubemastercli.dockerignore`. No duplicate Dockerfile
   is kept under `deploy/kubernetes/images/`. It is separate from `cube-master`
   and `cube-node` so runtime image responsibilities remain clean.
-- `cube-proxy` is built from `CubeProxy/Dockerfile`; no duplicate Dockerfile is kept here. Auto-pause/resume is **not** baked into this image — use the standalone `cube-lifecycle-manager` image instead of the retired `cube-proxy-sidecar`.
-- `cube-lifecycle-manager` is built from `cube-lifecycle-manager/Dockerfile`; no duplicate Dockerfile is kept here.
+- `cube-proxy` is built from `CubeProxy/Dockerfile`; no duplicate Dockerfile is kept here. Cold-route wakes go directly to CubeMaster.
 - `cube-egress` is built from `CubeEgress/Dockerfile`; no duplicate Dockerfile is kept here. Its `cube-egress/openresty:1.29.2.5-tproxy` base image is built first from `CubeEgress/openresty/Dockerfile`, because that patched OpenResty base is part of the upstream CubeEgress build chain rather than a public pull-only dependency.
   The build script also tags that local base as
   `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/openresty-tproxy`, matching

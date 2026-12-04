@@ -298,7 +298,7 @@ For detailed metrics on startup latency and resource overhead, see the [Core Ope
 
 Cube Sandbox requires an **x86_64 Linux** environment with **KVM** support.
 
-The guide walks you through everything in **four steps** — provisioning a server, installing Cube Sandbox, creating a sandbox template, and running your first agent code. No source build needed, up and running in minutes.
+The quick start covers provisioning a server, installing Cube Sandbox, creating a template and running your first agent code. Before installation, prepare the [lifecycle credentials](./docs/guide/quickstart.md#prerequisites). Automatic idle reclamation requires verified inbound traffic coverage on the node; explicit pause, connect and delete do not.
 
 <p align="center">
   <b>Choose your deployment path:</b>

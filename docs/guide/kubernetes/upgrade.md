@@ -16,6 +16,10 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
 :::
 
+**Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
+
+The chart checks for these resources by release instance and component labels in the target namespace. It does not delete them or check other releases or namespaces. Use `helm upgrade --dry-run=server` with your release, chart and namespace to run the live check; `helm template` cannot do this. Rollback requires the reverse handoff and matching control-plane, node, proxy, chart and configuration versions; `helm rollback` alone is not enough. Follow [Sandbox lifecycle](../lifecycle.md) before the steps below.
+
 ---
 
 ## Blue-green / batched rolling upgrade for compute nodes (recommended)

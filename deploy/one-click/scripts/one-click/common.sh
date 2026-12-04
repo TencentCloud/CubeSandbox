@@ -5,7 +5,10 @@ ONE_CLICK_RUNTIME_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLBOX_ROOT="/usr/local/services/cubetoolbox"
 ENV_FILE="${ONE_CLICK_RUNTIME_ENV_FILE:-${TOOLBOX_ROOT}/.one-click.env}"
 
+# shellcheck source=../common/validation.sh
+source "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/validation.sh"
 if [[ -f "${ENV_FILE}" ]]; then
+  reject_shared_idle_settings "${ENV_FILE}"
   had_nounset=0
   [[ $- == *u* ]] && had_nounset=1
   set +u
@@ -30,8 +33,6 @@ die() {
   exit 1
 }
 
-# shellcheck source=../common/validation.sh
-source "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/validation.sh"
 # shellcheck source=../common/cubelet_config.sh
 source "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/cubelet_config.sh"
 
@@ -283,6 +284,19 @@ start_with_pidfile() {
     rm -f "${pid_file}"
   fi
 
+  # Read role secrets inside the clean child, not via env(1) arguments or
+  # the parent environment shared with CubeAPI and other processes.
+  case "${name}" in
+    cubemaster|cubelet)
+      local role_init
+      printf -v role_init 'source %q; load_idle_role_env %q; ' \
+        "${ONE_CLICK_RUNTIME_SCRIPT_DIR}/../common/validation.sh" "${name}"
+      if [[ "${name}" == cubelet && -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
+        printf -v role_init '%sexport CUBE_SANDBOX_NODE_ID=%q; ' "${role_init}" "${CUBE_SANDBOX_NODE_ID}"
+      fi
+      cmd="set -e; ${role_init}${cmd}"
+      ;;
+  esac
   nohup env -i \
     PATH="${clean_path}" \
     HOME="${clean_home}" \

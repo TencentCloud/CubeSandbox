@@ -135,6 +135,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Sandbox state cannot be confirmed yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     delete:
       tags:
       - handlers::sandboxes
@@ -232,7 +245,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -493,6 +506,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -682,6 +701,12 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
           content:
             application/json:
               schema:
@@ -1326,7 +1351,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -1723,9 +1748,9 @@ components:
           format: int32
           description: |-
             Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-            and a positive value ensures at least that much remaining lifetime. For an
-            already-running sandbox, a shorter positive window is ignored; use
-            POST /sandboxes/{id}/timeout to shorten it.
+            and a positive value ensures at least that much remaining idle time without
+            shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+            to shorten it.
             Zero and values below -1 are invalid.
     ConnectSandboxV2:
       allOf:
@@ -2287,7 +2312,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdVersion:
           type: string
         memoryMB:
@@ -2978,7 +3003,7 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
         envdAccessToken:
           type:
           - string
@@ -3043,11 +3068,9 @@ components:
         Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
         see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 
-        `on_timeout` decides what happens when the sandbox idle timer fires; the
-        historical default is "kill" (delete the sandbox) which matches today's
-        behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-        it tells the proxy/sidecar to wake a paused sandbox up automatically when
-        activity arrives, instead of returning an error.
+        `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+        the default) or "pause". With "pause", enabling `auto_resume` allows an
+        authorized incoming request to wake the sandbox.
       properties:
         autoResume:
           type: boolean

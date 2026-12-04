@@ -37,7 +37,7 @@ func TestUpsertIgnoresOlderSeqAndSoftDelete(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	code := int32(1)
-	applied, _, err := Upsert(ctx, &models.SandboxStatus{
+	applied, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-1", HostID: "host-a", Phase: "Failed",
 		RestartPolicy: "OnFailure", RestartState: "BackOff",
 		RestartCount: 1, LastExitCode: &code, LastExitReason: "Error",
@@ -46,7 +46,7 @@ func TestUpsertIgnoresOlderSeqAndSoftDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, applied)
 
-	applied, _, err = Upsert(ctx, &models.SandboxStatus{
+	applied, err = Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-1", HostID: "host-a", RestartState: "Running",
 		StatusSeq: 1, ReportedAt: now,
 	})
@@ -61,7 +61,7 @@ func TestUpsertIgnoresOlderSeqAndSoftDelete(t *testing.T) {
 	_, err = Get(ctx, "sb-1")
 	require.ErrorIs(t, err, ErrNotFound)
 
-	applied, _, err = Upsert(ctx, &models.SandboxStatus{
+	applied, err = Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-1", HostID: "host-b", RestartState: "Running",
 		StatusSeq: 3, ReportedAt: now.Add(time.Second),
 	})
@@ -75,7 +75,7 @@ func TestSoftDeleteWithoutRowBlocksLaterReport(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
 	require.NoError(t, SoftDelete(ctx, "sb-gone"))
-	applied, _, err := Upsert(ctx, &models.SandboxStatus{
+	applied, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-gone", HostID: "host-a", RestartState: "BackOff",
 		StatusSeq: 3, ReportedAt: time.Now(),
 	})
@@ -88,13 +88,13 @@ func TestSoftDeleteWithoutRowBlocksLaterReport(t *testing.T) {
 func TestUpsertIgnoresAnotherHostAndKeepsRestartCount(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
-	_, _, err := Upsert(ctx, &models.SandboxStatus{
+	_, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", HostID: "host-a", RestartCount: 4, StatusSeq: 1, ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
 
 	// A stale owner cannot take the row back, even with a larger seq.
-	applied, _, err := Upsert(ctx, &models.SandboxStatus{
+	applied, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", HostID: "host-b", RestartState: "Running",
 		RestartCount: 1, StatusSeq: 999, ReportedAt: time.Now(),
 	})
@@ -106,7 +106,7 @@ func TestUpsertIgnoresAnotherHostAndKeepsRestartCount(t *testing.T) {
 
 	// The target's first report must not regress restart_count.
 	require.NoError(t, UpdateHost(ctx, "sb", "host-b", "OnFailure"))
-	applied, _, err = Upsert(ctx, &models.SandboxStatus{
+	applied, err = Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", HostID: "host-b", RestartCount: 0, StatusSeq: 0, ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
@@ -115,19 +115,24 @@ func TestUpsertIgnoresAnotherHostAndKeepsRestartCount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "host-b", got.HostID)
 	require.Equal(t, int32(5), got.RestartCount)
+	for _, host := range []string{"host-a", ""} {
+		applied, err = Upsert(ctx, &models.SandboxStatus{SandboxID: "sb", HostID: host, StatusSeq: 1000})
+		require.NoError(t, err)
+		require.False(t, applied, "a late source or empty owner must not replace the target")
+	}
 }
 
 func TestUpsertAppliesStablePeriodReset(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
-	_, _, err := Upsert(ctx, &models.SandboxStatus{
+	_, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", HostID: "host-a", RestartCount: 1, RestartState: "Running",
 		StatusSeq: 3, ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
 
 	// The node clears the streak; that decrease must be applied.
-	applied, _, err := Upsert(ctx, &models.SandboxStatus{
+	applied, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", HostID: "host-a", RestartCount: 0, RestartState: "Running",
 		StatusSeq: 4, ReportedAt: time.Now(),
 	})
@@ -141,7 +146,7 @@ func TestUpsertAppliesStablePeriodReset(t *testing.T) {
 func TestUpdateHostMovesRowAndCreatesMissing(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
-	_, _, err := Upsert(ctx, &models.SandboxStatus{
+	_, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb-move", HostID: "host-a", RestartCount: 2,
 		RestartPolicy: "OnFailure", RestartState: "Running", StatusSeq: 11, ReportedAt: time.Now(),
 	})
@@ -175,11 +180,11 @@ func TestUpsertClearsExitCode(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
 	code := int32(0)
-	_, _, err := Upsert(ctx, &models.SandboxStatus{
+	_, err := Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", StatusSeq: 1, LastExitCode: &code, LastExitReason: "Error", ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
-	_, _, err = Upsert(ctx, &models.SandboxStatus{
+	_, err = Upsert(ctx, &models.SandboxStatus{
 		SandboxID: "sb", StatusSeq: 2, LastExitReason: "LivenessProbeFailed", ReportedAt: time.Now(),
 	})
 	require.NoError(t, err)
@@ -200,9 +205,9 @@ func TestDisplayPolicyUsesK8sNames(t *testing.T) {
 func TestBatchGetOmitsMissing(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
-	_, _, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-1", StatusSeq: 1, ReportedAt: time.Now()})
+	_, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-1", StatusSeq: 1, ReportedAt: time.Now()})
 	require.NoError(t, err)
-	_, _, err = Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-2", StatusSeq: 1, ReportedAt: time.Now()})
+	_, err = Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-2", StatusSeq: 1, ReportedAt: time.Now()})
 	require.NoError(t, err)
 	got, err := BatchGet(ctx, []string{"sb-2", "missing", "sb-1"})
 	require.NoError(t, err)
@@ -214,7 +219,7 @@ func TestBatchGetOmitsMissing(t *testing.T) {
 func TestBatchGetUnscopedKeepsTombstones(t *testing.T) {
 	newTestDB(t)
 	ctx := context.Background()
-	_, _, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-live", HostID: "host-a", StatusSeq: 1, ReportedAt: time.Now()})
+	_, err := Upsert(ctx, &models.SandboxStatus{SandboxID: "sb-live", HostID: "host-a", StatusSeq: 1, ReportedAt: time.Now()})
 	require.NoError(t, err)
 	require.NoError(t, SoftDelete(ctx, "sb-gone"))
 
