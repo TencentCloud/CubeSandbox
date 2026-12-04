@@ -1561,6 +1561,10 @@ volumeS3:
   # Written into volume-s3.conf. Leave empty when minio.enabled=true (filled
   # from chart MinIO). Set only with minio.enabled=false for an external store.
   endpoint: ""
+  # Endpoint the SDK reads volume content from (CONTENT_ENDPOINT). The SDK
+  # connects to it directly, so set it when endpoint, or chart MinIO, is not
+  # reachable from SDK clients. Empty means endpoint. Works with chart MinIO.
+  contentEndpoint: ""
   accessKeyId: ""
   secretAccessKey: ""
   bucket: ""

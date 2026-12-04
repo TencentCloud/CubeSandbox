@@ -298,6 +298,14 @@ To use an existing S3-compatible store, set `minio.enabled=false` and
 | Existing Secret | `minio.enabled: false` plus `volumeS3.existingSecret: <secret with key volume-s3.conf>` |
 | No S3 backend | `minio.enabled: false` and leave `volumeS3.endpoint` empty |
 
+The Python SDK reads volume content (`Volume.read_file`, `list`, `get_info`)
+straight from the store with URLs the plugin presigns for its endpoint. Chart
+MinIO's endpoint is a cluster-internal name, so SDK clients outside the
+cluster need the store exposed (for example through a NodePort or ingress)
+and `volumeS3.contentEndpoint` set to that address; it is rendered as
+`CONTENT_ENDPOINT` and works with chart MinIO or `volumeS3.endpoint`. With
+`existingSecret`, add `CONTENT_ENDPOINT=` to the Secret's `volume-s3.conf`.
+
 ```yaml
 # Point the S3 volume plugin at your own store (MinIO off):
 minio:
