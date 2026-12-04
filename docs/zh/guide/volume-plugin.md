@@ -304,18 +304,18 @@ SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时�
 
 | 方向 | 字段 | 类型 | 说明 |
 |------|------|------|------|
-| 输入 | `volumeID` | string | 要读取的卷 |
-| 输入 | `private_data` | string | Create 返回并持久化的状态；为空时不传 `--private-data` |
-| 输入 | `content-op` | string | `read`、`stat` 或 `list` |
-| 输入 | `path` | string | 卷内相对路径，CubeMaster 已校验（无开头 `/`，无 `.`、`..` 或空段）；卷根不传。卷根不会调用 `read` |
-| 输入 | `recursive` | bool | 仅 `list`：不带分隔符列出 |
-| 输入 | `continuation` | string | 仅 `list`：上一页的 `NextContinuationToken` |
+| 输入 | `--volume-id` | string | 要读取的卷 |
+| 输入 | `--private-data` | string | Create 返回并持久化的状态；为空时不传 |
+| 输入 | `--content-op` | string | `read`、`stat` 或 `list` |
+| 输入 | `--path` | string | 卷内相对路径，CubeMaster 已校验（无开头 `/`，无 `.`、`..` 或空段）；卷根不传。卷根不会调用 `read` |
+| 输入 | `--recursive` | bool | 仅 `list`：不带分隔符列出 |
+| 输入 | `--continuation` | string | 仅 `list`：上一页的 `NextContinuationToken` |
 | 输出 | `urls` | map[string]string | `read`：`file`（对象 GET）。`stat`：`file`（对象 HEAD）、`dir`（`<key>/` 的 HEAD）、`list`（`<key>/` 的 ListObjectsV2，`max-keys=1`）；卷根只有 `dir`（卷前缀的 HEAD）。`list`：`list`（ListObjectsV2） |
 | 输出 | `prefix` | string | 仅 `list`：list URL 所列的 key 前缀 |
 | 输出 | `expires_at` | int64 | Unix 秒；已过期的回复会被 CubeMaster 拒绝 |
 | 输出 | `error` | string | 成功时为 `""` |
 
-bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` 决定。返回的 URL 不得访问卷以外的 key。
+bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` 决定，访问范围也由插件负责：返回的 URL 不得访问卷以外的 key。CubeMaster 只检查该操作需要的 URL 是否齐全、是否已过期，不检查其 host 和 key。
 
 ```bash
 /opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
