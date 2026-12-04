@@ -425,7 +425,7 @@ Volume.destroy(dataset.volume_id)
 
 在多租户场景下，不同用户可能需要将 Volume 绑定到各自独立的存储桶、目录前缀与凭证，而不希望每次都修改集群配置或重启服务。Cube ≥ 0.8.0 提供 `POST /v2/volumes` 及对应 SDK 方法，允许在创建卷时向插件透传不透明的 `private_data` 字符串（最长 1024 字节）。
 
-以内置 `s3` 插件为例，在各 CubeMaster / Cubelet 主机预先放置凭证引用文件 `/etc/cube/s3-credentials/user-a.conf`（权限 `0600`）后，即可按卷动态指定桶与前缀：
+以内置 `s3` 插件为例，在各 CubeMaster / Cubelet 主机预先放置凭证引用文件 `/etc/cube/s3-credentials/user-a.conf`（权限 `0600`）后（Kubernetes 部署可通过 Helm 配置 `volumeS3.credentialsExistingSecret` 挂载包含 `<cred_ref>.conf` 键的 Secret），即可按卷动态指定桶与前缀：
 
 ```python
 import json

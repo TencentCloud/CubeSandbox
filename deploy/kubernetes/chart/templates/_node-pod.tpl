@@ -71,6 +71,18 @@
               value: "true"
             - name: CUBELET_SHARED_MNT_PATHS
               value: {{ printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube | quote }}
+            {{- if eq (include "cube.volumeS3Enabled" .) "true" }}
+            - name: CUBE_S3_PASSWD_DIR
+              value: {{ printf "%s/state/volume-s3/passwd" .Values.hostPaths.dataCubelet | quote }}
+            - name: CUBE_S3_LOCK_DIR
+              value: {{ printf "%s/run/volume-s3" .Values.hostPaths.dataCubelet | quote }}
+            {{- end }}
+            {{- if .Values.volumeCos.enabled }}
+            - name: CUBE_COS_PASSWD_FILE
+              value: {{ printf "%s/state/volume-cos/.passwd-cosfs" .Values.hostPaths.dataCubelet | quote }}
+            - name: CUBE_COS_LOCK_DIR
+              value: {{ printf "%s/run/volume-cos" .Values.hostPaths.dataCubelet | quote }}
+            {{- end }}
             {{- with .Values.cubeNode.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -149,6 +161,11 @@
               mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-s3.conf
               subPath: volume-s3.conf
               readOnly: true
+            {{- if .Values.volumeS3.credentialsExistingSecret }}
+            - name: volume-s3-credentials
+              mountPath: /etc/cube/s3-credentials
+              readOnly: true
+            {{- end }}
           {{- end }}
           {{- if .Values.cubeS3lvol.enabled }}
             - name: s3lvol-rpc
@@ -451,6 +468,12 @@
           secret:
             secretName: {{ include "cube.volumeS3SecretName" . }}
             defaultMode: 0400
+        {{- if .Values.volumeS3.credentialsExistingSecret }}
+        - name: volume-s3-credentials
+          secret:
+            secretName: {{ .Values.volumeS3.credentialsExistingSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
       {{- end }}
         - name: cube-egress-ca
           secret:

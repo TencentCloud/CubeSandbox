@@ -482,6 +482,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- $volumeS3 := default dict .Values.volumeS3 -}}
+{{- if and $volumeS3.credentialsExistingSecret (ne (include "cube.volumeS3Enabled" .) "true") }}
+{{- fail "volumeS3.credentialsExistingSecret requires the S3 volume plugin (minio.enabled=true, volumeS3.endpoint, or volumeS3.existingSecret)" }}
+{{- end }}
 {{- if and (eq (include "cube.minioBuiltinEnabled" .) "true") (eq (include "cube.volumeS3UserProvided" .) "true") }}
 {{- fail "minio.enabled and volumeS3.endpoint/existingSecret are mutually exclusive; set minio.enabled=false to use an external S3 backend (volumeS3 is the plugin source of truth)" }}
 {{- end }}
