@@ -194,9 +194,9 @@ CubeMaster，因此：
 
 - SDK 所在主机必须能访问插件签名所用的存储地址（`volume-s3.conf` 中的
   `CONTENT_ENDPOINT`，未设置时为 `ENDPOINT`）。访问不到时调用直接失败，不会改走 Cube 转发。
-- 只有插件实现了 presign 钩子的驱动可用：目前是 `s3` binary 插件，包括使用自有
-  bucket 和 `cred_ref` 的卷。rpc 和 builtin 驱动返回 HTTP 501；没有实现该钩子的 binary
-  插件返回 HTTP 500，并带上插件自己的错误信息（例如 `unknown op: presign`）。需要读取其他存储时，
+- 只有插件实现了 presign 钩子（binary 或 rpc）的驱动可用：目前是 `s3` binary 插件，包括使用
+  自有 bucket 和 `cred_ref` 的卷。builtin 驱动和未实现 `Presign` 的 rpc 插件返回 HTTP 501；
+  没有实现该钩子的 binary 插件返回 HTTP 500，并带上插件自己的错误信息（例如 `unknown op: presign`）。需要读取其他存储时，
   请在其前面部署 S3 兼容网关。
 - 每个 URL 有效 15 分钟，只对应一个 key 或一个列举前缀。存储只在请求开始时校验有效期，
   长时间下载不会被中断。`stream` 读取连续 60 秒收不到数据会失败；显式传入
@@ -222,7 +222,7 @@ CubeMaster，因此：
 | 卷不存在 | `VolumePathNotFoundException`，同时也是 `VolumeNotFoundError` |
 | 路径不存在 | `VolumePathNotFoundException` |
 | 路径或 `depth` 非法、对文件调用 `list`、超过 10000 个 key 或 20 页列举结果 | `VolumeException`（`status_code` 400） |
-| 驱动不支持预签名 | `VolumeException`（rpc/builtin 驱动为 `status_code` 501，未实现该钩子的 binary 插件为 500） |
+| 驱动不支持预签名 | `VolumeException`（builtin 驱动和未实现 `Presign` 的 rpc 插件为 `status_code` 501，未实现该钩子的 binary 插件为 500） |
 | 触发限流或 CubeMaster 的并发签名上限 | `VolumeException`（`status_code` 429） |
 | API key 被拒绝，或存储拒绝该 URL（过期、时钟偏差） | `AuthenticationException` |
 | 存储不可达或其他存储错误 | `VolumeException` |

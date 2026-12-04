@@ -90,6 +90,10 @@ service VolumeControllerService {
 
   // Destroy permanently deletes a volume and its backend data.
   rpc Destroy(DestroyRequest) returns (DestroyResponse);
+
+  // Presign signs object-store URLs the SDK uses to read volume content
+  // directly. Optional: when it is unimplemented, content reads return 501.
+  rpc Presign(PresignRequest) returns (PresignResponse);
 }
 
 message CreateRequest {
@@ -126,3 +130,32 @@ message DestroyRequest {
 }
 
 message DestroyResponse {}
+
+message PresignRequest {
+  string volume_id = 1;
+  // private_data is the plugin state returned by Create. May be empty.
+  string private_data = 2;
+  // op is read, stat or list.
+  string op = 3;
+  // path is volume-relative and already validated by CubeMaster: no leading
+  // "/", no empty, "." or ".." segment. Empty is the volume root, which is
+  // never read.
+  string path = 4;
+  // recursive lists without a delimiter (list only).
+  bool recursive = 5;
+  // continuation is the previous page's NextContinuationToken (list only).
+  string continuation = 6;
+}
+
+message PresignResponse {
+  // urls holds, by op: read "file" (GET on the object); stat "file" (HEAD on
+  // the object), "dir" (HEAD on "<key>/") and "list" (ListObjectsV2 of
+  // "<key>/", max-keys=1), or only "dir" (HEAD on the volume prefix) for the
+  // root; list "list" (ListObjectsV2). The URLs must not reach keys outside
+  // the volume.
+  map<string, string> urls = 1;
+  // prefix is the key prefix a list URL lists under (list only).
+  string prefix = 2;
+  // expires_at_unix is when the URLs expire, in Unix seconds.
+  int64 expires_at_unix = 3;
+}

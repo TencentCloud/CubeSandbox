@@ -298,9 +298,9 @@ sequenceDiagram
 {"error":""}
 ```
 
-#### Presign（可选，仅 binary）
+#### Presign（可选）
 
-SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。rpc 和 builtin 驱动返回 HTTP 501；没有实现 Presign 的 binary 插件返回 HTTP 500 并带上插件自己的错误信息，因此遇到未知的 `--op` 请按普通错误回复。CubeMaster 同时最多执行 32 个 Presign，超出时返回 429。Presign 不得访问对象存储：SigV4 签名在本地完成。
+SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。binary 插件以 `--op presign` 实现，rpc 插件以 `VolumeControllerService.Presign` 实现，字段相同（`--content-op` 对应 `op`，`expires_at` 对应 `expires_at_unix`；错误以 gRPC status 返回）。未实现 `Presign` 的 rpc 服务和 builtin 驱动返回 HTTP 501；没有该 op 的 binary 插件返回 HTTP 500 并带上插件自己的错误信息，因此遇到未知的 `--op` 请按普通错误回复。CubeMaster 同时最多执行 32 个 Presign，超出时返回 429。Presign 不得访问对象存储：SigV4 签名在本地完成。
 
 | 方向 | 字段 | 类型 | 说明 |
 |------|------|------|------|
@@ -337,7 +337,7 @@ bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` �
 
 | Service | 调用方 | RPC 方法 |
 |---------|--------|----------|
-| `VolumeControllerService` | CubeMaster | `Create`、`Destroy` |
+| `VolumeControllerService` | CubeMaster | `Create`、`Destroy`、`Presign`（可选） |
 | `VolumePluginService` | Cubelet | `Attach`、`Detach` |
 
 | 文件 | 说明 |

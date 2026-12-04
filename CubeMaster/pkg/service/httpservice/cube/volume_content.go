@@ -103,6 +103,10 @@ func handleVolumeContentURL(c *gin.Context) {
 	if err == nil {
 		err = checkContentURLs(signed, req.Op, rel)
 	}
+	if errors.Is(err, plugin.ErrContentUnsupported) {
+		fail(errorcode.ErrorCode_NotImplemented, "volume driver "+record.Driver+" does not support content access")
+		return
+	}
 	if err != nil {
 		fail(errorcode.ErrorCode_MasterInternalError, "sign volume content: "+err.Error())
 		return

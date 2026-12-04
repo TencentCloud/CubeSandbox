@@ -204,8 +204,9 @@ type ContentURLs struct {
 	ExpiresAt int64             `json:"expires_at"`
 }
 
-// ContentSigner presigns object-store reads for the SDK. Every binary plugin
-// implements it; a binary without the presign op fails the call.
+// ContentSigner presigns object-store reads for the SDK. Every binary and rpc
+// plugin implements it; an rpc server without Presign returns
+// ErrContentUnsupported, and a binary without the presign op fails the call.
 type ContentSigner interface {
 	SignContent(ctx context.Context, volumeID, privateData string, req ContentRequest) (*ContentURLs, error)
 }
