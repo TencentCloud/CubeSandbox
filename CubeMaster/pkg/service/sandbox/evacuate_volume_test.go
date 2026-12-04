@@ -13,10 +13,14 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func evacuationVolumeDB(t *testing.T) *gorm.DB {
@@ -55,6 +59,51 @@ func TestCommitSandboxMoveRollsBackPlacementOnStatusFailure(t *testing.T) {
 	place, err := sandboxspec.GetPlacement(ctx, "sb")
 	require.NoError(t, err)
 	require.Equal(t, "node-a", place.HostID, "placement must roll back with the failed status update")
+}
+
+// A retry after a failed commit must record the move, not create again.
+func TestEvacuateToTargetCommitsExistingInstance(t *testing.T) {
+	db := evacuationVolumeDB(t)
+	ctx := context.Background()
+	require.NoError(t, sandboxstatus.UpdateHost(ctx, "sb", "node-a", "OnFailure"))
+
+	origCreate := evacuateCreateFn
+	t.Cleanup(func() { evacuateCreateFn = origCreate })
+	calls := 0
+	evacuateCreateFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		calls++
+		return &types.CreateCubeSandboxRes{
+			Ret:    &types.Ret{RetCode: int(cubeleterrorcode.ErrorCode_PreConditionFailed), RetMsg: "already exists"},
+			HostID: "node-b", HostIP: "node-b-ip",
+		}
+	}
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
+	p.ApplyFunc(sandboxlock.WithLock,
+		func(_ context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+			return fn(context.Background())
+		})
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, func(_ context.Context, addr string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		require.Equal(t, "node-b-ip", addr)
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{Id: req.GetId()}}}, nil
+	})
+
+	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
+		restoreSourceTemplate, nil, false, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, EvacuateSucceeded, item.State)
+	require.Equal(t, "node-b", item.TargetNodeID)
+	require.Equal(t, 1, calls, "the replay must not issue a second create")
+
+	place, err := sandboxspec.GetPlacement(ctx, "sb")
+	require.NoError(t, err)
+	require.Equal(t, "node-b", place.HostID)
+	st, err := sandboxstatus.Get(ctx, "sb")
+	require.NoError(t, err)
+	require.Equal(t, "node-b", st.HostID)
 }
 
 func TestCommitSandboxMoveReleasesSourceVolumeOnce(t *testing.T) {

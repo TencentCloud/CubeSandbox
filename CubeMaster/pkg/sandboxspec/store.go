@@ -651,6 +651,25 @@ func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignor
 	return unreferencedVolumeIDs(ctx, client, hostID, candidates, ignoredSandboxIDs, ignoredVolumes)
 }
 
+// LockHostSpecsTx locks the spec rows attributed to hostID until tx ends.
+// Movers take it before updating their own row, so release decisions serialize.
+func LockHostSpecsTx(ctx context.Context, tx *gorm.DB, hostID string) error {
+	if tx == nil {
+		return ErrSandboxSpecStoreNotReady
+	}
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return nil
+	}
+	var rows []models.SandboxSpec
+	return tx.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("sandbox_id").
+		Where("host_id = ? AND deleted_at IS NULL", hostID).
+		Order("sandbox_id").
+		Find(&rows).Error
+}
+
 // UnreferencedVolumeIDsTx is UnreferencedVolumeIDs on a caller-owned transaction.
 func UnreferencedVolumeIDsTx(ctx context.Context, tx *gorm.DB, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
 	if tx == nil {

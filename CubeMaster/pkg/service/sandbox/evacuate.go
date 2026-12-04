@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // EvacuateOptions selects what one evacuation run does.
@@ -517,17 +518,25 @@ func evacuateToTarget(
 		if rsp == nil || rsp.Ret == nil {
 			return fmt.Errorf("create returned no result")
 		}
-		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-			if rsp.CreateNotStarted && snap != nil && evacuationSnapshotHooks != nil {
-				if derr := evacuationSnapshotHooks.ReleaseReservation(ctx, sandboxID,
-					"evacuation create not started"); derr != nil {
-					log.G(ctx).Warnf("evacuate %s: release snapshot reservation: %v", sandboxID, derr)
-				}
-			}
-			return fmt.Errorf("create rejected: code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
-		}
 		targetID := strings.TrimSpace(rsp.HostID)
 		targetIP := strings.TrimSpace(rsp.HostIP)
+		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+			// A retry whose earlier attempt created the sandbox but failed to
+			// commit must not create again; it only records the move.
+			replay := rsp.Ret.RetCode == int(cubeleterrorcode.ErrorCode_PreConditionFailed) &&
+				targetID != "" && targetIP != "" && targetID != sourceNodeID &&
+				sandboxOnTarget(ctx, targetIP, sandboxID)
+			if !replay {
+				if rsp.CreateNotStarted && snap != nil && evacuationSnapshotHooks != nil {
+					if derr := evacuationSnapshotHooks.ReleaseReservation(ctx, sandboxID,
+						"evacuation create not started"); derr != nil {
+						log.G(ctx).Warnf("evacuate %s: release snapshot reservation: %v", sandboxID, derr)
+					}
+				}
+				return fmt.Errorf("create rejected: code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
+			}
+			log.G(ctx).Infof("evacuate %s: create already exists on %s; committing the recorded move", sandboxID, targetID)
+		}
 		if targetID == "" || targetIP == "" {
 			return fmt.Errorf("create returned no placement")
 		}

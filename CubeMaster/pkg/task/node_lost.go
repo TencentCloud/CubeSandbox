@@ -15,6 +15,7 @@ import (
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"gorm.io/gorm"
 )
 
 // releaseNodeLostPauseBinding removes the pause binding of a sandbox on an
@@ -35,20 +36,32 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
 
 // ReleaseUnreferencedNodeVolumes applies one 1→0 per unreferenced candidate volume.
 func ReleaseUnreferencedNodeVolumes(ctx context.Context, nodeID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) {
-	ids, err := sandboxspec.UnreferencedVolumeIDs(ctx, nodeID, candidates, ignoredSandboxIDs, ignoredVolumes)
+	if len(candidates) == 0 {
+		return
+	}
+	err := dao.Default().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Share the source-row lock with evacuation moves.
+		if err := sandboxspec.LockHostSpecsTx(ctx, tx, nodeID); err != nil {
+			return err
+		}
+		ids, err := sandboxspec.UnreferencedVolumeIDsTx(ctx, tx, nodeID, candidates, ignoredSandboxIDs, ignoredVolumes)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		events := make([]volrefcount.Event, 0, len(ids))
+		for _, id := range ids {
+			events = append(events, volrefcount.Event{VolumeID: id, Referenced: 0})
+		}
+		volrefcount.ApplyEvents(ctx, tx, events)
+		log.G(ctx).Infof("node volume release: node=%s released_volumes=%d", nodeID, len(events))
+		return nil
+	})
 	if err != nil {
 		log.G(ctx).Warnf("node volume release: node=%s: %v", nodeID, err)
-		return
 	}
-	if len(ids) == 0 {
-		return
-	}
-	events := make([]volrefcount.Event, 0, len(ids))
-	for _, id := range ids {
-		events = append(events, volrefcount.Event{VolumeID: id, Referenced: 0})
-	}
-	volrefcount.ApplyEvents(ctx, dao.Default(), events)
-	log.G(ctx).Infof("node volume release: node=%s released_volumes=%d", nodeID, len(events))
 }
 
 // DestroyNodeLostNow runs the node-lost destroy path synchronously for one

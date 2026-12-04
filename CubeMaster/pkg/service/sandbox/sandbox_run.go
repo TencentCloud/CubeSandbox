@@ -467,6 +467,13 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.cubeletEndTime = time.Now()
 	}()
 
+	// Rebuild creates reuse the sandbox id; record the selected node even when
+	// the create fails so a retry can tell its own instance apart.
+	if c.masterRsp != nil && c.selectHost != nil &&
+		strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID]) != "" {
+		c.masterRsp.HostID = c.selectHost.ID()
+		c.masterRsp.HostIP = c.selectHost.HostIP()
+	}
 	calleeEndpoint := cubelet.GetCubeletAddr(c.selectHost.HostIP())
 	rpcCtx, rpcSpan := telemetry.Start(c.ctx, telemetry.SpanCreateCubelet,
 		trace.WithAttributes(
