@@ -930,7 +930,13 @@ class Volume:
             # As in e2b, the request is sent when iteration starts.
             def chunks() -> Iterator[bytes]:
                 with get(stream=True) as resp:
-                    yield from resp.iter_content(chunk_size=64 * 1024)
+                    try:
+                        yield from resp.iter_content(chunk_size=64 * 1024)
+                    except requests.RequestException as e:
+                        # The message of e carries the signed URL; keep only the host.
+                        raise VolumeException(
+                            f"reading {path} from the object store at {urlsplit(resp.url).netloc} failed: {type(e).__name__}"
+                        ) from None
 
             return chunks()
         content = get(stream=False).content

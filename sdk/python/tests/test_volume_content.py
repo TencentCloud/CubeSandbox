@@ -83,6 +83,14 @@ class _Fake(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if self.store_status != 200:
             return self._send(self.store_status, b"<Error><Message>Request has expired</Message></Error>")
+        if url.path == "/volumes":
+            return self._send(200, json.dumps([{"volumeID": "vol", "name": "vol"}]).encode())
+        if url.path.endswith("/truncated.bin"):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
+            return
         if url.path != "/bucket":
             key = url.path[len("/bucket/"):]
             if key not in self.objects:
@@ -149,6 +157,19 @@ def test_read_file_formats(vol):
     assert _Fake.signed[-1] == {"op": "read", "path": "/dir/sub/b.txt"}
     with pytest.raises(VolumePathNotFoundException):
         vol.read_file("/missing.txt")
+
+
+def test_stream_cut_mid_transfer_hides_the_signed_url(vol):
+    with pytest.raises(VolumeException) as e:
+        b"".join(vol.read_file("/truncated.bin", "stream"))
+    assert "127.0.0.1" in str(e.value) and "Signature" not in str(e.value)
+
+
+def test_class_methods_manage_volumes_and_instance_methods_read_content(vol):
+    assert [v.volume_id for v in Volume.list(config=vol._config)] == ["vol"]
+    assert [e.path for e in vol.list("/")][:1] == ["/dir"]
+    with pytest.raises(TypeError):
+        vol.list()
 
 
 def test_get_info_uses_s3fs_metadata_and_names_defaults(vol):

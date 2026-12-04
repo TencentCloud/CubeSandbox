@@ -179,6 +179,14 @@ The instance methods follow e2b's `Volume`: `read_file(path, format)`,
 read-only: `write_file`, `make_dir`, `update_metadata` and `remove` raise
 `NotImplementedError`.
 
+> **Upgrading:** on an instance, `vol.list(path)` and `vol.get_info(path)` now
+> read volume content, as in e2b. Code that called `vol.list()` or
+> `vol.get_info(volume_id)` on an instance to manage volumes must call
+> `Volume.list()` / `Volume.get_info(volume_id)` on the class instead.
+>
+> Only this SDK reads content: the official e2b SDK calls `/volumecontent`,
+> which Cube does not serve.
+
 Each call asks CubeAPI for presigned object-store URLs
 (`POST /volumes/{id}/content-url`, behind the normal API authentication), then
 the SDK sends those URLs to the object store itself. File bytes never pass
@@ -195,6 +203,8 @@ through CubeAPI or CubeMaster, so:
   in front of it.
 - A URL is valid for 15 minutes and covers one key, or one listing prefix.
   The store checks it when the request starts, so a long download completes.
+  A `stream` read that receives no data for 60 seconds fails; an explicit
+  `request_timeout` replaces that limit.
 
 **Metadata.** An object store has no mode, owner or access time. s3fs keeps
 them as `x-amz-meta-*` on keys written through a sandbox mount; `get_info`

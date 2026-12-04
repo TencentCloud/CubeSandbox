@@ -182,6 +182,12 @@ vol.exists("/missing")                             # False
 `Volume.get_info(volume_id)` 含义不变。本版本只读：`write_file`、`make_dir`、
 `update_metadata` 和 `remove` 抛出 `NotImplementedError`。
 
+> **升级注意：** 在实例上调用 `vol.list(path)` 和 `vol.get_info(path)` 现在读取的是卷内容，
+> 与 e2b 一致。原先在实例上调用 `vol.list()` 或 `vol.get_info(volume_id)` 管理卷的代码，
+> 请改为在类上调用 `Volume.list()` / `Volume.get_info(volume_id)`。
+>
+> 只有本 SDK 能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
+
 每次调用先向 CubeAPI 申请对象存储的预签名 URL（`POST /volumes/{id}/content-url`，
 走常规 API 鉴权），再由 SDK 直接请求对象存储。文件内容不经过 CubeAPI 和
 CubeMaster，因此：
@@ -193,7 +199,8 @@ CubeMaster，因此：
   插件返回 HTTP 500，并带上插件自己的错误信息（例如 `unknown op: presign`）。需要读取其他存储时，
   请在其前面部署 S3 兼容网关。
 - 每个 URL 有效 15 分钟，只对应一个 key 或一个列举前缀。存储只在请求开始时校验有效期，
-  长时间下载不会被中断。
+  长时间下载不会被中断。`stream` 读取连续 60 秒收不到数据会失败；显式传入
+  `request_timeout` 时以它为准。
 
 **元数据。** 对象存储没有 mode、属主和访问时间。s3fs 会把它们以 `x-amz-meta-*`
 保存在经沙箱挂载写入的 key 上；`get_info` 会返回这些值，列举结果则一个都没有。
