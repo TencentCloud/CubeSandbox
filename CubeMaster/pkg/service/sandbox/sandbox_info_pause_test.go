@@ -319,7 +319,7 @@ func TestCheckValidAndGetReqFallsBackToPauseBinding(t *testing.T) {
 	}
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, rec, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	endpoint, locatedHost, rec, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.True(t, ok)
 	require.Equal(t, "10.0.0.1:50051", endpoint)
 	require.Equal(t, "10.0.0.1", locatedHost)
@@ -349,7 +349,7 @@ func TestCheckValidAndGetReqUsesInjectedHostLookup(t *testing.T) {
 	}
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: hostID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	endpoint, locatedHost, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: hostID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.True(t, ok)
 	require.True(t, called)
 	require.Equal(t, "10.0.0.1:50051", endpoint)
@@ -361,7 +361,7 @@ func TestCheckValidAndGetReqRejectsNilHostNode(t *testing.T) {
 		getNode: func(string) (*node.Node, bool) { return nil, true },
 	}
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	_, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: "node-a"}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	_, _, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: "node-a"}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.False(t, ok)
 	require.Equal(t, int(errorcode.ErrorCode_NotFound), rsp.Ret.RetCode)
 }
@@ -384,7 +384,7 @@ func TestCheckValidAndGetReqPrefersCacheOverBinding(t *testing.T) {
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP + ":50051" })
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	endpoint, locatedHost, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.True(t, ok)
 	require.Equal(t, "10.2.0.2:50051", endpoint)
 	require.Equal(t, "10.2.0.2", locatedHost)
@@ -405,7 +405,7 @@ func TestCheckValidAndGetReqServesShimlessPauseWhenNodeUnhealthy(t *testing.T) {
 	})
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, rec, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	endpoint, locatedHost, rec, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.True(t, ok)
 	require.Empty(t, endpoint)
 	require.Equal(t, "10.0.0.1", locatedHost)
@@ -429,7 +429,7 @@ func TestCheckValidAndGetReqKeepsUnhealthyErrorOtherwise(t *testing.T) {
 	})
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	_, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	_, _, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.False(t, ok)
 	require.Equal(t, int(errorcode.ErrorCode_CubeletUnHealthy), rsp.Ret.RetCode)
 
@@ -437,7 +437,7 @@ func TestCheckValidAndGetReqKeepsUnhealthyErrorOtherwise(t *testing.T) {
 	patches.ApplyFunc(localcache.GetNode, func(string) (*node.Node, bool) {
 		return &node.Node{IP: "10.0.0.1", Healthy: false}, true
 	})
-	_, _, _, ok = checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{
+	_, _, _, _, ok = checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{
 		SandboxID: sandboxID,
 		HostID:    "node-a",
 	}, &cubebox.ListCubeSandboxRequest{}, rsp)
@@ -613,4 +613,64 @@ func TestSandboxInfoHealthyEmptyListOnOtherNodeDoesNotSynthesize(t *testing.T) {
 	require.Zero(t, specs)
 	require.Equal(t, int(errorcode.ErrorCode_NotFoundAtCubelet), rsp.Ret.RetCode)
 	require.Empty(t, rsp.Data)
+}
+
+func TestSandboxInfoPauseBindingLookupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		nodeRow   bool
+		noHost    bool
+		want      errorcode.ErrorCode
+	}{
+		{"empty node and failed lookup", errors.New("database unavailable"), false, false, errorcode.ErrorCode_DBError},
+		{"lookup timeout", context.DeadlineExceeded, false, false, errorcode.ErrorCode_DBError},
+		{"no host and failed lookup", errors.New("database unavailable"), false, true, errorcode.ErrorCode_DBError},
+		{"node row survives failed lookup", errors.New("database unavailable"), true, false, errorcode.ErrorCode_Success},
+		{"binding not found", pausesnap.ErrNotFound, false, false, errorcode.ErrorCode_NotFoundAtCubelet},
+		{"pause store unconfigured", pausesnap.ErrNotReady, false, false, errorcode.ErrorCode_NotFoundAtCubelet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sandboxID = "sb-info-binding-failure"
+			// Route lookup now caches successful proxy reads. Isolate each
+			// observation so the missing-host case cannot inherit a prior host.
+			localcache.DeleteSandboxCache(sandboxID)
+			t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+			var lookups int
+			deps := sandboxInfoLookupDeps{
+				getPauseBinding: func(context.Context, string) (*pausesnap.Record, error) {
+					lookups++
+					return nil, tc.lookupErr
+				},
+				getSandboxProxyMap: func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+					if tc.noHost {
+						return nil, false
+					}
+					return &basetypes.SandboxProxyMap{HostIP: "10.0.0.1"}, true
+				},
+				getNodesByIP: func(ip string) (*node.Node, bool) {
+					return &node.Node{IP: ip, Healthy: true}, true
+				},
+				getCubeletAddr: func(host string) string { return host + ":50051" },
+			}
+			rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+			req := &types.GetCubeSandboxReq{SandboxID: sandboxID}
+			endpoint, _, _, bindingErr, ok := checkValidAndGetReqWithDeps(t.Context(), req, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+			require.Equal(t, 1, lookups)
+			if tc.noHost {
+				require.False(t, ok)
+				require.Empty(t, endpoint)
+			} else {
+				require.True(t, ok)
+				require.NotEmpty(t, endpoint)
+				// Model the node observation after lookup. A pending resume
+				// yields no row; an ordinary observed sandbox remains usable.
+				if tc.nodeRow {
+					rsp.Data = []*types.SandboxData{{SandboxID: sandboxID}}
+				}
+				require.Equal(t, tc.nodeRow, checkSandboxInfoFound(rsp, bindingErr))
+			}
+			require.Equal(t, int(tc.want), rsp.Ret.RetCode)
+		})
+	}
 }

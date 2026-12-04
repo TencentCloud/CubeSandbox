@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
@@ -140,6 +141,11 @@ type CreateContext struct {
 	VolumeInfo interface{}
 
 	Failover bool
+	// RollbackTask assigns cleanup ownership to the service. Synchronous
+	// volume failover also uses it to preserve runtime evidence.
+	RollbackTask *rollback.Task
+	// RollbackCompleted means synchronous failover finished all destroy steps.
+	RollbackCompleted bool
 
 	UserData *cubeboxstore.UserData
 
@@ -396,6 +402,8 @@ type DestroyContext struct {
 	// and cubebox row. The VM, shim and cgroup are still torn down.
 	// What is kept is decided only by Retain.
 	IsRestartDestroy bool
+	// Rollback owns durable evidence and retries for a same-ID resume cleanup.
+	Rollback *rollback.Task
 
 	// CreateVolumeRollback is set only while a failed Create is waiting for
 	// its own cleanup. Storage sets PluginVolumeRollback once it proves release.
@@ -573,7 +581,7 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 					e.failCreate(ctx, opts.(*CreateContext))
 				}
 
-				if flow_destroy == do && !restartDestroyKeepsResources(opts) && !pausedTombstoneRollbackKeepsRow(opts) {
+				if flow_destroy == do && !restartDestroyKeepsResources(opts) && !pausedTombstoneRollbackKeepsRow(opts) && opts.(*DestroyContext).Rollback == nil {
 					e.cleanUp(ctx, opts)
 				}
 
@@ -752,8 +760,15 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 	if !opts.Failover {
 		return
 	}
+	// Attached plugin volumes need a synchronous release receipt in the Create
+	// response so Master can settle this attempt's admission reservation.
 	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
 		e.failover(ctx, opts, true)
+		return
+	}
+	// The service owns scheduling after the workflow returns. The durable
+	// task already gates retries, so generic failover must not run as well.
+	if opts.RollbackTask != nil {
 		return
 	}
 	if opts.PausedTombstone != nil {
@@ -807,6 +822,7 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 		},
 	}
 	destroyOpt.IsRollBack = true
+	destroyOpt.Rollback = opts.RollbackTask
 	if reportVolumeRelease {
 		destroyOpt.CreateVolumeRollback = opts
 	}
@@ -835,6 +851,10 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 	log.G(ctx).Warnf("fail over doing SandboxID:%v", sandboxID)
 	defer func() {
 		if err != nil {
+			if opts.RollbackTask != nil {
+				log.G(ctx).Warnf("durable rollback retains cleanup ownership for %s: %v", sandboxID, err)
+				return
+			}
 			if opts.IsRestart {
 				log.G(ctx).Warnf("restart failover keeps sandbox %s: %v", sandboxID, err)
 				return
@@ -851,8 +871,9 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 		log.G(ctx).Fatalf("fail over Destroy  panic :%v %v", panicError, string(debug.Stack()))
 	})
 	if err = e.Destroy(ctx, destroyOpt); err != nil {
-
 		log.G(ctx).Fatalf("fail over Destroy fatal error:%v", err)
+	} else {
+		opts.RollbackCompleted = true
 	}
 }
 

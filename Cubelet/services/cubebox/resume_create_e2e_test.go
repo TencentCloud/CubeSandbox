@@ -17,6 +17,7 @@ import (
 	sandboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/store/sandbox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
@@ -352,4 +353,145 @@ func TestCreateFromPauseEarlyStepFailurePreservesPausedTombstone(t *testing.T) {
 	assert.Equal(t, errorcode.ErrorCode_Conflict, rsp2.Ret.RetCode)
 	assert.Contains(t, rsp2.Ret.RetMsg, "need 2048MB + used 8192MB > mem quota 8192MB")
 	assert.Equal(t, 1, earlyFailFlow.createCalls)
+}
+
+func TestCreateFromPauseWithoutCoordinatorRetainsLegacyFailover(t *testing.T) {
+	paused := resumableForCreateTest("sb-legacy-resume", "1000m", "2Gi")
+	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
+		require.Nil(t, opts.RollbackTask, "no durable owner must mean ordinary workflow failover")
+		require.True(t, opts.Failover)
+		return nil
+	}}
+	s, _ := resumeCreateService(t, paused, []*cubeboxstore.CubeBox{paused}, flow, 1.0, 16000, "8Gi")
+	require.Nil(t, s.rollbacks)
+	rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+	require.Equal(t, 1, flow.createCalls)
+	require.Empty(t, s.cubeboxMgr.resumeReserved)
+}
+
+func TestDurableResumePreconditionDoesNotScheduleDestroy(t *testing.T) {
+	paused := resumableForCreateTest("sb-precondition", "1000m", "2Gi")
+	flow := &fakeCreateFlow{createErr: ret.Err(errorcode.ErrorCode_PreConditionFailed, "missing guest artifact")}
+	s, _ := resumeCreateService(t, paused, []*cubeboxstore.CubeBox{paused}, flow, 1.0, 16000, "8Gi")
+	s.config = &ServicesConfig{destroyDeadline: time.Second}
+	dir := t.TempDir()
+	coordinator := testRollbackCoordinator(t, s, dir)
+	rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
+	require.False(t, coordinator.Pending(paused.ID), "the exit defer must not reactivate a rejected create")
+	require.NoError(t, coordinator.Join(t.Context(), paused.ID))
+	require.Zero(t, flow.destroyCalls)
+	recovered := testRollbackCoordinator(t, s, dir)
+	require.False(t, recovered.Pending(paused.ID), "restart must not turn a precondition rejection into teardown")
+}
+
+// A known volume release must reach the failed Create response, where Master
+// settles its in-flight admission; background cleanup cannot supply that reply.
+func TestDurableResumeReportsSynchronousVolumeRollback(t *testing.T) {
+	paused := resumableForCreateTest("sb-volume-fail", "1000m", "2Gi")
+	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
+		opts.PluginVolumeIDs = []string{"vol-a"}
+		opts.PluginVolumeAttachAttempted = true
+		return errors.New("envd init failed after attach")
+	}}
+	s, _ := resumeCreateService(t, paused, []*cubeboxstore.CubeBox{paused}, flow, 1.0, 16000, "8Gi")
+	s.config = &ServicesConfig{destroyDeadline: time.Second}
+	coordinator := testRollbackCoordinator(t, s, t.TempDir())
+	release := &resumeVolumeReceiptFlow{}
+	s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1), Steps: []*workflow.Step{{Name: "release", Actions: []workflow.Flow{release}}}})
+	rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
+	require.NoError(t, err)
+	require.NotEqual(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+	require.Equal(t, "true", string(rsp.ExtInfo[cubeboxpb.ExtVolumeCreateRolledBack]))
+	require.Contains(t, string(rsp.ExtInfo[constants.CubeExtVolumeRefEvents]), "vol-a")
+	require.Equal(t, 1, release.calls)
+	require.False(t, coordinator.Pending(paused.ID), "successful synchronous cleanup must retire the durable intent")
+}
+
+type resumeVolumeReceiptFlow struct {
+	fakeCreateFlow
+	calls int
+}
+
+func (f *resumeVolumeReceiptFlow) Destroy(_ context.Context, opts *workflow.DestroyContext) error {
+	f.calls++
+	if opts.CreateVolumeRollback == nil || opts.Rollback == nil {
+		return errors.New("missing volume receipt owner or durable runtime evidence")
+	}
+	opts.CreateVolumeRollback.PluginVolumeRollback = []workflow.VolumeRefEvent{{VolumeID: "vol-a", Referenced: 0}}
+	return nil
+}
+
+func TestDurableRollbackPreservesPausedAdmissionIncludingRestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "early create failure", true: "crash before create"}[restart], func(t *testing.T) {
+			paused := resumableForCreateTest("sb-durable-paused", "1000m", "2Gi")
+			rows := []*cubeboxstore.CubeBox{runningForCreateTest("run-1"), runningForCreateTest("run-2"), runningForCreateTest("run-3"), paused}
+			flow := &fakeCreateFlow{createErr: errors.New("storage step failed")}
+			s, view := resumeCreateService(t, paused, rows, flow, 1.0, 16000, "8Gi")
+			store := &tombstoneStore{storeViewCubeboxAPI: view}
+			s.cubeboxMgr.cubeboxManger = store
+			s.config = &ServicesConfig{destroyDeadline: time.Second}
+			s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1), Steps: []*workflow.Step{
+				{Name: "cubebox", Actions: []workflow.Flow{s.cubeboxMgr}},
+				{Name: "resources", Actions: []workflow.Flow{flow}},
+			}})
+			withShimBundles(t, t.TempDir())
+			dir := t.TempDir()
+			coordinator := testRollbackCoordinator(t, s, dir)
+			if restart {
+				_, err := s.prepareResumeRollback(t.Context(), paused.ID, "interrupted")
+				require.NoError(t, err)
+				// No Activate and no in-memory create context survive this crash.
+				coordinator = testRollbackCoordinator(t, s, dir)
+			} else {
+				rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
+				require.NoError(t, err)
+				require.NotEqual(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+			}
+			require.NoError(t, coordinator.Join(t.Context(), paused.ID))
+			require.False(t, coordinator.Pending(paused.ID))
+			row, err := store.Get(t.Context(), paused.ID)
+			require.NoError(t, err)
+			require.Equal(t, cubeboxpb.ContainerState_CONTAINER_PAUSED, row.GetStatus().Get().State())
+			require.NotNil(t, row.ResourceWithOverHead)
+			require.Empty(t, store.deletedIDs, "unmodified PAUSED metadata must not be destroyed")
+			store.addRow(runningForCreateTest("run-4"))
+			calls := flow.createCalls
+			rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
+			require.NoError(t, err)
+			require.Equal(t, errorcode.ErrorCode_Conflict, rsp.GetRet().GetRetCode(), "retry must still pass paused-resource admission")
+			require.Equal(t, calls, flow.createCalls)
+		})
+	}
+}
+
+func TestDurableDestroyDoesNotRestorePausedRowOnPartialFailure(t *testing.T) {
+	paused := resumableForCreateTest("sb-partial-cleanup", "1000m", "2Gi")
+	partial := runningForCreateTest(paused.ID)
+	partial.Labels = map[string]string{"owner": "alice"}
+	now := time.Now()
+	partial.UserMarkDeletedTime = &now
+	s, view := resumeCreateService(t, paused, []*cubeboxstore.CubeBox{partial}, &fakeCreateFlow{}, 1.0, 16000, "8Gi")
+	store := &tombstoneStore{storeViewCubeboxAPI: view}
+	s.cubeboxMgr.cubeboxManger = store
+	s.config = &ServicesConfig{destroyDeadline: time.Second}
+	coordinator := testRollbackCoordinator(t, s, t.TempDir())
+	task, err := coordinator.Prepare(paused.ID, "default", "request")
+	require.NoError(t, err)
+	opts := &workflow.DestroyContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: paused.ID, IsRollBack: true},
+		DestroyInfo:      &cubeboxpb.DestroyCubeSandboxRequest{SandboxID: paused.ID, Filter: &cubeboxpb.CubeSandboxFilter{LabelSelector: map[string]string{"owner": "bob"}}},
+		Rollback:         task, RestorePausedTombstone: paused,
+		PausedTombstoneGuard: &workflow.PausedTombstoneGuard{CreatedRow: partial},
+	}
+	err = s.cubeboxMgr.Destroy(t.Context(), opts)
+	require.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_PreConditionFailed))
+	require.Empty(t, store.savedRows, "a failed local destroy must not replace live cleanup evidence with the original PAUSED row")
+	row, err := store.Get(t.Context(), paused.ID)
+	require.NoError(t, err)
+	require.Same(t, partial, row)
 }
