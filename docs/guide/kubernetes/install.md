@@ -158,7 +158,7 @@ For production deployments, or to adjust related configuration, see [8.2 Compute
 **Compute node networking**
 
 ::: warning Fixed Pod IPs require CNI support
-The operator deploys one `cube-node` StatefulSet per compute node. The default is Pod networking; host networking is available with `pause-resume`. See [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
+The operator deploys one `cube-node` StatefulSet per compute node. **Pod networking (`cubeNode.hostNetwork: false`) is the default and recommended mode**; host networking is also available with `pause-resume`. See [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
 
 :::
 
@@ -305,7 +305,13 @@ bootstrap:
 
 ### 8.3 cube-node networking and Pod recreation
 
-Set `cubeNode.hostNetwork: true` to use the node IP. Verify node ports and CIDRs before enabling it. See [Upgrade](./upgrade.md#switching-the-big-pod-network-mode) for switching an existing release.
+**For new deployments, we recommend keeping the default Pod network (`cubeNode.hostNetwork: false`):**
+
+- **Avoids CNI conflicts**: `hostNetwork: true` is known to conflict with CNIs such as Cilium and Calico, which can break connectivity or render CubeEgress egress policies ineffective. Pod networking provides a cleaner, isolated network model.
+- **No interference with host services**: Under host networking, `cubevs` traffic interception and host port usage can disrupt other services running directly on the node. Pod networking avoids this interference.
+- **Modest performance overhead**: With small-packet workloads over overlay CNIs such as Flannel, Pod networking increases host CPU usage by roughly 10% compared to `hostNetwork`, which is acceptable for most workloads.
+
+If you choose `cubeNode.hostNetwork: true` to use the node IP, verify up front that it does not conflict with your CNI (e.g. Cilium or Calico) or other host-level services, and confirm host ports and sandbox CIDRs do not overlap. Switching `hostNetwork` mode on an existing release requires draining and **rebooting the compute node machines**; see [Upgrade · Switching the Big Pod network mode](./upgrade.md#switching-the-big-pod-network-mode).
 
 Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is not required, and clients must reconnect after the sandbox resumes. The TKE profile requests fixed IPs only in Pod network mode and requires shared-ENI VPC-CNI with fixed Pod IP support.
 

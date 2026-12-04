@@ -417,7 +417,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### `helm upgrade` 会不会中断存量沙箱？Pod IP 会变吗？
 
-**升级 Big Pod 运行时镜像或修改 Pod 模板会重建 Pod（UID 会变）。** Operator 暂停运行中的沙箱，替换 Pod 后再恢复。Pod IP 可能变化；即使配置了固定 IP，客户端也需要重连。只升级 Installer、Bootstrap 或 PVM 镜像且不改 Big Pod 模板，不会重建 Big Pod。详见[升级](./upgrade.md)。
+**升级 Big Pod 运行时镜像或修改 Pod 模板会重建 Pod（UID 会变）。** Operator 会暂停运行中的沙箱，替换 Pod 后再恢复；Pod IP 可能变化，即使配置了固定 IP 客户端也需要重连。生产环境升级计算节点**推荐采用分批蓝绿 / 灰度滚动升级**（将已有计算节点分批隔离、升级并验证，必要时先隔离排空当前批次）。只升级 Installer、Bootstrap 或 PVM 镜像且不改 Big Pod 模板，不会重建 Big Pod。详见[升级](./upgrade.md)。
 
 会 recreate Big Pod 的典型操作：bump `images.cubelet` 等运行时镜像、增删容器、改 volumeMount / securityContext / 容器名 / env。
 

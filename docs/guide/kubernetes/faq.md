@@ -417,7 +417,7 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### Will `helm upgrade` interrupt existing sandboxes? Will Pod IP change?
 
-**Bumping Big Pod runtime images or changing the Pod template recreates the Pod (the UID changes).** The operator pauses running sandboxes and resumes them after replacement. The Pod IP can change; clients must reconnect even with fixed Pod IPs. Updating only Installer, Bootstrap, or PVM images does not recreate the Big Pod if its template stays unchanged. See [Upgrade](./upgrade.md).
+**Upgrading Big Pod runtime images or changing the Pod template recreates the Pod (the UID changes).** The Operator pauses running sandboxes and resumes them after replacement; the Pod IP can change, and clients must reconnect even with fixed Pod IPs. For production compute-node upgrades, **batched blue-green / canary rolling upgrades** of existing nodes are recommended (upgrade and verify one batch at a time, optionally pre-isolating each batch to drain first). Updating only Installer, Bootstrap, or PVM images does not recreate the Big Pod if its template stays unchanged. See [Upgrade](./upgrade.md).
 
 Typical Big Pod recreate triggers: bump `images.cubelet` and other runtime images, add/remove containers, change volumeMount / securityContext / container name / env.
 
