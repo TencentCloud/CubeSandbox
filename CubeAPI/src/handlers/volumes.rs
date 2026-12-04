@@ -193,6 +193,7 @@ pub async fn get_volume(
         (status = 400, description = "Bad request", body = ApiError),
         (status = 401, description = "Authentication error", body = ApiError),
         (status = 404, description = "Not found", body = ApiError),
+        (status = 429, description = "Too many requests", body = ApiError),
         (status = 500, description = "Server error", body = ApiError),
         (status = 501, description = "Volume driver does not support content access", body = ApiError),
     ),
@@ -342,7 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn content_url_forwards_the_request_and_maps_unsupported_drivers() {
+    async fn content_url_forwards_the_request_and_maps_refusals() {
         let (server, requests) = volume_server_with_master_response(
             None,
             StatusCode::OK,
@@ -364,17 +365,47 @@ mod tests {
             json!({"op": "read", "path": "/a.txt"})
         );
 
-        let (server, _) = volume_server_with_master_response(
-            None,
+        for (ret_code, status) in [
+            (130501, StatusCode::NOT_IMPLEMENTED),
+            (130429, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let (server, _) = volume_server_with_master_response(
+                None,
+                StatusCode::OK,
+                json!({"ret": {"ret_code": ret_code, "ret_msg": "refused"}}),
+            )
+            .await;
+            let response = server
+                .post("/volumes/v1/content-url")
+                .json(&json!({"op": "read", "path": "/a.txt"}))
+                .await;
+            assert_eq!(response.status_code(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_url_is_rate_limited_with_auth() {
+        let (server, _) = volume_server_with_config(
+            ServerConfig {
+                cube_api_key: Some("key".to_string()),
+                rate_limit_write_per_sec: Some(1),
+                ..ServerConfig::default()
+            },
             StatusCode::OK,
-            json!({"ret": {"ret_code": 130501, "ret_msg": "volume driver nfs does not support content access"}}),
+            json!({"ret": {"ret_code": 0, "ret_msg": "ok"}, "urls": {"file": "https://s3.example.com/b/k?sig"}, "expires_at": 42}),
         )
         .await;
-        let response = server
-            .post("/volumes/v1/content-url")
-            .json(&json!({"op": "read", "path": "/a.txt"}))
-            .await;
-        assert_eq!(response.status_code(), StatusCode::NOT_IMPLEMENTED);
+        let sign = || {
+            server
+                .post("/volumes/v1/content-url")
+                .add_header(
+                    axum::http::HeaderName::from_static("x-api-key"),
+                    axum::http::HeaderValue::from_static("key"),
+                )
+                .json(&json!({"op": "read", "path": "/a.txt"}))
+        };
+        assert_eq!(sign().await.status_code(), StatusCode::OK);
+        assert_eq!(sign().await.status_code(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     // Exercise the public route, service, HTTP client and serialized Master
@@ -405,6 +436,22 @@ mod tests {
         status: StatusCode,
         response: Value,
     ) -> (TestServer, Requests) {
+        volume_server_with_config(
+            ServerConfig {
+                cube_api_key: key,
+                ..ServerConfig::default()
+            },
+            status,
+            response,
+        )
+        .await
+    }
+
+    async fn volume_server_with_config(
+        config: ServerConfig,
+        status: StatusCode,
+        response: Value,
+    ) -> (TestServer, Requests) {
         async fn create(
             State((requests, status, response)): State<(Requests, StatusCode, Value)>,
             Json(body): Json<Value>,
@@ -426,8 +473,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, master).await.unwrap() });
         let config = ServerConfig {
             cubemaster_url: format!("http://{address}"),
-            cube_api_key: key,
-            ..ServerConfig::default()
+            ..config
         };
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(crate::routes::build_router(state)).unwrap();

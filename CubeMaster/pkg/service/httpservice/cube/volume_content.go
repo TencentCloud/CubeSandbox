@@ -26,6 +26,10 @@ const (
 	volumeContentMaxContinuation = 1024
 )
 
+// volumeContentSigners caps concurrent plugin forks, including on a
+// deployment without API authentication or rate limits.
+var volumeContentSigners = make(chan struct{}, 32)
+
 type volumeContentReq struct {
 	Op           string `json:"op"`
 	Path         string `json:"path"`
@@ -84,6 +88,13 @@ func handleVolumeContentURL(c *gin.Context) {
 		return
 	}
 
+	select {
+	case volumeContentSigners <- struct{}{}:
+		defer func() { <-volumeContentSigners }()
+	default:
+		fail(errorcode.ErrorCode_TooManyRequests, "too many concurrent volume content requests")
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), volumeContentSignTimeout)
 	defer cancel()
 	signed, err := signer.SignContent(ctx, record.VolumeID, record.PrivateData, plugin.ContentRequest{

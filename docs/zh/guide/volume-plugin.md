@@ -300,7 +300,7 @@ sequenceDiagram
 
 #### Presign（可选，仅 binary）
 
-SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。驱动没有实现 Presign 或是 rpc 插件时返回 HTTP 501。Presign 不得访问对象存储：SigV4 签名在本地完成。
+SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。rpc 和 builtin 驱动返回 HTTP 501；没有实现 Presign 的 binary 插件返回 HTTP 500 并带上插件自己的错误信息，因此遇到未知的 `--op` 请按普通错误回复。CubeMaster 同时最多执行 32 个 Presign，超出时返回 429。Presign 不得访问对象存储：SigV4 签名在本地完成。
 
 | 方向 | 字段 | 类型 | 说明 |
 |------|------|------|------|
