@@ -362,6 +362,60 @@ do
     expect_eq(attr(encoded, "network.protocol.version"), "2", "bare protocol version")
 end
 
+-- gRPC reports the RPC outcome in trailers or headers, even with HTTP 200.
+do
+    local success = traced_span({
+        cube_ingress_protocol = "grpc", upstream_trailer_grpc_status = "0",
+        request_method = "POST", server_protocol = "HTTP/2.0",
+    })
+    expect_eq(span_name(success), "gRPC /{sandbox_host}", "stable gRPC span name")
+    expect_eq(attr(success, "rpc.system.name"), "grpc", "gRPC system attribute")
+    expect_eq(attr(success, "rpc.status_code"), "OK", "successful streaming trailer")
+    expect_eq(attr(success, "http.response.status_code"), "200", "HTTP transport status")
+    expect_eq(attr(success, "error.type"), nil, "successful gRPC has no error type")
+
+    local rejected = traced_span({
+        cube_ingress_protocol = "grpc", sent_http_grpc_status = "13",
+    })
+    expect_eq(attr(rejected, "rpc.status_code"), "INTERNAL", "trailers-only upstream response")
+    expect(rejected:find('"status":{"code":2', 1, true) ~= nil, "gRPC failure marks the span")
+
+    local missing = traced_span({ cube_ingress_protocol = "grpc" })
+    expect_eq(attr(missing, "rpc.status_code"), nil, "do not invent a missing gRPC status")
+    expect_eq(attr(missing, "error.type"), "grpc_status_missing", "missing gRPC status is visible")
+end
+
+-- Named error locations have a fresh ngx.ctx. The request-local nginx
+-- variable keeps span identity available exactly once.
+do
+    for _, case in ipairs({
+        { source = "proxy", code = "3", status = "INVALID_ARGUMENT" },
+        { source = "upstream_transport", code = "14", status = "UNAVAILABLE" },
+    }) do
+        local headers = new_request({
+            cube_ingress_protocol = "grpc", http_traceparent = SAMPLED,
+            sent_http_grpc_status = case.code, ins_id = "sandbox-1",
+        })
+        local span = trace.start("host")
+        ngx.ctx = {}
+        trace.finish(case.source)
+        trace.finish(case.source)
+        local batch = trace._drain_for_test()
+        expect_eq(#batch, 1, "named error location exports one span")
+        expect_eq(attr(batch[1], "rpc.status_code"), case.status, "generated gRPC status")
+        expect_eq(attr(batch[1], "cube.grpc.error_source"), case.source, "gRPC error source")
+        expect_eq(attr(batch[1], "cube.sandbox_id"), "sandbox-1", "sandbox ID survives redirect")
+        expect(batch[1]:find('"spanId":"' .. span.span_id .. '"', 1, true) ~= nil,
+            "redirect keeps the original span")
+        expect_eq(headers.traceparent, "00-" .. TRACE_ID .. "-" .. span.span_id .. "-01",
+            "gRPC downstream context uses the original proxy span")
+    end
+
+    new_request({ cube_ingress_protocol = "grpc", sent_http_grpc_status = "14" })
+    trace.finish("upstream_transport")
+    expect_eq(#trace._drain_for_test(), 0, "untraced redirects must not create spans")
+end
+
 -- ── JSON escaping ──────────────────────────────────────────────────────────
 
 do

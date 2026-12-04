@@ -31,7 +31,7 @@ lang: zh-CN
 | `cubetemplatecenter` | 模板镜像构建与产物处理 |
 | `cubelet` | 单节点运行时工作流与生命周期锁 |
 | `cube-shim` | 单沙箱 VMM 启动、引导或恢复、容器启动 |
-| `cube-proxy` | 携带已采样上下文的 HTTP 数据面请求 |
+| `cube-proxy` | 携带已采样上下文的 HTTP 和 gRPC 数据面请求 |
 
 containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方服务的身份上报。
 
@@ -72,7 +72,10 @@ CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 
 
 CubeProxy 只为常规 HTTP(S) 入口上携带有效、已采样 W3C `traceparent`
 的请求创建 Span，并向沙箱传递子上下文。客户端需要主动注入该请求头。
-专用 gRPC 入口（默认 `9090`）继续转发请求，当前不创建 CubeProxy Span。
+专用 gRPC 入口（默认 `9090`）也会追踪携带已采样上下文的请求。
+Span 从响应尾部或响应头读取最终的 gRPC 状态。对 CubeProxy 生成的错误，
+`cube.grpc.error_source` 区分代理拒绝（`proxy`）和上游传输失败
+（`upstream_transport`）。Span 名称使用路由模板，不记录原始 RPC 路径或消息。
 
 设置独立的 OTLP/HTTP JSON 接收地址以启用追踪，默认关闭。
 一键部署时，在 `install.sh` 同目录的 `.env` 中设置：
