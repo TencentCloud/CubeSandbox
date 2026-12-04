@@ -6,6 +6,7 @@ package node
 import (
 	"encoding/json"
 	"flag"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -68,10 +69,11 @@ var listFlags = []cli.Flag{
 	cli.BoolFlag{Name: "unassigned-machine-type"},
 }
 
-// capturedRequest records the path and query of the last request.
+// capturedRequest records the path, query and JSON body of the last request.
 type capturedRequest struct {
 	path  string
 	query url.Values
+	body  map[string]any
 }
 
 // setupCaptureServer starts a stub server that records request details and
@@ -82,6 +84,10 @@ func setupCaptureServer(t *testing.T, body interface{}) (*httptest.Server, *capt
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cap.path = r.URL.Path
 		cap.query = r.URL.Query()
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &cap.body)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		data, _ := json.Marshal(body)
 		_, _ = w.Write(data)
@@ -287,4 +293,19 @@ func TestDeleteAction_MultiNodeErrorOnce(t *testing.T) {
 	assert.Contains(t, err.Error(), "delete failed: node-1")
 	assert.Contains(t, err.Error(), "delete failed: node-2")
 	assert.Empty(t, stderr)
+}
+
+// TestMarkDownSendsNoOverrides verifies mark-down posts to the down endpoint
+// with no body: the absent label is the only precondition.
+func TestMarkDownSendsNoOverrides(t *testing.T) {
+	srv, cap, h, p := setupCaptureServer(t, map[string]any{"node_id": "node-1", "state": "down"})
+	defer srv.Close()
+	flags := []cli.Flag{cli.BoolFlag{Name: "json"}}
+	ctx := newCommandContext(t, "mark-down", flags, h, p, []string{"node-1"})
+
+	var err error
+	captureStdout(t, func() { err = dispositionMarkDownAction(ctx) })
+	assert.NoError(t, err)
+	assert.Equal(t, "/internal/v1/nodes/node-1/down", cap.path)
+	assert.Nil(t, cap.body)
 }

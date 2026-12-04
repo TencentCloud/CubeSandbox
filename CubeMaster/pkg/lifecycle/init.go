@@ -171,6 +171,22 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 	if req.Timeout != nil {
 		timeoutSeconds = *req.Timeout
 	}
+	createdAt := now
+	endAt := projectedEndAt(createdAt, timeoutSeconds)
+	if sandbox.IsEvacuationReplay(ctx) {
+		// Evacuation keeps the timeout; only the host changes.
+		if existing, err := store.LoadMeta(ctx, sandboxID); err == nil && existing != nil {
+			if existing.TimeoutSeconds != nil {
+				timeoutSeconds = *existing.TimeoutSeconds
+			}
+			if existing.CreatedAt > 0 {
+				createdAt = existing.CreatedAt
+			}
+			if existing.EndAt > 0 {
+				endAt = existing.EndAt
+			}
+		}
+	}
 	ts := timeoutSeconds
 	meta := &SandboxLifecycleMeta{
 		SandboxID:      sandboxID,
@@ -180,8 +196,8 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 		TimeoutSeconds: &ts,
 		AutoPause:      req.AutoPause,
 		AutoResume:     req.AutoResume,
-		CreatedAt:      now,
-		EndAt:          projectedEndAt(now, timeoutSeconds),
+		CreatedAt:      createdAt,
+		EndAt:          endAt,
 	}
 	if req.Annotations != nil {
 		// Template ID is conventionally carried via annotations from CubeAPI;

@@ -78,6 +78,12 @@ const (
 	// CubeAnnotationDesiredSandboxID asks Cubelet createid to reuse this
 	// sandbox ID (Resume-from-pause same-ID recreate).
 	CubeAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
+	// CubeAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	CubeAnnotationRootfsGeneration = "cube.master.rootfs.gen"
+	// CubeAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
+	// to cold-boot from the rootfs artifact alone.
+	CubeAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
 	// CubeAnnotationPauseSnapshotID is the pause snapshot id allocated by
 	// Master (same snap-* format as normal snapshots). DB Kind=pause_snapshot;
 	// Cubelet only keeps the local catalog under that id.
@@ -343,6 +349,13 @@ const (
 	// cross-node memory restore skip the host kernel release comparison.
 	// CubeOps owns writing it.
 	LabelMachineType = "cube.cubesandbox.io/machine-type"
+
+	// NodeDispositionLabel marks a node as down so control-plane destroy and
+	// evacuation stop calling it. CubeOps owns writing it.
+	NodeDispositionLabel = "cube.ops/disposition"
+	// NodeDispositionDown is the only disposition value; an absent label means
+	// the node is healthy.
+	NodeDispositionDown = "down"
 )
 
 const (

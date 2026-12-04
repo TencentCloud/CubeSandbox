@@ -16,6 +16,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -467,4 +469,255 @@ func stripTransientSnapshotAnnotations(annotations map[string]string) {
 	delete(annotations, constants.CubeAnnotationDesiredSandboxID)
 	delete(annotations, constants.CubeAnnotationRuntimeSnapshotID)
 	delete(annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
+	// Cross-node rebuild markers are per-invocation. The durable restart
+	// bookkeeping lives in t_cube_sandbox_status, so keeping them here would
+	// make the next evacuation replay a stale generation.
+	delete(annotations, constants.CubeAnnotationRootfsGeneration)
+	delete(annotations, constants.CubeAnnotationRestoreRootfsOnly)
+}
+
+// UpdatePlacement rewrites the node recorded for a sandbox that moved without
+// a create, so the node-sandbox inventory reads where it actually runs.
+// Missing rows are not an error; a later Put backfills.
+func UpdatePlacement(ctx context.Context, sandboxID, hostID, hostIP string) error {
+	client := getDB()
+	if client == nil {
+		return ErrSandboxSpecStoreNotReady
+	}
+	return updatePlacementWithDB(ctx, client, sandboxID, hostID, hostIP)
+}
+
+// UpdatePlacementTx applies UpdatePlacement on a caller-owned transaction.
+func UpdatePlacementTx(ctx context.Context, tx *gorm.DB, sandboxID, hostID, hostIP string) error {
+	if tx == nil {
+		return ErrSandboxSpecStoreNotReady
+	}
+	return updatePlacementWithDB(ctx, tx, sandboxID, hostID, hostIP)
+}
+
+func updatePlacementWithDB(ctx context.Context, db *gorm.DB, sandboxID, hostID, hostIP string) error {
+	sandboxID = strings.TrimSpace(sandboxID)
+	if sandboxID == "" {
+		return errors.New("sandboxspec.UpdatePlacement: sandbox_id is required")
+	}
+	return db.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("sandbox_id = ?", sandboxID).
+		Updates(map[string]any{
+			"host_id": strings.TrimSpace(hostID),
+			"host_ip": strings.TrimSpace(hostIP),
+		}).Error
+}
+
+// SpecRow is the control-plane inventory projection of one sandbox spec.
+type SpecRow struct {
+	SandboxID    string
+	TemplateID   string
+	InstanceType string
+	HostID       string
+	HostIP       string
+	Backend      string
+}
+
+// ListByHost returns every spec attributed to a node, ordered by creation
+// time. It backs the node-sandbox inventory and the evacuator's plan.
+func ListByHost(ctx context.Context, hostID string) ([]SpecRow, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	var recs []models.SandboxSpec
+	if err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("host_id = ?", strings.TrimSpace(hostID)).
+		Order("created_at ASC").
+		Find(&recs).Error; err != nil {
+		return nil, err
+	}
+	out := make([]SpecRow, 0, len(recs))
+	for i := range recs {
+		out = append(out, SpecRow{
+			SandboxID:    recs[i].SandboxID,
+			TemplateID:   recs[i].TemplateID,
+			InstanceType: recs[i].InstanceType,
+			HostID:       recs[i].HostID,
+			HostIP:       recs[i].HostIP,
+			Backend:      recs[i].Backend,
+		})
+	}
+	return out, nil
+}
+
+// Placement is the node recorded for a spec row.
+type Placement struct {
+	HostID string
+	HostIP string
+	Found  bool
+}
+
+// GetPlacement returns the node recorded for a sandbox without decoding its
+// request. It is the cheap read the ownership batch and inventory use.
+func GetPlacement(ctx context.Context, sandboxID string) (Placement, error) {
+	client := getDB()
+	if client == nil {
+		return Placement{}, ErrSandboxSpecStoreNotReady
+	}
+	var rec models.SandboxSpec
+	err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Select("host_id", "host_ip").
+		Where("sandbox_id = ?", strings.TrimSpace(sandboxID)).
+		First(&rec).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Placement{}, nil
+	}
+	if err != nil {
+		return Placement{}, err
+	}
+	return Placement{HostID: rec.HostID, HostIP: rec.HostIP, Found: true}, nil
+}
+
+// BatchGetPlacement returns the recorded placement for each sandbox in
+// sandboxIDs in a single query.
+func BatchGetPlacement(ctx context.Context, sandboxIDs []string) (map[string]Placement, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	out := make(map[string]Placement, len(sandboxIDs))
+	if len(sandboxIDs) == 0 {
+		return out, nil
+	}
+	var recs []models.SandboxSpec
+	if err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Select("sandbox_id", "host_id", "host_ip").
+		Where("sandbox_id IN ?", sandboxIDs).
+		Find(&recs).Error; err != nil {
+		return nil, err
+	}
+	for i := range recs {
+		out[recs[i].SandboxID] = Placement{
+			HostID: recs[i].HostID,
+			HostIP: recs[i].HostIP,
+			Found:  true,
+		}
+	}
+	return out, nil
+}
+
+// VolumeIDs returns the plugin volume names a stored create request references,
+// de-duplicated and sorted. It is best-effort: a volume we cannot prove stays
+// out of the list, so callers must not treat an empty result as proof that the
+// sandbox holds no volumes.
+func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
+	if spec == nil {
+		return nil
+	}
+	const pluginVolumeMountsAnnotation = "plugin-volume-mounts"
+	var ids []string
+	var mounts []struct {
+		Name string `json:"name"`
+	}
+	if raw := strings.TrimSpace(spec.Annotations[pluginVolumeMountsAnnotation]); raw != "" {
+		if json.Unmarshal([]byte(raw), &mounts) == nil {
+			for _, m := range mounts {
+				if name := strings.TrimSpace(m.Name); name != "" {
+					ids = append(ids, name)
+				}
+			}
+		}
+	}
+	for _, v := range spec.Volumes {
+		if v != nil && (v.VolumeSource == nil || v.VolumeSource.PluginVolume != nil) {
+			if name := strings.TrimSpace(v.Name); name != "" {
+				ids = append(ids, name)
+			}
+		}
+	}
+	sort.Strings(ids)
+	out := ids[:0]
+	for _, id := range ids {
+		if len(out) == 0 || out[len(out)-1] != id {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
+// ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
+func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	return unreferencedVolumeIDs(ctx, client, hostID, candidates, ignoredSandboxIDs, ignoredVolumes)
+}
+
+// LockHostSpecsTx locks the spec rows attributed to hostID until tx ends.
+// Movers take it before updating their own row, so release decisions serialize.
+func LockHostSpecsTx(ctx context.Context, tx *gorm.DB, hostID string) error {
+	if tx == nil {
+		return ErrSandboxSpecStoreNotReady
+	}
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" {
+		return nil
+	}
+	var rows []models.SandboxSpec
+	return tx.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("sandbox_id").
+		Where("host_id = ? AND deleted_at IS NULL", hostID).
+		Order("sandbox_id").
+		Find(&rows).Error
+}
+
+// UnreferencedVolumeIDsTx is UnreferencedVolumeIDs on a caller-owned transaction.
+func UnreferencedVolumeIDsTx(ctx context.Context, tx *gorm.DB, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
+	if tx == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	return unreferencedVolumeIDs(ctx, tx, hostID, candidates, ignoredSandboxIDs, ignoredVolumes)
+}
+
+func unreferencedVolumeIDs(ctx context.Context, db *gorm.DB, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
+	hostID = strings.TrimSpace(hostID)
+	candidates = uniqueTrimmedIDs(candidates)
+	if hostID == "" || len(candidates) == 0 {
+		return nil, nil
+	}
+	var rows []models.SandboxSpec
+	if err := db.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("host_id = ? AND deleted_at IS NULL", hostID).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	ignored := make(map[string]struct{}, len(ignoredSandboxIDs))
+	for _, id := range ignoredSandboxIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ignored[id] = struct{}{}
+		}
+	}
+	referenced := make(map[string]struct{})
+	for i := range rows {
+		id := rows[i].SandboxID
+		if _, skip := ignored[id]; skip {
+			continue
+		}
+		req, err := decodeSpec(&rows[i])
+		if err != nil {
+			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s", id, hostID)
+		}
+		for _, vol := range VolumeIDs(req) {
+			if _, skip := ignoredVolumes[id][vol]; skip {
+				continue
+			}
+			referenced[vol] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(candidates))
+	for _, id := range candidates {
+		if _, ok := referenced[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

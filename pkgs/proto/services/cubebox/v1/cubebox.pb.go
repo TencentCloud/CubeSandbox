@@ -5120,7 +5120,10 @@ type CommitSandboxResponse struct {
 	// Filled before this RPC returns. Empty on xfs.
 	RemoteUuids string `protobuf:"bytes,18,opt,name=remote_uuids,json=remoteUuids,proto3" json:"remote_uuids,omitempty"`
 	// Canonical mode this commit actually produced: "full" or "fs-only".
-	SnapshotMode  string `protobuf:"bytes,19,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
+	SnapshotMode string `protobuf:"bytes,19,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
+	// How the rootfs was captured: "fs_frozen", "vm_paused" or "live".
+	// Empty means unknown; a rootfs-only cross-node restore must not trust it.
+	RootfsCapture string `protobuf:"bytes,20,opt,name=rootfs_capture,json=rootfsCapture,proto3" json:"rootfs_capture,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5284,6 +5287,13 @@ func (x *CommitSandboxResponse) GetRemoteUuids() string {
 func (x *CommitSandboxResponse) GetSnapshotMode() string {
 	if x != nil {
 		return x.SnapshotMode
+	}
+	return ""
+}
+
+func (x *CommitSandboxResponse) GetRootfsCapture() string {
+	if x != nil {
+		return x.RootfsCapture
 	}
 	return ""
 }
@@ -7778,7 +7788,7 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"templateID\x12!\n" +
 	"\fsnapshot_dir\x18\x04 \x01(\tR\vsnapshotDir\x12\x18\n" +
 	"\abackend\x18\x05 \x01(\tR\abackend\x12#\n" +
-	"\rsnapshot_mode\x18\x06 \x01(\tR\fsnapshotMode\"\xc1\x05\n" +
+	"\rsnapshot_mode\x18\x06 \x01(\tR\fsnapshotMode\"\xe8\x05\n" +
 	"\x15CommitSandboxResponse\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x124\n" +
 	"\x03ret\x18\x02 \x01(\v2\".cubelet.services.errorcode.v1.RetR\x03ret\x12\x1c\n" +
@@ -7807,7 +7817,8 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\fenvd_version\x18\x10 \x01(\tR\venvdVersion\x12!\n" +
 	"\fshim_version\x18\x11 \x01(\tR\vshimVersion\x12!\n" +
 	"\fremote_uuids\x18\x12 \x01(\tR\vremoteUuids\x12#\n" +
-	"\rsnapshot_mode\x18\x13 \x01(\tR\fsnapshotMode\"\xa3\x02\n" +
+	"\rsnapshot_mode\x18\x13 \x01(\tR\fsnapshotMode\x12%\n" +
+	"\x0erootfs_capture\x18\x14 \x01(\tR\rrootfsCapture\"\xa3\x02\n" +
 	"\x16RollbackSandboxRequest\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x12\x1c\n" +
 	"\tsandboxID\x18\x02 \x01(\tR\tsandboxID\x12\x1e\n" +
