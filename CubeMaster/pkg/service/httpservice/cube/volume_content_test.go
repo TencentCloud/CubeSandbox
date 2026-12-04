@@ -63,9 +63,20 @@ func TestVolumeContentURL(t *testing.T) {
 		{name: "plugin error", volume: "vol", body: `{"op":"read","path":"/a"}`, err: errors.New("boom"), code: errorcode.ErrorCode_MasterInternalError},
 		{name: "expired", volume: "vol", body: `{"op":"read","path":"/a"}`, result: &plugin.ContentURLs{URLs: valid().URLs, ExpiresAt: 1}, code: errorcode.ErrorCode_MasterInternalError},
 		{name: "missing url", volume: "vol", body: `{"op":"list","path":"/"}`, result: valid(), code: errorcode.ErrorCode_MasterInternalError},
+		{name: "signers busy", volume: "vol", body: `{"op":"read","path":"/a"}`, result: valid(), code: errorcode.ErrorCode_TooManyRequests},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			signer.result, signer.err = tc.result, tc.err
+			if tc.code == errorcode.ErrorCode_TooManyRequests {
+				for range cap(volumeContentSigners) {
+					volumeContentSigners <- struct{}{}
+				}
+				defer func() {
+					for range cap(volumeContentSigners) {
+						<-volumeContentSigners
+					}
+				}()
+			}
 			req := httptest.NewRequest(http.MethodPost, "/cube/volume/"+tc.volume+"/content-url", strings.NewReader(tc.body))
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)

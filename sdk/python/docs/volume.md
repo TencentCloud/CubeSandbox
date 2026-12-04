@@ -188,8 +188,10 @@ through CubeAPI or CubeMaster, so:
   (`CONTENT_ENDPOINT`, else `ENDPOINT` in `volume-s3.conf`). If it cannot, the
   call fails; there is no fallback through Cube.
 - Only drivers whose plugin implements the presign hook work: today the `s3`
-  binary plugin, including volumes with their own bucket and `cred_ref`. Other
-  drivers return HTTP 501. To read another store, put an S3-compatible gateway
+  binary plugin, including volumes with their own bucket and `cred_ref`. An
+  rpc or builtin driver returns HTTP 501; a binary plugin without the hook
+  fails with HTTP 500 and the plugin's error (for example
+  `unknown op: presign`). To read another store, put an S3-compatible gateway
   in front of it.
 - A URL is valid for 15 minutes and covers one key, or one listing prefix.
   The store checks it when the request starts, so a long download completes.
@@ -215,8 +217,9 @@ names every field that holds a default instead of a stored value:
 |---|---|
 | Volume does not exist | `VolumePathNotFoundException`, also a `VolumeNotFoundError` |
 | Path does not exist | `VolumePathNotFoundException` |
-| Invalid path or `depth`, `list` on a file, more than 10000 keys | `VolumeException` (`status_code` 400) |
-| Driver cannot presign | `VolumeException` (`status_code` 501) |
+| Invalid path or `depth`, `list` on a file, more than 10000 keys or 20 listing pages | `VolumeException` (`status_code` 400) |
+| Driver cannot presign | `VolumeException` (`status_code` 501 for rpc/builtin drivers, 500 for a binary plugin without the hook) |
+| Rate limit or CubeMaster's concurrent signing limit reached | `VolumeException` (`status_code` 429) |
 | API key rejected, or the store rejects the URL (expired, clock skew) | `AuthenticationException` |
 | Store unreachable or another store error | `VolumeException` |
 

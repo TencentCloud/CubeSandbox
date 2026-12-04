@@ -300,7 +300,7 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 
 #### Presign (optional, binary only)
 
-CubeMaster calls Presign when the SDK reads volume content (`Volume.read_file`, `list`, `get_info`, `exists`). The plugin returns presigned object-store URLs; the SDK sends them to the store itself, so file bytes never pass through Cube. A volume whose driver has no Presign, or is an rpc plugin, returns HTTP 501. Presign must not contact the store: SigV4 signing is local.
+CubeMaster calls Presign when the SDK reads volume content (`Volume.read_file`, `list`, `get_info`, `exists`). The plugin returns presigned object-store URLs; the SDK sends them to the store itself, so file bytes never pass through Cube. An rpc or builtin driver returns HTTP 501. A binary plugin without Presign fails the call with HTTP 500 and its own error, so report an unknown `--op` as a normal error reply. CubeMaster runs at most 32 Presign calls at a time and answers 429 beyond that. Presign must not contact the store: SigV4 signing is local.
 
 | Direction | Field | Type | Description |
 |-----------|-------|------|-------------|

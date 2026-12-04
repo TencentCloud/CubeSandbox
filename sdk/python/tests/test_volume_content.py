@@ -34,6 +34,7 @@ class _Fake(BaseHTTPRequestHandler):
     signed: list = []
     sign_status = 200
     store_status = 200
+    empty_pages = False
 
     def log_message(self, *args):
         pass
@@ -104,6 +105,9 @@ class _Fake(BaseHTTPRequestHandler):
                 continue
             items.append(("k", key))
         start = int(q.get("continuation-token", 0))
+        if self.empty_pages:
+            token = 1 if self.empty_pages == "repeat" else start + 1
+            return self._send(200, f"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken></ListBucketResult>".encode())
         page = items[start:start + int(q["max-keys"])]
         more = start + len(page) < len(items)
         xml = ["<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'>", f"<IsTruncated>{str(more).lower()}</IsTruncated>"]
@@ -129,7 +133,7 @@ def vol():
         PREFIX + "dir/sub/b.txt": (b"bb", {}),
         PREFIX + "implicit/c.txt": (b"c", {}),
     }
-    _Fake.signed, _Fake.sign_status, _Fake.store_status = [], 200, 200
+    _Fake.signed, _Fake.sign_status, _Fake.store_status, _Fake.empty_pages = [], 200, 200, False
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield Volume("vol", "vol", config=Config(api_url=f"http://127.0.0.1:{server.server_address[1]}"))
@@ -186,6 +190,18 @@ def test_list_pages_and_depth(vol):
         vol.list("/nope")
     with pytest.raises(VolumeException, match="depth"):
         vol.list("/", depth=4)
+
+
+def test_list_stops_on_empty_truncated_pages(vol):
+    _Fake.empty_pages = True
+    with pytest.raises(VolumeException, match="listing pages"):
+        vol.list("/")
+    assert sum(1 for r in _Fake.signed if r["op"] == "list") == 20
+
+    _Fake.empty_pages, _Fake.signed = "repeat", []
+    with pytest.raises(VolumeException, match="repeated"):
+        vol.list("/")
+    assert len(_Fake.signed) == 2
 
 
 def test_errors(vol):

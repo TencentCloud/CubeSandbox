@@ -217,6 +217,9 @@ class _ContentVolumeNotFound(VolumePathNotFoundException, VolumeNotFoundError):
 _STREAM_IDLE_TIMEOUT = 60.0
 _MAX_LIST_DEPTH = 3
 _MAX_LIST_KEYS = 10000
+# Stops a store that keeps returning empty truncated pages; the s3 plugin
+# lists 1000 keys per page, so _MAX_LIST_KEYS needs 10.
+_MAX_LIST_PAGES = 20
 _EPOCH = datetime.datetime.fromtimestamp(0, datetime.timezone.utc)
 
 
@@ -806,7 +809,7 @@ class Volume:
             entries.setdefault(p, _entry(p, VolumeFileType.DIRECTORY, 0, None, {}))
 
         scanned, continuation = 0, None
-        while True:
+        for _ in range(_MAX_LIST_PAGES):
             signed = self._sign(
                 "list", path, recursive=depth > 1, continuation=continuation, request_timeout=request_timeout
             )
@@ -833,9 +836,13 @@ class Volume:
                 rel = common[len(prefix):].strip("/")
                 if rel:
                     implicit_dir(rel.split("/"))
+            if page.next_token and page.next_token == continuation:
+                raise VolumeException("object store repeated a listing continuation token")
             continuation = page.next_token
             if not continuation:
                 break
+        else:
+            raise VolumeException(f"{path} needs more than {_MAX_LIST_PAGES} listing pages", 400)
         if not entries and base and self._instance_get_info(path, request_timeout=request_timeout).type != VolumeFileType.DIRECTORY:
             raise VolumeException(f"Path {path} is not a directory", 400)
         return sorted(entries.values(), key=lambda e: e.path)
