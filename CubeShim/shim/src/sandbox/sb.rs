@@ -965,9 +965,21 @@ impl SandBox {
         // Add externally passed pmem
         vc.add_pmems(&self.conf.pmem);
 
-        // Check if extra kernel parameters conflict with existing ones
-        if !self.conf.extra_kernel_params.is_empty() {
-            let conflicts = vc.check_cmdline_conflicts(&self.conf.extra_kernel_params);
+        // Derive the DAMON monitor region from the guest RAM the VMM is about
+        // to map, then check the resulting list for conflicts. This runs on the
+        // cold-boot path only; a template-built sandbox restores the cmdline
+        // from the memory snapshot in `restore_vm`, so the restore path never
+        // derives.
+        let mut extra_kernel_params = self.conf.extra_kernel_params.clone();
+        if !extra_kernel_params.is_empty() {
+            extra_kernel_params = super::kernel_cmdline::fill_damon_monitor_region(
+                &extra_kernel_params,
+                // vm_res.memory is MiB; convert to bytes.
+                self.conf.vm_res.memory << 20,
+            )
+            .map_err(|e| format!("invalid kernel cmdline append: {e}"))?;
+
+            let conflicts = vc.check_cmdline_conflicts(&extra_kernel_params);
             if !conflicts.is_empty() {
                 return Err(format!(
                     "kernel parameter conflicts detected, cannot create container: {}",
@@ -976,7 +988,7 @@ impl SandBox {
             }
         }
 
-        for param in self.conf.extra_kernel_params.iter() {
+        for param in extra_kernel_params.iter() {
             vc.add_cmdline(param.clone());
         }
 

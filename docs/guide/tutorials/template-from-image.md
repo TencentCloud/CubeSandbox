@@ -74,6 +74,8 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
+When the parameters include `damon_reclaim.*` and no explicit `monitor_region_start`/`monitor_region_end`, CubeShim derives both bounds from the template RAM at build time. Pass an explicit pair to override; both bounds must be positive and `start < end`.
+
 :::
 
 ### Configure container lifecycle hooks
