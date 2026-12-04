@@ -34,6 +34,9 @@ fn cm_err_to_app(e: CubeMasterError) -> AppError {
         CubeMasterError::Api { ret_code, .. } if *ret_code == 130501 => {
             AppError::NotImplemented(e.to_string())
         }
+        CubeMasterError::Api { ret_code, .. } if *ret_code == 130429 => {
+            AppError::TooManyRequests(e.to_string())
+        }
         _ => AppError::Internal(anyhow::anyhow!("{e}")),
     }
 }
