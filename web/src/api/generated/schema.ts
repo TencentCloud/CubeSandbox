@@ -680,10 +680,12 @@ export interface components {
             backend?: string | null;
             /**
              * @description Cgroup hierarchy for the template and every sandbox created from it:
-             *     `""`/omitted (default, unified v2) or `"legacy"` (cgroup v1, required
-             *     by Android-based guests). Validated at the API edge.
+             *     "v1" (cgroup v1, required by Android-based guests) or "v2" (unified
+             *     hierarchy, the default when omitted). Translated at the API edge to
+             *     CubeMaster's internal `cgroup_mode` ("v1" → "legacy"). `cgroup_version`
+             *     is accepted as the snake_case spelling.
              */
-            cgroupMode?: string | null;
+            cgroupVersion?: string | null;
             /** @description Override container ENTRYPOINT. */
             command?: string[] | null;
             /**
@@ -1150,7 +1152,12 @@ export interface components {
             blockIo?: null | components["schemas"]["BlockIoQosConfig"];
             network?: null | components["schemas"]["NetworkQosConfig"];
         };
-        /** @description Body for POST /templates/:id (rebuild). */
+        /**
+         * @description Body for POST /templates/:id (rebuild).
+         *
+         *     A rebuild replays the stored create request, so `cgroupVersion` cannot
+         *     change here; the field is rejected with a 400 instead of being dropped.
+         */
         RebuildTemplateRequest: {
             [key: string]: unknown;
         };
@@ -1548,6 +1555,12 @@ export interface components {
             allowInternetAccess?: boolean | null;
             configuredQos?: null | components["schemas"]["QosConfig"];
             createRequest?: unknown;
+            /**
+             * @description Cgroup hierarchy version the template was created with: "v1" or "v2".
+             *     Read from the stored create request; "v2" unless the request selects
+             *     the legacy hierarchy.
+             */
+            cgroupVersion: string;
             createdAt?: string | null;
             instanceType?: string | null;
             /** @description Latest create/rebuild job id for the template. */
