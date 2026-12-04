@@ -17,13 +17,12 @@ For install steps, see [Helm Install](./install.md). For compute image upgrades,
 | Ops backend | CubeOps | Deployment + Service | JWT ops API + WebUI SDK; listens on `0.0.0.0:3010`; reads/writes MySQL; talks to CubeMaster |
 | Admin entry | WebUI | Deployment + Service + ConfigMap | Static console; reverse-proxies `/opsapi/` and `/cubeapi/v1/` to CubeOps (depends on `cubeOps.enabled`) |
 | Ops entry | cubemastercli | Deployment | CLI for `kubectl exec`; injects this Release’s CubeMaster endpoint |
-| Dependent storage | MySQL / Redis / MinIO | Built-in StatefulSet or third-party | Business data / Proxy and lifecycle state / S3 volume backend |
+| Dependent storage | MySQL / Redis / MinIO | Built-in StatefulSet or third-party | Business data / Proxy routes and timeout policies / S3 volume backend |
 | Compute · runtime | `cube-node` (Big Pod) | One operator-managed StatefulSet per compute node | Cubelet, egress, and optional sidecars |
 | Compute · artifacts | `cube-node-installer` | One operator-managed StatefulSet per node | Installs shim / kernel / guest into the host toolbox |
 | Compute · node bootstrap | `cube-node-bootstrap` | One operator-managed StatefulSet per node | `wait-pvm-host`, `cube-node-init`, writes `node-prep-ready` |
 | Compute · PVM host | `cube-node-pvm` | One operator-managed StatefulSet per node (`placement.pvm` only) | PVM host kernel install (may reboot); manages L0 taints and writes fingerprints |
 | Data-plane entry | CubeProxy + cluster DNS | Deployment; optionally rewrites CoreDNS | HTTP/HTTPS sandbox entry; `*.domain` wildcard resolution |
-| Lifecycle | cube-lifecycle-manager | Deployment + ClusterIP | sandbox pause/resume; discovers Proxy replicas via Redis |
 
 Default full deployment:
 
@@ -193,7 +192,7 @@ volume, and the mount is propagated through `/data/cubelet`. By default, a
 dedicated Redis StatefulSet stores JuiceFS metadata separately from Cube's
 application Redis; setting an external `cubeJuiceFS.metadata.url` skips it.
 Stateless control
-plane (master/api/ops/webui/proxy/lifecycle/cubemastercli) uses native
+plane (master/api/ops/webui/proxy/cubemastercli) uses native
 Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 
 #### Big Pod: `cube-node`
@@ -256,18 +255,15 @@ Guest kernel selection: first check `effective-pvm`; if missing, try to keep the
 | Resource | Chart template | Responsibility |
 | --- | --- | --- |
 | `cube-proxy` | `templates/proxy.yaml` | sandbox HTTP/HTTPS; `placement.controlPlane`; Pod network |
-| `cube-lifecycle-manager` | `templates/lifecycle-manager.yaml` | pause/resume; Proxy discovers replicas via Redis |
 | `cube-proxy-certs` | `proxy.yaml` | TLS: selfSigned / inline / existingSecret / certManager |
 | Service / Ingress | `proxy-service.yaml` / `proxy-ingress.yaml` | ClusterIP; Ingress SSL passthrough, TLS terminated at Proxy |
 | cluster DNS | `templates/cluster-dns.yaml` | When enabled, rewrite `*.cubeProxy.domain` to the Proxy Service |
 
 CubeProxy forwards to the target compute-node sandbox via owner metadata in Redis.
 
-### 2.5 cube-lifecycle-manager HA
+### 2.5 Lifecycle decisions
 
-The chart defaults to `lifecycleManager.replicas=2` with `leaderElection.enabled=true`, running active-standby: every replica consumes lifecycle events and serves resume callbacks, while a Redis lease elects one leader to run the idle sweep/kill and stale-registry pruning. Only the leader writes shared sandbox state. Setting `replicas` above 1 with leader election disabled fails Helm validation. Terraform one-click defaults to the same two-replica active-standby layout.
-
-On leader failover the new leader recovers shared state conservatively: where the state records disagree, it records the safe answer, `paused`, and the sandbox auto-resumes on its next request. See the [FAQ](faq.md) for the user-visible effect.
+Cubelet observes inbound activity and reports idle candidates; CubeMaster decides whether to pause or delete and coordinates requests across its replicas. CubeProxy can request a wake through CubeMaster when an authorized request lacks a dialable route. A healthy control plane does not prove node traffic coverage. Keep automatic actions off until credentials, traffic paths and sandbox bindings are verified. See [Sandbox lifecycle](../lifecycle.md) for upgrades and rollback.
 
 ## 3. DNS
 
@@ -491,7 +487,6 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `mysql.host` / `redis.host` | `""` | Non-empty → use third-party |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 config source: auto-filled from the built-in MinIO when both are empty and `minio.enabled=true`; setting either explicitly requires `minio.enabled=false` (pick one, mutually exclusive) |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
-| `lifecycleManager.enabled` | `true` | Required when Proxy is enabled |
 | `cubeS3lvol.enabled` | `false` | (Deprecated) Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
 | `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |

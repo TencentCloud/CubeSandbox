@@ -18,10 +18,10 @@ VERSION="${VERSION:-v0.8.0}"
 IMAGE_TAG="${IMAGE_TAG:-${VERSION}}"
 REGISTRY="${REGISTRY:-cube-sandbox-int.tencentcloudcr.com/cube-sandbox}"
 # SOURCE_REF pins the CubeMaster / CubeAPI / CubeOps / pkgs/cubedb / CubeProxy /
-# CubeEgress / cube-lifecycle-manager / web / deploy/one-click/webui (and
+# CubeEgress / web / deploy/one-click/webui (and
 # cube-master / cubemastercli / cubelet / cube-shim sibling modules) source
 # tree used when building cube-master / cubemastercli / cubelet / cube-shim /
-# cube-api / cube-ops / cube-proxy / cube-egress / cube-lifecycle-manager /
+# cube-api / cube-ops / cube-proxy / cube-egress /
 # cube-webui from repository source, ensuring the delivered images match the
 # release tag rather than the current worktree. Set SOURCE_REF="" to build
 # from the current worktree.
@@ -37,7 +37,7 @@ CUBE_EGRESS_OPENRESTY_BASE_IMAGE="${CUBE_EGRESS_OPENRESTY_BASE_IMAGE:-cube-sandb
 # a reachable image (same knobs CI passes as OPENRESTY_BASE_IMAGE).
 CUBE_PROXY_BASE_IMAGE="${CUBE_PROXY_BASE_IMAGE:-openresty/openresty:1.21.4.1-6-alpine-fat}"
 OPENRESTY_BASE_IMAGE="${OPENRESTY_BASE_IMAGE:-${CUBE_PROXY_BASE_IMAGE}}"
-# Match CI release-docker-images.yml metadata build-args for cube-master / webui / LCM.
+# Match CI release-docker-images.yml metadata build-args for cube-master / webui.
 CUBE_COMMIT="${CUBE_COMMIT:-$(git -C "${WORKTREE_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)}"
 CUBE_BUILD_TIME="${CUBE_BUILD_TIME:-$(date -u +'%Y-%m-%dT%H:%M:%SZ')}"
 # Builder image for Cubelet/Dockerfile and CubeShim/Dockerfile
@@ -111,7 +111,6 @@ ALL_IMAGES=(
   cube-ops-agent
   cubemastercli
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
   cube-s3lvol
@@ -144,7 +143,6 @@ SOURCE_IMAGES=(
   cube-ops
   cube-ops-agent
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
   cube-s3lvol
@@ -452,10 +450,10 @@ ensure_source_tree() {
   SOURCE_READY=1
 
   # When SOURCE_REF is set (default: ${VERSION}), export the CubeMaster / CubeAPI /
-  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / cube-lifecycle-manager / web /
+  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / web /
   # deploy/one-click/webui trees at that ref into ${SOURCE_TREE_DIR} and point
   # REPO_ROOT there. This ensures cube-master, cubemastercli, cubelet, cube-api,
-  # cube-ops, cube-proxy, cube-egress, cube-lifecycle-manager, cube-webui and
+  # cube-ops, cube-proxy, cube-egress, cube-webui and
   # related contexts are compiled from the release-tag source, not from whatever
   # happens to be in the current worktree (which may be ahead of the tag).
   if [[ -z "${SOURCE_REF}" ]]; then
@@ -470,7 +468,7 @@ ensure_source_tree() {
   SOURCE_REF_SHA="$(git -C "${WORKTREE_ROOT}" rev-parse "${SOURCE_REF}^{commit}")"
   SOURCE_TREE_STAMP="${SOURCE_TREE_DIR}/.exported-sha"
   # Probe cubelog only when a consumer image is selected. cube-api / cube-proxy /
-  # cube-webui / cube-egress / cube-s3lvol / cube-lifecycle-manager never export it, so a
+  # cube-webui / cube-egress / cube-s3lvol never export it, so a
   # SOURCE_REF that predates both pkgs/CubeLog and cubelog must still be able to
   # build those images (same reason CubeOps is gated below).
   CUBELOG_SRC=""
@@ -506,7 +504,7 @@ ensure_source_tree() {
   # deploy/scripts for volume-deps. cubelet needs Cubelet / CubeNet / ${CUBELOG_SRC} /
   # cubecow / deploy scripts + volume plugin examples.
   # cube-shim needs CubeShim / hypervisor / config-cube.toml + entrypoint.
-  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress cube-lifecycle-manager web deploy/one-click/webui"
+  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress web deploy/one-click/webui"
   if should_build cube-s3lvol; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeS3lvol deploy/kubernetes/images/scripts deploy/kubernetes/images/cube-s3lvol"
   fi
@@ -661,8 +659,6 @@ copy_cube_proxy_component_context() {
   [[ -f "${src}/nginx.conf" ]] || fail "missing CubeProxy nginx.conf"
   [[ -d "${src}/conf/includes" ]] || fail "missing CubeProxy conf/includes"
 
-  # Auto-pause/resume moved out of cube-proxy-sidecar into the standalone
-  # cube-lifecycle-manager image. cube-proxy is nginx/OpenResty only.
   cp -a "${src}/lua" "${ctx}/lua"
   mkdir -p "${ctx}/conf"
   cp -a "${src}/conf/includes" "${ctx}/conf/includes"
@@ -670,17 +666,6 @@ copy_cube_proxy_component_context() {
   cp "${src}/rotate_nginx_log.sh" "${ctx}/rotate_nginx_log.sh"
   cp "${src}/root" "${ctx}/root"
   cp "${src}/start.sh" "${ctx}/start.sh"
-}
-
-build_cube_lifecycle_manager_image() {
-  local src="${REPO_ROOT}/cube-lifecycle-manager"
-  [[ -f "${src}/Dockerfile" ]] || fail "missing cube-lifecycle-manager Dockerfile"
-  [[ -f "${src}/go.mod" ]] || fail "missing cube-lifecycle-manager go.mod"
-  build_image cube-lifecycle-manager "${src}" "${src}/Dockerfile" \
-    --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
-    --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
-    --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
-  record_built cube-lifecycle-manager
 }
 
 build_cube_observability_image() {
@@ -1308,11 +1293,6 @@ run_selected_builds() {
     ctx="$(prepare_context cube-proxy)"
     copy_cube_proxy_component_context "${ctx}"
     build_cube_proxy_image "${ctx}"
-  fi
-
-  if should_build cube-lifecycle-manager; then
-    ensure_source_tree
-    build_cube_lifecycle_manager_image
   fi
 
   if should_build cube-egress; then

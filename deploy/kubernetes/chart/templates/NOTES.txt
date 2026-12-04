@@ -85,9 +85,7 @@ Cube Proxy Deployment:
 {{- if .Values.cubeProxy.ingress.enabled }}
   Ingress: {{ include "cube.proxyName" . }} (TLS passthrough → CubeProxy; point external DNS at the Ingress)
 {{- end }}
-{{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-  Lifecycle Manager: {{ include "cube.lifecycleManagerName" . }}:{{ .Values.lifecycleManager.service.port }}
-{{- end }}
+  Cold-route wake endpoint: {{ include "cube.cubemastercliMasterEndpoint" . }}
 {{- end }}
 
 {{- /* Status facts: past-tense / current config — not failure messages. */}}

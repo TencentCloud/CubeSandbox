@@ -231,6 +231,7 @@ func init() {
 			restarts.Recover()
 			restarts.startStatusReporter()
 			restarts.startStabilizer()
+			s.startIdleObserver(ic.Context)
 
 			go func() {
 				CubeLog.Info("Start subscribing containerd event")
@@ -265,6 +266,7 @@ type service struct {
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
 	restarts              *restartMgr
+	idle                  *idleObserver
 
 	otherRuntime *ociRuntime
 
@@ -613,6 +615,11 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			s.restarts.Start(createInfo.SandboxID, req)
 		}
 	}
+	if s.idle != nil && ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.SandboxID != "" {
+		if sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, createInfo.SandboxID); err == nil && sb != nil {
+			s.idle.ArmFromAnnotations(sb, req.GetAnnotations())
+		}
+	}
 	return rsp, nil
 }
 
@@ -935,6 +942,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	}
 
 	if getErr == nil {
+		if s.idle != nil {
+			s.idle.Disarm(sb)
+		}
 		// Marker-before-destroy for storage CDP hooks. Pause keep-tombstone
 		// clears it after wipe so the PAUSED row is not treated as user-deleted.
 		if sb.UserMarkDeletedTime == nil {
@@ -1273,6 +1283,9 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 		CreatedAt:    box.CreatedAt,
 		Labels:       maps.Clone(box.Labels),
 		NumaNode:     box.NumaNode,
+	}
+	if box.IP != "" && cb.Labels != nil && cb.Labels["cube.master.resume.request_id"] != "" {
+		cb.Labels["cube.cubelet.sandbox_ip"] = box.IP
 	}
 
 	if status := box.MainStatus(); status != nil {

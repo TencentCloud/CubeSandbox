@@ -105,13 +105,8 @@ print(f"pi_approx = {pi_approx:.10f}")
 CHECKPOINT = "/tmp/checkpoint.txt"
 IDLE_TIMEOUT_SECONDS = args.idle_timeout
 
-# Once the platform decides a sandbox is over its idle window with
-# on_timeout="kill", any subsequent request to it should fail fast — typically
-# with a 502 "sandbox not found" surfaced through the SDK as a generic
-# exception. We classify
-# *anything* non-success as "destruction confirmed" rather than trying to match
-# a specific exception subclass: the SDK's exception hierarchy isn't part of
-# Cube's public contract, but the *failure* is.
+# A failed request alone cannot distinguish timeout-kill from a cluster outage.
+# The audit also checks list removal and a fresh control sandbox.
 TERMINAL_STATES = {"terminated", "killed", "killing", "stopped"}
 
 
@@ -152,7 +147,7 @@ def lifecycle_panel():
         f"[{PAL['muted']}]# nothing to resume — destruction is final[/]\n"
         f"  [{PAL['key']}]timeout[/]     : "
         f"[{PAL['val']}]{IDLE_TIMEOUT_SECONDS}s[/]       "
-        f"[{PAL['muted']}]# idle threshold the sweeper uses[/]"
+        f"[{PAL['muted']}]# seconds without inbound sandbox traffic[/]"
     )
     return Panel(
         body,
@@ -168,23 +163,11 @@ def fetch_state(sandbox):
         info = sandbox.get_info()
         return info.get("state") or "unknown"
     except Exception as exc:  # noqa: BLE001
-        # Once the sandbox is killed, get_info() typically raises. The status
-        # differs by call path (CubeAPI answers 404, the proxy answers 502), so
-        # keep this status-agnostic.
-        # We surface that as a synthetic terminal state so the rest of the
-        # demo can pattern-match uniformly.
         return f"unreachable ({type(exc).__name__})"
 
 
 def is_alive(sandbox_id):
-    """Return True iff the sandbox still appears in Sandbox.list().
-
-    Sandbox.list() filters out terminated sandboxes by default, so absence
-    from the listing is a strong signal that timeout-kill ran end-to-end
-    (sweeper → master → cubelet → list view) — strictly stronger than
-    "get_info raised an exception", which can happen during transient
-    network blips too.
-    """
+    """Return membership in the public sandbox list, or None if it is unavailable."""
     try:
         return any(sb.get("sandboxID") == sandbox_id for sb in Sandbox.list())
     except Exception:  # noqa: BLE001
@@ -272,14 +255,11 @@ try:
     )
     console.print(
         f"  Sandbox timeout is [{PAL['warn']}]{IDLE_TIMEOUT_SECONDS}s[/]. "
-        f"With [{PAL['key']}]on_timeout=\"kill\"[/] the lifecycle sweeper "
-        f"will tear the VM down once the idle window closes — no snapshot "
-        f"is kept, the sandbox cannot be resumed.\n"
+        f"With [{PAL['key']}]on_timeout=\"kill\"[/] the platform tears the VM down "
+        "after the idle window closes. No snapshot is kept.\n"
     )
 
-    # Pad the wait a bit past the timeout to give the sweeper its scan
-    # interval (default 5–10s in production) plus a safety margin.
-    wait_for = IDLE_TIMEOUT_SECONDS + 20
+    wait_for = IDLE_TIMEOUT_SECONDS + 90
     with Progress(
         TextColumn("{task.description}"),
         BarColumn(),
@@ -287,30 +267,16 @@ try:
         transient=False,
     ) as progress:
         task = progress.add_task(
-            f"[{PAL['warn']}]Idle (no SDK calls — sweeper is in charge)[/]",
-            total=wait_for,
+            f"[{PAL['warn']}]Idle (no guest traffic)[/]", total=wait_for,
         )
-        for _ in range(wait_for):
+        deadline = time.monotonic() + wait_for
+        while is_alive(sid) is not False:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Sandbox {sid} was not removed from the list within {wait_for}s")
             time.sleep(1)
             progress.advance(task)
 
-    state_after_idle = fetch_state(sandbox)
-    listed_alive = is_alive(sid)
-    console.print()
-
-    if state_after_idle.startswith("unreachable") or state_after_idle in TERMINAL_STATES:
-        detail = "Platform killed the VM after the idle window expired"
-    elif listed_alive is False:
-        # get_info may still 200 briefly because of a stale cache, but if
-        # it's gone from the listing the destruction has definitely landed.
-        state_after_idle = "terminated"
-        detail = "Sandbox no longer appears in Sandbox.list() — destruction confirmed"
-    else:
-        detail = (
-            "Sandbox did not get killed within the window — sweeper / "
-            "lifecycle config may be misconfigured"
-        )
-    console.print(status_panel(state_after_idle, sid, detail))
+    console.print(status_panel("terminated", sid, "Sandbox no longer appears in Sandbox.list()"))
 
     # ── Step 3: Issue a Request — Confirm It Cannot Be Resumed ───────────────
 
@@ -350,8 +316,7 @@ try:
             Panel(
                 f"[{PAL['danger']}]Request unexpectedly succeeded.[/] "
                 f"The sandbox is still serving traffic — auto-kill did not "
-                f"land. Check the lifecycle sweeper logs in "
-                f"[bold]/data/log/cube-proxy/sidecar.log[/].",
+                "land. Check the owning Cubelet and CubeMaster logs.",
                 title="Auto-Kill Did Not Fire",
                 border_style=PAL["border_kill"],
                 padding=(0, 2),
@@ -430,7 +395,7 @@ try:
     else:
         verdict = (
             f"[{PAL['danger']}]One or more audits failed — auto-kill did "
-            f"not land cleanly. Inspect the sweeper / lifecycle logs "
+            f"not land cleanly. Inspect the Cubelet and CubeMaster logs "
             f"before relying on this in production.[/]"
         )
         verdict_border = PAL["border_kill"]

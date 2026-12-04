@@ -194,7 +194,7 @@
 {{- $logsEnabled := and $obs.logs.enabled (or (ne $logsEs "") (ne $logsOtlp "")) -}}
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
 {{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (has "cubelet" $componentLogContainers) -}}
 {{- $cubeletLogDir := printf "%s/Cubelet" (trimSuffix "/" .Values.hostPaths.dataLog) }}
     receivers:
@@ -375,7 +375,7 @@
 {{- $logsEnabled := and $obs.logs.enabled (or (ne $logsEs "") (ne $logsOtlp "")) -}}
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
 {{- $nodeComponentLogsEnabled := and $logsEnabled ($componentLogs.enabled | default false) (has "cubelet" $componentLogContainers) -}}
 {{- $cubeletLogDir := printf "%s/Cubelet" (trimSuffix "/" .Values.hostPaths.dataLog) -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}

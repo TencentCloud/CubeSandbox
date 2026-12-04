@@ -177,9 +177,6 @@ assert_set "cubetemplatecenter" CubeTemplateCenter
 files=(CubeShim/src/lib.rs)
 assert_set "cubeshim" CubeShim
 
-files=(cube-lifecycle-manager/main.go)
-assert_set "cube lifecycle manager" cube-lifecycle-manager
-
 files=(agent/src/main.rs)
 assert_set "agent" agent
 

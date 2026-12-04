@@ -39,9 +39,8 @@ Manual deployment — per-client settings:
 | --- | --- |
 | Master / TemplateCenter | `redis.cluster_nodes`, `redis.db_no: 0` |
 | Ops | `REDIS_CLUSTER_NODES`, `REDIS_DB=0`, leave `REDIS_URL` unset |
-| Lifecycle manager | `CUBE_LCM_REDIS_CLUSTER_NODES`, `CUBE_LCM_REDIS_DB=0` |
 | Proxy routing | nginx `$redis_cluster_nodes`, `$redis_index=0` |
-| Proxy registration heartbeat | `CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES`, `CUBE_PROXY_REGISTRY_REDIS_DB=0` |
+| Proxy registration for route-cache purge | `CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES`, `CUBE_PROXY_REGISTRY_REDIS_DB=0` |
 
 ## Post-deployment verification
 
@@ -51,13 +50,12 @@ Manual deployment — per-client settings:
 
 ## Operational behavior and limits
 
-- Key names are unchanged. Hot keys (lifecycle state, event stream, proxy registry) stay on a single shard.
+- Each key stays on one shard, including the shared timeout policy hash and the Master route-cache invalidation stream.
 - Single-key locks, unlock scripts, and WATCH transactions remain atomic on the owning primary.
 - Cross-slot batch reads are a best-effort view, not a globally consistent snapshot.
 - Multi-key deletes can partially complete. Retry idempotent cleanup on failure.
 - Proxy pipelines route each command independently, preserve order, and never replay a completed command.
 - Master, Ops, and Proxy retry only server-declared redirects (MOVED/ASK/TRYAGAIN), plus one refreshed retry after a READONLY from a demoted primary. Ambiguous transport errors are returned to the caller, never replayed. Master's `max_retry` is inert under Cluster mode.
-- The lifecycle manager keeps go-redis redirect and disconnect retries. A lost EXEC response may re-run a WATCH callback — the no-replay guarantee does not cover lifecycle writes.
 - Upgrading this chart rolls every control-plane component once, even with Cluster disabled. Plan capacity for the rollout.
 
 ## Migration

@@ -188,25 +188,29 @@ func loadPauseSandboxSpec(snapshotPath string) (*cubebox.RunCubeSandboxRequest, 
 // that package's bytes come from — and expanding the request overwrites
 // everything the thin Create carried.
 type pauseRestoreBinding struct {
-	snapshotID       string
-	backend          string
-	requestID        string
-	desiredSandboxID string
-	attachedAt       string
-	remoteUUIDs      string
-	crossNode        bool
+	snapshotID         string
+	backend            string
+	requestID          string
+	desiredSandboxID   string
+	attachedAt         string
+	remoteUUIDs        string
+	idlePolicyID       string
+	idleTimeoutSeconds string
+	crossNode          bool
 }
 
 func pauseRestoreBindingFrom(req *cubebox.RunCubeSandboxRequest, snapshotID, backend string) pauseRestoreBinding {
 	ann := req.GetAnnotations()
 	return pauseRestoreBinding{
-		snapshotID:       snapshotID,
-		backend:          backend,
-		requestID:        req.GetRequestID(),
-		desiredSandboxID: strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
-		attachedAt:       strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
-		remoteUUIDs:      strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
-		crossNode:        isCrossNodeRestore(ann),
+		snapshotID:         snapshotID,
+		backend:            backend,
+		requestID:          req.GetRequestID(),
+		desiredSandboxID:   strings.TrimSpace(ann[constants.MasterAnnotationDesiredSandboxID]),
+		attachedAt:         strings.TrimSpace(ann[constants.MasterAnnotationRuntimeSnapshotAttachedAt]),
+		remoteUUIDs:        strings.TrimSpace(ann[constants.MasterAnnotationSnapshotRemoteUUIDs]),
+		idlePolicyID:       strings.TrimSpace(ann[idlePolicyKey]),
+		idleTimeoutSeconds: strings.TrimSpace(ann[idleTimeoutSecondsKey]),
+		crossNode:          isCrossNodeRestore(ann),
 	}
 }
 
@@ -242,6 +246,14 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	}
 	if b.crossNode {
 		req.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
+	}
+	// Never inherit stale pre-pause idle policy annotations from the packed
+	// Create spec; apply only the values carried by this Resume request.
+	delete(req.Annotations, idlePolicyKey)
+	delete(req.Annotations, idleTimeoutSecondsKey)
+	if b.idlePolicyID != "" && b.idleTimeoutSeconds != "" {
+		req.Annotations[idlePolicyKey] = b.idlePolicyID
+		req.Annotations[idleTimeoutSecondsKey] = b.idleTimeoutSeconds
 	}
 	delete(req.Annotations, constants.MasterAnnotationsAppSnapshotCreate)
 	// Keep appsnapshot.template.id=tpl-* so Resume can EnsureCubeRunTemplate

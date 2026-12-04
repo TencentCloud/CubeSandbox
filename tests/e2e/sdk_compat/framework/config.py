@@ -45,7 +45,6 @@ class SdkE2EConfig:
     platform_lifecycle_idle_timeout: int
     platform_lifecycle_wait_margin: int
     platform_lifecycle_poll_timeout: int
-    cube_proxy_admin_port: int
     volume_plugin_enabled: bool
     volume_driver: str
     volume_cred_ref: str | None
@@ -100,7 +99,6 @@ class SdkE2EConfig:
             platform_lifecycle_poll_timeout=int(
                 os.environ.get("SDK_E2E_PLATFORM_LIFECYCLE_POLL_TIMEOUT", "45")
             ),
-            cube_proxy_admin_port=int(os.environ.get("CUBE_PROXY_ADMIN_PORT", "8082")),
             volume_plugin_enabled=volume_plugin_enabled_from_env(),
             volume_driver=os.environ.get("SDK_E2E_VOLUME_DRIVER", "s3").strip() or "s3",
             volume_cred_ref=os.environ.get("SDK_E2E_VOLUME_CRED_REF", "").strip() or None,

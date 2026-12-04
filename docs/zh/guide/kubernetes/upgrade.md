@@ -16,6 +16,10 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 :::
 
+**从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
+
+Chart 只在目标命名空间按 release 实例和组件标签检查这些资源；不代为删除，也不检查其他 release 或命名空间。可在带有实际 release、Chart 和命名空间的 `helm upgrade` 命令中加入 `--dry-run=server` 做在线预检，`helm template` 不能代替。回退同样需要反向交接，恢复版本匹配的控制面、节点、Proxy、Chart 和配置；单独运行 `helm rollback` 不够。进入以下步骤前请先查看[沙箱生命周期](../lifecycle.md)。
+
 ---
 
 ## 计算节点蓝绿 / 分批滚动升级（推荐）

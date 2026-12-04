@@ -38,7 +38,7 @@ const (
 	purgeBackoff  = 500 * time.Millisecond
 )
 
-// Endpoint mirrors CubeProxy's registry Hash value / CLM discovery.Endpoint.
+// Endpoint mirrors CubeProxy's registry Hash value.
 type Endpoint struct {
 	ProxyID  string `json:"proxy_id"`
 	AdminURL string `json:"admin_url"`

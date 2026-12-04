@@ -104,11 +104,6 @@ images:
     tag: v0.8.0
     pullPolicy: IfNotPresent
 
-  lifecycleManager:
-    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager
-    tag: v0.8.0
-    pullPolicy: IfNotPresent
-
   cubeEgress:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress
     tag: v0.8.0
@@ -245,7 +240,7 @@ controlPlane:
   enabled: true
   namespaceScoped: true
   # Native Deployment rolling strategy for stateless control-plane workloads
-  # (api, webui, proxy, lifecycle-manager, cubemastercli, cube-ops). Do not
+  # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
   deploymentStrategy:
     type: RollingUpdate
@@ -651,63 +646,6 @@ cubeOps:
       failureThreshold: 6
   resources: {}
 
-lifecycleManager:
-  # Standalone sandbox auto-pause / auto-resume coordinator. Replaces the
-  # obsolete in-process cube-proxy-sidecar. Enabled by default when CubeProxy
-  # is enabled; CubeProxy points $cube_sidecar_addr at this Service and
-  # registers itself in Redis for CLM discovery.
-  enabled: true
-  # Two replicas run active-standby when leader election is enabled. The
-  # preferred anti-affinity in the Deployment spreads them across nodes when
-  # the cluster has enough eligible control-plane nodes.
-  replicas: 2
-  leaderElection:
-    enabled: true
-    leaseTTL: 10s
-    renewInterval: 3s
-    retryInterval: 1s
-  podAnnotations: {}
-  listenAddr: "0.0.0.0:8083"
-  service:
-    port: 8083
-    annotations: {}
-  redis:
-    # Empty host uses redis.host or chart-managed cube-redis.
-    host: ""
-    port: ""
-  defaultIdleTimeout: 5m
-  heartbeatTTL: 15s
-  discoveryRefresh: 3s
-  lastActivePoll: 5s
-  idleSweepInterval: 5s
-  bootstrapWarmup: 30s
-  stateLockTTL: 60s
-  eventBusEnabled: true
-  # Shared with CubeProxy admin endpoints (X-Cube-Admin-Token). Empty means
-  # the chart auto-generates and persists one in the release Secret. Changing
-  # it on `helm upgrade` rolls master, proxy and lifecycle-manager in the same
-  # upgrade (checksum/admin-token Pod annotation); the three still roll in
-  # sequence, so let the rollout finish before relying on resume. Editing the
-  # Secret outside Helm instead requires restarting those three workloads
-  # yourself.
-  adminToken: ""
-  probes:
-    readiness:
-      enabled: true
-      path: /readyz
-      port: 8083
-      initialDelaySeconds: 5
-      periodSeconds: 5
-      failureThreshold: 3
-    liveness:
-      enabled: true
-      path: /healthz
-      port: 8083
-      initialDelaySeconds: 10
-      periodSeconds: 10
-      failureThreshold: 6
-  resources: {}
-
 diagnostics:
   # One-click ships cube-diag scripts. In Kubernetes the chart exposes an
   # equivalent kubectl-based diagnostic script through a ConfigMap so operators
@@ -782,7 +720,7 @@ redis:
   host: ""
   port: 6379
   # Redis Sentinel (external). Non-empty masterName enables Sentinel for
-  # CubeMaster / CubeProxy / cube-lifecycle-manager; requires sentinelNodes.
+  # CubeMaster / CubeProxy; requires sentinelNodes.
   # masterName and sentinelNodes must be set together (validated at render time).
   # Native Cluster seed endpoints (comma-separated host:port). Mutually
   # exclusive with host/Sentinel; requires db: 0. Cluster is externally managed.
@@ -794,7 +732,7 @@ redis:
   # AUTH against Sentinel instances only. Leave empty when Sentinel has no requirepass
   # (master password still uses redis.password).
   sentinelPassword: ""
-  # Logical Redis DB (0-15 on standalone/Sentinel masters). Master / Proxy / LCM / Ops share this.
+  # Logical Redis DB (0-15 on standalone/Sentinel masters). Master / Proxy / Ops share this.
   # Use a distinct db per Cube cluster when sharing one Redis instance.
   db: 0
   # SECURITY: Override before any non-throwaway deployment. templates/validate.yaml
@@ -1156,16 +1094,19 @@ cubeProxy:
     cert: ""
     key: ""
   # Admin HTTP server (stock nginx.conf listens on 127.0.0.1:8082). The chart
-  # rewrites this so cube-lifecycle-manager can reach /admin/* from other Pods.
+  # rewrites this so Master can invalidate route caches through /admin/*.
   adminListen: "0.0.0.0"
   adminPort: 8082
+  # Empty: generate once and persist in the release Secret. Separate from the
+  # proxy wake token. An explicit change on upgrade rolls Master and Proxy.
+  adminToken: ""
   # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
   metrics:
     enabled: false
     # Listener bind address. Default loopback is Pod-local; set a Prometheus-
     # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
     listen: "127.0.0.1:18082"
-  # Redis registry so cube-lifecycle-manager can discover each proxy replica.
+  # Redis registry for Master route-cache invalidations.
   registry:
     enabled: true
     heartbeatIntervalMs: 5000
@@ -1174,7 +1115,6 @@ cubeProxy:
     # configured by DNS name (the default Kubernetes Service DNS name).
     # Empty addresses auto-discovers nameservers from the Pod /etc/resolv.conf.
     addresses: []
-    # Keep well below lifecycleManager.heartbeatTTL (15s) so heartbeats recover after redis IP changes.
     valid: 5s
     timeout: 5s
     ipv6: false
@@ -1693,7 +1633,6 @@ observability:
         - cube-templatecenter
         - cubelet
         - cube-proxy
-        - cube-lifecycle-manager
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).

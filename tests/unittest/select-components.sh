@@ -37,7 +37,6 @@ add_all_components() {
 	add_component "blobstore"
 	add_component "redisx"
 	add_component "kernelcmdline"
-	add_component "cube-lifecycle-manager"
 	add_component "cubelet"
 	add_component "cubevs"
 	add_component "agent"
@@ -199,9 +198,6 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeMaster"
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
-		;;
-	cube-lifecycle-manager/*)
-		add_component "cube-lifecycle-manager"
 		;;
 	cubecow/*)
 		add_component "cubecow"

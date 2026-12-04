@@ -6,17 +6,16 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
+      CUBE_PROXY_ADMIN_TOKEN: "${CUBE_PROXY_ADMIN_TOKEN:-}"
+      CUBE_IDLE_MASTER_ADDR: "${CUBE_IDLE_MASTER_ADDR:-}"
       # Prometheus request metrics (opt-in; LISTEN honored only when enabled).
       CUBE_PROXY_METRICS_ENABLE: "__CUBE_PROXY_METRICS_ENABLE__"
       CUBE_PROXY_METRICS_LISTEN: "__CUBE_PROXY_METRICS_LISTEN__"
       # ── Service registration (consumed by lua/proxy_registry.lua) ────────
-      # These let this replica announce itself to Redis so
-      # cube-lifecycle-manager can discover it and route pause/resume
-      # coordination through this admin server.
+      # Master discovers this replica to invalidate cached routes.
       CUBE_PROXY_REGISTRY_ENABLE: "__CUBE_PROXY_REGISTRY_ENABLE__"
       CUBE_PROXY_ID: "__CUBE_PROXY_ID__"
       CUBE_PROXY_ADMIN_URL: "__CUBE_PROXY_ADMIN_URL__"
-      CUBE_PROXY_RESUME_URL: "__CUBE_PROXY_RESUME_URL__"
       CUBE_PROXY_NODE_IP: "__CUBE_PROXY_NODE_IP__"
       CUBE_PROXY_VERSION: "__CUBE_PROXY_VERSION__"
       CUBE_PROXY_HEARTBEAT_INTERVAL_MS: "__CUBE_PROXY_HEARTBEAT_INTERVAL_MS__"

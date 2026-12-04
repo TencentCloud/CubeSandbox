@@ -20,6 +20,8 @@
 
 ## 1. 前置条件
 
+节点侧空闲检测、升级和回退要求见[沙箱生命周期](../lifecycle.md)。
+
 | 项目 | 要求 |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -353,7 +355,7 @@ cubeNode:
 
 CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程：已在运行的 shim 会保留原有设置，只有新起的 shim 才继承更新后的 env，因此仅 CubeShim 的 span 取决于是否新建了 shim 进程。
 
-各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 与 lifecycle manager 目前不上报 span。
+各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
 
 可按 trace ID 在后端查询，或用 TraceQL，例如：
 

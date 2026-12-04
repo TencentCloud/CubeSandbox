@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -129,6 +130,29 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	}
 	rt.CalleeAction = action
 	switch action {
+	case "idle_sync":
+		if s.idle == nil || req.Annotations[idleNodeKey] != s.idle.node {
+			reason := "idle_control_disabled"
+			if s.idle != nil {
+				reason = "node_mismatch"
+			}
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %s", req.SandboxID, reason)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = reason
+			return rsp, nil
+		}
+		secs, parseErr := strconv.ParseInt(req.Annotations[idleTimeoutSecondsKey], 10, 64)
+		if parseErr != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+			rsp.Ret.RetMsg = "invalid timeout_seconds"
+			return rsp, nil
+		}
+		if err := s.idle.ArmFromSync(sb, req.Annotations[idlePolicyKey], secs); err != nil {
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %v", req.SandboxID, err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+		}
+		return rsp, nil
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat

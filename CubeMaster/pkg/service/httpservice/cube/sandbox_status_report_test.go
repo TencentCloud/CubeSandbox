@@ -8,19 +8,273 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/internal/webhooktest"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	nodecode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+type chainIdlePolicy struct{ sandbox.TimeoutProvider }
+
+func (chainIdlePolicy) LookupIdlePolicies(_ context.Context, ids []string) (map[string]sandbox.IdlePolicy, error) {
+	out := make(map[string]sandbox.IdlePolicy, len(ids))
+	for _, id := range ids {
+		out[id] = sandbox.IdlePolicy{SandboxID: id, PolicyID: "policy", TimeoutSeconds: 5, OnTimeout: "kill", InstanceType: "cubebox"}
+	}
+	return out, nil
+}
+
+func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
+	r := miniredis.RunT(t)
+	pool := wrapredis.GetRedisConnPoolWrap("idle-test", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return pool })
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
+	pausesnap.Init(webhooktest.SnapshotDB(t))
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	sandbox.SetTimeoutProvider(chainIdlePolicy{})
+	t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
+	e := gin.New()
+	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	post := func(path string, c sandbox.IdleCandidate) *httptest.ResponseRecorder {
+		body, err := json.Marshal(c)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/"+path, bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
+	calls := 0
+	patches.ApplyFunc(cubelet.Destroy, func(_ context.Context, ep string, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+		calls++
+		require.Equal(t, "127.0.0.1", ep)
+		require.Equal(t, "timeout", req.GetAnnotations()[constants.CubeAnnotationsKillReason])
+		if calls == 1 {
+			return nil, errors.New("transient destroy error")
+		}
+		return &cubebox.DestroyCubeSandboxResponse{RequestID: req.RequestID, Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
+	})
+	c := sandbox.IdleCandidate{SandboxID: "s", PolicyID: "policy", NodeID: "n", Ifindex: "17"}
+	route := rediskey.SandboxProxy(c.SandboxID)
+	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "SandboxIP", "192.0.2.11")
+	r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
+	stale := c
+	stale.PolicyID = "old"
+	staleRec := post("candidates", stale)
+	require.Equal(t, http.StatusConflict, staleRec.Code)
+	require.JSONEq(t, `{"sandbox_id":"s","policy_id":"policy","timeout_seconds":5}`, staleRec.Body.String(), "409 must return latest policy without on_timeout")
+	require.Zero(t, calls)
+	require.Equal(t, http.StatusServiceUnavailable, post("candidates", c).Code)
+	require.True(t, r.Exists(route), "failed Destroy must not release route")
+	require.Equal(t, http.StatusOK, post("candidates", c).Code)
+	require.False(t, r.Exists(route))
+	require.Equal(t, 2, calls)
+
+	// Once a node has confirmed destruction its dialable route must stay
+	// removed, even if Master cannot finish its metadata cleanup.
+	c.SandboxID = "cleanup-error"
+	route = rediskey.SandboxProxy(c.SandboxID)
+	r.HSet(route, "HostID", "n", "SandboxIP", "192.0.2.12")
+	sandbox.RegisterAfterDestroySandboxSuccessHook(func(_ context.Context, id string) error {
+		if id == c.SandboxID {
+			return errors.New("policy cleanup failed")
+		}
+		return nil
+	})
+	t.Cleanup(sandbox.ResetAfterDestroySandboxSuccessHooks)
+	require.Equal(t, http.StatusServiceUnavailable, post("candidates", c).Code)
+	require.False(t, r.Exists(route))
+	require.Equal(t, http.StatusNotFound, post("candidates", c).Code)
+	require.Equal(t, 3, calls, "retry cannot dispatch another delete without the route")
+}
+
+func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
+	e := gin.New()
+	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	for _, tc := range []struct{ path, body string }{
+		{"policies", `{"sandbox_ids":["s"]}`},
+		{"candidates", `{"sandbox_id":"s","policy_id":"p","ifindex":"1"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/"+tc.path, strings.NewReader(tc.body))
+		r := httptest.NewRecorder()
+		e.ServeHTTP(r, req)
+		require.Equal(t, http.StatusBadRequest, r.Code, tc.path)
+	}
+}
+
+func TestIdleWakeTrafficHeaders(t *testing.T) {
+	r := miniredis.RunT(t)
+	pool := wrapredis.GetRedisConnPoolWrap("wake-test", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	patches := gomonkey.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return pool })
+	defer patches.Reset()
+	db := webhooktest.SnapshotDB(t)
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	// The concurrent-resume path returns OK for an already dialable route,
+	// but still has to verify traffic access before it can acknowledge it.
+	r.HSet(rediskey.SandboxProxy("s"), "HostID", "n", "SandboxIP", "192.0.2.10", "AllowPublicTraffic", "false", "TrafficAccessToken", "traffic")
+	e := gin.New()
+	RegisterInternalSandboxStatusRoutes(e.Group(""))
+	for _, tc := range []struct {
+		name, e2b, native, xNative string
+		status                     int
+	}{
+		{"native", "", "traffic", "", 200},
+		{"e2b", "traffic", "", "", 200},
+		{"e2b-first", "invalid", "traffic", "", 403},
+		{"ignore-x-alias", "", "", "traffic", 403},
+		{"missing-traffic-token", "", "", "", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"s"}`))
+			for k, v := range map[string]string{"E2B-Traffic-Access-Token": tc.e2b, "Cube-Traffic-Access-Token": tc.native, "X-Cube-Traffic-Access-Token": tc.xNative} {
+				if v != "" {
+					req.Header.Set(k, v)
+				}
+			}
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code)
+		})
+	}
+
+	t.Run("missing-route", func(t *testing.T) {
+		wake := func() int {
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"missing"}`))
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, req)
+			return w.Code
+		}
+		specErr := error(sandboxspec.ErrSandboxSpecNotFound)
+		specReads := 0
+		patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+			specReads++
+			return nil, specErr
+		})
+		require.Equal(t, http.StatusBadGateway, wake(), "absent route and binding mean not running")
+		require.Zero(t, specReads)
+		require.NoError(t, db.Create(&models.PauseSnapshotRecord{SandboxID: "missing", SnapshotID: "snap", NodeID: "n", Status: pausesnap.StatusReady}).Error)
+		require.Equal(t, http.StatusForbidden, wake(), "a READY snapshot is not proof of public access")
+		specErr = errors.New("spec DB unavailable")
+		require.Equal(t, http.StatusServiceUnavailable, wake())
+		pausesnap.Init(nil)
+		require.Equal(t, http.StatusServiceUnavailable, wake(), "snapshot store failure is not absence")
+		r.SetError("ERR unavailable")
+		require.Equal(t, http.StatusServiceUnavailable, wake(), "Redis failure is not absence")
+	})
+
+	t.Run("nonexistent-id-skips-lock-and-db", func(t *testing.T) {
+		r.SetError("")
+		sandbox.SetTimeoutProvider(emptyIdlePolicyProvider{})
+		t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
+		dbCalls := 0
+		p := gomonkey.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+			dbCalls++
+			return nil, pausesnap.ErrNotFound
+		})
+		defer p.Reset()
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"deadbeefdeadbeefdeadbeefdeadbeef"}`))
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		require.Equal(t, http.StatusBadGateway, w.Code)
+		require.Zero(t, dbCalls, "nonexistent ID with no Redis route or policy must not query MySQL")
+	})
+
+	t.Run("wake-reconciles-interrupted-resuming", func(t *testing.T) {
+		r.SetError("")
+		pausesnap.Init(db)
+		const sbID = "sb-wake-resuming"
+		r.HSet(rediskey.SandboxProxy(sbID), "HostID", "n", "AllowPublicTraffic", "true")
+		require.NoError(t, db.Create(&models.PauseSnapshotRecord{SandboxID: sbID, SnapshotID: "snap-w", NodeID: "n", NodeIP: "127.0.0.1", Status: pausesnap.StatusReady, Backend: "xfs"}).Error)
+		_, err := pausesnap.BeginResume(t.Context(), sbID, "snap-w", "n", "127.0.0.1", "req-wake-1")
+		require.NoError(t, err)
+		sandbox.SetTimeoutProvider(autoResumeIdlePolicy{})
+		t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
+
+		p := gomonkey.NewPatches()
+		defer p.Reset()
+		p.ApplyFuncReturn(cubelet.GetCubeletAddr, "unused")
+		// Simulate target already running the interrupted attempt with route ready on retry.
+		p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         sbID,
+				Labels:     map[string]string{"cube.master.resume.request_id": "req-wake-1", "cube.cubelet.sandbox_ip": "10.30.0.99"},
+				Containers: []*cubebox.Container{{Id: sbID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+			}}}, nil
+		})
+		p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
+		p.ApplyFunc(cubelet.CleanupTemplate, func(context.Context, string, *cubebox.CleanupTemplateRequest) (*cubebox.CleanupTemplateResponse, error) {
+			return &cubebox.CleanupTemplateResponse{Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"`+sbID+`"}`))
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		_, err = pausesnap.GetBySandbox(t.Context(), sbID)
+		require.ErrorIs(t, err, pausesnap.ErrNotFound, "interrupted RESUMING binding must be finalized by Wake")
+	})
+}
+
+type autoResumeIdlePolicy struct{ sandbox.TimeoutProvider }
+
+func (autoResumeIdlePolicy) LookupDeadlines(_ context.Context, ids []string) (map[string]sandbox.DeadlineInfo, error) {
+	secs := 60
+	out := make(map[string]sandbox.DeadlineInfo, len(ids))
+	for _, id := range ids {
+		out[id] = sandbox.DeadlineInfo{Found: true, TimeoutSeconds: &secs}
+	}
+	return out, nil
+}
+func (autoResumeIdlePolicy) LookupIdlePolicies(_ context.Context, ids []string) (map[string]sandbox.IdlePolicy, error) {
+	out := make(map[string]sandbox.IdlePolicy, len(ids))
+	for _, id := range ids {
+		out[id] = sandbox.IdlePolicy{SandboxID: id, PolicyID: "policy", TimeoutSeconds: 60, OnTimeout: "pause", AutoResume: true, InstanceType: "cubebox"}
+	}
+	return out, nil
+}
+func (autoResumeIdlePolicy) RefreshTimeout(context.Context, string, int) (int64, error) {
+	return time.Now().Add(time.Minute).UnixMilli(), nil
+}
+
+type emptyIdlePolicyProvider struct{ sandbox.TimeoutProvider }
+
+func (emptyIdlePolicyProvider) LookupDeadlines(context.Context, []string) (map[string]sandbox.DeadlineInfo, error) {
+	return map[string]sandbox.DeadlineInfo{}, nil
+}
+
+func (emptyIdlePolicyProvider) LookupIdlePolicies(context.Context, []string) (map[string]sandbox.IdlePolicy, error) {
+	return map[string]sandbox.IdlePolicy{}, nil
+}
 
 func TestSandboxStatusBatchSeq(t *testing.T) {
 	gin.SetMode(gin.TestMode)

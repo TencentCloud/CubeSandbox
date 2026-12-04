@@ -12,11 +12,11 @@ from __future__ import annotations
 import itertools
 import json
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
 from framework.config import SdkE2EConfig
+from framework.network_probe import public_route
 
 PROTOCOL_VERSION = "2025-06-18"
 
@@ -25,22 +25,9 @@ class McpError(RuntimeError):
     pass
 
 
-def route(url: str, config: SdkE2EConfig) -> tuple[str, dict[str, str]]:
-    """Return the URL to dial and extra headers for a public sandbox URL.
-
-    With ``CUBE_PROXY_NODE_IP`` set, dial CubeProxy directly and keep the
-    virtual sandbox hostname in ``Host`` (same as the SDK transports).
-    """
-    if not config.cube_proxy_node_ip:
-        return url, {}
-    parts = urlsplit(url)
-    target = f"http://{config.cube_proxy_node_ip}:{config.cube_proxy_port_http}{parts.path or '/'}"
-    return target, {"Host": parts.netloc}
-
-
 class McpHttpClient:
     def __init__(self, url: str, token: str | None, config: SdkE2EConfig, *, timeout: float = 60) -> None:
-        self._url, headers = route(url, config)
+        self._url, headers = public_route(url, config)
         headers["Accept"] = "application/json, text/event-stream"
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"

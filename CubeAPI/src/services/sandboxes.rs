@@ -724,17 +724,11 @@ impl SandboxService {
         // failed-pause windows surface as `Pausing`/`Paused`/`Unknown`, which
         // still take the connect paths below.
         if d.status == SandboxStatus::Paused {
-            let resume_timeout = timeout.filter(|timeout| {
-                should_extend_connect_timeout(d.end_at.clone(), *timeout, chrono::Utc::now())
-            });
-            // A concurrent resume (CLM auto-resume on dataplane traffic, or
-            // another connect) may win the race; CubeMaster then reports the
-            // sandbox as already running, which is exactly what connect wants.
-            match self
-                .cubemaster
-                .update_sandbox(&self.build_update_request(sandbox_id, "resume", resume_timeout))
-                .await
-            {
+            // A concurrent resume may win the race. In either case Master
+            // enforces the minimum under its lifecycle lock, not from end_at.
+            let mut req = self.build_update_request(sandbox_id, "resume", timeout);
+            req.minimum_remaining = timeout.is_some();
+            match self.cubemaster.update_sandbox(&req).await {
                 Ok(resp) => ensure_update_result(
                     resp.ret.ret_code,
                     resp.ret.ret_msg,
@@ -761,37 +755,20 @@ impl SandboxService {
                     }
                     // The winning resume did not carry our timeout, but it may
                     // have set a longer deadline of its own; never shorten it.
-                    if let Some(timeout) = timeout {
-                        if should_extend_connect_timeout(
-                            d.end_at.clone(),
-                            timeout,
-                            chrono::Utc::now(),
-                        ) {
-                            self.set_timeout(sandbox_id, timeout).await?;
-                        }
+                    if let Some(seconds) = timeout {
+                        self.apply_timeout(sandbox_id, seconds, true).await?;
                     }
                 }
                 Err(e) => return Err(map_update_cubemaster_err(e, sandbox_id)),
             }
 
             d = self.fetch_sandbox_detail(sandbox_id).await?;
-        } else if d.status == SandboxStatus::Running {
-            if let Some(timeout) = timeout {
-                // Connect is a keep-alive style operation: never shorten a
-                // running sandbox's existing deadline. Callers that need to
-                // shorten it must use the explicit set-timeout endpoint.
-                if should_extend_connect_timeout(d.end_at.clone(), timeout, chrono::Utc::now()) {
-                    self.set_timeout(sandbox_id, timeout).await?;
-                }
-            }
-        } else if matches!(d.status, SandboxStatus::Unknown | SandboxStatus::Pausing) {
-            if let Some(timeout) = timeout {
-                // Preserve a known longer deadline during the short
-                // CREATED/PAUSING transition. Missing metadata is left alone
-                // because it also represents never-timeout sandboxes.
-                if should_extend_connect_timeout(d.end_at.clone(), timeout, chrono::Utc::now()) {
-                    self.set_timeout(sandbox_id, timeout).await?;
-                }
+        } else if matches!(
+            d.status,
+            SandboxStatus::Running | SandboxStatus::Unknown | SandboxStatus::Pausing
+        ) {
+            if let Some(seconds) = timeout {
+                self.apply_timeout(sandbox_id, seconds, true).await?;
             }
         }
 
@@ -998,22 +975,41 @@ impl SandboxService {
     }
 
     pub async fn set_timeout(&self, sandbox_id: &str, timeout: i32) -> AppResult<()> {
+        self.apply_timeout(sandbox_id, timeout, false).await
+    }
+
+    async fn apply_timeout(
+        &self,
+        sandbox_id: &str,
+        timeout: i32,
+        minimum_remaining: bool,
+    ) -> AppResult<()> {
         let req = SandboxTimeoutRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
             instance_type: self.instance_type.clone(),
             timeout,
+            minimum_remaining,
         };
 
+        let map_error = |e| match e {
+            CubeMasterError::Api {
+                ret_code: RET_CODE_CONFLICT | 130593,
+                ..
+            } if minimum_remaining => AppError::ServiceUnavailable {
+                message: format!(
+                    "could not confirm the idle window for sandbox {sandbox_id}; retry connect"
+                ),
+                retry_after: 2,
+            },
+            other => map_update_cubemaster_err(other, sandbox_id),
+        };
         let resp = self
             .cubemaster
             .set_sandbox_timeout(&req)
             .await
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
-
-        resp.ret
-            .into_result()
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(map_error)?;
+        resp.ret.into_result().map_err(map_error)?;
 
         Ok(())
     }
@@ -1066,11 +1062,11 @@ impl SandboxService {
             .cubemaster
             .refresh_sandbox(&req)
             .await
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
         resp.ret
             .into_result()
-            .map_err(|e| sandbox_not_found_or_internal(e, sandbox_id))?;
+            .map_err(|e| map_update_cubemaster_err(e, sandbox_id))?;
 
         Ok(())
     }
@@ -1085,18 +1081,9 @@ impl SandboxService {
             .await
             .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
 
-        if !is_success_ret_code(resp.ret.ret_code) {
-            if matches!(
-                resp.ret.ret_code,
-                RET_CODE_NOT_FOUND | RET_CODE_NOT_FOUND_AT_CUBELET
-            ) {
-                return Err(AppError::NotFound(format!(
-                    "sandbox {} not found",
-                    sandbox_id
-                )));
-            }
-            return Err(AppError::Internal(anyhow::anyhow!("{}", resp.ret.ret_msg)));
-        }
+        resp.ret
+            .as_result()
+            .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
 
         resp.into_first_sandbox(&self.instance_type)
             .ok_or_else(|| AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
@@ -1137,6 +1124,7 @@ impl SandboxService {
             instance_type: self.instance_type.clone(),
             action: action.to_string(),
             timeout,
+            minimum_remaining: false,
         }
     }
 
@@ -1179,21 +1167,6 @@ fn validate_log_cursor(
         ));
     }
     Ok(())
-}
-
-fn should_extend_connect_timeout(
-    current_end_at: Option<chrono::DateTime<chrono::Utc>>,
-    timeout: i32,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    match timeout {
-        -1 => current_end_at.is_some(),
-        timeout if timeout > 0 => current_end_at.is_some_and(|end_at| {
-            now.checked_add_signed(chrono::Duration::seconds(i64::from(timeout)))
-                .is_some_and(|requested_end_at| requested_end_at > end_at)
-        }),
-        _ => false,
-    }
 }
 
 /// Validate environment variable names against the POSIX name convention
@@ -1511,6 +1484,13 @@ fn ensure_create_result(ret_code: i32, ret_msg: String) -> AppResult<()> {
 // resources use different not-found contracts, and transport failures are 5xx.
 fn map_sandbox_detail_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
+        CubeMasterError::Api {
+            ret_code: 130503,
+            ret_msg,
+        } => AppError::ServiceUnavailable {
+            message: ret_msg,
+            retry_after: 2,
+        },
         CubeMasterError::Api { ret_code, .. }
             if matches!(ret_code, RET_CODE_NOT_FOUND | RET_CODE_NOT_FOUND_AT_CUBELET) =>
         {
@@ -2871,7 +2851,7 @@ mod tests {
         }
     }
 
-    // Another resume (CLM auto-resume on dataplane traffic) won the race, so
+    // A concurrent resume on dataplane traffic won the race, so
     // CubeMaster answers ours with TaskStateInvalid "already running". Connect
     // must succeed and still apply its timeout; plain resume keeps its 409.
     #[tokio::test]
@@ -3000,7 +2980,10 @@ mod tests {
             .connect_sandbox("sbx-1", Some(60))
             .await
             .expect("connect should succeed when a concurrent resume already won");
-        assert!(fake.timeouts.lock().await.is_empty());
+        let timeouts = fake.timeouts.lock().await;
+        assert_eq!(timeouts.len(), 1);
+        assert_eq!(timeouts[0]["timeout"], 60);
+        assert_eq!(timeouts[0]["minimum_remaining"], true);
     }
 
     // Cubelet also answers 130490 when its per-sandbox lifecycle lock is
@@ -3229,6 +3212,28 @@ mod tests {
             .await
             .expect_err("rejected timeout update should not succeed");
         assert_bad_request(err, reason);
+    }
+
+    #[tokio::test]
+    async fn timeout_writes_do_not_mask_pending_delete_conflict() {
+        async fn conflict() -> Json<Value> {
+            ret_envelope(130409, "paused sandbox deletion is being finalized")
+        }
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/timeout", post(conflict))
+                .route("/cube/sandbox/refresh", post(conflict)),
+        )
+        .await;
+        for result in [
+            service.set_timeout("sbx-1", -1).await,
+            service.refresh("sbx-1", 60).await,
+        ] {
+            assert_eq!(
+                result.unwrap_err().into_response().status(),
+                StatusCode::CONFLICT
+            );
+        }
     }
 
     #[tokio::test]
@@ -3462,6 +3467,25 @@ mod tests {
             .await
             .expect_err("connect to an absent runtime should fail");
         assert_eq!(connect_err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pending_resume_blocks_detail_and_connect_without_timeout() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/info",
+            get(|| async { ret_envelope(130503, "sandbox resume is pending") }),
+        ))
+        .await;
+        let detail = service.get_sandbox("sb-resuming").await.unwrap_err();
+        let connect = service
+            .connect_sandbox("sb-resuming", None)
+            .await
+            .unwrap_err();
+        for err in [detail, connect] {
+            let response = err.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "2");
+        }
     }
 
     #[tokio::test]
@@ -4055,6 +4079,63 @@ mod tests {
             .expect("running connect should reset the explicit timeout");
         assert_eq!(body["sandboxID"], "sb-running");
         assert_eq!(body["timeout"], 120);
+        assert_eq!(body["minimum_remaining"], true);
+    }
+
+    #[tokio::test]
+    async fn omitted_connect_timeout_does_not_write_and_minus_one_is_explicit() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(1) }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(|Json(body): Json<Value>| async move {
+                        assert_eq!(body["timeout"], -1);
+                        assert_eq!(body["minimum_remaining"], true);
+                        ret_envelope(130593, "policy store unavailable")
+                    }),
+                ),
+        )
+        .await;
+        service.connect_sandbox("sbx-1", None).await.unwrap();
+        let err = service
+            .connect_sandbox("sbx-1", Some(-1))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_with_unknown_deadline_requires_confirmed_window() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(1) }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(|Json(body): Json<Value>| async move {
+                        assert_eq!(body["timeout"], 120);
+                        assert_eq!(body["minimum_remaining"], true);
+                        ret_envelope(130593, "node did not confirm current idle policy")
+                    }),
+                ),
+        )
+        .await;
+        let response = service
+            .connect_sandbox("sbx-1", Some(120))
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "2");
     }
 
     #[tokio::test]
@@ -4079,7 +4160,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -4096,9 +4182,9 @@ mod tests {
         service
             .connect_sandbox("sb-running-long", Some(120))
             .await
-            .expect("connect should succeed without shortening the deadline");
+            .expect("connect should delegate the minimum even with a distant projected deadline");
 
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[tokio::test]
@@ -4173,6 +4259,7 @@ mod tests {
         assert_eq!(update_bodies.len(), 1);
         assert_eq!(update_bodies[0]["action"], "resume");
         assert_eq!(update_bodies[0]["timeout"], 120);
+        assert_eq!(update_bodies[0]["minimum_remaining"], true);
         assert_eq!(*capture.timeout_calls.lock().await, 0);
     }
 
@@ -4242,7 +4329,8 @@ mod tests {
         let update_bodies = capture.update_bodies.lock().await;
         assert_eq!(update_bodies.len(), 1);
         assert_eq!(update_bodies[0]["action"], "resume");
-        assert!(update_bodies[0].get("timeout").is_none());
+        assert_eq!(update_bodies[0]["timeout"], 120);
+        assert_eq!(update_bodies[0]["minimum_remaining"], true);
         assert_eq!(*capture.timeout_calls.lock().await, 0);
     }
 
@@ -4328,7 +4416,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -4345,12 +4438,12 @@ mod tests {
         service
             .connect_sandbox("sb-creating", Some(120))
             .await
-            .expect("connect should preserve the existing timeout");
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+            .expect("connect should delegate the minimum even with a distant projected deadline");
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[tokio::test]
-    async fn connect_transient_state_without_timeout_metadata_does_not_apply_timeout() {
+    async fn connect_transient_state_without_timeout_metadata_requests_minimum() {
         #[derive(Clone, Default)]
         struct Capture {
             timeout_calls: Arc<Mutex<usize>>,
@@ -4370,7 +4463,12 @@ mod tests {
             }))
         }
 
-        async fn timeout_handler(State(capture): State<Capture>) -> Json<Value> {
+        async fn timeout_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert_eq!(body["timeout"], 120);
+            assert_eq!(body["minimum_remaining"], true);
             *capture.timeout_calls.lock().await += 1;
             ret_envelope(0, "ok")
         }
@@ -4387,8 +4485,8 @@ mod tests {
         service
             .connect_sandbox("sb-creating-no-meta", Some(120))
             .await
-            .expect("connect should preserve missing timeout metadata");
-        assert_eq!(*capture.timeout_calls.lock().await, 0);
+            .expect("connect should confirm the minimum without projected timeout metadata");
+        assert_eq!(*capture.timeout_calls.lock().await, 1);
     }
 
     #[test]
@@ -5290,10 +5388,8 @@ mod tests {
         assert_eq!(states.get("sb-running"), Some(&SandboxState::Running));
     }
 
-    /// CubeMaster keys lifecycle metadata off these exact JSON field names —
-    /// `auto_pause` / `auto_resume`. If they ever rename or get dropped during
-    /// serialization the auto-pause sidecar silently treats every new sandbox
-    /// as opted-out. Lock the wire shape down with a serialization snapshot.
+    /// CubeMaster reads `auto_pause` and `auto_resume` from the create request.
+    /// Missing or renamed flags would silently select the default policy.
     #[test]
     fn create_sandbox_request_serializes_lifecycle_flags() {
         let mut req = CreateSandboxRequest {
@@ -5484,8 +5580,10 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "resume".to_string(),
             timeout: None,
+            minimum_remaining: false,
         };
         let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("minimum_remaining").is_none());
         assert!(
             json.get("timeout").is_none(),
             "resume/connect with timeout=None should omit field, got: {json}"
@@ -5498,6 +5596,7 @@ mod tests {
                 instance_type: "cubebox".to_string(),
                 action: "resume".to_string(),
                 timeout: Some(value),
+                minimum_remaining: false,
             };
             let json = serde_json::to_value(&req).unwrap();
             assert_eq!(

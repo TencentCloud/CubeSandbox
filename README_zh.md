@@ -296,7 +296,7 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
 
 Cube Sandbox 需要一台支持 **KVM** 的 **x86_64 Linux** 环境。
 
-指南带你**四步**完成全部流程 —— 准备服务器、安装 Cube Sandbox、创建沙箱模板、运行第一段 Agent 代码。无需编译源码，几分钟即可上手。
+快速开始涵盖准备服务器、安装 Cube Sandbox、创建模板和运行第一段 Agent 代码。安装前请先准备[生命周期凭据](./docs/zh/guide/quickstart.md#前置条件)。节点的业务入站观测未验证前不得开启自动空闲回收；显式暂停、连接和删除不依赖此开关。
 
 <p align="center">
   <b>选择你的部署方式：</b>

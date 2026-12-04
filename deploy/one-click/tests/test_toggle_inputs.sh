@@ -42,6 +42,7 @@ assert_toggle_keys() {
 # leak into the next snapshot as process-env intent.
 reset_toggle_vars() {
   unset \
+    CUBE_SANDBOX_CUBE_PROXY_IMAGE \
     ONE_CLICK_ENABLE_S3LVOL \
     ONE_CLICK_ENABLE_JFS \
     ONE_CLICK_ENABLE_CUBESTOR \
@@ -67,6 +68,7 @@ run_toggle_roundtrip() {
     load_env_file "${dotenv}"
     capture_one_click_toggle_dotenv_values
   fi
+  CUBE_SANDBOX_CUBE_PROXY_IMAGE="${MERGED_PROXY_IMAGE:-}"
   ONE_CLICK_ENABLE_S3LVOL="${MERGED_S3LVOL:-}"
   ONE_CLICK_ENABLE_CUBESTOR="${MERGED_STOR:-}"
   ONE_CLICK_ENABLE_OBSERVABILITY="${MERGED_OBSERVABILITY:-}"
@@ -81,6 +83,7 @@ run_toggle_roundtrip() {
 
 test_toggle_keys_registry() {
   assert_toggle_keys \
+    CUBE_SANDBOX_CUBE_PROXY_IMAGE \
     ONE_CLICK_ENABLE_S3LVOL \
     ONE_CLICK_ENABLE_JFS \
     ONE_CLICK_ENABLE_CUBESTOR \
@@ -539,6 +542,15 @@ test_copied_template_keeps_allow_get_host_port() {
   reset_toggle_vars
 }
 
+test_proxy_image_override() (
+  local dotenv="${TMP_DIR}/proxy.env"
+  reset_toggle_vars
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=proxy:new\n' > "${dotenv}"
+  MERGED_PROXY_IMAGE=proxy:old run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}" == proxy:new ]] || fail 'lost explicit proxy image'
+)
+
+test_proxy_image_override
 test_toggle_keys_registry
 test_allow_get_host_port_can_be_turned_off_on_upgrade
 test_copied_template_keeps_allow_get_host_port

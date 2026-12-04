@@ -83,7 +83,6 @@ want_replicas = {
     "webui": 2,
     "ops": 2,
     "cube-proxy": 2,
-    "lifecycle-manager": 2,
     "cube-node-operator": 2,
     "cubemastercli": 1,
 }

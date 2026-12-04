@@ -20,7 +20,7 @@ E2B Python SDK 下的可观察行为是否一致。它不是 SDK 单元测试，
 - 不在共享用例中覆盖 SDK 私有实现细节；
 - 正常状态判断不以固定 sleep 模拟平台状态转换；只有为了等待 idle timeout
   触发而使用的受控等待可以例外；
-- 不将测试运行器本身作为 CubeProxy、Redis 或 lifecycle-manager 的健康检查替代品。
+- 不将测试运行器作为集群组件的健康检查替代品。
 
 ## 2. 目录与职责
 
@@ -113,28 +113,18 @@ pytest collection
 - **执行范围**：`SDK_E2E_BACKENDS`、`--run-e2e`；
 - **超时**：create、command、run_code、API、网络探测与生命周期等待；
 - **诊断与保留**：trace、报告目录、失败实例保留；
-- **平台生命周期**：CubeProxy 节点、admin 端口和 idle/poll 参数。
+- **平台生命周期**：业务路由、空闲阈值和状态轮询预算。
 
-启用 `--run-e2e` 后，session 级 preflight 会聚合错误而不是在第一个测试才失败：
-
-1. 检查模板 ID；
-2. 检查已选择 backend 的 Python 依赖与 E2B 认证；
-3. 请求 CubeAPI `/health`，要求状态为 `ok` 或 `healthy`；
-4. 查询模板，要求状态为 `ready`、`active` 或 `available`；
-5. 启用平台生命周期时，尽力检查 CubeProxy admin heartbeat。
-
-CubeProxy admin 地址不可达时，生命周期 probe 会记录告警而非阻断整个 session；
-具体用例仍会在规定窗口内观察不到平台动作时给出可诊断的 skip。对于必须验证
-平台生命周期的 CI job，建议将该告警配置为 job failure。
+启用 `--run-e2e` 后，session 级 preflight 检查模板 ID、后端 Python 依赖、E2B 认证、CubeAPI `/health` 和模板就绪状态。启用平台生命周期测试后，必须在观察窗口内看到预期状态转换；超时为失败。
 
 ## 6. Fixture、marker 与 capability
 
 `sdk_sandbox` 是核心 function-scope fixture。其生命周期如下：
 
 1. 根据 `requires_capability`、`requires_code_interpreter`、
-   `requires_internet` 和 `requires_cubeproxy` 决定执行或跳过；
+   `requires_internet` 和 `platform_lifecycle` 决定执行或跳过；
 2. 读取并合并 `sandbox_create_options`；
-3. 对 `requires_cubeproxy` 用例注入平台生命周期 idle timeout；
+3. 对 `platform_lifecycle` 用例注入平台生命周期 idle timeout；
 4. 生成带 node ID、backend、run ID 的 metadata；
 5. 创建 adapter，并将其绑定到当前 `TraceCollector`；
 6. `yield` 给测试函数；
@@ -176,11 +166,7 @@ capability 只表达 backend 是否能正确承诺一种行为。目前公共能
 ## 7. 生命周期状态与就绪性
 
 按照生命周期契约，`state == "running"` 应表示实例已经可用，CubeShim、envd、
-kernel 和 Code Interpreter 等数据面链路也应正常。之前出现的
-`EnvelopeFlags invalid value 123` 并不是正常的“running 但仍在恢复”状态，而是
-cube-lifecycle-manager（CLM）状态与数据流恢复不一致导致的数据面故障，属于
-后端 bug。测试中额外的数据面探测用于暴露和定位这类回归，不能把该故障解释为
-正常的异步恢复行为。因此：
+kernel 和 Code Interpreter 等数据面链路也应正常。测试应直接执行真实操作，不把恢复后仍不可用解释为正常延迟：
 
 1. 需要持久化验证时，先写入文件或 kernel 变量；
 2. 使用 `wait_until_paused`、`wait_until_running`、
@@ -189,19 +175,9 @@ cube-lifecycle-manager（CLM）状态与数据流恢复不一致导致的数据�
    若失败，应记录为生命周期/后端回归，而不是继续延长等待来掩盖问题；
 4. 断言恢复前后业务状态，而不只断言状态字符串。
 
-平台 auto-pause / auto-kill 的协作链路为：
+运行中实例的空闲时间由所属节点依据业务入站活动判断，CubeMaster 复核候选后执行暂停或删除。测试只轮询 CubeAPI 状态，不向来宾发送保活请求。对于 `auto_resume=true`，通过 CubeProxy 发送已授权业务请求，并验证恢复后的数据面。
 
-```text
-创建 lifecycle sandbox
-  -> CubeMaster 发布 lifecycle metadata
-  -> Redis 存储状态与协调信息
-  -> cube-lifecycle-manager 检查 idle timeout
-  -> CubeProxy / CubeMaster 触发 pause 或 kill
-  -> CubeAPI 反映 paused / terminal 状态
-```
-
-已暂停实例是平台 sweeper 的终态保护对象；测试必须区分“平台未执行预期动作”
-与“主动 pause 后应维持 paused”的语义。
+主动暂停的实例在 `on_timeout=pause` 时应保持暂停，在有限 `on_timeout=kill` 到期后则应被删除。
 
 ## 8. 清理、保留与资源归属
 

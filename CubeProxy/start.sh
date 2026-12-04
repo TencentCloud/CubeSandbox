@@ -321,7 +321,16 @@ prepare_resolver_include() {
   render_resolver_include "${resolver_list}" || return 1
 }
 
+validate_master_wake_env() {
+  local addr="${CUBE_IDLE_MASTER_ADDR:-}"
+  local endpoint_re='^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})$'
+  [[ "$addr" =~ $endpoint_re ]] && (( 10#${BASH_REMATCH[2]} > 0 && 10#${BASH_REMATCH[2]} <= 65535 )) || {
+    die 'CUBE_IDLE_MASTER_ADDR must be host:port'; return 1;
+  }
+}
+
 main() {
+  validate_master_wake_env || exit 1
   prepare_resolver_include || exit 1
   render_metrics_include || exit 1
 

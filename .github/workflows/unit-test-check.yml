@@ -20,7 +20,6 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -57,7 +56,6 @@ on:
       - 'pkgs/sandboxrestart/**'
       - 'pkgs/kernelcmdline/**'
       - 'pkgs/snapshotmode/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -98,7 +96,6 @@ on:
           - blobstore
           - redisx
           - kernelcmdline
-          - cube-lifecycle-manager
           - cubelet
           - cubevs
           - agent
@@ -185,7 +182,6 @@ jobs:
               blobstore) components=("blobstore") ;;
               redisx) components=("redisx") ;;
               kernelcmdline) components=("kernelcmdline") ;;
-              cube-lifecycle-manager) components=("cube-lifecycle-manager") ;;
               cubelet) components=("cubelet") ;;
               cubevs) components=("cubevs") ;;
               agent) components=("agent") ;;

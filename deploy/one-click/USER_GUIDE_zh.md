@@ -25,12 +25,13 @@
 
 ## 2. 控制节点安装
 
-在目标机上解压发布包后执行：
+安装前先按[生命周期安装前提](README_zh.md#生命周期安装前提控制和计算节点)在控制主机安全预置 `cubemaster.env` 与 `cube-proxy.env` 角色文件（纯计算节点无需配置），不要把令牌写入共享 `.env`。升级旧集群还需先停写、排空并移除旧执行方。解压发布包后，在运行安装器之前为控制节点设置与本版本匹配的 Proxy 镜像：
 
 ```bash
 tar -xzf cube-sandbox-one-click-<version>.tar.gz
 cd cube-sandbox-one-click-<version>
 cp env.example .env
+# 在 .env 中填写 CUBE_SANDBOX_CUBE_PROXY_IMAGE，并按前述步骤预置凭据。
 sudo ./install.sh
 ```
 
@@ -371,6 +372,7 @@ sudo journalctl -u cube-sandbox-redis.service -n 200 --no-pager
 
 ```bash
 cp env.example .env
+# 在 .env 中填写 CUBE_SANDBOX_CUBE_PROXY_IMAGE，并按前述步骤预置凭据。
 sudo ./install.sh
 sudo ./smoke.sh
 sudo ./down.sh

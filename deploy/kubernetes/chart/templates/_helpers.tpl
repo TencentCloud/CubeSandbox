@@ -24,6 +24,15 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- define "cube.requireLifecycleDrain" -}}
+{{- range .items -}}
+{{- $labels := .metadata.labels | default dict -}}
+{{- if and (eq (index $labels "app.kubernetes.io/instance") $.release.Name) (eq (index $labels "app.kubernetes.io/component") "lifecycle-manager") -}}
+{{- fail (printf "upgrade blocked: %s/%s still exists in namespace %s. Stop and drain the previous lifecycle executor, remove its Deployment with foreground propagation, and wait for its ReplicaSets and Pods to disappear before upgrading" $.kind .metadata.name $.release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "cube.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -417,23 +426,6 @@ http {
 {{- printf "%s.%s.svc.%s" (include "cube.proxyName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
 {{- end -}}
 
-{{- define "cube.lifecycleManagerName" -}}
-{{- printf "%s-lifecycle-manager" (include "cube.fullname" .) -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerEnabled" -}}
-{{- $lcm := default dict .Values.lifecycleManager -}}
-{{- if and (dig "enabled" true $lcm) (eq (include "cube.proxyEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerFQDN" -}}
-{{- printf "%s.%s.svc.%s" (include "cube.lifecycleManagerName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
-{{- end -}}
-
-{{- define "cube.lifecycleManagerAddr" -}}
-{{- printf "%s:%v" (include "cube.lifecycleManagerFQDN" .) .Values.lifecycleManager.service.port -}}
-{{- end -}}
-
 {{- define "cube.configureClusterDNS" -}}
 {{- if and .Values.cubeProxy.configureClusterDNS (eq (include "cube.proxyEnabled" .) "true") -}}true{{- else -}}false{{- end -}}
 {{- end -}}
@@ -476,23 +468,12 @@ Rendered CubeMaster conf. The master Deployment checksums it so config edits rol
 {{- end -}}
 
 {{/*
-cube.adminToken resolves the shared CubeProxy admin token stored in the release
-Secret as cube-admin-token. CubeProxy reads it at runtime as
-CUBE_PROXY_ADMIN_TOKEN, the lifecycle manager as CUBE_LCM_ADMIN_TOKEN, and
-CubeMaster as CUBE_PROXY_ADMIN_TOKEN (injected by master.yaml), so all three
-consume one value. Do not render it into conf.yaml: Helm evaluates randAlphaNum
-independently per template, so a second render would diverge from the Secret on
-a fresh install. The same per-caller behaviour applies to the checksum/admin-token
-call sites: on a fresh install each caller draws its own random value, so the
-three annotations disagree with the Secret until the first upgrade resolves the
-persisted key through lookup, and that upgrade rolls all three Pods once even
-when nothing else changed.
-Priority: explicit lifecycleManager.adminToken → persisted cube-admin-token key
-in the release Secret → freshly generated random.
+Master and Proxy load the same admin token from the release Secret. Reuse the
+persisted key on upgrade unless an explicit rotation was requested.
 */}}
 {{- define "cube.adminToken" -}}
-{{- if .Values.lifecycleManager.adminToken -}}
-{{- .Values.lifecycleManager.adminToken -}}
+{{- if .Values.cubeProxy.adminToken -}}
+{{- .Values.cubeProxy.adminToken -}}
 {{- else -}}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace (include "cube.secretName" .) -}}
 {{- if and $existing $existing.data (index $existing.data "cube-admin-token") -}}
@@ -1148,7 +1129,7 @@ CUBE_SANDBOX_MYSQL_* alone is always assembled as mysql://.
 {{- if or .Values.redis.clusterNodes (eq (include "cube.redisSentinelEnabled" .) "true") -}}{{- else -}}{{ printf "%s:%v" (include "cube.redisHost" .) .Values.redis.port }}{{- end -}}
 {{- end -}}
 
-{{- /* Logical Redis DB for Master / Proxy / LCM / Ops (same instance isolation). */ -}}
+{{- /* Logical Redis DB for Master / Proxy / Ops (same instance isolation). */ -}}
 {{- define "cube.redisDB" -}}
 {{- .Values.redis.db | default 0 | int -}}
 {{- end -}}

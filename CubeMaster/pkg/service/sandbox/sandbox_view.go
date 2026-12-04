@@ -45,6 +45,10 @@ func decidePauseView(rec *pausesnap.Record, observed int32, hasObserved bool) pa
 	nodeRunning := hasObserved && observed == running
 
 	switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
+	case pausesnap.StatusResuming:
+		// There is no public RESUMING enum. A reported container is not a
+		// committed instance until Master consumes the dispatch claim.
+		return pauseView{override: true, status: unknown}
 	case pausesnap.StatusCreating:
 		if nodePausing {
 			return pauseView{}
@@ -218,6 +222,12 @@ func sandboxDataFromSpec(sandboxID string, spec *types.CreateCubeSandboxReq) *ty
 	return one
 }
 
+// A resume dispatch is also a durable inventory entry, but unlike a ready
+// snapshot it cannot supply a current execution node or a paused state.
+func requiresBindingListRow(status string) bool {
+	return isShimlessPauseStatus(status) || status == pausesnap.StatusResuming
+}
+
 // pauseBindingRow renders a binding the node did not report. CreateAt stays
 // zero here; callers that can reach the durable spec fill it afterwards.
 func pauseBindingRow(rec *pausesnap.Record) *types.SandboxBriefData {
@@ -233,6 +243,10 @@ func pauseBindingRow(rec *pausesnap.Record) *types.SandboxBriefData {
 		PauseSnapshotID: rec.SnapshotID,
 		RemoteStatus:    rec.RemoteStatus,
 		PauseStatus:     strings.TrimSpace(rec.Status),
+	}
+	if rec.Status == pausesnap.StatusResuming {
+		item.Status = int32(cubebox.ContainerState_CONTAINER_UNKNOWN)
+		item.HostID, item.HostIP = "", ""
 	}
 	if !rec.UpdatedAt.IsZero() {
 		item.PauseAt = rec.UpdatedAt.UnixNano()
