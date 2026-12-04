@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
+        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
         required: false
         type: string
         default: all
@@ -211,6 +211,7 @@ jobs:
               "cubemastercli",
               "cube-templatecenter",
               "cubelet",
+              "cube-node-operator",
               "cube-shim",
               "cube-kernel",
               "cube-guest",
@@ -285,6 +286,13 @@ jobs:
                   "context": ".",
                   "dockerfile": "Cubelet/Dockerfile",
                   "cache_scope": "cubelet",
+              },
+              {
+                  "component": "cube-node-operator",
+                  "image": "cube-node-operator",
+                  "context": "deploy/kubernetes/operator",
+                  "dockerfile": "deploy/kubernetes/operator/Dockerfile",
+                  "cache_scope": "cube-node-operator",
               },
               {
                   "component": "cube-shim",

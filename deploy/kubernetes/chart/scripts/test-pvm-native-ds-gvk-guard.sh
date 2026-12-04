@@ -41,7 +41,6 @@ def api_version(doc: str) -> str:
     return m.group(1)
 
 for component in (
-    "cube-node",
     "cube-node-bootstrap",
     "cube-node-installer",
     "cube-node-pvm",
@@ -52,7 +51,7 @@ for component in (
     if "rollingUpdateType" in doc:
         raise SystemExit(f"{component} must not contain rollingUpdateType")
 
-node = find_ds("cube-node")
+node, = [doc for doc in docs if "  pod-template.yaml: |" in doc]
 if "initContainers:" not in node or "name: wait-node-prep" not in node:
     raise SystemExit("cube-node must have wait-node-prep as initContainer")
 # wait must not appear as a long-running container alongside cubelet runtime
@@ -79,7 +78,7 @@ for key in cubeNode cubeNodeBootstrap cubeNodeInstaller cubeNodePvm; do
     echo "FAIL: expected validate failure for ${key} rollingUpdateType" >&2
     exit 1
   fi
-  grep -q 'rollingUpdateType was removed' "$TMP_DIR/bad.err" \
+  grep -Eq 'rollingUpdateType was removed|cubeNode.updateStrategy was removed' "$TMP_DIR/bad.err" \
     || { echo "FAIL: missing validate message for ${key}"; cat "$TMP_DIR/bad.err" >&2; exit 1; }
   echo "ok: validate rejects ${key} rollingUpdateType"
 done

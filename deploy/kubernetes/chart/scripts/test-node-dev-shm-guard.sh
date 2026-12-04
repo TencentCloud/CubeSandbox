@@ -36,11 +36,11 @@ import sys
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if re.search(r"(?m)^kind:\s*DaemonSet\s*$", doc)
+    if "  pod-template.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
 pathlib.Path(sys.argv[2]).write_text(matches[0] + "\n")
 PY
 }

@@ -123,6 +123,23 @@ func TestRestoreRecoveredCubeVSMetadataEnsuresMetricsWhenIdentityMatches(t *test
 	}
 }
 
+func TestActiveTapRecoveryDoesNotRestoreLinkWhenFilterFails(t *testing.T) {
+	controller := newRecoverTestController(t)
+	state := recoverState("sandbox-active", "10.30.0.3", 3, nil)
+	writeStateAs(t, controller.store, state, StateFileSuccess)
+	tapAdapter := controller.tapAdapter.(*fakeTapDeviceAdapter)
+	tapAdapter.listResult = map[string]*tapDevice{state.TapName: recoverTap(state)}
+	cubeVS := controller.cubevsAdapter.(*fakeCubeVSAdapter)
+	attachErr := errors.New("filter failed")
+	cubeVS.attachFilterErr = attachErr
+	if err := controller.recover(); !errors.Is(err, attachErr) {
+		t.Fatalf("recover() = %v, want %v", err, attachErr)
+	}
+	if tapAdapter.restoreCount != 0 || cubeVS.attachFilterCount() != 1 {
+		t.Fatalf("restored before filter attached: restore=%d attach=%d", tapAdapter.restoreCount, cubeVS.attachFilterCount())
+	}
+}
+
 func TestStartupRecoverStagesNoStateTapForCleanupBeforeReady(t *testing.T) {
 	controller := newRecoverTestController(t)
 	adapter := controller.tapAdapter.(*fakeTapDeviceAdapter)

@@ -31,18 +31,15 @@ extract_big_pod() {
   output="$2"
   python3 - "$input" "$output" <<'PY'
 import pathlib
-import re
 import sys
 
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "\nkind: DaemonSet\n" in f"\n{doc}\n"
-    and "\n    app.kubernetes.io/component: cube-node\n" in f"\n{doc}\n"
-    and re.search(r"(?m)^apiVersion:\s*apps/v1\s*$", doc)
+    if "  pod-template.yaml: |" in doc
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
 pathlib.Path(sys.argv[2]).write_text(matches[0].strip() + "\n")
 PY
 }
@@ -98,7 +95,7 @@ import sys
 
 text = pathlib.Path(sys.argv[1]).read_text()
 # NODE_NAME in the cube-s3lvol container must be spec.nodeName (not the Pod name).
-block = re.search(r"- name: cube-s3lvol\n(.*?)(?:\n      volumes:|\Z)", text, re.S)
+block = re.search(r"\n        - name: cube-s3lvol\n(.*?)(?=\n        - name:|\n      volumes:|\Z)", text, re.S)
 if not block:
     raise SystemExit("cube-s3lvol container block not found")
 body = block.group(1)

@@ -36,15 +36,15 @@ label = sys.argv[2]
 expected_paths = sys.argv[3]
 matches = [
     doc for doc in documents
-    if re.search(r"(?m)^kind:\s*DaemonSet\s*$", doc)
+    if "  pod-template.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
-    raise SystemExit(f"{label}: expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"{label}: expected one cube-node Pod template, found {len(matches)}")
 
 doc = matches[0]
 if not re.search(r"(?m)^\s*hostPID:\s*true\s*$", doc):
-    raise SystemExit(f"{label}: cube-node DaemonSet must run with hostPID: true")
+    raise SystemExit(f"{label}: cube-node must run with hostPID: true")
 
 containers_section = re.search(
     r"(?m)^      containers:\n(.*?)(?=^      volumes:|\Z)", doc, re.S
@@ -106,6 +106,9 @@ render "$TMP_DIR/podnet.yaml" \
   --set bootstrap.nodeInit.checkHostPorts=false
 assert_big_pod_mntns "$TMP_DIR/podnet.yaml" pod-network "$DEFAULT_PATHS"
 
+render "$TMP_DIR/hostnet.yaml" --set cubeNode.hostNetwork=true
+assert_big_pod_mntns "$TMP_DIR/hostnet.yaml" host-network "$DEFAULT_PATHS"
+
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
 assert_big_pod_mntns "$TMP_DIR/s3lvol.yaml" s3lvol "$DEFAULT_PATHS"
 
@@ -130,7 +133,7 @@ if helm template hostpid-false "$CHART_DIR" \
   echo "FAIL: security.hostPID=false with cubeNode.enabled=true must be rejected by validate.yaml" >&2
   exit 1
 fi
-grep -Fq "requires security.hostPID=true" "$TMP_DIR/hostpid-false.err" || {
+grep -Fq "security.hostPID=true" "$TMP_DIR/hostpid-false.err" || {
   echo "FAIL: unexpected error for security.hostPID=false:" >&2
   cat "$TMP_DIR/hostpid-false.err" >&2
   exit 1
@@ -138,5 +141,40 @@ grep -Fq "requires security.hostPID=true" "$TMP_DIR/hostpid-false.err" || {
 echo "ok: security.hostPID=false rejected when cubeNode.enabled=true"
 
 bash -n "$SCRIPT_DIR/cleanup-node-host.sh"
+
+render "$TMP_DIR/statefulset.yaml" \
+  -f "$CHART_DIR/values-tke.yaml" \
+  --set cubeOps.enabled=true \
+  --set-string 'cubeProxy.service.annotations.service\.cloud\.tencent\.com/security-groups='
+python3 - "$TMP_DIR/statefulset.yaml" "$TMP_DIR/default.yaml" <<'PY'
+import pathlib
+import re
+import sys
+
+docs = pathlib.Path(sys.argv[1]).read_text().split('\n---\n')
+assert not any('kind: DaemonSet' in doc and re.search(r'(?m)^\s+app.kubernetes.io/component: (cube-node|ops-agent)$', doc) for doc in docs)
+template, = (doc for doc in docs if 'pod-template.yaml: |' in doc)
+for field in ('hostNetwork: false', 'hostPID: true', 'cube-net-init', 'name: ops-agent',
+              'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never', 'tke.cloud.tencent.com/eni-ip:'):
+    assert field in template, field
+assert 'mountPropagation: Bidirectional' not in template
+assert template.count('tke.cloud.tencent.com/eni-ip:') == 2, 'ENI IP must be in requests and limits'
+assert '"ipClaimCleanup":"tke-vpcipclaim"' in template
+assert any('resources: ["vpcipclaims"]' in doc for doc in docs)
+default = pathlib.Path(sys.argv[2]).read_text()
+for field in ('tke.cloud.tencent.com/vpc-ip-claim-delete-policy:', 'tke.cloud.tencent.com/eni-ip:',
+              'resources: ["vpcipclaims"]'):
+    assert field not in default, field
+assert '"ipClaimCleanup":"none"' in default
+assert any('name: cube-node-statefulsets' in doc for doc in docs)
+assert any(re.search(r'image: "[^"\n]*/cube-node-operator:[^"\n]+"', doc) for doc in docs), 'operator image requires a tag'
+PY
+for mode in daemonset statefulset; do
+  if render "$TMP_DIR/invalid.yaml" --set "cubeNode.workloadMode=$mode" 2>"$TMP_DIR/invalid.err"; then
+    echo 'FAIL: workloadMode must be rejected' >&2
+    exit 1
+  fi
+  grep -Fq "cubeNode.workloadMode=$mode is no longer supported" "$TMP_DIR/invalid.err"
+done
 
 echo "ok: cubelet Big Pod mntns guard passed"

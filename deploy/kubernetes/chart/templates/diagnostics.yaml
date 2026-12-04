@@ -38,7 +38,7 @@ data:
     run helm-values helm get values "${RELEASE}" -n "${NS}" -o yaml
     run helm-manifest helm get manifest "${RELEASE}" -n "${NS}"
 
-    for component in master api ops cube-node cube-proxy webui dns mysql redis; do
+    for component in master api ops cube-node cube-node-operator cube-proxy webui dns mysql redis; do
       run "pods-${component}" kubectl get pods -n "${NS}" -l "app.kubernetes.io/component=${component}" -o wide
       kubectl get pods -n "${NS}" -l "app.kubernetes.io/component=${component}" -o name 2>/dev/null \
         | while read -r pod; do
@@ -50,7 +50,10 @@ data:
           done
     done
 
-    for ds in {{ include "cube.nodeName" . | quote }} {{ include "cube.nodeInstallerName" . | quote }} {{ include "cube.nodeBootstrapName" . | quote }}; do
+    {{- if .Values.cubeNode.enabled }}
+    run status-cube-node kubectl get statefulsets -n "${NS}" -l "app.kubernetes.io/instance=${RELEASE},cube.tencent.com/managed-by=cube-node-operator" -o wide
+    {{- end }}
+    for ds in {{ include "cube.nodeInstallerName" . | quote }} {{ include "cube.nodeBootstrapName" . | quote }}; do
       run "status-${ds}" kubectl get "daemonset/${ds}" -n "${NS}" -o wide
     done
     {{ if .Values.bootstrap.pvmHostKernel.enabled }}

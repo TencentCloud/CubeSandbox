@@ -28,6 +28,7 @@ type Params struct {
 	EgressSrcMacAddr    net.HardwareAddr
 	EgressDstMacAddr    net.HardwareAddr
 	EgressRedirectFlags uint64
+	EgressIfindex       uint32
 	// Ifindex and MAC address of the cube-router device. Ifindex 0 disables
 	// cube-router hook attachment.
 	CubeRouterIfindex uint32
@@ -284,6 +285,7 @@ const (
 	globalNameEgressDMacaddrP1     = "egress_dmacaddr_p1"
 	globalNameEgressDMacaddrP2     = "egress_dmacaddr_p2"
 	globalNameEgressRedirectFlags  = "egress_redirect_flags"
+	globalNameEgressIfindex        = "egress_ifindex"
 	globalNameNodeIP               = "nodenic_ip"
 	globalNameNodeNetmask          = "nodenic_netmask"
 	globalNameNodeIfindex          = "nodenic_ifindex"

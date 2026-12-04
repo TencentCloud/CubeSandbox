@@ -19,7 +19,7 @@ CubeObservability 采用**节点侧轻量采集 + 中心侧集中存储与展示
 flowchart LR
   subgraph Node["计算节点（每台节点部署）"]
     direction TB
-    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/resource"]
+    Cubelet["Cubelet<br/>Pod IP:9998/v1/metrics/resource"]
     LogsDir["沙箱日志目录<br/>/data/cubelet/log/&lt;sandbox-id&gt;/{stdout,stderr}"]
     PodLogs["组件容器日志（仅 Helm 可选）<br/>/var/log/pods（允许列表）"]
     OTel["OTel Collector Contrib<br/>prometheus + filelog<br/>（含本地游标与发送队列）"]
@@ -45,7 +45,7 @@ flowchart LR
 
 | 数据类型 | 数据源 | 采集方式 | 关键特性 |
 | --- | --- | --- | --- |
-| **沙箱资源指标** | 本机 Cubelet `127.0.0.1:9998/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 覆盖沙箱 CPU、内存及节点沙箱计数共 24 个指标族，自动附带 `cluster` / `node` 标签 |
+| **沙箱资源指标** | 同节点 Cubelet Pod IP 的 `/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 沙箱 CPU、内存与节点沙箱计数，附带 `cluster` / `node` 标签 |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
 | **组件容器日志**（仅 Helm 可选） | `/var/log/pods` 下允许列表内的 CubeSandbox 容器 | 独立只读 `component-otelcol` DaemonSet | 默认关闭，从文件末尾开始采集，不回放历史日志；one-click 暂不支持 |
 
@@ -99,7 +99,7 @@ flowchart LR
 | --- | --- | --- |
 | **宿主机环境** | 64 位 Linux（`amd64` / `arm64`）、`systemd` | 无需宿主机预装监控相关二进制 |
 | **基础命令工具** | `curl`、`tar`、`python3`（用于安全解包并校验 Loki 安装包） | `helm`、`kubectl` |
-| **Cubelet 要求** | Cubelet 正常运行并暴露 `127.0.0.1:9998/v1/metrics/resource` | 需保持默认 `cubeNode.hostNetwork=true`，以便同节点 Collector 访问 `127.0.0.1:9998` |
+| **Cubelet 要求** | Cubelet Pod Ready 并暴露 `9998/v1/metrics/resource` | Collector 自动发现同节点的 Cubelet Pod |
 | **持久化存储** | 宿主机本地磁盘（`/var/lib/cube-sandbox/*`） | 内置后端默认启用 PVC，需集群具备可用 `StorageClass`（仅临时验证可设 `persistence.enabled=false`） |
 | **Grafana 密码** | 必须显式配置 `CUBE_GRAFANA_ADMIN_PASSWORD`，**至少 16 个字符**且首尾不含空白 | 留空时自动生成 release 级随机 Secret；手工指定内联密码同样需至少 16 个字符 |
 
@@ -278,7 +278,7 @@ kubectl get secret -n cube-system \
 | `observability.clusterId` | `cubesandbox` | 写入指标与日志的集群标签 |
 | `observability.backend.enabled` | `true` | 是否部署集群内 Prometheus、日志后端与 Grafana |
 | `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 抓取周期（不得小于固定的 `10s` 超时） |
-| `observability.otelCollector.cubeletMetricsTarget` | `127.0.0.1:9998` | 本机 Cubelet 地址（要求 `cubeNode.hostNetwork=true`） |
+| `observability.otelCollector.cubeletMetricsTarget` | `""` | 默认发现同节点 Cubelet Pod；可设置静态目标 |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | 节点持久状态目录（游标、队列、WAL） |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | 外部指标 OTLP/HTTP 或 Remote Write 地址（二选一） |
 | `observability.logs.backend` | `loki` | 日志后端：`loki` 或 `elasticsearch` |

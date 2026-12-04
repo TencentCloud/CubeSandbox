@@ -1122,11 +1122,45 @@ kill_pidfile() {
 
 
 
+supervise_cubelet() {
+  local bin="$1" cfg="$2" dyn="$3"
+  local attempt status=0
+
+  log "starting cubelet node_id=${CUBE_SANDBOX_NODE_ID:-} endpoint=${CUBE_SANDBOX_ENDPOINT_IP}"
+  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" &
+  local cubelet_pid=$!
+  stop_cubelet() {
+    trap '' TERM INT HUP
+    kill -TERM "${cubelet_pid}" 2>/dev/null || true
+    wait "${cubelet_pid}" || status=$?
+    rm -f "${CUBE_PID_DIR}/cubelet.pid"
+    exit "${status}"
+  }
+  trap stop_cubelet TERM INT HUP
+
+  for attempt in $(seq 1 60); do
+    kill -0 "${cubelet_pid}" 2>/dev/null || fail "cubelet exited before listening on 9999"
+    if ss -lntp 2>/dev/null | grep -q ':9999'; then
+      write_pidfile cubelet "${cubelet_pid}"
+      log "cubelet ready pid=${cubelet_pid}"
+      break
+    fi
+    if [[ "${attempt}" -eq 60 ]]; then
+      kill -TERM "${cubelet_pid}" 2>/dev/null || true
+      fail "cubelet did not become ready"
+    fi
+    sleep 1
+  done
+
+  wait "${cubelet_pid}" || status=$?
+  rm -f "${CUBE_PID_DIR}/cubelet.pid"
+  fail "cubelet exited unexpectedly (status ${status})"
+}
+
 run_cubelet() {
   local bin="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"
   local cfg="${TOOLBOX_ROOT}/Cubelet/config/config.toml"
   local dyn="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
-  local i pid launch
 
   # Self-stage (no separate cubelet-install container). CubeVS tools are bundled
   # with the cubelet image so cube-node-installer does not need an extra
@@ -1253,32 +1287,7 @@ run_cubelet() {
   fi
 
   kill_pidfile cubelet
-
-  log "starting cubelet node_id=${CUBE_SANDBOX_NODE_ID:-} endpoint=${CUBE_SANDBOX_ENDPOINT_IP}"
-  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" &
-  launch=$!
-
-  for i in $(seq 1 60); do
-    pid="$(pidof cubelet 2>/dev/null | awk '{print $1}' || true)"
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep -q ':9999'; then
-      write_pidfile cubelet "${pid}"
-      log "cubelet ready pid=${pid}"
-      break
-    fi
-    if ! kill -0 "${launch}" >/dev/null 2>&1 && [[ -z "${pid}" ]]; then
-      fail "cubelet exited before listening on 9999"
-    fi
-    [[ "${i}" -lt 60 ]] || fail "cubelet did not become ready"
-    sleep 1
-  done
-
-  cleanup() { kill_pidfile cubelet; }
-  trap cleanup TERM INT HUP EXIT
-
-  while kill -0 "$(cat "${CUBE_PID_DIR}/cubelet.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1; do
-    sleep 10
-  done
-  fail "cubelet exited"
+  supervise_cubelet "${bin}" "${cfg}" "${dyn}"
 }
 
 main() {

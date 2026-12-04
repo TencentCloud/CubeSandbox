@@ -290,6 +290,7 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 		EgressSrcMacAddr:    egressSrcMac,
 		EgressDstMacAddr:    egressDstMac,
 		EgressRedirectFlags: egressRedirectFlags,
+		EgressIfindex:       uint32(snatIfindex),
 		CubeRouterIfindex:   cubeRouterIfindex,
 		NodeIfindex:         uint32(device.Index),
 		NodeIP:              device.IP,

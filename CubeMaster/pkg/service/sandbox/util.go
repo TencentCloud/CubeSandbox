@@ -969,6 +969,8 @@ func checkAndGetVolumes(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSan
 	return nil
 }
 
+var errVolumeNotFound = errors.New("volume not found")
+
 // resolveVolumeRecord looks up a VolumeRecord by volumeID from the DB.
 func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 	var record dbmodels.VolumeRecord
@@ -977,7 +979,7 @@ func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 		First(&record).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("volume not found: %s", volumeID)
+			return nil, fmt.Errorf("%w: %s", errVolumeNotFound, volumeID)
 		}
 		return nil, fmt.Errorf("db error: %w", err)
 	}

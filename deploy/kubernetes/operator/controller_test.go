@@ -1,0 +1,187 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
+)
+
+func TestReconcileRolloutAndRetirement(t *testing.T) {
+	ctx := context.Background()
+	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
+		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
+		"pod-template.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
+	}}
+	first := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"compute": "true"}}}
+	second := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{"compute": "true"}}, Spec: core.NodeSpec{Unschedulable: true}, Status: core.NodeStatus{Conditions: []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}}}
+	client := fake.NewSimpleClientset(config, first, second)
+	claims := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	ctrl := &controller{client: client, dynamic: claims, namespace: config.Namespace, templateName: config.Name}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	firstKey, _ := nodeIdentity(first.Name)
+	secondKey, _ := nodeIdentity(second.Name)
+	firstName, secondName := "cube-node-"+firstKey, "cube-node-"+secondKey
+	strategy := &fakeStrategy{prepareReady: true}
+	runReconcile := func() error {
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			return err
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		return ctrl.reconcileNodes(ctx, currentConfig, options, template)
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := runReconcile(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(name string) *apps.StatefulSet {
+		t.Helper()
+		set, err := sets.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set
+	}
+	ready := func(set *apps.StatefulSet, revision string) {
+		t.Helper()
+		set.Status = apps.StatefulSetStatus{ObservedGeneration: set.Generation, CurrentRevision: revision, UpdateRevision: revision, ReadyReplicas: 1, UpdatedReplicas: 1}
+		if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTemplate := func(image string) {
+		t.Helper()
+		config.Data["pod-template.yaml"] = `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"` + image + `","imagePullPolicy":"Never"}]}}`
+		if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	for name, node := range map[string]string{firstName: first.Name, secondName: second.Name} {
+		set := get(name)
+		pod := set.Spec.Template.Spec
+		terms := pod.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		if !metav1.IsControlledBy(set, config) || pod.NodeName != "" || terms[0].MatchFields[0].Values[0] != node || *set.Spec.Replicas != 1 {
+			t.Fatalf("%s not bound to %s through scheduler", name, node)
+		}
+		ready(set, "old")
+	}
+	setTemplate("new")
+	reconcile()
+	updating := get(firstName)
+	if updating.Spec.Template.Spec.Containers[0].Image != "new" || get(secondName).Spec.Template.Spec.Containers[0].Image != "old" {
+		t.Fatal("rollout did not advance exactly one node")
+	}
+	updating.Status.UpdateRevision = "new"
+	updating.Status.ReadyReplicas = 0
+	if _, err := sets.UpdateStatus(ctx, updating, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if get(secondName).Spec.Template.Spec.Containers[0].Image != "old" {
+		t.Fatal("advanced before the first node finished")
+	}
+	setTemplate("unverified")
+	reconcile()
+	if get(firstName).Spec.Template.Spec.Containers[0].Image != "new" || get(secondName).Spec.Template.Spec.Containers[0].Image != "old" {
+		t.Fatal("unverified template bypassed the unavailable budget")
+	}
+	setTemplate("old")
+	reconcile()
+	if get(firstName).Spec.Template.Spec.Containers[0].Image != "old" || get(secondName).Spec.Template.Spec.Containers[0].Image != "old" {
+		t.Fatal("rollback did not restore only the failing node")
+	}
+	ready(get(firstName), "old")
+	setTemplate("new")
+	reconcile()
+	ready(get(firstName), "new")
+	reconcile()
+	if get(secondName).Spec.Template.Spec.Containers[0].Image != "new" {
+		t.Fatal("rollout did not advance after the first node finished")
+	}
+	podName := secondName + "-0"
+	pods := client.CoreV1().Pods(config.Namespace)
+	if _, err := pods.Create(ctx, &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	claim := &unstructured.Unstructured{Object: map[string]any{"apiVersion": claimResource.GroupVersion().String(), "kind": "VpcIPClaim", "metadata": map[string]any{"name": podName, "namespace": config.Namespace}}}
+	vpc := claims.Resource(claimResource).Namespace(config.Namespace)
+	if _, err := vpc.Create(ctx, claim, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	second.Labels = nil
+	if _, err := client.CoreV1().Nodes().Update(ctx, second, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	reconcile()
+	if *get(secondName).Spec.Replicas != 0 {
+		t.Fatal("retiring StatefulSet has not scaled to zero")
+	}
+	if _, err := vpc.Get(ctx, podName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("claim was removed before Pod stopped: %v", err)
+	}
+	if err := pods.Delete(ctx, podName, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	second.Status.Conditions[0].Status = core.ConditionUnknown
+	if _, err := client.CoreV1().Nodes().UpdateStatus(ctx, second, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if _, err := vpc.Get(ctx, podName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("claim was removed while the node was unreachable: %v", err)
+	}
+	if err := client.CoreV1().Nodes().Delete(ctx, second.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if _, err := vpc.Get(ctx, podName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("claim was removed while the node was missing: %v", err)
+	}
+	if *get(secondName).Spec.Replicas != 0 {
+		t.Fatal("missing node did not remain scaled down")
+	}
+	second.Status.Conditions[0].Status = core.ConditionTrue
+	if _, err := client.CoreV1().Nodes().Create(ctx, second, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ready(get(firstName), "new")
+	setTemplate("fixed")
+	claimDown := true
+	claims.PrependReactor("delete", "vpcipclaims", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if claimDown {
+			return true, nil, errors.New("claim API offline")
+		}
+		return false, nil, nil
+	})
+	if err := runReconcile(); err == nil || !strings.Contains(err.Error(), "claim API offline") {
+		t.Fatalf("expected retirement error, got %v", err)
+	}
+	if get(firstName).Spec.Template.Spec.Containers[0].Image != "fixed" {
+		t.Fatal("other node rollout was blocked by retirement")
+	}
+	claimDown = false
+	reconcile()
+	if _, err := vpc.Get(ctx, podName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("claim not removed: %v", err)
+	}
+	if _, err := sets.Get(ctx, secondName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("StatefulSet not removed: %v", err)
+	}
+	get(firstName)
+}
