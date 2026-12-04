@@ -1337,7 +1337,8 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 	snapshotID, err := s.Store.LatestHealthySnapshot(ctx, agentID)
 	if err != nil {
 		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "failed to look up healthy snapshot: "+err.Error())
+		logging.G(ctx).Errorf("recover: failed to look up healthy snapshot: agentID=%q err=%q", agentID, err.Error())
+		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "failed to look up healthy snapshot")
 		return nil, NewInternal("failed to look up healthy snapshot: " + err.Error())
 	}
 	if snapshotID == "" {
@@ -1361,7 +1362,8 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 		}
 		if err := CopyOpenclawStateDir(*snap.OpenclawStateSnapshotPath, *inst.OpenclawStatePath); err != nil {
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "state restore failed: "+err.Error())
+			logging.G(ctx).Errorf("recover: state restore failed: agentID=%q err=%q", agentID, err.Error())
+			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "state restore failed")
 			return nil, NewInternal("failed to restore OpenClaw state: " + err.Error())
 		}
 	} else {
@@ -1371,7 +1373,8 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 			"instance_type": SDKInstanceType,
 		}); err != nil {
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "rollback failed: "+err.Error())
+			logging.G(ctx).Errorf("recover: rollback failed: agentID=%q err=%q", agentID, err.Error())
+			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "rollback failed")
 			return nil, wrapCMError(err)
 		}
 	}
@@ -1386,7 +1389,8 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 			postErr = output.Stderr
 		}
 		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "post-rollback restart failed: "+postErr)
+		logging.G(ctx).Errorf("recover: post-rollback restart failed: agentID=%q err=%q", agentID, postErr)
+		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "post-rollback restart failed")
 		return nil, NewInternal("OpenClaw restart failed after rollback: " + postErr)
 	}
 

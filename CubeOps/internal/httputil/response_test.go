@@ -60,6 +60,23 @@ func TestWriteError(t *testing.T) {
 	}
 }
 
+func TestWriteInternalError(t *testing.T) {
+	r := gin.New()
+	r.GET("/internal", func(c *gin.Context) { WriteInternalError(c) })
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/internal", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["error"] != "internal server error" {
+		t.Errorf("body.error = %q, want %q", body["error"], "internal server error")
+	}
+}
+
 func TestWriteNoContent(t *testing.T) {
 	w := runRequest(t, "GET", "/no", "")
 	if w.Code != http.StatusNoContent {
