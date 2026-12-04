@@ -5,10 +5,16 @@
 {{- printf "%s-template" (include "cube.nodeName" .) -}}
 {{- end -}}
 {{- define "cube.nodeHeadlessName" -}}
-{{- printf "%s-headless" (include "cube.nodeName" .) -}}
+{{- $base := include "cube.nodeName" . -}}
+{{- if gt (len $base) 54 -}}
+{{- printf "%s-headless-%s" ($base | trunc 43 | trimSuffix "-") (include "cube.releaseIdentityHash" .) -}}
+{{- else -}}
+{{- printf "%s-headless" $base -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.cubeNode.enabled }}
 {{- $name := include "cube.nodeOperatorName" . }}
+{{- $clusterName := printf "%s-%s" ($name | trunc 52 | trimSuffix "-") (include "cube.releaseIdentityHash" .) }}
 {{- $template := include "cube.nodeTemplateName" . }}
 {{- $headless := include "cube.nodeHeadlessName" . }}
 {{- $sts := .Values.cubeNode.statefulSet }}
@@ -40,7 +46,7 @@ data:
     {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
     {{- $master = printf "http://%s" $master }}
     {{- end }}
-    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
+    {{ dict "namePrefix" (include "cube.nodeName" .) "serviceName" $headless "nodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "releaseRevision" .Release.Revision "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
   pod-template.yaml: |
 {{ include "cube.nodePodTemplate" . }}
 ---
@@ -52,7 +58,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $clusterName }}
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
@@ -61,11 +67,11 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $clusterName }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ $name }}-{{ .Release.Namespace }}
+  name: {{ $clusterName }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}

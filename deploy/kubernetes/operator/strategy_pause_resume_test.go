@@ -95,7 +95,7 @@ func (api *pauseTestAPI) ServeHTTP(writer http.ResponseWriter, req *http.Request
 		} else if body["action"] == "resume" {
 			api.resumed = append(api.resumed, id)
 			if status, ok := api.resumeErrors[id]; ok {
-				ret(status.Code, status.Message)
+				write(map[string]any{"ret": status})
 				return
 			}
 			if state, found := api.sandboxes[id]; !found {
@@ -203,6 +203,9 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 				"failed2":  {Code: masterParams, Message: "cannot resume: pause snapshot status=FAILED"},
 				"retry":    {Code: masterParams, Message: "cannot resume: pause snapshot status=CREATING"},
 				"heal":     {Code: masterParams, Message: "cannot resume: pause timeout heal complete failed: connection lost"},
+				"gone":     {Code: masterParams, Message: "volume unavailable", Reason: "resume_unrecoverable"},
+				"db":       {Code: masterParams, Message: "volume unavailable"},
+				"probe":    {Code: masterParams, Message: "cannot resume: pause rpc timed out and cubelet is not PAUSED"},
 				"wrong-id": {Code: masterParams, Message: "no pause snapshot for sandbox another"},
 				"conflict": {Code: masterConflict, Message: "sandbox lifecycle operation in progress; retry later"},
 			}}
@@ -215,7 +218,7 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			state.recordPaused("missing", "failed", "failed2", "retry", "heal", "wrong-id", "conflict")
+			state.recordPaused("missing", "failed", "failed2", "retry", "heal", "gone", "db", "probe", "wrong-id", "conflict")
 			state.IsolatedByUpgrade = false
 			if err := strategy.saveState(ctx, state, false); err != nil {
 				t.Fatal(err)
@@ -236,7 +239,7 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 			slices.Sort(state.paused)
-			if !slices.Equal(state.paused, []string{"conflict", "heal", "retry", "wrong-id"}) {
+			if !slices.Equal(state.paused, []string{"conflict", "db", "heal", "probe", "retry", "wrong-id"}) {
 				t.Fatalf("unexpected remaining recovery list: %v", state.paused)
 			}
 			api.mu.Lock()
@@ -392,6 +395,51 @@ func TestPauseFailureDoesNotBlockNextBatch(t *testing.T) {
 	for id, status := range api.sandboxes {
 		if id != "blocked" && status != sandboxPaused {
 			t.Fatalf("sandbox %s was not paused", id)
+		}
+	}
+}
+
+func TestFailedPauseUnknownBlocksReplacement(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		api := &pauseTestAPI{failPause: "blocked", sandboxes: map[string]int{"blocked": sandboxRunning}}
+		factory, node, set, advance := pauseFixture(t, api)
+		strategy := factory()
+		ctx := context.Background()
+		requireProgress := func() {
+			t.Helper()
+			if ready, _, err := strategy.Prepare(ctx, node, set); ready || err != nil {
+				t.Fatalf("expected drain to continue: ready=%t err=%v", ready, err)
+			}
+		}
+		requireProgress()
+		advance(schedulerSync)
+		requireProgress()
+		api.mu.Lock()
+		api.sandboxes["blocked"] = sandboxUnknown
+		api.sandboxes["other"] = sandboxRunning
+		api.mu.Unlock()
+		requireProgress()
+		requireProgress()
+		api.mu.Lock()
+		other := api.sandboxes["other"]
+		if retry {
+			api.sandboxes["blocked"] = sandboxRunning
+			api.failPause = ""
+		}
+		api.mu.Unlock()
+		if other != sandboxPaused {
+			t.Fatal("the unknown sandbox must not block other pauses")
+		}
+		if retry {
+			requireProgress()
+			if ready, _, err := strategy.Prepare(ctx, node, set); !ready || err != nil {
+				t.Fatalf("expected drain after a successful retry: ready=%t err=%v", ready, err)
+			}
+		} else {
+			advance(time.Duration(strategy.config.DrainTimeoutSeconds) * time.Second)
+			if ready, _, err := strategy.Prepare(ctx, node, set); ready || err == nil {
+				t.Fatalf("unknown sandbox must block replacement at timeout: ready=%t err=%v", ready, err)
+			}
 		}
 	}
 }

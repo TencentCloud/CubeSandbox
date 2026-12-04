@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 
 	apps "k8s.io/api/apps/v1"
@@ -18,6 +19,7 @@ const (
 	prepullSuffix    = "-prepull"
 	prepullComponent = "cube-node-prepull"
 	prepullSelector  = managedLabel + "=" + managedValue + ",app.kubernetes.io/component=" + prepullComponent
+	prepullRevision  = "cube.tencent.com/prepull-release-revision"
 )
 
 type pullTarget struct {
@@ -81,7 +83,15 @@ func ownsPrepull(set *apps.StatefulSet, pod *core.Pod) bool {
 	return false
 }
 
-func (c *controller) prepull(ctx context.Context, current, desired *apps.StatefulSet, pod *core.Pod, timeout int64) (bool, error) {
+func prepullFailedBefore(pod *core.Pod, revision int) bool {
+	return pod.Status.Phase == core.PodFailed && !prepullFromRelease(pod, revision)
+}
+
+func prepullFromRelease(pod *core.Pod, revision int) bool {
+	return pod.Annotations[prepullRevision] == strconv.Itoa(revision)
+}
+
+func (c *controller) prepull(ctx context.Context, current, desired *apps.StatefulSet, pod *core.Pod, timeout int64, revision int) (bool, error) {
 	spec := &desired.Spec.Template.Spec
 	targets := changedImages(&current.Spec.Template.Spec, spec)
 	if pod != nil {
@@ -91,7 +101,7 @@ func (c *controller) prepull(ctx context.Context, current, desired *apps.Statefu
 		if pod.DeletionTimestamp != nil {
 			return false, nil
 		}
-		if pod.Annotations[hashKey] != desired.Annotations[hashKey] || pod.Spec.ActiveDeadlineSeconds == nil {
+		if pod.Annotations[hashKey] != desired.Annotations[hashKey] || pod.Spec.ActiveDeadlineSeconds == nil || prepullFailedBefore(pod, revision) {
 			return false, c.deletePrepull(ctx, pod)
 		}
 		return pod.Status.Phase == core.PodSucceeded, nil
@@ -110,7 +120,7 @@ func (c *controller) prepull(ctx context.Context, current, desired *apps.Statefu
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            prepullName(current.Name),
 			Labels:          map[string]string{managedLabel: managedValue, "app.kubernetes.io/component": prepullComponent},
-			Annotations:     map[string]string{hashKey: desired.Annotations[hashKey]},
+			Annotations:     map[string]string{hashKey: desired.Annotations[hashKey], prepullRevision: strconv.Itoa(revision)},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: current.Name, UID: current.UID}},
 		},
 		Spec: core.PodSpec{

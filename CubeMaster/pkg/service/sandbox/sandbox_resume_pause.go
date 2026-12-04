@@ -255,6 +255,9 @@ func cubeletReportsState(ctx context.Context, hostIP, sandboxID string, want cub
 // the failure was an RPC timeout and Cubelet already reports PAUSED. Completes
 // READY with empty plugin-volume list (no ext_info → do not adjust refcount).
 var timedOutPauseProbe = cubeletReportsPaused
+var errPauseResumeNoHost = errors.New("cannot resume: pause rpc timed out (no host to probe)")
+
+const resumeUnrecoverable = "resume_unrecoverable"
 
 func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string) (*pausesnap.Record, error) {
 	return recoverTimedOutPauseForResumeWithProbe(ctx, req, rec, hostIP, timedOutPauseProbe)
@@ -277,7 +280,7 @@ func recoverTimedOutPauseForResumeWithProbe(ctx context.Context, req *types.Upda
 		probeIP = ip
 	}
 	if probeIP == "" {
-		return nil, fmt.Errorf("cannot resume: pause rpc timed out (no host to probe)")
+		return nil, errPauseResumeNoHost
 	}
 	if !reportsPaused(ctx, probeIP, req.SandboxID) {
 		return nil, fmt.Errorf("cannot resume: pause rpc timed out and cubelet is not PAUSED")
@@ -450,6 +453,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			if healErr != nil {
 				rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 				rsp.Ret.RetMsg = healErr.Error()
+				if errors.Is(healErr, errPauseResumeNoHost) {
+					rsp.Ret.RetReason = resumeUnrecoverable
+				}
 				return rsp
 			}
 			rec = healed
@@ -467,8 +473,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 
 	createReq := loadResumeSandboxSpec(ctx, req.SandboxID)
 	volumeIDs, err := resumePluginVolumeIDs(rec.PluginVolumeIDs, createReq)
-	if err == nil {
+	if err != nil {
+		rsp.Ret.RetReason = resumeUnrecoverable
+	} else {
 		err = validatePauseResumeVolumes(volumeIDs)
+		if errors.Is(err, errVolumeNotFound) {
+			rsp.Ret.RetReason = resumeUnrecoverable
+		}
 	}
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
@@ -851,7 +862,7 @@ func validatePauseResumeVolumes(volumeIDs []string) error {
 			continue
 		}
 		if _, err := resolveVolumeRecord(vid); err != nil {
-			return fmt.Errorf("cannot resume: volume %s is unavailable (%v)", vid, err)
+			return fmt.Errorf("cannot resume: volume %s is unavailable (%w)", vid, err)
 		}
 	}
 	return nil

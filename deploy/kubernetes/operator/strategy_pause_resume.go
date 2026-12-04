@@ -137,6 +137,8 @@ func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, bool, 
 		switch sandbox.Status {
 		case sandboxCreated, sandboxPausing:
 			inFlight = true
+		case sandboxUnknown:
+			inFlight = inFlight || tracked[sandbox.ID]
 		case sandboxRunning:
 			if sandbox.ID == "" {
 				return nil, false, fmt.Errorf("inventory returned a running sandbox without an ID")

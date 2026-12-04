@@ -59,7 +59,8 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait
 ### Notes
 
 - **Persisted filters**: Helm remembers the previous rollout scope; with `--reuse-values`, explicitly clear any filters you no longer need.
-- **Verify node entries**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails the rollout hook. However, valid entries in a mixed valid/invalid list can still begin rolling, so double-check names and IPs beforehand.
+- **Verify node entries**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails the rollout hook and prevents new compute Pod replacements, even if some entries match. Recovery for Pods already replaced continues.
+- **Retry failed pre-pulls**: After fixing the pull failure, rerun `helm upgrade` with the same values. The new attempt reuses in-progress pre-pulls and replaces failed pre-pull Pods from earlier attempts.
 - **Cancellation and scaling**: Freezing cancels upgrades still in preparation, while an already-replaced Pod still finishes resuming its sandboxes. Newly added nodes still join on the desired template, and node retirement continues as usual. This gate does not govern auxiliary DaemonSets.
 - **Verification and first rollout**: `helm upgrade --wait` waits only for target nodes and in-progress recovery; `helm test` also verifies that unselected nodes remain healthy at their current revision, and unhealthy nodes still count toward the global `maxUnavailable` budget. When first adopting this feature, upgrade the Chart and Operator together before relying on the rollout gate.
 

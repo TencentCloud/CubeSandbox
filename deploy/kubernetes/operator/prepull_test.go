@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -104,6 +105,33 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	if getPull().Status.Phase != core.PodFailed {
 		t.Fatal("failed pre-pull must remain available for diagnostics")
 	}
+	checkWait := func(wantError bool) {
+		t.Helper()
+		ready, err := ctrl.rolloutStatus(ctx, map[string]string{}, map[string]time.Time{}, time.Now(), false)
+		if ready || (err != nil) != wantError || (err != nil && !strings.Contains(err.Error(), "stage=prepull")) {
+			t.Fatalf("unexpected rollout status: ready=%t err=%v", ready, err)
+		}
+	}
+	checkWait(true)
+	oldHash := getPull().Annotations[hashKey]
+	baseSettings := config.Data["settings.json"]
+	setRevision := func(revision, image string) {
+		t.Helper()
+		config.Data["settings.json"] = strings.TrimSuffix(baseSettings, "}") + `,"releaseRevision":` + revision + `}`
+		update(image)
+	}
+	setRevision("2", missingImage)
+	checkWait(false)
+	reconcile()
+	if _, err := pods.Get(ctx, pullName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("old failed pre-pull still present: %v", err)
+	}
+	reconcile()
+	pod = getPull()
+	if pod.Annotations[hashKey] != oldHash || pod.Annotations[prepullRevision] != "2" {
+		t.Fatalf("pre-pull did not retry the same template: %v", pod.Annotations)
+	}
+	assertImage(oldImage)
 	update(newImage)
 	reconcile()
 	if _, err := pods.Get(ctx, pullName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -119,6 +147,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	if _, err := pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	setRevision("3", newImage)
 	reconcile()
 	assertImage(newImage)
 	reconcile()

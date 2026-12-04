@@ -97,6 +97,14 @@ func TestReconcileSelectiveRollout(t *testing.T) {
 		}
 	}
 	template.Annotations = map[string]string{"rollout": "canary"}
+	for _, invalid := range []rolloutOptions{{Nodes: []string{first.Name, "typo"}}, {NodeSelector: map[string]string{"ring": "absent"}}} {
+		options.Rollout = invalid
+		apply()
+		if len(strategy.prepared) != 0 || get(first.Name).Annotations[hashKey] != firstSet.Annotations[hashKey] {
+			t.Fatal("invalid scope started a rollout")
+		}
+	}
+	options.Rollout = rolloutOptions{Nodes: []string{first.Name}}
 	apply()
 	if !slices.Equal(strategy.prepared, []string{first.Name}) || get(second.Name).Annotations[hashKey] != secondSet.Annotations[hashKey] || get(joining.Name).Spec.Template.Annotations["rollout"] != "canary" {
 		t.Fatalf("expected only the target to prepare, the excluded node unchanged, and the new node on the desired template: %v", strategy.prepared)
@@ -108,15 +116,14 @@ func TestReconcileSelectiveRollout(t *testing.T) {
 	if _, err := sets.Update(ctx, secondSet, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	frozen := false
-	options.Rollout = rolloutOptions{Enabled: &frozen}
+	options.Rollout = rolloutOptions{Nodes: []string{first.Name, "typo"}}
 	template.Annotations["rollout"] = "later"
 	apply()
 	if !slices.Equal(strategy.aborted, []string{second.Name}) || !slices.Equal(strategy.finalized, []string{first.Name}) {
 		t.Fatalf("expected abort of preparation and completion of finalization, got %v and %v", strategy.aborted, strategy.finalized)
 	}
 	if get(first.Name).Spec.Template.Annotations["rollout"] != "canary" || get(second.Name).Annotations[upgradePhaseKey] != "" {
-		t.Fatal("freezing must finish active work without replacing a Pod")
+		t.Fatal("rejecting an invalid scope must finish active work without replacing a Pod")
 	}
 }
 

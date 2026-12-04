@@ -263,14 +263,42 @@ func TestCleanupPausePackageAfterResumeOutlivesCaller(t *testing.T) {
 
 func TestValidatePauseResumeVolumesMissing(t *testing.T) {
 	patches := gomonkey.ApplyFunc(resolveVolumeRecord, func(volumeID string) (*dbmodels.VolumeRecord, error) {
-		return nil, fmt.Errorf("volume not found: %s", volumeID)
+		return nil, fmt.Errorf("%w: %s", errVolumeNotFound, volumeID)
 	})
 	defer patches.Reset()
 
 	err := validatePauseResumeVolumes([]string{"vol-gone"})
-	require.Error(t, err)
+	require.ErrorIs(t, err, errVolumeNotFound)
 	require.Contains(t, err.Error(), "cannot resume")
 	require.Contains(t, err.Error(), "vol-gone")
+}
+
+func TestResumeReportsOnlyUnrecoverableVolumeErrors(t *testing.T) {
+	for _, test := range []struct {
+		name, mounts, reason string
+		lookupErr            error
+	}{
+		{name: "missing", lookupErr: errVolumeNotFound, reason: resumeUnrecoverable},
+		{name: "invalid spec", mounts: "{", reason: resumeUnrecoverable},
+		{name: "database unavailable", lookupErr: errors.New("database unavailable")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+				return &pausesnap.Record{Status: pausesnap.StatusReady, PluginVolumeIDs: []string{"volume"}}, nil
+			})
+			patches.ApplyFunc(loadResumeSandboxSpec, func(context.Context, string) *types.CreateCubeSandboxReq {
+				return &types.CreateCubeSandboxReq{Annotations: map[string]string{AnnotationPluginVolumeMounts: test.mounts}}
+			})
+			patches.ApplyFunc(resolveVolumeRecord, func(string) (*dbmodels.VolumeRecord, error) {
+				return nil, test.lookupErr
+			})
+			response := resumeFromPauseSnapshot(context.Background(), &types.UpdateRequest{SandboxID: "sandbox"}, "")
+			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), response.Ret.RetCode)
+			require.Equal(t, test.reason, response.Ret.RetReason)
+		})
+	}
 }
 
 func TestValidatePauseResumeVolumesPresent(t *testing.T) {

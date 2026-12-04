@@ -29,6 +29,13 @@ type rolloutScope struct {
 	UnmatchedRefs []string
 }
 
+func (scope rolloutScope) validate(nodes []core.Node, cfg rolloutOptions) error {
+	if len(scope.UnmatchedRefs) != 0 || (cfg.enabled() && cfg.scoped() && len(scope.TargetNodes) == 0) {
+		return fmt.Errorf("invalid rollout scope: targets=%d unmatched rollout.nodes=%v; available compute nodes: [%s]", len(scope.TargetNodes), scope.UnmatchedRefs, computeNodeList(nodes))
+	}
+	return nil
+}
+
 func evaluateRolloutScope(nodes []core.Node, cfg rolloutOptions) rolloutScope {
 	scope := rolloutScope{TargetNodes: make(map[string]bool)}
 	if !cfg.enabled() {

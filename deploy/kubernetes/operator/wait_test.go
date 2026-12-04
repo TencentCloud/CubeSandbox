@@ -50,6 +50,8 @@ func TestLoadConfigNetworkMode(t *testing.T) {
 func TestRolloutStatus(t *testing.T) {
 	ctx := context.Background()
 	config, node := rolloutFixture()
+	baseSettings := strings.TrimSuffix(config.Data["settings.json"], "}")
+	config.Data["settings.json"] = baseSettings + `,"releaseRevision":1}`
 	client := fake.NewSimpleClientset(config, node)
 	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
 	optionsConfig, options, template, err := ctrl.loadConfig(ctx)
@@ -80,13 +82,21 @@ func TestRolloutStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert(false, "", "updating")
-	pull := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: prepullName(set.Name), Namespace: config.Namespace, UID: "pull", Annotations: map[string]string{hashKey: hash}, OwnerReferences: pod.OwnerReferences}, Status: core.PodStatus{Phase: core.PodPending, ContainerStatuses: []core.ContainerStatus{{Name: "pull-0", Image: "sidecar:bad", State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ErrImagePull"}}}}}}
+	pull := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: prepullName(set.Name), Namespace: config.Namespace, UID: "pull", Annotations: map[string]string{hashKey: hash, prepullRevision: "1"}, OwnerReferences: pod.OwnerReferences}, Status: core.PodStatus{Phase: core.PodPending, ContainerStatuses: []core.ContainerStatus{{Name: "pull-0", Image: "sidecar:bad", State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "ErrImagePull"}}}}}}
 	if _, err := pods.Create(ctx, pull, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	assert(false, "", "prepull")
 	now = now.Add(pullFailureGrace)
 	assert(false, "image=sidecar:bad", "prepull")
+	config.Data["settings.json"] = baseSettings + `,"releaseRevision":2}`
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	clear(failures)
+	assert(false, "", "prepull")
+	now = now.Add(pullFailureGrace)
+	assert(false, "", "prepull")
 	set.Annotations[hashKey] = hash
 	if _, err := sets.Update(ctx, set, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)

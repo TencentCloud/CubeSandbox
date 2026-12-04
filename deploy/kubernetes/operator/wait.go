@@ -55,8 +55,8 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 		}
 	}
 	scope := evaluateRolloutScope(nodes, options.Rollout)
-	if len(scope.UnmatchedRefs) != 0 || (options.Rollout.enabled() && options.Rollout.scoped() && len(scope.TargetNodes) == 0) {
-		return false, fmt.Errorf("invalid rollout scope: targets=%d unmatched rollout.nodes=%v; available compute nodes: [%s]", len(scope.TargetNodes), scope.UnmatchedRefs, computeNodeList(nodes))
+	if err := scope.validate(nodes, options.Rollout); err != nil {
+		return false, err
 	}
 	if len(nodes) == 0 && (options.Rollout.enabled() || once) {
 		if once {
@@ -133,7 +133,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 				if healthy {
 					stage = "ready"
 				}
-			} else if candidate := pendingPrepull(set, pods); candidate != nil && ownsPrepull(set, candidate) && candidate.DeletionTimestamp == nil && candidate.Annotations[hashKey] == desired {
+			} else if candidate := pendingPrepull(set, pods); candidate != nil && ownsPrepull(set, candidate) && candidate.DeletionTimestamp == nil && candidate.Annotations[hashKey] == desired && !prepullFailedBefore(candidate, options.ReleaseRevision) {
 				pull, stage = candidate, "prepull"
 			} else if stable(set) && len(unavailable) >= options.MaxUnavailable {
 				stage = fmt.Sprintf("blocked(maxUnavailable=%d occupiedBy=%s)", options.MaxUnavailable, strings.Join(unavailable, ","))
@@ -153,7 +153,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			log.Print(line)
 			progress[node.Name] = line
 		}
-		if pull != nil {
+		if pull != nil && prepullFromRelease(pull, options.ReleaseRevision) {
 			for _, status := range pull.Status.ContainerStatuses {
 				waiting := status.State.Waiting
 				if waiting == nil || (waiting.Reason != "InvalidImageName" && waiting.Reason != "ImagePullBackOff" && waiting.Reason != "ErrImagePull") {

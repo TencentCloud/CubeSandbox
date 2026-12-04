@@ -17,6 +17,7 @@ import (
 const (
 	sandboxCreated = 0
 	sandboxRunning = 1
+	sandboxUnknown = 3
 	sandboxPausing = 4
 	sandboxPaused  = 5
 	masterSuccess  = 200
@@ -48,6 +49,7 @@ func (status apiStatus) Error() string { return fmt.Sprintf("HTTP %d", status) }
 type masterStatus struct {
 	Code    int    `json:"ret_code"`
 	Message string `json:"ret_msg"`
+	Reason  string `json:"ret_reason"`
 }
 
 func (status *masterStatus) Error() string {
@@ -164,5 +166,5 @@ func resumeSnapshotUnavailable(id string, err error) bool {
 		return false
 	}
 	const failed = "cannot resume: pause snapshot status=FAILED"
-	return status.Message == "no pause snapshot for sandbox "+id || status.Message == failed || strings.HasPrefix(status.Message, failed+" (")
+	return status.Reason == "resume_unrecoverable" || status.Message == "no pause snapshot for sandbox "+id || status.Message == failed || strings.HasPrefix(status.Message, failed+" (")
 }

@@ -57,6 +57,7 @@ type settings struct {
 	DeleteOnUnlabel       bool                  `json:"deleteOnUnlabel"`
 	IPClaimCleanup        string                `json:"ipClaimCleanup"`
 	PrepullTimeoutSeconds int64                 `json:"prepullTimeoutSeconds"`
+	ReleaseRevision       int                   `json:"releaseRevision"`
 	UpgradeStrategy       upgradeStrategyConfig `json:"upgradeStrategy"`
 	OpsEndpoint           string                `json:"opsEndpoint"`
 	MasterEndpoint        string                `json:"masterEndpoint"`
@@ -161,9 +162,10 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 	}
 	scope := evaluateRolloutScope(computeNodes, options.Rollout)
+	scopeErr := scope.validate(computeNodes, options.Rollout)
 	warning := ""
-	if len(scope.UnmatchedRefs) != 0 {
-		warning = fmt.Sprintf("rollout.nodes entries matched no compute node: %v", scope.UnmatchedRefs)
+	if scopeErr != nil {
+		warning = scopeErr.Error()
 	}
 	if warning != c.rolloutWarning && warning != "" {
 		log.Printf("WARNING: %s", warning)
@@ -240,7 +242,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 {
 			current.Spec.Replicas = desired.Spec.Replicas
-			if scope.TargetNodes[node.Name] {
+			if scopeErr == nil && scope.TargetNodes[node.Name] {
 				current.Spec.Template = desired.Spec.Template
 				current.Annotations[hashKey] = desired.Annotations[hashKey]
 				current.Annotations[upgradeStrategyKey] = options.strategy.Name()
@@ -253,7 +255,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
 		phase := current.Annotations[upgradePhaseKey]
-		inScope := scope.TargetNodes[node.Name]
+		inScope := scopeErr == nil && scope.TargetNodes[node.Name]
 		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
 		cancelPreparation := preparing && (!inScope || currentHash == desiredHash || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
 		cancelFinalization := inScope && phase != "" && !preparing && currentHash != desiredHash && stable(current)
@@ -308,7 +310,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if (needsSlot && unavailable+warming >= options.MaxUnavailable) || (!wasStable && !firstBoot && lastReady != desiredHash) {
 			continue
 		}
-		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds)
+		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision)
 		if err != nil {
 			log.Printf("pre-pull for %s: %v", node.Name, err)
 		}
