@@ -156,7 +156,7 @@ Cube 会在宿主机 `/data/cubelet`下写入数据，且该路径必须是 **XF
 **计算节点网络**
 
 ::: warning 固定 Pod IP 依赖 CNI 支持
-Operator 为每个计算节点创建一个 `cube-node` StatefulSet，默认使用 Pod 网络；`pause-resume` 也支持宿主网络。见[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
+Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并推荐使用 Pod 网络**（`cubeNode.hostNetwork: false`）；`pause-resume` 也支持宿主网络。选型与注意事项见[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
 
 :::
 
@@ -304,7 +304,13 @@ bootstrap:
 
 ### 8.3 cube-node 网络与 Pod 重建
 
-设置 `cubeNode.hostNetwork: true` 可使用节点 IP。启用前请确认宿主机端口和 CIDR 无冲突。已有 release 切换模式见[升级](./upgrade.md#切换-big-pod-网络模式)。
+**新部署推荐使用默认的 Pod 网络（`cubeNode.hostNetwork: false`）：**
+
+- **避免与 CNI 冲突**：`hostNetwork: true` 已知可能与 Cilium、Calico 等 CNI 插件冲突，导致网络不通或 CubeEgress 出站策略失效；Pod 网络隔离更干净稳定。
+- **不干扰宿主机服务**：宿主机网络模式下，`cubevs` 的流量拦截与端口使用可能干扰节点上直接运行的其他宿主机服务；Pod 网络不会产生此类干扰。
+- **性能开销可控**：在 Flannel 等 overlay 网络下运行小包负载时，Pod 网络的宿主机 CPU 开销约比 `hostNetwork` 高 10%，对绝大多数场景完全可接受。
+
+如确需使用节点 IP（`cubeNode.hostNetwork: true`），启用前请务必验证不会与集群 CNI（如 Cilium / Calico）及宿主机上的其他服务冲突，并确认宿主机端口和沙箱 CIDR 无重叠。已有 release 切换 `hostNetwork` 模式需要排空并**重启计算节点机器**，详见[升级 · 切换 Big Pod 网络模式](./upgrade.md#切换-big-pod-网络模式)。
 
 两种网络模式都用 `pause-resume` 滚动升级。升级不要求固定 Pod IP；沙箱恢复后，客户端需要重连。TKE 配置仅在 Pod 网络模式下请求固定 Pod IP，要求启用共享网卡 VPC-CNI 和固定 Pod IP 支持。
 
