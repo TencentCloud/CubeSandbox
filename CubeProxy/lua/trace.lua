@@ -21,7 +21,6 @@ local cfg = {
     port = nil,
     path = "/v1/traces",
     service_name = DEFAULT_SERVICE_NAME,
-    sample_ratio = 1.0,
     flush_interval_ms = DEFAULT_FLUSH_INTERVAL_MS,
     max_queue = DEFAULT_MAX_QUEUE,
     max_batch = DEFAULT_MAX_BATCH,
@@ -34,6 +33,7 @@ local cfg = {
 local queue = {}
 local queue_len = 0
 local flushing = false
+local flush_scheduled = false
 local dropped_spans = 0
 local failed_exports = 0
 
@@ -50,72 +50,26 @@ end
 local HEX32 = "^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x" ..
               "%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"
 local HEX16 = "^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"
-local HEX2 = "^%x%x$"
 
 -- An all-zero trace-id / span-id is the W3C "invalid" sentinel.
 local function is_zero_id(id)
     return not id:find("[^0]")
 end
 
--- Span ids must be unpredictable enough not to collide across workers.
+-- OpenResty uses RAND_bytes. Plain-Lua tests supply the same module interface.
 local random_bytes
-do
-    -- Probe the whole OpenSSL-backed path once, at load time, rather than
-    -- trusting a successful require(). resty.random binds RAND_pseudo_bytes
-    -- through FFI and OpenSSL removed that symbol in 1.1.0, so on the base
-    -- image the module loads fine and only raises when bytes() is actually
-    -- called — which would put a Lua error on the data-plane request path for
-    -- every traced request. Deciding here keeps that off the hot path.
-    local function try_resty()
-        local resty_random = require "resty.random"
-        local resty_string = require "resty.string"
-        local probe = resty_random.bytes(8)
-        if not probe or not resty_string.to_hex(probe) then
-            return nil
-        end
-        return function(n)
-            local bytes = resty_random.bytes(n)
-            if not bytes then
-                return nil
-            end
-            return resty_string.to_hex(bytes)
-        end
-    end
-
-    local ok, fast = pcall(try_resty)
-    if ok and type(fast) == "function" then
-        random_bytes = fast
-    else
-        -- init_worker_phase.lua seeds math.random with ngx.now() * 1000 +
-        -- worker.id(). Every worker starts inside the same millisecond, so
-        -- those seeds differ only by the worker index and the resulting
-        -- streams stay correlated. Mix the pid in before falling back to it;
-        -- span ids only have to be distinct, not secret.
-        local ok_pid, pid = pcall(function() return ngx.worker.pid() end)
-        if ok_pid and pid then
-            math.randomseed(pid * 2654435761 + ngx.now() * 1000)
-        end
-        random_bytes = function(n)
-            local t = {}
-            for i = 1, n * 2 do
-                t[i] = string.format("%x", math.random(0, 15))
-            end
-            return table.concat(t)
-        end
-    end
-end
 
 local function new_span_id()
-    local id = random_bytes(8)
-    -- Reject the (astronomically unlikely) zero id so we never emit an
-    -- invalid span context.
-    while id == nil or is_zero_id(id) do
-        id = random_bytes(8)
-        if id == nil then
-            return nil
-        end
+    local bytes = random_bytes(8, true)
+    if not bytes then
+        return nil
     end
-    return id:lower()
+    local id = (bytes:gsub(".", function(byte)
+        return string.format("%02x", byte:byte())
+    end))
+    if not is_zero_id(id) then
+        return id
+    end
 end
 
 -- Unix milliseconds -> OTLP UnixNano. Must be built as a decimal string:
@@ -168,13 +122,8 @@ end
 
 local function encode_attributes(attrs)
     local parts = {}
-    local n = 0
-    for _, k in ipairs(attrs.order) do
-        local v = attrs[k]
-        if v ~= nil then
-            n = n + 1
-            parts[n] = '{"key":' .. json_string(k) .. ',"value":' .. otlp_value(v) .. '}'
-        end
+    for k, v in pairs(attrs) do
+        parts[#parts + 1] = '{"key":' .. json_string(k) .. ',"value":' .. otlp_value(v) .. '}'
     end
     return "[" .. table.concat(parts, ",") .. "]"
 end
@@ -185,24 +134,19 @@ end
 -- Deliberately strict: a malformed header must fall back to "not traced"
 -- rather than to a half-parsed context that would produce a broken tree.
 local function parse_traceparent(header)
-    if header == nil or header == "" then
+    if type(header) ~= "string" then
         return nil
     end
-    -- nginx joins duplicate headers with ", "; the leftmost wins.
-    local first = header:match("^([^,]+)")
-    if not first then
-        return nil
-    end
-    local version, trace_id, parent_id, flags = first:match(
+    local version, trace_id, parent_id, flags = header:match(
         "^%s*([%x][%x])%-([%x]+)%-([%x]+)%-([%x][%x])%s*$")
     if not version then
         return nil
     end
     -- Version ff is reserved and never valid.
-    if version == "ff" then
+    if version:lower() == "ff" then
         return nil
     end
-    if not (trace_id:match(HEX32) and parent_id:match(HEX16) and flags:match(HEX2)) then
+    if not (trace_id:match(HEX32) and parent_id:match(HEX16)) then
         return nil
     end
     if is_zero_id(trace_id) or is_zero_id(parent_id) then
@@ -269,6 +213,10 @@ local function post_batch(payload)
     return true
 end
 
+local function export_batch(batch)
+    return post_batch(encode_batch(batch))
+end
+
 local function flush(premature)
     if premature or not cfg.enabled then
         return
@@ -294,7 +242,7 @@ local function flush(premature)
         for j = i, last do
             slice[#slice + 1] = batch[j]
         end
-        local ok, result, reason = pcall(post_batch, encode_batch(slice))
+        local ok, result, reason = pcall(export_batch, slice)
         if not ok then
             failed_exports = failed_exports + 1
             log_error("export raised: %s", tostring(result))
@@ -306,6 +254,11 @@ local function flush(premature)
     end
 
     flushing = false
+end
+
+local function flush_early(premature)
+    flush_scheduled = false
+    flush(premature)
 end
 
 -- ── request-phase API ──────────────────────────────────────────────────────
@@ -323,7 +276,16 @@ function _M.start(route_mode)
         return nil
     end
 
-    local trace_id, parent_id, parent_sampled = parse_traceparent(ngx.var.http_traceparent)
+    if not ngx.var.http_traceparent then
+        return nil
+    end
+    -- OpenResty returns duplicate headers as a table. When the header list
+    -- is truncated, we cannot tell whether another traceparent was present.
+    local headers, err = ngx.req.get_headers()
+    if err then
+        return nil
+    end
+    local trace_id, parent_id, parent_sampled = parse_traceparent(headers.traceparent)
     if not trace_id then
         return nil
     end
@@ -332,39 +294,31 @@ function _M.start(route_mode)
     if not parent_sampled then
         return nil
     end
-    if cfg.sample_ratio < 1.0 and math.random() >= cfg.sample_ratio then
-        return nil
-    end
 
     local span_id = new_span_id()
     if not span_id then
         return nil
     end
 
+    local method = ngx.var.request_method
+    if not method or #method > 32 then
+        method = "_OTHER"
+    end
+    local protocol = (ngx.var.server_protocol or ""):match("^HTTP/(%d+%.?%d*)$")
+    if protocol then
+        protocol = protocol:gsub("^([23])%.0$", "%1")
+    end
     local span = {
         trace_id = trace_id,
         span_id = span_id,
         parent_id = parent_id,
         route_mode = route_mode,
-        attrs = { order = {} },
-        status_code = STATUS_UNSET,
-        status_message = nil,
+        attrs = {
+            ["cube.route_mode"] = route_mode,
+            ["http.request.method"] = method,
+            ["network.protocol.version"] = protocol,
+        },
     }
-
-    local function set(key, value)
-        if value == nil then
-            return
-        end
-        if span.attrs[key] == nil then
-            span.attrs.order[#span.attrs.order + 1] = key
-        end
-        span.attrs[key] = value
-    end
-    span.set = set
-
-    set("cube.route_mode", route_mode)
-    set("http.request.method", ngx.var.request_method)
-    set("network.protocol.version", ngx.var.server_protocol)
 
     ngx.ctx.cube_trace = span
 
@@ -385,7 +339,15 @@ function _M.set(key, value)
     if not span then
         return
     end
-    span.set(key, value)
+    if value ~= nil then
+        span.attrs[key] = value
+    end
+end
+
+function _M.set_sandbox_id(id)
+    if id and #id <= 128 and id:match("^[%w_%-]+$") then
+        _M.set("cube.sandbox_id", id)
+    end
 end
 
 --[[
@@ -418,15 +380,22 @@ function _M.finish()
 
     local status = tonumber(ngx.var.status) or 0
     local route = route_name(span.route_mode)
-    span.set("http.response.status_code", status)
-    span.set("http.route", route)
-    if span.status_code == STATUS_UNSET and status >= 500 then
-        -- Upstream 5xx is a server fault even when Lua never rejected.
-        span.status_code = STATUS_ERROR
-        span.status_message = "upstream returned " .. status
+    span.attrs["http.response.status_code"] = status
+    span.attrs["http.route"] = route
+    local status_message
+    if status >= 500 then
+        -- A matching status alone can be synthesized by nginx on a connect
+        -- failure. Require a response-header time for the final attempt too.
+        local upstream_status = (ngx.var.upstream_status or ""):match("(%d%d%d)$")
+        local header_time = (ngx.var.upstream_header_time or ""):match("([^%s,:]+)$")
+        if tonumber(upstream_status) == status and tonumber(header_time) then
+            status_message = "upstream returned " .. status
+        else
+            status_message = "HTTP " .. status
+        end
     end
 
-    local name = (ngx.var.request_method or "GET") .. " " .. route
+    local name = span.attrs["http.request.method"] .. " " .. route
 
     local parts = {
         '{"traceId":' .. json_string(span.trace_id),
@@ -438,9 +407,9 @@ function _M.finish()
         '"endTimeUnixNano":"' .. unix_nano(end_ms) .. '"',
         '"attributes":' .. encode_attributes(span.attrs),
     }
-    if span.status_code == STATUS_ERROR then
+    if status_message then
         parts[#parts + 1] = '"status":{"code":' .. STATUS_ERROR .. ',"message":'
-            .. json_string(span.status_message or "error") .. '}'
+            .. json_string(status_message) .. '}'
     else
         parts[#parts + 1] = '"status":{"code":' .. STATUS_UNSET .. '}'
     end
@@ -462,9 +431,11 @@ function _M.finish()
     queue[queue_len] = encoded
 
     -- Flush early on a big backlog rather than waiting for the interval timer.
-    if queue_len >= cfg.max_batch and not flushing then
-        local ok, err = ngx.timer.at(0, flush)
+    if queue_len >= cfg.max_batch and not flushing and not flush_scheduled then
+        flush_scheduled = true
+        local ok, err = ngx.timer.at(0, flush_early)
         if not ok then
+            flush_scheduled = false
             log_warn("failed to schedule flush: %s", tostring(err))
         end
     end
@@ -473,23 +444,28 @@ end
 -- ── worker init ────────────────────────────────────────────────────────────
 
 local function parse_endpoint(endpoint)
-    local scheme, host, port, path = endpoint:match("^(%a+)://([^/:]+):?(%d*)(/.*)$")
-    if not scheme then
-        scheme, host, port, path = endpoint:match("^(%a+)://([^/:]+):?(%d*)$")
+    if endpoint:find("[%s%c]") or endpoint:find("#", 1, true) then
+        return nil, "whitespace, control characters and fragments are invalid"
+    end
+    local authority, path = endpoint:match("^http://([^/]+)(.*)$")
+    if not authority then
+        return nil, "only http:// endpoints are supported"
+    end
+    local host, port = authority:match("^(%[[%x:.]+%]):(%d+)$")
+    if not host then
+        host, port = authority:match("^([%w.%-]+):(%d+)$")
+    end
+    if not host then
+        host = authority:match("^(%[[%x:.]+%])$") or authority:match("^([%w.%-]+)$")
+    end
+    port = tonumber(port) or 4318
+    if not host or port < 1 or port > 65535 then
+        return nil, "invalid host or port"
+    end
+    if path == "" or path == "/" then
         path = "/v1/traces"
     end
-    if not scheme or not host then
-        return nil
-    end
-    -- https would need a CA bundle the base image does not ship, and silently
-    -- turning off verification is not an option. Reject it loudly instead.
-    if scheme ~= "http" then
-        return nil, "only http:// endpoints are supported (got " .. scheme .. "://)"
-    end
-    if not path or path == "" then
-        path = "/v1/traces"
-    end
-    return { host = host, port = tonumber(port) or 4318, path = path }
+    return { host = host, port = port, path = path }
 end
 
 --[[
@@ -498,10 +474,8 @@ end
     proxy_registry.setup().
 
     Recognised keys (all optional):
-      enable            boolean, must be true
       endpoint          "http://host:port/v1/traces"
       service_name      defaults to "cube-proxy"
-      sample_ratio      0..1, applied on top of the upstream sampled flag
       flush_interval_ms defaults to 2000
       max_queue         defaults to 4096, bounds worker memory
       max_batch         defaults to 512, bounds one request body
@@ -509,33 +483,35 @@ end
 --]]
 function _M.setup(options)
     options = options or {}
-    if not options.enable then
-        return false
-    end
-
-    local endpoint = options.endpoint
-    if endpoint == nil or endpoint == "" then
-        log_warn("enabled but no endpoint configured; tracing stays off")
+    local endpoint = (options.endpoint or ""):match("^%s*(.-)%s*$")
+    if endpoint == "" then
         return false
     end
 
     local parsed, err = parse_endpoint(endpoint)
     if not parsed then
-        log_error("invalid endpoint %q: %s; tracing stays off",
-            endpoint, tostring(err or "unparsable"))
+        log_error("invalid CUBE_PROXY_OTEL_ENDPOINT: %s; tracing stays off", err)
         return false
     end
 
-    cfg.enabled = true
+    local loaded, random = pcall(require, "resty.random")
+    if not loaded then
+        log_error("cannot load resty.random; tracing stays off")
+        return false
+    end
+    local available, probe = pcall(random.bytes, 8, true)
+    if not available or not probe then
+        log_error("cannot generate trace span IDs; tracing stays off")
+        return false
+    end
+    random_bytes = random.bytes
+
     cfg.host = parsed.host
     cfg.port = parsed.port
     cfg.path = parsed.path
 
     if options.service_name and options.service_name ~= "" then
         cfg.service_name = options.service_name
-    end
-    if options.sample_ratio and options.sample_ratio >= 0 and options.sample_ratio <= 1 then
-        cfg.sample_ratio = options.sample_ratio
     end
     if options.flush_interval_ms and options.flush_interval_ms > 0 then
         cfg.flush_interval_ms = options.flush_interval_ms
@@ -559,8 +535,11 @@ function _M.setup(options)
         return false
     end
 
-    ngx.log(ngx.INFO, "cube_trace: exporting to http://", cfg.host, ":", cfg.port, cfg.path,
-        " as service ", cfg.service_name)
+    cfg.enabled = true
+    if ngx.worker.id() == 0 then
+        ngx.log(ngx.NOTICE, "cube_trace: exporting to http://", cfg.host, ":", cfg.port, cfg.path,
+            " as service ", cfg.service_name)
+    end
     return true
 end
 

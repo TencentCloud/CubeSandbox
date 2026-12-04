@@ -22,7 +22,7 @@ Sandbox lifecycle operations are traced end to end:
 | Rollback | `POST /sandboxes/:sandboxID/rollback` | Prepare, restore, register |
 | Pause / resume | `POST /sandboxes/:sandboxID/pause`, `.../resume` | Prepare, capture or runtime, finalize |
 
-Spans come from five exporting services:
+These services export spans when their tracing is enabled:
 
 | Service | Role in the trace |
 |---|---|
@@ -31,24 +31,25 @@ Spans come from five exporting services:
 | `cubetemplatecenter` | Template image build and artifact handling |
 | `cubelet` | Per-node runtime workflow and lifecycle lock |
 | `cube-shim` | Per-sandbox VMM launch, boot or restore, container start |
+| `cube-proxy` | HTTP data-plane requests with sampled context |
 
 Containerd instrumentation adds Task, RPC, and transfer spans under the service that performs those calls.
 
 A few boundaries are worth knowing:
 
 - When CubeAPI is bypassed, a trace can start at CubeMaster; the entry span is then CubeMaster's own HTTP `POST /cube/...` span, which may not carry a named `cubemaster.*` business name.
-- Propagation is W3C Trace Context. A request from an SDK that does not propagate context is still traced server-side — you get the server-side trace, just without the client's own spans.
+- Propagation is W3C Trace Context. A control-plane API request from an SDK that does not propagate context is still traced server-side — you get the server-side trace, just without the client's own spans.
 - Clone and other SDK-composed operations are not merged into a single trace. When guest tracing is enabled, supported guest RPCs appear under their parent `cube-shim` spans.
 
 ## Enabling tracing
 
-Tracing is off by default. Point each component's `OTEL_EXPORTER_OTLP_ENDPOINT` at an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry Collector or a Tempo OTLP/gRPC endpoint — using `http://<receiver-host>:<OTLP-gRPC-port>`.
+Tracing is off by default. For lifecycle tracing, point each component's `OTEL_EXPORTER_OTLP_ENDPOINT` at an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry Collector or a Tempo OTLP/gRPC endpoint — using `http://<receiver-host>:<OTLP-gRPC-port>`.
 
 Alternatively set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; it takes precedence when both are set. Tracing is off only when both are empty.
 
-When tracing is enabled, this integration currently uses the SDK default parent-based, always-on sampler. Root requests and locally started lifecycle traces are sampled at 100%, and sampled parents remain sampled across services. There is no supported sampling-rate setting in this PR. Plan collector and backend capacity accordingly: a canary sandbox creation produced 52 spans, so 1,000 similar creations would produce roughly 52,000 spans before pause, resume, snapshot, and template traffic. Actual counts depend on the workflow and deployment. To reduce volume today, disable tracing on the relevant components; changing the sampling policy requires a separate implementation and cross-service validation.
+When tracing is enabled, this integration currently uses the SDK default parent-based, always-on sampler. Root requests and locally started lifecycle traces are sampled at 100%, and sampled parents remain sampled across services. Lifecycle tracing has no separate sampling-rate setting. Plan collector and backend capacity accordingly: a canary sandbox creation produced 52 spans, so 1,000 similar creations would produce roughly 52,000 spans before pause, resume, snapshot, and template traffic. Actual counts depend on the workflow and deployment. To reduce volume today, disable tracing on the relevant components; changing the sampling policy requires a separate implementation and cross-service validation.
 
-Deploy the receiver and query backend separately. Each component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
+Deploy the receiver and query backend separately. Each lifecycle component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
 
 Configuration is environment-based and follows the install method:
 
@@ -69,37 +70,40 @@ Use a template with the updated Cube Agent. CubeShim stops polling if the guest 
 
 ### CubeProxy data-plane tracing
 
-The operator deploying CubeProxy enables tracing in the proxy's deployment
-configuration. Tracing is disabled by default.
+CubeProxy records spans for requests on its regular HTTP(S) ingress when they
+carry a valid, sampled W3C `traceparent`. The caller must supply this header.
+CubeProxy forwards its child context to the sandbox. The dedicated gRPC
+listener (port `9090` by default) still proxies requests without CubeProxy spans.
 
-For one-click deployments, add these settings to the `.env` next to
-`install.sh` and run the installer to apply them:
+Tracing is off by default. To enable it in a one-click deployment, set a
+separate OTLP/HTTP JSON endpoint in the `.env` next to `install.sh`:
 
 ```dotenv
-CUBE_PROXY_OTEL_ENABLE=1
-CUBE_PROXY_OTEL_ENDPOINT=http://collector:4318/v1/traces
+CUBE_PROXY_OTEL_ENDPOINT=http://192.0.2.10:4318/v1/traces
 ```
 
-For Helm, add the following to your values overlay and apply it with Helm:
+Replace the example IP with a reachable collector IP or fully qualified DNS
+name. To disable tracing on upgrade, explicitly set `CUBE_PROXY_OTEL_ENDPOINT=`.
+Omitting the key preserves the installed value.
+
+For Helm, set `cubeProxy.tracing.endpoint`, for example:
 
 ```yaml
 cubeProxy:
   tracing:
-    enabled: true
     endpoint: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces
 ```
 
-Use a Collector OTLP/HTTP endpoint that accepts JSON and is reachable from
-CubeProxy. The exporter supports plain HTTP. Hostname endpoints require an
-Nginx resolver. For custom deployments, set the same environment variables
-when launching CubeProxy.
+CubeProxy accepts plain `http://` URLs. The collector must accept OTLP/HTTP JSON,
+typically on port `4318`. The one-click observability collector does not
+receive traces by default. Hostnames require an Nginx resolver. Use the full
+Kubernetes service name with its cluster domain. For custom deployments, set
+the same environment variable when launching CubeProxy.
 
-The optional settings are `CUBE_PROXY_OTEL_SERVICE_NAME` (default `cube-proxy`),
-`CUBE_PROXY_OTEL_SAMPLE_RATIO` (default `1`), `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`
-and `CUBE_PROXY_OTEL_TIMEOUT_MS` (both default to `2000`). In Helm these are
-`serviceName`, `sampleRatio`, `flushIntervalMs`, and `timeoutMs` under
-`cubeProxy.tracing`. The sampling ratio applies to requests with a sampled
-incoming W3C `traceparent`. CubeProxy forwards the child context to the sandbox.
+Optional settings are `CUBE_PROXY_OTEL_SERVICE_NAME` (default `cube-proxy`),
+`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, and `CUBE_PROXY_OTEL_TIMEOUT_MS` (both default
+to `2000`). For Helm, use `serviceName`, `flushIntervalMs`, and `timeoutMs`
+under `cubeProxy.tracing`.
 
 ### Rust envd REST tracing
 

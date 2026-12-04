@@ -26,10 +26,8 @@ proxy_registry.setup({
 })
 
 require("trace").setup({
-    enable = os.getenv("CUBE_PROXY_OTEL_ENABLE") == "1",
     endpoint = os.getenv("CUBE_PROXY_OTEL_ENDPOINT"),
     service_name = os.getenv("CUBE_PROXY_OTEL_SERVICE_NAME"),
-    sample_ratio = tonumber(os.getenv("CUBE_PROXY_OTEL_SAMPLE_RATIO") or ""),
     flush_interval_ms = tonumber(os.getenv("CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS") or ""),
     timeout_ms = tonumber(os.getenv("CUBE_PROXY_OTEL_TIMEOUT_MS") or ""),
 })
