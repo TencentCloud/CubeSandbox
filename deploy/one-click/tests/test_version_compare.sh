@@ -100,7 +100,21 @@ test_invalid_semver_falls_back_to_lexical() {
   assert_cmp_without_stderr "release-b" "release-a" "1"
   assert_cmp_without_stderr "release-a" "release-b" "-1"
   assert_cmp_without_stderr "v0.4.0" "release-a" "1"
+  assert_not_lt "release-amd64" "v0.8.0-amd64"
   assert_debug_fallback_logs
+}
+
+test_release_arch_suffix_is_stripped() {
+  assert_lt "v0.8.0-rc2-amd64" "v0.8.0-amd64"
+  assert_not_lt "v0.8.0-amd64" "v0.8.0-rc2-amd64"
+  assert_lt "v0.8.0-rc2-arm64" "v0.8.0-arm64"
+  assert_not_lt "v0.8.0-arm64" "v0.8.0-rc2-arm64"
+  assert_lt "v0.8.0-rc2-amd64" "v0.8.0-rc10-amd64"
+  assert_not_lt "v0.8.0-rc10-amd64" "v0.8.0-rc2-amd64"
+  assert_lt "v0.8.0-rc2-amd64" "v0.8.0"
+  assert_lt "v0.8.0-rc2" "v0.8.0-amd64"
+  assert_cmp "v0.8.0-amd64" "v0.8.0" "0"
+  assert_lt "v0.8.0-rc2-amd64+build.1" "v0.8.0-amd64+build.2"
 }
 
 test_rc_to_stable_is_upgrade
@@ -110,6 +124,7 @@ test_optional_v_prefix
 test_build_metadata_is_ignored
 test_semver_prerelease_segments
 test_invalid_semver_falls_back_to_lexical
+test_release_arch_suffix_is_stripped
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "${failures} version compare test(s) failed" >&2

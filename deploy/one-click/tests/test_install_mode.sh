@@ -422,6 +422,25 @@ EOF
     fail "preflight_upgrade should reject downgrade without allow flag"
   fi
 
+  cat > "${inst}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-rc2-amd64
+EOF
+  cat > "${bundle}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-amd64
+EOF
+  preflight_upgrade "${inst}" "${bundle}" "${pkg}" control 0 0 >/dev/null 2>&1 \
+    || fail "preflight_upgrade should allow rc-to-stable upgrade with arch suffix"
+
+  cat > "${inst}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-amd64
+EOF
+  cat > "${bundle}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-rc2-amd64
+EOF
+  if ( preflight_upgrade "${inst}" "${bundle}" "${pkg}" control 0 0 ) >/dev/null 2>&1; then
+    fail "preflight_upgrade should still reject stable-to-rc downgrade with arch suffix"
+  fi
+
   local backup_dir
   backup_dir="$(backup_before_upgrade "${inst}" 2>/dev/null)"
   [[ -f "${backup_dir}/.one-click.env" ]] || fail "backup should include .one-click.env"
