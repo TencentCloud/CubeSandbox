@@ -2,6 +2,7 @@
 Description=Cube Sandbox ops-agent
 After=network-online.target cube-sandbox-cubelet.service
 Wants=network-online.target
+PartOf=cube-sandbox-control.target cube-sandbox-compute.target
 
 [Service]
 Type=simple
