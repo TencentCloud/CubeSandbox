@@ -636,7 +636,7 @@ class Volume:
         op: str,
         path: str,
         *,
-        params: dict | None = None,
+        depth: int | None = None,
         stream: bool = False,
         request_timeout: float | None = None,
     ) -> requests.Response:
@@ -653,7 +653,7 @@ class Volume:
             timeout = (self._config.request_timeout, _STREAM_IDLE_TIMEOUT)
         resp = _shared_session().get(
             f"{self._config.api_url}/volumecontent/{_validate_volume_id(self._volume_id)}/{op}",
-            params={"path": path, **(params or {})},
+            params={"path": path} if depth is None else {"path": path, "depth": depth},
             headers={"Authorization": f"Bearer {self._token}"},
             timeout=timeout,
             stream=stream,
@@ -678,8 +678,7 @@ class Volume:
         self, path: str, depth: int | None = None, *, request_timeout: float | None = None
     ) -> list[VolumeEntryStat]:
         """List a directory in the volume; ``depth`` (1-3) recurses into subdirectories."""
-        params = {"depth": depth} if depth is not None else None
-        resp = self._content("dir", path, params=params, request_timeout=request_timeout)
+        resp = self._content("dir", path, depth=depth, request_timeout=request_timeout)
         return [VolumeEntryStat.from_dict(e) for e in resp.json()]
 
     def _instance_get_info(

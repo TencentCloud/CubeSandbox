@@ -158,6 +158,12 @@ Sandbox.create(
 `volume-s3.conf` 读取存储配置（优先 `$CUBE_S3_CONFIG`，否则取插件二进制同目录），并用
 `CUBE_TEMPLATE_CALLBACK_TOKEN` 签发 token；one-click 和 Helm chart 都会提供这两项。
 
+授权模型：卷没有归属者，内容接口只校验 token 有效且卷仍存在。任何能调用
+`Volume.get_info(volume_id)` 或 `Volume.connect(volume_id)` 的调用方都能拿到读取该卷文件的
+token；持有 `CUBE_TEMPLATE_CALLBACK_TOKEN` 的组件（包括 CubeTemplateCenter）也能为任意卷签发
+token。因此应认为卷内容对任何有控制面访问权限的一方可读；在卷支持归属者之前，
+按租户隔离的数据请放在各自独立的部署中。
+
 ```python
 vol = Volume.connect("my-data")
 print(vol.read_file("/note.txt"))

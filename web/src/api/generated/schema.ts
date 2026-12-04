@@ -1558,13 +1558,16 @@ export interface components {
             volumeID: string;
         };
         /**
-         * @description Volume descriptor with auth token — returned on create.
-         *     E2B SDK requires `token` to always be present (non-optional); use empty
-         *     string when the plugin does not return a token.
+         * @description Volume descriptor with the volume content token — returned on create.
+         *     E2B SDK requires `token` to always be present (non-optional); it is an
+         *     empty string when CubeMaster has no signing secret.
          */
         VolumeAndToken: {
             name: string;
-            /** @description Auth token returned by the volume plugin. Empty string when not applicable. */
+            /**
+             * @description Short-lived token for `/volumecontent` requests (`Authorization: Bearer`).
+             *     Empty when CubeMaster has no signing secret configured.
+             */
             token?: string;
             volumeID: string;
         };

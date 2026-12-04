@@ -52,12 +52,19 @@ func GinRequestMiddleware() gin.HandlerFunc {
 
 		var dump []byte
 		if log.IsDebug() {
-			// Keep bearer tokens (volume content tokens) out of the debug log.
-			auth := c.Request.Header.Values("Authorization")
-			c.Request.Header.Del("Authorization")
+			// Keep secrets out of the debug log: volume content tokens arrive
+			// in Authorization, and the template callback header carries the
+			// shared secret volume content tokens are signed with.
+			secret := map[string][]string{}
+			for _, name := range []string{"Authorization", constants.TemplateCallbackTokenHeader} {
+				if v := c.Request.Header.Values(name); len(v) > 0 {
+					secret[name] = v
+					c.Request.Header.Del(name)
+				}
+			}
 			dump, _ = httputil.DumpRequest(c.Request, config.GetConfig().Common.DebugDumpHttpBody)
-			if len(auth) > 0 {
-				c.Request.Header["Authorization"] = auth
+			for name, v := range secret {
+				c.Request.Header[name] = v
 			}
 		}
 

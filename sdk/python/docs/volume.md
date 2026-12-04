@@ -162,6 +162,15 @@ the s3 plugin's own `volume-s3.conf` (`$CUBE_S3_CONFIG`, else next to the
 plugin binary) and signs the token with `CUBE_TEMPLATE_CALLBACK_TOKEN`;
 one-click and the Helm chart provide both.
 
+Authorization model: a volume has no owner, so the content API only checks
+that the token is valid and the volume still exists. Any caller allowed to
+call `Volume.get_info(volume_id)` or `Volume.connect(volume_id)` receives a
+token that reads that volume's files, and anything holding
+`CUBE_TEMPLATE_CALLBACK_TOKEN` (CubeTemplateCenter among them) can sign one
+for any volume. Treat volume contents as readable by anyone with
+control-plane access, and keep per-tenant data in separate deployments until
+volumes carry an owner.
+
 ```python
 vol = Volume.connect("my-data")
 print(vol.read_file("/note.txt"))

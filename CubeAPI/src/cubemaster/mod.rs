@@ -3293,7 +3293,7 @@ pub struct CubeMasterVolume {
     pub volume_id: String,
     #[serde(default)]
     pub name: String,
-    /// Auth token used by volume-content service; present on create/get.
+    /// Volume content token CubeMaster signs; present on create/get.
     #[serde(default)]
     pub token: String,
 }

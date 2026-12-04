@@ -32,10 +32,6 @@ const (
 	// volumeContentIdleTimeout bounds each write of a download instead of the
 	// server-wide write timeout, which would cut off large files.
 	volumeContentIdleTimeout = time.Minute
-	// volumePrincipalHeader carries the caller identity CubeAPI derived from
-	// its own authentication. It is recorded in the token, never trusted for
-	// access decisions on its own.
-	volumePrincipalHeader = "X-Cube-Volume-Principal"
 )
 
 var (
@@ -93,34 +89,34 @@ func volumeContentMAC(key []byte, payload string) string {
 
 // The token binds the volume's row ID as well as its name: names can be
 // reused after a delete, row IDs cannot.
-func signVolumeContentToken(key []byte, volumeID string, rowID uint, principal string, exp time.Time) string {
+func signVolumeContentToken(key []byte, volumeID string, rowID uint, exp time.Time) string {
 	payload := base64.RawURLEncoding.EncodeToString([]byte(strings.Join([]string{
-		volumeID, strconv.FormatUint(uint64(rowID), 10), principal, strconv.FormatInt(exp.Unix(), 10)}, "\n")))
+		volumeID, strconv.FormatUint(uint64(rowID), 10), strconv.FormatInt(exp.Unix(), 10)}, "\n")))
 	return payload + "." + volumeContentMAC(key, payload)
 }
 
-func verifyVolumeContentToken(key []byte, token, volumeID string, now time.Time) (uint, string, bool) {
+func verifyVolumeContentToken(key []byte, token, volumeID string, now time.Time) (uint, bool) {
 	payload, sig, ok := strings.Cut(token, ".")
 	if !ok || !hmac.Equal([]byte(sig), []byte(volumeContentMAC(key, payload))) {
-		return 0, "", false
+		return 0, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
-		return 0, "", false
+		return 0, false
 	}
 	parts := strings.Split(string(raw), "\n")
-	if len(parts) != 4 || parts[0] != volumeID {
-		return 0, "", false
+	if len(parts) != 3 || parts[0] != volumeID {
+		return 0, false
 	}
 	rowID, err := strconv.ParseUint(parts[1], 10, 64)
 	if err != nil {
-		return 0, "", false
+		return 0, false
 	}
-	exp, err := strconv.ParseInt(parts[3], 10, 64)
+	exp, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil || now.Unix() >= exp {
-		return 0, "", false
+		return 0, false
 	}
-	return uint(rowID), parts[2], true
+	return uint(rowID), true
 }
 
 // issueVolumeContentToken returns the token for VolumeAndToken.token, or ""
@@ -131,24 +127,20 @@ func issueVolumeContentToken(c *gin.Context, rec *models.VolumeRecord) string {
 		log.G(c.Request.Context()).Warnf("volume content token not issued for %s: %s is not set", rec.VolumeID, constants.TemplateCallbackTokenEnv)
 		return ""
 	}
-	principal := strings.TrimSpace(c.GetHeader(volumePrincipalHeader))
-	if principal == "" || len(principal) > 128 {
-		principal = "anonymous"
-	}
 	exp := time.Now().Add(volumeContentTokenTTL)
-	log.G(c.Request.Context()).Infof("volume content token issued volume=%s principal=%s expires_at=%d", rec.VolumeID, principal, exp.Unix())
-	return signVolumeContentToken(key, rec.VolumeID, rec.ID, principal, exp)
+	log.G(c.Request.Context()).Infof("volume content token issued volume=%s expires_at=%d", rec.VolumeID, exp.Unix())
+	return signVolumeContentToken(key, rec.VolumeID, rec.ID, exp)
 }
 
-// authorizeVolumeContent is the single access check for volume content. It
-// only requires the volume to exist; per-owner checks belong here once
-// volumes record an owner.
-func authorizeVolumeContent(ctx context.Context, principal, volumeID string) (*models.VolumeRecord, error) {
+// authorizeVolumeContent is the single access check for volume content: the
+// volume must exist and still be the one the token was issued for. Per-owner
+// checks belong here once volumes record an owner.
+func authorizeVolumeContent(ctx context.Context, volumeID string, rowID uint) (*models.VolumeRecord, error) {
 	var rec models.VolumeRecord
 	if err := volumeDB().WithContext(ctx).Where("volume_id = ?", volumeID).First(&rec).Error; err != nil {
 		return nil, err
 	}
-	if rec.Deleting {
+	if rec.Deleting || rec.ID != rowID {
 		return nil, gorm.ErrRecordNotFound
 	}
 	return &rec, nil
@@ -192,15 +184,14 @@ func handleVolumeContent(op string) gin.HandlerFunc {
 		}
 		token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
 		var rowID uint
-		var principal string
 		if ok {
-			rowID, principal, ok = verifyVolumeContentToken(key, token, volumeID, time.Now())
+			rowID, ok = verifyVolumeContentToken(key, token, volumeID, time.Now())
 		}
 		if !ok {
 			volumeContentError(c, http.StatusUnauthorized, "invalid or expired volume token")
 			return
 		}
-		rec, err := authorizeVolumeContent(ctx, principal, volumeID)
+		rec, err := authorizeVolumeContent(ctx, volumeID, rowID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			volumeContentError(c, http.StatusNotFound, "volume not found")
 			return
@@ -208,10 +199,6 @@ func handleVolumeContent(op string) gin.HandlerFunc {
 		if err != nil {
 			log.G(ctx).Errorf("volume content: load volume %s: %v", volumeID, err)
 			volumeContentError(c, http.StatusInternalServerError, "volume lookup failed")
-			return
-		}
-		if rec.ID != rowID {
-			volumeContentError(c, http.StatusUnauthorized, "invalid or expired volume token")
 			return
 		}
 		backend, err := contentBackendFor(rec)
@@ -241,7 +228,11 @@ func handleVolumeContent(op string) gin.HandlerFunc {
 			c.Header("Content-Type", "application/octet-stream")
 			c.Header("Content-Length", strconv.FormatInt(size, 10))
 			c.Status(http.StatusOK)
-			_, _ = io.Copy(idleDeadlineWriter{c.Writer, http.NewResponseController(c.Writer)}, rc)
+			// The status is already sent, so a failure here can only be logged.
+			// The short body makes the client's read fail against Content-Length.
+			if n, err := io.Copy(idleDeadlineWriter{c.Writer, http.NewResponseController(c.Writer)}, rc); err != nil {
+				log.G(ctx).Errorf("volume content: download of %s in %s stopped after %d/%d bytes: %v", path, volumeID, n, size, err)
+			}
 		case "path":
 			st, err := backend.Stat(ctx, path)
 			if err != nil {

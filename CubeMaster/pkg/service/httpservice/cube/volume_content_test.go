@@ -21,26 +21,26 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
 )
 
 func assertVolumeContentToken(t *testing.T, token, volumeID string) {
 	t.Helper()
-	_, principal, ok := verifyVolumeContentToken(volumeContentKey(), token, volumeID, time.Now())
-	require.True(t, ok, "token must verify for %s", volumeID)
-	assert.Equal(t, "anonymous", principal)
+	_, ok := verifyVolumeContentToken(volumeContentKey(), token, volumeID, time.Now())
+	assert.True(t, ok, "token must verify for %s", volumeID)
 }
 
 func TestVolumeContentToken(t *testing.T) {
 	key := []byte("k")
 	now := time.Unix(1700000000, 0)
-	tok := signVolumeContentToken(key, "vol-a", 7, "key:abc", now.Add(time.Minute))
+	tok := signVolumeContentToken(key, "vol-a", 7, now.Add(time.Minute))
 
-	rowID, principal, ok := verifyVolumeContentToken(key, tok, "vol-a", now)
+	rowID, ok := verifyVolumeContentToken(key, tok, "vol-a", now)
 	require.True(t, ok)
 	assert.Equal(t, uint(7), rowID)
-	assert.Equal(t, "key:abc", principal)
 
 	payload, sig, _ := strings.Cut(tok, ".")
 	for name, bad := range map[string]struct {
@@ -51,12 +51,12 @@ func TestVolumeContentToken(t *testing.T) {
 		"other volume":   {tok, "vol-b", key, now},
 		"expired":        {tok, "vol-a", key, now.Add(time.Minute)},
 		"other key":      {tok, "vol-a", []byte("x"), now},
-		"forged payload": {signVolumeContentToken([]byte("x"), "vol-a", 7, "p", now.Add(time.Hour)), "vol-a", key, now},
+		"forged payload": {signVolumeContentToken([]byte("x"), "vol-a", 7, now.Add(time.Hour)), "vol-a", key, now},
 		"swapped sig":    {payload + "." + strings.Repeat("A", len(sig)), "vol-a", key, now},
 		"no signature":   {payload, "vol-a", key, now},
 		"empty":          {"", "vol-a", key, now},
 	} {
-		_, _, ok := verifyVolumeContentToken(bad.key, bad.token, bad.volumeID, bad.at)
+		_, ok := verifyVolumeContentToken(bad.key, bad.token, bad.volumeID, bad.at)
 		assert.False(t, ok, name)
 	}
 }
@@ -127,7 +127,7 @@ func TestVolumeContentHTTP(t *testing.T) {
 	token := func(volumeID string) string {
 		var rec models.VolumeRecord
 		db.Where("volume_id = ?", volumeID).First(&rec)
-		return signVolumeContentToken(volumeContentKey(), volumeID, rec.ID, "anonymous", time.Now().Add(time.Minute))
+		return signVolumeContentToken(volumeContentKey(), volumeID, rec.ID, time.Now().Add(time.Minute))
 	}
 	do := func(url, tok string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, url, nil)
@@ -191,7 +191,7 @@ func TestVolumeContentHTTP(t *testing.T) {
 	old := token("vol-c")
 	require.NoError(t, db.Where("volume_id = ?", "vol-c").Delete(&models.VolumeRecord{}).Error)
 	require.NoError(t, db.Create(&models.VolumeRecord{VolumeID: "vol-c", Name: "vol-c", Driver: "fake-vol"}).Error)
-	assert.Equal(t, 401, do("/cube/volumecontent/vol-c/file?path=a.txt", old).Code, "a recreated volume rejects the old token")
+	assert.Equal(t, 404, do("/cube/volumecontent/vol-c/file?path=a.txt", old).Code, "a token for a deleted volume stays rejected after a volume of the same name is recreated")
 
 	t.Setenv(constants.TemplateCallbackTokenEnv, "")
 	assert.Equal(t, 503, do("/cube/volumecontent/vol-c/file?path=a.txt", "x").Code)
@@ -230,7 +230,7 @@ func TestVolumeContentDownloadOutlivesServerWriteTimeout(t *testing.T) {
 	defer srv.Close()
 
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/cube/volumecontent/vol-slow/file?path=a", nil)
-	req.Header.Set("Authorization", "Bearer "+signVolumeContentToken(volumeContentKey(), rec.VolumeID, rec.ID, "anonymous", time.Now().Add(time.Minute)))
+	req.Header.Set("Authorization", "Bearer "+signVolumeContentToken(volumeContentKey(), rec.VolumeID, rec.ID, time.Now().Add(time.Minute)))
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -244,6 +244,33 @@ func writeS3PluginConf(t *testing.T, body string) {
 	path := filepath.Join(t.TempDir(), "volume-s3.conf")
 	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 	t.Setenv("CUBE_S3_CONFIG", path)
+}
+
+// Production never sets CUBE_S3_CONFIG: one-click and the Helm chart put
+// volume-s3.conf next to the plugin binary from volume_plugins.
+func TestS3PluginStoreFindsTheConfigNextToThePluginBinary(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "volume-s3.conf"),
+		[]byte("ACCESS_KEY_ID=ak\nSECRET_ACCESS_KEY=sk\nBUCKET=cube-volumes\nENDPOINT=http://minio:9000\n"), 0o600))
+	cfg := config.GetConfig()
+	require.NotNil(t, cfg)
+	old := cfg.VolumePlugins
+	cfg.VolumePlugins = []plugin.Config{
+		{Name: "cos", Type: plugin.PluginTypeBinary, BinaryPath: "/other/dir/cube-volume-cos"},
+		{Name: "s3", Type: plugin.PluginTypeBinary, BinaryPath: filepath.Join(dir, "cube-volume-s3")},
+	}
+	t.Cleanup(func() { cfg.VolumePlugins = old })
+
+	opts, err := s3PluginStore("s3")
+	require.NoError(t, err)
+	assert.Equal(t, "cube-volumes", opts.Bucket)
+	assert.Equal(t, "http://minio:9000", opts.Endpoint)
+
+	// A driver with no volume-s3.conf next to it is unsupported, not a 500.
+	_, err = s3PluginStore("cos")
+	assert.ErrorIs(t, err, errVolumeContentUnsupported)
+	_, err = s3PluginStore("unregistered")
+	assert.ErrorIs(t, err, errVolumeContentUnsupported)
 }
 
 func TestS3PluginStoreReadsThePluginConfig(t *testing.T) {

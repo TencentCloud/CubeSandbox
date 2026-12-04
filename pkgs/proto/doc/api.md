@@ -2659,7 +2659,7 @@ many snapshot packages on one node in a single RPC.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| token | [string](#string) |  | token is an optional credential for volume-content access. volume_id and name come from the CreateRequest; plugins must not echo them. |
+| token | [string](#string) |  | token is an optional opaque credential for the plugin's own use. It is persisted but never returned to API/SDK clients: the Volume API returns a token CubeMaster signs itself for volume content access. volume_id and name come from the CreateRequest; plugins must not echo them. |
 | private_data | [string](#string) |  | private_data is opaque plugin state persisted in t_cube_volume and forwarded to Attach and Destroy. An empty value is stored as empty; the caller&#39;s input is never used as a fallback. Not returned to API/SDK clients. Max length: 1024 bytes. May be empty. |
 
 

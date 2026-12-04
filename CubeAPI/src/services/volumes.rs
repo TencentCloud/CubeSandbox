@@ -88,8 +88,8 @@ impl VolumeService {
 
     // ── POST /volumes ─────────────────────────────────────────────────────
 
-    /// Create a new volume. Returns `VolumeAndToken` so the caller can
-    /// hand the token to the volume-content service immediately.
+    /// Create a new volume. Returns `VolumeAndToken`, whose token CubeMaster
+    /// signs for `/volumecontent` requests.
     pub async fn create(&self, name: String, driver: Option<String>) -> AppResult<VolumeAndToken> {
         self.create_with_private_data(name, driver, None).await
     }
