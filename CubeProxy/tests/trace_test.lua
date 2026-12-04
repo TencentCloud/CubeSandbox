@@ -19,22 +19,19 @@ local FIXED_NOW = 1763456789.5
 ngx = {
     ERR = "ERR",
     WARN = "WARN",
-    INFO = "INFO",
+    NOTICE = "NOTICE",
     var = {},
     ctx = {},
     req = {
+        get_headers = function()
+            return { traceparent = ngx.var.http_traceparent }, ngx.ctx.headers_error
+        end,
         set_header = function(name, value)
             forwarded_headers[name] = value
         end,
     },
     now = function() return FIXED_NOW end,
-    -- Present so trace.lua takes the pid-mixed reseed branch of its
-    -- math.random fallback. The fallback is the real path on the production
-    -- base image, where resty.random's FFI binding to RAND_pseudo_bytes fails.
-    worker = {
-        pid = function() return 4242 end,
-        id = function() return 3 end,
-    },
+    worker = { id = function() return 0 end },
     log = function() end,
     unescape_uri = function(s)
         return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
@@ -69,6 +66,17 @@ ngx = {
         end,
     },
 }
+
+local next_id = 0
+package.preload["resty.random"] = function()
+    return {
+        bytes = function(count, strong)
+            assert(count == 8 and strong)
+            next_id = next_id + 1
+            return string.rep("\000", 6) .. string.char(math.floor(next_id / 256), next_id % 256)
+        end,
+    }
+end
 
 local trace = require "trace"
 
@@ -169,17 +177,24 @@ end
 
 -- ── setup(): endpoint validation ───────────────────────────────────────────
 
-expect(trace.setup({ enable = false }) == false, "disabled setup must return false")
-expect(trace.setup({ enable = true }) == false, "setup without an endpoint must return false")
-expect(trace.setup({ enable = true, endpoint = "" }) == false, "empty endpoint must be rejected")
-expect(trace.setup({ enable = true, endpoint = "not-a-url" }) == false, "unparsable endpoint must be rejected")
--- The base image ships no CA bundle, so an https endpoint would either fail at
--- handshake time or require turning verification off. Reject it up front.
-expect(trace.setup({ enable = true, endpoint = "https://collector:4318/v1/traces" }) == false,
+expect(trace.setup({}) == false, "setup without an endpoint must return false")
+expect(trace.setup({ endpoint = "" }) == false, "empty endpoint must be rejected")
+expect(trace.setup({ endpoint = "not-a-url" }) == false, "unparsable endpoint must be rejected")
+-- The exporter only implements plain HTTP.
+expect(trace.setup({ endpoint = "https://collector:4318/v1/traces" }) == false,
     "https endpoint must be rejected")
+for _, invalid in ipairs({
+    "http://collector:0/v1/traces",
+    "http://collector:65536/v1/traces",
+    "http://collector:/v1/traces",
+    "http://collector:4318/v1/tr\races",
+    "http://user@collector:4318/v1/traces",
+}) do
+    expect(not trace.setup({ endpoint = invalid }), "invalid OTLP endpoint must be rejected")
+end
 expect(trace._config().enabled == false, "a rejected endpoint must leave tracing off")
 
-expect(trace.setup({ enable = true, endpoint = "http://collector.example:4318" }) == true,
+expect(trace.setup({ endpoint = " http://collector.example:4318/ " }) == true,
     "bare http endpoint must be accepted")
 expect_eq(trace._config().host, "collector.example", "endpoint host")
 expect_eq(trace._config().port, 4318, "endpoint port")
@@ -187,7 +202,6 @@ expect_eq(trace._config().path, "/v1/traces", "default OTLP traces path")
 expect_eq(trace._config().service_name, "cube-proxy", "default service name")
 
 expect(trace.setup({
-    enable = true,
     endpoint = "http://collector.internal:4318/custom/traces",
     service_name = "cube-proxy-canary",
 }) == true, "explicit path and service name must be accepted")
@@ -199,7 +213,7 @@ expect_eq(trace._config().service_name, "cube-proxy-canary", "explicit service n
 do
     local real_every = ngx.timer.every
     ngx.timer.every = function() return nil, "too many pending timers" end
-    expect(trace.setup({ enable = true, endpoint = "http://collector:4318/v1/traces" }) == false,
+    expect(trace.setup({ endpoint = "http://collector:4318/v1/traces" }) == false,
         "setup must fail closed when the flush timer cannot start")
     expect(trace._config().enabled == false, "a failed timer must leave tracing off")
     ngx.timer.every = real_every
@@ -208,7 +222,6 @@ end
 -- setup() only overrides the keys it is given, so spell out the service name
 -- here: the assertions below match the exported envelope literally.
 expect(trace.setup({
-    enable = true,
     endpoint = "http://127.0.0.1:4318/v1/traces",
     service_name = "cube-proxy",
 }) == true, "re-enable for the request-phase tests")
@@ -229,7 +242,7 @@ end
 
 do
     local invalid = {
-        ["ff-" .. TRACE_ID .. "-" .. PARENT_ID .. "-01"] = "reserved version ff",
+        ["FF-" .. TRACE_ID .. "-" .. PARENT_ID .. "-01"] = "reserved version ff",
         ["00-00000000000000000000000000000000-" .. PARENT_ID .. "-01"] = "all-zero trace id",
         ["00-" .. TRACE_ID .. "-0000000000000000-01"] = "all-zero parent id",
         ["00-" .. TRACE_ID:sub(1, 31) .. "-" .. PARENT_ID .. "-01"] = "short trace id",
@@ -258,15 +271,16 @@ do
     expect(h["traceparent"] == nil, "an unsampled parent's header must not be rewritten")
 end
 
--- nginx joins duplicate headers with ", "; the leftmost must win.
+-- Both the OpenResty duplicate representation and a comma list are invalid.
 do
-    local other = "11111111111111111111111111111111"
-    local h = new_request({ http_traceparent = SAMPLED .. ", 00-" .. other .. "-" .. PARENT_ID .. "-01" })
-    local span = trace.start("host")
-    expect(span ~= nil, "a duplicated traceparent must still parse")
-    expect_eq(span.trace_id, TRACE_ID, "leftmost traceparent must win")
-    expect(h["traceparent"]:find(other, 1, true) == nil, "the discarded duplicate must not be propagated")
-    trace._drain_for_test()
+    for _, header in ipairs({{SAMPLED, SAMPLED}, SAMPLED .. ", " .. SAMPLED}) do
+        local h = new_request({ http_traceparent = header })
+        expect(trace.start("host") == nil, "duplicate traceparent must be ignored for tracing")
+        expect(h.traceparent == nil, "duplicate traceparent must not be rewritten")
+    end
+    new_request({ http_traceparent = SAMPLED })
+    ngx.ctx.headers_error = "truncated"
+    expect(trace.start("host") == nil, "truncated headers must not be trusted")
 end
 
 -- ── span context and propagation ───────────────────────────────────────────
@@ -318,20 +332,34 @@ end
 -- ── rejects and upstream faults ────────────────────────────────────────────
 
 do
-    local encoded, span = traced_span({ status = "404" })
-    -- no reject recorded: a 404 from the upstream is not a cube-proxy error
-    expect_eq(span.status_code, 0, "a proxied 404 must stay UNSET")
-    expect(encoded:find('"status":{"code":0}', 1, true) ~= nil, "UNSET status must be emitted")
+    local encoded = traced_span({ status = "404" })
+    expect(encoded:find('"status":{"code":0}', 1, true) ~= nil, "404 status must be UNSET")
     expect_eq(attr(encoded, "http.response.status_code"), "404", "status code attribute")
+
+    local rejected = traced_span({ status = "503" })
+    expect(rejected:find('"status":{"code":2,"message":"HTTP 503"}', 1, true) ~= nil,
+        "a local 503 must be marked as an error without blaming the upstream")
+    local connect_error = traced_span({ status = "502", upstream_status = "502", upstream_header_time = "-" })
+    expect(connect_error:find('"message":"HTTP 502"', 1, true) ~= nil,
+        "an upstream connection failure did not return headers")
+    local upstream = traced_span({
+        status = "502", upstream_status = "504, 502", upstream_header_time = "-, 0.001",
+    })
+    expect(upstream:find('"status":{"code":2,"message":"upstream returned 502"}', 1, true) ~= nil,
+        "only label a failure as returned by upstream when response headers arrived")
 end
 
 do
-    -- 502/503/504 from the upstream are server faults even when Lua never
-    -- rejected anything, and must not be silently UNSET in Tempo.
-    local encoded, span = traced_span({ status = "502" })
-    expect_eq(span.status_code, 2, "an upstream 5xx must be promoted to ERROR")
-    expect(encoded:find('"status":{"code":2,"message":"upstream returned 502"}', 1, true) ~= nil,
-        "upstream 5xx must carry a status message")
+    new_request({ http_traceparent = SAMPLED, request_method = string.rep("X", 33), server_protocol = "HTTP/2.0" })
+    trace.start("host")
+    trace.set_sandbox_id("sandbox_good-1")
+    trace.set_sandbox_id(string.rep("a", 129))
+    trace.set_sandbox_id("invalid/id")
+    trace.finish()
+    local encoded = trace._drain_for_test()[1]
+    expect_eq(attr(encoded, "cube.sandbox_id"), "sandbox_good-1", "only a bounded sandbox ID is recorded")
+    expect_eq(attr(encoded, "http.request.method"), "_OTHER", "overlong HTTP method is bounded")
+    expect_eq(attr(encoded, "network.protocol.version"), "2", "bare protocol version")
 end
 
 -- ── JSON escaping ──────────────────────────────────────────────────────────
@@ -339,7 +367,7 @@ end
 do
     new_request({ http_traceparent = SAMPLED })
     local span = trace.start("host")
-    trace.set("cube.test", 'quote" back\\slash nl\n tab\t bell\x07 del\x7f end')
+    trace.set("cube.test", 'quote" back\\slash nl\n tab\t bell\007 del\127 end')
     trace.set("cube.int", 42)
     trace.set("cube.neg", -7)
     trace.set("cube.bool", true)
@@ -363,7 +391,7 @@ do
         "a string attribute must use stringValue")
     expect(encoded:find('{"key":"cube.int","value":{"intValue":42}', 1, true) ~= nil,
         "an integer attribute must use intValue, not stringValue")
-    -- Re-setting a key must not duplicate it in the ordered attribute list.
+    -- Re-setting a key must not duplicate the encoded attribute.
     new_request({ http_traceparent = SAMPLED })
     trace.start("host")
     trace.set("cube.dup", "one")
@@ -497,7 +525,6 @@ end
 
 do
     expect(trace.setup({
-        enable = true,
         endpoint = "http://127.0.0.1:4318/v1/traces",
         max_queue = 2,
         max_batch = 8,
@@ -516,62 +543,69 @@ end
 do
     -- max_batch splits one backlog into several bounded request bodies.
     trace._drain_for_test()
-    for i = 1, 8 do
+    expect(trace.setup({
+        endpoint = "http://127.0.0.1:4318/v1/traces",
+        max_queue = 4096,
+        max_batch = 8,
+    }), "setup with an eight-span batch")
+    local timer_count = #timers
+
+    for _ = 1, 8 do
         new_request({ http_traceparent = SAMPLED })
         trace.start("host")
         trace.finish()
     end
     sent_payloads = {}
+    expect_eq(#timers, timer_count + 1, "one immediate timer at the batch threshold")
     flush_timer().cb(false)
     expect_eq(#sent_payloads, 1, "8 spans at max_batch=8 must fit in one POST")
+    local _, span_count = sent_payloads[1]:gsub('"spanId":', "")
+    expect_eq(span_count, 8, "the POST must contain all eight spans")
+    timers[timer_count + 1].cb(false)
     expect_eq(trace._stats().queued, 0, "the whole backlog must drain")
 
     expect(trace.setup({
-        enable = true,
         endpoint = "http://127.0.0.1:4318/v1/traces",
         max_queue = 4096,
         max_batch = 3,
     }) == true, "setup with a small max_batch")
-    for i = 1, 7 do
+    local before_timers = #timers
+    for _ = 1, 7 do
         new_request({ http_traceparent = SAMPLED })
         trace.start("host")
         trace.finish()
     end
     sent_payloads = {}
     flush_timer().cb(false)
+    expect_eq(#timers, before_timers + 1, "a backlog must schedule only one immediate timer")
     expect_eq(#sent_payloads, 3, "7 spans at max_batch=3 must split into 3 POSTs")
     expect_eq(trace._stats().queued, 0, "every slice must drain")
 end
 
--- ── local sampling ─────────────────────────────────────────────────────────
+-- ── export recovery ─────────────────────────────────────────────────────────
 
 do
-    expect(trace.setup({
-        enable = true,
-        endpoint = "http://127.0.0.1:4318/v1/traces",
-        sample_ratio = 0,
-    }) == true, "setup with sample_ratio=0")
-    local h = new_request({ http_traceparent = SAMPLED })
-    expect(trace.start("host") == nil, "sample_ratio=0 must record nothing")
-    expect(h["traceparent"] == nil,
-        "a locally-unsampled request must forward the upstream header untouched")
-
-    expect(trace.setup({
-        enable = true,
-        endpoint = "http://127.0.0.1:4318/v1/traces",
-        sample_ratio = 1,
-    }) == true, "setup with sample_ratio=1")
-    new_request({ http_traceparent = SAMPLED })
-    expect(trace.start("host") ~= nil, "sample_ratio=1 must record a sampled parent")
+    -- Trigger an exception during batch assembly, then send a healthy span.
     trace._drain_for_test()
+    new_request({ http_traceparent = SAMPLED })
+    trace.start("host")
+    trace.finish()
+    local concat = table.concat
+    table.concat = function()
+        error("simulated batch encoding failure")
+    end
+    local failed_before = trace._stats().failed_exports
+    local ok, err = pcall(flush_timer().cb, false)
+    table.concat = concat
+    expect(ok, err)
+    expect_eq(trace._stats().failed_exports, failed_before + 1, "failed batch is counted")
 
-    -- Out-of-range ratios must be ignored rather than trusted.
-    expect(trace.setup({
-        enable = true,
-        endpoint = "http://127.0.0.1:4318/v1/traces",
-        sample_ratio = 42,
-    }) == true, "setup with an out-of-range ratio")
-    expect_eq(trace._config().sample_ratio, 1, "an invalid sample_ratio must be ignored")
+    local sent_before = #sent_payloads
+    new_request({ http_traceparent = SAMPLED })
+    trace.start("host")
+    trace.finish()
+    flush_timer().cb(false)
+    expect_eq(#sent_payloads, sent_before + 1, "next flush works after encoding fails")
 end
 
 print("trace tests passed")

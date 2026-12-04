@@ -1158,11 +1158,10 @@ cubeProxy:
     listen: "127.0.0.1:18082"
   # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
   tracing:
-    enabled: false
-    # Full traces URL, for example http://collector.monitoring:4318/v1/traces.
+    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
     endpoint: ""
     serviceName: cube-proxy
-    sampleRatio: 1
     flushIntervalMs: 2000
     timeoutMs: 2000
   # Redis registry so cube-lifecycle-manager can discover each proxy replica.
