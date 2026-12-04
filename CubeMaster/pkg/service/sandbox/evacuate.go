@@ -233,7 +233,7 @@ type dispositionPrefetch struct {
 	skipVolumeRelease bool
 
 	// Peers that already run one of this run's sandboxes (earlier attempts).
-	existingHosts map[string][]sandboxHost
+	existingHosts map[string][]peerSandboxHost
 }
 
 func isPausedRecord(rec *pausesnap.Record) bool {
@@ -463,7 +463,7 @@ func adoptRunningPeer(
 	ctx context.Context,
 	sandboxID, sourceNodeID string,
 	current *types.CreateCubeSandboxReq,
-	existingHosts []sandboxHost,
+	existingHosts []peerSandboxHost,
 	releaseSourceVolumes bool,
 	ignoredSandboxIDs []string,
 	ignoredVolumes map[string]map[string]struct{},
@@ -473,7 +473,7 @@ func adoptRunningPeer(
 	if len(existingHosts) == 0 {
 		return nil, false, nil
 	}
-	var host sandboxHost
+	var host peerSandboxHost
 	found := false
 	for _, candidate := range existingHosts {
 		if candidate.NodeID == "" || candidate.NodeID == sourceNodeID {
@@ -546,7 +546,7 @@ func evacuateToTarget(
 	releaseSourceVolumes bool,
 	ignoredSandboxIDs []string,
 	ignoredVolumes map[string]map[string]struct{},
-	existingHosts []sandboxHost,
+	existingHosts []peerSandboxHost,
 	refuseCreateReason string,
 ) (*EvacuateItem, error) {
 	sandboxID := spec.SandboxID

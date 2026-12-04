@@ -196,14 +196,14 @@ func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
 	return scanHealthyNodeSandboxes(ctx, "", nil)
 }
 
-type sandboxHost struct {
+type peerSandboxHost struct {
 	NodeID string
 	NodeIP string
 }
 
 // existingSandboxHosts indexes the wanted sandboxes that already run on a peer,
 // excluding the source node. Candidates are ordered by node id.
-func existingSandboxHosts(ctx context.Context, sourceNodeID string, wanted map[string]struct{}) map[string][]sandboxHost {
+func existingSandboxHosts(ctx context.Context, sourceNodeID string, wanted map[string]struct{}) map[string][]peerSandboxHost {
 	if len(wanted) == 0 {
 		return nil
 	}
@@ -212,12 +212,12 @@ func existingSandboxHosts(ctx context.Context, sourceNodeID string, wanted map[s
 		return nil
 	}
 	sourceNodeID = strings.TrimSpace(sourceNodeID)
-	out := make(map[string][]sandboxHost, len(entries))
+	out := make(map[string][]peerSandboxHost, len(entries))
 	for _, entry := range entries {
 		if entry.HostID == "" || entry.HostID == sourceNodeID {
 			continue
 		}
-		out[entry.SandboxID] = append(out[entry.SandboxID], sandboxHost{NodeID: entry.HostID, NodeIP: entry.HostIP})
+		out[entry.SandboxID] = append(out[entry.SandboxID], peerSandboxHost{NodeID: entry.HostID, NodeIP: entry.HostIP})
 	}
 	for id := range out {
 		sort.Slice(out[id], func(i, j int) bool { return out[id][i].NodeID < out[id][j].NodeID })

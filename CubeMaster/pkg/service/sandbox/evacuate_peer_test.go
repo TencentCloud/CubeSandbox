@@ -105,9 +105,9 @@ func TestExistingSandboxHostsSkipsSourceAndFilters(t *testing.T) {
 
 	got := existingSandboxHosts(context.Background(), "node-a",
 		map[string]struct{}{"sb-a": {}, "sb-b": {}, "sb-c": {}})
-	require.Equal(t, []sandboxHost{{NodeID: "node-b", NodeIP: "b-ip"}}, got["sb-a"])
-	require.Equal(t, []sandboxHost{{NodeID: "node-b", NodeIP: "b-ip"}}, got["sb-b"])
-	require.Equal(t, []sandboxHost{{NodeID: "node-c", NodeIP: "c-ip"}}, got["sb-c"])
+	require.Equal(t, []peerSandboxHost{{NodeID: "node-b", NodeIP: "b-ip"}}, got["sb-a"])
+	require.Equal(t, []peerSandboxHost{{NodeID: "node-b", NodeIP: "b-ip"}}, got["sb-b"])
+	require.Equal(t, []peerSandboxHost{{NodeID: "node-c", NodeIP: "c-ip"}}, got["sb-c"])
 	require.NotContains(t, got, "sb-only-source")
 	require.Nil(t, existingSandboxHosts(context.Background(), "node-a", nil))
 }
@@ -125,7 +125,7 @@ func TestEvacuateToTargetAdoptsRunningPeer(t *testing.T) {
 
 	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
 		restoreSourceTemplate, nil, false, nil, nil,
-		[]sandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "")
+		[]peerSandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "")
 	require.NoError(t, err)
 	require.Equal(t, EvacuateSucceeded, item.State)
 	require.Equal(t, "node-b", item.TargetNodeID)
@@ -158,7 +158,7 @@ func TestEvacuateToTargetNotRunningFallsBackToCreate(t *testing.T) {
 
 	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
 		restoreSourceTemplate, nil, false, nil, nil,
-		[]sandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "")
+		[]peerSandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "")
 	require.NoError(t, err)
 	require.Equal(t, EvacuateSucceeded, item.State)
 	require.Equal(t, 1, *createCalls)
@@ -179,7 +179,7 @@ func TestEvacuateToTargetRefusesCreateWithoutPlan(t *testing.T) {
 
 	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
 		"", nil, false, nil, nil,
-		[]sandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "origin_snapshot_unavailable")
+		[]peerSandboxHost{{NodeID: "node-b", NodeIP: "node-b-ip"}}, "origin_snapshot_unavailable")
 	require.NoError(t, err)
 	require.Equal(t, EvacuateSkipped, item.State)
 	require.Equal(t, "origin_snapshot_unavailable", item.Reason)
@@ -203,7 +203,7 @@ func TestEvacuateOneAdoptsPeerWhenPlanUnusable(t *testing.T) {
 		Annotations:   map[string]string{constants.CubeAnnotationAppSnapshotTemplateID: "snap-gone"},
 	}
 	prefetched := onePrefetch(req, nil, nil, nil)
-	prefetched.existingHosts = map[string][]sandboxHost{
+	prefetched.existingHosts = map[string][]peerSandboxHost{
 		"sb": {{NodeID: "node-b", NodeIP: "node-b-ip"}},
 	}
 
