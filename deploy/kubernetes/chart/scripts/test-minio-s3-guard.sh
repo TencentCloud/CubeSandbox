@@ -120,6 +120,18 @@ if grep -q 'app.kubernetes.io/component: volume-s3' "$TMP_DIR/off.yaml"; then
 fi
 
 # Combining both config families must fail.
+# contentEndpoint is rendered only when set, and works with chart MinIO.
+if grep -q 'CONTENT_ENDPOINT=' "$TMP_DIR/default.yaml"; then
+  echo "default volume-s3.conf must not set CONTENT_ENDPOINT" >&2
+  exit 1
+fi
+helm template minio-content "$CHART_DIR" $COMMON_SETS \
+  --set-string volumeS3.contentEndpoint=http://203.0.113.10:30900 > "$TMP_DIR/content.yaml"
+grep -q "CONTENT_ENDPOINT='http://203.0.113.10:30900'" "$TMP_DIR/content.yaml" || {
+  echo "volumeS3.contentEndpoint must render CONTENT_ENDPOINT with chart MinIO" >&2
+  exit 1
+}
+
 expect_fail minio-and-s3 "$TMP_DIR/both.err" \
   'mutually exclusive' \
   --set-string volumeS3.endpoint=https://s3.example.com \

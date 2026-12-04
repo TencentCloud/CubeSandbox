@@ -903,6 +903,9 @@ enabled and the operator left volumeS3.endpoint empty, fill from chart MinIO
 {{ include "cube.volumeS3ConfAssign" (dict "key" "SECRET_ACCESS_KEY" "value" .secretAccessKey) }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "BUCKET" "value" .bucket) }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "ENDPOINT" "value" .endpoint) }}
+{{- if .contentEndpoint }}
+{{ include "cube.volumeS3ConfAssign" (dict "key" "CONTENT_ENDPOINT" "value" .contentEndpoint) }}
+{{- end }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "REGION" "value" .region) }}
 {{- if .extraOpts }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "S3FS_EXTRA_OPTS" "value" .extraOpts) }}
