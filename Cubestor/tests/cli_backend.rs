@@ -1,0 +1,491 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Top-level volume commands follow the backend selected by `--config`.
+
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::Command;
+
+use cubestor::backend::overlay::format::alloc_set;
+use cubestor::io_util::{
+    load_alloc_bitmap, load_map, open_path, pwrite_full, read_header, store_map,
+};
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = PathBuf::from(format!(
+        "/tmp/cubestor-cli-{}-{}-{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn expect_ok(args: &[&str]) {
+    let out = cli(args);
+    assert!(
+        out.status.success(),
+        "cli {args:?}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn top_level_commands_follow_the_configured_backend() {
+    let root = scratch("both");
+    let files = root.join("files");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+
+    let file_conf = root.join("file.conf");
+    fs::write(
+        &file_conf,
+        format!("[backend]\ntype = local\ndir = {}\n", files.display()),
+    )
+    .unwrap();
+    let file_conf = file_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config", file_conf, "create", "--size", "1M", "--name", "vol",
+    ]);
+    assert!(files.join("vol").is_file());
+    expect_ok(&["--config", file_conf, "clone", "vol", "copy"]);
+    assert!(files.join("copy").is_file());
+    let synced = cli(&["--config", file_conf, "sync", "--name", "vol"]);
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    assert!(String::from_utf8_lossy(&synced.stdout).contains("synced vol"));
+    expect_ok(&["--config", file_conf, "prepare", "--name", "vol"]);
+    let info = cli(&["--config", file_conf, "info", "--name", "vol"]);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let info_out = String::from_utf8_lossy(&info.stdout);
+    assert!(info_out.contains("local_header present"), "{info_out}");
+    assert!(info_out.contains("journal_size "), "{info_out}");
+    assert!(info_out.contains("global_flags full"), "{info_out}");
+    assert!(!info_out.contains("layer "), "{info_out}");
+    expect_ok(&["--config", file_conf, "mark-shared", "--name", "vol"]);
+    expect_ok(&["--config", file_conf, "delete", "--name", "vol"]);
+    expect_ok(&["--config", file_conf, "delete", "--name", "copy"]);
+    assert!(!files.join("vol").exists());
+
+    let rejected = cli(&["--config", file_conf, "diff", "--name", "vol"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("local"));
+    let prefixed = cli(&[
+        "--config", file_conf, "overlay", "create", "--size", "1M", "--name", "vol",
+    ]);
+    assert!(!prefixed.status.success());
+
+    let overlay_conf = root.join("overlay.conf");
+    fs::write(
+        &overlay_conf,
+        format!(
+            "[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+            local.display(),
+            shared.display()
+        ),
+    )
+    .unwrap();
+    let overlay_conf = overlay_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config",
+        overlay_conf,
+        "create",
+        "--size",
+        "1M",
+        "--name",
+        "vol",
+    ]);
+    assert!(local.join("vol").is_file());
+    assert!(shared.join("vol").is_file());
+    let overlay_info = cli(&["--config", overlay_conf, "info", "--name", "vol"]);
+    assert!(
+        overlay_info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overlay_info.stderr)
+    );
+    let overlay_out = String::from_utf8_lossy(&overlay_info.stdout);
+    let local_at = overlay_out.find("layer local").expect("local layer");
+    let shared_at = overlay_out.find("layer shared").expect("shared layer");
+    assert!(local_at < shared_at);
+    let local_section = &overlay_out[local_at..shared_at];
+    let shared_section = &overlay_out[shared_at..];
+    assert!(local_section.contains("state present"), "{local_section}");
+    assert!(
+        local_section.contains("local_header present"),
+        "{local_section}"
+    );
+    assert!(shared_section.contains("state present"), "{shared_section}");
+    assert!(
+        shared_section.contains("local_header absent"),
+        "{shared_section}"
+    );
+    assert!(overlay_out.contains("compat_features "));
+    assert!(overlay_out.contains("incompat_features "));
+    assert!(overlay_out.contains("alloc_bitmap_begin "));
+    assert!(overlay_out.contains("nentries "));
+    fs::remove_file(local.join("vol")).unwrap();
+    let missing_local = cli(&["--config", overlay_conf, "info", "--name", "vol"]);
+    assert!(missing_local.status.success());
+    let missing_out = String::from_utf8_lossy(&missing_local.stdout);
+    assert!(
+        missing_out.contains("layer local\nstate absent\n"),
+        "{missing_out}"
+    );
+    assert!(
+        missing_out.contains("layer shared\nstate present\n"),
+        "{missing_out}"
+    );
+    expect_ok(&["--config", overlay_conf, "delete", "--name", "vol"]);
+    assert!(!local.join("vol").exists());
+    assert!(!shared.join("vol").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn diff_compares_files_and_one_overlay_layer() {
+    let root = scratch("diff");
+    let raw = root.join("disk.raw");
+    let changed = root.join("changed.raw");
+    let mut bytes = vec![0u8; 8192];
+    bytes[100] = 0x11;
+    bytes[5000] = 0x22;
+    bytes[5001] = 0x23;
+    fs::write(&raw, &bytes).unwrap();
+    bytes[100] = 0x12;
+    bytes[5000] = 0;
+    bytes[5001] = 0;
+    fs::write(&changed, &bytes).unwrap();
+    let raw = raw.to_str().unwrap();
+    let changed = changed.to_str().unwrap();
+
+    let mismatch = cli(&["diff", raw, changed]);
+    assert!(!mismatch.status.success());
+    let mismatch_out = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(
+        mismatch_out.contains("offset 100 length 1"),
+        "{mismatch_out}"
+    );
+    assert!(
+        mismatch_out.contains("offset 5000 length 2"),
+        "{mismatch_out}"
+    );
+    expect_ok(&["diff", raw, raw]);
+
+    let files = root.join("files");
+    fs::create_dir_all(&files).unwrap();
+    let file_conf = root.join("file.conf");
+    fs::write(
+        &file_conf,
+        format!("[backend]\ntype = local\ndir = {}\n", files.display()),
+    )
+    .unwrap();
+    let file_conf = file_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config", file_conf, "import", "--file", raw, "--name", "vol",
+    ]);
+    expect_ok(&["--config", file_conf, "diff", "vol", raw]);
+    expect_ok(&["--config", file_conf, "check", "--name", "vol"]);
+    let volume_raw = cli(&["--config", file_conf, "diff", "vol", changed]);
+    assert!(!volume_raw.status.success());
+    let volume_out = String::from_utf8_lossy(&volume_raw.stdout);
+    assert!(volume_out.contains("offset 100 length 1"), "{volume_out}");
+
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let overlay_conf = root.join("overlay.conf");
+    fs::write(
+        &overlay_conf,
+        format!(
+            "[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+            local.display(),
+            shared.display()
+        ),
+    )
+    .unwrap();
+    let overlay_conf = overlay_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config",
+        overlay_conf,
+        "create",
+        "--size",
+        "8192",
+        "--name",
+        "vol",
+    ]);
+    expect_ok(&["--config", overlay_conf, "diff", "--layer", "vol"]);
+    expect_ok(&["--config", overlay_conf, "diff", "--name", "vol"]);
+    expect_ok(&["--config", overlay_conf, "check", "--name", "vol"]);
+    let ambiguous = cli(&["--config", overlay_conf, "diff", "vol", raw]);
+    assert!(!ambiguous.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("more than one"),
+        "{}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_reports_damage_and_fix_repairs_it() {
+    let root = scratch("check");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    let files = root.join("files");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&files).unwrap();
+    let local_s = local.to_str().unwrap();
+    let shared_s = shared.to_str().unwrap();
+    let files_s = files.to_str().unwrap();
+
+    expect_ok(&[
+        "create",
+        "--size",
+        "16384",
+        "--dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "vol",
+    ]);
+    let healthy = cli(&[
+        "check",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+        "--name",
+        "vol",
+    ]);
+    let healthy_out = String::from_utf8_lossy(&healthy.stdout);
+    assert!(
+        healthy.status.success(),
+        "{healthy_out}{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    assert!(
+        healthy_out.contains("summary status clean"),
+        "{healthy_out}"
+    );
+
+    expect_ok(&[
+        "local", "create", "--size", "16384", "--dir", files_s, "--name", "disk",
+    ]);
+    let disk = files.join("disk");
+    let fd = open_path(&disk, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+    let info = read_header(fd.as_raw_fd()).unwrap();
+    let mut map = load_map(fd.as_raw_fd(), info.nentries, info.block_size).unwrap();
+    map[0] = 1;
+    map[1] = 1;
+    store_map(fd.as_raw_fd(), &map, info.block_size).unwrap();
+    let mut alloc =
+        load_alloc_bitmap(fd.as_raw_fd(), info.alloc_bitmap_begin, info.nentries).unwrap();
+    alloc_set(&mut alloc, 1);
+    pwrite_full(fd.as_raw_fd(), &alloc, info.alloc_bitmap_begin).unwrap();
+    drop(fd);
+    let damaged = fs::read(&disk).unwrap();
+
+    let disk_s = disk.to_str().unwrap();
+    let report = cli(&["check", "--file", disk_s]);
+    assert_eq!(
+        report.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report_out = String::from_utf8_lossy(&report.stdout);
+    assert!(
+        report_out.contains("duplicate block 1 -> block 2"),
+        "{report_out}"
+    );
+    assert!(report_out.contains("summary status dirty"), "{report_out}");
+    assert_eq!(fs::read(&disk).unwrap(), damaged);
+
+    let fixed = cli(&["check", "--fix", "--file", disk_s]);
+    let fixed_out = String::from_utf8_lossy(&fixed.stdout);
+    assert!(
+        fixed.status.success(),
+        "{fixed_out}{}",
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    assert!(fixed_out.contains("summary status fixed"), "{fixed_out}");
+    assert_ne!(fs::read(&disk).unwrap(), damaged);
+
+    let again = cli(&["check", "--file", disk_s]);
+    let again_out = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success(), "{again_out}");
+    assert!(again_out.contains("summary status clean"), "{again_out}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn list_prints_volume_names_from_the_configured_directories() {
+    let root = scratch("list");
+    let files = root.join("files");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let file_conf = root.join("file.conf");
+    fs::write(
+        &file_conf,
+        format!("[backend]\ntype = local\ndir = {}\n", files.display()),
+    )
+    .unwrap();
+    let file_conf = file_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config", file_conf, "create", "--size", "4096", "--name", "disk",
+    ]);
+    let listed = cli(&["--config", file_conf, "list", "volume"]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let listed_out = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_out.contains("disk size 4096"), "{listed_out}");
+
+    let overlay_conf = root.join("overlay.conf");
+    fs::write(
+        &overlay_conf,
+        format!(
+            "[backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+            local.display(),
+            shared.display()
+        ),
+    )
+    .unwrap();
+    let overlay_conf = overlay_conf.to_str().unwrap();
+    expect_ok(&[
+        "--config",
+        overlay_conf,
+        "create",
+        "--size",
+        "8192",
+        "--name",
+        "vol",
+    ]);
+    expect_ok(&[
+        "create",
+        "--size",
+        "4096",
+        "--dir",
+        shared.to_str().unwrap(),
+        "--local-dir",
+        local.to_str().unwrap(),
+        "--name",
+        "other",
+    ]);
+    let both = cli(&["--config", overlay_conf, "list", "volume"]);
+    assert!(
+        both.status.success(),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+    let both_out = String::from_utf8_lossy(&both.stdout);
+    assert_eq!(both_out.matches("vol ").count(), 1, "{both_out}");
+    assert!(both_out.contains("vol size 8192"), "{both_out}");
+    assert!(both_out.contains("other size 4096"), "{both_out}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_dir_and_shared_dir_aliases_work_across_create_import_clone() {
+    let root = scratch("dir-alias");
+    let local = root.join("local");
+    let shared = root.join("shared");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let local_s = local.to_str().unwrap();
+    let shared_s = shared.to_str().unwrap();
+
+    // `create` accepts `--shared-dir` as an alias for `--dir`.
+    expect_ok(&[
+        "create",
+        "--size",
+        "1M",
+        "--shared-dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "base",
+    ]);
+    assert!(shared.join("base").is_file());
+    assert!(local.join("base").is_file());
+
+    // `clone` accepts `--dir` as an alias for `--shared-dir`.
+    expect_ok(&[
+        "clone",
+        "--dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "base",
+        "child",
+    ]);
+    assert!(shared.join("child").is_file());
+    assert!(local.join("child").is_file());
+
+    // `import` accepts `--shared-dir` as an alias for `--dir`.
+    let raw = root.join("src.raw");
+    fs::write(&raw, vec![0x5au8; 4096]).unwrap();
+    expect_ok(&[
+        "import",
+        "--shared-dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "imported",
+        "--file",
+        raw.to_str().unwrap(),
+    ]);
+    assert!(shared.join("imported").is_file());
+    assert!(local.join("imported").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}

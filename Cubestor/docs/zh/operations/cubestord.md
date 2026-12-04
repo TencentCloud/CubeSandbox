@@ -1,0 +1,92 @@
+# cubestord
+
+守护进程做卷的 IO 读写：监听 NBD / NVMe，服务已有卷。创建、导入、发布用 `cubestorcli`，先把卷放入配置指定的目录。
+
+## 启动
+
+```bash
+cubestord --config /etc/cubestor/cubestord.conf
+
+cubestord --frontend nvme --listen 127.0.0.1:4420 \
+  --backend overlay --local-dir /var/lib/cubestor/local \
+  --shared-dir /var/lib/cubestor/shared
+
+cubestord --frontend nvme --listen 127.0.0.1:4420 \
+  --backend local --dir /var/lib/cubestor/volumes
+
+cubestord --frontend nbd --listen 127.0.0.1:10809 \
+  --backend local --dir /var/lib/cubestor/volumes
+
+cubestord --config /etc/cubestor/cubestord.conf --daemon
+```
+
+`--daemon` 在子进程完成监听、控制通道和实例记录之后，父进程才返回，并打开 syslog。启动失败时父进程打印错误，退出码为 1，不会先返回成功。
+
+`--listen 127.0.0.1:0` 让内核分配端口。实际端口打在日志 `listening nbd tcp` 或 NVMe 对应的监听日志里，写进 `/run/cubestor/instances/<pid>`，`--run` 时也写进环境变量。
+
+## 参数
+
+命令行基本与配置文件的键一一对应，见 [configuration.md](configuration.md)（其中配置键 `control-socket` 对应的命令行参数是 `--control PATH|ADDR:PORT`；`[common]` 也支持 `--multi-instance`、`--verify-policy off|warn|error|abort|fence`）。只在命令行出现、没有同名配置键的有：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--config FILE` / `-c` | 读 INI。后面的参数覆盖文件 |
+| `--daemon` | 转入后台 |
+| `--run CMD` | 监听成功后用 `/bin/sh -c CMD` 跑子进程，子进程退出则守护进程退出，退出码跟随子进程 |
+| `--debug` | 调试日志，并打开 metrics |
+
+前端：
+
+```
+--frontend nbd|nvme
+--listen ADDR:PORT
+--io-queues N          仅 nvme
+```
+
+后端：
+
+```
+--backend overlay|local
+--local-dir DIR --shared-dir DIR
+--dir DIR
+--follow[=BOOL]
+--shared-fallback-low MB --shared-fallback-high MB
+--shared-cache off|all
+--shared-cache-max-io SIZE
+--reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
+```
+
+限流见配置文档。0 是不限制。
+
+## 单实例和地址冲突
+
+默认不带 `--multi-instance` 时，第二个进程在绑地址之前就因 `/run/cubestor/cubestord.lock` 失败，退出码 1，错误里包含 `already running`。
+
+`--multi-instance` 之后：
+
+- 同一个 `--listen` 再次绑定，失败信息包含 `already in use`。
+- 同一个 `--pidfile` 已被锁，失败信息包含 `already locked`。
+
+进程退出后监听端口自然释放。`SIGKILL` 之后可以用同一地址马上再启动。
+
+## 信号
+
+| 信号 | 作用 |
+| --- | --- |
+| `SIGINT` `SIGTERM` `SIGHUP` | 停止接收，刷完已打开的可写卷，写指标快照，删除 pidfile 和控制套接字文件，退出码 0 |
+| `SIGUSR1` | 把 Prometheus 文本写入日志，并刷新 `--stats-file`。不打断 I/O |
+
+## `--run`
+
+子进程继承数据面地址，便于同一条命令里导出或挂载。命令运行期间守护进程仍处理信号，并继续做周期维护，例如采样本地磁盘剩余空间。收到停止信号时，先向这条命令发 `SIGTERM`，再按守护进程停机退出，退出码为 0。命令自己结束时，退出码跟随命令。NBD 的变量是 `CUBESTOR_FRONTEND=nbd`、`nbd_addr`、`nbd_port`、`uri=nbd://ADDR:PORT`。
+
+```bash
+cubestord --listen 127.0.0.1:0 --backend local --dir /tmp/volumes \
+  --run 'cubestorcli local export --dir /tmp/volumes vol ./vol.raw'
+```
+
+NVMe 的变量是 `CUBESTOR_FRONTEND=nvme`、`nvme_addr`、`nvme_port`、`uri=nvme://ADDR:PORT`。挂载更常见的做法是另起 `cubestorcli --config ... attach`。
+
+## 目录权限
+
+`local-dir`、`shared-dir` 或 `dir` 需要守护进程的用户能读写镜像文件。`pidfile`、`log-file`、`stats-file`、`control-socket` 的父目录要事先存在。

@@ -1,0 +1,936 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Process-wide log and counters.
+//!
+//! Successful I/O only bumps atomics. Errors and requests slower than 100ms
+//! are logged. `SIGUSR1` and a configured stats file publish the same text
+//! in Prometheus exposition format.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::stats::{self, VolumeStats};
+
+const SLOW: Duration = Duration::from_millis(100);
+const STATS_POLL_MS: i32 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Level {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+}
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+            Level::Debug => "debug",
+        }
+    }
+
+    fn syslog(self) -> libc::c_int {
+        match self {
+            Level::Error => libc::LOG_ERR,
+            Level::Warn => libc::LOG_WARNING,
+            Level::Info => libc::LOG_INFO,
+            Level::Debug => libc::LOG_DEBUG,
+        }
+    }
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+static SYSLOG: AtomicBool = AtomicBool::new(false);
+static METRICS_ON: AtomicBool = AtomicBool::new(false);
+static LOG_FILE: OnceLock<Mutex<LogFile>> = OnceLock::new();
+static STATS_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn parse_level(value: &str) -> std::result::Result<Level, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "error" => Ok(Level::Error),
+        "warn" | "warning" => Ok(Level::Warn),
+        "info" => Ok(Level::Info),
+        "debug" => Ok(Level::Debug),
+        _ => Err(format!("invalid log-level '{value}'")),
+    }
+}
+
+pub fn set_level(level: Level) {
+    LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+/// Per-request counters and latency samples. Off unless `metrics` or `--debug` is set.
+pub fn set_metrics_enabled(enabled: bool) {
+    METRICS_ON.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn metrics_enabled() -> bool {
+    METRICS_ON.load(Ordering::Relaxed)
+}
+
+pub fn enabled(level: Level) -> bool {
+    (level as u8) <= LEVEL.load(Ordering::Relaxed)
+}
+
+pub fn enable_syslog() {
+    if SYSLOG.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ident = std::ffi::CString::new("cubestord").unwrap();
+    // ident must live for the process; leak the one copy openlog keeps.
+    let ident = Box::leak(Box::new(ident));
+    // SAFETY: `ident` is leaked so the NUL-terminated pointer remains valid for process lifetime.
+    unsafe {
+        libc::openlog(ident.as_ptr(), libc::LOG_PID, libc::LOG_DAEMON);
+    }
+}
+
+struct LogFile {
+    path: PathBuf,
+    file: File,
+    last_check: std::time::Instant,
+}
+
+fn open_append(path: &Path) -> std::result::Result<File, String> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open log file {}: {e}", path.display()))
+}
+
+/// The open descriptor still refers to the file at `path`.
+fn log_matches(file: &File, path: &Path) -> bool {
+    let Ok(open_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = fs::metadata(path) else {
+        return false;
+    };
+    open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino()
+}
+
+/// Reopen after rotation or deletion. An unchanged file keeps its descriptor.
+fn refresh_log(log: &mut LogFile) {
+    log.last_check = std::time::Instant::now();
+    if log_matches(&log.file, &log.path) {
+        return;
+    }
+    if let Ok(file) = open_append(&log.path) {
+        log.file = file;
+    }
+}
+
+/// Open the log and append to that descriptor until the path names a different file.
+pub fn open_log_file(path: &Path) -> std::result::Result<(), String> {
+    let file = open_append(path)?;
+    LOG_FILE
+        .set(Mutex::new(LogFile {
+            path: path.to_path_buf(),
+            file,
+            last_check: std::time::Instant::now(),
+        }))
+        .map_err(|_| "log file is already open".to_string())
+}
+
+pub fn set_stats_path(path: PathBuf) {
+    let _ = STATS_PATH.set(path);
+}
+
+pub fn stats_poll_timeout_ms() -> i32 {
+    if STATS_PATH.get().is_some() {
+        STATS_POLL_MS
+    } else {
+        -1
+    }
+}
+
+pub fn log(level: Level, args: fmt::Arguments<'_>) {
+    if !enabled(level) {
+        return;
+    }
+    let text = format!("cubestord: {level}: {args}");
+    if let Some(slot) = LOG_FILE.get() {
+        let mut log_file = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if log_file.last_check.elapsed() >= std::time::Duration::from_secs(1) {
+            refresh_log(&mut log_file);
+        }
+        let _ = writeln!(log_file.file, "{text}");
+    } else {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+    }
+    if SYSLOG.load(Ordering::Relaxed) {
+        if let Ok(c) = std::ffi::CString::new(text) {
+            // SAFETY: Format string is a static literal `c"%s"` and `c` is a valid C string.
+            unsafe {
+                libc::syslog(level.syslog(), c"%s".as_ptr(), c.as_ptr());
+            }
+        }
+    }
+}
+
+pub fn error(args: fmt::Arguments<'_>) {
+    log(Level::Error, args);
+}
+pub fn warn(args: fmt::Arguments<'_>) {
+    log(Level::Warn, args);
+}
+pub fn info(args: fmt::Arguments<'_>) {
+    log(Level::Info, args);
+}
+pub fn debug(args: fmt::Arguments<'_>) {
+    log(Level::Debug, args);
+}
+
+#[derive(Clone, Copy)]
+pub enum BackendOp {
+    Read,
+    Write,
+    Flush,
+    Zero,
+    Extents,
+}
+
+impl BackendOp {
+    fn name(self) -> &'static str {
+        match self {
+            BackendOp::Read => "read",
+            BackendOp::Write => "write",
+            BackendOp::Flush => "flush",
+            BackendOp::Zero => "zero",
+            BackendOp::Extents => "extents",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+struct Family {
+    ops: [AtomicU64; 9],
+    errors: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    slow: AtomicU64,
+    latency: [AtomicU64; 5],
+}
+
+impl Family {
+    const fn new() -> Self {
+        Self {
+            ops: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            errors: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            slow: AtomicU64::new(0),
+            latency: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+}
+
+struct Metrics {
+    nbd_accepted: AtomicU64,
+    nbd_current: AtomicU64,
+    nbd_handshake_rejected: AtomicU64,
+    nbd: Family,
+    backend: Family,
+    backend_opens: AtomicU64,
+    backend_open_errors: AtomicU64,
+}
+
+static METRICS: Metrics = Metrics {
+    nbd_accepted: AtomicU64::new(0),
+    nbd_current: AtomicU64::new(0),
+    nbd_handshake_rejected: AtomicU64::new(0),
+    nbd: Family::new(),
+    backend: Family::new(),
+    backend_opens: AtomicU64::new(0),
+    backend_open_errors: AtomicU64::new(0),
+};
+
+fn bucket(elapsed: Duration) -> usize {
+    let ns = elapsed.as_nanos();
+    if ns < 100_000 {
+        0
+    } else if ns < 1_000_000 {
+        1
+    } else if ns < 10_000_000 {
+        2
+    } else if ns < 100_000_000 {
+        3
+    } else {
+        4
+    }
+}
+
+pub fn nbd_op(cmd: u16) -> &'static str {
+    match cmd {
+        0 => "read",
+        1 => "write",
+        2 => "disc",
+        3 => "flush",
+        5 => "cache",
+        6 => "write_zeroes",
+        7 => "block_status",
+        _ => "other",
+    }
+}
+
+fn nbd_index(cmd: u16) -> usize {
+    if matches!(cmd, 0..=3 | 5..=7) {
+        cmd as usize
+    } else {
+        8
+    }
+}
+
+pub fn connection_accepted() {
+    if !metrics_enabled() {
+        return;
+    }
+    METRICS.nbd_accepted.fetch_add(1, Ordering::Relaxed);
+    METRICS.nbd_current.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn connection_closed() {
+    if !metrics_enabled() {
+        return;
+    }
+    let _ = METRICS
+        .nbd_current
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
+}
+
+pub fn handshake_rejected() {
+    if !metrics_enabled() {
+        return;
+    }
+    METRICS
+        .nbd_handshake_rejected
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_nbd(
+    volume: &VolumeStats,
+    cmd: u16,
+    offset: u64,
+    len: u32,
+    elapsed: Duration,
+    errno: i32,
+) {
+    if !metrics_enabled() {
+        return;
+    }
+    let idx = nbd_index(cmd);
+    let front = stats::frontend_op_from_nbd(cmd);
+    let lat = bucket(elapsed);
+    METRICS.nbd.ops[idx].fetch_add(1, Ordering::Relaxed);
+    METRICS.nbd.latency[lat].fetch_add(1, Ordering::Relaxed);
+    volume.frontend_ops[front].fetch_add(1, Ordering::Relaxed);
+    volume.frontend_latency[lat].fetch_add(1, Ordering::Relaxed);
+    if cmd == 0 && errno == 0 {
+        METRICS
+            .nbd
+            .bytes_read
+            .fetch_add(len as u64, Ordering::Relaxed);
+        volume
+            .frontend_read_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    } else if cmd == 1 && errno == 0 {
+        METRICS
+            .nbd
+            .bytes_written
+            .fetch_add(len as u64, Ordering::Relaxed);
+        volume
+            .frontend_written_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+    if errno != 0 {
+        METRICS.nbd.errors.fetch_add(1, Ordering::Relaxed);
+        volume.frontend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    let export = volume.name.as_str();
+    if elapsed >= SLOW {
+        METRICS.nbd.slow.fetch_add(1, Ordering::Relaxed);
+        volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
+        warn(format_args!(
+            "slow nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
+            nbd_op(cmd),
+            elapsed.as_micros()
+        ));
+    } else {
+        debug(format_args!(
+            "nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
+            nbd_op(cmd),
+            elapsed.as_micros()
+        ));
+    }
+}
+
+pub fn record_backend(
+    volume: &VolumeStats,
+    op: BackendOp,
+    offset: u64,
+    len: u64,
+    elapsed: Option<Duration>,
+    result: Result<(), &crate::core::Error>,
+) {
+    let Some(elapsed) = elapsed else {
+        if let Err(err) = result {
+            log_backend_failure(volume, op, offset, len, err);
+        }
+        return;
+    };
+    if !metrics_enabled() {
+        if let Err(err) = result {
+            log_backend_failure(volume, op, offset, len, err);
+        }
+        return;
+    }
+    let lat = bucket(elapsed);
+    METRICS.backend.ops[op.index()].fetch_add(1, Ordering::Relaxed);
+    METRICS.backend.latency[lat].fetch_add(1, Ordering::Relaxed);
+    volume.backend_ops[op.index()].fetch_add(1, Ordering::Relaxed);
+    volume.backend_latency[lat].fetch_add(1, Ordering::Relaxed);
+    let export = volume.name.as_str();
+    match result {
+        Ok(()) => {
+            if matches!(op, BackendOp::Read) {
+                METRICS.backend.bytes_read.fetch_add(len, Ordering::Relaxed);
+                volume.backend_read_bytes.fetch_add(len, Ordering::Relaxed);
+            } else if matches!(op, BackendOp::Write) {
+                METRICS
+                    .backend
+                    .bytes_written
+                    .fetch_add(len, Ordering::Relaxed);
+                volume
+                    .backend_written_bytes
+                    .fetch_add(len, Ordering::Relaxed);
+            }
+            debug(format_args!(
+                "backend {} export {export} offset {offset} len {len} {}us",
+                op.name(),
+                elapsed.as_micros()
+            ));
+        }
+        Err(err) => {
+            METRICS.backend.errors.fetch_add(1, Ordering::Relaxed);
+            volume.backend_errors.fetch_add(1, Ordering::Relaxed);
+            log_backend_failure(volume, op, offset, len, err);
+        }
+    }
+}
+
+fn log_backend_failure(
+    volume: &VolumeStats,
+    op: BackendOp,
+    offset: u64,
+    len: u64,
+    err: &crate::core::Error,
+) {
+    let export = volume.name.as_str();
+    let level = if matches!(
+        err.errno,
+        libc::EINVAL | libc::EROFS | libc::ENOSPC | libc::EPERM | libc::EBUSY | libc::ENOTSUP
+    ) {
+        Level::Info
+    } else {
+        Level::Warn
+    };
+    log(
+        level,
+        format_args!(
+            "backend {} export {export} offset {offset} len {len} errno {}: {}",
+            op.name(),
+            err.errno,
+            err.message
+        ),
+    );
+}
+
+pub fn volume_opened() {
+    if !metrics_enabled() {
+        return;
+    }
+    METRICS.backend_opens.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn volume_open_failed(export: &str, err: &crate::core::Error) {
+    if metrics_enabled() {
+        METRICS.backend_open_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    warn(format_args!(
+        "open export {export} failed errno {}: {}",
+        err.errno, err.message
+    ));
+}
+
+pub fn render() -> String {
+    let mut out = String::with_capacity(2048);
+    gauge(
+        &mut out,
+        "cubestor_nbd_connections_current",
+        METRICS.nbd_current.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_nbd_connections_accepted_total",
+        METRICS.nbd_accepted.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_nbd_handshake_rejected_total",
+        METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
+    );
+    for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
+        let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
+        counter_label(
+            &mut out,
+            "cubestor_nbd_requests_total",
+            "op",
+            name,
+            METRICS.nbd.ops[cmd as usize].load(Ordering::Relaxed),
+        );
+    }
+    counter(
+        &mut out,
+        "cubestor_nbd_request_errors_total",
+        METRICS.nbd.errors.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_nbd_read_bytes_total",
+        METRICS.nbd.bytes_read.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_nbd_written_bytes_total",
+        METRICS.nbd.bytes_written.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_nbd_slow_requests_total",
+        METRICS.nbd.slow.load(Ordering::Relaxed),
+    );
+    latency(
+        &mut out,
+        "cubestor_nbd_request_latency_seconds",
+        &METRICS.nbd.latency,
+    );
+
+    for op in [
+        BackendOp::Read,
+        BackendOp::Write,
+        BackendOp::Flush,
+        BackendOp::Zero,
+        BackendOp::Extents,
+    ] {
+        counter_label(
+            &mut out,
+            "cubestor_backend_ops_total",
+            "op",
+            op.name(),
+            METRICS.backend.ops[op.index()].load(Ordering::Relaxed),
+        );
+    }
+    counter(
+        &mut out,
+        "cubestor_backend_errors_total",
+        METRICS.backend.errors.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_backend_read_bytes_total",
+        METRICS.backend.bytes_read.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_backend_written_bytes_total",
+        METRICS.backend.bytes_written.load(Ordering::Relaxed),
+    );
+    latency(
+        &mut out,
+        "cubestor_backend_op_latency_seconds",
+        &METRICS.backend.latency,
+    );
+    counter(
+        &mut out,
+        "cubestor_backend_opens_total",
+        METRICS.backend_opens.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_backend_open_errors_total",
+        METRICS.backend_open_errors.load(Ordering::Relaxed),
+    );
+    out
+}
+
+pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
+    if let Some(name) = export {
+        let Some(volume) = stats::volume(name) else {
+            return Err(format!("no such export {name}"));
+        };
+        let mut out = String::new();
+        out.push_str("ok\n");
+        emit_volume(&mut out, &volume);
+        out.push_str("end\n");
+        return Ok(out);
+    }
+    let mut out = String::new();
+    out.push_str("ok\n");
+    out.push_str("scope global\n");
+    kv(
+        &mut out,
+        "connections_current",
+        METRICS.nbd_current.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "connections_accepted",
+        METRICS.nbd_accepted.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "handshake_rejected",
+        METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
+    );
+    emit_nbd_family(&mut out, "nbd", &METRICS.nbd);
+    emit_backend_family(&mut out, "backend", &METRICS.backend);
+    kv(
+        &mut out,
+        "backend.opens",
+        METRICS.backend_opens.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "backend.open_errors",
+        METRICS.backend_open_errors.load(Ordering::Relaxed),
+    );
+    for volume in stats::volumes() {
+        emit_volume(&mut out, &volume);
+    }
+    out.push_str("end\n");
+    Ok(out)
+}
+
+fn emit_volume(out: &mut String, volume: &VolumeStats) {
+    out.push_str("scope export ");
+    out.push_str(&volume.name);
+    out.push('\n');
+    kv(out, "sessions", volume.sessions.load(Ordering::Relaxed));
+    kv(out, "opens", volume.opens.load(Ordering::Relaxed));
+    for (i, name) in stats::FRONTEND_OPS.iter().enumerate() {
+        kv(
+            out,
+            &format!("frontend.{name}.ops"),
+            volume.frontend_ops[i].load(Ordering::Relaxed),
+        );
+    }
+    kv(
+        out,
+        "frontend.read.bytes",
+        volume.frontend_read_bytes.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        "frontend.write.bytes",
+        volume.frontend_written_bytes.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        "frontend.errors",
+        volume.frontend_errors.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        "frontend.slow",
+        volume.frontend_slow.load(Ordering::Relaxed),
+    );
+    emit_latency(out, "frontend.latency", &volume.frontend_latency);
+    for (i, name) in stats::BACKEND_OPS.iter().enumerate() {
+        kv(
+            out,
+            &format!("backend.{name}.ops"),
+            volume.backend_ops[i].load(Ordering::Relaxed),
+        );
+    }
+    kv(
+        out,
+        "backend.read.bytes",
+        volume.backend_read_bytes.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        "backend.write.bytes",
+        volume.backend_written_bytes.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        "backend.errors",
+        volume.backend_errors.load(Ordering::Relaxed),
+    );
+    emit_latency(out, "backend.latency", &volume.backend_latency);
+}
+
+fn emit_nbd_family(out: &mut String, prefix: &str, family: &Family) {
+    for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
+        let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
+        kv(
+            out,
+            &format!("{prefix}.{name}.ops"),
+            family.ops[cmd as usize].load(Ordering::Relaxed),
+        );
+    }
+    kv(
+        out,
+        &format!("{prefix}.read.bytes"),
+        family.bytes_read.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        &format!("{prefix}.write.bytes"),
+        family.bytes_written.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        &format!("{prefix}.errors"),
+        family.errors.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        &format!("{prefix}.slow"),
+        family.slow.load(Ordering::Relaxed),
+    );
+    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+}
+
+fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
+    for op in [
+        BackendOp::Read,
+        BackendOp::Write,
+        BackendOp::Flush,
+        BackendOp::Zero,
+        BackendOp::Extents,
+    ] {
+        kv(
+            out,
+            &format!("{prefix}.{}.ops", op.name()),
+            family.ops[op.index()].load(Ordering::Relaxed),
+        );
+    }
+    kv(
+        out,
+        &format!("{prefix}.read.bytes"),
+        family.bytes_read.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        &format!("{prefix}.write.bytes"),
+        family.bytes_written.load(Ordering::Relaxed),
+    );
+    kv(
+        out,
+        &format!("{prefix}.errors"),
+        family.errors.load(Ordering::Relaxed),
+    );
+    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+}
+
+fn emit_latency(out: &mut String, prefix: &str, buckets: &[AtomicU64; 5]) {
+    for (name, cell) in stats::LATENCY.iter().zip(buckets.iter()) {
+        kv(
+            out,
+            &format!("{prefix}.{name}"),
+            cell.load(Ordering::Relaxed),
+        );
+    }
+}
+
+fn kv(out: &mut String, key: &str, value: u64) {
+    out.push_str(key);
+    out.push(' ');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+fn counter(out: &mut String, name: &str, value: u64) {
+    out.push_str("# TYPE ");
+    out.push_str(name);
+    out.push_str(" counter\n");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+fn gauge(out: &mut String, name: &str, value: u64) {
+    out.push_str("# TYPE ");
+    out.push_str(name);
+    out.push_str(" gauge\n");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+fn counter_label(out: &mut String, name: &str, label: &str, label_value: &str, value: u64) {
+    out.push_str(name);
+    out.push('{');
+    out.push_str(label);
+    out.push_str("=\"");
+    out.push_str(label_value);
+    out.push_str("\"} ");
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
+fn latency(out: &mut String, name: &str, buckets: &[AtomicU64; 5]) {
+    const BOUNDS: [&str; 5] = ["0.0001", "0.001", "0.01", "0.1", "+Inf"];
+    let mut cumulative = 0u64;
+    for (bound, cell) in BOUNDS.iter().zip(buckets.iter()) {
+        cumulative += cell.load(Ordering::Relaxed);
+        out.push_str(name);
+        out.push_str("_bucket{le=\"");
+        out.push_str(bound);
+        out.push_str("\"} ");
+        out.push_str(&cumulative.to_string());
+        out.push('\n');
+    }
+    out.push_str(name);
+    out.push_str("_count ");
+    out.push_str(&cumulative.to_string());
+    out.push('\n');
+}
+
+pub fn refresh_stats() {
+    let Some(path) = STATS_PATH.get() else {
+        return;
+    };
+    if let Err(err) = write_stats(path) {
+        warn(format_args!("write stats {}: {err}", path.display()));
+    }
+}
+
+pub fn log_snapshot() {
+    info(format_args!("metrics\n{}", render()));
+    refresh_stats();
+}
+
+fn write_stats(path: &Path) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let text = render();
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_file_reopens_after_the_path_is_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-log-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cubestord.log");
+        let mut log_file = LogFile {
+            path: path.clone(),
+            file: open_append(&path).unwrap(),
+            last_check: std::time::Instant::now(),
+        };
+        writeln!(log_file.file, "first").unwrap();
+        let rotated = dir.join("cubestord.log.1");
+        fs::rename(&path, &rotated).unwrap();
+        refresh_log(&mut log_file);
+        writeln!(log_file.file, "second").unwrap();
+        log_file.file.sync_all().unwrap();
+        let old = fs::read_to_string(&rotated).unwrap();
+        let new = fs::read_to_string(&path).unwrap();
+        assert!(old.contains("first"), "{old}");
+        assert!(!old.contains("second"), "{old}");
+        assert!(new.contains("second"), "{new}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn levels_parse() {
+        assert_eq!(parse_level("debug").unwrap(), Level::Debug);
+        assert_eq!(parse_level("WARN").unwrap(), Level::Warn);
+        assert!(parse_level("loud").is_err());
+    }
+
+    #[test]
+    fn render_contains_backend_and_nbd_series() {
+        set_metrics_enabled(true);
+        record_nbd(
+            stats::volume_stats("vol").as_ref(),
+            0,
+            0,
+            4096,
+            Duration::from_micros(50),
+            0,
+        );
+        let text = render();
+        assert!(text.contains("cubestor_nbd_requests_total{op=\"read\"} "));
+        assert!(text.contains("cubestor_nbd_request_latency_seconds_bucket{le=\"0.0001\"} "));
+        assert!(text.contains("cubestor_backend_ops_total{op=\"read\"}"));
+    }
+}
