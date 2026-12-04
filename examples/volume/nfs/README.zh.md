@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-`nfs` 二进制 Volume 插件让不同 Worker 上的沙箱共享一个 NFSv3 目录。Cubelet 按需挂载卷，通过 virtiofs 将目录提供给沙箱。同一 Worker、同一 Cubelet namespace 内的沙箱共享底层挂载，最后一个沙箱解除绑定后才卸载。
+`nfs` 二进制 Volume 插件让不同 Worker 上的沙箱共享一个 NFS 目录（NFSv3 或 NFSv4 的 4.0/4.1/4.2）。Cubelet 按需挂载卷，通过 virtiofs 将目录提供给沙箱。同一 Worker、同一 Cubelet namespace 内的沙箱共享底层挂载，最后一个沙箱解除绑定后才卸载。
 
 ## 构建与配置
 
@@ -12,7 +12,7 @@
 go build -o cube-volume-nfs ./cmd/cube-volume-nfs
 ```
 
-将二进制安装到 CubeMaster 和所有可能承载该卷的 Cubelet。一键部署和 Kubernetes 发布包尚未包含此插件，需要单独构建、安装。每个 Cubelet 都需要 Linux NFS 客户端工具、挂载文件系统的权限，以及到 NFS 服务器和 `mountd` 的网络连接。
+将二进制安装到 CubeMaster 和所有可能承载该卷的 Cubelet。一键部署和 Kubernetes 发布包尚未包含此插件，需要单独构建、安装。每个 Cubelet 都需要 Linux NFS 客户端工具、挂载文件系统的权限，以及到 NFS 服务器的网络连接（NFSv3 另需 `mountd` 可达，NFSv4 只需服务器的 2049 端口）。
 
 在 CubeMaster 的 `conf.yaml` 中注册插件：
 
@@ -36,7 +36,17 @@ CubeMaster 使用列表中的第一个卷插件作为默认驱动。除非所有
 
 在每个 CubeMaster 上挂载同一个 NFS export，并将 `CUBE_NFS_CONTROL_ROOT` 设置为该挂载的绝对路径，例如 `/mnt/nfs-volumes`。CubeMaster 需要在预建卷目录内创建绑定文件和硬链接的权限。
 
-在 Cubelet 进程环境中设置 `CUBE_NFS_EXPORT`，例如 `nfs.example:/exports/volumes`。插件按需挂载 `<export>/<volume-id>`，验证 CubeMaster 保存的绑定，只向沙箱暴露其 `data` 子目录。export 必须允许 Worker 以读写方式挂载这些子目录。Cubelet 进程的 `PATH` 中应包含 `mount.nfs` 和 `umount`。部署和 SDK 配置参见 [Volume 插件指南](../../../docs/zh/guide/volume-plugin.md)。
+在 Cubelet 进程环境中设置 `CUBE_NFS_EXPORT`，例如 `nfs.example:/exports/volumes`。插件按需挂载 `<export>/<volume-id>`，验证 CubeMaster 保存的绑定，只向沙箱暴露其 `data` 子目录。export 必须允许 Worker 以读写方式挂载这些子目录。同一环境中设置 `CUBE_NFS_VERSION` 为 `3`（默认）、`4`、`4.0`、`4.1` 或 `4.2` 以固定协议版本；NFSv4 对服务器配置和 `CUBE_NFS_EXPORT` 语义的影响见 [NFS 协议版本](#nfs-协议版本)。Cubelet 进程的 `PATH` 中应包含 `mount.nfs` 和 `umount`。部署和 SDK 配置参见 [Volume 插件指南](../../../docs/zh/guide/volume-plugin.md)。
+
+### NFS 协议版本
+
+`CUBE_NFS_VERSION` 为每次挂载固定协议版本：`3`（默认，保持既有部署行为不变）、`4`（等价 `4.0`）、`4.0`、`4.1` 或 `4.2`。插件不让 `mount.nfs` 自动协商版本：固定版本才能让挂载校验保持严格——插件明确知道 `/proc/self/mountinfo` 中应当出现的文件系统类型和选项集合——也避免 Worker 上 `/etc/nfsmount.conf` 的默认值在集群不知情时改变协议。整个集群应统一使用一个版本：v3 的 export 路径与 v4 的伪根路径是两套拼写，混用版本的集群无法可靠共享卷目录。CubeMaster 上的 `CUBE_NFS_CONTROL_ROOT` 应从同一导出树、以同一版本挂载。
+
+NFSv4 下，`CUBE_NFS_EXPORT` 按服务器伪根（pseudoroot）的相对路径解释：`nfs.example:/` 表示卷目录直接位于伪根之下，`nfs.example:/volumes` 表示位于伪根的 `volumes` 子树下。服务器应将整个卷目录树作为单个 NFSv4 导出并设置 `fsid=0`（嵌套导出需加 `crossmnt`）；中间目录不在伪根树内时，按卷子目录挂载会失败。
+
+NFSv4 只要求 Worker 能访问服务器的 2049 端口，NFSv3 所需的 `mountd` 和 portmapper 端点不再需要。NFSv4 文件锁内建于协议，Worker 不需要为 v4 挂载运行 `rpc.statd`（v3 挂载因插件不传 `nolock`，仍依赖 `lockd`/`rpc.statd`）。NFSv4.0 及之后的挂载在 `/proc/self/mountinfo` 中注册为 `nfs4` 文件系统类型，插件对 v4 严格期望该类型，遗留的 v3 挂载不会被静默复用为 v4 卷。
+
+NFSv4 的文件归属通过字符串 principal 经各 Worker 的 `rpc.idmapd` 解析：idmapd 配置错误会表现为挂载内文件归属为 `nobody`，并破坏非特权沙箱的访问；注册卷之前应先在每个 Worker 上验证 uid 解析正常。NFSv4 服务器重启后，客户端 I/O 会在服务器宽限期内阻塞（挂载本身仍有效），请据此安排恢复时间。
 
 ## 注册与挂载
 
@@ -57,7 +67,7 @@ with Sandbox.create(volume_mounts={"/workspace": volume}) as writer:
         print(reader.files.read("/workspace/example.txt"))
 ```
 
-底层挂载使用 `rw,nosuid,nodev`。复用挂载前，插件会检查其来源和访问模式。Cubelet 通过 bind mount 和 virtiofs 为每个沙箱实施只读限制。实际写权限取决于 NFS export、UID/GID 映射、目录权限、ACL 和 `root_squash`。外部应用也可使用同一 NFS 目录。父目录应由平台管理，并限制沙箱工作负载直接访问 export 的网络权限。
+底层挂载使用 `rw,nosuid,nodev`，协议版本由 `CUBE_NFS_VERSION` 固定。复用挂载前，插件会检查其来源和访问模式。Cubelet 通过 bind mount 和 virtiofs 为每个沙箱实施只读限制。实际写权限取决于 NFS export、UID/GID 映射、目录权限、ACL 和 `root_squash`。外部应用也可使用同一 NFS 目录。父目录应由平台管理，并限制沙箱工作负载直接访问 export 的网络权限。
 
 使用测试卷验证跨 Worker 读写、只读沙箱写入被拒绝，以及沙箱退出后数据仍然存在。
 
