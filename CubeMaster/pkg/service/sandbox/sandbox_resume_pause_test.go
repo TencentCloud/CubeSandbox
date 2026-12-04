@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	dbmodels "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
@@ -387,6 +388,91 @@ func TestResumePlacementCallsDecideWhenS3Ready(t *testing.T) {
 	require.True(t, got.CrossNode)
 }
 
+func TestResumeAfterPauseTimeout(t *testing.T) {
+	const sandboxID = "sandbox"
+	alreadyRunning := int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
+	cases := []struct {
+		name         string
+		state        cubebox.ContainerState
+		restartState string
+		noNode       bool
+		missing      bool
+		probeError   bool
+		deleteError  bool
+		definiteFail bool
+		wantDelete   bool
+		wantReason   string
+		wantRunning  bool
+	}{
+		{name: "running clears binding", state: cubebox.ContainerState_CONTAINER_RUNNING, wantDelete: true, wantRunning: true},
+		{name: "running with delete error", state: cubebox.ContainerState_CONTAINER_RUNNING, deleteError: true, wantDelete: true},
+		{name: "exited", state: cubebox.ContainerState_CONTAINER_EXITED, restartState: "Failed", wantReason: resumeUnrecoverable},
+		{name: "exited with restart pending", state: cubebox.ContainerState_CONTAINER_EXITED, restartState: "BackOff"},
+		{name: "pausing", state: cubebox.ContainerState_CONTAINER_PAUSING},
+		{name: "unknown", state: cubebox.ContainerState_CONTAINER_UNKNOWN},
+		{name: "probe error", probeError: true},
+		{name: "missing from registered source", missing: true, wantReason: resumeUnrecoverable},
+		{name: "missing from last known address", missing: true, noNode: true},
+		{name: "definite failure", definiteFail: true, wantReason: resumeUnrecoverable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			lastError := "rpc deadline exceeded"
+			if tc.definiteFail {
+				lastError = "snapshot creation failed"
+			}
+			patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+				return &pausesnap.Record{SnapshotID: "snapshot", Status: pausesnap.StatusFailed, LastError: lastError, NodeID: "worker", NodeIP: "old-address"}, nil
+			})
+			patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+				require.Equal(t, "worker", id)
+				return &node.Node{IP: "current-address", Healthy: true}, !tc.noNode
+			})
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+			probed := false
+			patches.ApplyFunc(cubelet.List, func(_ context.Context, address string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				require.False(t, probed)
+				probed = true
+				wantAddress := "current-address"
+				if tc.noNode {
+					wantAddress = "old-address"
+				}
+				require.Equal(t, wantAddress, address)
+				require.Equal(t, sandboxID, req.GetId())
+				if tc.probeError {
+					return nil, errors.New("probe unavailable")
+				}
+				if tc.missing {
+					return &cubebox.ListCubeSandboxResponse{}, nil
+				}
+				container := &cubebox.Container{Id: sandboxID, State: tc.state, RestartStats: &cubebox.RestartStats{RestartState: tc.restartState}}
+				return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{Id: sandboxID, Containers: []*cubebox.Container{container}}}}, nil
+			})
+			deleted := false
+			patches.ApplyFunc(pausesnap.Delete, func(_ context.Context, id string) error {
+				require.Equal(t, "snapshot", id)
+				deleted = true
+				if tc.deleteError {
+					return errors.New("DB unavailable")
+				}
+				return nil
+			})
+			ret := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: sandboxID}, "fallback-address").Ret
+			wantCode := int(errorcode.ErrorCode_MasterParamsError)
+			if tc.wantRunning {
+				wantCode = alreadyRunning
+				require.Equal(t, "sandbox sandbox is already running", ret.RetMsg)
+			}
+			require.Equal(t, wantCode, ret.RetCode)
+			require.Equal(t, tc.wantReason, ret.RetReason)
+			require.Equal(t, !tc.definiteFail, probed)
+			require.Equal(t, tc.wantDelete, deleted)
+		})
+	}
+}
+
 // A resume that lost the race to another resume finds no pause binding. If
 // Cubelet reports the sandbox RUNNING the outcome is "already running"
 // (TaskStateInvalid), not a hard params error.
@@ -434,6 +520,9 @@ func TestResumeWithoutBindingReportsAlreadyRunning(t *testing.T) {
 				&types.UpdateRequest{SandboxID: sandboxID, Action: "resume"}, "10.0.0.1")
 			require.Equal(t, tc.wantCode, rsp.Ret.RetCode)
 			require.Contains(t, rsp.Ret.RetMsg, tc.wantMsg)
+			if tc.wantCode == int(errorcode.ErrorCode_MasterParamsError) {
+				require.Equal(t, resumeUnrecoverable, rsp.Ret.RetReason)
+			}
 		})
 	}
 }

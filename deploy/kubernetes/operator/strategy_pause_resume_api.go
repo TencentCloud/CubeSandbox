@@ -160,11 +160,7 @@ func resumeConverged(err error) bool {
 	return status.Message == "sandbox not found" || strings.HasSuffix(status.Message, " is already running")
 }
 
-func resumeSnapshotUnavailable(id string, err error) bool {
+func resumeSnapshotUnavailable(err error) bool {
 	var status *masterStatus
-	if !errors.As(err, &status) || status.Code != masterParams {
-		return false
-	}
-	const failed = "cannot resume: pause snapshot status=FAILED"
-	return status.Reason == "resume_unrecoverable" || status.Message == "no pause snapshot for sandbox "+id || status.Message == failed || strings.HasPrefix(status.Message, failed+" (")
+	return errors.As(err, &status) && status.Code == masterParams && status.Reason == "resume_unrecoverable"
 }

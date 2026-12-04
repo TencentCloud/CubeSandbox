@@ -269,7 +269,7 @@ func (s *pauseResumeStrategy) resumeBatch(ctx context.Context, state *pauseResum
 		if resumeConverged(err) {
 			continue
 		}
-		if resumeSnapshotUnavailable(id, err) {
+		if resumeSnapshotUnavailable(err) {
 			log.Printf("skip upgrade resume for sandbox %s: %v", id, err)
 			continue
 		}

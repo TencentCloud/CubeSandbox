@@ -198,15 +198,15 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 		t.Run(fmt.Sprintf("abort=%v", abort), func(t *testing.T) {
 			ctx := context.Background()
 			api := &pauseTestAPI{healthy: true, ip: "pod-address", sandboxes: map[string]int{"retry": sandboxPaused}, resumeErrors: map[string]masterStatus{
-				"missing":  {Code: masterParams, Message: "no pause snapshot for sandbox missing"},
-				"failed":   {Code: masterParams, Message: "cannot resume: pause snapshot status=FAILED (snapshot creation failed)"},
-				"failed2":  {Code: masterParams, Message: "cannot resume: pause snapshot status=FAILED"},
+				"missing":  {Code: masterParams, Message: "no pause snapshot for sandbox missing", Reason: "resume_unrecoverable"},
+				"failed":   {Code: masterParams, Message: "cannot resume: pause snapshot status=FAILED (snapshot creation failed)", Reason: "resume_unrecoverable"},
+				"running":  {Code: 130490, Message: "sandbox running is already running"},
 				"retry":    {Code: masterParams, Message: "cannot resume: pause snapshot status=CREATING"},
 				"heal":     {Code: masterParams, Message: "cannot resume: pause timeout heal complete failed: connection lost"},
-				"gone":     {Code: masterParams, Message: "volume unavailable", Reason: "resume_unrecoverable"},
+				"gone":     {Code: masterParams, Message: "cannot resume: pause rpc timed out and sandbox has exited or is missing", Reason: "resume_unrecoverable"},
 				"db":       {Code: masterParams, Message: "volume unavailable"},
 				"probe":    {Code: masterParams, Message: "cannot resume: pause rpc timed out and cubelet is not PAUSED"},
-				"wrong-id": {Code: masterParams, Message: "no pause snapshot for sandbox another"},
+				"unmarked": {Code: masterParams, Message: "cannot resume: pause snapshot status=FAILED"},
 				"conflict": {Code: masterConflict, Message: "sandbox lifecycle operation in progress; retry later"},
 			}}
 			newStrategy, node, set, _ := pauseFixture(t, api)
@@ -218,7 +218,7 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			state.recordPaused("missing", "failed", "failed2", "retry", "heal", "gone", "db", "probe", "wrong-id", "conflict")
+			state.recordPaused("missing", "failed", "running", "retry", "heal", "gone", "db", "probe", "unmarked", "conflict")
 			state.IsolatedByUpgrade = false
 			if err := strategy.saveState(ctx, state, false); err != nil {
 				t.Fatal(err)
@@ -239,13 +239,24 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 			slices.Sort(state.paused)
-			if !slices.Equal(state.paused, []string{"conflict", "db", "heal", "probe", "retry", "wrong-id"}) {
+			if !slices.Equal(state.paused, []string{"conflict", "db", "heal", "probe", "retry", "unmarked"}) {
 				t.Fatalf("unexpected remaining recovery list: %v", state.paused)
 			}
 			api.mu.Lock()
 			api.resumeErrors = nil
 			api.mu.Unlock()
-			if done, err := finish(); !done || err != nil {
+			if abort {
+				set.Annotations[upgradeStrategyKey] = pauseResume
+				ctrl := &controller{client: fake.NewSimpleClientset(set), namespace: set.Namespace}
+				options := settings{strategy: strategy}
+				if err := ctrl.abortUpgrade(ctx, options, set, false); err != nil {
+					t.Fatal(err)
+				}
+				updated, err := ctrl.client.AppsV1().StatefulSets(set.Namespace).Get(ctx, set.Name, metav1.GetOptions{})
+				if err != nil || updated.Annotations[upgradePhaseKey] != "" {
+					t.Fatalf("abort did not release the rollout slot: %v, %v", updated, err)
+				}
+			} else if done, err := finish(); !done || err != nil {
 				t.Fatalf("recovery did not finish when retries converged: %v, %v", done, err)
 			}
 			if _, err := strategy.loadState(ctx, set); !apierrors.IsNotFound(err) {
