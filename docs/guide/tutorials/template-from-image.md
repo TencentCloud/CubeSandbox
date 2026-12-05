@@ -63,6 +63,19 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
+::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
+
+If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
+
 ### Configure container lifecycle hooks
 
 Use the optional `lifecycle` field in the CubeAPI `POST /templates` request to run commands when a sandbox starts or is gracefully deleted. You can configure either hook or both. In each `exec.command` array, the first element is an executable available in the image and the remaining elements are its arguments. The command runs as the container user.
@@ -100,49 +113,6 @@ Commands run directly, without an implicit shell. The executable (`command[0]`) 
 The hooks are skipped during template snapshot builds and when an existing sandbox is paused, resumed, or restarted.
 
 The separate sandbox-level `lifecycle` object accepted by `POST /sandboxes` controls idle behavior through `onTimeout` and `autoResume`. It is distinct from the template container lifecycle hooks accepted by `POST /templates`.
-
-### Guest Kernel Command Line Parameters
-
-`create-from-image` can append extra parameters to the guest kernel command line. This is intended for memory-overcommit tuning, where the setup relies on DAMON-based reclaim (`damon_reclaim.*`) and free page reporting (`page_reporting.*`).
-
-Use `--kernel-cmdline-append` to pass parameters directly. The flag is repeatable, and each value is a single `module.param` or `module.param=value` entry:
-
-```bash
-cubemastercli tpl create-from-image \
-  --image  ghcr.io/tencentcloud/cubesandbox-base:latest \
-  --writable-layer-size 1G \
-  --memory 4096 \
-  --kernel-cmdline-append damon_reclaim.enabled=Y \
-  --kernel-cmdline-append damon_reclaim.min_age=1000000 \
-  --kernel-cmdline-append page_reporting.page_reporting_order=6
-```
-
-Only `page_reporting.*` and `damon_reclaim.*` are accepted. Each entry must match `^(page_reporting|damon_reclaim)\.[A-Za-z0-9_.]+(=[A-Za-z0-9_,.:/-]*)?$`. Whitespace, control characters and shell metacharacters are rejected, so a value cannot smuggle extra tokens into the guest command line. The user-supplied list is capped at 1024 bytes, well below the 2048-byte guest cmdline buffer on aarch64. Invalid parameters fail at `create-from-image` time, before the template build starts.
-
-DAMON needs a physical address range to monitor. Pass `damon_reclaim.monitor_region_start` and `damon_reclaim.monitor_region_end` explicitly: the two must be set together and `start` must be lower than `end`. Both decimal and `0x`-prefixed values are accepted. On amd64 a 4096 MiB guest maps RAM from page `4096` up to `5368709120` (5 GiB, the RAM size plus the 1 GiB PCI hole), so a full invocation looks like:
-
-```bash
-cubemastercli tpl create-from-image \
-  --image  ghcr.io/tencentcloud/cubesandbox-base:latest \
-  --writable-layer-size 1G \
-  --memory 4096 \
-  --kernel-cmdline-append damon_reclaim.enabled=Y \
-  --kernel-cmdline-append damon_reclaim.min_age=1000000 \
-  --kernel-cmdline-append page_reporting.page_reporting_order=6 \
-  --kernel-cmdline-append damon_reclaim.monitor_region_start=4096 \
-  --kernel-cmdline-append damon_reclaim.monitor_region_end=5368709120
-```
-
-Templates are full MicroVM memory snapshots, so the parameters (and the monitor region) are baked into the snapshot when the template is built. A sandbox created from the template restores the same kernel command line and DAMON state, and its CPU/RAM match the template. Memory hot-added by a later dynamic resize is not part of the snapshot, so it is not covered by the monitor region. To change the parameters, rebuild the template.
-
-The guest kernel command line is sandbox-wide: every container in the sandbox shares the same VM. Only CubeMaster's internal API (`POST /cube/template/from-image`, `POST /cube/sandbox`) and `cubemastercli` can set the equivalent `containers[0].annotations["cube.vm.kernel.cmdline.append"]` (a JSON array of strings); the CubeAPI REST facade (`POST /templates`, `POST /sandboxes`) cannot, because `CreateTemplateContainerOverrides` has no annotations field and `create_sandbox` hardcodes `containers = []`. Setting it on any other container, or on the sandbox request itself, is rejected. For a full memory snapshot the annotation has no effect on an existing sandbox, because the guest restores the command line captured at build time.
-
-The parameters take effect only if the guest kernel is built with DAMON support (`CONFIG_DAMON_RECLAIM=y`). `damon_reclaim.enabled` defaults to `false`, so a guest that does not pass `damon_reclaim.enabled=Y` behaves exactly as before. To confirm the parameters reached the guest:
-
-```bash
-cat /proc/cmdline
-cat /sys/module/damon_reclaim/parameters/enabled   # expects Y
-```
 
 ## Step 3 — Monitor Progress
 

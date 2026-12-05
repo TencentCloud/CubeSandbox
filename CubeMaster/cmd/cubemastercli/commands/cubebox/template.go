@@ -26,9 +26,9 @@ import (
 	commands "github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	api "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/urfave/cli"
 )
@@ -1859,11 +1859,13 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 		// Validate the allowlist here so bad params fail at submit time, not
 		// when the template build sandbox is created.
-		filtered, err := sandbox.ValidateVMKernelCmdline(string(raw))
+		filtered, err := kernelcmdline.Validate(string(raw))
 		if err != nil {
 			return nil, err
 		}
-		overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		if filtered != "" {
+			overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		}
 	}
 	return overrides, nil
 }

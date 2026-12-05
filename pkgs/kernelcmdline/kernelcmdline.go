@@ -22,12 +22,6 @@ import (
 // aarch64.
 const MaxBytes = 1024
 
-// MaxUnionBytes bounds the merged annotation value: the user params plus the
-// internally generated video params. Validate only caps the user part, so the
-// union checks the total against the 2048-byte guest cmdline buffer on
-// aarch64.
-const MaxUnionBytes = 2048
-
 const (
 	startPrefix = "damon_reclaim.monitor_region_start="
 	endPrefix   = "damon_reclaim.monitor_region_end="
@@ -46,7 +40,7 @@ var AllowedPattern = regexp.MustCompile(
 // when there is nothing to pass through.
 //
 // An explicit monitor_region bound must be a positive integer with
-// start < end; a zero value counts as unset.
+// start < end; a bare key or a zero-valued bound is rejected.
 func Validate(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -61,7 +55,10 @@ func Validate(raw string) (string, error) {
 		return "", fmt.Errorf("kernel cmdline append must be a JSON array of strings: %w", err)
 	}
 	out := make([]string, 0, len(params))
-	var startVal, endVal uint64
+	var (
+		startVal, endVal uint64
+		hasStart, hasEnd bool
+	)
 	for _, p := range params {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -74,30 +71,34 @@ func Validate(raw string) (string, error) {
 		// as an unparseable bound returns InvalidParamFormat instead of
 		// surfacing later as an internal error during sandbox creation.
 		switch {
+		case p == strings.TrimSuffix(startPrefix, "="), p == strings.TrimSuffix(endPrefix, "="):
+			return "", fmt.Errorf("%s requires a value", p)
 		case strings.HasPrefix(p, startPrefix):
 			v, err := parseMonitorRegionBound(p, startPrefix)
 			if err != nil {
 				return "", err
 			}
-			startVal = v
+			startVal, hasStart = v, true
 		case strings.HasPrefix(p, endPrefix):
 			v, err := parseMonitorRegionBound(p, endPrefix)
 			if err != nil {
 				return "", err
 			}
-			endVal = v
+			endVal, hasEnd = v, true
 		}
 		out = append(out, p)
 	}
 
-	// A zero value counts as unset, so an unpaired bound is rejected.
-	if startVal != 0 || endVal != 0 {
-		if startVal == 0 || endVal == 0 || startVal >= endVal {
-			return "", fmt.Errorf(
-				"damon_reclaim.monitor_region_start and damon_reclaim.monitor_region_end "+
-					"must both be set to positive integers with start < end (got %d and %d)",
-				startVal, endVal)
-		}
+	if hasStart != hasEnd {
+		return "", fmt.Errorf(
+			"damon_reclaim.monitor_region_start and damon_reclaim.monitor_region_end "+
+				"must both be set (got start=%t, end=%t)", hasStart, hasEnd)
+	}
+	if hasStart && (startVal == 0 || endVal == 0 || startVal >= endVal) {
+		return "", fmt.Errorf(
+			"damon_reclaim.monitor_region_start and damon_reclaim.monitor_region_end "+
+				"must both be positive integers with start < end (got %d and %d)",
+			startVal, endVal)
 	}
 
 	if len(out) == 0 {
@@ -111,9 +112,11 @@ func Validate(raw string) (string, error) {
 }
 
 // parseMonitorRegionBound parses the value of a monitor_region_start/end entry
-// as a non-negative decimal or 0x-prefixed integer. Octal, binary, and
-// underscore-separated forms are rejected so each bound has exactly one
-// interpretation.
+// as a non-negative decimal or 0x-prefixed integer. The guest kernel parses
+// module params with kstrtoul(..., 0), so a leading-zero decimal is octal
+// (and e.g. "09" is invalid); such forms are rejected so the value validated
+// here is the value the kernel sees. Binary, octal and underscore-separated
+// forms are rejected for the same reason.
 func parseMonitorRegionBound(param, prefix string) (uint64, error) {
 	value := strings.TrimPrefix(param, prefix)
 	var (
@@ -123,6 +126,8 @@ func parseMonitorRegionBound(param, prefix string) (uint64, error) {
 	switch {
 	case strings.HasPrefix(value, "0x"), strings.HasPrefix(value, "0X"):
 		v, err = strconv.ParseUint(value[2:], 16, 64)
+	case len(value) > 1 && value[0] == '0':
+		return 0, fmt.Errorf("%s must not use a leading-zero decimal (the guest kernel parses it as octal); use decimal or 0x", param)
 	default:
 		v, err = strconv.ParseUint(value, 10, 64)
 	}
@@ -173,10 +178,6 @@ func Union(a, b string) (string, error) {
 	out, err := json.Marshal(merged)
 	if err != nil {
 		return "", fmt.Errorf("marshal kernel cmdline append: %w", err)
-	}
-	if len(out) > MaxUnionBytes {
-		return "", fmt.Errorf("kernel cmdline append union is %d bytes, exceeds the %d-byte limit",
-			len(out), MaxUnionBytes)
 	}
 	return string(out), nil
 }

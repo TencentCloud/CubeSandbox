@@ -63,6 +63,19 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
+
+如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
+
 ### 配置容器生命周期钩子
 
 通过 CubeAPI 的 `POST /templates` 请求体中的可选字段 `lifecycle`，可以在沙箱启动或优雅删除时执行命令。可以只配置一个钩子，也可以同时配置两个。`exec.command` 数组的首项是镜像中可用的可执行程序，其余各项是传给该程序的参数。命令以容器用户身份运行。
@@ -100,49 +113,6 @@ cubemastercli tpl create-from-image \
 构建模板快照或暂停、恢复、重启已有沙箱时会跳过这两个钩子。
 
 `POST /sandboxes` 接受的沙箱级 `lifecycle` 对象通过 `onTimeout` 和 `autoResume` 控制空闲时的行为，与 `POST /templates` 接受的模板容器生命周期钩子是不同的配置。
-
-### Guest Kernel 命令行参数
-
-`create-from-image` 可以向 guest 内核命令行追加额外参数，主要用于内存超分场景下调优基于 DAMON 的回收（`damon_reclaim.*`）和空闲页上报（`page_reporting.*`）。
-
-直接用 `--kernel-cmdline-append` 传入参数。该标志可重复，每个值是一条 `module.param` 或 `module.param=value`：
-
-```bash
-cubemastercli tpl create-from-image \
-  --image  ghcr.io/tencentcloud/cubesandbox-base:latest \
-  --writable-layer-size 1G \
-  --memory 4096 \
-  --kernel-cmdline-append damon_reclaim.enabled=Y \
-  --kernel-cmdline-append damon_reclaim.min_age=1000000 \
-  --kernel-cmdline-append page_reporting.page_reporting_order=6
-```
-
-只允许 `page_reporting.*` 与 `damon_reclaim.*` 两个模块，每条参数必须匹配 `^(page_reporting|damon_reclaim)\.[A-Za-z0-9_.]+(=[A-Za-z0-9_,.:/-]*)?$`。含空白、控制字符或 shell 元字符的参数会被拒绝，避免把额外 token 注入 guest 命令行。用户提供的列表上限为 1024 字节，远低于 aarch64 上 2048 字节的 guest cmdline 缓冲。非法参数在 `create-from-image` 阶段即报错，不会等到模板构建开始。
-
-DAMON 需要一个物理地址区间用于监控。请显式传入 `damon_reclaim.monitor_region_start` 与 `damon_reclaim.monitor_region_end`：两者必须成对设置，且 `start` 必须小于 `end`；十进制与 `0x` 前缀两种写法都接受。amd64 上 4096 MiB 的 guest 内存从页 `4096` 开始、顶部到 `5368709120`（5 GiB，即 RAM 大小加上 1 GiB 的 PCI hole），完整调用如下：
-
-```bash
-cubemastercli tpl create-from-image \
-  --image  ghcr.io/tencentcloud/cubesandbox-base:latest \
-  --writable-layer-size 1G \
-  --memory 4096 \
-  --kernel-cmdline-append damon_reclaim.enabled=Y \
-  --kernel-cmdline-append damon_reclaim.min_age=1000000 \
-  --kernel-cmdline-append page_reporting.page_reporting_order=6 \
-  --kernel-cmdline-append damon_reclaim.monitor_region_start=4096 \
-  --kernel-cmdline-append damon_reclaim.monitor_region_end=5368709120
-```
-
-模板是完整的 MicroVM 内存快照，因此这些参数（以及监控区间）会在**模板构建时**一并烘焙进快照。从该模板创建的 sandbox 会恢复同一份内核命令行与 DAMON 状态，其 CPU/RAM 与模板一致。后续动态 resize 热加的内存不在快照内，因此也不在监控区间内。若要修改参数，需要重建模板。
-
-guest 内核命令行是 sandbox 级别的：同一 sandbox 内的所有容器共享同一个 VM。只有 CubeMaster 内部 API（`POST /cube/template/from-image`、`POST /cube/sandbox`）和 `cubemastercli` 能设置等价的 `containers[0].annotations["cube.vm.kernel.cmdline.append"]`（JSON 字符串数组）；CubeAPI 的 REST 门面（`POST /templates`、`POST /sandboxes`）无法设置，因为 `CreateTemplateContainerOverrides` 没有 annotations 字段，且 `create_sandbox` 硬编码 `containers = []`。把该注解写在其他容器上、或写在 sandbox 请求层，都会被拒绝。对完整内存快照而言，该注解对已有 sandbox 不生效，因为 guest 恢复的是构建时固化的命令行。
-
-参数只有在 guest 内核编入 DAMON 支持（`CONFIG_DAMON_RECLAIM=y`）时才生效。`damon_reclaim.enabled` 默认是 `false`，因此没有传 `damon_reclaim.enabled=Y` 的 guest 行为保持不变。验证参数是否进入 guest：
-
-```bash
-cat /proc/cmdline
-cat /sys/module/damon_reclaim/parameters/enabled   # 期望 Y
-```
 
 ## 第三步 — 监控进度
 

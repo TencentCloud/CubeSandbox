@@ -19,9 +19,9 @@ the SDK. The video+DAMON merge is covered by the Cubelet spec-level unit test
 
 The template is created through CubeMaster's internal API because the E2B
 facade (CubeAPI ``/templates``) deliberately drops container annotations:
-``CreateTemplateContainerOverrides`` has no annotations field. The sandbox
-itself is still created through the SDK so it exercises the inherited-annotation
-path.
+``CreateTemplateContainerOverrides`` has no annotations field. The sandbox is
+still created through the SDK, but it boots from the template snapshot: the
+cmdline is the one baked at template-build time, not a create-time annotation.
 """
 
 from __future__ import annotations
@@ -58,12 +58,12 @@ DAMON_PARAMS = (
     "damon_reclaim.min_age=1000000",
     "page_reporting.page_reporting_order=6",
 )
-# An amd64 guest maps RAM from page 4096 upward; the end of the region is the
-# template RAM size. The pair is explicit: this PR only injects what the caller
-# supplies, and CubeMaster rejects a single-sided or inverted monitor region.
+# monitor_region_start is a physical byte address (0x1000), not a page number.
+# This E2E is amd64-only: for RAM <= 3072 MiB the top of RAM is the RAM size;
+# above the 3 GiB PCI hole it is RAM + 1 GiB. The pair is explicit: this PR
+# only injects what the caller supplies, and CubeMaster rejects a single-sided
+# or inverted monitor region.
 MONITOR_REGION_START = 4096
-# The DAMON guest kernel exposes the sysfs admin interface; the default guest
-# kernel ships without CONFIG_DAMON_RECLAIM, so the interface is absent.
 KERNEL_PROBES = {
     "none": None,
     # DAMON_RECLAIM exposes /sys/module/damon_reclaim/parameters whenever it is
@@ -119,6 +119,11 @@ def parse_args() -> argparse.Namespace:
         parser.error("set --master-url or CUBE_MASTER_URL")
     if args.expected_memory_mib <= 0:
         parser.error("--expected-memory-mib must be positive")
+    if args.expected_memory_mib > 3072:
+        parser.error(
+            "--expected-memory-mib must be <= 3072 on amd64: above the 3 GiB "
+            "PCI hole the monitor region end is RAM + 1 GiB, not RAM"
+        )
     return args
 
 
@@ -258,9 +263,9 @@ def main() -> int:
         # annotation's monitor region verbatim. The sandbox inherits that RAM;
         # snapshot metadata rejects any other create-time RAM.
         #
-        # amd64 maps guest RAM from page 4096 up to the RAM size while it stays
-        # below the PCI hole (<= 3 GiB), which the default 2048 MiB template
-        # satisfies.
+        # amd64 maps guest RAM from physical address 4096 up to the RAM size
+        # while it stays below the PCI hole (<= 3 GiB), which the default
+        # 2048 MiB template satisfies; larger values are rejected above.
         want_start = MONITOR_REGION_START
         want_end = args.expected_memory_mib << 20
         result["monitor_region_start"] = want_start

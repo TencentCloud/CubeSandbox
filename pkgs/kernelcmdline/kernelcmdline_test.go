@@ -39,8 +39,8 @@ func TestValidate(t *testing.T) {
 	t.Run("reject inverted monitor region", func(t *testing.T) {
 		_, err := Validate(
 			`["damon_reclaim.monitor_region_start=8192","damon_reclaim.monitor_region_end=4096"]`)
-		if err == nil || !strings.Contains(err.Error(), "must both be set") {
-			t.Fatalf("want paired-bound error, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "start < end") {
+			t.Fatalf("want inverted-bound error, got %v", err)
 		}
 	})
 
@@ -52,16 +52,48 @@ func TestValidate(t *testing.T) {
 		}
 	})
 
-	// CubeShim accepts only decimal or 0x-prefixed bounds; the Go side must
-	// reject the same forms so a template that validates here cannot fail at
-	// cold boot. A leading-zero decimal ("010") stays decimal 10, as in the
-	// shim.
+	// The guest kernel parses module params with kstrtoul(..., 0): a
+	// leading-zero decimal is octal ("010"=8, "09" invalid), and binary /
+	// octal / underscore forms are not accepted. Reject them here so the
+	// value validated is the value the kernel sees. CubeShim only forwards
+	// the string; it does not parse bounds.
 	t.Run("reject non-decimal non-hex bounds", func(t *testing.T) {
-		for _, bound := range []string{"0b101", "0o17", "0x1_000"} {
+		for _, bound := range []string{"0b101", "0o17", "0x1_000", "010", "09", "00"} {
 			raw := `["damon_reclaim.monitor_region_start=` + bound +
 				`","damon_reclaim.monitor_region_end=5368709120"]`
 			if _, err := Validate(raw); err == nil {
 				t.Errorf("bound %q: expected rejection, got nil", bound)
+			}
+		}
+	})
+
+	t.Run("reject lone zero bound", func(t *testing.T) {
+		for _, raw := range []string{
+			`["damon_reclaim.monitor_region_start=0"]`,
+			`["damon_reclaim.monitor_region_end=0"]`,
+			`["damon_reclaim.monitor_region_start=0x0"]`,
+		} {
+			if _, err := Validate(raw); err == nil || !strings.Contains(err.Error(), "must both be set") {
+				t.Fatalf("%s: want paired-bound error, got %v", raw, err)
+			}
+		}
+	})
+
+	t.Run("reject paired zero bound", func(t *testing.T) {
+		_, err := Validate(
+			`["damon_reclaim.monitor_region_start=0","damon_reclaim.monitor_region_end=5368709120"]`)
+		if err == nil || !strings.Contains(err.Error(), "must both be positive") {
+			t.Fatalf("want positive-bound error, got %v", err)
+		}
+	})
+
+	t.Run("reject bare monitor region key", func(t *testing.T) {
+		for _, raw := range []string{
+			`["damon_reclaim.monitor_region_start"]`,
+			`["damon_reclaim.monitor_region_end"]`,
+		} {
+			if _, err := Validate(raw); err == nil || !strings.Contains(err.Error(), "requires a value") {
+				t.Fatalf("%s: want requires-a-value error, got %v", raw, err)
 			}
 		}
 	})
@@ -194,17 +226,6 @@ func TestUnion(t *testing.T) {
 			t.Fatalf("Union: %v", err)
 		}
 		assertJSONEq(t, `["damon_reclaim.enabled=Y"]`, got)
-	})
-
-	t.Run("rejects oversized union", func(t *testing.T) {
-		// Validate only caps the user part; the union must also reject a merged
-		// value that exceeds the guest cmdline buffer.
-		big := strings.Repeat("a", 1100)
-		a := `["damon_reclaim.` + big + `=1"]`
-		b := `["page_reporting.` + big + `=2"]`
-		if _, err := Union(a, b); err == nil || !strings.Contains(err.Error(), "exceeds") {
-			t.Fatalf("want size error, got %v", err)
-		}
 	})
 
 	t.Run("malformed input is an error", func(t *testing.T) {

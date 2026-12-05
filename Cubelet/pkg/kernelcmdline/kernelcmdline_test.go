@@ -5,7 +5,6 @@
 package kernelcmdline
 
 import (
-	"strings"
 	"testing"
 
 	jsoniter "github.com/json-iterator/go"
@@ -53,41 +52,9 @@ func TestMergeAnnotation(t *testing.T) {
 }
 
 func TestValidateUserParams(t *testing.T) {
-	t.Run("allows allowlisted entries", func(t *testing.T) {
-		require.NoError(t, ValidateUserParams(
-			`["damon_reclaim.enabled=Y","page_reporting.page_reporting_order=6"]`))
-	})
-
-	t.Run("empty is fine", func(t *testing.T) {
-		require.NoError(t, ValidateUserParams(""))
-		require.NoError(t, ValidateUserParams("[]"))
-	})
-
-	t.Run("rejects non-allowlisted module", func(t *testing.T) {
-		err := ValidateUserParams(`["init=/bin/sh"]`)
-		require.Error(t, err)
-	})
-
-	t.Run("rejects embedded whitespace", func(t *testing.T) {
-		err := ValidateUserParams(`["damon_reclaim.enabled=Y init=/bin/sh"]`)
-		require.Error(t, err)
-	})
-
-	t.Run("rejects over-long list", func(t *testing.T) {
-		raw := `["damon_reclaim.` + strings.Repeat("a", 1024) + `=Y"]`
-		require.Error(t, ValidateUserParams(raw))
-	})
-
-	t.Run("rejects single-sided monitor region", func(t *testing.T) {
-		require.Error(t, ValidateUserParams(`["damon_reclaim.monitor_region_start=4096"]`))
-	})
-
-	t.Run("rejects inverted monitor region", func(t *testing.T) {
-		require.Error(t, ValidateUserParams(
-			`["damon_reclaim.monitor_region_start=8192","damon_reclaim.monitor_region_end=4096"]`))
-	})
-
-	t.Run("rejects malformed json", func(t *testing.T) {
-		require.Error(t, ValidateUserParams(`not-json`))
-	})
+	// The full rule matrix lives in pkgs/kernelcmdline; this only guards the
+	// Cubelet wall (delegation + rejection of a user-supplied value).
+	require.NoError(t, ValidateUserParams(
+		`["damon_reclaim.enabled=Y","page_reporting.page_reporting_order=6"]`))
+	require.Error(t, ValidateUserParams(`["init=/bin/sh"]`))
 }

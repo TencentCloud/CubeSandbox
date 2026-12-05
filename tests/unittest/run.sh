@@ -118,6 +118,8 @@ WITH_TESTS=(
 	"blobstore|Go|0|cd pkgs/blobstore && go mod download && go test ./..."
 	# sandboxrestart is stdlib-only, so no module download is needed.
 	"sandboxrestart|Go|0|cd pkgs/sandboxrestart && go test ./..."
+	# kernelcmdline is stdlib-only shared security policy.
+	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
 	"redisx|Go|0|make redisx-test"
 	"cubebench|Shell|0|make cubebench-test"
 	# Same prerequisites and package set as CI's `make cubelet-test`, but via
