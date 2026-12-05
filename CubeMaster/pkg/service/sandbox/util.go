@@ -671,11 +671,8 @@ func checkAndGetImageSpec(c *cubebox.ContainerConfig, cnt *types.Container) erro
 	return nil
 }
 
-// ValidateVMKernelCmdline validates a JSON array of guest kernel cmdline
-// entries against the shared allowlist, size cap, and DAMON monitor_region
-// pair rules, returning the normalized JSON (or "" when there is nothing to
-// pass through). Exported so the CLI can validate at submit time; the policy
-// lives in pkgs/kernelcmdline so CubeMaster and Cubelet cannot drift apart.
+// ValidateVMKernelCmdline validates and normalizes the guest kernel cmdline
+// annotation using the shared pkgs/kernelcmdline policy.
 func ValidateVMKernelCmdline(raw string) (string, error) {
 	return kernelcmdline.Validate(raw)
 }

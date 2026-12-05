@@ -34,13 +34,9 @@ const (
 var AllowedPattern = regexp.MustCompile(
 	`^(page_reporting|damon_reclaim)\.[A-Za-z0-9_.]+(=[A-Za-z0-9_,.:/-]*)?$`)
 
-// Validate checks a JSON array of guest kernel cmdline entries against the
-// allowlist, the MaxBytes cap, and the DAMON monitor_region pair rules. It
-// returns the normalized JSON (entries trimmed, empty entries dropped) or ""
-// when there is nothing to pass through.
-//
-// An explicit monitor_region bound must be a positive integer with
-// start < end; a bare key or a zero-valued bound is rejected.
+// Validate checks user-supplied guest kernel cmdline entries against the
+// allowlist, size cap, and monitor_region pair rules, and returns normalized
+// JSON ("" when empty). Duplicate keys keep the last value; Union deduplicates.
 func Validate(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

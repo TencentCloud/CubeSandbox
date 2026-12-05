@@ -607,7 +607,7 @@ func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeS
 	if !flowOpts.IsRetoreSnapshot() {
 		additionalSandboxOpt, err = WithCubeFsAnnotation(ctx, realReq, sandBox)
 		if err != nil {
-			return nil, fmt.Errorf("failed to set cube fs annotation opt: %w", err)
+			return nil, ret.WrapWithDefaultError(err, errorcode.ErrorCode_InvalidParamFormat)
 		}
 	}
 

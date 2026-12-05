@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import sys
 import time
 from pathlib import Path
@@ -117,6 +118,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("set --node or CUBE_E2E_NODE to pin the sandbox to this node")
     if not args.master_url:
         parser.error("set --master-url or CUBE_MASTER_URL")
+    machine = platform.machine().lower()
+    if machine not in ("x86_64", "amd64"):
+        parser.error(
+            f"cmdline_append E2E requires amd64 (got {machine}): "
+            "the monitor region end is the RAM size only below the 3 GiB PCI hole"
+        )
     if args.expected_memory_mib <= 0:
         parser.error("--expected-memory-mib must be positive")
     if args.expected_memory_mib > 3072:
@@ -135,10 +142,7 @@ def build_template_payload(
     node: str,
     request_id: str,
 ) -> dict:
-    """Builds the ``POST /cube/template/from-image`` body.
-
-    Kept pure so the hermetic tests can pin the wire shape without a cluster.
-    """
+    """Builds the ``POST /cube/template/from-image`` body without a live cluster."""
     return {
         "requestID": request_id,
         "source_image_ref": image,

@@ -162,6 +162,16 @@ func TestValidate(t *testing.T) {
 			t.Fatalf("Validate(\"\"): got %q, %v", out, err)
 		}
 	})
+
+	t.Run("duplicate keys preserved and last bound wins", func(t *testing.T) {
+		// The last duplicate start wins, matching the guest kernel.
+		in := `["damon_reclaim.monitor_region_start=0","damon_reclaim.monitor_region_start=4096","damon_reclaim.monitor_region_end=5368709120"]`
+		out, err := Validate(in)
+		if err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		assertJSONEq(t, in, out)
+	})
 }
 
 func TestUnion(t *testing.T) {
