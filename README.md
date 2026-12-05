@@ -416,6 +416,24 @@ See the full [WebUI console guide](./docs/guide/webui.md).
 
 👉 For more details, please read the [Architecture Design Document](./docs/architecture/overview.md) and [CubeVS Network Model](./docs/architecture/network.md).
 
+## Agent Skills
+
+The [`plugins/cubesandbox`](plugins/cubesandbox) plugin (build/test, deploy, and
+SDK skills) is listed in two marketplace manifests — same plugin, each tool's
+own schema:
+
+- [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) —
+  OpenAI Codex repo marketplace
+  ([docs](https://developers.openai.com/codex/plugins)). Codex discovers it in
+  this checkout, or add it with
+  `codex plugin marketplace add TencentCloud/CubeSandbox` and install from
+  `/plugins`.
+- [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) —
+  Claude Code marketplace
+  ([docs](https://docs.claude.com/en/docs/claude-code/plugin-marketplaces)). Add with
+  `/plugin marketplace add TencentCloud/CubeSandbox`, then
+  `/plugin install cubesandbox@cubesandbox`.
+
 ## Community & Contributing
 
 We welcome contributions of all kinds—whether it's a bug report, feature suggestion, documentation improvement, or code submission!

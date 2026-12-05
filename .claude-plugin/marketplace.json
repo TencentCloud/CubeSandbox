@@ -1,0 +1,25 @@
+{
+  "name": "cubesandbox",
+  "description": "Agent skills for developing and using CubeSandbox",
+  "owner": {
+    "name": "TencentCloud",
+    "url": "https://github.com/TencentCloud/CubeSandbox"
+  },
+  "plugins": [
+    {
+      "name": "cubesandbox",
+      "displayName": "CubeSandbox",
+      "source": "./plugins/cubesandbox",
+      "description": "Skills for building CubeSandbox from source, deploying a cluster, and driving sandboxes with the official SDK.",
+      "category": "development",
+      "keywords": [
+        "cubesandbox",
+        "sandbox",
+        "microvm",
+        "e2b",
+        "kvm",
+        "ai-agents"
+      ]
+    }
+  ]
+}

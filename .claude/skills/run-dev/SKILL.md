@@ -1,197 +1,135 @@
 ---
 name: run-dev
-description: Build, test, format, and develop CubeSandbox components. Use when asked to build, compile, run tests, format code, or do development work on this project.
+description: >
+  Build, test, format, and develop CubeSandbox components. Use when asked to
+  build, compile, run tests, format code, or do development work in this monorepo.
 ---
 
 # CubeSandbox Development Skill
 
-CubeSandbox is a monorepo sandbox service (Go + Rust + Web). All component
-builds run **inside a Docker builder container** via `make` targets at the
-repo root. The builder image provides Go 1.24, Rust 1.89, protoc, and all
-build dependencies.
+CubeSandbox is a monorepo (Go + Rust + Web). Component builds run **inside a
+Docker builder container** via root `Makefile` targets. The builder image is
+`cube-sandbox-builder:ubuntu2004` (`docker/Dockerfile.builder`: Go **1.25.7**,
+default Rust **1.89**, plus component-specific Rust toolchains).
 
-Paths in this document are relative to the repo root
+Paths below are relative to the repo root. Sources of truth: root `Makefile`
+and `docker/Dockerfile.builder`.
 
 ## Prerequisites
 
 ```bash
-# Docker must be running
 docker info > /dev/null 2>&1 || { echo "Docker is not running"; exit 1; }
-```
-
-The builder image is built once (or when toolchains change):
-
-```bash
 make builder-image
 ```
 
+Set `MIRROR=cn` on `make builder-image` when building from mainland China so apt
+and rustup use reachable mirrors. Rebuild with `BUILDER_FORCE_REBUILD=1` when
+toolchains change.
+
 ## Build
 
-All builds happen inside the `cube-sandbox-builder:ubuntu2004` Docker image.
-Binaries land in `_output/bin/`.
-
-### Build all Go components
+Binaries land in `_output/bin/` (agent ext4 under `_output/cube-agent/`).
 
 ```bash
 make all
 ```
 
-This builds: cubemaster, cubelet, cubevsmapdump, network-agent, agent, cubeapi, shim.
+`make all` builds: `agent`, `cube-init`, `cube-volume-s3`, `cubeapi`, `cubelet`,
+`cubemaster`, `cubeops`, `cubevsmapdump`, `shim`.
 
-### Build individual components
-
-| Command | Component | Language | Time |
-|---|---|---|---|
-| `make cubemaster` | Master scheduler + CLI | Go | ~30s |
-| `make cubelet` | Per-node sandbox agent + CLI | Go + Rust (cubecow SDK) | ~90s |
-| `make agent` | In-guest agent daemon | Rust | ~2min |
-| `make cubeapi` or `make cube-api` | E2B-compatible REST API | Rust (musl) | ~3min |
-| `make shim` | containerd shim + runtime | Rust | ~2min |
-| `make network-agent` | Network management | Go | ~30s |
-| `make cubevsmapdump` | eBPF map dump tool | Go | ~20s |
-| `make cube-proxy-sidecar` | Proxy sidecar (dev only) | Go | ~20s |
-| `make cubecow-smoke` | CubeCoW smoke test | Go + Rust | ~60s |
-| `make cube-init` / `make guest-init` | Guest PID1 (`cube-init`) | Rust (musl) | ~30s |
-| `make agent-ext4` / `make cube-agent-ext4` | Independent `cube-agent.ext4` (+ version) | Rust + e2fsprogs | ~2min |
-| `make pmem-assets` | `cube-init` + `agent-ext4` | — | ~2min |
-
-Agent-independent pmem outputs:
-
-```bash
-make cube-init     # → _output/bin/cube-init
-make agent-ext4    # → _output/cube-agent/cube-agent.ext4 (+ version)
-make pmem-assets   # both of the above
-```
-
-### Verify a build
+| Command | Component |
+|---|---|
+| `make cubemaster` | Master scheduler + `cubemastercli` (Go) |
+| `make cubelet` | Per-node agent + CLI; builds `cubecow-sdk` first (Go + Rust) |
+| `make agent` | In-guest agent daemon (Rust) |
+| `make cubeapi` / `make cube-api` | E2B-compatible REST API (Rust/musl) |
+| `make shim` | containerd shim + `cube-runtime` (Rust) |
+| `make cubeops` | Ops control plane (Go) |
+| `make cubevsmapdump` | eBPF map dump tool (Go) |
+| `make cube-volume-s3` | S3-compatible volume plugin (Go) |
+| `make cube-init` / `make guest-init` | Guest PID1 (Rust/musl) |
+| `make agent-ext4` / `make cube-agent-ext4` | Independent `cube-agent.ext4` |
+| `make pmem-assets` | `cube-init` + `agent-ext4` |
+| `make cubetemplatecenter` | Template center (Go) |
+| `make cube-proxy-sidecar` | Proxy sidecar (**dev only**; not in `all`) |
+| `make cubecow-smoke` | CubeCoW smoke CLI |
 
 ```bash
-# Check files in `_output/bin/`
 file _output/bin/cubemaster
 ```
 
 ## Test
 
-Tests run inside the builder container. Some tests need external services
-(Redis, KVM) and will fail without them — see **Gotchas**.
-
-### Run component tests
+Tests run in the builder via `make builder-run` / dedicated `*-test` targets.
+Some need Redis or KVM and will fail without them.
 
 ```bash
-# Agent tests (Rust) — 101+ tests, most pass without KVM
-make builder-run BUILDER_CMD='cd /workspace/agent && make test'
-
-# CubeMaster tests (Go) — unit-style cmd and pkg packages
 make cubemaster-test
-
-# Cubelet tests (Go) — full self-contained set (all packages except api/ and
-# integration/); root/host-capability tests probe and skip themselves
-make cubelet-test
-
-# Cubelet mount tests — focused privileged lane for CAP_SYS_ADMIN tests
-make cubelet-mount-test
-
-# CubeCoW native tests (Go + CGO, needs cubecow SDK built)
+make cubelet-test          # skips api/ and integration/
+make cubelet-mount-test    # privileged CAP_SYS_ADMIN lane
+make cube-api-test
+make agent-test
+make shim-test
 make cubecow-test-native
 
-# Integration tests — require a running CubeSandbox cluster (dev-env or one-click deploy)
-```
+# Agent crate tests (no KVM for most unit tests)
+make builder-run BUILDER_CMD='cd /workspace/agent && make test'
 
-### Run a single test
+# Single CubeMaster package (packages default their own config path)
+make builder-run BUILDER_CMD='cd /workspace/CubeMaster && CI=true go test -v -run TestSomething ./pkg/service/sandbox/...'
 
-```bash
-# CubeMaster: single package with verbose output
-make builder-run BUILDER_CMD='cd /workspace/CubeMaster && CI=true CUBE_MASTER_CONFIG_PATH=/workspace/CubeMaster/test/conf.yaml go test -v -run TestSomething ./pkg/base/...'
-
-# Agent: single test
+# Single agent test
 make builder-run BUILDER_CMD='cd /workspace/agent && cargo test -p cube-agent test_name'
 ```
 
-## Format and Lint
+## Format and lint
 
 ```bash
-# Format all components (Go + Rust)
-make fmt
-
-# Web UI lint
-make web-lint
+make fmt          # Go + Rust format across components
+make web-lint     # Web UI lint
+make web-fmt
+make web-install && make web-build && make web-dev   # Vite UI on :5173
+make web-api-sync # regenerate OpenAPI types after CubeAPI changes
 ```
 
-For a single component:
-
 ```bash
-# Go component
 make builder-run BUILDER_CMD='cd /workspace/CubeMaster && make fmt'
-
-# Rust component — fmt automatically runs in builder
 make builder-run BUILDER_CMD='cd /workspace/CubeAPI && cargo fmt --check'
 ```
 
-## Web UI
-
-The web dashboard lives in `web/` (Vite + Vue + TypeScript).
-
-```bash
-make web-install     # Install npm dependencies (~30s)
-make web-build       # Build static assets → web/dist/ (~2s)
-make web-dev         # Start Vite dev server (localhost:5173)
-make web-lint        # Lint check
-make web-preview     # Preview built assets
-```
-
-**Sync OpenAPI types** after CubeAPI changes:
-```bash
-make web-api-sync
-```
-
-
 ## Gotchas
 
-1. **Tests need Redis/KVM/MicroVM context.**
-   - `CubeMaster/pkg/base/wrapredis` tests panic if Redis is not reachable.
-   - `agent` sandbox tests (9 of 110) fail without a running KVM MicroVM.
-   - Run with `-short` or filter to the relevant package when iterating.
-
-2. **CubeMaster tests use `CUBE_MASTER_CONFIG_PATH`.**
-   Must be set to `test/conf.yaml` inside the container (absolute path from `/workspace`).
-
-3. **`go covdata` not available.**
-   The builder's Go toolchain (1.25) removed `covdata`. Use `-coverprofile` directly
-   or skip coverage:
-   ```bash
-   go test -short ./pkg/...    # no coverage flag
-   ```
-
-4. **Builder container runs as host UID:GID.**
-   The `builder-run` target mounts the workspace with `--user $(UID):$(GID)`. Files
-   written by the builder (e.g., `_output/bin/*`) are owned by the host user.
-
-5. **All builds are sequential.**
-   The Makefile uses `builder-run` which spawns one Docker container per target.
-   Building `make all` runs each component sequentially. For parallel builds,
-   use separate terminals or background processes.
-
-6. **Agent build runs embedded unit tests before linking.**
-   `make agent` includes `cargo test` for the logging crate as part of the build.
-   These are pure unit tests and always pass.
-
-7. **CubeCoW SDK must be built before cubelet.**
-   `make cubelet` handles this automatically via the `cubecow-sdk` dependency,
-   but if you build cubelet outside the make flow, run `make cubecow-sdk` first.
-
-8. **KVM required for running sandboxes.**
-   Building works without KVM, but actually creating/starting sandboxes needs
-   `/dev/kvm` with nested virtualization enabled. This container has it (`/dev/kvm`
-   exists with nested=Y).
+1. **Redis / KVM.** `CubeMaster/pkg/base/wrapredis` panics without Redis. Some
+   agent sandbox tests need KVM. Prefer package filters or `-short` while
+   iterating.
+2. **`CUBE_MASTER_CONFIG_PATH`.** Do not export the tracked
+   `/workspace/CubeMaster/conf.yaml` globally before `make cubemaster-test`.
+   Packages such as `pkg/service/sandbox` and `pkg/base/wrapredis` default to
+   the tracked `conf.yaml`; `pkg/base/config`'s `TestInit` expects a
+   `test/conf.yaml` fixture (gitignored; also used by `testlocal`/`testtt`)
+   and skips when it is absent.
+3. **No `go covdata`.** Builder Go 1.25 removed `covdata`. Prefer plain
+   `go test` (no coverage). `-coverprofile` is safe only for single-package
+   invocations — `make cubemaster-test` / `cubelet-test` loop one package at
+   a time. Multi-package raw `go test -coverprofile=... ./...` still needs
+   profile merge and hits `go: no such tool "covdata"`.
+4. **Host UID in builder.** `builder-run` uses `--user $(UID):$(GID)`; outputs
+   stay owned by the host user.
+5. **Sequential builds.** Each `make` target starts one container. Parallelize
+   with separate terminals if needed.
+6. **CubeCoW before cubelet.** `make cubelet` pulls in `cubecow-sdk`; outside
+   make, run `make cubecow-sdk` first.
+7. **KVM for running sandboxes.** Builds work without `/dev/kvm`; creating
+   sandboxes needs nested virtualization.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `docker: Cannot connect` | Docker daemon not running. `sudo systemctl start docker` |
-| `make: *** [builder-image] Error` | Docker build failed. Check network, retry with `make builder-image BUILDER_FORCE_REBUILD=1`. From China, add `MIRROR=cn` to source the clang-14 apt packages from a China mirror |
-| `error: protoc not installed` inside builder | Builder image is outdated. Rebuild: `make builder-image BUILDER_FORCE_REBUILD=1` |
-| `go: no such tool "covdata"` | Don't use `-coverprofile` flag with `make test` in CubeMaster. Use raw `go test` instead. |
-| `cargo: command not found` on host | Rust builds run inside Docker. Use `make <target>`, not raw `cargo`. |
-| Build hangs on "Download modules" | Go module download is slow. The builder persists `GOPATH` at `~/.cache/cube-sandbox-builder/go`, so retry is faster. |
-| `panic: nil pointer dereference` in Redis test | Expected — no Redis in builder. Filter: `-run 'Test[^D]'` or skip `wrapredis` package. |
+| `docker: Cannot connect` | Start the Docker daemon |
+| `make: *** [builder-image] Error` | Retry `make builder-image BUILDER_FORCE_REBUILD=1`; from China add `MIRROR=cn` |
+| `protoc not installed` in builder | Rebuild the builder image |
+| `go: no such tool "covdata"` | Don't pass `-coverprofile` to multi-package `go test` (e.g. `./...`). Use single-package invocations, `make cubemaster-test` / `cubelet-test`, or plain `go test` without coverage. |
+| `cargo: command not found` on host | Use `make <target>`, not host `cargo` |
+| Slow module download | Builder GOPATH persists under `~/.cache/cube-sandbox-builder/go` |
+| Redis nil panic in tests | Skip `wrapredis` or run with a reachable Redis |
