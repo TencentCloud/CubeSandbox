@@ -1,11 +1,11 @@
 # CubeS3lvol service configuration
 
 ::: warning Deprecated since v0.9.0
-CubeS3lvol (`backend=s3`) is **deprecated as of v0.9.0** and is scheduled for removal in **v1.0.0** (gated on the JuiceFS backend reaching GA). It is now in maintenance-only mode (critical bug fixes only; no new features).
+CubeS3lvol (`backend=s3`) is **deprecated as of v0.9.0** and is scheduled for removal in **v1.0.0**.
 
-- **Recommended replacement**: For cross-node pause/resume, snapshots, and template sharing, migrate to the [JuiceFS COW backend (`backend=jfs`, currently Preview)](./juicefs.md). For single-node workloads, use the default `xfs` backend.
-- **Scope**: Only `CubeS3lvol` (`backend=s3`) is deprecated. **S3 Volume plugins, S3-backed template artifact storage (`s3Backed`), CubeOps S3 warehouse, and JuiceFS over S3/COS/MinIO are unaffected.**
-- **Migration note**: Existing `s3` templates and snapshots cannot be converted in place to `jfs`; recreate templates with `--backend jfs`.
+- **What to use instead**: Use [JuiceFS (`backend=jfs`, Preview)](./juicefs.md) for cross-node pause/resume, snapshots, and template sharing, or the default `xfs` backend for single-node workloads.
+- **What is unaffected**: Only `CubeS3lvol` (`backend=s3`) is deprecated. **S3 Volume plugins, S3 template artifact storage (`s3Backed`), and JuiceFS over S3/COS/MinIO continue to work as usual.**
+- **Existing `s3` templates**: Existing `s3` templates and snapshots cannot be converted to `jfs` in place; recreate templates with `--backend jfs`.
 :::
 
 ### Before v1.0.0: draining and cleaning up `s3` state

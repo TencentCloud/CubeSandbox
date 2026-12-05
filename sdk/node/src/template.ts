@@ -180,7 +180,7 @@ export interface TemplateBuildOptions {
   dns?: string[];
   allowOut?: string[];
   denyOut?: string[];
-  /** CoW backend ("xfs" | "jfs" | "s3"). "s3" (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to "jfs". */
+  /** CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"). */
   backend?: string;
   /** Container user: uid, uid:gid, username, or username:gid. gid must be numeric. */
   user?: string;
@@ -271,7 +271,21 @@ export class Template {
     if (options.dns !== undefined) payload.dns = options.dns;
     if (options.allowOut !== undefined) payload.allowOut = options.allowOut;
     if (options.denyOut !== undefined) payload.denyOut = options.denyOut;
-    if (options.backend !== undefined) payload.backend = options.backend;
+    if (options.backend !== undefined) {
+      if (options.backend.trim().toLowerCase() === "s3") {
+        const msg =
+          "backend='s3' (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend='jfs'.";
+        if (typeof process !== "undefined" && typeof process.emitWarning === "function") {
+          process.emitWarning(msg, {
+            code: "CUBESANDBOX_S3_DEPRECATED",
+            type: "DeprecationWarning",
+          });
+        } else {
+          console.warn(msg);
+        }
+      }
+      payload.backend = options.backend;
+    }
     if (options.user !== undefined) payload.user = options.user;
     if (options.extra) Object.assign(payload, options.extra);
 

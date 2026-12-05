@@ -412,12 +412,12 @@ controlPlane:
       # CubeMaster replica serving downloads as well.
       existingClaim: ""
     # S3/MinIO artifact storage. When the global CUBE_S3_* environment variables
-    # are set (typically via .Values.global.env or the s3lvol section), TC
+    # are set (typically via .Values.global.env, volumeS3, or built-in MinIO), TC
     # uploads built ext4 artifacts to S3 and reports a presigned URL; Cubelet
     # downloads directly from S3 instead of through CubeMaster's local HTTP
     # endpoint.
     #
-    # TC shares the same S3 configuration as Cubelet / s3lvol / volume plugins,
+    # TC shares the same S3 configuration as Cubelet and volume plugins,
     # so S3 is configured once for the whole deployment. No templateCenter-
     # specific S3 settings are needed here.
     service:
@@ -1257,11 +1257,10 @@ cubeEgress:
       memory: "128Mi"
 
 # DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
-# cubeS3lvol (backend=s3) is deprecated and in maintenance-only mode. For
-# cross-node snapshots and pause/resume, migrate to the JuiceFS backend
-# (cubeJuiceFS.enabled=true, backend=jfs). S3 Volume plugins (volumeS3),
-# S3-backed template artifacts (controlPlane.artifactStore.s3Backed), and
-# CubeOps S3 warehouse are unaffected.
+# cubeS3lvol (backend=s3) is deprecated. For cross-node snapshots and
+# pause/resume, use the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
+# S3 Volume plugins (volumeS3) and S3-backed template artifacts
+# (controlPlane.artifactStore.s3Backed) are unaffected.
 #
 # Optional CubeS3lvol NVMe/TCP target sidecar (S3-backed cross-node snapshots)
 # in the cube-node Big Pod. Off by default, same as one-click. Enabling it

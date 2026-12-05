@@ -195,3 +195,34 @@ func TestS3CowInitLoopSkippedWhenDisabled(t *testing.T) {
 	_, err := StoreFor(cow.BackendS3)
 	require.ErrorIs(t, err, ErrS3NotConfigured)
 }
+
+func TestS3CowInitLoopLogsDeprecationOnce(t *testing.T) {
+	prev := localStorage
+	prevWarn := warnS3DeprecatedFn
+	cfg := s3OptInConfig()
+	s := &local{config: cfg}
+	localStorage = s
+
+	warnCount := 0
+	warnS3DeprecatedFn = func() {
+		warnCount++
+	}
+
+	t.Cleanup(func() {
+		s.stopS3CowInitLoop()
+		s.clearS3Cow()
+		localStorage = prev
+		warnS3DeprecatedFn = prevWarn
+		initS3CowEngine = initS3CowEngineWithConfig
+		ensureS3MetadataReadyFn = EnsureS3MetadataReady
+	})
+
+	initS3CowEngine = func(*Config) (*cubecow.Engine, string, error) {
+		return &cubecow.Engine{}, "test", nil
+	}
+	ensureS3MetadataReadyFn = func(context.Context) error { return nil }
+
+	s.startS3CowInitLoop(context.Background())
+	s.startS3CowInitLoop(context.Background())
+	assert.Equal(t, 1, warnCount)
+}

@@ -25,7 +25,7 @@ CubeSandbox 是一款**专为 AI Agent 打造的开源沙箱基础设施** —�
 
 * **📸 快照 · 克隆 · 回滚**：基于 CubeCoW Copy-on-Write 引擎与增量脏页追踪实现百毫秒级检查点，支持回滚到任意保存状态、从同一检查点分叉多条探索分支，以及更低存储成本的仅文件系统（FS-only）快照。详见[快照、回滚与克隆](./snapshot-rollback-clone.md)。
 
-* **🌐 跨机暂停与恢复（Preview）**：配合 [JuiceFS](./cross-node-snapshot/juicefs.md) 共享存储后端（以及即将废弃的 [CubeS3lvol](./cross-node-snapshot/cubes3lvol.md) 后端），已暂停的沙箱可在集群内任意兼容节点恢复，也可从快照在任意节点创建新沙箱 —— 节点维护或故障不再困住工作负载。详见[跨机迁移](./cross-node-snapshot/requirements.md)。
+* **🌐 跨机暂停与恢复（Preview）**：配合 [JuiceFS](./cross-node-snapshot/juicefs.md) 共享存储后端，已暂停的沙箱可在集群内任意兼容节点恢复，也可从快照在任意节点创建新沙箱 —— 节点维护或故障不再困住工作负载。详见[跨机迁移](./cross-node-snapshot/requirements.md)。
 
 ### 零信任网络、存储与生态兼容
 
@@ -37,7 +37,7 @@ CubeSandbox 是一款**专为 AI Agent 打造的开源沙箱基础设施** —�
 
 ### 极简部署与生产级运维
 
-* **🚀 全场景开箱即用**：提供一键部署脚本，几分钟即可拉起完整环境。支持在无 `/dev/kvm` 的普通云服务器上通过 [PVM](./pvm-deploy.md) 部署，也支持[裸金属部署](./bare-metal-deploy.md)、[多机集群部署](./multi-node-deploy.md)、[Kubernetes（Helm）部署](./kubernetes/)与[混合部署（K8s 控制面 + 物理机/虚拟机数据面，推荐）](./hybrid-deploy.md)（原[腾讯云 Terraform 部署](./tencentcloud-terraform-deploy.md)已自 v0.9.0 起标记为即将废弃）。
+* **🚀 全场景开箱即用**：提供一键部署脚本，几分钟即可拉起完整环境。支持在无 `/dev/kvm` 的普通云服务器上通过 [PVM](./pvm-deploy.md) 部署，也支持[裸金属部署](./bare-metal-deploy.md)、[多机集群部署](./multi-node-deploy.md)、[Kubernetes（Helm）部署](./kubernetes/)与[混合部署（K8s 控制面 + 物理机/虚拟机数据面，推荐）](./hybrid-deploy.md)。
 
 * **📦 模板系统**：一步将 [OCI 镜像转化为模板](./tutorials/template-from-image.md)，支持模板别名、将运行中沙箱提交为模板、从模板商店安装预设及多节点自动分发。详见[模板概览](./templates.md)。
 
@@ -98,7 +98,7 @@ with Sandbox.create(template="<你的模板ID>") as sandbox:
 * [PVM 部署](./pvm-deploy.md) — 在无 `/dev/kvm` 的普通云服务器上快速部署。
 * [裸金属部署](./bare-metal-deploy.md) / [本地构建部署](./self-build-deploy.md) — 原生 KVM 物理机或源码构建单机部署。
 * [多机集群部署](./multi-node-deploy.md) — 横向扩展到多节点生产集群。
-* [混合部署（推荐）](./hybrid-deploy.md) / [Kubernetes 部署](./kubernetes/) — K8s 控制面 + 物理机/虚拟机数据面混合架构或 Helm 自动化部署（原[腾讯云集群 Terraform 部署](./tencentcloud-terraform-deploy.md)已即将废弃）。
+* [混合部署（推荐）](./hybrid-deploy.md) / [Kubernetes 部署](./kubernetes/) — K8s 控制面 + 物理机/虚拟机数据面混合架构或 Helm 自动化部署。
 
 ### 深入了解与运维
 

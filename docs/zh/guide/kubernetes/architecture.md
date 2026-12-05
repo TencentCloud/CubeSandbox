@@ -194,7 +194,7 @@ Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制
 | `wait-node-prep`（init） | `images.waitNodePrep` | 只读 hostPath `node-prep-ready` 自描述指纹；匹配后退出，主容器才启动 |
 | `cubelet` | `images.cubelet` | self-stage 后启动；包含内嵌 network runtime 和 CubeVS 工具 |
 | `cube-egress` / `cube-egress-net` | 对应镜像 | 透明出站代理与主机 TPROXY 规则 |
-| `cube-s3lvol` | `images.cubeS3lvol` | 可选；SPDK NVMe/TCP target，用于 S3 CoW / 跨机迁移 |
+| `cube-s3lvol` | `images.cubeS3lvol` | 可选（即将废弃）；SPDK NVMe/TCP target，用于 S3 CoW / 跨机迁移 |
 
 **容器名 / volumeMount / securityContext / imagePullPolicy 变更同样 recreate**。
 
@@ -476,7 +476,7 @@ externalControlPlane:
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 配置来源：都为空且 `minio.enabled=true` 时由内置 MinIO 自动填充；显式设置任一值需 `minio.enabled=false`（二选一，互斥） |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
 | `lifecycleManager.enabled` | `true` | Proxy 启用时必开 |
-| `cubeS3lvol.enabled` | `false` | Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
+| `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |

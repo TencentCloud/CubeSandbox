@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict
+import warnings
 
 import requests
 
@@ -291,7 +292,7 @@ class Template:
             allow_out: Allowed outbound CIDRs for CubeVS egress policy.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
-            backend: CoW backend for this template ("xfs" | "jfs" | "s3"; "s3"/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Omitted keeps xfs.
+            backend: CoW backend for this template (``"xfs"`` | ``"jfs"`` | ``"s3"``; ``"s3"`` is deprecated and scheduled for removal in v1.0.0, use ``"jfs"``). Omitted keeps ``xfs``.
             user: Container user for the template build and later sandboxes.
                 ``uid``, ``uid:gid``, ``username``, or ``username:gid``. The group
                 must be numeric. Omitted keeps the default root user.
@@ -365,6 +366,12 @@ class Template:
         if enable_ivshmem is not None:
             payload["enableIvshmem"] = enable_ivshmem
         if backend is not None:
+            if isinstance(backend, str) and backend.strip().lower() == "s3":
+                warnings.warn(
+                    "backend='s3' (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend='jfs'.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
             payload["backend"] = backend
         if user is not None:
             payload["user"] = user

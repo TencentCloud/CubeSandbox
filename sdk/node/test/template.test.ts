@@ -4,7 +4,7 @@
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { Config } from "../src/config.js";
 import { TemplateNotFoundError } from "../src/exceptions.js";
@@ -182,12 +182,39 @@ describe("Template.build", () => {
   });
 
   it("forwards backend into the request body when provided", async () => {
-    handler = (req) => {
-      const body = JSON.parse(req.body.toString());
-      expect(body.backend).toBe("s3");
-      return { status: 200, json: { jobID: "job-backend", templateID: "tpl-backend" } };
-    };
-    await Template.build({ image: "python:3.11-slim", backend: "s3", config: makeConfig() });
+    const warnSpy = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      handler = (req) => {
+        const body = JSON.parse(req.body.toString());
+        expect(body.backend).toBe("s3");
+        return { status: 200, json: { jobID: "job-backend", templateID: "tpl-backend" } };
+      };
+      await Template.build({ image: "python:3.11-slim", backend: "s3", config: makeConfig() });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("v1.0.0"),
+        expect.objectContaining({
+          code: "CUBESANDBOX_S3_DEPRECATED",
+          type: "DeprecationWarning",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("warns case-insensitively on backend=' S3 ' and stays silent for backend='jfs'", async () => {
+    const warnSpy = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      handler = () => ({ status: 200, json: { jobID: "job-backend", templateID: "tpl-backend" } });
+      await Template.build({ image: "python:3.11-slim", backend: " S3 ", config: makeConfig() });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      await Template.build({ image: "python:3.11-slim", backend: "jfs", config: makeConfig() });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("forwards user into the request body when provided", async () => {
