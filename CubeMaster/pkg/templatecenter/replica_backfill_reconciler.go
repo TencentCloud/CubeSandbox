@@ -63,9 +63,16 @@ var (
 	backfillLatestJob = func(ctx context.Context, templateID string) (*models.TemplateImageJob, error) {
 		return getLatestCreateRedoImageJobByTemplateIDTx(store.db.WithContext(ctx), templateID)
 	}
+	backfillPlacementScope = func(ctx context.Context, templateID string) ([]string, error) {
+		records, err := listCreateRedoImageJobsByTemplateIDTx(store.db.WithContext(ctx), templateID)
+		if err != nil {
+			return nil, err
+		}
+		return placementScopeFromJobs(ctx, templateID, records), nil
+	}
 	backfillArtifact        = getRootfsArtifactByID
 	backfillReplicas        = ListReplicas
-	backfillResolveNodes    = resolveTemplateNodes
+	backfillResolveNodes    = resolveBackfillNodes
 	backfillDistribute      = distributeRootfsArtifactToNodes
 	backfillPlacements      = listArtifactNodePlacements
 	backfillCreateReplica   = createReplicaOnNode
@@ -73,6 +80,69 @@ var (
 	backfillGetDefinition   = GetDefinition
 	backfillCleanupReplicas = cleanupTemplateReplicasOnNodes
 )
+
+// placementScopeFromJobs derives where a redone template belongs from its
+// create/redo jobs, newest first: the latest create's scope plus the nodes of
+// every redo after it. A create without a scope means every in-scope node
+// (nil). Without a usable create (none on record, or its request no longer
+// decodes) the redo scopes alone are used, so a scoped template does not
+// widen to the whole fleet; an undecodable create still ends the walk, so
+// redos before it do not count. Any row that does not decode is logged and
+// skipped: the scope only narrows targets, so one bad historical row must
+// not block backfill for good.
+func placementScopeFromJobs(ctx context.Context, templateID string, records []models.TemplateImageJob) []string {
+	var redoScopes [][]string
+	for _, record := range records {
+		isCreate := strings.EqualFold(record.Operation, JobOperationCreate)
+		req, err := unmarshalTemplateImageJobRequest(record.RequestJSON)
+		if err != nil {
+			log.G(ctx).Warnf("template replica backfill: skip undecodable %s job %s in placement scope, template=%s err=%v",
+				strings.ToLower(record.Operation), record.JobID, templateID, err)
+			if isCreate {
+				break
+			}
+			continue
+		}
+		if !isCreate {
+			redoScopes = append(redoScopes, req.DistributionScope)
+			continue
+		}
+		if len(req.DistributionScope) == 0 {
+			return nil
+		}
+		return mergeScopes(append([][]string{req.DistributionScope}, reverseScopes(redoScopes)...))
+	}
+	return mergeScopes(reverseScopes(redoScopes))
+}
+
+// mergeScopes unions scopes in order, trimming blanks and duplicates. Nil
+// when nothing is left.
+func mergeScopes(scopes [][]string) []string {
+	seen := make(map[string]struct{})
+	var merged []string
+	for _, scope := range scopes {
+		for _, item := range scope {
+			if item = strings.TrimSpace(item); item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			merged = append(merged, item)
+		}
+	}
+	return merged
+}
+
+// reverseScopes turns the newest-first redo scopes into chronological order.
+func reverseScopes(scopes [][]string) [][]string {
+	out := make([][]string, 0, len(scopes))
+	for i := len(scopes) - 1; i >= 0; i-- {
+		out = append(out, scopes[i])
+	}
+	return out
+}
 
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
 // that lack a READY replica. Runs inside the image-job reconcile pass.
@@ -125,6 +195,17 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	req, err := unmarshalTemplateImageJobRequest(job.RequestJSON)
 	if err != nil {
 		return fmt.Errorf("decode job request snapshot: %w", err)
+	}
+	// A redo persists the nodes it rebuilt on as its scope. That is a
+	// one-off target list, not the template's placement: keeping it alone
+	// would stop every node that joins after the redo from being backfilled.
+	// Dropping it would lose the nodes a redo moved the template to.
+	if strings.EqualFold(job.Operation, JobOperationRedo) {
+		scope, scopeErr := backfillPlacementScope(ctx, def.TemplateID)
+		if scopeErr != nil {
+			return fmt.Errorf("load placement scope: %w", scopeErr)
+		}
+		req.DistributionScope = scope
 	}
 	// jfs templates live on the shared volume: nodes never build their own
 	// replica, so replica rows say nothing about ext4 coverage — only the
