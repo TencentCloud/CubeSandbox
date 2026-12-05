@@ -35,12 +35,16 @@ case "$*" in
     ;;
   *"get pods "*"--field-selector"*)
     printf 'cube-node-pvm\tcube-node-pvm\n'
-    [ -f "$TEST_STATE/evicted-master" ] || printf 'cube-master\tmaster\n'
+    if [ ! -f "$TEST_STATE/terminated-master" ]; then
+      printf 'cube-master\tmaster\n'
+      if [ -f "$TEST_STATE/deleting-master" ]; then
+        : > "$TEST_STATE/terminated-master"
+      fi
+    fi
     ;;
-  "create --raw "*)
-    cat >/dev/null
-    [ "${FAIL_EVICT:-0}" = "1" ] && exit 1
-    : > "$TEST_STATE/evicted-master"
+  "-n test-ns delete pod cube-master --wait=false --ignore-not-found")
+    [ "${FAIL_DELETE:-0}" = "1" ] && exit 1
+    : > "$TEST_STATE/deleting-master"
     ;;
 esac
 EOF
@@ -56,7 +60,7 @@ export CUBE_RELEASE=test-release
 export STARTUP_GATE_ENABLED=true
 export STARTUP_GATE_TAINT_KEY=cube.tencent.com/pvm-not-ready
 export STARTUP_GATE_TAINT_EFFECT=NoSchedule
-export STARTUP_GATE_DRAIN_TIMEOUT_SECONDS=2
+export STARTUP_GATE_DRAIN_TIMEOUT_SECONDS=10
 export STATE_DIR="$TMP_DIR/sentinel"
 export HOST_ROOT=
 export PVM_ENABLED=1
@@ -77,7 +81,8 @@ if (clear_startup_gate_taint) 2>/dev/null; then
   exit 1
 fi
 drain_startup_gate_dependents
-grep -q 'create --raw /api/v1/namespaces/test-ns/pods/cube-master/eviction' "$TEST_LOG"
+[ "$(grep -F -- '-n test-ns delete pod ' "$TEST_LOG")" = '-n test-ns delete pod cube-master --wait=false --ignore-not-found' ]
+[ -f "$TEST_STATE/terminated-master" ]
 grep -q -- '--field-selector spec.nodeName=test-node' "$TEST_LOG"
 grep -q 'app.kubernetes.io/instance=test-release' "$TEST_LOG"
 # Drain must list name+component in one call (no per-pod get).
@@ -107,7 +112,7 @@ if startup_gate_has_taint; then
   exit 1
 fi
 
-rm -f "$TEST_STATE/tainted" "$TEST_STATE/evicted-master"
+rm -f "$TEST_STATE/tainted" "$TEST_STATE/deleting-master" "$TEST_STATE/terminated-master"
 : > "$TEST_LOG"
 if (
   export FAIL_TAINT=1
@@ -117,21 +122,20 @@ if (
   echo "ensure failure unexpectedly succeeded" >&2
   exit 1
 fi
-if grep -q 'create --raw' "$TEST_LOG"; then
+if grep -qF 'delete pod ' "$TEST_LOG"; then
   echo "drain ran after ensure failure" >&2
   exit 1
 fi
 
 : > "$TEST_STATE/tainted"
-rm -f "$TEST_STATE/evicted-master"
 if (
-  export FAIL_EVICT=1
+  export FAIL_DELETE=1
   drain_startup_gate_dependents
-) 2>/dev/null; then
-  echo "PDB/eviction rejection unexpectedly succeeded" >&2
+) 2>"$TMP_DIR/delete-error"; then
+  echo "Pod deletion rejection unexpectedly succeeded" >&2
   exit 1
 fi
-[ ! -f "$TEST_STATE/evicted-master" ]
+grep -qFx 'FAIL: failed to delete dependent pod/cube-master' "$TMP_DIR/delete-error"
 
 rm -f "$TEST_STATE/tainted" "$(pvm_host_ready_path)"
 STARTUP_GATE_RECONCILE_ONCE=true \

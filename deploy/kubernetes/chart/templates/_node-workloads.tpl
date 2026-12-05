@@ -26,7 +26,7 @@
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
+      serviceAccountName: {{ include "cube.pvmServiceAccountName" . }}
       automountServiceAccountToken: true
       priorityClassName: {{ include "cube.pvmPriorityClassName" . }}
       hostPID: true
@@ -120,6 +120,7 @@
       hostPID: true
       dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: {{ .Values.cubeNodeBootstrap.terminationGracePeriodSeconds }}
+      priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -322,6 +323,7 @@
       hostPID: false
       dnsPolicy: ClusterFirst
       terminationGracePeriodSeconds: {{ .Values.cubeNodeInstaller.terminationGracePeriodSeconds }}
+      priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -423,7 +425,8 @@
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.cubeJuiceFS.terminationGracePeriodSeconds | default 120 }}
+      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) (.Values.cubeJuiceFS.terminationGracePeriodSeconds | default 120) }}
+      priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -467,7 +470,7 @@
         - name: juicefs
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.juicefs "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.juicefs.pullPolicy }}
-          command: ["/usr/local/bin/juicefs"]
+          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.juicefs.lock" .Values.hostPaths.dataCubelet | quote }}, "/usr/local/bin/juicefs"]
           securityContext:
             privileged: {{ .Values.security.privileged }}
             capabilities:
@@ -485,6 +488,7 @@
             - {{ include "cube.juicefsMetadataURL" . | quote }}
             - {{ .Values.cubeJuiceFS.mountPath | quote }}
           env:
+            {{- include "cube.shutdownEnv" . | nindent 12 }}
             - name: META_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -496,7 +500,9 @@
                 command:
                   - /bin/sh
                   - -ec
-                  - juicefs umount --flush {{ .Values.cubeJuiceFS.mountPath | quote }} || true
+                  - |
+                    {{- include "cube.requestDrain" . | nindent 20 }}
+                    juicefs umount --flush {{ .Values.cubeJuiceFS.mountPath | quote }} || true
           startupProbe:
             exec:
               command:
@@ -514,6 +520,7 @@
             periodSeconds: {{ .Values.cubeJuiceFS.probes.readiness.periodSeconds }}
             failureThreshold: {{ .Values.cubeJuiceFS.probes.readiness.failureThreshold }}
           volumeMounts:
+            {{- include "cube.shutdownTokenMount" . | nindent 12 }}
             - name: data-cubelet
               mountPath: {{ .Values.hostPaths.dataCubelet }}
               mountPropagation: Bidirectional
@@ -524,6 +531,7 @@
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        {{- include "cube.shutdownTokenVolume" . | nindent 8 }}
         - name: bootstrap-state
           hostPath:
             path: {{ .Values.hostPaths.bootstrapState }}

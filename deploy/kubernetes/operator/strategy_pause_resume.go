@@ -80,7 +80,7 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 	} else if err != nil {
 		return false, "", err
 	}
-	timeLeft := time.Duration(s.config.DrainTimeoutSeconds)*time.Second - s.now().Sub(state.DrainStartedAt)
+	timeLeft := s.config.drainTimeout() - s.now().Sub(state.DrainStartedAt)
 	if timeLeft <= 0 {
 		return false, "pausing", fmt.Errorf("node %s did not drain within %ds; Pod replacement is blocked", node.Name, s.config.DrainTimeoutSeconds)
 	}

@@ -40,12 +40,13 @@ const (
 var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
 
 type controller struct {
-	client         kubernetes.Interface
-	dynamic        dynamic.Interface
-	namespace      string
-	templateName   string
-	upgradeActive  bool
-	rolloutWarning string
+	client          kubernetes.Interface
+	dynamic         dynamic.Interface
+	namespace       string
+	templateName    string
+	upgradeActive   bool
+	rolloutWarning  string
+	restartRequests chan restartRequest
 }
 
 type settings struct {
@@ -100,6 +101,9 @@ func (c *controller) run(ctx context.Context) {
 			return
 		case <-changed:
 		case <-tick.C:
+		case request := <-c.restartRequests:
+			set, deadline, err := c.registerPreStop(request.ctx, request.caller)
+			request.result <- restartResponse{set: set, deadline: deadline, err: err}
 		}
 		if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("reconcile: %v", err)
@@ -219,6 +223,11 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			c.upgradeActive = true
 		}
 		component := set.Labels[componentLabel]
+		if component == cubeNodeComponent || component == juiceComponent {
+			if err := c.reconcilePDB(ctx, set); err != nil {
+				reconcileErr = errors.Join(reconcileErr, err)
+			}
+		}
 		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
 			if anchor := anchors[name]; component != cubeNodeComponent && anchor != nil &&
 				(anchor.Spec.Replicas == nil || *anchor.Spec.Replicas != 0 || anchor.Status.ObservedGeneration < anchor.Generation || anchor.Status.Replicas != 0) {
@@ -308,6 +317,10 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
+		if operation := current.Annotations[restartOperationKey]; operation != "" {
+			reconcileErr = errors.Join(reconcileErr, c.reconcileRestart(ctx, options, node, current, live[juiceComponent], operation))
+			continue
+		}
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
 		juice := live[juiceComponent]
@@ -321,7 +334,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			reconcileErr = errors.Join(reconcileErr, c.applyNodeUpgrade(ctx, current, desired, juice, desiredJuice))
 			continue
 		}
-		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
+		preparing := isPreparingPhase(phase)
 		cancelPreparation := preparing && (!inScope || (currentHash == desiredHash && !juiceChanged) || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
 		cancelFinalization := inScope && phase != "" && !preparing && currentHash != desiredHash && stable(current)
 		if cancelPreparation || cancelFinalization {
@@ -500,6 +513,7 @@ func (c *controller) abortUpgrade(ctx context.Context, options settings, set *ap
 	if done, err := strategy.Abort(ctx, set, retiring); !done || err != nil {
 		return err
 	}
+	delete(set.Annotations, restartOperationKey)
 	return c.updateUpgradePhase(ctx, set, "")
 }
 

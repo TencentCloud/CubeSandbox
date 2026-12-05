@@ -33,6 +33,11 @@ cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features
 render "${features[@]}" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
   [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-node", "node-otelcol"]
 ' >/dev/null
+priority=$(helm template cube "$chart_dir" --show-only templates/priorityclass.yaml \
+  --set-string mysql.password=test,mysql.rootPassword=test,redis.password=test)
+compute_class=$(awk '/^  name: cube-compute-/ {print $2}' <<<"$priority")
+grep -Fxq 'value: 500000' <<<"$priority"
+[[ $(render "${features[@]}" --set "$scope.enabled=false" | grep -Fc "priorityClassName: $compute_class") == 4 ]]
 
 for filter in 'nodes={worker}' 'excludeNodes={worker}' 'nodeSelector.ring=canary'; do
   reject 'enabled=false cannot be combined' --set "$scope.enabled=false,$scope.$filter"

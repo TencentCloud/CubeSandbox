@@ -209,6 +209,19 @@ Beyond Big Pod image bumps, the following changes also alter the Pod template an
 
 The sections below cover infrequent infrastructure changes, recovery procedures, and legacy migrations. They are not required for routine image upgrades.
 
+### Restarting a compute workload
+
+To restart a node's Big Pod or JuiceFS without rolling out template changes, delete its Pod normally (one node at a time, waiting for the replacement to become Ready and sandboxes to recover before proceeding):
+
+```bash
+kubectl -n cube-system delete pod <pod-name>
+```
+
+The operator automatically pauses running sandboxes on the node and resumes them once the replacement Pod is ready. This works even when `nodeRollout.enabled=false` and does not apply pending template updates.
+
+- **Do not use `--force` or `--grace-period=0`**: forced deletion skips sandbox pause, losing unsnapshotted memory and potentially leaving orphaned sandbox runtimes in Pod network mode.
+- **Do not run `kubectl drain` directly on active compute nodes**: PodDisruptionBudgets block eviction; follow **Retiring a compute node** below for node maintenance.
+
 ### Retiring a compute node
 
 1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.

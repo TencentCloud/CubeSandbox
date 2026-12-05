@@ -1226,6 +1226,11 @@ strategy:
 {{- default (printf "cube-pvm-%s-%s" $base (include "cube.releaseIdentityHash" .)) .Values.bootstrap.pvmHostKernel.startupGate.priorityClassName -}}
 {{- end -}}
 
+{{- define "cube.computePriorityClassName" -}}
+{{- $base := include "cube.fullname" . | trunc 39 | trimSuffix "-" -}}
+{{- printf "cube-compute-%s-%s" $base (include "cube.releaseIdentityHash" .) -}}
+{{- end -}}
+
 {{/*
 Big Pod: shared volumeMounts for component install/run containers.
 Toolbox is mounted whole at the fixed path.
@@ -1687,15 +1692,9 @@ sock={{ include "cube.s3lvolSocketPath" . }}; test -S "${sock}" && python3 /opt/
 {{- define "cube.nodeTerminationGracePeriodSeconds" -}}
 {{- $grace := int (.Values.cubeNode.terminationGracePeriodSeconds | default 30) -}}
 {{- if eq (include "cube.s3lvolEnabled" .) "true" -}}
-{{- $s3lvolGrace := int (((.Values.cubeS3lvol).terminationGracePeriodSeconds) | default 180) -}}
-{{- if gt $s3lvolGrace $grace -}}
-{{- $s3lvolGrace -}}
-{{- else -}}
-{{- $grace -}}
+{{- $grace = max $grace (int (.Values.cubeS3lvol.terminationGracePeriodSeconds | default 180)) -}}
 {{- end -}}
-{{- else -}}
-{{- $grace -}}
-{{- end -}}
+{{- add (include "cube.shutdownWaitSeconds" .) $grace -}}
 {{- end -}}
 
 {{- define "cube.artifactStoreBackend" -}}

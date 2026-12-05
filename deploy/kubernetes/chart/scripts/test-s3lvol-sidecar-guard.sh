@@ -70,6 +70,7 @@ echo "ok: default render has no cube-s3lvol sidecar"
 
 helm template s3lvol-on "$CHART_DIR" $COMMON_SETS \
   --set cubeS3lvol.enabled=true \
+  --set nodeRollout.upgradeStrategy.pauseResume.drainTimeoutSeconds=1 \
   > "$TMP_DIR/on.yaml"
 extract_big_pod "$TMP_DIR/on.yaml" "$TMP_DIR/on-node.yaml"
 
@@ -111,8 +112,8 @@ if "livenessProbe:" in body:
     raise SystemExit("cube-s3lvol must not have a livenessProbe")
 if "timeoutSeconds: 8" not in body:
     raise SystemExit("s3lvol probes must allow the 5s RPC timeout (timeoutSeconds >= 8)")
-if "terminationGracePeriodSeconds: 180" not in text:
-    raise SystemExit("enabling cube-s3lvol must raise terminationGracePeriodSeconds to at least 180")
+if "timeout 11 sh -c" not in body or "terminationGracePeriodSeconds: 191" not in text:
+    raise SystemExit("cube-s3lvol needs its 180-second shutdown budget after sandbox drain")
 if not re.search(
     r"- name: s3lvol-shm\s+hostPath:\s+path: /dev/shm/cube-s3lvol\s+type: DirectoryOrCreate",
     text,

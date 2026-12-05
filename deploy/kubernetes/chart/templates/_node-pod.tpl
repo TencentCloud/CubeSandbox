@@ -21,6 +21,7 @@
       hostPID: {{ .Values.security.hostPID }}
       hostNetwork: {{ $hostNetwork }}
       terminationGracePeriodSeconds: {{ include "cube.nodeTerminationGracePeriodSeconds" . }}
+      priorityClassName: {{ include "cube.computePriorityClassName" . }}
       dnsPolicy: {{ ternary "ClusterFirstWithHostNet" "ClusterFirst" $hostNetwork }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -62,6 +63,7 @@
           securityContext:
             {{- include "cube.nodeDataplaneSecurityContext" . | nindent 12 }}
           env:
+            {{- include "cube.shutdownEnv" . | nindent 12 }}
             {{- include "cube.nodeComponentCommonEnv" . | nindent 12 }}
             - name: CUBE_COMPONENT
               value: cubelet
@@ -147,7 +149,18 @@
             periodSeconds: {{ .Values.cubeNode.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.cubeNode.probes.liveness.failureThreshold }}
           {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    {{- include "cube.requestDrain" . | nindent 20 }}
+                    touch /run/cube-shutdown/drained
           volumeMounts:
+            {{- include "cube.shutdownTokenMount" . | nindent 12 }}
+            {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
             {{- include "cube.nodeDataplaneVolumeMounts" . | nindent 12 }}
           {{- if .Values.volumeCos.enabled }}
             # Cubelet staging preserves plugin config mounts.
@@ -224,7 +237,9 @@
             periodSeconds: {{ .Values.cubeEgress.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.cubeEgress.probes.liveness.failureThreshold }}
           {{- end }}
+          {{- include "cube.shutdownWait" . | nindent 10 }}
           volumeMounts:
+            {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
               readOnly: true
@@ -282,7 +297,9 @@
             periodSeconds: {{ .Values.cubeEgress.network.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.cubeEgress.network.probes.liveness.failureThreshold }}
           {{- end }}
+          {{- include "cube.shutdownWait" . | nindent 10 }}
           volumeMounts:
+            {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
             - name: lib-modules
               mountPath: /lib/modules
               readOnly: true
@@ -296,6 +313,8 @@
         - name: cube-s3lvol
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeS3lvol "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubeS3lvol.pullPolicy }}
+          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.s3lvol.lock" .Values.hostPaths.dataCubelet | quote }}, "/usr/bin/tini", "-s", "--", "/usr/local/bin/cube-s3lvol-entrypoint.sh"]
+          {{- include "cube.shutdownWait" . | nindent 10 }}
           securityContext:
             {{- include "cube.nodeDataplaneSecurityContext" . | nindent 12 }}
           env:
@@ -362,6 +381,7 @@
             failureThreshold: {{ .Values.cubeS3lvol.probes.readiness.failureThreshold }}
           {{- end }}
           volumeMounts:
+            {{- include "cube.shutdownMarkerMount" . | nindent 12 }}
             - name: data-cubelet
               mountPath: {{ .Values.hostPaths.dataCubelet }}
             - name: data-log
@@ -389,6 +409,9 @@
 {{ include "cube.opsAgentContainer" . }}
       {{- end }}
       volumes:
+        {{- include "cube.shutdownTokenVolume" . | nindent 8 }}
+        - name: shutdown-marker
+          emptyDir: {}
         - name: host-root
           hostPath:
             path: {{ .Values.hostPaths.root }}

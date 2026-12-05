@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -25,6 +27,10 @@ type pauseResumeConfig struct {
 	DrainTimeoutSeconds int `json:"drainTimeoutSeconds"`
 	PauseConcurrency    int `json:"pauseConcurrency"`
 	ResumeConcurrency   int `json:"resumeConcurrency"`
+}
+
+func (config pauseResumeConfig) drainTimeout() time.Duration {
+	return time.Duration(config.DrainTimeoutSeconds) * time.Second
 }
 
 type upgradeStrategy interface {
@@ -56,4 +62,8 @@ func strategyPhase(stage, detail string) string {
 		return stage
 	}
 	return stage + ":" + detail
+}
+
+func isPreparingPhase(phase string) bool {
+	return phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
 }
