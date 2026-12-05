@@ -190,7 +190,9 @@ func patchResumeDependencies(t *testing.T, failure string) {
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{SnapshotID: "snap", Status: "READY", NodeIP: "127.0.0.1", Backend: "xfs"}, nil
 	})
-	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return lifecycleSpec(), nil })
+	p.ApplyFunc(sandboxspec.GetWithRuntimeVolumeMounts, func(context.Context, string) (*sandboxspec.SpecWithRuntimeVolumeMounts, error) {
+		return &sandboxspec.SpecWithRuntimeVolumeMounts{Request: lifecycleSpec()}, nil
+	})
 	p.ApplyFunc(cubelet.Create, func(ctx context.Context, _ string, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
 		require.NoError(t, ctx.Err())
 		if failure == "node" {

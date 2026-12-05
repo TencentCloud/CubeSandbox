@@ -473,10 +473,11 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	}
 }
 
-func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
+func TestSnapshotResourceHidesInternalAnnotations(t *testing.T) {
 	annotations := map[string]string{
-		constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
-		constants.CubeAnnotationAppSnapshotTemplateID: "tpl-1",
+		constants.CubeAnnotationsNetWork:                    `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
+		constants.CubeAnnotationAppSnapshotTemplateID:       "tpl-1",
+		constants.CubeAnnotationSnapshotRuntimeVolumeMounts: `[{"volume_id":"data","volume_record_id":7}]`,
 	}
 	resource := snapshotResourceFromInfo(&templatecenter.SnapshotInfo{
 		SnapshotID: "snap-1",
@@ -487,9 +488,11 @@ func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
 
 	if assert.NotNil(t, resource.CreateRequest) {
 		assert.NotContains(t, resource.CreateRequest.Annotations, constants.CubeAnnotationsNetWork)
+		assert.NotContains(t, resource.CreateRequest.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
 		assert.Equal(t, "tpl-1", resource.CreateRequest.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 	}
 	assert.Contains(t, annotations, constants.CubeAnnotationsNetWork)
+	assert.Contains(t, annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
 }
 
 func TestHandleSandboxRollbackActionUsesPathSandboxID(t *testing.T) {

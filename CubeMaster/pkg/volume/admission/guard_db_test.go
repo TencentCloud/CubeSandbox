@@ -85,6 +85,9 @@ func TestVolumeAdmissionRealDatabases(t *testing.T) {
 			t.Run("runtime_attach_settlement", func(t *testing.T) {
 				testRuntimeAttachSettlement(t, db)
 			})
+			t.Run("resume_volume_identity", func(t *testing.T) {
+				testResumeVolumeIdentity(t, ctx, db)
+			})
 			t.Run("runtime_attach_marker_and_reservation", func(t *testing.T) {
 				testRuntimeAttachMarker(t, ctx, db)
 			})
@@ -334,6 +337,37 @@ func testRuntimeAttachMarker(t *testing.T, ctx context.Context, db *gorm.DB) {
 	require.NoError(t, db.Take(&row, row.ID).Error)
 	require.Zero(t, row.InFlightCreates)
 	require.EqualValues(t, 1, row.RefCount)
+}
+
+func testResumeVolumeIdentity(t *testing.T, ctx context.Context, db *gorm.DB) {
+	t.Helper()
+	static := models.VolumeRecord{VolumeID: "a-resume-work", Name: "a-resume-work", Driver: "fixture", InFlightCreates: 1}
+	original := models.VolumeRecord{VolumeID: "z-resume-data", Name: "z-resume-data", Driver: "fixture"}
+	require.NoError(t, db.Create(&static).Error)
+	require.NoError(t, db.Create(&original).Error)
+	require.NoError(t, db.Delete(&original).Error)
+	replacement := models.VolumeRecord{VolumeID: original.VolumeID, Name: original.Name, Driver: "fixture"}
+	require.NoError(t, db.Create(&replacement).Error)
+	require.NotEqual(t, original.ID, replacement.ID)
+
+	guard, rows, err := BeginCreateWithExpectedRows(ctx, db, []string{static.VolumeID}, map[string]uint{original.VolumeID: original.ID})
+	require.ErrorIs(t, err, ErrVolumeReplaced)
+	require.Nil(t, guard)
+	require.Empty(t, rows)
+	require.NoError(t, db.Take(&static, static.ID).Error)
+	require.EqualValues(t, 1, static.InFlightCreates)
+	require.NoError(t, db.Take(&replacement, replacement.ID).Error)
+	require.Zero(t, replacement.InFlightCreates)
+
+	guard, rows, err = BeginCreateWithExpectedRows(ctx, db, nil, map[string]uint{replacement.VolumeID: replacement.ID})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, replacement.ID, rows[0].ID)
+	_, err = BeginDelete(ctx, db, replacement.ID)
+	require.ErrorIs(t, err, ErrBusy)
+	require.NoError(t, guard.Finish(ctx, nil, false))
+	require.NoError(t, db.Take(&replacement, replacement.ID).Error)
+	require.Zero(t, replacement.InFlightCreates)
 }
 
 func testRuntimeAttachSettlement(t *testing.T, db *gorm.DB) {

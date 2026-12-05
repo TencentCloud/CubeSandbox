@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 
@@ -36,7 +37,13 @@ type CreateGuard struct {
 // BeginCreate reserves all named volumes before the RPC is sent. Calls for
 // the same volume may overlap; no transaction lasts across the RPC.
 func BeginCreate(ctx context.Context, db *gorm.DB, ids []string) (*CreateGuard, []models.VolumeRecord, error) {
-	return beginCreate(ctx, db, ids, nil, nil)
+	return BeginCreateWithExpectedRows(ctx, db, ids, nil)
+}
+
+// BeginCreateWithExpectedRows also reserves the volumes in expectedRows and
+// verifies their record IDs under the same locks as the counter updates.
+func BeginCreateWithExpectedRows(ctx context.Context, db *gorm.DB, ids []string, expectedRows map[string]uint) (*CreateGuard, []models.VolumeRecord, error) {
+	return beginCreate(ctx, db, ids, expectedRows, nil, nil)
 }
 
 // BeginRuntimeAttach reserves one volume and saves its request and marker
@@ -49,18 +56,21 @@ func BeginRuntimeAttach(ctx context.Context, db *gorm.DB, request models.Runtime
 	request.RequestKey = models.RuntimeVolumeAttachKey(request.SandboxID, request.RequestID)
 	request.ClaimToken = uuid.NewString()
 	request.Outcome = models.RuntimeAttachPending
-	g, rows, err := beginCreate(ctx, db, []string{request.VolumeID}, &request, checkSandbox)
+	g, rows, err := beginCreate(ctx, db, []string{request.VolumeID}, nil, &request, checkSandbox)
 	if err != nil {
 		return nil, models.VolumeRecord{}, err
 	}
 	return g, rows[0], nil
 }
 
-func beginCreate(ctx context.Context, db *gorm.DB, ids []string, claim *models.RuntimeVolumeAttach, checkSandbox func(*gorm.DB, string) error) (*CreateGuard, []models.VolumeRecord, error) {
-	if len(ids) == 0 {
+func beginCreate(ctx context.Context, db *gorm.DB, ids []string, expectedRows map[string]uint, claim *models.RuntimeVolumeAttach, checkSandbox func(*gorm.DB, string) error) (*CreateGuard, []models.VolumeRecord, error) {
+	if len(ids) == 0 && len(expectedRows) == 0 {
 		return nil, nil, nil
 	}
 	ids = slices.Clone(ids)
+	for id := range expectedRows {
+		ids = append(ids, id)
+	}
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	g := &CreateGuard{db: db, runtimeAttach: claim}
@@ -72,6 +82,9 @@ func beginCreate(ctx context.Context, db *gorm.DB, ids []string, claim *models.R
 			}
 			if row.VolumeID != id {
 				return gorm.ErrRecordNotFound
+			}
+			if expected, ok := expectedRows[id]; ok && row.ID != expected {
+				return fmt.Errorf("%w: %s", ErrVolumeReplaced, id)
 			}
 			if row.Deleting || row.InFlightCreates < 0 {
 				return ErrBusy

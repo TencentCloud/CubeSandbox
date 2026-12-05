@@ -69,7 +69,7 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 	patches.ApplyFunc(config.GetConfig, func() *config.Config {
 		return &config.Config{Common: &config.CommonConf{}}
 	})
-	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, id string) (*types.CreateCubeSandboxReq, error) {
+	patches.ApplyFunc(sandboxspec.GetWithRuntimeVolumeMounts, func(ctx context.Context, id string) (*sandboxspec.SpecWithRuntimeVolumeMounts, error) {
 		return nil, sandboxspec.ErrSandboxSpecNotFound
 	})
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(ctx context.Context, id string) (*pausesnap.Record, error) {

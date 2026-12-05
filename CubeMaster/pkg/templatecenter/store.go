@@ -540,6 +540,7 @@ func configureSandboxSpecHooks() {
 		if err != nil {
 			return err
 		}
+		storedReq.RuntimeVolumeRestoreMounts = req.RuntimeVolumeRestoreMounts
 		delete(storedReq.Annotations, sandbox.AnnotationPluginVolumeSources)
 		return sandboxspec.Put(ctx, sandboxID, storedReq, sandboxspec.PutOptions{
 			HostID: hostID,

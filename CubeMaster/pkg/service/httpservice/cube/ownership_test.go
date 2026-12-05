@@ -82,6 +82,7 @@ func TestDecideOwnershipVerdicts(t *testing.T) {
 }
 
 func TestNodeLostVolumeCandidates(t *testing.T) {
+	database := newOwnershipStores(t)
 	reqs := map[string]*sandboxtypes.CreateCubeSandboxReq{
 		"sb-run": {Volumes: []*sandboxtypes.Volume{
 			{Name: "vol-a"},
@@ -94,21 +95,29 @@ func TestNodeLostVolumeCandidates(t *testing.T) {
 	pauses := map[string]*pausesnap.Record{
 		"sb-paused": {SnapshotID: "snap", Status: pausesnap.StatusReady},
 	}
+	for id, req := range reqs {
+		require.NoError(t, sandboxspec.Put(t.Context(), id, req, sandboxspec.PutOptions{HostID: "node-a"}))
+	}
+	confirmed := `[{"volume_id":"vol-hot","volume_record_id":18,"container_path":"/hot","readonly":false}]`
+	require.NoError(t, database.Model(&models.SandboxSpec{}).Where("sandbox_id = ?", "sb-run").
+		UpdateColumn("runtime_volume_mounts", confirmed).Error)
+	volumes, err := sandboxspec.GetVolumeIDsMany(t.Context(), []string{"sb-run", "sb-paused"})
+	require.NoError(t, err)
 
-	out, ok := nodeLostVolumeCandidates([]string{"sb-run", "sb-paused"}, pauses, reqs)
+	out, ok := nodeLostVolumeCandidates([]string{"sb-run", "sb-paused"}, pauses, volumes)
 	require.True(t, ok)
-	require.Equal(t, []string{"vol-a"}, out["sb-run"])
+	require.Equal(t, []string{"vol-a", "vol-hot"}, out["sb-run"])
 	_, hasPaused := out["sb-paused"]
 	require.False(t, hasPaused)
 
-	_, ok = nodeLostVolumeCandidates([]string{"sb-run", "sb-missing"}, pauses, reqs)
+	_, ok = nodeLostVolumeCandidates([]string{"sb-run", "sb-missing"}, pauses, volumes)
 	require.False(t, ok, "an unreadable selected spec must skip the release")
 }
 
 func TestNodeLostVolumeCandidatesPauseStates(t *testing.T) {
-	reqs := map[string]*sandboxtypes.CreateCubeSandboxReq{
-		"sb-failed":   {Volumes: []*sandboxtypes.Volume{{Name: "vol-b"}, {Name: "vol-d"}}},
-		"sb-creating": {Volumes: []*sandboxtypes.Volume{{Name: "vol-c"}}},
+	volumes := map[string][]string{
+		"sb-failed":   {"vol-b", "vol-d"},
+		"sb-creating": {"vol-c"},
 	}
 	pauses := map[string]*pausesnap.Record{
 		"sb-failed": {
@@ -118,7 +127,7 @@ func TestNodeLostVolumeCandidatesPauseStates(t *testing.T) {
 		"sb-creating": {SnapshotID: "snap-c", Status: pausesnap.StatusCreating},
 	}
 
-	out, ok := nodeLostVolumeCandidates([]string{"sb-failed", "sb-creating"}, pauses, reqs)
+	out, ok := nodeLostVolumeCandidates([]string{"sb-failed", "sb-creating"}, pauses, volumes)
 	require.True(t, ok)
 	require.Equal(t, []string{"vol-d"}, out["sb-failed"])
 	require.Equal(t, []string{"vol-c"}, out["sb-creating"])

@@ -679,6 +679,54 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	return out
 }
 
+// GetVolumeIDsMany includes confirmed runtime mounts without changing the
+// canonical create request. A corrupt row aborts reference-release decisions.
+func GetVolumeIDsMany(ctx context.Context, sandboxIDs []string) (map[string][]string, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	ids := uniqueTrimmedIDs(sandboxIDs)
+	out := make(map[string][]string, len(ids))
+	batchSize := max(1, getManyBatchSize)
+	for start := 0; start < len(ids); start += batchSize {
+		end := min(start+batchSize, len(ids))
+		var rows []models.SandboxSpec
+		if err := client.WithContext(ctx).Where("sandbox_id IN ?", ids[start:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			volumes, err := volumeIDsForRecord(&rows[i])
+			if err != nil {
+				return nil, fmt.Errorf("sandboxspec.GetVolumeIDsMany: unreadable spec %s: %w", rows[i].SandboxID, err)
+			}
+			out[rows[i].SandboxID] = volumes
+		}
+	}
+	return out, nil
+}
+
+func volumeIDsForRecord(record *models.SandboxSpec) ([]string, error) {
+	req, err := decodeSpec(record)
+	if err != nil {
+		return nil, err
+	}
+	additions, err := decodeRuntimeVolumeMounts(record)
+	if err != nil {
+		return nil, err
+	}
+	mounts, err := RuntimeVolumeMountsForCapture(req, additions)
+	if err != nil {
+		return nil, err
+	}
+	ids := VolumeIDs(req)
+	for _, mount := range mounts {
+		ids = append(ids, mount.VolumeID)
+	}
+	sort.Strings(ids)
+	return uniqueTrimmedIDs(ids), nil
+}
+
 // UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
 // ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
 func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
@@ -739,11 +787,11 @@ func unreferencedVolumeIDs(ctx context.Context, db *gorm.DB, hostID string, cand
 		if _, skip := ignored[id]; skip {
 			continue
 		}
-		req, err := decodeSpec(&rows[i])
+		volumes, err := volumeIDsForRecord(&rows[i])
 		if err != nil {
-			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s", id, hostID)
+			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s: %w", id, hostID, err)
 		}
-		for _, vol := range VolumeIDs(req) {
+		for _, vol := range volumes {
 			if _, skip := ignoredVolumes[id][vol]; skip {
 				continue
 			}
