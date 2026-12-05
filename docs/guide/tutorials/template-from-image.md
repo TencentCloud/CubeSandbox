@@ -63,6 +63,19 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
+::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
+
+If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
+
 ### Configure container lifecycle hooks
 
 Use the optional `lifecycle` field in the CubeAPI `POST /templates` request to run commands when a sandbox starts or is gracefully deleted. You can configure either hook or both. In each `exec.command` array, the first element is an executable available in the image and the remaining elements are its arguments. The command runs as the container user.

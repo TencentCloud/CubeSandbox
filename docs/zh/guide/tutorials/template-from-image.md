@@ -63,6 +63,19 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
+
+如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
+
 ### 配置容器生命周期钩子
 
 通过 CubeAPI 的 `POST /templates` 请求体中的可选字段 `lifecycle`，可以在沙箱启动或优雅删除时执行命令。可以只配置一个钩子，也可以同时配置两个。`exec.command` 数组的首项是镜像中可用的可执行程序，其余各项是传给该程序的参数。命令以容器用户身份运行。

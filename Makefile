@@ -181,6 +181,7 @@ help:
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
+	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cube-lifecycle-manager-test Run cube-lifecycle-manager unit tests in Docker\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
@@ -581,6 +582,11 @@ blobstore-test:
 .PHONY: sandboxrestart-test
 sandboxrestart-test:
 	cd pkgs/sandboxrestart && go test ./...
+
+# pkgs/kernelcmdline is stdlib-only shared security policy.
+.PHONY: kernelcmdline-test
+kernelcmdline-test:
+	cd pkgs/kernelcmdline && go test ./...
 .PHONY: redisx-test
 redisx-test:
 	cd pkgs/redisx && go test ./...
@@ -723,6 +729,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/blobstore fmt
 	@printf '  %-8s %s\n' "FMT" "sandboxrestart"
 	@$(MAKE) -C pkgs/sandboxrestart fmt
+	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
+	@$(MAKE) -C pkgs/kernelcmdline fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"

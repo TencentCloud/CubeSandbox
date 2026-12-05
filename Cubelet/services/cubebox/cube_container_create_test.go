@@ -1607,3 +1607,48 @@ func TestCBRIcreateErrorKeepsOnlyThePrecondition(t *testing.T) {
 		t.Fatalf("plain error must keep the historical 400, got %v", got)
 	}
 }
+
+func TestGenContainerAnnotationReqDropsKernelCmdline(t *testing.T) {
+	key := constants.AnnotationVMKernelCmdlineAppend
+	c := &cubebox.ContainerConfig{Annotations: map[string]string{
+		key: `["damon_reclaim.enabled=Y"]`,
+		"x": "y",
+	}}
+	ci := &cubeboxstore.Container{Metadata: cubeboxstore.Metadata{SandboxID: "sb"}, IsPod: false}
+
+	spec := &oci.Spec{}
+	require.NoError(t, genContainerAnnotationReq(context.Background(), c, ci)(
+		context.Background(), nil, &containers.Container{}, spec))
+	_, ok := spec.Annotations[key]
+	require.False(t, ok, "first-container-only annotation must not be written per container")
+	require.Equal(t, "y", spec.Annotations["x"])
+}
+
+func TestWithCubeFsAnnotationMergesFirstContainerCmdline(t *testing.T) {
+	key := constants.AnnotationVMKernelCmdlineAppend
+	boxFor := func(value string) *cubeboxstore.CubeBox {
+		box := &cubeboxstore.CubeBox{}
+		box.AddContainer(&cubeboxstore.Container{
+			Metadata: cubeboxstore.Metadata{
+				ID:          "sb",
+				SandboxID:   "sb",
+				Annotations: map[string]string{key: value},
+			},
+			IsPod:          true,
+			CubeRootfsInfo: &virtiofs.CubeRootfsInfo{},
+		})
+		return box
+	}
+
+	opts, err := WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(`["damon_reclaim.enabled=Y"]`))
+	require.NoError(t, err)
+	spec := &oci.Spec{}
+	for _, o := range opts {
+		require.NoError(t, o(context.Background(), nil, &containers.Container{}, spec))
+	}
+	require.Equal(t, `["damon_reclaim.enabled=Y"]`, spec.Annotations[key])
+
+	opts, err = WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(`["init=/bin/sh"]`))
+	require.NoError(t, err)
+	require.Error(t, opts[0](context.Background(), nil, &containers.Container{}, &oci.Spec{}))
+}

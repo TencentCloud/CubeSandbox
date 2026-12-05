@@ -13,6 +13,7 @@ import (
 
 	"github.com/containerd/fifo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
@@ -28,6 +29,9 @@ import (
 const debugStdoutFIFOFlags = syscall.O_RDWR | syscall.O_CREAT
 
 func checkParam(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest) error {
+	if err := checkKernelCmdlineAnnotation(realReq); err != nil {
+		return err
+	}
 	if err := restartpolicy.Validate(realReq); err != nil {
 		return err
 	}
@@ -64,6 +68,38 @@ func checkParam(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest) err
 	} else {
 		return nil
 	}
+}
+
+// checkKernelCmdlineAnnotation rejects a misplaced or invalid guest kernel
+// cmdline annotation at the Cubelet ingress.
+func checkKernelCmdlineAnnotation(realReq *cubebox.RunCubeSandboxRequest) error {
+	key := constants.AnnotationVMKernelCmdlineAppend
+	if _, ok := realReq.GetAnnotations()[key]; ok {
+		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
+			"annotation %q must be set on the first container, not the sandbox request", key)
+	}
+	containers := realReq.GetContainers()
+	for i, c := range containers {
+		if i == 0 {
+			continue
+		}
+		if _, ok := c.GetAnnotations()[key]; ok {
+			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
+				"annotation %q must be set on the first container; the guest kernel command line is sandbox-wide", key)
+		}
+	}
+	if len(containers) == 0 {
+		return nil
+	}
+	raw, ok := containers[0].GetAnnotations()[key]
+	if !ok || raw == "" {
+		return nil
+	}
+	if err := kernelcmdline.ValidateUserParams(raw); err != nil {
+		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
+			"invalid %q annotation: %v", key, err)
+	}
+	return nil
 }
 
 func checkContainerName(name string, nameSet *sets.String) error {

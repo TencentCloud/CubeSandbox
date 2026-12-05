@@ -91,6 +91,44 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	}
 }
 
+func TestNormalizeTemplateImageRequestValidatesKernelCmdline(t *testing.T) {
+	base := func(raw string) *types.CreateTemplateFromImageReq {
+		return &types.CreateTemplateFromImageReq{
+			Request:           &types.Request{RequestID: "req-1"},
+			SourceImageRef:    "docker.io/library/nginx:latest",
+			WritableLayerSize: "20Gi",
+			ContainerOverrides: &types.ContainerOverrides{
+				Annotations: map[string]string{
+					constants.CubeAnnotationVMKernelCmdlineAppend: raw,
+				},
+			},
+		}
+	}
+
+	t.Run("valid", func(t *testing.T) {
+		raw := `["damon_reclaim.enabled=Y","damon_reclaim.monitor_region_start=4096","damon_reclaim.monitor_region_end=5368709120"]`
+		req, err := normalizeTemplateImageRequest(base(raw))
+		require.NoError(t, err)
+		require.Equal(t, raw, req.ContainerOverrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"non-allowlisted", `["init=/bin/sh"]`},
+		{"single-sided region", `["damon_reclaim.monitor_region_start=4096"]`},
+		{"lone zero", `["damon_reclaim.monitor_region_start=0"]`},
+		{"leading zero", `["damon_reclaim.monitor_region_start=010","damon_reclaim.monitor_region_end=5368709120"]`},
+		{"bare region key", `["damon_reclaim.monitor_region_start"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := normalizeTemplateImageRequest(base(tc.raw))
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestNormalizeTemplateImageRequestTrimsAndValidatesSourceImageRef(t *testing.T) {
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
