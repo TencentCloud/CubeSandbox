@@ -69,6 +69,7 @@ func TestCallCubeletDestroyLeavesTombstoneWithoutPriorCache(t *testing.T) {
 	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, f func(context.Context) error) error {
 		return f(ctx)
 	})
@@ -181,6 +182,7 @@ func TestCallCubeletReResolvesMovedRouteInsideLock(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
@@ -265,6 +267,7 @@ func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})

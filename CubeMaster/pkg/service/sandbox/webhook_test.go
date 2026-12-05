@@ -361,6 +361,7 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 					cancel()
 					return fn(ctx)
 				})
+				p.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 				p.ApplyFunc(localcache.ListKnownSandboxIDs, func() []string { return []string{"sb"} })
 				p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return &localcache.SandboxCache{HostIP: "127.0.0.1"} })
 				p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
@@ -392,6 +393,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 	for _, terminal := range []string{constants.RemoteStatusReady, constants.RemoteStatusFailed} {
 		t.Run(terminal, func(t *testing.T) {
 			db := webhooktest.SnapshotDB(t)
+			require.NoError(t, db.AutoMigrate(&models.SandboxSpec{}))
 			pausesnap.Init(db)
 			defer pausesnap.Init(nil)
 			p := lifecycleBuffer(t)

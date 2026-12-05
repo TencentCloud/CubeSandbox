@@ -65,6 +65,7 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 		opts sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(config.GetConfig, func() *config.Config {
 		return &config.Config{Common: &config.CommonConf{}}
 	})
@@ -203,6 +204,7 @@ func TestUpdatePauseFailureMarksRuntimeStage(t *testing.T) {
 		opts sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(config.GetConfig, func() *config.Config {
 		return &config.Config{Common: &config.CommonConf{}}
 	})
@@ -266,6 +268,7 @@ func TestUpdatePanicMarksActiveStageAndPropagates(t *testing.T) {
 		opts sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
+	patches.ApplyFunc(sandboxspec.EnsureNoPendingRuntimeAttach, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(config.GetConfig, func() *config.Config {
 		return &config.Config{Common: &config.CommonConf{}}
 	})
