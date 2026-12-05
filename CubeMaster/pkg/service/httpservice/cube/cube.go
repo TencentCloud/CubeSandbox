@@ -27,6 +27,7 @@ const (
 	SandboxRefreshAction                   = "/sandbox/refresh"
 	SandboxCommitAction                    = "/sandbox/commit"
 	SandboxRollbackAction                  = "/sandbox/rollback"
+	SandboxVolumeAttachAction              = "/sandbox/volume/attach"
 	SnapshotAction                         = "/snapshot"
 	CapabilitiesAction                     = "/capabilities"
 	SnapshotStorageAction                  = "/snapshot/storage"

@@ -145,6 +145,12 @@ func SandboxHostIP(ctx context.Context, sandboxID string) (string, bool) {
 	return ip, ok
 }
 
+// SandboxHostIPAuthoritative uses the shared lifecycle route resolver.
+func SandboxHostIPAuthoritative(ctx context.Context, sandboxID string) (string, bool) {
+	res := sandboxRouteAuthoritative(ctx, sandboxID)
+	return res.Host.IP, res.OK
+}
+
 // sandboxRoute is SandboxHost with the proxy map returned for callers that
 // need its metadata.
 func sandboxRoute(ctx context.Context, sandboxID string) (sandboxHost, *basetypes.SandboxProxyMap, bool) {
