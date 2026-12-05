@@ -863,7 +863,7 @@ helm template cube ./deploy/kubernetes/chart -n cube-system > /tmp/cube-rendered
 ```bash
 kubectl get pods -n cube-system -o wide
 kubectl get statefulset -n cube-system -l app.kubernetes.io/component=cube-node
-kubectl get daemonset -n cube-system cube-node-pvm
+kubectl -n cube-system get statefulsets -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=cube-node-pvm
 kubectl get deploy -n cube-system cube-proxy
 kubectl get sts -n cube-system cube-mysql cube-redis
 kubectl logs -n cube-system -l app.kubernetes.io/component=cube-node-pvm -c pvm-host-bootstrap --tail=100

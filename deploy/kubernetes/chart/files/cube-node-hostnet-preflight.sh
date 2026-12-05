@@ -54,12 +54,16 @@ check_legacy_workloads() {
   local -a names
   read -r -a names <<< "${CUBE_LEGACY_DS_NAMES:?}"
   local -a get=(kubectl "${kubectl_opts[@]}" -n "${ns}" get)
+  live="$("${get[@]}" configmap "${CUBE_NODE_TEMPLATE_NAME}" --ignore-not-found \
+    -o 'go-template={{.metadata.name}}{{if index .data "template-cube-node-installer.yaml"}}:unified{{end}}')" || fail 'cannot check the cube-node template'
+  if [[ "${CUBE_RELEASE_IS_INSTALL:-false}" != true && "${live}" != *:unified && "${CUBE_ROLLOUT_ALL_NODES:-false}" != true ]]; then
+    fail 'first migration to unified compute workloads requires a full nodeRollout (nodeRollout.enabled=true and no node filters)'
+  fi
   daemonsets="$("${get[@]}" daemonset "${names[@]}" --ignore-not-found -o name)" || fail 'cannot check the legacy DaemonSets'
   pods="$("${get[@]}" pods -l "${instance},${component},!cube.tencent.com/node-key" -o name)" || fail 'cannot check the legacy Pods'
   if [[ -n "${daemonsets}${pods}" ]]; then
     fail "legacy DaemonSets or Pods still exist; drain sandboxes, run kubectl -n ${ns} delete daemonset ${names[*]} --ignore-not-found, and wait for their Pods to stop"
   fi
-  live="$("${get[@]}" configmap "${CUBE_NODE_TEMPLATE_NAME}" --ignore-not-found -o name)" || fail 'cannot check the cube-node template'
   if [[ -z "${live}" && "${CUBE_RELEASE_IS_INSTALL:-false}" != true && "$(normalize_bool "${ack}")" != true ]]; then
     fail 'migrating to cube-node StatefulSets requires cubeNode.hostNetworkChangeAck: true after draining and removing the old workloads'
   fi

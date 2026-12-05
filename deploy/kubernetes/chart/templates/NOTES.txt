@@ -164,11 +164,6 @@ Useful commands:
 {{- if .Values.cubeNode.enabled }}
   kubectl get statefulsets -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }},cube.tencent.com/managed-by=cube-node-operator
 {{- end }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeBootstrapName" . }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeInstallerName" . }}
-{{- if .Values.bootstrap.pvmHostKernel.enabled }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodePvmName" . }}
-{{- end }}
 {{- if eq (include "cube.proxyEnabled" .) "true" }}
   kubectl get deploy -n {{ .Release.Namespace }} {{ include "cube.proxyName" . }}
 {{- end }}

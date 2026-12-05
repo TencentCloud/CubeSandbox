@@ -1325,6 +1325,7 @@ cubeS3lvol:
 cubeJuiceFS:
   enabled: false
   # Acknowledge enabling/disabling JuiceFS after draining all compute nodes.
+  # Does not validate or migrate changes to the backing storage or filesystem identity.
   lifecycleChangeAck: false
   volumeName: cube
   mountPath: /data/cubelet/storage/jfs

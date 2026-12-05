@@ -7,12 +7,13 @@ CUBE_NODE_HOSTNET_PREFLIGHT_SOURCE_ONLY=1
 . "$CHART_DIR/files/cube-node-hostnet-preflight.sh"
 
 assert_migration() (
-  local install="$1" ack="$2" legacy="$3" template="$4" expected="$5" output
+  local install="$1" ack="$2" legacy="$3" template="$4" full="$5" expected="$6" output
   RELEASE_NAMESPACE=cube-system
   CUBE_RELEASE_INSTANCE=cube
   CUBE_LEGACY_DS_NAMES="cube-node cube-ops-agent cube-node-pvm cube-node-bootstrap cube-node-installer cube-juicefs cube-node-otelcol"
   CUBE_NODE_TEMPLATE_NAME=cube-node-template
   CUBE_RELEASE_IS_INSTALL="$install"
+  CUBE_ROLLOUT_ALL_NODES="$full"
   CUBE_NODE_HOSTNETWORK_CHANGE_ACK="$ack"
   kubectl() {
     case "$*" in
@@ -26,7 +27,12 @@ assert_migration() (
       *'get pods -l app.kubernetes.io/instance=cube,'*'!cube.tencent.com/node-key'*)
         if [[ "$legacy" == pod ]]; then echo 'pod/old-cube-node'; fi ;;
       *'get configmap cube-node-template '*)
-        if [[ "$template" == true && "$*" != *juicefs-enabled* ]]; then echo 'configmap/cube-node-template'; fi ;;
+        if [[ "$*" == *template-cube-node-installer.yaml* ]]; then
+          case "$template" in
+            old) echo 'cube-node-template' ;;
+            unified) echo 'cube-node-template:unified' ;;
+          esac
+        fi ;;
       *'get statefulsets -l '*|*'get pods -l '*',cube.tencent.com/node-key '*) ;;
       *) return 1 ;;
     esac
@@ -38,15 +44,18 @@ assert_migration() (
   fi
 )
 
-assert_migration true false none false pass
-assert_migration false false none true pass
-assert_migration false false none false 'hostNetworkChangeAck: true'
-assert_migration false true node false 'legacy DaemonSets or Pods still exist'
-assert_migration false true agent false 'legacy DaemonSets or Pods still exist'
-assert_migration false true otel false 'legacy DaemonSets or Pods still exist'
-assert_migration false true pod false 'legacy DaemonSets or Pods still exist'
-assert_migration false true forbidden true 'cannot check the legacy DaemonSets'
-assert_migration false true none false pass
+assert_migration true false none none false pass
+assert_migration false false none unified false pass
+assert_migration false false none old true pass
+assert_migration false false none none true 'hostNetworkChangeAck: true'
+assert_migration false true node none true 'legacy DaemonSets or Pods still exist'
+assert_migration false true agent old true 'legacy DaemonSets or Pods still exist'
+assert_migration false true otel old true 'legacy DaemonSets or Pods still exist'
+assert_migration false true pod none true 'legacy DaemonSets or Pods still exist'
+assert_migration false true forbidden old true 'cannot check the legacy DaemonSets'
+assert_migration false true none none true pass
+assert_migration false true node none false 'requires a full nodeRollout'
+assert_migration false true agent old false 'requires a full nodeRollout'
 
 assert_network_mode() (
   local desired="$1" fixture_sets="$2" fixture_pods="$3" expected="$4" output

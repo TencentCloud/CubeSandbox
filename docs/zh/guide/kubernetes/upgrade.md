@@ -144,7 +144,7 @@ helm test cube -n cube-system --timeout 20m --logs
 ### 关键机制与注意事项
 
 - **默认策略 `pause-resume` 行为**：重建 `cube-node` Pod 前，Operator 会自动隔离节点并暂停运行中沙箱，新 Pod 健康后**仅恢复本次升级暂停的沙箱**。不要求固定 Pod IP，**既有网络连接不会保留**（客户端需重连）；若存在可用远端快照且原节点不可调度，沙箱可能恢复到其他兼容节点。
-- **并发度与超时设置**：通过 `nodeRollout.maxUnavailable`（默认 `1`）限制单批内同时更新的节点数。高密度节点可在 `nodeRollout.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，并同步调大 `nodeRollout.rolloutTimeoutSeconds` 与 Helm `--timeout`。排空超时会阻止重建 Pod。
+- **并发度与超时设置**：`nodeRollout.maxUnavailable`（默认 `1`）限制同时更新的计算节点数量（对所有计算面组件统一生效）。高密度节点可在 `nodeRollout.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，并同步调大 `nodeRollout.rolloutTimeoutSeconds` 与 Helm `--timeout`。排空超时会阻止重建 Pod。
 - **清理残留过滤参数**：使用 `--reuse-values` 时务必清空不再需要的过滤条件；`nodeRollout.enabled=false` 不能与非空的 `nodes` / `nodeSelector` / `excludeNodes` 同时使用。
 - **核对节点名单**：节点名写错或未匹配到任何节点时，`helm upgrade` 会直接报错拦截，不会误操作。
 - **验收范围**：修复镜像拉取故障后直接重跑 `helm upgrade` 即可。`helm upgrade --wait` 只等待当前批次完成；`helm test` 会检查全集群所有节点的健康状态。
@@ -156,6 +156,8 @@ helm test cube -n cube-system --timeout 20m --logs
 ---
 
 ## 仅升级控制面
+
+> 从 `v0.8.0` 及更早版本升级时，请先完成[从旧 DaemonSet 迁移](#从旧-daemonset-迁移)，之后再使用此方式单独升级控制面。
 
 如果本次只发布控制面组件（如 `cube-api`、`cube-master`、`cube-ops`、`cube-webui` 等），将 `nodeRollout.enabled` 设为 `false` 即可冻结所有已有计算节点（不重启计算面 Pod）：
 
@@ -242,7 +244,9 @@ helm rollback cube <revision> -n cube-system --wait --timeout 20m
 
 启用后，镜像和挂载参数等 **Pod 模板**变更可按 `nodeRollout` 灰度。Operator 会先隔离目标节点、暂停运行中的沙箱，再更换 JuiceFS 挂载 Pod。等挂载 Ready 后，若 Big Pod 模板也有变更，则一起更新；最后只恢复本轮暂停的沙箱。不需要手动删 Pod。
 
-已有 release **开启或关闭** JuiceFS 时，必须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前必须清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），升级完成后移除该确认项。如需更换底层对象存储或元数据服务，需单独安排迁移窗口。
+已有 release **开启或关闭** JuiceFS 时，必须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前必须清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），升级完成后移除该确认项。
+
+**不要在常规滚动升级中更换 JuiceFS 底层存储后端。** 修改对象存储、元数据后端或卷名（`volumeName`）时，Helm 不会自动迁移数据，直接切换会导致存量沙箱、快照和模板无法访问。如需更换，请先排空计算节点并单独完成数据迁移。
 
 ### 修改 PVM 内核参数（会触发节点重启）
 
@@ -278,9 +282,9 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 
 ### 从旧 DaemonSet 迁移
 
-适用于从 `v0.8.0` 及更早版本升级到 `v0.9.0` 的集群：在 `v0.8.0` 到 `v0.9.0` 之间，计算节点组件从旧的 DaemonSet 架构迁移为由 Operator 管理的每节点 StatefulSet。**该跨版本升级不支持热迁移，升级前必须先清理/销毁旧计算节点上的全部存量沙箱。**
+适用于从 `v0.8.0` 及更早版本升级到 `v0.9.0` 的集群：计算节点组件已从旧版 DaemonSet 迁移为由 Operator 管理的每节点 StatefulSet。**本次跨版本升级不支持热迁移，升级前必须先清理旧计算节点上的全部存量沙箱。**
 
-**注意**：本次跨版本迁移请基于新版 `values.yaml` 准备你的 `runtime-values.yaml`，**不要使用 `--reuse-values`**。
+**注意**：本次跨版本迁移请基于新版 `values.yaml` 准备你的 `runtime-values.yaml`，**不要使用 `--reuse-values`**。首次迁移时请保持默认的 `nodeRollout` 全量配置（不设置节点过滤条件或冻结开关），迁移完成后即可使用分批灰度与冻结功能。
 
 排空后用以下命令删除旧计算面 DaemonSet。示例使用 `cube-system` 命名空间下的 `cube` release；执行前请核实并替换为实际渲染的名称和命名空间。
 

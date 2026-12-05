@@ -144,7 +144,7 @@ If you detect an issue during green-batch verification, the blue batch remains c
 ### Key behaviors and operational notes
 
 - **Default `pause-resume` strategy**: Before replacing a `cube-node` Pod, the Operator isolates the node and pauses running sandboxes, then **resumes only the sandboxes paused by the upgrade** once the new Pod is healthy. Fixed Pod IPs are not required, and **existing network connections are not preserved** (clients must reconnect). Snapshots with a ready remote copy may restore to another compatible node if the original is unavailable.
-- **Concurrency and timeouts**: `nodeRollout.maxUnavailable` (default `1`) limits how many nodes within a batch update concurrently. For high-density nodes, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `nodeRollout.upgradeStrategy.pauseResume`, and increase both `nodeRollout.rolloutTimeoutSeconds` and Helm `--timeout`. A drain timeout blocks Pod replacement.
+- **Concurrency and timeouts**: `nodeRollout.maxUnavailable` (default `1`) limits how many compute nodes update concurrently across all compute workloads. For high-density nodes, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `nodeRollout.upgradeStrategy.pauseResume`, and increase both `nodeRollout.rolloutTimeoutSeconds` and Helm `--timeout`. A drain timeout blocks Pod replacement.
 - **Persisted rollout filters**: When using `--reuse-values`, explicitly clear any rollout filters you no longer need. `nodeRollout.enabled=false` cannot be combined with non-empty `nodes`, `nodeSelector`, or `excludeNodes`.
 - **Strict node matching**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails `helm upgrade` immediately to prevent accidental changes.
 - **Retries and verification scope**: After fixing image pull errors, simply rerun `helm upgrade`. `helm upgrade --wait` waits only for the current batch; `helm test` checks the health of all nodes in the cluster.
@@ -156,6 +156,8 @@ If your cluster has spare capacity and you prefer not to wait for existing nodes
 ---
 
 ## Control-plane-only upgrade
+
+> If you are upgrading from `v0.8.0` or earlier, complete [Migrating from legacy DaemonSets](#migrating-from-legacy-daemonsets) first before using control-plane-only upgrades.
 
 To upgrade only control-plane services (such as `cube-api`, `cube-master`, `cube-ops`, or `cube-webui`), set `nodeRollout.enabled=false` to freeze all existing compute nodes (no compute Pods are restarted):
 
@@ -242,7 +244,9 @@ Do not use the legacy host cleanup script for a mode switch (it deletes runtime 
 
 Once enabled, Pod-template changes such as image and mount options follow `nodeRollout`. The operator isolates the selected node, pauses its running sandboxes, and replaces the mount Pod. After the mount is Ready, it also updates the Big Pod if needed, then resumes only the sandboxes paused by this rollout. No manual Pod deletion is needed.
 
-Enabling or disabling JuiceFS on an existing release requires drained compute nodes, a full `nodeRollout` without filters, and temporary `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling, remove all JuiceFS-backed sandboxes (including paused ones), and remove the acknowledgement after completion. Plan a separate migration window if you need to switch the underlying object storage or metadata backend.
+Enabling or disabling JuiceFS on an existing release requires drained compute nodes, a full `nodeRollout` without filters, and temporary `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling, remove all JuiceFS-backed sandboxes (including paused ones), and remove the acknowledgement after completion.
+
+**Do not switch the JuiceFS storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
 
 ### Changing PVM kernel pattern / boot args (will reboot)
 
@@ -278,9 +282,9 @@ Only relevant when migrating from legacy deployments without CubeOps to the Cube
 
 ### Migrating from legacy DaemonSets
 
-Applies to clusters upgrading from `v0.8.0` or earlier to `v0.9.0`. Between `v0.8.0` and `v0.9.0`, all node-local compute workloads moved from legacy DaemonSets to Operator-managed per-node StatefulSets. **This cross-version upgrade is not a live migration — all existing sandboxes on the old compute nodes must be cleared/destroyed before upgrading.**
+Applies to clusters upgrading from `v0.8.0` or earlier to `v0.9.0`. Compute workloads moved from legacy DaemonSets to Operator-managed per-node StatefulSets. **This cross-version upgrade is not a live migration — all existing sandboxes on the old compute nodes must be cleared before upgrading.**
 
-**Note**: Prepare your `runtime-values.yaml` against the new Chart defaults and **do not use `--reuse-values`** for this cross-version migration.
+**Note**: Prepare your `runtime-values.yaml` against the new Chart defaults and **do not use `--reuse-values`** for this cross-version migration. Keep the default full-fleet `nodeRollout` settings (no node filters or freeze) for the first migration; batched canary upgrades and freeze mode are available afterward.
 
 After draining, use the following command to remove the legacy compute DaemonSets. This example assumes release `cube` in namespace `cube-system`; verify and substitute your actual rendered names and namespace before running it.
 
