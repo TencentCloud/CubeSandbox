@@ -507,7 +507,7 @@ func submitSnapshotReplayStubs(t *testing.T, status string) {
 	patches.ApplyFunc(getTemplateImageJobByRequestID, func(context.Context, string) (*models.TemplateImageJob, error) {
 		return &models.TemplateImageJob{JobID: "job-existing", Operation: JobOperationSnapshotCreate, TemplateID: "snap-existing"}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 	patches.ApplyFunc(GetTemplateImageJobInfo, func(_ context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
@@ -584,7 +584,7 @@ func TestSubmitSandboxSnapshotPrepareIsSiblingOfCaptureAndRegister(t *testing.T)
 	patches.ApplyFunc(getTemplateImageJobByRequestID, func(context.Context, string) (*models.TemplateImageJob, error) {
 		return &models.TemplateImageJob{JobID: "job-pending", Operation: JobOperationSnapshotCreate, TemplateID: "snap-existing"}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 	infoCalls := 0
@@ -655,7 +655,7 @@ func stubSnapshotCreateSubmitResolution(t *testing.T, infoFn func(call int) (*sa
 	patches.ApplyFunc(getTemplateImageJobByRequestID, func(context.Context, string) (*models.TemplateImageJob, error) {
 		return &models.TemplateImageJob{JobID: "job-pending", Operation: JobOperationSnapshotCreate, TemplateID: "snap-existing"}, nil
 	})
-	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq) bool {
+	patches.ApplyFunc(snapshotCreateRequestMatches, func(_, _, _, _, _, _, _ string, _ snapshotmode.Mode, _ int64, _ *sandboxtypes.CreateCubeSandboxReq, _ map[string]string) bool {
 		return true
 	})
 	calls := 0

@@ -597,6 +597,7 @@ proto-test:
 .PHONY: cubebench-test
 cubebench-test:
 	bash tests/perf/cubebench_test.sh
+	cd examples/cube-bench && go test ./...
 
 .PHONY: cubeegress-test
 cubeegress-test:
