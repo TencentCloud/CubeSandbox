@@ -33,6 +33,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/volumefile"
@@ -373,6 +374,38 @@ func TestCleanupAfterEnvdInitFailureReturnsDestroyError(t *testing.T) {
 
 	err := l.cleanupAfterEnvdInitFailure(flowOpts, req, sb)
 	require.EqualError(t, err, "destroy failed")
+}
+
+func TestHandleEnvdInitFailureCleanupWithFailoverDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failover   bool
+		owned      bool
+		destroyErr error
+		wantCalls  int
+	}{
+		{name: "disabled failover with durable task", owned: true, wantCalls: 1},
+		{name: "enabled resume rollback", failover: true, owned: true},
+		{name: "ordinary create", failover: true, wantCalls: 1},
+		{name: "synchronous failure preserves failover", failover: true, destroyErr: errors.New("destroy failed"), wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			l := &local{destroyFn: func(context.Context, *workflow.DestroyContext) error {
+				calls++
+				return tc.destroyErr
+			}}
+			opts := &workflow.CreateContext{Failover: tc.failover}
+			if tc.owned {
+				opts.RollbackTask = &rollback.Task{}
+			}
+			sb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-envd"}}
+			l.handleEnvdInitFailure(t.Context(), opts, &cubebox.RunCubeSandboxRequest{}, sb)
+			require.Equal(t, tc.wantCalls, calls)
+			wantFailover := tc.failover && (tc.wantCalls == 0 || tc.destroyErr != nil)
+			require.Equal(t, wantFailover, opts.Failover)
+		})
+	}
 }
 
 func TestAppendExt4NetfileMountsNoopWithoutNetfile(t *testing.T) {

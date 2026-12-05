@@ -84,6 +84,24 @@ func prepareCrossNodeRestore(ctx context.Context, req *cubebox.RunCubeSandboxReq
 	return ctx, nil
 }
 
+// resolveResumeSandboxID fixes the restore identity before gate checks or
+// lifecycle locking. Cross-node metadata import must not mint an ID later and
+// thereby bypass the lock and durable rollback intent for a pause resume.
+func resolveResumeSandboxID(req *cubebox.RunCubeSandboxRequest) (string, error) {
+	if isCrossNodeRestore(req.GetAnnotations()) {
+		if _, err := ensureCrossNodeSandboxID(req); err != nil {
+			return "", err
+		}
+	}
+	if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID]) != "" {
+		if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID]) == "" {
+			return "", fmt.Errorf("pause-snapshot resume requires a desired sandbox id")
+		}
+		return ensureCrossNodeSandboxID(req)
+	}
+	return "", nil
+}
+
 // ensureCrossNodeSandboxID pins the id this restore will run under, minting
 // one when the request does not name it. A Resume always does, because it
 // keeps the paused sandbox's identity; a create from a template or snapshot

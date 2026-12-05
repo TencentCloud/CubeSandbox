@@ -447,12 +447,17 @@ func (m *restartMgr) Recover() {
 		return
 	}
 	restartsAllowed := !restartDisabled()
-	// Every row is a reclaim candidate, including Never sandboxes and paused
-	// ones: they own disks and network names just like a restartable sandbox.
+	// Rows not owned by durable rollback are reclaim candidates, including
+	// Never and paused sandboxes: they also own disks and network names.
 	// Only restartable, non-paused sandboxes can additionally be restarted.
 	cands := make([]ownershipCandidate, 0, len(m.store.List()))
 	for _, cb := range m.store.List() {
 		if cb == nil {
+			continue
+		}
+		// Durable rollback owns cleanup of this row. Neither restart nor
+		// ownership reclamation may race its runtime-evidence checks.
+		if s, ok := m.restarter.(*service); ok && s.resumeRollbackPending(cb.ID) {
 			continue
 		}
 		cand := ownershipCandidate{sandboxID: cb.ID}

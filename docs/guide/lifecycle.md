@@ -192,6 +192,34 @@ Cubelet asks the shim whether a Pause is allowed only when the shim declares it 
 
 When connecting or resuming a paused sandbox while another lifecycle operation on it is still settling, CubeAPI returns HTTP 503 with `Retry-After: 2` if the sandbox is not running yet; wait at least that long and retry. If a concurrent request has already resumed it, connect succeeds and returns the connection info, while `POST /sandboxes/<id>/resume` returns 409 (already running). A connect 409 can also mean the sandbox's container has already exited: that state is permanent, so retrying will not help — see [State Model](#state-model).
 
+A resume retry during cleanup of a failed resume on the same Cubelet returns HTTP 503 with `Retry-After: 2` through CubeAPI and the CubeOps SDK endpoints. An independent rollback coordinator retries cleanup in the background and preserves the original pause snapshot. DELETE joins an active cleanup or immediately retries a waiting cleanup, including one whose background retries have been slowed down. After cleanup succeeds, DELETE continues its normal deletion path. If cleanup does not complete within the request budget, DELETE returns the retryable HTTP 503 response while shared cleanup continues.
+
+After 60 actual cleanup failures, Cubelet emits an error log requesting operator investigation and reduces background retries to once every 10 minutes. Lifecycle-lock contention and destroy-workflow concurrency limits do not consume this failure budget. Operators can monitor `cubelet_resume_rollback_pending`, inspect rollback errors for the sandbox ID, and retry DELETE after fixing runtime or storage problems. Neither DELETE nor exhaustion of the retry budget bypasses runtime-exit verification.
+
+Treat `Retry-After` as the minimum delay before another request; cleanup can take longer. Retry the intended operation with the same sandbox ID, and bound the total retry time in your client. If HTTP 503 persists, inspect the Cubelet rollback error logs for that ID.
+
+Cubelet journals resume intents under `<cubebox-root>/resume-rollbacks/` before entering the create workflow and atomically persists runtime process identities and unresolved PID candidates before removing their bundle. Startup restores these tasks and their safety gates before serving resume requests, then resumes background cleanup. A journal write failure prevents entry to the create workflow or the corresponding teardown; invalid records are renamed to `.json.corrupt` and their sandbox identities remain blocked for operator recovery, while healthy records continue to recover. The `cubelet_resume_rollback_quarantined` metric reports these identities. An unidentifiable quarantine filename blocks new resumes conservatively; a journal directory that cannot be read still fails initialization. Keep this directory with the Cubelet's persistent state, and investigate journal errors rather than removing records while a runtime may still own resources.
+
+Cubelet hides a sandbox from List and ID-based queries only during failed-attempt cleanup. A normal in-progress resume remains visible to node-list consumers; the pause binding and node observation determine the view returned by CubeMaster. If the binding lookup fails and the node provides no sandbox row, the detail query returns a service error rather than reporting that the sandbox does not exist.
+
+Before entering the create workflow, Cubelet persists an allocation-started marker. Recovery retires a new-format intent that never started allocation without executing Destroy. Legacy intents without this marker are treated as uncertain and retain the conservative cleanup behavior. Journal writes use ID-sharded locks so unrelated sandboxes do not all wait on a single disk-write mutex. `InitHost` preserves the journal directory, and later saves recreate a missing directory.
+
+Pending responses distinguish an active resume from a cleanup failure and include the last cleanup error and slow-retry schedule when available. `Retry-After: 2` remains a minimum client retry delay, not a promise that cleanup finishes in two seconds. For a missing or PAUSED row, cleanup first waits briefly for remembered runtimes, then uses Linux pidfds to reap only matching PID/start-time identities. Unsupported pidfds or unresolved identities keep the gate closed.
+
+A successful resume is acknowledged only after its completed state is durably recorded. Failure to persist that state leaves the resume uncommitted and eligible for rollback. Once completion is durable, failure to remove the journal record is logged without failing the resume or tearing down the sandbox; startup recognizes completed records and only retries their removal.
+
+For same-node resumes, the journal also preserves the original PAUSED metadata before creation can replace it. Failed-attempt cleanup restores that record so subsequent retries still pass paused-resource admission. A precondition rejection retires the intent without scheduling destructive rollback. When a failed create has confirmed plugin-volume attachments, it first attempts synchronous rollback so a confirmed release can be reported in the Create response and settled by CubeMaster; uncertain or unfinished release is not reported as complete.
+
+Operator recovery for persistent rollback failures:
+
+1. Record the sandbox ID, request ID, journal filename, last error, and matching pause snapshot ID. Preserve a copy of the journal and runtime logs before intervention. Use `cubelet_resume_rollback_pending` and `cubelet_resume_rollback_quarantined` to distinguish a retry from damaged evidence.
+2. Repair journal permissions, available space, and storage errors, then retry DELETE for that exact sandbox. DELETE joins the durable cleanup and bypasses its slow-retry delay; it never bypasses runtime-exit verification.
+3. If a runtime remains alive, use the host's process table and `/proc/<pid>/stat` start-time value to verify its identity against the journal. The built-in pidfd reaper is the normal recovery path. If that is unavailable, a host administrator must pin and terminate the verified process with a pidfd-capable host tool, record the action, and verify that the recorded incarnation has exited before retrying cleanup. Never signal an unverified bare PID or release disk/network resources while liveness is unknown.
+4. For a `.json.corrupt` record, stop Cubelet during offline repair so the sandbox ID cannot be reused. Restore the validated original record from a trusted copy, or archive the corrupt marker only after audited proof that no runtime or partial allocation remains for that ID. Keep the original pause package. Restart Cubelet and retry the operation. If plugin-volume admission remains unresolved after an unacknowledged failure, reconcile it from confirmed node attach/detach receipts in CubeMaster; neither a journal edit nor an assumed detach is a valid release receipt.
+
+
+The journal coordinates requests reaching the same Cubelet, including after a Cubelet restart. It does not provide cluster-wide coordination when an S3-backed resume retry is placed on another node; cross-node rollback coordination remains outside this mechanism's scope.
+
 The deprecated `resume(timeout=...)` keeps its legacy `0` behavior:
 
 | `resume(timeout=...)` | Effect |
@@ -203,6 +231,7 @@ The deprecated `resume(timeout=...)` keeps its legacy `0` behavior:
 | `N < -1` | reject the request with HTTP 400 |
 
 See [`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py) for a full demo. Cross-node Resume (`jfs` or `s3`, with `remote_status=ready`) is documented in [Cross-Node Migration](./cross-node-snapshot/requirements.md).
+
 
 ### CubeProxy cache after Resume
 
