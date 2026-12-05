@@ -183,7 +183,7 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 				rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 				rsp.Ret.RetMsg = err.Error()
 				if idleStateIs(sb, cubebox.ContainerState_CONTAINER_RUNNING) {
-					markIdlePauseNotStarted(req, rsp, cubeBoxLabel(sb, constants.MasterAnnotationPauseSnapshotID))
+					markIdlePauseNotStarted(ctx, req, rsp, cubeBoxLabel(sb, constants.MasterAnnotationPauseSnapshotID))
 				}
 				return rsp, nil
 			}
@@ -218,10 +218,24 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 // Only callers on the pre-freeze path may certify that it is safe for Master
 // to abort CREATING. A repeated attempt at an already stamped snapshot cannot
 // prove that an earlier invocation never affected the VM.
-func markIdlePauseNotStarted(req *cubebox.UpdateCubeSandboxRequest, rsp *cubebox.UpdateCubeSandboxResponse, priorSnapshot string) {
+func markIdlePauseNotStarted(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, rsp *cubebox.UpdateCubeSandboxResponse, priorSnapshot string) {
 	a := req.GetAnnotations()
 	snap, err := resolvePauseSnapshotID(req)
-	if err != nil || snap == priorSnapshot || a[constants.MasterAnnotationsUpdateAction] != "idle_pause" || req.GetRequestID() == "" || a[idleNodeKey] == "" || a[idlePolicyKey] == "" || a[idleIfindexKey] == "" {
+	var reason string
+	switch {
+	case err != nil:
+		reason = "missing_snapshot_id"
+	case snap == priorSnapshot:
+		reason = "snapshot_already_stamped"
+	case a[constants.MasterAnnotationsUpdateAction] != "idle_pause":
+		reason = "not_idle_pause"
+	case req.GetRequestID() == "":
+		reason = "missing_request_id"
+	case a[idleNodeKey] == "" || a[idlePolicyKey] == "" || a[idleIfindexKey] == "":
+		reason = "incomplete_idle_conditions"
+	}
+	if reason != "" {
+		log.G(ctx).Infof("idle_pause not_started omitted sandbox=%s: %s", req.GetSandboxID(), reason)
 		return
 	}
 	idleReceipt(rsp, a)

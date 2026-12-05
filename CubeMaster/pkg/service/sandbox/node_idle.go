@@ -26,6 +26,31 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+const (
+	idleAnnoPrefix           = "cube.master.idle."
+	idleAnnoPolicyID         = idleAnnoPrefix + "policy_id"
+	idleAnnoIfindex          = idleAnnoPrefix + "ifindex"
+	idleAnnoNodeID           = idleAnnoPrefix + "node_id"
+	idleAnnoRemainingMS      = idleAnnoPrefix + "remaining_ms"
+	idleAnnoAgeMS            = idleAnnoPrefix + "idle_age_ms"
+	idleAnnoObservationReady = idleAnnoPrefix + "observation_ready"
+	idleAnnoNotStarted       = idleAnnoPrefix + "not_started"
+
+	resumeRequestIDLabel  = "cube.master.resume.request_id"
+	cubeletSandboxIPLabel = "cube.cubelet.sandbox_ip"
+)
+
+// effectiveIdleMS bounds the node-reported idle age by the age of the current
+// policy window, so a policy reset (create/set_timeout/resume) is not
+// overstated by an older packet timestamp.
+func effectiveIdleMS(nowMS, createdAtMS, ageMS int64) int64 {
+	if createdAtMS > 0 {
+		policyAgeMS := max(int64(0), nowMS-createdAtMS)
+		return min(policyAgeMS, ageMS)
+	}
+	return ageMS
+}
+
 // IdleCandidate carries identifiers only. Time and action come from trusted
 // local observations on the executing node and from the persisted policy.
 type IdleCandidate struct {
@@ -40,9 +65,9 @@ type idleContextKey struct{}
 
 func stampIdleConditions(ctx context.Context, annotations map[string]string) {
 	if c, ok := ctx.Value(idleContextKey{}).(IdleCandidate); ok {
-		annotations["cube.master.idle.policy_id"] = c.PolicyID
-		annotations["cube.master.idle.ifindex"] = c.Ifindex
-		annotations["cube.master.idle.node_id"] = c.NodeID
+		annotations[idleAnnoPolicyID] = c.PolicyID
+		annotations[idleAnnoIfindex] = c.Ifindex
+		annotations[idleAnnoNodeID] = c.NodeID
 	}
 }
 
@@ -62,7 +87,7 @@ func candidatePolicy(ctx context.Context, c IdleCandidate) (IdlePolicy, bool) {
 }
 
 func (c IdleCandidate) confirmedBy(ext map[string][]byte) bool {
-	return c.PolicyID != "" && c.Ifindex != "" && string(ext["cube.master.idle.policy_id"]) == c.PolicyID && string(ext["cube.master.idle.ifindex"]) == c.Ifindex
+	return c.PolicyID != "" && c.Ifindex != "" && string(ext[idleAnnoPolicyID]) == c.PolicyID && string(ext[idleAnnoIfindex]) == c.Ifindex
 }
 
 // ProcessIdleCandidate rechecks the current binding and policy under the
@@ -162,25 +187,20 @@ func hasWakeableRedisRecord(ctx context.Context, id string) (bool, error) {
 	}
 	p := getTimeoutProvider()
 	if p == nil {
-		// No policy provider installed (e.g. narrow unit tests): fall through to
-		// the locked path so DB checks still run.
 		return true, nil
 	}
-	if m, ok := p.(idlePolicyMigrator); ok {
-		rows, legacy, err := m.MigrationHints(ctx, []string{id})
-		if err != nil {
-			return false, err
-		}
-		return len(rows) > 0 || len(legacy) > 0, nil
+	deadlines, err := p.LookupDeadlines(ctx, []string{id})
+	if err != nil {
+		return false, err
 	}
-	if lp, ok := p.(idlePolicyProvider); ok {
-		rows, err := lp.LookupIdlePolicies(ctx, []string{id})
-		if err != nil {
-			return false, err
-		}
-		return len(rows) > 0, nil
+	if info, ok := deadlines[id]; ok && info.Found {
+		return true, nil
 	}
-	return true, nil
+	rows, err := p.LookupIdlePolicies(ctx, []string{id})
+	if err != nil {
+		return false, err
+	}
+	return len(rows) > 0, nil
 }
 
 // WakeIdleSandbox is only reachable through the proxy credential gate. A
@@ -231,7 +251,11 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 			}
 			return nil
 		}
-		if rec == nil || rec.Status != pausesnap.StatusReady || rec.SnapshotID == "" || hasDialFields(route) {
+		if rec == nil || rec.SnapshotID == "" {
+			return nil
+		}
+		isResuming := rec.Status == pausesnap.StatusResuming
+		if !isResuming && (rec.Status != pausesnap.StatusReady || hasDialFields(route)) {
 			return nil
 		}
 		rows, err := lookupPolicies(ctx, []string{id})
@@ -242,12 +266,12 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 		if !ok {
 			// A paused sandbox cannot request its own policy upgrade. Only
 			// import after authentication, under the resume lock, with a
-			// matching non-dialable route and READY snapshot owner.
-			m, canImport := getTimeoutProvider().(idlePolicyMigrator)
-			if !canImport || rec.NodeID == "" || route["HostID"] != rec.NodeID {
+			// matching non-dialable route and snapshot owner.
+			tp := getTimeoutProvider()
+			if tp == nil || rec.NodeID == "" || route["HostID"] != rec.NodeID {
 				return nil
 			}
-			p, err = m.UpgradeIdlePolicy(ctx, id)
+			p, err = tp.UpgradeIdlePolicy(ctx, id)
 			if err != nil || p.PolicyID == "" {
 				return err
 			}

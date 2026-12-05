@@ -1297,6 +1297,9 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 		Labels:       maps.Clone(box.Labels),
 		NumaNode:     box.NumaNode,
 	}
+	if box.IP != "" && cb.Labels != nil && cb.Labels["cube.master.resume.request_id"] != "" {
+		cb.Labels["cube.cubelet.sandbox_ip"] = box.IP
+	}
 
 	if status := box.MainStatus(); status != nil {
 		stored := status.Get()

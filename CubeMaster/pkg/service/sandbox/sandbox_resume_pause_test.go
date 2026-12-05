@@ -81,7 +81,7 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 			p.ApplyFuncReturn(rebaseResumePolicy, nil)
 			p.ApplyFuncReturn(refreshProxyMapAfterResume, errors.New("route unavailable"))
 			// Probe returns unreachable on lost-reply/publish-failed so reconciliation stays guarded.
-			p.ApplyFuncReturn(probeCubeletSandbox, nil, errors.New("probe unavailable"))
+			p.ApplyFuncReturn(probeCubeletSandboxItem, nil, nil, errors.New("probe unavailable"))
 			calls := 0
 			p.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, _ string, req *cubebox.RunCubeSandboxRequest, before func() error) (*cubebox.RunCubeSandboxResponse, error) {
 				calls++
@@ -123,7 +123,7 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 	}
 }
 
-func TestRecordPausedIdleExpiryOnDemandAndFallback(t *testing.T) {
+func TestRecordPausedIdleExpiryRequiresObservationEvidence(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"))
 	require.NoError(t, err)
 	sql, err := db.DB()
@@ -134,31 +134,159 @@ func TestRecordPausedIdleExpiryOnDemandAndFallback(t *testing.T) {
 	t.Cleanup(func() { pausesnap.Init(nil) })
 
 	nowMS := time.Now().UnixMilli()
-	for _, tc := range []struct {
-		name string
-		ext  map[string][]byte
-	}{
-		{"on-demand idle_age_ms without cached policy_id", map[string][]byte{"cube.master.idle.idle_age_ms": []byte("71")}},
-		{"fallback to authoritative policy CreatedAtMS", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			id := "sb-" + tc.name
-			snap := "snap-" + tc.name
-			require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
-			SetTimeoutProvider(&connectTimeoutProvider{
-				policy: IdlePolicy{SandboxID: id, PolicyID: "p-auth", TimeoutSeconds: 60, OnTimeout: "kill", CreatedAtMS: nowMS - 100},
-				held:   func(context.Context) {},
-			})
-			t.Cleanup(func() { SetTimeoutProvider(nil) })
-			require.NoError(t, recordPausedIdleExpiry(t.Context(), id, snap, tc.ext))
-			rec, err := pausesnap.GetBySandbox(t.Context(), id)
-			require.NoError(t, err)
-			require.Equal(t, "p-auth", rec.IdlePolicyID)
-			require.NotNil(t, rec.IdleKillDueAtMS)
-			require.Greater(t, *rec.IdleKillDueAtMS, nowMS+50_000)
-			require.LessOrEqual(t, *rec.IdleKillDueAtMS, nowMS+65_000)
+	// 1. On-demand live BPF idle_age_ms (observation-ready node, before first scan) arms expiry.
+	t.Run("on-demand idle_age_ms without cached policy_id", func(t *testing.T) {
+		id, snap := "sb-ondemand", "snap-ondemand"
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
+		SetTimeoutProvider(&connectTimeoutProvider{
+			policy: IdlePolicy{SandboxID: id, PolicyID: "p-auth", TimeoutSeconds: 60, OnTimeout: "kill", CreatedAtMS: nowMS - 100},
+			held:   func(context.Context) {},
 		})
-	}
+		t.Cleanup(func() { SetTimeoutProvider(nil) })
+		require.NoError(t, recordPausedIdleExpiry(t.Context(), id, snap, map[string][]byte{idleAnnoAgeMS: []byte("71")}))
+		rec, err := pausesnap.GetBySandbox(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, "p-auth", rec.IdlePolicyID)
+		require.NotNil(t, rec.IdleKillDueAtMS)
+		require.Greater(t, *rec.IdleKillDueAtMS, nowMS+50_000)
+		require.LessOrEqual(t, *rec.IdleKillDueAtMS, nowMS+65_000)
+	})
+
+	// 2. When observation is off (no evidence returned), manual pause must NOT arm expiry from CreatedAt.
+	t.Run("no evidence leaves deadline unset", func(t *testing.T) {
+		id, snap := "sb-no-obs", "snap-no-obs"
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
+		SetTimeoutProvider(&connectTimeoutProvider{
+			policy: IdlePolicy{SandboxID: id, PolicyID: "p-auth", TimeoutSeconds: 60, OnTimeout: "kill", CreatedAtMS: nowMS - 3_600_000},
+			held:   func(context.Context) {},
+		})
+		t.Cleanup(func() { SetTimeoutProvider(nil) })
+		require.NoError(t, recordPausedIdleExpiry(t.Context(), id, snap, nil))
+		rec, err := pausesnap.GetBySandbox(t.Context(), id)
+		require.NoError(t, err)
+		require.Empty(t, rec.IdlePolicyID)
+		require.Nil(t, rec.IdleKillDueAtMS)
+	})
+}
+
+func TestResumeReconcilesRunningAttemptAfterPostCreateFailure(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+
+	const id, snap = "sb-reconcile-run", "snap-reconcile-run"
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
+
+	var dispatchedReqID string
+	routeCalls := 0
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
+	p.ApplyFuncReturn(cubelet.GetCubeletAddr, "unused")
+	p.ApplyFuncReturn(rebaseResumePolicy, nil)
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "n"}, nil)
+	p.ApplyFuncReturn(finishResume, &types.Res{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success), RetMsg: "ok"}})
+	p.ApplyFunc(refreshProxyMapAfterResume, func(_ context.Context, _ string, _ string, _ string, rsp *cubebox.RunCubeSandboxResponse) error {
+		routeCalls++
+		if routeCalls == 1 {
+			return errors.New("transient redis error")
+		}
+		require.Equal(t, "10.30.0.55", rsp.GetSandboxIP())
+		return nil
+	})
+	createCalls := 0
+	p.ApplyFunc(cubelet.CreatePrepared, func(_ context.Context, _ string, req *cubebox.RunCubeSandboxRequest, before func() error) (*cubebox.RunCubeSandboxResponse, error) {
+		createCalls++
+		require.NoError(t, before())
+		dispatchedReqID = req.RequestID
+		return &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, SandboxID: id, SandboxIP: "10.30.0.55", Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+	})
+	p.ApplyFunc(probeCubeletSandboxItem, func(_ context.Context, _ string, _ string) (*cubebox.CubeSandbox, *cubebox.Container, error) {
+		return &cubebox.CubeSandbox{
+			Id:     id,
+			Labels: map[string]string{resumeRequestIDLabel: dispatchedReqID, cubeletSandboxIPLabel: "10.30.0.55"},
+		}, &cubebox.Container{Id: id, State: cubebox.ContainerState_CONTAINER_RUNNING}, nil
+	})
+
+	req := &types.UpdateRequest{SandboxID: id, RequestID: "client", Action: "resume", InstanceType: "cubebox"}
+	first := resumeFromPauseSnapshot(t.Context(), req, "127.0.0.1")
+	require.Equal(t, int(errorcode.ErrorCode_DBError), first.Ret.RetCode)
+	rec, err := pausesnap.GetBySandbox(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusResuming, rec.Status)
+
+	// Retry sees the exact same RequestID running on target and completes
+	// bookkeeping without issuing a second Create.
+	second := resumeFromPauseSnapshot(t.Context(), req, "127.0.0.1")
+	require.Equal(t, int(errorcode.ErrorCode_Success), second.Ret.RetCode)
+	require.Equal(t, 1, createCalls)
+	require.Equal(t, 2, routeCalls)
+}
+
+func TestResumeVolumeReportFailedKeepsResumingWhenCleanupFails(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+
+	const id, snap = "sb-vol-cleanup-fail", "snap-vol-cleanup-fail"
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
+	p.ApplyFuncReturn(cubelet.GetCubeletAddr, "unused")
+	p.ApplyFuncReturn(cleanupFailedPauseResume, false)
+	p.ApplyFunc(createWithDispatchGuard, func(_ context.Context, _ string, req *cubebox.RunCubeSandboxRequest, _ []string, before func() error) (volumeCreateResult, error) {
+		require.NoError(t, before())
+		return volumeCreateResult{
+			rsp:              &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, SandboxID: id, Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Unknown, RetMsg: "volume report failed"}},
+			guarded:          true,
+			createdSandboxID: id,
+		}, nil
+	})
+
+	rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: id, RequestID: "r", Action: "resume", InstanceType: "cubebox"}, "127.0.0.1")
+	require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+	rec, err := pausesnap.GetBySandbox(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusResuming, rec.Status, "must not revert to READY when cleanup of createdSandboxID failed")
+}
+
+func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+
+	const id, snap = "sb-adopt-fail", "snap-adopt-fail"
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{SandboxID: id, SnapshotID: snap, Status: pausesnap.StatusReady, NodeID: "node-a", NodeIP: "10.0.0.1", Backend: "s3", RemoteStatus: "ready"}).Error)
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
+	p.ApplyFuncReturn(existingCrossNodeResumeTarget, "node-b", "10.0.0.2", true, nil)
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "SandboxIP": "10.30.0.1"}, nil)
+	p.ApplyFuncReturn(commitResumeMove, errors.New("db hiccup"))
+
+	rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: id, RequestID: "r", Action: "resume", InstanceType: "cubebox"}, "10.0.0.2")
+	require.Equal(t, int(errorcode.ErrorCode_DBError), rsp.Ret.RetCode)
+	rec, err := pausesnap.GetBySandbox(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusReady, rec.Status, "peer adoption failure must revert RESUMING back to READY")
 }
 
 func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {

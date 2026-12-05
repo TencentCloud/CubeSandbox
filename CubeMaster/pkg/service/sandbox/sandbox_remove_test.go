@@ -42,7 +42,7 @@ func TestPausedExpiryRetriesMasterCleanupWithoutNodeDelete(t *testing.T) {
 		return nil
 	})
 	p.ApplyFunc(pausesnap.ConfirmDueBinding, func(context.Context, pausesnap.DueBinding) error { r.Status = "EXPIRY_CONFIRMED"; return nil })
-	p.ApplyFuncReturn(checkConfirmedPausedCleanup, nil)
+	p.ApplyFuncReturn(verifyConfirmedPausedCleanup, nil)
 	p.ApplyFunc(finishDestroy, func(context.Context, string, string, bool) error {
 		attempts++
 		if attempts == 1 {

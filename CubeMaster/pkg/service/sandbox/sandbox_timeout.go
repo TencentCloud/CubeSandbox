@@ -152,8 +152,8 @@ func ensureMinimumRemaining(ctx context.Context, req *types.SetTimeoutRequest) (
 	}
 	p, ok := rows[id]
 	if !ok {
-		if m, canUpgrade := getTimeoutProvider().(idlePolicyMigrator); canUpgrade {
-			if upgraded, upErr := m.UpgradeIdlePolicy(ctx, id); upErr == nil && upgraded.PolicyID != "" {
+		if tp := getTimeoutProvider(); tp != nil {
+			if upgraded, upErr := tp.UpgradeIdlePolicy(ctx, id); upErr == nil && upgraded.PolicyID != "" {
 				p, ok = upgraded, true
 			}
 		}
@@ -185,20 +185,33 @@ func ensureMinimumRemaining(ctx context.Context, req *types.SetTimeoutRequest) (
 	out, err := cubelet.UpdateWithTimeout(ctx, cubelet.GetCubeletAddr(ip), &cubebox.UpdateCubeSandboxRequest{
 		RequestID: req.RequestID, SandboxID: id, Annotations: map[string]string{
 			constants.CubeAnnotationsUpdateAction: "idle_remaining", constants.CubeAnnotationsInsType: p.InstanceType,
-			"cube.master.idle.node_id": route["HostID"], "cube.master.idle.policy_id": p.PolicyID,
+			idleAnnoNodeID: route["HostID"], idleAnnoPolicyID: p.PolicyID,
 		},
 	}, 2*time.Second)
 	if err != nil || out.GetRet() == nil || int(out.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
 		return 0, errors.New("node did not confirm current idle policy")
 	}
 	ext := out.GetExtInfo()
-	if string(ext["cube.master.idle.policy_id"]) != p.PolicyID {
+	if string(ext[idleAnnoPolicyID]) != p.PolicyID {
 		return 0, errors.New("node did not confirm current idle policy")
 	}
 	rttMS := time.Since(started).Milliseconds()
 
-	// 1. Node returned remaining_ms from a matching cached policy.
-	if rawRem := string(ext["cube.master.idle.remaining_ms"]); rawRem != "" {
+	// 1. Node has CUBE_IDLE_OBSERVATION_READY=false (default): degrade gracefully
+	//    using the authoritative policy deadline floor instead of returning 503.
+	if string(ext[idleAnnoObservationReady]) == "false" {
+		if p.CreatedAtMS > 0 {
+			policyAgeMS := max(int64(0), started.UnixMilli()-p.CreatedAtMS)
+			remMS := max(int64(0), windowMS-policyAgeMS)
+			if remMS >= wantMS {
+				return p.CreatedAtMS + windowMS, nil
+			}
+		}
+		return getTimeoutProvider().RefreshTimeout(ctx, id, max(p.TimeoutSeconds, int(req.Timeout)))
+	}
+
+	// 2. Node returned remaining_ms from a matching cached policy.
+	if rawRem := string(ext[idleAnnoRemainingMS]); rawRem != "" {
 		ms, err := strconv.ParseInt(rawRem, 10, 64)
 		if err != nil || ms < 0 || ms > windowMS {
 			return 0, errors.New("invalid remaining idle duration")
@@ -211,34 +224,17 @@ func ensureMinimumRemaining(ctx context.Context, req *types.SetTimeoutRequest) (
 		return getTimeoutProvider().RefreshTimeout(ctx, id, max(p.TimeoutSeconds, int(req.Timeout)))
 	}
 
-	// 2. Node returned on-demand live BPF tap_activity age (handles post-create
+	// 3. Node returned on-demand live BPF tap_activity age (handles post-create
 	//    and post-set_timeout/connect windows before background policy scan).
-	if rawAge := string(ext["cube.master.idle.idle_age_ms"]); rawAge != "" {
+	if rawAge := string(ext[idleAnnoAgeMS]); rawAge != "" {
 		ageMS, err := strconv.ParseInt(rawAge, 10, 64)
 		if err != nil || ageMS < 0 {
 			return 0, errors.New("invalid idle age duration")
 		}
-		effectiveIdleMS := ageMS
-		if p.CreatedAtMS > 0 {
-			policyAgeMS := max(int64(0), started.UnixMilli()-p.CreatedAtMS)
-			effectiveIdleMS = min(policyAgeMS, ageMS)
-		}
-		remMS := max(int64(0), windowMS-effectiveIdleMS)
+		idleMS := effectiveIdleMS(started.UnixMilli(), p.CreatedAtMS, ageMS)
+		remMS := max(int64(0), windowMS-idleMS)
 		if remMS-rttMS >= wantMS {
 			return started.UnixMilli() + remMS, nil
-		}
-		return getTimeoutProvider().RefreshTimeout(ctx, id, max(p.TimeoutSeconds, int(req.Timeout)))
-	}
-
-	// 3. Node has CUBE_IDLE_OBSERVATION_READY=false (default): degrade gracefully
-	//    using the authoritative policy deadline floor instead of returning 503.
-	if string(ext["cube.master.idle.observation_ready"]) == "false" {
-		if p.CreatedAtMS > 0 {
-			policyAgeMS := max(int64(0), started.UnixMilli()-p.CreatedAtMS)
-			remMS := max(int64(0), windowMS-policyAgeMS)
-			if remMS >= wantMS {
-				return p.CreatedAtMS + windowMS, nil
-			}
 		}
 		return getTimeoutProvider().RefreshTimeout(ctx, id, max(p.TimeoutSeconds, int(req.Timeout)))
 	}
@@ -296,11 +292,10 @@ func updateTimeout(ctx context.Context, sandboxID string, seconds int, result *t
 
 func rebaseResumePolicy(ctx context.Context, req *types.UpdateRequest) error {
 	p := getTimeoutProvider()
-	dp, ok := p.(deadlineProvider)
-	if !ok {
+	if p == nil {
 		return errors.New("idle policy store unavailable")
 	}
-	rows, err := dp.LookupDeadlines(ctx, []string{req.SandboxID})
+	rows, err := p.LookupDeadlines(ctx, []string{req.SandboxID})
 	if err != nil {
 		return err
 	}

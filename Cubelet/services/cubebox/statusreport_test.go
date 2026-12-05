@@ -252,12 +252,16 @@ func TestIdleControlWithoutObservation(t *testing.T) {
 	}
 	a := map[string]string{idleNodeKey: r.node, idlePolicyKey: "p", idleIfindexKey: "8"}
 	running := newCubeboxWithStatusForTest("s", cubeboxstore.Status{StartedAt: 1})
-	// When observation is disabled, remainingInfo explicitly reports
-	// observation_ready=false so Connect(timeout=...) degrades gracefully
-	// instead of returning 503.
+	// When observation is disabled, remainingInfo reports ONLY
+	// observation_ready=false (no BPF idle_age_ms) and pausedEvidence returns
+	// nil so unverified traffic data cannot arm paused expiry.
+	r.read = func(string) (uint32, uint64, error) { return 8, 1, nil }
 	ev, err := r.remainingInfo(running, "p")
-	if err != nil || string(ev[idleObservationReadyKey]) != "false" {
-		t.Fatalf("disabled observation should signal observation_ready=false, got ev=%v err=%v", ev, err)
+	if err != nil || string(ev[idleObservationReadyKey]) != "false" || len(ev[idleAgeKey]) != 0 {
+		t.Fatalf("disabled observation must return only observation_ready=false, got ev=%v err=%v", ev, err)
+	}
+	if pev := r.pausedEvidence(running, uint64(time.Second), idleLocalPolicy{}); pev != nil {
+		t.Fatalf("disabled observation must not emit pause evidence, got %v", pev)
 	}
 	for _, action := range []string{"kill", "pause"} {
 		if err := r.verifyRunningIdle(running, a, action); err == nil {

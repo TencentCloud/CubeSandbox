@@ -38,6 +38,16 @@ func (p timeoutFixture) RefreshTimeout(context.Context, string, int) (int64, err
 	return p.end, p.err
 }
 func (p timeoutFixture) LookupEndAt(context.Context, string) (int64, error) { return p.end, p.err }
+func (p timeoutFixture) LookupDeadlines(context.Context, []string) (map[string]DeadlineInfo, error) {
+	return map[string]DeadlineInfo{}, p.err
+}
+func (p timeoutFixture) LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error) {
+	return map[string]IdlePolicy{}, p.err
+}
+func (p timeoutFixture) UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error) {
+	return IdlePolicy{}, p.err
+}
+func (p timeoutFixture) CleanupPolicyID(context.Context, string) (string, error) { return "", p.err }
 func readUpdateDestroyEvent(t *testing.T, p *webhook.BufferedPublisher) map[string]any {
 	t.Helper()
 	select {

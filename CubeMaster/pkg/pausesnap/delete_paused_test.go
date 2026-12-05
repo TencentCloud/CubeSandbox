@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"gorm.io/gorm"
@@ -352,6 +354,24 @@ func TestTryDeletePausedCleansInterruptedResuming(t *testing.T) {
 	require.Equal(t, "snap-resuming", (*cleans)[0].req.GetTemplateID())
 	_, err = GetBySandbox(t.Context(), "sb-resuming")
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestTryDeletePausedResumingResolvesUpdatedNodeIP(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, _ := mockCubeletOK(t)
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-2", IP: "10.0.0.99"})
+	seedPauseBinding(t, db, "sb-resuming-ip", "snap-resuming-ip", StatusReady, "10.0.0.1")
+	_, err := BeginResume(t.Context(), "sb-resuming-ip", "snap-resuming-ip", "node-2", "10.0.0.2", "req-r")
+	require.NoError(t, err)
+
+	handled, err := TryDeletePaused(t.Context(), "req-del", "sb-resuming-ip", "10.0.0.1")
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, *destroys, 2)
+	require.Equal(t, "10.0.0.99:50051", (*destroys)[0].addr, "must dial resolved current IP, not stale marker IP")
+	require.Equal(t, "10.0.0.1:50051", (*destroys)[1].addr)
 }
 
 func TestPausedBindingDeleteFailureKeepsWarnOnlyResult(t *testing.T) {

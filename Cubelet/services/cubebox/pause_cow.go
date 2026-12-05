@@ -634,7 +634,7 @@ func (s *service) updateWithPauseCow(
 			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 			rsp.Ret.RetMsg = err.Error()
 			if clean && syncErr == nil && idleStateIs(sb, cubebox.ContainerState_CONTAINER_RUNNING) {
-				markIdlePauseNotStarted(req, rsp, prevLiveSnap)
+				markIdlePauseNotStarted(ctx, req, rsp, prevLiveSnap)
 			}
 			return rsp, nil
 		}

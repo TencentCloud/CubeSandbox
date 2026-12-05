@@ -439,11 +439,7 @@ func (r *idleObserver) report(ctx context.Context) {
 			return
 		case c := <-r.queue:
 			id := c.SandboxID
-			sb, err := r.store.Get(ctx, id)
-			p, left, ok := r.remaining(id, 0)
-			if err == nil && ok && left == 0 && p.id == c.PolicyID && strconv.FormatUint(uint64(p.ifindex), 10) == c.Ifindex && idleEligible(sb, p.action) {
-				err = r.master.ReportIdle(ctx, r.token, c)
-			}
+			err := r.master.ReportIdle(ctx, r.token, c)
 			r.mu.Lock()
 			delete(r.inFlight, id)
 			r.retryAfter[id] = time.Now().Add(10 * time.Second)
@@ -523,14 +519,11 @@ func (r *idleObserver) remainingInfo(sb *cubeboxstore.CubeBox, policy string) (m
 		return nil, errors.New("sandbox_not_running")
 	}
 	if !r.observationReady {
-		out := map[string][]byte{
+		// Observation is not verified on this node; do not attach BPF samples.
+		return map[string][]byte{
 			idlePolicyKey:           []byte(policy),
 			idleObservationReadyKey: []byte("false"),
-		}
-		if ageMS, reason := r.readIdleAgeMS(sb.ID, 0); reason == "" {
-			out[idleAgeKey] = []byte(strconv.FormatInt(ageMS, 10))
-		}
-		return out, nil
+		}, nil
 	}
 	if p, ns, reason := r.remainingWithReason(sb.ID, 0); reason == "" && p.id == policy {
 		out := idleEvidence(p.id, ns, false)
@@ -553,7 +546,7 @@ func (r *idleObserver) remainingInfo(sb *cubeboxstore.CubeBox, policy string) (m
 }
 
 func (r *idleObserver) pausedEvidence(sb *cubeboxstore.CubeBox, freezeStart uint64, expected idleLocalPolicy) map[string][]byte {
-	if r == nil || sb == nil || freezeStart == 0 {
+	if r == nil || !r.observationReady || sb == nil || freezeStart == 0 {
 		return nil
 	}
 	var out map[string][]byte

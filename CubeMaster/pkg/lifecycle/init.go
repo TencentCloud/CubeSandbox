@@ -78,8 +78,11 @@ func (p *storeTimeoutProvider) CleanupPolicyID(ctx context.Context, id string) (
 		return "", err
 	}
 	m, err := decodeLifecycleMeta(v)
-	if err != nil || m == nil || m.SandboxID != id || m.PolicyID == "" || m.AutoPause || m.TimeoutSeconds == nil || *m.TimeoutSeconds < 0 {
-		return "", errors.New("cannot verify paused cleanup policy")
+	if err != nil || m == nil || m.SandboxID != id {
+		return "", errors.New("cannot verify paused cleanup policy: invalid metadata")
+	}
+	if m.PolicyID == "" || m.AutoPause || m.TimeoutSeconds == nil || *m.TimeoutSeconds < 0 {
+		return "", errors.New("cannot verify paused cleanup policy: incompatible policy")
 	}
 	return m.PolicyID, nil
 }
@@ -121,25 +124,17 @@ func idlePolicies(rows map[string]*SandboxLifecycleMeta) map[string]sandbox.Idle
 // Legacy boolean fields used omitempty, so absent means false. Require the
 // identifying fields and a self-consistent timing projection from the old writer.
 func importablePolicy(id string, m *SandboxLifecycleMeta) bool {
-	if m == nil || m.SandboxID != id || m.HostID == "" || m.InstanceType == "" || m.TimeoutSeconds == nil || m.CreatedAt <= 0 || m.PolicyID != "" {
+	if m == nil || m.SandboxID != id || m.PolicyID != "" {
+		return false
+	}
+	if m.HostID == "" || m.InstanceType == "" || m.TimeoutSeconds == nil || m.CreatedAt <= 0 {
 		return false
 	}
 	t := int64(*m.TimeoutSeconds)
-	return (t == -1 && m.EndAt == 0) || (t >= 0 && t <= (math.MaxInt64-m.CreatedAt)/1000 && m.EndAt == m.CreatedAt+t*1000)
-}
-
-func (p *storeTimeoutProvider) MigrationHints(ctx context.Context, ids []string) (map[string]sandbox.IdlePolicy, []string, error) {
-	rows, err := p.store.LoadMetas(ctx, ids)
-	if err != nil {
-		return nil, nil, err
+	if t == -1 {
+		return m.EndAt == 0
 	}
-	var legacy []string
-	for id, m := range rows {
-		if importablePolicy(id, m) {
-			legacy = append(legacy, id)
-		}
-	}
-	return idlePolicies(rows), legacy, nil
+	return t >= 0 && t <= (math.MaxInt64-m.CreatedAt)/1000 && m.EndAt == m.CreatedAt+t*1000
 }
 
 // UpgradeIdlePolicy is called under the same lock as normal policy writes.

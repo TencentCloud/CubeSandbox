@@ -240,8 +240,23 @@ func destroyRunningLocked(ctx context.Context, endpoint string, req *cubebox.Des
 		rsp, err := cubelet.UpdateWithTimeout(ctx, endpoint, &cubebox.UpdateCubeSandboxRequest{
 			RequestID: req.GetRequestID(), SandboxID: req.GetSandboxID(), Annotations: req.Annotations,
 		}, 30*time.Second)
-		if err != nil || rsp.GetRet() == nil || rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success || rsp.GetRequestID() != req.GetRequestID() || !c.confirmedBy(rsp.GetExtInfo()) || !idleMayCommit(ctx, c.SandboxID) {
-			return fmt.Errorf("conditional Cubelet delete not confirmed")
+		if err != nil {
+			return fmt.Errorf("conditional Cubelet delete RPC failed: %w", err)
+		}
+		if rsp.GetRet() == nil {
+			return fmt.Errorf("conditional Cubelet delete returned nil status")
+		}
+		if code := rsp.GetRet().GetRetCode(); code != cubeleterrorcode.ErrorCode_Success {
+			return fmt.Errorf("conditional Cubelet delete rejected (code=%s msg=%s)", code, rsp.GetRet().GetRetMsg())
+		}
+		if rsp.GetRequestID() != req.GetRequestID() {
+			return fmt.Errorf("conditional Cubelet delete request_id mismatch: got %q want %q", rsp.GetRequestID(), req.GetRequestID())
+		}
+		if !c.confirmedBy(rsp.GetExtInfo()) {
+			return fmt.Errorf("conditional Cubelet delete receipt mismatch (policy or ifindex)")
+		}
+		if !idleMayCommit(ctx, c.SandboxID) {
+			return fmt.Errorf("conditional Cubelet delete lost sandbox lock before commit")
 		}
 		volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
 		return nil
@@ -278,62 +293,76 @@ func finishDestroy(ctx context.Context, sandboxID, hostIP string, requireHooks b
 	return nil
 }
 
-// ValidatePausedExpiry also services the final check from the source node.
-// Do not trust a persisted IP, a process-local route or the caller's idea of
-// the deadline. Paused routes keep ownership but must not be dialable.
-func ValidatePausedExpiry(ctx context.Context, id, node, snap, policy, token string) error {
-	if node == "" || snap == "" || policy == "" || !strings.HasPrefix(token, "idle-paused:") {
-		return fmt.Errorf("invalid paused expiry authorization")
+// ValidatePausedExpiry verifies that the authoritative policy, pause binding,
+// and non-dialable route still match the due candidate before dispatching
+// paused snapshot cleanup to the source node.
+func ValidatePausedExpiry(ctx context.Context, d pausesnap.DueBinding, r *pausesnap.Record) error {
+	if d.NodeID == "" || d.SnapshotID == "" || d.IdlePolicyID == "" {
+		return fmt.Errorf("paused expiry: missing node, snapshot, or policy id")
 	}
-	rows, err := lookupPolicies(ctx, []string{id})
+	rows, err := lookupPolicies(ctx, []string{d.SandboxID})
 	if err != nil {
 		return err
 	}
-	p := rows[id]
-	if p.SandboxID != id || p.PolicyID != policy || p.OnTimeout != "kill" || p.TimeoutSeconds < 0 {
-		return fmt.Errorf("paused expiry policy changed")
+	p, ok := rows[d.SandboxID]
+	if !ok || p.SandboxID != d.SandboxID {
+		return fmt.Errorf("paused expiry: policy not found")
 	}
-	r, err := pausesnap.GetBySandbox(ctx, id)
+	if p.PolicyID != d.IdlePolicyID {
+		return fmt.Errorf("paused expiry: policy revision changed")
+	}
+	if p.OnTimeout != "kill" || p.TimeoutSeconds < 0 {
+		return fmt.Errorf("paused expiry: policy is not a finite kill policy")
+	}
+	if r == nil {
+		return fmt.Errorf("paused expiry: binding not found")
+	}
+	if r.Status != pausesnap.StatusReady {
+		return fmt.Errorf("paused expiry: binding status is %q, want READY", r.Status)
+	}
+	if r.NodeID != d.NodeID {
+		return fmt.Errorf("paused expiry: binding node changed")
+	}
+	if r.SnapshotID != d.SnapshotID {
+		return fmt.Errorf("paused expiry: binding snapshot changed")
+	}
+	if r.IdlePolicyID != d.IdlePolicyID {
+		return fmt.Errorf("paused expiry: binding policy changed")
+	}
+	if r.IdleKillDueAtMS == nil || *r.IdleKillDueAtMS <= 0 || *r.IdleKillDueAtMS > time.Now().UnixMilli() {
+		return fmt.Errorf("paused expiry: deadline is unset or not yet due")
+	}
+	route, err := localcache.ReadPublishedRoute(d.SandboxID)
 	if err != nil {
-		return err
+		return fmt.Errorf("paused expiry: read route: %w", err)
 	}
-	if r == nil || r.Status != pausesnap.StatusReady || r.NodeID != node || r.SnapshotID != snap || r.IdlePolicyID != policy || r.IdleKillDueAtMS == nil || *r.IdleKillDueAtMS <= 0 || *r.IdleKillDueAtMS > time.Now().UnixMilli() {
-		return fmt.Errorf("paused expiry binding changed")
-	}
-	route, err := localcache.ReadPublishedRoute(id)
-	if err != nil || route["HostID"] != node || hasDialFields(route) {
-		return fmt.Errorf("paused route not confirmed")
-	}
-	if ctx.Err() != nil || !sandboxlock.HeldFor(id, token, 15*time.Second) {
-		return fmt.Errorf("paused expiry lock no longer owned")
+	if route["HostID"] != d.NodeID || hasDialFields(route) {
+		return fmt.Errorf("paused expiry: route owner changed or became dialable")
 	}
 	return nil
 }
 
-// A retry can find either Redis record already removed by an earlier partial
-// cleanup. Only the durable receipt permits that absence; present records must
-// still describe the same incarnation and must not publish dialable addresses.
-func checkConfirmedPausedCleanup(ctx context.Context, d pausesnap.DueBinding, token string) error {
-	r, err := pausesnap.GetBySandbox(ctx, d.SandboxID)
-	if err != nil || !r.ExpiryCleanupConfirmed() || !d.Matches(r, time.Now().UnixMilli()) {
-		return fmt.Errorf("paused cleanup receipt no longer current")
+// verifyConfirmedPausedCleanup re-checks control-plane state on retry after a
+// prior pass already confirmed node cleanup (EXPIRY_CONFIRMED) but failed to
+// finish Master bookkeeping.
+func verifyConfirmedPausedCleanup(ctx context.Context, d pausesnap.DueBinding) error {
+	tp := getTimeoutProvider()
+	if tp == nil {
+		return fmt.Errorf("paused cleanup: policy store unavailable")
 	}
-	p, ok := getTimeoutProvider().(interface {
-		CleanupPolicyID(context.Context, string) (string, error)
-	})
-	if !ok {
-		return fmt.Errorf("cannot verify cleanup policy")
+	id, err := tp.CleanupPolicyID(ctx, d.SandboxID)
+	if err != nil {
+		return fmt.Errorf("paused cleanup: verify policy: %w", err)
 	}
-	id, err := p.CleanupPolicyID(ctx, d.SandboxID)
-	if err != nil || (id != "" && id != d.IdlePolicyID) {
-		return fmt.Errorf("paused cleanup policy changed or unavailable")
+	if id != "" && id != d.IdlePolicyID {
+		return fmt.Errorf("paused cleanup: policy revision changed")
 	}
 	route, err := localcache.ReadPublishedRoute(d.SandboxID)
-	if err != nil || (len(route) != 0 && (route["HostID"] != d.NodeID || hasDialFields(route))) {
-		return fmt.Errorf("paused cleanup route changed or unavailable")
+	if err != nil {
+		return fmt.Errorf("paused cleanup: read route: %w", err)
 	}
-	if ctx.Err() != nil || !sandboxlock.HeldFor(d.SandboxID, token, 15*time.Second) {
-		return fmt.Errorf("paused cleanup lock no longer owned")
+	if len(route) != 0 && (route["HostID"] != d.NodeID || hasDialFields(route)) {
+		return fmt.Errorf("paused cleanup: route owner changed or became dialable")
 	}
 	return nil
 }
@@ -341,48 +370,41 @@ func checkConfirmedPausedCleanup(ctx context.Context, d pausesnap.DueBinding, to
 func expirePausedSandbox(ctx context.Context, d pausesnap.DueBinding) error {
 	return sandboxlock.WithLock(ctx, d.SandboxID, sandboxlock.Options{Value: "idle-paused", TTL: sandboxlock.DeleteTTL}, func(ctx context.Context) error {
 		token := sandboxlock.Holder(ctx)
-		check := func() error {
-			return ValidatePausedExpiry(ctx, d.SandboxID, d.NodeID, d.SnapshotID, d.IdlePolicyID, token)
-		}
 		r, err := pausesnap.GetBySandbox(ctx, d.SandboxID)
 		if err != nil || !d.Matches(r, time.Now().UnixMilli()) {
 			return err
 		}
 		ip := ""
 		if !r.ExpiryCleanupConfirmed() {
-			if err := check(); err != nil {
+			if err := ValidatePausedExpiry(ctx, d, r); err != nil {
 				return err
 			}
 			ip, err = localcache.PublishedNodeIP(d.NodeID)
 			if err != nil || net.ParseIP(ip) == nil {
-				return fmt.Errorf("paused source endpoint unavailable")
+				return fmt.Errorf("paused expiry: source endpoint unavailable")
 			}
 			if err := pausesnap.RemoveDueOnNode(ctx, d, r, ip); err != nil {
 				return err
-			}
-			// The receipt is a fact about that generation, not permission to
-			// clear any route or policy. Persist it before touching either.
-			if !sandboxlock.HeldFor(d.SandboxID, token, 5*time.Second) {
-				return fmt.Errorf("lost lock before recording paused cleanup receipt")
 			}
 			if err := pausesnap.ConfirmDueBinding(ctx, d); err != nil {
 				return err
 			}
 		} else {
+			if err := verifyConfirmedPausedCleanup(ctx, d); err != nil {
+				return err
+			}
 			if resolved, ipErr := localcache.PublishedNodeIP(d.NodeID); ipErr == nil && net.ParseIP(resolved) != nil {
 				ip = resolved
 			} else {
 				ip = r.NodeIP
 			}
 		}
-		if err := checkConfirmedPausedCleanup(ctx, d, token); err != nil {
-			return err
+		// Single lock check immediately before clearing control-plane route and policy.
+		if ctx.Err() != nil || !sandboxlock.HeldFor(d.SandboxID, token, 15*time.Second) {
+			return fmt.Errorf("paused expiry: lost sandbox lock before clearing control-plane state")
 		}
 		if err := finishDestroy(ctx, d.SandboxID, ip, true); err != nil {
 			return err
-		}
-		if !sandboxlock.HeldFor(d.SandboxID, token, 5*time.Second) {
-			return fmt.Errorf("lost lock before finalizing paused cleanup")
 		}
 		if err := pausesnap.DeleteDueBinding(ctx, d); err != nil {
 			return err

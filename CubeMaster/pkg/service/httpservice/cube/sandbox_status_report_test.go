@@ -253,9 +253,70 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 		require.Equal(t, http.StatusBadGateway, w.Code)
 		require.Zero(t, dbCalls, "nonexistent ID with no Redis route or policy must not query MySQL")
 	})
+
+	t.Run("wake-reconciles-interrupted-resuming", func(t *testing.T) {
+		r.SetError("")
+		pausesnap.Init(db)
+		const sbID = "sb-wake-resuming"
+		r.HSet(rediskey.SandboxProxy(sbID), "HostID", "n", "AllowPublicTraffic", "true")
+		require.NoError(t, db.Create(&models.PauseSnapshotRecord{SandboxID: sbID, SnapshotID: "snap-w", NodeID: "n", NodeIP: "127.0.0.1", Status: pausesnap.StatusReady, Backend: "xfs"}).Error)
+		_, err := pausesnap.BeginResume(t.Context(), sbID, "snap-w", "n", "127.0.0.1", "req-wake-1")
+		require.NoError(t, err)
+		sandbox.SetTimeoutProvider(autoResumeIdlePolicy{})
+		t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
+
+		p := gomonkey.NewPatches()
+		defer p.Reset()
+		p.ApplyFuncReturn(cubelet.GetCubeletAddr, "unused")
+		// Simulate target already running the interrupted attempt with route ready on retry.
+		p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         sbID,
+				Labels:     map[string]string{"cube.master.resume.request_id": "req-wake-1", "cube.cubelet.sandbox_ip": "10.30.0.99"},
+				Containers: []*cubebox.Container{{Id: sbID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+			}}}, nil
+		})
+		p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
+		p.ApplyFunc(cubelet.CleanupTemplate, func(context.Context, string, *cubebox.CleanupTemplateRequest) (*cubebox.CleanupTemplateResponse, error) {
+			return &cubebox.CleanupTemplateResponse{Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"`+sbID+`"}`))
+		req.Header.Set("Authorization", "Bearer proxy")
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		_, err = pausesnap.GetBySandbox(t.Context(), sbID)
+		require.ErrorIs(t, err, pausesnap.ErrNotFound, "interrupted RESUMING binding must be finalized by Wake")
+	})
+}
+
+type autoResumeIdlePolicy struct{ sandbox.TimeoutProvider }
+
+func (autoResumeIdlePolicy) LookupDeadlines(_ context.Context, ids []string) (map[string]sandbox.DeadlineInfo, error) {
+	secs := 60
+	out := make(map[string]sandbox.DeadlineInfo, len(ids))
+	for _, id := range ids {
+		out[id] = sandbox.DeadlineInfo{Found: true, TimeoutSeconds: &secs}
+	}
+	return out, nil
+}
+func (autoResumeIdlePolicy) LookupIdlePolicies(_ context.Context, ids []string) (map[string]sandbox.IdlePolicy, error) {
+	out := make(map[string]sandbox.IdlePolicy, len(ids))
+	for _, id := range ids {
+		out[id] = sandbox.IdlePolicy{SandboxID: id, PolicyID: "policy", TimeoutSeconds: 60, OnTimeout: "pause", AutoResume: true, InstanceType: "cubebox"}
+	}
+	return out, nil
+}
+func (autoResumeIdlePolicy) RefreshTimeout(context.Context, string, int) (int64, error) {
+	return time.Now().Add(time.Minute).UnixMilli(), nil
 }
 
 type emptyIdlePolicyProvider struct{ sandbox.TimeoutProvider }
+
+func (emptyIdlePolicyProvider) LookupDeadlines(context.Context, []string) (map[string]sandbox.DeadlineInfo, error) {
+	return map[string]sandbox.DeadlineInfo{}, nil
+}
 
 func (emptyIdlePolicyProvider) LookupIdlePolicies(context.Context, []string) (map[string]sandbox.IdlePolicy, error) {
 	return map[string]sandbox.IdlePolicy{}, nil

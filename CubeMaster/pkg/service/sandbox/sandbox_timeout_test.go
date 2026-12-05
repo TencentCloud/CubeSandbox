@@ -347,6 +347,18 @@ func (m *mockTimeoutProvider) LookupDeadlines(ctx context.Context, sandboxIDs []
 	return out, m.returnErr
 }
 
+func (m *mockTimeoutProvider) LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error) {
+	return map[string]IdlePolicy{}, m.returnErr
+}
+
+func (m *mockTimeoutProvider) UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error) {
+	return IdlePolicy{}, m.returnErr
+}
+
+func (m *mockTimeoutProvider) CleanupPolicyID(context.Context, string) (string, error) {
+	return "", m.returnErr
+}
+
 func TestSetTimeoutWithInstalledProviderAllowsNeverTimeout(t *testing.T) {
 	const sandboxID = "sb-timeout-never-provider"
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{

@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -114,9 +115,12 @@ func TryDeletePaused(ctx context.Context, requestID, sandboxID, hostIP string) (
 	// If an interrupted cross-node resume dispatched Create to a peer node,
 	// destroy any started instance there before tearing down origin state.
 	if statusUpper == StatusResuming {
-		if dispatch, ok := ParseResumeMarker(rec.LastError); ok && dispatch.NodeIP != "" && dispatch.NodeIP != hostIP {
-			if err := destroyFailedPauseSandbox(ctx, cubeletAddr(dispatch.NodeIP), requestID, sandboxID, dispatch.NodeIP); err != nil {
-				return true, err
+		if dispatch, ok := ParseResumeMarker(rec.LastError); ok && dispatch.NodeIP != "" {
+			targetIP := localcache.ResolveNodeIP(dispatch.NodeID, dispatch.NodeIP)
+			if targetIP != "" && targetIP != hostIP {
+				if err := destroyFailedPauseSandbox(ctx, cubeletAddr(targetIP), requestID, sandboxID, targetIP); err != nil {
+					return true, err
+				}
 			}
 		}
 	}
@@ -146,9 +150,10 @@ func TryDeletePaused(ctx context.Context, requestID, sandboxID, hostIP string) (
 	return true, nil
 }
 
-// DeleteObservedBinding rechecks the binding after a potentially slow node
-// operation. It can never remove a Resume claim, even if it uses the same
-// snapshot ID as the READY row which was read before that claim was taken.
+// DeleteObservedBinding rechecks the binding status after a potentially slow
+// node operation so a stale observation cannot remove a newer generation or an
+// EXPIRY_CONFIRMED row. Callers holding the delete lock may remove an
+// interrupted RESUMING row once target and origin cleanup succeed.
 func DeleteObservedBinding(ctx context.Context, r *Record) error {
 	if r == nil || r.SnapshotID == "" || r.SandboxID == "" {
 		return ErrNotFound

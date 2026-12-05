@@ -9,19 +9,21 @@ import (
 	"errors"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 )
 
-// TimeoutProvider is the contract sandbox_timeout.go uses to mutate the
-// lifecycle metadata channel without taking a hard build-time dependency on
-// pkg/lifecycle. lifecycle.Init() injects a concrete implementation at startup;
+// TimeoutProvider is the single contract between the sandbox package and the
+// lifecycle policy store (pkg/lifecycle). lifecycle.Init() installs the
+// concrete implementation once at startup.
 type TimeoutProvider interface {
 	RefreshTimeout(ctx context.Context, sandboxID string, timeoutSeconds int) (endAtMs int64, err error)
 	LookupEndAt(ctx context.Context, sandboxID string) (endAtMs int64, err error)
+	LookupDeadlines(ctx context.Context, sandboxIDs []string) (map[string]DeadlineInfo, error)
+	LookupIdlePolicies(ctx context.Context, sandboxIDs []string) (map[string]IdlePolicy, error)
+	UpgradeIdlePolicy(ctx context.Context, sandboxID string) (IdlePolicy, error)
+	CleanupPolicyID(ctx context.Context, sandboxID string) (string, error)
 }
 
 // IdlePolicy is the subset of a committed policy a node can execute.
@@ -35,18 +37,9 @@ type IdlePolicy struct {
 	CreatedAtMS    int64  `json:"-"`
 }
 
-type idlePolicyProvider interface {
-	LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error)
-}
-
-type idlePolicyMigrator interface {
-	MigrationHints(context.Context, []string) (map[string]IdlePolicy, []string, error)
-	UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error)
-}
-
 func lookupPolicies(ctx context.Context, ids []string) (map[string]IdlePolicy, error) {
-	p, ok := getTimeoutProvider().(idlePolicyProvider)
-	if !ok {
+	p := getTimeoutProvider()
+	if p == nil {
 		return nil, errors.New("idle policy service unavailable")
 	}
 	return p.LookupIdlePolicies(ctx, ids)
@@ -64,50 +57,11 @@ func hasDialFields(route map[string]string) bool {
 	return false
 }
 
-// NodeIdlePolicies filters the bounded metadata batch by current published
-// ownership. A revoked route retains HostID, so HostID alone is insufficient.
+// NodeIdlePolicies is a pure read: it returns committed policies filtered by
+// current published ownership. Legacy policy upgrades happen on explicit
+// set_timeout or wake/connect rather than mutating inside a read path.
 func NodeIdlePolicies(ctx context.Context, node string, ids []string) ([]IdlePolicy, error) {
-	var rows map[string]IdlePolicy
-	var err error
-	migrator, ok := getTimeoutProvider().(idlePolicyMigrator)
-	if ok {
-		var legacy []string
-		rows, legacy, err = migrator.MigrationHints(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		// Bound upgrade work independently of normal policy reads. Subsequent
-		// pulls can migrate remaining rows without one busy lock blocking all.
-		for _, id := range legacy[:min(16, len(legacy))] {
-			// Avoid contending on a foreign owner's lock. Recheck after
-			// acquisition; neither this prefilter nor the batch is authoritative.
-			route, readErr := localcache.ReadPublishedRoute(id)
-			if readErr != nil {
-				return nil, readErr
-			}
-			if node == "" || route["HostID"] != node || !hasDialFields(route) {
-				continue
-			}
-			wait, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-			lockErr := sandboxlock.WithLock(wait, id, sandboxlock.Options{Value: "import-policy"}, func(held context.Context) error {
-				route, e := localcache.ReadPublishedRoute(id)
-				if e != nil || route["HostID"] != node || !hasDialFields(route) {
-					return e
-				}
-				p, e := migrator.UpgradeIdlePolicy(held, id)
-				if e == nil && p.PolicyID != "" {
-					rows[id] = p
-				}
-				return e
-			})
-			cancel()
-			if lockErr != nil && !errors.Is(lockErr, sandboxlock.ErrLockNotAcquired) {
-				return nil, lockErr
-			}
-		}
-	} else {
-		rows, err = lookupPolicies(ctx, ids)
-	}
+	rows, err := lookupPolicies(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -135,23 +89,13 @@ type DeadlineInfo struct {
 	Found bool
 }
 
-type deadlineProvider interface {
-	LookupDeadlines(ctx context.Context, sandboxIDs []string) (map[string]DeadlineInfo, error)
-}
-
-// LookupSandboxDeadlines returns the live deadline state for the given ids
-// when the installed provider supports it. A provider without the extension
-// yields nil, which callers treat as unknown.
+// LookupSandboxDeadlines returns the live deadline state for the given ids.
 func LookupSandboxDeadlines(ctx context.Context, sandboxIDs []string) map[string]DeadlineInfo {
 	p := getTimeoutProvider()
 	if p == nil || len(sandboxIDs) == 0 {
 		return nil
 	}
-	dp, ok := p.(deadlineProvider)
-	if !ok {
-		return nil
-	}
-	out, err := dp.LookupDeadlines(ctx, sandboxIDs)
+	out, err := p.LookupDeadlines(ctx, sandboxIDs)
 	if err != nil {
 		log.G(ctx).Warnf("lookup deadline batch failed: %v", err)
 		return nil

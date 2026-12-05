@@ -328,6 +328,15 @@ func (p *resumeTimeoutProvider) LookupDeadlines(_ context.Context, ids []string)
 	}
 	return out, nil
 }
+func (p *resumeTimeoutProvider) LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error) {
+	return map[string]IdlePolicy{}, nil
+}
+func (p *resumeTimeoutProvider) UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error) {
+	return IdlePolicy{}, nil
+}
+func (p *resumeTimeoutProvider) CleanupPolicyID(context.Context, string) (string, error) {
+	return "", nil
+}
 func TestFailoverEnqueuesOrigin(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
