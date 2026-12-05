@@ -63,6 +63,17 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
+`--cgroup-mode legacy` boots the template — and every sandbox created from it — with the cgroup v1 hierarchy instead of the default unified v2. Android-based images (such as redroid) require cgroup v1. The flag takes `legacy` or an empty value, which keeps the default. Any other value fails fast instead of silently building a template that boots with the wrong hierarchy.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     <android-image> \
+  --writable-layer-size 1G \
+  --cgroup-mode legacy
+```
+
+On `POST /templates` the same setting is the `cgroupVersion` field, with explicit values: `"v1"` corresponds to `--cgroup-mode legacy`, and `"v2"` corresponds to omitting the flag. The field is optional and defaults to `"v2"`. Any other value is rejected with a 400. The Python SDK exposes it as `Template.build(cgroup_version="v1")`. A rebuild (`POST /templates/:id`) keeps the hierarchy of the stored request and rejects this field.
+
 ### Configure container lifecycle hooks
 
 Use the optional `lifecycle` field in the CubeAPI `POST /templates` request to run commands when a sandbox starts or is gracefully deleted. You can configure either hook or both. In each `exec.command` array, the first element is an executable available in the image and the remaining elements are its arguments. The command runs as the container user.

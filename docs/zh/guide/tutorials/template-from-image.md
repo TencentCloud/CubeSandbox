@@ -63,6 +63,17 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+`--cgroup-mode legacy` 让模板（以及之后从它创建的每个沙箱）使用 cgroup v1 层级，替代默认的 cgroup v2 统一层级。基于安卓的镜像（如 redroid）需要 cgroup v1。该参数接受 `legacy` 或空值，空值表示保持默认。传其他值会立即报错，而不是默默烘出一个用错层级的模板。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     <安卓镜像> \
+  --writable-layer-size 1G \
+  --cgroup-mode legacy
+```
+
+`POST /templates` 上的同一设置是 `cgroupVersion` 字段，取值必须明确：`"v1"` 对应 `--cgroup-mode legacy`，`"v2"` 对应不传该参数。该字段可选，默认为 `"v2"`。传其他值会返回 400。Python SDK 的写法是 `Template.build(cgroup_version="v1")`。重建模板（`POST /templates/:id`）会沿用已存储的创建请求中的层级，并拒绝该字段。
+
 ### 配置容器生命周期钩子
 
 通过 CubeAPI 的 `POST /templates` 请求体中的可选字段 `lifecycle`，可以在沙箱启动或优雅删除时执行命令。可以只配置一个钩子，也可以同时配置两个。`exec.command` 数组的首项是镜像中可用的可执行程序，其余各项是传给该程序的参数。命令以容器用户身份运行。
