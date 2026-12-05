@@ -190,7 +190,7 @@ const cubeApi = [
       { m: 'GET', path: '/volumes', status: 'ok', en: 'Aligned.', zh: '一致。' },
       { m: 'GET', path: '/volumes/{id}', status: 'ok', en: 'Aligned (misses domain).', zh: '一致（缺 domain 字段）。' },
       { m: 'DELETE', path: '/volumes/{id}', status: 'ok', en: 'Aligned; 404 returns False.', zh: '一致；404 返回 False。' },
-      { m: '*', path: '/volumecontent/**', status: 'missing', en: 'The whole volume-content group (7 endpoints); mount the volume and use sandbox.files.', zh: '卷内容 API 整组缺失（7 个端点）；请先挂载，再通过 sandbox.files 访问。' }
+      { m: '*', path: '/volumecontent/**', status: 'missing', en: 'Not served, so the official E2B SDK cannot read volume content. The Cube Python SDK reads it through POST /volumes/{id}/content-url and presigned object-store URLs instead.', zh: '不提供，因此官方 E2B SDK 无法读取卷内容。Cube Python SDK 改为通过 POST /volumes/{id}/content-url 获取预签名 URL，直接读取对象存储。' }
     ]
   },
   {
@@ -225,7 +225,7 @@ const rows = [
   { category: 'storage', api: 'create / list / delete_snapshot', status: 'partial', cube: 'Sandbox.*_snapshot()', en: 'Create, list, and delete work, including by name. Not supported: paginator-style listing — Cube returns a list plus a next-token tuple.', zh: '创建、查询、删除（含按名称）都可用。不支持：分页器式查询——Cube 返回列表加 next_token 二元组。' },
   { category: 'storage', api: 'sandbox.fork()', status: 'compatible', cube: 'sandbox.fork()', en: 'Native on Cube with the same semantics as E2B.', zh: '已原生支持，语义与 E2B 一致。' },
   { category: 'storage', api: 'Volume.create / connect / list / destroy', status: 'partial', cube: 'cubesandbox.Volume', en: 'CRUD and mounts work. Not supported: E2B-style driver names — Cube uses operator-installed drivers, and adds optional names and per-mount read-only mode.', zh: '增删改查与挂载可用。不支持：E2B 风格的驱动名称——Cube 使用运维方安装的驱动，另支持可选名称和单次挂载只读。' },
-  { category: 'storage', api: 'volume.read_file / write_file / list', status: 'missing', cube: 'Mount, then sandbox.files', en: 'Cube has no standalone volume-content service; mount it and use sandbox.files.', zh: 'Cube 没有独立的 Volume 内容服务；请先挂载，再通过 sandbox.files 访问。' },
+  { category: 'storage', api: 'volume.read_file / write_file / list', status: 'partial', cube: 'Volume.read_file / list / get_info / exists', en: 'Read-only, Python SDK only: the SDK reads the object store directly with presigned URLs (s3 volume plugin). write_file, make_dir, update_metadata and remove raise NotImplementedError; to write, mount the volume and use sandbox.files.', zh: '只读，仅 Python SDK：SDK 用预签名 URL 直接读取对象存储（s3 卷插件）。write_file、make_dir、update_metadata 和 remove 抛出 NotImplementedError；写入请先挂载，再通过 sandbox.files 访问。' },
   { category: 'storage', api: 'Template.build() fluent API', status: 'mapped', cube: 'Cube Template / cubemastercli', en: 'Not wire-compatible; Cube builds templates from OCI images with its own tooling.', zh: '模板系统不互通；Cube 基于 OCI 镜像构建，有自己的模板工具。' },
   { category: 'platform', api: 'sandbox.get_mcp_token()', status: 'partial', cube: 'Cube SDK mcp option', en: 'Works with the Cube SDKs, which start the gateway inside the sandbox and return the URL and token. Not supported: the E2B SDK\'s own token endpoint — use the Cube SDKs for MCP.', zh: 'Cube SDK 可用：在沙箱内启动网关并返回地址和令牌。不支持：E2B SDK 自身的令牌接口——使用 MCP 请改用 Cube SDK。' },
   { category: 'platform', api: 'Sandbox.create(iam=...)', status: 'missing', cube: 'CubeEgress injection', en: 'E2B workload identity is not implemented; Cube keeps credentials outside the guest instead.', zh: '未实现 E2B workload identity；Cube 将凭据保留在 Guest 之外。' },
@@ -682,10 +682,11 @@ finally:
 
 volume = Volume.create("docs-data")
 try:
-    # Mount the volume, then use sandbox.files to reach its contents.
+    # Writes go through a mounted sandbox; reads need no sandbox.
     with Sandbox.create(volume_mounts={"/data": volume}) as sandbox:
         sandbox.files.write("/data/hello.txt", "hello")
-        print(sandbox.files.read("/data/hello.txt"))
+    print(volume.read_file("/hello.txt"))
+    print([entry.name for entry in volume.list("/")])
 finally:
     Volume.destroy(volume.volume_id)`
   },

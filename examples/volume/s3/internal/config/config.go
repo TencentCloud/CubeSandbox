@@ -69,6 +69,10 @@ type Config struct {
 	Endpoint string
 	Region   string
 
+	// ContentEndpoint is the endpoint presigned content URLs are signed for.
+	// SDK clients must reach it. Empty means Endpoint.
+	ContentEndpoint string
+
 	// S3FSExtraOpts are extra s3fs flags, whitespace-separated in the file.
 	S3FSExtraOpts []string
 
@@ -121,6 +125,7 @@ type Credentials struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	Endpoint        string
+	ContentEndpoint string
 	Region          string
 	Addressing      Addressing
 	ExtraOpts       []string
@@ -135,6 +140,7 @@ type fileValues struct {
 	SecretAccessKey string
 	Bucket          string
 	Endpoint        string
+	ContentEndpoint string
 	Region          string
 	S3FSExtraOpts   []string
 	AddressingStyle string
@@ -167,6 +173,7 @@ func Load(path string) (*Config, error) {
 		SecretAccessKey: values.SecretAccessKey,
 		Bucket:          values.Bucket,
 		Endpoint:        values.Endpoint,
+		ContentEndpoint: values.ContentEndpoint,
 		Region:          DefaultRegion,
 		S3FSExtraOpts:   values.S3FSExtraOpts,
 		LockDir:         DefaultLockDir,
@@ -279,6 +286,8 @@ func parseFile(path string) (fileValues, error) {
 			values.Bucket = val
 		case "ENDPOINT":
 			values.Endpoint = val
+		case "CONTENT_ENDPOINT":
+			values.ContentEndpoint = val
 		case "REGION":
 			values.Region = val
 		case "S3FS_EXTRA_OPTS":
@@ -313,6 +322,7 @@ func (c *Config) ResolveCredentials(ref string) (*Credentials, error) {
 		AccessKeyID:     c.AccessKeyID,
 		SecretAccessKey: c.SecretAccessKey,
 		Endpoint:        c.Endpoint,
+		ContentEndpoint: c.ContentEndpoint,
 		Region:          c.Region,
 		Addressing:      c.Addressing,
 		ExtraOpts:       append([]string(nil), c.S3FSExtraOpts...),
@@ -341,7 +351,11 @@ func (c *Config) ResolveCredentials(ref string) (*Credentials, error) {
 	creds.AccessKeyID, creds.SecretAccessKey = values.AccessKeyID, values.SecretAccessKey
 	creds.InstanceRole = false
 	if values.Endpoint != "" {
-		creds.Endpoint = values.Endpoint
+		// The global CONTENT_ENDPOINT fronts the global ENDPOINT, not this one.
+		creds.Endpoint, creds.ContentEndpoint = values.Endpoint, ""
+	}
+	if values.ContentEndpoint != "" {
+		creds.ContentEndpoint = values.ContentEndpoint
 	}
 	if creds.Endpoint == "" {
 		return nil, fmt.Errorf("credential reference %q has no ENDPOINT and the plugin config sets none", ref)

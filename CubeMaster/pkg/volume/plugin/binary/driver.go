@@ -29,6 +29,15 @@
 //	  --private-data <data>     state returned by Create; omitted when empty
 //	  stdout JSON: {"error":""}
 //
+//	presign
+//	  --volume-id  <volumeID>
+//	  --private-data <data>     state returned by Create; omitted when empty
+//	  --content-op <op>         read, stat or list
+//	  --path <path>             volume-relative; omitted for the root
+//	  --recursive               list without a delimiter
+//	  --continuation <token>    list continuation token
+//	  stdout JSON: {"urls":{...},"prefix":"...","expires_at":<unix>,"error":""}
+//
 // # Configuration
 //
 // The binary reads its own credentials / config from wherever it likes
@@ -177,6 +186,38 @@ func (p *Plugin) Destroy(ctx context.Context, volumeID, privateData string) erro
 		return fmt.Errorf("binary plugin %q destroy: %s", p.name, resp.Error)
 	}
 	return nil
+}
+
+// SignContent forks the binary with --op presign.
+func (p *Plugin) SignContent(ctx context.Context, volumeID, privateData string, req plugin.ContentRequest) (*plugin.ContentURLs, error) {
+	args := []string{"--op", "presign", "--volume-id", volumeID, "--content-op", req.Op}
+	if privateData != "" {
+		args = append(args, "--private-data", privateData)
+	}
+	if req.Path != "" {
+		args = append(args, "--path", req.Path)
+	}
+	if req.Recursive {
+		args = append(args, "--recursive")
+	}
+	if req.Continuation != "" {
+		args = append(args, "--continuation", req.Continuation)
+	}
+	stdout, stderr, runErr := p.execute(ctx, args...)
+	if runErr != nil {
+		return nil, fmt.Errorf("binary plugin %q presign: %w", p.name, executionError(runErr, stdout, stderr))
+	}
+	var resp struct {
+		plugin.ContentURLs
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(stdout, &resp); err != nil {
+		return nil, fmt.Errorf("binary plugin %q presign: decode stdout: %w", p.name, err)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("binary plugin %q presign: %s", p.name, resp.Error)
+	}
+	return &resp.ContentURLs, nil
 }
 
 // ---------------------------------------------------------------------------

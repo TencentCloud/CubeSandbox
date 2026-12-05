@@ -166,7 +166,71 @@ vol = Volume.connect(vol.volume_id)   # -> 返回可用的 Volume 实例
 Volume.destroy(vol.volume_id)         # 删除前须先 kill 所有挂载它的沙箱（见注意事项）
 ```
 
-### 4. 跨沙箱数据共享
+### 4. 不启动沙箱直接读取卷内容
+
+```python
+vol = Volume.connect("my-data")
+print(vol.read_file("/note.txt"))                  # str；也可传 "bytes" 或 "stream"
+for entry in vol.list("/", depth=2):               # depth 取 1-3
+    print(entry.path, entry.type, entry.size, entry.defaulted)
+info = vol.get_info("/note.txt")
+vol.exists("/missing")                             # False
+```
+
+实例方法与 e2b 的 `Volume` 一致：`read_file(path, format)`、`list(path, depth)`、
+`get_info(path)`、`exists(path)`。类方法 `Volume.list()` 和
+`Volume.get_info(volume_id)` 含义不变。本版本只读：`write_file`、`make_dir`、
+`update_metadata` 和 `remove` 抛出 `NotImplementedError`。
+
+> **升级注意：** 在实例上调用 `vol.list(path)` 和 `vol.get_info(path)` 现在读取的是卷内容，
+> 与 e2b 一致。原先在实例上调用 `vol.list()` 或 `vol.get_info(volume_id)` 管理卷的代码，
+> 请改为在类上调用 `Volume.list()` / `Volume.get_info(volume_id)`。
+>
+> 只有本 SDK 能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
+
+每次调用先向 CubeAPI 申请对象存储的预签名 URL（`POST /volumes/{id}/content-url`，
+走常规 API 鉴权），再由 SDK 直接请求对象存储。文件内容不经过 CubeAPI 和
+CubeMaster，因此：
+
+- SDK 所在主机必须能访问插件签名所用的存储地址（`volume-s3.conf` 中的
+  `CONTENT_ENDPOINT`，未设置时为 `ENDPOINT`）。访问不到时调用直接失败，不会改走 Cube 转发。
+- 只有插件实现了 presign 钩子的驱动可用：目前是 `s3` binary 插件，包括使用自有
+  bucket 和 `cred_ref` 的卷。rpc 和 builtin 驱动返回 HTTP 501；没有实现该钩子的 binary
+  插件返回 HTTP 500，并带上插件自己的错误信息（例如 `unknown op: presign`）。需要读取其他存储时，
+  请在其前面部署 S3 兼容网关。
+- 每个 URL 有效 15 分钟，只对应一个 key 或一个列举前缀。存储只在请求开始时校验有效期，
+  长时间下载不会被中断。`stream` 读取连续 60 秒收不到数据会失败；显式传入
+  `request_timeout` 时以它为准。
+
+**元数据。** 对象存储没有 mode、属主和访问时间。s3fs 会把它们以 `x-amz-meta-*`
+保存在经沙箱挂载写入的 key 上；`get_info` 会返回这些值，列举结果则一个都没有。
+`VolumeEntryStat.defaulted` 列出所有填的是默认值而不是存储值的字段：
+
+| 字段 | 默认值 | 何时为默认值 |
+|---|---|---|
+| `mode` | 文件 `0o640`，目录 `0o750` | `list` 中总是；`get_info` 中 key 没有 `x-amz-meta-mode` 时 |
+| `uid`、`gid` | `0` | 同 `mode` |
+| `atime`、`ctime` | 等于 `mtime` | 同 `mode` |
+| `mtime` | Unix 纪元 | 仅当目录只以 key 前缀形式存在、没有目录对象时 |
+
+`size` 和 `type` 总是真实值；其余情况下 `mtime` 取对象的 `x-amz-meta-mtime` 或最后修改时间。
+
+**错误。**
+
+| 情况 | 异常 |
+|---|---|
+| 卷不存在 | `VolumePathNotFoundException`，同时也是 `VolumeNotFoundError` |
+| 路径不存在 | `VolumePathNotFoundException` |
+| 路径或 `depth` 非法、对文件调用 `list`、超过 10000 个 key 或 20 页列举结果 | `VolumeException`（`status_code` 400） |
+| 驱动不支持预签名 | `VolumeException`（rpc/builtin 驱动为 `status_code` 501，未实现该钩子的 binary 插件为 500） |
+| 触发限流或 CubeMaster 的并发签名上限 | `VolumeException`（`status_code` 429） |
+| API key 被拒绝，或存储拒绝该 URL（过期、时钟偏差） | `AuthenticationException` |
+| 存储不可达或其他存储错误 | `VolumeException` |
+
+授权：能调用本部署卷 API 的人可以读取任意卷的内容，与把卷挂进沙箱的权限相同。
+在卷带有归属之前，请把不同租户的数据放在不同的部署中。
+
+### 5. 跨沙箱数据共享
 
 多个沙箱可同时挂载同一个卷，数据对所有挂载者实时可见。
 
