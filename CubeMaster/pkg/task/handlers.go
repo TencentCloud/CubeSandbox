@@ -304,7 +304,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				callEp = cubeletAddrFn(authIP)
 				authNodeID = authID
 				nodeLost = taskNodeMarkedDown(authNodeID, hostIP)
-				nodeOK = taskNodeReachable(authNodeID, hostIP)
+				_, nodeOK = localcache.LookupNode(authNodeID, hostIP)
 			}
 		}
 		if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
@@ -407,12 +407,6 @@ func taskNodeMarkedDown(nodeID, hostIP string) bool {
 	return false
 }
 
-// taskNodeReachable reports whether the node is in the view.
-func taskNodeReachable(hostID, hostIP string) bool {
-	_, ok := localcache.LookupNode(hostID, hostIP)
-	return ok
-}
-
 // taskAuthoritativeHost reads the shared route under the breaker.
 func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostIP string, state localcache.RouteReadState) {
 	pm, state := localcache.ReadProxyRoute(ctx, sandboxID)
@@ -420,10 +414,6 @@ func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostI
 		return "", "", state
 	}
 	hostID, hostIP = localcache.ResolveNodeIdentity(pm.HostID, pm.HostIP)
-	if hostIP == "" {
-		// A route without a host cannot be attributed.
-		return "", "", localcache.RouteReadInconclusive
-	}
 	return hostID, hostIP, localcache.RouteReadFound
 }
 

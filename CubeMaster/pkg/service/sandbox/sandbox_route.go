@@ -7,7 +7,6 @@ package sandbox
 import (
 	"context"
 	"strings"
-	"time"
 
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -25,7 +24,6 @@ type routeResolveSource uint8
 const (
 	routeSourceNone routeResolveSource = iota
 	routeSourceLocalCache
-	routeSourceDegradedCache
 	routeSourceRedis
 	routeSourceStaleFallback
 )
@@ -50,49 +48,43 @@ func resolveSandboxRoute(ctx context.Context, sandboxID string, bypassCache bool
 
 	cached, snapshot := localcache.LoadSandboxCacheSnapshot(sandboxID)
 	if !bypassCache && localcache.IsFreshSandboxCache(cached) && cached.HostIP != "" {
+		if cached.IsDegraded() {
+			record("degraded_hit")
+			return routeResolution{
+				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceLocalCache,
+			}
+		}
 		if localcache.IsCachedNodeRoutable(cached.HostID, cached.HostIP) {
 			record("cache_hit")
 			return routeResolution{
 				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceLocalCache,
 			}
 		}
-		if cached.InDegradedWindow() {
-			// Inside the degraded window: serve the cache.
-			record("degraded_hit")
-			return routeResolution{
-				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceDegradedCache,
-			}
-		}
-		// Unroutable and outside the window: fall through to Redis.
+		// Unroutable and not degraded: fall through to Redis.
 	}
 
 	stale := cached
 	if stale != nil && stale.HostIP == "" {
 		stale = nil
 	}
-	var pm *basetypes.SandboxProxyMap
-	var ok, gone bool
-	if gatedRouteRead(ctx, func() { pm, ok = getProxy(ctx, sandboxID) }) {
-		if ok && pm != nil && pm.HostIP != "" {
-			host := cacheProxyHost(sandboxID, snapshot, pm)
-			record("redis_hit")
-			return routeResolution{Host: host, Proxy: pm, OK: true, Source: routeSourceRedis}
-		}
-		// A miss is conclusive only when both keys are absent.
-		if stale != nil && routeReadHealthyFn() &&
-			routeReadBoundedFn(ctx, func() { gone = proxyRouteGoneFn(ctx, sandboxID) }) && gone {
-			if !localcache.TombstoneSandboxCacheIfUnchanged(sandboxID, snapshot) {
-				// A lost CAS means a concurrent route write won; serve it.
-				if v := localcache.GetFreshSandboxCache(sandboxID); v != nil && v.HostIP != "" {
-					record("cache_hit")
-					return routeResolution{
-						Host: sandboxHost{ID: v.HostID, IP: v.HostIP}, OK: true, Source: routeSourceLocalCache,
-					}
+	pm, state := localcache.ReadProxyRouteWith(ctx, sandboxID, stale != nil, getProxy)
+	switch state {
+	case localcache.RouteReadFound:
+		host := cacheProxyHost(sandboxID, snapshot, pm)
+		record("redis_hit")
+		return routeResolution{Host: host, Proxy: pm, OK: true, Source: routeSourceRedis}
+	case localcache.RouteReadGone:
+		if !localcache.TombstoneSandboxCacheIfUnchanged(sandboxID, snapshot) {
+			// A lost CAS means a concurrent route write won; serve it.
+			if v := localcache.GetFreshSandboxCache(sandboxID); v != nil && v.HostIP != "" {
+				record("cache_hit")
+				return routeResolution{
+					Host: sandboxHost{ID: v.HostID, IP: v.HostIP}, OK: true, Source: routeSourceLocalCache,
 				}
 			}
-			record("redis_gone")
-			return routeResolution{Source: routeSourceNone}
 		}
+		record("redis_gone")
+		return routeResolution{Source: routeSourceNone}
 	}
 	if stale == nil {
 		record("miss")
@@ -118,16 +110,6 @@ func sandboxRouteAuthoritative(ctx context.Context, sandboxID string) routeResol
 	return resolveSandboxRoute(ctx, sandboxID, true, getSandboxProxyMapFn)
 }
 
-// fromLocalCache reports whether the route came from this process's cache.
-func fromLocalCache(source routeResolveSource) bool {
-	return source == routeSourceLocalCache || source == routeSourceDegradedCache
-}
-
-// gatedRouteRead runs read only when the breaker allows and it returns in time.
-func gatedRouteRead(ctx context.Context, read func()) bool {
-	return routeReadAllowedFn() && routeReadBoundedFn(ctx, read)
-}
-
 // cacheProxyHost caches a proxy host unless a newer route replaced the snapshot.
 func cacheProxyHost(sandboxID string, snapshot localcache.SandboxCacheSnapshot,
 	pm *basetypes.SandboxProxyMap) sandboxHost {
@@ -135,15 +117,11 @@ func cacheProxyHost(sandboxID string, snapshot localcache.SandboxCacheSnapshot,
 	return sandboxHost{ID: pm.HostID, IP: pm.HostIP}
 }
 
-// cacheResolvedHost caches a host and adds a degraded window when unroutable.
+// cacheResolvedHost caches a host; an unroutable target gets a degraded TTL.
 func cacheResolvedHost(sandboxID string, snapshot localcache.SandboxCacheSnapshot, hostID, hostIP string) {
-	var degradedUntil time.Time
-	if !localcache.IsCachedNodeRoutable(hostID, hostIP) {
-		degradedUntil = time.Now().Add(localcache.DegradedRouteWindow())
-	}
-	localcache.SetSandboxCacheIfUnchangedWithDegraded(sandboxID, snapshot, &localcache.SandboxCache{
+	localcache.SetSandboxCacheIfUnchanged(sandboxID, snapshot, &localcache.SandboxCache{
 		SandboxID: sandboxID, HostID: hostID, HostIP: hostIP,
-	}, degradedUntil)
+	}, !localcache.IsCachedNodeRoutable(hostID, hostIP))
 }
 
 // expireResolvedRouteOnFailure drops a fresh cached route after an RPC failure.

@@ -324,7 +324,7 @@ python examples/code-sandbox-quickstart/auto-kill.py
 | resume 重写路由连续 3 次失败 | resume 接口返回错误，但沙箱已在新节点上运行；`sandbox:proxy` 保留 resume 之前的路由，直到后续被重写，因此重试若被调度到其他节点可能再创建一份实例。其他副本的缓存仍会过期，但这不会修正路由 |
 | Redis 500ms 内无响应 | 路由读取暂停 5 秒；已缓存节点的沙箱继续使用该节点，其余提示沙箱不存在 |
 
-`sandbox_cache_ttl` 默认 `1m`；小于 `1s` 的值会被提升为 `1s`；负值关闭过期，此时只靠通知和 2 小时的整体缓存重置收敛。`cube_route_resolve_total{mode,outcome}` 反映路由解析情况；`cube_route_events_total{direction="publish",result="queue_full"|"retry_exhausted"}` 统计未能投递的通知。后者应配置告警：通知丢失后，各副本只能靠 `sandbox_cache_ttl` 收敛。
+`sandbox_cache_ttl` 默认 `1m`；小于 `1s` 的值会被提升为 `1s`；负值关闭过期，此时只靠通知和 2 小时的整体缓存重置收敛。`cube_route_resolve_total{mode,outcome}` 反映路由解析情况；`cube_route_events_total{direction="publish",result="queue_full"|"error"}` 统计未能投递的通知。后者应配置告警：通知丢失后，各副本只能靠 `sandbox_cache_ttl` 收敛。
 
 ### 暂停资源释放与节点调度配额
 

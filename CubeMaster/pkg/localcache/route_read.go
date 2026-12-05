@@ -10,7 +10,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 )
 
-// RouteReadState classifies a shared-route read.
+// RouteReadState is the outcome of a shared route read.
 type RouteReadState uint8
 
 const (
@@ -19,8 +19,15 @@ const (
 	RouteReadGone
 )
 
-// ReadProxyRoute classifies the shared route under the read breaker.
+// ReadProxyRoute reads the shared route under the read breaker.
 func ReadProxyRoute(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, RouteReadState) {
+	return ReadProxyRouteWith(ctx, sandboxID, true, GetSandboxProxyMap)
+}
+
+// ReadProxyRouteWith adds a getter seam and lets a caller skip the absent-key
+// confirmation when it has nothing to tombstone.
+func ReadProxyRouteWith(ctx context.Context, sandboxID string, confirmGone bool,
+	getProxy func(context.Context, string) (*types.SandboxProxyMap, bool)) (*types.SandboxProxyMap, RouteReadState) {
 	if !RouteReadAllowed() {
 		return nil, RouteReadInconclusive
 	}
@@ -28,26 +35,20 @@ func ReadProxyRoute(ctx context.Context, sandboxID string) (*types.SandboxProxyM
 		pm *types.SandboxProxyMap
 		ok bool
 	)
-	if !RouteReadBounded(ctx, func() { pm, ok = GetSandboxProxyMap(ctx, sandboxID) }) {
+	if !RouteReadBounded(ctx, func() { pm, ok = getProxy(ctx, sandboxID) }) {
 		return nil, RouteReadInconclusive
 	}
-	if ok && pm != nil && (pm.HostID != "" || pm.HostIP != "") {
+	if ok && pm != nil && pm.HostIP != "" {
 		return pm, RouteReadFound
 	}
-	if !RouteReadHealthy() {
+	if !confirmGone || !RouteReadHealthy() {
 		return nil, RouteReadInconclusive
 	}
-	var (
-		absent  bool
-		absentE error
-	)
-	if !RouteReadBounded(ctx, func() { absent, absentE = ProxyRouteAbsent(ctx, sandboxID) }) {
+	var gone bool
+	if !RouteReadBounded(ctx, func() { gone = ProxyRouteGone(ctx, sandboxID) }) {
 		return nil, RouteReadInconclusive
 	}
-	if absentE != nil {
-		return nil, RouteReadInconclusive
-	}
-	if absent {
+	if gone {
 		return nil, RouteReadGone
 	}
 	return nil, RouteReadInconclusive

@@ -7,11 +7,13 @@ import (
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
@@ -166,4 +168,139 @@ func TestStampDestroyStorageBackendKeepsExistingAnnotation(t *testing.T) {
 	}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
 	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+}
+
+// TestCallCubeletReResolvesMovedRouteInsideLock covers a delete that resolved
+// the origin before the lock while a concurrent move put the sandbox on
+// another node; the destroy must follow the authoritative route.
+func TestCallCubeletReResolvesMovedRouteInsideLock(t *testing.T) {
+	const id = "sb-delete-moved"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return nil, pausesnap.ErrNotFound
+	})
+	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
+		return false, nil
+	})
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "10.0.0.8"}, true
+	})
+	patches.ApplyFunc(localcache.GetNode, func(nodeID string) (*node.Node, bool) {
+		if nodeID == "node-b" {
+			return &node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
+		if ip == "10.0.0.8" {
+			return &node.Node{InsID: "node-b", IP: ip, Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	var destroyAddr string
+	patches.ApplyFunc(cubelet.Destroy, func(_ context.Context, addr string, _ *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+		destroyAddr = addr
+		return &cubebox.DestroyCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+	})
+	patches.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { return nil })
+	patches.ApplyFunc(purgeDeletedSandboxRoute, func(context.Context, string, string) {})
+	patches.ApplyFunc(runAfterDestroySandboxSuccessHook, func(context.Context, string) error { return nil })
+
+	err := callCubelet(context.Background(), "node-a", "10.0.0.1:9999",
+		&cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.8", destroyAddr, "the destroy must follow the proxy map, not the pre-lock endpoint")
+}
+
+// TestDestroyCrossNodeResumeRemnantDestroysTarget covers a Delete that meets a
+// pause binding on the origin while the route points at the node a failed
+// resume already created the sandbox on.
+func TestDestroyCrossNodeResumeRemnantDestroysTarget(t *testing.T) {
+	const id = "sb-resume-remnant"
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
+		if ip == "10.0.0.8" || ip == "10.0.0.1" {
+			return &node.Node{InsID: "node-for-" + ip, IP: ip, Healthy: true}, true
+		}
+		return nil, false
+	})
+	var destroyed []string
+	patches.ApplyFunc(cubelet.Destroy, func(_ context.Context, addr string, _ *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+		destroyed = append(destroyed, addr)
+		return &cubebox.DestroyCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+	})
+	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: id}
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "10.0.0.1"}
+
+	require.NoError(t, pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-b", "10.0.0.8"))
+	require.Equal(t, []string{"10.0.0.8"}, destroyed, "the remnant on the authoritative node must be destroyed")
+
+	destroyed = nil
+	require.NoError(t, pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-a", "10.0.0.1"))
+	assert.Empty(t, destroyed, "a binding on the same node is not a remnant")
+}
+
+// TestCallCubeletKeepsRouteWhenRemnantFails: a failed remnant destroy keeps the
+// route for retry.
+func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
+	const id = "sb-remnant-fail"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{SandboxID: id, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
+	})
+	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
+		return true, nil
+	})
+	patches.ApplyFunc(pausesnap.DestroyCrossNodeRemnant, func(context.Context, *cubebox.DestroyCubeSandboxRequest, *pausesnap.Record, string, string) error {
+		return errors.New("remnant failed")
+	})
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "10.0.0.8"}, true
+	})
+	patches.ApplyFunc(localcache.GetNode, func(nodeID string) (*node.Node, bool) {
+		if nodeID == "node-b" {
+			return &node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
+		if ip == "10.0.0.8" {
+			return &node.Node{InsID: "node-b", IP: ip, Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	proxyDeletes := 0
+	patches.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error {
+		proxyDeletes++
+		return nil
+	})
+
+	err := callCubelet(context.Background(), "node-a", "10.0.0.1:9999",
+		&cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+	require.ErrorContains(t, err, "remnant cleanup failed")
+	assert.Zero(t, proxyDeletes, "a failed remnant must keep the route for retry")
 }

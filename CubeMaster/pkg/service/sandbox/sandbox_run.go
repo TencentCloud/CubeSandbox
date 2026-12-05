@@ -52,10 +52,6 @@ var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
 
 // publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
 var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
-var proxyRouteGoneFn = localcache.ProxyRouteGone
-var routeReadAllowedFn = localcache.RouteReadAllowed
-var routeReadHealthyFn = localcache.RouteReadHealthy
-var routeReadBoundedFn = localcache.RouteReadBounded
 
 // JFSTemplateVariantResolver verifies that the variant selected for a
 // target host-fact class was built successfully. Templatecenter wires the DB

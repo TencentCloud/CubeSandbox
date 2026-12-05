@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -23,12 +22,10 @@ import (
 func withStreamOn(t *testing.T) *miniredis.Miniredis {
 	t.Helper()
 	server := miniredis.RunT(t)
-	origAdd, origRead, origRev, origRange := redisXAddFn, redisXReadFn, redisXRevRangeFn, redisXRangeFn
-	t.Cleanup(func() {
-		redisXAddFn, redisXReadFn, redisXRevRangeFn, redisXRangeFn = origAdd, origRead, origRev, origRange
-	})
-	redisXAddFn, redisXReadFn, redisXRevRangeFn, redisXRangeFn =
-		doOnServer(server, "XADD"), doOnServer(server, "XREAD"), doOnServer(server, "XREVRANGE"), doOnServer(server, "XRANGE")
+	origAdd, origRead, origRev := redisXAddFn, redisXReadFn, redisXRevRangeFn
+	t.Cleanup(func() { redisXAddFn, redisXReadFn, redisXRevRangeFn = origAdd, origRead, origRev })
+	redisXAddFn, redisXReadFn, redisXRevRangeFn =
+		doOnServer(server, "XADD"), doOnServer(server, "XREAD"), doOnServer(server, "XREVRANGE")
 	return server
 }
 
@@ -43,23 +40,25 @@ func shortRouteEventsBlock(t *testing.T) {
 // publishSandboxRouteInvalidateOnce writes one invalidate hint.
 func publishSandboxRouteInvalidateOnce(ctx context.Context, sandboxID string) {
 	_ = publishSandboxRouteEventOnce(ctx, routeEvent{
-		SandboxID: sandboxID, Op: routeOpInvalidate, Origin: routeEventReplicaID,
+		SandboxID: sandboxID, Origin: routeEventReplicaID,
 	})
 }
 
 // publishPeerRouteEvent writes one entry as another replica would, so the
 // local consumer does not skip it as its own echo.
-func publishPeerRouteEvent(t *testing.T, ctx context.Context, id, op string) {
+func publishPeerRouteEvent(t *testing.T, ctx context.Context, id string) {
 	t.Helper()
 	require.NoError(t, publishSandboxRouteEventOnce(ctx, routeEvent{
-		SandboxID: id, Op: op, Origin: "peer-" + t.Name(),
+		SandboxID: id, Origin: "peer-" + t.Name(),
 	}))
 }
 
-func drainRouteEventQueue(t *testing.T) {
+func drainRouteEvents(t *testing.T) {
 	t.Helper()
 	for {
-		if _, ok := routeEventQueue.dequeue(); !ok {
+		select {
+		case <-routeEventQueue:
+		default:
 			return
 		}
 	}
@@ -75,7 +74,6 @@ func TestPublishSandboxRouteInvalidateOnceXAddsTheID(t *testing.T) {
 	fields := entryFields(t, entries[0].Values)
 	assert.Equal(t, "sb-xadd", fields[routeEventsFieldSandboxID])
 	assert.Equal(t, routeEventReplicaID, fields[routeEventsFieldOrigin])
-	assert.Equal(t, routeOpInvalidate, fields[routeEventsFieldOp])
 }
 
 func entryFields(t *testing.T, values []string) map[string]string {
@@ -112,8 +110,8 @@ func TestRunSandboxRouteEventsPublisherSurvivesPanic(t *testing.T) {
 		}
 		return add(args...)
 	}
-	drainRouteEventQueue(t)
-	t.Cleanup(func() { drainRouteEventQueue(t) })
+	drainRouteEvents(t)
+	t.Cleanup(func() { drainRouteEvents(t) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -126,8 +124,8 @@ func TestRunSandboxRouteEventsPublisherSurvivesPanic(t *testing.T) {
 		<-done
 	})
 
-	routeEventQueue.enqueue("sb-panic", routeOpInvalidate)
-	routeEventQueue.enqueue("sb-after", routeOpInvalidate)
+	routeEventQueue <- routeEvent{SandboxID: "sb-panic", Origin: routeEventReplicaID}
+	routeEventQueue <- routeEvent{SandboxID: "sb-after", Origin: routeEventReplicaID}
 	require.Eventually(t, func() bool {
 		entries, _ := server.Stream(rediskey.SandboxRouteEvents())
 		for _, e := range entries {
@@ -147,7 +145,7 @@ func TestPublishSandboxRouteInvalidateExpiresLocally(t *testing.T) {
 	const id = "sb-local-expire"
 	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
 	t.Cleanup(func() { DeleteSandboxCache(id) })
-	t.Cleanup(func() { drainRouteEventQueue(t) })
+	t.Cleanup(func() { drainRouteEvents(t) })
 
 	PublishSandboxRouteInvalidate(context.Background(), id)
 	assert.Nil(t, GetFreshSandboxCache(id), "the publishing replica must drop freshness")
@@ -245,7 +243,7 @@ func TestConsumeSandboxRouteEventsExpiresTheLocalEntry(t *testing.T) {
 				<-done
 			})
 			require.Eventually(t, func() bool { return server.CommandCount() > 0 }, time.Second, 5*time.Millisecond)
-			publishPeerRouteEvent(t, ctx, id, routeOpInvalidate)
+			publishPeerRouteEvent(t, ctx, id)
 
 			require.Eventually(t, func() bool {
 				return GetFreshSandboxCache(id) == nil
@@ -264,7 +262,7 @@ func TestSandboxRouteInvalidateFlowsFromProxyWriteToConsumer(t *testing.T) {
 	const id = "sb-route-events-e2e"
 	DeleteSandboxCache(id)
 	t.Cleanup(func() { DeleteSandboxCache(id) })
-	t.Cleanup(func() { drainRouteEventQueue(t) })
+	t.Cleanup(func() { drainRouteEvents(t) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	consumerDone := make(chan struct{})
@@ -299,7 +297,7 @@ func TestSandboxRouteInvalidateFlowsFromProxyWriteToConsumer(t *testing.T) {
 	require.NotNil(t, GetFreshSandboxCache(id))
 	// Model another replica's publication; this process's own events are
 	// skipped as self-echo.
-	publishPeerRouteEvent(t, ctx, id, routeOpInvalidate)
+	publishPeerRouteEvent(t, ctx, id)
 
 	publisherDone := make(chan struct{})
 	go func() {
@@ -331,7 +329,7 @@ func TestConsumeSandboxRouteEventsRecoversAfterReadError(t *testing.T) {
 	const id = "sb-route-events-retry"
 	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
 	t.Cleanup(func() { DeleteSandboxCache(id) })
-	publishPeerRouteEvent(t, context.Background(), id, routeOpInvalidate)
+	publishPeerRouteEvent(t, context.Background(), id)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cursor := "0-0"
@@ -512,51 +510,11 @@ func TestRouteEventsSkipsSelfOrigin(t *testing.T) {
 	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
 	t.Cleanup(func() { DeleteSandboxCache(id) })
 
-	applySandboxRouteEvent(routeEvent{
-		SandboxID: id, Op: routeOpInvalidate, Origin: routeEventReplicaID,
-	})
+	applySandboxRouteEvent(routeEvent{SandboxID: id, Origin: routeEventReplicaID})
 	require.NotNil(t, GetFreshSandboxCache(id), "the writer's own event must be skipped")
 
-	applySandboxRouteEvent(routeEvent{
-		SandboxID: id, Op: routeOpInvalidate, Origin: "another-replica",
-	})
+	applySandboxRouteEvent(routeEvent{SandboxID: id, Origin: "another-replica"})
 	assert.Nil(t, GetFreshSandboxCache(id), "a peer event must expire the entry")
-}
-
-// TestRouteEventsDeleteOpTombstonesExistingOnly: a delete hint tombstones a
-// cached ID and never allocates an entry for an unknown one.
-func TestRouteEventsDeleteOpTombstonesExistingOnly(t *testing.T) {
-	const id = "sb-delete-op"
-	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
-	t.Cleanup(func() { DeleteSandboxCache(id) })
-
-	applySandboxRouteEvent(routeEvent{SandboxID: id, Op: routeOpDelete, Origin: "peer"})
-	assert.True(t, IsTombstone(GetSandboxCache(id)))
-
-	const unknown = "sb-delete-unknown"
-	DeleteSandboxCache(unknown)
-	applySandboxRouteEvent(routeEvent{SandboxID: unknown, Op: routeOpDelete, Origin: "peer"})
-	assert.Nil(t, GetSandboxCache(unknown), "an unknown ID must not gain an entry")
-}
-
-// TestRouteEventsCoalescingLatestOpWins: a pending ID keeps only its newest op
-// and is queued once.
-func TestRouteEventsCoalescingLatestOpWins(t *testing.T) {
-	q := newRouteEventQueue(4)
-	require.True(t, q.enqueue("sb-a", routeOpDelete))
-	require.True(t, q.enqueue("sb-a", routeOpInvalidate))
-	assert.Equal(t, 1, q.pending())
-
-	ev, ok := q.dequeue()
-	require.True(t, ok)
-	assert.Equal(t, "sb-a", ev.SandboxID)
-	assert.Equal(t, routeOpInvalidate, ev.Op, "the later invalidate must win")
-	assert.Zero(t, q.pending())
-
-	small := newRouteEventQueue(1)
-	require.True(t, small.enqueue("sb-1", routeOpInvalidate))
-	assert.False(t, small.enqueue("sb-2", routeOpInvalidate), "a full queue must refuse a new ID")
-	assert.True(t, small.enqueue("sb-1", routeOpDelete), "an already pending ID still merges when full")
 }
 
 // TestRouteEventsConsumerPanicPreservesCursor: a panic between reads must not
@@ -592,105 +550,7 @@ func TestRouteEventsConsumerPanicPreservesCursor(t *testing.T) {
 	assert.Empty(t, events)
 }
 
-// TestRouteEventsStreamResetExpiresAllCache: a reset stream (empty or a tip
-// behind the cursor) expires routable entries but keeps tombstones.
-func TestRouteEventsStreamResetExpiresAllCache(t *testing.T) {
-	withStreamOn(t)
-	const id = "sb-reset"
-	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
-	t.Cleanup(func() { DeleteSandboxCache(id) })
-	const gone = "sb-reset-tombstone"
-	TombstoneSandboxCache(gone)
-	t.Cleanup(func() { DeleteSandboxCache(gone) })
-
-	reset, reason, ok := resyncSandboxRouteCursor("9999999999999-0")
-	require.True(t, ok)
-	assert.Equal(t, "0-0", reset)
-	assert.Equal(t, "stream_reset", reason)
-	assert.Nil(t, GetFreshSandboxCache(id), "a reset must expire routable entries")
-	assert.True(t, IsTombstone(GetSandboxCache(gone)), "tombstones must survive a reset")
-}
-
-// TestRouteEventsTrimGapExpiresAllCache covers a reconnect after MAXLEN
-// trimmed the entries the cursor would have resumed from.
-func TestRouteEventsTrimGapExpiresAllCache(t *testing.T) {
-	server := withStreamOn(t)
-	key := rediskey.SandboxRouteEvents()
-	const id = "sb-trim-gap"
-	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
-	t.Cleanup(func() { DeleteSandboxCache(id) })
-
-	first, err := server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-old"})
-	require.NoError(t, err)
-	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-mid"})
-	require.NoError(t, err)
-	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-new"})
-	require.NoError(t, err)
-	_, err = doOnServer(server, "XTRIM")(key, "MAXLEN", 1)
-	require.NoError(t, err)
-
-	next, reason, ok := resyncSandboxRouteCursor(first)
-	require.True(t, ok)
-	assert.Equal(t, first, next, "the surviving entries must still be consumed")
-	assert.Equal(t, "trim_gap", reason)
-	assert.Nil(t, GetFreshSandboxCache(id), "a trim gap must expire routable entries")
-}
-
-// TestPublishSandboxRouteEventRetryMetrics covers the success and exhaustion
-// counters for the bounded publication retry.
-func TestPublishSandboxRouteEventRetryMetrics(t *testing.T) {
-	orig := redisXAddFn
-	t.Cleanup(func() { redisXAddFn = orig })
-
-	calls := 0
-	redisXAddFn = func(...interface{}) (interface{}, error) {
-		calls++
-		if calls == 1 {
-			return nil, errors.New("transient")
-		}
-		return "1-1", nil
-	}
-	beforeOK := testutil.ToFloat64(routeEventsTotal.WithLabelValues("publish", "invalidate", "ok"))
-	publishSandboxRouteEventWithRetry(context.Background(), routeEvent{
-		SandboxID: "sb-retry-ok", Op: routeOpInvalidate, Origin: routeEventReplicaID,
-	})
-	assert.Equal(t, 2, calls)
-	assert.Greater(t, testutil.ToFloat64(routeEventsTotal.WithLabelValues("publish", "invalidate", "ok")), beforeOK)
-
-	calls = 0
-	redisXAddFn = func(...interface{}) (interface{}, error) {
-		calls++
-		return nil, errors.New("down")
-	}
-	beforeExhausted := testutil.ToFloat64(routeEventsTotal.WithLabelValues("publish", "invalidate", "retry_exhausted"))
-	publishSandboxRouteEventWithRetry(context.Background(), routeEvent{
-		SandboxID: "sb-retry-fail", Op: routeOpInvalidate, Origin: routeEventReplicaID,
-	})
-	assert.Equal(t, routeEventPublishRetries, calls)
-	assert.Greater(t, testutil.ToFloat64(routeEventsTotal.WithLabelValues("publish", "invalidate", "retry_exhausted")), beforeExhausted)
-}
-
-// TestRouteEventQueueReusesHead covers the head index reset across a full
-// drain so the backing array is reused.
-func TestRouteEventQueueReusesHead(t *testing.T) {
-	q := newRouteEventQueue(4)
-	for round := 0; round < 3; round++ {
-		for _, id := range []string{"a", "b", "c"} {
-			require.True(t, q.enqueue(id, routeOpInvalidate))
-		}
-		for _, want := range []string{"a", "b", "c"} {
-			ev, ok := q.dequeue()
-			require.True(t, ok)
-			assert.Equal(t, want, ev.SandboxID)
-		}
-		_, ok := q.dequeue()
-		assert.False(t, ok)
-		assert.Zero(t, q.head)
-	}
-	assert.True(t, q.enqueue("d", routeOpDelete))
-}
-
-// TestRouteEventsLegacyEntryInvalidates: an entry without origin or op still
+// TestRouteEventsLegacyEntryInvalidates: an entry without origin still
 // invalidates the route.
 func TestRouteEventsLegacyEntryInvalidates(t *testing.T) {
 	const id = "sb-legacy-event"
@@ -699,55 +559,4 @@ func TestRouteEventsLegacyEntryInvalidates(t *testing.T) {
 
 	applySandboxRouteEvent(routeEvent{SandboxID: id})
 	assert.Nil(t, GetFreshSandboxCache(id), "a legacy entry must invalidate the route")
-}
-
-// TestConsumerTrimGapExpiresCache: a cursor behind trimmed entries expires the
-// cache on reconnect.
-func TestConsumerTrimGapExpiresCache(t *testing.T) {
-	server := withStreamOn(t)
-	shortRouteEventsBlock(t)
-	key := rediskey.SandboxRouteEvents()
-	const id = "sb-consumer-trim"
-	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
-	t.Cleanup(func() { DeleteSandboxCache(id) })
-
-	first, err := server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-old"})
-	require.NoError(t, err)
-	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-mid"})
-	require.NoError(t, err)
-	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-new"})
-	require.NoError(t, err)
-
-	before := testutil.ToFloat64(routeEventsTotal.WithLabelValues("resync", "cursor", "trim_gap"))
-	read := redisXReadFn
-	reads := 0
-	redisXReadFn = func(args ...interface{}) (interface{}, error) {
-		reads++
-		if reads == 1 {
-			return nil, errors.New("transient")
-		}
-		if reads == 2 {
-			if _, err := doOnServer(server, "XTRIM")(key, "MAXLEN", 1); err != nil {
-				t.Errorf("trim stream: %v", err)
-			}
-		}
-		return read(args...)
-	}
-	t.Cleanup(func() { redisXReadFn = read })
-
-	cursor := first
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		consumeSandboxRouteEvents(ctx, &cursor)
-		close(done)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-
-	require.Eventually(t, func() bool { return GetFreshSandboxCache(id) == nil },
-		5*time.Second, 10*time.Millisecond)
-	assert.Greater(t, testutil.ToFloat64(routeEventsTotal.WithLabelValues("resync", "cursor", "trim_gap")), before)
 }

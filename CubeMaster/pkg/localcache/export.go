@@ -260,27 +260,17 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 	return nil, false
 }
 
-// ProxyRouteAbsent reports whether both proxy keys are absent. The read error
-// is returned so callers can fail closed.
-func ProxyRouteAbsent(ctx context.Context, sandboxID string) (bool, error) {
+// ProxyRouteGone reports whether both proxy keys are absent. Read errors mean
+// "not gone".
+func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
 	keys := rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID))
 	n, err := redis.Int64(redisReadFn("EXISTS", keys[0], keys[1]))
 	reportRouteRead(err)
 	if err != nil {
-		return false, err
-	}
-	return n == 0, nil
-}
-
-// ProxyRouteGone reports whether both proxy keys are absent. Read errors mean
-// "not gone".
-func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
-	gone, err := ProxyRouteAbsent(ctx, sandboxID)
-	if err != nil {
 		log.G(ctx).Warnf("proxy route exists check %s: %v", sandboxID, err)
 		return false
 	}
-	return gone
+	return n == 0
 }
 
 // LookupNode resolves a node by stable ID, then by IP.
@@ -385,12 +375,8 @@ func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
 	}
 	if routeDeleted {
 		releaseRouteClaims(ctx, claims)
-		// The DEL succeeded: peers may tombstone the ID.
-		PublishSandboxRouteDelete(ctx, sandboxID)
-	} else {
-		// The delete did not take effect: invalidate only.
-		PublishSandboxRouteInvalidate(ctx, sandboxID)
 	}
+	PublishSandboxRouteInvalidate(ctx, sandboxID)
 	return firstErr
 }
 

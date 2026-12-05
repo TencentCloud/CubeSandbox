@@ -702,8 +702,8 @@ func TestSandboxExistsOnMasterFailClosedOnSpecError(t *testing.T) {
 	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 		return nil, false
 	})
-	patches.ApplyFunc(localcache.ProxyRouteAbsent, func(context.Context, string) (bool, error) {
-		return true, nil
+	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
+		return true
 	})
 	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		return nil, errors.New("spec db unavailable")
@@ -720,8 +720,8 @@ func TestSandboxExistsOnMasterIgnoresTombstone(t *testing.T) {
 	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
 		return nil, false
 	})
-	patches.ApplyFunc(localcache.ProxyRouteAbsent, func(context.Context, string) (bool, error) {
-		return true, nil
+	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
+		return true
 	})
 	patches.ApplyFunc(sandboxspec.Get, func(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		return nil, sandboxspec.ErrSandboxSpecNotFound

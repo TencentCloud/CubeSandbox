@@ -8,8 +8,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,14 +22,10 @@ import (
 )
 
 const (
-	// routeEventsFieldSandboxID is required; origin and op are optional for
-	// rolling upgrades.
+	// routeEventsFieldSandboxID is required; origin is optional for rolling
+	// upgrades.
 	routeEventsFieldSandboxID = "sandbox_id"
 	routeEventsFieldOrigin    = "origin"
-	routeEventsFieldOp        = "op"
-
-	routeOpInvalidate = "invalidate"
-	routeOpDelete     = "delete"
 
 	// routeEventsMaxLen bounds stream growth on Redis.
 	routeEventsMaxLen = 100000
@@ -39,17 +33,12 @@ const (
 	routeEventsRetryWait = time.Second
 	// routeEventQueueSize absorbs bursts; a full queue drops.
 	routeEventQueueSize = 4096
-	// routeEventPublishRetries is the per-event XADD attempt budget.
-	routeEventPublishRetries = 2
 	// routeEventDropLogEvery spaces the queue-full log.
 	routeEventDropLogEvery = 10 * time.Second
 )
 
 // routeEventsBlock is the XREAD BLOCK; keep it below the Redis read timeout.
 var routeEventsBlock = 3 * time.Second
-
-// routeEventPublishRetryWait separates publication attempts.
-const routeEventPublishRetryWait = 50 * time.Millisecond
 
 // routeEventReplicaID lets a consumer skip its own publication.
 var routeEventReplicaID = uuid.NewString()
@@ -60,7 +49,7 @@ var (
 	routeEventDropped   atomic.Int64
 	routeEventDropLogAt atomic.Int64
 
-	// redisXAddFn and the range/read functions are test seams.
+	// redisXAddFn, redisXReadFn and redisXRevRangeFn are test seams.
 	redisXAddFn = func(args ...interface{}) (interface{}, error) {
 		return wrapredis.GetRedis().Do("XADD", args...)
 	}
@@ -70,113 +59,28 @@ var (
 	redisXRevRangeFn = func(args ...interface{}) (interface{}, error) {
 		return wrapredis.GetRedis().Do("XREVRANGE", args...)
 	}
-	redisXRangeFn = func(args ...interface{}) (interface{}, error) {
-		return wrapredis.GetRedis().Do("XRANGE", args...)
-	}
 )
 
-// routeEvent is one invalidation hint; an empty Op means invalidate.
+// routeEvent is one invalidation hint.
 type routeEvent struct {
 	SandboxID string
-	Op        string
 	Origin    string
 }
 
-// routeEventQueueState coalesces pending IDs and keeps the latest op.
-type routeEventQueueState struct {
-	mu       sync.Mutex
-	order    []string
-	head     int
-	ops      map[string]string
-	capacity int
-	notify   chan struct{}
-}
-
-func newRouteEventQueue(capacity int) *routeEventQueueState {
-	return &routeEventQueueState{
-		ops:      make(map[string]string, capacity),
-		capacity: capacity,
-		notify:   make(chan struct{}, 1),
-	}
-}
-
-var routeEventQueue = newRouteEventQueue(routeEventQueueSize)
-
-// enqueue records id with op; false means the queue is full.
-func (q *routeEventQueueState) enqueue(id, op string) bool {
-	q.mu.Lock()
-	if _, pending := q.ops[id]; !pending {
-		if len(q.order)-q.head >= q.capacity {
-			q.mu.Unlock()
-			return false
-		}
-		// Reclaim the consumed prefix.
-		if q.head > 0 && q.head*2 >= len(q.order) {
-			n := copy(q.order, q.order[q.head:])
-			for i := n; i < len(q.order); i++ {
-				q.order[i] = ""
-			}
-			q.order = q.order[:n]
-			q.head = 0
-		}
-		q.order = append(q.order, id)
-	}
-	q.ops[id] = op
-	q.mu.Unlock()
-	select {
-	case q.notify <- struct{}{}:
-	default:
-	}
-	return true
-}
-
-// dequeue returns the oldest pending event.
-func (q *routeEventQueueState) dequeue() (routeEvent, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.head >= len(q.order) {
-		q.order = q.order[:0]
-		q.head = 0
-		return routeEvent{}, false
-	}
-	id := q.order[q.head]
-	q.order[q.head] = ""
-	q.head++
-	op := q.ops[id]
-	delete(q.ops, id)
-	if q.head == len(q.order) {
-		// Drained: reuse the backing array.
-		q.order = q.order[:0]
-		q.head = 0
-	}
-	return routeEvent{SandboxID: id, Op: op, Origin: routeEventReplicaID}, true
-}
-
-func (q *routeEventQueueState) pending() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.order) - q.head
-}
+// routeEventQueue coalesces bursts by dropping when full.
+var routeEventQueue = make(chan routeEvent, routeEventQueueSize)
 
 // PublishSandboxRouteInvalidate expires the local entry and queues a hint for
 // every other replica.
 func PublishSandboxRouteInvalidate(ctx context.Context, sandboxID string) {
-	publishSandboxRouteEvent(ctx, sandboxID, routeOpInvalidate)
-}
-
-// PublishSandboxRouteDelete expires the local entry and asks peers to
-// tombstone the ID.
-func PublishSandboxRouteDelete(ctx context.Context, sandboxID string) {
-	publishSandboxRouteEvent(ctx, sandboxID, routeOpDelete)
-}
-
-func publishSandboxRouteEvent(ctx context.Context, sandboxID, op string) {
 	if sandboxID == "" {
 		return
 	}
 	ExpireSandboxCache(sandboxID)
-	if !routeEventQueue.enqueue(sandboxID, op) {
-		recordRouteEventPublish(op, "queue_full")
+	select {
+	case routeEventQueue <- routeEvent{SandboxID: sandboxID, Origin: routeEventReplicaID}:
+	default:
+		recordRouteEventPublish("queue_full")
 		if dropped, ok := takeRouteEventDropLog(time.Now()); ok {
 			log.G(ctx).Errorf("sandbox route event queue full, dropped %d hints, latest sandbox=%s", dropped, sandboxID)
 		}
@@ -201,55 +105,23 @@ func (l *local) runSandboxRouteEventsPublisher(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-routeEventQueue.notify:
-			for {
-				ev, ok := routeEventQueue.dequeue()
-				if !ok {
-					break
-				}
-				// Recover so a publish panic cannot kill the process.
-				recov.WithRecover(func() {
-					publishSandboxRouteEventWithRetry(ctx, ev)
-				}, func(panicError interface{}) {
-					CubeLog.WithContext(ctx).Errorf("sandbox route event publish panic:%v", panicError)
-				})
-				if ctx.Err() != nil {
+		case ev := <-routeEventQueue:
+			// Recover so a publish panic cannot kill the process.
+			recov.WithRecover(func() {
+				if err := publishSandboxRouteEventOnce(ctx, ev); err != nil {
+					recordRouteEventPublish("error")
+					log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s: %v", ev.SandboxID, err)
 					return
 				}
-			}
+				recordRouteEventPublish("ok")
+			}, func(panicError interface{}) {
+				CubeLog.WithContext(ctx).Errorf("sandbox route event publish panic:%v", panicError)
+			})
 		}
 	}
 }
 
-// publishSandboxRouteEventWithRetry retries a transient XADD failure once.
-func publishSandboxRouteEventWithRetry(ctx context.Context, ev routeEvent) {
-	var err error
-	for attempt := 0; attempt < routeEventPublishRetries; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(routeEventPublishRetryWait):
-			}
-		}
-		if err = publishSandboxRouteEventOnce(ctx, ev); err == nil {
-			recordRouteEventPublish(ev.Op, "ok")
-			return
-		}
-	}
-	recordRouteEventPublish(ev.Op, "retry_exhausted")
-	log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s op=%s: %v",
-		ev.SandboxID, opLabel(ev.Op), err)
-}
-
-func opLabel(op string) string {
-	if op == "" {
-		return routeOpInvalidate
-	}
-	return op
-}
-
-// publishSandboxRouteEventOnce XADDs one hint; origin and op are optional.
+// publishSandboxRouteEventOnce XADDs one hint; origin is optional.
 func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 	args := []interface{}{
 		rediskey.SandboxRouteEvents(),
@@ -258,9 +130,6 @@ func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 	}
 	if ev.Origin != "" {
 		args = append(args, routeEventsFieldOrigin, ev.Origin)
-	}
-	if ev.Op != "" {
-		args = append(args, routeEventsFieldOp, ev.Op)
 	}
 	_, err := redisXAddFn(args...)
 	return err
@@ -320,13 +189,7 @@ func consumeSandboxRouteEvents(ctx context.Context, cursor *string) {
 			}
 			continue
 		}
-		if failing {
-			failing = false
-			if reset, reason, ok := resyncSandboxRouteCursor(*cursor); ok {
-				*cursor = reset
-				recordRouteResync(reason)
-			}
-		}
+		failing = false
 		for _, ev := range events {
 			applySandboxRouteEvent(ev)
 		}
@@ -339,68 +202,15 @@ func consumeSandboxRouteEvents(ctx context.Context, cursor *string) {
 // applySandboxRouteEvent applies one hint locally.
 func applySandboxRouteEvent(ev routeEvent) {
 	if ev.SandboxID == "" {
-		recordRouteEventConsume(ev.Op, "invalid")
+		recordRouteEventConsume("invalid")
 		return
 	}
-	if ev.Origin != "" && ev.Origin == routeEventReplicaID {
-		recordRouteEventConsume(ev.Op, "self_skipped")
+	if ev.Origin == routeEventReplicaID {
+		recordRouteEventConsume("self_skipped")
 		return
 	}
-	if ev.Op == routeOpDelete {
-		TombstoneSandboxCacheIfPresent(ev.SandboxID)
-	} else {
-		ExpireSandboxCache(ev.SandboxID)
-	}
-	recordRouteEventConsume(ev.Op, "applied")
-}
-
-// resyncSandboxRouteCursor detects a reset stream or a trim gap on reconnect
-// and expires routable entries.
-func resyncSandboxRouteCursor(cursor string) (nextCursor, reason string, ok bool) {
-	if cursor == "" {
-		return "", "", false
-	}
-	tip, err := latestSandboxRouteEventID()
-	if err != nil {
-		return "", "", false
-	}
-	if tip == "0-0" || streamIDLess(tip, cursor) {
-		ExpireAllSandboxCache()
-		return tip, "stream_reset", true
-	}
-	oldest, err := oldestSandboxRouteEventID()
-	if err != nil || oldest == "" {
-		return "", "", false
-	}
-	if streamIDLess(cursor, oldest) {
-		// Entries between the cursor and the oldest survivor are gone.
-		ExpireAllSandboxCache()
-		return cursor, "trim_gap", true
-	}
-	return "", "", false
-}
-
-// streamIDLess reports a < b for Redis stream IDs ("ms-seq").
-func streamIDLess(a, b string) bool {
-	am, as, aok := splitStreamID(a)
-	bm, bs, bok := splitStreamID(b)
-	if !aok || !bok {
-		return false
-	}
-	if am != bm {
-		return am < bm
-	}
-	return as < bs
-}
-
-func splitStreamID(id string) (int64, int64, bool) {
-	msStr, seqStr, ok := strings.Cut(id, "-")
-	if !ok {
-		return 0, 0, false
-	}
-	ms, err1 := strconv.ParseInt(msStr, 10, 64)
-	seq, err2 := strconv.ParseInt(seqStr, 10, 64)
-	return ms, seq, err1 == nil && err2 == nil
+	ExpireSandboxCache(ev.SandboxID)
+	recordRouteEventConsume("applied")
 }
 
 // readSandboxRouteEvents runs one XREAD BLOCK and decodes the events.
@@ -446,7 +256,6 @@ func readSandboxRouteEvents(cursor string, block time.Duration) ([]routeEvent, s
 			}
 			events = append(events, routeEvent{
 				SandboxID: sandboxID,
-				Op:        fields[routeEventsFieldOp],
 				Origin:    fields[routeEventsFieldOrigin],
 			})
 		}
@@ -473,29 +282,6 @@ func latestSandboxRouteEventID() (string, error) {
 	id, _ := routeEventEntry(entries[0])
 	if id == "" {
 		return "", errors.New("invalid sandbox route event tip")
-	}
-	return id, nil
-}
-
-// oldestSandboxRouteEventID returns the first surviving entry ID, or "".
-func oldestSandboxRouteEventID() (string, error) {
-	reply, err := redisXRangeFn(rediskey.SandboxRouteEvents(), "-", "+", "COUNT", 1)
-	if err != nil {
-		return "", err
-	}
-	if reply == nil {
-		return "", nil
-	}
-	entries, err := redis.Values(reply, nil)
-	if err != nil {
-		return "", err
-	}
-	if len(entries) == 0 {
-		return "", nil
-	}
-	id, _ := routeEventEntry(entries[0])
-	if id == "" {
-		return "", errors.New("invalid sandbox route event head")
 	}
 	return id, nil
 }

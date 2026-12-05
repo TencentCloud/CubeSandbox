@@ -18,8 +18,8 @@ var (
 
 	routeEventsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "cube_route_events_total",
-		Help: "Sandbox route events, by direction (publish/consume/resync), op and result.",
-	}, []string{"direction", "op", "result"})
+		Help: "Sandbox route events, by direction (publish/consume) and result.",
+	}, []string{"direction", "result"})
 )
 
 // RecordRouteResolve counts a route resolution.
@@ -28,16 +28,11 @@ func RecordRouteResolve(mode, outcome string) {
 }
 
 // recordRouteEventPublish counts a publication attempt and its result.
-func recordRouteEventPublish(op, result string) {
-	routeEventsTotal.WithLabelValues("publish", opLabel(op), result).Inc()
+func recordRouteEventPublish(result string) {
+	routeEventsTotal.WithLabelValues("publish", result).Inc()
 }
 
 // recordRouteEventConsume counts a consumed hint.
-func recordRouteEventConsume(op, action string) {
-	routeEventsTotal.WithLabelValues("consume", opLabel(op), action).Inc()
-}
-
-// recordRouteResync counts a cursor resync by reason.
-func recordRouteResync(reason string) {
-	routeEventsTotal.WithLabelValues("resync", "cursor", reason).Inc()
+func recordRouteEventConsume(result string) {
+	routeEventsTotal.WithLabelValues("consume", result).Inc()
 }
