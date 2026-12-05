@@ -1,6 +1,6 @@
 # Upgrade
 
-CubeSandbox control-plane services run as stateless Deployments and roll with standard `helm upgrade`. On the compute plane, the Operator manages one `cube-node` StatefulSet (Big Pod) per compute node. **Updating `cube-node` runtime images or changing its Pod template recreates the Big Pod**, so for production compute-node upgrades we **strongly recommend batched blue-green / canary rolling upgrades** — dividing existing compute nodes into groups, upgrading and verifying one batch at a time, and shifting traffic cleanly to keep blast radius strictly bounded.
+CubeSandbox control-plane services run as stateless Deployments and roll with standard `helm upgrade`. On the compute plane, the Operator manages node-local workloads per node and supports unified batched blue-green / canary upgrades via `nodeRollout`. **Updating `cube-node` runtime images or changing its Pod template recreates the Big Pod**, so for production compute-node upgrades we **strongly recommend batched blue-green / canary rolling upgrades** — dividing existing compute nodes into groups, upgrading and verifying one batch at a time, and shifting traffic cleanly to keep blast radius strictly bounded.
 
 ## Choosing an upgrade path
 
@@ -8,7 +8,7 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 | --- | --- | --- |
 | Compute-node runtime upgrade (production) | **[Batched blue-green / canary rolling upgrade](#blue-green-batched-rolling-upgrade-for-compute-nodes-recommended)** | **Bounded risk**: unselected batches stay untouched; pre-draining the target batch achieves zero disruption, or `pause-resume` pauses and resumes sandboxes automatically |
 | Control-plane-only upgrade | **[Control-plane-only upgrade](#control-plane-only-upgrade)** | **None** (compute rollouts are frozen; only control-plane Deployments roll) |
-| Toolchain artifacts only (shim / kernel / guest) | Bump only the matching Installer image tags | **None** (Big Pod is not recreated; affects newly created sandboxes only) |
+| Toolchain artifacts only (shim / kernel / guest) | Bump only the matching Installer image tags (can also be batched via `nodeRollout`) | **None** (Big Pod is not recreated; affects newly created sandboxes only) |
 
 ::: tip Before you upgrade
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
@@ -20,9 +20,9 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 
 ## Blue-green / batched rolling upgrade for compute nodes (recommended)
 
-Use `cubeNode.statefulSet.rollout` to roll **existing compute nodes** in controlled batches — either by label groups (such as green / blue) or by explicit node names:
+Use `nodeRollout` to roll **existing compute nodes** in controlled batches — either by label groups (such as green / blue) or by explicit node names:
 
-- **Isolated blast radius**: Each `helm upgrade` replaces `cube-node` Big Pods only on the selected batch. **All other batches remain on the old version with zero restarts or disruption.**
+- **Isolated blast radius**: Each `helm upgrade` replaces only the changed compute workloads on the selected batch. **All other batches remain on the old version with zero restarts or disruption.**
 - **Two drain options per batch**:
   - **Zero-disruption cutover (recommended for sensitive production workloads)**: Isolate the target batch with `cubeopscli node isolate` so new sandboxes land on the other batches, wait for existing sandboxes on the target batch to finish naturally, then upgrade that batch.
   - **Automatic pause-resume (default)**: If workloads tolerate a brief pause and reconnect, run `helm upgrade` directly; the Operator isolates each node, pauses running sandboxes, replaces the Pod, and resumes only the sandboxes paused by the upgrade.
@@ -38,7 +38,7 @@ flowchart LR
 
 ### Rollout scope options
 
-Control which existing compute nodes `helm upgrade` rolls via `cubeNode.statefulSet.rollout` (defaults to all compute nodes):
+Control which existing compute nodes `helm upgrade` rolls via `nodeRollout` (defaults to all compute nodes):
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ kubectl label nodes <worker-01> <worker-02> cube.tencent.com/upgrade-group=green
 kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue --overwrite
 ```
 
-> For small clusters, you can skip labeling and specify node names directly in Step 2 via `cubeNode.statefulSet.rollout.nodes={worker-01}`.
+> For small clusters, you can skip labeling and list node names directly under `nodes` in the Step 2 batch file.
 
 ### Step 2: Update image tags and upgrade the first batch (green)
 
@@ -76,29 +76,19 @@ images:
   #   tag: v0.8.0
 ```
 
-Run `helm upgrade` targeting only the green batch (the blue batch stays untouched on the old version):
+Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
 
-```bash
-# Option A: select the green batch by label
-helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector.'cube\.tencent\.com/upgrade-group'=green
-# Keep layering values-tke.yaml or other environment overrides used at install
+```yaml
+nodeRollout:
+  nodeSelector:
+    cube.tencent.com/upgrade-group: green
 ```
 
-Or select nodes directly by name (or `InternalIP`) without labels:
+To select nodes by name or `InternalIP` instead, replace `nodeSelector` with `nodes: [worker-01, worker-02]`. Apply the batch file last, after your base and any environment overrides. The blue batch stays on its old version:
 
 ```bash
-# Option B: target specific nodes by name or InternalIP
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={worker-01,worker-02}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  -f runtime-values.yaml -f rollout-green.yaml --wait --timeout 20m
 ```
 
 ### Step 3: Verify the green batch
@@ -117,31 +107,22 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
   sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node list'
 ```
 
-If the rollout hook fails, inspect the retained `*-node-rollout-wait` Job logs.
+If `helm upgrade` fails, inspect the logs via `kubectl logs -n cube-system job/<release>-node-rollout-wait-...` (image pull failures report the exact node, container, and image), fix the issue, and rerun `helm upgrade`.
 
 ### Step 4: Shift and upgrade the remaining batch (blue)
 
-Once the green batch is verified and serving traffic cleanly, roll the blue batch:
+Once the green batch is verified and serving traffic cleanly, use a `rollout-blue.yaml` with the blue label or node list:
 
 ```bash
-# Upgrade the blue batch (Option A: switch to the blue group label)
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector.'cube\.tencent\.com/upgrade-group'=blue
+  -f runtime-values.yaml -f rollout-blue.yaml --wait --timeout 20m
 ```
 
-Repeat for any additional batches. Once every batch is upgraded, clear all rollout filters to restore the default full-fleet setting (**nodes already on the target version are not restarted**):
+Repeat for additional batches. Once every batch is upgraded, omit the batch file to restore the default full-fleet scope (**nodes already on the target version are not restarted**):
 
 ```bash
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  -f runtime-values.yaml --wait --timeout 20m
 ```
 
 ### Step 5: Final verification
@@ -163,28 +144,25 @@ If you detect an issue during green-batch verification, the blue batch remains c
 ### Key behaviors and operational notes
 
 - **Default `pause-resume` strategy**: Before replacing a `cube-node` Pod, the Operator isolates the node and pauses running sandboxes, then **resumes only the sandboxes paused by the upgrade** once the new Pod is healthy. Fixed Pod IPs are not required, and **existing network connections are not preserved** (clients must reconnect). Snapshots with a ready remote copy may restore to another compatible node if the original is unavailable.
-- **Concurrency and timeouts**: `cubeNode.statefulSet.maxUnavailable` (default `1`) limits how many nodes within a batch update concurrently. For high-density nodes, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `cubeNode.statefulSet.upgradeStrategy.pauseResume`, and increase both `cubeNode.statefulSet.rolloutTimeoutSeconds` and Helm `--timeout`. A drain timeout blocks Pod replacement.
-- **Persisted rollout filters**: Helm remembers the previous rollout scope; with `--reuse-values`, explicitly clear any filters you no longer need. `rollout.enabled=false` cannot be combined with non-empty `nodes`, `nodeSelector`, or `excludeNodes`.
-- **Strict node matching**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails the rollout hook and blocks new Pod replacements (already-replaced Pods continue recovering).
-- **Pre-pull retries and verification scope**: After fixing image pull errors, rerun `helm upgrade` with the same values; the Operator reuses in-progress pre-pull Pods and replaces failed ones. `helm upgrade --wait` waits only for target nodes and in-progress recovery; `helm test` also checks unselected nodes at their current revision, and unhealthy nodes still count toward `maxUnavailable`.
+- **Concurrency and timeouts**: `nodeRollout.maxUnavailable` (default `1`) limits how many nodes within a batch update concurrently. For high-density nodes, tune `drainTimeoutSeconds`, `pauseConcurrency`, and `resumeConcurrency` under `nodeRollout.upgradeStrategy.pauseResume`, and increase both `nodeRollout.rolloutTimeoutSeconds` and Helm `--timeout`. A drain timeout blocks Pod replacement.
+- **Persisted rollout filters**: When using `--reuse-values`, explicitly clear any rollout filters you no longer need. `nodeRollout.enabled=false` cannot be combined with non-empty `nodes`, `nodeSelector`, or `excludeNodes`.
+- **Strict node matching**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails `helm upgrade` immediately to prevent accidental changes.
+- **Retries and verification scope**: After fixing image pull errors, simply rerun `helm upgrade`. `helm upgrade --wait` waits only for the current batch; `helm test` checks the health of all nodes in the cluster.
 
 ::: tip Alternative: scaling in fresh nodes to replace old ones
-If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `rollout.enabled=false`: run `helm upgrade` with `rollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (they automatically join on the new template) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `rollout.enabled=true`.
+If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (they automatically join on the new template) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
 :::
 
 ---
 
 ## Control-plane-only upgrade
 
-To upgrade only control-plane services (such as `cube-api`, `cube-master`, `cube-ops`, or `cube-webui`), disable compute rollouts and clear any leftover filters (bump only control-plane image tags so auxiliary DaemonSets are not touched):
+To upgrade only control-plane services (such as `cube-api`, `cube-master`, `cube-ops`, or `cube-webui`), set `nodeRollout.enabled=false` to freeze all existing compute nodes (no compute Pods are restarted):
 
 ```bash
-helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yaml --wait \
   --set-string images.api.tag=<tag> \
-  --set cubeNode.statefulSet.rollout.enabled=false \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  --set nodeRollout.enabled=false
 ```
 
 Verify control-plane Deployments rolled cleanly:
@@ -198,17 +176,19 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 ## Workload boundaries and recreate rules
 
-The compute plane is split into four workloads. For routine releases, **change only the image tags for the components you are upgrading** to avoid unintentional Big Pod recreations.
+The Operator manages the following per-node workloads. For routine releases, **change only the image tags for the components you are upgrading** to avoid unintentional Big Pod recreations. `component-otelcol` is a separate DaemonSet, outside compute rollouts.
 
 ### Image key reference
 
 | Component to upgrade | Workload | Values image key | Recreates Big Pod? |
 | --- | --- | --- | --- |
 | `cubelet` (includes embedded network runtime) | **Big Pod** (`cube-node` StatefulSet) | `images.cubelet` | **Yes** |
-| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** | `images.waitNodePrep` | **Yes** |
-| shim / kernel / guest artifacts | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest` | No |
+| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** | `images.waitNodePrep` | **Yes** |
+| shim / kernel / guest artifacts / sandbox agent disk | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest`, `images.cubeAgent` | No |
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
 | PVM host kernel-swap scripts | **PVM** (`cube-node-pvm`) | `images.pvmHostBootstrap` | No (node may reboot on policy changes) |
+| Node-local JuiceFS mount | **JuiceFS** (`cube-juicefs`) | `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
+| Node telemetry | **Node Collector** (`node-otelcol`) | `observability.otelCollector.image` | No |
 
 ### Other changes that recreate the Big Pod
 
@@ -218,12 +198,6 @@ Beyond Big Pod image bumps, the following changes also alter the Pod template an
 - Changing `cubeNode.env`, `cubeNode.podAnnotations`, network-related env, or `global.timezone`
 - Changing `wait-node-prep` env or mounts
 - Manually deleting a `cube-node` Pod
-
-After changing node-prep policies such as `bootArgs` or `prepGeneration`, you can verify zero diff on the Big Pod template with:
-
-```bash
-sh deploy/kubernetes/chart/scripts/test-big-pod-inplace-guard.sh
-```
 
 ---
 
@@ -244,13 +218,13 @@ On TKE, if a Node is missing or stays `NotReady`, the Operator retains its `VpcI
 
 ### Recovering a stalled Big Pod rollout
 
-Roll back to a healthy revision that includes the rollout hook:
+Roll back to a healthy revision:
 
 ```bash
 helm rollback cube <revision> -n cube-system --wait --timeout 20m
 ```
 
-The Operator replaces a stuck, unready Pod only after the StatefulSet has observed the restored template and the Pod still belongs to the wrong revision. Rolling back to a revision without the hook does not wait for the compute rollout; alternatively, keep the current Operator image and reapply the older Big Pod settings via `helm upgrade`.
+After rollback, the Operator automatically replaces the stuck Pod. Alternatively, revert `runtime-values.yaml` to the previous settings and rerun `helm upgrade`.
 
 ### Switching the Big Pod network mode
 
@@ -258,7 +232,7 @@ The Operator replaces a stuck, unready Pod only after the StatefulSet has observ
 
 Switching network modes is **not** a rolling upgrade, and **switching `hostNetwork` mode requires rebooting the compute node machines** to completely clear stale host networking state:
 
-1. Keep the old network settings active. Stop new sandbox placement, drain the compute nodes, and remove their compute labels so the Operator retires their `cube-node` StatefulSets (if `cubeNode.statefulSet.deleteOnUnlabel=false`, enable it first under the **old** network settings).
+1. Keep the old network settings active. Stop new sandbox placement, drain the compute nodes, and remove their compute labels so the Operator retires their `cube-node` StatefulSets (if `nodeRollout.deleteOnUnlabel=false`, enable it first under the **old** network settings).
 2. Confirm the old StatefulSets and Pods are gone (on TKE, also confirm retained `VpcIPClaim`s from Pod network mode are removed), then **reboot the compute node machines**.
 3. Run `helm upgrade` with the new `cubeNode.hostNetwork` value. While Helm waits, confirm the `cube-node-template` ConfigMap reflects the new mode, then restore the compute labels. Wait for nodes to register, run `helm test`, and restore sandbox placement.
 
@@ -266,25 +240,15 @@ Do not use the legacy host cleanup script for a mode switch (it deletes runtime 
 
 ### Changing JuiceFS enablement or storage configuration
 
-On an existing release, **enabling, disabling, or changing** JuiceFS settings (mount path, root, metadata/object backend, image, or mount options) is gated by a Helm preflight Hook requiring explicit acknowledgement (`cubeJuiceFS.lifecycleChangeAck: true`), because each change affects compute nodes:
+Once enabled, Pod-template changes such as image and mount options follow `nodeRollout`. The operator isolates the selected node, pauses its running sandboxes, and replaces the mount Pod. After the mount is Ready, it also updates the Big Pod if needed, then resumes only the sandboxes paused by this rollout. No manual Pod deletion is needed.
 
-- **Enabling JuiceFS**: alters the `cube-node` Pod template and triggers Big Pod recreation.
-- **Disabling JuiceFS**: deletes the `cube-juicefs` DaemonSet and unmounts FUSE on every node, so **no JFS-backed sandboxes may remain** in the cluster.
-- **Changing storage/mount settings**: the `cube-juicefs` DaemonSet uses `OnDelete` (so upgrades never unmount a live FUSE mount under running sandboxes); the new template takes effect only after you drain a node's JFS sandboxes and manually delete its `cube-juicefs` Pod.
-
-Steps:
-
-1. Prepare according to the change: remove all JFS-backed sandboxes before disabling; schedule a maintenance window (or drain affected nodes) before enabling or modifying settings.
-2. Run `helm upgrade` with `cubeJuiceFS.lifecycleChangeAck: true`.
-3. Set `cubeJuiceFS.lifecycleChangeAck` back to `false` and run the same `helm upgrade` again to clear the one-time acknowledgement (does not restart workloads). For configuration updates, delete each `cube-juicefs` Pod only after its node has no active JFS sandboxes so the new `OnDelete` template takes effect.
-
-Do not use `helm rollback` or `helm upgrade --atomic` to return to a revision without this preflight Hook; always prefer an acknowledged `helm upgrade`.
+Enabling or disabling JuiceFS on an existing release requires drained compute nodes, a full `nodeRollout` without filters, and temporary `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling, remove all JuiceFS-backed sandboxes (including paused ones), and remove the acknowledgement after completion. Plan a separate migration window if you need to switch the underlying object storage or metadata backend.
 
 ### Changing PVM kernel pattern / boot args (will reboot)
 
 Routine bumps of only `images.pvmHostBootstrap` with a matching fingerprint generally do **not** reapply the `pvm-not-ready` gate or reboot nodes.
 
-When intentionally changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern (expecting a fingerprint change and reboot), drain the node first and apply a maintenance gate (`value=maintenance`) before `helm upgrade`:
+When changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern, select the PVM nodes with `nodeRollout`, drain their sandboxes, and apply a maintenance gate (`value=maintenance`) before `helm upgrade`. The PVM phase can reboot nodes and does not preserve their running sandboxes:
 
 ```bash
 # 1. Confirm CNI and kube-proxy tolerate this NoSchedule taint
@@ -314,23 +278,33 @@ Only relevant when migrating from legacy deployments without CubeOps to the Cube
 
 ### Migrating from legacy DaemonSets
 
-Applies to clusters upgrading from `v0.8.0` or earlier to `v0.9.0`. Between `v0.8.0` and `v0.9.0`, compute-node `cube-node` workloads moved from legacy DaemonSets to Operator-managed per-node StatefulSets. **This cross-version upgrade is not a live migration — all existing sandboxes on the old compute nodes must be cleared/destroyed before upgrading.**
+Applies to clusters upgrading from `v0.8.0` or earlier to `v0.9.0`. Between `v0.8.0` and `v0.9.0`, all node-local compute workloads moved from legacy DaemonSets to Operator-managed per-node StatefulSets. **This cross-version upgrade is not a live migration — all existing sandboxes on the old compute nodes must be cleared/destroyed before upgrading.**
+
+**Note**: Prepare your `runtime-values.yaml` against the new Chart defaults and **do not use `--reuse-values`** for this cross-version migration.
+
+After draining, use the following command to remove the legacy compute DaemonSets. This example assumes release `cube` in namespace `cube-system`; verify and substitute your actual rendered names and namespace before running it.
+
+```bash
+kubectl -n cube-system delete daemonset --ignore-not-found \
+  cube-node cube-ops-agent cube-node-bootstrap cube-node-installer \
+  cube-node-pvm cube-juicefs cube-node-otelcol
+```
 
 **Recommended path (install `v0.9.0` on fresh compute nodes):**
 
 Because Kubernetes deployments prior to `v0.9.0` were preview releases, we recommend moving to clean compute nodes instead of migrating old hosts in place:
 
 1. Isolate the old compute nodes, wait for in-flight scheduling to finish, and **clear/destroy all existing sandboxes** on them (see [Node Operations](../node-operations.md)).
-2. Remove the legacy `cube-node` and standalone `ops-agent` DaemonSets, unlabel the old compute nodes, and retire the old machines.
-3. Provision new compute node machines, label and taint them for the compute role, and install/upgrade to `v0.9.0` (removing deprecated `cubeNode.workloadMode` and `cubeNode.updateStrategy` from your values).
+2. Remove the legacy compute DaemonSets using the command above, wait for their Pods to exit, then unlabel and retire the old compute nodes.
+3. Provision, label, and taint the new compute nodes. Migrate values as in step 3 below and set `cubeNode.hostNetworkChangeAck: true` for the first upgrade of an existing release.
 
 **Alternative path (reusing existing compute nodes in place):**
 
 If you must reuse the original machines, follow these steps:
 
 1. Isolate compute nodes, wait for in-flight scheduling to finish, and destroy all existing sandboxes (see [Node Operations](../node-operations.md)).
-2. Remove the legacy `cube-node` and standalone `ops-agent` DaemonSets, wait for old Pods to exit, and run `cleanup-node-host.sh` on drained nodes with `CUBE_NETWORK_CIDR` set to the old sandbox CIDR. If you are also switching `cubeNode.hostNetwork` mode, **reboot the compute node machines**.
-3. Remove `cubeNode.workloadMode: daemonset` from your values, choose the network mode via `cubeNode.hostNetwork`, and replace `cubeNode.updateStrategy` with `cubeNode.statefulSet.maxUnavailable`. Upgrade once with `cubeNode.hostNetworkChangeAck: true`, then remove the acknowledgement (it does not change the Pod template).
+2. Remove the legacy compute DaemonSets using the command above, wait for old Pods to exit, and run `cleanup-node-host.sh` on drained nodes with `CUBE_NETWORK_CIDR` set to the old sandbox CIDR. If you are also switching `cubeNode.hostNetwork` mode, **reboot the compute node machines**.
+3. Remove legacy `cubeNode.workloadMode` and per-component `updateStrategy` settings if present. Choose `cubeNode.hostNetwork` and configure rollout options under top-level `nodeRollout` if needed. Upgrade once with `cubeNode.hostNetworkChangeAck: true`, then remove the acknowledgement (it does not change the Pod template).
 4. Run `helm test` and verify the Operator-managed StatefulSets before restoring scheduling.
 
 Do not use `helm rollback` or `--atomic` to revert to a legacy DaemonSet revision.

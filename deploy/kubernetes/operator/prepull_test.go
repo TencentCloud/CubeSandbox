@@ -21,8 +21,8 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	const newImage = "cubelet:new"
 	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-net-init","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
-		"pod-template.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
+		"settings.json":     `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
+		"template-cube-node.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
 	}}
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 	client := fake.NewSimpleClientset(config, node)
@@ -47,7 +47,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	}
 	update := func(image string) {
 		t.Helper()
-		config.Data["pod-template.yaml"] = strings.ReplaceAll(manifest, "SIDECAR_IMAGE", image)
+		config.Data["template-cube-node.yaml"] = strings.ReplaceAll(manifest, "SIDECAR_IMAGE", image)
 		if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}

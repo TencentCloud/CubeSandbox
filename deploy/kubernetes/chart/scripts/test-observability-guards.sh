@@ -12,7 +12,7 @@ render() {
     --set-string mysql.rootPassword=render-only \
     --set-string redis.password=render-only \
     --set observability.enabled=true \
-    -s templates/observability.yaml "$@"
+    -s templates/observability.yaml -s templates/node-operator.yaml "$@"
 }
 
 render > "$TMP_DIR/default.yaml"
@@ -88,9 +88,9 @@ yaml_doc() {
 
 # kubelet probes must reach the address health_check listens on: loopback
 # for the hostNetwork node Collector, the Pod IP for the component Collector.
-yaml_doc "$TMP_DIR/components.yaml" 'name: obs-cube-node-otelcol-config' > "$TMP_DIR/node-cm.yaml"
-yaml_doc "$TMP_DIR/components.yaml" 'app.kubernetes.io/component: node-otelcol' \
-  | yaml_doc /dev/stdin 'kind: DaemonSet' > "$TMP_DIR/node-ds.yaml"
+yaml_doc "$TMP_DIR/components.yaml" 'config-node-otelcol.yaml: [|]' > "$TMP_DIR/node-template.yaml"
+sed -n '/^  config-node-otelcol.yaml: |/,$p' "$TMP_DIR/node-template.yaml" > "$TMP_DIR/node-cm.yaml"
+sed -n '/^  template-node-otelcol.yaml: |/,/^  config-node-otelcol.yaml: |/p' "$TMP_DIR/node-template.yaml" > "$TMP_DIR/node-ds.yaml"
 yaml_doc "$TMP_DIR/components.yaml" 'name: obs-cube-component-otelcol-config' > "$TMP_DIR/component-cm.yaml"
 yaml_doc "$TMP_DIR/components.yaml" 'app.kubernetes.io/component: component-otelcol' \
   | yaml_doc /dev/stdin 'kind: DaemonSet' > "$TMP_DIR/component-ds.yaml"

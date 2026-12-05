@@ -1194,20 +1194,6 @@ change bind without editing multiple places.
 {{- end -}}
 
 {{/*
-Node installer and bootstrap use native apps/v1 DaemonSets.
-*/}}
-{{- define "cube.nodeDaemonSetAPIVersion" -}}
-apps/v1
-{{- end -}}
-
-{{/*
-cube-node-pvm uses a native apps/v1 DaemonSet.
-*/}}
-{{- define "cube.nodePvmDaemonSetAPIVersion" -}}
-apps/v1
-{{- end -}}
-
-{{/*
 Render a Deployment strategy block.
 
 Call with the root context to use controlPlane.deploymentStrategy, or with

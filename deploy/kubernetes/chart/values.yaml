@@ -124,7 +124,7 @@ images:
     tag: v0.8.0
     pullPolicy: IfNotPresent
 
-  # JuiceFS client image used by the format Job and per-node mount DaemonSet.
+  # JuiceFS client image used by the format Job and per-node mount StatefulSet.
   juicefs:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs
     tag: ce-v1.4.1
@@ -220,8 +220,7 @@ placement:
         value: "true"
         effect: NoSchedule
 
-  # PVM host-kernel DaemonSet only. Nodes without this label skip PVM install
-  # and do not pull the PVM bootstrap image (mixed-cluster safe).
+  # PVM host-kernel workload only; unlabeled nodes skip PVM install.
   pvm:
     nodeSelector:
       cube.tencent.com/cube-node: "true"
@@ -830,30 +829,28 @@ opsAgent:
   resources: {}
   extraEnv: []
 
+nodeRollout:
+  enabled: true
+  nodes: []
+  nodeSelector: {}
+  excludeNodes: []
+  maxUnavailable: 1
+  prepullTimeoutSeconds: 300
+  rolloutTimeoutSeconds: 900
+  deleteOnUnlabel: true
+  upgradeStrategy:
+    type: pause-resume
+    pauseResume:
+      drainTimeoutSeconds: 600
+      pauseConcurrency: 8
+      resumeConcurrency: 8
+  operator:
+    replicas: 2
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {cpu: 200m, memory: 256Mi}
+
 cubeNode:
-  statefulSet:
-    maxUnavailable: 1
-    prepullTimeoutSeconds: 300
-    rolloutTimeoutSeconds: 900
-    deleteOnUnlabel: true
-    # Scope replacement of existing compute Pods; new nodes still join.
-    rollout:
-      enabled: true
-      # Node names or InternalIP addresses; combined with nodeSelector by intersection.
-      nodes: []
-      nodeSelector: {}
-      excludeNodes: []
-    upgradeStrategy:
-      type: pause-resume
-      pauseResume:
-        drainTimeoutSeconds: 600
-        pauseConcurrency: 8
-        resumeConcurrency: 8
-    operator:
-      replicas: 2
-      resources:
-        requests: {cpu: 50m, memory: 64Mi}
-        limits: {cpu: 200m, memory: 256Mi}
   # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
   # Restart Cubelet after changes; sandbox callers cannot modify this list.
   operatorAllowOut: []
@@ -951,7 +948,7 @@ cubeNode:
           ss -lntp 2>/dev/null | grep -q ':9999' || exit 1
           test -S /data/cubelet/cubelet.sock
           if [[ "${CUBE_JFS_ENABLED:-0}" == "1" ]]; then
-            test "$(findmnt -rn -M "${CUBE_JFS_MOUNT_PATH}" -o FSTYPE 2>/dev/null)" = "fuse.juicefs"
+            test "$(findmnt -rnU -M "${CUBE_JFS_MOUNT_PATH}" -o FSTYPE 2>/dev/null)" = "fuse.juicefs"
           fi
       initialDelaySeconds: 10
       periodSeconds: 10
@@ -964,16 +961,12 @@ cubeNode:
       periodSeconds: 20
       failureThreshold: 6
 
-# Artifact install DaemonSet (shim/kernel/guest). Always deployed with
+# Artifact installer workload (shim/kernel/guest). Always deployed with
 # cube-node (no enable switch). May RollingUpdate and grow containers; does NOT
 # hold PodIP/dataplane.
 cubeNodeInstaller:
   podAnnotations: {}
   # Recreate is fine: adding install containers must not touch the Big Pod.
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 15
   resources:
     requests:
@@ -982,7 +975,7 @@ cubeNodeInstaller:
     limits:
       memory: "512Mi"
 
-# Node prep DaemonSet (wait-pvm-host + node-init + write node-prep-ready).
+# Node prep workload (wait-pvm-host + node-init + write node-prep-ready).
 # Low churn; bumping nodeInit recreates this DS only. hostPID=true and wide
 # host mounts — do NOT merge into cube-node-installer. PVM host install lives
 # on cube-node-pvm (placement.pvm).
@@ -1001,10 +994,6 @@ cubeNodeBootstrap:
       memory: "32Mi"
     limits:
       memory: "64Mi"
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 30
   resources:
     requests:
@@ -1013,15 +1002,9 @@ cubeNodeBootstrap:
     limits:
       memory: "256Mi"
 
-# PVM host-kernel DaemonSet (native apps/v1; only on placement.pvm).
-# Bumping pvmHostBootstrap recreates this DS only — not bootstrap or Big Pod.
-# Do not set rollingUpdateType (validate rejects it).
+# PVM host-kernel workload (only on placement.pvm).
 cubeNodePvm:
   podAnnotations: {}
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 30
   resources:
     requests:
@@ -1341,9 +1324,7 @@ cubeS3lvol:
 # filesystem on every Cube compute node. Off by default.
 cubeJuiceFS:
   enabled: false
-  # One-upgrade acknowledgement for enabling/disabling JuiceFS or changing
-  # where/how it stores data (metadata URL, bucket, volume name, mount path,
-  # or mount options). Drain every compute node first, then remove it.
+  # Acknowledge enabling/disabling JuiceFS after draining all compute nodes.
   lifecycleChangeAck: false
   volumeName: cube
   mountPath: /data/cubelet/storage/jfs
@@ -1369,7 +1350,7 @@ cubeJuiceFS:
     secretName: ""
     passwordKey: meta-password
     # Bump when rotating an operator-managed existingSecret so the lifecycle
-    # preflight requires a drain and the OnDelete mount Pods can be restarted.
+    # operator rolls the mount Pods with pause-resume.
     secretRevision: ""
     # Empty generates a password on first install and keeps it on upgrades.
     password: ""

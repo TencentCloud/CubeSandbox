@@ -21,7 +21,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Helm 安装](./install.md) | 从集群就绪到验证的完整步骤（推荐主路径） |
-| [架构说明](./architecture.md) | Chart 组件分层、计算面 StatefulSet 与节点准备 DaemonSet、启动顺序与数据流 |
+| [架构说明](./architecture.md) | Chart 组件分层、每节点 StatefulSet、启动顺序与数据流 |
 | [升级](./upgrade.md) | 控制面滚动升级；计算节点推荐分批蓝绿 / 灰度滚动升级 |
 | [常见问题](./faq.md) | 安装、调度、PVM、Proxy、Egress、升级排障 |
 
@@ -39,7 +39,7 @@
 ⑤ 验证
 ```
 
-控制面为原生 Deployment，计算面 `cube-node` 为 Operator 管理的每节点 StatefulSet（节点准备与产物安装为原生 DaemonSet）；安装只需标准 Kubernetes / Helm。
+控制面使用原生 Deployment。Big Pod 以及启用的节点准备、存储和监控工作负载都由 Operator 按节点管理，每个组件在每个节点上对应一个 StatefulSet。安装只需标准 Kubernetes 和 Helm。
 
 ## 已测试环境
 

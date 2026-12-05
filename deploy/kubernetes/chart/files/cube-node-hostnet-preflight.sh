@@ -35,87 +35,29 @@ normalize_bool() {
   esac
 }
 
-# juicefs_change_decision <live|absent> <live_hash> <desired> <desired_hash> <ack> <fresh_install>
-#   keep    - a fresh installation (nothing to disrupt), no lifecycle change on
-#             an existing release, or an absent DaemonSet staying absent
-#   ack-ok  - the lifecycle changes and the operator acknowledged the disruption
-#   block   - the lifecycle changes without an acknowledgement
-juicefs_change_decision() {
-  local live_state="$1" live_hash="$2" desired ack desired_hash fresh_install
-  desired="$(normalize_bool "${3:-}")"
-  desired_hash="$4"
-  ack="$(normalize_bool "${5:-}")"
-  fresh_install="$(normalize_bool "${6:-false}")"
-
-  if [[ "${live_state}" == "absent" ]]; then
-    # Creating the DaemonSet. A fresh installation has no running sandbox to
-    # disrupt, but enabling on an existing release recreates every cube-node
-    # Pod, so it keeps requiring the acknowledgement there.
-    if [[ "${desired}" == "false" || "${fresh_install}" == "true" ]]; then
-      printf 'keep\n'
-      return 0
-    fi
-  fi
-  if [[ "${live_state}" == "present" && "${desired}" == "true" && -n "${live_hash}" && "${live_hash}" == "${desired_hash}" ]]; then
-    printf 'keep\n'
-    return 0
-  fi
-  if [[ "${ack}" == "true" ]]; then
-    printf 'ack-ok\n'
-    return 0
-  fi
-  printf 'block\n'
-}
-
 check_juicefs_existing_release() {
-  local ns="$1" fresh_install="$2"
-  local ds desired desired_hash ack live_hash err decision state
-  ds="${CUBE_JUICEFS_DS_NAME:-}"
-  desired="${CUBE_JUICEFS_DESIRED_ENABLED:-false}"
-  desired_hash="${CUBE_JUICEFS_DESIRED_HASH:-}"
-  ack="${CUBE_JUICEFS_LIFECYCLE_CHANGE_ACK:-false}"
-  [[ -n "${ds}" ]] || fail "CUBE_JUICEFS_DS_NAME is required"
-  [[ -n "${desired_hash}" ]] || fail "CUBE_JUICEFS_DESIRED_HASH is required"
-
-  err="$(mktemp)"
-  if live_hash="$(kubectl "${kubectl_opts[@]}" -n "${ns}" get daemonset "${ds}" \
-    -o jsonpath='{.metadata.annotations.cube\.tencent\.com/juicefs-config-hash}' 2>"${err}")"; then
-    state=present
-  elif grep -q "NotFound" "${err}"; then
-    state=absent
-    live_hash=""
-  else
-    cat "${err}" >&2
-    rm -f "${err}"
-    fail "could not read JuiceFS DaemonSet ${ns}/${ds}"
+  local ns="$1" desired live
+  desired="$(normalize_bool "${CUBE_JUICEFS_DESIRED_ENABLED:-false}")"
+  live="$(kubectl "${kubectl_opts[@]}" -n "${ns}" get configmap "${CUBE_NODE_TEMPLATE_NAME}" \
+    --ignore-not-found -o 'jsonpath={.data.juicefs-enabled}')" || fail 'cannot check the current JuiceFS lifecycle'
+  if [[ "${CUBE_RELEASE_IS_INSTALL:-false}" == true || -z "${live}" || "${live}" == "${desired}" ]]; then
+    return 0
   fi
-  rm -f "${err}"
-
-  decision="$(juicefs_change_decision "${state}" "${live_hash}" "${desired}" "${desired_hash}" "${ack}" "${fresh_install}")"
-  case "${decision}" in
-    keep)
-      if [[ "$(normalize_bool "${ack}")" == "true" ]]; then
-        log "WARNING: cubeJuiceFS.lifecycleChangeAck is set while JuiceFS lifecycle is unchanged; remove it"
-      fi
-      ;;
-    ack-ok)
-      log "WARNING: applying acknowledged JuiceFS lifecycle change; every compute node must already be drained"
-      ;;
-    block)
-      fail "JuiceFS lifecycle changes on an existing release require draining every compute node first. Keep the current cubeJuiceFS settings, or set cubeJuiceFS.lifecycleChangeAck: true after the drain and remove it after the upgrade."
-      ;;
-  esac
+  [[ "${CUBE_ROLLOUT_ALL_NODES:-false}" == true ]] || fail 'enabling or disabling JuiceFS requires a full nodeRollout'
+  [[ "${CUBE_JUICEFS_LIFECYCLE_CHANGE_ACK:-false}" == true ]] || fail 'enabling or disabling JuiceFS requires draining every compute node and setting cubeJuiceFS.lifecycleChangeAck: true'
 }
 
 check_legacy_workloads() {
-  local ns="$1" ds="$2" ack="$3" live daemonsets pods
+  local ns="$1" ack="$2" live daemonsets pods
   local instance="app.kubernetes.io/instance=${CUBE_RELEASE_INSTANCE}"
-  local component="app.kubernetes.io/component"
+  local component="app.kubernetes.io/component in (cube-node,ops-agent,cube-node-installer,cube-node-bootstrap,cube-node-pvm,cube-juicefs,node-otelcol)"
+  local -a names
+  read -r -a names <<< "${CUBE_LEGACY_DS_NAMES:?}"
   local -a get=(kubectl "${kubectl_opts[@]}" -n "${ns}" get)
-  daemonsets="$("${get[@]}" daemonset "${ds}" "${CUBE_OPS_AGENT_DS_NAME}" --ignore-not-found -o name)" || fail 'cannot check the legacy DaemonSets'
-  pods="$("${get[@]}" pods -l "${instance},${component} in (cube-node,ops-agent),!cube.tencent.com/node-key" -o name)" || fail 'cannot check the legacy Pods'
+  daemonsets="$("${get[@]}" daemonset "${names[@]}" --ignore-not-found -o name)" || fail 'cannot check the legacy DaemonSets'
+  pods="$("${get[@]}" pods -l "${instance},${component},!cube.tencent.com/node-key" -o name)" || fail 'cannot check the legacy Pods'
   if [[ -n "${daemonsets}${pods}" ]]; then
-    fail 'legacy DaemonSets or Pods still exist; drain sandboxes, remove the DaemonSets, and wait for their Pods to stop before installing StatefulSets'
+    fail "legacy DaemonSets or Pods still exist; drain sandboxes, run kubectl -n ${ns} delete daemonset ${names[*]} --ignore-not-found, and wait for their Pods to stop"
   fi
   live="$("${get[@]}" configmap "${CUBE_NODE_TEMPLATE_NAME}" --ignore-not-found -o name)" || fail 'cannot check the cube-node template'
   if [[ -z "${live}" && "${CUBE_RELEASE_IS_INSTALL:-false}" != true && "$(normalize_bool "${ack}")" != true ]]; then
@@ -127,7 +69,7 @@ check_network_mode() {
   local ns="$1" desired="$2" sets pods name mode
   local instance="app.kubernetes.io/instance=${CUBE_RELEASE_INSTANCE}"
   local -a get=(kubectl "${kubectl_opts[@]}" -n "${ns}" get)
-  sets="$("${get[@]}" statefulsets -l "${instance},cube.tencent.com/managed-by=cube-node-operator" \
+  sets="$("${get[@]}" statefulsets -l "${instance},app.kubernetes.io/component=cube-node,cube.tencent.com/managed-by=cube-node-operator" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.spec.template.spec.hostNetwork}{"\n"}{end}')" || fail 'cannot check cube-node StatefulSets'
   pods="$("${get[@]}" pods -l "${instance},app.kubernetes.io/component=cube-node,cube.tencent.com/node-key" \
     -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.spec.hostNetwork}{"\n"}{end}')" || fail 'cannot check cube-node Pods'
@@ -140,20 +82,15 @@ check_network_mode() {
 }
 
 main() {
-  local ns ds ack
+  local ns ack
 
   ns="${RELEASE_NAMESPACE:-}"
-  ds="${CUBE_NODE_DS_NAME:-}"
   ack="${CUBE_NODE_HOSTNETWORK_CHANGE_ACK:-0}"
 
   [[ -n "${ns}" ]] || fail "RELEASE_NAMESPACE is required"
-  [[ -n "${ds}" ]] || fail "CUBE_NODE_DS_NAME is required"
-
-  check_legacy_workloads "${ns}" "${ds}" "${ack}"
+  check_legacy_workloads "${ns}" "${ack}"
   check_network_mode "${ns}" "$(normalize_bool "${CUBE_NODE_HOST_NETWORK:-false}")"
-  if [[ -n "${CUBE_JUICEFS_DS_NAME:-}" ]]; then
-    check_juicefs_existing_release "${ns}" "${CUBE_RELEASE_IS_INSTALL:-false}"
-  fi
+  check_juicefs_existing_release "${ns}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

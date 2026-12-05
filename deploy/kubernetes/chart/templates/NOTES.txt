@@ -63,10 +63,10 @@ Cube Node StatefulSets (one per compute node):
   Unselected compute nodes keep their current revision.
   To resume full compute rollout, replace <chart> with the same chart reference:
     helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --wait \
-      --set cubeNode.statefulSet.rollout.enabled=true \
-      --set 'cubeNode.statefulSet.rollout.nodes={}' \
-      --set cubeNode.statefulSet.rollout.nodeSelector=null \
-      --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+      --set nodeRollout.enabled=true \
+      --set 'nodeRollout.nodes={}' \
+      --set nodeRollout.nodeSelector=null \
+      --set 'nodeRollout.excludeNodes={}'
 {{- end }}
 {{- end }}
 {{- if .Values.cubeNode.hostNetworkChangeAck }}

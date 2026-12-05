@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"strings"
+
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/utils/ptr"
+)
+
+const (
+	componentLabel    = "app.kubernetes.io/component"
+	cubeNodeComponent = "cube-node"
+	juiceComponent    = "cube-juicefs"
+	otelComponent     = "node-otelcol"
+	pvmComponent      = "cube-node-pvm"
+	applyingPhase     = "applying"
+	provisioningKey   = "cube.tencent.com/provisioning"
+	collectorLabel    = "cube.tencent.com/node-otelcol-config"
+	collectorConfig   = "config-node-otelcol.yaml"
+)
+
+type nodeWorkload struct {
+	Name         string               `json:"name"`
+	NamePrefix   string               `json:"namePrefix"`
+	NodeSelector map[string]string    `json:"nodeSelector"`
+	Template     core.PodTemplateSpec `json:"-"`
+}
+
+type nodeSets map[string]*apps.StatefulSet
+
+type position bool
+
+const (
+	beforeCubeNode position = false
+	afterCubeNode  position = true
+)
+
+func (w nodeWorkload) matches(node *core.Node) bool {
+	return labels.SelectorFromSet(w.NodeSelector).Matches(labels.Set(node.Labels))
+}
+
+func (s settings) workload(name string, node *core.Node) (nodeWorkload, bool) {
+	for _, workload := range s.Workloads {
+		if workload.Name == name && workload.matches(node) {
+			return workload, true
+		}
+	}
+	return nodeWorkload{}, false
+}
+
+func (w nodeWorkload) desired(config *core.ConfigMap, options settings, node string) *apps.StatefulSet {
+	options.NamePrefix = w.NamePrefix
+	template := w.Template.DeepCopy()
+	if w.Name == otelComponent {
+		for index := range template.Spec.Volumes {
+			volume := &template.Spec.Volumes[index]
+			if volume.ConfigMap != nil && volume.Name == "config" {
+				volume.ConfigMap.Name = collectorConfigName(config)
+			}
+		}
+	}
+	set := desiredSet(config, options, template, node)
+	if w.Name != cubeNodeComponent {
+		delete(set.Annotations, upgradeStrategyKey)
+	}
+	return set
+}
+
+func applyTemplate(current, desired *apps.StatefulSet) {
+	if stable(current) {
+		current.Annotations[lastReadyKey] = current.Annotations[hashKey]
+	}
+	current.Spec.Template = desired.Spec.Template
+	current.Annotations[hashKey] = desired.Annotations[hashKey]
+}
+
+func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.ConfigMap, options settings, node *core.Node, live nodeSets, provisioning, inScope, canStart bool, stage position) (blocked, started bool, err error) {
+	passedCubeNode := beforeCubeNode
+	for _, workload := range options.Workloads {
+		if workload.Name == cubeNodeComponent {
+			passedCubeNode = afterCubeNode
+			continue
+		}
+		if passedCubeNode != stage || !workload.matches(node) || (workload.Name == juiceComponent && !provisioning) {
+			continue
+		}
+		desired := workload.desired(config, options, node.Name)
+		current := live[workload.Name]
+		allowChange := provisioning || inScope
+		if workload.Name == otelComponent && allowChange && (canStart || provisioning) && (current == nil || current.Annotations[hashKey] != desired.Annotations[hashKey]) {
+			if err := c.ensureCollectorConfig(ctx, config, desired); err != nil {
+				return true, false, err
+			}
+		}
+		if blocked, started, err := c.reconcileAuxiliary(ctx, current, desired, allowChange, canStart || provisioning); blocked || err != nil {
+			return blocked, started, err
+		}
+	}
+	for _, component := range []string{pvmComponent, juiceComponent, otelComponent} {
+		if (component == pvmComponent) != (stage == beforeCubeNode) {
+			continue
+		}
+		set := live[component]
+		if _, enabled := options.workload(component, node); enabled || set == nil {
+			continue
+		}
+		if options.retireWorkload(component, node, inScope) && canStart {
+			return true, true, c.retire(ctx, set, node, "none")
+		}
+	}
+	return false, false, nil
+}
+
+func (options settings) retireWorkload(name string, node *core.Node, inScope bool) bool {
+	for _, workload := range options.Workloads {
+		if workload.Name == name {
+			return !workload.matches(node) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")
+		}
+	}
+	return inScope
+}
+
+func (c *controller) reconcileAuxiliary(ctx context.Context, current, desired *apps.StatefulSet, allowChange, canStart bool) (blocked, started bool, err error) {
+	sets := c.client.AppsV1().StatefulSets(c.namespace)
+	if current == nil {
+		if desired == nil || !allowChange {
+			return false, false, nil
+		}
+		if !canStart {
+			return true, false, nil
+		}
+		_, err := sets.Create(ctx, desired, metav1.CreateOptions{})
+		return true, true, err
+	}
+	if current.DeletionTimestamp != nil {
+		return true, false, nil
+	}
+	scaledDown := current.Spec.Replicas != nil && *current.Spec.Replicas == 0
+	if allowChange && desired != nil && (current.Annotations[hashKey] != desired.Annotations[hashKey] || scaledDown) {
+		if !canStart {
+			return true, false, nil
+		}
+		applyTemplate(current, desired)
+		current.Spec.Replicas = desired.Spec.Replicas
+		_, err := sets.Update(ctx, current, metav1.UpdateOptions{})
+		return true, true, err
+	}
+	if !stable(current) {
+		return true, false, c.recoverStuckPod(ctx, current)
+	}
+	return false, false, nil
+}
+
+func collectorConfigName(config *core.ConfigMap) string {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(config.Data[collectorConfig])))
+	prefix := strings.TrimSuffix(config.Name, "-node-template")
+	if len(prefix) > 35 {
+		identity := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix)))
+		prefix = strings.TrimRight(prefix[:26], "-.") + "-" + identity[:8]
+	}
+	return prefix + "-node-otelcol-cfg-" + digest[:8]
+}
+
+func (c *controller) ensureCollectorConfig(ctx context.Context, config *core.ConfigMap, set *apps.StatefulSet) error {
+	_, err := c.client.CoreV1().ConfigMaps(c.namespace).Create(ctx, &core.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: collectorConfigName(config), Labels: map[string]string{collectorLabel: "true"}, OwnerReferences: set.OwnerReferences},
+		Immutable:  ptr.To(true), Data: map[string]string{"otelcol.yaml": config.Data[collectorConfig]},
+	}, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		current, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, collectorConfigName(config), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if !metav1.IsControlledBy(current, config) || current.Data["otelcol.yaml"] != config.Data[collectorConfig] {
+			return fmt.Errorf("collector ConfigMap %s does not match the desired version", current.Name)
+		}
+		return nil
+	}
+	return err
+}
+
+func (c *controller) gcCollectorConfigs(ctx context.Context, config *core.ConfigMap, sets []apps.StatefulSet) error {
+	configs := c.client.CoreV1().ConfigMaps(c.namespace)
+	listed, err := configs.List(ctx, metav1.ListOptions{LabelSelector: collectorLabel + "=true"})
+	if err != nil || len(listed.Items) == 0 {
+		return err
+	}
+	used := make(map[string]bool)
+	if _, enabled := config.Data[collectorConfig]; enabled {
+		used[collectorConfigName(config)] = true
+	}
+	markUsed := func(spec core.PodSpec) {
+		for _, volume := range spec.Volumes {
+			if volume.ConfigMap != nil {
+				used[volume.ConfigMap.Name] = true
+			}
+		}
+	}
+	for _, set := range sets {
+		if metav1.IsControlledBy(&set, config) && set.Labels[componentLabel] == otelComponent {
+			markUsed(set.Spec.Template.Spec)
+		}
+	}
+	pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: componentLabel + "=" + otelComponent})
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods.Items {
+		markUsed(pod.Spec)
+	}
+	for _, candidate := range listed.Items {
+		if !used[candidate.Name] && metav1.IsControlledBy(&candidate, config) {
+			if err := configs.Delete(ctx, candidate.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &candidate.UID}}); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}

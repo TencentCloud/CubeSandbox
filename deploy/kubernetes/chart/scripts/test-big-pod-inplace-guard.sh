@@ -26,11 +26,11 @@ import sys
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "  pod-template.yaml: |" in doc
+    if "  template-cube-node.yaml: |" in doc
 ]
 if len(matches) != 1:
     raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
-pathlib.Path(sys.argv[2]).write_text(matches[0].split("  pod-template.yaml: |", 1)[1])
+pathlib.Path(sys.argv[2]).write_text(matches[0].split("  template-cube-node.yaml: |", 1)[1].split("\n  template-", 1)[0].split("\n  config-", 1)[0])
 PY
 }
 

@@ -150,6 +150,16 @@ STARTUP_GATE_RECONCILE_ONCE=true \
   sh "$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-startup-gate-reconcile.sh"
 [ ! -f "$TEST_STATE/tainted" ]
 
+bootstrap_host="$TMP_DIR/bootstrap-host"
+bootstrap_state="$bootstrap_host$STATE_DIR"
+mkdir -p "$bootstrap_state"
+printf '1\n' > "$bootstrap_state/reboot-count"
+printf '1\n' > "$bootstrap_state/boot-args-reboot-count"
+HOST_ROOT="$bootstrap_host" REBOOT_COORDINATED=false \
+  sh "$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-host-bootstrap.sh"
+[ ! -f "$bootstrap_state/reboot-count" ]
+[ ! -f "$bootstrap_state/boot-args-reboot-count" ]
+
 # --- preflight Job script (cluster-level checks) ---
 PREFLIGHT_SCRIPT="$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-startup-gate-preflight.sh"
 rm -rf "$TMP_DIR/preflight"
@@ -274,7 +284,8 @@ export PATH="$TMP_DIR/preflight/bin:$PATH"
 export TEST_LOG="$TMP_DIR/preflight/kubectl.log"
 export TEST_STATE="$TMP_DIR/preflight/state"
 export POD_NAMESPACE=test-ns
-export NODE_SELECTOR=cube.tencent.com/pvm=true
+export PREFLIGHT_TARGET_FILE="$TMP_DIR/preflight/target-nodes.txt"
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
 export TAINT_KEY=cube.tencent.com/pvm-not-ready
 export TAINT_EFFECT=NoSchedule
 export PREFLIGHT_TIMEOUT_SECONDS=5
@@ -346,13 +357,15 @@ printf 'maintenance ' > "$TEST_STATE/values"
 IS_UPGRADE=true sh "$PREFLIGHT_SCRIPT"
 
 # No matching nodes is a successful no-op.
-: > "$TEST_STATE/nodes"
+: > "$PREFLIGHT_TARGET_FILE"
 : > "$TEST_LOG"
 if ! sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/no-nodes.log"; then
   echo "empty node list unexpectedly failed" >&2
   exit 1
 fi
-grep -q 'no nodes match placement.pvm' "$TEST_STATE/no-nodes.log"
+grep -q 'no rollout targets' "$TEST_STATE/no-nodes.log"
+[ ! -s "$TEST_LOG" ]
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
 
 # Stale check pods are cleaned before proceeding.
 : > "$TEST_LOG"

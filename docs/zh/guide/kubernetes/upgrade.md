@@ -1,6 +1,6 @@
 # 升级
 
-CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade` 滚动升级；计算面由 Operator 为每个计算节点维护一个 `cube-node` StatefulSet（Big Pod）。**升级 `cube-node` 运行时镜像或修改其 Pod 模板会重建 Big Pod**，因此在生产环境中升级计算节点时，**强烈推荐采用分批蓝绿 / 灰度滚动升级**，将已有计算节点分批隔离、升级、验证并切流，把风险和影响面严格控制在单批内。
+CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade` 滚动升级；计算面各节点组件均由 Operator 按节点管理，支持通过 `nodeRollout` 统一分批蓝绿 / 灰度升级。**升级 `cube-node` 运行时镜像或修改其 Pod 模板会重建 Big Pod**，因此在生产环境中升级计算节点时，**强烈推荐采用分批蓝绿 / 灰度滚动升级**，将已有计算节点分批隔离、升级、验证并切流，把风险和影响面严格控制在单批内。
 
 ## 升级方式选型
 
@@ -8,7 +8,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 | --- | --- | --- |
 | 升级计算节点运行时（生产推荐） | **[分批蓝绿 / 灰度滚动升级](#计算节点蓝绿--分批滚动升级推荐)** | **风险可控**：未选中批次不受影响；目标批次提前隔离排空可零中断，或由 `pause-resume` 自动暂停与恢复 |
 | 仅升级控制面组件 | **[仅升级控制面](#仅升级控制面)** | **无影响**（冻结计算节点滚动，仅滚动控制面 Deployment） |
-| 仅升级 shim / kernel / guest 等工具链产物 | 直接更新对应 Installer 镜像 tag | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
+| 仅升级 shim / kernel / guest 等工具链产物 | 更新对应 Installer 镜像 tag（可配合 `nodeRollout` 分批灰度） | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
 
 ::: tip 升级前确认
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
@@ -20,9 +20,9 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 
 ## 计算节点蓝绿 / 分批滚动升级（推荐）
 
-通过 `cubeNode.statefulSet.rollout`，可以将集群中**已有的计算节点**按标签分组（例如蓝组 / 绿组）或按节点名分批滚动升级：
+通过 `nodeRollout`，可以将集群中**已有的计算节点**按标签分组（例如蓝组 / 绿组）或按节点名分批滚动升级：
 
-- **分批隔离变更**：每次 `helm upgrade` 仅替换当前批次节点的 `cube-node` Big Pod，**其余批次节点保持旧版本运行，不重启、不中断业务**。
+- **分批隔离变更**：每次 `helm upgrade` 仅替换当前批次节点中发生变更的计算面组件，**其余批次节点保持旧版本运行，不重启、不中断业务**。
 - **两种排空方式可选**：
   - **零中断切换（生产高敏业务推荐）**：升级某批节点前，先用 `cubeopscli node isolate` 隔离该批节点，让新沙箱落到其余批次，待该批存量沙箱自然结束后再升级。
   - **自动暂停恢复（默认 `pause-resume`）**：若业务可接受短暂暂停与重连，直接执行 `helm upgrade` 即可，Operator 会自动隔离节点、暂停运行中沙箱、重建 Pod 并在健康后恢复本次暂停的沙箱。
@@ -38,7 +38,7 @@ flowchart LR
 
 ### 滚动范围控制参数
 
-通过 `cubeNode.statefulSet.rollout` 控制本次 `helm upgrade` 滚动哪些已有计算节点（默认全量滚动）：
+通过 `nodeRollout` 控制本次 `helm upgrade` 滚动哪些已有计算节点（默认全量滚动）：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ kubectl label nodes <worker-01> <worker-02> cube.tencent.com/upgrade-group=green
 kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue --overwrite
 ```
 
-> 节点较少时，也可以跳过打标签，直接在第 2 步用 `cubeNode.statefulSet.rollout.nodes={worker-01}` 按节点名指定批次。
+> 节点较少时，也可以跳过打标签，直接在第 2 步的批次文件里通过 `nodes` 按节点名指定批次。
 
 ### 第 2 步：更新镜像版本并先升级第一批（绿组）
 
@@ -76,29 +76,19 @@ images:
   #   tag: v0.8.0
 ```
 
-执行 `helm upgrade`，仅滚动绿组计算节点（蓝组保持旧版本不动）：
+基础 `runtime-values.yaml` 不保存批次筛选条件。把当次范围放到单独的文件，例如 `rollout-green.yaml`：
 
-```bash
-# 方式 A：按分组标签升级绿组
-helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector.'cube\.tencent\.com/upgrade-group'=green
-# TKE 等环境继续叠加首次安装时使用的 values-tke.yaml
+```yaml
+nodeRollout:
+  nodeSelector:
+    cube.tencent.com/upgrade-group: green
 ```
 
-若不打标签、直接按节点名灰度，等价命令为：
+如果按节点名或 `InternalIP` 灰度，将 `nodeSelector` 换成 `nodes: [worker-01, worker-02]`。把批次文件放在基础和环境 values 之后；执行时仅滚动绿组，蓝组保持旧版本：
 
 ```bash
-# 方式 B：直接按节点名（或 InternalIP）指定批次
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={worker-01,worker-02}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  -f runtime-values.yaml -f rollout-green.yaml --wait --timeout 20m
 ```
 
 ### 第 3 步：验证绿组节点就绪
@@ -117,31 +107,22 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
   sh -lc 'cubeopscli --address "$CUBEOPSCLI_ADDRESS" --port "$CUBEOPSCLI_PORT" node list'
 ```
 
-若升级钩子失败，可查看保留下来的 `*-node-rollout-wait` Job 日志定位原因。
+若 `helm upgrade` 失败，可通过 `kubectl logs -n cube-system job/<release>-node-rollout-wait-...` 查看失败原因（镜像拉取失败会直接指出节点、容器和镜像名），修正后重跑 `helm upgrade` 即可。
 
 ### 第 4 步：切换并升级剩余批次（蓝组）
 
-绿组验证无误并稳定承接流量后，再升级蓝组：
+绿组验证无误并稳定承接流量后，用 `rollout-blue.yaml` 指定蓝组标签或节点列表，再升级蓝组：
 
 ```bash
-# 升级蓝组（方式 A：切到蓝组标签）
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector.'cube\.tencent\.com/upgrade-group'=blue
+  -f runtime-values.yaml -f rollout-blue.yaml --wait --timeout 20m
 ```
 
-若集群分为 2 批以上，按同样方式依次推进后续批次。全部批次完成后，清空过滤条件恢复默认全量配置（**已升到目标版本的节点不会重复重启**）：
+若有更多批次，按同样方式推进。全部完成后，省略批次文件即可恢复默认全量配置（**已升到目标版本的节点不会重复重启**）：
 
 ```bash
 helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
-  -f runtime-values.yaml --wait --timeout 20m \
-  --set cubeNode.statefulSet.rollout.enabled=true \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  -f runtime-values.yaml --wait --timeout 20m
 ```
 
 ### 第 5 步：最终验收
@@ -163,28 +144,25 @@ helm test cube -n cube-system --timeout 20m --logs
 ### 关键机制与注意事项
 
 - **默认策略 `pause-resume` 行为**：重建 `cube-node` Pod 前，Operator 会自动隔离节点并暂停运行中沙箱，新 Pod 健康后**仅恢复本次升级暂停的沙箱**。不要求固定 Pod IP，**既有网络连接不会保留**（客户端需重连）；若存在可用远端快照且原节点不可调度，沙箱可能恢复到其他兼容节点。
-- **并发度与超时设置**：通过 `cubeNode.statefulSet.maxUnavailable`（默认 `1`）限制单批内同时更新的节点数。高密度节点可在 `cubeNode.statefulSet.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，并同步调大 `cubeNode.statefulSet.rolloutTimeoutSeconds` 与 Helm `--timeout`。排空超时会阻止重建 Pod。
-- **清理残留过滤参数**：Helm 会记住上一次的滚动范围，使用 `--reuse-values` 时务必显式清空不再需要的过滤条件；且 `rollout.enabled=false` 不能与非空的 `nodes` / `nodeSelector` / `excludeNodes` 同时使用。
-- **核对节点名单**：`nodes` 包含无效节点或筛选结果为空时，升级检查会直接报错并阻止开始新的 Pod 替换（已替换 Pod 的节点会继续完成恢复）。
-- **重试预拉失败与验收差异**：解决镜像拉取故障后用相同配置重跑 `helm upgrade`，新一轮会复用尚在拉取的预拉 Pod 并重建失败的预拉 Pod。`helm upgrade --wait` 只等待目标批次与进行中的恢复；`helm test` 还会检查未选中节点的当前版本健康度，且异常节点会占用全局 `maxUnavailable` 配额。
+- **并发度与超时设置**：通过 `nodeRollout.maxUnavailable`（默认 `1`）限制单批内同时更新的节点数。高密度节点可在 `nodeRollout.upgradeStrategy.pauseResume` 下调整 `drainTimeoutSeconds`、`pauseConcurrency` 和 `resumeConcurrency`，并同步调大 `nodeRollout.rolloutTimeoutSeconds` 与 Helm `--timeout`。排空超时会阻止重建 Pod。
+- **清理残留过滤参数**：使用 `--reuse-values` 时务必清空不再需要的过滤条件；`nodeRollout.enabled=false` 不能与非空的 `nodes` / `nodeSelector` / `excludeNodes` 同时使用。
+- **核对节点名单**：节点名写错或未匹配到任何节点时，`helm upgrade` 会直接报错拦截，不会误操作。
+- **验收范围**：修复镜像拉取故障后直接重跑 `helm upgrade` 即可。`helm upgrade --wait` 只等待当前批次完成；`helm test` 会检查全集群所有节点的健康状态。
 
 ::: tip 补充：通过弹性扩容新节点替换旧节点
-如果你的集群具备弹性扩容余量、希望不等待旧节点排空即可立即切流，也可以利用 `rollout.enabled=false` 的特性：先以 `rollout.enabled=false` 执行 `helm upgrade` 冻结旧节点并更新模板 → 扩容新计算节点并打上 `cube.tencent.com/cube-node=true` 标签（新节点会自动直接按最新模板拉起新版 `cube-node`）→ 验证新节点后隔离旧节点 → 待旧节点存量排空后摘标签下线，最后恢复 `rollout.enabled=true`。
+如果你的集群具备弹性扩容余量、希望不等待旧节点排空即可立即切流，也可以利用 `nodeRollout.enabled=false` 的特性：先以 `nodeRollout.enabled=false` 执行 `helm upgrade` 冻结旧节点并更新模板 → 扩容新计算节点并打上 `cube.tencent.com/cube-node=true` 标签（新节点会自动直接按最新模板拉起新版 `cube-node`）→ 验证新节点后隔离旧节点 → 待旧节点存量排空后摘标签下线，最后恢复 `nodeRollout.enabled=true`。
 :::
 
 ---
 
 ## 仅升级控制面
 
-如果本次只发布控制面组件（如 `cube-api`、`cube-master`、`cube-ops`、`cube-webui` 等），关闭计算节点滚动并清空残留筛选条件即可（仅修改控制面镜像 tag，避免顺带触发辅助 DaemonSet 更新）：
+如果本次只发布控制面组件（如 `cube-api`、`cube-master`、`cube-ops`、`cube-webui` 等），将 `nodeRollout.enabled` 设为 `false` 即可冻结所有已有计算节点（不重启计算面 Pod）：
 
 ```bash
-helm upgrade cube ./deploy/kubernetes/chart -n cube-system --reuse-values --wait \
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yaml --wait \
   --set-string images.api.tag=<tag> \
-  --set cubeNode.statefulSet.rollout.enabled=false \
-  --set 'cubeNode.statefulSet.rollout.nodes={}' \
-  --set cubeNode.statefulSet.rollout.nodeSelector=null \
-  --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+  --set nodeRollout.enabled=false
 ```
 
 确认控制面 Deployment 滚动完成：
@@ -198,17 +176,19 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 ## 工作负载分工与重建边界
 
-计算面拆分为四条工作负载，**日常升级只需修改对应组件的镜像 tag**，避免顺手改动 Big Pod 模板字段导致意外重建。
+下表列出 Operator 按节点管理的工作负载。**日常升级只需修改对应组件的镜像 tag**，避免意外重建 Big Pod。`component-otelcol` 是独立的 DaemonSet，不参与计算面滚动。
 
 ### 镜像键与工作负载对照
 
 | 升级内容 | 目标工作负载 | values 镜像键 | 是否重建 Big Pod |
 | --- | --- | --- | --- |
 | `cubelet`（含内嵌网络运行时） | **Big Pod**（`cube-node` StatefulSet） | `images.cubelet` | **是** |
-| `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** | `images.waitNodePrep` | **是** |
-| shim / kernel / guest 工具链产物 | **Installer**（`cube-node-installer`） | `images.cubeShim`、`images.cubeKernel`、`images.cubeGuest` | 否 |
+| `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** / **JuiceFS** | `images.waitNodePrep` | **是** |
+| shim / kernel / guest 工具链产物、沙箱 agent 磁盘 | **Installer**（`cube-node-installer`） | `images.cubeShim`、`images.cubeKernel`、`images.cubeGuest`、`images.cubeAgent` | 否 |
 | node-init / 节点预检逻辑 | **Bootstrap**（`cube-node-bootstrap`） | `images.nodeInit` | 否 |
 | PVM 宿主机换核脚本 | **PVM**（`cube-node-pvm`） | `images.pvmHostBootstrap` | 否（改参数时节点可能 reboot） |
+| 节点本地 JuiceFS 挂载 | **JuiceFS**（`cube-juicefs`） | `images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
+| 节点遥测采集 | **Node Collector**（`node-otelcol`） | `observability.otelCollector.image` | 否 |
 
 ### 也会触发 Big Pod 重建的配置变更
 
@@ -218,12 +198,6 @@ kubectl rollout status deploy/cube-master -n cube-system
 - 修改 `cubeNode.env`、`cubeNode.podAnnotations`、网络相关 env、`global.timezone`
 - 修改 `wait-node-prep` 的 env 或 mount
 - 手动删除 `cube-node` Pod
-
-若修改了 `bootArgs` / `prepGeneration` 等节点准备策略、担心误伤 Big Pod 模板，可在变更前运行守卫脚本检查模板零 diff：
-
-```bash
-sh deploy/kubernetes/chart/scripts/test-big-pod-inplace-guard.sh
-```
 
 ---
 
@@ -244,13 +218,13 @@ TKE 节点消失或长期 `NotReady` 时，Operator 会保留 `VpcIPClaim` 和�
 
 ### 恢复卡住的 Big Pod 滚动
 
-使用以下命令回退到包含发布检查钩子的健康 revision：
+使用以下命令回退到健康 revision：
 
 ```bash
 helm rollback cube <revision> -n cube-system --wait --timeout 20m
 ```
 
-Operator 仅在 StatefulSet 已观察到恢复后的模板、且 Pod 未 Ready 并仍属于错误版本时，才优雅替换卡住的 Pod。若需回退到不含钩子的旧版本，Helm 不会等待计算面完成；也可保留当前 Operator 镜像，改用 `helm upgrade` 重新应用旧版 Big Pod 配置。
+回滚后 Operator 会自动替换卡住的异常 Pod；也可以直接把 `runtime-values.yaml` 改回旧版配置后重新执行 `helm upgrade`。
 
 ### 切换 Big Pod 网络模式
 
@@ -258,7 +232,7 @@ Operator 仅在 StatefulSet 已观察到恢复后的模板、且 Pod 未 Ready �
 
 切换网络模式**不是**滚动升级，且**切换 `hostNetwork` 模式需要重启计算节点机器**（以彻底清理宿主机残留的网络状态，避免新旧模式冲突）：
 
-1. 保持原网络配置，停止新沙箱调度并排空计算节点。移除计算标签，让 Operator 下线 `cube-node` StatefulSet（若此前关闭了 `cubeNode.statefulSet.deleteOnUnlabel`，先在**原网络模式**下将其设为 `true`）。
+1. 保持原网络配置，停止新沙箱调度并排空计算节点。移除计算标签，让 Operator 下线 `cube-node` StatefulSet（若此前关闭了 `nodeRollout.deleteOnUnlabel`，先在**原网络模式**下将其设为 `true`）。
 2. 确认旧 StatefulSet 和 Pod 已全部删除（TKE 切出 Pod 网络时同步确认旧 `VpcIPClaim` 已清理），然后**重启计算节点机器**。
 3. 使用新的 `cubeNode.hostNetwork` 值执行 `helm upgrade`。在 Helm 等待期间确认 `cube-node-template` ConfigMap 已显示新模式，再恢复计算标签。等待节点重新注册后运行 `helm test` 并恢复调度。
 
@@ -266,25 +240,15 @@ Operator 仅在 StatefulSet 已观察到恢复后的模板、且 Pod 未 Ready �
 
 ### 修改 JuiceFS 开关或存储配置
 
-对已有 release **开启、关闭或修改** JuiceFS 配置（挂载路径、root、元数据/对象后端、镜像或挂载参数）时，Helm preflight Hook 会拦截变更并要求显式确认（`cubeJuiceFS.lifecycleChangeAck: true`），原因是这三类变更都会影响计算节点：
+启用后，镜像和挂载参数等 **Pod 模板**变更可按 `nodeRollout` 灰度。Operator 会先隔离目标节点、暂停运行中的沙箱，再更换 JuiceFS 挂载 Pod。等挂载 Ready 后，若 Big Pod 模板也有变更，则一起更新；最后只恢复本轮暂停的沙箱。不需要手动删 Pod。
 
-- **开启 JuiceFS**：会修改 `cube-node` Pod 模板，触发计算节点 Big Pod 重建。
-- **关闭 JuiceFS**：会删除 `cube-juicefs` DaemonSet 并卸载全部节点的 FUSE 挂载，因此集群中**不能再有 JFS 后端的存量沙箱**。
-- **修改存储/挂载配置**：`cube-juicefs` DaemonSet 默认使用 `OnDelete` 策略（避免升级时直接卸载正在使用的 FUSE 挂载），新模板需在节点无运行中 JFS 沙箱后手动删除该节点的 `cube-juicefs` Pod 才会生效。
-
-操作步骤：
-
-1. 按变更类型完成前置准备：关闭前清空所有 JFS 后端沙箱；开启或修改配置时安排好对应节点的维护窗口（或提前排空受影响节点）。
-2. 为本次升级临时设置 `cubeJuiceFS.lifecycleChangeAck: true` 执行 `helm upgrade`。
-3. 升级完成后将其改回 `false` 再执行一次相同的 `helm upgrade` 清除一次性确认（不会重启工作负载）。若为修改配置，再逐节点删除已排空节点上的 `cube-juicefs` Pod 使新模板生效。
-
-不要用 `helm rollback` 或 `helm upgrade --atomic` 回退到不含该 preflight Hook 的旧 revision；修改或关闭 JuiceFS 时请始终使用带 `lifecycleChangeAck: true` 的 `helm upgrade`。
+已有 release **开启或关闭** JuiceFS 时，必须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前必须清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），升级完成后移除该确认项。如需更换底层对象存储或元数据服务，需单独安排迁移窗口。
 
 ### 修改 PVM 内核参数（会触发节点重启）
 
 日常仅更新 `images.pvmHostBootstrap` 且指纹仍匹配时，通常**不会**重新触发 `pvm-not-ready` 门闩或重启。
 
-若需主动修改 `bootstrap.pvmHostKernel.bootArgs` 或 kernel pattern（预期指纹变化并重启节点），建议先排空节点沙箱，再在 `helm upgrade` 前手动打维护门闩（`value=maintenance`）：
+修改 `bootstrap.pvmHostKernel.bootArgs` 或 kernel pattern 时，先用 `nodeRollout` 选定本批 PVM 节点，排空沙箱，并在 `helm upgrade` 前打维护门闩（`value=maintenance`）。PVM 阶段可能重启机器，不负责保留运行中的沙箱：
 
 ```bash
 # 1. 确认 CNI、kube-proxy 能容忍该 NoSchedule 污点
@@ -314,23 +278,33 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 
 ### 从旧 DaemonSet 迁移
 
-适用于从 `v0.8.0` 及更早版本升级到 `v0.9.0` 的集群：在 `v0.8.0` 到 `v0.9.0` 之间，计算节点 `cube-node` 从旧的 DaemonSet 架构迁移为由 Operator 管理的每节点 StatefulSet。**该跨版本升级不支持热迁移，升级前必须先清理/销毁旧计算节点上的全部存量沙箱。**
+适用于从 `v0.8.0` 及更早版本升级到 `v0.9.0` 的集群：在 `v0.8.0` 到 `v0.9.0` 之间，计算节点组件从旧的 DaemonSet 架构迁移为由 Operator 管理的每节点 StatefulSet。**该跨版本升级不支持热迁移，升级前必须先清理/销毁旧计算节点上的全部存量沙箱。**
+
+**注意**：本次跨版本迁移请基于新版 `values.yaml` 准备你的 `runtime-values.yaml`，**不要使用 `--reuse-values`**。
+
+排空后用以下命令删除旧计算面 DaemonSet。示例使用 `cube-system` 命名空间下的 `cube` release；执行前请核实并替换为实际渲染的名称和命名空间。
+
+```bash
+kubectl -n cube-system delete daemonset --ignore-not-found \
+  cube-node cube-ops-agent cube-node-bootstrap cube-node-installer \
+  cube-node-pvm cube-juicefs cube-node-otelcol
+```
 
 **推荐方式（直接在新计算节点上安装 `v0.9.0`）：**
 
 由于 `v0.9.0` 之前的 Kubernetes 部署均为 Preview 版本，建议按以下方式干净过渡，避免旧机器遗留宿主机状态：
 
 1. 隔离旧计算节点，等待在途调度结束，并**清理/销毁旧计算节点上的全部存量沙箱**（见[节点运维](../node-operations.md)）。
-2. 删除旧版 `cube-node` 与独立 `ops-agent` DaemonSet，摘除旧计算节点标签并下线旧机器。
-3. 准备新的计算节点机器，打上计算角色标签与污点后，直接安装/升级到 `v0.9.0`（从 values 中移除已废弃的 `cubeNode.workloadMode` 和 `cubeNode.updateStrategy`）。
+2. 用上面的命令删除旧计算面 DaemonSet，等待旧 Pod 退出，再摘除旧计算节点标签并下线旧机器。
+3. 准备新的计算节点并打上角色标签与污点。按下文第 3 步迁移 values，已有 release 升级时临时设置 `cubeNode.hostNetworkChangeAck: true`。
 
 **备选方式（原地复用旧计算节点）：**
 
 若必须复用原有节点机器，请严格按以下步骤操作：
 
 1. 隔离计算节点，等待在途调度结束并销毁全部存量沙箱，见[节点运维](../node-operations.md)。
-2. 删除旧 `cube-node` 和独立 `ops-agent` DaemonSet，等待旧 Pod 退出；在已排空节点上以旧沙箱网段作为 `CUBE_NETWORK_CIDR` 执行 `cleanup-node-host.sh`。若本次同时切换 `cubeNode.hostNetwork` 模式，请**重启计算节点机器**。
-3. 从 values 中删除 `cubeNode.workloadMode: daemonset`，通过 `cubeNode.hostNetwork` 选择网络模式，将 `cubeNode.updateStrategy` 替换为 `cubeNode.statefulSet.maxUnavailable`。本次升级临时设置 `cubeNode.hostNetworkChangeAck: true`，升级完成后移除（确认项本身不会改变 Pod 模板）。
+2. 删除上述旧计算面 DaemonSet，等待旧 Pod 退出；在已排空节点上以旧沙箱网段作为 `CUBE_NETWORK_CIDR` 执行 `cleanup-node-host.sh`。若本次同时切换 `cubeNode.hostNetwork` 模式，请**重启计算节点机器**。
+3. 移除旧版 `cubeNode.workloadMode` 及各组件下的 `updateStrategy` 配置。通过 `cubeNode.hostNetwork` 选择网络模式，按需在顶层 `nodeRollout` 中配置滚动参数。本次升级临时设置 `cubeNode.hostNetworkChangeAck: true`，升级完成后移除（确认项本身不会改变 Pod 模板）。
 4. 运行 `helm test` 核验 Operator 与受管 StatefulSet 后再恢复调度。
 
 不要用 `helm rollback` 或 `--atomic` 回退到旧 DaemonSet revision。

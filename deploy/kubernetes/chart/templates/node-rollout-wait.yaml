@@ -72,7 +72,7 @@ metadata:
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: {{ int .Values.cubeNode.statefulSet.rolloutTimeoutSeconds }}
+  activeDeadlineSeconds: {{ int .Values.nodeRollout.rolloutTimeoutSeconds }}
   template:
     spec:
       restartPolicy: Never

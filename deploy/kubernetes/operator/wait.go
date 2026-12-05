@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -78,21 +77,27 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 	if err != nil {
 		return false, err
 	}
-	byNode := make(map[string]*apps.StatefulSet)
+	byNode := make(map[string]nodeSets)
+	busy := make(map[string]bool)
 	var unavailable []string
 	allReady := true
 	for index := range sets.Items {
 		set := &sets.Items[index]
 		if metav1.IsControlledBy(set, config) {
 			name := set.Annotations[targetNode]
-			byNode[name] = set
+			component := set.Labels[componentLabel]
+			if byNode[name] == nil {
+				byNode[name] = make(nodeSets)
+			}
+			byNode[name][component] = set
 			node := knownNodes[name]
 			phase := set.Annotations[upgradePhaseKey]
 			compute := node != nil && selector.Matches(labels.Set(node.Labels))
 			if !compute && phase != "" {
 				allReady = false
 			}
-			if node != nil && (compute || (!options.DeleteOnUnlabel && node.Annotations[allowDelete] != "true")) && (!stable(set) || phase != "") {
+			if !busy[name] && node != nil && (compute || (!options.DeleteOnUnlabel && node.Annotations[allowDelete] != "true")) && (!stable(set) || phase != "") {
+				busy[name] = true
 				unavailable = append(unavailable, name)
 			}
 		}
@@ -108,6 +113,25 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 		pods[pod.Name] = pod
 	}
 	seenFailures := make(map[string]bool)
+	checkImagePull := func(pod *core.Pod, node, stage string) error {
+		for _, statuses := range [][]core.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+			for _, status := range statuses {
+				waiting := status.State.Waiting
+				if waiting == nil || (waiting.Reason != "InvalidImageName" && waiting.Reason != "ImagePullBackOff" && waiting.Reason != "ErrImagePull") {
+					continue
+				}
+				key := string(pod.UID) + "/" + status.Name
+				seenFailures[key] = true
+				if _, seen := failingSince[key]; !seen {
+					failingSince[key] = now
+				}
+				if once || now.Sub(failingSince[key]) >= pullFailureGrace {
+					return fmt.Errorf("node=%s stage=%s container=%s image=%s: %s: %s", node, stage, status.Name, status.Image, waiting.Reason, waiting.Message)
+				}
+			}
+		}
+		return nil
+	}
 	for _, node := range nodes {
 		desired := desiredSet(config, options, template, node.Name).Annotations[hashKey]
 		stage, actual := "creating", "-"
@@ -118,7 +142,8 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			scopeName = "target"
 		}
 		var pod, pull *core.Pod
-		if set := byNode[node.Name]; set != nil {
+		live := byNode[node.Name]
+		if set := live[cubeNodeComponent]; set != nil {
 			pod = pods[set.Name+"-0"]
 			actual, stage = set.Annotations[hashKey], "updating"
 			healthy := stable(set) && pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && pod.Labels[revisionLabel] == set.Status.UpdateRevision && podReady(pod)
@@ -142,6 +167,10 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 				stage = phase
 				mustWait = true
 			}
+			if set.Annotations[provisioningKey] != "" {
+				mustWait = true
+				stage = "provisioning"
+			}
 		} else if !target {
 			stage = "skipped(unhealthy)"
 		}
@@ -149,24 +178,50 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			prefix = "WARNING: "
 		}
 		line := fmt.Sprintf("%snode=%s ip=%s scope=%s stage=%s stsHash=%.8s/%.8s pod=%s prepull=%s", prefix, node.Name, strings.Join(nodeInternalIPs(node), ","), scopeName, stage, actual, desired, describePod(pod), describePod(pull))
+		for _, workload := range options.Workloads {
+			if workload.Name == cubeNodeComponent || !workload.matches(&node) {
+				continue
+			}
+			set := live[workload.Name]
+			state := "pending"
+			if set != nil {
+				pod := pods[set.Name+"-0"]
+				currentPod := pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && set.Status.UpdateRevision != "" && pod.Labels[revisionLabel] == set.Status.UpdateRevision
+				healthy := stable(set) && currentPod && podReady(pod)
+				atDesired := (target || mustWait) && set.Annotations[hashKey] == workload.desired(config, options, node.Name).Annotations[hashKey]
+				if healthy {
+					if !target {
+						state = "skipped(ready)"
+					} else if atDesired {
+						state = "ready"
+					}
+				} else {
+					state = "updating:" + describePod(pod)
+					if atDesired && currentPod && !podReady(pod) && set.Status.ObservedGeneration >= set.Generation {
+						if err := checkImagePull(pod, node.Name, workload.Name); err != nil {
+							return false, err
+						}
+					}
+				}
+			}
+			if state != "ready" && state != "skipped(ready)" && (target || (once && set != nil) || mustWait) {
+				allReady = false
+			}
+			line += " " + workload.Name + "=" + state
+		}
+		for _, component := range []string{pvmComponent, juiceComponent, otelComponent} {
+			if live[component] != nil && options.retireWorkload(component, &node, target) {
+				allReady = false
+				line += " " + component + "=retiring"
+			}
+		}
 		if progress[node.Name] != line {
 			log.Print(line)
 			progress[node.Name] = line
 		}
 		if pull != nil && prepullFromRelease(pull, options.ReleaseRevision) {
-			for _, status := range pull.Status.ContainerStatuses {
-				waiting := status.State.Waiting
-				if waiting == nil || (waiting.Reason != "InvalidImageName" && waiting.Reason != "ImagePullBackOff" && waiting.Reason != "ErrImagePull") {
-					continue
-				}
-				key := string(pull.UID) + "/" + status.Name
-				seenFailures[key] = true
-				if _, seen := failingSince[key]; !seen {
-					failingSince[key] = now
-				}
-				if once || now.Sub(failingSince[key]) >= pullFailureGrace {
-					return false, fmt.Errorf("node=%s stage=prepull image=%s: %s: %s", node.Name, status.Image, waiting.Reason, waiting.Message)
-				}
+			if err := checkImagePull(pull, node.Name, "prepull"); err != nil {
+				return false, err
 			}
 			if pull.Status.Phase == core.PodFailed {
 				return false, fmt.Errorf("node=%s stage=prepull images=%v: %s: %s", node.Name, podImages(pull), describePod(pull), pull.Status.Message)
