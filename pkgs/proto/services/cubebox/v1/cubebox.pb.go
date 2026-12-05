@@ -87,11 +87,11 @@ func (MountPropagation) EnumDescriptor() ([]byte, []int) {
 type StorageMedium int32
 
 const (
-	// use blk device the default is for the node
+	//use blk device the default is for the node
 	StorageMedium_StorageMediumDefault StorageMedium = 0
-	// use memory (e.g. tmpfs on linux)
+	//use memory (e.g. tmpfs on linux)
 	StorageMedium_StorageMediumMemory StorageMedium = 1
-	// use cubemsg
+	//use cubemsg
 	StorageMedium_StorageMediumCubeMsg StorageMedium = 2
 )
 
@@ -2591,9 +2591,9 @@ func (x *SysCall) GetArgs() []*LinuxSeccompArg {
 // ref by https://kubernetes.io/zh-cn/docs/reference/kubernetes-api/common-definitions/quantity/#Quantity
 type Resource struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Cpu的限制，单位为core数
+	//Cpu的限制，单位为core数
 	Cpu string `protobuf:"bytes,1,opt,name=cpu,proto3" json:"cpu,omitempty"`
-	// 内存限制，单位可以为字节
+	//内存限制，单位可以为字节
 	Mem string `protobuf:"bytes,2,opt,name=mem,proto3" json:"mem,omitempty"`
 	// mvm内对容器的cpu限制，单位为core数
 	CpuLimit string `protobuf:"bytes,3,opt,name=cpu_limit,json=cpuLimit,proto3" json:"cpu_limit,omitempty"`
@@ -3864,7 +3864,10 @@ type CubeSandbox struct {
 	// Stored primary-container status or exit reason for sandbox Info. Kept here
 	// instead of Container to match the sandbox detail response; Status.Message
 	// is deliberately not exposed.
-	ErrorReason   string `protobuf:"bytes,10,opt,name=error_reason,json=errorReason,proto3" json:"error_reason,omitempty"`
+	ErrorReason string `protobuf:"bytes,10,opt,name=error_reason,json=errorReason,proto3" json:"error_reason,omitempty"`
+	// Current primary-container execution (StartedAt:Pid), set only while running.
+	// Master uses this internal identity to bind runtime volume attach requests.
+	ExecutionId   string `protobuf:"bytes,11,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3965,6 +3968,13 @@ func (x *CubeSandbox) GetPrivateCubeboxStorageData() []byte {
 func (x *CubeSandbox) GetErrorReason() string {
 	if x != nil {
 		return x.ErrorReason
+	}
+	return ""
+}
+
+func (x *CubeSandbox) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
 	}
 	return ""
 }
@@ -7661,7 +7671,7 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\bext_info\x18\x04 \x03(\v2D.cubelet.services.cubebox.v1.DestroyCubeSandboxResponse.ExtInfoEntryR\aextInfo\x1a:\n" +
 	"\fExtInfoEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x98\x04\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xbb\x04\n" +
 	"\vCubeSandbox\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1d\n" +
@@ -7676,7 +7686,8 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\tpaused_at\x18\b \x01(\x03R\bpausedAt\x12?\n" +
 	"\x1cprivate_cubebox_storage_data\x18\t \x01(\fR\x19privateCubeboxStorageData\x12!\n" +
 	"\ferror_reason\x18\n" +
-	" \x01(\tR\verrorReason\x1a9\n" +
+	" \x01(\tR\verrorReason\x12!\n" +
+	"\fexecution_id\x18\v \x01(\tR\vexecutionId\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd1\x04\n" +

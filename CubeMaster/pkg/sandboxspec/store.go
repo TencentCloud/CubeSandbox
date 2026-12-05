@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package sandboxspec persists the canonical create-time spec of a sandbox.
+// Package sandboxspec persists a sandbox's canonical create-time spec and
+// confirmed runtime volume mounts.
 //
 // Motivation: when control-plane flows (e.g. snapshot create) need to act on
 // a running sandbox, they previously required the caller to re-supply the
@@ -109,6 +110,24 @@ func doPut(ctx context.Context, sandboxID string, req *sandboxtypes.CreateCubeSa
 	if err != nil {
 		return err
 	}
+	// Only the trusted restore field may establish inherited device identity.
+	delete(canonical.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
+	if raw := req.RuntimeVolumeRestoreMounts; raw != "" {
+		canonical.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts] = raw
+		mounts, err := RuntimeVolumeMountsForCapture(canonical, nil)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(mounts)
+		if err != nil {
+			return err
+		}
+		if len(mounts) == 0 {
+			delete(canonical.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
+		} else {
+			canonical.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts] = string(data)
+		}
+	}
 	payload, err := json.Marshal(canonical)
 	if err != nil {
 		return err
@@ -186,23 +205,35 @@ func persistFailureReason(err error) string {
 
 // Get returns a deep copy of the canonical request for sandboxID.
 func Get(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+	rec, err := getSpecRow(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeSpec(rec)
+}
+
+func getSpecRow(ctx context.Context, sandboxID string) (*models.SandboxSpec, error) {
 	client := getDB()
 	if client == nil {
 		return nil, ErrSandboxSpecStoreNotReady
 	}
+	return getSpecRowWithDB(client.WithContext(ctx), sandboxID)
+}
+
+func getSpecRowWithDB(client *gorm.DB, sandboxID string) (*models.SandboxSpec, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return nil, errors.New("sandboxspec.Get: sandbox_id is required")
 	}
 	var rec models.SandboxSpec
-	if err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+	if err := client.Table(constants.SandboxSpecTableName).
 		Where("sandbox_id = ?", sandboxID).First(&rec).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrSandboxSpecNotFound
 		}
 		return nil, err
 	}
-	return decodeSpec(&rec)
+	return &rec, nil
 }
 
 // GetCreatedAt returns the durable creation time of the sandbox spec. The
@@ -347,6 +378,12 @@ func decodeSpec(rec *models.SandboxSpec) (*sandboxtypes.CreateCubeSandboxReq, er
 	if err := json.Unmarshal([]byte(rec.RequestJSON), out); err != nil {
 		return nil, err
 	}
+	if raw, found := out.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts]; found {
+		if _, err := RuntimeVolumeMountsForCapture(out, nil); err != nil {
+			return nil, err
+		}
+		out.RuntimeVolumeRestoreMounts = raw
+	}
 	if strings.TrimSpace(out.Backend) == "" && strings.TrimSpace(rec.Backend) != "" {
 		out.Backend = rec.Backend
 	}
@@ -440,6 +477,7 @@ func CanonicalizeRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.
 	if err := json.Unmarshal(payload, out); err != nil {
 		return nil, err
 	}
+	out.RuntimeVolumeRestoreMounts = req.RuntimeVolumeRestoreMounts
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
