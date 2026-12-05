@@ -120,18 +120,12 @@ func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	return nil
 }
 
-// BootstrapJWTSecret loads or creates the JWT signing secret from t_system_setting.
-// If JWT_SECRET env var is set, it takes priority and is NOT overwritten.
-// Otherwise, a random 32-byte secret is generated, persisted to the system
-// settings table, and returned.  This allows zero-config deployment — the
-// secret is auto-generated on first run and reused on subsequent runs.
+// BootstrapJWTSecret returns JWT_SECRET or the persisted signing secret.
 func (s *Store) BootstrapJWTSecret(ctx context.Context, envSecret string) (string, error) {
 	if envSecret != "" {
 		return envSecret, nil
 	}
-	// Use GetOrCreateSystemSetting (INSERT IGNORE + read-back) so that
-	// concurrent starts (process restart overlap, multi-replica) all
-	// converge on the same value instead of overwriting each other.
+	// Concurrent starts converge on the same secret.
 	generated, err := crypto.GenerateMasterKeyB64()
 	if err != nil {
 		return "", fmt.Errorf("generate JWT secret: %w", err)
@@ -139,6 +133,9 @@ func (s *Store) BootstrapJWTSecret(ctx context.Context, envSecret string) (strin
 	winner, err := s.GetOrCreateSystemSetting(ctx, "jwt_secret", generated)
 	if err != nil {
 		return "", fmt.Errorf("persist JWT secret: %w", err)
+	}
+	if winner == "" {
+		return "", fmt.Errorf("persist JWT secret: empty secret read back")
 	}
 	if winner == generated {
 		logging.G(ctx).Info("JWT secret auto-generated and persisted to database (t_system_setting)")
