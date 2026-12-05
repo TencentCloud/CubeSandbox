@@ -324,11 +324,13 @@ const (
 	AnnotationPmemContainerPrefix      = "pmem-cntr"
 	AnnotationPmemLangPrefix           = "pmem-lang"
 	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
-	AnnotationAppSnapshotCreate        = "cube.appsnapshot.create"
-	AnnotationAppSnapshotRestore       = "cube.appsnapshot.restore"
-	AnnotationAppSnapshotContainerID   = "cube.appsnapshot.container.id"
-	AnnotationSnapshotDisable          = "cube.snapshot.disable"
-	AnnotationAppSnapshotFinished      = "cube.appsnapshot.finished"
+	// AnnotationPmemOSImageID matches CubeShim's HYP_OS_IMAGE_ID for the built-in guest OS PMEM device.
+	AnnotationPmemOSImageID          = "pmem-cube-os-image"
+	AnnotationAppSnapshotCreate      = "cube.appsnapshot.create"
+	AnnotationAppSnapshotRestore     = "cube.appsnapshot.restore"
+	AnnotationAppSnapshotContainerID = "cube.appsnapshot.container.id"
+	AnnotationSnapshotDisable        = "cube.snapshot.disable"
+	AnnotationAppSnapshotFinished    = "cube.appsnapshot.finished"
 
 	DefaultSnapshotDir = "/usr/local/services/cubetoolbox/cube-snapshot"
 

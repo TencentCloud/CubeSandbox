@@ -20,29 +20,46 @@ import (
 func TestResolveSnapshotRuntimeArtifactsFallsBackToSnapshotConfig(t *testing.T) {
 	t.Parallel()
 
-	snapshotPath := t.TempDir()
-	configDir := filepath.Join(snapshotPath, "snapshot")
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll error=%v", err)
-	}
-
-	configJSON := `{
-		"payload": {
-			"kernel": "/opt/cube/kernel/image.vm"
+	cases := []struct {
+		name       string
+		configJSON string
+	}{
+		{
+			name: "os pmem before business pmem",
+			configJSON: `{
+				"payload": {
+					"kernel": "/opt/cube/kernel/image.vm"
+				},
+				"pmem": [
+					{
+						"id": "pmem-cube-os-image",
+						"file": "/opt/cube/guest-image.ext4"
+					},
+					{
+						"id": "pmem-cubebox-image-0",
+						"file": "/opt/cube/app-image.ext4"
+					}
+				]
+			}`,
 		},
-		"pmem": [
-			{
-				"id": "_pmem0",
-				"file": "/opt/cube/guest-image.ext4"
-			},
-			{
-				"id": "pmem-cubebox-image-0",
-				"file": "/opt/cube/app-image.ext4"
-			}
-		]
-	}`
-	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(configJSON), 0o644); err != nil {
-		t.Fatalf("WriteFile error=%v", err)
+		{
+			name: "business pmem before os pmem",
+			configJSON: `{
+				"payload": {
+					"kernel": "/opt/cube/kernel/image.vm"
+				},
+				"pmem": [
+					{
+						"id": "pmem-cubebox-image-0",
+						"file": "/opt/cube/app-image.ext4"
+					},
+					{
+						"id": "pmem-cube-os-image",
+						"file": "/opt/cube/guest-image.ext4"
+					}
+				]
+			}`,
+		},
 	}
 
 	localTemplate := &templatetypes.LocalRunTemplate{
@@ -55,16 +72,93 @@ func TestResolveSnapshotRuntimeArtifactsFallsBackToSnapshotConfig(t *testing.T) 
 		},
 	}
 
-	p := &cubeboxInstancePlugin{}
-	kernelPath, imagePath, err := p.resolveSnapshotRuntimeArtifacts(snapshotPath, localTemplate)
-	if err != nil {
-		t.Fatalf("resolveSnapshotRuntimeArtifacts error=%v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			snapshotPath := t.TempDir()
+			configDir := filepath.Join(snapshotPath, "snapshot")
+			if err := os.MkdirAll(configDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll error=%v", err)
+			}
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(tc.configJSON), 0o644); err != nil {
+				t.Fatalf("WriteFile error=%v", err)
+			}
+
+			p := &cubeboxInstancePlugin{}
+			kernelPath, imagePath, err := p.resolveSnapshotRuntimeArtifacts(snapshotPath, localTemplate)
+			if err != nil {
+				t.Fatalf("resolveSnapshotRuntimeArtifacts error=%v", err)
+			}
+			if kernelPath != "/opt/cube/kernel/image.vm" {
+				t.Fatalf("kernelPath=%q, want %q", kernelPath, "/opt/cube/kernel/image.vm")
+			}
+			if imagePath != "/opt/cube/guest-image.ext4" {
+				t.Fatalf("imagePath=%q, want %q", imagePath, "/opt/cube/guest-image.ext4")
+			}
+		})
 	}
-	if kernelPath != "/opt/cube/kernel/image.vm" {
-		t.Fatalf("kernelPath=%q, want %q", kernelPath, "/opt/cube/kernel/image.vm")
+}
+
+func TestResolveSnapshotRuntimeArtifactsFallbackRejectsMissingOSImage(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		configJSON string
+	}{
+		{
+			name: "business pmem only",
+			configJSON: `{
+				"payload": {
+					"kernel": "/opt/cube/kernel/image.vm"
+				},
+				"pmem": [
+					{
+						"id": "pmem-cubebox-image-0",
+						"file": "/opt/cube/app-image.ext4"
+					}
+				]
+			}`,
+		},
+		{
+			name: "os pmem with empty file",
+			configJSON: `{
+				"payload": {
+					"kernel": "/opt/cube/kernel/image.vm"
+				},
+				"pmem": [
+					{
+						"id": "pmem-cube-os-image",
+						"file": "   "
+					},
+					{
+						"id": "pmem-cubebox-image-0",
+						"file": "/opt/cube/app-image.ext4"
+					}
+				]
+			}`,
+		},
 	}
-	if imagePath != "/opt/cube/app-image.ext4" {
-		t.Fatalf("imagePath=%q, want %q", imagePath, "/opt/cube/app-image.ext4")
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			snapshotPath := t.TempDir()
+			configDir := filepath.Join(snapshotPath, "snapshot")
+			if err := os.MkdirAll(configDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll error=%v", err)
+			}
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(tc.configJSON), 0o644); err != nil {
+				t.Fatalf("WriteFile error=%v", err)
+			}
+
+			p := &cubeboxInstancePlugin{}
+			if _, imagePath, err := p.resolveSnapshotRuntimeArtifacts(snapshotPath, &templatetypes.LocalRunTemplate{}); err == nil {
+				t.Fatalf("expected error when os pmem is missing, got imagePath=%q", imagePath)
+			}
+		})
 	}
 }
 

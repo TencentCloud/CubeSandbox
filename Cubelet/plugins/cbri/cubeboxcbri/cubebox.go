@@ -585,7 +585,7 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 	}
 	if imagePath == "" {
 		for _, p := range cfg.Pmem {
-			if strings.HasPrefix(p.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) && strings.TrimSpace(p.File) != "" {
+			if strings.TrimSpace(p.ID) == constants.AnnotationPmemOSImageID && strings.TrimSpace(p.File) != "" {
 				imagePath = strings.TrimSpace(p.File)
 				break
 			}
