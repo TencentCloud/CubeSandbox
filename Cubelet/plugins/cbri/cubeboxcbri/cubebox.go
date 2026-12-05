@@ -584,8 +584,9 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 		kernelPath = strings.TrimSpace(cfg.Payload.Kernel)
 	}
 	if imagePath == "" {
+		// The shim's built-in OS plane is separate from business image PMEMs.
 		for _, p := range cfg.Pmem {
-			if strings.HasPrefix(p.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) && strings.TrimSpace(p.File) != "" {
+			if p.ID == "pmem-cube-os-image" && strings.TrimSpace(p.File) != "" {
 				imagePath = strings.TrimSpace(p.File)
 				break
 			}

@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -20,51 +21,61 @@ import (
 func TestResolveSnapshotRuntimeArtifactsFallsBackToSnapshotConfig(t *testing.T) {
 	t.Parallel()
 
-	snapshotPath := t.TempDir()
-	configDir := filepath.Join(snapshotPath, "snapshot")
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll error=%v", err)
-	}
-
-	configJSON := `{
-		"payload": {
-			"kernel": "/opt/cube/kernel/image.vm"
-		},
-		"pmem": [
-			{
-				"id": "_pmem0",
-				"file": "/opt/cube/guest-image.ext4"
-			},
-			{
-				"id": "pmem-cubebox-image-0",
-				"file": "/opt/cube/app-image.ext4"
+	// The shim stores two built-in PMEM devices before any business images.
+	// Restore must select the OS plane, independently of device order.
+	const (
+		osImage  = `{"id":"pmem-cube-os-image","file":"/opt/cube/guest-image.ext4"}`
+		agent    = `{"id":"pmem-cube-agent","file":"/opt/cube/cube-agent.ext4"}`
+		business = `{"id":"pmem-cubebox-image-0","file":"/opt/cube/app-image.ext4"}`
+	)
+	for _, tc := range []struct {
+		name    string
+		pmems   []string
+		wantErr bool
+	}{
+		{name: "builtins first", pmems: []string{osImage, agent, business}},
+		{name: "business first", pmems: []string{business, agent, osImage}},
+		{name: "missing OS", pmems: []string{agent, business}, wantErr: true},
+		{name: "empty OS path", pmems: []string{`{"id":"pmem-cube-os-image","file":""}`, agent, business}, wantErr: true},
+		{name: "different OS id", pmems: []string{`{"id":"pmem-cube-os-image-extra","file":"/opt/cube/other.ext4"}`, business}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshotPath := t.TempDir()
+			configDir := filepath.Join(snapshotPath, "snapshot")
+			if err := os.MkdirAll(configDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll error=%v", err)
 			}
-		]
-	}`
-	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(configJSON), 0o644); err != nil {
-		t.Fatalf("WriteFile error=%v", err)
-	}
-
-	localTemplate := &templatetypes.LocalRunTemplate{
-		Componts: map[string]templatetypes.LocalComponent{
-			templatetypes.CubeComponentCubeShim: {
-				Component: templatetypes.MachineComponent{
-					Path: "/opt/cube/shim/containerd-shim-cube-rs",
+			configJSON := `{"payload":{"kernel":"/opt/cube/kernel/image.vm"},"pmem":[` + strings.Join(tc.pmems, ",") + `]}`
+			if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(configJSON), 0o644); err != nil {
+				t.Fatalf("WriteFile error=%v", err)
+			}
+			localTemplate := &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim: {
+						Component: templatetypes.MachineComponent{
+							Path: "/opt/cube/shim/containerd-shim-cube-rs",
+						},
+					},
 				},
-			},
-		},
-	}
-
-	p := &cubeboxInstancePlugin{}
-	kernelPath, imagePath, err := p.resolveSnapshotRuntimeArtifacts(snapshotPath, localTemplate)
-	if err != nil {
-		t.Fatalf("resolveSnapshotRuntimeArtifacts error=%v", err)
-	}
-	if kernelPath != "/opt/cube/kernel/image.vm" {
-		t.Fatalf("kernelPath=%q, want %q", kernelPath, "/opt/cube/kernel/image.vm")
-	}
-	if imagePath != "/opt/cube/app-image.ext4" {
-		t.Fatalf("imagePath=%q, want %q", imagePath, "/opt/cube/app-image.ext4")
+			}
+			p := &cubeboxInstancePlugin{}
+			kernelPath, imagePath, err := p.resolveSnapshotRuntimeArtifacts(snapshotPath, localTemplate)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "no os image component") {
+					t.Fatalf("missing usable OS image must fail, got image=%q err=%v", imagePath, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveSnapshotRuntimeArtifacts error=%v", err)
+			}
+			if kernelPath != "/opt/cube/kernel/image.vm" {
+				t.Fatalf("kernelPath=%q, want %q", kernelPath, "/opt/cube/kernel/image.vm")
+			}
+			if imagePath != "/opt/cube/guest-image.ext4" {
+				t.Fatalf("imagePath=%q, want %q", imagePath, "/opt/cube/guest-image.ext4")
+			}
+		})
 	}
 }
 
