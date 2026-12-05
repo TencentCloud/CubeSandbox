@@ -23,12 +23,12 @@ type fakeArtifactStore struct {
 	uploads    []string
 }
 
-func (f *fakeArtifactStore) Upload(_ context.Context, artifactID, localPath, sha256 string) (string, error) {
+func (f *fakeArtifactStore) Upload(_ context.Context, artifactID, localPath, sha256 string) (string, string, error) {
 	if f.uploadErr != nil {
-		return "", f.uploadErr
+		return "", "", f.uploadErr
 	}
 	f.uploads = append(f.uploads, artifactID)
-	return "bucket/" + artifactID + ".ext4", nil
+	return "bucket/" + artifactID + ".ext4", "uploaded-sum", nil
 }
 
 func (f *fakeArtifactStore) BackendName() string { return f.backend }
@@ -91,6 +91,25 @@ func TestUploadBuiltArtifactReturnsDownloadURL(t *testing.T) {
 		t.Fatal("expected a download URL for a successfully uploaded artifact")
 	}
 	mustExist(t, ext4Path)
+}
+
+// A build that skipped hashing takes the digest the store computed while
+// uploading; a digest the build already has is kept.
+func TestUploadBuiltArtifactFillsSHA256FromUpload(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", root)
+	ext4Path, _ := writeBuiltArtifact(t, root, "rfs-upload-003")
+	store := &fakeArtifactStore{backend: "s3"}
+
+	for _, tt := range []struct{ in, want string }{{"", "uploaded-sum"}, {"sha", "sha"}} {
+		result := &image.BuildResult{Ext4Path: ext4Path, SHA256: tt.in}
+		if _, err := uploadBuiltArtifact(t.Context(), store, "rfs-upload-003", result, log.G(t.Context())); err != nil {
+			t.Fatalf("uploadBuiltArtifact: %v", err)
+		}
+		if result.SHA256 != tt.want {
+			t.Fatalf("SHA256 = %q, want %q", result.SHA256, tt.want)
+		}
+	}
 }
 
 // A failed Put is terminal: the build fails AND the local copy goes with it.

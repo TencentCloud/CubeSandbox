@@ -350,7 +350,7 @@ func runBuildLocked(
 	reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
 	var caBakeResult cube_egress_ca.Result
 	var resolvedUser *templatecenter.ResolvedTemplateUser
-	opts := image.BuildOptions{ArtifactID: artifactID}
+	opts := image.BuildOptions{ArtifactID: artifactID, SkipSHA256: s3CfgEnabled && s3Client != nil}
 	opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
 		// Resolve --user against the image's own /etc/passwd before anything
 		// is baked in. Requests without a user skip this entirely.
@@ -672,7 +672,7 @@ func isBuildInProgress(storeDir string) bool {
 // An interface so the upload-failure and reclaim matrix is exercised by tests
 // without a live bucket.
 type artifactUploader interface {
-	Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, error)
+	Upload(ctx context.Context, artifactID, localPath, sha256 string) (string, string, error)
 	BackendName() string
 	Stat(ctx context.Context, artifactID string) (bool, error)
 	PresignedGetURL(ctx context.Context, artifactID string) (string, error)
@@ -697,11 +697,15 @@ func uploadBuiltArtifact(
 	if store == nil {
 		return "", nil
 	}
-	if _, err := store.Upload(ctx, artifactID, result.Ext4Path, result.SHA256); err != nil {
+	_, sum, err := store.Upload(ctx, artifactID, result.Ext4Path, result.SHA256)
+	if err != nil {
 		logger.Warnf("upload artifact %s to %s store failed, discarding the local copy: %v",
 			artifactID, store.BackendName(), err)
 		purgeLocalArtifactCopy(result.Ext4Path, logger)
 		return "", fmt.Errorf("upload artifact to %s store: %w", store.BackendName(), err)
+	}
+	if result.SHA256 == "" {
+		result.SHA256 = sum
 	}
 	url, missing := artifactDownloadURL(ctx, true, store, artifactID, logger)
 	if missing {
