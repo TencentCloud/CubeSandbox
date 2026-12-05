@@ -484,6 +484,7 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 | TLS error on dotted bucket names | Use a dot-free bucket name or set `S3FS_EXTRA_OPTS=-ouse_path_request_style` (also typically needed for MinIO) |
 | Omitting `driver` hits the wrong plugin | Omitting `driver` picks the first `volume_plugins` entry; pass `driver` explicitly in multi-driver clusters |
 | Remote SDK file I/O fails | Verify `CUBE_PROXY_NODE_IP` is set and CubeProxy / CubeAPI are reachable |
+| Sandbox destroy fails with `DestroyStorageFailed` (`mounts remain` or `unexpected non-directory entry` under `/data/cubelet/hostdir/<sandboxID>`) | Hostdir cleanup fails closed and only removes empty staging directories to protect host data; detach any remaining mounts inside Cubelet's mount namespace (`nsenter -t <cubelet-pid> -m umount -l <path>`, see [Debugging and Troubleshooting](./volume-plugin.md#debugging-and-troubleshooting)) or remove leftover files manually, then retry destroy |
 
 ---
 

@@ -484,6 +484,7 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 | 桶名含点号导致 TLS 校验失败 | 改用无点号桶名，或在配置中设置 `S3FS_EXTRA_OPTS=-ouse_path_request_style`（MinIO 通常也需要） |
 | 省略 `driver` 时没走到预期插件 | 省略 `driver` 取 `volume_plugins` 列表第一项；多驱动集群建议显式指定 `driver` |
 | 远程 SDK 读写挂载目录失败 | 检查是否设置了 `CUBE_PROXY_NODE_IP`，以及 CubeProxy / CubeAPI 网络连通性 |
+| 沙箱销毁失败并报 `DestroyStorageFailed`（日志提示 `/data/cubelet/hostdir/<sandboxID>` 存在 `mounts remain` 或 `unexpected non-directory entry`） | Hostdir 清理采用 fail-closed 机制，仅删除空 staging 目录以防止误删宿主机数据；按 [调试与排障](./volume-plugin.md#调试与排障) 进入 Cubelet mount namespace 卸载残留挂载（`nsenter -t <cubelet-pid> -m umount -l <path>`）或清理异常残留文件后再重试销毁 |
 
 ---
 
