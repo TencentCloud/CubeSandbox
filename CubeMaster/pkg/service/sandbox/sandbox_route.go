@@ -30,12 +30,6 @@ const (
 	routeSourceStaleFallback
 )
 
-type routeResolveResult struct {
-	HostID string
-	HostIP string
-	Source routeResolveSource
-}
-
 // routeResolution is the single resolver's output.
 type routeResolution struct {
 	Host   sandboxHost
@@ -120,9 +114,8 @@ func sandboxRouteWith(ctx context.Context, sandboxID string,
 
 // sandboxRouteAuthoritative reads the shared proxy map regardless of cache
 // freshness; lifecycle decisions use it.
-func sandboxRouteAuthoritative(ctx context.Context, sandboxID string) routeResolveResult {
-	res := resolveSandboxRoute(ctx, sandboxID, true, getSandboxProxyMapFn)
-	return routeResolveResult{HostID: res.Host.ID, HostIP: res.Host.IP, Source: res.Source}
+func sandboxRouteAuthoritative(ctx context.Context, sandboxID string) routeResolution {
+	return resolveSandboxRoute(ctx, sandboxID, true, getSandboxProxyMapFn)
 }
 
 // fromLocalCache reports whether the route came from this process's cache.

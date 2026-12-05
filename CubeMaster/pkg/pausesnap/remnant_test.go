@@ -30,9 +30,19 @@ func TestDestroyCrossNodeRemnantReturnsErrors(t *testing.T) {
 	t.Cleanup(func() { destroyOnCubelet, cubeletAddr = origDestroy, origAddr })
 	cubeletAddr = func(ip string) string { return ip }
 
-	// Node missing from the view.
+	// Node view not loaded: fail closed.
 	err := DestroyCrossNodeRemnant(ctx, req, rec, "node-b", "10.0.0.8")
-	require.ErrorContains(t, err, "not in the node view")
+	require.ErrorContains(t, err, "node view is not ready")
+
+	// Node view ready but the target was removed: skip the node call.
+	localcache.SetNodeForTest(&node.Node{InsID: "node-x", IP: "10.0.0.9", Healthy: true})
+	called := false
+	destroyOnCubelet = func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+		called = true
+		return nil, errors.New("must not be called")
+	}
+	require.NoError(t, DestroyCrossNodeRemnant(ctx, req, rec, "node-b", "10.0.0.8"))
+	require.False(t, called)
 
 	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true})
 

@@ -248,6 +248,10 @@ func TestCallCubeletReResolvesMovedRouteInsideLock(t *testing.T) {
 // resume already created the sandbox on.
 func TestDestroyCrossNodeResumeRemnantDestroysTarget(t *testing.T) {
 	const id = "sb-resume-remnant"
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true})
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
@@ -265,11 +269,11 @@ func TestDestroyCrossNodeResumeRemnantDestroysTarget(t *testing.T) {
 	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: id}
 	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "10.0.0.1"}
 
-	pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-b", "10.0.0.8")
+	require.NoError(t, pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-b", "10.0.0.8"))
 	require.Equal(t, []string{"10.0.0.8"}, destroyed, "the remnant on the authoritative node must be destroyed")
 
 	destroyed = nil
-	pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-a", "10.0.0.1")
+	require.NoError(t, pausesnap.DestroyCrossNodeRemnant(context.Background(), req, rec, "node-a", "10.0.0.1"))
 	assert.Empty(t, destroyed, "a binding on the same node is not a remnant")
 }
 
@@ -368,7 +372,7 @@ func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
 		return fn(ctx)
 	})
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
-		return &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
+		return &pausesnap.Record{SandboxID: id, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
 	})
 	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
 		return true, nil

@@ -163,33 +163,16 @@ func HasSandboxRoute(ctx context.Context, sandboxID string) bool {
 	if isSandboxCacheFresh(cached) && !IsTombstone(cached) {
 		return true
 	}
-	if cached != nil && !IsTombstone(cached) {
-		if !RouteReadAllowed() {
-			return true
-		}
-		var found, gone bool
-		if !RouteReadBounded(ctx, func() {
-			if pm, ok := GetSandboxProxyMap(ctx, sandboxID); ok && pm != nil &&
-				(pm.HostID != "" || pm.HostIP != "") {
-				found = true
-				return
-			}
-			gone = ProxyRouteGone(ctx, sandboxID)
-		}) {
-			return true
-		}
-		if found {
-			return true
-		}
-		if gone {
-			TombstoneSandboxCacheIfPresent(sandboxID)
-			return false
-		}
+	_, state := ReadProxyRoute(ctx, sandboxID)
+	switch state {
+	case RouteReadFound:
+		return true
+	case RouteReadGone:
+		TombstoneSandboxCacheIfPresent(sandboxID)
+		return false
+	default:
 		return true
 	}
-	// Absent or tombstone: query the proxy table directly.
-	_, ok := GetSandboxProxyMap(ctx, sandboxID)
-	return ok
 }
 
 // ExpireSandboxCache marks an entry stale without forgetting the sandbox ID.

@@ -279,6 +279,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		}
 		// Recompute inside the lock: the queued task may predate a move.
 		nodeLost := taskNodeMarkedDown(t.NodeID, hostIP)
+		authNodeID := t.NodeID
 
 		switch {
 		case t.CreateFailover:
@@ -298,18 +299,12 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			}
 			nodeLost = true
 		default:
-			if authID, authIP, state := taskAuthoritativeHost(ctx, req.GetSandboxID()); state == taskRouteFound {
+			if authID, authIP, state := taskAuthoritativeHost(ctx, req.GetSandboxID()); state == localcache.RouteReadFound {
 				hostIP = authIP
 				callEp = cubeletAddrFn(authIP)
-				if authID != "" {
-					t.NodeID = authID
-					nodeLost = taskNodeMarkedDown(authID, hostIP)
-				} else {
-					// No HostID: judge by IP, not a stale NodeID.
-					t.NodeID = ""
-					nodeLost = taskNodeMarkedDown("", hostIP)
-				}
-				nodeOK = taskNodeReachable(authID, hostIP)
+				authNodeID = authID
+				nodeLost = taskNodeMarkedDown(authNodeID, hostIP)
+				nodeOK = taskNodeReachable(authNodeID, hostIP)
 			}
 		}
 		if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
@@ -324,18 +319,19 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 			if recErr != nil && !errors.Is(recErr, pausesnap.ErrNotFound) {
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", recErr.Error())
 			}
+			// Destroy any remnant before deleting the pause record so a failure can be retried.
+			if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
+				if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authNodeID, hostIP); err != nil {
+					log.G(ctx).Errorf("destroy cross-node resume remnant fail:%+v", err)
+					return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+						"destroy cross-node resume remnant: %s", err.Error())
+				}
+			}
 			handled, err := pausesnap.TryDeletePausedWithRecord(
 				ctx, req.GetRequestID(), req.GetSandboxID(), hostIP, pauseRec)
 			if err != nil {
 				log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
-			}
-			if handled {
-				if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, t.NodeID, hostIP); err != nil {
-					log.G(ctx).Errorf("destroy cross-node resume remnant fail:%+v", err)
-					return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
-						"destroy cross-node resume remnant: %s", err.Error())
-				}
 			}
 			if t.CreateFailover && !handled && !nodeOK {
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
@@ -417,52 +413,18 @@ func taskNodeReachable(hostID, hostIP string) bool {
 	return ok
 }
 
-// taskRouteState classifies an authoritative route read.
-type taskRouteState uint8
-
-const (
-	taskRouteInconclusive taskRouteState = iota
-	taskRouteFound
-	taskRouteGone
-)
-
 // taskAuthoritativeHost reads the shared route under the breaker.
-func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostIP string, state taskRouteState) {
-	if !localcache.RouteReadAllowed() {
-		return "", "", taskRouteInconclusive
+func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostIP string, state localcache.RouteReadState) {
+	pm, state := localcache.ReadProxyRoute(ctx, sandboxID)
+	if state != localcache.RouteReadFound {
+		return "", "", state
 	}
-	var (
-		pm *basetypes.SandboxProxyMap
-		ok bool
-	)
-	if !localcache.RouteReadBounded(ctx, func() { pm, ok = localcache.GetSandboxProxyMap(ctx, sandboxID) }) {
-		return "", "", taskRouteInconclusive
-	}
-	if ok && pm != nil {
-		hostID, hostIP = localcache.ResolveNodeIdentity(pm.HostID, pm.HostIP)
-		if hostIP != "" {
-			return hostID, hostIP, taskRouteFound
-		}
+	hostID, hostIP = localcache.ResolveNodeIdentity(pm.HostID, pm.HostIP)
+	if hostIP == "" {
 		// A route without a host cannot be attributed.
-		return "", "", taskRouteInconclusive
+		return "", "", localcache.RouteReadInconclusive
 	}
-	if !localcache.RouteReadHealthy() {
-		return "", "", taskRouteInconclusive
-	}
-	var (
-		absent  bool
-		absentE error
-	)
-	if !localcache.RouteReadBounded(ctx, func() { absent, absentE = localcache.ProxyRouteAbsent(ctx, sandboxID) }) {
-		return "", "", taskRouteInconclusive
-	}
-	if absentE != nil {
-		return "", "", taskRouteInconclusive
-	}
-	if absent {
-		return "", "", taskRouteGone
-	}
-	return "", "", taskRouteInconclusive
+	return hostID, hostIP, localcache.RouteReadFound
 }
 
 // taskEvacuatedToLiveNode reports whether the route names a node other than the
@@ -470,9 +432,9 @@ func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostI
 func taskEvacuatedToLiveNode(ctx context.Context, sandboxID, lostNodeID, lostHostIP string) (evacuated, known bool) {
 	hostID, hostIP, state := taskAuthoritativeHost(ctx, sandboxID)
 	switch state {
-	case taskRouteInconclusive:
+	case localcache.RouteReadInconclusive:
 		return false, false
-	case taskRouteGone:
+	case localcache.RouteReadGone:
 		// Only the pause binding remains; there is no live route to protect.
 		return false, true
 	}

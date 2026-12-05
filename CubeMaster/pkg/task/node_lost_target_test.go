@@ -185,7 +185,7 @@ func TestDestroyTaskKeepsRouteWhenRemnantFails(t *testing.T) {
 		return fn(ctx)
 	})
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
-		return &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
+		return &pausesnap.Record{SandboxID: id, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
 	})
 	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
 		return true, nil

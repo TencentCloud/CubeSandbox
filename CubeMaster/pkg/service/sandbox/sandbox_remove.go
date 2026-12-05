@@ -226,18 +226,19 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 		if recErr != nil && !errors.Is(recErr, pausesnap.ErrNotFound) {
 			return recErr
 		}
-		handled, err := pausesnap.TryDeletePausedWithRecord(
-			ctx, req.GetRequestID(), sandboxID, authHostIP, pauseRec)
-		if err != nil {
-			log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
-			return err
-		}
-		if handled {
+		// Destroy any remnant before deleting the pause record so a failure can be retried.
+		if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
 			if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP); err != nil {
 				log.G(ctx).Errorf("delete: cross-node resume remnant sandbox=%s: %v", sandboxID, err)
 				return ret.Errorf(errorcode.ErrorCode_MasterInternalError,
 					"cross-node resume remnant cleanup failed: %s", err.Error())
 			}
+		}
+		handled, err := pausesnap.TryDeletePausedWithRecord(
+			ctx, req.GetRequestID(), sandboxID, authHostIP, pauseRec)
+		if err != nil {
+			log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
+			return err
 		}
 		if !handled && nodeOK {
 			rsp, err := cubelet.Destroy(ctx, callEp, req)
@@ -282,8 +283,8 @@ func authoritativeDestroyHost(ctx context.Context, sandboxID, nodeID, callEp str
 	if res.Source == routeSourceStaleFallback {
 		log.G(ctx).Warnf("delete: sandbox=%s proxy map read degraded, using the local route", sandboxID)
 	}
-	if res.HostIP != "" {
-		hostID, hostIP = strings.TrimSpace(res.HostID), strings.TrimSpace(res.HostIP)
+	if res.Host.IP != "" {
+		hostID, hostIP = strings.TrimSpace(res.Host.ID), strings.TrimSpace(res.Host.IP)
 	} else {
 		// No authoritative route: keep the pre-lock resolution.
 		hostID = strings.TrimSpace(nodeID)

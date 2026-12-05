@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -34,9 +35,15 @@ func DestroyCrossNodeRemnant(ctx context.Context, req *cubebox.DestroyCubeSandbo
 	if !moved {
 		return nil
 	}
+	if !localcache.IsNodeViewReady() {
+		// Fail closed until the node view loads.
+		return fmt.Errorf("cross-node resume remnant: node view is not ready")
+	}
 	if _, ok := localcache.LookupNode(authHostID, authHostIP); !ok {
-		return fmt.Errorf("cross-node resume remnant node %s (%s) is not in the node view",
+		// Target node was removed: skip the node call, like a normal delete.
+		log.G(ctx).Warnf("delete: cross-node resume remnant target %s (%s) is not in the node view; skipping the node call",
 			authHostID, authHostIP)
+		return nil
 	}
 	rsp, err := destroyOnCubelet(ctx, cubeletAddr(authHostIP), req)
 	if err != nil {

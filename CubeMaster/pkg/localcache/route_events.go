@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -265,13 +266,6 @@ func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 	return err
 }
 
-// publishSandboxRouteInvalidateOnce publishes one invalidate hint.
-func publishSandboxRouteInvalidateOnce(ctx context.Context, sandboxID string) {
-	_ = publishSandboxRouteEventOnce(ctx, routeEvent{
-		SandboxID: sandboxID, Op: routeOpInvalidate, Origin: routeEventReplicaID,
-	})
-}
-
 // runSandboxRouteEventsConsumer retries tip discovery and survives a read panic.
 func (l *local) runSandboxRouteEventsConsumer(ctx context.Context) {
 	cursor := ""
@@ -400,14 +394,13 @@ func streamIDLess(a, b string) bool {
 }
 
 func splitStreamID(id string) (int64, int64, bool) {
-	for i := 0; i < len(id); i++ {
-		if id[i] == '-' {
-			ms, err1 := strconv.ParseInt(id[:i], 10, 64)
-			seq, err2 := strconv.ParseInt(id[i+1:], 10, 64)
-			return ms, seq, err1 == nil && err2 == nil
-		}
+	msStr, seqStr, ok := strings.Cut(id, "-")
+	if !ok {
+		return 0, 0, false
 	}
-	return 0, 0, false
+	ms, err1 := strconv.ParseInt(msStr, 10, 64)
+	seq, err2 := strconv.ParseInt(seqStr, 10, 64)
+	return ms, seq, err1 == nil && err2 == nil
 }
 
 // readSandboxRouteEvents runs one XREAD BLOCK and decodes the events.

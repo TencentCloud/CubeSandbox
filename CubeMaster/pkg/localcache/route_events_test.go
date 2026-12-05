@@ -40,6 +40,13 @@ func shortRouteEventsBlock(t *testing.T) {
 	t.Cleanup(func() { routeEventsBlock = orig })
 }
 
+// publishSandboxRouteInvalidateOnce writes one invalidate hint.
+func publishSandboxRouteInvalidateOnce(ctx context.Context, sandboxID string) {
+	_ = publishSandboxRouteEventOnce(ctx, routeEvent{
+		SandboxID: sandboxID, Op: routeOpInvalidate, Origin: routeEventReplicaID,
+	})
+}
+
 // publishPeerRouteEvent writes one entry as another replica would, so the
 // local consumer does not skip it as its own echo.
 func publishPeerRouteEvent(t *testing.T, ctx context.Context, id, op string) {

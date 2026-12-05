@@ -528,7 +528,7 @@ func existingCrossNodeResumeTarget(
 		log.G(ctx).Warnf("resume: sandbox=%s route read is not authoritative; requiring a live probe before scheduling",
 			rec.SandboxID)
 	}
-	addCandidate(auth.HostID, auth.HostIP)
+	addCandidate(auth.Host.ID, auth.Host.IP)
 	addCandidate("", hostIP)
 
 	for _, candidate := range candidates {

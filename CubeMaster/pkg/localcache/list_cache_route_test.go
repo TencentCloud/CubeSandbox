@@ -38,7 +38,7 @@ func TestHasSandboxRouteExpiredChecksRedisAndFailsClosed(t *testing.T) {
 	gone.ApplyFunc(GetSandboxProxyMap, func(context.Context, string) (*types.SandboxProxyMap, bool) {
 		return nil, false
 	})
-	gone.ApplyFunc(ProxyRouteGone, func(context.Context, string) bool { return true })
+	gone.ApplyFunc(ProxyRouteAbsent, func(context.Context, string) (bool, error) { return true, nil })
 	assert.False(t, HasSandboxRoute(context.Background(), id))
 	assert.True(t, IsTombstone(GetSandboxCache(id)))
 	gone.Reset()

@@ -360,8 +360,8 @@ func resolveSandboxHost(ctx context.Context, sandboxID string) (hostID, hostIP s
 // resolveSandboxHostAuthoritative reads the shared route, with the pause-binding
 // fallback.
 func resolveSandboxHostAuthoritative(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
-	if res := sandboxRouteAuthoritative(ctx, sandboxID); res.HostIP != "" {
-		return res.HostID, res.HostIP, hostSourceRoute
+	if res := sandboxRouteAuthoritative(ctx, sandboxID); res.Host.IP != "" {
+		return res.Host.ID, res.Host.IP, hostSourceRoute
 	}
 	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
 		return hostID, hostIP, hostSourcePause

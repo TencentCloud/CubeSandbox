@@ -93,21 +93,21 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 		fromLocalCache(source) && !localcache.InSandboxSelfHealWindow(req.SandboxID) {
 		// A healthy node can stop hosting the sandbox after a move; retry once on the
 		// shared route.
-		if auth := sandboxRouteAuthoritative(ctx, req.SandboxID); auth.HostIP != "" && auth.HostIP != locatedHost {
-			retryEndpoint := cubelet.GetCubeletAddr(auth.HostIP)
+		if auth := sandboxRouteAuthoritative(ctx, req.SandboxID); auth.Host.IP != "" && auth.Host.IP != locatedHost {
+			retryEndpoint := cubelet.GetCubeletAddr(auth.Host.IP)
 			rsp.Data = nil
 			if err := doget(ctx, retryEndpoint, cubeletReq, rsp); err != nil {
 				// A transport failure is not "sandbox gone"; keep doget's error.
-				expireResolvedRouteOnFailure(req.SandboxID, auth.HostIP)
+				expireResolvedRouteOnFailure(req.SandboxID, auth.Host.IP)
 				return
 			}
 			if len(rsp.Data) > 0 {
 				// The authoritative read refreshed the cached host.
 				endpoint = retryEndpoint
-				locatedHost = auth.HostIP
+				locatedHost = auth.Host.IP
 				rt.CalleeEndpoint = retryEndpoint
 			}
-		} else if auth.Source == routeSourceRedis && auth.HostIP == locatedHost {
+		} else if auth.Source == routeSourceRedis && auth.Host.IP == locatedHost {
 			// Same host: skip repeated read-throughs briefly.
 			localcache.MarkSandboxSelfHealTried(req.SandboxID, time.Now().Add(infoSelfHealWindow))
 		}
