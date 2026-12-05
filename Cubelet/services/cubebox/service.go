@@ -38,6 +38,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/createid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
@@ -529,8 +530,13 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		release, rejected := s.cubeboxMgr.admitAndReserveResume(ctx, sid)
+	if constants.IsCubeRuntime(ctx) {
+		if err := createid.Assign(createInfo); err != nil {
+			rerr, _ := ret.FromError(err)
+			rsp.Ret = &errorcode.Ret{RetCode: rerr.Code(), RetMsg: rerr.Message()}
+			return rsp, nil
+		}
+		release, rejected := s.cubeboxMgr.admitAndReserve(ctx, createInfo)
 		if rejected != nil {
 			rsp.Ret.RetMsg = rejected.RetMsg
 			rsp.Ret.RetCode = rejected.RetCode
@@ -547,7 +553,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			id = strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
 		}
 		if id == "" && constants.IsCubeRuntime(ctx) {
-			id = utils.GenerateID()
+			id = createInfo.SandboxID
 			if req.Annotations == nil {
 				req.Annotations = map[string]string{}
 			}

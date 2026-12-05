@@ -709,6 +709,11 @@ func (l *local) createCubeboxContainer(ctx context.Context, flowOpts *workflow.C
 		}
 	}
 
+	if flowOpts.ReserveResources != nil {
+		if err := flowOpts.ReserveResources(sandBox.ResourceWithOverHead); err != nil {
+			return err
+		}
+	}
 	if err := l.saveCreateRow(ctx, flowOpts, sandBox); err != nil {
 		log.G(ctx).Warnf("saveSandBoxInfo failed.%s", err.Error())
 		return ret.Err(errorcode.ErrorCode_UpdateLocalMetaDataFailed, err.Error())

@@ -389,6 +389,11 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
 		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "%s", err)
 	}
 
+	if opts.ReserveResources != nil {
+		if err := opts.ReserveResources(resourceQuantity); err != nil {
+			return err
+		}
+	}
 	fullCgID, err = l.pool.Get(ctx, opts.GetSandboxID(), usePoolV2, numa)
 	if err != nil {
 		return ret.Errorf(errorcode.ErrorCode_CreateCgroupFailed, "%s", err)
