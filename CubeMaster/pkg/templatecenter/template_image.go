@@ -455,6 +455,10 @@ func applyTemplateImageJobPullProgress(info *types.TemplateImageJobInfo, progres
 	info.PullTotalLayers = progress.PullTotalLayers
 	info.PullCompletedLayers = progress.PullCompletedLayers
 	info.PullSpeedBPS = progress.PullSpeedBPS
+	info.BuildStep = progress.BuildStep
+	info.BuildStepUnit = progress.BuildStepUnit
+	info.BuildStepDone = progress.BuildStepDone
+	info.BuildStepTotal = progress.BuildStepTotal
 }
 
 func GetRootfsArtifactInfo(ctx context.Context, artifactID string) (*types.RootfsArtifactInfo, error) {

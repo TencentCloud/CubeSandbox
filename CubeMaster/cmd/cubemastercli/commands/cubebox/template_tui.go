@@ -247,7 +247,11 @@ func (m imageJobTUI) renderSteps() string {
 		case i == cur && failed:
 			b.WriteString("  " + tuiErrStyle.Render("✗ "+step) + "\n")
 		case i == cur:
-			b.WriteString("  " + m.spin.View() + tuiActiveStyle.Render(step) + "\n")
+			line := "  " + m.spin.View() + tuiActiveStyle.Render(step)
+			if detail := m.job.BuildStepText(); detail != "" && m.job.Phase == step {
+				line += "  " + tuiLabelStyle.Render(detail)
+			}
+			b.WriteString(line + "\n")
 		default:
 			b.WriteString("  " + tuiPendingStyle.Render("○ "+step) + "\n")
 		}

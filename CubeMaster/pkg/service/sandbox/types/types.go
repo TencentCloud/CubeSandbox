@@ -886,6 +886,10 @@ type TemplateImageJobInfo struct {
 	PullTotalLayers         int32               `json:"pull_total_layers,omitempty"`
 	PullCompletedLayers     int32               `json:"pull_completed_layers,omitempty"`
 	PullSpeedBPS            int64               `json:"pull_speed_bps,omitempty"`
+	BuildStep               string              `json:"build_step,omitempty"`
+	BuildStepUnit           string              `json:"build_step_unit,omitempty"`
+	BuildStepDone           int64               `json:"build_step_done,omitempty"`
+	BuildStepTotal          int64               `json:"build_step_total,omitempty"`
 	Artifact                *RootfsArtifactInfo `json:"artifact,omitempty"`
 	Template                *Res                `json:"template,omitempty"`
 }
