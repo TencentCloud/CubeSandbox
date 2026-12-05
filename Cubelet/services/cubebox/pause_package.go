@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -231,6 +232,11 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	}
 	req.Annotations[constants.MasterAnnotationRuntimeSnapshotAttachedAt] = attachedAt
 	req.Annotations[constants.MasterAnnotationStorageBackend] = b.backend
+	// The validated XFS pause package uses the CoW restore layout, even if
+	// the original cold-start request had no snapshot version or used v1.
+	if b.backend == cow.BackendXFS {
+		req.Annotations[constants.MasterAnnotationAppSnapshotVersion] = "v2"
+	}
 	if strings.TrimSpace(req.GetBackend()) == "" {
 		req.Backend = b.backend
 	}
