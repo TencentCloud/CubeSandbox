@@ -240,10 +240,10 @@ Behavior:
   header. CubeEgress sees the bare request, evaluates the
   inject list after the match, and adds `Authorization: Bearer
   sk_xxxxxxxx` before forwarding.
-- `format` defaults to `"${SECRET}"` (the raw secret as the
-  whole header value); use `"Bearer ${SECRET}"` or any other
-  template containing the `${SECRET}` placeholder for non-bearer
-  schemes.
+- `format` defaults to `"${SECRET}"`, so the secret is the entire
+  header value. Use `"Bearer ${SECRET}"` to add a bearer prefix.
+  CubeEgress replaces only the first `${SECRET}` in the format and
+  forwards each subsequent `${SECRET}` verbatim to the upstream.
 - Inject only fires when `action.allow=true`. A deny rule with
   `inject=[…]` is a configuration error — the inject is dropped.
 - `host="*"` and `sni="*"` can carry `inject`. The secret is attached to
