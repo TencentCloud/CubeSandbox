@@ -51,14 +51,8 @@ data:
     done
 
     {{- if .Values.cubeNode.enabled }}
-    run status-cube-node kubectl get statefulsets -n "${NS}" -l "app.kubernetes.io/instance=${RELEASE},cube.tencent.com/managed-by=cube-node-operator" -o wide
+    run status-compute kubectl get statefulsets -n "${NS}" -l "app.kubernetes.io/instance=${RELEASE},cube.tencent.com/managed-by=cube-node-operator" -o wide
     {{- end }}
-    for ds in {{ include "cube.nodeInstallerName" . | quote }} {{ include "cube.nodeBootstrapName" . | quote }}; do
-      run "status-${ds}" kubectl get "daemonset/${ds}" -n "${NS}" -o wide
-    done
-    {{ if .Values.bootstrap.pvmHostKernel.enabled }}
-    run status-{{ include "cube.nodePvmName" . }} kubectl get "daemonset/{{ include "cube.nodePvmName" . }}" -n "${NS}" -o wide
-    {{ end }}
     run status-proxy kubectl get "deploy/{{ include "cube.proxyName" . }}" -n "${NS}" -o wide
     run rollout-mysql kubectl rollout status "statefulset/{{ include "cube.mysqlName" . }}" -n "${NS}" --timeout=30s
     run rollout-redis kubectl rollout status "statefulset/{{ include "cube.redisName" . }}" -n "${NS}" --timeout=30s

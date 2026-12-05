@@ -57,7 +57,7 @@ Each node's OTel Collector exports metrics and logs through independent pipeline
 | --- | --- | --- | --- |
 | **one-click first node** (default all-in-one) | Local systemd service | Installed on the same host (no separate monitoring control plane needed) | Set `ONE_CLICK_ENABLE_OBSERVABILITY=1` to install the full stack |
 | **one-click additional compute nodes** | Local systemd service | Pushes automatically to the first node | Provide the first node's private IP; installs Collector only |
-| **Kubernetes Helm** | Compute-node DaemonSet | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
+| **Kubernetes Helm** | Operator-managed per-node `node-otelcol` StatefulSet | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
 | **Standalone install** (independent of one-click/Helm) | Local systemd service | Supports full stack (`all`), backend-only (`backend`), or Collector-only (`cvm`) | Managed directly via `deploy/one-click/observability/install.sh` |
 
 ::: info Notes
@@ -267,7 +267,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
-- **Collect component container logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a second read-only DaemonSet that tails only allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`, `cube-lifecycle-manager`) under `/var/log/pods` in the release namespace starting from file end. Verify component logs do not contain plaintext secrets before enabling.
+- **Collect component container logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a separate read-only DaemonSet that tails only allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`, `cube-lifecycle-manager`) under `/var/log/pods` in the release namespace starting from file end. Verify component logs do not contain plaintext secrets before enabling.
 - All bundled monitoring Pods include readiness and liveness probes (no Alertmanager rules are installed).
 
 #### Common Helm Values
@@ -426,7 +426,7 @@ curl -fsS http://127.0.0.1:3100/ready
 #### Kubernetes Helm
 
 ```bash
-kubectl -n cube-system rollout status daemonset/cube-node-otelcol
+kubectl -n cube-system rollout status statefulset -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=node-otelcol
 # Only present when observability.logs.components.enabled=true
 kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ```

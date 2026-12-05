@@ -17,8 +17,8 @@ import (
 
 func rolloutFixture() (*core.ConfigMap, *core.Node) {
 	return &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "template", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
-		"pod-template.yaml": `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`,
+		"settings.json":           `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
+		"template-cube-node.yaml": `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`,
 	}}, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
 }
 
@@ -33,7 +33,7 @@ func TestLoadConfigNetworkMode(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			config, _ := rolloutFixture()
 			if test.hostNetwork {
-				config.Data["pod-template.yaml"] = strings.Replace(config.Data["pod-template.yaml"], `"hostPID":true`, `"hostPID":true,"hostNetwork":true`, 1)
+				config.Data["template-cube-node.yaml"] = strings.Replace(config.Data["template-cube-node.yaml"], `"hostPID":true`, `"hostPID":true,"hostNetwork":true`, 1)
 			}
 			ctrl := &controller{client: fake.NewSimpleClientset(config), namespace: config.Namespace, templateName: config.Name}
 			_, options, template, err := ctrl.loadConfig(context.Background())
@@ -102,6 +102,12 @@ func TestRolloutStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert(true, "", "ready")
+	set.Annotations[provisioningKey] = "true"
+	if _, err := sets.Update(ctx, set, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assert(false, "", "provisioning")
+	delete(set.Annotations, provisioningKey)
 	set.Annotations[upgradePhaseKey] = "finalizing:resuming"
 	if _, err := sets.Update(ctx, set, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -113,6 +119,91 @@ func TestRolloutStatus(t *testing.T) {
 	assert(false, "", "")
 	if _, err := ctrl.rolloutStatus(ctx, progress, failures, now, true); err == nil || !strings.Contains(err.Error(), "no compute nodes") {
 		t.Fatalf("expected one-shot check to fail without compute nodes, got %v", err)
+	}
+}
+
+func TestRolloutStatusAuxiliaryImagePull(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		scope      string
+		oldPod     bool
+		oldSet     bool
+		unobserved bool
+		regular    bool
+		crash      bool
+		wantError  bool
+	}{
+		{name: "init container", wantError: true},
+		{name: "regular container", regular: true, wantError: true},
+		{name: "previous Pod revision", oldPod: true},
+		{name: "previous template", oldSet: true},
+		{name: "unobserved generation", unobserved: true},
+		{name: "frozen", scope: `,"rollout":{"enabled":false}`},
+		{name: "process crash", crash: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			config, node := rolloutFixture()
+			const installer = "cube-node-installer"
+			config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `}}],`, `}},{"name":"cube-node-installer","namePrefix":"installer","nodeSelector":{"compute":"true"}}],`, 1)
+			config.Data["settings.json"] = strings.TrimSuffix(config.Data["settings.json"], "}") + scenario.scope + "}"
+			config.Data["template-"+installer+".yaml"] = `{"spec":{"containers":[{"name":"installer","image":"installer:bad"}]}}`
+			client := fake.NewSimpleClientset(config, node)
+			ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+			config, options, _, err := ctrl.loadConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			workload, _ := options.workload(installer, node)
+			set := workload.desired(config, options, node.Name)
+			set.UID, set.Generation = "installer", 1
+			set.Status.ObservedGeneration, set.Status.UpdateRevision = 1, "new"
+			if scenario.unobserved {
+				set.Status.ObservedGeneration = 0
+			}
+			if scenario.oldSet {
+				set.Annotations[hashKey] = "old"
+			}
+			pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", UID: "install-pod", Namespace: config.Namespace, Labels: map[string]string{revisionLabel: "new"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}}
+			if scenario.oldPod {
+				pod.Labels[revisionLabel] = "old"
+			}
+			waiting := &core.ContainerStateWaiting{Reason: "ErrImagePull"}
+			if scenario.crash {
+				waiting.Reason = "CrashLoopBackOff"
+			}
+			statuses := []core.ContainerStatus{{Name: "install", Image: "installer:bad", State: core.ContainerState{Waiting: waiting}}}
+			if scenario.regular {
+				pod.Status.ContainerStatuses = statuses
+			} else {
+				pod.Status.InitContainerStatuses = statuses
+			}
+			if _, err := client.AppsV1().StatefulSets(config.Namespace).Create(ctx, set, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.CoreV1().Pods(config.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			progress, failures := map[string]string{}, map[string]time.Time{}
+			now := time.Now()
+			if _, err := ctrl.rolloutStatus(ctx, progress, failures, now, false); err != nil {
+				t.Fatalf("first observation must honor grace: %v", err)
+			}
+			if !scenario.crash {
+				waiting.Reason = "ImagePullBackOff"
+				if _, err := client.CoreV1().Pods(config.Namespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = ctrl.rolloutStatus(ctx, progress, failures, now.Add(pullFailureGrace), false)
+			if scenario.wantError {
+				if err == nil || !strings.Contains(err.Error(), "stage="+installer+" container=install image=installer:bad: ImagePullBackOff") {
+					t.Fatalf("expected actionable image error, got %v", err)
+				}
+			} else if err != nil || len(failures) != 0 {
+				t.Fatalf("unexpected image failure: %v, tracked=%v", err, failures)
+			}
+		})
 	}
 }
 
@@ -134,6 +225,10 @@ func TestRepairFirstBootAndReplaceOnlyStuckRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	set.Annotations[provisioningKey] = "true"
+	if _, err := sets.Update(ctx, set, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", UID: "original", Labels: map[string]string{revisionLabel: "bad"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}}
 	if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -146,7 +241,7 @@ func TestRepairFirstBootAndReplaceOnlyStuckRevision(t *testing.T) {
 	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("slow Pod at desired revision must survive: %v", err)
 	}
-	config.Data["pod-template.yaml"] = strings.ReplaceAll(config.Data["pod-template.yaml"], "cubelet:old", "cubelet:fixed")
+	config.Data["template-cube-node.yaml"] = strings.ReplaceAll(config.Data["template-cube-node.yaml"], "cubelet:old", "cubelet:fixed")
 	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}

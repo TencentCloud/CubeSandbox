@@ -1,6 +1,6 @@
 # Architecture
 
-This page describes CubeSandbox on Kubernetes: component layering, compute StatefulSets and node preparation DaemonSets, startup order, and runtime traffic flows.
+This page describes CubeSandbox on Kubernetes: component layering, per-node compute StatefulSets, startup order, and runtime traffic flows.
 
 For install steps, see [Helm Install](./install.md). For compute image upgrades, see [Upgrade](./upgrade.md). For troubleshooting, see [FAQ](./faq.md).
 
@@ -19,9 +19,9 @@ For install steps, see [Helm Install](./install.md). For compute image upgrades,
 | Ops entry | cubemastercli | Deployment | CLI for `kubectl exec`; injects this Release’s CubeMaster endpoint |
 | Dependent storage | MySQL / Redis / MinIO | Built-in StatefulSet or third-party | Business data / Proxy and lifecycle state / S3 volume backend |
 | Compute · runtime | `cube-node` (Big Pod) | One operator-managed StatefulSet per compute node | Cubelet, egress, and optional sidecars |
-| Compute · artifacts | `cube-node-installer` | Native `apps/v1` DaemonSet | Installs shim / kernel / guest into the host toolbox |
-| Compute · node bootstrap | `cube-node-bootstrap` | Native `apps/v1` DaemonSet | `wait-pvm-host`, `cube-node-init`, writes `node-prep-ready` |
-| Compute · PVM host | `cube-node-pvm` | Native `apps/v1` DaemonSet (`placement.pvm` only) | PVM host kernel install (may reboot); manages L0 taints and writes fingerprints |
+| Compute · artifacts | `cube-node-installer` | One operator-managed StatefulSet per node | Installs shim / kernel / guest into the host toolbox |
+| Compute · node bootstrap | `cube-node-bootstrap` | One operator-managed StatefulSet per node | `wait-pvm-host`, `cube-node-init`, writes `node-prep-ready` |
+| Compute · PVM host | `cube-node-pvm` | One operator-managed StatefulSet per node (`placement.pvm` only) | PVM host kernel install (may reboot); manages L0 taints and writes fingerprints |
 | Data-plane entry | CubeProxy + cluster DNS | Deployment; optionally rewrites CoreDNS | HTTP/HTTPS sandbox entry; `*.domain` wildcard resolution |
 | Lifecycle | cube-lifecycle-manager | Deployment + ClusterIP | sandbox pause/resume; discovers Proxy replicas via Redis |
 
@@ -185,9 +185,10 @@ settings.
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` use `placement.compute` (**without** `allow-pvm-bootstrap`). `cube-node-pvm` uses `placement.pvm` (includes `allow-pvm-bootstrap`), so non-PVM nodes do not pull the large `cube-pvm-host-bootstrap` image.
 
-The Big Pod runs in an operator-managed StatefulSet. The installer, bootstrap,
-and PVM workloads remain `apps/v1` DaemonSets. Enabling `cubeJuiceFS` adds an `OnDelete` mount
-DaemonSet on the same compute placement; a format Job initializes the shared
+The operator creates one StatefulSet per enabled workload per compute node. `nodeRollout`
+controls all of them in order: PVM, bootstrap, installer, JuiceFS, Big Pod, and node Collector.
+JuiceFS and Big Pod share one pause/resume cycle. The node Collector uses versioned
+configuration; `component-otelcol` remains a DaemonSet. A JuiceFS format Job initializes the shared
 volume, and the mount is propagated through `/data/cubelet`. By default, a
 dedicated Redis StatefulSet stores JuiceFS metadata separately from Cube's
 application Redis; setting an external `cubeJuiceFS.metadata.url` skips it.
@@ -199,7 +200,7 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 
 - `hostNetwork: false` by default: the operator-managed Big Pod uses the Pod network. Host networking is available with `pause-resume`.
 - **initContainer**: `wait-node-prep` (**exits 0** when the fingerprint matches; not a long-running sidecar).
-- Pod template changes recreate the Big Pod. Stable Pod IPs and TAP migration allow established L4 TCP flows to survive a brief pause; see [Upgrade](./upgrade.md).
+- Pod template changes recreate the Big Pod. Pause/resume restores sandboxes, but established connections must reconnect; see [Upgrade](./upgrade.md).
 - **NodeID** = `spec.nodeName` (`CUBE_SANDBOX_NODE_ID`); **Endpoint** = `status.podIP` (`CUBE_SANDBOX_ENDPOINT_IP`). Control-plane and proxy traffic resolve the current endpoint by NodeID, which stays stable on the same node.
 - toolbox **whole tree** hostPath: `/usr/local/services/cubetoolbox`.
 
@@ -227,12 +228,12 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 
 #### PVM: `cube-node-pvm`
 
-- Native `apps/v1` DaemonSet; created only when `bootstrap.pvmHostKernel.enabled=true`; scheduled only to `placement.pvm`.
+- One operator-managed StatefulSet per node; created only when `bootstrap.pvmHostKernel.enabled=true`; scheduled only to `placement.pvm`.
 - `startupGate` is on by default: when the target node fingerprint is not ready, a Helm pre-install/pre-upgrade Hook writes `cube.tencent.com/pvm-not-ready=true:NoSchedule`, then probes CNI node by node; if the fingerprint already matches, that taint is not written.
 - Before install/upgrade there is also a cubevs CIDR Hook (weight `-110`): if `cubeNode.network.cidr` (default `172.16.0.0/18`) overlaps the cluster Service CIDR / ClusterIP, fail-fast.
 - init: `pvm-host-bootstrap`; mutate strictly follows ensure taint → delete dependent Pods in this namespace/this release/this node → invalidate → Lease → mutate/reboot.
 - Success path: write ready → verify live fingerprint → clear taint; main container reconciles split state every 30 seconds.
-- Only the PVM DaemonSet tolerates the temporary gate. CNI and kube-proxy must tolerate the gate with `Exists` or an explicit key. PVM stays on Pod network.
+- Only the PVM workload tolerates the temporary gate. CNI and kube-proxy must tolerate the gate with `Exists` or an explicit key. PVM stays on Pod network.
 - For PVM image upgrades **only bump `images.pvmHostBootstrap`**; do not recreate the Big Pod.
 
 Why four pieces: separate artifact install from rebootable PVM bootstrap; non-PVM compute nodes do not pull the large PVM image; Installer / Bootstrap / PVM bumps can leave the Big Pod template untouched.
@@ -476,7 +477,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `externalControlPlane.enabled` | `false` | External CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | Control-plane scheduling |
 | `placement.compute.nodeSelector` | `cube-node=true` | Compute (without allow-pvm) |
-| `placement.pvm.nodeSelector` | also includes `allow-pvm-bootstrap=true` | PVM host DaemonSet only |
+| `placement.pvm.nodeSelector` | also includes `allow-pvm-bootstrap=true` | PVM host workload only |
 | `cubeProxy.domain` | `cube.app` | sandbox domain |
 | `cubeProxy.configureClusterDNS` | `true` | Whether to write cluster CoreDNS |
 | `cubeNode.dns.sandbox.followNodeDns` | `true` | guest follows node DNS |
@@ -492,8 +493,8 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
 | `lifecycleManager.enabled` | `true` | Required when Proxy is enabled |
 | `cubeS3lvol.enabled` | `false` | Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
-| `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount DaemonSet |
-| `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain the compute nodes first, then set for the one upgrade that enables/disables JuiceFS or changes its storage configuration |
+| `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
+| `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |
 | `cubeOps.enabled` | `true` | CubeOps (JWT ops API; WebUI upstream) |
 | `webui.enabled` | `true` | WebUI (requires `cubeOps.enabled=true`) |
 
@@ -513,7 +514,7 @@ helm test <release> -n <namespace> --timeout 20m --logs
 
 ## 9. Ownership and uninstall boundaries
 
-The Chart manages and removes with the release: control- and compute-plane workloads, built-in MySQL/Redis/MinIO, Proxy, CA/TLS/config Secrets, Helm test RBAC, diagnostics ConfigMap, etc.
+Helm manages the control plane, built-in dependencies, and the compute template ConfigMap. The Operator manages the per-node StatefulSets. They reference the template ConfigMap as their owner, so deleting it on Helm uninstall cascades to the compute workloads.
 
 The Chart **does not** manage: node labels/taints, third-party DBs, external DNS/LB, hostPath data, host kernel / GRUB / udev / fstab / XFS and other node-level persistent changes. After uninstall, clean host leftovers per platform runbook.
 

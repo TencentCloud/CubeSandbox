@@ -1,21 +1,24 @@
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
 {{- if hasKey .Values.cubeNode "workloadMode" }}
-{{- fail (printf "cubeNode.workloadMode=%v is no longer supported; remove this setting (drain and remove any legacy DaemonSets before upgrading)" .Values.cubeNode.workloadMode) }}
+{{- fail "cubeNode.workloadMode was removed; use nodeRollout, and drain and remove legacy DaemonSets before upgrading" }}
+{{- end }}
+{{- if hasKey .Values.cubeNode "statefulSet" }}
+{{- fail "cubeNode.statefulSet was moved to nodeRollout; move rollout filters directly under nodeRollout" }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- if or (not .Values.security.hostPID) (not .Values.security.privileged) }}
 {{- fail "cube-node requires security.hostPID=true and security.privileged=true" }}
 {{- end }}
-{{- $settings := .Values.cubeNode.statefulSet }}
+{{- $settings := .Values.nodeRollout }}
 {{- if or (not $computeSelector) (lt (int $settings.maxUnavailable) 1) (lt (int $settings.operator.replicas) 1) }}
 {{- fail "StatefulSet mode requires a compute selector and positive maxUnavailable and operator replicas" }}
 {{- end }}
 {{- $strategy := $settings.upgradeStrategy }}
 {{- if ne $strategy.type "pause-resume" }}
-{{- fail "unsupported cubeNode.statefulSet.upgradeStrategy.type (supported: pause-resume)" }}
+{{- fail "unsupported nodeRollout.upgradeStrategy.type (supported: pause-resume)" }}
 {{- end }}
 {{- if or (hasKey $strategy "drainTimeoutSeconds") (hasKey $strategy "pauseConcurrency") (hasKey $strategy "resumeConcurrency") }}
-{{- fail "pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume" }}
+{{- fail "pause-resume settings must be under nodeRollout.upgradeStrategy.pauseResume" }}
 {{- end }}
 {{- $external := .Values.externalControlPlane }}
 {{- if not (or (and $external.enabled $external.opsEndpoint $external.masterEndpoint) (and (not $external.enabled) (eq (include "cube.opsEnabled" .) "true") .Values.controlPlane.enabled .Values.controlPlane.master.enabled)) }}
@@ -168,7 +171,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- $pvmSelector := ((.Values.placement).pvm).nodeSelector | default dict -}}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}
 {{- if not (hasKey $pvmSelector "cube.tencent.com/allow-pvm-bootstrap") }}
-{{- fail "bootstrap.pvmHostKernel.enabled=true requires placement.pvm.nodeSelector to include cube.tencent.com/allow-pvm-bootstrap=true (PVM DaemonSet only; keep it out of placement.compute so non-PVM nodes skip the PVM image)" }}
+{{- fail "bootstrap.pvmHostKernel.enabled=true requires placement.pvm.nodeSelector to include cube.tencent.com/allow-pvm-bootstrap=true (PVM workload only; keep it out of placement.compute so non-PVM nodes skip the PVM image)" }}
 {{- end }}
 {{- $allowPvmRaw := index $pvmSelector "cube.tencent.com/allow-pvm-bootstrap" -}}
 {{- if or (not (kindIs "string" $allowPvmRaw)) (ne $allowPvmRaw "true") }}
@@ -257,25 +260,18 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "security.hostNetwork was removed; use cubeNode.hostNetwork instead." }}
 {{- end }}
 {{- if hasKey .Values.cubeNode "useAdvancedDaemonSet" }}
-{{- fail "cubeNode.useAdvancedDaemonSet was removed; cube-node uses StatefulSets. Remove cubeNode.useAdvancedDaemonSet from your values." }}
+{{- fail "cubeNode.useAdvancedDaemonSet was removed; use nodeRollout" }}
 {{- end }}
 {{- if hasKey .Values.cubeNode "updateStrategy" }}
-{{- fail "cubeNode.updateStrategy was removed; use cubeNode.statefulSet.maxUnavailable" }}
+{{- fail "cubeNode.updateStrategy was removed; use nodeRollout.maxUnavailable" }}
 {{- end }}
-{{- if and .Values.cubeNode.enabled (or (lt (int .Values.cubeNode.statefulSet.rolloutTimeoutSeconds) 1) (lt (int .Values.cubeNode.statefulSet.prepullTimeoutSeconds) 1)) }}
-{{- fail "cubeNode.statefulSet rolloutTimeoutSeconds and prepullTimeoutSeconds must be positive" }}
+{{- if and .Values.cubeNode.enabled (or (lt (int .Values.nodeRollout.rolloutTimeoutSeconds) 1) (lt (int .Values.nodeRollout.prepullTimeoutSeconds) 1)) }}
+{{- fail "nodeRollout rolloutTimeoutSeconds and prepullTimeoutSeconds must be positive" }}
 {{- end }}
-{{- $installerRolling := (((.Values.cubeNodeInstaller).updateStrategy).rollingUpdate) | default dict -}}
-{{- if hasKey $installerRolling "rollingUpdateType" }}
-{{- fail "cubeNodeInstaller.updateStrategy.rollingUpdate.rollingUpdateType was removed; cube-node-installer is a native apps/v1 DaemonSet. Remove rollingUpdateType from your values." }}
+{{- range $name := list "cubeNodeInstaller" "cubeNodeBootstrap" "cubeNodePvm" }}
+{{- if hasKey (index $.Values $name) "updateStrategy" }}
+{{- fail (printf "%s.updateStrategy was removed; remove it and use nodeRollout" $name) }}
 {{- end }}
-{{- $bootstrapRolling := (((.Values.cubeNodeBootstrap).updateStrategy).rollingUpdate) | default dict -}}
-{{- if hasKey $bootstrapRolling "rollingUpdateType" }}
-{{- fail "cubeNodeBootstrap.updateStrategy.rollingUpdate.rollingUpdateType was removed; cube-node-bootstrap is a native apps/v1 DaemonSet. Remove rollingUpdateType from your values." }}
-{{- end }}
-{{- $pvmRolling := (((.Values.cubeNodePvm).updateStrategy).rollingUpdate) | default dict -}}
-{{- if hasKey $pvmRolling "rollingUpdateType" }}
-{{- fail "cubeNodePvm.updateStrategy.rollingUpdate.rollingUpdateType was removed; cube-node-pvm is a native apps/v1 DaemonSet. Remove rollingUpdateType from your values." }}
 {{- end }}
 {{- /* Trigger database.driver validation (invalid values fail inside the helper). */ -}}
 {{- $_ := include "cube.dbDriver" . -}}

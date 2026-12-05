@@ -93,11 +93,11 @@ func TestStrategyRollout(t *testing.T) {
 	sets := client.AppsV1().StatefulSets(config.Namespace)
 	configs := client.CoreV1().ConfigMaps(config.Namespace)
 	strategy := &fakeStrategy{prepareDetail: "resuming"}
-	oldTemplate := config.Data["pod-template.yaml"]
+	oldTemplate := config.Data["template-cube-node.yaml"]
 	newTemplate := strings.ReplaceAll(oldTemplate, "cubelet:old", "cubelet:new")
 	apply := func(template string) {
 		t.Helper()
-		config.Data["pod-template.yaml"] = template
+		config.Data["template-cube-node.yaml"] = template
 		if _, err := configs.Update(ctx, config, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}

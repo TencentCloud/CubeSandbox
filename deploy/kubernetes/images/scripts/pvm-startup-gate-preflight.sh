@@ -8,7 +8,6 @@
 set -eu
 
 : "${POD_NAMESPACE:?POD_NAMESPACE is required}"
-: "${NODE_SELECTOR:?NODE_SELECTOR is required}"
 : "${TAINT_KEY:?TAINT_KEY is required}"
 : "${TAINT_EFFECT:?TAINT_EFFECT is required}"
 : "${PREFLIGHT_TIMEOUT_SECONDS:?PREFLIGHT_TIMEOUT_SECONDS is required}"
@@ -23,6 +22,11 @@ set -eu
 KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-}"
 IMAGE_PULL_SECRET_NAMES="${IMAGE_PULL_SECRET_NAMES:-}"
 PREFLIGHT_NODE_CONCURRENCY="${PREFLIGHT_NODE_CONCURRENCY:-8}"
+nodes="$(cat "${PREFLIGHT_TARGET_FILE:-/work/target-nodes.txt}")"
+if [ -z "$nodes" ]; then
+  printf 'PVM preflight: no rollout targets\n' >&2
+  exit 0
+fi
 
 fail() {
   printf 'PVM preflight: %s\n' "$*" >&2
@@ -61,12 +65,6 @@ tolerates_gate() {
     END {exit(found ? 0 : 1)}
   '
 }
-
-nodes="$(kubectl get nodes -l "$NODE_SELECTOR" -o name)"
-if [ -z "$nodes" ]; then
-  printf 'PVM preflight: no nodes match placement.pvm (%s); nothing to gate\n' "$NODE_SELECTOR" >&2
-  exit 0
-fi
 
 render_image_pull_secrets() {
   [ -n "$IMAGE_PULL_SECRET_NAMES" ] || return 0

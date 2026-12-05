@@ -36,13 +36,13 @@ label = sys.argv[2]
 expected_paths = sys.argv[3]
 matches = [
     doc for doc in documents
-    if "  pod-template.yaml: |" in doc
+    if "  template-cube-node.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
     raise SystemExit(f"{label}: expected one cube-node Pod template, found {len(matches)}")
 
-doc = matches[0]
+doc = matches[0].split("  template-cube-node.yaml: |", 1)[1]
 if not re.search(r"(?m)^\s*hostPID:\s*true\s*$", doc):
     raise SystemExit(f"{label}: cube-node must run with hostPID: true")
 
@@ -153,11 +153,11 @@ import sys
 
 docs = pathlib.Path(sys.argv[1]).read_text().split('\n---\n')
 assert not any('kind: DaemonSet' in doc and re.search(r'(?m)^\s+app.kubernetes.io/component: (cube-node|ops-agent)$', doc) for doc in docs)
-template, = (doc for doc in docs if 'pod-template.yaml: |' in doc)
+template, = (doc for doc in docs if 'template-cube-node.yaml: |' in doc)
 for field in ('hostNetwork: false', 'hostPID: true', 'cube-net-init', 'name: ops-agent',
               'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never', 'tke.cloud.tencent.com/eni-ip:'):
     assert field in template, field
-assert 'mountPropagation: Bidirectional' not in template
+assert 'mountPropagation: Bidirectional' not in template.split('template-cube-node.yaml: |', 1)[1]
 assert template.count('tke.cloud.tencent.com/eni-ip:') == 2, 'ENI IP must be in requests and limits'
 assert '"ipClaimCleanup":"tke-vpcipclaim"' in template
 assert any('resources: ["vpcipclaims"]' in doc for doc in docs)
@@ -174,7 +174,7 @@ for mode in daemonset statefulset; do
     echo 'FAIL: workloadMode must be rejected' >&2
     exit 1
   fi
-  grep -Fq "cubeNode.workloadMode=$mode is no longer supported" "$TMP_DIR/invalid.err"
+  grep -Fq "cubeNode.workloadMode was removed" "$TMP_DIR/invalid.err"
 done
 
 echo "ok: cubelet Big Pod mntns guard passed"

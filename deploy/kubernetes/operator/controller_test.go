@@ -20,8 +20,8 @@ import (
 func TestReconcileRolloutAndRetirement(t *testing.T) {
 	ctx := context.Background()
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"namePrefix":"cube-node","serviceName":"headless","nodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
-		"pod-template.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
+		"settings.json":     `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}},"deleteOnUnlabel":true,"ipClaimCleanup":"tke-vpcipclaim"}`,
+		"template-cube-node.yaml": `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"old","imagePullPolicy":"Never"}]}}`,
 	}}
 	first := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"compute": "true"}}}
 	second := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{"compute": "true"}}, Spec: core.NodeSpec{Unschedulable: true}, Status: core.NodeStatus{Conditions: []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}}}
@@ -65,7 +65,7 @@ func TestReconcileRolloutAndRetirement(t *testing.T) {
 	}
 	setTemplate := func(image string) {
 		t.Helper()
-		config.Data["pod-template.yaml"] = `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"` + image + `","imagePullPolicy":"Never"}]}}`
+		config.Data["template-cube-node.yaml"] = `{"metadata":{"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"` + image + `","imagePullPolicy":"Never"}]}}`
 		if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}

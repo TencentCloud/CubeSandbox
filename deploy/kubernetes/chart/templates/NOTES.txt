@@ -63,10 +63,10 @@ Cube Node StatefulSets (one per compute node):
   Unselected compute nodes keep their current revision.
   To resume full compute rollout, replace <chart> with the same chart reference:
     helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --wait \
-      --set cubeNode.statefulSet.rollout.enabled=true \
-      --set 'cubeNode.statefulSet.rollout.nodes={}' \
-      --set cubeNode.statefulSet.rollout.nodeSelector=null \
-      --set 'cubeNode.statefulSet.rollout.excludeNodes={}'
+      --set nodeRollout.enabled=true \
+      --set 'nodeRollout.nodes={}' \
+      --set nodeRollout.nodeSelector=null \
+      --set 'nodeRollout.excludeNodes={}'
 {{- end }}
 {{- end }}
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
@@ -163,11 +163,6 @@ Useful commands:
   kubectl get pods -n {{ .Release.Namespace }} -o wide
 {{- if .Values.cubeNode.enabled }}
   kubectl get statefulsets -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }},cube.tencent.com/managed-by=cube-node-operator
-{{- end }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeBootstrapName" . }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeInstallerName" . }}
-{{- if .Values.bootstrap.pvmHostKernel.enabled }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodePvmName" . }}
 {{- end }}
 {{- if eq (include "cube.proxyEnabled" .) "true" }}
   kubectl get deploy -n {{ .Release.Namespace }} {{ include "cube.proxyName" . }}

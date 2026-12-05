@@ -21,7 +21,7 @@ The current K8s deployment is a **preview** release. Known issues:
 | Doc | Contents |
 | --- | --- |
 | [Helm Install](./install.md) | Full steps from cluster readiness to verification (recommended main path) |
-| [Architecture](./architecture.md) | Chart component layers, compute StatefulSets and node-prep DaemonSets, startup order, and data flows |
+| [Architecture](./architecture.md) | Chart component layers, per-node StatefulSets, startup order, and data flows |
 | [Upgrade](./upgrade.md) | Rolling upgrades for control plane; batched blue-green / canary rolling upgrades recommended for compute nodes |
 | [FAQ](./faq.md) | Troubleshooting for install, scheduling, PVM, Proxy, Egress, and upgrades |
 
@@ -39,7 +39,7 @@ The current K8s deployment is a **preview** release. Known issues:
 ⑤ Verify
 ```
 
-The control plane uses native Deployments; on the compute plane, `cube-node` runs as one Operator-managed StatefulSet per node (with native DaemonSets for node preparation and artifact installation). Install needs only standard Kubernetes / Helm.
+The control plane uses native Deployments. The Operator manages the Big Pod and enabled node preparation, storage, and telemetry workloads as per-node StatefulSets. Install needs only standard Kubernetes and Helm.
 
 
 ## Tested environments

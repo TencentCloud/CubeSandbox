@@ -37,7 +37,7 @@ placement:
 | 报错关键字 | 含义 |
 | --- | --- |
 | `cube-node requires placement.compute.nodeSelector` | 计算节点必须显式指定 |
-| `…placement.pvm… allow-pvm-bootstrap` | PVM DaemonSet 的 selector 必须含该 label；不要写进 `placement.compute` |
+| `…placement.pvm… allow-pvm-bootstrap` | PVM 工作负载的 selector 必须含该 label；不要写进 `placement.compute` |
 | `placement.compute… must not include …allow-pvm-bootstrap` | 写进 compute 会让所有计算节点拉 PVM 大镜像 |
 | `cubeProxy.enabled=true requires placement.controlPlane.nodeSelector` | Proxy 跑在控制面节点上 |
 | `configureClusterDNS=true requires cubeProxy.domain` | 注入集群 DNS 时必须有 sandbox 域名 |
@@ -46,13 +46,12 @@ placement:
 
 ### 计算面 workload Ready 数不足
 
-Big Pod 由 Operator 以每节点一个 StatefulSet 管理；installer、bootstrap、PVM 宿主机仍是 DaemonSet：
+Big Pod 和已启用的辅助工作负载均由 Operator 以每节点一个 StatefulSet 管理：
 
 ```bash
 kubectl -n cube-system get deploy -l app.kubernetes.io/component=cube-node-operator
-kubectl -n cube-system get statefulset -l app.kubernetes.io/component=cube-node
-kubectl -n cube-system get daemonset \
-  -l 'app.kubernetes.io/component in (cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
+kubectl -n cube-system get statefulset \
+  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm,cube-juicefs,node-otelcol)'
 ```
 
 | 现象 | 处理 |
@@ -60,7 +59,6 @@ kubectl -n cube-system get daemonset \
 | Operator Deployment 不 Ready | StatefulSet 不会被创建或滚动 → 查 operator Pod 日志 |
 | 某计算节点没有 StatefulSet | 没有节点匹配 `placement.compute` → 补 compute label，或该节点已被摘标签下线 |
 | StatefulSet `READY` < 1 | 被污点挡住，或 Pod 起来了但未 Ready → Big Pod 先看 `wait-node-prep` / `cube-net-init` 与 bootstrap，见[计算面](#计算面--pvm--沙箱) |
-| DaemonSet `CURRENT < DESIRED` / `READY < CURRENT` | 污点挡住了 → 检查 `compute` 污点与 toleration；未 Ready → 见[计算面](#计算面--pvm--沙箱) |
 
 ### `helm test` 里 CubeAPI `/health` 失败
 

@@ -1,6 +1,6 @@
 {{- define "cube.nodeRollout" -}}
-{{- $path := "cubeNode.statefulSet.rollout" -}}
-{{- $input := .Values.cubeNode.statefulSet.rollout -}}
+{{- $path := "nodeRollout" -}}
+{{- $input := .Values.nodeRollout -}}
 {{- if and (ne (kindOf $input) "invalid") (not (kindIs "map" $input)) -}}
   {{- fail (printf "%s must be a map" $path) -}}
 {{- end -}}

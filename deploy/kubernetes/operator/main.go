@@ -19,6 +19,8 @@ import (
 func main() {
 	wait := flag.Bool("wait-rollout", false, "wait for all compute nodes to run the desired template")
 	check := flag.Bool("check-rollout", false, "check the rollout once")
+	selectNodes := flag.Bool("select-rollout-nodes", false, "write the PVM preflight target nodes")
+	workload := flag.String("workload", "", "workload to select for preflight")
 	flag.Parse()
 	if *wait && *check {
 		log.Fatal("choose either --wait-rollout or --check-rollout")
@@ -38,6 +40,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	operator := &controller{client: client, namespace: namespace, templateName: template}
+	if *selectNodes {
+		if *workload != pvmComponent || *wait || *check {
+			log.Fatal("select-rollout-nodes requires --workload=cube-node-pvm")
+		}
+		if err := operator.writePVMTargets(ctx, os.Getenv("ROLLOUT_SELECTION"), "/work/target-nodes.txt"); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *wait || *check {
 		if err := operator.waitRollout(ctx, *check); err != nil {
 			log.Fatal(err)

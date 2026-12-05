@@ -209,6 +209,7 @@ if node_prep_kernel_ready; then
   write_pvm_host_ready || fail "failed to write fingerprint pvm-host-ready"
   pvm_host_fingerprint_matches_file || fail "pvm-host-ready verification failed"
   clear_startup_gate_taint
+  rm -f "$(host_path "$STATE_DIR/reboot-count")" "$(host_path "$STATE_DIR/boot-args-reboot-count")"
   release_lease
   exit 0
 fi

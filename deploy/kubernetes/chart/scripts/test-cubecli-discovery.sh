@@ -28,7 +28,7 @@ component = sys.argv[1]
 documents = pathlib.Path(sys.argv[2]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "  pod-template.yaml: |" in doc
+    if "  template-cube-node.yaml: |" in doc
     and f"\n        app.kubernetes.io/component: {component}\n" in f"\n{doc}\n"
 ]
 if len(matches) != 1:

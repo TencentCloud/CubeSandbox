@@ -5,9 +5,10 @@ This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources.
 Current compute-plane shape (per compute node):
 
 - **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node. Pod networking is the default; `pause-resume` also supports host networking. Existing DaemonSet releases must drain before migrating.
-- **`cube-node-installer`**: native DaemonSet that stages shim / kernel / guest into the host toolbox tree.
-- **`cube-node-bootstrap`**: native DaemonSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
-- **`cube-node-pvm`**: native `apps/v1` DaemonSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
+- **`cube-node-installer`**: per-node StatefulSet that stages shim / kernel / guest into the host toolbox tree.
+- **`cube-node-bootstrap`**: per-node StatefulSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
+- **`cube-juicefs` and `node-otelcol`**: optional per-node StatefulSets. `component-otelcol` stays a DaemonSet.
+- **`cube-node-pvm`**: per-node StatefulSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
 
 Control-plane vs compute scheduling uses `placement.controlPlane` and `placement.compute`. PVM host install uses `placement.pvm`. MySQL schema migration is embedded in CubeMaster. Control-plane and runtime components use separate images.
 
@@ -26,7 +27,7 @@ Official docs (source of truth; do not keep a parallel copy under this chart):
 
 - [Kubernetes Deployment](https://cubesandbox.com/guide/kubernetes/) — overview and install order
 - [Helm Install](https://cubesandbox.com/guide/kubernetes/install) — prerequisites through `helm test`
-- [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) — component layering, compute DaemonSets, DNS / Proxy / Egress, compute-only mode
+- [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) — component layering, compute StatefulSets, DNS / Proxy / Egress, compute-only mode
 - [Upgrade](https://cubesandbox.com/guide/kubernetes/upgrade) — control plane can roll; compute upgrades recreate the Big Pod
 - [FAQ](https://cubesandbox.com/guide/kubernetes/faq) — common install and runtime issues
 - Chinese: [https://cubesandbox.com/zh/guide/kubernetes/](https://cubesandbox.com/zh/guide/kubernetes/)
@@ -41,7 +42,7 @@ default and recommended log backend; set
 
 The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics and
 sandbox `stdout`/`stderr` logs. `observability.logs.components.enabled=true`
-adds a second Collector DaemonSet for allowlisted component containers, mounting
+adds a separate Collector DaemonSet for allowlisted component containers, mounting
 `/var/log/pods` read-only. Collector and backend Pods carry readiness/liveness
 probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
@@ -52,16 +53,16 @@ are documented in the
 
 ## Architecture
 
-See the [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) guide for component layering, core and optional compute DaemonSets, DNS/Proxy/Egress flows, and external control plane / compute-only mode.
+See the [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) guide for component layering, core and optional compute StatefulSets, DNS/Proxy/Egress flows, and external control plane / compute-only mode.
 
 ## Image responsibilities
 
 | Image | Role |
 |---|---|
 | `cube-pvm-host-bootstrap` | **cube-node-pvm** init. Installs/configures PVM host kernel and may reboot the node. |
-| `cube-node-init` | Bootstrap DaemonSet: `wait-pvm-host` + `cube-node-init`. Loads KVM, prepares host paths, validates `/dev/kvm` and XFS. |
+| `cube-node-init` | Bootstrap workload: `wait-pvm-host` + `cube-node-init`. Loads KVM, prepares host paths, validates `/dev/kvm` and XFS. |
 | `cube-wait-node-prep` | Big Pod `wait-node-prep` initContainer (poll `node-prep-ready` then exit), bootstrap write-ready, and PVM hold container. |
-| `cube-shim` / `cube-kernel` / `cube-guest` / `cube-agent` | Installer DaemonSet containers; stage artifacts into `/usr/local/services/cubetoolbox` (`cube-image/`, `cube-agent/cube-agent.ext4`, …). |
+| `cube-shim` / `cube-kernel` / `cube-guest` / `cube-agent` | Installer containers; stage artifacts into `/usr/local/services/cubetoolbox` (`cube-image/`, `cube-agent/cube-agent.ext4`, …). |
 | `cubelet` | Big Pod runtime container (self-stage then run; includes embedded network runtime and CubeVS tools). |
 | `cube-master` | Control-plane master; embedded schema migrations. |
 | `cube-api` | External E2B-compatible HTTP API. |
@@ -862,7 +863,7 @@ helm template cube ./deploy/kubernetes/chart -n cube-system > /tmp/cube-rendered
 ```bash
 kubectl get pods -n cube-system -o wide
 kubectl get statefulset -n cube-system -l app.kubernetes.io/component=cube-node
-kubectl get daemonset -n cube-system cube-node-pvm
+kubectl -n cube-system get statefulsets -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=cube-node-pvm
 kubectl get deploy -n cube-system cube-proxy
 kubectl get sts -n cube-system cube-mysql cube-redis
 kubectl logs -n cube-system -l app.kubernetes.io/component=cube-node-pvm -c pvm-host-bootstrap --tail=100
@@ -893,14 +894,14 @@ busybox for node-runtime-test only.
 
 StatefulSet is the only supported Big Pod workload: the operator keeps one
 replica on each selected compute node and rolls at most
-`cubeNode.statefulSet.maxUnavailable` nodes at a time. `ops-agent` moves into
+`nodeRollout.maxUnavailable` nodes at a time. `ops-agent` moves into
 the Big Pod when enabled. Use a Cubelet image that contains `cube-net-init`;
 the chart ships `images.cubeNodeOperator` at the same version.
-`cubeNode.statefulSet.upgradeStrategy.type` defaults to `pause-resume`, which snapshots running
+`nodeRollout.upgradeStrategy.type` defaults to `pause-resume`, which snapshots running
 sandboxes before Pod replacement and restores them afterward. It requires
 CubeOps and CubeMaster, does not migrate TAPs, and leaves already-paused
 sandboxes alone. It does not preserve active connections. Its drain timeout
-and pause/resume concurrency settings live under `cubeNode.statefulSet.upgradeStrategy.pauseResume`.
+and pause/resume concurrency settings live under `nodeRollout.upgradeStrategy.pauseResume`.
 
 Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
@@ -938,11 +939,11 @@ Artifact images bump only `cube-node-installer`; node-init
 images bump `cube-node-bootstrap`; PVM host image bumps only `cube-node-pvm`.
 See [Upgrade](https://cubesandbox.com/guide/kubernetes/upgrade).
 
-Set `cubeNode.statefulSet.maxUnavailable` to limit concurrent node updates.
+Use `nodeRollout.enabled`, `nodes`, `nodeSelector`, and `excludeNodes` to freeze or select a compute batch. All compute workloads share `nodeRollout.maxUnavailable`; unchanged templates do not restart. PVM kernel/boot-argument changes require draining the selected nodes first.
 
 ## Rollback warning
 
-Helm rollback only rolls back Kubernetes resources. It does not undo host kernel, GRUB, udev, fstab, or XFS changes made by the bootstrap DaemonSet.
+Helm rollback only rolls back Kubernetes resources. It does not undo host kernel, GRUB, udev, fstab, or XFS changes made by the bootstrap workload.
 Prepare a separate host-kernel rollback runbook for production.
 
 For a stuck Big Pod, restore only its last working template while keeping the

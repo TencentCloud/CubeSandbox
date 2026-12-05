@@ -37,7 +37,7 @@ Related validations:
 | Error keyword | Meaning |
 | --- | --- |
 | `cube-node requires placement.compute.nodeSelector` | Compute nodes must be specified explicitly |
-| `…placement.pvm… allow-pvm-bootstrap` | The PVM DaemonSet selector must include this label; do not put it under `placement.compute` |
+| `…placement.pvm… allow-pvm-bootstrap` | The PVM workload selector must include this label; do not put it under `placement.compute` |
 | `placement.compute… must not include …allow-pvm-bootstrap` | Putting it under compute makes every compute node pull the large PVM image |
 | `cubeProxy.enabled=true requires placement.controlPlane.nodeSelector` | Proxy runs on control-plane nodes |
 | `configureClusterDNS=true requires cubeProxy.domain` | Injecting cluster DNS requires a sandbox domain |
@@ -46,13 +46,12 @@ How to label nodes: [Helm Install · Label nodes](./install.md#3-label-nodes-and
 
 ### Compute workload Ready count is short
 
-The Big Pod runs in an operator-managed StatefulSet per compute node; the installer, bootstrap, and PVM host remain DaemonSets:
+The Operator manages the Big Pod and enabled auxiliary workloads as per-node StatefulSets:
 
 ```bash
 kubectl -n cube-system get deploy -l app.kubernetes.io/component=cube-node-operator
-kubectl -n cube-system get statefulset -l app.kubernetes.io/component=cube-node
-kubectl -n cube-system get daemonset \
-  -l 'app.kubernetes.io/component in (cube-node-installer,cube-node-bootstrap,cube-node-pvm)'
+kubectl -n cube-system get statefulset \
+  -l 'app.kubernetes.io/component in (cube-node,cube-node-installer,cube-node-bootstrap,cube-node-pvm,cube-juicefs,node-otelcol)'
 ```
 
 | Symptom | Action |
@@ -60,7 +59,6 @@ kubectl -n cube-system get daemonset \
 | Operator Deployment not Ready | No StatefulSets are created or rolled → check the operator Pod logs |
 | A compute node has no StatefulSet | No node matches `placement.compute` → add the compute label, or the node was unlabelled for retirement |
 | StatefulSet `READY` < 1 | Blocked by taints, or the Pod is up but not Ready → for Big Pod, check `wait-node-prep` / `cube-net-init` and bootstrap first; see [Compute](#compute--pvm--sandbox) |
-| DaemonSet `CURRENT < DESIRED` / `READY < CURRENT` | Blocked by taints → check `compute` taint and tolerations; not Ready → see [Compute](#compute--pvm--sandbox) |
 
 ### CubeAPI `/health` fails in `helm test`
 

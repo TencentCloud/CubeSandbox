@@ -24,12 +24,18 @@ fail() {
 
 # Offline rendering must still emit the Hook: gating it on a cluster lookup
 # silently drops the startup-gate safety net for helm template / GitOps.
-render -s templates/pvm-startup-gate-preflight.yaml > "$TMP_DIR/hook.yaml" \
+render -s templates/pvm-startup-gate-preflight.yaml --set nodeRollout.operator.resources.requests.cpu=42m > "$TMP_DIR/hook.yaml" \
   || fail "the PVM preflight Hook did not render"
 for kind in ServiceAccount ClusterRole ClusterRoleBinding Role RoleBinding Job; do
   grep -q "^kind: ${kind}$" "$TMP_DIR/hook.yaml" || fail "missing ${kind} in the PVM preflight Hook"
 done
-grep -q 'name: NODE_SELECTOR' "$TMP_DIR/hook.yaml" || fail "preflight Job is missing NODE_SELECTOR"
+grep -q 'name: ROLLOUT_SELECTION' "$TMP_DIR/hook.yaml" || fail "preflight Job is missing rollout selection"
+grep -q -- '--workload=cube-node-pvm' "$TMP_DIR/hook.yaml" || fail "preflight Job must select PVM nodes"
+grep -qF 'runAsNonRoot: true' "$TMP_DIR/hook.yaml" || fail "preflight node selector must run as non-root"
+grep -qF 'readOnlyRootFilesystem: true' "$TMP_DIR/hook.yaml" || fail "preflight node selector must use a read-only root filesystem"
+grep -qF 'cpu: 42m' "$TMP_DIR/hook.yaml" || fail "preflight node selector must use the operator resource settings"
+grep -A1 -F 'resources: ["pods"]' "$TMP_DIR/hook.yaml" | grep -q '"watch"' \
+  || fail "preflight Job must be able to watch probe Pods"
 grep -q 'helm.sh/hook: pre-install,pre-upgrade' "$TMP_DIR/hook.yaml" \
   || fail "preflight Hook annotations changed"
 

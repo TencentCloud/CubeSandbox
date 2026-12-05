@@ -36,17 +36,19 @@ import sys
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "  pod-template.yaml: |" in doc
+    if "  template-cube-node.yaml: |" in doc
     and re.search(r"(?m)^\s*app\.kubernetes\.io/component: cube-node\s*$", doc)
 ]
 if len(matches) != 1:
     raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
-pathlib.Path(sys.argv[2]).write_text(matches[0] + "\n")
+header, template = matches[0].split("  template-cube-node.yaml: |", 1)
+settings = next(line for line in header.splitlines() if line.lstrip().startswith('{"'))
+pathlib.Path(sys.argv[2]).write_text(settings + template + "\n")
 PY
 }
 
 render "$TMP_DIR/base.yaml"
-render "$TMP_DIR/pause.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=12
+render "$TMP_DIR/pause.yaml" --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=12
 render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
 render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
@@ -96,13 +98,13 @@ pod_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$TM
 grep -Fq 'command: ["/usr/local/bin/cube-net-init"]' "$TMP_DIR/base-node.yaml" \
   || fail "Pod networking must run cube-net-init"
 if render "$TMP_DIR/host-migrate.yaml" --set cubeNode.hostNetwork=true \
-    --set cubeNode.statefulSet.upgradeStrategy.type=migrate-tap 2> "$TMP_DIR/host-migrate.log"; then
+    --set nodeRollout.upgradeStrategy.type=migrate-tap 2> "$TMP_DIR/host-migrate.log"; then
   fail "the chart accepted migrate-tap on the host network"
 fi
 grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/host-migrate.log" \
   || fail "the chart must identify supported strategies in host mode"
 for unsupported in migrate-tap drain; do
-  if render "$TMP_DIR/invalid-strategy.yaml" --set-string "cubeNode.statefulSet.upgradeStrategy.type=$unsupported" 2> "$TMP_DIR/invalid-strategy.log"; then
+  if render "$TMP_DIR/invalid-strategy.yaml" --set-string "nodeRollout.upgradeStrategy.type=$unsupported" 2> "$TMP_DIR/invalid-strategy.log"; then
     fail "the chart accepted $unsupported"
   fi
   grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/invalid-strategy.log" \
@@ -120,15 +122,15 @@ if render "$TMP_DIR/no-ops.yaml" --set cubeOps.enabled=false 2> "$TMP_DIR/no-ops
 fi
 grep -Fq 'pause-resume requires CubeOps and CubeMaster endpoints' "$TMP_DIR/no-ops.log" \
   || fail "pause-resume must report missing control-plane dependencies"
-if render "$TMP_DIR/invalid-concurrency.yaml" --set cubeNode.statefulSet.upgradeStrategy.type=pause-resume --set cubeNode.statefulSet.upgradeStrategy.pauseResume.pauseConcurrency=0 2> "$TMP_DIR/invalid-concurrency.log"; then
+if render "$TMP_DIR/invalid-concurrency.yaml" --set nodeRollout.upgradeStrategy.type=pause-resume --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=0 2> "$TMP_DIR/invalid-concurrency.log"; then
   fail "pause-resume must reject non-positive concurrency"
 fi
 grep -Fq 'pause-resume requires a positive drain timeout and pause/resume concurrency' "$TMP_DIR/invalid-concurrency.log" \
   || fail "pause-resume must identify invalid limits"
-if render "$TMP_DIR/flat-concurrency.yaml" --set cubeNode.statefulSet.upgradeStrategy.pauseConcurrency=8 2> "$TMP_DIR/flat-concurrency.log"; then
+if render "$TMP_DIR/flat-concurrency.yaml" --set nodeRollout.upgradeStrategy.pauseConcurrency=8 2> "$TMP_DIR/flat-concurrency.log"; then
   fail "the chart must reject flat pause-resume settings"
 fi
-grep -Fq 'pause-resume settings must be under cubeNode.statefulSet.upgradeStrategy.pauseResume' "$TMP_DIR/flat-concurrency.log" \
+grep -Fq 'pause-resume settings must be under nodeRollout.upgradeStrategy.pauseResume' "$TMP_DIR/flat-concurrency.log" \
   || fail "the chart must identify the pauseResume settings block"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/base-node.yaml" | grep -q 'value: "true"' \
   || fail "Pod network egress must preserve rules on shutdown"
@@ -155,12 +157,10 @@ import pathlib
 import sys
 
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
-matches = [doc for doc in documents
-           if "app.kubernetes.io/component: cube-node-bootstrap" in doc
-           and "\nkind: DaemonSet\n" in f"\n{doc}\n"]
+matches = [doc for doc in documents if "  template-cube-node-bootstrap.yaml: |" in doc]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node-bootstrap DaemonSet, found {len(matches)}")
-print(matches[0])
+    raise SystemExit(f"expected one cube-node-bootstrap template, found {len(matches)}")
+print(matches[0].split("  template-cube-node-bootstrap.yaml: |", 1)[1].split("\n  template-", 1)[0])
 PY
 }
 extract_bootstrap "$TMP_DIR/base.yaml" > "$TMP_DIR/base-bootstrap.yaml"

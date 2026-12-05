@@ -49,9 +49,10 @@ type controller struct {
 }
 
 type settings struct {
-	NamePrefix            string                `json:"namePrefix"`
+	NamePrefix            string                `json:"-"`
 	ServiceName           string                `json:"serviceName"`
-	NodeSelector          map[string]string     `json:"nodeSelector"`
+	NodeSelector          map[string]string     `json:"computeNodeSelector"`
+	Workloads             []nodeWorkload        `json:"workloads"`
 	MaxUnavailable        int                   `json:"maxUnavailable"`
 	Rollout               rolloutOptions        `json:"rollout"`
 	DeleteOnUnlabel       bool                  `json:"deleteOnUnlabel"`
@@ -124,14 +125,25 @@ func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings,
 	if err != nil {
 		return nil, options, nil, err
 	}
-	var template core.PodTemplateSpec
-	if err := yaml.UnmarshalStrict([]byte(config.Data["pod-template.yaml"]), &template); err != nil {
-		return nil, options, nil, err
+	var template *core.PodTemplateSpec
+	for index := range options.Workloads {
+		workload := &options.Workloads[index]
+		if err := yaml.UnmarshalStrict([]byte(config.Data["template-"+workload.Name+".yaml"]), &workload.Template); err != nil {
+			return nil, options, nil, fmt.Errorf("load %s: %w", workload.Name, err)
+		}
+		if workload.NamePrefix == "" || len(workload.NodeSelector) == 0 || workload.Template.Spec.NodeName != "" || len(workload.Template.Spec.Containers) == 0 {
+			return nil, options, nil, fmt.Errorf("invalid workload %s", workload.Name)
+		}
+		workload.Template.Labels = labels.Merge(workload.Template.Labels, map[string]string{componentLabel: workload.Name})
+		if workload.Name == cubeNodeComponent {
+			options.NamePrefix = workload.NamePrefix
+			template = &workload.Template
+		}
 	}
-	if options.NamePrefix == "" || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || options.PrepullTimeoutSeconds < 1 || !template.Spec.HostPID || template.Spec.NodeName != "" || len(template.Spec.Containers) == 0 {
+	if template == nil || options.ServiceName == "" || len(options.NodeSelector) == 0 || options.MaxUnavailable < 1 || options.PrepullTimeoutSeconds < 1 || !template.Spec.HostPID {
 		return nil, options, nil, fmt.Errorf("invalid StatefulSet settings or Pod template")
 	}
-	return config, options, &template, nil
+	return config, options, template, nil
 }
 
 func (c *controller) reconcile(ctx context.Context) error {
@@ -185,7 +197,15 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		pod := &pulls.Items[index]
 		pulling[pod.Name] = pod
 	}
-	active := make(map[string]*apps.StatefulSet)
+	active := make(map[string]nodeSets)
+	anchors := make(map[string]*apps.StatefulSet)
+	for index := range existing.Items {
+		set := &existing.Items[index]
+		if set.Labels[componentLabel] == cubeNodeComponent && metav1.IsControlledBy(set, config) {
+			anchors[set.Annotations[targetNode]] = set
+		}
+	}
+	busy := make(map[string]bool)
 	var reconcileErr error
 	unavailable := 0
 	for index := range existing.Items {
@@ -198,20 +218,33 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if set.Annotations[upgradePhaseKey] != "" {
 			c.upgradeActive = true
 		}
+		component := set.Labels[componentLabel]
 		if node == nil || (!selector.Matches(labels.Set(node.Labels)) && (options.DeleteOnUnlabel || node.Annotations[allowDelete] == "true")) {
+			if anchor := anchors[name]; component != cubeNodeComponent && anchor != nil &&
+				(anchor.Spec.Replicas == nil || *anchor.Spec.Replicas != 0 || anchor.Status.ObservedGeneration < anchor.Generation || anchor.Status.Replicas != 0) {
+				continue
+			}
 			var err error
+			cleanup := "none"
+			if component == cubeNodeComponent {
+				cleanup = options.IPClaimCleanup
+			}
 			if set.Annotations[upgradePhaseKey] != "" {
 				err = c.abortUpgrade(ctx, options, set, true)
 			} else {
-				err = c.retire(ctx, set, node, options.IPClaimCleanup)
+				err = c.retire(ctx, set, node, cleanup)
 			}
 			if err != nil {
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("retire %s: %w", set.Name, err))
 			}
 			continue
 		}
-		active[name] = set
-		if !stable(set) || set.Annotations[upgradePhaseKey] != "" {
+		if active[name] == nil {
+			active[name] = make(nodeSets)
+		}
+		active[name][component] = set
+		if !busy[name] && (!stable(set) || set.Annotations[upgradePhaseKey] != "") {
+			busy[name] = true
 			unavailable++
 		}
 	}
@@ -219,7 +252,8 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 	warming := 0
 	for index := range nodes.Items {
 		node := &nodes.Items[index]
-		current := active[node.Name]
+		live := active[node.Name]
+		current := live[cubeNodeComponent]
 		if !selector.Matches(labels.Set(node.Labels)) {
 			if current != nil {
 				c.cleanupPrepull(ctx, current, pendingPrepull(current, pulling))
@@ -230,7 +264,29 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			continue
 		}
 		desired := desiredSet(config, options, template, node.Name)
+		inScope := scopeErr == nil && scope.TargetNodes[node.Name]
+		canStart := busy[node.Name] || unavailable+warming < options.MaxUnavailable
+		phase := ""
+		finishProvisioning := false
+		if current != nil {
+			phase = current.Annotations[upgradePhaseKey]
+			finishProvisioning = phase == "" && current.Annotations[provisioningKey] != "" && stable(current)
+		}
+		if phase == "" {
+			blocked, started, err := c.reconcileAuxiliaries(ctx, config, options, node, live, current == nil, inScope && !finishProvisioning, canStart, beforeCubeNode)
+			reconcileErr = errors.Join(reconcileErr, err)
+			if started && !busy[node.Name] {
+				unavailable++
+				busy[node.Name] = true
+			}
+			if blocked || err != nil {
+				continue
+			}
+		}
 		if current == nil {
+			if _, enabled := options.workload(otelComponent, node); enabled {
+				desired.Annotations[provisioningKey] = "true"
+			}
 			if _, err := sets.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
 				return err
 			}
@@ -240,7 +296,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if current.DeletionTimestamp != nil {
 			continue
 		}
-		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 {
+		if scaledDown(current) {
 			current.Spec.Replicas = desired.Spec.Replicas
 			if scopeErr == nil && scope.TargetNodes[node.Name] {
 				current.Spec.Template = desired.Spec.Template
@@ -254,10 +310,19 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		}
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
-		phase := current.Annotations[upgradePhaseKey]
-		inScope := scopeErr == nil && scope.TargetNodes[node.Name]
+		juice := live[juiceComponent]
+		juiceDesired, juiceEnabled := options.workload(juiceComponent, node)
+		var desiredJuice *apps.StatefulSet
+		if juiceEnabled {
+			desiredJuice = juiceDesired.desired(config, options, node.Name)
+		}
+		juiceChanged := desiredJuice != nil && (juice == nil || juice.Annotations[hashKey] != desiredJuice.Annotations[hashKey])
+		if phase == applyingPhase {
+			reconcileErr = errors.Join(reconcileErr, c.applyNodeUpgrade(ctx, current, desired, juice, desiredJuice))
+			continue
+		}
 		preparing := phase == preparingPhase || strings.HasPrefix(phase, preparingPhase+":")
-		cancelPreparation := preparing && (!inScope || currentHash == desiredHash || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
+		cancelPreparation := preparing && (!inScope || (currentHash == desiredHash && !juiceChanged) || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
 		cancelFinalization := inScope && phase != "" && !preparing && currentHash != desiredHash && stable(current)
 		if cancelPreparation || cancelFinalization {
 			if cancelPreparation {
@@ -268,27 +333,14 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		if currentHash == desiredHash || (!inScope && phase != "") {
+		if finishProvisioning || (currentHash == desiredHash && (!inScope || !juiceChanged || (phase != "" && !preparing))) || (!inScope && (phase != "" || stable(current))) {
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {
 					return errors.Join(reconcileErr, err)
 				}
 			} else if phase != "" {
-				strategy, err := c.strategyForSet(options, current)
-				if err != nil {
-					reconcileErr = errors.Join(reconcileErr, err)
-					continue
-				}
-				done, detail, err := strategy.Finalize(ctx, node, current)
-				if err == nil {
-					next := ""
-					if !done {
-						next = strategyPhase(finalizingPhase, detail)
-					}
-					err = c.updateUpgradePhase(ctx, current, next)
-				}
-				if err != nil {
+				if err := c.finalizeNodeUpgrade(ctx, options, node, current); err != nil {
 					reconcileErr = errors.Join(reconcileErr, err)
 				}
 			} else if current.Annotations[lastReadyKey] == "" {
@@ -296,6 +348,17 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 				if _, err := sets.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
 					return errors.Join(reconcileErr, err)
 				}
+			} else {
+				provisioning := current.Annotations[provisioningKey] != ""
+				blocked, started, err := c.reconcileAuxiliaries(ctx, config, options, node, live, provisioning, inScope, canStart, afterCubeNode)
+				if started && !busy[node.Name] {
+					unavailable++
+				}
+				if !blocked && err == nil && provisioning {
+					delete(current.Annotations, provisioningKey)
+					_, err = sets.Update(ctx, current, metav1.UpdateOptions{})
+				}
+				reconcileErr = errors.Join(reconcileErr, err)
 			}
 			continue
 		}
@@ -307,7 +370,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		lastReady := current.Annotations[lastReadyKey]
 		needsSlot := wasStable && phase == ""
 		firstBoot := lastReady == "" && current.Status.ReadyReplicas == 0
-		if (needsSlot && unavailable+warming >= options.MaxUnavailable) || (!wasStable && !firstBoot && lastReady != desiredHash) {
+		if (needsSlot && !canStart) || (!wasStable && !firstBoot && lastReady != desiredHash) {
 			continue
 		}
 		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision)
@@ -321,6 +384,10 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			continue
 		}
 		if !preparing && (phase != "" || !wasStable) {
+			if currentHash == desiredHash {
+				reconcileErr = errors.Join(reconcileErr, c.recoverStuckPod(ctx, current))
+				continue
+			}
 			current.Spec.Template = desired.Spec.Template
 			current.Annotations[hashKey] = desiredHash
 			if phase == "" {
@@ -361,6 +428,12 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if wasStable {
 			current.Annotations[lastReadyKey] = currentHash
 		}
+		if juiceChanged {
+			current.Annotations[upgradePhaseKey] = applyingPhase
+			_, err = sets.Update(ctx, current, metav1.UpdateOptions{})
+			reconcileErr = errors.Join(reconcileErr, err)
+			continue
+		}
 		current.Spec.Template = desired.Spec.Template
 		current.Annotations[hashKey] = desiredHash
 		current.Annotations[upgradeStrategyKey] = options.strategy.Name()
@@ -372,7 +445,38 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			return err
 		}
 	}
-	return reconcileErr
+	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items))
+}
+
+func (c *controller) applyNodeUpgrade(ctx context.Context, current, desired, juice, desiredJuice *apps.StatefulSet) error {
+	if desiredJuice != nil {
+		blocked, _, err := c.reconcileAuxiliary(ctx, juice, desiredJuice, true, true)
+		if err != nil || blocked {
+			return err
+		}
+	}
+	if current.Annotations[hashKey] != desired.Annotations[hashKey] {
+		applyTemplate(current, desired)
+	}
+	current.Annotations[upgradePhaseKey] = finalizingPhase
+	_, err := c.client.AppsV1().StatefulSets(c.namespace).Update(ctx, current, metav1.UpdateOptions{})
+	return err
+}
+
+func (c *controller) finalizeNodeUpgrade(ctx context.Context, options settings, node *core.Node, current *apps.StatefulSet) error {
+	strategy, err := c.strategyForSet(options, current)
+	if err != nil {
+		return err
+	}
+	done, detail, err := strategy.Finalize(ctx, node, current)
+	if err != nil {
+		return err
+	}
+	next := ""
+	if !done {
+		next = strategyPhase(finalizingPhase, detail)
+	}
+	return c.updateUpgradePhase(ctx, current, next)
 }
 
 func (c *controller) updateUpgradePhase(ctx context.Context, set *apps.StatefulSet, phase string) error {
@@ -449,12 +553,16 @@ func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemp
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string)
 	}
+	if pod.Labels[componentLabel] == "" {
+		pod.Labels[componentLabel] = cubeNodeComponent
+	}
 	pod.Labels[nodeKey] = key
 	metadata := labels.Merge(pod.Labels, map[string]string{managedLabel: managedValue, nodeHash: hash})
 	encoded, _ := json.Marshal(pod)
 	prefix := options.NamePrefix
-	if len(prefix) > 60-len(key) {
-		prefix = strings.TrimRight(prefix[:60-len(key)], "-.")
+	if len(prefix) > 59-len(key) {
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix)))
+		prefix = strings.TrimRight(prefix[:52-len(key)], "-.") + "-" + digest[:6]
 	}
 	return &apps.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -465,7 +573,7 @@ func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemp
 		Spec: apps.StatefulSetSpec{
 			Replicas: ptr.To[int32](1), ServiceName: options.ServiceName, PodManagementPolicy: apps.OrderedReadyPodManagement,
 			UpdateStrategy: apps.StatefulSetUpdateStrategy{Type: apps.RollingUpdateStatefulSetStrategyType},
-			Selector:       &metav1.LabelSelector{MatchLabels: map[string]string{nodeKey: key, "app.kubernetes.io/instance": pod.Labels["app.kubernetes.io/instance"], "app.kubernetes.io/component": "cube-node"}},
+			Selector:       &metav1.LabelSelector{MatchLabels: map[string]string{nodeKey: key, "app.kubernetes.io/instance": pod.Labels["app.kubernetes.io/instance"], componentLabel: pod.Labels[componentLabel]}},
 			Template:       *pod,
 		},
 	}
@@ -540,6 +648,9 @@ func (c *controller) retire(ctx context.Context, set *apps.StatefulSet, node *co
 		return err
 	}
 	if cleanup == "tke-vpcipclaim" {
+		if set.Status.ObservedGeneration < set.Generation || set.Status.Replicas != 0 {
+			return nil
+		}
 		if !nodeReady(node) {
 			return nil
 		}

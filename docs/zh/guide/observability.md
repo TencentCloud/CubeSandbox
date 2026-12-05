@@ -57,7 +57,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **one-click 第一台节点**（默认 all-in-one） | 本机 systemd 服务 | 同机部署（无需另建监控控制面） | 设置 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 自动安装全栈 |
 | **one-click 后续计算节点** | 本机 systemd 服务 | 自动推送到第一台节点 | 填写第一台节点内网 IP，仅安装采集器 |
-| **Kubernetes Helm** | 计算节点 DaemonSet | 控制面部署内置后端（默认）或对接外部平台 | 通过 `--set observability.enabled=true` 开启 |
+| **Kubernetes Helm** | Operator 管理的每节点 `node-otelcol` StatefulSet | 控制面部署内置后端（默认）或对接外部平台 | 通过 `--set observability.enabled=true` 开启 |
 | **独立安装**（不依赖 one-click/Helm） | 本机 systemd 服务 | 支持全栈（`all`）、纯后端（`backend`）或纯采集器（`cvm`） | 通过 `deploy/one-click/observability/install.sh` 直接管理 |
 
 ::: info 说明
@@ -267,7 +267,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
-- **开启组件容器日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动第二个只读 DaemonSet，仅采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的新增日志。开启前请确认组件日志不含明文密钥。
+- **开启组件容器日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动独立的只读 DaemonSet，仅采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的新增日志。开启前请确认组件日志不含明文密钥。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查
@@ -426,7 +426,7 @@ curl -fsS http://127.0.0.1:3100/ready
 #### Kubernetes Helm 环境
 
 ```bash
-kubectl -n cube-system rollout status daemonset/cube-node-otelcol
+kubectl -n cube-system rollout status statefulset -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=node-otelcol
 # 仅当开启 observability.logs.components.enabled=true 时存在
 kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ```
