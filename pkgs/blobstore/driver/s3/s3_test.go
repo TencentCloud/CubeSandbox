@@ -6,6 +6,8 @@ package s3
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -249,7 +251,7 @@ func TestPutContextSurvivesCallerCancel(t *testing.T) {
 	s := &store{putTimeout: time.Minute}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	putCtx, stop := s.putContext(ctx)
+	putCtx, stop := s.putContext(ctx, false)
 	defer stop()
 	if putCtx.Err() != nil {
 		t.Fatal("put ctx must not inherit caller cancel so abort MPU can run")
@@ -257,6 +259,74 @@ func TestPutContextSurvivesCallerCancel(t *testing.T) {
 	deadline, ok := putCtx.Deadline()
 	if !ok || time.Until(deadline) > time.Minute || time.Until(deadline) < 0 {
 		t.Fatalf("unexpected deadline %v ok=%v", deadline, ok)
+	}
+}
+
+func TestPutCancelsMultipartCompletionWhenOptedIn(t *testing.T) {
+	started := make(chan struct{}, 1)
+	stopServer := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/test-bucket/blob" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && query.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>import-upload</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodPut && query.Get("partNumber") == "1":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"part-1"`)
+		case r.Method == http.MethodPost && query.Get("uploadId") == "import-upload":
+			_, _ = io.Copy(io.Discard, r.Body)
+			started <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-stopServer:
+			}
+		case r.Method == http.MethodDelete && query.Get("uploadId") == "import-upload":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected multipart request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	defer close(stopServer)
+
+	st, err := blobstore.Open(t.Context(), Options{
+		Endpoint: server.URL, Bucket: "test-bucket", Region: "us-east-1",
+		AccessKeyID: "ak", SecretAccessKey: "sk", PathStyle: true,
+	}.Config(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := st.Put(ctx, "blob", strings.NewReader("data"), blobstore.PutOptions{
+			Size: -1, IfNotExists: true, CancelWithContext: true,
+		})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("put ended before completing multipart upload: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("put did not send the multipart completion request")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("put error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("put continued after cancellation")
 	}
 }
 

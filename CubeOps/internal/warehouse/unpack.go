@@ -4,6 +4,7 @@
 package warehouse
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -36,7 +37,10 @@ type manifestGuestImage struct {
 // UnpackOneClick extracts a one-click tar.gz into destRoot and returns the
 // inventory trees (shim/image/agent plus one kernel dir per present variant).
 // destRoot is a scratch directory owned by the caller.
-func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) {
+func UnpackOneClick(ctx context.Context, archivePath, destRoot string) ([]ExtractedComponent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	outer := filepath.Join(destRoot, "outer")
 	if err := os.MkdirAll(outer, dirPerm); err != nil {
 		return nil, err
@@ -45,13 +49,13 @@ func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) 
 	if err != nil {
 		return nil, err
 	}
-	err = ExtractTarGz(f, outer)
+	err = ExtractTarGz(ctx, f, outer)
 	_ = f.Close()
 	if err != nil {
 		return nil, fmt.Errorf("extract outer package: %w", err)
 	}
 
-	outerRoot, err := findDirContaining(outer, "release-manifest.json")
+	outerRoot, err := findDirContaining(ctx, outer, "release-manifest.json")
 	if err != nil {
 		return nil, err
 	}
@@ -72,13 +76,13 @@ func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) 
 	if err != nil {
 		return nil, err
 	}
-	err = ExtractTarGz(in, inner)
+	err = ExtractTarGz(ctx, in, inner)
 	_ = in.Close()
 	if err != nil {
 		return nil, fmt.Errorf("extract sandbox-package: %w", err)
 	}
 
-	pkgRoot, err := findPackageRoot(inner)
+	pkgRoot, err := findPackageRoot(ctx, inner)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +103,7 @@ func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) 
 			return nil, err
 		}
 		dst := filepath.Join(staging, name+"-"+ver)
-		if err := relocateTree(src, dst); err != nil {
+		if err := relocateTree(ctx, src, dst); err != nil {
 			return nil, fmt.Errorf("copy %s: %w", name, err)
 		}
 		if err := ValidateInstalledTree(dst, name); err != nil {
@@ -110,7 +114,7 @@ func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) 
 
 	kernelSrc := filepath.Join(pkgRoot, ComponentKernel)
 	if st, err := os.Stat(kernelSrc); err == nil && st.IsDir() {
-		kernels, err := inventoryKernelVariants(kernelSrc, staging)
+		kernels, err := inventoryKernelVariants(ctx, kernelSrc, staging)
 		if err != nil {
 			return nil, err
 		}
@@ -123,10 +127,13 @@ func UnpackOneClick(archivePath, destRoot string) ([]ExtractedComponent, error) 
 	return out, nil
 }
 
-func findDirContaining(root, filename string) (string, error) {
+func findDirContaining(ctx context.Context, root, filename string) (string, error) {
 	var found string
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if d.IsDir() {
@@ -147,7 +154,10 @@ func findDirContaining(root, filename string) (string, error) {
 	return found, nil
 }
 
-func findPackageRoot(inner string) (string, error) {
+func findPackageRoot(ctx context.Context, inner string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if isPackageRoot(inner) {
 		return inner, nil
 	}
@@ -156,9 +166,15 @@ func findPackageRoot(inner string) (string, error) {
 		return nested, nil
 	}
 	var found string
-	_ = filepath.WalkDir(inner, func(path string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+	err := filepath.WalkDir(inner, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
 		}
 		if isPackageRoot(path) {
 			found = path
@@ -166,6 +182,9 @@ func findPackageRoot(inner string) (string, error) {
 		}
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
 	if found == "" {
 		return "", fmt.Errorf("sandbox-package has no cube-shim/cube-image/cube-agent/cube-kernel-scf")
 	}
@@ -233,14 +252,14 @@ func readVersionFile(path string) string {
 	return strings.TrimSpace(string(raw))
 }
 
-func inventoryKernelVariants(src, staging string) ([]ExtractedComponent, error) {
+func inventoryKernelVariants(ctx context.Context, src, staging string) ([]ExtractedComponent, error) {
 	var out []ExtractedComponent
 	for _, variant := range []string{"bm", "pvm"} {
 		file := filepath.Join(src, "vmlinux-"+variant)
 		if !fileExists(file) {
 			continue
 		}
-		digest, err := fileSHA256(file)
+		digest, err := fileSHA256(ctx, file)
 		if err != nil {
 			return nil, fmt.Errorf("hash %s: %w", file, err)
 		}
@@ -252,7 +271,7 @@ func inventoryKernelVariants(src, staging string) ([]ExtractedComponent, error) 
 		if err := os.MkdirAll(dst, dirPerm); err != nil {
 			return nil, err
 		}
-		if err := copyRegularFile(file, filepath.Join(dst, "vmlinux-"+variant)); err != nil {
+		if err := copyRegularFile(ctx, file, filepath.Join(dst, "vmlinux-"+variant)); err != nil {
 			return nil, err
 		}
 		if err := os.Symlink("vmlinux-"+variant, filepath.Join(dst, "vmlinux")); err != nil {
@@ -277,7 +296,7 @@ func inventoryKernelVariants(src, staging string) ([]ExtractedComponent, error) 
 
 // ContentShortHash returns sha256-<12> of a file (kernel inventory key).
 func ContentShortHash(path string) (string, error) {
-	sum, err := fileSHA256(path)
+	sum, err := fileSHA256(context.Background(), path)
 	if err != nil {
 		return "", err
 	}
