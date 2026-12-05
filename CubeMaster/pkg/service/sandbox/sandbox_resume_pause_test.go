@@ -48,6 +48,12 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	// since detached, so only the Resume reservation can stop Delete now.
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	// This fixture has no shared route; keep the normal placement path.
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	})
+	patches.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool { return true })
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "s3", RemoteStatus: "ready"}, nil
 	})

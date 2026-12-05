@@ -231,12 +231,25 @@ func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg str
 	pausesnap.MarkFailed(ctx, sandboxID, snapID, msg)
 }
 
-func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
+func probeCubeletRunning(ctx context.Context, hostIP, sandboxID string) (bool, error) {
 	if strings.TrimSpace(hostIP) == "" {
-		return false
+		return false, nil
 	}
 	container, err := probeCubeletSandbox(ctx, hostIP, sandboxID)
-	return err == nil && container != nil && container.GetState() == cubebox.ContainerState_CONTAINER_RUNNING
+	if err != nil {
+		return false, err
+	}
+	return container != nil && container.GetState() == cubebox.ContainerState_CONTAINER_RUNNING, nil
+}
+
+func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
+	running, _ := probeCubeletRunning(ctx, hostIP, sandboxID)
+	return running
+}
+
+func nodeInViewHealthy(hostID, hostIP string) bool {
+	n, ok := localcache.LookupNode(hostID, hostIP)
+	return ok && n != nil && n.Healthy && !n.IsMarkedDown()
 }
 
 func probeCubeletSandbox(ctx context.Context, hostIP, sandboxID string) (*cubebox.Container, error) {
@@ -508,14 +521,29 @@ func existingCrossNodeResumeTarget(
 	}
 
 	auth := sandboxRouteAuthoritative(ctx, rec.SandboxID)
-	if auth.Source == routeSourceStaleFallback {
-		log.G(ctx).Warnf("resume: sandbox=%s proxy map read degraded, adopting from the local route", rec.SandboxID)
+	// A degraded route must earn adoption through a live probe, never a guess.
+	routeInconclusive := auth.Source == routeSourceStaleFallback ||
+		(auth.Source == routeSourceNone && !localcache.RouteReadHealthy())
+	if routeInconclusive {
+		log.G(ctx).Warnf("resume: sandbox=%s route read is not authoritative; requiring a live probe before scheduling",
+			rec.SandboxID)
 	}
 	addCandidate(auth.HostID, auth.HostIP)
 	addCandidate("", hostIP)
 
 	for _, candidate := range candidates {
-		if !cubeletReportsRunning(ctx, candidate.hostIP, rec.SandboxID) {
+		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
+		if probeErr != nil {
+			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
+				return "", "", false, fmt.Errorf(
+					"resume: sandbox %s may run on %s but liveness is unknown: %w",
+					rec.SandboxID, candidate.hostIP, probeErr)
+			}
+			log.G(ctx).Warnf("resume: sandbox=%s liveness probe on %s failed and the node is not healthy: %v; not adopting",
+				rec.SandboxID, candidate.hostIP, probeErr)
+			continue
+		}
+		if !running {
 			continue
 		}
 		nodeID = candidate.hostID
@@ -529,6 +557,11 @@ func existingCrossNodeResumeTarget(
 				rec.SandboxID, candidate.hostIP)
 		}
 		return nodeID, candidate.hostIP, true, nil
+	}
+	if routeInconclusive {
+		return "", "", false, fmt.Errorf(
+			"resume: sandbox %s route is not authoritative and no live instance was found; retry later",
+			rec.SandboxID)
 	}
 	return "", "", false, nil
 }
@@ -791,6 +824,8 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		// Resume recreates the guest NIC / host ports. Normal Create writes Redis
 		// proxy metadata in dealSuccResult; thin resume Create must rewrite it or
 		// CubeProxy keeps routing to the pre-pause SandboxIP (same-node 504).
+		// The create succeeded but the shared route was not written; a retry may
+		// create again.
 		if err := refreshProxyMapAfterResume(ctx, req.SandboxID, targetNodeID, targetIP, cubeRsp); err != nil {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 			rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())

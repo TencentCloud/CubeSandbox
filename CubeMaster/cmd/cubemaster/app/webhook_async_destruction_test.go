@@ -71,6 +71,10 @@ func TestAppPublisherRealAsyncDelete(t *testing.T) {
 	p.ApplyFunc(config.GetConfig, func() *config.Config { return cfg })
 	p.ApplyFunc(sandbox.ResolveSandboxID, func(_ context.Context, id string) (string, error) { return id, nil })
 	p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return &localcache.SandboxCache{HostIP: "127.0.0.1"} })
+	p.ApplyFunc(localcache.LoadSandboxCacheSnapshot, func(string) (*localcache.SandboxCache, localcache.SandboxCacheSnapshot) {
+		return &localcache.SandboxCache{HostIP: "127.0.0.1"}, localcache.SandboxCacheSnapshot{}
+	})
+	p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
 	p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return &node.Node{}, true })
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(string) string { return "127.0.0.1:1" })
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return nil, nil })

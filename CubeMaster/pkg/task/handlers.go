@@ -306,6 +306,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 					nodeLost = taskNodeMarkedDown(authID, hostIP)
 				} else {
 					// No HostID: judge by IP, not a stale NodeID.
+					t.NodeID = ""
 					nodeLost = taskNodeMarkedDown("", hostIP)
 				}
 				nodeOK = taskNodeReachable(authID, hostIP)
@@ -330,7 +331,11 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
 			}
 			if handled {
-				pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, t.NodeID, hostIP)
+				if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, t.NodeID, hostIP); err != nil {
+					log.G(ctx).Errorf("destroy cross-node resume remnant fail:%+v", err)
+					return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+						"destroy cross-node resume remnant: %s", err.Error())
+				}
 			}
 			if t.CreateFailover && !handled && !nodeOK {
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,

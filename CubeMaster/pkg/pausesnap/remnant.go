@@ -6,22 +6,21 @@ package pausesnap
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
-// DestroyCrossNodeRemnant best-effort destroys the instance on the authoritative
-// node when a pause binding still names another one.
+// DestroyCrossNodeRemnant destroys the instance on the authoritative node when
+// a pause binding names another one; failure keeps the route for retry.
 func DestroyCrossNodeRemnant(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest,
-	rec *Record, authHostID, authHostIP string) {
+	rec *Record, authHostID, authHostIP string) error {
 	if rec == nil || authHostIP == "" {
-		return
+		return nil
 	}
 	recID := strings.TrimSpace(rec.NodeID)
 	recIP := strings.TrimSpace(rec.NodeIP)
@@ -33,22 +32,27 @@ func DestroyCrossNodeRemnant(ctx context.Context, req *cubebox.DestroyCubeSandbo
 		moved = authHostIP != recIP
 	}
 	if !moved {
-		return
+		return nil
 	}
 	if _, ok := localcache.LookupNode(authHostID, authHostIP); !ok {
-		return
+		return fmt.Errorf("cross-node resume remnant node %s (%s) is not in the node view",
+			authHostID, authHostIP)
 	}
-	rsp, err := cubelet.Destroy(ctx, cubeletAddr(authHostIP), req)
+	rsp, err := destroyOnCubelet(ctx, cubeletAddr(authHostIP), req)
 	if err != nil {
-		log.G(ctx).Warnf("delete: destroy cross-node resume remnant sandbox=%s node=%s: %v",
+		return fmt.Errorf("destroy cross-node resume remnant sandbox %s on %s: %w",
 			req.GetSandboxID(), authHostIP, err)
-		return
 	}
-	if rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success &&
-		rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_OK {
-		log.G(ctx).Warnf("delete: destroy cross-node resume remnant sandbox=%s node=%s: code=%v msg=%s",
-			req.GetSandboxID(), authHostIP, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
-		return
+	if rsp == nil || rsp.GetRet() == nil {
+		return fmt.Errorf("destroy cross-node resume remnant sandbox %s on %s: empty response",
+			req.GetSandboxID(), authHostIP)
 	}
-	volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+	if err := checkDestroyRet(rsp, req.GetSandboxID(), "destroy cross-node resume remnant"); err != nil {
+		return err
+	}
+	if code := rsp.GetRet().GetRetCode(); code == cubeleterrorcode.ErrorCode_Success ||
+		code == cubeleterrorcode.ErrorCode_OK {
+		volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+	}
+	return nil
 }

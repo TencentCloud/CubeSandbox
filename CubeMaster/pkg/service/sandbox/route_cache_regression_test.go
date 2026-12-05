@@ -352,3 +352,53 @@ func TestExecExpiresMovedSandboxRoute(t *testing.T) {
 	})
 	assert.NotNil(t, localcache.GetFreshSandboxCache(sandboxID))
 }
+
+// TestCallCubeletKeepsRouteWhenRemnantFails: a failed remnant destroy keeps the
+// route for retry.
+func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
+	const id = "sb-remnant-fail"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "10.0.0.1"}, nil
+	})
+	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
+		return true, nil
+	})
+	patches.ApplyFunc(pausesnap.DestroyCrossNodeRemnant, func(context.Context, *cubebox.DestroyCubeSandboxRequest, *pausesnap.Record, string, string) error {
+		return errors.New("remnant failed")
+	})
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return &basetypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "10.0.0.8"}, true
+	})
+	patches.ApplyFunc(localcache.GetNode, func(nodeID string) (*node.Node, bool) {
+		if nodeID == "node-b" {
+			return &node.Node{InsID: "node-b", IP: "10.0.0.8", Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
+		if ip == "10.0.0.8" {
+			return &node.Node{InsID: "node-b", IP: ip, Healthy: true}, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	proxyDeletes := 0
+	patches.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error {
+		proxyDeletes++
+		return nil
+	})
+
+	err := callCubelet(context.Background(), "node-a", "10.0.0.1:9999",
+		&cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+	require.ErrorContains(t, err, "remnant cleanup failed")
+	assert.Zero(t, proxyDeletes, "a failed remnant must keep the route for retry")
+}

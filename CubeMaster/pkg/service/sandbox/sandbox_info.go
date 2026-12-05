@@ -98,6 +98,7 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 				return
 			}
 			if len(rsp.Data) > 0 {
+				// The authoritative read refreshed the cached host.
 				endpoint = retryEndpoint
 				locatedHost = auth.HostIP
 				rt.CalleeEndpoint = retryEndpoint

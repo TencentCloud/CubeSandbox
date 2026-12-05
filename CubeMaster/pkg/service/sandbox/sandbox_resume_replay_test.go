@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -255,4 +256,106 @@ func TestResumeAdoptsProxyMapTargetDespiteStaleLocalCache(t *testing.T) {
 	cached := localcache.GetSandboxCache(sandboxID)
 	require.NotNil(t, cached)
 	require.Equal(t, "node-b-ip", cached.HostIP)
+}
+
+// TestExistingCrossNodeResumeTargetProbeErrorOnHealthyNodeIsInconclusive:
+// a probe failure on a healthy authoritative node is inconclusive.
+func TestExistingCrossNodeResumeTargetProbeErrorOnHealthyNodeIsInconclusive(t *testing.T) {
+	const id = "sb-probe-error"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip", Healthy: true})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "node-b-ip"}, true
+	}
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return nil, errors.New("list timeout")
+	})
+
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+	_, _, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "origin-ip")
+	require.False(t, ok)
+	require.ErrorContains(t, err, "liveness is unknown")
+}
+
+// TestExistingCrossNodeResumeTargetProbeErrorOnUnhealthyNodeFallsThrough:
+// an unhealthy target may be recovered elsewhere.
+func TestExistingCrossNodeResumeTargetProbeErrorOnUnhealthyNodeFallsThrough(t *testing.T) {
+	const id = "sb-probe-error-unhealthy"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip", Healthy: false})
+
+	origGet := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGet })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "node-b-ip"}, true
+	}
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return nil, errors.New("list timeout")
+	})
+
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+	_, _, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "origin-ip")
+	require.False(t, ok)
+	require.NoError(t, err)
+}
+
+// TestExistingCrossNodeResumeTargetStaleRouteRequiresLiveProbe: a degraded
+// route needs a live probe, otherwise fail closed.
+func TestExistingCrossNodeResumeTargetStaleRouteRequiresLiveProbe(t *testing.T) {
+	const id = "sb-stale-route"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-d", IP: "node-d-ip", Healthy: true})
+	localcache.SetSandboxCache(id, &localcache.SandboxCache{SandboxID: id, HostID: "node-c", HostIP: "node-c-ip"})
+	localcache.ExpireSandboxCache(id)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+
+	origGet, origGone := getSandboxProxyMapFn, proxyRouteGoneFn
+	t.Cleanup(func() { getSandboxProxyMapFn, proxyRouteGoneFn = origGet, origGone })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	proxyRouteGoneFn = func(context.Context, string) bool { return false }
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, func(_ context.Context, addr string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		if addr != "node-d-ip" {
+			return &cubebox.ListCubeSandboxResponse{}, nil
+		}
+		listID := req.GetId()
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id: listID, Containers: []*cubebox.Container{{Id: listID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	rec := &pausesnap.Record{SandboxID: id, NodeID: "node-a", NodeIP: "origin-ip", Backend: "s3", RemoteStatus: "ready"}
+
+	// The request candidate is running: adopt it.
+	nodeID, nodeIP, ok, err := existingCrossNodeResumeTarget(context.Background(), rec, nil, "node-d-ip")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "node-d", nodeID)
+	require.Equal(t, "node-d-ip", nodeIP)
+
+	// No candidate is running: fail closed rather than schedule.
+	_, _, ok, err = existingCrossNodeResumeTarget(context.Background(), rec, nil, "origin-ip")
+	require.False(t, ok)
+	require.ErrorContains(t, err, "not authoritative")
 }

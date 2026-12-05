@@ -233,7 +233,11 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 			return err
 		}
 		if handled {
-			pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP)
+			if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP); err != nil {
+				log.G(ctx).Errorf("delete: cross-node resume remnant sandbox=%s: %v", sandboxID, err)
+				return ret.Errorf(errorcode.ErrorCode_MasterInternalError,
+					"cross-node resume remnant cleanup failed: %s", err.Error())
+			}
 		}
 		if !handled && nodeOK {
 			rsp, err := cubelet.Destroy(ctx, callEp, req)

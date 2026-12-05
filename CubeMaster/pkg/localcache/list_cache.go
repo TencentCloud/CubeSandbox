@@ -80,6 +80,11 @@ func isSandboxCacheFresh(cache *SandboxCache) bool {
 	return cache != nil && (cache.expireAt.IsZero() || !time.Now().After(cache.expireAt))
 }
 
+// IsFreshSandboxCache reports whether the entry is within its TTL.
+func IsFreshSandboxCache(cache *SandboxCache) bool {
+	return isSandboxCacheFresh(cache)
+}
+
 // GetFreshSandboxCache returns the entry only within its TTL.
 func GetFreshSandboxCache(sandboxID string) *SandboxCache {
 	cache := GetSandboxCache(sandboxID)
@@ -104,21 +109,18 @@ func TombstoneSandboxCacheIfUnchanged(sandboxID string, snapshot SandboxCacheSna
 }
 
 // TombstoneSandboxCacheIfPresent tombstones an existing entry; absent IDs stay
-// absent.
+// absent. A concurrent fresher write wins.
 func TombstoneSandboxCacheIfPresent(sandboxID string) bool {
-	for {
-		val, ok := listCache.Load(sandboxID)
-		if !ok {
-			return false
-		}
-		stored, _ := val.(*SandboxCache)
-		if stored == nil || IsTombstone(stored) {
-			return false
-		}
-		if listCache.CompareAndSwap(sandboxID, val, prepareSandboxCache(&SandboxCache{SandboxID: sandboxID})) {
-			return true
-		}
+	val, ok := listCache.Load(sandboxID)
+	if !ok {
+		return false
 	}
+	stored, _ := val.(*SandboxCache)
+	if stored == nil || IsTombstone(stored) {
+		return false
+	}
+	return listCache.CompareAndSwap(sandboxID, val,
+		prepareSandboxCache(&SandboxCache{SandboxID: sandboxID}))
 }
 
 // IsTombstone reports whether an entry counts as deleted: it exists but has no
@@ -251,7 +253,7 @@ func SetSandboxCacheIfUnchangedWithDegraded(sandboxID string, snapshot SandboxCa
 	return listCache.CompareAndSwap(sandboxID, snapshot.entry, cp)
 }
 
-// SetSandboxCacheIfAbsent keeps List and scan results from overwriting a
+// SetSandboxCacheIfAbsent rewrites a stale or missing entry, but never a
 // fresh host or a tombstone.
 func SetSandboxCacheIfAbsent(sandboxID string, cache *SandboxCache) {
 	if cache == nil {

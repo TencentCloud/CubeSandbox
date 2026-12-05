@@ -682,3 +682,65 @@ func TestRouteEventQueueReusesHead(t *testing.T) {
 	}
 	assert.True(t, q.enqueue("d", routeOpDelete))
 }
+
+// TestRouteEventsLegacyEntryInvalidates: an entry without origin or op still
+// invalidates the route.
+func TestRouteEventsLegacyEntryInvalidates(t *testing.T) {
+	const id = "sb-legacy-event"
+	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
+	t.Cleanup(func() { DeleteSandboxCache(id) })
+
+	applySandboxRouteEvent(routeEvent{SandboxID: id})
+	assert.Nil(t, GetFreshSandboxCache(id), "a legacy entry must invalidate the route")
+}
+
+// TestConsumerTrimGapExpiresCache: a cursor behind trimmed entries expires the
+// cache on reconnect.
+func TestConsumerTrimGapExpiresCache(t *testing.T) {
+	server := withStreamOn(t)
+	shortRouteEventsBlock(t)
+	key := rediskey.SandboxRouteEvents()
+	const id = "sb-consumer-trim"
+	SetSandboxCache(id, &SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
+	t.Cleanup(func() { DeleteSandboxCache(id) })
+
+	first, err := server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-old"})
+	require.NoError(t, err)
+	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-mid"})
+	require.NoError(t, err)
+	_, err = server.XAdd(key, "*", []string{routeEventsFieldSandboxID, "sb-new"})
+	require.NoError(t, err)
+
+	before := testutil.ToFloat64(routeEventsTotal.WithLabelValues("resync", "cursor", "trim_gap"))
+	read := redisXReadFn
+	reads := 0
+	redisXReadFn = func(args ...interface{}) (interface{}, error) {
+		reads++
+		if reads == 1 {
+			return nil, errors.New("transient")
+		}
+		if reads == 2 {
+			if _, err := doOnServer(server, "XTRIM")(key, "MAXLEN", 1); err != nil {
+				t.Errorf("trim stream: %v", err)
+			}
+		}
+		return read(args...)
+	}
+	t.Cleanup(func() { redisXReadFn = read })
+
+	cursor := first
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		consumeSandboxRouteEvents(ctx, &cursor)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.Eventually(t, func() bool { return GetFreshSandboxCache(id) == nil },
+		5*time.Second, 10*time.Millisecond)
+	assert.Greater(t, testutil.ToFloat64(routeEventsTotal.WithLabelValues("resync", "cursor", "trim_gap")), before)
+}

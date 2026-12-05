@@ -54,26 +54,25 @@ func resolveSandboxRoute(ctx context.Context, sandboxID string, bypassCache bool
 	}
 	record := func(outcome string) { localcache.RecordRouteResolve(mode, outcome) }
 
-	if !bypassCache {
-		if v := localcache.GetFreshSandboxCache(sandboxID); v != nil && v.HostIP != "" {
-			if localcache.IsCachedNodeRoutable(v.HostID, v.HostIP) {
-				record("cache_hit")
-				return routeResolution{
-					Host: sandboxHost{ID: v.HostID, IP: v.HostIP}, OK: true, Source: routeSourceLocalCache,
-				}
+	cached, snapshot := localcache.LoadSandboxCacheSnapshot(sandboxID)
+	if !bypassCache && localcache.IsFreshSandboxCache(cached) && cached.HostIP != "" {
+		if localcache.IsCachedNodeRoutable(cached.HostID, cached.HostIP) {
+			record("cache_hit")
+			return routeResolution{
+				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceLocalCache,
 			}
-			if v.InDegradedWindow() {
-				// Inside the degraded window: serve the cache without re-reading Redis.
-				record("degraded_hit")
-				return routeResolution{
-					Host: sandboxHost{ID: v.HostID, IP: v.HostIP}, OK: true, Source: routeSourceDegradedCache,
-				}
-			}
-			// Unroutable and outside the window: fall through to Redis.
 		}
+		if cached.InDegradedWindow() {
+			// Inside the degraded window: serve the cache.
+			record("degraded_hit")
+			return routeResolution{
+				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceDegradedCache,
+			}
+		}
+		// Unroutable and outside the window: fall through to Redis.
 	}
 
-	stale, snapshot := localcache.LoadSandboxCacheSnapshot(sandboxID)
+	stale := cached
 	if stale != nil && stale.HostIP == "" {
 		stale = nil
 	}

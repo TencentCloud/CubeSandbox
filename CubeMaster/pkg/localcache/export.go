@@ -385,7 +385,7 @@ func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
 	}
 	if routeDeleted {
 		releaseRouteClaims(ctx, claims)
-		// The key was removed: peers may tombstone the ID.
+		// The DEL succeeded: peers may tombstone the ID.
 		PublishSandboxRouteDelete(ctx, sandboxID)
 	} else {
 		// The delete did not take effect: invalidate only.

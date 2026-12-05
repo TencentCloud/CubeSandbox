@@ -235,7 +235,6 @@ func publishSandboxRouteEventWithRetry(ctx context.Context, ev routeEvent) {
 			recordRouteEventPublish(ev.Op, "ok")
 			return
 		}
-		recordRouteEventPublish(ev.Op, "error")
 	}
 	recordRouteEventPublish(ev.Op, "retry_exhausted")
 	log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s op=%s: %v",
