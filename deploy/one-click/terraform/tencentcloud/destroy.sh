@@ -16,6 +16,8 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
+echo -e "${YELLOW}[DEPRECATION NOTICE] The Tencent Cloud Terraform deployer is deprecated as of v0.9.0 and scheduled for removal in v1.0.0 (teardown remains supported).${NC}" >&2
+
 # Set to 1 by best-effort cleanups (recycle bin, etc.) that could not confirm a
 # resource was released, so the final summary reminds the user to delete it by
 # hand in the console and avoid being billed for orphans.

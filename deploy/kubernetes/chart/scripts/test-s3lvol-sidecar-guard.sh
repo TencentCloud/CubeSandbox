@@ -169,4 +169,38 @@ grep -q 'rcow-explicit' "$TMP_DIR/lvs.yaml" \
   || { echo "explicit lvsName must appear in the sidecar env" >&2; exit 1; }
 echo "ok: cubeS3lvol.lvsName override is rendered"
 
+# helm template skips templates/NOTES.txt (it populates release.Info.Notes, not
+# manifests), so render NOTES.txt through a temporary ConfigMap wrapper in a
+# scratch copy of the chart to verify conditional deprecation output offline.
+NOTES_CHART="$TMP_DIR/notes-chart"
+cp -r "$CHART_DIR" "$NOTES_CHART"
+cp "$NOTES_CHART/templates/NOTES.txt" "$NOTES_CHART/notes-copy.txt"
+cat <<'EOF' > "$NOTES_CHART/templates/zz-notes-check.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-check
+data:
+  notes: |2
+{{ tpl (.Files.Get "notes-copy.txt") . | indent 4 }}
+EOF
+
+helm template s3lvol-notes-off "$NOTES_CHART" $COMMON_SETS \
+  --show-only templates/zz-notes-check.yaml \
+  > "$TMP_DIR/notes-off.yaml"
+if grep -q 'cubeS3lvol (backend=s3) is deprecated' "$TMP_DIR/notes-off.yaml"; then
+  echo "NOTES.txt must not emit cubeS3lvol deprecation warning when cubeS3lvol.enabled=false" >&2
+  exit 1
+fi
+
+helm template s3lvol-notes-on "$NOTES_CHART" $COMMON_SETS \
+  --set cubeS3lvol.enabled=true \
+  --show-only templates/zz-notes-check.yaml \
+  > "$TMP_DIR/notes-on.yaml"
+grep -q 'cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0' "$TMP_DIR/notes-on.yaml" \
+  || { echo "NOTES.txt must emit cubeS3lvol deprecation warning when cubeS3lvol.enabled=true" >&2; exit 1; }
+grep -q 'cubeJuiceFS.enabled=true' "$TMP_DIR/notes-on.yaml" \
+  || { echo "NOTES.txt deprecation warning must reference cubeJuiceFS.enabled=true" >&2; exit 1; }
+echo "ok: NOTES.txt emits deprecation warning only when cubeS3lvol.enabled=true"
+
 echo "cube-s3lvol sidecar guard passed"

@@ -74,6 +74,7 @@ type local struct {
 	cowManager           cowVolumeManager // XFS / xfscow Store (reflink handle)
 	s3CowManager         cowVolumeManager // S3 Store (s3 cubecow handle)
 	s3InitCancel         context.CancelFunc
+	s3DeprecationOnce    sync.Once
 	jfsInitMu            sync.Mutex // serializes jfs handle initialization and close
 	jfsStateMu           sync.RWMutex
 	jfsCowEngine         *cubecow.Engine

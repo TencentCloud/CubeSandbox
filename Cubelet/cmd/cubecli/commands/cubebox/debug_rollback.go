@@ -72,7 +72,7 @@ Examples:
 		},
 		&cli.StringFlag{
 			Name:  "backend",
-			Usage: "CoW backend (xfs|s3); empty uses catalog or xfs",
+			Usage: "CoW backend (xfs|jfs|s3; s3 is deprecated as of v0.9.0); empty uses catalog or xfs",
 		},
 		&cli.BoolFlag{
 			Name:  "json",

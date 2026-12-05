@@ -276,6 +276,9 @@ sudo ./down.sh
 
 ### CubeS3lvol 的停止与升级语义
 
+> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
+> CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已进入废弃维护期，不再新增特性。跨机快照与暂停恢复请迁移至 JuiceFS（`ONE_CLICK_ENABLE_JFS=1`、`backend=jfs`）。S3 Volume 插件与 S3 制品存储不受影响。
+
 CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员被统一管理：
 
 - **停止（`down.sh` / `systemctl stop cube-sandbox-{control,compute}.target`）**：s3lvol 单元会走 `cube-s3lvol-stop.sh` 的**条件卸载**——target 进程存活时完整执行 `rcow_stop.sh`（断开 initiator → 卸载 lvstore/回刷 → 终止 target），target 已崩溃时只清理 target 侧残留、绝不断开 NVMf initiator。`down.sh` 只停止服务，**不删除任何数据**（`/data/cubelet/rcow/wal_bdev.img` 与 bstore 元数据保留），再次启动走 attach/replay 恢复。
@@ -679,6 +682,9 @@ sudo yum install -y python3 libaio libnuma libuuid
 - 若使用 `systemd-resolved` 路径，正常情况下默认网卡不应承载本地 CoreDNS 地址；该地址应只出现在专用 dummy link 上。
 
 ## 腾讯云集群部署 (Terraform)
+
+> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
+> 腾讯云 Terraform 部署器（`terraform/tencentcloud/`）已进入废弃维护期，不再新增特性。新建集群请迁移至[混合部署（推荐）](../../docs/zh/guide/hybrid-deploy.md)或[Kubernetes（Helm）部署](../../docs/zh/guide/kubernetes/index.md)。存量集群仍可使用 `./terraform/tencentcloud/destroy.sh` 拆除。
 
 > 完整指南（架构图、资源清单、TKE / PrivateDNS / CFS 前置条件、E2B 与 `*.cube.app` 域名、容量规划、加固与排障）请参阅文档站：[腾讯云集群部署（Terraform）](../../docs/zh/guide/tencentcloud-terraform-deploy.md)。
 

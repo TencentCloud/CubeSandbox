@@ -334,6 +334,12 @@ If `CUBE_SANDBOX_NODE_IP` is explicitly set, the installation script will use th
 
 ### CubeS3lvol stop/upgrade semantics
 
+> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
+> CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) is deprecated and in
+> maintenance-only mode. For cross-node snapshots and pause/resume, migrate to
+> JuiceFS (`ONE_CLICK_ENABLE_JFS=1`, `backend=jfs`). S3 Volume plugins and S3
+> artifact storage are unaffected.
+
 CubeS3lvol (s3lvol) is a `Wants=` member of the `cube-sandbox-*` role target. It
 is deliberately **not** `PartOf=` it (see the unit): stopping a role target does
 not stop s3lvol, because a stop here is a full teardown and an upgrade must not
@@ -827,6 +833,13 @@ sudo yum install -y python3 libaio libnuma libuuid
 - On the `systemd-resolved` path, the local CoreDNS address should appear only on the dedicated dummy link, not on the default network interface.
 
 ## Tencent Cloud Cluster Deployment (Terraform)
+
+> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
+> The Tencent Cloud Terraform deployer (`terraform/tencentcloud/`) is deprecated
+> and in maintenance-only mode. For new production clusters, migrate to
+> [Hybrid Deployment (Recommended)](../../docs/guide/hybrid-deploy.md) or
+> [Kubernetes (Helm) Deployment](../../docs/guide/kubernetes/index.md). Existing
+> clusters can still be torn down with `./terraform/tencentcloud/destroy.sh`.
 
 > Full guide (architecture, resource list, TKE / PrivateDNS / CFS preflight, E2B and `*.cube.app` DNS, capacity planning, hardening, troubleshooting): [Tencent Cloud Cluster Deployment (Terraform)](../../docs/guide/tencentcloud-terraform-deploy.md).
 

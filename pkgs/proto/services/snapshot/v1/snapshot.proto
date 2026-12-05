@@ -22,7 +22,7 @@ service Snapshot {
 message StatusRequest {
   string request_id = 1;
   string snapshot_id = 2;
-  // xfs | s3; empty defaults to xfs.
+  // xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs.
   string backend = 3;
   // When > 0, hold the reply until the upload state is ready or failed, or
   // this many milliseconds pass, so the caller learns of it at once instead
@@ -45,7 +45,7 @@ message StatusResponse {
 
 message StatusQuery {
   string snapshot_id = 1;
-  // xfs | s3; empty defaults to xfs.
+  // xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs.
   string backend = 2;
 }
 

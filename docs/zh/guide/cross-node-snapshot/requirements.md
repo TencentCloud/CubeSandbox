@@ -10,8 +10,8 @@
 
 Cube 默认使用的 `xfs` 后端只在源节点保存 rootfs、memory 和 metadata。跨机迁移需要使用共享后端，即将源节点上的沙箱暂停或打快照后相关的数据上传到共享存储，派生后在目标节点恢复。目前支持两种共享后端：
 
-- JuiceFS：部署方法见 [JuiceFS 服务配置](./juicefs.md)
-- S3：部署方法见 [CubeS3lvol 服务配置](./cubes3lvol.md)
+- **JuiceFS（预览版，推荐）**：部署方法见 [JuiceFS 服务配置](./juicefs.md)
+- **S3 / CubeS3lvol（自 v0.9.0 起即将废弃，计划在 `jfs` 达到 GA 后于 v1.0.0 移除）**：部署方法见 [CubeS3lvol 服务配置（即将废弃）](./cubes3lvol.md)，新部署请直接使用 JuiceFS（`--backend jfs`）
 
 ## 跨机迁移条件
 

@@ -197,8 +197,8 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
     </td>
     <td width="33%">
       <strong>🚀 生产部署</strong><br/><br/>
-      支持在腾讯云上使用 Terraform 一键部署生产集群。同时支持在标准 K8s 集群中部署（preview）。<br/><br/>
-      <a href="./docs/zh/guide/tencentcloud-terraform-deploy.md">Terraform 部署 →</a> ·
+      推荐采用混合部署（Kubernetes Helm 控制面 + 物理机/虚拟机计算节点）构建生产集群，同时支持在标准 Kubernetes 集群中通过 Helm 部署（预览版）。<br/><br/>
+      <a href="./docs/zh/guide/hybrid-deploy.md">混合部署 →</a> ·
       <a href="./docs/zh/guide/kubernetes/">K8s 部署 →</a>
     </td>
     <td width="33%">

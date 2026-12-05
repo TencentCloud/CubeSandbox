@@ -4,10 +4,10 @@
 
 The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Migration needs a shared backend:
 
-- `jfs` stores files on one JuiceFS mounted by every eligible node.
-- `s3` publishes pause packages and snapshots to shared S3 through CubeS3lvol.
+- `jfs` **(Preview, Recommended)** stores files on one JuiceFS mounted by every eligible node.
+- `s3` **(Deprecated since v0.9.0, scheduled for removal in v1.0.0 once `jfs` reaches GA)** publishes pause packages and snapshots to shared S3 through CubeS3lvol. Use `jfs` for new deployments.
 
-See [JuiceFS service configuration](./juicefs.md), [CubeS3lvol service configuration](./cubes3lvol.md), and [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
+See [JuiceFS service configuration](./juicefs.md), [CubeS3lvol service configuration (Deprecated)](./cubes3lvol.md), and [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
 
 ## Requirements
 

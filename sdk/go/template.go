@@ -91,7 +91,9 @@ type BuildTemplateOptions struct {
 	DNS                 []string
 	AllowOut            []string
 	DenyOut             []string
-	Backend             string
+	// Backend selects the CoW backend ("xfs" | "jfs" | "s3"). "s3" (CubeS3lvol)
+	// is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to "jfs".
+	Backend string
 	// User is the container user for the template build and later sandboxes:
 	// uid, uid:gid, username, or username:gid. The group must be numeric.
 	User string

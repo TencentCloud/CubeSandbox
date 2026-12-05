@@ -2566,7 +2566,7 @@ Service for handling image operations.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs | s3; empty defaults to xfs. |
+| backend | [string](#string) |  | xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs. |
 
 
 
@@ -2583,7 +2583,7 @@ Service for handling image operations.
 | ----- | ---- | ----- | ----------- |
 | request_id | [string](#string) |  |  |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs | s3; empty defaults to xfs. |
+| backend | [string](#string) |  | xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs. |
 | wait_ready_ms | [int32](#int32) |  | When &gt; 0, hold the reply until the upload state is ready or failed, or this many milliseconds pass, so the caller learns of it at once instead of polling. A Cubelet without this field answers immediately. |
 
 

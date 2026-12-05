@@ -180,6 +180,7 @@ export interface TemplateBuildOptions {
   dns?: string[];
   allowOut?: string[];
   denyOut?: string[];
+  /** CoW backend ("xfs" | "jfs" | "s3"). "s3" (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to "jfs". */
   backend?: string;
   /** Container user: uid, uid:gid, username, or username:gid. gid must be numeric. */
   user?: string;
