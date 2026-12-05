@@ -963,6 +963,7 @@ func TestBuildExt4StreamingSuccessSkipsPhase1(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	t.Setenv(layerStreamEnv, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return true })
 	patches.ApplyFunc(canUseLoopMount, func() bool { return true })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
@@ -1017,6 +1018,7 @@ func TestBuildExt4StreamingWithPostExport(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	t.Setenv(layerStreamEnv, "false")
 	patches.ApplyFuncReturn(loopMountExt4Enabled, true)
 	patches.ApplyFuncReturn(canUseLoopMount, true)
 	patches.ApplyFuncReturn(estimateImageSizeFromInspect, int64(1024), nil)
@@ -1076,6 +1078,7 @@ func TestBuildExt4StreamingFailureFallsBackToPhase1(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	t.Setenv(layerStreamEnv, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return true })
 	patches.ApplyFunc(canUseLoopMount, func() bool { return true })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
@@ -1133,6 +1136,7 @@ func TestBuildExt4Phase1FailureCleansStoreDir(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
+	t.Setenv(layerStreamEnv, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return false })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
 		return 1024, nil
