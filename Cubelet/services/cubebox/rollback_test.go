@@ -17,7 +17,35 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
+
+func TestRollbackTargetKeepsRuntimeVolumeRestriction(t *testing.T) {
+	s, manager, req, source, mount := runtimeVolumeFixture(t)
+	sb := manager.cb
+	receipts := map[string]runtimeVolumeReceipt{req.RequestID: {
+		Binding: mount.binding, Outcome: "pending",
+	}}
+	require.NoError(t, s.saveRuntimeVolumeReceipts(t.Context(), sb, receipts))
+	rsp := s.finishRuntimeVolumeAttach(t.Context(), sb, source, mount, receipts,
+		&cubebox.UpdateCubeSandboxResponse{Ret: &errorcode.Ret{}}, func(string, string, []string) ([]string, error) { return nil, nil })
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+	require.False(t, runtimeVolumeLifecycleBlocked(sb))
+	_, err := validateCommitSandboxTarget(sb)
+	require.NoError(t, err, "capture is supported for confirmed volumes")
+	_, err = validateRollbackSandboxTarget(sb)
+	require.ErrorContains(t, err, "RollbackSandbox with runtime volumes is not supported")
+
+	sb.Annotations[runtimeVolumeReceiptsAnnotation] = "broken-json"
+	_, err = validateRollbackSandboxTarget(sb)
+	require.ErrorContains(t, err, "RollbackSandbox with runtime volumes is not supported")
+
+	// A new execution carries native startup inputs; inherited identity is
+	// checked by Master before this node-level operation.
+	delete(sb.Annotations, runtimeVolumeReceiptsAnnotation)
+	_, err = validateRollbackSandboxTarget(sb)
+	require.NoError(t, err)
+}
 
 func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{

@@ -31,6 +31,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -272,6 +273,9 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		TTL:   sandboxlock.DeleteTTL,
 	}, func(ctx context.Context) error {
 		ctx = context.WithoutCancel(ctx)
+		if err := sandboxspec.EnsureNoPendingRuntimeAttach(ctx, req.GetSandboxID()); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
+		}
 		callEp, hostIP, nodeFound := resolveTaskCallEp(t)
 		nodeOK := nodeFound
 		if t.NodeID == "" {

@@ -77,6 +77,15 @@ type snapshotDiskSpec struct {
 	VolumeSourceName  string          `json:"volume_source,omitempty"`
 }
 
+func validateRollbackSandboxTarget(cb *cubeboxstore.CubeBox) (string, error) {
+	// Rollback still needs volume-set and reference switching; allowing capture
+	// and ordinary restore must not also enable it for runtime-attached volumes.
+	if runtimeVolumeHasState(cb) {
+		return "", errors.New("RollbackSandbox with runtime volumes is not supported")
+	}
+	return validateCommitSandboxTarget(cb)
+}
+
 func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSandboxRequest) (*cubebox.RollbackSandboxResponse, error) {
 	rsp := &cubebox.RollbackSandboxResponse{
 		RequestID:  req.GetRequestID(),
@@ -125,7 +134,12 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	}
 
 	startStage(telemetry.SpanRollbackLock, attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()))
-	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
+	unlock, lockErr := s.sandboxLifecycleLocks.LockContext(ctx, req.GetSandboxID())
+	if lockErr != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+		rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress"
+		return rsp, nil
+	}
 	defer unlock()
 	defer s.holdProbes(req.GetSandboxID())()
 	prepareCtx := startStage(telemetry.SpanRollbackPrepare,
@@ -152,7 +166,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 
-	rootVolumeName, err := validateCommitSandboxTarget(cb)
+	rootVolumeName, err := validateRollbackSandboxTarget(cb)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
 		rsp.Ret.RetMsg = err.Error()

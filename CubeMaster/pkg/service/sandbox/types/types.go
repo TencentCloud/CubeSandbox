@@ -86,6 +86,10 @@ type CreateCubeSandboxReq struct {
 	// exposes it (constructCreateReq clears any client value).
 	SnapshotMode string `json:"snapshot_mode,omitempty"`
 
+	// RuntimeVolumeRestoreMounts comes from trusted snapshot/spec decoding;
+	// public JSON cannot supply it.
+	RuntimeVolumeRestoreMounts string `json:"-"`
+
 	// RestartPolicy is Never, OnFailure or Always. Empty means Never.
 	RestartPolicy  string                          `json:"restart_policy,omitempty"`
 	RestartBackoff *cubeboxv1.RestartBackoffConfig `json:"restart_backoff,omitempty"`

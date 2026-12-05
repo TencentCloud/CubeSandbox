@@ -434,6 +434,8 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	reqInOut.RuntimeVolumeRestoreMounts = ""
+	delete(reqInOut.Annotations, cubebox.AnnotationRuntimeVolumeRestoreMounts)
 	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
 	defer func() {
 		telemetry.End(span, err)
@@ -501,6 +503,8 @@ func handleColdStartCompatibility(reqInOut *types.CreateCubeSandboxReq) error {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	reqInOut.RuntimeVolumeRestoreMounts = ""
+	delete(reqInOut.Annotations, cubebox.AnnotationRuntimeVolumeRestoreMounts)
 	start := time.Now()
 	defer func() {
 		templatecenter.ReportResolveMetric(ctx, time.Since(start))
@@ -559,6 +563,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
 		telemetry.End(bindSpan, err)
 	}()
+	var runtimeVolumeRestoreMounts string
 	if strings.EqualFold(templateKind, templatecenter.TemplateKindSnapshot) {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
 		src, err := bindSnapshotCreateReplicaForCreate(ctx, templateID, reqInOut, templateReq, pinToOrigin)
@@ -570,9 +575,16 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			// external mounts cannot be honoured. Drop them; the caller's own
 			// declarations are mounted on the guest by Cubelet.
 			stripSnapshotExternalMounts(templateReq)
-		} else if err := reconcileSnapshotPluginVolumes(templateID, reqInOut, templateReq); err != nil {
-			return err
+		} else {
+			runtimeVolumeRestoreMounts, err = sandbox.SnapshotRuntimeVolumeRestoreInputs(templateReq)
+			if err != nil {
+				return fmt.Errorf("%w: %v", templatecenter.ErrTemplateAttemptInProgress, err)
+			}
+			if err := reconcileSnapshotPluginVolumes(templateID, reqInOut, templateReq); err != nil {
+				return err
+			}
 		}
+		delete(templateReq.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
 	}
 	if log.IsDebug() {
 		log.G(ctx).Debugf("getTemplateParam success:%s", utils.InterfaceToString(templateReq))
@@ -590,6 +602,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	delete(reqInOut.Annotations, constants.CubeAnnotationJFSTemplateVariantID)
 	delete(reqInOut.Annotations, constants.CubeAnnotationJFSTemplateVariantPolicy)
+	delete(reqInOut.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
 	if policy := strings.TrimSpace(templateReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy]); policy != "" {
 		reqInOut.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] = policy
 	}
@@ -634,6 +647,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	if reqInOut.Annotations != nil && reqInOut.Annotations[constants.CubeAnnotationAppSnapshotTemplateID] != "" {
 		reqInOut.Labels[constants.CubeAnnotationAppSnapshotTemplateID] = reqInOut.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
 	}
+	reqInOut.RuntimeVolumeRestoreMounts = runtimeVolumeRestoreMounts
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
 	if log.IsDebug() {
 		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", utils.InterfaceToString(reqInOut))

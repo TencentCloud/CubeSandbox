@@ -484,7 +484,13 @@ func (c *createSandboxContext) callCubelet() bool {
 			attribute.String(telemetry.AttrNodeID, c.selectHost.ID()),
 		))
 	c.cubeletStartTime = time.Now()
-	result, err := createWithVolumeAdmission(rpcCtx, calleeEndpoint, c.cubeletReq, nil)
+	result, err := createWithVolumeAdmission(rpcCtx, calleeEndpoint, c.cubeletReq, nil, nil)
+	if result.preRPCRejected && c.retryTimes == 0 {
+		// Admission rejected before the first RPC. Seal the attempt so the
+		// existing snapshot cleanup can release its create pin; an earlier
+		// dispatched attempt must keep protection even if a later one rejects.
+		c.dispatchState.CompareAndSwap(createDispatchStarted, createDispatchAborted)
+	}
 	c.cubeletRsp, c.volumeGuarded = result.rsp, result.guarded
 	reportFailed := volumeCreateReportFailed(c.cubeletRsp)
 	if result.createdSandboxID != "" && (err != nil || reportFailed) {

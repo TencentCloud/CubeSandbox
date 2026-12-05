@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package sandboxspec persists the canonical create-time spec of a sandbox.
+// Package sandboxspec persists a sandbox's canonical create-time spec and
+// confirmed runtime volume mounts.
 //
 // Motivation: when control-plane flows (e.g. snapshot create) need to act on
 // a running sandbox, they previously required the caller to re-supply the
@@ -109,6 +110,24 @@ func doPut(ctx context.Context, sandboxID string, req *sandboxtypes.CreateCubeSa
 	if err != nil {
 		return err
 	}
+	// Only the trusted restore field may establish inherited device identity.
+	delete(canonical.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
+	if raw := req.RuntimeVolumeRestoreMounts; raw != "" {
+		canonical.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts] = raw
+		mounts, err := RuntimeVolumeMountsForCapture(canonical, nil)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(mounts)
+		if err != nil {
+			return err
+		}
+		if len(mounts) == 0 {
+			delete(canonical.Annotations, constants.CubeAnnotationSnapshotRuntimeVolumeMounts)
+		} else {
+			canonical.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts] = string(data)
+		}
+	}
 	payload, err := json.Marshal(canonical)
 	if err != nil {
 		return err
@@ -186,23 +205,35 @@ func persistFailureReason(err error) string {
 
 // Get returns a deep copy of the canonical request for sandboxID.
 func Get(ctx context.Context, sandboxID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+	rec, err := getSpecRow(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	return decodeSpec(rec)
+}
+
+func getSpecRow(ctx context.Context, sandboxID string) (*models.SandboxSpec, error) {
 	client := getDB()
 	if client == nil {
 		return nil, ErrSandboxSpecStoreNotReady
 	}
+	return getSpecRowWithDB(client.WithContext(ctx), sandboxID)
+}
+
+func getSpecRowWithDB(client *gorm.DB, sandboxID string) (*models.SandboxSpec, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return nil, errors.New("sandboxspec.Get: sandbox_id is required")
 	}
 	var rec models.SandboxSpec
-	if err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+	if err := client.Table(constants.SandboxSpecTableName).
 		Where("sandbox_id = ?", sandboxID).First(&rec).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrSandboxSpecNotFound
 		}
 		return nil, err
 	}
-	return decodeSpec(&rec)
+	return &rec, nil
 }
 
 // GetCreatedAt returns the durable creation time of the sandbox spec. The
@@ -347,6 +378,12 @@ func decodeSpec(rec *models.SandboxSpec) (*sandboxtypes.CreateCubeSandboxReq, er
 	if err := json.Unmarshal([]byte(rec.RequestJSON), out); err != nil {
 		return nil, err
 	}
+	if raw, found := out.Annotations[constants.CubeAnnotationSnapshotRuntimeVolumeMounts]; found {
+		if _, err := RuntimeVolumeMountsForCapture(out, nil); err != nil {
+			return nil, err
+		}
+		out.RuntimeVolumeRestoreMounts = raw
+	}
 	if strings.TrimSpace(out.Backend) == "" && strings.TrimSpace(rec.Backend) != "" {
 		out.Backend = rec.Backend
 	}
@@ -440,6 +477,7 @@ func CanonicalizeRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.
 	if err := json.Unmarshal(payload, out); err != nil {
 		return nil, err
 	}
+	out.RuntimeVolumeRestoreMounts = req.RuntimeVolumeRestoreMounts
 	if out.Annotations == nil {
 		out.Annotations = map[string]string{}
 	}
@@ -641,6 +679,54 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	return out
 }
 
+// GetVolumeIDsMany includes confirmed runtime mounts without changing the
+// canonical create request. A corrupt row aborts reference-release decisions.
+func GetVolumeIDsMany(ctx context.Context, sandboxIDs []string) (map[string][]string, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	ids := uniqueTrimmedIDs(sandboxIDs)
+	out := make(map[string][]string, len(ids))
+	batchSize := max(1, getManyBatchSize)
+	for start := 0; start < len(ids); start += batchSize {
+		end := min(start+batchSize, len(ids))
+		var rows []models.SandboxSpec
+		if err := client.WithContext(ctx).Where("sandbox_id IN ?", ids[start:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			volumes, err := volumeIDsForRecord(&rows[i])
+			if err != nil {
+				return nil, fmt.Errorf("sandboxspec.GetVolumeIDsMany: unreadable spec %s: %w", rows[i].SandboxID, err)
+			}
+			out[rows[i].SandboxID] = volumes
+		}
+	}
+	return out, nil
+}
+
+func volumeIDsForRecord(record *models.SandboxSpec) ([]string, error) {
+	req, err := decodeSpec(record)
+	if err != nil {
+		return nil, err
+	}
+	additions, err := decodeRuntimeVolumeMounts(record)
+	if err != nil {
+		return nil, err
+	}
+	mounts, err := RuntimeVolumeMountsForCapture(req, additions)
+	if err != nil {
+		return nil, err
+	}
+	ids := VolumeIDs(req)
+	for _, mount := range mounts {
+		ids = append(ids, mount.VolumeID)
+	}
+	sort.Strings(ids)
+	return uniqueTrimmedIDs(ids), nil
+}
+
 // UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
 // ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
 func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {
@@ -701,11 +787,11 @@ func unreferencedVolumeIDs(ctx context.Context, db *gorm.DB, hostID string, cand
 		if _, skip := ignored[id]; skip {
 			continue
 		}
-		req, err := decodeSpec(&rows[i])
+		volumes, err := volumeIDsForRecord(&rows[i])
 		if err != nil {
-			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s", id, hostID)
+			return nil, fmt.Errorf("sandboxspec.UnreferencedVolumeIDs: unreadable spec %s on %s: %w", id, hostID, err)
 		}
-		for _, vol := range VolumeIDs(req) {
+		for _, vol := range volumes {
 			if _, skip := ignoredVolumes[id][vol]; skip {
 				continue
 			}

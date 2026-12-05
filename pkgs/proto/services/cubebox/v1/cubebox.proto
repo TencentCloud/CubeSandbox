@@ -745,6 +745,9 @@ message CubeSandbox {
   // instead of Container to match the sandbox detail response; Status.Message
   // is deliberately not exposed.
   string error_reason = 10;
+  // Current primary-container execution (StartedAt:Pid), set only while running.
+  // Master uses this internal identity to bind runtime volume attach requests.
+  string execution_id = 11;
 }
 
 message Container {

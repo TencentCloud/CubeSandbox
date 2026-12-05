@@ -23,7 +23,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
-	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 )
 
@@ -136,14 +135,13 @@ type nodeDestroyResult struct {
 
 // nodeLostVolumeCandidates returns plugin volumes for successfully destroyed
 // sandboxes, excluding READY and already-released pauses; a missing spec aborts.
-func nodeLostVolumeCandidates(selected []string, pauses map[string]*pausesnap.Record, reqs map[string]*sandboxtypes.CreateCubeSandboxReq) (map[string][]string, bool) {
+func nodeLostVolumeCandidates(selected []string, pauses map[string]*pausesnap.Record, volumes map[string][]string) (map[string][]string, bool) {
 	out := make(map[string][]string, len(selected))
 	for _, id := range selected {
-		req := reqs[id]
-		if req == nil {
+		vols, found := volumes[id]
+		if !found {
 			return nil, false
 		}
-		vols := sandboxspec.VolumeIDs(req)
 		if rec := pauses[id]; rec != nil {
 			switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
 			case pausesnap.StatusReady:
@@ -153,7 +151,7 @@ func nodeLostVolumeCandidates(selected []string, pauses map[string]*pausesnap.Re
 				for _, vol := range rec.PluginVolumeIDs {
 					released[vol] = struct{}{}
 				}
-				kept := vols[:0]
+				kept := make([]string, 0, len(vols))
 				for _, vol := range vols {
 					if _, skip := released[vol]; !skip {
 						kept = append(kept, vol)
@@ -221,11 +219,11 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 	var volumesBySandbox map[string][]string
 	releaseOK := pauseErr == nil
 	if releaseOK && len(selected) > 0 {
-		reqs, reqErr := sandboxspec.GetMany(ctx, selected)
+		volumes, reqErr := sandboxspec.GetVolumeIDsMany(ctx, selected)
 		if reqErr != nil {
 			releaseOK = false
 		} else {
-			volumesBySandbox, releaseOK = nodeLostVolumeCandidates(selected, pauseRecords, reqs)
+			volumesBySandbox, releaseOK = nodeLostVolumeCandidates(selected, pauseRecords, volumes)
 		}
 	}
 

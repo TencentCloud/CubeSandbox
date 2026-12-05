@@ -339,6 +339,15 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 			out.Annotations[k] = v
 		}
 	}
+	if raw := req.RuntimeVolumeRestoreMounts; raw != "" {
+		if !runtimeVolumeRestoreSourceAllowed(ctx, out.GetSnapshotMode(), req.Annotations) {
+			return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, "runtime volume restore inputs require a full snapshot or an internal cold-boot replay")
+		}
+		if _, err := ParseRuntimeVolumeRestoreMounts(raw); err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+		}
+		out.Annotations[cubebox.AnnotationRuntimeVolumeRestoreMounts] = raw
+	}
 
 	if err = checkAndGetContainers(req, out); err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
@@ -1127,6 +1136,8 @@ func rejectUserCubeMasterAnnotation(key string) bool {
 	case constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
+		constants.CubeAnnotationSnapshotRuntimeVolumeMounts,
+		cubebox.AnnotationRuntimeVolumeRestoreMounts,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt:
 		return true

@@ -14,6 +14,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
+	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -176,6 +177,148 @@ func TestVirtiofsSpecOptsFailsOnAnUnusableBackend(t *testing.T) {
 	require.Nil(t, opts)
 }
 
+func TestVirtiofsSpecOptsUsesCanonicalDeviceTags(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		restore    bool
+		rootfsOnly bool
+	}{
+		{name: "cold start"},
+		{name: "guest restore", restore: true},
+		{name: "rootfs-only snapshot cold boot", rootfsOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := &cubebox.RunCubeSandboxRequest{InstanceType: cubebox.InstanceType_cubebox.String()}
+			if tc.restore {
+				req.Annotations = map[string]string{constants.MasterAnnotationPauseSnapshotID: "saved-pause"}
+			}
+			if tc.rootfsOnly {
+				req.Annotations = map[string]string{constants.MasterAnnotationRuntimeSnapshotID: "saved-full", constants.MasterAnnotationRestoreRootfsOnly: "true"}
+			}
+			storageInfo, containerReq := hostDirStorage(), hostDirContainer()
+			longID := strings.Repeat("v", 128)
+			storageInfo.HostDirBackendInfos["readonly"].VolumeName = longID
+			containerReq.VolumeMounts[0].Name = longID
+			flowOpts := &workflow.CreateContext{ReqInfo: req, StorageInfo: storageInfo}
+			devices := decodeVirtiofs(t, flowOpts, containerReq)
+			tag, err := virtiofs.DeviceTag(longID)
+			require.NoError(t, err)
+			require.Equal(t, []string{tag, "writable"}, []string{devices[0].ID, devices[1].ID})
+			for i, device := range devices {
+				require.Equal(t, tc.restore, device.VirtioBackendFsConfig.RemapFilter)
+				require.Equal(t, i == 0, device.VirtioBackendFsConfig.ReadOnly)
+				require.Equal(t, containerReq.VolumeMounts[i].ContainerPath, device.Mounts[0].ContainerPath)
+				require.Equal(t, i == 0, device.Mounts[0].ReadOnly)
+			}
+		})
+	}
+}
+
+func TestVirtiofsSpecOptsIgnoresCallerDeviceTags(t *testing.T) {
+	t.Parallel()
+	flowOpts := &workflow.CreateContext{
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			InstanceType: cubebox.InstanceType_cubebox.String(),
+			Annotations: map[string]string{
+				"cubelet.runtime-volume-receipts":    `{"forged":{"tag":"forged","outcome":"published","binding":{"volume_id":"readonly"}}}`,
+				"cubelet.runtime-volume-device-tags": `{"readonly":"forged"}`,
+				constants.AnnotationVirtiofsVolumes:  `[{"id":"forged"}]`,
+			},
+		},
+		StorageInfo: hostDirStorage(),
+	}
+	devices := decodeVirtiofs(t, flowOpts, hostDirContainer())
+	require.Equal(t, []string{"readonly", "writable"}, []string{devices[0].ID, devices[1].ID})
+}
+
+func TestVirtiofsSpecOptsKeepsOrdinaryMultiSourcePlan(t *testing.T) {
+	t.Parallel()
+	storageInfo := hostDirStorage()
+	storageInfo.HostDirBackendInfos["writable/source-b"] = &storage.HostDirBackendInfo{
+		VolumeName: "writable", ShareDir: "/data/cubelet/hostdir/sandbox/rw",
+		BindPath: "/data/cubelet/hostdir/sandbox/rw/source-b",
+	}
+	flowOpts := &workflow.CreateContext{
+		ReqInfo:     &cubebox.RunCubeSandboxRequest{InstanceType: cubebox.InstanceType_cubebox.String()},
+		StorageInfo: storageInfo,
+	}
+	opts, err := virtiofsSpecOpts(t.Context(), flowOpts, hostDirContainer())
+	require.NoError(t, err)
+	spec := applySpecOpts(t, t.Context(), opts)
+	var devices []virtiofs.VirtiofsConfig
+	require.NoError(t, json.Unmarshal([]byte(spec.Annotations[constants.AnnotationVirtiofsVolumes]), &devices))
+	require.Len(t, devices, 3)
+	require.Equal(t, "writable", devices[1].ID)
+	require.Equal(t, "writable", devices[2].ID)
+}
+
+func TestVirtiofsSpecOptsRejectsNormalizedDeviceCollision(t *testing.T) {
+	t.Parallel()
+	for _, longFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "long first", false: "short first"}[longFirst], func(t *testing.T) {
+			t.Parallel()
+			storageInfo, containerReq := hostDirStorage(), hostDirContainer()
+			longIndex, shortIndex := 0, 1
+			if !longFirst {
+				longIndex, shortIndex = shortIndex, longIndex
+			}
+			longID, tag := strings.Repeat("a", 37), "v21ec055b38ce759cd4d0f477e9bdec2c"
+			storageInfo.HostDirBackendInfos[containerReq.VolumeMounts[longIndex].Name].VolumeName = longID
+			storageInfo.HostDirBackendInfos[containerReq.VolumeMounts[shortIndex].Name].VolumeName = tag
+			containerReq.VolumeMounts[longIndex].Name = longID
+			containerReq.VolumeMounts[shortIndex].Name = tag
+			flow := &workflow.CreateContext{
+				ReqInfo:     &cubebox.RunCubeSandboxRequest{InstanceType: cubebox.InstanceType_cubebox.String()},
+				StorageInfo: storageInfo,
+			}
+			opts, err := virtiofsSpecOpts(t.Context(), flow, containerReq)
+			require.ErrorContains(t, err, "duplicate virtiofs device ID")
+			require.ErrorContains(t, err, tag)
+			require.Nil(t, opts)
+		})
+	}
+}
+
+func TestCreateSandboxKeepsLegacyAndRuntimeVirtiofsAnnotations(t *testing.T) {
+	t.Parallel()
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cold start", true: "restart"}[restart], func(t *testing.T) {
+			t.Parallel()
+			storageInfo, containerReq := hostDirStorage(), hostDirContainer()
+			longID, ordinaryTag := strings.Repeat("a", 37), "v21ec055b38ce759cd4d0f477e9bdec2c"
+			storageInfo.HostDirBackendInfos["writable"].VolumeName = longID
+			containerReq.VolumeMounts[1].Name = longID
+			flow := &workflow.CreateContext{
+				ReqInfo: &cubebox.RunCubeSandboxRequest{
+					InstanceType: cubebox.InstanceType_cubebox.String(), Containers: []*cubebox.ContainerConfig{containerReq},
+				},
+				StorageInfo: storageInfo, IsRestart: restart,
+			}
+			sandbox := &cubeboxstore.CubeBox{
+				Metadata: cubeboxstore.Metadata{ID: "virtiofs-compat"}, ContainersMap: &cubeboxstore.ContainersMap{},
+			}
+			sandbox.ContainersMap.AddContainer(&cubeboxstore.Container{Metadata: cubeboxstore.Metadata{ID: sandbox.ID, Config: containerReq}})
+			ctx := cubeboxstore.WithCubeBox(t.Context(), sandbox)
+			opts, err := newTestCubeboxPlugin(t).CreateSandbox(ctx, flow)
+			require.NoError(t, err)
+			spec := applySpecOpts(t, ctx, opts)
+			var legacy, devices []virtiofs.VirtiofsConfig
+			require.NoError(t, json.Unmarshal([]byte(spec.Annotations[constants.AnnotationVirtiofs]), &legacy))
+			require.NoError(t, json.Unmarshal([]byte(spec.Annotations[constants.AnnotationVirtiofsVolumes]), &devices))
+			require.Len(t, legacy, 2)
+			require.ElementsMatch(t, []string{constants.PropagationVirtioRo, constants.PropagationVirtioRw}, []string{legacy[0].ID, legacy[1].ID})
+			for _, channel := range legacy {
+				require.NotEmpty(t, channel.VirtioBackendFsConfig.AllowedDirs)
+				require.Equal(t, "/data/cubelet/hostdir/sandbox/rw", channel.VirtioBackendFsConfig.SharedDir)
+			}
+			require.Len(t, devices, 2)
+			require.Equal(t, []string{"readonly", ordinaryTag}, []string{devices[0].ID, devices[1].ID})
+		})
+	}
+}
+
 func TestLegacyVirtiofsAnnotationsKeepTheChannelDevices(t *testing.T) {
 	t.Parallel()
 
@@ -193,32 +336,6 @@ func TestLegacyVirtiofsAnnotationsKeepTheChannelDevices(t *testing.T) {
 	require.ElementsMatch(t, []string{constants.PropagationVirtioRo, constants.PropagationVirtioRw}, ids)
 	require.Empty(t, spec.Annotations[constants.AnnotationPropagationMounts])
 	require.Empty(t, spec.Annotations[constants.AnnotationVirtiofsVolumes])
-}
-
-func TestVirtiofsDeviceTag(t *testing.T) {
-	t.Parallel()
-
-	got, err := virtiofsDeviceTag("hostdir-0")
-	require.NoError(t, err)
-	require.Equal(t, "hostdir-0", got)
-
-	uuid := "123e4567-e89b-12d3-a456-426614174000"
-	require.Equal(t, 36, len(uuid))
-	got, err = virtiofsDeviceTag(uuid)
-	require.NoError(t, err)
-	require.Equal(t, uuid, got)
-
-	long := strings.Repeat("a", 37)
-	got, err = virtiofsDeviceTag(long)
-	require.NoError(t, err)
-	require.Equal(t, "v21ec055b38ce759cd4d0f477e9bdec2c", got)
-	require.LessOrEqual(t, len(got), virtiofsTagMaxLen)
-	again, err := virtiofsDeviceTag(long)
-	require.NoError(t, err)
-	require.Equal(t, got, again)
-
-	_, err = virtiofsDeviceTag("a/b")
-	require.Error(t, err)
 }
 
 func hostDirStorage() *storage.StorageInfo {

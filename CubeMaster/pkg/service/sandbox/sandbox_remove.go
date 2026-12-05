@@ -216,6 +216,12 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 		TTL:   sandboxlock.DeleteTTL,
 	}, func(ctx context.Context) error {
 		ctx = context.WithoutCancel(ctx)
+		if err := sandboxspec.EnsureNoPendingRuntimeAttach(ctx, req.GetSandboxID()); err != nil {
+			if errors.Is(err, sandboxspec.ErrRuntimeAttachPending) {
+				return ret.Errorf(errorcode.ErrorCode_Conflict, "sandbox runtime attach is pending; retry later")
+			}
+			return err
+		}
 		// The pre-lock route may be stale; re-resolve under the lock.
 		authHostID, authHostIP := authoritativeDestroyHost(ctx, sandboxID, nodeID, callEp)
 		callEp = cubelet.GetCubeletAddr(authHostIP)

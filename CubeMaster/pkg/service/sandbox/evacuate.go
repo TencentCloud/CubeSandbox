@@ -464,7 +464,7 @@ func adoptRunningPeer(
 	sandboxID, sourceNodeID string,
 	current *types.CreateCubeSandboxReq,
 	existingHosts []peerSandboxHost,
-	releaseSourceVolumes bool,
+	sourceVolumes []string,
 	ignoredSandboxIDs []string,
 	ignoredVolumes map[string]map[string]struct{},
 	restoreSource string,
@@ -492,10 +492,6 @@ func adoptRunningPeer(
 	if len(existingHosts) > 1 {
 		log.G(ctx).Errorf("evacuate %s: sandbox runs on multiple peers %v; adopting %s",
 			sandboxID, existingHosts, host.NodeID)
-	}
-	var sourceVolumes []string
-	if releaseSourceVolumes {
-		sourceVolumes = sandboxspec.VolumeIDs(current)
 	}
 	if err := commitSandboxMove(ctx, sandboxID, host.NodeID, host.NodeIP, current.RestartPolicy,
 		sourceNodeID, sourceVolumes, ignoredSandboxIDs, ignoredVolumes); err != nil {
@@ -557,9 +553,19 @@ func evacuateToTarget(
 		Value: "evacuate",
 		TTL:   sandboxlock.LifecycleTTL,
 	}, func(ctx context.Context) error {
-		current, err := sandboxspec.Get(ctx, sandboxID)
+		if err := sandboxspec.EnsureNoPendingRuntimeAttach(ctx, sandboxID); err != nil {
+			return fmt.Errorf("reload runtime volume state: %w", err)
+		}
+		current, mounts, err := GetEffectiveSandboxSpec(ctx, sandboxID)
 		if err != nil {
 			return fmt.Errorf("reload spec: %w", err)
+		}
+		if len(mounts) != 0 {
+			payload, err := json.Marshal(mounts)
+			if err != nil {
+				return fmt.Errorf("encode runtime volume inputs: %w", err)
+			}
+			current.RuntimeVolumeRestoreMounts = string(payload)
 		}
 		placement, perr := sandboxspec.GetPlacement(ctx, sandboxID)
 		if perr != nil {
@@ -592,10 +598,15 @@ func evacuateToTarget(
 			}
 		}
 
+		var sourceVolumes []string
+		if releaseSourceVolumes {
+			sourceVolumes = sandboxspec.VolumeIDs(current)
+		}
+
 		// A previous attempt may have created the sandbox on a peer but failed
 		// to record the move. Adopt that instance instead of creating another.
 		if adopted, ok, aerr := adoptRunningPeer(ctx, sandboxID, sourceNodeID, current, existingHosts,
-			releaseSourceVolumes, ignoredSandboxIDs, ignoredVolumes, restoreSource, snap); aerr != nil {
+			sourceVolumes, ignoredSandboxIDs, ignoredVolumes, restoreSource, snap); aerr != nil {
 			return aerr
 		} else if ok {
 			out = adopted
@@ -656,10 +667,6 @@ func evacuateToTarget(
 		}
 		if targetID == sourceNodeID {
 			return fmt.Errorf("create landed on the source node; refusing to record the move")
-		}
-		var sourceVolumes []string
-		if releaseSourceVolumes {
-			sourceVolumes = sandboxspec.VolumeIDs(current)
 		}
 		if err := commitSandboxMove(ctx, sandboxID, targetID, targetIP, current.RestartPolicy,
 			sourceNodeID, sourceVolumes, ignoredSandboxIDs, ignoredVolumes); err != nil {
@@ -728,6 +735,8 @@ func buildEvacuationRequest(
 	if err := json.Unmarshal(payload, req); err != nil {
 		return nil, err
 	}
+	// The trusted row identities are deliberately absent from public JSON.
+	req.RuntimeVolumeRestoreMounts = original.RuntimeVolumeRestoreMounts
 	requestID := uuid.NewString()
 	req.Request = &types.Request{RequestID: requestID}
 	if req.Annotations == nil {

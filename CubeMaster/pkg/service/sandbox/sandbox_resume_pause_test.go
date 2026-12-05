@@ -57,10 +57,10 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{SnapshotID: "snap-shared", Status: "READY", NodeIP: "127.0.0.1", Backend: "s3", RemoteStatus: "ready"}, nil
 	})
-	patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
-		return &types.CreateCubeSandboxReq{
+	patches.ApplyFunc(sandboxspec.GetWithRuntimeVolumeMounts, func(context.Context, string) (*sandboxspec.SpecWithRuntimeVolumeMounts, error) {
+		return &sandboxspec.SpecWithRuntimeVolumeMounts{Request: &types.CreateCubeSandboxReq{
 			Volumes: []*types.Volume{{Name: row.VolumeID}},
-		}, nil
+		}}, nil
 	})
 	patches.ApplyFunc(dao.Default, func() *gorm.DB { return db })
 	response := &cubebox.RunCubeSandboxResponse{
@@ -295,8 +295,10 @@ func TestResumeReportsOnlyUnrecoverableVolumeErrors(t *testing.T) {
 			patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 				return &pausesnap.Record{Status: pausesnap.StatusReady, PluginVolumeIDs: []string{"volume"}}, nil
 			})
-			patches.ApplyFunc(loadResumeSandboxSpec, func(context.Context, string) *types.CreateCubeSandboxReq {
-				return &types.CreateCubeSandboxReq{Annotations: map[string]string{AnnotationPluginVolumeMounts: test.mounts}}
+			patches.ApplyFunc(sandboxspec.GetWithRuntimeVolumeMounts, func(context.Context, string) (*sandboxspec.SpecWithRuntimeVolumeMounts, error) {
+				return &sandboxspec.SpecWithRuntimeVolumeMounts{
+					Request: &types.CreateCubeSandboxReq{Annotations: map[string]string{AnnotationPluginVolumeMounts: test.mounts}},
+				}, nil
 			})
 			patches.ApplyFunc(resolveVolumeRecord, func(string) (*dbmodels.VolumeRecord, error) {
 				return nil, test.lookupErr
