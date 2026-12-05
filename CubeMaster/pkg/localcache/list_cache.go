@@ -28,12 +28,24 @@ type SandboxCache struct {
 	expireAt time.Time
 	// degradedUntil suppresses Redis re-reads for a re-confirmed unroutable host.
 	degradedUntil time.Time
+	// selfHealUntil suppresses repeated Info read-throughs for the same host.
+	selfHealUntil time.Time
 }
 
 // InDegradedWindow reports whether an unroutable host is still within its
 // re-check window.
 func (c *SandboxCache) InDegradedWindow() bool {
 	return c != nil && !c.degradedUntil.IsZero() && time.Now().Before(c.degradedUntil)
+}
+
+// InSelfHealWindow reports whether the self-heal window is active.
+func (c *SandboxCache) InSelfHealWindow() bool {
+	return c != nil && !c.selfHealUntil.IsZero() && time.Now().Before(c.selfHealUntil)
+}
+
+// InSandboxSelfHealWindow reports whether the entry's self-heal window is active.
+func InSandboxSelfHealWindow(sandboxID string) bool {
+	return GetSandboxCache(sandboxID).InSelfHealWindow()
 }
 
 func cleanSandboxCache() {
@@ -123,6 +135,21 @@ func TombstoneSandboxCacheIfPresent(sandboxID string) bool {
 		prepareSandboxCache(&SandboxCache{SandboxID: sandboxID}))
 }
 
+// MarkSandboxSelfHealTried sets the self-heal window on an existing routable entry.
+func MarkSandboxSelfHealTried(sandboxID string, until time.Time) bool {
+	val, ok := listCache.Load(sandboxID)
+	if !ok {
+		return false
+	}
+	stored, _ := val.(*SandboxCache)
+	if stored == nil || IsTombstone(stored) || stored.HostIP == "" {
+		return false
+	}
+	cp := *stored
+	cp.selfHealUntil = until
+	return listCache.CompareAndSwap(sandboxID, val, &cp)
+}
+
 // IsTombstone reports whether an entry counts as deleted: it exists but has no
 // host attached.
 func IsTombstone(cache *SandboxCache) bool {
@@ -179,6 +206,7 @@ func ExpireSandboxCache(sandboxID string) {
 		cp := *stored
 		cp.expireAt = time.Unix(1, 0)
 		cp.degradedUntil = time.Time{}
+		cp.selfHealUntil = time.Time{}
 		if listCache.CompareAndSwap(sandboxID, val, &cp) {
 			return
 		}
@@ -196,6 +224,7 @@ func ExpireAllSandboxCache() {
 		cp := *stored
 		cp.expireAt = time.Unix(1, 0)
 		cp.degradedUntil = time.Time{}
+		cp.selfHealUntil = time.Time{}
 		listCache.CompareAndSwap(key, val, &cp)
 		return true
 	})
@@ -210,6 +239,7 @@ func prepareSandboxCache(cache *SandboxCache) *SandboxCache {
 	}
 	cp.expireAt = time.Time{}
 	cp.degradedUntil = time.Time{}
+	cp.selfHealUntil = time.Time{}
 	if ttl := sandboxCacheTTL(); ttl > 0 {
 		cp.expireAt = time.Now().Add(ttl)
 	}

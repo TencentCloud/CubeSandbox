@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
@@ -401,4 +402,53 @@ func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
 		&cubebox.DestroyCubeSandboxRequest{SandboxID: id})
 	require.ErrorContains(t, err, "remnant cleanup failed")
 	assert.Zero(t, proxyDeletes, "a failed remnant must keep the route for retry")
+}
+
+// TestSandboxInfoSkipsSelfHealWithinWindow: repeated Info calls reuse one
+// self-heal read.
+func TestSandboxInfoSkipsSelfHealWithinWindow(t *testing.T) {
+	const sandboxID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	localcache.DeleteSandboxCache(sandboxID)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true})
+	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
+		SandboxID: sandboxID, HostID: "node-a", HostIP: "10.0.0.1",
+	})
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+
+	origWindow := infoSelfHealWindow
+	t.Cleanup(func() { infoSelfHealWindow = origWindow })
+	infoSelfHealWindow = 200 * time.Millisecond
+
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return nil, pausesnap.ErrNotFound
+	})
+	reads := 0
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		reads++
+		return &basetypes.SandboxProxyMap{
+			SandboxID: sandboxID, HostID: "node-a", HostIP: "10.0.0.1", SandboxIP: "192.168.0.2",
+		}, true
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{}, nil
+	})
+
+	call := func() {
+		t.Helper()
+		rsp := SandboxInfo(context.Background(), &types.GetCubeSandboxReq{RequestID: "r", SandboxID: sandboxID})
+		require.Equal(t, int(errorcode.ErrorCode_NotFoundAtCubelet), rsp.Ret.RetCode)
+	}
+	call()
+	call()
+	assert.Equal(t, 1, reads, "the self-heal window must suppress the second Redis read")
+
+	time.Sleep(250 * time.Millisecond)
+	call()
+	assert.Equal(t, 2, reads, "the window must expire")
 }

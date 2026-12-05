@@ -27,6 +27,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+// infoSelfHealWindow bounds repeated Info self-heal reads.
+var infoSelfHealWindow = 5 * time.Second
+
 func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.GetCubeSandboxRes) {
 	if req.RequestID == "" {
 		req.RequestID = uuid.New().String()
@@ -86,7 +89,8 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	if applyPauseBindingToInfo(ctx, req, rsp, rec, locatedHost) {
 		return
 	}
-	if len(rsp.Data) == 0 && req.HostID == "" && rec == nil && endpoint != "" && fromLocalCache(source) {
+	if len(rsp.Data) == 0 && req.HostID == "" && rec == nil && endpoint != "" &&
+		fromLocalCache(source) && !localcache.InSandboxSelfHealWindow(req.SandboxID) {
 		// A healthy node can stop hosting the sandbox after a move; retry once on the
 		// shared route.
 		if auth := sandboxRouteAuthoritative(ctx, req.SandboxID); auth.HostIP != "" && auth.HostIP != locatedHost {
@@ -103,6 +107,9 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 				locatedHost = auth.HostIP
 				rt.CalleeEndpoint = retryEndpoint
 			}
+		} else if auth.Source == routeSourceRedis && auth.HostIP == locatedHost {
+			// Same host: skip repeated read-throughs briefly.
+			localcache.MarkSandboxSelfHealTried(req.SandboxID, time.Now().Add(infoSelfHealWindow))
 		}
 	}
 	if len(rsp.Data) == 0 {
