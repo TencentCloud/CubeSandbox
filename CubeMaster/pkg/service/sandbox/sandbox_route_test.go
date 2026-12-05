@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -61,12 +62,12 @@ func stubProxyReadFn(t *testing.T, fn func(context.Context, string) (*basetypes.
 func stubProxyRouteGone(t *testing.T, gone bool) *int {
 	t.Helper()
 	calls := 0
-	orig := proxyRouteGoneFn
-	t.Cleanup(func() { proxyRouteGoneFn = orig })
-	proxyRouteGoneFn = func(context.Context, string) bool {
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
 		calls++
 		return gone
-	}
+	})
 	return &calls
 }
 
@@ -74,12 +75,12 @@ func stubProxyRouteGone(t *testing.T, gone bool) *int {
 func stubRouteReadGate(t *testing.T, allowed bool) *int {
 	t.Helper()
 	calls := 0
-	orig := routeReadAllowedFn
-	t.Cleanup(func() { routeReadAllowedFn = orig })
-	routeReadAllowedFn = func() bool {
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.RouteReadAllowed, func() bool {
 		calls++
 		return allowed
-	}
+	})
 	return &calls
 }
 
@@ -476,15 +477,15 @@ func TestSandboxHostIPKeepsHostWhenUnsure(t *testing.T) {
 		{name: "stalled check", stub: func(t *testing.T) {
 			t.Cleanup(localcache.SetRouteReadBoundForTest(50 * time.Millisecond))
 			release := make(chan struct{})
-			origGone := proxyRouteGoneFn
-			t.Cleanup(func() { proxyRouteGoneFn = origGone })
-			proxyRouteGoneFn = func(context.Context, string) bool {
+			p := gomonkey.NewPatches()
+			t.Cleanup(p.Reset)
+			p.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
 				select {
 				case <-release:
 				case <-time.After(500 * time.Millisecond): // an unbounded check fails the test, not hangs it
 				}
 				return true
-			}
+			})
 			t.Cleanup(func() {
 				select {
 				case <-release:
@@ -769,12 +770,12 @@ func TestSandboxHostInconclusiveReadDoesNotClobberConcurrentHost(t *testing.T) {
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	seedCache(t, routeTestSandboxID, "10.0.0.9")
 	awaitCacheExpiry(t)
-	origBounded := routeReadBoundedFn
-	t.Cleanup(func() { routeReadBoundedFn = origBounded })
-	routeReadBoundedFn = func(_ context.Context, read func()) bool {
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.RouteReadBounded, func(_ context.Context, read func()) bool {
 		read()
 		return false
-	}
+	})
 	stubProxyReadFn(t, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
 		localcache.SetSandboxCache(routeTestSandboxID, &localcache.SandboxCache{
 			SandboxID: routeTestSandboxID, HostIP: "10.0.0.2",
@@ -796,13 +797,13 @@ func TestSandboxHostOldTeardownCannotClobberConcurrentHost(t *testing.T) {
 	countProxyReads(t, nil)
 	started := make(chan struct{})
 	release := make(chan struct{})
-	origGone := proxyRouteGoneFn
-	t.Cleanup(func() { proxyRouteGoneFn = origGone })
-	proxyRouteGoneFn = func(context.Context, string) bool {
+	p := gomonkey.NewPatches()
+	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool {
 		close(started)
 		<-release
 		return true
-	}
+	})
 	result := make(chan bool, 1)
 	go func() {
 		_, ok := SandboxHostIP(context.Background(), routeTestSandboxID)
@@ -935,4 +936,88 @@ func TestSandboxHostColdMissBurstIsNotRefused(t *testing.T) {
 	for i, ok := range results {
 		assert.True(t, ok, "cold miss %d must resolve", i)
 	}
+}
+
+// TestSandboxRouteRefreshesWhenCachedNodeUnroutable covers a node that is
+// removed, unhealthy or marked down: a fresh cache entry naming it must not
+// short-circuit the proxy-map read.
+func TestSandboxRouteRefreshesWhenCachedNodeUnroutable(t *testing.T) {
+	cases := []struct {
+		name  string
+		nodes []*node.Node
+	}{
+		{
+			name:  "node removed",
+			nodes: []*node.Node{{InsID: "node-x", IP: "10.0.0.9", Healthy: true}},
+		},
+		{
+			name: "node unhealthy",
+			nodes: []*node.Node{
+				{InsID: "node-a", IP: "10.0.0.1", Healthy: false},
+				{InsID: "node-x", IP: "10.0.0.9", Healthy: true},
+			},
+		},
+		{
+			name: "node marked down",
+			nodes: []*node.Node{{
+				InsID: "node-a", IP: "10.0.0.1", Healthy: true,
+				NodeLabels: map[string]string{constants.NodeDispositionLabel: constants.NodeDispositionDown},
+			}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := localcache.ResetNodeCacheForTest()
+			t.Cleanup(restore)
+			for _, n := range tc.nodes {
+				localcache.SetNodeForTest(n)
+			}
+			localcache.DeleteSandboxCache(routeTestSandboxID)
+			t.Cleanup(func() { localcache.DeleteSandboxCache(routeTestSandboxID) })
+			localcache.SetSandboxCache(routeTestSandboxID, &localcache.SandboxCache{
+				SandboxID: routeTestSandboxID, HostID: "node-a", HostIP: "10.0.0.1",
+			})
+			reads := countProxyReads(t, &basetypes.SandboxProxyMap{
+				SandboxID: routeTestSandboxID, HostID: "node-b", HostIP: "10.0.0.2",
+			})
+
+			ip, ok := SandboxHostIP(context.Background(), routeTestSandboxID)
+			require.True(t, ok)
+			assert.Equal(t, "10.0.0.2", ip, "an unroutable cached node must fall through to the proxy map")
+			assert.Equal(t, 1, *reads)
+		})
+	}
+}
+
+// TestSandboxRouteDegradedWindowPreventsRedisStorm covers a proxy map that
+// still names the unroutable node: the re-read is re-used for a short window,
+// and an explicit expiry breaks it immediately.
+func TestSandboxRouteDegradedWindowPreventsRedisStorm(t *testing.T) {
+	restore := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restore)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-x", IP: "10.0.0.9", Healthy: true})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: false})
+	localcache.DeleteSandboxCache(routeTestSandboxID)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(routeTestSandboxID) })
+	localcache.SetSandboxCache(routeTestSandboxID, &localcache.SandboxCache{
+		SandboxID: routeTestSandboxID, HostID: "node-a", HostIP: "10.0.0.1",
+	})
+	reads := countProxyReads(t, &basetypes.SandboxProxyMap{
+		SandboxID: routeTestSandboxID, HostID: "node-a", HostIP: "10.0.0.1",
+	})
+
+	ip, ok := SandboxHostIP(context.Background(), routeTestSandboxID)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1", ip)
+	assert.Equal(t, 1, *reads, "the first read confirms the failed node")
+
+	ip, ok = SandboxHostIP(context.Background(), routeTestSandboxID)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1", ip)
+	assert.Equal(t, 1, *reads, "the degraded window must suppress a second Redis read")
+
+	localcache.ExpireSandboxCache(routeTestSandboxID)
+	_, ok = SandboxHostIP(context.Background(), routeTestSandboxID)
+	require.True(t, ok)
+	assert.Equal(t, 2, *reads, "an explicit expiry must break the window")
 }

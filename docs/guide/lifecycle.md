@@ -315,16 +315,16 @@ The repository ships with **no cluster-wide idle timeout** (`default_timeout_ins
 
 ### Route cache across CubeMaster replicas (`sandbox_cache_ttl`)
 
-Each CubeMaster replica caches where a sandbox runs. A resume that moves a sandbox, or a destroy on one replica, is announced to the others and takes effect on their next request; `common.sandbox_cache_ttl` bounds how long a missed announcement can last.
+Each CubeMaster replica caches where a sandbox runs. Moving a sandbox to another node (cross-node resume or node evacuation) or destroying it is announced to the other replicas and takes effect on their next request; `common.sandbox_cache_ttl` bounds how long a missed announcement can last.
 
 | Situation | Behavior |
 |-----------|----------|
 | Sandbox destroyed on another replica | `exec`, `info`, `update`, `timeout` and `refresh` report the sandbox as not found after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
-| Sandbox resumed on another node | Requests follow the new node after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
-| Resume route rewrite fails after 3 attempts | The resume API returns an error while the sandbox runs on the new node; `sandbox:proxy` keeps the pre-resume route until a later rewrite. Peers' caches are still expired, but that does not repair the route |
+| Sandbox moved to another node (cross-node resume or node evacuation) | Requests follow the new node after the announcement arrives, or after `sandbox_cache_ttl` at the latest; if the cached node is removed or unhealthy, the first request re-reads the route instead of waiting for expiry, and that refreshed result is reused for up to 5 seconds |
+| Resume route rewrite fails after 3 attempts | The resume API returns an error while the sandbox runs on the new node; `sandbox:proxy` keeps the pre-resume route until a later rewrite, so a retry placed on another node can create a second instance. Peers' caches are still expired, but that does not repair the route |
 | Redis does not answer within 500ms | Route reads pause for 5 seconds; sandboxes with a cached node keep using it, others are reported as not found |
 
-`sandbox_cache_ttl` defaults to `1m`; values below `1s` are raised to `1s`, and a negative value disables expiry so only the announcement and the 2-hour cache reset converge.
+`sandbox_cache_ttl` defaults to `1m`; values below `1s` are raised to `1s`, and a negative value disables expiry so only the announcement and the 2-hour cache reset converge. `cube_route_resolve_total{mode,outcome}` reports route resolution; `cube_route_events_total{direction="publish",result="queue_full"|"error"}` counts announcements that could not be delivered. Alert on the latter: peers then converge only through `sandbox_cache_ttl`.
 
 ### Paused Resource Release & Scheduling Quota
 

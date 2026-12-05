@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
@@ -13,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func Exec(ctx context.Context, req *types.ExecRequest) (rsp *types.Res) {
@@ -68,6 +70,8 @@ func Exec(ctx context.Context, req *types.ExecRequest) (rsp *types.Res) {
 	}
 	cubeRsp, err := cubelet.Exec(ctx, calleeEndpoint, cubeletReq)
 	if err != nil || cubeRsp == nil {
+		// A failed dial may mean the sandbox moved; drop the cached route.
+		expireResolvedRouteOnFailure(req.SandboxID, hostIP)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		if err != nil {
 			rsp.Ret.RetMsg = err.Error()
@@ -78,5 +82,17 @@ func Exec(ctx context.Context, req *types.ExecRequest) (rsp *types.Res) {
 	}
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
+	if isSandboxMissingOnNode(cubeRsp.GetRet()) {
+		// The sandbox is not on the node the route named; drop the route.
+		expireResolvedRouteOnFailure(req.SandboxID, hostIP)
+	}
 	return
+}
+
+// isSandboxMissingOnNode reports Cubelet's "failed to get sandbox" error.
+func isSandboxMissingOnNode(ret *cubeleterrorcode.Ret) bool {
+	if ret == nil || ret.GetRetCode() != cubeleterrorcode.ErrorCode_InvalidParamFormat {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(ret.GetRetMsg()), "failed to get sandbox")
 }

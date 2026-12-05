@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gomodule/redigo/redis"
+	"github.com/google/uuid"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/recov"
@@ -21,8 +22,11 @@ import (
 )
 
 const (
-	// routeEventsFieldSandboxID is the only field an entry carries.
+	// routeEventsFieldSandboxID is required; origin is optional for rolling
+	// upgrades.
 	routeEventsFieldSandboxID = "sandbox_id"
+	routeEventsFieldOrigin    = "origin"
+
 	// routeEventsMaxLen bounds stream growth on Redis.
 	routeEventsMaxLen = 100000
 	// routeEventsRetryWait is the pause between consumer retries.
@@ -36,15 +40,16 @@ const (
 // routeEventsBlock is the XREAD BLOCK; keep it below the Redis read timeout.
 var routeEventsBlock = 3 * time.Second
 
-var (
-	routeEventQueue = make(chan string, routeEventQueueSize)
+// routeEventReplicaID lets a consumer skip its own publication.
+var routeEventReplicaID = uuid.NewString()
 
+var (
 	// routeEventDropped counts drops not yet logged; routeEventDropLogAt is
 	// the last log time in unix nanos.
 	routeEventDropped   atomic.Int64
 	routeEventDropLogAt atomic.Int64
 
-	// redisXAddFn and redisXReadFn are test seams.
+	// redisXAddFn, redisXReadFn and redisXRevRangeFn are test seams.
 	redisXAddFn = func(args ...interface{}) (interface{}, error) {
 		return wrapredis.GetRedis().Do("XADD", args...)
 	}
@@ -56,6 +61,15 @@ var (
 	}
 )
 
+// routeEvent is one invalidation hint.
+type routeEvent struct {
+	SandboxID string
+	Origin    string
+}
+
+// routeEventQueue coalesces bursts by dropping when full.
+var routeEventQueue = make(chan routeEvent, routeEventQueueSize)
+
 // PublishSandboxRouteInvalidate expires the local entry and queues a hint for
 // every other replica.
 func PublishSandboxRouteInvalidate(ctx context.Context, sandboxID string) {
@@ -64,8 +78,9 @@ func PublishSandboxRouteInvalidate(ctx context.Context, sandboxID string) {
 	}
 	ExpireSandboxCache(sandboxID)
 	select {
-	case routeEventQueue <- sandboxID:
+	case routeEventQueue <- routeEvent{SandboxID: sandboxID, Origin: routeEventReplicaID}:
 	default:
+		recordRouteEventPublish("queue_full")
 		if dropped, ok := takeRouteEventDropLog(time.Now()); ok {
 			log.G(ctx).Errorf("sandbox route event queue full, dropped %d hints, latest sandbox=%s", dropped, sandboxID)
 		}
@@ -90,10 +105,15 @@ func (l *local) runSandboxRouteEventsPublisher(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case sandboxID := <-routeEventQueue:
+		case ev := <-routeEventQueue:
 			// Recover so a publish panic cannot kill the process.
 			recov.WithRecover(func() {
-				publishSandboxRouteInvalidateOnce(ctx, sandboxID)
+				if err := publishSandboxRouteEventOnce(ctx, ev); err != nil {
+					recordRouteEventPublish("error")
+					log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s: %v", ev.SandboxID, err)
+					return
+				}
+				recordRouteEventPublish("ok")
 			}, func(panicError interface{}) {
 				CubeLog.WithContext(ctx).Errorf("sandbox route event publish panic:%v", panicError)
 			})
@@ -101,14 +121,18 @@ func (l *local) runSandboxRouteEventsPublisher(ctx context.Context) {
 	}
 }
 
-// publishSandboxRouteInvalidateOnce XADDs one hint; failure only logs.
-func publishSandboxRouteInvalidateOnce(ctx context.Context, sandboxID string) {
-	_, err := redisXAddFn(rediskey.SandboxRouteEvents(),
+// publishSandboxRouteEventOnce XADDs one hint; origin is optional.
+func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
+	args := []interface{}{
+		rediskey.SandboxRouteEvents(),
 		"MAXLEN", "~", strconv.Itoa(routeEventsMaxLen), "*",
-		routeEventsFieldSandboxID, sandboxID)
-	if err != nil {
-		log.G(ctx).Errorf("sandbox route event publish failed, sandbox=%s: %v", sandboxID, err)
+		routeEventsFieldSandboxID, ev.SandboxID,
 	}
+	if ev.Origin != "" {
+		args = append(args, routeEventsFieldOrigin, ev.Origin)
+	}
+	_, err := redisXAddFn(args...)
+	return err
 }
 
 // runSandboxRouteEventsConsumer retries tip discovery and survives a read panic.
@@ -124,7 +148,7 @@ func (l *local) runSandboxRouteEventsConsumer(ctx context.Context) {
 				}
 				cursor = id
 			}
-			consumeSandboxRouteEvents(ctx, cursor)
+			consumeSandboxRouteEvents(ctx, &cursor)
 		}, func(panicError interface{}) {
 			CubeLog.WithContext(ctx).Errorf("sandbox route event consumer panic: %v", panicError)
 		})
@@ -144,16 +168,15 @@ func waitSandboxRouteEvents(ctx context.Context) bool {
 	}
 }
 
-// consumeSandboxRouteEvents expires the local entry for every sandbox ID an
-// event names, reading forward from startCursor.
-func consumeSandboxRouteEvents(ctx context.Context, startCursor string) {
-	cursor := startCursor
+// consumeSandboxRouteEvents applies events forward from *cursor; it is updated
+// in place so a panic does not replay the stream.
+func consumeSandboxRouteEvents(ctx context.Context, cursor *string) {
 	failing := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		sandboxIDs, next, err := readSandboxRouteEvents(cursor, routeEventsBlock)
+		events, next, err := readSandboxRouteEvents(*cursor, routeEventsBlock)
 		if err != nil {
 			if !failing {
 				CubeLog.WithContext(ctx).Errorf("sandbox route event consume: %v", err)
@@ -167,17 +190,80 @@ func consumeSandboxRouteEvents(ctx context.Context, startCursor string) {
 			continue
 		}
 		failing = false
-		for _, sandboxID := range sandboxIDs {
-			ExpireSandboxCache(sandboxID)
+		for _, ev := range events {
+			applySandboxRouteEvent(ev)
 		}
 		if next != "" {
-			cursor = next
+			*cursor = next
 		}
 	}
 }
 
-// latestSandboxRouteEventID returns the last entry ID, or "0-0" for an absent
-// stream. Errors never select a replay cursor.
+// applySandboxRouteEvent applies one hint locally.
+func applySandboxRouteEvent(ev routeEvent) {
+	if ev.SandboxID == "" {
+		recordRouteEventConsume("invalid")
+		return
+	}
+	if ev.Origin == routeEventReplicaID {
+		recordRouteEventConsume("self_skipped")
+		return
+	}
+	ExpireSandboxCache(ev.SandboxID)
+	recordRouteEventConsume("applied")
+}
+
+// readSandboxRouteEvents runs one XREAD BLOCK and decodes the events.
+// next is "" when nothing arrived, so the caller keeps its cursor.
+func readSandboxRouteEvents(cursor string, block time.Duration) ([]routeEvent, string, error) {
+	reply, err := redisXReadFn("COUNT", 100, "BLOCK", block.Milliseconds(),
+		"STREAMS", rediskey.SandboxRouteEvents(), cursor)
+	if err != nil {
+		if errors.Is(err, redis.ErrNil) {
+			return nil, "", nil
+		}
+		return nil, "", err
+	}
+	if reply == nil {
+		// BLOCK timed out: server replied with a null multi-bulk.
+		return nil, "", nil
+	}
+	streams, err := redis.Values(reply, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	var events []routeEvent
+	next := ""
+	for _, rawStream := range streams {
+		stream, err := redis.Values(rawStream, nil)
+		if err != nil || len(stream) != 2 {
+			continue
+		}
+		messages, err := redis.Values(stream[1], nil)
+		if err != nil {
+			continue
+		}
+		for _, rawMessage := range messages {
+			id, fields := routeEventEntry(rawMessage)
+			if id == "" {
+				continue
+			}
+			// Advance past a malformed entry so it cannot wedge the loop.
+			next = id
+			sandboxID := fields[routeEventsFieldSandboxID]
+			if sandboxID == "" {
+				continue
+			}
+			events = append(events, routeEvent{
+				SandboxID: sandboxID,
+				Origin:    fields[routeEventsFieldOrigin],
+			})
+		}
+	}
+	return events, next, nil
+}
+
+// latestSandboxRouteEventID returns the last entry ID, or "0-0".
 func latestSandboxRouteEventID() (string, error) {
 	reply, err := redisXRevRangeFn(rediskey.SandboxRouteEvents(), "+", "-", "COUNT", 1)
 	if err != nil {
@@ -200,8 +286,7 @@ func latestSandboxRouteEventID() (string, error) {
 	return id, nil
 }
 
-// routeEventEntry decodes one stream entry. An empty ID means malformed; fields
-// are nil when only the ID is readable.
+// routeEventEntry decodes one stream entry.
 func routeEventEntry(raw interface{}) (string, map[string]string) {
 	entry, err := redis.Values(raw, nil)
 	if err != nil || len(entry) != 2 {
@@ -216,49 +301,4 @@ func routeEventEntry(raw interface{}) (string, map[string]string) {
 		return id, nil
 	}
 	return id, fields
-}
-
-// readSandboxRouteEvents runs one XREAD BLOCK and decodes the sandbox IDs.
-// next is "" when nothing arrived, so the caller keeps its cursor.
-func readSandboxRouteEvents(cursor string, block time.Duration) ([]string, string, error) {
-	reply, err := redisXReadFn("COUNT", 100, "BLOCK", block.Milliseconds(),
-		"STREAMS", rediskey.SandboxRouteEvents(), cursor)
-	if err != nil {
-		if errors.Is(err, redis.ErrNil) {
-			return nil, "", nil
-		}
-		return nil, "", err
-	}
-	if reply == nil {
-		// BLOCK timed out: server replied with a null multi-bulk.
-		return nil, "", nil
-	}
-	streams, err := redis.Values(reply, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	var sandboxIDs []string
-	next := ""
-	for _, rawStream := range streams {
-		stream, err := redis.Values(rawStream, nil)
-		if err != nil || len(stream) != 2 {
-			continue
-		}
-		messages, err := redis.Values(stream[1], nil)
-		if err != nil {
-			continue
-		}
-		for _, rawMessage := range messages {
-			id, fields := routeEventEntry(rawMessage)
-			if id == "" {
-				continue
-			}
-			// Advance past a malformed entry so it cannot wedge the loop.
-			next = id
-			if sandboxID := fields[routeEventsFieldSandboxID]; sandboxID != "" {
-				sandboxIDs = append(sandboxIDs, sandboxID)
-			}
-		}
-	}
-	return sandboxIDs, next, nil
 }

@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -135,7 +136,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 			return
 		}
 		if req.Sync {
-			if err := callCubelet(ctx, t.CallEp, destroyReq); err != nil {
+			if err := callCubelet(ctx, t.NodeID, t.CallEp, destroyReq); err != nil {
 				setSyncDestroyFailure(rsp, err)
 			} else if lifecyclePublisher.Enabled() {
 				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.SandboxID, "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
@@ -208,15 +209,33 @@ func dealScfSandbox(ctx context.Context, req *types.DeleteCubeSandboxReq, t *tas
 	return true
 }
 
-func callCubelet(ctx context.Context, callEp string, req *cubebox.DestroyCubeSandboxRequest) error {
-	return sandboxlock.WithLock(ctx, req.GetSandboxID(), sandboxlock.Options{
+func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.DestroyCubeSandboxRequest) error {
+	sandboxID := req.GetSandboxID()
+	return sandboxlock.WithLock(ctx, sandboxID, sandboxlock.Options{
 		Value: "delete",
 		TTL:   sandboxlock.DeleteTTL,
 	}, func(ctx context.Context) error {
 		ctx = context.WithoutCancel(ctx)
-		hostIP := strings.Split(callEp, ":")[0]
-		_, nodeOK := localcache.GetNodesByIp(hostIP)
-		handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
+		// The pre-lock route may be stale; re-resolve under the lock.
+		authHostID, authHostIP := authoritativeDestroyHost(ctx, sandboxID, nodeID, callEp)
+		callEp = cubelet.GetCubeletAddr(authHostIP)
+		_, nodeOK := localcache.LookupNode(authHostID, authHostIP)
+
+		// One pause-record read serves the destroy and remnant checks.
+		pauseRec, recErr := pausesnap.GetBySandbox(ctx, sandboxID)
+		if recErr != nil && !errors.Is(recErr, pausesnap.ErrNotFound) {
+			return recErr
+		}
+		// Destroy any remnant before deleting the pause record so a failure can be retried.
+		if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
+			if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP); err != nil {
+				log.G(ctx).Errorf("delete: cross-node resume remnant sandbox=%s: %v", sandboxID, err)
+				return ret.Errorf(errorcode.ErrorCode_MasterInternalError,
+					"cross-node resume remnant cleanup failed: %s", err.Error())
+			}
+		}
+		handled, err := pausesnap.TryDeletePausedWithRecord(
+			ctx, req.GetRequestID(), sandboxID, authHostIP, pauseRec)
 		if err != nil {
 			log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
 			return err
@@ -243,19 +262,35 @@ func callCubelet(ctx context.Context, callEp string, req *cubebox.DestroyCubeSan
 			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
 		}
 
-		err = localcache.DeleteSandboxProxyMap(ctx, req.GetSandboxID())
+		err = localcache.DeleteSandboxProxyMap(ctx, sandboxID)
 		if err != nil {
 			log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
 			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
 		}
-		purgeDeletedSandboxRoute(ctx, req.GetSandboxID(), hostIP)
-		localcache.TombstoneSandboxCache(req.GetSandboxID())
-		if err := runAfterDestroySandboxSuccessHook(ctx, req.GetSandboxID()); err != nil {
+		purgeDeletedSandboxRoute(ctx, sandboxID, authHostIP)
+		localcache.TombstoneSandboxCache(sandboxID)
+		if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
 			log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
 		}
 
 		return nil
 	})
+}
+
+// authoritativeDestroyHost returns the node a delete must contact now.
+func authoritativeDestroyHost(ctx context.Context, sandboxID, nodeID, callEp string) (hostID, hostIP string) {
+	res := sandboxRouteAuthoritative(ctx, sandboxID)
+	if res.Source == routeSourceStaleFallback {
+		log.G(ctx).Warnf("delete: sandbox=%s proxy map read degraded, using the local route", sandboxID)
+	}
+	if res.Host.IP != "" {
+		hostID, hostIP = strings.TrimSpace(res.Host.ID), strings.TrimSpace(res.Host.IP)
+	} else {
+		// No authoritative route: keep the pre-lock resolution.
+		hostID = strings.TrimSpace(nodeID)
+		hostIP = strings.Split(callEp, ":")[0]
+	}
+	return localcache.ResolveNodeIdentity(hostID, hostIP)
 }
 
 // stampDestroyStorageBackend copies the sandbox's persisted CoW backend onto

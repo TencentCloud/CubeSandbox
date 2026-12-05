@@ -77,6 +77,8 @@ func DestroyNodeLostNow(ctx context.Context, sandboxID, nodeID, callEp, requestI
 		RequestId: requestID,
 		NodeID:    nodeID,
 		TaskType:  DestroySandbox,
+		// Never contact a lost node; skip sandboxes already moved.
+		NodeLostTarget: true,
 		Request: &cubebox.DestroyCubeSandboxRequest{
 			RequestID: requestID,
 			SandboxID: sandboxID,

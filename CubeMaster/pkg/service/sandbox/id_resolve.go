@@ -103,7 +103,7 @@ func cacheCollectedSandboxEntries(ctx context.Context, entries []clusterSandboxE
 		// outage is not paid once per ghost.
 		if len(hosts[sandboxID]) > 1 {
 			var routedIP string
-			if gatedRouteRead(ctx, func() {
+			if localcache.RouteReadAllowed() && localcache.RouteReadBounded(ctx, func() {
 				if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
 					routedIP = pm.HostIP
 				}

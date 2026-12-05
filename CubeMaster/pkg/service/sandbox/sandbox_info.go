@@ -73,6 +73,8 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	rt.CalleeEndpoint = endpoint
 	if endpoint != "" {
 		if err := doget(ctx, endpoint, cubeletReq, rsp); err != nil {
+			// A failed dial may mean the sandbox moved; drop the cached route.
+			expireResolvedRouteOnFailure(req.SandboxID, locatedHost)
 			setError(errorcode.ErrorCode_ReqCubeAPIFailed, rsp)
 			return
 		}
@@ -187,8 +189,7 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 // ahead of a pause binding left stale by a failed resume cleanup.
 func cachedSandboxHostIPWith(ctx context.Context, sandboxID string,
 	getSandboxProxyMap func(context.Context, string) (*basetypes.SandboxProxyMap, bool)) string {
-	host, _, _ := sandboxRouteWith(ctx, sandboxID, getSandboxProxyMap)
-	return host.IP
+	return resolveSandboxRoute(ctx, sandboxID, false, getSandboxProxyMap).Host.IP
 }
 
 func lookupPauseBindingWith(ctx context.Context, sandboxID string,

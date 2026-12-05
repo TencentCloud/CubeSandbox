@@ -153,7 +153,7 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
-		hostID, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		hostID, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 			rsp.Ret.RetMsg = "sandbox not found"
@@ -265,7 +265,7 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		_, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		_, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
@@ -350,6 +350,18 @@ const (
 func resolveSandboxHost(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
 	if hostID, hostIP, ok := SandboxHost(ctx, sandboxID); ok {
 		return hostID, hostIP, hostSourceRoute
+	}
+	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourcePause
+	}
+	return "", "", hostSourceNone
+}
+
+// resolveSandboxHostAuthoritative reads the shared route, with the pause-binding
+// fallback.
+func resolveSandboxHostAuthoritative(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
+	if res := sandboxRouteAuthoritative(ctx, sandboxID); res.Host.IP != "" {
+		return res.Host.ID, res.Host.IP, hostSourceRoute
 	}
 	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
 		return hostID, hostIP, hostSourcePause

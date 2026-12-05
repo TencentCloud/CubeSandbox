@@ -231,12 +231,25 @@ func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg str
 	pausesnap.MarkFailed(ctx, sandboxID, snapID, msg)
 }
 
-func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
+func probeCubeletRunning(ctx context.Context, hostIP, sandboxID string) (bool, error) {
 	if strings.TrimSpace(hostIP) == "" {
-		return false
+		return false, nil
 	}
 	container, err := probeCubeletSandbox(ctx, hostIP, sandboxID)
-	return err == nil && container != nil && container.GetState() == cubebox.ContainerState_CONTAINER_RUNNING
+	if err != nil {
+		return false, err
+	}
+	return container != nil && container.GetState() == cubebox.ContainerState_CONTAINER_RUNNING, nil
+}
+
+func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
+	running, _ := probeCubeletRunning(ctx, hostIP, sandboxID)
+	return running
+}
+
+func nodeInViewHealthy(hostID, hostIP string) bool {
+	n, ok := localcache.LookupNode(hostID, hostIP)
+	return ok && n != nil && n.Healthy && !n.IsMarkedDown()
 }
 
 func probeCubeletSandbox(ctx context.Context, hostIP, sandboxID string) (*cubebox.Container, error) {
@@ -469,8 +482,8 @@ func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) str
 }
 
 // existingCrossNodeResumeTarget returns the peer a previous resume created the
-// sandbox on. hostIP comes from the request's route resolution, which already
-// follows the shared proxy map written before that attempt's commit.
+// sandbox on. The shared proxy map is authoritative; the request host is a
+// second candidate.
 func existingCrossNodeResumeTarget(
 	ctx context.Context,
 	rec *pausesnap.Record,
@@ -481,21 +494,76 @@ func existingCrossNodeResumeTarget(
 		!restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
 		return "", "", false, nil
 	}
-	nodeIP = strings.TrimSpace(hostIP)
-	if nodeIP == "" || nodeIP == strings.TrimSpace(rec.NodeIP) {
-		return "", "", false, nil
+	originID := strings.TrimSpace(rec.NodeID)
+	originIP := strings.TrimSpace(rec.NodeIP)
+	type resumeCandidate struct{ hostID, hostIP string }
+	var candidates []resumeCandidate
+	addCandidate := func(hostID, candidateIP string) {
+		hostID = strings.TrimSpace(hostID)
+		candidateIP = strings.TrimSpace(candidateIP)
+		isOrigin := false
+		switch {
+		case hostID != "" && originID != "":
+			// A known stable ID wins over a reused IP.
+			isOrigin = hostID == originID
+		case candidateIP != "":
+			isOrigin = candidateIP == originIP
+		}
+		if candidateIP == "" || isOrigin {
+			return
+		}
+		for _, existing := range candidates {
+			if existing.hostIP == candidateIP {
+				return
+			}
+		}
+		candidates = append(candidates, resumeCandidate{hostID: hostID, hostIP: candidateIP})
 	}
-	if !cubeletReportsRunning(ctx, nodeIP, rec.SandboxID) {
-		return "", "", false, nil
+
+	auth := sandboxRouteAuthoritative(ctx, rec.SandboxID)
+	// A degraded route must earn adoption through a live probe, never a guess.
+	routeInconclusive := auth.Source == routeSourceStaleFallback ||
+		(auth.Source == routeSourceNone && !localcache.RouteReadHealthy())
+	if routeInconclusive {
+		log.G(ctx).Warnf("resume: sandbox=%s route read is not authoritative; requiring a live probe before scheduling",
+			rec.SandboxID)
 	}
-	if n, found := localcache.GetNodesByIp(nodeIP); found && n != nil {
-		nodeID = n.ID()
+	addCandidate(auth.Host.ID, auth.Host.IP)
+	addCandidate("", hostIP)
+
+	for _, candidate := range candidates {
+		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
+		if probeErr != nil {
+			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
+				return "", "", false, fmt.Errorf(
+					"resume: sandbox %s may run on %s but liveness is unknown: %w",
+					rec.SandboxID, candidate.hostIP, probeErr)
+			}
+			log.G(ctx).Warnf("resume: sandbox=%s liveness probe on %s failed and the node is not healthy: %v; not adopting",
+				rec.SandboxID, candidate.hostIP, probeErr)
+			continue
+		}
+		if !running {
+			continue
+		}
+		nodeID = candidate.hostID
+		if nodeID == "" {
+			if n, found := localcache.GetNodesByIp(candidate.hostIP); found && n != nil {
+				nodeID = n.ID()
+			}
+		}
+		if nodeID == "" {
+			return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
+				rec.SandboxID, candidate.hostIP)
+		}
+		return nodeID, candidate.hostIP, true, nil
 	}
-	if nodeID == "" {
-		return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
-			rec.SandboxID, nodeIP)
+	if routeInconclusive {
+		return "", "", false, fmt.Errorf(
+			"resume: sandbox %s route is not authoritative and no live instance was found; retry later",
+			rec.SandboxID)
 	}
-	return nodeID, nodeIP, true, nil
+	return "", "", false, nil
 }
 
 // resumeFromPauseSnapshot asks Cubelet to Create with only sandboxID + snapID;
@@ -572,6 +640,8 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", nodeIP, commitErr)
 			return rsp
 		}
+		// Republish so every replica follows the adopted host.
+		publishSandboxRouteInvalidateFn(ctx, req.SandboxID)
 		localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
 			SandboxID: req.SandboxID,
 			HostID:    nodeID,
@@ -754,6 +824,8 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		// Resume recreates the guest NIC / host ports. Normal Create writes Redis
 		// proxy metadata in dealSuccResult; thin resume Create must rewrite it or
 		// CubeProxy keeps routing to the pre-pause SandboxIP (same-node 504).
+		// The create succeeded but the shared route was not written; a retry may
+		// create again.
 		if err := refreshProxyMapAfterResume(ctx, req.SandboxID, targetNodeID, targetIP, cubeRsp); err != nil {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 			rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())

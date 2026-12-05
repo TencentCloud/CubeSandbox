@@ -35,6 +35,8 @@ type Task struct {
 	TaskType  OpType
 
 	CreateFailover bool
+	// NodeLostTarget marks a batch cleanup of a node already declared lost.
+	NodeLostTarget bool
 	DescribeTaskID string
 
 	retryTimes int64

@@ -265,19 +265,8 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		return nil
 	}
 
-	nodeLost := false
-	if t.NodeID != "" {
-		if n, ok := localcache.GetNode(t.NodeID); ok && n != nil {
-			nodeLost = n.IsMarkedDown()
-		}
-	} else if n, ok := localcache.GetNodesByIp(strings.Split(t.CallEp, ":")[0]); ok && n != nil {
-		nodeLost = n.IsMarkedDown()
-	}
 	killReason := webhook.KillReasonFromContext(ctx)
-	if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
-		killReason = webhook.KillReasonNodeLost
-	}
-
+	skipped := false
 	err := sandboxlock.WithLock(ctx, req.GetSandboxID(), sandboxlock.Options{
 		Value: "delete",
 		TTL:   sandboxlock.DeleteTTL,
@@ -288,11 +277,58 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		if t.NodeID == "" {
 			_, nodeOK = localcache.GetNodesByIp(hostIP)
 		}
+		// Recompute inside the lock: the queued task may predate a move.
+		nodeLost := taskNodeMarkedDown(t.NodeID, hostIP)
+		authNodeID := t.NodeID
+
+		switch {
+		case t.CreateFailover:
+			// The failed create's explicit target is authoritative.
+		case t.NodeLostTarget:
+			evacuated, known := taskEvacuatedToLiveNode(ctx, req.GetSandboxID(), t.NodeID, hostIP)
+			if !known {
+				// Inconclusive route: fail closed; never delete a live route.
+				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+					"node-lost cleanup of %s: route read inconclusive, retry later", req.GetSandboxID())
+			}
+			if evacuated {
+				log.G(ctx).Infof("delete: sandbox %s already moved off the lost node %s; skipping",
+					req.GetSandboxID(), hostIP)
+				skipped = true
+				return nil
+			}
+			nodeLost = true
+		default:
+			if authID, authIP, state := taskAuthoritativeHost(ctx, req.GetSandboxID()); state == localcache.RouteReadFound {
+				hostIP = authIP
+				callEp = cubeletAddrFn(authIP)
+				authNodeID = authID
+				nodeLost = taskNodeMarkedDown(authNodeID, hostIP)
+				_, nodeOK = localcache.LookupNode(authNodeID, hostIP)
+			}
+		}
+		if nodeLost && (strings.TrimSpace(killReason) == "" || killReason == "request") {
+			killReason = webhook.KillReasonNodeLost
+		}
+
 		if nodeLost {
 			// Node unreachable: drop the pause binding; finish cleanup without contacting it.
 			releaseNodeLostPauseBinding(ctx, req.GetSandboxID())
 		} else {
-			handled, err := pausesnap.TryDeletePaused(ctx, req.GetRequestID(), req.GetSandboxID(), hostIP)
+			pauseRec, recErr := pausesnap.GetBySandbox(ctx, req.GetSandboxID())
+			if recErr != nil && !errors.Is(recErr, pausesnap.ErrNotFound) {
+				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", recErr.Error())
+			}
+			// Destroy any remnant before deleting the pause record so a failure can be retried.
+			if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
+				if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authNodeID, hostIP); err != nil {
+					log.G(ctx).Errorf("destroy cross-node resume remnant fail:%+v", err)
+					return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+						"destroy cross-node resume remnant: %s", err.Error())
+				}
+			}
+			handled, err := pausesnap.TryDeletePausedWithRecord(
+				ctx, req.GetRequestID(), req.GetSandboxID(), hostIP, pauseRec)
 			if err != nil {
 				log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "%s", err.Error())
@@ -348,10 +384,66 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 	if err != nil {
 		return err
 	}
+	if skipped {
+		return nil
+	}
 	if lifecyclePublisher.Enabled() && t.InsType() == cubebox.InstanceType_cubebox.String() {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: killReason})
 	}
 	return nil
+}
+
+// taskNodeMarkedDown reports the node's down disposition.
+func taskNodeMarkedDown(nodeID, hostIP string) bool {
+	if nodeID != "" {
+		if n, ok := localcache.GetNode(nodeID); ok && n != nil {
+			return n.IsMarkedDown()
+		}
+		return false
+	}
+	if n, ok := localcache.GetNodesByIp(hostIP); ok && n != nil {
+		return n.IsMarkedDown()
+	}
+	return false
+}
+
+// taskAuthoritativeHost reads the shared route under the breaker.
+func taskAuthoritativeHost(ctx context.Context, sandboxID string) (hostID, hostIP string, state localcache.RouteReadState) {
+	pm, state := localcache.ReadProxyRoute(ctx, sandboxID)
+	if state != localcache.RouteReadFound {
+		return "", "", state
+	}
+	hostID, hostIP = localcache.ResolveNodeIdentity(pm.HostID, pm.HostIP)
+	return hostID, hostIP, localcache.RouteReadFound
+}
+
+// taskEvacuatedToLiveNode reports whether the route names a node other than the
+// lost one. known=false means the read was inconclusive.
+func taskEvacuatedToLiveNode(ctx context.Context, sandboxID, lostNodeID, lostHostIP string) (evacuated, known bool) {
+	hostID, hostIP, state := taskAuthoritativeHost(ctx, sandboxID)
+	switch state {
+	case localcache.RouteReadInconclusive:
+		return false, false
+	case localcache.RouteReadGone:
+		// Only the pause binding remains; there is no live route to protect.
+		return false, true
+	}
+	sameNode := false
+	switch {
+	case hostID != "" && lostNodeID != "":
+		sameNode = hostID == lostNodeID
+	case lostHostIP != "":
+		sameNode = hostIP == lostHostIP
+	}
+	if sameNode {
+		return false, true
+	}
+	if n, ok := localcache.LookupNode(hostID, hostIP); !ok || n == nil || !n.Healthy || n.IsMarkedDown() {
+		// A heartbeat flap must not delete a live route.
+		log.G(ctx).Warnf("delete: sandbox %s routes to %s (%s), which is not healthy; "+
+			"skipping the node-lost cleanup anyway", sandboxID, hostID, hostIP)
+	}
+	return true, true
 }
 
 type CreateImageTaskHandler struct {
