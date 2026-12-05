@@ -229,10 +229,10 @@ kubectl -n cube-system logs -l app.kubernetes.io/component=cube-node -c wait-nod
 
 正常链路（摘要）：ensure `pvm-not-ready` → 腾空依赖 Pod → invalidate ready 标记 → 换核 / reboot → 写 `pvm-host-ready` 并清闩 → bootstrap 写 `node-prep-ready` → Big Pod `wait-node-prep` init 退出 → 主容器启动。完整说明见[架构说明 · PVM](./architecture.md#pvmcube-node-pvm)。
 
-若卡在 wait-node-prep：先确认 bootstrap Ready，以及 `/var/lib/cube-node-bootstrap/node-prep-ready` 指纹。若换核后迟迟不重启，多半是节点无 reboot 权限或 GRUB 未更新——登录节点人工 `reboot`，并检查：
+若卡在 wait-node-prep：先确认 bootstrap Ready，以及 `/var/lib/cube-node-bootstrap/node-prep-ready` 指纹。若换核后节点未重启，请先查看 `pvm-host-bootstrap` 日志——脚本在内核产物（`vmlinuz`、`modules.dep`、`initramfs`）或引导配置（`grubby` / `grub.cfg`）校验失败时会 fail-closed 中止而不触发重启，切勿在未确认引导就绪前盲目手工 `reboot`。若节点此前已耗尽 `reboot_count`（如 `reboot_count=1/1`），升级镜像后可删除节点上的 `/var/lib/cube-node-bootstrap/reboot-count`（或调大 `bootstrap.pvmHostKernel.reboot.maxCount`）以触发修复与重启。重启后检查：
 
 ```bash
-uname -r     # 应含 cubesandbox.pvm.host（与 Chart 默认 DESIRED_KERNEL_PATTERN 一致）
+uname -r     # 应含 pvm.host（Chart 默认 desiredKernelPattern；独立脚本默认 cubesandbox.pvm.host）
 cat /proc/cmdline | grep -o pti=off
 ```
 
