@@ -57,7 +57,7 @@ func resolveBaseSnapshotID(cb *cubeboxstore.CubeBox) string {
 //   - the cubecow object can no longer be resolved on the host.
 //
 // Callers (notably prepareCommitMemoryArtifact) are expected to recognize
-// the sentinel via errors.Is and gracefully fall back to a full snapshot;
+// the sentinel via errors.Is and gracefully fall back to a sparse-full snapshot;
 // previous incarnations of CommitSandbox hard-failed instead, but with the
 // soft-dirty path live we prefer "produce a slightly larger but correct
 // snapshot" over "fail the user-facing commit when the lineage breaks".
@@ -220,19 +220,19 @@ func tryClonePauseCatalogBase(
 	base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
 	if err != nil {
 		if errors.Is(err, ErrNoBaseMemoryForIncremental) {
-			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to full snapshot", label, snapshotID, err)
+			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to sparse-full snapshot", label, snapshotID, err)
 			return nil, nil
 		}
 		return nil, err
 	}
 	if !canUseIncrementalMemoryBase(base, memorySizeBytes) {
-		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
+		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to sparse-full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
 		return nil, nil
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
 		if errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
-			stepLog.Warnf("pause memory artifact: %s %s too small (%v); falling back to full snapshot", label, snapshotID, cloneErr)
+			stepLog.Warnf("pause memory artifact: %s %s too small (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
 			return nil, nil
 		}
 		return nil, cloneErr
@@ -361,7 +361,7 @@ func preparePauseMemoryArtifact(
 // opaque source that Cubelet cannot reflink from, that restore path clears
 // this binding so this tier is skipped. Pause uses
 // preparePauseMemoryArtifact: own vol, then ancestor only when it is
-// the last restore, otherwise last-restore catalog or full.
+// the last restore, otherwise last-restore catalog or sparse-full.
 //
 // Tier 2b — incremental(pagemap_anon) + clone of the S3 own volume.
 // Cross-node Resume never writes a local pause catalog; the imported
@@ -445,7 +445,7 @@ func prepareCommitMemoryArtifact(
 	// only while it is still the last restore (see
 	// importedMemoryIsCurrentRestore).
 	if live, liveErr := importedSandboxMemoryForCommit(ctx, cb, backend); liveErr != nil {
-		stepLog.Warnf("memory artifact: own volume lookup failed (%v); falling back to full snapshot", liveErr)
+		stepLog.Warnf("memory artifact: own volume lookup failed (%v); falling back to sparse-full snapshot", liveErr)
 	} else if live != nil && canUseIncrementalMemoryBase(live, memorySizeBytes) {
 		memoryObject, err := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
 		if err == nil {
@@ -454,7 +454,7 @@ func prepareCommitMemoryArtifact(
 				baseErr, restoreErr, live.Name, live.Kind, memoryObject.Name)
 			return memoryObject, snapshotTypeIncremental, nil
 		}
-		stepLog.Warnf("memory artifact: own volume %s clone failed (%v); falling back to full snapshot",
+		stepLog.Warnf("memory artifact: own volume %s clone failed (%v); falling back to sparse-full snapshot",
 			live.Name, err)
 	}
 
