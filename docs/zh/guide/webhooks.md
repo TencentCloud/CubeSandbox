@@ -49,7 +49,7 @@ webhooks:
 | `allowed_cidrs` | 空 | 最多 64 个有效 CIDR，允许私网/回环目标 |
 | `subscriptions` | 空 | 最多 64 个订阅 |
 | `subscriptions[].enabled` | `false` | 订阅开关 |
-| `subscriptions[].id`, `.url`, `.events` | 未设置 | 必填；ID ≤1024 字节，URL ≤4096 字节，1–6 个不同的支持事件 |
+| `subscriptions[].id`, `.url`, `.events` | 未设置 | 必填；ID ≤1024 字节，URL ≤4096 字节，1–16 个不同的支持事件 |
 
 这些数量限制不是进程 RSS 上限。全局开启但没有活动订阅时，不执行捕获或投递。
 关闭时跳过通知准备；开启后仍消耗 CPU 和内存。
@@ -64,6 +64,20 @@ webhooks:
 | `sandbox.lifecycle.checkpointed` | 实际执行的快照任务完成本地工作并持久化 READY，位于最终查询前。后续查询失败不撤回通知；只查询 READY 不重复发布。 |
 | `sandbox.lifecycle.updated` | 公开 SetTimeout/Refresh 返回可用有限截止时间，或既有节点网络更新成功。best-effort spec 写失败不撤销节点网络成功。 |
 | `sandbox.lifecycle.killed` | 既有同步销毁调用或异步 destroy handler 成功，包括原有容忍/warn-only 情况。任务入队成功不发布。 |
+| `template.lifecycle.build.started` | 构建任务被接受并转发给 CubeTemplateCenter，位于镜像拉取之前。`build_mode` 为转发构建的 `remote:<instance_type>` 或重分布构建的 `redo:<instance_type>`。 |
+| `template.lifecycle.build.completed` | 后置步骤注册 artifact 且模板达到 READY，无论构建发生在本地还是 Master 重启后resume。 |
+| `template.lifecycle.build.failed` | 所有持久化 FAILED 的路径：builder 状态回调、重启后续跑、BUILT reconciler，以及任务尚未到达 builder 就失败的情况。仅在 FAILED 行写入后发布。 |
+| `template.lifecycle.deleted` | 模板任务清理对全部目标成功，位于删除调用返回之前。 |
+| `template.lifecycle.migrated` | redo 重分布模板且任务最终 READY。失败或回滚的 redo 不发布，订阅方不会看到被撤销的迁移。 |
+| `template.lifecycle.snapshot.created` | 快照任务持久化 READY 且副本注册完成——与 `checkpointed` 同一时点，但以 `snapshot_id` 标识，便于与 `snapshot.deleted` 关联。 |
+| `template.lifecycle.snapshot.deleted` | 快照删除任务移除快照文件及其记录。 |
+| `template.lifecycle.snapshot.rollback.completed` | 回滚任务提交新 generation。 |
+| `volume.lifecycle.created` | 卷插件创建后端且卷记录落库。`event_data.volume_driver` 标明插件名。 |
+| `volume.lifecycle.deleted` | 卷插件销毁后端且记录被硬删除。仍被节点挂载使用的卷会在两步之前被拒绝，因此不发布事件。 |
+
+模板、快照和卷事件是 Cube 的扩展：E2B 只定义了 sandbox 生命周期，原生 E2B
+消费端不会订阅它们。三者分别以 `sandbox_template_id`、`snapshot_id`、`volume_id`
+标识，缺失标识的事件在 restore 时会被拒绝。
 
 XFS 与 S3 的 pause/checkpoint 都表示**本地成功**，不表示 S3 上传完成、远端耐久性或
 跨节点恢复能力。后续上传状态不撤回或重复事件。创建、暂停、READY 写入或最终 resume
@@ -108,13 +122,15 @@ Payload `id` 和原始正文在重试及多订阅 fanout 间不变。按 payload
 | --- | --- | --- |
 | `id` | 成功时捕获的 UUID | 稳定的事件去重键 |
 | `version` | 固定 `"v2"` | 不是功能/签名版本 |
-| `type` | 六个完整名称之一 | 精确匹配 |
+| `type` | 十六个完整名称之一 | 精确匹配 |
 | `timestamp` | 捕获时的 UTC RFC3339Nano 时间 | 不是 HTTP 发送时间或执行起点 |
 | `sandbox_id` | 真实响应/请求沙箱 ID | 不是 E2B execution ID |
 | `sandbox_template_id` | 可信创建解析结果或本来已读的 spec，否则 `""` | Timeout/network/killed 不为补字段查询 |
 | `sandbox_execution_id` | `""`；无等价执行身份 | 严格 UUID/必填值解码器可能拒绝 |
-| `sandbox_build_id` | `""`；无可信构建身份 | 不用 job/snapshot ID 替代 |
+| `sandbox_build_id` | `template.lifecycle.build.*` 与 `migrated` 事件携带构建（job）ID；其它事件为 `""` | 不是沙箱 ID，标识产生该事件的构建 |
 | `sandbox_team_id` | `""`；无等价 team | 严格 UUID/team 校验可能拒绝 |
+| `snapshot_id` | 仅描述快照的事件存在 | 快照事件以它自证身份，不靠模板 |
+| `volume_id` | 仅描述卷的事件存在 | 卷事件以它自证身份 |
 | `event_category` | `""`，保留键 | 不伪造旧分类 |
 | `event_label` | `""`，保留键 | 不伪造旧标签 |
 | `events_ttl_days` | 省略 | 无事件历史留存服务 |
@@ -133,6 +149,15 @@ Payload `id` 和原始正文在重试及多订阅 fanout 间不变。按 payload
 | `event_data.pause_mode` | 当前已确认暂停路径为 `"full"` | 不是内部 snapshot_type |
 | `event_data.resume_mode` | 当前暂停/用户快照恢复路径为 `"restore"` | 不承诺未来所有路径 |
 | `event_data.kill_reason` | 保留显式原因；已知用户请求 `"request"`，超时 `"timeout"`，无来源 `"unknown"` | 不含内部错误文本，不额外通知清理 |
+| `event_data.source_image_ref` | 模板构建事件：本次构建请求的镜像 | 请求未带则为空 |
+| `event_data.instance_type` | 模板 build、deleted、migrated 事件：模板面向的实例类型 | 同一次构建的 `build.started/completed/failed` 取值一致 |
+| `event_data.build_mode` | 转发构建为 `remote:<instance_type>`，重构建为 `redo:<instance_type>` | 同一 job 的三个构建事件一致 |
+| `event_data.artifact_id` | `build.completed`：构建注册的 rootfs artifact | 不是模板或快照 ID |
+| `event_data.ready_node_count` | `build.completed` 与 `migrated`：分发后仍 READY 的节点数，取自 job 行 | 仅当分发未触达任何节点时为 `0` |
+| `event_data.error_message` | `build.failed` 与快照 `deleted`：落到 job 行上的错误 | 行上无错误时省略 |
+| `event_data.new_gen` | 快照 `rollback.completed`：回滚后的代次 | 为 0 时省略 |
+| `event_data.backend` | 快照 `created`：commit 实际使用的存储后端 | 不是请求默认值 |
+| `event_data.volume_driver` | 卷 `created`/`deleted`：创建时指定的驱动 | 空时省略 |
 
 Metadata 排除精确的 `host-mount`、`X-Caller` 和 `cube.master.` 命名空间；普通用户键
 含 token/secret/password 仍是用户数据，接收端日志应按此处理。创建捕获允许 64 个用户项、
