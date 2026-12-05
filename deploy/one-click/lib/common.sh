@@ -122,13 +122,19 @@ _version_compare_numbers() {
 }
 
 # Parse [v]X.Y.Z[-PRERELEASE][+BUILD] into unit-separator-delimited fields:
-# major\037minor\037patch\037prerelease. Return 1 when the core has extra
-# fields, non-ASCII digits, or invalid prerelease identifiers.
+# major\037minor\037patch\037prerelease. Trailing release packaging arch suffixes
+# (-amd64, -arm64) are stripped before prerelease parsing so e.g.
+# v0.8.0-rc2-amd64 -> v0.8.0-amd64 is treated as an rc-to-stable upgrade.
+# Return 1 when the core has extra fields, non-ASCII digits, or invalid
+# prerelease identifiers.
 _version_split_semver() {
   local LC_ALL=C
   local version="$1"
   version="${version#v}"
   version="${version%%+*}"
+  if [[ "${version}" =~ ^(.+)-(amd64|arm64)$ ]]; then
+    version="${BASH_REMATCH[1]}"
+  fi
 
   local core="${version%%-*}"
   local pre=""
