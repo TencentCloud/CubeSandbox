@@ -37,7 +37,7 @@ host:
 
 A quota of `0` means Cubelet derives a default from host resources — it does not mean unlimited. Derived defaults multiply detected host CPU by `cpu_overcommit_factor` (historical default `2.0`) and host memory by `mem_overcommit_factor` (historical default `1.25`). Set the factors to `1.0` for no overcommit without hard-coding machine size, or set `mcpu_limit` / `mem_limit` explicitly for load tests or high-density scenarios. These factors are node-local (`conf.yaml` only; not delivered via CubeOps Web/CLI). Raising a factor also raises the Capacity / `CpuTotal` / `MemMBTotal` values CubeMaster uses for watermark filters, so the physical free-resource threshold scales with the same ratio.
 
-Terraform environment variables are in [Tencent Cloud Cluster Deployment](./tencentcloud-terraform-deploy.md); compute-node environment variables are in [Multi-Node Cluster Deployment](./multi-node-deploy.md).
+Control-plane and compute-node deployment configuration is covered in [Hybrid Deployment](./hybrid-deploy.md) and [Multi-Node Cluster Deployment](./multi-node-deploy.md).
 
 ## Which configuration is active
 
@@ -196,7 +196,7 @@ Confirm `score.enable_scorers` is on, `enable_weight_factors` includes the expec
 
 ## See also
 
+- [Hybrid Deployment](./hybrid-deploy.md)
 - [Multi-Node Cluster Deployment](./multi-node-deploy.md)
-- [Tencent Cloud Cluster Deployment (Terraform)](./tencentcloud-terraform-deploy.md)
 - [Service Management & Logs](./service-management.md)
 - [Templates Troubleshooting](./troubleshooting/templates.md)

@@ -202,7 +202,7 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 | `N > 0` | 从恢复时刻起重新开 N 秒窗口 |
 | `N < -1` | 拒绝请求并返回 HTTP 400 |
 
-可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`jfs` 或 `s3`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
+可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`--backend jfs`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
 
 ### Resume 后的 CubeProxy 缓存
 

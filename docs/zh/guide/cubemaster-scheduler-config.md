@@ -37,7 +37,7 @@ host:
 
 配额里的 `0` 表示让 Cubelet 按宿主机资源自动推导，不是无限。自动推导时会对检测到的 CPU 乘以 `cpu_overcommit_factor`（历史默认 `2.0`）、对内存乘以 `mem_overcommit_factor`（历史默认 `1.25`）。不想超卖时可把两个 factor 都设为 `1.0`，而不必手填机器规格；压测或高密度场景也可继续显式设置 `mcpu_limit` / `mem_limit`。这两个 factor 是节点本地配置（只改 `conf.yaml`，Web/CLI 不会下发）。调高 factor 时，CubeMaster 用作水位过滤的 Capacity / `CpuTotal` / `MemMBTotal` 也会按同一比例抬高，物理空闲资源门限随之放大。
 
-Terraform 部署的环境变量见[腾讯云集群部署](./tencentcloud-terraform-deploy.md)，计算节点的环境变量见[多机集群部署](./multi-node-deploy.md)。
+控制面与计算节点的部署配置见[混合部署](./hybrid-deploy.md)与[多机集群部署](./multi-node-deploy.md)。
 
 ## 哪份配置在生效
 
@@ -196,7 +196,7 @@ sudo tail -F /data/log/Cubelet/Cubelet-req.log
 
 ## 相关文档
 
+- [混合部署](./hybrid-deploy.md)
 - [多机集群部署](./multi-node-deploy.md)
-- [腾讯云集群部署（Terraform）](./tencentcloud-terraform-deploy.md)
 - [服务管理与日志](./service-management.md)
 - [模板相关排障](./troubleshooting/templates.md)

@@ -610,7 +610,7 @@ export interface components {
              * @description Lifetime from READY in seconds; omitted or zero means no expiration.
              */
             ttlSeconds?: number | null;
-            /** @description CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Empty means xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs. */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
             keepMemory?: boolean | null;
@@ -631,7 +631,7 @@ export interface components {
             /** @description Override container CMD args. */
             args?: string[] | null;
             /**
-             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3"/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0).
+             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
              *     Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
              */
             backend?: string | null;
@@ -941,7 +941,7 @@ export interface components {
              */
             autoPause?: boolean | null;
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
-            /** @description CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Omitted = inherit from the template, else xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
@@ -1172,7 +1172,7 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/rollback. */
         RollbackRequest: {
-            /** @description CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog. */
             backend?: string | null;
             snapshotID: string;
         };
@@ -1380,12 +1380,12 @@ export interface components {
         SnapshotInfo: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
         };
@@ -1393,7 +1393,7 @@ export interface components {
         SnapshotListItem: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
@@ -1401,7 +1401,7 @@ export interface components {
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
             originSandboxID?: string | null;
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
             status: string;
@@ -2478,7 +2478,7 @@ export interface operations {
                 nextToken?: string;
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
-                /** @description Filter by CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). */
+                /** @description Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
                 backend?: string;
             };
             header?: never;

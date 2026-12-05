@@ -818,11 +818,10 @@ Do not rotate the CubeEgress CA casually: templates baked with the old CA and sa
 ## CubeS3lvol
 
 > **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> `cubeS3lvol` (`backend=s3`) is deprecated and in maintenance-only mode. For
-> cross-node snapshots and pause/resume, migrate to the JuiceFS backend
-> (`cubeJuiceFS.enabled=true`, `backend=jfs`). S3 Volume plugins (`volumeS3`),
-> S3-backed template artifact storage (`controlPlane.artifactStore.s3Backed`),
-> and CubeOps S3 warehouse are unaffected.
+> `cubeS3lvol` (`backend=s3`) is deprecated. For cross-node snapshots and
+> pause/resume, use the JuiceFS backend (`cubeJuiceFS.enabled=true`,
+> `backend=jfs`). S3 Volume plugins (`volumeS3`) and S3-backed template artifact
+> storage (`controlPlane.artifactStore.s3Backed`) are unaffected.
 
 `cubeS3lvol.enabled=false` by default, same as one-click. Enabling it injects a `cube-s3lvol` sidecar into the Cube Node Big Pod and **recreates that Pod** — budget about 2 CPU, 23 GiB RAM, and a 512 GiB sparse WAL per compute node (x86_64 needs AVX2).
 
