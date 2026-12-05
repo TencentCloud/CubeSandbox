@@ -46,6 +46,19 @@ impl VolumeService {
         Self { cubemaster }
     }
 
+    /// Forward a volume content request to CubeMaster unchanged.
+    pub async fn content(
+        &self,
+        volume_id: &str,
+        op: &str,
+        query: Option<&str>,
+        authorization: Option<&reqwest::header::HeaderValue>,
+    ) -> Result<reqwest::Response, CubeMasterError> {
+        self.cubemaster
+            .volume_content(volume_id, op, query, authorization)
+            .await
+    }
+
     // ── GET /volumes ──────────────────────────────────────────────────────
 
     /// List all volumes. Returns a flat list without auth tokens
@@ -75,8 +88,8 @@ impl VolumeService {
 
     // ── POST /volumes ─────────────────────────────────────────────────────
 
-    /// Create a new volume. Returns `VolumeAndToken` so the caller can
-    /// hand the token to the volume-content service immediately.
+    /// Create a new volume. Returns `VolumeAndToken`, whose token CubeMaster
+    /// signs for `/volumecontent` requests.
     pub async fn create(&self, name: String, driver: Option<String>) -> AppResult<VolumeAndToken> {
         self.create_with_private_data(name, driver, None).await
     }

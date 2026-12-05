@@ -67,9 +67,28 @@ pub fn build_router(state: AppState) -> Router {
         FORK_ROUTE_TIMEOUT,
     );
 
+    // Volume content streams file bodies, so it skips the timeout and
+    // compression layers. It is not behind unified_auth: the volume token is
+    // the credential, and CubeMaster verifies it on every request.
+    let volume_content_router = Router::new()
+        .route(
+            "/volumecontent/:volumeID/:op",
+            get(volumes::volume_content)
+                .put(volumes::volume_content_read_only)
+                .post(volumes::volume_content_read_only)
+                .patch(volumes::volume_content_read_only)
+                .delete(volumes::volume_content_read_only),
+        )
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                .layer(CorsLayer::permissive()),
+        );
+
     // Assign the request ID before tracing the full request.
     Router::new()
         .merge(standard_router)
+        .merge(volume_content_router)
         .merge(pause_resume_router)
         .merge(snapshot_long_router)
         .merge(fork_router)

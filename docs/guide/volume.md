@@ -277,7 +277,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | Delete volume (409 if mounted) | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | Mount into sandbox (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 
-> `Volume.list()` never includes `token`; tokens issued by plugins are only returned on create and single-volume get.
+> `Volume.list()` never includes `token`. Create and single-volume get return a one-hour volume content token signed by CubeMaster (empty when CubeMaster has no `CUBE_TEMPLATE_CALLBACK_TOKEN`). The Python SDK uses it for `vol.read_file` / `vol.list(path)`; a token issued by the plugin is not returned.
 
 ### 4.2 Full Lifecycle Examples
 

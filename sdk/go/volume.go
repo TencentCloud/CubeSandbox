@@ -33,10 +33,10 @@ type VolumeInfo struct {
 	VolumeID string `json:"volumeID"`
 	// Name is the human-readable display name.
 	Name string `json:"name"`
-	// Token is the optional auth token issued by the volume plugin. It is
-	// empty when the plugin does not issue one, and always empty for entries
+	// Token is the one-hour volume content token signed by CubeMaster. It is
+	// empty when CubeMaster has no signing secret, and always empty for entries
 	// returned by ListVolumes (tokens are only surfaced on create/get-single).
-	// It is a data-plane credential: String/GoString mask it, so read the
+	// It is a credential: String/GoString mask it, so read the
 	// field directly when the actual value is needed.
 	Token string `json:"token"`
 }

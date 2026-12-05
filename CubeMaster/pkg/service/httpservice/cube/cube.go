@@ -44,6 +44,7 @@ const (
 	ListInventoryAction                    = "/listinventory"
 	SandboxLogsAction                      = "/sandbox/logs"
 	VolumeAction                           = "/volume"
+	VolumeContentAction                    = "/volumecontent"
 )
 
 func CubeURI() string {

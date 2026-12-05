@@ -187,6 +187,17 @@ func open(cfg blobstore.Config) (*store, error) {
 	}, nil
 }
 
+// NewClient returns the S3 client a Store opened with o would use, for callers
+// that must address keys the Store's key rules reject (for example files that
+// s3fs wrote into a volume).
+func NewClient(o Options) (*minio.Client, error) {
+	st, err := open(o.Config(""))
+	if err != nil {
+		return nil, err
+	}
+	return st.client, nil
+}
+
 // ValidateAddressing checks the configured policy and endpoint forms without
 // contacting S3. Services use it before startup to catch explicit mistakes.
 func (o Options) ValidateAddressing() error {

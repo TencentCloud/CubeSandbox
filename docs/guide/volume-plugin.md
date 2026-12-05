@@ -18,7 +18,7 @@ Inspired by Kubernetes CSI, CubeSandbox splits Volume plugin responsibilities in
 
 | Role | Invoked By | Hooks | Responsibility |
 |------|------------|-------|----------------|
-| **Controller** | CubeMaster | `Create` / `Destroy` | Provision or delete backend resources; optionally issue `token` and persist opaque `private_data` |
+| **Controller** | CubeMaster | `Create` / `Destroy` | Provision or delete backend resources; persist opaque `private_data` |
 | **Node** | Cubelet | `Attach` / `Detach` | Mount or unmount backend storage on the compute node, returning a `hostPath` inside `volumeBaseDir` |
 
 The same Hook contract can be implemented as a **binary** (executable invoked per call) or **rpc** (long-running gRPC service) plugin. All four hooks can live in a single executable/service or be split by role.
@@ -194,7 +194,7 @@ In both modes, CubeMaster and Cubelet select the plugin by configured `name` (`d
 | Input | `volumeID` | string | Stable ID (caller-supplied `name` or server-generated UUID) |
 | Input | `name` | string | Display name |
 | Input | `private_data` | string | Optional opaque caller input forwarded unchanged by CubeMaster (max **1024** UTF-8 bytes). binary: `--private-data`, omitted when empty |
-| Output | `token` | string | Optional auth token returned to SDK |
+| Output | `token` | string | Optional; stored in `t_cube_volume` but not returned to clients. The `token` in Volume API responses is the volume content token that CubeMaster signs. Return `""` |
 | Output | `private_data` | string | Opaque plugin state (max **1024** bytes) persisted in `t_cube_volume` and forwarded to **Attach** and **Destroy**; omitted from Volume API/SDK responses. May be empty |
 | Output | `error` | string | `""` on success (binary stdout JSON only) |
 | Output | `error_kind` | string | Optional closed-set error classification for binary Create failures; **must be omitted** on success |

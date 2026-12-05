@@ -10,18 +10,21 @@ survives sandbox restarts and can be shared across sandboxes.
 from cubesandbox import Sandbox, Volume, VolumeMount
 ```
 
-All `Volume` methods are **class methods** — no instance needed. Mirroring
-e2b, `create` and `connect` return a live `Volume` **instance** (carrying
-`volume_id` / `name` / `token`), while `list` / `get_info` return plain
-`VolumeInfo` data and `destroy` returns a `bool`.
+Volume management methods are **class methods** — no instance needed.
+Mirroring e2b, `create` and `connect` return a live `Volume` **instance**
+(carrying `volume_id` / `name` / `token`), while `Volume.list()` /
+`Volume.get_info(volume_id)` return plain `VolumeInfo` data and `destroy`
+returns a `bool`. On an instance, `list(path)` / `get_info(path)` read the
+volume's files instead (see [Reading volume content](#reading-volume-content)).
 
 ---
 
 ## Configuration
 
-Volume management calls only hit the management plane (`CUBE_API_URL`).
-Reading/writing files *inside* a mounted volume goes through the data plane, so
-`CUBE_PROXY_NODE_IP` is also required when running outside the CubeProxy node.
+Volume management calls and `vol.read_file` / `vol.list(path)` only hit the
+management plane (`CUBE_API_URL`). Reading/writing files through a sandbox
+that mounts the volume goes through the data plane, so `CUBE_PROXY_NODE_IP` is
+also required when running outside the CubeProxy node.
 
 | Environment Variable | Required | Default | Used by |
 |---|:---:|---|---|
@@ -93,7 +96,7 @@ Masters serving existing A/B-dependent volumes during any rollback. See the
 |---|---|---|
 | `.volume_id` | `str` | Stable identifier (name or auto UUID). Maps from `volumeID`/`volume_id`. |
 | `.name` | `str` | Display name. |
-| `.token` | `str` | Plugin-issued token. Populated on `create` / `get_info`; **empty on `list`**. |
+| `.token` | `str` | Volume content token (valid for one hour). Populated on `create` / `get_info`; **empty on `list`**, and empty when CubeMaster has no `CUBE_TEMPLATE_CALLBACK_TOKEN`. |
 
 ### Mounting and per-sandbox access modes
 
@@ -122,6 +125,58 @@ Sandbox.create(
 `read_only` only mounts that attachment as read-only. It prevents the current sandbox from writing or modifying files through that mount, but does not create an immutable snapshot. The same Volume can be attached with different access modes in different sandboxes, for example read-write in sandbox A and read-only in sandbox B.
 
 ---
+
+### Reading volume content
+
+e2b-compatible, read-only: read files of a volume without starting a sandbox.
+The calls use `vol.token`, so get the instance from `Volume.create` or
+`Volume.connect` (the token is valid for one hour; call `connect` again for a
+new one).
+
+| Method | HTTP | Returns |
+|---|---|---|
+| `vol.read_file(path, format="text"\|"bytes"\|"stream")` | `GET /volumecontent/{id}/file` | `str` / `bytes` / `Iterator[bytes]` |
+| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]` (`depth` 1-3, the server uses 1 when omitted; at most 10,000 entries) |
+| `vol.get_info(path)` | `GET /volumecontent/{id}/path` | `VolumeEntryStat` |
+| `vol.exists(path)` | `GET /volumecontent/{id}/path` | `bool` |
+| `vol.write_file` / `make_dir` / `update_metadata` / `remove` | — | raise `NotImplementedError` (the HTTP routes return 501) |
+
+`Volume.list()` / `Volume.get_info(volume_id)` on the class still manage
+volumes. Paths are relative to the volume root (a leading `/` is allowed);
+`..` is rejected. `mode` / `uid` / `gid` / times come from s3fs metadata when
+present; otherwise they are s3fs's defaults (files `0640`, directories `0750`,
+owned by root). The volume root uses the metadata the s3 plugin writes on its
+`volumes/<id>/` marker (`0755` since the plugin's s3fs marker change). On
+nodes with s3fs 1.90 (the `ubuntu:22.04` Cubelet image) the sandbox ignores
+that metadata for the mount root and shows `0777`. Subdirectories in a `list`
+result always carry the defaults (`0750`, root, mtime `1970-01-01`); call
+`get_info` on a directory for its s3fs metadata. Symlinks are reported as files. A
+listing larger than 10,000 entries returns HTTP 400; list a narrower path or a
+lower `depth`. Per-call connection options other than `request_timeout` are
+not supported.
+
+Supported volumes: the `s3` driver with its default layout
+(`volumes/<volume_id>/`, no `private_data`) and static keys. Other drivers, and
+`CREDENTIALS=instance_role`, return HTTP 501. CubeMaster reads the store from
+the s3 plugin's own `volume-s3.conf` (`$CUBE_S3_CONFIG`, else next to the
+plugin binary) and signs the token with `CUBE_TEMPLATE_CALLBACK_TOKEN`;
+one-click and the Helm chart provide both.
+
+Authorization model: a volume has no owner, so the content API only checks
+that the token is valid and the volume still exists. Any caller allowed to
+call `Volume.get_info(volume_id)` or `Volume.connect(volume_id)` receives a
+token that reads that volume's files, and anything holding
+`CUBE_TEMPLATE_CALLBACK_TOKEN` (CubeTemplateCenter among them) can sign one
+for any volume. Treat volume contents as readable by anyone with
+control-plane access, and keep per-tenant data in separate deployments until
+volumes carry an owner.
+
+```python
+vol = Volume.connect("my-data")
+print(vol.read_file("/note.txt"))
+for entry in vol.list("/"):
+    print(entry.path, entry.type, entry.size)
+```
 
 ## Examples
 
@@ -196,9 +251,11 @@ Every `Volume` method routes non-2xx responses through the same mapping:
 | HTTP status | Exception raised | Meaning |
 |---|---|---|
 | 2xx | — (returns normally) | success |
-| 401 / 403 | `AuthenticationError` | unauthenticated / forbidden |
+| 401 / 403 | `AuthenticationException` (alias `AuthenticationError`) | unauthenticated / forbidden |
 | 404 | `VolumeNotFoundError` | volume does not exist (`get_info` / `connect` / `destroy`) |
+| 404 (content calls) | `VolumePathNotFoundException` | file or directory does not exist; for a missing volume the error is also a `VolumeNotFoundError`. As in e2b, it is not a `VolumeException`. `exists()` returns `False` instead. |
 | any other non-2xx (400 / 405 / 409 / 500 …) | `ApiError` | bad params, name conflict, backend error |
+| other non-2xx on content calls (400 / 501 / 502 / 503 …) | `VolumeException` (an `ApiError`) | invalid path or depth, unsupported volume, storage error |
 
 Client-side validation raises **before** any network call:
 

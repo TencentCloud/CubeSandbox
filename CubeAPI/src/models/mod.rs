@@ -2693,15 +2693,16 @@ pub struct Volume {
     pub name: String,
 }
 
-/// Volume descriptor with auth token — returned on create.
-/// E2B SDK requires `token` to always be present (non-optional); use empty
-/// string when the plugin does not return a token.
+/// Volume descriptor with the volume content token — returned on create.
+/// E2B SDK requires `token` to always be present (non-optional); it is an
+/// empty string when CubeMaster has no signing secret.
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
 pub struct VolumeAndToken {
     #[serde(rename = "volumeID")]
     pub volume_id: String,
     pub name: String,
-    /// Auth token returned by the volume plugin. Empty string when not applicable.
+    /// Short-lived token for `/volumecontent` requests (`Authorization: Bearer`).
+    /// Empty when CubeMaster has no signing secret configured.
     #[serde(default)]
     pub token: String,
 }

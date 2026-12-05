@@ -11,16 +11,18 @@
 from cubesandbox import Sandbox, Volume, VolumeMount
 ```
 
-`Volume` 的方法均为**类方法**——无需手动实例化即可调用。对齐 e2b：`create` 与
+卷管理方法均为**类方法**——无需手动实例化即可调用。对齐 e2b：`create` 与
 `connect` 返回一个 **`Volume` 实例**（携带 `volume_id` / `name` / `token`），而
-`list` / `get_info` 返回纯数据 `VolumeInfo`，`destroy` 返回 `bool`。
+`Volume.list()` / `Volume.get_info(volume_id)` 返回纯数据 `VolumeInfo`，`destroy` 返回 `bool`。
+在实例上调用的 `list(path)` / `get_info(path)` 则读取卷内文件（见[读取卷内容](#读取卷内容)）。
 
 ---
 
 ## 配置
 
-卷管理类调用只走管控面（`CUBE_API_URL`）。而对已挂载卷的**文件读写**走数据面，
-因此在 CubeProxy 节点之外运行时还需要配置 `CUBE_PROXY_NODE_IP`。
+卷管理类调用以及 `vol.read_file` / `vol.list(path)` 只走管控面（`CUBE_API_URL`）。
+而通过挂载该卷的沙箱进行**文件读写**走数据面，因此在 CubeProxy 节点之外运行时还需要配置
+`CUBE_PROXY_NODE_IP`。
 
 | 环境变量 | 是否必填 | 默认值 | 使用方 |
 |---|:---:|---|---|
@@ -74,10 +76,10 @@ SDK 不会自动检测这种混合版本部署。回退版本时，依赖 A/B �
 
 | 方法 | 返回类型 | `.volume_id` | `.name` | `.token` |
 |---|---|:---:|:---:|:---:|
-| `create` | `Volume` | ✅ 有值 | ✅ 有值 | ✅ 插件签发时有值，否则为空串 |
-| `connect` | `Volume` | ✅ 有值 | ✅ 有值 | ✅ 插件签发时有值，否则为空串 |
+| `create` | `Volume` | ✅ 有值 | ✅ 有值 | ✅ 卷内容 token（服务端未配置签名密钥时为空串） |
+| `connect` | `Volume` | ✅ 有值 | ✅ 有值 | ✅ 卷内容 token（服务端未配置签名密钥时为空串） |
 | `list` | `list[VolumeInfo]` | ✅ 每项有值 | ✅ 每项有值 | ⚠️ **恒为空串**（列表不返回 token） |
-| `get_info` | `VolumeInfo` | ✅ 有值 | ✅ 有值 | ✅ 插件签发时有值，否则为空串 |
+| `get_info` | `VolumeInfo` | ✅ 有值 | ✅ 有值 | ✅ 卷内容 token（服务端未配置签名密钥时为空串） |
 | `destroy` | `bool` | — | — | — |
 
 ### `create`
@@ -97,7 +99,7 @@ SDK 不会自动检测这种混合版本部署。回退版本时，依赖 A/B �
 |---|---|---|
 | `.volume_id` | `str` | 稳定标识（等于 `name` 或自动生成的 UUID）。由返回体的 `volumeID`/`volume_id` 映射而来。 |
 | `.name` | `str` | 显示名称。 |
-| `.token` | `str` | 插件签发的 token。`create` / `get_info` 时填充；**`list` 时恒为空串**。 |
+| `.token` | `str` | 卷内容 token，有效期一小时。`create` / `get_info` 时填充；**`list` 时恒为空串**；CubeMaster 未配置 `CUBE_TEMPLATE_CALLBACK_TOKEN` 时也为空串。 |
 
 ### 挂载与按沙箱访问模式
 
@@ -126,6 +128,48 @@ Sandbox.create(
 `read_only` 仅表示该挂载点以只读方式挂载。只会禁止当前沙箱经由该挂载点写入或修改文件，不会生成不可变快照。同一个 Volume 可以同时在不同沙箱中以不同权限挂载，例如在沙箱 A 中读写，在沙箱 B 中只读。
 
 ---
+
+### 读取卷内容
+
+与 e2b 兼容，只读：无需启动沙箱即可读取卷中的文件。这些调用使用 `vol.token`，
+因此请通过 `Volume.create` 或 `Volume.connect` 获取实例（token 有效期一小时，
+过期后重新 `connect` 即可）。
+
+| 方法 | HTTP | 返回 |
+|---|---|---|
+| `vol.read_file(path, format="text"\|"bytes"\|"stream")` | `GET /volumecontent/{id}/file` | `str` / `bytes` / `Iterator[bytes]` |
+| `vol.list(path, depth=None)` | `GET /volumecontent/{id}/dir` | `list[VolumeEntryStat]`（`depth` 取 1-3，省略时服务端按 1 处理；最多 10000 条） |
+| `vol.get_info(path)` | `GET /volumecontent/{id}/path` | `VolumeEntryStat` |
+| `vol.exists(path)` | `GET /volumecontent/{id}/path` | `bool` |
+| `vol.write_file` / `make_dir` / `update_metadata` / `remove` | — | 抛出 `NotImplementedError`（对应 HTTP 接口返回 501） |
+
+在类上调用的 `Volume.list()` / `Volume.get_info(volume_id)` 仍用于管理卷。路径相对于卷根目录
+（允许以 `/` 开头），拒绝 `..`。`mode` / `uid` / `gid` 和时间在有 s3fs 元数据时取元数据，否则为 s3fs 的默认值
+（文件 `0640`、目录 `0750`，属主 root）。卷根目录取 s3 插件写在 `volumes/<id>/` 目录标记上的
+元数据（插件写入 s3fs 目录标记之后为 `0755`）。节点上的 s3fs 为 1.90（`ubuntu:22.04` 的 Cubelet
+镜像）时，挂载根目录不使用这些元数据，沙箱内显示为 `0777`。`list` 结果中的子目录总是使用默认值
+（`0750`、root、mtime 为 `1970-01-01`）；需要目录的 s3fs 元数据时请对该目录调用 `get_info`。
+符号链接按普通文件返回。
+列出的条目超过 10000 条时返回 HTTP 400，请缩小路径或降低 `depth`。除 `request_timeout` 外，
+不支持按次传入其他连接参数。
+
+支持范围：`s3` 驱动的默认布局（`volumes/<volume_id>/`，未传 `private_data`）且使用静态密钥。
+其他驱动和 `CREDENTIALS=instance_role` 返回 HTTP 501。CubeMaster 从 s3 插件自己的
+`volume-s3.conf` 读取存储配置（优先 `$CUBE_S3_CONFIG`，否则取插件二进制同目录），并用
+`CUBE_TEMPLATE_CALLBACK_TOKEN` 签发 token；one-click 和 Helm chart 都会提供这两项。
+
+授权模型：卷没有归属者，内容接口只校验 token 有效且卷仍存在。任何能调用
+`Volume.get_info(volume_id)` 或 `Volume.connect(volume_id)` 的调用方都能拿到读取该卷文件的
+token；持有 `CUBE_TEMPLATE_CALLBACK_TOKEN` 的组件（包括 CubeTemplateCenter）也能为任意卷签发
+token。因此应认为卷内容对任何有控制面访问权限的一方可读；在卷支持归属者之前，
+按租户隔离的数据请放在各自独立的部署中。
+
+```python
+vol = Volume.connect("my-data")
+print(vol.read_file("/note.txt"))
+for entry in vol.list("/"):
+    print(entry.path, entry.type, entry.size)
+```
 
 ## 示例
 
@@ -199,9 +243,11 @@ Volume.destroy(vol.volume_id)
 | HTTP 状态码 | 抛出的异常 | 含义 |
 |---|---|---|
 | 2xx | —（正常返回） | 成功 |
-| 401 / 403 | `AuthenticationError` | 未认证 / 无权限 |
+| 401 / 403 | `AuthenticationException`（即 `AuthenticationError`） | 未认证 / 无权限 |
 | 404 | `VolumeNotFoundError` | 卷不存在（`get_info` / `connect` / `destroy`） |
+| 404（内容调用） | `VolumePathNotFoundException` | 文件或目录不存在；卷不存在时该异常同时也是 `VolumeNotFoundError`。与 e2b 一致，它不是 `VolumeException`。`exists()` 在此情况下返回 `False` |
 | 其余非 2xx（400 / 405 / 409 / 500 …） | `ApiError` | 参数非法、重名冲突、后端错误 |
+| 内容调用的其余非 2xx（400 / 501 / 502 / 503 …） | `VolumeException`（`ApiError` 的子类） | 路径或 depth 非法、卷类型不支持、存储错误 |
 
 客户端预校验会在**任何网络请求之前**就抛异常：
 

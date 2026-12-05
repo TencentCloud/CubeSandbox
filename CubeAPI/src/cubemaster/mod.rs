@@ -565,6 +565,28 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// GET /cube/volumecontent/{id}/{op}. The response (status, headers and
+    /// streamed body) is returned unparsed; CubeMaster checks the token.
+    pub async fn volume_content(
+        &self,
+        volume_id: &str,
+        op: &str,
+        query: Option<&str>,
+        authorization: Option<&reqwest::header::HeaderValue>,
+    ) -> Result<reqwest::Response, CubeMasterError> {
+        validate_volume_id(volume_id)?;
+        let mut url = format!("{}/cube/volumecontent/{}/{}", self.base_url, volume_id, op);
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
+        let mut req = self.inner.get(&url);
+        if let Some(authorization) = authorization {
+            req = req.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        req.send().await.map_err(CubeMasterError::Http)
+    }
+
     /// GET /cube/volume/{volume_id} — get a single volume (with token).
     pub async fn get_volume(&self, volume_id: &str) -> Result<GetVolumeResponse, CubeMasterError> {
         validate_volume_id(volume_id)?;
@@ -3285,7 +3307,7 @@ pub struct CubeMasterVolume {
     pub volume_id: String,
     #[serde(default)]
     pub name: String,
-    /// Auth token used by volume-content service; present on create/get.
+    /// Volume content token CubeMaster signs; present on create/get.
     #[serde(default)]
     pub token: String,
 }

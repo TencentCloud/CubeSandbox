@@ -149,8 +149,9 @@ type VolumeInfo struct {
 	// Name is the human-readable label.
 	Name string `json:"name"`
 
-	// Token is the auth credential used by the volume-content service.
-	// May be empty for backends that do not require per-volume tokens.
+	// Token is an opaque credential the plugin may return for its own use.
+	// CubeMaster persists it and never exposes it: the Volume API returns a
+	// token CubeMaster signs itself (volume_content.go). May be empty.
 	Token string `json:"token"`
 
 	// PrivateData is opaque plugin state persisted in t_cube_volume and

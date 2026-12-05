@@ -5,13 +5,18 @@
 // Each handler delegates to VolumeService which in turn calls CubeMaster.
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
-    http::StatusCode,
-    response::IntoResponse,
+    body::Body,
+    extract::{rejection::JsonRejection, Path, RawQuery, State},
+    http::{
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, StatusCode,
+    },
+    response::{IntoResponse, Response},
     Json,
 };
 
 use crate::{
+    cubemaster::CubeMasterError,
     error::{AppError, AppResult},
     models::{
         ApiError, NewVolume, NewVolumeV2, Volume, VolumeAndToken, VolumeDetails,
@@ -204,6 +209,66 @@ pub async fn delete_volume(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ── GET /volumecontent/{volumeID}/{file|dir|path} ────────────────────────
+
+/// E2B volume content. CubeMaster verifies the volume token on every request;
+/// the response is streamed back with its original status.
+pub async fn volume_content(
+    State(state): State<AppState>,
+    Path((volume_id, op)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    if !matches!(op.as_str(), "file" | "dir" | "path") {
+        return volume_content_error(StatusCode::NOT_FOUND, "not found");
+    }
+    let resp = match state
+        .services
+        .volumes
+        .content(
+            &volume_id,
+            &op,
+            query.as_deref(),
+            headers.get(AUTHORIZATION),
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(CubeMasterError::InvalidPathParameter { .. }) => {
+            return volume_content_error(StatusCode::NOT_FOUND, "volume not found");
+        }
+        Err(e) => {
+            tracing::warn!(volume_id = %volume_id, error = %e, "volume content proxy failed");
+            return volume_content_error(StatusCode::BAD_GATEWAY, "volume content unavailable");
+        }
+    };
+    let mut out = Response::builder().status(resp.status());
+    for name in [CONTENT_TYPE, CONTENT_LENGTH, CACHE_CONTROL] {
+        if let Some(value) = resp.headers().get(&name) {
+            out = out.header(name, value.clone());
+        }
+    }
+    let body = futures::stream::try_unfold(resp, |mut resp| async move {
+        Ok::<_, reqwest::Error>(resp.chunk().await?.map(|chunk| (chunk, resp)))
+    });
+    out.body(Body::from_stream(body)).unwrap_or_else(|_| {
+        volume_content_error(StatusCode::BAD_GATEWAY, "volume content unavailable")
+    })
+}
+
+/// Write methods of the e2b volume content API; content is read-only for now.
+pub async fn volume_content_read_only() -> Response {
+    volume_content_error(StatusCode::NOT_IMPLEMENTED, "volume content is read-only")
+}
+
+fn volume_content_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "code": status.as_str(), "message": message })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +420,56 @@ mod tests {
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(crate::routes::build_router(state)).unwrap();
         (server, requests)
+    }
+
+    #[tokio::test]
+    async fn volume_content_streams_master_response_without_api_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let master = Router::new().route(
+            "/cube/volumecontent/:id/:op",
+            get(
+                |Path((id, op)): Path<(String, String)>,
+                 RawQuery(query): RawQuery,
+                 headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    (
+                        StatusCode::NOT_FOUND,
+                        [(CACHE_CONTROL, "no-store")],
+                        format!("{id}|{op}|{}|{auth}", query.unwrap_or_default()),
+                    )
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, master).await.unwrap() });
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            cube_api_key: Some("api-key".into()),
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(crate::routes::build_router(state)).unwrap();
+
+        let response = server
+            .get("/volumecontent/vol-1/file")
+            .add_query_param("path", "a b.txt")
+            .add_header(AUTHORIZATION, "Bearer vol-token".parse().unwrap())
+            .await;
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(response.header(CACHE_CONTROL), "no-store");
+        assert_eq!(response.text(), "vol-1|file|path=a+b.txt|Bearer vol-token");
+
+        assert_eq!(
+            server.get("/volumecontent/vol-1/other").await.status_code(),
+            StatusCode::NOT_FOUND
+        );
+
+        let response = server.put("/volumecontent/vol-1/file").await;
+        assert_eq!(response.status_code(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.json::<Value>()["code"], "501");
     }
 
     #[tokio::test]

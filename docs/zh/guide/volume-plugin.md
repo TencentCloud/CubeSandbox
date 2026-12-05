@@ -18,7 +18,7 @@
 
 | 角色 | 调用方 | Hook | 核心职责 |
 |------|--------|------|----------|
-| **Controller** | CubeMaster | `Create` / `Destroy` | 在存储后端创建或删除卷资源，可选签发 `token` 并返回持久化私有状态 `private_data` |
+| **Controller** | CubeMaster | `Create` / `Destroy` | 在存储后端创建或删除卷资源，并返回持久化私有状态 `private_data` |
 | **Node** | Cubelet | `Attach` / `Detach` | 在计算节点宿主机挂载或卸载后端存储，产出位于 `volumeBaseDir` 内的 `hostPath` |
 
 同一套 Hook 协议既可以用 **binary**（子进程可执行文件）实现，也可以用 **rpc**（gRPC 长驻服务）实现；四个 Hook 可以做在同一个程序里，也可以按角色拆分为两个程序。
@@ -194,7 +194,7 @@ sequenceDiagram
 | 输入 | `volumeID` | string | 稳定 ID（用户指定 `name` 或服务端生成的 UUID） |
 | 输入 | `name` | string | 展示名 |
 | 输入 | `private_data` | string | 可选的不透明调用方输入，由 CubeMaster 原样转发（最长 **1024** UTF-8 字节）。binary：`--private-data`，为空时不传 |
-| 输出 | `token` | string | 可选鉴权令牌，返回给 SDK |
+| 输出 | `token` | string | 可选；写入 `t_cube_volume`，但不返回给客户端。Volume API 响应中的 `token` 是 CubeMaster 签发的卷内容 token。返回 `""` 即可 |
 | 输出 | `private_data` | string | 插件私有状态（最长 **1024** 字节），写入 `t_cube_volume` 并转发给 **Attach** 与 **Destroy**；不返回给 Volume API/SDK 客户端。可为空 |
 | 输出 | `error` | string | 成功时为 `""`（仅 binary stdout JSON） |
 | 输出 | `error_kind` | string | binary Create 失败时可选的封闭集合错误分类；成功时**必须省略** |

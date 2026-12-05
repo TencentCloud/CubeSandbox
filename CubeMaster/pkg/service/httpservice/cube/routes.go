@@ -144,6 +144,11 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(VolumeAction, handleCreateVolume)
 	g.GET(VolumeAction+"/:volume_id", handleGetVolume)
 	g.DELETE(VolumeAction+"/:volume_id", handleDeleteVolume)
+
+	// E2B volume content (read-only), authorized by the volume token.
+	g.GET(VolumeContentAction+"/:volume_id/file", handleVolumeContent("file"))
+	g.GET(VolumeContentAction+"/:volume_id/dir", handleVolumeContent("dir"))
+	g.GET(VolumeContentAction+"/:volume_id/path", handleVolumeContent("path"))
 }
 
 // RegisterTemplateRoutes registers ONLY the template-related routes onto g.

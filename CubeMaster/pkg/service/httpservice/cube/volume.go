@@ -103,14 +103,14 @@ func volErr(rt *CubeLog.RequestTrace, code errorcode.ErrorCode, msg string) *typ
 }
 
 // volumeItemFromRecord converts a DB row to the wire type.
-// PrivateData is intentionally omitted: it is plugin-internal state and must
-// not appear on the Volume HTTP/SDK response.
+// PrivateData and the plugin token are intentionally omitted: they are
+// plugin-internal state. Create and get fill Token with the volume content
+// token instead.
 func volumeItemFromRecord(r *models.VolumeRecord) VolumeItem {
 	return VolumeItem{
 		VolumeID:  r.VolumeID,
 		Name:      r.Name,
 		Driver:    r.Driver,
-		Token:     r.Token,
 		RefCount:  max(r.RefCount, 0),
 		CreatedAt: r.CreatedAt.Unix(),
 	}
@@ -294,6 +294,7 @@ func handleCreateVolume(c *gin.Context) {
 	}
 
 	item := volumeItemFromRecord(record)
+	item.Token = issueVolumeContentToken(c, record)
 	rt.RetCode = 0
 	common.WriteAPI(c, &singleVolumeRes{Ret: retOK(), Volume: &item})
 }
@@ -321,9 +322,11 @@ func handleGetVolume(c *gin.Context) {
 		return
 	}
 
+	item := volumeItemFromRecord(&record)
+	item.Token = issueVolumeContentToken(c, &record)
 	rt.RetCode = 0
 	common.WriteAPI(c, &getVolumeRes{Ret: retOK(), Volume: &volumeDetail{
-		VolumeItem:      volumeItemFromRecord(&record),
+		VolumeItem:      item,
 		InFlightCreates: record.InFlightCreates,
 		Deleting:        record.Deleting,
 	}})

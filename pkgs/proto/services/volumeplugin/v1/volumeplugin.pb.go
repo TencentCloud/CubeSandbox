@@ -411,7 +411,9 @@ func (x *CreateRequest) GetPrivateData() string {
 
 type CreateResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// token is an optional credential for volume-content access.
+	// token is an optional opaque credential for the plugin's own use. It is
+	// persisted but never returned to API/SDK clients: the Volume API returns a
+	// token CubeMaster signs itself for volume content access.
 	// volume_id and name come from the CreateRequest; plugins must not echo them.
 	Token string `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
 	// private_data is opaque plugin state persisted in t_cube_volume and

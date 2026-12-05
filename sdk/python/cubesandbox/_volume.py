@@ -3,15 +3,24 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 import threading
 from dataclasses import dataclass
-from typing import Dict, Union
+from enum import Enum
+from typing import Dict, Iterator, Literal, Optional, Union, overload
 
 import requests
 
 from ._config import Config
-from ._exceptions import ApiError, AuthenticationError, VolumeNotFoundError
+from ._exceptions import (
+    ApiError,
+    AuthenticationError,
+    AuthenticationException,
+    VolumeException,
+    VolumeNotFoundError,
+    VolumePathNotFoundException,
+)
 
 # Mirrors CubeAPI's `MAX_VOLUME_NAME_LEN` and the `^[a-zA-Z0-9_-]+$` rule
 # enforced in `CubeAPI/src/models/mod.rs` / `handlers/volumes.rs`. Validating
@@ -118,10 +127,10 @@ class VolumeInfo:
     Attributes:
         volume_id: Stable identifier (equals ``name`` or an auto-generated UUID).
         name: Human-readable display name.
-        token: Optional auth token returned by the volume plugin. Empty string
-            when the plugin does not issue one, and always empty for entries
-            returned by :meth:`Volume.list` (tokens are only surfaced on
-            create / get-single).
+        token: Short-lived token for volume content operations
+            (:meth:`Volume.read_file`, ...). Always empty for entries returned
+            by :meth:`Volume.list` (tokens are only surfaced on create /
+            get-single), and empty when the server has no signing secret.
     """
 
     volume_id: str
@@ -142,6 +151,79 @@ class VolumeInfo:
             f"VolumeInfo(volume_id={self.volume_id!r}, name={self.name!r}, "
             f"token={'***' if self.token else ''!r})"
         )
+
+
+class VolumeFileType(str, Enum):
+    """Type of a volume entry (e2b ``VolumeFileType``)."""
+
+    DIRECTORY = "directory"
+    FILE = "file"
+    SYMLINK = "symlink"
+    UNKNOWN = "unknown"
+
+
+def _parse_time(value: str) -> datetime.datetime:
+    # fromisoformat accepts neither "Z" nor nanoseconds before Python 3.11.
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+    return datetime.datetime.fromisoformat(value)
+
+
+@dataclass
+class VolumeEntryStat:
+    """A file or directory inside a volume (e2b ``VolumeEntryStat``)."""
+
+    name: str
+    type: VolumeFileType
+    path: str
+    size: int
+    mode: int
+    uid: int
+    gid: int
+    atime: datetime.datetime
+    mtime: datetime.datetime
+    ctime: datetime.datetime
+    target: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "VolumeEntryStat":
+        try:
+            kind = VolumeFileType(data.get("type"))
+        except ValueError:
+            kind = VolumeFileType.UNKNOWN
+        return cls(
+            name=data["name"],
+            type=kind,
+            path=data["path"],
+            size=data["size"],
+            mode=data["mode"],
+            uid=data["uid"],
+            gid=data["gid"],
+            atime=_parse_time(data["atime"]),
+            mtime=_parse_time(data["mtime"]),
+            ctime=_parse_time(data["ctime"]),
+            target=data.get("target") or None,
+        )
+
+
+class DualMethod:
+    """One name for a class-level and an instance-level method (as in e2b)."""
+
+    def __init__(self, class_fn, instance_fn):
+        self._class_fn = class_fn
+        self._instance_fn = instance_fn
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self._class_fn.__get__(None, objtype)
+        return self._instance_fn.__get__(obj, objtype)
+
+
+# e2b's idle read timeout for streamed downloads; it resets on every chunk.
+_STREAM_IDLE_TIMEOUT = 60.0
+
+
+class _ContentVolumeNotFound(VolumePathNotFoundException, VolumeNotFoundError):
+    """A content call on a missing volume. e2b raises VolumePathNotFoundException here."""
 
 
 @dataclass(frozen=True)
@@ -272,7 +354,7 @@ class Volume:
         Args:
             volume_id: Stable identifier.
             name: Human-readable display name.
-            token: Optional plugin-issued auth token (empty string when none).
+            token: Volume content token (empty string when none).
             config: SDK config bound to this handle (used by instance helpers).
         """
         self._volume_id = volume_id
@@ -292,7 +374,7 @@ class Volume:
 
     @property
     def token(self) -> str:
-        """Plugin-issued auth token; empty string when the plugin issues none."""
+        """Volume content token; empty string when the server issued none."""
         return self._token
 
     def __repr__(self) -> str:
@@ -301,24 +383,18 @@ class Volume:
             f"token={'***' if self._token else ''!r})"
         )
 
+    # The token is left out: it is re-issued with a new expiry on every
+    # create/connect, and Volume.list() returns none.
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Volume):
-            return (
-                self._volume_id == other._volume_id
-                and self._name == other._name
-                and self._token == other._token
-            )
+            return self._volume_id == other._volume_id and self._name == other._name
         # Allow comparison against VolumeInfo for ergonomic parity.
         if isinstance(other, VolumeInfo):
-            return (
-                self._volume_id == other.volume_id
-                and self._name == other.name
-                and self._token == other.token
-            )
+            return self._volume_id == other.volume_id and self._name == other.name
         return NotImplemented
 
     def __hash__(self) -> int:
-        return hash((self._volume_id, self._name, self._token))
+        return hash((self._volume_id, self._name))
 
     @classmethod
     def _from_info(cls, info: VolumeInfo, config: Config) -> "Volume":
@@ -425,7 +501,7 @@ class Volume:
         return cls._from_info(VolumeInfo.from_dict(resp.json()), cfg)
 
     @classmethod
-    def list(cls, *, config: Config | None = None) -> list[VolumeInfo]:
+    def _class_list(cls, *, config: Config | None = None) -> list[VolumeInfo]:
         """GET /volumes — List all volumes.
 
         The returned entries never carry a ``token`` (it is only surfaced on
@@ -454,7 +530,7 @@ class Volume:
         return [VolumeInfo.from_dict(d) for d in data]
 
     @classmethod
-    def get_info(
+    def _class_get_info(
         cls, volume_id: str, *, config: Config | None = None
     ) -> VolumeInfo:
         """GET /volumes/{volumeID} — Fetch a single volume, including its token.
@@ -464,7 +540,7 @@ class Volume:
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
-            :class:`VolumeInfo` with ``token`` populated when the plugin issues one.
+            :class:`VolumeInfo` with the volume content ``token``.
 
         Raises:
             VolumeNotFoundError: If the volume does not exist (HTTP 404).
@@ -503,15 +579,14 @@ class Volume:
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
-            A live :class:`Volume` instance with ``token`` populated when the
-            plugin issues one.
+            A live :class:`Volume` instance carrying the volume content ``token``.
 
         Raises:
             VolumeNotFoundError: If the volume does not exist (HTTP 404).
             ApiError: On unexpected backend error.
         """
         cfg = config or Config()
-        info = cls.get_info(volume_id, config=cfg)
+        info = cls._class_get_info(volume_id, config=cfg)
         return cls._from_info(info, cfg)
 
     @classmethod
@@ -553,3 +628,145 @@ class Volume:
             return False
         _check_response(resp)
         return True
+
+    # ── Volume content (e2b /volumecontent, read-only) ─────────────────────
+
+    def _content(
+        self,
+        op: str,
+        path: str,
+        *,
+        depth: int | None = None,
+        stream: bool = False,
+        request_timeout: float | None = None,
+    ) -> requests.Response:
+        if not self._token:
+            raise AuthenticationException(
+                "Volume token is required for volume content operations: get the "
+                "volume from Volume.create() or Volume.connect(). The token is empty "
+                "when the server has no CUBE_TEMPLATE_CALLBACK_TOKEN configured."
+            )
+        timeout: object = (
+            request_timeout if request_timeout is not None else self._config.request_timeout
+        )
+        if stream and request_timeout is None:
+            timeout = (self._config.request_timeout, _STREAM_IDLE_TIMEOUT)
+        resp = _shared_session().get(
+            f"{self._config.api_url}/volumecontent/{_validate_volume_id(self._volume_id)}/{op}",
+            params={"path": path} if depth is None else {"path": path, "depth": depth},
+            headers={"Authorization": f"Bearer {self._token}"},
+            timeout=timeout,
+            stream=stream,
+        )
+        if resp.ok:
+            return resp
+        try:
+            msg = resp.json().get("message") or resp.text
+        except (ValueError, AttributeError):
+            msg = resp.text or f"HTTP {resp.status_code}"
+        code = resp.status_code
+        resp.close()
+        if code == 404 and msg == "volume not found":
+            raise _ContentVolumeNotFound(f"Volume {self._volume_id} not found", code)
+        if code == 404:
+            raise VolumePathNotFoundException(f"Path {path} not found", code)
+        if code in (401, 403):
+            raise AuthenticationException(msg, code)
+        raise VolumeException(msg, code)
+
+    def _instance_list(
+        self, path: str, depth: int | None = None, *, request_timeout: float | None = None
+    ) -> list[VolumeEntryStat]:
+        """List a directory in the volume; ``depth`` (1-3) recurses into subdirectories."""
+        resp = self._content("dir", path, depth=depth, request_timeout=request_timeout)
+        return [VolumeEntryStat.from_dict(e) for e in resp.json()]
+
+    def _instance_get_info(
+        self, path: str, *, request_timeout: float | None = None
+    ) -> VolumeEntryStat:
+        """Return information about a file or directory in the volume."""
+        return VolumeEntryStat.from_dict(
+            self._content("path", path, request_timeout=request_timeout).json()
+        )
+
+    list = DualMethod(_class_list, _instance_list)
+    get_info = DualMethod(_class_get_info, _instance_get_info)
+
+    def exists(self, path: str, *, request_timeout: float | None = None) -> bool:
+        """Whether ``path`` exists in the volume (``False`` on any 404, as in e2b)."""
+        try:
+            self._instance_get_info(path, request_timeout=request_timeout)
+        except VolumePathNotFoundException:
+            return False
+        return True
+
+    @overload
+    def read_file(
+        self,
+        path: str,
+        format: Literal["text"] = "text",
+        stream_idle_timeout: float | None = None,
+        *,
+        request_timeout: float | None = None,
+    ) -> str: ...
+
+    @overload
+    def read_file(
+        self,
+        path: str,
+        format: Literal["bytes"],
+        stream_idle_timeout: float | None = None,
+        *,
+        request_timeout: float | None = None,
+    ) -> bytes: ...
+
+    @overload
+    def read_file(
+        self,
+        path: str,
+        format: Literal["stream"],
+        stream_idle_timeout: float | None = None,
+        *,
+        request_timeout: float | None = None,
+    ) -> Iterator[bytes]: ...
+
+    def read_file(
+        self,
+        path: str,
+        format: Literal["text", "bytes", "stream"] = "text",
+        stream_idle_timeout: float | None = None,
+        *,
+        request_timeout: float | None = None,
+    ) -> Union[str, bytes, Iterator[bytes]]:
+        """Read a file from the volume as ``text``, ``bytes`` or a ``stream`` of chunks.
+
+        ``stream_idle_timeout`` is ignored, as in e2b's sync client: a stalled
+        stream is bounded by a 60 second idle read timeout instead.
+        """
+        if format not in ("text", "bytes", "stream"):
+            raise ValueError(f"format must be 'text', 'bytes' or 'stream', got {format!r}")
+        if format == "stream":
+            # As in e2b, the request is sent when iteration starts.
+            def chunks() -> Iterator[bytes]:
+                with self._content("file", path, stream=True, request_timeout=request_timeout) as resp:
+                    yield from resp.iter_content(chunk_size=64 * 1024)
+
+            return chunks()
+        resp = self._content("file", path, request_timeout=request_timeout)
+        return resp.content if format == "bytes" else resp.content.decode("utf-8", errors="replace")
+
+    def write_file(self, path, data, uid=None, gid=None, mode=None, force=None, **opts) -> VolumeEntryStat:
+        _read_only("write_file")
+
+    def make_dir(self, path, uid=None, gid=None, mode=None, force=None, **opts) -> VolumeEntryStat:
+        _read_only("make_dir")
+
+    def update_metadata(self, path, uid=None, gid=None, mode=None, **opts) -> VolumeEntryStat:
+        _read_only("update_metadata")
+
+    def remove(self, path, **opts) -> None:
+        _read_only("remove")
+
+
+def _read_only(method: str):
+    raise NotImplementedError(f"Volume.{method} is not supported yet: volume content is read-only")

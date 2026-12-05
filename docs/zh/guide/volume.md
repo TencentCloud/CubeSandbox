@@ -277,7 +277,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | 删除卷（使用中返回 409） | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | 挂载到沙箱（读写 / 只读） | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 
-> `Volume.list()` 不返回 `token`；仅创建与单查接口返回插件签发的 `token`（若插件未签发则为空字符串）。
+> `Volume.list()` 不返回 `token`。创建与单查接口返回 CubeMaster 签发的卷内容 `token`，有效期一小时（CubeMaster 未配置 `CUBE_TEMPLATE_CALLBACK_TOKEN` 时为空字符串）。Python SDK 用它调用 `vol.read_file` / `vol.list(path)`；插件签发的 token 不再返回。
 
 ### 4.2 完整生命周期示例
 

@@ -41,10 +41,10 @@ export class VolumeInfo {
   /** Human-readable display name. */
   readonly name: string;
   /**
-   * Optional auth token issued by the volume plugin. Empty when the plugin
-   * does not issue one, and always empty for entries returned by
+   * One-hour volume content token signed by CubeMaster. Empty when CubeMaster
+   * has no signing secret, and always empty for entries returned by
    * {@link Volume.list} (tokens are only surfaced on create / get-single).
-   * It is a data-plane credential: `toString`/`console.log` mask it, so read
+   * It is a credential: `toString`/`console.log` mask it, so read
    * the field directly when the actual value is needed.
    */
   readonly token: string;

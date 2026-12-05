@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	// glebarez/sqlite is a pure-Go (CGO-free) SQLite driver, used here as an
 	// in-memory DB so these tests exercise the REAL create→list→get→delete and
 	// refcount round-trips against gorm. This intentionally extends the
@@ -309,6 +310,7 @@ func TestVolumeHTTP_PrivateDataInputErrorTraceMatchesResponse(t *testing.T) {
 }
 
 func TestVolumeHTTP_CRUDWithFakePlugin(t *testing.T) {
+	t.Setenv(constants.TemplateCallbackTokenEnv, "test-secret")
 	r, _, fake := newVolumeTestEngine(t)
 	volumeID := "vol-crud-1"
 
@@ -319,7 +321,7 @@ func TestVolumeHTTP_CRUDWithFakePlugin(t *testing.T) {
 	assert.Equal(t, volumeID, created.Volume.VolumeID)
 	assert.Equal(t, volumeID, created.Volume.Name)
 	assert.Equal(t, fake.Name(), created.Volume.Driver)
-	assert.Equal(t, "tok-"+volumeID, created.Volume.Token)
+	assertVolumeContentToken(t, created.Volume.Token, volumeID)
 	assert.True(t, fake.wasCreated(volumeID))
 
 	_, listed := doVolumeRequest(t, r, http.MethodGet, "/cube/volume", "")
@@ -336,7 +338,7 @@ func TestVolumeHTTP_CRUDWithFakePlugin(t *testing.T) {
 	_, got := doVolumeRequest(t, r, http.MethodGet, "/cube/volume/"+volumeID, "")
 	assert.Equal(t, 0, got.Ret.RetCode)
 	require.NotNil(t, got.Volume)
-	assert.Equal(t, "tok-"+volumeID, got.Volume.Token)
+	assertVolumeContentToken(t, got.Volume.Token, volumeID)
 
 	_, deleted := doVolumeRequest(t, r, http.MethodDelete, "/cube/volume/"+volumeID, "")
 	assert.Equal(t, 0, deleted.Ret.RetCode)
