@@ -74,6 +74,8 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
+当参数中包含 `damon_reclaim.*` 且未显式指定 `monitor_region_start`/`monitor_region_end` 时，CubeShim 会在构建模板时根据模板 RAM 自动派生这两个边界。如需覆盖可显式传入；两个边界必须为正整数且 `start < end`。
+
 :::
 
 ### 配置容器生命周期钩子
