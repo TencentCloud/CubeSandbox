@@ -897,7 +897,7 @@ func TestLoopMountExt4EnabledParsesBoolValues(t *testing.T) {
 		value string
 		want  bool
 	}{
-		{name: "unset", value: "", want: false},
+		{name: "unset", value: "", want: true},
 		{name: "true lowercase", value: "true", want: true},
 		{name: "true uppercase", value: "TRUE", want: true},
 		{name: "one", value: "1", want: true},

@@ -185,8 +185,8 @@ case "$1" in --find) echo /dev/loop9 ;; esac`)
 	if preCheck < 0 || resize <= preCheck || align <= resize || postCheck <= align {
 		t.Fatalf("expected repair, shrink, align, then read-only verification: %v", lines)
 	}
-	if traceIndex(lines, "mkfs.ext4 -F -b 4096 -O ^has_journal") < 0 {
-		t.Fatalf("streaming mkfs must use DAX-compatible 4KiB blocks without a journal: %v", lines)
+	if traceIndex(lines, "mkfs.ext4 -F -b 4096 -O ^has_journal,^flex_bg") < 0 {
+		t.Fatalf("streaming mkfs must use DAX-compatible 4KiB blocks without a journal or flex_bg: %v", lines)
 	}
 }
 

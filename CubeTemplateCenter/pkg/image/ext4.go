@@ -133,10 +133,6 @@ func EnsureArtifactBuildPreflight(ctx context.Context) error {
 			requiredCommands = append(requiredCommands, "docker", "tar")
 		}
 	}
-	if loopMountExt4Enabled() {
-		requiredCommands = append(requiredCommands, "losetup", "mount", "umount")
-	}
-
 	for _, cmd := range requiredCommands {
 		if _, err := executableLookPath(cmd); err != nil {
 			return fmt.Errorf("required command %q is not available: %w", cmd, err)

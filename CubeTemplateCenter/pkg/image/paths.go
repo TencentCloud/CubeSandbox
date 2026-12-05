@@ -62,12 +62,15 @@ func diskSpaceSafetyMargin() float64 {
 	return 1.5
 }
 
+// loopMountExt4Enabled defaults to true; canUseLoopMount still falls back to
+// the rootfs-directory build where loop mounts are unavailable.
 func loopMountExt4Enabled() bool {
-	if v := strings.TrimSpace(os.Getenv("CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED")); v != "" {
-		enabled, err := strconv.ParseBool(v)
-		return err == nil && enabled
+	v := strings.TrimSpace(os.Getenv("CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED"))
+	if v == "" {
+		return true
 	}
-	return false
+	enabled, err := strconv.ParseBool(v)
+	return err == nil && enabled
 }
 
 func ArtifactFallbackStoreRootDir() string {
