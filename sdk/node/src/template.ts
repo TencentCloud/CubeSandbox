@@ -178,6 +178,7 @@ export interface TemplateBuildOptions {
   command?: string[];
   args?: string[];
   dns?: string[];
+  /** Allowed outbound targets: IPv4 addresses/CIDRs, domains, or port-scoped entries (`"203.0.113.10:993:tcp"`). */
   allowOut?: string[];
   denyOut?: string[];
   /** CoW backend ("xfs" | "jfs" | "s3"). "s3" (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to "jfs". */

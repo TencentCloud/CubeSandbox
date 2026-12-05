@@ -44,6 +44,23 @@ def test_operation_ids_and_retry_bytes(tmp_path):
         records(path, "sb", "sub")
 
 
+def test_payload_allowed_ports_is_optional():
+    value = event()
+    value["sandbox_template_id"] = ""
+    network = value["event_data"]["network_egress"]
+    network["allowed_ports"] = ["203.0.113.10:993:tcp"]
+    assert_payload(value, "updated", template="", network=network)
+    with pytest.raises(AssertionError):
+        assert_payload(value, "updated", network={**network, "allowed_ports": ["203.0.113.10:22:tcp"]})
+    network["allowed_ports"] = []  # the key is omitted when empty, never sent empty
+    with pytest.raises(AssertionError):
+        assert_payload(value, "updated")
+    network["unexpected"] = None
+    del network["allowed_ports"]
+    with pytest.raises(AssertionError):
+        assert_payload(value, "updated")
+
+
 def test_payload_values_and_missing_fields():
     assert utc_time("2026-10-24T10:23:34.069084369Z").microsecond == 69084
     assert utc_time("2026-10-24T10:23:34.1Z").microsecond == 100000

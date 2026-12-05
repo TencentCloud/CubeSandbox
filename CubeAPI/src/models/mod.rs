@@ -55,6 +55,12 @@ pub enum SandboxState {
 pub struct SandboxNetworkConfig {
     #[serde(rename = "allowPublicTraffic", skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(
         rename = "allowOut",
         alias = "allow_out",
@@ -1260,6 +1266,12 @@ fn default_log_limit() -> i32 {
 pub struct UpdateSandboxNetworkRequest {
     #[serde(rename = "allowInternetAccess", alias = "allow_internet_access")]
     pub allow_internet_access: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", alias = "allow_out", default)]
     pub allow_out: Option<Vec<String>>,
     #[serde(rename = "denyOut", alias = "deny_out", default)]
@@ -2244,7 +2256,12 @@ pub struct CreateTemplateRequest {
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
-    /// Allowed outbound CIDRs for CubeVS egress policy.
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", default)]
     pub allow_out: Option<Vec<String>>,
     /// Denied outbound CIDRs for CubeVS egress policy.

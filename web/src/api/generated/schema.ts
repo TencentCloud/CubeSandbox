@@ -626,7 +626,14 @@ export interface components {
             alias?: string | null;
             /** @description Allow internet (public) access. */
             allowInternetAccess?: boolean | null;
-            /** @description Allowed outbound CIDRs for CubeVS egress policy. */
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             /** @description Override container CMD args. */
             args?: string[] | null;
@@ -1308,6 +1315,14 @@ export interface components {
         };
         /** @description Network configuration for sandbox egress/ingress control. */
         SandboxNetworkConfig: {
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
@@ -1552,6 +1567,14 @@ export interface components {
          */
         UpdateSandboxNetworkRequest: {
             allowInternetAccess?: boolean | null;
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
