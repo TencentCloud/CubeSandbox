@@ -869,6 +869,7 @@ type TemplateImageJobInfo struct {
 	RedoMode                string              `json:"redo_mode,omitempty"`
 	RedoScope               []string            `json:"redo_scope,omitempty"`
 	ResumePhase             string              `json:"resume_phase,omitempty"`
+	WritableLayerSize       string              `json:"writable_layer_size,omitempty"`
 	ArtifactID              string              `json:"artifact_id,omitempty"`
 	TemplateSpecFingerprint string              `json:"template_spec_fingerprint,omitempty"`
 	Status                  string              `json:"status,omitempty"`

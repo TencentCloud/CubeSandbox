@@ -2887,6 +2887,31 @@ func TestDetermineRedoResumePhase(t *testing.T) {
 	}
 }
 
+func TestJobStatusReportsTemplateAndArtifactWritableSizes(t *testing.T) {
+	patches := gomonkey.ApplyFunc(getRootfsArtifactByID, func(context.Context, string) (*models.RootfsArtifact, error) {
+		return &models.RootfsArtifact{ArtifactID: "rfs-shared", WritableLayerSize: "1Gi"}, nil
+	})
+	defer patches.Reset()
+
+	info, err := jobModelToInfo(context.Background(), &models.TemplateImageJob{
+		JobID: "job-2", ArtifactID: "rfs-shared", WritableLayerSize: "2Gi",
+	})
+	require.NoError(t, err)
+	payload, err := json.Marshal(&types.CreateTemplateFromImageRes{Job: info})
+	require.NoError(t, err)
+	var status struct {
+		Job struct {
+			WritableLayerSize string `json:"writable_layer_size"`
+			Artifact          struct {
+				WritableLayerSize string `json:"writable_layer_size"`
+			} `json:"artifact"`
+		} `json:"job"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &status))
+	assert.Equal(t, "2Gi", status.Job.WritableLayerSize)
+	assert.Equal(t, "1Gi", status.Job.Artifact.WritableLayerSize)
+}
+
 func TestJobModelToInfoIncludesRedoMetadata(t *testing.T) {
 	info, err := jobModelToInfo(context.Background(), &models.TemplateImageJob{
 		JobID:         "job-1",
