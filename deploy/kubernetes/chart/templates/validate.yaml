@@ -1,3 +1,15 @@
+{{- $proxyTraceEndpoint := .Values.cubeProxy.tracing.endpoint | default "" | trim -}}
+{{- if and $proxyTraceEndpoint (not (regexMatch "^http://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?(/[^[:space:]#]*)?$" $proxyTraceEndpoint)) }}
+{{- fail "cubeProxy.tracing.endpoint must be empty or an http:// OTLP traces URL" }}
+{{- end }}
+{{- if $proxyTraceEndpoint }}
+{{- $authority := regexFind "^[^/]+" (trimPrefix "http://" $proxyTraceEndpoint) }}
+{{- $port := regexFind ":[0-9]+$" $authority }}
+{{- $portNumber := regexReplaceAll "^:0*" $port "" | int64 }}
+{{- if and $port (or (lt $portNumber (int64 1)) (gt $portNumber (int64 65535))) }}
+{{- fail "cubeProxy.tracing.endpoint port must be between 1 and 65535" }}
+{{- end }}
+{{- end }}
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
 {{- if hasKey .Values.cubeNode "workloadMode" }}
 {{- fail (printf "cubeNode.workloadMode=%v is no longer supported; remove this setting (drain and remove any legacy DaemonSets before upgrading)" .Values.cubeNode.workloadMode) }}

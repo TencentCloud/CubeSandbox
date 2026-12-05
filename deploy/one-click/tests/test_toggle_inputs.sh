@@ -50,6 +50,10 @@ reset_toggle_vars() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_PROXY_OTEL_ENDPOINT \
+    CUBE_PROXY_OTEL_SERVICE_NAME \
+    CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
+    CUBE_PROXY_OTEL_TIMEOUT_MS \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -72,6 +76,7 @@ run_toggle_roundtrip() {
   CUBE_PVM_ENABLE="${MERGED_PVM:-}"
   OTEL_EXPORTER_OTLP_ENDPOINT="${MERGED_OTEL:-}"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${MERGED_TRACES_OTEL:-}"
+  CUBE_PROXY_OTEL_ENDPOINT="${MERGED_PROXY_OTEL:-}"
   apply_one_click_toggles 2>/dev/null
 }
 
@@ -85,6 +90,10 @@ test_toggle_keys_registry() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_PROXY_OTEL_ENDPOINT \
+    CUBE_PROXY_OTEL_SERVICE_NAME \
+    CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
+    CUBE_PROXY_OTEL_TIMEOUT_MS \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -489,7 +498,29 @@ test_rcow_log_non_default_dotenv_beats_process_env() {
   reset_rcow_log_vars
 }
 
+test_proxy_trace_endpoint_upgrade() {
+  local dotenv="${TMP_DIR}/proxy-trace.env"
+  local configured
+  for configured in 'http://first.example:4318/v1/traces' 'http://second.example:4318/v1/traces' ''; do
+    reset_toggle_vars
+    printf 'CUBE_PROXY_OTEL_ENDPOINT=%s\n' "${configured}" > "${dotenv}"
+    run_toggle_roundtrip "${dotenv}"
+    [[ "${CUBE_PROXY_OTEL_ENDPOINT}" == "${configured}" ]] \
+      || fail "explicit CubeProxy endpoint must win after upgrade"
+    MERGED_PROXY_OTEL="${configured}"
+  done
+
+  reset_toggle_vars
+  MERGED_PROXY_OTEL='http://retained.example:4318/v1/traces'
+  printf '# no trace settings supplied\n' > "${dotenv}"
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_PROXY_OTEL_ENDPOINT}" == "${MERGED_PROXY_OTEL}" ]] \
+    || fail "omitting the CubeProxy endpoint must preserve the installed value"
+  reset_toggle_vars
+}
+
 test_toggle_keys_registry
+test_proxy_trace_endpoint_upgrade
 test_dotenv_default_value_is_explicit
 test_process_env_is_explicit
 test_dotenv_beats_process_env
