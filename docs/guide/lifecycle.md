@@ -315,12 +315,12 @@ The repository ships with **no cluster-wide idle timeout** (`default_timeout_ins
 
 ### Route cache across CubeMaster replicas (`sandbox_cache_ttl`)
 
-Each CubeMaster replica caches where a sandbox runs. A resume that moves a sandbox, or a destroy on one replica, is announced to the others and takes effect on their next request; `common.sandbox_cache_ttl` bounds how long a missed announcement can last.
+Each CubeMaster replica caches where a sandbox runs. Moving a sandbox to another node (cross-node resume or node evacuation) or destroying it is announced to the other replicas and takes effect on their next request; `common.sandbox_cache_ttl` bounds how long a missed announcement can last.
 
 | Situation | Behavior |
 |-----------|----------|
 | Sandbox destroyed on another replica | `exec`, `info`, `update`, `timeout` and `refresh` report the sandbox as not found after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
-| Sandbox resumed on another node | Requests follow the new node after the announcement arrives, or after `sandbox_cache_ttl` at the latest |
+| Sandbox moved to another node (cross-node resume or node evacuation) | Requests follow the new node after the announcement arrives, or after `sandbox_cache_ttl` at the latest; if the cached node is removed or unhealthy, requests refresh the route immediately instead of waiting for expiry |
 | Resume route rewrite fails after 3 attempts | The resume API returns an error while the sandbox runs on the new node; `sandbox:proxy` keeps the pre-resume route until a later rewrite. Peers' caches are still expired, but that does not repair the route |
 | Redis does not answer within 500ms | Route reads pause for 5 seconds; sandboxes with a cached node keep using it, others are reported as not found |
 

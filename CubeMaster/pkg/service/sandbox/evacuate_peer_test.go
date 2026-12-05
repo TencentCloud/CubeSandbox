@@ -48,6 +48,18 @@ func setFakeSnapshotHooks(t *testing.T) *fakeSnapshotHooks {
 	return hooks
 }
 
+// stubRouteInvalidationPublish records cross-replica route invalidations.
+func stubRouteInvalidationPublish(t *testing.T) *[]string {
+	t.Helper()
+	orig := publishSandboxRouteInvalidateFn
+	t.Cleanup(func() { publishSandboxRouteInvalidateFn = orig })
+	var ids []string
+	publishSandboxRouteInvalidateFn = func(_ context.Context, sandboxID string) {
+		ids = append(ids, sandboxID)
+	}
+	return &ids
+}
+
 // stubMoveEnv wires the common move seams; the returned counter tracks Create.
 func stubMoveEnv(t *testing.T, db *gorm.DB, p *gomonkey.Patches) *int {
 	t.Helper()
@@ -122,6 +134,7 @@ func TestEvacuateToTargetAdoptsRunningPeer(t *testing.T) {
 	defer p.Reset()
 	createCalls := stubMoveEnv(t, db, p)
 	p.ApplyFunc(cubelet.List, runningList(t))
+	published := stubRouteInvalidationPublish(t)
 
 	item, err := evacuateToTarget(ctx, "node-a", sandboxspec.SpecRow{SandboxID: "sb", HostID: "node-a"},
 		restoreSourceTemplate, nil, false, nil, nil,
@@ -130,6 +143,7 @@ func TestEvacuateToTargetAdoptsRunningPeer(t *testing.T) {
 	require.Equal(t, EvacuateSucceeded, item.State)
 	require.Equal(t, "node-b", item.TargetNodeID)
 	require.Zero(t, *createCalls, "the adopted instance must not be created again")
+	require.Equal(t, []string{"sb"}, *published, "an adopted move must invalidate peer caches")
 	require.Equal(t, 1, hooks.promoted)
 
 	place, err := sandboxspec.GetPlacement(ctx, "sb")

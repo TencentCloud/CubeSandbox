@@ -77,7 +77,8 @@ func TestAppPublisherRealAsyncDelete(t *testing.T) {
 	p.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
-	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
+	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+	p.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) { return false, nil })
 	var cleanupCalls, nodeCalls atomic.Int32
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error {
 		if cleanupCalls.Add(1) == 1 {

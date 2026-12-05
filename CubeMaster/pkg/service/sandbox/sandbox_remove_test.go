@@ -70,14 +70,18 @@ func TestCallCubeletDestroyLeavesTombstoneWithoutPriorCache(t *testing.T) {
 	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, f func(context.Context) error) error {
 		return f(ctx)
 	})
-	patches.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) {
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
 		return false, nil
 	})
 	patches.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return nil, false })
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return nil, false
+	})
 	patches.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { return nil })
 	patches.ApplyFunc(runAfterDestroySandboxSuccessHook, func(context.Context, string) error { return nil })
 
-	err := callCubelet(context.Background(), "10.0.0.1:1", &cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+	err := callCubelet(context.Background(), "", "10.0.0.1:1", &cubebox.DestroyCubeSandboxRequest{SandboxID: id})
 	assert.NoError(t, err)
 	cached := localcache.GetSandboxCache(id)
 	assert.NotNil(t, cached)

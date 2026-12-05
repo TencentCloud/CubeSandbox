@@ -26,6 +26,14 @@ type SandboxCache struct {
 
 	// expireAt bounds routing freshness only; zero means no TTL was applied.
 	expireAt time.Time
+	// degradedUntil suppresses Redis re-reads for a re-confirmed unroutable host.
+	degradedUntil time.Time
+}
+
+// InDegradedWindow reports whether an unroutable host is still within its
+// re-check window.
+func (c *SandboxCache) InDegradedWindow() bool {
+	return c != nil && !c.degradedUntil.IsZero() && time.Now().Before(c.degradedUntil)
 }
 
 func cleanSandboxCache() {
@@ -95,18 +103,62 @@ func TombstoneSandboxCacheIfUnchanged(sandboxID string, snapshot SandboxCacheSna
 	return SetSandboxCacheIfUnchanged(sandboxID, snapshot, &SandboxCache{SandboxID: sandboxID})
 }
 
+// TombstoneSandboxCacheIfPresent tombstones an existing entry; absent IDs stay
+// absent.
+func TombstoneSandboxCacheIfPresent(sandboxID string) bool {
+	for {
+		val, ok := listCache.Load(sandboxID)
+		if !ok {
+			return false
+		}
+		stored, _ := val.(*SandboxCache)
+		if stored == nil || IsTombstone(stored) {
+			return false
+		}
+		if listCache.CompareAndSwap(sandboxID, val, prepareSandboxCache(&SandboxCache{SandboxID: sandboxID})) {
+			return true
+		}
+	}
+}
+
 // IsTombstone reports whether an entry counts as deleted: it exists but has no
 // host attached.
 func IsTombstone(cache *SandboxCache) bool {
 	return cache != nil && cache.HostID == "" && cache.HostIP == ""
 }
 
-// HasSandboxRoute reports whether the cache or the proxy map names a host.
-// Expired entries still count as present; tombstones do not.
+// HasSandboxRoute reports whether a sandbox still has a route. An expired
+// entry is confirmed against the proxy map; an unreadable Redis fails closed.
 func HasSandboxRoute(ctx context.Context, sandboxID string) bool {
-	if cache := GetSandboxCache(sandboxID); cache != nil && !IsTombstone(cache) {
+	cached := GetSandboxCache(sandboxID)
+	if isSandboxCacheFresh(cached) && !IsTombstone(cached) {
 		return true
 	}
+	if cached != nil && !IsTombstone(cached) {
+		if !RouteReadAllowed() {
+			return true
+		}
+		var found, gone bool
+		if !RouteReadBounded(ctx, func() {
+			if pm, ok := GetSandboxProxyMap(ctx, sandboxID); ok && pm != nil &&
+				(pm.HostID != "" || pm.HostIP != "") {
+				found = true
+				return
+			}
+			gone = ProxyRouteGone(ctx, sandboxID)
+		}) {
+			return true
+		}
+		if found {
+			return true
+		}
+		if gone {
+			TombstoneSandboxCacheIfPresent(sandboxID)
+			return false
+		}
+		return true
+	}
+	// Absent or tombstone: query the proxy table directly.
 	_, ok := GetSandboxProxyMap(ctx, sandboxID)
 	return ok
 }
@@ -124,10 +176,27 @@ func ExpireSandboxCache(sandboxID string) {
 		}
 		cp := *stored
 		cp.expireAt = time.Unix(1, 0)
+		cp.degradedUntil = time.Time{}
 		if listCache.CompareAndSwap(sandboxID, val, &cp) {
 			return
 		}
 	}
+}
+
+// ExpireAllSandboxCache marks every routable entry stale; tombstones and hosts
+// are kept as fallback.
+func ExpireAllSandboxCache() {
+	listCache.Range(func(key, val any) bool {
+		stored, _ := val.(*SandboxCache)
+		if stored == nil || IsTombstone(stored) {
+			return true
+		}
+		cp := *stored
+		cp.expireAt = time.Unix(1, 0)
+		cp.degradedUntil = time.Time{}
+		listCache.CompareAndSwap(key, val, &cp)
+		return true
+	})
 }
 
 func prepareSandboxCache(cache *SandboxCache) *SandboxCache {
@@ -138,10 +207,20 @@ func prepareSandboxCache(cache *SandboxCache) *SandboxCache {
 		}
 	}
 	cp.expireAt = time.Time{}
+	cp.degradedUntil = time.Time{}
 	if ttl := sandboxCacheTTL(); ttl > 0 {
 		cp.expireAt = time.Now().Add(ttl)
 	}
 	return &cp
+}
+
+// DegradedRouteWindow is the re-check window for an unroutable host.
+func DegradedRouteWindow() time.Duration {
+	const defaultWindow = 5 * time.Second
+	if ttl := sandboxCacheTTL(); ttl > 0 && ttl < defaultWindow {
+		return ttl
+	}
+	return defaultWindow
 }
 
 func SetSandboxCache(sandboxID string, cache *SandboxCache) {
@@ -154,10 +233,17 @@ func SetSandboxCache(sandboxID string, cache *SandboxCache) {
 // SetSandboxCacheIfUnchanged writes only if the observed version is current.
 // A zero snapshot requires the key to remain absent.
 func SetSandboxCacheIfUnchanged(sandboxID string, snapshot SandboxCacheSnapshot, cache *SandboxCache) bool {
+	return SetSandboxCacheIfUnchangedWithDegraded(sandboxID, snapshot, cache, time.Time{})
+}
+
+// SetSandboxCacheIfUnchangedWithDegraded adds a degraded re-check window.
+func SetSandboxCacheIfUnchangedWithDegraded(sandboxID string, snapshot SandboxCacheSnapshot,
+	cache *SandboxCache, degradedUntil time.Time) bool {
 	if cache == nil {
 		return false
 	}
 	cp := prepareSandboxCache(cache)
+	cp.degradedUntil = degradedUntil
 	if snapshot.entry == nil {
 		_, loaded := listCache.LoadOrStore(sandboxID, cp)
 		return !loaded
@@ -180,6 +266,14 @@ func SetSandboxCacheIfAbsent(sandboxID string, cache *SandboxCache) {
 			return
 		}
 	}
+}
+
+// SetSandboxCacheIfNotExists writes only when the ID was never cached.
+func SetSandboxCacheIfNotExists(sandboxID string, cache *SandboxCache) {
+	if cache == nil {
+		return
+	}
+	listCache.LoadOrStore(sandboxID, prepareSandboxCache(cache))
 }
 
 func ListKnownSandboxIDs() []string {

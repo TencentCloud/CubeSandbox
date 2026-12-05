@@ -36,7 +36,13 @@ func TestResumeAdoptsAlreadyRunningTarget(t *testing.T) {
 	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
 	restoreCache := localcache.ResetNodeCacheForTest()
 	t.Cleanup(restoreCache)
-	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip"})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip", Healthy: true})
+	origGetProxy := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	}
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
 
 	p := gomonkey.NewPatches()
 	defer p.Reset()
@@ -104,7 +110,13 @@ func TestExistingCrossNodeResumeTargetGating(t *testing.T) {
 	}}
 	restoreCache := localcache.ResetNodeCacheForTest()
 	t.Cleanup(restoreCache)
-	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip"})
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip", Healthy: true})
+	origGetProxy := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	}
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
 
 	cases := []struct {
 		name    string
@@ -163,4 +175,84 @@ func TestExistingCrossNodeResumeTargetGating(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestResumeAdoptsProxyMapTargetDespiteStaleLocalCache covers a retry landing
+// on another replica: the process cache still names the origin, the shared
+// proxy map names the node the earlier attempt created on, and that instance
+// is running. The retry must record the move, not schedule another Create.
+func TestResumeAdoptsProxyMapTargetDespiteStaleLocalCache(t *testing.T) {
+	db := evacuationVolumeDB(t)
+	ctx := context.Background()
+	const sandboxID = "sb-cross-replica"
+	require.NoError(t, sandboxspec.Put(ctx, sandboxID, &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox", RestartPolicy: "OnFailure", Backend: "s3",
+	}, sandboxspec.PutOptions{HostID: "node-a"}))
+	require.NoError(t, sandboxstatus.UpdateHost(ctx, sandboxID, "node-a", "OnFailure"))
+	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
+		SandboxID: sandboxID, HostID: "node-a", HostIP: "origin-ip",
+	})
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-b", IP: "node-b-ip", Healthy: true})
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+
+	origGetProxy := getSandboxProxyMapFn
+	t.Cleanup(func() { getSandboxProxyMapFn = origGetProxy })
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{SandboxID: sandboxID, HostID: "node-b", HostIP: "node-b-ip"}, true
+	}
+
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{
+			SandboxID: sandboxID, SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",
+			InstanceType: "cubebox", Status: "READY", Backend: "s3", RemoteStatus: "ready",
+		}, nil
+	})
+	p.ApplyFunc(dao.Default, func() *gorm.DB { return db })
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubelet.List, runningList(t))
+	p.ApplyFunc(cubelet.Create, func(context.Context, string, *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
+		t.Fatal("a stale process cache must not cause a second Create")
+		return nil, nil
+	})
+	p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
+	p.ApplyFunc(pausesnap.DropPausedTombstone, func(context.Context, string, string, string) error { return nil })
+	p.ApplyFunc(pausesnap.Delete, func(context.Context, string) error { return nil })
+	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
+
+	origSetProxy := setSandboxProxyMapFn
+	t.Cleanup(func() { setSandboxProxyMapFn = origSetProxy })
+	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+		t.Error("the replay must keep the route written by the first attempt")
+		return nil
+	}
+	origPlacement := decidePauseResumePlacementFn
+	t.Cleanup(func() { decidePauseResumePlacementFn = origPlacement })
+	placementCalls := 0
+	decidePauseResumePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		placementCalls++
+		return &restoreplace.Placement{NodeID: "node-c", NodeIP: "node-c-ip", CrossNode: true}, nil
+	}
+	origCleanup := cleanupPausePackageAfterResume
+	t.Cleanup(func() { cleanupPausePackageAfterResume = origCleanup })
+	cleanupPausePackageAfterResume = func(context.Context, string, string, string, string, string) {}
+
+	// The request resolved the origin from this replica's stale cache.
+	res := resumeFromPauseSnapshot(ctx, &types.UpdateRequest{RequestID: "r", SandboxID: sandboxID}, "origin-ip")
+	require.Equal(t, int(errorcode.ErrorCode_Success), res.Ret.RetCode)
+	require.Zero(t, placementCalls, "the shared proxy map already names the created target")
+
+	place, err := sandboxspec.GetPlacement(ctx, sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, "node-b", place.HostID)
+	st, err := sandboxstatus.Get(ctx, sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, "node-b", st.HostID)
+	cached := localcache.GetSandboxCache(sandboxID)
+	require.NotNil(t, cached)
+	require.Equal(t, "node-b-ip", cached.HostIP)
 }

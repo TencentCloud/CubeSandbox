@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -481,4 +482,31 @@ func (l *local) updateNodeMetric(n *node.Node) error {
 	} else {
 		return fmt.Errorf("item %s doesn't exist", n.ID())
 	}
+}
+
+// IsNodeViewReady reports whether a node view has loaded; an empty synced view
+// is ready.
+func IsNodeViewReady() bool {
+	return l.synced.Load() || l.cache.ItemCount() > 0
+}
+
+// IsCachedNodeRoutable reports whether a cached target is present, healthy and
+// not marked down. An unloaded node view is fail-open.
+func IsCachedNodeRoutable(hostID, hostIP string) bool {
+	if !IsNodeViewReady() {
+		return true
+	}
+	hostID = strings.TrimSpace(hostID)
+	if hostID != "" {
+		n, ok := GetNode(hostID)
+		if !ok || n == nil {
+			return false
+		}
+		return n.Healthy && !n.IsMarkedDown()
+	}
+	n, ok := GetNodesByIp(strings.TrimSpace(hostIP))
+	if !ok || n == nil {
+		return false
+	}
+	return n.Healthy && !n.IsMarkedDown()
 }

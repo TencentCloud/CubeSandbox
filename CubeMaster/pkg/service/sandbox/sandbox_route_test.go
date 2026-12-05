@@ -420,8 +420,9 @@ func TestCachedSandboxHostIPWithUsesCache(t *testing.T) {
 	seedCache(t, routeTestSandboxID, "10.0.0.1")
 	reads := countProxyReads(t, &basetypes.SandboxProxyMap{HostIP: "10.0.0.9", SandboxID: routeTestSandboxID})
 
-	got := cachedSandboxHostIPWith(context.Background(), routeTestSandboxID, localcache.GetSandboxProxyMap)
+	got, source := cachedSandboxHostIPWith(context.Background(), routeTestSandboxID, localcache.GetSandboxProxyMap)
 	assert.Equal(t, "10.0.0.1", got)
+	assert.Equal(t, routeSourceLocalCache, source)
 	assert.Zero(t, *reads)
 }
 

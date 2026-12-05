@@ -66,13 +66,15 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	}()
 
 	cubeletReq := &cubebox.ListCubeSandboxRequest{}
-	endpoint, locatedHost, rec, ok := checkValidAndGetReq(ctx, req, cubeletReq, rsp)
+	endpoint, locatedHost, rec, source, ok := checkValidAndGetReq(ctx, req, cubeletReq, rsp)
 	if !ok {
 		return
 	}
 	rt.CalleeEndpoint = endpoint
 	if endpoint != "" {
 		if err := doget(ctx, endpoint, cubeletReq, rsp); err != nil {
+			// A failed dial may mean the sandbox moved; drop the cached route.
+			expireResolvedRouteOnFailure(req.SandboxID, locatedHost)
 			setError(errorcode.ErrorCode_ReqCubeAPIFailed, rsp)
 			return
 		}
@@ -83,6 +85,24 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	// rendered from the persisted create spec.
 	if applyPauseBindingToInfo(ctx, req, rsp, rec, locatedHost) {
 		return
+	}
+	if len(rsp.Data) == 0 && req.HostID == "" && rec == nil && endpoint != "" && fromLocalCache(source) {
+		// A healthy node can stop hosting the sandbox after a move; retry once on the
+		// shared route.
+		if auth := sandboxRouteAuthoritative(ctx, req.SandboxID); auth.HostIP != "" && auth.HostIP != locatedHost {
+			retryEndpoint := cubelet.GetCubeletAddr(auth.HostIP)
+			rsp.Data = nil
+			if err := doget(ctx, retryEndpoint, cubeletReq, rsp); err != nil {
+				// A transport failure is not "sandbox gone"; keep doget's error.
+				expireResolvedRouteOnFailure(req.SandboxID, auth.HostIP)
+				return
+			}
+			if len(rsp.Data) > 0 {
+				endpoint = retryEndpoint
+				locatedHost = auth.HostIP
+				rt.CalleeEndpoint = retryEndpoint
+			}
+		}
 	}
 	if len(rsp.Data) == 0 {
 		setError(errorcode.ErrorCode_NotFoundAtCubelet, rsp)
@@ -119,7 +139,7 @@ type sandboxInfoLookupDeps struct {
 // rendered from Master. rec is the pause binding read for this sandbox, or
 // nil when there is none; callers must not read it again.
 func checkValidAndGetReq(ctx context.Context, req *types.GetCubeSandboxReq, cubeletReq *cubebox.ListCubeSandboxRequest,
-	rsp *types.GetCubeSandboxRes) (endpoint, locatedHost string, rec *pausesnap.Record, ok bool) {
+	rsp *types.GetCubeSandboxRes) (endpoint, locatedHost string, rec *pausesnap.Record, source routeResolveSource, ok bool) {
 	return checkValidAndGetReqWithDeps(ctx, req, cubeletReq, rsp, sandboxInfoLookupDeps{
 		getPauseBinding:    pausesnap.GetBySandbox,
 		getSandboxProxyMap: localcache.GetSandboxProxyMap,
@@ -130,10 +150,10 @@ func checkValidAndGetReq(ctx context.Context, req *types.GetCubeSandboxReq, cube
 }
 
 func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxReq, cubeletReq *cubebox.ListCubeSandboxRequest,
-	rsp *types.GetCubeSandboxRes, deps sandboxInfoLookupDeps) (endpoint, locatedHost string, rec *pausesnap.Record, ok bool) {
+	rsp *types.GetCubeSandboxRes, deps sandboxInfoLookupDeps) (endpoint, locatedHost string, rec *pausesnap.Record, source routeResolveSource, ok bool) {
 	if req.SandboxID == "" && req.HostID == "" {
 		setError(errorcode.ErrorCode_MasterParamsError, rsp)
-		return "", "", nil, false
+		return "", "", nil, routeSourceNone, false
 	}
 
 	if req.SandboxID != "" {
@@ -149,17 +169,18 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 		n, exist = deps.getNode(req.HostID)
 		if !exist || n == nil {
 			setError(errorcode.ErrorCode_NotFound, rsp)
-			return "", "", nil, false
+			return "", "", nil, routeSourceNone, false
 		}
 		locatedHost = n.IP
 	} else {
-		locatedHost = cachedSandboxHostIPWith(ctx, req.SandboxID, deps.getSandboxProxyMap)
+		locatedHost, source = cachedSandboxHostIPWith(ctx, req.SandboxID, deps.getSandboxProxyMap)
 		if locatedHost == "" && rec != nil {
 			locatedHost = strings.TrimSpace(rec.NodeIP)
+			source = routeSourceNone
 		}
 		if locatedHost == "" {
 			setError(errorcode.ErrorCode_NotFound, rsp)
-			return "", "", nil, false
+			return "", "", nil, routeSourceNone, false
 		}
 		n, exist = deps.getNodesByIP(locatedHost)
 	}
@@ -171,24 +192,24 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 		// (leftover READY after a cross-node resume) stays an error, so a
 		// running sandbox is not reported paused while that node is down.
 		if req.HostID == "" && rec != nil && isShimlessPauseStatus(rec.Status) && pauseBindingOnHost(rec, locatedHost) {
-			return "", locatedHost, rec, true
+			return "", locatedHost, rec, source, true
 		}
 		if !exist {
 			setError(errorcode.ErrorCode_NotFound, rsp)
 		} else {
 			setError(errorcode.ErrorCode_CubeletUnHealthy, rsp)
 		}
-		return "", "", nil, false
+		return "", "", nil, routeSourceNone, false
 	}
-	return deps.getCubeletAddr(locatedHost), locatedHost, rec, true
+	return deps.getCubeletAddr(locatedHost), locatedHost, rec, source, true
 }
 
 // cachedSandboxHostIPWith returns where the sandbox was last seen running,
 // ahead of a pause binding left stale by a failed resume cleanup.
 func cachedSandboxHostIPWith(ctx context.Context, sandboxID string,
-	getSandboxProxyMap func(context.Context, string) (*basetypes.SandboxProxyMap, bool)) string {
-	host, _, _ := sandboxRouteWith(ctx, sandboxID, getSandboxProxyMap)
-	return host.IP
+	getSandboxProxyMap func(context.Context, string) (*basetypes.SandboxProxyMap, bool)) (string, routeResolveSource) {
+	res := resolveSandboxRoute(ctx, sandboxID, false, getSandboxProxyMap)
+	return res.Host.IP, res.Source
 }
 
 func lookupPauseBindingWith(ctx context.Context, sandboxID string,

@@ -315,12 +315,12 @@ python examples/code-sandbox-quickstart/auto-kill.py
 
 ### 跨 CubeMaster 副本的路由缓存（`sandbox_cache_ttl`）
 
-每个 CubeMaster 副本都会缓存沙箱所在的节点。resume 把沙箱迁到其他节点，或在某个副本上销毁沙箱，都会通知其他副本，并在它们的下一次请求生效；`common.sandbox_cache_ttl` 决定漏掉通知时最长的不一致时间。
+每个 CubeMaster 副本都会缓存沙箱所在的节点。沙箱被迁到其他节点（跨节点 resume 或节点疏散）或被销毁时，会通知其他副本并在下一次请求生效；`common.sandbox_cache_ttl` 决定漏掉通知时最长的不一致时间。
 
 | 场景 | 行为 |
 |------|------|
 | 沙箱在其他副本上被销毁 | 通知到达后，或最迟 `sandbox_cache_ttl` 后，`exec`、`info`、`update`、`timeout`、`refresh` 提示沙箱不存在 |
-| 沙箱在其他节点上被 resume | 通知到达后，或最迟 `sandbox_cache_ttl` 后，请求转向新节点 |
+| 沙箱迁到其他节点（跨节点 resume 或节点疏散） | 通知到达后，或最迟 `sandbox_cache_ttl` 后，请求转向新节点；原节点已下线或不健康时会主动刷新路由，无需等缓存过期 |
 | resume 重写路由连续 3 次失败 | resume 接口返回错误，但沙箱已在新节点上运行；`sandbox:proxy` 保留 resume 之前的路由，直到后续被重写。其他副本的缓存仍会过期，但这不会修正路由 |
 | Redis 500ms 内无响应 | 路由读取暂停 5 秒；已缓存节点的沙箱继续使用该节点，其余提示沙箱不存在 |
 

@@ -319,7 +319,7 @@ func TestCheckValidAndGetReqFallsBackToPauseBinding(t *testing.T) {
 	}
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, rec, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	endpoint, locatedHost, rec, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.True(t, ok)
 	require.Equal(t, "10.0.0.1:50051", endpoint)
 	require.Equal(t, "10.0.0.1", locatedHost)
@@ -349,7 +349,7 @@ func TestCheckValidAndGetReqUsesInjectedHostLookup(t *testing.T) {
 	}
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: hostID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	endpoint, locatedHost, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: hostID}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.True(t, ok)
 	require.True(t, called)
 	require.Equal(t, "10.0.0.1:50051", endpoint)
@@ -361,7 +361,7 @@ func TestCheckValidAndGetReqRejectsNilHostNode(t *testing.T) {
 		getNode: func(string) (*node.Node, bool) { return nil, true },
 	}
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	_, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: "node-a"}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	_, _, _, _, ok := checkValidAndGetReqWithDeps(context.Background(), &types.GetCubeSandboxReq{HostID: "node-a"}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
 	require.False(t, ok)
 	require.Equal(t, int(errorcode.ErrorCode_NotFound), rsp.Ret.RetCode)
 }
@@ -384,7 +384,7 @@ func TestCheckValidAndGetReqPrefersCacheOverBinding(t *testing.T) {
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP + ":50051" })
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	endpoint, locatedHost, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.True(t, ok)
 	require.Equal(t, "10.2.0.2:50051", endpoint)
 	require.Equal(t, "10.2.0.2", locatedHost)
@@ -405,7 +405,7 @@ func TestCheckValidAndGetReqServesShimlessPauseWhenNodeUnhealthy(t *testing.T) {
 	})
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	endpoint, locatedHost, rec, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	endpoint, locatedHost, rec, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.True(t, ok)
 	require.Empty(t, endpoint)
 	require.Equal(t, "10.0.0.1", locatedHost)
@@ -429,7 +429,7 @@ func TestCheckValidAndGetReqKeepsUnhealthyErrorOtherwise(t *testing.T) {
 	})
 
 	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
-	_, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
+	_, _, _, _, ok := checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{SandboxID: sandboxID}, &cubebox.ListCubeSandboxRequest{}, rsp)
 	require.False(t, ok)
 	require.Equal(t, int(errorcode.ErrorCode_CubeletUnHealthy), rsp.Ret.RetCode)
 
@@ -437,7 +437,7 @@ func TestCheckValidAndGetReqKeepsUnhealthyErrorOtherwise(t *testing.T) {
 	patches.ApplyFunc(localcache.GetNode, func(string) (*node.Node, bool) {
 		return &node.Node{IP: "10.0.0.1", Healthy: false}, true
 	})
-	_, _, _, ok = checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{
+	_, _, _, _, ok = checkValidAndGetReq(context.Background(), &types.GetCubeSandboxReq{
 		SandboxID: sandboxID,
 		HostID:    "node-a",
 	}, &cubebox.ListCubeSandboxRequest{}, rsp)

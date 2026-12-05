@@ -363,6 +363,10 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 				})
 				p.ApplyFunc(localcache.ListKnownSandboxIDs, func() []string { return []string{"sb"} })
 				p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return &localcache.SandboxCache{HostIP: "127.0.0.1"} })
+				p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
+				p.ApplyFunc(localcache.LoadSandboxCacheSnapshot, func(string) (*localcache.SandboxCache, localcache.SandboxCacheSnapshot) {
+					return &localcache.SandboxCache{HostIP: "127.0.0.1"}, localcache.SandboxCacheSnapshot{}
+				})
 				provider := &resumeTimeoutProvider{}
 				old := getTimeoutProvider()
 				SetTimeoutProvider(provider)

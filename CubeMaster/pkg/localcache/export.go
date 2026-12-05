@@ -260,16 +260,59 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 	return nil, false
 }
 
-// ProxyRouteGone reports whether both proxy keys are absent.
-func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
+// ProxyRouteAbsent reports whether both proxy keys are absent. The read error
+// is returned so callers can fail closed.
+func ProxyRouteAbsent(ctx context.Context, sandboxID string) (bool, error) {
 	keys := rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID))
 	n, err := redis.Int64(redisReadFn("EXISTS", keys[0], keys[1]))
 	reportRouteRead(err)
 	if err != nil {
+		return false, err
+	}
+	return n == 0, nil
+}
+
+// ProxyRouteGone reports whether both proxy keys are absent. Read errors mean
+// "not gone".
+func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
+	gone, err := ProxyRouteAbsent(ctx, sandboxID)
+	if err != nil {
 		log.G(ctx).Warnf("proxy route exists check %s: %v", sandboxID, err)
 		return false
 	}
-	return n == 0
+	return gone
+}
+
+// LookupNode resolves a node by stable ID, then by IP.
+func LookupNode(hostID, hostIP string) (*node.Node, bool) {
+	hostID = strings.TrimSpace(hostID)
+	if hostID != "" {
+		if n, ok := GetNode(hostID); ok && n != nil {
+			return n, true
+		}
+	}
+	hostIP = strings.TrimSpace(hostIP)
+	if hostIP != "" {
+		return GetNodesByIp(hostIP)
+	}
+	return nil, false
+}
+
+// ResolveNodeIdentity refreshes a route's node ID and IP from the node view.
+func ResolveNodeIdentity(hostID, hostIP string) (string, string) {
+	hostID = strings.TrimSpace(hostID)
+	hostIP = strings.TrimSpace(hostIP)
+	if hostID != "" {
+		if n, ok := GetNode(hostID); ok && n != nil && n.IP != "" {
+			hostIP = n.IP
+		}
+	}
+	if hostID == "" && hostIP != "" {
+		if n, ok := GetNodesByIp(hostIP); ok && n != nil {
+			hostID = n.ID()
+		}
+	}
+	return hostID, hostIP
 }
 
 func GetInstanceInfoMap(ctx context.Context, insID string) (*types.InstanceInfoMap, bool) {
@@ -342,8 +385,12 @@ func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
 	}
 	if routeDeleted {
 		releaseRouteClaims(ctx, claims)
+		// The key was removed: peers may tombstone the ID.
+		PublishSandboxRouteDelete(ctx, sandboxID)
+	} else {
+		// The delete did not take effect: invalidate only.
+		PublishSandboxRouteInvalidate(ctx, sandboxID)
 	}
-	PublishSandboxRouteInvalidate(ctx, sandboxID)
 	return firstErr
 }
 

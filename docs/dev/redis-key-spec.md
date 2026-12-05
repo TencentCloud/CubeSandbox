@@ -74,7 +74,7 @@ The following are the standard keys currently registered in the system (`v1`). N
 | CubeProxy replica registry | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | cube-lifecycle-manager | none (evicted on heartbeat expiry via `HDEL`) |
 | CubeProxy replica heartbeat | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | cube-lifecycle-manager | none (`ZREMRANGEBYSCORE` on expiry, default 15s) |
 
-`sandbox:route:events` entries contain only `sandbox_id`. Every CubeMaster replica consumes the stream independently and expires its local route on a hint. Hints are best-effort: `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks provide convergence. A restarted replica starts at the current tip because its local route cache is empty.
+`sandbox:route:events` entries carry `sandbox_id` plus optional `origin` (publishing replica ID) and `op` (`invalidate` or `delete`, defaulting to `invalidate`). Each CubeMaster replica consumes the stream independently to invalidate its local route cache; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing convergence. A restarted replica starts at the current tip.
 
 ### 5.1 Hash field conventions
 

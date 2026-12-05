@@ -49,6 +49,9 @@ import (
 
 var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
+
+// publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
+var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
 var proxyRouteGoneFn = localcache.ProxyRouteGone
 var routeReadAllowedFn = localcache.RouteReadAllowed
 var routeReadHealthyFn = localcache.RouteReadHealthy
@@ -872,9 +875,13 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			proxy.ContainerToHostPorts = c.cubeletRspPorts
 		}
 
-		// A new sandbox ID is cached on no replica, so no invalidation is needed.
 		if err := setSandboxProxyMapFn(c.ctx, proxy); err != nil {
 			return err
+		}
+		// A fresh ID is cached nowhere; a rebuild may reuse an ID peers still route.
+		desiredID := strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID])
+		if IsEvacuationReplay(c.ctx) || desiredID != "" {
+			publishSandboxRouteInvalidateFn(c.ctx, proxy.SandboxID)
 		}
 		// Surface the token to the master response only after the proxy
 		// metadata is durably in Redis — avoids the window where API

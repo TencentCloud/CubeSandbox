@@ -469,8 +469,8 @@ func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) str
 }
 
 // existingCrossNodeResumeTarget returns the peer a previous resume created the
-// sandbox on. hostIP comes from the request's route resolution, which already
-// follows the shared proxy map written before that attempt's commit.
+// sandbox on. The shared proxy map is authoritative; the request host is a
+// second candidate.
 func existingCrossNodeResumeTarget(
 	ctx context.Context,
 	rec *pausesnap.Record,
@@ -481,21 +481,56 @@ func existingCrossNodeResumeTarget(
 		!restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
 		return "", "", false, nil
 	}
-	nodeIP = strings.TrimSpace(hostIP)
-	if nodeIP == "" || nodeIP == strings.TrimSpace(rec.NodeIP) {
-		return "", "", false, nil
+	originID := strings.TrimSpace(rec.NodeID)
+	originIP := strings.TrimSpace(rec.NodeIP)
+	type resumeCandidate struct{ hostID, hostIP string }
+	var candidates []resumeCandidate
+	addCandidate := func(hostID, candidateIP string) {
+		hostID = strings.TrimSpace(hostID)
+		candidateIP = strings.TrimSpace(candidateIP)
+		isOrigin := false
+		switch {
+		case hostID != "" && originID != "":
+			// A known stable ID wins over a reused IP.
+			isOrigin = hostID == originID
+		case candidateIP != "":
+			isOrigin = candidateIP == originIP
+		}
+		if candidateIP == "" || isOrigin {
+			return
+		}
+		for _, existing := range candidates {
+			if existing.hostIP == candidateIP {
+				return
+			}
+		}
+		candidates = append(candidates, resumeCandidate{hostID: hostID, hostIP: candidateIP})
 	}
-	if !cubeletReportsRunning(ctx, nodeIP, rec.SandboxID) {
-		return "", "", false, nil
+
+	auth := sandboxRouteAuthoritative(ctx, rec.SandboxID)
+	if auth.Source == routeSourceStaleFallback {
+		log.G(ctx).Warnf("resume: sandbox=%s proxy map read degraded, adopting from the local route", rec.SandboxID)
 	}
-	if n, found := localcache.GetNodesByIp(nodeIP); found && n != nil {
-		nodeID = n.ID()
+	addCandidate(auth.HostID, auth.HostIP)
+	addCandidate("", hostIP)
+
+	for _, candidate := range candidates {
+		if !cubeletReportsRunning(ctx, candidate.hostIP, rec.SandboxID) {
+			continue
+		}
+		nodeID = candidate.hostID
+		if nodeID == "" {
+			if n, found := localcache.GetNodesByIp(candidate.hostIP); found && n != nil {
+				nodeID = n.ID()
+			}
+		}
+		if nodeID == "" {
+			return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
+				rec.SandboxID, candidate.hostIP)
+		}
+		return nodeID, candidate.hostIP, true, nil
 	}
-	if nodeID == "" {
-		return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
-			rec.SandboxID, nodeIP)
-	}
-	return nodeID, nodeIP, true, nil
+	return "", "", false, nil
 }
 
 // resumeFromPauseSnapshot asks Cubelet to Create with only sandboxID + snapID;
@@ -572,6 +607,8 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", nodeIP, commitErr)
 			return rsp
 		}
+		// Republish so every replica follows the adopted host.
+		publishSandboxRouteInvalidateFn(ctx, req.SandboxID)
 		localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
 			SandboxID: req.SandboxID,
 			HostID:    nodeID,

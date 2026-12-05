@@ -74,7 +74,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | CubeProxy 副本注册表 | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | cube-lifecycle-manager | 无（心跳超时后由 `HDEL` 清理） |
 | CubeProxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | cube-lifecycle-manager | 无（`ZREMRANGEBYSCORE` 清理，默认 15s 过期） |
 
-`sandbox:route:events` 仅包含 `sandbox_id` 字段。每个 CubeMaster 副本独立消费事件，并将本地对应路由标记为过期。事件仅提供 best-effort 快速失效；`common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验负责最终收敛。副本重启后从当前末尾开始消费，因为新进程的本地路由缓存为空。
+`sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）和 `op`（`invalidate` 或 `delete`，缺省为 `invalidate`）。每个 CubeMaster 副本独立消费事件以快速失效本地路由；事件仅作 best-effort 提示，由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛。副本重启后从流末尾开始消费。
 
 ### 5.1 Hash 字段约定
 

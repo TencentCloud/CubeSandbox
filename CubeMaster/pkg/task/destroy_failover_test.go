@@ -49,7 +49,8 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 			p.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, f func(context.Context) error) error {
 				return f(ctx)
 			})
-			p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
+			p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+			p.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) { return false, nil })
 
 			var cachedNode *node.Node
 			p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return cachedNode, cachedNode != nil })

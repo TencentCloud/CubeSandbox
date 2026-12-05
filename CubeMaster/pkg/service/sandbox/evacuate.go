@@ -509,6 +509,8 @@ func adoptRunningPeer(
 		}
 		promoted = id
 	}
+	// Broadcast the move before restoring the local cache entry.
+	publishSandboxRouteInvalidateFn(ctx, sandboxID)
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 		SandboxID: sandboxID,
 		HostID:    host.NodeID,
@@ -631,10 +633,11 @@ func evacuateToTarget(
 		}
 		targetID := strings.TrimSpace(rsp.HostID)
 		targetIP := strings.TrimSpace(rsp.HostIP)
+		replay := false
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			// A retry whose earlier attempt created the sandbox but failed to
 			// commit must not create again; it only records the move.
-			replay := rsp.Ret.RetCode == int(cubeleterrorcode.ErrorCode_PreConditionFailed) &&
+			replay = rsp.Ret.RetCode == int(cubeleterrorcode.ErrorCode_PreConditionFailed) &&
 				targetID != "" && targetIP != "" && targetID != sourceNodeID &&
 				sandboxOnTarget(ctx, targetIP, sandboxID)
 			if !replay {
@@ -667,6 +670,10 @@ func evacuateToTarget(
 			if err := evacuationSnapshotHooks.Register(ctx, snap.SnapshotID, sandboxID, targetID, targetIP); err != nil {
 				log.G(ctx).Warnf("evacuate %s: register snapshot runtime ref: %v", sandboxID, err)
 			}
+		}
+		// A successful create already published; the replay path did not, so publish.
+		if replay {
+			publishSandboxRouteInvalidateFn(ctx, sandboxID)
 		}
 		localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 			SandboxID: sandboxID,
