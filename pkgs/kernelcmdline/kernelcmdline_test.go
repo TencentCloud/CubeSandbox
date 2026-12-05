@@ -52,11 +52,6 @@ func TestValidate(t *testing.T) {
 		}
 	})
 
-	// The guest kernel parses module params with kstrtoul(..., 0): a
-	// leading-zero decimal is octal ("010"=8, "09" invalid), and binary /
-	// octal / underscore forms are not accepted. Reject them here so the
-	// value validated is the value the kernel sees. CubeShim only forwards
-	// the string; it does not parse bounds.
 	t.Run("reject non-decimal non-hex bounds", func(t *testing.T) {
 		for _, bound := range []string{"0b101", "0o17", "0x1_000", "010", "09", "00"} {
 			raw := `["damon_reclaim.monitor_region_start=` + bound +

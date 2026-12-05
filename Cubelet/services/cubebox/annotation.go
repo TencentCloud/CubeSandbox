@@ -84,9 +84,8 @@ func genContainerAnnotationReq(ctx context.Context, c *cubebox.ContainerConfig, 
 	}
 	anno[constants.SandboxID] = ci.SandboxID
 
-	// The guest kernel cmdline is sandbox-wide and assembled from the first
-	// container by WithCubeFsAnnotation; drop it here to keep a single
-	// assembly point.
+	// Drop the sandbox-wide cmdline annotation here so WithCubeFsAnnotation stays
+	// the single assembly point; it is never written per container.
 	delete(anno, constants.AnnotationVMKernelCmdlineAppend)
 	return oci.WithAnnotations(anno)
 }

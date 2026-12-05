@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Package kernelcmdline holds the security policy and JSON merging for the
-// cube.vm.kernel.cmdline.append annotation. CubeMaster enforces the policy at
-// the trusted ingress and Cubelet re-validates it as defense-in-depth, so the
-// two boundaries share one implementation and cannot drift apart.
+// Package kernelcmdline holds the shared allowlist and JSON-merge policy for
+// the cube.vm.kernel.cmdline.append annotation.
 package kernelcmdline
 
 import (
@@ -16,10 +14,8 @@ import (
 	"strings"
 )
 
-// MaxBytes caps the user-supplied guest kernel cmdline params. It bounds only
-// the user part: the internally generated video params (~50 B) are appended
-// later, and the total still fits the 2048-byte guest cmdline buffer on
-// aarch64.
+// MaxBytes caps the user-supplied params only; internally generated video params
+// are appended later and must still fit the guest cmdline buffer.
 const MaxBytes = 1024
 
 const (
@@ -27,10 +23,8 @@ const (
 	endPrefix   = "damon_reclaim.monitor_region_end="
 )
 
-// AllowedPattern matches a single allowlisted kernel cmdline entry, e.g.
-// "page_reporting.page_reporting_order=6". Matching the whole entry (not just
-// the prefix) rejects embedded whitespace that would otherwise smuggle extra
-// tokens into the guest cmdline.
+// AllowedPattern matches one complete allowlisted entry. Anchoring the whole
+// entry (not just the prefix) rejects embedded whitespace that could inject tokens.
 var AllowedPattern = regexp.MustCompile(
 	`^(page_reporting|damon_reclaim)\.[A-Za-z0-9_.]+(=[A-Za-z0-9_,.:/-]*)?$`)
 
@@ -63,9 +57,8 @@ func Validate(raw string) (string, error) {
 		if !AllowedPattern.MatchString(p) {
 			return "", fmt.Errorf("kernel cmdline param %q is not allowed", p)
 		}
-		// Validate the DAMON monitor region pair up front so a user typo such
-		// as an unparseable bound returns InvalidParamFormat instead of
-		// surfacing later as an internal error during sandbox creation.
+		// Validate the monitor region pair up front so a bad bound is reported as
+		// a user-parameter error, not an internal failure during sandbox creation.
 		switch {
 		case p == strings.TrimSuffix(startPrefix, "="), p == strings.TrimSuffix(endPrefix, "="):
 			return "", fmt.Errorf("%s requires a value", p)
@@ -107,12 +100,8 @@ func Validate(raw string) (string, error) {
 	return string(b), nil
 }
 
-// parseMonitorRegionBound parses the value of a monitor_region_start/end entry
-// as a non-negative decimal or 0x-prefixed integer. The guest kernel parses
-// module params with kstrtoul(..., 0), so a leading-zero decimal is octal
-// (and e.g. "09" is invalid); such forms are rejected so the value validated
-// here is the value the kernel sees. Binary, octal and underscore-separated
-// forms are rejected for the same reason.
+// Parses a decimal or 0x bound; leading-zero/octal/binary/underscore forms are
+// rejected to match the guest kernel's kstrtoul(..., 0) semantics.
 func parseMonitorRegionBound(param, prefix string) (uint64, error) {
 	value := strings.TrimPrefix(param, prefix)
 	var (
@@ -133,10 +122,8 @@ func parseMonitorRegionBound(param, prefix string) (uint64, error) {
 	return v, nil
 }
 
-// Union returns the union of two JSON string arrays, keyed by the text before
-// the first '='. Entries from b win on duplicate keys, and a key that appears
-// more than once in either input keeps only its last value. Malformed input is
-// an error rather than being silently dropped.
+// Union merges two JSON arrays by key before '=' (last value wins); malformed
+// input is an error.
 func Union(a, b string) (string, error) {
 	var paramsA, paramsB []string
 	if err := unmarshalParams(a, &paramsA); err != nil {

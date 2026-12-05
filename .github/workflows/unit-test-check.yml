@@ -261,10 +261,8 @@ jobs:
                   add_component "CubeTemplateCenter"
                   ;;
                 pkgs/kernelcmdline/*)
-                  # Shared allowlist/union policy imported via replace by
-                  # CubeMaster, CubeTemplateCenter and cubelet; run its own
-                  # tests plus the consumer sets (go test never runs a
-                  # dependency's _test.go files).
+                  # Run the shared policy's own tests plus consumers: go test never
+                  # runs a dependency's _test.go files.
                   add_component "kernelcmdline"
                   add_component "CubeMaster"
                   add_component "CubeTemplateCenter"

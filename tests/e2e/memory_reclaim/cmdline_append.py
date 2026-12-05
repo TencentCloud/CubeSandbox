@@ -1,27 +1,9 @@
 #!/usr/bin/env python3
 """Node-local guest kernel cmdline append E2E for Cube sandboxes.
 
-Builds a template whose first container carries
-``cube.vm.kernel.cmdline.append`` (DAMON params plus an explicit monitor
-region), creates a sandbox from it, then asserts that the booted guest's
-``/proc/cmdline`` contains the injected params verbatim.
-
-The monitor region is supplied explicitly in the annotation. CubeMaster
-validates the pair (both sides set, ``start < end``) at create-from-image time.
-Templates are full MicroVM memory snapshots, so every sandbox restores the
-build-time cmdline. The sandbox is created at the template RAM (inherit), which
-is the only restore the snapshot metadata accepts.
-
-Video params are out of scope here: the E2B facade (``NewSandbox``) has no
-``annotations`` field, so ``cloud.tencent.com/video/*`` cannot be set through
-the SDK. The video+DAMON merge is covered by the Cubelet spec-level unit test
-``TestGenVideoAnnotationOptSpecOutput``.
-
-The template is created through CubeMaster's internal API because the E2B
-facade (CubeAPI ``/templates``) deliberately drops container annotations:
-``CreateTemplateContainerOverrides`` has no annotations field. The sandbox is
-still created through the SDK, but it boots from the template snapshot: the
-cmdline is the one baked at template-build time, not a create-time annotation.
+Builds an annotated template through CubeMaster's internal API, then asserts that
+a sandbox restored from it reports the injected params in /proc/cmdline.
+Templates are memory snapshots, so the cmdline is fixed at build time.
 """
 
 from __future__ import annotations
@@ -59,18 +41,12 @@ DAMON_PARAMS = (
     "damon_reclaim.min_age=1000000",
     "page_reporting.page_reporting_order=6",
 )
-# monitor_region_start is a physical byte address (0x1000), not a page number.
-# This E2E is amd64-only: for RAM <= 3072 MiB the top of RAM is the RAM size;
-# above the 3 GiB PCI hole it is RAM + 1 GiB. The pair is explicit: this PR
-# only injects what the caller supplies, and CubeMaster rejects a single-sided
-# or inverted monitor region.
+# monitor_region_start is a physical byte address, not a page number. The E2E is
+# amd64-only and keeps RAM below the 3 GiB PCI hole, so end == RAM size.
 MONITOR_REGION_START = 4096
 KERNEL_PROBES = {
     "none": None,
-    # DAMON_RECLAIM exposes /sys/module/damon_reclaim/parameters whenever it is
-    # compiled in (CONFIG_DAMON_RECLAIM=y). The /sys/kernel/mm/damon admin
-    # interface needs CONFIG_DAMON_SYSFS, which the guest kernel does not
-    # necessarily enable, so probe the module parameter instead.
+    # Probe the DAMON module parameter; the SYSFS admin interface may not be enabled.
     "damon": "test \"$(cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null)\" = Y",
     "default": "test ! -e /sys/module/damon_reclaim/parameters/enabled",
 }
@@ -155,10 +131,7 @@ def build_template_payload(
             "annotations": {
                 CMDLINE_ANNOTATION: json.dumps(annotation),
             },
-            # Guest RAM lives on the container override: CreateTemplateFromImageReq
-            # has no top-level Resources field, and jsoniter silently drops unknown
-            # keys, so a top-level "resources" would fall back to the 2000 MiB
-            # default and break the monitor-region assertion.
+            # Guest RAM belongs on the container override; top-level unknown keys are dropped.
             "resources": {"cpu": "500m", "mem": f"{memory_mib}Mi"},
         },
     }
@@ -262,14 +235,8 @@ def main() -> int:
         "status": "FAIL",
     }
     try:
-        # A full memory snapshot restores the build-time VM configuration, so
-        # the sandbox boots with the template RAM and the guest must report the
-        # annotation's monitor region verbatim. The sandbox inherits that RAM;
-        # snapshot metadata rejects any other create-time RAM.
-        #
-        # amd64 maps guest RAM from physical address 4096 up to the RAM size
-        # while it stays below the PCI hole (<= 3 GiB), which the default
-        # 2048 MiB template satisfies; larger values are rejected above.
+        # A full memory snapshot restores the build-time cmdline; the sandbox
+        # inherits the template RAM.
         want_start = MONITOR_REGION_START
         want_end = args.expected_memory_mib << 20
         result["monitor_region_start"] = want_start

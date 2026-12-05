@@ -139,8 +139,7 @@ const (
 	CubeAnnotationCreateTimeEnvVars = "cube.master.internal.create_time_env_vars"
 	CubeAnnotationEnableIvshmem     = "cube.master.enable_ivshmem"
 	CubeAnnotationCgroupMode        = "cube.master.cgroup_mode"
-	// CubeAnnotationVMKernelCmdlineAppend carries extra guest kernel command
-	// line params as a JSON array of strings; CubeShim appends them.
+	// CubeAnnotationVMKernelCmdlineAppend carries guest kernel cmdline params as a JSON array.
 	CubeAnnotationVMKernelCmdlineAppend = "cube.vm.kernel.cmdline.append"
 
 	// VM hotplug capacity and snapshot boot-spec annotations for dynamic

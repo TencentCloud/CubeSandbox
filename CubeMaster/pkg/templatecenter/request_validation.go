@@ -221,10 +221,8 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 	return &cloned, nil
 }
 
-// validateTemplateKernelCmdline rejects an invalid guest kernel cmdline
-// annotation before the template build job is created. The async build path
-// re-validates and normalizes it; this helper only makes the direct
-// POST /cube/template/from-image fail fast like the CLI does.
+// validateTemplateKernelCmdline rejects an invalid cmdline annotation before
+// the build job is created, so the direct API fails fast like the CLI.
 func validateTemplateKernelCmdline(overrides *types.ContainerOverrides) error {
 	if overrides == nil {
 		return nil

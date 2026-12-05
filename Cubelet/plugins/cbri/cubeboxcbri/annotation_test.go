@@ -388,14 +388,8 @@ func TestGenVideoAnnotationOptCmdlineFormat(t *testing.T) {
 	assert.Contains(t, string(expectedJSON), expectedVideomemoryParam)
 }
 
-// TestGenVideoAnnotationOptSpecOutput applies the returned spec opt to a spec
-// and pins the exact annotation value the video path writes.
-//
-// genVideoAnnotationOpt used to call oci.WithAnnotations; it now unions the
-// JSON array so a template-produced DAMON params list survives. These cases
-// guard that a video-only sandbox still emits the same value, that re-applying
-// the opt does not duplicate params, and that an existing DAMON array is merged
-// instead of clobbered.
+// TestGenVideoAnnotationOptSpecOutput pins the video path's annotation value:
+// video-only output is unchanged, reapplying is idempotent, and DAMON params survive.
 func TestGenVideoAnnotationOptSpecOutput(t *testing.T) {
 	ctx := context.Background()
 	l := &cubeboxInstancePlugin{}

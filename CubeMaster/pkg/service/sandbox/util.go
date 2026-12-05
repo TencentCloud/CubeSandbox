@@ -679,13 +679,11 @@ func ValidateVMKernelCmdline(raw string) (string, error) {
 
 func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container,
 	isFirst bool) error {
-	// This annotation lives outside the cube.master.* namespace but must
-	// reach CubeShim; validate and normalize it before the loop below drops it.
-	// CubeShim appends the validated params to the guest kernel command line.
+	// This annotation is outside the cube.master.* namespace and is not passed
+	// through by the generic annotation filter; validate it before CubeShim sees it.
 	if raw, ok := cnt.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
-		// The guest kernel command line is sandbox-wide and only the first
-		// container's annotations are copied into the sandbox spec, so an
-		// annotation on any other container would be silently dropped.
+		// The cmdline is sandbox-wide and only first-container annotations are copied,
+		// so a value on any other container would be silently dropped.
 		if !isFirst {
 			return fmt.Errorf("annotation %q must be set on the first container; "+
 				"the guest kernel command line is sandbox-wide",
@@ -1049,10 +1047,8 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 		return errors.New("annotation param is nil")
 	}
 
-	// The guest kernel command line is sandbox-wide, but this annotation has no
-	// passthrough from the sandbox request to the shim; it is read from the
-	// first container's annotations instead. Reject a sandbox-level value so it
-	// is not silently dropped.
+	// This annotation is read from the first container, with no sandbox-request
+	// passthrough; reject a sandbox-level value rather than silently dropping it.
 	if _, ok := req.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
 		return fmt.Errorf("annotation %q must be set on the first container, not the sandbox request",
 			constants.CubeAnnotationVMKernelCmdlineAppend)

@@ -1,14 +1,12 @@
 name: Memory Reclaim E2E (self-hosted)
 
-# Live, node-local E2E for the guest kernel cmdline append feature. It boots a
-# real sandbox, so it needs a self-hosted runner that can reach the cluster and
-# expose /dev/kvm. Opt-in only: it never blocks a pull request. The runner label
-# is fixed so a dispatcher cannot target an arbitrary self-hosted runner.
+# Opt-in, live E2E: needs a self-hosted runner with cluster access and /dev/kvm.
+# The fixed runner label prevents dispatch from targeting an arbitrary runner.
 on:
   workflow_dispatch:
     inputs:
       cube_master_url:
-        description: 'CubeMaster internal API base URL (annotation ingress, e.g. http://10.0.0.1:8089)'
+        description: 'CubeMaster internal API base URL (annotation ingress, e.g. http://<cube-master-host>:8089)'
         required: true
         type: string
       cube_api_url:

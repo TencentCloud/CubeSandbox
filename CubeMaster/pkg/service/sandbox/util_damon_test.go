@@ -23,8 +23,7 @@ func TestCheckAndGetContainerAnnotationFirstOnly(t *testing.T) {
 			Resources:   &types.Resource{Mem: "4096Mi"},
 			Annotations: map[string]string{constants.CubeAnnotationVMKernelCmdlineAppend: raw},
 		}
-		// CubeMaster only validates and normalizes; the shim appends the params
-		// to the guest kernel command line verbatim.
+		// CubeMaster validates/normalizes; the shim appends the params verbatim.
 		require.NoError(t, checkAndGetContainerAnnotation(c, cnt, true))
 		assert.JSONEq(t, raw, c.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
 	})

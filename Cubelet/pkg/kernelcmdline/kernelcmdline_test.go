@@ -52,8 +52,7 @@ func TestMergeAnnotation(t *testing.T) {
 }
 
 func TestValidateUserParams(t *testing.T) {
-	// The full rule matrix lives in pkgs/kernelcmdline; this only guards the
-	// Cubelet wall (delegation + rejection of a user-supplied value).
+	// The full rule matrix lives in pkgs/kernelcmdline; this guards the delegation wall.
 	require.NoError(t, ValidateUserParams(
 		`["damon_reclaim.enabled=Y","page_reporting.page_reporting_order=6"]`))
 	require.Error(t, ValidateUserParams(`["init=/bin/sh"]`))

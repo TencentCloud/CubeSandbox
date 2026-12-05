@@ -1857,8 +1857,7 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		if err != nil {
 			return nil, fmt.Errorf("marshal kernel cmdline append failed: %w", err)
 		}
-		// Validate the allowlist here so bad params fail at submit time, not
-		// when the template build sandbox is created.
+		// Validate here so bad params fail at submit time, not at build time.
 		filtered, err := kernelcmdline.Validate(string(raw))
 		if err != nil {
 			return nil, err

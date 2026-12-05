@@ -352,9 +352,8 @@ func (e *cubeboxInstancePlugin) genVideoAnnotationOpt(ctx context.Context, opts 
 	log.G(ctx).Debugf("%v genVideoAnnotationOpt: resolution=%s, max-resolution=%s, fps=%d, videomemorysize=%d, cmdline=%s",
 		opts.SandboxID, resolution, maxResolution, fps, videoMemorySize, string(cmdlineAppendJSON))
 
-	// Union instead of overwrite so that a template producer writing the same
-	// annotation keeps both the video and the DAMON params regardless of the
-	// order the spec opts are applied in.
+	// Union instead of overwrite so template and video params both survive,
+	// regardless of the order the spec opts are applied in.
 	tmpSpecs = append(tmpSpecs, func(_ context.Context, _ oci.Client, _ *containers.Container, s *oci.Spec) error {
 		if s.Annotations == nil {
 			s.Annotations = make(map[string]string)
