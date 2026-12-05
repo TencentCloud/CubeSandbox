@@ -267,7 +267,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
-- **开启组件容器日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动第二个只读 DaemonSet，仅采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的新增日志。开启前请确认组件日志不含明文密钥。
+- **开启组件容器日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动第二个只读 DaemonSet，仅采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`）在 `/var/log/pods` 中的新增日志。开启前请确认组件日志不含明文密钥。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查

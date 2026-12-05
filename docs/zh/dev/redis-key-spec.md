@@ -65,14 +65,10 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | 实例信息 | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | 无 |
 | Describe 任务结果 | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / 外部 | 86400s（可配置） |
 | 实例 metadata（预留） | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | 无 |
-| 沙箱 lifecycle 注册表 | `cube:v1:shared:sandbox:lifecycle:meta` | Hash | shared | CubeMaster | cube-lifecycle-manager | 无（生命周期由 `HDEL` 管理） |
-| 沙箱 lifecycle 事件流 | `cube:v1:shared:sandbox:lifecycle:events` | Stream | shared | CubeMaster | cube-lifecycle-manager | MAXLEN ~ 100000 |
-| 沙箱 lifecycle 状态 | `cube:v1:shared:sandbox:lifecycle:state:{sandboxID}` | String | shared | cube-lifecycle-manager | cube-lifecycle-manager | SET TTL（默认 60s）；纯文本状态（`paused` / `running` / 过渡标记） |
-| 沙箱 lifecycle 唤醒通知 | `cube:v1:shared:sandbox:lifecycle:notify` | Pub/Sub channel | shared | cube-lifecycle-manager | cube-lifecycle-manager | 不适用（best-effort 提示） |
-| CLM leader 租约 | `cube:v1:shared:lock:lifecycle-manager:leader` | String | shared | cube-lifecycle-manager | cube-lifecycle-manager | SET NX PX，默认 10s；续租/释放使用单 key WATCH 事务 |
+| 沙箱超时与唤醒策略 | `cube:v1:shared:sandbox:lifecycle:meta` | Hash | shared | CubeMaster | CubeMaster（向 Cubelet 提供策略查询接口） | 无（生命周期由 `HDEL` 管理） |
+| Proxy 管理端点注册表 | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL |
+| Proxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL；score 为心跳的 Unix 毫秒时间戳 |
 | 沙箱操作锁（pause/resume/delete） | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | 按操作 SET NX EX：pause **180s**，resume/delete **120s**，其它 **60s**；解锁为 token 匹配的 Lua GET+DEL（不续期） |
-| CubeProxy 副本注册表 | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | cube-lifecycle-manager | 无（心跳超时后由 `HDEL` 清理） |
-| CubeProxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | cube-lifecycle-manager | 无（`ZREMRANGEBYSCORE` 清理，默认 15s 过期） |
 
 `sandbox:route:events` 仅包含 `sandbox_id` 字段。每个 CubeMaster 副本独立消费事件，并将本地对应路由标记为过期。事件仅提供 best-effort 快速失效；`common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验负责最终收敛。副本重启后从当前末尾开始消费，因为新进程的本地路由缓存为空。
 
@@ -122,20 +118,11 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | `error_code` | 错误码 |
 | `error_message` | 错误信息 |
 
-**`sandbox:lifecycle:meta`**（沙箱 lifecycle 注册表，跨服务契约）
+**`sandbox:lifecycle:meta`**（共享命名空间中的权威策略）
 
 | field | 含义 |
 | --- | --- |
-| `{sandboxID}` | JSON 编码的 `SandboxLifecycleMeta`（见 [`CubeMaster/pkg/lifecycle/schema.go`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/lifecycle/schema.go)） |
-
-**`sandbox:lifecycle:state`**（暂停/恢复协调）
-
-| value | 含义 |
-| --- | --- |
-| `running` | 沙箱运行中 |
-| `pausing` | 暂停过渡中 |
-| `paused` | 沙箱已暂停 |
-| `resuming` | 恢复过渡中 |
+| `{sandboxID}` | JSON 编码的 `SandboxLifecycleMeta`：超时、自动暂停/唤醒策略、策略 ID 和预计期限（见 [`CubeMaster/pkg/lifecycle/schema.go`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeMaster/pkg/lifecycle/schema.go)）。节点观测的入站活动不写入 Redis。 |
 
 ## 6. TTL 策略
 
@@ -149,12 +136,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | `task:describe` | 固定 TTL | 写入后 `EXPIRE`，默认 86400s（`describe_task_expire_time`） |
 | `instance:info` / `instance:meta` | 无 TTL | 随实例生命周期管理；后续可按需补充 |
 | `sandbox:lifecycle:meta` | 无 TTL | 沙箱创建时写入，销毁时 `HDEL` |
-| `sandbox:lifecycle:events` | MAXLEN ~ | 每次 `XADD` 时裁剪（默认 ~100000） |
-| `sandbox:lifecycle:state` | SET TTL | 每次写入带 `EX`（cube-lifecycle-manager 默认 60s）；回滚或沙箱删除时释放 |
-| `lock:lifecycle-manager:leader` | 可续期租约 | 通过 `SET NX PX` 获取（默认 10s）；使用 token 校验的单 key `WATCH`/`MULTI`/`EXEC` 事务续租和释放；不使用 Lua/EVAL |
 | `lock:sandbox` | SET NX EX（按操作） | 仅作崩溃／泄漏兜底；正常解锁为 token 安全的 Lua（`GET` 匹配持锁 token 后才 `DEL`）。TTL：pause **180s**，resume/delete **120s**，默认 **60s**（见 `CubeMaster/pkg/sandboxlock`）。不续期。 |
-| `cube_proxy:registry` | 无 TTL（依赖心跳） | 每个 CubeProxy 副本启动时写入；对应心跳过期后由 cube-lifecycle-manager 通过 `HDEL` 清理 |
-| `cube_proxy:heartbeat` | Sorted Set 过期 | Score 为最近一次心跳的 unix ms，超过 `heartbeat_ttl`（默认 15s）的条目由 `ZREMRANGEBYSCORE` 清理 |
 | 缓存类（未来新增） | 必须设 TTL | 写入时显式声明，并在文档中登记 |
 
 ## 7. 各服务实现约定
@@ -176,7 +158,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 - Key 构造：[`lua/redis_keys.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/redis_keys.lua)
 - 业务读取：[`lua/sandbox_backend.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/sandbox_backend.lua)、[`lua/utils.lua`](https://github.com/tencentcloud/CubeSandbox/blob/master/CubeProxy/lua/utils.lua)
 - CubeProxy 通过 `cube:v1:shared:node:endpoint` 解析 `HostID` 对应的实时节点 IP（本地缓存固定 10s TTL），缺失或未命中时降级使用 `HostIP`
-- CubeProxy **只读** `shared` 命名空间下的 key，不负责写入
+- CubeProxy 读取沙箱路由与节点地址；注册进程仅写入副本端点和心跳，供 CubeMaster 清理路由缓存。副本心跳不代表沙箱活动。
 
 ### CubeAPI（Rust，预留）
 

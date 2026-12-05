@@ -10,7 +10,7 @@ import pytest
 from framework.assertions import assert_code_ok, assert_command_ok
 from framework.capabilities import LIFECYCLE, PAUSE_RESUME, PLATFORM_LIFECYCLE, RUN_CODE
 from framework.lifecycle import (
-    PLATFORM_LIFECYCLE_SKIP_REASON,
+    assert_connect_fails,
     fetch_state,
     idle_past_timeout,
     managed_control_sandbox,
@@ -20,6 +20,14 @@ from framework.lifecycle import (
     wait_until_paused,
     wait_until_running,
 )
+from framework.network_probe import (
+    TRAFFIC_ACCESS_TOKEN_HEADERS,
+    assert_forbidden,
+    assert_public_response,
+    get_public_url,
+    public_route,
+    public_url,
+)
 
 pytestmark = [
     pytest.mark.e2e,
@@ -27,7 +35,7 @@ pytestmark = [
     pytest.mark.lifecycle,
     pytest.mark.p1,
     pytest.mark.slow,
-    pytest.mark.requires_cubeproxy,
+    pytest.mark.platform_lifecycle,
     pytest.mark.requires_capability(LIFECYCLE),
 ]
 
@@ -67,22 +75,51 @@ def _assert_manual_pause_survives_lifecycle_timeout(
     assert sandbox_listed(adapter.sandbox_id, backend, config) is True
 
 
-def _assert_sandbox_unlisted(sandbox_id, backend, config) -> None:
-    observed = sandbox_listed(sandbox_id, backend, config)
-    if observed is None:
-        pytest.skip(f"backend {backend!r} does not expose a reliable sandbox list API")
+@pytest.mark.requires_capability(PLATFORM_LIFECYCLE)
+@pytest.mark.sandbox_create_options(
+    lifecycle={"on_timeout": "pause", "auto_resume": True},
+    network={"allow_public_traffic": False},
+)
+def test_restricted_traffic_wakes_only_with_valid_token(sdk_sandbox, sdk_e2e_config):
+    token = sdk_sandbox.traffic_access_token()
+    assert token, "restricted sandbox must issue a traffic access token"
+    url, headers = public_route(public_url(sdk_sandbox), sdk_e2e_config)
+    token_header = TRAFFIC_ACCESS_TOKEN_HEADERS[0]
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
-    deadline = time.monotonic() + config.platform_lifecycle_poll_timeout
-    while time.monotonic() < deadline:
-        observed = sandbox_listed(sandbox_id, backend, config)
-        if observed is False:
-            return
-        time.sleep(1)
+    for bad_headers in (headers, {**headers, token_header: "invalid-token"}):
+        assert_forbidden(get_public_url(url, headers=bad_headers), "unauthorized wake")
+        assert fetch_state(sdk_sandbox) == "paused"
 
-    raise AssertionError(
-        f"sandbox {sandbox_id} was not absent from the list within "
-        f"{config.platform_lifecycle_poll_timeout}s (last observed={observed!r})"
+    response = get_public_url(
+        url, headers={**headers, token_header: token}, timeout=sdk_e2e_config.default_timeout,
     )
+    assert_public_response(response)
+    assert wait_until_running(sdk_sandbox, timeout=sdk_e2e_config.default_timeout) == "running"
+
+
+@pytest.mark.requires_capability(PLATFORM_LIFECYCLE)
+@pytest.mark.sandbox_create_options(lifecycle={"on_timeout": "pause", "auto_resume": False})
+def test_inbound_commands_prevent_pause_until_idle(sdk_sandbox, sdk_e2e_config):
+    idle = sdk_e2e_config.platform_lifecycle_idle_timeout
+    assert idle > 0, "the traffic test requires a positive idle timeout"
+    # Keep traffic flowing past the entire observation budget. Auto-resume is
+    # disabled so a premature pause cannot be hidden by the next command.
+    deadline = (
+        time.monotonic() + idle + sdk_e2e_config.platform_lifecycle_wait_margin
+        + sdk_e2e_config.platform_lifecycle_poll_timeout
+    )
+    while True:
+        result = sdk_sandbox.run_command("printf active", timeout=sdk_e2e_config.command_timeout)
+        assert_command_ok(result)
+        assert result.stdout == "active"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(idle / 3, remaining))
+
+    assert fetch_state(sdk_sandbox) == "running"
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
 
 @pytest.mark.requires_capability(RUN_CODE)
@@ -97,8 +134,7 @@ def test_lifecycle_auto_resume_preserves_state(sdk_sandbox, sdk_e2e_config):
     sdk_sandbox.write_file(_CHECKPOINT, "checkpoint-before-idle")
     before_file = sdk_sandbox.read_file(_CHECKPOINT)
 
-    if not wait_for_platform_pause(sdk_sandbox, sdk_e2e_config):
-        pytest.skip(PLATFORM_LIFECYCLE_SKIP_REASON)
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
     resumed = sdk_sandbox.run_code(_RESUME_CODE, timeout=sdk_e2e_config.run_code_timeout)
     assert_code_ok(resumed)
@@ -126,8 +162,7 @@ def test_lifecycle_auto_pause_manual_connect_allows_command_and_run_code(
     assert_code_ok(seed)
 
     sdk_sandbox.write_file(_CHECKPOINT, "checkpoint-before-manual-connect")
-    if not wait_for_platform_pause(sdk_sandbox, sdk_e2e_config):
-        pytest.skip(PLATFORM_LIFECYCLE_SKIP_REASON)
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
     resumed = sdk_sandbox.resume_or_connect(timeout=sdk_e2e_config.default_timeout)
     try:
@@ -171,8 +206,7 @@ def test_lifecycle_auto_pause_auto_resume_allows_command_and_run_code(
     assert_code_ok(seed)
 
     sdk_sandbox.write_file(_CHECKPOINT, "checkpoint-before-auto-resume")
-    if not wait_for_platform_pause(sdk_sandbox, sdk_e2e_config):
-        pytest.skip(PLATFORM_LIFECYCLE_SKIP_REASON)
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
     command = sdk_sandbox.run_command(
         "printf auto-resumed",
@@ -213,8 +247,7 @@ def test_lifecycle_auto_resume_is_reentrant(sdk_sandbox, sdk_e2e_config):
             timeout=sdk_e2e_config.run_code_timeout,
         )),
     ):
-        if not wait_for_platform_pause(sdk_sandbox, sdk_e2e_config):
-            pytest.skip(PLATFORM_LIFECYCLE_SKIP_REASON)
+        wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
         result = request()
         if expected_value.startswith("reentrant-"):
@@ -244,7 +277,6 @@ def test_manual_pause_before_auto_pause_timeout_remains_paused(
 
 @pytest.mark.requires_capability(PAUSE_RESUME)
 @pytest.mark.requires_capability(PLATFORM_LIFECYCLE)
-# sdk_sandbox injects timeout=platform_lifecycle_idle_timeout for requires_cubeproxy tests.
 @pytest.mark.sandbox_create_options(lifecycle={"on_timeout": "kill"})
 def test_manual_pause_before_auto_kill_timeout_is_deleted(
     sdk_sandbox,
@@ -262,22 +294,7 @@ def test_manual_pause_before_auto_kill_timeout_is_deleted(
     sdk_sandbox.pause(timeout=sdk_e2e_config.default_timeout)
     assert wait_until_paused(sdk_sandbox, timeout=sdk_e2e_config.default_timeout) == "paused"
 
-    idle_past_timeout(
-        sdk_e2e_config.platform_lifecycle_idle_timeout,
-        margin=sdk_e2e_config.platform_lifecycle_wait_margin,
-    )
-
-    destroyed, details = wait_for_platform_destroy(
-        sdk_sandbox,
-        sandbox_id,
-        sdk_backend,
-        sdk_e2e_config,
-    )
-    assert destroyed, (
-        "manual pause before auto-kill timeout must destroy the sandbox; "
-        f"{PLATFORM_LIFECYCLE_SKIP_REASON}; last_observed={details!r}"
-    )
-    _assert_sandbox_unlisted(sandbox_id, sdk_backend, sdk_e2e_config)
+    wait_for_platform_destroy(sandbox_id, sdk_backend, sdk_e2e_config)
 
 
 @pytest.mark.sandbox_create_options(lifecycle={"on_timeout": "kill"})
@@ -287,7 +304,6 @@ def test_lifecycle_auto_kill_makes_sandbox_unusable(
     sdk_e2e_config,
 ):
     sandbox_id = sdk_sandbox.sandbox_id
-    control_state = "unknown"
 
     result = sdk_sandbox.run_command(
         "printf auto-kill-seed",
@@ -295,25 +311,13 @@ def test_lifecycle_auto_kill_makes_sandbox_unusable(
     )
     assert_command_ok(result)
 
-    destroyed, details = wait_for_platform_destroy(
-        sdk_sandbox,
-        sandbox_id,
-        sdk_backend,
-        sdk_e2e_config,
-    )
+    wait_for_platform_destroy(sandbox_id, sdk_backend, sdk_e2e_config)
+    assert_connect_fails(sandbox_id, sdk_backend, sdk_e2e_config)
 
     with managed_control_sandbox(sdk_backend, sdk_e2e_config) as control:
-        control_state = fetch_state(control)
+        assert fetch_state(control) == "running"
         control_result = control.run_command(
             "printf control-ok",
             timeout=sdk_e2e_config.command_timeout,
         )
         assert_command_ok(control_result)
-
-    if not destroyed:
-        pytest.skip(
-            f"{PLATFORM_LIFECYCLE_SKIP_REASON}; last_observed={details!r}, "
-            f"control_state={control_state!r}"
-        )
-
-    assert control_state == "running"

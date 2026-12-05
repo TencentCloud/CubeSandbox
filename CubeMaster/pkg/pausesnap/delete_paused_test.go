@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
@@ -312,6 +313,47 @@ func TestTryDeletePausedRetriesDeleteFailedWithTombstone(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
+func TestDeleteRefusesUnknownAndConfirmedStates(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, cleans := mockCubeletOK(t)
+	for _, state := range []string{"FUTURE", statusExpiryConfirmed} {
+		seedPauseBinding(t, db, state, "snap-"+state, state, "127.0.0.1")
+		handled, err := TryDeletePaused(t.Context(), "request", state, "127.0.0.1")
+		require.True(t, handled)
+		require.Error(t, err)
+		r, err := GetBySandbox(t.Context(), state)
+		require.NoError(t, err)
+		require.Equal(t, state, r.Status)
+		old := *r
+		old.Status = StatusReady // State observed before the node probe or Delete RPC.
+		require.ErrorIs(t, DeleteObservedBinding(t.Context(), &old), ErrNotFound)
+		require.ErrorIs(t, DeleteObservedBinding(t.Context(), r), ErrNotFound)
+		_, err = GetBySandbox(t.Context(), state)
+		require.NoError(t, err)
+	}
+	require.Empty(t, *destroys)
+	require.Empty(t, *cleans)
+}
+
+func TestTryDeletePausedCleansInterruptedResuming(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, cleans := mockCubeletOK(t)
+	seedPauseBinding(t, db, "sb-resuming", "snap-resuming", StatusReady, "10.0.0.1")
+	_, err := BeginResume(t.Context(), "sb-resuming", "snap-resuming", "node-2", "10.0.0.2", "req-r")
+	require.NoError(t, err)
+
+	handled, err := TryDeletePaused(t.Context(), "req-del", "sb-resuming", "10.0.0.1")
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, *destroys, 2)
+	require.Equal(t, "10.0.0.2:50051", (*destroys)[0].addr)
+	require.Equal(t, "10.0.0.1:50051", (*destroys)[1].addr)
+	require.Len(t, *cleans, 1)
+	require.Equal(t, "snap-resuming", (*cleans)[0].req.GetTemplateID())
+	_, err = GetBySandbox(t.Context(), "sb-resuming")
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestPausedBindingDeleteFailureKeepsWarnOnlyResult(t *testing.T) {
 	db := setupPauseDeleteTest(t)
 	seedPauseBinding(t, db, "sb-binding-fail", "snap-binding-fail", statusReady, "10.0.0.7")
@@ -386,6 +428,55 @@ func TestDropPausedTombstoneReturnsRPCError(t *testing.T) {
 
 	err := DropPausedTombstone(context.Background(), "req-x", "sb-x", "10.0.0.8")
 	require.ErrorContains(t, err, "tombstone rpc failed")
+}
+
+func TestDueNodeCleanupRequiresBoundAcknowledgement(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	ctx := context.Background()
+	seedPauseBinding(t, db, "sb", "snap", StatusReady, "127.0.0.1")
+	due := time.Now().Add(-time.Second).UnixMilli()
+	require.NoError(t, SetIdleExpiry(ctx, "sb", "snap", "policy", &due))
+	d := DueBinding{SandboxID: "sb", SnapshotID: "snap", NodeID: "node-1", IdlePolicyID: "policy", IdleKillDueAtMS: due}
+	r := mustGetDueRecord(t, ctx, d)
+	old := updatePausedOnCubelet
+	t.Cleanup(func() { updatePausedOnCubelet = old })
+	for _, reply := range []string{"unreachable", "legacy", "missing-proof", "wrong-snap", "wrong-policy", "wrong-request", "success"} {
+		t.Run(reply, func(t *testing.T) {
+			updatePausedOnCubelet = func(_ context.Context, addr string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+				require.Equal(t, "127.0.0.2:50051", addr, "use resolved endpoint, not stored NodeIP")
+				require.Equal(t, "idle_delete_paused", req.Annotations[constants.CubeAnnotationsUpdateAction])
+				require.Equal(t, d.SnapshotID, req.Annotations["cube.master.idle.snapshot_id"])
+				rsp := &cubebox.UpdateCubeSandboxResponse{RequestID: req.RequestID, Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}, ExtInfo: map[string][]byte{
+					"cube.master.idle.snapshot_id": []byte(d.SnapshotID),
+					"cube.master.idle.policy_id":   []byte(d.IdlePolicyID),
+				}}
+				switch reply {
+				case "wrong-policy":
+					rsp.ExtInfo["cube.master.idle.policy_id"] = []byte("superseded")
+				case "unreachable":
+					return nil, errors.New("unreachable")
+				case "legacy":
+					rsp.Ret.RetCode = cubeleterrorcode.ErrorCode_InvalidParamFormat
+				case "missing-proof":
+					rsp.ExtInfo = nil
+				case "wrong-snap":
+					rsp.ExtInfo["cube.master.idle.snapshot_id"] = []byte("prior")
+				case "wrong-request":
+					rsp.RequestID = "prior"
+				}
+				return rsp, nil
+			}
+			err := RemoveDueOnNode(ctx, d, r, "127.0.0.2")
+			if reply == "success" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			// Without a Master commit, even an acknowledged node operation must
+			// leave the binding: an uncertain execution cannot discard the trail.
+			require.True(t, d.Matches(mustGetDueRecord(t, ctx, d), time.Now().UnixMilli()))
+		})
+	}
 }
 
 func TestPausedDeleteToleratesExistingNodeReplies(t *testing.T) {

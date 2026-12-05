@@ -417,6 +417,19 @@ func hostDNSAllowOutCIDRs(ctx context.Context) []string {
 	return cidrs
 }
 
+// ReadSandboxActivity returns the active TAP ifindex and kernel monotonic
+// timestamp. Unsupported runtimes opt out rather than guessing from traffic.
+func ReadSandboxActivity(id string) (uint32, uint64, error) {
+	if dnm != nil && dnm.tapPlugin != nil {
+		if r, ok := dnm.tapPlugin.networkRuntime.(interface {
+			ReadSandboxActivity(string) (uint32, uint64, error)
+		}); ok {
+			return r.ReadSandboxActivity(id)
+		}
+	}
+	return 0, 0, ErrSandboxNetworkNotActive
+}
+
 // IsSandboxNetworkNotActive reports whether err means the sandbox has no active
 // network, which is a caller mistake (wrong or stopped sandbox) rather than a
 // node-side failure.

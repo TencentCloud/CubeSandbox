@@ -48,7 +48,7 @@ echo "OK external Grafana admin Secret supported"
 
 render --set observability.logs.components.enabled=true \
   --set cubeNode.hostNetwork=false > "$TMP_DIR/components.yaml"
-for container in cube-master cube-api cube-ops cube-templatecenter cubelet cube-proxy cube-lifecycle-manager; do
+for container in cube-master cube-api cube-ops cube-templatecenter cubelet cube-proxy; do
   grep -Fq "/var/log/pods/cube-system_*_*/${container}/*.log" "$TMP_DIR/components.yaml"
   grep -Fq "value: \"cubesandbox-${container}\"" "$TMP_DIR/components.yaml"
 done

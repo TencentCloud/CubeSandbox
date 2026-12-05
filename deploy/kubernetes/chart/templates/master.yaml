@@ -51,6 +51,16 @@ spec:
           {{- end }}
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: CUBE_IDLE_NODE_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.lifecycle.existingSecret | quote }}
+                  key: node-tokens
+            - name: CUBE_IDLE_PROXY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.lifecycle.existingSecret | quote }}
+                  key: proxy-token
             - name: CUBE_MASTER_CONFIG_PATH
               value: /usr/local/services/cubetoolbox/CubeMaster/conf.yaml
             - name: CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR

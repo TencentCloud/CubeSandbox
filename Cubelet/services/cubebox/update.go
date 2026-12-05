@@ -60,7 +60,11 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		InstanceID:   req.SandboxID,
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	if hasIdleCondition(req.Annotations) {
+		log.G(ctx).Infof("conditional Update: sandbox=%s request=%s action=%s", req.SandboxID, req.RequestID, action)
+	} else {
+		log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	}
 	start := time.Now()
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -91,6 +95,28 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return rsp, nil
 	}
 	rt.CalleeAction = action
+	if action == "idle_delete_running" || action == "idle_delete_paused" {
+		// The shared Destroy implementation takes the lifecycle lock itself.
+		// Do not forward arbitrary debug or tombstone annotations to it.
+		a := make(map[string]string)
+		for _, k := range []string{idleNodeKey, idlePolicyKey, idleIfindexKey, idleSnapshotKey, constants.MasterAnnotationStorageBackend} {
+			a[k] = req.Annotations[k]
+		}
+		mode := "kill"
+		if action == "idle_delete_paused" {
+			mode = "paused_kill"
+			a[constants.AnnotationPauseDeleteTombstone] = "true"
+		}
+		d, err := s.destroySandbox(ctx, &cubebox.DestroyCubeSandboxRequest{RequestID: req.RequestID, SandboxID: req.SandboxID, Annotations: a}, mode)
+		if err != nil {
+			return nil, err
+		}
+		rsp.Ret, rsp.ExtInfo = d.Ret, d.ExtInfo
+		if rsp.Ret != nil && ret.IsSuccessCode(rsp.Ret.RetCode) {
+			idleReceipt(rsp, req.Annotations)
+		}
+		return rsp, nil
+	}
 
 	var pauseLockSpan trace.Span
 	if pauseRoot != nil {
@@ -121,11 +147,47 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	}
 	rt.CalleeAction = action
 	switch action {
+	case "idle_remaining":
+		if s.idle == nil || req.Annotations[idleNodeKey] != s.idle.node {
+			reason := "idle_control_disabled"
+			if s.idle != nil {
+				reason = "node_mismatch"
+			}
+			log.G(ctx).Infof("idle_remaining rejected sandbox=%s: %s", req.SandboxID, reason)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = reason
+			return rsp, nil
+		}
+		evidence, err := s.idle.remainingInfo(sb, req.Annotations[idlePolicyKey])
+		if err != nil {
+			log.G(ctx).Infof("idle_remaining rejected sandbox=%s: %v", req.SandboxID, err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+		} else {
+			rsp.ExtInfo = evidence
+		}
+		return rsp, nil
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
-	case constants.UpdateActionPause:
+	case constants.UpdateActionPause, "idle_pause":
+		if (action == "idle_pause") != hasIdleCondition(req.Annotations) {
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = "mismatched idle pause annotations"
+			return rsp, nil
+		}
+		if action == "idle_pause" {
+			if err := s.idle.verifyRunningIdle(sb, req.Annotations, "pause"); err != nil {
+				log.G(ctx).Infof("idle_pause rejected sandbox=%s: %v", req.SandboxID, err)
+				rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+				rsp.Ret.RetMsg = err.Error()
+				if idleStateIs(sb, cubebox.ContainerState_CONTAINER_RUNNING) {
+					markIdlePauseNotStarted(req, rsp, cubeBoxLabel(sb, constants.MasterAnnotationPauseSnapshotID))
+				}
+				return rsp, nil
+			}
+		}
 		// Pause is CubeCow-only: Master-allocated snap-* + PauseToSnapshot + shim exit.
 		if !storage.IsCowBackend() {
 			rsp.Ret.RetMsg = "pause requires cubecow storage backend; legacy pausevm is removed"
@@ -135,6 +197,9 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		// Rebind rsp so the deferred root span and logging see the real code.
 		res, err := s.updateWithPauseCow(ctx, req, sb)
 		rsp = res
+		if action == "idle_pause" && err == nil && res.GetRet() != nil && ret.IsSuccessCode(res.GetRet().GetRetCode()) {
+			idleReceipt(res, req.Annotations)
+		}
 		return res, err
 	case constants.UpdateActionNetwork:
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
@@ -148,6 +213,19 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
+}
+
+// Only callers on the pre-freeze path may certify that it is safe for Master
+// to abort CREATING. A repeated attempt at an already stamped snapshot cannot
+// prove that an earlier invocation never affected the VM.
+func markIdlePauseNotStarted(req *cubebox.UpdateCubeSandboxRequest, rsp *cubebox.UpdateCubeSandboxResponse, priorSnapshot string) {
+	a := req.GetAnnotations()
+	snap, err := resolvePauseSnapshotID(req)
+	if err != nil || snap == priorSnapshot || a[constants.MasterAnnotationsUpdateAction] != "idle_pause" || req.GetRequestID() == "" || a[idleNodeKey] == "" || a[idlePolicyKey] == "" || a[idleIfindexKey] == "" {
+		return
+	}
+	idleReceipt(rsp, a)
+	rsp.ExtInfo[idlePrefix+"not_started"] = []byte("true")
 }
 
 func addSandboxTaskMetaData(ctx context.Context, sandboxID string) context.Context {

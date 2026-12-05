@@ -18,7 +18,6 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -48,7 +47,6 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
-      - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
       - 'cubecow/**'
@@ -83,7 +81,6 @@ on:
           - cubedb
           - blobstore
           - redisx
-          - cube-lifecycle-manager
           - cubelet
           - agent
           - hypervisor
@@ -155,7 +152,6 @@ jobs:
             add_component "cubedb"
             add_component "blobstore"
             add_component "redisx"
-            add_component "cube-lifecycle-manager"
             add_component "cubelet"
             add_component "agent"
             add_component "hypervisor"
@@ -183,7 +179,6 @@ jobs:
               cubedb) add_component "cubedb" ;;
               blobstore) add_component "blobstore" ;;
               redisx) add_component "redisx" ;;
-              cube-lifecycle-manager) add_component "cube-lifecycle-manager" ;;
               cubelet) add_component "cubelet" ;;
               agent) add_component "agent" ;;
               hypervisor) add_component "hypervisor" ;;
@@ -304,9 +299,6 @@ jobs:
                   add_component "cubelet"
                   add_component "volume-cos-rpc"
                   ;;
-                cube-lifecycle-manager/*)
-                  add_component "cube-lifecycle-manager"
-                  ;;
                 cubecow/*)
                   add_component "cubecow"
                   ;;
@@ -371,7 +363,6 @@ jobs:
                     elif . == "cubedb" then "CubeDB"
                     elif . == "blobstore" then "Blobstore"
                     elif . == "redisx" then "Redis Cluster"
-                    elif . == "cube-lifecycle-manager" then "Cube Lifecycle Manager"
                     elif . == "cubelet" then "Cubelet"
                     elif . == "cubevs" then "CubeVS"
                     elif . == "agent" then "Agent"
@@ -398,7 +389,6 @@ jobs:
                     elif . == "cubedb" then "cubedb-test"
                     elif . == "blobstore" then "blobstore-test"
                     elif . == "redisx" then "redisx-test"
-                    elif . == "cube-lifecycle-manager" then "cube-lifecycle-manager-test"
                     elif . == "cubelet" then "cubelet-test"
                     elif . == "cubevs" then "cubevs-test"
                     elif . == "agent" then "agent-test"

@@ -50,12 +50,14 @@ type PauseSnapshotRecord struct {
 	ID                  uint      `gorm:"primaryKey"`
 	CreatedAt           time.Time `gorm:"column:created_at"`
 	UpdatedAt           time.Time `gorm:"column:updated_at"`
-	SnapshotID          string    `json:"snapshot_id" gorm:"column:snapshot_id"`
+	SnapshotID          string    `json:"snapshot_id" gorm:"column:snapshot_id;index:idx_pause_idle_due,priority:3"`
 	SandboxID           string    `json:"sandbox_id" gorm:"column:sandbox_id"`
 	NodeID              string    `json:"node_id" gorm:"column:node_id"`
 	NodeIP              string    `json:"node_ip" gorm:"column:node_ip"`
 	InstanceType        string    `json:"instance_type" gorm:"column:instance_type"`
-	Status              string    `json:"status" gorm:"column:status"`
+	Status              string    `json:"status" gorm:"column:status;index:idx_pause_idle_due,priority:1"`
+	IdlePolicyID        string    `json:"-" gorm:"column:idle_policy_id;size:64"`
+	IdleKillDueAtMS     *int64    `json:"-" gorm:"column:idle_kill_due_at_ms;index:idx_pause_idle_due,priority:2"`
 	LastError           string    `json:"last_error" gorm:"column:last_error"`
 	PluginVolumeIDs     string    `json:"plugin_volume_ids" gorm:"column:plugin_volume_ids"`
 	Backend             string    `json:"backend" gorm:"column:backend"`

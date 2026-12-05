@@ -34,4 +34,5 @@ fi
 # having it set keeps the later enable to a single edit.
 export CUBE_TEMPLATE_CENTER_ADDR="${CUBE_TEMPLATE_CENTER_ADDR:-http://127.0.0.1:8090}"
 
+load_idle_role_env cubemaster
 exec "${CUBEMASTER_BIN}"

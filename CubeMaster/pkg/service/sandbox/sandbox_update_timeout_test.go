@@ -12,10 +12,54 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
+
+func TestConnectResumeOpensWindowWithoutShorteningPolicy(t *testing.T) {
+	const id = "sb-connect-resume"
+	for _, tc := range []struct {
+		name       string
+		stored     int
+		requested  *int
+		minimum    bool
+		wantWindow int
+	}{
+		{"shorter connect keeps old window", 600, types.TimeoutPtr(30), true, 600},
+		{"longer connect extends", 30, types.TimeoutPtr(600), true, 600},
+		{"finite connect cannot replace never", -1, types.TimeoutPtr(30), true, -1},
+		{"connect can request never", 600, types.TimeoutPtr(-1), true, -1},
+		{"explicit resume can shorten", 600, types.TimeoutPtr(30), false, 30},
+		{"explicit resume can replace never", -1, types.TimeoutPtr(30), false, 30},
+		{"nil uses stored window", 60, nil, false, 60},
+		{"zero uses stored window", 60, types.TimeoutPtr(0), false, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mockTimeoutProvider{returnDeadlines: map[string]DeadlineInfo{
+				id: {Found: true, TimeoutSeconds: &tc.stored},
+			}}
+			SetTimeoutProvider(p)
+			t.Cleanup(func() { SetTimeoutProvider(nil) })
+			req := &types.UpdateRequest{SandboxID: id, Action: "resume", Timeout: tc.requested, MinimumRemaining: tc.minimum}
+			if err := rebaseResumePolicy(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if !p.called || p.lastSandboxID != id || p.lastTimeoutSeconds != tc.wantWindow {
+				t.Fatalf("refresh=%t, window=%d; want a fresh %d-second window", p.called, p.lastTimeoutSeconds, tc.wantWindow)
+			}
+		})
+	}
+}
+
+func TestResumeRebaseRejectsUnavailablePolicy(t *testing.T) {
+	for _, p := range []TimeoutProvider{nil, &mockTimeoutProvider{}, &mockTimeoutProvider{returnErr: errors.New("store unavailable")}} {
+		SetTimeoutProvider(p)
+		if err := rebaseResumePolicy(context.Background(), &types.UpdateRequest{SandboxID: "s", Action: "resume"}); err == nil {
+			t.Error("an unconfirmed policy must not open a new idle window")
+		}
+	}
+	t.Cleanup(func() { SetTimeoutProvider(nil) })
+}
 
 func TestUpdateResumeRejectsTimeoutBelowNever(t *testing.T) {
 	ctx := context.Background()
@@ -62,156 +106,6 @@ func TestUpdateResumeRejectsTimeoutBelowNever(t *testing.T) {
 			t.Fatalf("timeout=-1 must not fail timeout validation, got ret=%+v", rsp.Ret)
 		}
 	})
-}
-
-func TestPublishUpdateTimeoutValueMatrix(t *testing.T) {
-	const sandboxID = "sb-publish-update-timeout-matrix"
-	ctx := context.Background()
-
-	cases := []struct {
-		name        string
-		req         *types.UpdateRequest
-		wantCalled  bool
-		wantTimeout int
-	}{
-		{name: "nil request", req: nil},
-		{
-			name: "pause ignores timeout",
-			req: &types.UpdateRequest{
-				SandboxID: sandboxID,
-				Action:    "pause",
-				Timeout:   types.TimeoutPtr(types.NeverTimeout),
-			},
-		},
-		{
-			name: "nil timeout preserves stored",
-			req:  &types.UpdateRequest{SandboxID: sandboxID, Action: "resume"},
-		},
-		{
-			name: "zero timeout preserves stored",
-			req: &types.UpdateRequest{
-				SandboxID: sandboxID,
-				Action:    "resume",
-				Timeout:   types.TimeoutPtr(0),
-			},
-		},
-		{
-			name:        "never timeout publishes -1",
-			req:         &types.UpdateRequest{SandboxID: sandboxID, Action: "resume", Timeout: types.TimeoutPtr(types.NeverTimeout)},
-			wantCalled:  true,
-			wantTimeout: types.NeverTimeout,
-		},
-		{
-			name:        "positive timeout publishes N",
-			req:         &types.UpdateRequest{SandboxID: sandboxID, Action: "resume", Timeout: types.TimeoutPtr(120)},
-			wantCalled:  true,
-			wantTimeout: 120,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			provider := &mockTimeoutProvider{}
-			SetTimeoutProvider(provider)
-			defer SetTimeoutProvider(nil)
-
-			publishUpdateTimeout(ctx, tc.req)
-			if provider.called != tc.wantCalled {
-				t.Fatalf("provider called=%v, want %v", provider.called, tc.wantCalled)
-			}
-			if tc.wantCalled && provider.lastTimeoutSeconds != tc.wantTimeout {
-				t.Fatalf("provider timeout=%d, want %d", provider.lastTimeoutSeconds, tc.wantTimeout)
-			}
-			if tc.wantCalled && provider.lastSandboxID != sandboxID {
-				t.Fatalf("provider sandboxID=%s, want %s", provider.lastSandboxID, sandboxID)
-			}
-		})
-	}
-}
-
-func TestUpdateResumePublishesTimeoutOnlyOnSuccess(t *testing.T) {
-	const sandboxID = "sb-update-resume-publish-on-success"
-	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
-		SandboxID: sandboxID,
-		HostIP:    "127.0.0.1",
-	})
-	defer localcache.DeleteSandboxCache(sandboxID)
-
-	provider := &mockTimeoutProvider{}
-	SetTimeoutProvider(provider)
-	defer SetTimeoutProvider(nil)
-
-	t.Run("success publishes timeout", func(t *testing.T) {
-		provider.called = false
-		stubResumeUpdate(t, successResumeRes())
-		rsp := Update(context.Background(), resumeTimeoutReq(sandboxID, 120))
-		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-			t.Fatalf("successful resume should stay success, got ret=%+v", rsp.Ret)
-		}
-		if !provider.called || provider.lastTimeoutSeconds != 120 {
-			t.Fatalf("successful resume should publish timeout=120, called=%v timeout=%d",
-				provider.called, provider.lastTimeoutSeconds)
-		}
-	})
-
-	t.Run("failed resume does not publish", func(t *testing.T) {
-		provider.called = false
-		provider.lastTimeoutSeconds = 0
-		stubResumeUpdate(t, &types.Res{
-			Ret: &types.Ret{
-				RetCode: int(errorcode.ErrorCode_MasterInternalError),
-				RetMsg:  "resume failed",
-			},
-		})
-		rsp := Update(context.Background(), resumeTimeoutReq(sandboxID, 120))
-		if rsp.Ret.RetCode != int(errorcode.ErrorCode_MasterInternalError) {
-			t.Fatalf("failed resume should keep its error, got ret=%+v", rsp.Ret)
-		}
-		if provider.called {
-			t.Fatal("failed resume must not rewrite timeout metadata")
-		}
-	})
-}
-
-func TestUpdateResumeSucceedsWhenTimeoutProviderFails(t *testing.T) {
-	const sandboxID = "sb-update-resume-provider-error"
-	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
-		SandboxID: sandboxID,
-		HostIP:    "127.0.0.1",
-	})
-	defer localcache.DeleteSandboxCache(sandboxID)
-
-	provider := &mockTimeoutProvider{returnErr: errors.New("mock provider error")}
-	SetTimeoutProvider(provider)
-	defer SetTimeoutProvider(nil)
-	stubResumeUpdate(t, successResumeRes())
-
-	rsp := Update(context.Background(), resumeTimeoutReq(sandboxID, types.NeverTimeout))
-	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		t.Fatalf("provider failure must not change a successful resume, got ret=%+v", rsp.Ret)
-	}
-	if !provider.called {
-		t.Fatal("expected RefreshTimeout to be attempted")
-	}
-}
-
-func resumeTimeoutReq(sandboxID string, timeout int) *types.UpdateRequest {
-	return &types.UpdateRequest{
-		RequestID:    "req-resume-timeout",
-		SandboxID:    sandboxID,
-		InstanceType: "cubebox",
-		Action:       "resume",
-		Timeout:      types.TimeoutPtr(timeout),
-	}
-}
-
-func successResumeRes() *types.Res {
-	return &types.Res{
-		Ret: &types.Ret{
-			RetCode: int(errorcode.ErrorCode_Success),
-			RetMsg:  errorcode.ErrorCode_Success.String(),
-		},
-	}
 }
 
 func stubResumeUpdate(t *testing.T, resumeRsp *types.Res) {

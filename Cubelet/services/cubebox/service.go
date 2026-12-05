@@ -230,6 +230,7 @@ func init() {
 			restarts.Recover()
 			restarts.startStatusReporter()
 			restarts.startStabilizer()
+			s.startIdleObserver(ic.Context)
 
 			go func() {
 				CubeLog.Info("Start subscribing containerd event")
@@ -264,6 +265,7 @@ type service struct {
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
 	restarts              *restartMgr
+	idle                  *idleObserver
 
 	otherRuntime *ociRuntime
 
@@ -775,10 +777,17 @@ func getAllocatedPort(createInfo *workflow.CreateContext) []*cubebox.PortMapping
 }
 
 func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+	return s.destroySandbox(ctx, req, "")
+}
+
+// idleAction is nonempty only for a dedicated conditional Update. Destroy RPC
+// itself never accepts idle preconditions or grants a conditional capability.
+func (s *service) destroySandbox(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest, idleAction string) (*cubebox.DestroyCubeSandboxResponse, error) {
 	ctx, span := telemetry.StartIfTraced(telemetry.ExtractGRPC(ctx), telemetry.SpanDelete,
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, req.GetSandboxID())))
-	if s.restarts != nil {
+	conditional := hasIdleCondition(req.GetAnnotations())
+	if !conditional && s.restarts != nil {
 		s.restarts.Stop(req.GetSandboxID())
 	}
 	rsp := &cubebox.DestroyCubeSandboxResponse{
@@ -788,6 +797,11 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		ExtInfo:   map[string][]byte{},
 	}
 	defer func() { telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode())) }()
+	if conditional != (idleAction != "") {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = "conditional delete requires a dedicated idle Update"
+		return rsp, nil
+	}
 	start := time.Now()
 	destroyInfo := &workflow.DestroyContext{
 		DestroyInfo: req,
@@ -815,7 +829,11 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		"cubeboxID": req.SandboxID,
 		"step":      "cubeboxDestroy",
 	})
-	log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", req)
+	if conditional {
+		stepLog.Infof("conditional Destroy: request=%s", req.RequestID)
+	} else {
+		log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", req)
+	}
 
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -861,6 +879,11 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	}
 	ctx = namespaces.WithNamespace(ctx, ns)
 
+	if conditional && req.GetAnnotations()["cube.debug.cleanup"] == "true" {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = "idle action cannot request debug cleanup"
+		return rsp, nil
+	}
 	if req.GetAnnotations() != nil {
 		if set := req.GetAnnotations()["cube.debug.shim_create_fail"]; set == "true" {
 			ctx = context.WithValue(ctx, "debug_create_fail", set)
@@ -903,7 +926,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
 	ctx = log.WithLogger(ctx, stepLog)
 
-	if getErr == nil && constants.IsCubeRuntime(ctx) {
+	if idleAction == "paused_kill" || (getErr == nil && constants.IsCubeRuntime(ctx)) {
 		// Serialize Destroy with Pause/Resume. CoW Pause already exited the shim;
 		// Destroy never wakes a paused sandbox (no resume-before-delete).
 		lockDeadline, ok := deleteLifecycleLockDeadline(ctx, time.Now())
@@ -926,6 +949,30 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		ctx = log.WithLogger(ctx, stepLog)
 	}
 
+	if conditional {
+		if idleAction == "paused_kill" {
+			gone, err := s.prepareIdlePausedDelete(ctx, req, sb, getErr)
+			if err != nil {
+				stepLog.Infof("conditional paused delete rejected: %v", err)
+				rsp.Ret = &errorcode.Ret{RetCode: errorcode.ErrorCode_PreConditionFailed, RetMsg: err.Error()}
+				return rsp, nil
+			}
+			if gone {
+				return rsp, nil
+			}
+		} else if getErr != nil || sb == nil || sb.ID != req.SandboxID || !constants.IsCubeRuntime(ctx) || isPauseKeepTombstone(req) {
+			rsp.Ret = &errorcode.Ret{RetCode: errorcode.ErrorCode_PreConditionFailed, RetMsg: "idle action has no matching local runtime"}
+			return rsp, nil
+		} else if err := s.idle.verifyRunningIdle(sb, req.Annotations, idleAction); err != nil {
+			stepLog.Infof("conditional running delete rejected: %v", err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+			return rsp, nil
+		}
+		if s.restarts != nil {
+			s.restarts.Stop(req.SandboxID)
+		}
+	}
 	if getErr == nil {
 		// Marker-before-destroy for storage CDP hooks. Pause keep-tombstone
 		// clears it after wipe so the PAUSED row is not treated as user-deleted.

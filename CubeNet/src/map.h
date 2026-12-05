@@ -227,6 +227,29 @@ struct {
 	__type(value, struct dns_response_state);
 } dns_response_state SEC(".maps");
 
+struct activity_sample {
+	struct bpf_spin_lock lock;
+	__u32 reserved;
+	__u64 last_ns;
+	__u64 notified_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_ENTRIES);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, __u32);
+	__type(value, struct activity_sample);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} tap_activity SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} activity_events SEC(".maps");
+
 /* Per-sandbox traffic counters keyed by sandbox IP. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);

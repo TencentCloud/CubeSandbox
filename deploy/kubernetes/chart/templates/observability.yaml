@@ -40,7 +40,7 @@
 {{- $componentLogs := $obs.logs.components | default dict -}}
 {{- $componentLogsEnabled := $componentLogs.enabled | default false -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
-{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
+{{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy") -}}
 {{- if and $componentLogsEnabled (not $obs.logs.enabled) -}}
 {{- fail "observability.logs.components.enabled requires observability.logs.enabled=true" -}}
 {{- end -}}

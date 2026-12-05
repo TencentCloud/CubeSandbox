@@ -45,7 +45,6 @@ CUBE_COREDNS_TEMPLATE_DIR="${SCRIPT_DIR}/coredns"
 CUBE_SUPPORT_TEMPLATE_DIR="${SCRIPT_DIR}/support"
 CUBE_WEBUI_TEMPLATE_DIR="${SCRIPT_DIR}/webui"
 CUBE_SYSTEMD_TEMPLATE_DIR="${SCRIPT_DIR}/systemd"
-CUBE_LCM_TEMPLATE_DIR="${SCRIPT_DIR}/cube-lifecycle-manager"
 CUBE_PROXY_SOURCE_DIR="${ONE_CLICK_CUBE_PROXY_SOURCE_DIR:-${ROOT_DIR}/CubeProxy}"
 CUBE_EGRESS_SOURCE_DIR="${ONE_CLICK_CUBE_EGRESS_SOURCE_DIR:-${ROOT_DIR}/CubeEgress}"
 WEB_SOURCE_DIR="${ONE_CLICK_WEB_SOURCE_DIR:-${ROOT_DIR}/web}"
@@ -421,11 +420,6 @@ components["cube-egress"] = {
     "commit": cube_commit,
     "build_time": cube_build_time,
 }
-components["cube-lifecycle-manager"] = {
-    "version": cube_version,
-    "commit": cube_commit,
-    "build_time": cube_build_time,
-}
 
 # ── CubeS3lvol (s3lvol release directory; present only when the builder
 #    wrapper supplied ONE_CLICK_S3LVOL_DIR) ──
@@ -777,7 +771,6 @@ mkdir -p \
   "${PACKAGE_ROOT}/ops-agent/bin" \
   "${PACKAGE_ROOT}/ops-agent/conf" \
   "${PACKAGE_ROOT}/cubeproxy" \
-  "${PACKAGE_ROOT}/cube-lifecycle-manager" \
   "${PACKAGE_ROOT}/coredns" \
   "${PACKAGE_ROOT}/webui" \
   "${PACKAGE_ROOT}/webui/dist" \
@@ -913,12 +906,6 @@ generate_cube_proxy_nginx_template \
   "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
   "${PACKAGE_ROOT}/cubeproxy/nginx.conf.template"
 
-# cube-lifecycle-manager: docker-compose template only. Like cube-egress,
-# the runtime image is pre-published to cube-sandbox-{int,cn}.tencentcloudcr.com
-# by `make push` from the cube-lifecycle-manager/ source tree; up-cube-
-# lifecycle-manager.sh `docker pull`s it at deploy time. No source ships
-# inside the bundle.
-copy_dir_contents "${CUBE_LCM_TEMPLATE_DIR}" "${PACKAGE_ROOT}/cube-lifecycle-manager"
 build_web_dist "${PACKAGE_ROOT}/webui/dist"
 copy_dir_contents "${CUBE_SUPPORT_TEMPLATE_DIR}" "${PACKAGE_ROOT}/support"
 copy_file "${MKCERT_BIN_ASSET}" "${PACKAGE_ROOT}/support/bin/mkcert"

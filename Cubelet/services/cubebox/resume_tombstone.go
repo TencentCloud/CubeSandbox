@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -18,6 +21,60 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
+
+// prepareIdlePausedDelete verifies that a conditional paused expiry request
+// targets this node and the exact paused snapshot, cleans up the pause package,
+// and returns alreadyGone=true on idempotent replay when both tombstone and
+// snapshot catalog are already absent. Called while holding sandboxLifecycleLocks.
+func (s *service) prepareIdlePausedDelete(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest, sb *cubeboxstore.CubeBox, getErr error) (alreadyGone bool, err error) {
+	a := req.GetAnnotations()
+	if s.idle == nil {
+		return false, errors.New("idle_control_disabled")
+	}
+	if a[idleNodeKey] != s.idle.node {
+		return false, fmt.Errorf("node_mismatch: got %q want %q", a[idleNodeKey], s.idle.node)
+	}
+	snapID := a[idleSnapshotKey]
+	if snapID == "" || a[idlePolicyKey] == "" || a[idleIfindexKey] != "" || req.GetRequestID() == "" {
+		return false, errors.New("invalid_paused_delete_conditions")
+	}
+	backend, err := storageBackendFromAnnotations(a)
+	if err != nil {
+		return false, fmt.Errorf("invalid_storage_backend: %w", err)
+	}
+
+	// Idempotent replay: if the tombstone row is already gone and the snapshot
+	// catalog is also gone, the prior cleanup already completed.
+	if errors.Is(getErr, utils.ErrorKeyNotFound) {
+		_, catErr := getLocalSnapshotForFn(ctx, backend, snapID)
+		if errors.Is(catErr, storage.ErrSnapshotCatalogNotFound) {
+			return true, nil
+		}
+		return false, errors.New("paused_tombstone_missing_with_live_snapshot")
+	}
+	if getErr != nil || sb == nil || sb.ID != req.SandboxID || !constants.IsCubeRuntime(ctx) {
+		return false, errors.New("paused_sandbox_not_found")
+	}
+	if !idleStateIs(sb, cubebox.ContainerState_CONTAINER_PAUSED) {
+		return false, errors.New("sandbox_not_paused")
+	}
+	if stampedPauseSnapshotID(sb) != snapID {
+		return false, errors.New("snapshot_mismatch")
+	}
+
+	clean, err := s.cleanupTemplate(ctx, &cubebox.CleanupTemplateRequest{
+		RequestID:  req.RequestID,
+		TemplateID: snapID,
+		Backend:    backend,
+	}, true)
+	if err != nil {
+		return false, fmt.Errorf("cleanup_pause_package: %w", err)
+	}
+	if clean.GetRet() == nil || !ret.IsSuccessCode(clean.GetRet().GetRetCode()) {
+		return false, fmt.Errorf("cleanup_pause_package_failed: %s", clean.GetRet().GetRetMsg())
+	}
+	return false, nil
+}
 
 // armPausedTombstone snapshots the local PAUSED row before the create workflow
 // runs any step. Arming up front covers failures in earlier workflow steps

@@ -95,7 +95,7 @@ if [[ -n "${CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK:-}" ]]; then
   export CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK
 fi
 
-# Redis (optional). CubeProxy/LCM use the same derivation (CUBE_EXTERNAL → CUBE_SANDBOX).
+# Redis (optional). CubeProxy uses the same derivation (CUBE_EXTERNAL → CUBE_SANDBOX).
 # CubeOps splits host/port/password (no REDIS_URL) and assembles the connection internally.
 # A preserved REDIS_URL has higher priority inside CubeOps and would bypass
 # REDIS_DB, so managed one-click starts must remove it.

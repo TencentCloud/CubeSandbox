@@ -23,6 +23,28 @@ This directory is used to build and deliver the single-machine one-click release
 - `scripts/one-click/`: Validation and maintenance helpers used by the systemd-managed deployment after installation.
 - `terraform/tencentcloud/`: Terraform deployer for a **clustered** CubeSandbox on Tencent Cloud (TKE control plane + CVM compute nodes). `create.sh` is the entry point; `destroy.sh` tears everything down. These files are shipped both at the release-bundle top level and inside `sandbox-package` (see "Tencent Cloud Cluster Deployment").
 
+## Lifecycle prerequisites (control and compute hosts)
+
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens. For a TKE control plane with CVM compute hosts, follow the separate Secret and per-node provisioning instructions in [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example).
+
+Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`, separately from the wake and node credentials. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
+
+Provision `/etc/cubesandbox/lifecycle` as root, mode `0700`. Role files must be regular root-owned files, mode `0400` or `0600`, containing one literal `KEY=VALUE` per line. Do not shell-quote values or use variable expansion. Generate independent high-entropy tokens (32–256 URL-safe alphanumeric, `_` or `-` characters; 32 random bytes encoded as hex works). Never copy these files into bundles, shared `.env` files or logs. Do not print resolved Compose configuration or container environments.
+
+| File | Required settings |
+|---|---|
+| `cubemaster.env` (control only) | `CUBE_IDLE_NODE_TOKENS={"<node-id>":"<its-token>"}` with one unique entry per registered Cubelet, including the control host's Cubelet. Use the registered node ID (`CUBE_SANDBOX_NODE_ID` or typically the node IP). `CUBE_IDLE_PROXY_TOKEN=<wake token>` and `CUBE_PROXY_ADMIN_TOKEN=<separate purge token>`. |
+| `cube-proxy.env` (control only) | `CUBE_IDLE_PROXY_TOKEN=<same wake token>`, `CUBE_PROXY_ADMIN_TOKEN=<same purge token>` and `CUBE_IDLE_MASTER_ADDR=<fixed reachable Master host:port>` with a host reachable through `common.http_bind` and the actual `common.http_port` from the installed `CubeMaster/conf.yaml` (e.g. `127.0.0.1:8089` on the same host with the default port; no scheme/path). |
+| `cubelet.env` (each host) | `CUBE_IDLE_NODE_TOKEN=<this node's token only>` and optionally `CUBE_IDLE_OBSERVATION_READY=false` (default). Never distribute the Master mapping or Proxy token to compute nodes. |
+
+**Cutover requires one executor and a drained cluster.** Back up state and policies; fence new lifecycle writes and ingress wake requests. Stop accepting new work on every legacy CLM, drain accepted pauses, deletes and resumes and verify none can restart. Do not proceed if anything is uncertain. Reconcile imported policies, snapshots and node bindings; keep unknown sandboxes ineligible for automatic reclamation. After draining, stop and disable all old units and remove their containers, including stopped replicas. When replacing an old installation, pass `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1` to the installer for this invocation only, after verifying all replicas are drained. Its checks cover local processes, containers and systemd units only; verify other hosts and orchestrators separately. Verify explicit actions and authorized wake work, unauthorized wake is denied and state agrees before restoring traffic. Isolate Master HTTP from sandbox/public networks and protect bearer credentials in transit.
+
+**Verify mapped ingress before enabling idle reclamation.** On a quiet canary, confirm that same-node and cross-node requests to mapped TCP ports advance the activity timestamp and that unmapped traffic and known egress replies do not. A host probe that hits a mapped TCP port also renews the timer; use a different probe path if it should not keep the sandbox alive. No extra packet mark or firewall rule is required.
+
+Set `CUBE_IDLE_OBSERVATION_READY=true` in `cubelet.env` and restart Cubelet only after verifying the expected ingress paths on that node. Same-node Proxy may still forward to unmapped ports, but those requests do not renew the timer. Keep observation disabled if users rely on unmapped paths for keepalive.
+
+**Rollback:** fence writes and traffic again, disable node candidates, new wake and the paused scan, drain in-flight actions and reconcile snapshots, policies, bindings and routes. Preserve a conservative idle window when last activity is unknown. Rolling back requires restoring a compatible previous release and its configuration on every host, not changing an environment setting. Restore the previous executor only after the new executors are stopped and the state is reconciled.
+
 ## Root Makefile Targets (agent-independent pmem)
 
 From the repository root, these targets build via the unified builder image (`make builder-image` first if needed):

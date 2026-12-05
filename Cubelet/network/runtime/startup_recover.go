@@ -758,6 +758,12 @@ func (s *NetworkController) restoreRecoveredCubeVSMetadata(state *managedState) 
 			state.SandboxID, state.TapName, state.TapIfIndex, state.SandboxIP, err,
 		)
 	}
+	if err := s.cubevsAdapter.EnsureTAPActivity(uint32(state.TapIfIndex)); err != nil {
+		CubeLog.WithContext(context.Background()).Warnf(
+			"network runtime recover ensure tap activity failed; continuing: sandbox_id=%s tap=%s ifindex=%d err=%v",
+			state.SandboxID, state.TapName, state.TapIfIndex, err,
+		)
+	}
 	return nil
 }
 

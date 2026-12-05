@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
+        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui)'
         required: false
         type: string
         default: all
@@ -224,7 +224,6 @@ jobs:
               "cube-ops-agent",
               "cube-proxy",
               "webui",
-              "cube-lifecycle-manager",
           }
           if selected is not None:
               unknown = sorted(selected - known)
@@ -379,13 +378,6 @@ jobs:
                   "context": ".",
                   "dockerfile": "deploy/one-click/webui/Dockerfile",
                   "cache_scope": "webui",
-              },
-              {
-                  "component": "cube-lifecycle-manager",
-                  "image": "cube-lifecycle-manager",
-                  "context": "cube-lifecycle-manager",
-                  "dockerfile": "cube-lifecycle-manager/Dockerfile",
-                  "cache_scope": "cube-lifecycle-manager",
               },
           ]
           arches = [

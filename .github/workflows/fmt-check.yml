@@ -16,7 +16,6 @@ on:
       - 'CubeOps/Makefile'
       - 'OpsAgent/Makefile'
       - 'CubeShim/Makefile'
-      - 'cube-lifecycle-manager/Makefile'
       - 'cubecow/Makefile'
       - 'pkgs/CubeLog/Makefile'
       - 'pkgs/proto/Makefile'

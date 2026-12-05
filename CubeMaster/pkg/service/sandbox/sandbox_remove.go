@@ -6,6 +6,8 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -222,38 +224,172 @@ func callCubelet(ctx context.Context, callEp string, req *cubebox.DestroyCubeSan
 			return err
 		}
 		if !handled && nodeOK {
-			rsp, err := cubelet.Destroy(ctx, callEp, req)
-			defer func() {
-				if log.IsDebug() {
-					log.G(ctx).Debugf("Destroy_rsp:%+v", utils.InterfaceToString(rsp))
-				}
-			}()
-
-			if err != nil {
-				log.G(ctx).Errorf("Destroy fail:%+v", err)
+			if err := destroyRunningLocked(ctx, callEp, req); err != nil {
 				return err
 			}
-			if rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success &&
-				rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_OK {
-				log.G(ctx).Errorf("Destroy error:%+v", rsp)
-				return ret.Err(errorcode.MasterCode(rsp.GetRet().GetRetCode()), rsp.GetRet().GetRetMsg())
+		}
+		return finishDestroyLocked(ctx, req.GetSandboxID(), hostIP)
+	})
+}
+
+func destroyRunningLocked(ctx context.Context, endpoint string, req *cubebox.DestroyCubeSandboxRequest) error {
+	if c, auto := ctx.Value(idleContextKey{}).(IdleCandidate); auto {
+		// An older Cubelet must reject the unknown action, not ignore
+		// optional preconditions on an otherwise valid Destroy request.
+		req.Annotations[constants.CubeAnnotationsUpdateAction] = "idle_delete_running"
+		rsp, err := cubelet.UpdateWithTimeout(ctx, endpoint, &cubebox.UpdateCubeSandboxRequest{
+			RequestID: req.GetRequestID(), SandboxID: req.GetSandboxID(), Annotations: req.Annotations,
+		}, 30*time.Second)
+		if err != nil || rsp.GetRet() == nil || rsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success || rsp.GetRequestID() != req.GetRequestID() || !c.confirmedBy(rsp.GetExtInfo()) || !idleMayCommit(ctx, c.SandboxID) {
+			return fmt.Errorf("conditional Cubelet delete not confirmed")
+		}
+		volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+		return nil
+	}
+	rsp, err := cubelet.Destroy(ctx, endpoint, req)
+	if err != nil {
+		return err
+	}
+	// Explicit Destroy historically accepts the protobuf default OK code,
+	// including an empty response. Conditional deletes never reach this path.
+	if code := rsp.GetRet().GetRetCode(); code != cubeleterrorcode.ErrorCode_Success && code != cubeleterrorcode.ErrorCode_OK {
+		return ret.Err(errorcode.MasterCode(code), rsp.GetRet().GetRetMsg())
+	}
+	volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+	return nil
+}
+
+func finishDestroyLocked(ctx context.Context, sandboxID, hostIP string) error {
+	return finishDestroy(ctx, sandboxID, hostIP, false)
+}
+
+func finishDestroy(ctx context.Context, sandboxID, hostIP string, requireHooks bool) error {
+	if err := localcache.DeleteSandboxProxyMap(ctx, sandboxID); err != nil {
+		return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
+	}
+	purgeDeletedSandboxRoute(ctx, sandboxID, hostIP)
+	localcache.TombstoneSandboxCache(sandboxID)
+	if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
+		if requireHooks {
+			return err
+		}
+		log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
+	}
+	return nil
+}
+
+// ValidatePausedExpiry also services the final check from the source node.
+// Do not trust a persisted IP, a process-local route or the caller's idea of
+// the deadline. Paused routes keep ownership but must not be dialable.
+func ValidatePausedExpiry(ctx context.Context, id, node, snap, policy, token string) error {
+	if node == "" || snap == "" || policy == "" || !strings.HasPrefix(token, "idle-paused:") {
+		return fmt.Errorf("invalid paused expiry authorization")
+	}
+	rows, err := lookupPolicies(ctx, []string{id})
+	if err != nil {
+		return err
+	}
+	p := rows[id]
+	if p.SandboxID != id || p.PolicyID != policy || p.OnTimeout != "kill" || p.TimeoutSeconds < 0 {
+		return fmt.Errorf("paused expiry policy changed")
+	}
+	r, err := pausesnap.GetBySandbox(ctx, id)
+	if err != nil {
+		return err
+	}
+	if r == nil || r.Status != pausesnap.StatusReady || r.NodeID != node || r.SnapshotID != snap || r.IdlePolicyID != policy || r.IdleKillDueAtMS == nil || *r.IdleKillDueAtMS <= 0 || *r.IdleKillDueAtMS > time.Now().UnixMilli() {
+		return fmt.Errorf("paused expiry binding changed")
+	}
+	route, err := localcache.ReadPublishedRoute(id)
+	if err != nil || route["HostID"] != node || hasDialFields(route) {
+		return fmt.Errorf("paused route not confirmed")
+	}
+	if ctx.Err() != nil || !sandboxlock.HeldFor(id, token, 15*time.Second) {
+		return fmt.Errorf("paused expiry lock no longer owned")
+	}
+	return nil
+}
+
+// A retry can find either Redis record already removed by an earlier partial
+// cleanup. Only the durable receipt permits that absence; present records must
+// still describe the same incarnation and must not publish dialable addresses.
+func checkConfirmedPausedCleanup(ctx context.Context, d pausesnap.DueBinding, token string) error {
+	r, err := pausesnap.GetBySandbox(ctx, d.SandboxID)
+	if err != nil || !r.ExpiryCleanupConfirmed() || !d.Matches(r, time.Now().UnixMilli()) {
+		return fmt.Errorf("paused cleanup receipt no longer current")
+	}
+	p, ok := getTimeoutProvider().(interface {
+		CleanupPolicyID(context.Context, string) (string, error)
+	})
+	if !ok {
+		return fmt.Errorf("cannot verify cleanup policy")
+	}
+	id, err := p.CleanupPolicyID(ctx, d.SandboxID)
+	if err != nil || (id != "" && id != d.IdlePolicyID) {
+		return fmt.Errorf("paused cleanup policy changed or unavailable")
+	}
+	route, err := localcache.ReadPublishedRoute(d.SandboxID)
+	if err != nil || (len(route) != 0 && (route["HostID"] != d.NodeID || hasDialFields(route))) {
+		return fmt.Errorf("paused cleanup route changed or unavailable")
+	}
+	if ctx.Err() != nil || !sandboxlock.HeldFor(d.SandboxID, token, 15*time.Second) {
+		return fmt.Errorf("paused cleanup lock no longer owned")
+	}
+	return nil
+}
+
+func expirePausedSandbox(ctx context.Context, d pausesnap.DueBinding) error {
+	return sandboxlock.WithLock(ctx, d.SandboxID, sandboxlock.Options{Value: "idle-paused", TTL: sandboxlock.DeleteTTL}, func(ctx context.Context) error {
+		token := sandboxlock.Holder(ctx)
+		check := func() error {
+			return ValidatePausedExpiry(ctx, d.SandboxID, d.NodeID, d.SnapshotID, d.IdlePolicyID, token)
+		}
+		r, err := pausesnap.GetBySandbox(ctx, d.SandboxID)
+		if err != nil || !d.Matches(r, time.Now().UnixMilli()) {
+			return err
+		}
+		ip := ""
+		if !r.ExpiryCleanupConfirmed() {
+			if err := check(); err != nil {
+				return err
 			}
-			// Apply any node-level volume ref-count transitions (1→0) reported by
-			// Cubelet so the volume DB releases the reference held by this node.
-			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+			ip, err = localcache.PublishedNodeIP(d.NodeID)
+			if err != nil || net.ParseIP(ip) == nil {
+				return fmt.Errorf("paused source endpoint unavailable")
+			}
+			if err := pausesnap.RemoveDueOnNode(ctx, d, r, ip); err != nil {
+				return err
+			}
+			// The receipt is a fact about that generation, not permission to
+			// clear any route or policy. Persist it before touching either.
+			if !sandboxlock.HeldFor(d.SandboxID, token, 5*time.Second) {
+				return fmt.Errorf("lost lock before recording paused cleanup receipt")
+			}
+			if err := pausesnap.ConfirmDueBinding(ctx, d); err != nil {
+				return err
+			}
+		} else {
+			if resolved, ipErr := localcache.PublishedNodeIP(d.NodeID); ipErr == nil && net.ParseIP(resolved) != nil {
+				ip = resolved
+			} else {
+				ip = r.NodeIP
+			}
 		}
-
-		err = localcache.DeleteSandboxProxyMap(ctx, req.GetSandboxID())
-		if err != nil {
-			log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
-			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "DeleteSandboxProxyMap failed: %s", err.Error())
+		if err := checkConfirmedPausedCleanup(ctx, d, token); err != nil {
+			return err
 		}
-		purgeDeletedSandboxRoute(ctx, req.GetSandboxID(), hostIP)
-		localcache.TombstoneSandboxCache(req.GetSandboxID())
-		if err := runAfterDestroySandboxSuccessHook(ctx, req.GetSandboxID()); err != nil {
-			log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
+		if err := finishDestroy(ctx, d.SandboxID, ip, true); err != nil {
+			return err
 		}
-
+		if !sandboxlock.HeldFor(d.SandboxID, token, 5*time.Second) {
+			return fmt.Errorf("lost lock before finalizing paused cleanup")
+		}
+		if err := pausesnap.DeleteDueBinding(ctx, d); err != nil {
+			return err
+		}
+		if lifecyclePublisher.Enabled() {
+			lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, d.SandboxID, "", webhook.LifecycleFields{KillReason: "timeout"})
+		}
 		return nil
 	})
 }

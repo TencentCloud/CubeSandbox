@@ -74,6 +74,78 @@ func masterBase() string {
 	return strings.TrimRight(addr, "/")
 }
 
+// IdlePolicy is a node-local copy of the Master's opaque policy revision.
+type IdlePolicy struct {
+	SandboxID      string `json:"sandbox_id"`
+	PolicyID       string `json:"policy_id"`
+	TimeoutSeconds *int64 `json:"timeout_seconds"`
+	OnTimeout      string `json:"on_timeout"`
+}
+
+type IdleCandidate struct {
+	SandboxID string `json:"sandbox_id"`
+	NodeID    string `json:"node_id"`
+	Ifindex   string `json:"ifindex"`
+	PolicyID  string `json:"policy_id"`
+}
+
+func (c *Client) idlePost(ctx context.Context, token, path string, input, output any) error {
+	if token == "" {
+		return errors.New("missing idle node credential")
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if path == "/internal/v1/idle/candidates" {
+		// Reporting can synchronously wait for Master to complete a CoW pause.
+		client.Timeout = 150 * time.Second
+	}
+	rsp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(rsp.Body, 4096))
+		_ = rsp.Body.Close()
+	}()
+	if rsp.StatusCode < 200 || rsp.StatusCode >= 300 {
+		return fmt.Errorf("idle endpoint %s: http %d", path, rsp.StatusCode)
+	}
+	if output == nil {
+		return nil
+	}
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(rsp.Body, limit+1))
+	if err != nil || len(b) > limit {
+		return errors.New("could not read bounded idle response")
+	}
+	return json.Unmarshal(b, output)
+}
+
+func (c *Client) IdlePolicies(ctx context.Context, token, node string, ids []string) ([]IdlePolicy, error) {
+	var rsp struct {
+		Policies []IdlePolicy `json:"policies"`
+	}
+	err := c.idlePost(ctx, token, "/internal/v1/idle/policies", struct {
+		NodeID string   `json:"node_id"`
+		IDs    []string `json:"sandbox_ids"`
+	}{node, ids}, &rsp)
+	return rsp.Policies, err
+}
+
+func (c *Client) ReportIdle(ctx context.Context, token string, candidate IdleCandidate) error {
+	return c.idlePost(ctx, token, "/internal/v1/idle/candidates", candidate, nil)
+}
+
 // Report posts items. An empty batch is a no-op.
 func (c *Client) Report(ctx context.Context, hostID string, items []Item) error {
 	if c == nil {

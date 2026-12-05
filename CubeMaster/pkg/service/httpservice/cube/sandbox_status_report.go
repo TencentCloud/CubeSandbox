@@ -12,18 +12,20 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/lifecycle"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 )
 
 const sandboxStatusMaxItems = 1000
 
-// RegisterInternalSandboxStatusRoutes mounts Cubelet restart-status reports
-// outside HMAC. Cubelet cannot sign those routes. Cubelet and CubeMaster sit
-// on the internal network, which sandboxes cannot reach, so the handler does
-// not check a token.
+// RegisterInternalSandboxStatusRoutes mounts the internal Cubelet status report
+// and idle-control routes outside HMAC. Idle operations separately authenticate
+// the calling node or proxy; the status report relies on the internal network.
 func RegisterInternalSandboxStatusRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/v1/sandbox-status:batch", handleSandboxStatusBatch)
+	idle := g.Group("/internal/v1/idle")
+	idle.POST("/policies", idlePolicies)
+	idle.POST("/candidates", idleCandidate)
+	idle.POST("/wake", idleWake)
 }
 
 type sandboxStatusReport struct {
@@ -89,18 +91,12 @@ func handleSandboxStatusBatch(c *gin.Context) {
 			StatusSeq:               item.StatusSeq,
 			ReportedAt:              time.Now(),
 		}
-		applied, prevState, err := sandboxstatus.Upsert(ctx, rec)
-		if err != nil {
+		if _, err := sandboxstatus.Upsert(ctx, rec); err != nil {
 			failed++
 			log.G(ctx).Warnf("sandbox status upsert %s: %v", item.SandboxID, err)
 			continue
 		}
 		accepted++
-		if applied && item.RestartState != prevState {
-			if st, ok := lifecycleStateForRestart(item.RestartState); ok {
-				lifecycle.PublishStateDefault(ctx, item.SandboxID, st, "cubelet")
-			}
-		}
 	}
 	// Any store error fails the whole batch. The node retries it; rows that
 	// already landed are ignored as stale seq. A 200 would make the node
@@ -110,19 +106,4 @@ func handleSandboxStatusBatch(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"accepted": accepted, "rejected": rejected, "failed": failed})
-}
-
-func lifecycleStateForRestart(state string) (string, bool) {
-	switch state {
-	case "Restarting", "restarting":
-		return lifecycle.StateRestarting, true
-	case "BackOff", "backoff":
-		return lifecycle.StateBackOff, true
-	case "GaveUp", "gaveup":
-		return lifecycle.StateGaveUp, true
-	case "Running", "running":
-		return lifecycle.StateRunning, true
-	default:
-		return "", false
-	}
 }

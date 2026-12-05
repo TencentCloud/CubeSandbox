@@ -8,16 +8,164 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/stretchr/testify/require"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
+type connectTimeoutProvider struct {
+	mockTimeoutProvider
+	policy IdlePolicy
+	held   func(context.Context)
+}
+
+func (p *connectTimeoutProvider) LookupIdlePolicies(ctx context.Context, _ []string) (map[string]IdlePolicy, error) {
+	p.held(ctx)
+	return map[string]IdlePolicy{p.policy.SandboxID: p.policy}, nil
+}
+
+func (p *connectTimeoutProvider) RefreshTimeout(ctx context.Context, id string, seconds int) (int64, error) {
+	p.held(ctx)
+	return p.mockTimeoutProvider.RefreshTimeout(ctx, id, seconds)
+}
+
+func TestConnectMinimumUsesNodeRemaining(t *testing.T) {
+	const id = "sb-connect"
+	r := miniredis.RunT(t)
+	pool := wrapredis.GetRedisConnPoolWrap("connect", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	patch := gomonkey.ApplyFuncReturn(wrapredis.GetRedis, pool)
+	t.Cleanup(patch.Reset)
+	seedCache(t, id, "127.0.0.1")
+	r.HSet(rediskey.SandboxProxy(id), "HostID", "node", "SandboxIP", "192.0.2.1")
+	r.HSet(rediskey.NodeEndpoint(), "node", "127.0.0.1")
+	nowMS := time.Now().UnixMilli()
+	for _, tc := range []struct {
+		name          string
+		stored, want  int
+		createdAtMS   int64
+		ms, ageMS     string
+		obsReady      string
+		revision      string
+		query, change bool
+		window        int
+		fail          bool
+	}{
+		{"traffic kept the window long enough", 600, 30, 0, "590000", "", "", "p", true, false, 0, false},
+		{"never shorten on subsequent traffic", 600, 30, 0, "1000", "", "", "p", true, true, 600, false},
+		{"larger request", 30, 600, 0, "1000", "", "", "p", true, true, 600, false},
+		{"on-demand idle_age_ms keeps window", 600, 30, nowMS - 500, "", "500", "", "p", true, false, 0, false},
+		{"on-demand idle_age_ms extends window", 30, 600, nowMS - 500, "", "500", "", "p", true, true, 600, false},
+		{"on-demand idle_age_ms honors recent policy reset", 600, 300, nowMS - 1000, "", "550000", "", "p", true, false, 0, false},
+		{"observation_ready=false keeps longer window", 600, 30, nowMS - 500, "", "", "false", "p", true, false, 0, false},
+		{"observation_ready=false extends shorter window", 30, 600, nowMS - 500, "", "", "false", "p", true, true, 600, false},
+		{"stored never", -1, 30, 0, "", "", "", "", false, false, 0, false},
+		{"requested never", 30, -1, 0, "", "", "", "", false, true, -1, false},
+		{"stale node revision", 600, 30, 0, "590000", "", "", "old", true, false, 0, true},
+		{"invalid duration", 600, 30, 0, "600001", "", "", "p", true, false, 0, true},
+		{"observation unavailable", 600, 30, 0, "", "", "", "", true, false, 0, true},
+		{"revision without remaining proof", 600, 30, 0, "", "", "", "p", true, false, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held := func(ctx context.Context) {
+				t.Helper()
+				token, err := r.Get(rediskey.LockSandbox(id))
+				require.NoError(t, err)
+				require.NotEmpty(t, token)
+				require.Equal(t, token, sandboxlock.Holder(ctx))
+			}
+			provider := &connectTimeoutProvider{
+				policy: IdlePolicy{SandboxID: id, PolicyID: "p", TimeoutSeconds: tc.stored, CreatedAtMS: tc.createdAtMS},
+				held:   held,
+			}
+			SetTimeoutProvider(provider)
+			t.Cleanup(func() { SetTimeoutProvider(nil) })
+			patches := gomonkey.NewPatches()
+			t.Cleanup(patches.Reset)
+			patches.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
+			patches.ApplyFuncReturn(cubelet.GetCubeletAddr, "node-rpc")
+			queried := false
+			patches.ApplyFunc(cubelet.UpdateWithTimeout, func(ctx context.Context, ep string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+				held(ctx)
+				queried = true
+				if ep != "node-rpc" || req.SandboxID != id || req.Annotations["cube.master.idle.policy_id"] != "p" || req.Annotations["cube.master.idle.node_id"] != "node" {
+					t.Fatalf("wrong node or policy: %s %+v", ep, req)
+				}
+				ext := map[string][]byte{}
+				if tc.revision != "" {
+					ext["cube.master.idle.policy_id"] = []byte(tc.revision)
+				}
+				if tc.ms != "" {
+					ext["cube.master.idle.remaining_ms"] = []byte(tc.ms)
+				}
+				if tc.ageMS != "" {
+					ext["cube.master.idle.idle_age_ms"] = []byte(tc.ageMS)
+				}
+				if tc.obsReady != "" {
+					ext["cube.master.idle.observation_ready"] = []byte(tc.obsReady)
+				}
+				return &cubebox.UpdateCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}, ExtInfo: ext}, nil
+			})
+			rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: id, Timeout: int32(tc.want), MinimumRemaining: true})
+			require.False(t, r.Exists(rediskey.LockSandbox(id)))
+			if (rsp.Ret.RetCode != int(errorcode.ErrorCode_Success)) != tc.fail || queried != tc.query || provider.called != tc.change || provider.lastTimeoutSeconds != tc.window {
+				t.Fatalf("response=%+v, queried=%t, wrote=%t, window=%d", rsp.Ret, queried, provider.called, provider.lastTimeoutSeconds)
+			}
+		})
+	}
+}
+
+func TestTimeoutDuringPendingPauseBindingOperationDoesNotReplacePolicy(t *testing.T) {
+	const id = "sb-pending-binding-operation"
+	provider := &mockTimeoutProvider{}
+	SetTimeoutProvider(provider)
+	t.Cleanup(func() { SetTimeoutProvider(nil) })
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	record := &pausesnap.Record{SandboxID: id}
+	patches.ApplyFuncReturn(pausesnap.GetBySandbox, record, nil)
+	for _, status := range []string{"EXPIRY_CONFIRMED", pausesnap.StatusResuming} {
+		record.Status = status
+		ret := &types.Ret{}
+		if endAt := updateTimeout(context.Background(), id, 60, ret); endAt != 0 || ret.RetCode != int(errorcode.ErrorCode_Conflict) || provider.called {
+			t.Fatalf("status=%s endAt=%d, ret=%+v, wrote policy=%t", status, endAt, ret, provider.called)
+		}
+	}
+}
+
+func runningTimeoutFixture(t *testing.T, provider TimeoutProvider) {
+	t.Helper()
+	patch := gomonkey.NewPatches()
+	t.Cleanup(patch.Reset)
+	patch.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
+		return fn(ctx)
+	})
+	patch.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
+	old := getTimeoutProvider()
+	SetTimeoutProvider(provider)
+	t.Cleanup(func() { SetTimeoutProvider(old) })
+}
+
 func TestSetTimeoutValidationAllowsZero(t *testing.T) {
+	runningTimeoutFixture(t, &mockTimeoutProvider{returnEndAt: time.Now().UnixMilli()})
 	const sandboxID = "sb-timeout-zero-validation"
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 		SandboxID: sandboxID,
@@ -99,7 +247,8 @@ func TestTimeoutValidationPrecedesSandboxIDResolution(t *testing.T) {
 	})
 }
 
-func TestSetTimeoutValidationAllowsNeverTimeout(t *testing.T) {
+func TestSetTimeoutMissingStoreRejectsNeverTimeout(t *testing.T) {
+	runningTimeoutFixture(t, nil)
 	const sandboxID = "sb-timeout-never-validation"
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 		SandboxID: sandboxID,
@@ -113,8 +262,8 @@ func TestSetTimeoutValidationAllowsNeverTimeout(t *testing.T) {
 		Timeout:   types.NeverTimeout,
 	})
 
-	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		t.Fatalf("timeout=-1 (NeverTimeout) should be accepted, got ret=%+v", rsp.Ret)
+	if rsp.Ret.RetCode != int(errorcode.ErrorCode_MasterInternalError) {
+		t.Fatalf("missing policy store must fail the request, got ret=%+v", rsp.Ret)
 	}
 	if rsp.EndAt != 0 {
 		t.Fatalf("timeout=-1 (NeverTimeout) must return EndAt=0 (never expires), got %d", rsp.EndAt)
@@ -179,19 +328,6 @@ func (m *mockTimeoutProvider) LookupEndAt(ctx context.Context, sandboxID string)
 	return m.returnEndAt, m.returnErr
 }
 
-func (m *mockTimeoutProvider) LookupEndAts(ctx context.Context, sandboxIDs []string) (map[string]int64, error) {
-	m.batchLookupCalls++
-	m.lastLookupIDs = append([]string(nil), sandboxIDs...)
-	if m.returnEndAts != nil {
-		return m.returnEndAts, m.returnErr
-	}
-	endAts := make(map[string]int64, len(sandboxIDs))
-	for _, sandboxID := range sandboxIDs {
-		endAts[sandboxID] = m.returnEndAt
-	}
-	return endAts, m.returnErr
-}
-
 func (m *mockTimeoutProvider) LookupDeadlines(ctx context.Context, sandboxIDs []string) (map[string]DeadlineInfo, error) {
 	m.batchLookupCalls++
 	m.lastLookupIDs = append([]string(nil), sandboxIDs...)
@@ -220,8 +356,7 @@ func TestSetTimeoutWithInstalledProviderAllowsNeverTimeout(t *testing.T) {
 	defer localcache.DeleteSandboxCache(sandboxID)
 
 	provider := &mockTimeoutProvider{returnEndAt: 0}
-	SetTimeoutProvider(provider)
-	defer SetTimeoutProvider(nil)
+	runningTimeoutFixture(t, provider)
 
 	rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{
 		RequestID: "req-never-provider",
@@ -243,7 +378,7 @@ func TestSetTimeoutWithInstalledProviderAllowsNeverTimeout(t *testing.T) {
 	}
 }
 
-func TestSetTimeoutWithInstalledProviderErrorAllowsNeverTimeout(t *testing.T) {
+func TestSetTimeoutPropagatesPolicyWriteError(t *testing.T) {
 	const sandboxID = "sb-timeout-never-provider-err"
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
 		SandboxID: sandboxID,
@@ -252,8 +387,7 @@ func TestSetTimeoutWithInstalledProviderErrorAllowsNeverTimeout(t *testing.T) {
 	defer localcache.DeleteSandboxCache(sandboxID)
 
 	provider := &mockTimeoutProvider{returnErr: errors.New("mock provider error")}
-	SetTimeoutProvider(provider)
-	defer SetTimeoutProvider(nil)
+	runningTimeoutFixture(t, provider)
 
 	rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{
 		RequestID: "req-never-provider-err",
@@ -261,11 +395,8 @@ func TestSetTimeoutWithInstalledProviderErrorAllowsNeverTimeout(t *testing.T) {
 		Timeout:   types.NeverTimeout,
 	})
 
-	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		t.Fatalf("timeout=-1 should be accepted, got ret=%+v", rsp.Ret)
-	}
-	if rsp.EndAt != 0 {
-		t.Fatalf("expected EndAt=0 even on provider error, got %d", rsp.EndAt)
+	if rsp.Ret.RetCode != int(errorcode.ErrorCode_MasterInternalError) || rsp.EndAt != 0 || !provider.called {
+		t.Fatalf("uncommitted timeout must fail, got %+v", rsp)
 	}
 }
 
@@ -279,8 +410,7 @@ func TestSetTimeoutWithInstalledProviderNonZeroEndAtNormalizesToZero(t *testing.
 
 	// Even if a custom provider returns a spurious non-zero EndAt for -1, SetTimeout normalizes it to 0.
 	provider := &mockTimeoutProvider{returnEndAt: 123456789}
-	SetTimeoutProvider(provider)
-	defer SetTimeoutProvider(nil)
+	runningTimeoutFixture(t, provider)
 
 	rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{
 		RequestID: "req-never-provider-nonzero",
@@ -299,6 +429,7 @@ func TestSetTimeoutWithInstalledProviderNonZeroEndAtNormalizesToZero(t *testing.
 // TestTimeoutFollowsRouteResolution covers a peer's destroy reaching SetTimeout
 // and Refresh through the shared resolver.
 func TestTimeoutFollowsRouteResolution(t *testing.T) {
+	runningTimeoutFixture(t, &mockTimeoutProvider{returnEndAt: time.Now().Add(time.Minute).UnixMilli()})
 	const id = "sb-timeout-route"
 	tests := []struct {
 		name  string

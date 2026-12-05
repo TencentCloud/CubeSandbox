@@ -396,11 +396,9 @@ impl EgressRulesInput {
 /// Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
 /// see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 ///
-/// `on_timeout` decides what happens when the sandbox idle timer fires; the
-/// historical default is "kill" (delete the sandbox) which matches today's
-/// behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-/// it tells the proxy/sidecar to wake a paused sandbox up automatically when
-/// activity arrives, instead of returning an error.
+/// `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+/// the default) or "pause". With "pause", enabling `auto_resume` allows an
+/// authorized incoming request to wake the sandbox.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLifecycleConfig {
     /// "kill" (default) | "pause".
@@ -886,7 +884,7 @@ pub struct ListedSandbox {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -945,7 +943,7 @@ pub struct SandboxDetail {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -1021,9 +1019,9 @@ pub struct ResumedSandbox {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
     /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-    /// and a positive value ensures at least that much remaining lifetime. For an
-    /// already-running sandbox, a shorter positive window is ignored; use
-    /// POST /sandboxes/{id}/timeout to shorten it.
+    /// and a positive value ensures at least that much remaining idle time without
+    /// shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+    /// to shorten it.
     /// Zero and values below -1 are invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]

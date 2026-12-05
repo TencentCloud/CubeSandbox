@@ -13,6 +13,50 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/migrate"
 )
 
+// A table upgrade must never infer a deadline from a historical pause time.
+func TestPauseIdleExpiryUpgradeLeavesExistingReadyUnarmed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		env    func(*testing.T) *dbTestEnv
+		open   func(*testing.T, string) *sql.DB
+		locker func() lock.SessionLocker
+	}{
+		{"mysql", newMySQL, openDB, testSessionLocker},
+		{"postgres", newPostgres, openPGDB, pgTestSessionLocker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := tc.env(t)
+			defer env.teardown()
+			db := tc.open(t, env.dsn)
+			defer db.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			if err := migrate.Run(ctx, db, tc.name, tc.locker()); err != nil {
+				t.Fatal(err)
+			}
+			if err := migrate.DownTo(ctx, db, tc.name, tc.locker(), 20261125031758); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO t_cube_pause_snapshot (sandbox_id, snapshot_id, node_id, status, created_at) VALUES ('legacy', 'snap-legacy', 'node-1', 'READY', '2026-01-01 00:00:00')`); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := migrate.Run(ctx, db, tc.name, tc.locker()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var policy sql.NullString
+			var due sql.NullInt64
+			if err := db.QueryRowContext(ctx, `SELECT idle_policy_id, idle_kill_due_at_ms FROM t_cube_pause_snapshot WHERE snapshot_id = 'snap-legacy'`).Scan(&policy, &due); err != nil {
+				t.Fatal(err)
+			}
+			if policy.String != "" || due.Valid {
+				t.Errorf("old paused snapshot became eligible for expiry: policy=%v due=%v", policy, due)
+			}
+		})
+	}
+}
+
 func TestSnapshotRootfsBackfillMySQL(t *testing.T) {
 	env := newMySQL(t)
 	defer env.teardown()

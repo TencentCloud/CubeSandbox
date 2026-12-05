@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -37,6 +39,70 @@ func installCleanupTemplateTestHooks(t *testing.T) {
 	cleanupIsCowBackend = func() bool { return false }
 	cleanupReleaseS3Metadata = func(context.Context, string, string) error { return nil }
 	cleanupObjectsFor = func(context.Context, string, []storage.CowObjectRef) error { return nil }
+}
+
+type testPausedDeleteStore struct {
+	*fakeCubeboxAPI
+}
+
+func (m *testPausedDeleteStore) Delete(context.Context, *cubes.DeleteOption) error {
+	m.cb = nil
+	m.getErr = utils.ErrorKeyNotFound
+	return nil
+}
+
+func TestIdleDeletePausedCleansPackageAndIdempotentReplay(t *testing.T) {
+	installCleanupTemplateTestHooks(t)
+	snap := "snap-conditional-paused"
+	sb := newCubeboxWithStatusForTest("s", cubeboxstore.Status{PausedAt: 1})
+	stampPauseSnapshotID(sb, snap)
+	s, mgr, _ := newDestroyLifecycleServiceForTest(sb)
+	s.cubeboxMgr.cubeboxManger = &testPausedDeleteStore{fakeCubeboxAPI: mgr}
+	s.idle = &idleObserver{node: "n"}
+	req := &cubebox.UpdateCubeSandboxRequest{SandboxID: "s", RequestID: "req", Annotations: map[string]string{
+		"cube.master.update_action": "idle_delete_paused", idleNodeKey: "n", idlePolicyKey: "p", idleSnapshotKey: snap}}
+	cleanupIsCowBackend = func() bool { return true }
+	getLocalSnapshotForFn = func(context.Context, string, string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{SnapshotID: snap, Kind: storage.CatalogKindPauseSnapshot, Backend: cow.BackendXFS, SnapshotPath: storage.SnapshotHome(cow.BackendXFS, storage.SnapshotKindPause, snap), RootfsVol: "tpl-" + snap + "-rootfs", MemoryVol: "tpl-" + snap + "-memory"}, nil
+	}
+	removed := 0
+	cleanupTemplateLocalDataFn = func(context.Context, string, string) error { removed++; return nil }
+
+	// Mismatched snapshot must be rejected before touching anything.
+	req.Annotations[idleSnapshotKey] = "snap-other"
+	rsp, err := s.Update(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
+	require.Zero(t, removed)
+	require.Nil(t, sb.UserMarkDeletedTime)
+
+	// Matching paused snapshot cleans package + tombstone.
+	req.Annotations[idleSnapshotKey] = snap
+	rsp, err = s.Update(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+	require.Equal(t, 1, removed)
+	require.Equal(t, snap, string(rsp.GetExtInfo()[idleSnapshotKey]))
+
+	// Replay after both tombstone and snapshot catalog are gone succeeds idempotently.
+	req.RequestID = "retry"
+	getLocalSnapshotForFn = func(context.Context, string, string) (*storage.SnapshotCatalogEntry, error) {
+		return nil, storage.ErrSnapshotCatalogNotFound
+	}
+	rsp, err = s.Update(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+	require.Equal(t, "retry", rsp.RequestID)
+	require.Equal(t, 1, removed)
+
+	// A replacement running sandbox must never be touched.
+	mgr.getErr = nil
+	mgr.cb = newCubeboxWithStatusForTest("s", cubeboxstore.Status{StartedAt: 1})
+	rsp, err = s.Update(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
+	require.Nil(t, mgr.cb.UserMarkDeletedTime)
+	require.Equal(t, 1, removed)
 }
 
 func TestCleanupTemplateKeepsLivePauseAndHonorLiveFalseDeletes(t *testing.T) {

@@ -15,12 +15,12 @@ redis:
 EOF
 helm template cluster-check "${CHART_DIR}" -f "${TMP_DIR}/cluster.yaml" > "${TMP_DIR}/rendered.yaml"
 grep -q 'cluster_nodes: "redis-1.example:6379,redis-2.example:6379"' "${TMP_DIR}/rendered.yaml"
-for env_name in REDIS_CLUSTER_NODES CUBE_LCM_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES; do
+for env_name in REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES; do
   grep -q "name: ${env_name}" "${TMP_DIR}/rendered.yaml"
 done
 # Master and TemplateCenter must not retain a nonexistent bundled Redis address.
 test "$(grep -cE '^ +nodes: ""$' "${TMP_DIR}/rendered.yaml")" -eq 4
-for env_name in REDIS_HOST CUBE_LCM_REDIS_ADDR CUBE_PROXY_REGISTRY_REDIS_HOST; do
+for env_name in REDIS_HOST CUBE_PROXY_REGISTRY_REDIS_HOST; do
   awk -v name="${env_name}" '
     $0 ~ "name: " name "$" {
       found++

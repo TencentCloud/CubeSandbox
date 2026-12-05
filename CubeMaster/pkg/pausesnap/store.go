@@ -35,6 +35,9 @@ const (
 	// exists only as this binding plus the node-local package.
 	StatusReady = "READY"
 	statusReady = StatusReady
+	// StatusResuming records a possible Create dispatch. It has no timeout:
+	// an expired operation lock is not evidence that the target did not start.
+	StatusResuming = "RESUMING"
 	// StatusCreating marks a pause in flight: the binding is written before the
 	// node call and completed or failed after it.
 	StatusCreating = "CREATING"
@@ -49,7 +52,10 @@ const (
 	// which says Pause itself failed and the shim is still alive.
 	StatusDeleteFailed = "DELETE_FAILED"
 	statusDeleteFailed = StatusDeleteFailed
-	snapshotIDPrefix   = "snap-"
+	// A matching node receipt is durable. Retry only Master bookkeeping, never
+	// Resume or a second node Destroy. Drain these records before rollback.
+	statusExpiryConfirmed = "EXPIRY_CONFIRMED"
+	snapshotIDPrefix      = "snap-"
 )
 
 var (
@@ -91,6 +97,8 @@ type Record struct {
 	InstanceType        string
 	Status              string
 	LastError           string
+	IdlePolicyID        string
+	IdleKillDueAtMS     *int64
 	PluginVolumeIDs     []string
 	Backend             string
 	RemoteStatus        string
@@ -175,6 +183,96 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 	return snapID, nil
 }
 
+// ResumeDispatch records the target node and internal request ID of a
+// dispatched resume so retries or deletes can safely reconcile an interrupted
+// attempt without creating a duplicate VM.
+type ResumeDispatch struct {
+	NodeID    string `json:"resume_node_id"`
+	NodeIP    string `json:"resume_node_ip"`
+	RequestID string `json:"resume_request_id"`
+}
+
+// ParseResumeMarker decodes the dispatch metadata stored in LastError for a
+// RESUMING binding.
+func ParseResumeMarker(raw string) (ResumeDispatch, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return ResumeDispatch{}, false
+	}
+	var d ResumeDispatch
+	if err := json.Unmarshal([]byte(raw), &d); err != nil || d.NodeIP == "" || d.RequestID == "" {
+		return ResumeDispatch{}, false
+	}
+	return d, true
+}
+
+// BeginResume reserves this READY generation for one specific Create. Preserve
+// the snapshot origin; the pending target and internal RPC ID are recorded
+// separately so operators or retries can reconcile a lost reply without redispatching.
+func BeginResume(ctx context.Context, id, snap, targetNode, targetIP, request string) (string, error) {
+	client := getDB()
+	if client == nil {
+		return "", ErrNotReady
+	}
+	if id == "" || snap == "" || targetNode == "" || targetIP == "" || request == "" {
+		return "", errors.New("missing resume dispatch identity")
+	}
+	marker, err := json.Marshal(ResumeDispatch{NodeID: targetNode, NodeIP: targetIP, RequestID: request})
+	if err != nil || len(marker) > 1024 {
+		return "", errors.New("invalid resume dispatch identity")
+	}
+	res := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND status = ?", id, snap, StatusReady).
+		Updates(map[string]any{"status": StatusResuming, "last_error": string(marker)})
+	if res.Error != nil {
+		return "", res.Error
+	}
+	if res.RowsAffected != 1 {
+		return "", ErrNotFound
+	}
+	return string(marker), nil
+}
+
+// RevertResume restores a RESUMING reservation back to READY when the target
+// Create deterministically failed before starting or was confirmed cleaned up.
+func RevertResume(ctx context.Context, id, snap, marker string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if id == "" || snap == "" || marker == "" {
+		return ErrNotFound
+	}
+	res := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND status = ? AND last_error = ?", id, snap, StatusResuming, marker).
+		Updates(map[string]any{"status": StatusReady, "last_error": ""})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FinishResume consumes only the attempt whose new route was published.
+func FinishResume(ctx context.Context, id, snap, marker string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if marker == "" {
+		return ErrNotFound
+	}
+	res := client.WithContext(ctx).Where("sandbox_id = ? AND snapshot_id = ? AND status = ? AND last_error = ?", id, snap, StatusResuming, marker).Delete(&models.PauseSnapshotRecord{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Complete marks the pause snapshot READY and records the node + plugin volumes.
 // S3 requires export_uuids; JFS tracks writeback readiness without UUIDs
 // because its namespace is shared. CubeMaster does not query Cubelet here.
@@ -220,7 +318,7 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 		}
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
-		Where("snapshot_id = ? AND sandbox_id = ?", snapshotID, sandboxID).
+		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?", snapshotID, sandboxID, []string{statusCreating, statusFailed, statusReady}).
 		Updates(updates)
 	if res.Error != nil {
 		return res.Error
@@ -300,7 +398,8 @@ func MarkDeleteFailed(ctx context.Context, sandboxID, snapshotID, errMsg string)
 		errMsg = errMsg[:1024]
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
-		Where("snapshot_id = ? AND sandbox_id = ?", snapshotID, sandboxID).
+		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?", snapshotID, sandboxID,
+			[]string{statusReady, statusFailed, statusCreating, statusDeleteFailed}).
 		Updates(map[string]any{
 			"status":     statusDeleteFailed,
 			"last_error": errMsg,
@@ -419,6 +518,8 @@ func recordFromModel(row *models.PauseSnapshotRecord) *Record {
 		NodeIP:              localcache.ResolveNodeIP(row.NodeID, row.NodeIP),
 		InstanceType:        row.InstanceType,
 		Status:              row.Status,
+		IdlePolicyID:        row.IdlePolicyID,
+		IdleKillDueAtMS:     row.IdleKillDueAtMS,
 		LastError:           strings.TrimSpace(row.LastError),
 		PluginVolumeIDs:     pluginVolumeIDsFromJSON(row.PluginVolumeIDs),
 		Backend:             row.Backend,
@@ -498,6 +599,165 @@ func uniqueNonEmpty(ids []string) []string {
 	return out
 }
 
+// SetIdleExpiry records the effective policy on this READY generation. A nil
+// deadline disables expiry, including for a previously armed binding. Callers
+// serialize the authority write and this projection with the sandbox lock.
+func SetIdleExpiry(ctx context.Context, sandboxID, snapshotID, policyID string, dueAtMS *int64) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if sandboxID == "" || snapshotID == "" || policyID == "" || (dueAtMS != nil && *dueAtMS <= 0) {
+		return errors.New("invalid pause expiry binding")
+	}
+	res := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND status = ?", sandboxID, snapshotID, StatusReady).
+		Updates(map[string]any{"idle_policy_id": policyID, "idle_kill_due_at_ms": dueAtMS})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DueBinding is a work hint, never authorization to delete. Re-read both the
+// authoritative policy and the current binding under the sandbox lock.
+type DueBinding struct {
+	SandboxID       string
+	SnapshotID      string
+	NodeID          string
+	IdlePolicyID    string
+	IdleKillDueAtMS int64 `gorm:"column:idle_kill_due_at_ms"`
+}
+
+const duePageSize = 16
+
+// listDue uses a stable keyset (including a unique tiebreaker) rather than an
+// offset: deleting or retaining earlier entries must not starve later pages.
+func listDue(ctx context.Context, nowMS int64, after *DueBinding) ([]DueBinding, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrNotReady
+	}
+	q := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Select("sandbox_id, snapshot_id, node_id, idle_policy_id, idle_kill_due_at_ms").
+		Where("status IN ? AND idle_kill_due_at_ms > 0 AND idle_kill_due_at_ms <= ? AND idle_policy_id <> '' AND node_id <> ''", []string{StatusReady, statusExpiryConfirmed}, nowMS)
+	if after != nil {
+		q = q.Where("(idle_kill_due_at_ms, snapshot_id) > (?, ?)", after.IdleKillDueAtMS, after.SnapshotID)
+	}
+	var page []DueBinding
+	err := q.Order("idle_kill_due_at_ms, snapshot_id").Limit(duePageSize).Find(&page).Error
+	return page, err
+}
+
+// ExpiryCleanupConfirmed means the source acknowledged removing this exact
+// snapshot and tombstone. Only Master-side bookkeeping may be retried.
+func (r *Record) ExpiryCleanupConfirmed() bool {
+	return r != nil && r.Status == statusExpiryConfirmed
+}
+
+// Matches requires every part of the hint to still identify the current due row.
+func (d DueBinding) Matches(r *Record, nowMS int64) bool {
+	return r != nil && (r.Status == StatusReady || r.ExpiryCleanupConfirmed()) && r.IdleKillDueAtMS != nil &&
+		d.SandboxID != "" && d.SandboxID == r.SandboxID && d.SnapshotID != "" && d.SnapshotID == r.SnapshotID &&
+		d.NodeID != "" && d.NodeID == r.NodeID && d.IdlePolicyID != "" && d.IdlePolicyID == r.IdlePolicyID &&
+		d.IdleKillDueAtMS > 0 && d.IdleKillDueAtMS == *r.IdleKillDueAtMS && d.IdleKillDueAtMS <= nowMS
+}
+
+// RunExpiry polls just one indexed page per interval. Keep the cutoff fixed
+// until that pass wraps, so a stream of new entries cannot postpone retries.
+// Failed operations are retained; use a bounded local cooldown, not the
+// authoritative deadline, for retry scheduling.
+func RunExpiry(ctx context.Context, expire func(context.Context, DueBinding) error) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	var after *DueBinding
+	var cutoff int64
+	retry := make(map[DueBinding]time.Time)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		now := time.Now()
+		if after == nil {
+			cutoff = now.UnixMilli()
+		}
+		for key, until := range retry {
+			if !until.After(now) {
+				delete(retry, key)
+			}
+		}
+		page, err := listDue(ctx, cutoff, after)
+		if err != nil {
+			log.G(ctx).Warnf("paused expiry: list due: %v", err)
+			continue
+		}
+		for _, candidate := range page {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, cooling := retry[candidate]; cooling {
+				continue
+			}
+			op, cancel := context.WithTimeout(ctx, 45*time.Second)
+			err := expire(op, candidate)
+			cancel()
+			if err != nil {
+				log.G(ctx).Warnf("paused expiry: retaining sandbox=%s snap=%s: %v", candidate.SandboxID, candidate.SnapshotID, err)
+				if len(retry) < 1024 {
+					retry[candidate] = now.Add(5 * time.Minute)
+				}
+			}
+		}
+		if len(page) == duePageSize {
+			after = &page[len(page)-1]
+		} else {
+			after = nil
+		}
+	}
+}
+
+// ConfirmDueBinding persists a matched node receipt before any Master cleanup.
+func ConfirmDueBinding(ctx context.Context, d DueBinding) error {
+	return changeDueBinding(ctx, d, false)
+}
+
+// DeleteDueBinding commits only a previously acknowledged row, after Master
+// bookkeeping succeeds. Neither transition can touch a replacement snapshot.
+func DeleteDueBinding(ctx context.Context, d DueBinding) error {
+	return changeDueBinding(ctx, d, true)
+}
+
+func changeDueBinding(ctx context.Context, d DueBinding, complete bool) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if d.SandboxID == "" || d.SnapshotID == "" || d.NodeID == "" || d.IdlePolicyID == "" || d.IdleKillDueAtMS <= 0 {
+		return errors.New("invalid due binding")
+	}
+	q := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND node_id = ? AND idle_policy_id = ? AND idle_kill_due_at_ms = ?",
+			d.SandboxID, d.SnapshotID, d.NodeID, d.IdlePolicyID, d.IdleKillDueAtMS)
+	var res *gorm.DB
+	if complete {
+		res = q.Where("status = ?", statusExpiryConfirmed).Delete(&models.PauseSnapshotRecord{})
+	} else {
+		res = q.Where("status = ?", StatusReady).Update("status", statusExpiryConfirmed)
+	}
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Delete removes the pause-snapshot binding (best-effort GC after Resume).
 func Delete(ctx context.Context, snapshotID string) error {
 	client := getDB()
@@ -508,7 +768,19 @@ func Delete(ctx context.Context, snapshotID string) error {
 	if snapshotID == "" {
 		return errors.New("snapshotID is required")
 	}
-	return client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
-		Where("snapshot_id = ?", snapshotID).
-		Delete(&models.PauseSnapshotRecord{}).Error
+	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
+		Where("snapshot_id = ? AND status <> ?", snapshotID, StatusResuming).
+		Delete(&models.PauseSnapshotRecord{})
+	if res.Error != nil || res.RowsAffected != 0 {
+		return res.Error
+	}
+	var reserved int64
+	if err := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("snapshot_id = ? AND status = ?", snapshotID, StatusResuming).Count(&reserved).Error; err != nil {
+		return err
+	}
+	if reserved != 0 {
+		return errors.New("resume dispatch pending reconciliation")
+	}
+	return nil
 }

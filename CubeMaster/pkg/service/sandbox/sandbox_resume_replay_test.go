@@ -56,11 +56,15 @@ func TestResumeAdoptsAlreadyRunningTarget(t *testing.T) {
 	p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
 	p.ApplyFunc(pausesnap.DropPausedTombstone, func(context.Context, string, string, string) error { return nil })
 	deleteCalls := 0
-	p.ApplyFunc(pausesnap.Delete, func(context.Context, string) error {
+	p.ApplyFuncReturn(localcache.ReadPublishedRoute, map[string]string{"HostID": "node-b", "SandboxIP": "192.0.2.1"}, nil)
+	p.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
+	p.ApplyFunc(pausesnap.FinishResume, func(_ context.Context, id, snap, marker string) error {
+		require.Equal(t, sandboxID, id)
+		require.Equal(t, "snap-x", snap)
+		require.Equal(t, "reserved", marker)
 		deleteCalls++
 		return nil
 	})
-	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 
 	origSetProxy := setSandboxProxyMapFn
 	t.Cleanup(func() { setSandboxProxyMapFn = origSetProxy })

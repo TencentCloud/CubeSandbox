@@ -555,24 +555,13 @@ func (c *createSandboxContext) dealSuccResult() {
 				log.G(c.ctx).Warnf("no port mapping in response")
 			}
 		}
-		// Run the post-create writes (proxy redis HSET + sandbox_spec
-		// MySQL UPSERT) in parallel since they have no data dependency.
-		// The wall-clock cost collapses to max(redis, spec) instead of
-		// sum, while preserving the original fail-fast semantics:
-		//   - Redis failure still flips the master response to DBError
-		//     so the caller observes a failed create.
-		//   - Spec failure is still warn-only (persistSandboxSpec logs
-		//     the error internally and returns nothing); it never
-		//     short-circuits the create reply.
+		// A successful create requires both the route and the idle policy.
 		g := new(errgroup.Group)
-		var redisErr error
 		g.Go(func() error {
 			redisStart := time.Now()
 			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateRedis)
-			defer func() {
-				telemetry.End(span, redisErr)
-			}()
-			redisErr = c.setProxyToRedis()
+			redisErr := c.setProxyToRedis()
+			telemetry.End(span, redisErr)
 			c.redisCost = time.Since(redisStart)
 			return redisErr
 		})
@@ -580,35 +569,37 @@ func (c *createSandboxContext) dealSuccResult() {
 			specStart := time.Now()
 			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSpec)
 			defer span.End()
-			c.persistSandboxSpec()
+			err := c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
-			return nil
+			return err
 		})
-		_ = g.Wait()
-		if redisErr != nil {
-			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("setProxyToRedis fail:%s", redisErr))
+		if err := g.Wait(); err != nil {
+			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("persist sandbox metadata: %v", err))
+			return
 		}
 
 		c.setMasterRsp(int(c.cubeletRsp.GetRet().GetRetCode()), c.cubeletRsp.GetRet().GetRetMsg())
 	}
 }
 
-// persistSandboxSpec hands the original create request to the registered
-// post-create hook (wired by templatecenter to sandboxspec.Put). Hook
-// failures are logged but never bubble up: spec persistence is best-effort
-// and any later flow that needs the spec falls back to base template lookup.
-func (c *createSandboxContext) persistSandboxSpec() {
+// persistSandboxSpec keeps spec hooks best-effort. Only an uncommitted node
+// policy fails creation: other recovery paths tolerate a missing stored spec.
+func (c *createSandboxContext) persistSandboxSpec() error {
 	originReq := createOriginRequestFromContext(c.ctx)
-	if originReq == nil || c.masterRsp == nil {
-		return
+	if originReq == nil || c.masterRsp == nil || c.masterRsp.SandboxID == "" || c.selectHost == nil {
+		return fmt.Errorf("missing sandbox create identity or spec")
 	}
 	sandboxID := c.masterRsp.SandboxID
-	if sandboxID == "" || c.selectHost == nil {
-		return
+	if getTimeoutProvider() == nil {
+		return fmt.Errorf("idle policy store unavailable")
 	}
 	if err := runAfterCreateSandboxSuccessHook(c.ctx, sandboxID, c.selectHost.ID(), c.selectHost.HostIP(), originReq); err != nil {
-		log.G(c.ctx).Warnf("persist sandbox spec failed sandbox=%s: %v", sandboxID, err)
+		log.G(c.ctx).Warnf("post-create hook failed sandbox=%s: %v", sandboxID, err)
+		if errors.Is(err, ErrIdlePolicyWrite) {
+			return err
+		}
 	}
+	return nil
 }
 
 func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string) *task.Task {

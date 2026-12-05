@@ -23,6 +23,30 @@
 - `scripts/one-click/`：systemd 托管部署安装后使用的校验与维护辅助脚本。
 - `terraform/tencentcloud/`：在腾讯云上部署**集群版** CubeSandbox 的 Terraform 部署器（TKE 控制面 + CVM 计算节点）。`create.sh` 为入口，`destroy.sh` 负责整体销毁。这些文件同时位于发布包顶层和 `sandbox-package` 内（见“腾讯云集群部署”）。
 
+## 生命周期安装前提（控制和计算节点）
+
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。若使用 TKE 控制面和 CVM 计算节点，请按 [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example) 分别配置 TKE Secret 与每台 CVM 的节点凭据。
+
+保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**，不得与唤醒或节点令牌共用。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
+
+先用密钥管理工具分别在每台主机预置 `/etc/cubesandbox/lifecycle`（root 所有，`0700`），下表中的文件为 root 所有、`0400` 或 `0600` 的普通文件。每行一条字面 `KEY=VALUE`，值外不加引号、无变量展开。令牌用独立的高熵随机值（32–256 位 `[A-Za-z0-9_-]`；建议每个值使用 32 字节随机数的十六进制表示）。不要将这些文件加入发布包、日志或共享 `.env`，不要输出 `docker compose config` 或容器环境。
+
+| 文件 | 放置位置及内容 |
+|---|---|
+| `cubemaster.env` | 仅控制节点：`CUBE_IDLE_NODE_TOKENS={"<节点 ID>":"<该节点令牌>"}`（包括本机 Cubelet，多个 ID 写入同一 JSON 对象）；`CUBE_IDLE_PROXY_TOKEN=<唤醒令牌>`、`CUBE_PROXY_ADMIN_TOKEN=<独立清缓存令牌>`。节点 ID 以 CubeOps 注册值为准，通常为 `CUBE_SANDBOX_NODE_ID` 或节点 IP。 |
+| `cube-proxy.env` | 仅控制节点：`CUBE_IDLE_PROXY_TOKEN=<同一唤醒令牌>`、`CUBE_PROXY_ADMIN_TOKEN=<同一清缓存令牌>`；`CUBE_IDLE_MASTER_ADDR=<固定且可达的 Master 内网 host:port>`，按实际安装的 `CubeMaster/conf.yaml` 中的 `common.http_bind`、`common.http_port` 选择可达地址；同机默认端口示例为 `127.0.0.1:8089`，不带 `http://` 或路径。 |
+| `cubelet.env` | 每个节点（含控制节点）仅放 `CUBE_IDLE_NODE_TOKEN=<本机令牌>`；`CUBE_IDLE_OBSERVATION_READY=false` 或不填（默认关闭）。仅将自身 ID 对应令牌发给该节点，绝不分发全量映射或 Proxy 令牌。 |
+
+**切换须停写并排空，不能让两套执行方重叠。** 升级前备份当前配置、沙箱状态和超时策略；阻止新建及对生命周期的写入和数据面唤醒，暂停所有旧 CLM 的新动作，等待已受理的暂停、恢复和删除收尾。核实所有副本、重启策略和进行中操作；未能证明排空就中止。保留原有数据，核对策略已导入、暂停快照和节点绑定一致；未知状态不得启用自动回收。排空后停止并禁用旧单元，移除所有旧容器（含已停止的副本），确认所有副本排空后，升级旧版时仅对本次安装进程传入 `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1`。安装器仅检查本机进程、容器及 systemd；其他主机和编排器需人工核实。确认没有旧执行方重启，验证显式暂停/恢复、已授权的 Proxy 冷唤醒、未授权拒绝及不会误删后，再恢复写流量。
+
+**验证映射端口的入站流量后再开启回收。** 在安静的测试节点上，确认同节点及跨节点访问映射 TCP 端口会推进活动时间，未映射流量和已识别的出站回包不会。宿主机探针若访问映射 TCP 端口也会续期；不需要保活的探针应走其他路径。无需额外打标或安装防火墙规则。
+
+仅在确认该节点所需的入站路径都被观测后，才在 `cubelet.env` 设置 `CUBE_IDLE_OBSERVATION_READY=true` 并重启 Cubelet。同节点 Proxy 仍可转发到未映射的端口，但这类请求不会续期；如果业务依赖这类路径保活，应保持观测关闭。
+
+内部 HTTP 只应允许可信控制/节点网络访问，禁止从沙箱及公网直连；跨不可信网络需加密保护 bearer 凭据。
+
+**回滚：** 再次冻结写入及 Proxy 流量，先禁节点候选、停止新 Wake 和 Master 暂停态扫描，排空此前已受理的操作。核对暂停快照、绑定、超时策略及路由，对切换时最后活动不明的对象保留保守窗口。回退需要在所有节点恢复兼容的上一版程序和配置。仅在新执行方全停且核对成功后，方可恢复旧执行方并放开流量，不支持用环境变量或部分节点重启来回滚。
+
 ## 根目录 Makefile Target（Agent 独立 pmem）
 
 在仓库根目录通过统一 builder 镜像构建（如缺少镜像先执行 `make builder-image`）：

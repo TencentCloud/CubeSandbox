@@ -63,6 +63,25 @@ func TestCreateHookChain_FIFO(t *testing.T) {
 	}
 }
 
+func TestCreateHookChainPreservesPolicyError(t *testing.T) {
+	ResetAfterCreateSandboxSuccessHooks()
+	defer ResetAfterCreateSandboxSuccessHooks()
+	ordinary := errors.New("spec unavailable")
+	RegisterAfterCreateSandboxSuccessHook(func(context.Context, string, string, string, *types.CreateCubeSandboxReq) error { return ordinary })
+	call := func() error {
+		return runAfterCreateSandboxSuccessHook(context.Background(), "s", "n", "ip", &types.CreateCubeSandboxReq{})
+	}
+	if errors.Is(call(), ErrIdlePolicyWrite) {
+		t.Fatal("ordinary best-effort error must not fail a create")
+	}
+	RegisterAfterCreateSandboxSuccessHook(func(context.Context, string, string, string, *types.CreateCubeSandboxReq) error {
+		return ErrIdlePolicyWrite
+	})
+	if err := call(); !errors.Is(err, ordinary) || !errors.Is(err, ErrIdlePolicyWrite) {
+		t.Fatalf("policy write failure masked by another hook: %v", err)
+	}
+}
+
 func TestNilHookIgnored(t *testing.T) {
 	ResetAfterDestroySandboxSuccessHooks()
 	defer ResetAfterDestroySandboxSuccessHooks()
@@ -71,62 +90,4 @@ func TestNilHookIgnored(t *testing.T) {
 	if err := runAfterDestroySandboxSuccessHook(context.Background(), "x"); err != nil {
 		t.Fatalf("nil hook must be skipped silently, got %v", err)
 	}
-}
-
-func TestUpdateHookChain_FIFO(t *testing.T) {
-	ResetAfterUpdateSandboxSuccessHooks()
-	defer ResetAfterUpdateSandboxSuccessHooks()
-
-	type call struct {
-		sandboxID    string
-		instanceType string
-		action       string
-		requestID    string
-	}
-	var calls []call
-	RegisterAfterUpdateSandboxSuccessHook(func(_ context.Context, sid, it, action, rid string) {
-		calls = append(calls, call{sid, it, action, rid})
-	})
-	RegisterAfterUpdateSandboxSuccessHook(func(_ context.Context, sid, _, _, _ string) {
-		calls = append(calls, call{sandboxID: "second:" + sid})
-	})
-
-	runAfterUpdateSandboxSuccessHook(context.Background(), "sbx-z", "cubebox", "pause", "req-1")
-	if len(calls) != 2 {
-		t.Fatalf("want 2 hook calls, got %d", len(calls))
-	}
-	if calls[0].sandboxID != "sbx-z" || calls[0].instanceType != "cubebox" ||
-		calls[0].action != "pause" || calls[0].requestID != "req-1" {
-		t.Fatalf("first hook received wrong args: %+v", calls[0])
-	}
-	if calls[1].sandboxID != "second:sbx-z" {
-		t.Fatalf("second hook did not run: %+v", calls)
-	}
-}
-
-func TestUpdateHook_PanicRecovered(t *testing.T) {
-	ResetAfterUpdateSandboxSuccessHooks()
-	defer ResetAfterUpdateSandboxSuccessHooks()
-
-	RegisterAfterUpdateSandboxSuccessHook(func(_ context.Context, _, _, _, _ string) {
-		panic("boom")
-	})
-	var reached bool
-	RegisterAfterUpdateSandboxSuccessHook(func(_ context.Context, _, _, _, _ string) {
-		reached = true
-	})
-
-	// Must not panic; must still run subsequent hooks.
-	runAfterUpdateSandboxSuccessHook(context.Background(), "sbx-z", "cubebox", "resume", "req-2")
-	if !reached {
-		t.Fatalf("panicking hook must not prevent later hooks from running")
-	}
-}
-
-func TestUpdateHook_NilIgnored(t *testing.T) {
-	ResetAfterUpdateSandboxSuccessHooks()
-	defer ResetAfterUpdateSandboxSuccessHooks()
-
-	RegisterAfterUpdateSandboxSuccessHook(nil)
-	runAfterUpdateSandboxSuccessHook(context.Background(), "x", "cubebox", "pause", "")
 }

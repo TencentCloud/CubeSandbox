@@ -455,17 +455,19 @@ func (s *service) updateWithPauseCow(
 	// Probes would see a frozen guest as dead and restart it mid-pause.
 	// A failed pause resumes them; a successful pause leaves them stopped
 	// until Resume creates the sandbox again.
-	if s.restarts != nil && s.restarts.Suspend(req.SandboxID) {
-		defer func() {
-			if !ret.IsSuccessCode(rsp.Ret.RetCode) {
-				s.restarts.Resume(req.SandboxID)
-			}
-		}()
+	suspended := false
+	if !hasIdleCondition(req.Annotations) && s.restarts != nil {
+		suspended = s.restarts.Suspend(req.SandboxID)
 	}
+	defer func() {
+		if suspended && !ret.IsSuccessCode(rsp.Ret.RetCode) {
+			s.restarts.Resume(req.SandboxID)
+		}
+	}()
 
 	// Cheap exec preflight before layout / memory clone / preStop. Open exec
-	// sessions make PauseToSnapshot fail with the same busy wording; CLM
-	// retries about every 5s and must not redo JuiceFS clone work each cycle.
+	// sessions make PauseToSnapshot fail with the same busy wording. Avoid
+	// redoing JuiceFS clone work on each retry while a session is still open.
 	// Skip the preflight when the shim declares it does not route the action.
 	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
 		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
@@ -620,6 +622,26 @@ func (s *service) updateWithPauseCow(
 		return rsp, nil
 	}
 
+	if hasIdleCondition(req.Annotations) {
+		if err := s.idle.verifyRunningIdle(sb, req.Annotations, "pause"); err != nil {
+			stepLog.Infof("idle pause precondition rejected sandbox=%s: %v", sb.ID, err)
+			clean := cleanupArtifacts(workCtx)
+			restorePauseSnapshotStamp(sb, prevLiveSnap)
+			if !clean {
+				stampAbortedPauseSnapshotID(sb, snapID)
+			}
+			syncErr := s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+			if clean && syncErr == nil && idleStateIs(sb, cubebox.ContainerState_CONTAINER_RUNNING) {
+				markIdlePauseNotStarted(req, rsp, prevLiveSnap)
+			}
+			return rsp, nil
+		}
+		if s.restarts != nil {
+			suspended = s.restarts.Suspend(req.SandboxID)
+		}
+	}
 	for _, c := range sb.AllContainers() {
 		if c.Status != nil {
 			c.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
@@ -669,6 +691,18 @@ func (s *service) updateWithPauseCow(
 	// Shim returns Update OK and stays alive (Paused). Any error is Pause
 	// failure — do not treat ttrpc closed as success (shim no longer self-exits
 	// on PauseToSnapshot). Cubelet reaps the shim via keep_tombstone Delete below.
+	// Use the beginning of the freeze RPC as a conservative stop time. Read
+	// the map after it completes, so packets during the RPC are not lost.
+	var freezePolicy idleLocalPolicy
+	var freezeStart uint64
+	if s.idle != nil {
+		if s.idle.now != nil {
+			freezeStart = s.idle.now()
+		}
+		if p, _, ok := s.idle.remaining(sb.ID, 0); ok {
+			freezePolicy = p
+		}
+	}
 	vmmPauseStarted := time.Now()
 	if err := task.Update(captureCtx, containerd.WithAnnotations(map[string]string{
 		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
@@ -689,6 +723,7 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
+	remainingAtFreeze := s.idle.pausedEvidence(sb, freezeStart, freezePolicy)
 	stageTimings.VMMPauseWriteSyncMS = durationMS(time.Since(vmmPauseStarted))
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
@@ -829,6 +864,12 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
+	}
+	if remainingAtFreeze != nil {
+		if rsp.ExtInfo == nil {
+			rsp.ExtInfo = map[string][]byte{}
+		}
+		maps.Copy(rsp.ExtInfo, remainingAtFreeze)
 	}
 	if volumes, err := pausePackagePluginVolumes(pauseSpec); err != nil {
 		stepLog.Warnf("read plugin volumes from pause spec: %v", err)

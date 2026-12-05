@@ -114,6 +114,10 @@ func (f *fakeCubeVSAdapter) EnsureSandboxTrafficMetrics(ip net.IP) error {
 	return f.ensureMetricsErr
 }
 
+func (f *fakeCubeVSAdapter) EnsureTAPActivity(ifindex uint32) error {
+	return nil
+}
+
 func (f *fakeCubeVSAdapter) AttachFilter(ifindex uint32) error {
 	if f.attachFilterEntered != nil || f.attachFilterRelease != nil {
 		f.attachFilterMu.Lock()

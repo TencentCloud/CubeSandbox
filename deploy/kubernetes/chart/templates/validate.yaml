@@ -1,3 +1,36 @@
+{{- if .Release.IsUpgrade }}
+{{- /* Match the old chart's release/component labels, even if fullnameOverride
+changes. A zero replica count does not prove that terminating pods have exited. */}}
+{{- range $kind := list "Deployment" "ReplicaSet" "Pod" }}
+{{- $version := ternary "v1" "apps/v1" (eq $kind "Pod") }}
+{{- $objects := lookup $version $kind $.Release.Namespace "" }}
+{{- include "cube.requireLifecycleDrain" (dict "release" $.Release "kind" $kind "items" $objects.items) }}
+{{- end }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.lifecycle.observationReady) }}
+{{- fail "lifecycle.observationReady must be a boolean" }}
+{{- end }}
+{{- $proxy := eq (include "cube.proxyEnabled" .) "true" -}}
+{{- if and (or $proxy .Values.controlPlane.enabled) (not .Values.lifecycle.existingSecret) }}
+{{- fail "lifecycle.existingSecret is required for Master and Proxy credentials" }}
+{{- end }}
+{{- if and .Values.cubeNode.enabled (not (isAbs .Values.lifecycle.nodeTokenHostPath)) }}
+{{- fail "lifecycle.nodeTokenHostPath must be an absolute path to a pre-provisioned per-node token file" }}
+{{- end }}
+{{- if $proxy }}
+{{- $addr := include "cube.cubemastercliMasterEndpoint" . -}}
+{{- $port := last (splitList ":" $addr) | int -}}
+{{- if or (not (regexMatch `^([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\]):[0-9]{1,5}$` $addr)) (lt $port 1) (gt $port 65535) }}
+{{- fail "CubeProxy requires a trusted CubeMaster endpoint as host:port without a scheme" }}
+{{- end }}
+{{- end }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.api.env" .Values.controlPlane.api.env "cubeNode.env" .Values.cubeNode.env }}
+{{- range $entries }}
+{{- if hasPrefix "CUBE_IDLE_" .name }}
+{{- fail (printf "%s must not override %s; configure lifecycle.* instead" $source .name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
 {{- if hasKey .Values.cubeNode "workloadMode" }}
 {{- fail (printf "cubeNode.workloadMode=%v is no longer supported; remove this setting (drain and remove any legacy DaemonSets before upgrading)" .Values.cubeNode.workloadMode) }}
@@ -245,10 +278,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- /* Only fail on non-zero nested db: old chart defaults shipped db:0, and helm upgrade keeps those keys in release values. */}}
 {{- if and (hasKey ((.Values.cubeProxy).redis | default dict) "db") (ne (((.Values.cubeProxy).redis).db | default 0 | int) 0) }}
-{{- fail "cubeProxy.redis.db was removed; set top-level redis.db instead (Master / Proxy / LCM / Ops share one logical DB)." }}
-{{- end }}
-{{- if and (hasKey ((.Values.lifecycleManager).redis | default dict) "db") (ne (((.Values.lifecycleManager).redis).db | default 0 | int) 0) }}
-{{- fail "lifecycleManager.redis.db was removed; set top-level redis.db instead (Master / Proxy / LCM / Ops share one logical DB)." }}
+{{- fail "cubeProxy.redis.db was removed; set top-level redis.db instead (Master / Proxy / Ops share one logical DB)." }}
 {{- end }}
 {{- if hasKey (.Values.cubeNode | default dict) "placeholderSlots" }}
 {{- fail "cubeNode.placeholderSlots was removed; Big Pod no longer reserves cube-slot-1..6. Remove cubeNode.placeholderSlots from your values." }}
@@ -331,7 +361,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (or (eq (include "cube.redisBuiltinEnabled" .) "true") .Values.redis.host .Values.redis.clusterNodes (eq (include "cube.redisSentinelEnabled" .) "true")) (hasPrefix "CHANGE_ME" (default "" .Values.redis.password)) }}
 {{- fail "redis.password still equals the CHANGE_ME_* default sentinel. Override it before deploying." }}
 {{- end }}
-{{- /* redis.db fans out to Master / Proxy / LCM / Ops; reject non-integer and out-of-range values at render time. */ -}}
+{{- /* redis.db fans out to Master / Proxy / Ops; reject non-integer and out-of-range values at render time. */ -}}
 {{- $redisDBRaw := .Values.redis.db | default 0 -}}
 {{- $redisDB := $redisDBRaw | int -}}
 {{- if or (not (eq ($redisDBRaw | toString) ($redisDB | toString))) (lt $redisDB 0) (gt $redisDB 15) }}
@@ -393,14 +423,11 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if hasKey .Values.cubeProxy "sidecar" }}
-{{- fail "cubeProxy.sidecar was removed; lifecycle coordination is handled by lifecycleManager (cube-lifecycle-manager). Remove cubeProxy.sidecar from your values." }}
-{{- end }}
 {{- if hasKey .Values.cubeProxy "hostNetwork" }}
 {{- fail "cubeProxy.hostNetwork was removed; CubeProxy always runs on the Pod network behind its Service (ClusterIP / NodePort / LoadBalancer; Ingress optional). Remove cubeProxy.hostNetwork from your values." }}
 {{- end }}
-{{- if and .Values.lifecycleManager.adminToken (lt (len .Values.lifecycleManager.adminToken) 16) }}
-{{- fail "lifecycleManager.adminToken must be empty for auto-generation or at least 16 characters when explicitly set" }}
+{{- if and .Values.cubeProxy.adminToken (not (regexMatch `^[A-Za-z0-9_-]{16,256}$` .Values.cubeProxy.adminToken)) }}
+{{- fail "cubeProxy.adminToken must be empty for auto-generation or contain 16-256 URL-safe characters" }}
 {{- end }}
 {{- if and .Values.cubeProxy.configureClusterDNS (eq (include "cube.proxyEnabled" .) "true") (not .Values.cubeProxy.domain) }}
 {{- fail "cubeProxy.configureClusterDNS=true requires cubeProxy.domain" }}
@@ -410,47 +437,6 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if and .Values.cubeProxy.domain (hasPrefix "*." .Values.cubeProxy.domain) }}
 {{- fail "cubeProxy.domain must be the base domain (for example sandbox.example.com), not a wildcard" }}
-{{- end }}
-{{- if ne (include "cube.lifecycleManagerEnabled" .) "true" }}
-{{- fail "cubeProxy.enabled=true requires lifecycleManager.enabled=true (cube-lifecycle-manager replaces the obsolete cube-proxy-sidecar)" }}
-{{- end }}
-{{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-{{- $leaderElection := .Values.lifecycleManager.leaderElection | default dict -}}
-{{- if and (hasKey $leaderElection "enabled") (not (kindIs "bool" $leaderElection.enabled)) }}
-{{- fail "lifecycleManager.leaderElection.enabled must be a boolean" }}
-{{- end }}
-{{- if and (ge (int .Values.lifecycleManager.replicas) 2) (ne (printf "%v" $leaderElection.enabled) "true") }}
-{{- fail "lifecycleManager.replicas>=2 requires lifecycleManager.leaderElection.enabled=true" }}
-{{- end }}
-{{- if $leaderElection.enabled }}
-{{- if or (empty $leaderElection.leaseTTL) (empty $leaderElection.renewInterval) (empty $leaderElection.retryInterval) }}
-{{- fail "lifecycleManager.leaderElection.enabled=true requires leaseTTL, renewInterval, and retryInterval" }}
-{{- end }}
-{{- $renew := $leaderElection.renewInterval | toString -}}
-{{- $lease := $leaderElection.leaseTTL | toString -}}
-{{- $retry := $leaderElection.retryInterval | toString -}}
-{{- if or (not (regexMatch `^[0-9]+s$` $renew)) (not (regexMatch `^[0-9]+s$` $lease)) (not (regexMatch `^[0-9]+s$` $retry)) }}
-{{- fail "lifecycleManager.leaderElection.leaseTTL, renewInterval, and retryInterval must be integer seconds (e.g. 10s)" }}
-{{- end }}
-{{- $renewSec := trimSuffix "s" $renew | int -}}
-{{- $leaseSec := trimSuffix "s" $lease | int -}}
-{{- $retrySec := trimSuffix "s" $retry | int -}}
-{{- if ge (mul $renewSec 2) $leaseSec }}
-{{- fail "lifecycleManager.leaderElection.renewInterval must be less than half of leaseTTL" }}
-{{- end }}
-{{- if ge $retrySec $leaseSec }}
-{{- fail "lifecycleManager.leaderElection.retryInterval must be less than leaseTTL" }}
-{{- end }}
-{{- end }}
-{{- if not (include "cube.masterEndpoint" .) }}
-{{- fail "lifecycleManager.enabled=true requires a CubeMaster endpoint (controlPlane.master or externalControlPlane.masterEndpoint)" }}
-{{- end }}
-{{- if and (not (eq (include "cube.redisBuiltinEnabled" .) "true")) (not .Values.redis.host) (not .Values.redis.clusterNodes) (ne (include "cube.redisSentinelEnabled" .) "true") (not .Values.lifecycleManager.redis.host) (not .Values.cubeProxy.redis.host) }}
-{{- fail "lifecycleManager.enabled=true requires redis.host, redis.masterName, redis.clusterNodes, lifecycleManager.redis.host, or cubeProxy.redis.host when redis.enabled=false" }}
-{{- end }}
-{{- if not .Values.images.lifecycleManager.repository }}
-{{- fail "lifecycleManager.enabled=true requires images.lifecycleManager.repository" }}
-{{- end }}
 {{- end }}
 {{- end }}
 {{- if and .Values.webui.enabled .Values.controlPlane.enabled (ne (include "cube.opsEnabled" .) "true") }}

@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+check_retired_executor_absent
+(load_idle_role_env cubelet)
 require_cmd sed
 
 CUBELET_BIN="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"

@@ -27,6 +27,7 @@ Persistence (CubeMaster / MySQL / Redis / MinIO):
 {{- if .Values.controlPlane.enabled }}
 Control plane:
   CubeMaster Service: {{ include "cube.masterName" . }}:{{ .Values.controlPlane.master.service.port }}
+  Required operator-managed lifecycle Secret: {{ .Values.lifecycle.existingSecret }} (node-tokens and proxy-token)
 {{- if .Values.controlPlane.api.enabled }}
   CubeAPI Service:    {{ include "cube.apiName" . }}:{{ .Values.controlPlane.api.service.port }} (external E2B SDK)
 {{- end }}
@@ -57,6 +58,8 @@ Cube Node StatefulSets (one per compute node):
   Operator: {{ include "cube.nodeOperatorName" . }}
   Network: {{ ternary "Host" "Pod" .Values.cubeNode.hostNetwork }}. Rollouts pause and resume sandboxes; clients must reconnect.
 {{- if .Values.cubeNode.enabled }}
+  Required per-node token file: {{ .Values.lifecycle.nodeTokenHostPath }} (one distinct token per Kubernetes node name)
+  Running-sandbox idle observation ready: {{ .Values.lifecycle.observationReady }}
 {{- $rollout := include "cube.nodeRollout" . | fromJson }}
 {{- if or (not $rollout.enabled) $rollout.nodes $rollout.nodeSelector $rollout.excludeNodes }}
   Rollout scope: {{ ternary "SCOPED" "FROZEN" $rollout.enabled }} (nodes={{ $rollout.nodes | toJson }}, nodeSelector={{ $rollout.nodeSelector | toJson }}, excludeNodes={{ $rollout.excludeNodes | toJson }})
@@ -85,9 +88,7 @@ Cube Proxy Deployment:
 {{- if .Values.cubeProxy.ingress.enabled }}
   Ingress: {{ include "cube.proxyName" . }} (TLS passthrough → CubeProxy; point external DNS at the Ingress)
 {{- end }}
-{{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-  Lifecycle Manager: {{ include "cube.lifecycleManagerName" . }}:{{ .Values.lifecycleManager.service.port }}
-{{- end }}
+  Cold-route wake endpoint: {{ include "cube.cubemastercliMasterEndpoint" . }}
 {{- end }}
 
 {{- /* Status facts: past-tense / current config — not failure messages. */}}

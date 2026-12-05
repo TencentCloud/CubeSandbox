@@ -30,7 +30,7 @@ Two settings drive transitions:
 |-------|----------|
 | omitted | Server default idle TTL; if the server has no positive default, the sandbox **never** times out |
 | `NEVER_TIMEOUT` (`-1`) | **Never** time out — no idle reclamation |
-| `0` | **Immediate** timeout — reclaimed on the first idle sweep |
+| `0` | Eligible immediately; this does not bypass observation and policy checks or synchronously destroy the sandbox |
 | positive integer `N` | Timeout after **N** seconds of idle time |
 
 Go: `cubesandbox.NeverTimeout`; Python: `from cubesandbox import NEVER_TIMEOUT`.
@@ -179,7 +179,7 @@ Open `cubecli exec` / interactive sessions block Pause. Cubelet returns `TaskPau
 
 Cubelet asks the shim whether a Pause is allowed only when the shim declares it routes `CheckPauseAllowed` (`update.check_pause_allowed` in the shim's capability declaration) — see [Snapshot capability declaration](#snapshot-capability-declaration). A shim that does not declare it is not asked, and Pause goes straight to `PauseToSnapshot`, which performs the same check before freezing. Cubelet, CubeMaster, and CubeShim must still ship the busy-reject handling together: CubeMaster classifies the refusal, and a one-sided upgrade can leave the wrong status or snapshot lineage until all three land. A new CubeShim prefixes the refusal with `shim_error_pause_busy`, and CubeMaster recognises both that code and the historical wording, so the classification survives a rolling upgrade in either direction.
 
-`pause()` does **not** cancel idle reclamation. With the default `on_timeout="kill"`, a later-paused sandbox is still destroyed once idle exceeds `timeout`. To keep a paused sandbox, pass `timeout=NEVER_TIMEOUT`, omit `timeout` (with no positive server default), or set a high `timeout` — see [Behaviour](#behaviour) below.
+`pause()` does **not** cancel idle reclamation. With a finite `on_timeout="kill"`, CubeMaster may expire a paused snapshot when its deadline is trustworthy and its binding still matches. To keep a paused sandbox, pass `timeout=NEVER_TIMEOUT`, omit `timeout` (with no positive server default), or set a high `timeout` — see [Behaviour](#behaviour) below.
 
 `connect(timeout=...)` can update the idle timeout whether the sandbox is already running or must first resume from a pause. For a running sandbox, a positive timeout only extends the deadline when the requested window is longer; use `set_timeout(...)` when you intentionally need to shorten it:
 
@@ -212,13 +212,13 @@ CubeProxy caches a route for `timeout_min`–`timeout_max` seconds after it read
 
 **CubeMaster and CubeProxy must share the same admin token**: on a Helm install the chart wires both sides automatically; hand-written deployments must align them. If the two tokens differ, the purge returns **403** and the resume fails; CubeProxy keeps routing to the pre-pause address until its cache entry expires.
 
-Once Cubelet has paused the sandbox, its route keeps no address until Resume, even if Master then fails to record the pause. If the pause call to Cubelet times out, the route is left in place because the sandbox may still be running; should Cubelet have paused it and hand its address to a new sandbox, that sandbox's claim evicts the route, so the window lasts about one sandbox creation. While a route has no address, CubeProxy answers 502 "The sandbox was not found" (or 503 from the pause gate when auto-resume is off), and `GET /sandboxes/{id}/exposed-ports/{port}` answers 404. The same applies to a running sandbox whose host port or sandbox IP Cubelet hands to a new sandbox (for example after a node restart); `cube_route_owner_evictions_total` counts those, labeled by address kind and by the node index that matched (`id` for HostID, `ip` for HostIP).
+Once Cubelet has paused the sandbox, its route keeps no address until Resume, even if Master then fails to record the pause. If the pause call to Cubelet times out, the route is left in place because the sandbox may still be running; should Cubelet have paused it and hand its address to a new sandbox, that sandbox's claim evicts the route, so the window lasts about one sandbox creation. A missing address does not prove the VM is paused. For an authorized request CubeProxy can ask CubeMaster to check the snapshot and wake policy; without a verified route it does not dial the sandbox. `GET /sandboxes/{id}/exposed-ports/{port}` answers 404 when the port has no mapping. The same applies to a running sandbox whose host port or sandbox IP Cubelet hands to a new sandbox (for example after a node restart); `cube_route_owner_evictions_total` counts those, labeled by address kind and by the node index that matched (`id` for HostID, `ip` for HostIP).
 
 Pause, Destroy, and a new sandbox taking over a released host port or sandbox IP also purge the affected sandbox's cache, because its old addresses may now belong to another sandbox. These purges are best effort and do not fail the operation. A replica that missed one, or that was reading the route from Redis when the purge arrived and cached the old copy after it, can route that sandbox's traffic to the new owner of its address until the entry expires, at most `timeout_max` seconds while Redis is reachable (see above for an outage). The same bound applies even when a purge succeeds but the new route drops a container port: invalidation deletes only the fixed keys, so `{sid}:{port}` of a dropped port survives on its own TTL and a cross-node request for that port still dials the previous host port. A full strip is safe — `SandboxIP` is gone and the read gate will not dial; a shrink is not. Alert on `cube_route_owner_purge_failures_total`, and keep `timeout_max` short if that window matters.
 
 **Upgrading.** Upgrade CubeProxy before or together with CubeMaster: an older CubeProxy renews a cached route on every hit, so a missed purge would last until it restarts. Routes written by an older CubeMaster carry no owner index, so a new sandbox that receives one of their addresses does not evict them; a route still stored under the legacy `bypass_host_proxy:{id}` key is not stripped on pause either. After the upgrade, pause and resume (or recreate) every sandbox that was running before it; sandboxes created or resumed afterwards are covered.
 
-Rotating `lifecycleManager.adminToken` rolls the master, proxy and lifecycle-manager Pods in sequence during the same `helm upgrade`; a Resume issued before the rollout finishes can fail while the old token is still being validated. Wait for the rollout to complete and retry the Resume.
+When rotating the route-cache admin credential (`cubeProxy.adminToken` in Helm), update both CubeMaster and CubeProxy. Wait until both have loaded the same credential before retrying a failed Resume. The Proxy-to-Master wake token is separate.
 
 ## Snapshot capability declaration
 
@@ -257,8 +257,8 @@ sandbox = Sandbox.create(
 
 ### Behaviour
 
-- **`on_timeout="pause"`**: after `timeout` seconds idle, the platform schedules a pause. State flips to `paused`, the VM memory is frozen to the snapshot store.
-- **`auto_resume=True`**: when any request next arrives for a `paused` sandbox (HTTP, `run_code`, file I/O, …), the platform wakes it up before the request lands. Callers never see the pause; typical resume latency is sub-second to a few seconds.
+- **`on_timeout="pause"`**: on a verified node, a sandbox can be paused after its idle timeout. State becomes `paused` once the snapshot is ready.
+- **`auto_resume=True`**: if an authorized request has no dialable route, CubeProxy can request a wake. CubeMaster checks the current policy and paused snapshot before restoring it; CubeProxy then reads the route again and rechecks access. Redis errors and unopened ports do not trigger wake. On the wake path an unauthorized request gets `403`, a non-restorable sandbox gets `502`, and a busy or unavailable Master gets `503` with `Retry-After: 2`.
 - If `auto_resume=False` (or unset), the sandbox stays paused until you explicitly `Sandbox.connect(sandbox_id=...)`. Useful for "wait for the user" workflows.
 
 ### Timeout reset on auto-resume
@@ -267,14 +267,23 @@ Each successful auto-resume **resets the idle clock** while keeping the same tim
 
 ### What counts as activity
 
-Any of these resets the idle clock:
+The compute node counts **inbound TCP packets forwarded to mapped sandbox ports**, including SDK requests that take this path. Probes to those ports also renew the timer. CPU-only work, unmapped traffic, known egress replies and control-plane state queries do not renew it. A long request with no inbound packets can time out mid-flight; raise its timeout first if needed. `endAt` is a projection, not a last-packet timestamp.
 
-- SDK calls: `sandbox.run_code(...)`, `sandbox.commands.run(...)`, `sandbox.files.read(...)` / `write(...)`.
-- Direct HTTP traffic to a service inside the sandbox (e.g. via the URL returned by `getHost()`).
+Cubelet reports an idle candidate only with verified traffic coverage, a current binding and a current policy. CubeMaster checks ownership and policy under the sandbox lock and authorizes a conditional pause or delete; Cubelet rechecks activity before acting. Unknown observations do not count as idle. Explicit operations remain available without automatic reclamation.
 
-A request counts as activity when it **starts** and again when its response **ends**; time spent in between does not. A single request that runs longer than `timeout` (for example `commands.run("sleep 900")` with `timeout=300`) can therefore be paused mid-flight. For such calls, send a cheap request to the sandbox periodically (more often than `timeout`) while the long one runs, or raise the timeout first with `set_timeout(...)`.
+### Existing paused sandboxes after an upgrade
 
-Sandboxes that don't opt in (no `lifecycle` argument) default to `on_timeout="kill"`: once they sit idle for the effective `timeout` the platform destroys them. This matches e2b's `lifecycle.on_timeout="kill"` semantic. Manual `pause()` does **not** cancel that kill: a later-paused sandbox is still destroyed when idle exceeds `timeout`. To keep a paused sandbox, pass `timeout=NEVER_TIMEOUT`, omit `timeout` (with no positive server default), set a high `timeout`, or send periodic activity to reset the idle clock.
+Manual `pause()` does not cancel a finite `on_timeout="kill"` policy. CubeMaster can expire a paused snapshot only with a matching policy and trustworthy deadline. Upgrading does not start an expiry timer: neither the pause timestamp nor `endAt` proves the last activity. To keep a sandbox indefinitely, use `NEVER_TIMEOUT`.
+
+After the old coordinator has stopped accepting work and its in-flight operations have drained, an operator can opt individual paused sandboxes into expiry. Confirm the sandbox is still paused and its owner intends a finite `on_timeout="kill"` policy. Set its timeout explicitly to the approved **positive** duration (seconds), by sandbox ID, without connecting or resuming. A successful `set_timeout(T)` starts a full new window; it does not recover the previous deadline. Leave unknown policies untouched. Do not use a bulk timestamp backfill or `timeout=0` to initialize an old snapshot.
+
+If a timeout change reports failure, the policy may have been saved without the matching snapshot deadline. A mismatched policy and snapshot are not eligible for automatic deletion. Once the stores are healthy, confirm the same sandbox is still paused and the policy is still intended, then retry the explicit timeout change (or `refresh` with the approved positive duration). A successful retry starts a new window. `endAt` alone does not confirm repair. If the source node remains unavailable or its tombstone cannot be verified, keep the snapshot for investigation; do not delete storage objects or edit a deadline by hand.
+
+**Interrupted paused deletion.** If the source confirmed deletion but Master could not finish cleanup, restore the failed store and let Master retry. It retains the binding until cleanup succeeds and does not ask the source to destroy anything again. Drain pending confirmed deletions before reverting to an older control plane.
+
+If the source deleted the snapshot but Master never recorded its reply, Master retries with fresh authorization. The source can acknowledge the same cleanup across restarts when its durable receipt matches the sandbox, snapshot, policy, node and backend, the package is gone, and the original tombstone is gone or can safely be removed. It will not touch a replacement sandbox. A missing tombstone by itself is **not** a receipt. If the source crashed between deleting the package and persisting that evidence, or evidence cannot be verified, automatic completion is not possible. For repeated `paused expiry: retaining` warnings, collect the sandbox ID, snapshot ID, policy ID and source node ID. Check the source node's operation logs for that exact generation, the snapshot catalog and package, and whether another node now owns a running or restored sandbox. If the source is offline, restore access first. Do not refresh the timeout, mark a row confirmed by hand or retry an unconditional delete. If identity or completion cannot be independently verified, preserve the binding and escalate to the storage and control-plane owners; automatic cleanup is intentionally suspended for that generation.
+
+**Interrupted resume.** If Master has dispatched a restore but cannot confirm the result, repeated connect/wake requests do not create another VM. Keep the `RESUMING` binding. Before retrying a handoff or rolling back, check that exact snapshot and request on the selected node, the live VM and volume references, and the published route. A missing route or a timeout is not proof that the restore did not run. Do not reset a binding to `READY` or delete the snapshot on that evidence alone.
 
 ### End-to-end examples
 
@@ -309,9 +318,13 @@ The repository ships with **no cluster-wide idle timeout** (`default_timeout_ins
 `create_timeout_insec` in the same section is unrelated: it only bounds the create/scheduling RPC deadline, not sandbox idle TTL. See [Service management — CubeMaster settings](service-management.md#cubemaster-settings).
 
 - **Pause fidelity**: CPU registers, process memory, TCP state (with no external peer), and filesystem mutations all survive the snapshot. Outbound sockets the sandbox itself opened are dropped on pause and must be reopened by the application after resume.
-- **Cluster coordination**: auto-pause is driven by `cube-lifecycle-manager`. The Helm chart and Terraform one-click both default to two warm replicas. Both replicas consume lifecycle events, discover CubeProxy replicas, and serve resume callbacks, while a Redis lease elects one replica for idle sweep/kill and stale-registry pruning. After a leader failover a sandbox may pause or resume once more; the next request auto-resumes it as usual (see the [Kubernetes FAQ](kubernetes/faq.md)). Per-sandbox Redis state transitions and CubeMaster lifecycle locks serialize effective pause/resume work across replicas.
-- **Failure mode**: when an auto-resume RPC fails, CubeProxy returns `503 + Retry-After` to the client immediately rather than hanging on a long timeout. When the sandbox has already been killed (`killing` / `killed`) the proxy returns `502` with the message `The sandbox was not found` instead, the same answer E2B gives for a killed sandbox, telling SDK clients to stop retrying.
-- **Diagnostics**: `docker logs cube-lifecycle-manager` (control node) is the runtime log for the auto-pause coordinator. Look for `create event applied`, `auto-paused sandbox`, `auto-resumed sandbox`, `timeout-killed sandbox`. Each CubeProxy replica additionally exposes `GET http://<node-ip>:8082/admin/healthz` reporting `heartbeat_last_pushed_ms` (the last time it announced itself to the manager). The admin port defaults to `8082`; override it with `CUBE_PROXY_ADMIN_PORT` when that port is already in use on the host (CubeProxy uses host networking).
+
+### Enabling automatic actions, upgrading and rolling back
+
+1. **Upgrade in a maintenance window.** Back up policies and snapshots. Fence lifecycle writes and ingress wake requests. Stop every instance of the previous release's lifecycle manager from accepting work, drain accepted pauses, deletes and resumes, then prevent it from restarting. Do not roll active coordinators side by side.
+2. **Check the new control plane before admitting traffic.** Reconcile policies, routes, node ownership and paused snapshot bindings. Verify explicit pause/connect/delete and that only an authorized request can wake an eligible snapshot. Give each node its own credential; keep node credentials, the wake credential and the route-cache admin token separate. Unknown or mismatched state must not trigger reclamation.
+3. **Verify each node before enabling idle observation.** Check cross-node and same-node Proxy traffic, direct mapped-port and hairpin traffic. Confirm that mapped ingress counts, while unmapped traffic and known egress replies do not. Avoid mapped ports for probes that should not renew the timer. Verify that a missing activity map or stale policy prevents reclamation. Keep `CUBE_IDLE_OBSERVATION_READY` off on unverified nodes; a running Pod or a quiet network is not proof of coverage. Use Cubelet logs for the local candidate and CubeMaster logs for the decision or retained snapshot.
+4. **Rollback means restoring the previous release**, not selecting another mode. Fence writes and wake traffic again, stop new candidates and paused expiry, drain in-flight operations and reconcile their outcomes, including pending deletes and resumes. Only then restore matching control-plane, proxy, node and deployment artifacts/configuration together. Do not restart the previous coordinator until the new executors have stopped and bindings, policies and routes agree.
 
 ### Route cache across CubeMaster replicas (`sandbox_cache_ttl`)
 

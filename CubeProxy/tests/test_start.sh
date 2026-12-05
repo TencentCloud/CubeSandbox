@@ -455,6 +455,8 @@ EOF
     CUBE_PROXY_RESOLV_CONF="${resolv_conf}" \
     CUBE_PROXY_GLOBAL_CONF_PATH="${global_conf}" \
     CUBE_PROXY_RESOLVER_INCLUDE_PATH="${resolver_inc}" \
+    CUBE_IDLE_MASTER_ADDR=127.0.0.1:9080 \
+    CUBE_IDLE_PROXY_TOKEN=test-token \
     bash -c '
       set -euo pipefail
       source "${CUBE_PROXY_START_SH}"
@@ -680,6 +682,22 @@ test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf() {
   assert_contains "${nginx_conf}" 'include metrics_server.inc;'
 }
 
+test_master_wake_env() (
+  source "$CUBE_PROXY_START_SH"
+  local CUBE_IDLE_MASTER_ADDR=master.example:9080 CUBE_IDLE_PROXY_TOKEN=test-token
+  validate_master_wake_env || fail 'valid Master wake configuration'
+  local addr token
+  for addr in '' master.example '127.0.0.1:0' 'host:65536' 'http://host:80/path'; do
+    if CUBE_IDLE_MASTER_ADDR="$addr" validate_master_wake_env 2>/dev/null; then fail 'accepted invalid Master wake address'; fi
+  done
+  for token in '' 'bad token' $'bad\rheader'; do
+    if CUBE_IDLE_PROXY_TOKEN="$token" validate_master_wake_env 2>/dev/null; then fail 'accepted invalid Master wake credential'; fi
+  done
+)
+test_master_wake_env
+
+# Exercise exact argv, idempotence, counter parsing, and stale-rule handling;
+# these shell functions replace both firewall binaries, including for failures.
 test_cube_proxy_start_discover_resolver_addresses
 test_cube_proxy_start_build_resolver_include
 test_cube_proxy_start_prepare_resolver_include_for_hostname
