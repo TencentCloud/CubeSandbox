@@ -120,7 +120,7 @@
   
     - [ErrorCode](#cubelet-services-errorcode-v1-ErrorCode)
   
-- [services/images/v1/images.proto](#services_images_v1_images-proto)
+- [services/images/v1/cubelet_images.proto](#services_images_v1_cubelet_images-proto)
     - [CreateImageRequest](#cubelet-services-images-v1-CreateImageRequest)
     - [CreateImageRequestResponse](#cubelet-services-images-v1-CreateImageRequestResponse)
     - [CubeListImageRequest](#cubelet-services-images-v1-CubeListImageRequest)
@@ -2276,10 +2276,10 @@ Service for handling cubesandbox
 
 
 
-<a name="services_images_v1_images-proto"></a>
+<a name="services_images_v1_cubelet_images-proto"></a>
 <p align="right"><a href="#top">Top</a></p>
 
-## services/images/v1/images.proto
+## services/images/v1/cubelet_images.proto
 
 
 
