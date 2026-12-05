@@ -296,7 +296,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if current.DeletionTimestamp != nil {
 			continue
 		}
-		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 {
+		if scaledDown(current) {
 			current.Spec.Replicas = desired.Spec.Replicas
 			if scopeErr == nil && scope.TargetNodes[node.Name] {
 				current.Spec.Template = desired.Spec.Template
@@ -333,7 +333,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		if finishProvisioning || (currentHash == desiredHash && (!inScope || !juiceChanged || (phase != "" && !preparing))) || (!inScope && phase != "") {
+		if finishProvisioning || (currentHash == desiredHash && (!inScope || !juiceChanged || (phase != "" && !preparing))) || (!inScope && (phase != "" || stable(current))) {
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {

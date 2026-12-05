@@ -115,7 +115,7 @@
 {{- if and $obs.logs.enabled (eq $logsEs "") (eq $logsOtlp "") -}}
 {{- fail "observability.logs.enabled=true requires observability.logs.esEndpoint or observability.logs.otlpEndpoint when the in-cluster backend is disabled" -}}
 {{- end -}}
-{{- if $discoverCubelet }}
+{{- if and .Values.cubeNode.enabled $discoverCubelet }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

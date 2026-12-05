@@ -22,6 +22,7 @@ reject() {
 }
 
 [[ $(settings) == '{"enabled":true,"excludeNodes":[],"nodeSelector":{},"nodes":[]}' ]]
+render | grep -F -A 1 'resourceNames: ["cube-node-template"]' | grep -Fx '    verbs: ["watch"]' >/dev/null
 [[ $(render | sed -n '/^  settings.json: |/{n;p;}' | jq .releaseRevision) == 1 ]]
 [[ $(settings --set "$scope.enabled=false") == '{"enabled":false,"excludeNodes":[],"nodeSelector":{},"nodes":[]}' ]]
 [[ $(settings --set "$scope.nodes={worker,192.0.2.1}" --set "$scope.excludeNodes={skip}" --set "$scope.nodeSelector.ring=canary") == '{"enabled":true,"excludeNodes":["skip"],"nodeSelector":{"ring":"canary"},"nodes":["worker","192.0.2.1"]}' ]]

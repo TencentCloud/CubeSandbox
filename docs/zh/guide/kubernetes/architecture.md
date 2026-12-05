@@ -498,7 +498,7 @@ helm test <release> -n <namespace> --timeout 20m --logs
 
 ## 9. 所有权与卸载边界
 
-Chart 管理并随 release 卸载：控制面与计算面工作负载、内置 MySQL/Redis/MinIO、Proxy、CA/TLS/config Secret、Helm test RBAC、diagnostics ConfigMap 等。
+Helm 管理控制面、内置依赖和计算面模板 ConfigMap；Operator 管理每节点 StatefulSet。StatefulSet 的所有者是模板 ConfigMap，Helm 卸载删除该 ConfigMap 后，Kubernetes 会级联清理计算面工作负载。
 
 Chart **不**管理：节点 label/taint、第三方 DB、外部 DNS/LB、hostPath 数据、host kernel / GRUB / udev / fstab / XFS 等节点级持久修改。卸载后按平台 runbook 清理宿主机残留。
 

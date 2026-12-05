@@ -150,6 +150,8 @@ If you detect an issue during green-batch verification, the blue batch remains c
 - **Retries and verification scope**: After fixing image pull errors, simply rerun `helm upgrade`. `helm upgrade --wait` waits only for the current batch; `helm test` checks the health of all nodes in the cluster.
 
 ::: tip Alternative: scaling in fresh nodes to replace old ones
+Use this approach only after [the first migration to unified compute workloads](#migrating-from-legacy-daemonsets) is complete.
+
 If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (they automatically join on the new template) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
 :::
 

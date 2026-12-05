@@ -188,7 +188,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 				pod := pods[set.Name+"-0"]
 				currentPod := pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && set.Status.UpdateRevision != "" && pod.Labels[revisionLabel] == set.Status.UpdateRevision
 				healthy := stable(set) && currentPod && podReady(pod)
-				atDesired := (target || mustWait) && set.Annotations[hashKey] == workload.desired(config, options, node.Name).Annotations[hashKey]
+				atDesired := mustWait && set.Annotations[hashKey] == workload.desired(config, options, node.Name).Annotations[hashKey]
 				if healthy {
 					if !target {
 						state = "skipped(ready)"
@@ -204,7 +204,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 					}
 				}
 			}
-			if state != "ready" && state != "skipped(ready)" && (target || (once && set != nil) || mustWait) {
+			if state != "ready" && state != "skipped(ready)" && mustWait {
 				allReady = false
 			}
 			line += " " + workload.Name + "=" + state

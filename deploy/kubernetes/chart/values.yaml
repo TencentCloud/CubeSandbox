@@ -21,13 +21,13 @@ images:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
     tag: v0.8.0
     pullPolicy: IfNotPresent
-  # Bootstrap DaemonSet init: installs/configures PVM host kernel and may reboot the host.
+  # PVM host workload init: installs/configures the PVM kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
     tag: v0.8.0
     pullPolicy: IfNotPresent
 
-  # Bootstrap DaemonSet init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
+  # Node bootstrap init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
   nodeInit:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-init
     tag: v0.8.0
@@ -976,7 +976,7 @@ cubeNodeInstaller:
       memory: "512Mi"
 
 # Node prep workload (wait-pvm-host + node-init + write node-prep-ready).
-# Low churn; bumping nodeInit recreates this DS only. hostPID=true and wide
+# Bumping nodeInit rolls only the bootstrap workload. hostPID=true and wide
 # host mounts — do NOT merge into cube-node-installer. PVM host install lives
 # on cube-node-pvm (placement.pvm).
 cubeNodeBootstrap:

@@ -83,17 +83,24 @@ func applyTemplate(current, desired *apps.StatefulSet) {
 
 func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.ConfigMap, options settings, node *core.Node, live nodeSets, provisioning, inScope, canStart bool, stage position) (blocked, started bool, err error) {
 	passedCubeNode := beforeCubeNode
+	recoveringNode := scaledDown(live[cubeNodeComponent])
 	for _, workload := range options.Workloads {
 		if workload.Name == cubeNodeComponent {
 			passedCubeNode = afterCubeNode
 			continue
 		}
-		if passedCubeNode != stage || !workload.matches(node) || (workload.Name == juiceComponent && !provisioning) {
+		if passedCubeNode != stage || !workload.matches(node) {
 			continue
 		}
-		desired := workload.desired(config, options, node.Name)
 		current := live[workload.Name]
 		allowChange := provisioning || inScope
+		if workload.Name == juiceComponent && !provisioning {
+			if !recoveringNode || current == nil {
+				continue
+			}
+			allowChange = false
+		}
+		desired := workload.desired(config, options, node.Name)
 		if workload.Name == otelComponent && allowChange && (canStart || provisioning) && (current == nil || current.Annotations[hashKey] != desired.Annotations[hashKey]) {
 			if err := c.ensureCollectorConfig(ctx, config, desired); err != nil {
 				return true, false, err
@@ -127,6 +134,10 @@ func (options settings) retireWorkload(name string, node *core.Node, inScope boo
 	return inScope
 }
 
+func scaledDown(set *apps.StatefulSet) bool {
+	return set != nil && set.Spec.Replicas != nil && *set.Spec.Replicas == 0
+}
+
 func (c *controller) reconcileAuxiliary(ctx context.Context, current, desired *apps.StatefulSet, allowChange, canStart bool) (blocked, started bool, err error) {
 	sets := c.client.AppsV1().StatefulSets(c.namespace)
 	if current == nil {
@@ -142,12 +153,13 @@ func (c *controller) reconcileAuxiliary(ctx context.Context, current, desired *a
 	if current.DeletionTimestamp != nil {
 		return true, false, nil
 	}
-	scaledDown := current.Spec.Replicas != nil && *current.Spec.Replicas == 0
-	if allowChange && desired != nil && (current.Annotations[hashKey] != desired.Annotations[hashKey] || scaledDown) {
+	if desired != nil && (scaledDown(current) || (allowChange && current.Annotations[hashKey] != desired.Annotations[hashKey])) {
 		if !canStart {
 			return true, false, nil
 		}
-		applyTemplate(current, desired)
+		if allowChange {
+			applyTemplate(current, desired)
+		}
 		current.Spec.Replicas = desired.Spec.Replicas
 		_, err := sets.Update(ctx, current, metav1.UpdateOptions{})
 		return true, true, err

@@ -150,6 +150,8 @@ helm test cube -n cube-system --timeout 20m --logs
 - **验收范围**：修复镜像拉取故障后直接重跑 `helm upgrade` 即可。`helm upgrade --wait` 只等待当前批次完成；`helm test` 会检查全集群所有节点的健康状态。
 
 ::: tip 补充：通过弹性扩容新节点替换旧节点
+仅在[首次迁移到统一计算面](#从旧-daemonset-迁移)完成后使用此方法。
+
 如果你的集群具备弹性扩容余量、希望不等待旧节点排空即可立即切流，也可以利用 `nodeRollout.enabled=false` 的特性：先以 `nodeRollout.enabled=false` 执行 `helm upgrade` 冻结旧节点并更新模板 → 扩容新计算节点并打上 `cube.tencent.com/cube-node=true` 标签（新节点会自动直接按最新模板拉起新版 `cube-node`）→ 验证新节点后隔离旧节点 → 待旧节点存量排空后摘标签下线，最后恢复 `nodeRollout.enabled=true`。
 :::
 

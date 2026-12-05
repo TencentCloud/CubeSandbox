@@ -514,7 +514,7 @@ helm test <release> -n <namespace> --timeout 20m --logs
 
 ## 9. Ownership and uninstall boundaries
 
-The Chart manages and removes with the release: control- and compute-plane workloads, built-in MySQL/Redis/MinIO, Proxy, CA/TLS/config Secrets, Helm test RBAC, diagnostics ConfigMap, etc.
+Helm manages the control plane, built-in dependencies, and the compute template ConfigMap. The Operator manages the per-node StatefulSets. They reference the template ConfigMap as their owner, so deleting it on Helm uninstall cascades to the compute workloads.
 
 The Chart **does not** manage: node labels/taints, third-party DBs, external DNS/LB, hostPath data, host kernel / GRUB / udev / fstab / XFS and other node-level persistent changes. After uninstall, clean host leftovers per platform runbook.
 

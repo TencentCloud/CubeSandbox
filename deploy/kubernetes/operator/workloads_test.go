@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -217,6 +218,100 @@ func TestFinishProvisioningWithNewTemplate(t *testing.T) {
 			}
 			if current.Annotations[provisioningKey] != "" || current.Annotations[hashKey] != old.Annotations[hashKey] || current.Annotations[lastReadyKey] != old.Annotations[hashKey] || len(strategy.prepared) != 0 {
 				t.Fatalf("provisioning did not finish on the admitted template: %v", current.Annotations)
+			}
+		})
+	}
+}
+
+func TestRelabeledNodeRestoresWorkloadsOutsideRolloutScope(t *testing.T) {
+	for _, scope := range []struct {
+		name    string
+		rollout rolloutOptions
+	}{
+		{name: "frozen", rollout: rolloutOptions{Enabled: ptr.To(false)}},
+		{name: "excluded", rollout: rolloutOptions{ExcludeNodes: []string{"returning"}}},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			ctx := context.Background()
+			config, node := rolloutFixture()
+			node.Name = "returning"
+			other := node.DeepCopy()
+			other.Name = "other"
+			client := fake.NewSimpleClientset(config, node, other)
+			ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+			_, options, template, err := ctrl.loadConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			options.Rollout = scope.rollout
+			options.Workloads = nil
+			const installer = "cube-node-installer"
+			pipeline := []string{installer, juiceComponent, cubeNodeComponent, otelComponent}
+			original := make(nodeSets)
+			sets := client.AppsV1().StatefulSets(config.Namespace)
+			for _, component := range append([]string{pvmComponent, "cube-node-bootstrap"}, pipeline...) {
+				pod := template.DeepCopy()
+				pod.Labels[componentLabel] = component
+				workload := nodeWorkload{Name: component, NamePrefix: component, NodeSelector: options.NodeSelector, Template: *pod}
+				if component == pvmComponent {
+					workload.NodeSelector = map[string]string{"pvm": "true"}
+				}
+				if component != "cube-node-bootstrap" {
+					set := workload.desired(config, options, node.Name)
+					set.Spec.Replicas = ptr.To[int32](0)
+					set.Annotations[lastReadyKey] = set.Annotations[hashKey]
+					original[component] = set
+					if _, err := sets.Create(ctx, set, metav1.CreateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				workload.Template.Spec.Containers[0].Image = "test:new"
+				options.Workloads = append(options.Workloads, workload)
+			}
+			template.Spec.Containers[0].Image = "test:new"
+			lookup := func(component string) *apps.StatefulSet {
+				t.Helper()
+				set, err := sets.Get(ctx, original[component].Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return set
+			}
+			reconcile := func() {
+				t.Helper()
+				if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for index, component := range pipeline {
+				reconcile()
+				reconcile()
+				for _, later := range pipeline[index+1:] {
+					if !scaledDown(lookup(later)) {
+						t.Fatalf("%s restarted before %s was ready", later, component)
+					}
+				}
+				set := lookup(component)
+				old := original[component]
+				if ptr.Deref(set.Spec.Replicas, 0) != 1 || !reflect.DeepEqual(set.Spec.Template, old.Spec.Template) || !reflect.DeepEqual(set.Annotations, old.Annotations) {
+					t.Fatalf("%s did not restart on its original revision", component)
+				}
+				set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "old", UpdateRevision: "old", ObservedGeneration: set.Generation}
+				if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			missing, err := sets.List(ctx, metav1.ListOptions{LabelSelector: componentLabel + "=cube-node-bootstrap"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, set := range missing.Items {
+				if set.Annotations[targetNode] == node.Name {
+					t.Fatal("an absent workload was recreated outside rollout scope")
+				}
+			}
+			if !scaledDown(lookup(pvmComponent)) {
+				t.Fatal("a workload whose selector no longer matches restarted")
 			}
 		})
 	}

@@ -32,9 +32,6 @@ rules:
     resources: ["nodes"]
     # patch/update: preflight auto-ensures pvm-not-ready on not-ready pvm nodes
     verbs: ["get", "list", "patch", "update"]
-  - apiGroups: ["apps"]
-    resources: ["deployments", "daemonsets"]
-    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
