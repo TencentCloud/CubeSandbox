@@ -108,6 +108,36 @@ func TestToGRPCCubeBoxErrorReason(t *testing.T) {
 	}
 }
 
+func TestToGRPCCubeBoxExecutionID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status cubeboxstore.Status
+		want   string
+	}{
+		{"running", cubeboxstore.Status{StartedAt: 12345, Pid: 42}, "12345:42"},
+		{"not started", cubeboxstore.Status{CreatedAt: 1, Pid: 42}, ""},
+		{"missing pid", cubeboxstore.Status{StartedAt: 12345}, ""},
+		{"invalid start time", cubeboxstore.Status{StartedAt: -1, Pid: 42}, ""},
+		{"exited", cubeboxstore.Status{StartedAt: 12345, Pid: 42, FinishedAt: 23456}, ""},
+		{"pausing", cubeboxstore.Status{StartedAt: 12345, Pid: 42, PausingAt: 23456}, ""},
+		{"paused", cubeboxstore.Status{StartedAt: 12345, Pid: 42, PausedAt: 23456}, ""},
+		{"unknown", cubeboxstore.Status{StartedAt: 12345, Pid: 42, Unknown: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			box := newCubeboxWithStatusForTest("sandbox-execution", tc.status)
+			got := toGRPCCubeBox(box, nil)
+			require.Equal(t, tc.want, got.GetExecutionId())
+			require.Empty(t, got.GetPrivateCubeboxStorageData())
+			require.Nil(t, box.Status)
+			encoded, err := proto.Marshal(got)
+			require.NoError(t, err)
+			decoded := &cubeboxv1.CubeSandbox{}
+			require.NoError(t, proto.Unmarshal(encoded, decoded))
+			require.Equal(t, tc.want, decoded.GetExecutionId())
+		})
+	}
+}
+
 func TestToGRPCCubeBoxWithoutPrimaryStatus(t *testing.T) {
 	box := newCubeboxWithStatusForTest("sandbox-created", cubeboxstore.Status{})
 	container := box.FirstContainer()
@@ -115,6 +145,7 @@ func TestToGRPCCubeBoxWithoutPrimaryStatus(t *testing.T) {
 	container.Status = nil
 	got := toGRPCCubeBox(box, nil)
 	require.Empty(t, got.GetErrorReason())
+	require.Empty(t, got.GetExecutionId())
 	require.Nil(t, box.Status)
 	require.Nil(t, container.Status)
 	require.Equal(t, cubeboxv1.ContainerState_CONTAINER_CREATED, got.Containers[0].State)

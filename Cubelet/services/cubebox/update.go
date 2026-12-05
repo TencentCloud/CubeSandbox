@@ -60,7 +60,9 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		InstanceID:   req.SandboxID,
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	if action != constants.UpdateActionAttachRuntimeVolume {
+		log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	}
 	start := time.Now()
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -108,6 +110,9 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 	})
 
+	if action == constants.UpdateActionAttachRuntimeVolume {
+		return s.attachRuntimeVolumeLocked(ctx, req, rsp), nil
+	}
 	sb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, req.SandboxID)
 	if err != nil {
 		if action == constants.UpdateActionResume {
@@ -120,6 +125,11 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return rsp, nil
 	}
 	rt.CalleeAction = action
+	if (action == constants.UpdateActionPause || action == constants.UpdateActionResume) && runtimeVolumeLifecycleBlocked(sb) {
+		rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
+		rsp.Ret.RetMsg = runtimeVolumeLifecycleUnsupported
+		return rsp, nil
+	}
 	switch action {
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"

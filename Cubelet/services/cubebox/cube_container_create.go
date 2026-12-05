@@ -268,12 +268,13 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 	}
 
+	annotations := runtimeVolumeCreateAnnotations(realReq.GetAnnotations())
 	sandBox := &cubeboxstore.CubeBox{
 		Metadata: cubeboxstore.Metadata{
 			ID:           flowOpts.SandboxID,
 			SandboxID:    flowOpts.SandboxID,
 			Labels:       stripUserCubeMasterLabels(deepCopyStringMap(realReq.GetLabels())),
-			Annotations:  realReq.GetAnnotations(),
+			Annotations:  annotations,
 			CreatedAt:    time.Now().UnixNano(),
 			InstanceType: flowOpts.GetInstanceType(),
 		},
@@ -840,7 +841,8 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 
 // hostDirRootfsMounts renders the plan as container rootfs mounts for creates
 // that build a new container. Memory restore and template builds use the
-// propagation annotations instead. The source is the legacy channel name.
+// propagation annotations instead. This legacy format retains its shared channels;
+// current shims also receive the per-volume cube.virtiofs.volumes configuration.
 func hostDirRootfsMounts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]virtiofs.CubeRootfsMount, error) {
 	if flowOpts == nil || flowOpts.StorageInfo == nil {
 		return nil, nil
@@ -861,13 +863,14 @@ func hostDirRootfsMounts(ctx context.Context, flowOpts *workflow.CreateContext, 
 	}
 	mounts := make([]virtiofs.CubeRootfsMount, 0, len(plan))
 	for _, mount := range plan {
+		deviceID, source := virtiofs.Channel(mount.ReadOnly), mount.SourceSubdir
 		options := []string{constants.MountOptBindRO}
 		if mount.ReadOnly {
 			options = append(options, constants.MountOptReadOnly)
 		}
 		mounts = append(mounts, virtiofs.CubeRootfsMount{
-			VirtiofsID:     virtiofs.Channel(mount.ReadOnly),
-			VirtiofsSource: mount.SourceSubdir,
+			VirtiofsID:     deviceID,
+			VirtiofsSource: source,
 			ContainerDest:  mount.ContainerPath,
 			Type:           constants.MountTypeBind,
 			Options:        options,

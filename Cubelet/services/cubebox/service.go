@@ -208,15 +208,16 @@ func init() {
 			}
 			restarts := newRestartMgr(cb.cubeboxManger)
 			s := &service{
-				engine:                e,
-				cubeboxMgr:            cb,
-				cleaner:               newDeadContainerCleaner(config.deadContainerTTL),
-				eventMonitor:          newEventMonitor(cb, restarts),
-				restarts:              restarts,
-				config:                config,
-				events:                ep.(*exchange.Exchange),
-				numaNodeIndex:         0,
-				sandboxLifecycleLocks: utils.NewResourceLocks(),
+				engine:                     e,
+				cubeboxMgr:                 cb,
+				cleaner:                    newDeadContainerCleaner(config.deadContainerTTL),
+				eventMonitor:               newEventMonitor(cb, restarts),
+				restarts:                   restarts,
+				config:                     config,
+				events:                     ep.(*exchange.Exchange),
+				numaNodeIndex:              0,
+				sandboxLifecycleLocks:      utils.NewResourceLocks(),
+				resolveRuntimeVolumeAttach: resolveRuntimeVolumeAttach,
 				otherRuntime: &ociRuntime{
 					cubeboxMgr: cb,
 				},
@@ -264,6 +265,8 @@ type service struct {
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
 	restarts              *restartMgr
+
+	resolveRuntimeVolumeAttach runtimeVolumeAttachResolver
 
 	otherRuntime *ociRuntime
 
@@ -326,6 +329,9 @@ func (s *service) gatePausedReplace(ctx context.Context, req *cubebox.RunCubeSan
 		// carry the annotation.
 		return nil
 	}
+	if runtimeVolumeLifecycleBlocked(sb) {
+		return fmt.Errorf("%s", runtimeVolumeLifecycleUnsupported)
+	}
 	st := sb.GetStatus()
 	if st == nil || st.Get().State() != cubebox.ContainerState_CONTAINER_PAUSED {
 		// Only a fully PAUSED tombstone may be replaced. PAUSING still owns the
@@ -380,6 +386,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 				strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])),
 		)
 	}
+	req.Annotations = runtimeVolumeCreateAnnotations(req.GetAnnotations())
 	if b := strings.TrimSpace(req.GetBackend()); b != "" {
 		if req.Annotations == nil {
 			req.Annotations = map[string]string{}
@@ -408,6 +415,8 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
+	// A restored package belongs to the previous execution.
+	req.Annotations = runtimeVolumeCreateAnnotations(req.GetAnnotations())
 	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
 	if sid := resumeFromPauseSandboxID(req); sid != "" {
 		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
@@ -441,7 +450,6 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
-
 	start := time.Now()
 	createInfo = &workflow.CreateContext{
 		ReqInfo:      req,
@@ -1254,6 +1262,9 @@ func toGRPCCubeBox(box *cubeboxstore.CubeBox, opt *cubebox.ListCubeSandboxOption
 	if status := box.MainStatus(); status != nil {
 		stored := status.Get()
 		cb.ErrorReason = stored.Reason
+		if stored.State() == cubebox.ContainerState_CONTAINER_RUNNING && stored.StartedAt > 0 && stored.Pid > 0 {
+			cb.ExecutionId = fmt.Sprintf("%d:%d", stored.StartedAt, stored.Pid)
+		}
 		switch stored.State() {
 		case cubebox.ContainerState_CONTAINER_PAUSING:
 			cb.PausedAt = stored.PausingAt

@@ -651,6 +651,9 @@ func (s *service) getCubeboxSnapshotSpec(ctx context.Context, sandboxID string) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cubebox from store: %w", err)
 	}
+	if runtimeVolumeLifecycleBlocked(cb) {
+		return nil, fmt.Errorf("%s", runtimeVolumeLifecycleUnsupported)
+	}
 
 	ns := cb.Namespace
 	if ns == "" {

@@ -119,7 +119,12 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	span.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
 
 	startPhase(telemetry.SpanTemplateCommitLock, attribute.String(telemetry.AttrSandboxID, rsp.SandboxID))
-	unlock := s.sandboxLifecycleLocks.Lock(rsp.SandboxID)
+	unlock, lockErr := s.sandboxLifecycleLocks.LockContext(ctx, rsp.SandboxID)
+	if lockErr != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+		rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress"
+		return rsp, nil
+	}
 	defer unlock()
 	prepareCtx := startPhase(telemetry.SpanTemplateCommitPrepare,
 		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
@@ -622,6 +627,9 @@ func validatePauseSandboxTarget(cb *cubeboxstore.CubeBox) (string, error) {
 func validateSnapshotSandboxTarget(cb *cubeboxstore.CubeBox, validateHostDeps bool) (string, error) {
 	if cb == nil {
 		return "", errors.New("sandbox is not found")
+	}
+	if runtimeVolumeLifecycleBlocked(cb) {
+		return "", errors.New(runtimeVolumeLifecycleUnsupported)
 	}
 	if cb.GetStatus() == nil || cb.GetStatus().Get().State() != cubebox.ContainerState_CONTAINER_RUNNING {
 		return "", fmt.Errorf("sandbox %s is not running", cb.ID)

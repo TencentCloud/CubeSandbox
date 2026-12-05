@@ -93,6 +93,38 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rsp.Ret.RetMsg = "sandbox is being deleted"
 		return rsp, restartStop, nil
 	}
+	if runtimeVolumeLifecycleBlocked(old) {
+		rsp.Ret.RetCode = errorcode.ErrorCode_Conflict
+		rsp.Ret.RetMsg = runtimeVolumeLifecycleUnsupported
+		return rsp, restartStop, nil
+	}
+	// The manager's cached request may predate an attach, even on later retries.
+	savedRequest, err := old.CopyOriginalRequest()
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = "restart saved request is unavailable"
+		return rsp, restartStop, nil
+	}
+	if savedRequest != nil {
+		if savedID := savedRequest.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID]; savedID != "" && savedID != sandboxID {
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = "restart saved request does not match the sandbox"
+			return rsp, restartStop, nil
+		}
+		savedRequest.RequestID = req.GetRequestID()
+		if savedRequest.Annotations == nil {
+			savedRequest.Annotations = make(map[string]string)
+		}
+		savedRequest.Annotations[constants.MasterAnnotationDesiredSandboxID] = sandboxID
+		req = savedRequest
+	} else {
+		req, err = runtimeVolumeStartupRequest(old, req)
+		if err != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = "restart volume inputs are unavailable"
+			return rsp, restartStop, nil
+		}
+	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
@@ -177,6 +209,7 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	// that Destroy runs beside the restart loop, and the loop is the only
 	// owner of the next destroy and create. Normal Create still sets Failover.
 	restartReq := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	restartReq.Annotations = runtimeVolumeCreateAnnotations(restartReq.GetAnnotations())
 	stripRestartVMSnapshotAnnotations(restartReq)
 	createInfo := &workflow.CreateContext{
 		ReqInfo:               restartReq,
