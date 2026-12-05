@@ -56,8 +56,8 @@ grep -q 'name: CUBE_JFS_ENABLED' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must configure Cubelet" >&2; exit 1; }
 grep -q 'cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must pull JuiceFS from TCR int" >&2; exit 1; }
-grep -q 'command: \["/usr/local/bin/juicefs"\]' "$TMP_DIR/on.yaml" \
-  || { echo "mount template must invoke JuiceFS instead of the image default command" >&2; exit 1; }
+grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/usr/local/bin/juicefs"\]' "$TMP_DIR/on.yaml" \
+  || { echo "mount template must run JuiceFS under the host mount lock" >&2; exit 1; }
 grep -q 'app.kubernetes.io/component: cube-juicefs-redis' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must include a dedicated JuiceFS Redis" >&2; exit 1; }
 grep -q 'redis://jfs-on-cube-juicefs-redis.default.svc.cluster.local:6379/0' "$TMP_DIR/on.yaml" \

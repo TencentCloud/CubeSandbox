@@ -209,6 +209,19 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 以下为低频基础设施变更、故障恢复与历史版本迁移操作，日常镜像升级无需关注。
 
+### 重启单个计算工作负载
+
+如需单独重启某个节点的 Big Pod 或 JuiceFS，直接删除对应 Pod 即可（每次只操作一个节点，等新 Pod 就绪且沙箱恢复后再继续）：
+
+```bash
+kubectl -n cube-system delete pod <pod-name>
+```
+
+Operator 会自动暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复（不受 `nodeRollout.enabled` 冻结影响，也不会应用待发布的模板变更）。
+
+- **请勿使用 `--force` 或 `--grace-period=0`**：强删会跳过沙箱暂停，导致未快照的运行状态丢失，且在 Pod 网络模式下可能残留孤儿沙箱进程。
+- **请勿直接对计算节点执行 `kubectl drain`**：默认 PDB 会拦截驱逐，节点维护请按下方「下线计算节点」流程操作。
+
 ### 下线计算节点
 
 1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。

@@ -1126,8 +1126,13 @@ supervise_cubelet() {
   local bin="$1" cfg="$2" dyn="$3"
   local attempt status=0
 
+  if [[ -n "${CUBE_SHUTDOWN_NODE:-}" ]]; then
+    rm -f /run/cube-shutdown/drained
+    exec 8>/run/cube-shutdown/cubelet.lock
+    flock -n 8 || fail "another Cubelet is still running in the Pod"
+  fi
   log "starting cubelet node_id=${CUBE_SANDBOX_NODE_ID:-} endpoint=${CUBE_SANDBOX_ENDPOINT_IP}"
-  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" &
+  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" 8>&- 9>&- &
   local cubelet_pid=$!
   stop_cubelet() {
     trap '' TERM INT HUP
@@ -1147,6 +1152,7 @@ supervise_cubelet() {
     fi
     if [[ "${attempt}" -eq 60 ]]; then
       kill -TERM "${cubelet_pid}" 2>/dev/null || true
+      wait "${cubelet_pid}" || true
       fail "cubelet did not become ready"
     fi
     sleep 1
@@ -1286,7 +1292,9 @@ run_cubelet() {
     log "bound /data/cubelet/state to hostPath (skip state tmpfs)"
   fi
 
-  kill_pidfile cubelet
+  if [[ -z "${CUBE_SHUTDOWN_NODE:-}" ]]; then
+    kill_pidfile cubelet
+  fi
   supervise_cubelet "${bin}" "${cfg}" "${dyn}"
 }
 
@@ -1303,5 +1311,11 @@ main() {
     *) fail "unknown CUBE_ROLE=${CUBE_ROLE}" ;;
   esac
 }
+
+if [[ -n "${CUBE_SHUTDOWN_NODE:-}" && "${CUBE_COMPONENT:-}" == "cubelet" && "${CUBE_ROLE:-}" == "run" ]]; then
+  mkdir -p /data/cubelet/state
+  exec 9>/data/cubelet/state/cubelet-entrypoint.lock
+  flock -w 30 9 || fail "another Cubelet entrypoint still owns the host state"
+fi
 
 main "$@"

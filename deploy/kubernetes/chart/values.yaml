@@ -858,8 +858,7 @@ cubeNode:
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
     kubectl.kubernetes.io/default-container: cubelet
-  # Give cubelet time to exit cleanly on Pod delete. preStop only signals the
-  # cubelet pidfile; containerd-shim-cube-rs / microVMs are left alone.
+  # Cubelet shutdown time, excluding sandbox drain time.
   terminationGracePeriodSeconds: 30
 
   # Host networking requires pause-resume. Mode changes require a cold switch.
