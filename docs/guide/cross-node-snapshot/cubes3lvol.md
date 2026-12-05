@@ -1,5 +1,22 @@
 # CubeS3lvol service configuration
 
+::: warning Deprecated since v0.9.0
+CubeS3lvol (`backend=s3`) is **deprecated as of v0.9.0** and is scheduled for removal in **v1.0.0** (gated on the JuiceFS backend reaching GA). It is now in maintenance-only mode (critical bug fixes only; no new features).
+
+- **Recommended replacement**: For cross-node pause/resume, snapshots, and template sharing, migrate to the [JuiceFS COW backend (`backend=jfs`, currently Preview)](./juicefs.md). For single-node workloads, use the default `xfs` backend.
+- **Scope**: Only `CubeS3lvol` (`backend=s3`) is deprecated. **S3 Volume plugins, S3-backed template artifact storage (`s3Backed`), CubeOps S3 warehouse, and JuiceFS over S3/COS/MinIO are unaffected.**
+- **Migration note**: Existing `s3` templates and snapshots cannot be converted in place to `jfs`; recreate templates with `--backend jfs`.
+:::
+
+### Before v1.0.0: draining and cleaning up `s3` state
+
+Before disabling CubeS3lvol or upgrading to v1.0.0, drain and clean up existing `s3`-backed resources:
+
+1. **Drain running and paused sandboxes**: Resume or delete any sandboxes derived from `s3` templates, and wait for in-flight pause/snapshot uploads to finish (or remove them). Paused sandboxes and pause packages stored on `s3` cannot be resumed once CubeS3lvol is stopped.
+2. **Delete `s3` snapshots**: List snapshots with `cubemastercli cubebox snapshot list` (check the `BACKEND` column for `s3`) and remove each with `cubemastercli cubebox snapshot delete --snapshot-id <snapshot-id>`.
+3. **Recreate and delete `s3` templates**: List templates with `cubemastercli cubebox template list` (check `BACKEND` for `s3`), recreate required templates with `--backend jfs` (or default `xfs`), and remove old ones with `cubemastercli cubebox template delete --template-id <template-id>`.
+4. **Disable CubeS3lvol and clean storage**: Turn off CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=0` in one-click or `cubeS3lvol.enabled=false` in Helm), remove per-node WAL files (`/data/cubelet/rcow/wal_bdev.img`), and empty/delete the dedicated `cube-s3lvol` S3 bucket (leave `cube-volumes`, `s3Backed` template artifact buckets, CubeOps S3 buckets, and JuiceFS buckets untouched).
+
 `backend=s3` uses CubeS3lvol to publish pause packages and snapshots to shared S3. This page retains the deployment, WAL planning, benchmark, and troubleshooting details from the original guide. See [Cross-node restore requirements](./requirements.md) for placement and CPU/kernel compatibility.
 
 ::: tip Deployment scope

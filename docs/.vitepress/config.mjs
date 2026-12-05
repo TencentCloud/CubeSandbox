@@ -197,7 +197,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
-                { text: 'Tencent Cloud Cluster (Terraform)', link: '/guide/tencentcloud-terraform-deploy' },
+                { text: 'Tencent Cloud Cluster (Terraform, Deprecated)', link: '/guide/tencentcloud-terraform-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
                 { text: 'Downloads & Releases', link: '/guide/downloads' }
@@ -217,7 +217,7 @@ export default withMermaid(defineConfig({
                   items: [
                     { text: 'Requirements', link: '/guide/cross-node-snapshot/requirements' },
                     { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol Service', link: '/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
                   ]
                 }
               ]
@@ -448,7 +448,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
-                { text: '腾讯云集群（Terraform）', link: '/zh/guide/tencentcloud-terraform-deploy' },
+                { text: '腾讯云集群（Terraform，即将废弃）', link: '/zh/guide/tencentcloud-terraform-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
                 { text: '下载与 Release 说明', link: '/zh/guide/downloads' }
@@ -468,7 +468,7 @@ export default withMermaid(defineConfig({
                   items: [
                     { text: '跨机条件', link: '/zh/guide/cross-node-snapshot/requirements' },
                     { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol 服务配置', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
                   ]
                 }
               ]

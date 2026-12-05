@@ -197,8 +197,8 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
     </td>
     <td width="33%">
       <strong>🚀 Production Deployment</strong><br/><br/>
-      Deploy production clusters on Tencent Cloud with one click using Terraform. Also supports deployment on standard Kubernetes clusters (preview).<br/><br/>
-      <a href="./docs/guide/tencentcloud-terraform-deploy.md">Terraform deploy →</a> ·
+      Deploy production clusters with a hybrid architecture (Kubernetes Helm control plane + bare-metal/VM compute nodes, recommended) or on standard Kubernetes clusters via Helm (preview).<br/><br/>
+      <a href="./docs/guide/hybrid-deploy.md">Hybrid deploy →</a> ·
       <a href="./docs/guide/kubernetes/">K8s deploy →</a>
     </td>
     <td width="33%">

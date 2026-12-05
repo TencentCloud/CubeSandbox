@@ -49,7 +49,7 @@ export interface TemplateDetail extends TemplateSummary {
   createRequest?: unknown;
   networkType?: string | null;
   allowInternetAccess?: boolean | null;
-  /** CoW backend (xfs|s3). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
+  /** CoW backend (xfs|jfs|s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
   backend?: string | null;
 }
 

@@ -98,7 +98,14 @@
       "show": "Show advanced options",
       "hide": "Hide advanced options"
     },
-    "useS3Backend": "S3 storage backend",
+    "backend": "Storage backend",
+    "backendHint": "Select xfs for single-node workloads or jfs (JuiceFS, Preview) for cross-node snapshots and pause/resume.",
+    "backendS3DeprecatedWarning": "CubeS3lvol (s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0. Select jfs (JuiceFS) for cross-node workloads or xfs for single-node.",
+    "backendOptions": {
+      "xfs": "xfs — default (single-node)",
+      "jfs": "jfs — JuiceFS (Preview, recommended for cross-node)",
+      "s3": "s3 — CubeS3lvol (Deprecated)"
+    },
     "networkType": "Network type",
     "networkTypeHint": "e.g. tap. Leave empty to use the cluster default.",
     "nodes": "Node scope",

@@ -43,6 +43,9 @@ func (l *local) startS3CowInitLoop(parent context.Context) {
 		CubeLog.Infof("s3 cubecow init skipped; set [cow.s3] enable = true to enable")
 		return
 	}
+	l.s3DeprecationOnce.Do(func() {
+		CubeLog.Warnf("DEPRECATED: CubeS3lvol ([cow.s3], backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to the JuiceFS COW backend (backend=jfs)")
+	})
 	l.stopS3CowInitLoop()
 	ctx, cancel := context.WithCancel(parent)
 	l.s3InitCancel = cancel

@@ -291,7 +291,7 @@ class Template:
             allow_out: Allowed outbound CIDRs for CubeVS egress policy.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
-            backend: CoW backend for this template ("xfs" | "s3"). Omitted keeps xfs.
+            backend: CoW backend for this template ("xfs" | "jfs" | "s3"; "s3"/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Omitted keeps xfs.
             user: Container user for the template build and later sandboxes.
                 ``uid``, ``uid:gid``, ``username``, or ``username:gid``. The group
                 must be numeric. Omitted keeps the default root user.

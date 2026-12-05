@@ -1290,3 +1290,31 @@ func TestTemplateDeleteCommandForce(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnDeprecatedTemplateBackend(t *testing.T) {
+	tests := []struct {
+		name     string
+		backend  string
+		wantWarn bool
+	}{
+		{name: "s3 warns", backend: "s3", wantWarn: true},
+		{name: "S3 with whitespace warns", backend: " S3 ", wantWarn: true},
+		{name: "jfs does not warn", backend: "jfs", wantWarn: false},
+		{name: "xfs does not warn", backend: "xfs", wantWarn: false},
+		{name: "empty does not warn", backend: "", wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			warnDeprecatedTemplateBackend(&buf, tt.backend)
+			got := buf.String()
+			if tt.wantWarn && !strings.Contains(got, "deprecated as of v0.9.0") {
+				t.Fatalf("expected deprecation warning for %q, got %q", tt.backend, got)
+			}
+			if !tt.wantWarn && got != "" {
+				t.Fatalf("expected no warning for %q, got %q", tt.backend, got)
+			}
+		})
+	}
+}

@@ -25,7 +25,7 @@ CubeSandbox is an **open-source sandbox infrastructure purpose-built for AI Agen
 
 * **📸 Snapshot · Clone · Rollback**: Hundred-millisecond checkpoints powered by CubeCoW and incremental dirty-page tracking let you roll back to any saved state, fork parallel exploration branches, or take lower-cost filesystem-only (FS-only) snapshots. See [Snapshot, Rollback & Clone](./snapshot-rollback-clone.md).
 
-* **🌐 Cross-Node Pause & Resume (Preview)**: With the [JuiceFS](./cross-node-snapshot/juicefs.md) or [S3](./cross-node-snapshot/cubes3lvol.md) shared snapshot backend, paused sandboxes can be resumed — and new sandboxes created from snapshots — on any compatible node in the cluster, so node maintenance or failure no longer strands workloads. See [Cross-Node Migration](./cross-node-snapshot/requirements.md).
+* **🌐 Cross-Node Pause & Resume (Preview)**: With the [JuiceFS](./cross-node-snapshot/juicefs.md) shared snapshot backend (or the deprecated [CubeS3lvol](./cross-node-snapshot/cubes3lvol.md) backend), paused sandboxes can be resumed — and new sandboxes created from snapshots — on any compatible node in the cluster, so node maintenance or failure no longer strands workloads. See [Cross-Node Migration](./cross-node-snapshot/requirements.md).
 
 ### Zero-Trust Networking, Storage & E2B Compatibility
 
@@ -37,7 +37,7 @@ CubeSandbox is an **open-source sandbox infrastructure purpose-built for AI Agen
 
 ### Simple Deployment & Production Operations
 
-* **🚀 Ready Out of the Box**: A minimal one-click script brings up a complete environment in minutes. Deploy on standard cloud VMs without `/dev/kvm` via [PVM](./pvm-deploy.md), or run on [bare metal](./bare-metal-deploy.md), [multi-node clusters](./multi-node-deploy.md), [Kubernetes (Helm)](./kubernetes/), [hybrid deployments (K8s control plane + bare-metal/VM data plane)](./hybrid-deploy.md), and [Tencent Cloud (Terraform)](./tencentcloud-terraform-deploy.md).
+* **🚀 Ready Out of the Box**: A minimal one-click script brings up a complete environment in minutes. Deploy on standard cloud VMs without `/dev/kvm` via [PVM](./pvm-deploy.md), or run on [bare metal](./bare-metal-deploy.md), [multi-node clusters](./multi-node-deploy.md), [Kubernetes (Helm)](./kubernetes/), and [hybrid deployments (K8s control plane + bare-metal/VM data plane, recommended)](./hybrid-deploy.md) (legacy [Tencent Cloud Terraform](./tencentcloud-terraform-deploy.md) is deprecated as of v0.9.0).
 
 * **📦 Template System**: Convert [OCI images into templates](./tutorials/template-from-image.md) in one step, use template aliases, commit running sandboxes as templates, install presets from the Template Store, and auto-distribute across nodes. See [Templates Overview](./templates.md).
 
@@ -81,7 +81,7 @@ Explore real-world production deployments in [Case Studies](./usecases/) and run
 | **Single-Node Density** | High | Low | **High (Thousands per node)** |
 | **Auto-Pause / Resume** | Custom orchestration | Manual suspend, slow wake | **✅ Platform-managed (100ms-level resume)** |
 | **Snapshot / Clone / Rollback** | Filesystem-only, no RAM state | Supported (seconds to minutes) | **✅ Hundred-millisecond (Full-state / FS-only)** |
-| **Cross-Node Pause / Resume** | Custom migration | Needs shared storage & live migration | **✅ JuiceFS / S3 backend (Preview)** |
+| **Cross-Node Pause / Resume** | Custom migration | Needs shared storage & live migration | **✅ JuiceFS backend (Preview)** |
 | **E2B SDK Compatible** | No | No | **✅ Drop-in (zero code changes)** |
 | **Agent Hosting** | Manual setup | Manual setup | **✅ Native (AgentHub, Preview)** |
 
@@ -98,7 +98,7 @@ Explore real-world production deployments in [Case Studies](./usecases/) and run
 * [PVM Deployment](./pvm-deploy.md) — deploy on standard cloud servers without `/dev/kvm`.
 * [Bare-Metal Deployment](./bare-metal-deploy.md) / [Self-Build Deployment](./self-build-deploy.md) — deploy on native KVM hosts or build from source.
 * [Multi-Node Cluster Deployment](./multi-node-deploy.md) — scale out to a multi-node production cluster.
-* [Kubernetes Deployment](./kubernetes/) / [Hybrid Deployment](./hybrid-deploy.md) / [Tencent Cloud Cluster (Terraform)](./tencentcloud-terraform-deploy.md) — automated Helm installation, hybrid K8s control plane + bare-metal/VM data plane, or Terraform provisioning.
+* [Hybrid Deployment (Recommended)](./hybrid-deploy.md) / [Kubernetes Deployment](./kubernetes/) — hybrid K8s control plane + bare-metal/VM data plane or automated Helm installation (legacy [Tencent Cloud Terraform](./tencentcloud-terraform-deploy.md) is deprecated).
 
 ### Dive Deeper & Operate
 

@@ -1,3 +1,9 @@
+# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
+# The Tencent Cloud Terraform deployer is deprecated and in maintenance-only
+# mode. For new production clusters, migrate to Hybrid Deployment
+# (docs/guide/hybrid-deploy.md) or Kubernetes Helm Deployment
+# (docs/guide/kubernetes/).
+
 variable "vpc_name" {
   description = "VPC name (create.sh prompts for this; override with TENCENTCLOUD_VPC_NAME)"
   type        = string

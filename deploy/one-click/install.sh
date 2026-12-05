@@ -1981,6 +1981,9 @@ case "${ONE_CLICK_ENABLE_S3LVOL}" in
   0|1) ;;
   *) die "ONE_CLICK_ENABLE_S3LVOL must be 0 or 1 (got: '${ONE_CLICK_ENABLE_S3LVOL}')" ;;
 esac
+if [[ "${ONE_CLICK_ENABLE_S3LVOL}" == "1" ]]; then
+  log "WARN: CubeS3lvol (ONE_CLICK_ENABLE_S3LVOL=1, backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to JuiceFS (ONE_CLICK_ENABLE_JFS=1, backend=jfs). S3 Volume plugins and S3 artifact storage are unaffected."
+fi
 # JuiceFS is configured after installation with the public init/mount scripts.
 # Persisting the switch and client settings here makes the same .env usable for
 # control and compute installations without enabling the mount prematurely.

@@ -104,6 +104,13 @@ Status:
 {{- if eq (include "cube.startupGateEnabled" .) "true" }}
   PVM startup gate: on
 {{- end }}
+{{- if .Values.cubeS3lvol.enabled }}
+
+WARNING (DEPRECATED):
+  cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.
+  For cross-node snapshots and pause/resume, migrate to the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
+  (S3 Volume plugins, S3-backed template artifacts, and CubeOps S3 warehouse are unaffected.)
+{{- end }}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}
 
 WARNING (host change; helm rollback does NOT undo kernel/GRUB):

@@ -4,6 +4,11 @@
 # plane + CVM compute nodes) with Terraform. Run it from inside an extracted
 # release bundle (or the source tree). Tear everything down with destroy.sh.
 #
+# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
+#   This Terraform deployer is in maintenance-only mode. For new production
+#   clusters, use Hybrid Deployment (docs/guide/hybrid-deploy.md) or Kubernetes
+#   Helm Deployment (docs/guide/kubernetes/).
+#
 # Required credentials:
 #   TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY   (https://console.cloud.tencent.com/cam/capi)
 #
@@ -5293,6 +5298,9 @@ _http_probe() {
 main() {
 	echo ""
 	_draw_box "${GREEN}" "CubeSandbox Cluster on Tencent Cloud"
+	echo -e "${YELLOW}[DEPRECATION WARNING] The Tencent Cloud Terraform deployer is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.${NC}" >&2
+	echo -e "${YELLOW}  For new production clusters, migrate to Hybrid Deployment (docs/guide/hybrid-deploy.md) or Kubernetes Helm Deployment (docs/guide/kubernetes/).${NC}" >&2
+	echo "" >&2
 
 	# 0. Environment variable processing
 	# Make sure the terraform CLI exists before anything else needs it
