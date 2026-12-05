@@ -194,18 +194,35 @@ func GetSandboxEvents(ctx context.Context, calleeEp string,
 	return c.GetSandboxEvents(ctx, req)
 }
 
-func List(ctx context.Context, calleeEp string,
-	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
-	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+func listContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec) * time.Second
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// ListWithTimeout queries Cubelet with an RPC deadline derived from ctx and
+// bounded by timeout so bounded probes (such as stale-pause and reroute
+// checks) honor caller cancellation and deadlines without altering List's
+// detached timeout behavior for other callers.
+func ListWithTimeout(ctx context.Context, calleeEp string,
+	req *cubebox.ListCubeSandboxRequest, timeout time.Duration) (*cubebox.ListCubeSandboxResponse, error) {
+	rpcCtx, cancel := listContext(ctx, timeout)
+	defer cancel()
+	conn, err := grpcconn.GetWorkerConn(rpcCtx, calleeEp)
 	if err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
 	}
 	defer conn.Close()
 	c := cubebox.NewCubeboxMgrClient(conn.Value())
-	ctx, cancel := context.WithTimeout(context.Background(),
+	return c.List(rpcCtx, req)
+}
+
+func List(ctx context.Context, calleeEp string,
+	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+	// Keep existing List callers detached from parent cancellation/deadline while preserving trace/metadata.
+	return ListWithTimeout(context.WithoutCancel(ctx), calleeEp, req,
 		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
-	defer cancel()
-	return c.List(ctx, req)
 }
 
 func CreateImage(ctx context.Context, calleeEp string,
