@@ -45,6 +45,7 @@ type templateReplicaStatus struct {
 }
 
 type templateResponse struct {
+	Training                   *sourceTrainingResult       `json:"training,omitempty"`
 	RequestID                  string                      `json:"requestID,omitempty"`
 	Ret                        *types.Ret                  `json:"ret,omitempty"`
 	TemplateID                 string                      `json:"template_id,omitempty"`
@@ -89,6 +90,7 @@ type templateSummary struct {
 }
 
 type templateImageJobResponse struct {
+	Training  *sourceTrainingResult       `json:"training,omitempty"`
 	RequestID string                      `json:"requestID,omitempty"`
 	Ret       *types.Ret                  `json:"ret,omitempty"`
 	Job       *types.TemplateImageJobInfo `json:"job,omitempty"`
@@ -373,6 +375,8 @@ var TemplateCreateCommand = cli.Command{
 	Name:  "create",
 	Usage: "create template snapshots on healthy nodes",
 	Flags: []cli.Flag{
+		cli.BoolFlag{Name: "train", Usage: "wait for creation, then train the source (default: disabled)"},
+		cli.DurationFlag{Name: "interval", Value: defaultWatchInterval, Usage: "poll interval while waiting for source readiness"},
 		cli.StringFlag{
 			Name:  "file, f",
 			Usage: "template create request json file",
@@ -476,12 +480,16 @@ var TemplateCreateCommand = cli.Command{
 			log.Printf("template create failed. %s. RequestId: %s\n", rsp.Ret.RetMsg, req.RequestID)
 			return errors.New(rsp.Ret.RetMsg)
 		}
+		if c.Bool("train") {
+			rsp.Training, err = trainTemplateSource(c, rsp)
+		}
 		if c.Bool("json") {
 			commands.PrintAsJSON(rsp)
-			return nil
+		} else {
+			printTemplateSummary(rsp)
+			printSourceTraining(rsp.Training)
 		}
-		printTemplateSummary(rsp)
-		return nil
+		return err
 	},
 }
 
@@ -905,6 +913,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 	Name:  "create-from-image",
 	Usage: "build ext4 rootfs from OCI image and create template asynchronously",
 	Flags: []cli.Flag{
+		cli.BoolFlag{Name: "train", Usage: "wait for creation and validated source training (default: disabled; incompatible with --detach)"},
 		cli.StringFlag{Name: "image", Usage: "source OCI image reference"},
 		cli.StringFlag{Name: "alias", Usage: "human-readable stable alias for the template (e.g. my-app); sandboxes can reference the template by this alias instead of the generated template ID; valid: [a-z0-9-], max 64 chars"},
 		cli.StringFlag{Name: "writable-layer-size", Usage: "immutable writable layer size, e.g. 20Gi"},
@@ -943,6 +952,9 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 	},
 	Action: func(c *cli.Context) error {
+		if c.Bool("train") && detachRequested(c) {
+			return errors.New("--train cannot be combined with --detach/--no-wait")
+		}
 		if c.String("image") == "" {
 			return errors.New("image is required")
 		}
@@ -1023,6 +1035,16 @@ var TemplateCreateFromImageCommand = cli.Command{
 		}
 		if rsp.Ret.RetCode != 200 {
 			return errors.New(rsp.Ret.RetMsg)
+		}
+		if c.Bool("train") {
+			rsp.Training, err = trainImageSource(c, rsp)
+			if c.Bool("json") {
+				commands.PrintAsJSON(rsp)
+			} else {
+				printTemplateImageJob(rsp.Job)
+				printSourceTraining(rsp.Training)
+			}
+			return err
 		}
 		if c.Bool("json") {
 			commands.PrintAsJSON(rsp)

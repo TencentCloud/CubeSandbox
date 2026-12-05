@@ -534,6 +534,16 @@ fn vmm_thread_rules(
         (libc::SYS_getpgrp, vec![]),
         (libc::SYS_getpid, vec![]),
         (libc::SYS_getrandom, vec![]),
+        // The restore thread samples its own fault count while preparing private pages.
+        (
+            libc::SYS_getrusage,
+            or![and![Cond::new(
+                0,
+                ArgLen::Dword,
+                Eq,
+                libc::RUSAGE_THREAD as u64
+            )?]],
+        ),
         // Device threads inherit this filter before installing their own
         // narrower per-device filter.
         (
@@ -961,6 +971,48 @@ mod tests {
     use virtio_devices::seccomp_filters::{
         get_seccomp_filter as get_virtio_filter, Thread as VirtioThread,
     };
+
+    #[test]
+    fn strict_vmm_filter_allows_only_thread_resource_usage() {
+        for (action, thread) in [
+            (SeccompAction::Trap, Thread::Vmm),
+            (SeccompAction::KillProcess, Thread::All),
+        ] {
+            let filter = get_seccomp_filter(&action, thread, HypervisorType::Kvm).unwrap();
+            assert!(!filter.is_empty());
+            for who in [
+                libc::RUSAGE_THREAD,
+                libc::RUSAGE_SELF,
+                libc::RUSAGE_CHILDREN,
+            ] {
+                // SAFETY: the child applies the real filter, performs the queried call
+                // and exits immediately. A denied syscall signals only that child.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0);
+                if pid == 0 {
+                    if apply_filter(&filter).is_err() {
+                        unsafe { libc::_exit(3) };
+                    }
+                    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+                    let result = unsafe { libc::getrusage(who, usage.as_mut_ptr()) };
+                    unsafe { libc::_exit(if result == 0 { 0 } else { 2 }) };
+                }
+                let mut status = 0;
+                assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+                if who == libc::RUSAGE_THREAD {
+                    assert!(
+                        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                        "wait status {status:#x}"
+                    );
+                } else {
+                    assert!(
+                        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                        "wait status {status:#x}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn strict_vmm_parent_filter_allows_vsock_peer_credentials() {
