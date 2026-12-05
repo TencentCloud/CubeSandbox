@@ -87,11 +87,11 @@ else
 fi
 [[ "${mode}" == "600" ]] || fail "rendered Grafana config mode is ${mode}, expected 600"
 echo "OK Grafana requires a long password and renders secret config privately"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components; do
   [[ -s "${grafana_output}/dashboards/${dashboard}.json" ]] || fail "missing provisioned ${dashboard}"
 done
 [[ ! -e "${grafana_output}/dashboards/cubesandbox-host-sandbox.json" ]] || fail "legacy metrics dashboard was retained"
-echo "OK cluster, node, and sandbox metrics dashboards are provisioned"
+echo "OK cluster, node, sandbox, and component metrics dashboards are provisioned"
 
 # INI treats unquoted '#'/';' as inline comments; an emptied admin_password
 # silently falls back to Grafana's default "admin". The password must reach
@@ -178,3 +178,33 @@ fi
 [[ "${mode}" == "600" ]] || fail "rendered Collector config mode is ${mode}, expected 600"
 grep -Fq 'Bearer test-secret' "${output}" || fail "rendered config omitted test auth header"
 echo "OK rendered Collector credentials are written with mode 0600"
+
+render_components() {
+  env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+    ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+    CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+    CUBE_OTEL_CONFIG_OUTPUT="$1" \
+    CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+    CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
+    CUBE_METRICS_COMPONENT_TARGETS=cube-master=127.0.0.1:1 \
+    "${@:2}" bash "${OTEL_INSTALLER}" render >/dev/null 2>&1
+}
+components_out="${TMP_DIR}/components.yaml"
+render_components "${components_out}" || fail "render with component logs failed"
+for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
+  grep -Fq "/data/log/${dir}/*.log" "${components_out}" || fail "component logs do not read /data/log/${dir}"
+done
+grep -Fq 'logs/components:' "${components_out}" || fail "component logs pipeline missing"
+grep -Fq 'service.name: cubesandbox-cube-master' "${components_out}" || fail "component service.name missing"
+if grep -Fq 'cubesandbox-components' "${components_out}"; then
+  fail "a component that does not serve /metrics must not be scraped"
+fi
+render_components "${TMP_DIR}/no-components.yaml" CUBE_LOGS_COMPONENTS_ENABLED=false || \
+  fail "render with component logs disabled failed"
+if grep -Fq 'filelog/component_' "${TMP_DIR}/no-components.yaml"; then
+  fail "CUBE_LOGS_COMPONENTS_ENABLED=false still collects component logs"
+fi
+if render_components "${TMP_DIR}/bad-targets.yaml" CUBE_METRICS_COMPONENT_TARGETS='cube master=x'; then
+  fail "malformed CUBE_METRICS_COMPONENT_TARGETS must be rejected"
+fi
+echo "OK component logs are collected by default and component metrics only from serving targets"

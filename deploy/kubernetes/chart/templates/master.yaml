@@ -31,6 +31,7 @@ spec:
         # the Secret with no pod pick it up, or be picked up by only the pod
         # that happened to restart, leaving CubeMaster and CubeProxy disagreeing.
         checksum/admin-token: {{ include "cube.adminToken" . | sha256sum | quote }}
+        {{- include "cube.componentMetricsAnnotations" (dict "root" . "port" .Values.controlPlane.master.service.port) | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -51,6 +52,7 @@ spec:
           {{- end }}
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
+            {{- include "cube.componentLogEnv" . | nindent 12 }}
             - name: CUBE_MASTER_CONFIG_PATH
               value: /usr/local/services/cubetoolbox/CubeMaster/conf.yaml
             - name: CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR
@@ -170,8 +172,7 @@ spec:
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
               readOnly: true
-            - name: cube-master-log
-              mountPath: /data/log/CubeMaster
+            {{- include "cube.componentLogMount" (dict "root" . "name" "cube-master-log" "dir" "CubeMaster") | nindent 12 }}
             - name: cube-master-storage
               mountPath: /data/CubeMaster/storage
           {{- with .Values.controlPlane.master.resources }}
@@ -203,8 +204,7 @@ spec:
         - name: cube-egress-ca
           secret:
             secretName: {{ include "cube.egressCASecretName" . }}
-        - name: cube-master-log
-          emptyDir: {}
+        {{- include "cube.componentLogVolume" (dict "root" . "name" "cube-master-log" "dir" "CubeMaster") | nindent 8 }}
         - name: cube-master-storage
           {{- if and .Values.controlPlane.master.persistence.enabled .Values.controlPlane.master.persistence.hostPath }}
           hostPath:

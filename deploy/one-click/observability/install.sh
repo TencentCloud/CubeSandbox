@@ -190,7 +190,8 @@ CubeSandbox Observability Suite — Component Versions:
       1) cubesandbox-cluster.json     (cluster metrics, Prometheus)
       2) cubesandbox-node.json        (node metrics, Prometheus)
       3) cubesandbox-sandbox.json     (sandbox metrics, Prometheus)
-      4) cubesandbox-logs*.json        (selected log backend)
+      4) cubesandbox-components.json  (component metrics, Prometheus)
+      5) cubesandbox-logs*.json        (selected log backend)
 EOF
 }
 

@@ -61,6 +61,26 @@ grep -Fq 'key: cube.tencent.com/cube-control' "$TMP_DIR/components.yaml"
 grep -Fq 'key: cube.tencent.com/cube-node' "$TMP_DIR/components.yaml"
 echo "OK component log allowlist, read-only mount, security context, and placement"
 
+for glob in CubeMaster/*/*.log CubeTemplateCenter/*/*.log Cubelet/*.log cube-proxy/*.log; do
+  grep -Fq "\"/data/log/${glob}\"" "$TMP_DIR/components.yaml"
+done
+grep -Fq 'logs/component_files:' "$TMP_DIR/components.yaml"
+grep -Fq 'mountPath: "/data/log"' "$TMP_DIR/components.yaml"
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set observability.logs.components.enabled=true \
+  -s templates/master.yaml -s templates/templatecenter.yaml > "$TMP_DIR/component-pods.yaml"
+[ "$(grep -c 'subPathExpr: $(CUBE_POD_NAME)' "$TMP_DIR/component-pods.yaml")" -eq 2 ]
+grep -Fq 'path: "/data/log/CubeMaster"' "$TMP_DIR/component-pods.yaml"
+grep -Fq 'path: "/data/log/CubeTemplateCenter"' "$TMP_DIR/component-pods.yaml"
+[ "$(grep -c 'prometheus.io/scrape: "true"' "$TMP_DIR/component-pods.yaml")" -eq 2 ]
+grep -Fq 'job_name: cubesandbox-components' "$TMP_DIR/default.yaml"
+grep -Fq 'serviceAccountName: obs-cube-prometheus' "$TMP_DIR/default.yaml"
+echo "OK component log files on the node and annotated metrics discovery"
+
 render --set observability.logs.components.enabled=true \
   --set observability.logs.backend=elasticsearch > "$TMP_DIR/elasticsearch.yaml"
 grep -Fq 'elasticsearch/logs:' "$TMP_DIR/elasticsearch.yaml"
@@ -137,7 +157,7 @@ echo "OK unsafe component log host path rejected"
 
 # Grafana reads dashboards from the chart copy; CubeObservability owns the source.
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$CHART_DIR")")")"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-logs cubesandbox-logs-elasticsearch; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-logs cubesandbox-logs-elasticsearch; do
   src="$REPO_ROOT/CubeObservability/grafana/dashboards/$dashboard.json"
   chart="$CHART_DIR/files/cube-observability/grafana/dashboards/$dashboard.json"
   if ! cmp -s "$src" "$chart"; then

@@ -1627,8 +1627,11 @@ observability:
   logs:
     # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
     enabled: true
-    # Optional CRI logs for the allowlisted CubeSandbox containers. The separate
-    # Collector runs on Linux nodes and only reads the selected container paths.
+    # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
+    # plus the component log files under hostPaths.dataLog. Enabling this moves
+    # CubeMaster/CubeTemplateCenter log files to <dataLog>/<component>/<pod> on
+    # the node. The separate Collector runs on Linux nodes and only reads the
+    # selected paths.
     components:
       enabled: false
       hostPath: /var/log/pods
