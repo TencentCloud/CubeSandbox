@@ -144,7 +144,20 @@ B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指
 ### 前提
 
 - cubemaster 配置 `cubelet_conf.enable_exposed_port: true`（默认开启）；
-- 模板已按上文"模板构建：声明服务端口"声明了服务端口。
+- 模板已按上文"模板构建：声明服务端口"声明了服务端口；
+- CubeAPI 允许查询 hostPort 端点。该功能**默认关闭**，此时
+  `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
+  返回 **403**。安装时开启：
+  - one-click：在 `.env` 中设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`；
+  - Helm：设置 `controlPlane.api.allowGetHostPort: true`；
+  - 腾讯云 Terraform：设置 `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`。
+
+> **这不是安全边界。** 该开关只决定 API 是否返回 `nodeIP:hostPort` 地址，
+> 并不会关闭 hostPort：CubeVS 接受任何能访问节点 IP 的来源发往 hostPort
+> 的流量，hostPort 从 20000 起顺序分配，而且这条路径绕过 CubeProxy 的路由
+> 和 `allow_public_traffic` token 校验。即使关闭开关，猜到或扫到地址的调用方
+> 仍然可以访问沙箱。请用网络策略（沙箱的 `deny_out`）和宿主机/VPC 防火墙
+> 限制谁能访问节点 IP；需要访问控制的服务请改用方式一。
 
 ### 查询分配的 hostPort
 
@@ -240,7 +253,8 @@ A 内需设置 `CUBE_API_URL`（指向 CubeAPI 节点可达地址，注意 `.env
 
 环境准备、运行命令与预期输出见该目录的 README。若 A 内 curl 返回
 ECONNREFUSED（退出码 2），`sandbox-port-mapping.py` 会打印排查清单
-（端口未 expose、`enable_exposed_port` 未开、出口策略拦截）。
+（端口未 expose、`enable_exposed_port` 未开、出口策略拦截）。若查询端点本身
+返回 403，请开启 `CUBE_API_ALLOW_GET_HOST_PORT`（见方式二的前提）。
 
 ## 通用注意点
 

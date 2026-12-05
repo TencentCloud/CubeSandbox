@@ -702,6 +702,21 @@ cubeProxy:
     ipv6: false
 ```
 
+## Host-port endpoint lookup
+
+`controlPlane.api.allowGetHostPort` (default `false`) controls whether CubeAPI
+returns a sandbox's `nodeIP:hostPort` from
+`GET /sandboxes/{id}/exposed-ports/{port}` (SDK `get_exposed_port_endpoint`),
+which sandbox-to-sandbox access over host-port mapping needs. While it is off
+the lookup answers 403. It renders `CUBE_API_ALLOW_GET_HOST_PORT` on the
+CubeAPI container.
+
+This only hides the address and is not a security boundary: CubeVS accepts
+host-port traffic from any source that can reach the node IP, bypassing
+CubeProxy's routing and traffic-token checks. Restrict access to node IPs with
+network policy and firewalls. See
+[Sandbox-to-Sandbox Access](../../../docs/guide/sandbox-to-sandbox.md).
+
 ## Cluster DNS for sandbox domain
 
 When CubeProxy is enabled, the chart patches **cluster CoreDNS** so

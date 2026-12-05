@@ -347,6 +347,13 @@ def _wait_host_port_endpoint(sandbox_b, config: SdkE2EConfig) -> str:
                 return endpoint
             last = "empty endpoint"
         except Exception as exc:  # mapping not programmed yet (404), etc.
+            if getattr(exc, "status_code", None) == 403:
+                # A deployment setting, not a failure: the lookup is off by
+                # default and does not change while we poll.
+                pytest.skip(
+                    "host-port endpoint lookup is disabled on this deployment; "
+                    f"set CUBE_API_ALLOW_GET_HOST_PORT=true to run this case ({exc})"
+                )
             last = f"{type(exc).__name__}: {exc}"
         time.sleep(1)
     raise AssertionError(

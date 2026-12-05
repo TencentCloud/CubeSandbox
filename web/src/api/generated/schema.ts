@@ -1936,6 +1936,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Sandbox not found or port not exposed */
             404: {
                 headers: {

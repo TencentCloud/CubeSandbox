@@ -467,6 +467,13 @@ controlPlane:
     env: []
     bind: "0.0.0.0:3000"
     sandboxDomain: "cube.app"
+    # Let GET /sandboxes/{id}/exposed-ports/{port} (SDK get_exposed_port_endpoint)
+    # return a sandbox's nodeIP:hostPort, which sandbox-to-sandbox access over
+    # host-port mapping needs. Off by default: the API answers 403. This only
+    # hides the address and is NOT a security boundary; the host port stays
+    # reachable on the node for anyone who can reach the node IP, without
+    # CubeProxy's checks. Renders CUBE_API_ALLOW_GET_HOST_PORT.
+    allowGetHostPort: false
     service:
       type: ClusterIP
       port: 3000

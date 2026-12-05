@@ -187,6 +187,7 @@ fn main() -> anyhow::Result<()> {
         bind = %cfg.bind,
         auth_enabled = cfg.auth_callback_url.is_some()
             || cfg.cube_api_key.is_some(),
+        allow_get_host_port = cfg.allow_get_host_port,
         "cube-api starting"
     );
 

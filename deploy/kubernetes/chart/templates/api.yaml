@@ -68,6 +68,8 @@ spec:
             {{- end }}
             - name: CUBE_API_SANDBOX_DOMAIN
               value: {{ .Values.controlPlane.api.sandboxDomain | quote }}
+            - name: CUBE_API_ALLOW_GET_HOST_PORT
+              value: {{ .Values.controlPlane.api.allowGetHostPort | default false | quote }}
             {{- with .Values.controlPlane.api.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

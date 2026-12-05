@@ -970,6 +970,10 @@ resource "kubernetes_deployment" "cube_api" {
             name  = "CUBE_MASTER_ADDR"
             value = local.cubemaster_url
           }
+          env {
+            name  = "CUBE_API_ALLOW_GET_HOST_PORT"
+            value = var.cube_api_allow_get_host_port ? "true" : "false"
+          }
           port {
             container_port = 3000
           }
