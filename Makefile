@@ -173,6 +173,7 @@ help:
 	@printf "  cubelet-test  Run Cubelet unit tests with coverage in Docker\n"
 	@printf "  cubelet-test-fast Run Cubelet unit tests without coverage in Docker\n"
 	@printf "  cubelet-mount-test Run Cubelet mount tests in privileged Docker\n"
+	@printf "  cubevs-test   Run CubeVS unit tests in privileged Docker\n"
 	@printf "  cube-proxy-test Run CubeProxy unit tests locally\n"
 	@printf "  cube-api-test Run CubeAPI unit tests in Docker\n"
 	@printf "  cubeops-test  Run CubeOps unit tests in Docker\n"
@@ -181,8 +182,12 @@ help:
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
+	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
+	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
+	@printf "  cubebench-test Run CubeBench tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
 	@printf "  cube-lifecycle-manager-test Run cube-lifecycle-manager unit tests in Docker\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
@@ -583,10 +588,16 @@ blobstore-test:
 sandboxrestart-test:
 	cd pkgs/sandboxrestart && go test ./...
 
+# pkgs/snapshotmode is stdlib-only, so no module download is needed.
+.PHONY: snapshotmode-test
+snapshotmode-test:
+	cd pkgs/snapshotmode && go test ./...
+
 # pkgs/kernelcmdline is stdlib-only shared security policy.
 .PHONY: kernelcmdline-test
 kernelcmdline-test:
 	cd pkgs/kernelcmdline && go test ./...
+
 .PHONY: redisx-test
 redisx-test:
 	cd pkgs/redisx && go test ./...
