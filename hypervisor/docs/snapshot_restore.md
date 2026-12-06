@@ -124,11 +124,16 @@ subcommands selects how guest RAM is captured. The other snapshot artifacts
 - `sparse-full` folds current dirty bits into the accumulated union and re-arms
   KVM dirty-log so the next `soft-dirty` commit (e.g. after memory hotplug)
   starts from a clean window while `incremental` keeps the full union since restore.
+- Live migration (`send-migration`) is mutually exclusive with snapshot manual
+  dirty-log: starting or stopping migration hands KVM dirty-log ownership to
+  migration (calling `KVM_CLEAR_DIRTY_LOG` on each migration dirty pass so
+  iterations converge) and falls back any future snapshots on the source VM to
+  `pagemap_anon`.
 - When THP is enabled (`thp=on` on `always`/`madvise` hosts, where eager KVM
   dirty-logging would split 2 MiB hugepages), or with hugetlbfs, `virtio-mem`
-  zones, shared memory, external DMA / vhost-user devices (VFIO, vDPA,
-  vfio-user, vhost-user-blk/net/fs), or kernels lacking the capability, VMM
-  silently falls back to the `pagemap_anon` / `soft-dirty` paths below.
+  zones, shared memory, external DMA / vhost-user devices (VFIO, vDPA, vfio-user,
+  vhost-user-blk/net/fs), or kernels lacking the capability, VMM silently falls
+  back to the `pagemap_anon` / `soft-dirty` paths below.
 
 #### Tracking backend comparison
 

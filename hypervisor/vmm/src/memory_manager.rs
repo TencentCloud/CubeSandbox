@@ -325,6 +325,7 @@ pub struct MemoryManager {
     dynamic: bool,
     dirty_log: bool,
     manual_dirty_log: bool,
+    manual_dirty_log_protect2: bool,
     dirty_log_accumulated: Mutex<HashMap<u64, Vec<u64>>>,
 
     // Keep track of calls to create_userspace_mapping() for guest RAM.
@@ -1314,6 +1315,7 @@ impl MemoryManager {
             dynamic,
             dirty_log: config.dirty_log,
             manual_dirty_log: false,
+            manual_dirty_log_protect2: false,
             dirty_log_accumulated: Mutex::new(HashMap::new()),
             #[cfg(target_arch = "aarch64")]
             uefi_flash: None,
@@ -2339,7 +2341,29 @@ impl MemoryManager {
 
     pub fn init_dirty_log(&mut self) -> result::Result<(), MigratableError> {
         if self.dirty_log {
-            return self.start_dirty_log();
+            return self.start_kvm_dirty_log();
+        }
+        Ok(())
+    }
+
+    fn start_kvm_dirty_log(&self) -> result::Result<(), MigratableError> {
+        self.vm.start_dirty_log().map_err(|e| {
+            MigratableError::MigrateSend(anyhow!("Error starting VM dirty log {}", e))
+        })?;
+        for r in self.guest_memory.memory().iter() {
+            r.bitmap().reset();
+        }
+        Ok(())
+    }
+
+    fn clear_all_kvm_dirty_logs(&self) -> result::Result<(), MigratableError> {
+        for r in &self.guest_ram_mappings {
+            let bm = self.vm.get_dirty_log(r.slot, r.gpa, r.size).map_err(|e| {
+                MigratableError::MigrateSend(anyhow!("Error getting VM dirty log {}", e))
+            })?;
+            self.vm.clear_dirty_log(r.slot, r.size, &bm).map_err(|e| {
+                MigratableError::MigrateSend(anyhow!("Error clearing VM dirty log {}", e))
+            })?;
         }
         Ok(())
     }
@@ -2363,18 +2387,20 @@ impl MemoryManager {
         {
             return;
         }
-        match self.vm.enable_manual_dirty_log_protect2() {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(e) => {
-                warn!(
-                    "Failed to enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 ({e}); \
-                     falling back to pagemap"
-                );
-                return;
+        if !self.manual_dirty_log_protect2 {
+            match self.vm.enable_manual_dirty_log_protect2() {
+                Ok(true) => self.manual_dirty_log_protect2 = true,
+                Ok(false) => return,
+                Err(e) => {
+                    warn!(
+                        "Failed to enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 ({e}); \
+                         falling back to pagemap"
+                    );
+                    return;
+                }
             }
         }
-        match self.start_dirty_log() {
+        match self.start_kvm_dirty_log() {
             Ok(()) => {
                 self.manual_dirty_log = true;
                 info!("Enabled KVM manual dirty-log tracking");
@@ -3504,28 +3530,27 @@ impl Transportable for MemoryManager {
 }
 
 impl Migratable for MemoryManager {
-    // Start the dirty log in the hypervisor (kvm/mshv).
-    // Also, reset the dirty bitmap logged by the vmm.
-    // Just before we do a bulk copy we want to start/clear the dirty log so that
-    // pages touched during our bulk copy are tracked.
+    // Live migration is mutually exclusive with snapshot manual dirty-log:
+    // hand ownership to migration so future snapshots fall back to pagemap.
     fn start_dirty_log(&mut self) -> std::result::Result<(), MigratableError> {
-        self.vm.start_dirty_log().map_err(|e| {
-            MigratableError::MigrateSend(anyhow!("Error starting VM dirty log {}", e))
-        })?;
-
-        for r in self.guest_memory.memory().iter() {
-            r.bitmap().reset();
+        if std::mem::take(&mut self.manual_dirty_log) {
+            self.dirty_log_accumulated.lock().unwrap().clear();
+            self.clear_all_kvm_dirty_logs()?;
+            for r in self.guest_memory.memory().iter() {
+                r.bitmap().reset();
+            }
+            return Ok(());
         }
-
-        Ok(())
+        self.start_kvm_dirty_log()
     }
 
     fn stop_dirty_log(&mut self) -> std::result::Result<(), MigratableError> {
-        self.vm.stop_dirty_log().map_err(|e| {
-            MigratableError::MigrateSend(anyhow!("Error stopping VM dirty log {}", e))
-        })?;
-
-        Ok(())
+        // Also covers migration failures before start_dirty_log() where VMM stops dirty logging.
+        self.manual_dirty_log = false;
+        self.dirty_log_accumulated.lock().unwrap().clear();
+        self.vm
+            .stop_dirty_log()
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("Error stopping VM dirty log {}", e)))
     }
 
     // Generate a table for the pages that are dirty. The dirty pages are collapsed
@@ -3536,6 +3561,13 @@ impl Migratable for MemoryManager {
             let vm_dirty_bitmap = self.vm.get_dirty_log(r.slot, r.gpa, r.size).map_err(|e| {
                 MigratableError::MigrateSend(anyhow!("Error getting VM dirty log {}", e))
             })?;
+            if self.manual_dirty_log_protect2 {
+                self.vm
+                    .clear_dirty_log(r.slot, r.size, &vm_dirty_bitmap)
+                    .map_err(|e| {
+                        MigratableError::MigrateSend(anyhow!("Error clearing VM dirty log {}", e))
+                    })?;
+            }
             let vmm_dirty_bitmap = match self.guest_memory.memory().find_region(GuestAddress(r.gpa))
             {
                 Some(region) => {
@@ -4679,6 +4711,7 @@ mod manual_dirty_log_tests {
     use vm_memory::bitmap::Bitmap;
     use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemory};
     use vm_migration::protocol::MemoryRange;
+    use vm_migration::Migratable;
     use vmm_sys_util::eventfd::EventFd;
 
     type VmResult<T> = std::result::Result<T, HypervisorVmError>;
@@ -5001,12 +5034,77 @@ mod manual_dirty_log_tests {
     }
 
     #[test]
+    fn test_live_migration_takes_over_and_converges_under_manual_protect2() {
+        let vm = MockVm::new(true);
+        let mm = new_test_mm(vm.clone(), false);
+        let mut guard = mm.lock().unwrap();
+        guard.try_enable_manual_dirty_log_with(true);
+        assert!(guard.manual_dirty_log);
+        assert!(guard.manual_dirty_log_protect2);
+
+        let slot = guard.guest_ram_mappings[0].slot;
+        vm.set_dirty(slot, vec![0b0011]);
+        guard
+            .dirty_log_accumulated
+            .lock()
+            .unwrap()
+            .insert(0, vec![0b0011]);
+
+        // Migration takes ownership: clears snapshot state and re-arms KVM dirty bits.
+        guard.start_dirty_log().unwrap();
+        assert!(!guard.manual_dirty_log);
+        assert!(guard.manual_dirty_log_protect2);
+        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        assert_eq!(vm.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(guard.dirty_log().unwrap().is_empty());
+
+        // Subsequent migration round clears reported dirty bits so iteration converges.
+        vm.set_dirty(slot, vec![0b0100]);
+        let round1 = guard.dirty_log().unwrap();
+        assert_eq!(round1.regions().len(), 1);
+        assert_eq!(round1.regions()[0].length, host_page_size());
+        assert!(guard.dirty_log().unwrap().is_empty());
+
+        // Stopping migration keeps manual_dirty_log off; a second migration still converges.
+        guard.stop_dirty_log().unwrap();
+        assert!(!vm.dirty_log_active.load(Ordering::SeqCst));
+        assert!(!guard.manual_dirty_log);
+
+        guard.start_dirty_log().unwrap();
+        assert!(vm.dirty_log_active.load(Ordering::SeqCst));
+        vm.set_dirty(slot, vec![0b1000]);
+        assert_eq!(guard.dirty_log().unwrap().regions().len(), 1);
+        assert!(guard.dirty_log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_stop_dirty_log_before_start_disarms_manual_snapshot_mode() {
+        let vm = MockVm::new(true);
+        let mm = new_test_mm(vm.clone(), false);
+        let mut guard = mm.lock().unwrap();
+        guard.try_enable_manual_dirty_log_with(true);
+        guard
+            .dirty_log_accumulated
+            .lock()
+            .unwrap()
+            .insert(0, vec![0b11]);
+
+        // Simulates migration failing during connect/handshake before start_dirty_log().
+        guard.stop_dirty_log().unwrap();
+        assert!(!guard.manual_dirty_log);
+        assert!(guard.manual_dirty_log_protect2);
+        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        assert!(!vm.dirty_log_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn test_enable_manual_dirty_log_error_and_rollback() {
-        // Capability ioctl error leaves manual_dirty_log off without starting dirty-log.
+        // Capability ioctl error leaves both flags off without starting dirty-log.
         let vm = MockVm::new_failing(Err("EPERM"), false);
         let mm = new_test_mm(vm.clone(), false);
         mm.lock().unwrap().try_enable_manual_dirty_log_with(true);
         assert!(!mm.lock().unwrap().manual_dirty_log);
+        assert!(!mm.lock().unwrap().manual_dirty_log_protect2);
         assert_eq!(vm.start_calls.load(Ordering::SeqCst), 0);
 
         // start_dirty_log() error rolls back via stop_dirty_log() and keeps manual_dirty_log off.
@@ -5014,6 +5112,7 @@ mod manual_dirty_log_tests {
         let mm = new_test_mm(vm.clone(), false);
         mm.lock().unwrap().try_enable_manual_dirty_log_with(true);
         assert!(!mm.lock().unwrap().manual_dirty_log);
+        assert!(mm.lock().unwrap().manual_dirty_log_protect2);
         assert_eq!(vm.start_calls.load(Ordering::SeqCst), 1);
         assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 1);
     }
