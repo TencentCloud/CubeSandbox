@@ -18,10 +18,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+use crate::fd_reopen::{open_at, StableFd};
 
 use tonic::{Request, Response, Status};
 
@@ -38,10 +40,9 @@ const NAME_MAX: usize = 256;
 const MAX_READ_LEN: u32 = 4 * 1024 * 1024;
 
 pub struct FsService {
-    dir: PathBuf,
-    dirfd: Arc<OwnedFd>,
+    dir: Arc<StableFd>,
     next: AtomicU64,
-    volumes: RwLock<HashMap<u64, Arc<OwnedFd>>>,
+    volumes: RwLock<HashMap<u64, Arc<StableFd>>>,
 }
 
 impl FsService {
@@ -53,29 +54,20 @@ impl FsService {
                 "shared directory is not a directory",
             ));
         }
-        let c_path = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "directory path contains NUL")
-        })?;
-        // SAFETY: `c_path` is a valid NUL-terminated path string.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
+        let io = StableFd::open(
             dir,
-            // SAFETY: `fd >= 0` is a freshly opened directory descriptor owned exclusively here.
-            dirfd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+            true,
+        )?;
+        Ok(Self {
+            dir: Arc::new(io),
             next: AtomicU64::new(1),
             volumes: RwLock::new(HashMap::new()),
         })
     }
 
-    fn get_fd(&self, volume: u64) -> Result<Arc<OwnedFd>, Errno> {
+    fn get_file(&self, volume: u64) -> Result<Arc<StableFd>, Errno> {
         let volumes = self.volumes.read().unwrap_or_else(|err| err.into_inner());
         volumes
             .get(&volume)
@@ -83,15 +75,18 @@ impl FsService {
             .ok_or_else(|| errno(libc::EBADF, "volume is not open"))
     }
 
-    async fn with_fd<T, F>(&self, volume: u64, f: F) -> Result<T, Errno>
+    /// Run `op` on the volume descriptor. A stale FUSE descriptor is reopened
+    /// inside the blocking task before the error is returned to the client.
+    async fn with_file<T, F>(&self, volume: u64, op: F) -> Result<T, Errno>
     where
         T: Send + 'static,
-        F: FnOnce(RawFd) -> T + Send + 'static,
+        F: FnMut(RawFd) -> io::Result<T> + Send + 'static,
     {
-        let file = self.get_fd(volume)?;
-        tokio::task::spawn_blocking(move || f(file.as_raw_fd()))
+        let file = self.get_file(volume)?;
+        tokio::task::spawn_blocking(move || file.with_fd(op))
             .await
-            .map_err(|err| errno(libc::EIO, format!("blocking task failed: {err}")))
+            .map_err(|err| errno(libc::EIO, format!("blocking task failed: {err}")))?
+            .map_err(io_errno)
     }
 }
 
@@ -139,7 +134,7 @@ impl SharedFs for FsService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
-        let dir = self.dir.clone();
+        let dir = self.dir.path().to_path_buf();
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, Errno> {
             let mut names = Vec::new();
             let entries = fs::read_dir(&dir).map_err(io_errno)?;
@@ -186,21 +181,10 @@ impl SharedFs for FsService {
                 volume: 0,
             }));
         }
-        let c_name = match std::ffi::CString::new(request.name.clone()) {
-            Ok(name) => name,
-            Err(_) => {
-                let err = errno(libc::EINVAL, "invalid volume name");
-                return Ok(Response::new(OpenVolumeResponse {
-                    errno: err.errno,
-                    message: err.message,
-                    volume: 0,
-                }));
-            }
-        };
-        let dirfd = Arc::clone(&self.dirfd);
+        let dir = Arc::clone(&self.dir);
         let name = request.name;
         let writable = request.writable;
-        let opened = tokio::task::spawn_blocking(move || -> Result<OwnedFd, Errno> {
+        let opened = tokio::task::spawn_blocking(move || -> Result<StableFd, Errno> {
             let flags = (if writable {
                 libc::O_RDWR
             } else {
@@ -208,31 +192,14 @@ impl SharedFs for FsService {
             }) | libc::O_CLOEXEC
                 | libc::O_NOCTTY
                 | libc::O_NOFOLLOW;
-            // SAFETY: `dirfd` is kept open by the `Arc<OwnedFd>` and `c_name` is NUL-terminated.
-            let fd = unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags, 0) };
-            if fd < 0 {
-                let err = io_errno(io::Error::last_os_error());
-                return Err(errno(err.errno, format!("open {name}: {}", err.message)));
-            }
-            // SAFETY: `libc::stat` is a plain C struct initialized by `fstat` below.
-            let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-            // SAFETY: `fd >= 0` is open and owned exclusively by this closure.
-            if unsafe { libc::fstat(fd, &mut stat) } != 0 {
-                let err = io_errno(io::Error::last_os_error());
-                // SAFETY: Closing the failed descriptor before returning.
-                unsafe { libc::close(fd) };
-                return Err(err);
-            }
-            if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                // SAFETY: Closing the non-regular descriptor before returning.
-                unsafe { libc::close(fd) };
-                return Err(errno(
-                    libc::EINVAL,
-                    format!("shared {name} is not a regular file"),
-                ));
-            }
-            // SAFETY: `fd >= 0` is a validated open regular file descriptor exclusively owned here.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            let path = dir.path().join(&name);
+            let fd = dir
+                .with_fd(|dirfd| open_at(dirfd, &name, flags, 0))
+                .map_err(|error| {
+                    let err = io_errno(error);
+                    errno(err.errno, format!("open {name}: {}", err.message))
+                })?;
+            StableFd::adopt(fd, path, flags, false).map_err(io_errno)
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
@@ -275,26 +242,18 @@ impl SharedFs for FsService {
         let len = request.length as usize;
         let offset = request.offset;
         let result = self
-            .with_fd(request.volume, move |fd| {
+            .with_file(request.volume, move |fd| {
                 let mut buf = vec![0u8; len];
-                // SAFETY: `with_fd` keeps the `Arc<OwnedFd>` alive for the duration of this closure.
+                // SAFETY: `with_file` keeps the descriptor alive for this call.
                 unsafe { read_full(fd, &mut buf, offset) }.map(|()| buf)
             })
             .await;
         match result {
-            Ok(Ok(buf)) => Ok(Response::new(ReadAtResponse {
+            Ok(buf) => Ok(Response::new(ReadAtResponse {
                 errno: 0,
                 message: String::new(),
                 data: buf,
             })),
-            Ok(Err(error)) => {
-                let err = io_errno(error);
-                Ok(Response::new(ReadAtResponse {
-                    errno: err.errno,
-                    message: err.message,
-                    data: Vec::new(),
-                }))
-            }
             Err(err) => Ok(Response::new(ReadAtResponse {
                 errno: err.errno,
                 message: err.message,
@@ -311,23 +270,16 @@ impl SharedFs for FsService {
         let data = request.data;
         let offset = request.offset;
         let result = self
-            .with_fd(request.volume, move |fd| {
-                // SAFETY: `with_fd` keeps the `Arc<OwnedFd>` alive for the duration of this closure.
+            .with_file(request.volume, move |fd| {
+                // SAFETY: `with_file` keeps the descriptor alive for this call.
                 unsafe { write_full(fd, &data, offset) }
             })
             .await;
         match result {
-            Ok(Ok(())) => Ok(Response::new(WriteAtResponse {
+            Ok(()) => Ok(Response::new(WriteAtResponse {
                 errno: 0,
                 message: String::new(),
             })),
-            Ok(Err(error)) => {
-                let err = io_errno(error);
-                Ok(Response::new(WriteAtResponse {
-                    errno: err.errno,
-                    message: err.message,
-                }))
-            }
             Err(err) => Ok(Response::new(WriteAtResponse {
                 errno: err.errno,
                 message: err.message,
@@ -341,8 +293,8 @@ impl SharedFs for FsService {
     ) -> Result<Response<GetSizeResponse>, Status> {
         let request = request.into_inner();
         let result = self
-            .with_fd(request.volume, |fd| {
-                // SAFETY: `libc::stat` is a plain C struct and `fd` is kept open by `with_fd`.
+            .with_file(request.volume, |fd| {
+                // SAFETY: `libc::stat` is a plain C struct and `fd` is held for this call.
                 unsafe {
                     let mut stat = std::mem::zeroed::<libc::stat>();
                     if libc::fstat(fd, &mut stat) != 0 {
@@ -354,19 +306,11 @@ impl SharedFs for FsService {
             })
             .await;
         match result {
-            Ok(Ok(size_bytes)) => Ok(Response::new(GetSizeResponse {
+            Ok(size_bytes) => Ok(Response::new(GetSizeResponse {
                 errno: 0,
                 message: String::new(),
                 size_bytes,
             })),
-            Ok(Err(error)) => {
-                let err = io_errno(error);
-                Ok(Response::new(GetSizeResponse {
-                    errno: err.errno,
-                    message: err.message,
-                    size_bytes: 0,
-                }))
-            }
             Err(err) => Ok(Response::new(GetSizeResponse {
                 errno: err.errno,
                 message: err.message,
@@ -377,15 +321,9 @@ impl SharedFs for FsService {
 
     async fn sync_data(&self, request: Request<VolumeRequest>) -> Result<Response<Errno>, Status> {
         let request = request.into_inner();
-        let result = self.with_fd(request.volume, sync_fd).await;
+        let result = self.with_file(request.volume, sync_fd).await;
         Ok(Response::new(match result {
-            Ok(code) => {
-                if code == 0 {
-                    ok_errno()
-                } else {
-                    errno(code, "fdatasync failed")
-                }
-            }
+            Ok(()) => ok_errno(),
             Err(err) => err,
         }))
     }
@@ -421,41 +359,27 @@ impl SharedFs for FsService {
         if !valid_name(&request.name) {
             return fail(errno(libc::EINVAL, "invalid volume name"));
         }
-        let c_name = match std::ffi::CString::new(request.name.clone()) {
-            Ok(name) => name,
-            Err(_) => return fail(errno(libc::EINVAL, "invalid volume name")),
-        };
-        let dirfd = Arc::clone(&self.dirfd);
+        let dir = Arc::clone(&self.dir);
         let name = request.name;
         let size_bytes = request.size_bytes;
-        let created = tokio::task::spawn_blocking(move || -> Result<OwnedFd, Errno> {
-            // SAFETY: `dirfd` is kept open by `Arc<OwnedFd>` and `c_name` is NUL-terminated.
-            let fd = unsafe {
-                libc::openat(
-                    dirfd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    libc::O_RDWR
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_CLOEXEC
-                        | libc::O_NOFOLLOW,
-                    0o644,
-                )
-            };
-            if fd < 0 {
+        let created = tokio::task::spawn_blocking(move || -> Result<StableFd, Errno> {
+            let flags =
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+            let path = dir.path().join(&name);
+            let opened = dir
+                .with_fd(|dirfd| open_at(dirfd, &name, flags, 0o644))
+                .map_err(|error| {
+                    let err = io_errno(error);
+                    errno(err.errno, format!("create {name}: {}", err.message))
+                })?;
+            // SAFETY: `opened` is a freshly created regular file owned exclusively here.
+            if unsafe { libc::ftruncate(opened.as_raw_fd(), size_bytes as libc::off_t) } != 0 {
                 let err = io_errno(io::Error::last_os_error());
-                return Err(errno(err.errno, format!("create {name}: {}", err.message)));
-            }
-            // SAFETY: `fd >= 0` is a freshly created regular file owned exclusively here.
-            if unsafe { libc::ftruncate(fd, size_bytes as libc::off_t) } != 0 {
-                let err = io_errno(io::Error::last_os_error());
-                // SAFETY: Cleaning up the newly created fd and directory entry on failure.
-                unsafe { libc::close(fd) };
-                unsafe { libc::unlinkat(dirfd.as_raw_fd(), c_name.as_ptr(), 0) };
+                drop(opened);
+                let _ = dir.with_fd(|dirfd| unlink_name(dirfd, &name));
                 return Err(err);
             }
-            // SAFETY: `fd >= 0` is a freshly created descriptor exclusively owned here.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            StableFd::adopt(opened, path, flags, false).map_err(io_errno)
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
@@ -491,46 +415,21 @@ impl SharedFs for FsService {
         if !valid_name(&request.name) {
             return reply(errno(libc::EINVAL, "invalid volume name"), false);
         }
-        let c_name = match std::ffi::CString::new(request.name.clone()) {
-            Ok(name) => name,
-            Err(_) => return reply(errno(libc::EINVAL, "invalid volume name"), false),
-        };
-        let dirfd = Arc::clone(&self.dirfd);
+        let dir = Arc::clone(&self.dir);
         let name = request.name;
         let res = tokio::task::spawn_blocking(move || -> (Errno, bool) {
-            // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
-            let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-            // SAFETY: `dirfd` is kept open by `Arc<OwnedFd>` and `c_name` is NUL-terminated.
-            if unsafe {
-                libc::fstatat(
-                    dirfd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    &mut stat,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ENOENT) {
-                    return (ok_errno(), false);
+            match dir.with_fd(|dirfd| stat_and_unlink(dirfd, &name)) {
+                Ok(true) => (ok_errno(), true),
+                Ok(false) => (ok_errno(), false),
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::InvalidInput && error.raw_os_error().is_none()
+                    {
+                        (errno(libc::EINVAL, error.to_string()), false)
+                    } else {
+                        (io_errno(error), false)
+                    }
                 }
-                return (io_errno(error), false);
             }
-            if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return (
-                    errno(libc::EINVAL, format!("shared {name} is not a regular file")),
-                    false,
-                );
-            }
-            // SAFETY: `dirfd` is kept open by `Arc<OwnedFd>` and `c_name` is NUL-terminated.
-            if unsafe { libc::unlinkat(dirfd.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ENOENT) {
-                    return (ok_errno(), false);
-                }
-                return (io_errno(error), false);
-            }
-            (ok_errno(), true)
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
@@ -541,16 +440,19 @@ impl SharedFs for FsService {
         let request = request.into_inner();
         let size_bytes = request.size_bytes;
         let result = self
-            .with_fd(request.volume, move |fd| {
-                // SAFETY: `with_fd` keeps `fd` open for the duration of this closure.
+            .with_file(request.volume, move |fd| {
+                // SAFETY: `fd` is held by `with_file` for this call.
                 if unsafe { libc::ftruncate(fd, size_bytes as libc::off_t) } != 0 {
-                    io_errno(io::Error::last_os_error())
+                    Err(io::Error::last_os_error())
                 } else {
-                    ok_errno()
+                    Ok(())
                 }
             })
             .await;
-        Ok(Response::new(result.unwrap_or_else(|err| err)))
+        Ok(Response::new(match result {
+            Ok(()) => ok_errno(),
+            Err(err) => err,
+        }))
     }
 
     async fn lock_volume(
@@ -558,22 +460,19 @@ impl SharedFs for FsService {
         request: Request<LockVolumeRequest>,
     ) -> Result<Response<Errno>, Status> {
         let request = request.into_inner();
-        let flags = if request.nonblock {
-            libc::LOCK_EX | libc::LOCK_NB
-        } else {
-            libc::LOCK_EX
+        let file = match self.get_file(request.volume) {
+            Ok(file) => file,
+            Err(err) => return Ok(Response::new(err)),
         };
-        let result = self
-            .with_fd(request.volume, move |fd| {
-                // SAFETY: `with_fd` keeps `fd` open for the duration of this closure.
-                if unsafe { libc::flock(fd, flags) } != 0 {
-                    io_errno(io::Error::last_os_error())
-                } else {
-                    ok_errno()
-                }
-            })
-            .await;
-        Ok(Response::new(result.unwrap_or_else(|err| err)))
+        let nonblock = request.nonblock;
+        let result = tokio::task::spawn_blocking(move || file.lock_exclusive(nonblock))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match result {
+            Ok(true) => ok_errno(),
+            Ok(false) => errno(libc::EAGAIN, "lock is busy"),
+            Err(error) => io_errno(error),
+        }))
     }
 
     async fn unlock_volume(
@@ -581,17 +480,17 @@ impl SharedFs for FsService {
         request: Request<VolumeRequest>,
     ) -> Result<Response<Errno>, Status> {
         let request = request.into_inner();
-        let result = self
-            .with_fd(request.volume, |fd| {
-                // SAFETY: `with_fd` keeps `fd` open for the duration of this closure.
-                if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
-                    io_errno(io::Error::last_os_error())
-                } else {
-                    ok_errno()
-                }
-            })
-            .await;
-        Ok(Response::new(result.unwrap_or_else(|err| err)))
+        let file = match self.get_file(request.volume) {
+            Ok(file) => file,
+            Err(err) => return Ok(Response::new(err)),
+        };
+        let result = tokio::task::spawn_blocking(move || file.unlock())
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match result {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
     }
 
     async fn zero_range(
@@ -602,29 +501,34 @@ impl SharedFs for FsService {
         let offset = request.offset;
         let length = request.length;
         let result = self
-            .with_fd(request.volume, move |fd| {
-                // SAFETY: `with_fd` keeps `fd` open for the duration of this closure.
-                unsafe { punch_or_zero(fd, offset, length) }
-            })
+            .with_file(request.volume, move |fd| punch_or_zero(fd, offset, length))
             .await;
-        Ok(Response::new(result.unwrap_or_else(|err| err)))
+        Ok(Response::new(match result {
+            Ok(()) => ok_errno(),
+            Err(err) => err,
+        }))
     }
 
     async fn sync_namespace(&self, _request: Request<Empty>) -> Result<Response<Errno>, Status> {
-        let dirfd = Arc::clone(&self.dirfd);
-        let res = tokio::task::spawn_blocking(move || loop {
-            // SAFETY: `dirfd` is kept open by `Arc<OwnedFd>`.
-            if unsafe { libc::fsync(dirfd.as_raw_fd()) } == 0 {
-                return ok_errno();
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return io_errno(error);
-            }
+        let dir = Arc::clone(&self.dir);
+        let res = tokio::task::spawn_blocking(move || {
+            dir.with_fd(|fd| loop {
+                // SAFETY: `fd` is the directory descriptor held by `dir`.
+                if unsafe { libc::fsync(fd) } == 0 {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            })
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
-        Ok(Response::new(res))
+        Ok(Response::new(match res {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
     }
 }
 
@@ -686,44 +590,156 @@ unsafe fn write_full(fd: RawFd, buf: &[u8], offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn sync_fd(fd: RawFd) -> i32 {
+fn sync_fd(fd: RawFd) -> io::Result<()> {
     loop {
-        // SAFETY: `with_fd` keeps `fd` open for the duration of this call.
+        // SAFETY: `fd` is held by `with_file` for this call.
         if unsafe { libc::fdatasync(fd) } == 0 {
-            return 0;
+            return Ok(());
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
-            return error.raw_os_error().unwrap_or(libc::EIO);
+            return Err(error);
         }
     }
 }
 
-/// # Safety
-/// `fd` must be a valid open writable file descriptor for the duration of this call.
-unsafe fn punch_or_zero(fd: RawFd, mut offset: u64, mut len: u64) -> Errno {
+fn unlink_name(dirfd: RawFd, name: &str) -> io::Result<()> {
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid volume name"))?;
+    // SAFETY: `c_name` is NUL-terminated. The kernel validates `dirfd`.
+    if unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn stat_and_unlink(dirfd: RawFd, name: &str) -> io::Result<bool> {
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid volume name"))?;
+    // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `c_name` is NUL-terminated. The kernel validates `dirfd`.
+    if unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("shared {name} is not a regular file"),
+        ));
+    }
+    match unlink_name(dirfd, name) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn punch_or_zero(fd: RawFd, mut offset: u64, mut len: u64) -> io::Result<()> {
     if len == 0 {
-        return ok_errno();
+        return Ok(());
     }
     let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-    if libc::fallocate(fd, mode, offset as libc::off_t, len as libc::off_t) == 0 {
-        return ok_errno();
+    // SAFETY: `fd` is held by `with_file` for this call.
+    if unsafe { libc::fallocate(fd, mode, offset as libc::off_t, len as libc::off_t) } == 0 {
+        return Ok(());
     }
     let error = io::Error::last_os_error();
     if !matches!(
         error.raw_os_error(),
         Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
     ) {
-        return io_errno(error);
+        return Err(error);
     }
     let zeros = [0u8; 65536];
     while len > 0 {
         let n = len.min(zeros.len() as u64) as usize;
-        if let Err(error) = write_full(fd, &zeros[..n], offset) {
-            return io_errno(error);
-        }
+        // SAFETY: `fd` is held by `with_file` and `zeros` covers `n` bytes.
+        unsafe { write_full(fd, &zeros[..n], offset) }?;
         offset += n as u64;
         len -= n as u64;
     }
-    ok_errno()
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::shared_fs_server::SharedFs;
+    use tonic::Request;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-grpc-reopen-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn stale_volume_and_directory_reopen() {
+        let dir = temp_dir("svc");
+        std::fs::write(dir.join("vol"), b"hello-shared").unwrap();
+        let svc = FsService::open(&dir).unwrap();
+        let opened = SharedFs::open_volume(
+            &svc,
+            Request::new(OpenVolumeRequest {
+                name: "vol".to_string(),
+                writable: true,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(opened.errno, 0, "{}", opened.message);
+        svc.volumes
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&opened.volume)
+            .unwrap()
+            .poison()
+            .unwrap();
+        let read = SharedFs::read_at(
+            &svc,
+            Request::new(ReadAtRequest {
+                volume: opened.volume,
+                offset: 0,
+                length: 12,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(read.errno, 0, "{}", read.message);
+        assert_eq!(read.data, b"hello-shared");
+
+        svc.dir.poison().unwrap();
+        let synced = SharedFs::sync_namespace(&svc, Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(synced.errno, 0, "{}", synced.message);
+        let again = SharedFs::open_volume(
+            &svc,
+            Request::new(OpenVolumeRequest {
+                name: "vol".to_string(),
+                writable: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(again.errno, 0, "{}", again.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
