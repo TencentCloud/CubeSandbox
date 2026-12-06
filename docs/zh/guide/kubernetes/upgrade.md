@@ -149,6 +149,29 @@ helm test cube -n cube-system --timeout 20m --logs
 - **核对节点名单**：节点名写错或未匹配到任何节点时，`helm upgrade` 会直接报错拦截，不会误操作。
 - **验收范围**：修复镜像拉取故障后直接重跑 `helm upgrade` 即可。`helm upgrade --wait` 只等待当前批次完成；`helm test` 会检查全集群所有节点的健康状态。
 
+### 暂停快照上传策略
+
+默认配置（`uploadPolicy: local`）适用于大多数场景：日常只升级 Big Pod 时原地快速恢复，不会重启存储 Pod；升级独立存储（如 JuiceFS）时，Operator 会先等该存储上的暂停快照上传完成再替换。
+
+如果希望在仅升级 Big Pod 时也确保远端快照上传完成（例如便于跨机恢复），可将 `uploadPolicy` 改为 `upload`：
+
+| 升级对象 | `local`（默认） | `upload` |
+| --- | --- | --- |
+| 只升级 Big Pod | 不等待远端上传，原地快速恢复（独立存储 Pod 不重启） | 等待远端暂停快照上传完成后再替换 Big Pod |
+| 升级独立存储（如 JuiceFS） | 等待该存储上的暂停快照上传完成后再替换 | 等待全部远端暂停快照上传完成后再替换 |
+
+```yaml
+nodeRollout:
+  upgradeStrategy:
+    pauseResume:
+      uploadPolicy: upload
+      uploadTimeoutSeconds: 600 # 上传等待超时，独立于 drainTimeoutSeconds
+```
+
+- 修改 `uploadPolicy` 或 `uploadTimeoutSeconds` 不会改变 Pod 模板，但可能让正在等待上传的滚动升级继续。
+- 上传等待超时后，即使上传随后完成，Operator 也不会自动替换 Pod。可调大 `uploadTimeoutSeconds` 继续升级，或重新应用旧的工作负载配置来取消升级并恢复沙箱。
+- 调整超时时，请确保 `nodeRollout.rolloutTimeoutSeconds` 与 Helm `--timeout` 覆盖排空和上传两阶段的总耗时。
+
 ::: tip 补充：通过弹性扩容新节点替换旧节点
 仅在[首次迁移到统一计算面](#从旧-daemonset-迁移)完成后使用此方法。
 
@@ -217,7 +240,7 @@ kubectl rollout status deploy/cube-master -n cube-system
 kubectl -n cube-system delete pod <pod-name>
 ```
 
-Operator 会自动暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复（不受 `nodeRollout.enabled` 冻结影响，也不会应用待发布的模板变更）。
+Operator 会暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复，不受 `nodeRollout.enabled` 冻结影响，也不会应用待发布的模板变更。手动删除受 Pod 终止宽限期限制；需要确保快照上传完成后再替换存储时，请使用 `helm upgrade`。
 
 - **请勿使用 `--force` 或 `--grace-period=0`**：强删会跳过沙箱暂停，导致未快照的运行状态丢失，且在 Pod 网络模式下可能残留孤儿沙箱进程。
 - **请勿直接对计算节点执行 `kubectl drain`**：默认 PDB 会拦截驱逐，节点维护请按下方「下线计算节点」流程操作。
@@ -225,7 +248,7 @@ Operator 会自动暂停该节点上运行中的沙箱，待新 Pod 就绪后再
 ### 下线计算节点
 
 1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
-2. 等待或主动排空该节点上的存量沙箱。
+2. 排空该节点上的存量沙箱。如果启用了 JuiceFS，确认节点本地缓存中没有待上传数据。
 3. 移除计算标签：`kubectl label nodes <node> cube.tencent.com/cube-node-`。
 4. 确认 Big Pod 消失（TKE 上同时确认 `VpcIPClaim` 已清理），再执行 `cubeopscli node rm <node>`。
 
@@ -257,9 +280,9 @@ helm rollback cube <revision> -n cube-system --wait --timeout 20m
 
 ### 修改 JuiceFS 开关或存储配置
 
-启用后，镜像和挂载参数等 **Pod 模板**变更可按 `nodeRollout` 灰度。Operator 会先隔离目标节点、暂停运行中的沙箱，再更换 JuiceFS 挂载 Pod。等挂载 Ready 后，若 Big Pod 模板也有变更，则一起更新；最后只恢复本轮暂停的沙箱。不需要手动删 Pod。
+启用后，镜像和挂载参数变更可按 `nodeRollout` 灰度。如果 Big Pod 也有变更，Operator 会在新挂载就绪后再更新它。
 
-已有 release **开启或关闭** JuiceFS 时，必须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前必须清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），升级完成后移除该确认项。
+已有 release 开启或关闭 JuiceFS 时，须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前，清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），确认节点本地缓存中没有待上传数据。升级完成后移除确认项。
 
 **不要在常规滚动升级中更换 JuiceFS 底层存储后端。** 修改对象存储、元数据后端或卷名（`volumeName`）时，Helm 不会自动迁移数据，直接切换会导致存量沙箱、快照和模板无法访问。如需更换，请先排空计算节点并单独完成数据迁移。
 

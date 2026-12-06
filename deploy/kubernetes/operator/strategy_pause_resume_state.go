@@ -23,6 +23,7 @@ type pauseResumeState struct {
 	IsolatedByUpgrade bool      `json:"isolatedByUpgrade"`
 	IsolatedAt        time.Time `json:"isolatedAt"`
 	DrainStartedAt    time.Time `json:"drainStartedAt"`
+	UploadStartedAt   time.Time `json:"uploadStartedAt,omitempty"`
 	UnisolatedAt      time.Time `json:"unisolatedAt"`
 	paused            []string
 	config            *core.ConfigMap

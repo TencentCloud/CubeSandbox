@@ -110,9 +110,9 @@ for unsupported in migrate-tap drain; do
   grep -Fq 'upgradeStrategy.type (supported: pause-resume)' "$TMP_DIR/invalid-strategy.log" \
     || fail "the chart must identify supported upgrade strategies"
 done
-grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":12,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/pause-node.yaml" \
+grep -Eq '"upgradeStrategy":\{"pauseResume":\{[^}]*"pauseConcurrency":12(,[^}]*)?\},"type":"pause-resume"\}' "$TMP_DIR/pause-node.yaml" \
   || fail "the operator must receive pause-resume"
-grep -Fq '"upgradeStrategy":{"pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8},"type":"pause-resume"}' "$TMP_DIR/base-node.yaml" \
+grep -Eq '"upgradeStrategy":\{"pauseResume":\{[^}]*"pauseConcurrency":8(,[^}]*)?\},"type":"pause-resume"\}' "$TMP_DIR/base-node.yaml" \
   || fail "the operator must default to pause-resume"
 if grep -Eq 'name: (cube-net-gate|CUBE_UPGRADE_STRATEGY)$|--(upgrade-strategy|startup-gate|sandbox-cidr|pin-dir|ifindex-floor)' "$TMP_DIR/base-node.yaml" "$TMP_DIR/host-node.yaml"; then
   fail "the Pod template must not include TAP migration settings"

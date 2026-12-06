@@ -47,6 +47,18 @@ func newPauseResumeStrategy(c *controller, options settings) (*pauseResumeStrate
 	if config.DrainTimeoutSeconds < 1 || config.PauseConcurrency < 1 || config.ResumeConcurrency < 1 {
 		return nil, fmt.Errorf("pause-resume requires a positive drain timeout and pause/resume concurrency")
 	}
+	if config.UploadPolicy == "" {
+		config.UploadPolicy = uploadPolicyLocal
+	}
+	if config.UploadPolicy != uploadPolicyLocal && config.UploadPolicy != uploadPolicyUpload {
+		return nil, fmt.Errorf("unsupported pause-resume uploadPolicy %q (supported: local, upload)", config.UploadPolicy)
+	}
+	if config.UploadTimeoutSeconds == 0 {
+		config.UploadTimeoutSeconds = 600
+	}
+	if config.UploadTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("pause-resume requires a positive uploadTimeoutSeconds")
+	}
 	return &pauseResumeStrategy{
 		api:     upgradeAPI{client: upgradeHTTPClient, ops: strings.TrimRight(options.OpsEndpoint, "/"), master: strings.TrimRight(options.MasterEndpoint, "/")},
 		configs: c.client.CoreV1().ConfigMaps(c.namespace), pods: c.client.CoreV1().Pods(c.namespace),
@@ -56,7 +68,7 @@ func newPauseResumeStrategy(c *controller, options settings) (*pauseResumeStrate
 
 func (*pauseResumeStrategy) Name() string { return pauseResume }
 
-func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set *apps.StatefulSet) (bool, string, error) {
+func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set *apps.StatefulSet, stoppingBackends []string) (bool, string, error) {
 	if set.Annotations[upgradePhaseKey] == "" {
 		if !stable(set) {
 			return false, "", nil
@@ -80,9 +92,41 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 	} else if err != nil {
 		return false, "", err
 	}
+	gate := s.config.UploadPolicy == uploadPolicyUpload || len(stoppingBackends) != 0
+	if !gate && !state.UploadStartedAt.IsZero() {
+		state.UploadStartedAt = time.Time{}
+		state.DrainStartedAt = s.now()
+		if err := s.saveState(ctx, state, false); err != nil {
+			return false, "pausing", err
+		}
+	}
+	phase := "pausing"
 	timeLeft := s.config.drainTimeout() - s.now().Sub(state.DrainStartedAt)
+	if !state.UploadStartedAt.IsZero() {
+		phase = "uploading"
+		timeLeft = time.Duration(s.config.UploadTimeoutSeconds)*time.Second - s.now().Sub(state.UploadStartedAt)
+	}
+	timeoutError := func() error {
+		if phase == "pausing" {
+			return fmt.Errorf("node %s did not drain within %ds; Pod replacement is blocked", node.Name, s.config.DrainTimeoutSeconds)
+		}
+		diagnosticCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		inventory, err := s.api.inventory(diagnosticCtx, node.Name)
+		if err != nil {
+			return fmt.Errorf("node %s remote upload did not finish within %ds; Pod replacement is blocked (inventory: %w)", node.Name, s.config.UploadTimeoutSeconds, err)
+		}
+		pending, err := evaluateUploads(inventory, state.paused, s.config.UploadPolicy, stoppingBackends)
+		if err != nil {
+			return fmt.Errorf("node %s: %w; Pod replacement is blocked", node.Name, err)
+		}
+		if len(pending) == 0 {
+			return fmt.Errorf("node %s exceeded the %ds remote upload budget; Pod replacement is blocked; increase uploadTimeoutSeconds or roll back", node.Name, s.config.UploadTimeoutSeconds)
+		}
+		return fmt.Errorf("node %s remote upload did not finish within %ds (uploading: %v); Pod replacement is blocked", node.Name, s.config.UploadTimeoutSeconds, pending)
+	}
 	if timeLeft <= 0 {
-		return false, "pausing", fmt.Errorf("node %s did not drain within %ds; Pod replacement is blocked", node.Name, s.config.DrainTimeoutSeconds)
+		return false, phase, timeoutError()
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, timeLeft)
 	defer cancel()
@@ -101,7 +145,10 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 	for attempt := range 2 {
 		inventory, err := s.api.inventory(drainCtx, node.Name)
 		if err != nil {
-			return false, "pausing", err
+			if ctx.Err() == nil && drainCtx.Err() != nil {
+				return false, phase, timeoutError()
+			}
+			return false, phase, err
 		}
 		running, inFlight, err := runningBatch(inventory, state.paused)
 		if err != nil {
@@ -113,13 +160,29 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 		if inFlight {
 			return false, "pausing", nil
 		}
+		if gate {
+			pending, err := evaluateUploads(inventory, state.paused, s.config.UploadPolicy, stoppingBackends)
+			if err != nil {
+				return false, "uploading", fmt.Errorf("node %s: %w; Pod replacement is blocked", node.Name, err)
+			}
+			if len(pending) != 0 {
+				if state.UploadStartedAt.IsZero() {
+					state.UploadStartedAt = s.now()
+					return false, "uploading", s.saveState(ctx, state, false)
+				}
+				return false, "uploading", nil
+			}
+		}
 		if attempt == 0 {
 			timer := time.NewTimer(schedulerSync)
 			select {
 			case <-timer.C:
 			case <-drainCtx.Done():
 				timer.Stop()
-				return false, "pausing", drainCtx.Err()
+				if ctx.Err() == nil {
+					return false, phase, timeoutError()
+				}
+				return false, phase, drainCtx.Err()
 			}
 		}
 	}

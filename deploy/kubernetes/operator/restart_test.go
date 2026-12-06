@@ -35,6 +35,7 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 			if scenario.juice {
 				juice = anchor.DeepCopy()
 				juice.Name, juice.UID = "storage", "juice"
+				juice.Annotations[storageBackendKey] = "jfs"
 				target = juice
 				objects = append(objects, juice)
 			}
@@ -59,7 +60,13 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 				options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30}}}
-				if err := c.reconcileRestart(ctx, options, node, current, juice, current.Annotations[restartOperationKey]); err != nil {
+				live := nodeSets{}
+				if juice != nil {
+					live[juiceComponent] = juice
+					live["other-storage"] = &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage",
+						Annotations: map[string]string{storageBackendKey: "s3"}}}
+				}
+				if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
 					t.Fatal(err)
 				}
 			}

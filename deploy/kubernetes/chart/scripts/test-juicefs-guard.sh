@@ -49,6 +49,13 @@ grep -q 'mountPropagation: Bidirectional' "$TMP_DIR/on.yaml" \
 grep -q 'path: /dev/fuse' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must expose /dev/fuse" >&2; exit 1; }
 grep -q 'template-cube-juicefs.yaml: |' "$TMP_DIR/on.yaml"
+juice_template=$(sed -n '/^  template-cube-juicefs.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/on.yaml")
+printf '%s\n' "$juice_template" | grep -q 'juicefs umount "'
+if printf '%s\n' "$juice_template" | grep -q 'juicefs umount --flush'; then
+  echo 'JuiceFS preStop must not wait for flush during unmount' >&2
+  exit 1
+fi
+printf '%s\n' "$juice_template" | grep -q 'terminationGracePeriodSeconds: 640$'
 grep -q 'juicefs-enabled: "true"' "$TMP_DIR/on.yaml"
 grep -q 'name: wait-volume-format' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must wait for the format Job" >&2; exit 1; }

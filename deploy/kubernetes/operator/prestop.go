@@ -91,7 +91,7 @@ func (c *controller) startPreStop(ctx context.Context, pod *core.Pod) (*apps.Sta
 	}
 	component := target.Labels[componentLabel]
 	if target.UID != owner.UID || !metav1.IsControlledBy(target, config) || target.Annotations[targetNode] != pod.Spec.NodeName ||
-		(component != cubeNodeComponent && component != juiceComponent) {
+		(component != cubeNodeComponent && storageBackend(target) == "") {
 		return nil, fmt.Errorf("not an operator-managed compute or storage pod")
 	}
 	if scaledDown(target) || target.DeletionTimestamp != nil {
@@ -105,7 +105,7 @@ func (c *controller) startPreStop(ctx context.Context, pod *core.Pod) (*apps.Sta
 		return nil, nil
 	}
 	anchor := target
-	if component == juiceComponent {
+	if component != cubeNodeComponent {
 		anchor, err = sets.Get(ctx, desiredSet(config, options, template, node.Name).Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return nil, nil

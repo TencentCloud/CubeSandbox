@@ -7,7 +7,7 @@
 {{- $list = append $list (dict "name" "cube-node-bootstrap" "namePrefix" (include "cube.nodeBootstrapName" .) "nodeSelector" $compute) -}}
 {{- $list = append $list (dict "name" "cube-node-installer" "namePrefix" (include "cube.nodeInstallerName" .) "nodeSelector" $compute) -}}
 {{- if eq (include "cube.juicefsEnabled" .) "true" -}}
-{{- $list = append $list (dict "name" "cube-juicefs" "namePrefix" (include "cube.juicefsName" .) "nodeSelector" $compute) -}}
+{{- $list = append $list (dict "name" "cube-juicefs" "namePrefix" (include "cube.juicefsName" .) "nodeSelector" $compute "storageBackend" "jfs") -}}
 {{- end -}}
 {{- $list = append $list (dict "name" "cube-node" "namePrefix" (include "cube.nodeName" .) "nodeSelector" $compute) -}}
 {{- if .Values.observability.enabled -}}
@@ -425,7 +425,7 @@
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) (.Values.cubeJuiceFS.terminationGracePeriodSeconds | default 120) }}
+      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) (.Values.cubeJuiceFS.terminationGracePeriodSeconds | default 30) }}
       priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       {{- with .Values.imagePullSecrets }}
@@ -502,7 +502,7 @@
                   - -ec
                   - |
                     {{- include "cube.requestDrain" . | nindent 20 }}
-                    juicefs umount --flush {{ .Values.cubeJuiceFS.mountPath | quote }} || true
+                    juicefs umount {{ .Values.cubeJuiceFS.mountPath | quote }} || true
           startupProbe:
             exec:
               command:

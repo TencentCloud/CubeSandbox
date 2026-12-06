@@ -187,7 +187,7 @@ settings.
 
 The operator creates one StatefulSet per enabled workload per compute node. `nodeRollout`
 controls all of them in order: PVM, bootstrap, installer, JuiceFS, Big Pod, and node Collector.
-JuiceFS and Big Pod share one pause/resume cycle. The node Collector uses versioned
+JuiceFS runs separately from the Big Pod, but they share one pause/resume cycle. Before replacing storage, the Operator waits for its pause snapshots to upload. See the [upload policy](./upgrade.md#pause-snapshot-upload-policy). The node Collector uses versioned
 configuration; `component-otelcol` remains a DaemonSet. A JuiceFS format Job initializes the shared
 volume, and the mount is propagated through `/data/cubelet`. By default, a
 dedicated Redis StatefulSet stores JuiceFS metadata separately from Cube's

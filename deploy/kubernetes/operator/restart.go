@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,18 +40,26 @@ func (c *controller) beginRestart(ctx context.Context, anchor *apps.StatefulSet,
 	return err
 }
 
-func (c *controller) reconcileRestart(ctx context.Context, options settings, node *core.Node, anchor, juice *apps.StatefulSet, data string) error {
+func (c *controller) reconcileRestart(ctx context.Context, options settings, node *core.Node, anchor *apps.StatefulSet, live nodeSets, data string) error {
 	pods := c.client.CoreV1().Pods(c.namespace)
 	var operation nodeRestart
 	if err := json.Unmarshal([]byte(data), &operation); err != nil {
 		return err
 	}
 	target := anchor
+	var stopping []string
 	if operation.Target != anchor.Name+"-0" {
-		if juice == nil || operation.Target != juice.Name+"-0" {
+		target = nil
+		for _, set := range live {
+			if backend := storageBackend(set); backend != "" && operation.Target == set.Name+"-0" {
+				target = set
+				stopping = []string{backend}
+				break
+			}
+		}
+		if target == nil {
 			return fmt.Errorf("restart target %s is not managed on node %s", operation.Target, node.Name)
 		}
-		target = juice
 	}
 	pod, err := pods.Get(ctx, operation.Target, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -65,8 +74,11 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 		}
 		drainCtx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
-		ready, _, err := options.strategy.Prepare(drainCtx, node, anchor)
+		ready, detail, err := options.strategy.Prepare(drainCtx, node, anchor, stopping)
 		if err != nil || !ready {
+			if detail != "" {
+				return errors.Join(err, c.updateUpgradePhase(ctx, anchor, strategyPhase(preparingPhase, detail)))
+			}
 			return err
 		}
 		return c.updateUpgradePhase(ctx, anchor, finalizingPhase)
@@ -74,13 +86,18 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 	if !replacementReady(pod, operation.UID) || !metav1.IsControlledBy(pod, target) {
 		return nil
 	}
-	if target == anchor && juice != nil {
-		storagePod, err := pods.Get(ctx, juice.Name+"-0", metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, juice) {
-			return nil
+	if target == anchor {
+		for _, set := range live {
+			if storageBackend(set) == "" || scaledDown(set) {
+				continue
+			}
+			storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+			if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, set) {
+				return nil
+			}
 		}
 	}
 	done, _, err := options.strategy.Finalize(ctx, node, anchor)

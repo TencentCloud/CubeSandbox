@@ -35,6 +35,7 @@ func TestUnifiedNodePipeline(t *testing.T) {
 		return nodeWorkload{Name: component, NamePrefix: component, NodeSelector: options.NodeSelector, Template: *pod}
 	}
 	options.Workloads = []nodeWorkload{makeWorkload(installer), makeWorkload(juiceComponent), makeWorkload(cubeNodeComponent), makeWorkload(otelComponent)}
+	options.Workloads[1].StorageBackend = "jfs"
 	sets := client.AppsV1().StatefulSets(config.Namespace)
 	markReady := func(set *apps.StatefulSet) {
 		t.Helper()
@@ -157,6 +158,103 @@ func TestUnifiedNodePipeline(t *testing.T) {
 	}
 }
 
+func TestUnreadyNodeCanCreateMissingStorage(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strategy := &fakeStrategy{prepareReady: true}
+	options.strategy = strategy
+	storage := nodeWorkload{Name: juiceComponent, NamePrefix: juiceComponent, StorageBackend: "jfs", Template: *template.DeepCopy()}
+	storage.Template.Labels[componentLabel] = juiceComponent
+	options.Workloads = append([]nodeWorkload{storage}, options.Workloads...)
+	current := desiredSet(config, options, template, node.Name)
+	current.Annotations[lastReadyKey] = current.Annotations[hashKey]
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	if _, err := sets.Create(ctx, current, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	template.Spec.Containers[0].Image = "cubelet:new"
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := sets.Get(ctx, storage.desired(config, options, node.Name).Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount.UID = "mount"
+	if _, err := sets.Update(ctx, mount, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	mount.Status.UpdateRevision = "ready"
+	if _, err := sets.UpdateStatus(ctx, mount, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: mount.Name + "-0", Namespace: mount.Namespace,
+		Labels: map[string]string{revisionLabel: "old"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(mount, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}}
+	pods := client.CoreV1().Pods(mount.Namespace)
+	if _, err := pods.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pods.Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected storage startup recovery to replace the stale Pod: %v", err)
+	}
+	updated, err := sets.Get(ctx, current.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(strategy.prepared) != 0 || updated.Annotations[hashKey] != current.Annotations[hashKey] || updated.Annotations[upgradePhaseKey] != "" {
+		t.Fatal("creating missing storage must not start a cube-node upgrade")
+	}
+}
+
+func TestStorageChangesOnlyGateBackendsBeingReplaced(t *testing.T) {
+	config, node := rolloutFixture()
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.Workloads = []nodeWorkload{
+		{Name: juiceComponent, NamePrefix: juiceComponent, StorageBackend: "jfs", Template: *template.DeepCopy()},
+		{Name: "cube-cubestor", NamePrefix: "cube-cubestor", StorageBackend: "cubestor", Template: *template.DeepCopy()},
+	}
+	juice := options.Workloads[0].desired(config, options, node.Name)
+	juice.Annotations[storageBackendKey] = " JuiceFS "
+	other := options.Workloads[1].desired(config, options, node.Name)
+	juice.Annotations[hashKey] = "old"
+	oldOther := other.DeepCopy()
+	oldOther.Annotations[hashKey] = "old"
+	for _, scenario := range []struct {
+		name     string
+		other    *apps.StatefulSet
+		stopping []string
+	}{
+		{name: "only juicefs changes", other: other, stopping: []string{"jfs"}},
+		{name: "both change", other: oldOther, stopping: []string{"jfs", "cubestor"}},
+		{name: "new storage does not stop", stopping: []string{"jfs"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			live := nodeSets{juiceComponent: juice}
+			if scenario.other != nil {
+				live["cube-cubestor"] = scenario.other
+			}
+			desired, changed, stopping := options.storageChanges(config, node, live)
+			if !changed || len(desired) != 2 || desired[0].Name != juice.Name || desired[1].Name != other.Name || !slices.Equal(stopping, scenario.stopping) {
+				t.Fatalf("unexpected storage plan: changed=%t, workloads=%d, stopping=%v", changed, len(desired), stopping)
+			}
+		})
+	}
+}
+
 func TestFinishProvisioningWithNewTemplate(t *testing.T) {
 	for _, scope := range []struct {
 		name    string
@@ -253,6 +351,9 @@ func TestRelabeledNodeRestoresWorkloadsOutsideRolloutScope(t *testing.T) {
 				pod := template.DeepCopy()
 				pod.Labels[componentLabel] = component
 				workload := nodeWorkload{Name: component, NamePrefix: component, NodeSelector: options.NodeSelector, Template: *pod}
+				if component == juiceComponent {
+					workload.StorageBackend = "jfs"
+				}
 				if component == pvmComponent {
 					workload.NodeSelector = map[string]string{"pvm": "true"}
 				}
