@@ -308,6 +308,7 @@ pub struct MemoryManager {
     hugepage_size: Option<u64>,
     prefault: bool,
     thp: bool,
+    thp_disabled: bool,
     #[cfg(target_arch = "x86_64")]
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
@@ -323,6 +324,8 @@ pub struct MemoryManager {
     ram_allocator: AddressAllocator,
     dynamic: bool,
     dirty_log: bool,
+    manual_dirty_log: bool,
+    dirty_log_accumulated: Mutex<HashMap<u64, Vec<u64>>>,
 
     // Keep track of calls to create_userspace_mapping() for guest RAM.
     // This is useful for getting the dirty pages as we need to know the
@@ -1061,6 +1064,8 @@ impl MemoryManager {
 
         let (ram_size, zones, allow_mem_hotplug) =
             Self::validate_memory_config(config, user_provided_zones)?;
+        let has_hugepages = config.hugepages || zones.iter().any(|z| z.hugepages);
+        let thp_disabled = !config.thp && !has_hugepages && disable_process_thp();
 
         let (
             start_of_device_area,
@@ -1308,9 +1313,12 @@ impl MemoryManager {
             ram_allocator,
             dynamic,
             dirty_log: config.dirty_log,
+            manual_dirty_log: false,
+            dirty_log_accumulated: Mutex::new(HashMap::new()),
             #[cfg(target_arch = "aarch64")]
             uefi_flash: None,
             thp: config.thp,
+            thp_disabled,
         };
 
         memory_manager.allocate_address_space()?;
@@ -2331,9 +2339,40 @@ impl MemoryManager {
 
     pub fn init_dirty_log(&mut self) -> result::Result<(), MigratableError> {
         if self.dirty_log {
-            self.start_dirty_log()?;
+            return self.start_dirty_log();
         }
-
+        let has_virtio_mem = self
+            .memory_zones
+            .values()
+            .any(|z| z.virtio_mem_zone().is_some());
+        if !self.log_dirty
+            || self.hugepages
+            || has_virtio_mem
+            || !(self.thp_disabled || host_thp_is_never())
+        {
+            return Ok(());
+        }
+        match self.vm.enable_manual_dirty_log_protect2() {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                warn!(
+                    "Failed to enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 ({e}); \
+                     falling back to pagemap"
+                );
+                return Ok(());
+            }
+        }
+        match self.start_dirty_log() {
+            Ok(()) => {
+                self.manual_dirty_log = true;
+                info!("Enabled KVM manual dirty-log tracking");
+            }
+            Err(e) => {
+                warn!("Failed to start KVM manual dirty-log ({e}); rolling back to pagemap");
+                let _ = self.vm.stop_dirty_log();
+            }
+        }
         Ok(())
     }
 
@@ -2423,36 +2462,7 @@ impl MemoryManager {
 
         let memory_file_target =
             MemorySnapshotFile::from_snapshot_url(destination_url, memory_vol_url.as_deref())?;
-        if !memory_file_target.path().exists() {
-            return Err(MigratableError::MigrateSend(anyhow!(
-                "Base snapshot file not found at {:?}, incremental (pagemap_anon) snapshot requires an existing base file",
-                memory_file_target.path()
-            )));
-        }
-
-        info!(
-            "Base snapshot found at {:?}, overwriting anonymous pages in-place",
-            memory_file_target.path()
-        );
-        let memory_file = memory_file_target.open_read_write()?;
-
-        // Build a GPA-to-file-offset mapping for calculating offsets.
-        let mut gpa_to_file_offset: Vec<(u64, u64, u64)> = Vec::new();
-        let mut offset = 0_u64;
-        for range in self.snapshot_memory_ranges.regions() {
-            gpa_to_file_offset.push((range.gpa, range.length, offset));
-            offset += range.length;
-        }
-
-        // Write only anonymous pages to the snapshot file.
-        // With a base, non-anon regions already have the correct content.
-        // Without a base, non-anon regions are zeros (sparse holes).
-        let align = snapshot_write_align(&memory_file);
-        for (range, file_off) in
-            snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
-        {
-            self.save_range_to_file(&memory_file, &range, file_off)?;
-        }
+        self.write_incremental_ranges(&memory_file_target, filtered_ranges.regions())?;
 
         info!(
             "PagemapAnon snapshot saved: {} anon bytes written to {:?}",
@@ -2571,36 +2581,7 @@ impl MemoryManager {
             stats.savings_percentage()
         );
 
-        // Prepare the destination file. The previous snapshot already
-        // contains every still-clean page; we just overlay the changed
-        // ones in place. The base file is mandatory here: if it doesn't
-        // exist, a soft-dirty (delta) snapshot is meaningless because
-        // there is no full image to overlay onto. Refuse the request and
-        // let the caller take a Full snapshot first.
-        if !memory_file_target.path().exists() {
-            return Err(MigratableError::MigrateSend(anyhow!(
-                "Base snapshot file not found at {:?}, soft-dirty snapshot requires \
-                 an existing base file; take a full snapshot first",
-                memory_file_target.path()
-            )));
-        }
-        let memory_file = memory_file_target.open_read_write()?;
-
-        // Build a GPA-to-file-offset mapping for calculating offsets.
-        let mut gpa_to_file_offset: Vec<(u64, u64, u64)> = Vec::new();
-        let mut offset = 0_u64;
-        for range in self.snapshot_memory_ranges.regions() {
-            gpa_to_file_offset.push((range.gpa, range.length, offset));
-            offset += range.length;
-        }
-
-        // Overlay only the filtered (anon ∩ soft-dirty) pages.
-        let align = snapshot_write_align(&memory_file);
-        for (range, file_off) in
-            snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
-        {
-            self.save_range_to_file(&memory_file, &range, file_off)?;
-        }
+        self.write_incremental_ranges(&memory_file_target, filtered_ranges.regions())?;
         info!(
             "Soft-dirty snapshot saved: {} dirty bytes written to {:?}",
             stats.saved_bytes,
@@ -2619,6 +2600,141 @@ impl MemoryManager {
         }
 
         Ok(())
+    }
+
+    fn write_ranges_to_file(
+        &self,
+        memory_file: &File,
+        ranges: &[MemoryRange],
+    ) -> result::Result<(), MigratableError> {
+        let mut gpa_to_file_offset =
+            Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+        let mut offset = 0_u64;
+        for r in self.snapshot_memory_ranges.regions() {
+            gpa_to_file_offset.push((r.gpa, r.length, offset));
+            offset += r.length;
+        }
+        let align = snapshot_write_align(memory_file);
+        for (range, file_off) in snapshot_file_writes(ranges, &gpa_to_file_offset, align)? {
+            self.save_range_to_file(memory_file, &range, file_off)?;
+        }
+        Ok(())
+    }
+
+    fn write_incremental_ranges(
+        &self,
+        target: &MemorySnapshotFile,
+        ranges: &[MemoryRange],
+    ) -> result::Result<(), MigratableError> {
+        let memory_file = open_incremental_target(target)?;
+        self.write_ranges_to_file(&memory_file, ranges)
+    }
+
+    fn harvest_region_dirty_bitmap(
+        &self,
+        guest_memory: &GuestMemoryMmap,
+        accumulated: &mut HashMap<u64, Vec<u64>>,
+        range: &MemoryRange,
+    ) -> result::Result<(u32, Vec<u64>, Vec<u64>, Vec<u64>), MigratableError> {
+        let vmm_bitmap = guest_memory
+            .find_region(GuestAddress(range.gpa))
+            .ok_or_else(|| {
+                MigratableError::MigrateSend(anyhow!(
+                    "Guest memory region not found at 0x{:x}",
+                    range.gpa
+                ))
+            })?
+            .bitmap()
+            .get_and_reset();
+        let slot = self
+            .guest_ram_mappings
+            .iter()
+            .find(|m| m.gpa == range.gpa && m.size == range.length)
+            .ok_or_else(|| {
+                MigratableError::MigrateSend(anyhow!(
+                    "Guest RAM mapping not found at 0x{:x}",
+                    range.gpa
+                ))
+            })?
+            .slot;
+        let vm_bitmap = self
+            .vm
+            .get_dirty_log(slot, range.gpa, range.length)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("Get dirty log failed: {e}")))?;
+
+        let fresh: Vec<u64> = vm_bitmap
+            .iter()
+            .zip(&vmm_bitmap)
+            .map(|(a, b)| a | b)
+            .collect();
+        let union = merge_dirty_bitmap(accumulated, range.gpa, &fresh);
+        Ok((slot, vm_bitmap, fresh, union))
+    }
+
+    fn clear_manual_dirty_logs(
+        &self,
+        to_clear: Vec<(u32, u64, Vec<u64>)>,
+    ) -> result::Result<(), MigratableError> {
+        for (slot, len, vm_bitmap) in to_clear {
+            self.vm
+                .clear_dirty_log(slot, len, &vm_bitmap)
+                .map_err(|e| {
+                    MigratableError::MigrateSend(anyhow!("Clear dirty log failed: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Overlay dirty pages tracked by KVM `MANUAL_DIRTY_LOG_PROTECT2`.
+    /// `SoftDirty` writes only pages dirtied since the previous cycle and re-arms KVM;
+    /// `Incremental` (Pause) writes the accumulated union since restore and skips re-arming.
+    fn send_manual_dirty_log_memory(
+        &self,
+        target: &MemorySnapshotFile,
+        snapshot_type: SnapshotType,
+    ) -> result::Result<(), MigratableError> {
+        let memory_file = open_incremental_target(target)?;
+        let is_commit = snapshot_type == SnapshotType::SoftDirty;
+        let guest_memory = self.guest_memory.memory();
+        let mut accumulated = self.dirty_log_accumulated.lock().unwrap();
+        let mut dirty_ranges = MemoryRangeTable::default();
+        let mut to_clear = Vec::new();
+
+        for range in self.snapshot_memory_ranges.regions() {
+            let (slot, vm_bitmap, fresh, union) =
+                self.harvest_region_dirty_bitmap(&guest_memory, &mut accumulated, range)?;
+            let bitmap = if is_commit { fresh } else { union };
+            dirty_ranges.extend(MemoryRangeTable::from_bitmap(
+                bitmap,
+                range.gpa,
+                host_page_size(),
+            ));
+            if is_commit {
+                to_clear.push((slot, range.length, vm_bitmap));
+            }
+        }
+        drop(accumulated);
+
+        self.write_ranges_to_file(&memory_file, dirty_ranges.regions())?;
+        self.clear_manual_dirty_logs(to_clear)
+    }
+
+    /// Fold current dirty bits into `dirty_log_accumulated` and re-arm KVM after a
+    /// `SparseFull` capture so the next `SoftDirty` commit starts from a clean window
+    /// while `Incremental` retains the full union since restore.
+    fn rearm_manual_dirty_log(&self) -> result::Result<(), MigratableError> {
+        let guest_memory = self.guest_memory.memory();
+        let mut accumulated = self.dirty_log_accumulated.lock().unwrap();
+        let mut to_clear = Vec::new();
+
+        for range in self.snapshot_memory_ranges.regions() {
+            let (slot, vm_bitmap, _, _) =
+                self.harvest_region_dirty_bitmap(&guest_memory, &mut accumulated, range)?;
+            to_clear.push((slot, range.length, vm_bitmap));
+        }
+        drop(accumulated);
+
+        self.clear_manual_dirty_logs(to_clear)
     }
 
     /// Calculate the file offset for a given GPA within the snapshot file.
@@ -2646,6 +2762,54 @@ impl MemoryManager {
 
 const FUSE_SNAPSHOT_WRITE_ALIGN: u64 = 1 << 20;
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+fn disable_process_thp() -> bool {
+    // SAFETY: PR_SET_THP_DISABLE disables THP for all subsequent mappings in this process.
+    let ret = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    if ret != 0 {
+        warn!(
+            "Failed to disable THP via prctl: {}",
+            io::Error::last_os_error()
+        );
+    }
+    ret == 0
+}
+
+fn is_thp_never(content: &str) -> bool {
+    content.contains("[never]")
+}
+
+fn host_thp_is_never() -> bool {
+    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|s| is_thp_never(&s))
+}
+
+fn open_incremental_target(target: &MemorySnapshotFile) -> result::Result<File, MigratableError> {
+    if !target.path().exists() {
+        return Err(MigratableError::MigrateSend(anyhow!(
+            "Base snapshot file not found at {:?}",
+            target.path()
+        )));
+    }
+    target.open_read_write()
+}
+
+fn merge_dirty_bitmap(
+    accumulated: &mut HashMap<u64, Vec<u64>>,
+    gpa: u64,
+    fresh: &[u64],
+) -> Vec<u64> {
+    let entry = accumulated
+        .entry(gpa)
+        .or_insert_with(|| vec![0; fresh.len()]);
+    if entry.len() < fresh.len() {
+        entry.resize(fresh.len(), 0);
+    }
+    for (acc, &bits) in entry.iter_mut().zip(fresh.iter()) {
+        *acc |= bits;
+    }
+    entry.clone()
+}
 
 /// Window size used to coalesce incremental snapshot writes, 0 for page
 /// granular writes. FUSE targets (JuiceFS) get 1 MiB windows, because
@@ -3288,6 +3452,9 @@ impl Transportable for MemoryManager {
         }
 
         match config.snapshot_type {
+            st @ (SnapshotType::Incremental | SnapshotType::SoftDirty) if self.manual_dirty_log => {
+                self.send_manual_dirty_log_memory(&memory_file_target, st)?;
+            }
             SnapshotType::Incremental => {
                 self.send_pagemap_anon_memory(destination_url, &config.memory_vol_url)?;
             }
@@ -3296,6 +3463,9 @@ impl Transportable for MemoryManager {
             }
             SnapshotType::SparseFull => {
                 self.send_sparse_full_memory(&memory_file_target)?;
+                if self.manual_dirty_log {
+                    self.rearm_manual_dirty_log()?;
+                }
             }
             SnapshotType::Full => {
                 let memory_file = memory_file_target.open_for_fresh_write()?;
@@ -4470,5 +4640,40 @@ mod sparse_full_tests {
         let _ = std::fs::remove_file(&out_path);
         let _ = std::fs::remove_file(&backing_path);
         assert_eq!(sparse_bytes, expected);
+    }
+}
+
+#[cfg(test)]
+mod manual_dirty_log_tests {
+    use super::{is_thp_never, merge_dirty_bitmap, HashMap};
+
+    #[test]
+    fn test_is_thp_never() {
+        assert!(is_thp_never("always madvise [never]\n"));
+        assert!(!is_thp_never("[always] madvise never\n"));
+        assert!(!is_thp_never("always [madvise] never\n"));
+        assert!(!is_thp_never(""));
+    }
+
+    #[test]
+    fn test_merge_dirty_bitmap_accumulates_across_rounds() {
+        let mut acc = HashMap::new();
+        assert_eq!(
+            merge_dirty_bitmap(&mut acc, 0, &[0b0011, 0]),
+            vec![0b0011, 0]
+        );
+        assert_eq!(
+            merge_dirty_bitmap(&mut acc, 0, &[0b0100, 0b1000]),
+            vec![0b0111, 0b1000]
+        );
+        // Hotplugged DIMM at a new GPA starts its own accumulated bitmap.
+        assert_eq!(
+            merge_dirty_bitmap(&mut acc, 0x1_0000_0000, &[0b1010]),
+            vec![0b1010]
+        );
+        assert_eq!(
+            merge_dirty_bitmap(&mut acc, 0, &[0, 0]),
+            vec![0b0111, 0b1000]
+        );
     }
 }

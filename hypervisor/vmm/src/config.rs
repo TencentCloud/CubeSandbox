@@ -802,7 +802,7 @@ impl MemoryConfig {
         let thp = parser
             .convert::<Toggle>("thp")
             .map_err(Error::ParseMemory)?
-            .unwrap_or(Toggle(true))
+            .unwrap_or(Toggle(false))
             .0;
         let dirty_log = parser
             .convert::<Toggle>("dirty_log")
@@ -3519,7 +3519,7 @@ mod tests {
                 hugepage_size: None,
                 prefault: false,
                 zones: None,
-                thp: true,
+                thp: false,
                 dirty_log: false,
             },
             payload: Some(PayloadConfig {

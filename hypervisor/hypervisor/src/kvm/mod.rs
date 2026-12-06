@@ -36,7 +36,6 @@ use std::os::unix::io::AsRawFd;
 #[cfg(feature = "tdx")]
 use std::os::unix::io::RawFd;
 use std::result;
-#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
@@ -92,7 +91,24 @@ use std::mem;
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
 #[cfg(feature = "tdx")]
-use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_ioc_nr, ioctl_iowr_nr};
+use vmm_sys_util::ioctl::ioctl_with_val;
+use vmm_sys_util::{
+    ioctl::{ioctl_with_mut_ref, ioctl_with_ref},
+    ioctl_ioc_nr, ioctl_iow_nr, ioctl_iowr_nr,
+};
+
+ioctl_iow_nr!(
+    KVM_ENABLE_CAP_IOCTL,
+    KVMIO,
+    0xa3,
+    kvm_bindings::kvm_enable_cap
+);
+ioctl_iowr_nr!(
+    KVM_CLEAR_DIRTY_LOG_IOCTL,
+    KVMIO,
+    0xc0,
+    kvm_bindings::kvm_clear_dirty_log
+);
 ///
 /// Export generically-named wrappers of kvm-bindings for Unix-based platforms
 ///
@@ -360,6 +376,7 @@ pub struct KvmVm {
     #[cfg(target_arch = "x86_64")]
     msrs: Vec<MsrEntry>,
     dirty_log_slots: Arc<RwLock<HashMap<u32, KvmDirtyLogSlot>>>,
+    dirty_log_active: AtomicBool,
 }
 
 impl KvmVm {
@@ -635,9 +652,10 @@ impl vm::Vm for KvmVm {
                 },
             );
 
-            // Always create guest physical memory region without `KVM_MEM_LOG_DIRTY_PAGES`.
-            // For regions that need this flag, dirty pages log will be turned on in `start_dirty_log`.
-            region.flags = 0;
+            // Defer `KVM_MEM_LOG_DIRTY_PAGES` until `start_dirty_log`, unless already active.
+            if !self.dirty_log_active.load(Ordering::Acquire) {
+                region.flags = 0;
+            }
         }
 
         // SAFETY: Safe because guest regions are guaranteed not to overlap.
@@ -749,6 +767,7 @@ impl vm::Vm for KvmVm {
                     .map_err(|e| vm::HypervisorVmError::StartDirtyLog(e.into()))?;
             }
         }
+        self.dirty_log_active.store(true, Ordering::Release);
 
         Ok(())
     }
@@ -757,6 +776,7 @@ impl vm::Vm for KvmVm {
     /// Stop logging dirty pages
     ///
     fn stop_dirty_log(&self) -> vm::Result<()> {
+        self.dirty_log_active.store(false, Ordering::Release);
         let dirty_log_slots = self.dirty_log_slots.read().unwrap();
         for (_, s) in dirty_log_slots.iter() {
             let region = kvm_userspace_memory_region {
@@ -784,6 +804,53 @@ impl vm::Vm for KvmVm {
         self.fd
             .get_dirty_log(slot, memory_size as usize)
             .map_err(|e| vm::HypervisorVmError::GetDirtyLog(e.into()))
+    }
+
+    fn enable_manual_dirty_log_protect2(&self) -> vm::Result<bool> {
+        let mut cap = kvm_bindings::kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
+            ..Default::default()
+        };
+        cap.args[0] = kvm_bindings::KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE as u64;
+        // `kvm-ioctls` 0.17 gates `VmFd::enable_cap` to x86_64; invoke KVM_ENABLE_CAP
+        // directly so both x86_64 and aarch64 work identically.
+        // SAFETY: `self.fd` is a valid KVM VM fd and `cap` matches the kernel ABI.
+        let ret = unsafe { ioctl_with_ref(&*self.fd, KVM_ENABLE_CAP_IOCTL(), &cap) };
+        if ret == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            return Ok(false);
+        }
+        Err(vm::HypervisorVmError::EnableManualDirtyLogProtect2(
+            err.into(),
+        ))
+    }
+
+    fn clear_dirty_log(&self, slot: u32, memory_size: u64, bitmap: &[u64]) -> vm::Result<()> {
+        if bitmap.iter().all(|&w| w == 0) {
+            return Ok(());
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and always returns > 0 on Linux.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+        let mut clear_log = kvm_bindings::kvm_clear_dirty_log {
+            slot,
+            num_pages: (memory_size / page_size) as u32,
+            first_page: 0,
+            __bindgen_anon_1: kvm_bindings::kvm_clear_dirty_log__bindgen_ty_1 {
+                dirty_bitmap: bitmap.as_ptr() as *mut std::os::raw::c_void,
+            },
+        };
+        // SAFETY: `self.fd` is a valid KVM VM fd and `bitmap` outlives the ioctl.
+        let ret =
+            unsafe { ioctl_with_mut_ref(&*self.fd, KVM_CLEAR_DIRTY_LOG_IOCTL(), &mut clear_log) };
+        if ret < 0 {
+            return Err(vm::HypervisorVmError::ClearDirtyLog(
+                std::io::Error::last_os_error().into(),
+            ));
+        }
+        Ok(())
     }
 
     ///
@@ -1043,6 +1110,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
                 fd: vm_fd,
                 msrs,
                 dirty_log_slots: Arc::new(RwLock::new(HashMap::new())),
+                dirty_log_active: AtomicBool::new(false),
             }))
         }
 
@@ -1051,6 +1119,7 @@ impl hypervisor::Hypervisor for KvmHypervisor {
             Ok(Arc::new(KvmVm {
                 fd: vm_fd,
                 dirty_log_slots: Arc::new(RwLock::new(HashMap::new())),
+                dirty_log_active: AtomicBool::new(false),
             }))
         }
     }
@@ -2402,5 +2471,66 @@ impl KvmVcpu {
             .unwrap()
             .set_vcpu_events(events)
             .map_err(|e| cpu::HypervisorCpuError::SetVcpuEvents(e.into()))
+    }
+}
+
+#[cfg(test)]
+mod manual_dirty_log_kvm_tests {
+    use super::*;
+
+    #[test]
+    fn test_manual_dirty_log_protect2_ioctl() {
+        let Ok(kvm) = KvmHypervisor::new() else {
+            return; // Skip when /dev/kvm is unavailable.
+        };
+        let vm = kvm.create_vm().expect("create KVM VM");
+        let supported = vm
+            .enable_manual_dirty_log_protect2()
+            .expect("KVM_ENABLE_CAP(MANUAL_DIRTY_LOG_PROTECT2) should not fail unexpectedly");
+        if !supported {
+            return;
+        }
+
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+        let mem_size = page_size * 4;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mem_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+
+        let make_region = || UserMemoryRegion {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: mem_size as u64,
+            userspace_addr: ptr as u64,
+            flags: USER_MEMORY_REGION_READ
+                | USER_MEMORY_REGION_WRITE
+                | USER_MEMORY_REGION_LOG_DIRTY,
+        };
+        vm.create_user_memory_region(make_region())
+            .expect("register RAM slot");
+
+        vm.start_dirty_log().expect("start_dirty_log");
+        let bm = vm
+            .get_dirty_log(0, 0, mem_size as u64)
+            .expect("get_dirty_log");
+        // Verify KVM_CLEAR_DIRTY_LOG ioctl succeeds with an actual non-zero mask too.
+        vm.clear_dirty_log(0, mem_size as u64, &bm)
+            .expect("clear_dirty_log(bm)");
+        vm.clear_dirty_log(0, mem_size as u64, &[0b1111])
+            .expect("clear_dirty_log(all pages)");
+        vm.stop_dirty_log().expect("stop_dirty_log");
+
+        let _ = vm.remove_user_memory_region(make_region());
+        unsafe {
+            libc::munmap(ptr, mem_size);
+        }
     }
 }
