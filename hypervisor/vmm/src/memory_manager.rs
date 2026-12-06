@@ -2762,6 +2762,10 @@ impl MemoryManager {
         }
         drop(accumulated);
 
+        if !is_commit && std::env::var_os("CUBE_VERIFY_DIRTY_LOG").is_some() {
+            verify_pagemap_anon_subset(&guest_memory, &self.snapshot_memory_ranges, &dirty_ranges)?;
+        }
+
         self.write_ranges_to_file(&memory_file, dirty_ranges.regions())?;
         self.clear_manual_dirty_logs(to_clear)
     }
@@ -2839,6 +2843,60 @@ fn open_incremental_target(target: &MemorySnapshotFile) -> result::Result<File, 
         )));
     }
     target.open_read_write()
+}
+
+fn find_uncovered_ranges(expected: &[MemoryRange], actual: &[MemoryRange]) -> Vec<(u64, u64)> {
+    let mut uncovered = Vec::new();
+    let mut j = 0;
+    for e in expected {
+        let mut cur = e.gpa;
+        let end = e.gpa + e.length;
+        while j < actual.len() && actual[j].gpa + actual[j].length <= cur {
+            j += 1;
+        }
+        while cur < end && j < actual.len() && actual[j].gpa < end {
+            if actual[j].gpa > cur {
+                uncovered.push((cur, actual[j].gpa - cur));
+            }
+            cur = end.min(actual[j].gpa + actual[j].length);
+            if actual[j].gpa + actual[j].length <= end {
+                j += 1;
+            }
+        }
+        if cur < end {
+            uncovered.push((cur, end - cur));
+        }
+    }
+    uncovered
+}
+
+fn verify_pagemap_anon_subset(
+    guest_memory: &GuestMemoryMmap,
+    snapshot_ranges: &MemoryRangeTable,
+    dirty_ranges: &MemoryRangeTable,
+) -> result::Result<(), MigratableError> {
+    let (anon, _) = filter_memory_ranges_by_pagemap_anon(guest_memory, snapshot_ranges)
+        .map_err(|e| MigratableError::MigrateSend(anyhow!("pagemap cross-check failed: {e}")))?;
+    let mut expected = anon.regions().to_vec();
+    let mut actual = dirty_ranges.regions().to_vec();
+    expected.sort_by_key(|r| r.gpa);
+    actual.sort_by_key(|r| r.gpa);
+    let missing = find_uncovered_ranges(&expected, &actual);
+    if !missing.is_empty() {
+        let bytes: u64 = missing.iter().map(|(_, len)| len).sum();
+        let (gpa, len) = missing[0];
+        return Err(MigratableError::MigrateSend(anyhow!(
+            "Dirty-log cross-check failed: {bytes} bytes in {} pagemap_anon ranges missing from \
+             manual dirty-log (first=0x{gpa:x}+0x{len:x})",
+            missing.len()
+        )));
+    }
+    info!(
+        "Dirty-log cross-check passed: pagemap_anon ({} ranges) subset of manual dirty-log ({} ranges)",
+        expected.len(),
+        actual.len()
+    );
+    Ok(())
 }
 
 fn merge_dirty_bitmap(
@@ -4698,7 +4756,10 @@ mod sparse_full_tests {
 
 #[cfg(test)]
 mod manual_dirty_log_tests {
-    use super::{is_thp_never, merge_dirty_bitmap, HashMap, MemoryConfig, MemoryManager};
+    use super::{
+        find_uncovered_ranges, is_thp_never, merge_dirty_bitmap, HashMap, MemoryConfig,
+        MemoryManager,
+    };
     use crate::pagemap_anon::host_page_size;
     use anyhow::anyhow;
     use hypervisor::{
@@ -4919,6 +4980,21 @@ mod manual_dirty_log_tests {
         assert!(!is_thp_never("[always] madvise never\n"));
         assert!(!is_thp_never("always [madvise] never\n"));
         assert!(!is_thp_never(""));
+    }
+
+    #[test]
+    fn test_find_uncovered_ranges() {
+        let r = |gpa, length| MemoryRange { gpa, length };
+        assert!(find_uncovered_ranges(&[r(0x1000, 0x2000)], &[r(0x0, 0x4000)]).is_empty());
+        assert!(find_uncovered_ranges(
+            &[r(0x1000, 0x1000), r(0x2000, 0x1000)],
+            &[r(0x1000, 0x3000)],
+        )
+        .is_empty());
+        assert_eq!(
+            find_uncovered_ranges(&[r(0x1000, 0x4000)], &[r(0x2000, 0x1000)]),
+            vec![(0x1000, 0x1000), (0x3000, 0x2000)]
+        );
     }
 
     #[test]

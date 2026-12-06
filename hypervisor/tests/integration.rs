@@ -6941,9 +6941,9 @@ mod common_parallel {
         const TCP_PORT: u16 = 19001;
         const VSOCK_PORT: u32 = 19002;
 
-        let make_payload = |seed_init: u32| -> Vec<u8> {
+        let make_payload = |seed_init: u32, len: usize| -> Vec<u8> {
             let mut s = seed_init;
-            (0..PAYLOAD_LEN)
+            (0..len)
                 .map(|_| {
                     s ^= s << 13;
                     s ^= s >> 17;
@@ -6952,10 +6952,9 @@ mod common_parallel {
                 })
                 .collect()
         };
-        let sha256_of = |dir: &std::path::Path, name: &str, data: &[u8]| -> String {
-            let p = dir.join(name);
-            std::fs::write(&p, data).unwrap();
-            let out = Command::new("sha256sum").arg(&p).output().unwrap();
+        let sha256_of = |path: &std::path::Path, data: &[u8]| -> String {
+            std::fs::write(path, data).unwrap();
+            let out = Command::new("sha256sum").arg(path).output().unwrap();
             assert!(out.status.success());
             String::from_utf8_lossy(&out.stdout)
                 .split_whitespace()
@@ -6974,15 +6973,26 @@ mod common_parallel {
         let socket = temp_vsock_path(&guest.tmp_dir);
         let base_dir = guest.tmp_dir.as_path().join("snapshot_base");
         let inc_dir = guest.tmp_dir.as_path().join("snapshot_inc");
+        let fs_dir = guest.tmp_dir.as_path().join("shared_fs");
+        let blk_path = guest.tmp_dir.as_path().join("blk_data.img");
         std::fs::create_dir(&base_dir).unwrap();
         std::fs::create_dir(&inc_dir).unwrap();
+        std::fs::create_dir(&fs_dir).unwrap();
 
-        let net_payload = make_payload(0x1357_9BDF);
-        let vsock_payload = make_payload(0x2468_ACE1);
-        let expected_net = sha256_of(guest.tmp_dir.as_path(), "net.bin", &net_payload);
-        let expected_vsock = sha256_of(guest.tmp_dir.as_path(), "vsock.bin", &vsock_payload);
+        let net_payload = make_payload(0x1357_9BDF, PAYLOAD_LEN);
+        let vsock_payload = make_payload(0x2468_ACE1, PAYLOAD_LEN);
+        let blk_payload = make_payload(0x55AA_1234, 4 * 1024 * 1024);
+        let fs_payload = make_payload(0xCAFE_BABE, 2 * 1024 * 1024);
+        let expected_net = sha256_of(&guest.tmp_dir.as_path().join("net.bin"), &net_payload);
+        let expected_vsock = sha256_of(&guest.tmp_dir.as_path().join("vsock.bin"), &vsock_payload);
+        let expected_blk = sha256_of(&blk_path, &blk_payload);
+        let expected_fs = sha256_of(&fs_dir.join("fs_data.bin"), &fs_payload);
+        let fs_params = format!(
+            "id=myfs0,tag=myfs,native=true,shared_dir={},cache=always,num_queues=1,queue_size=1024",
+            fs_dir.display()
+        );
 
-        // 1. Boot source VM and capture base snapshot.
+        // 1. Boot source VM (with net, vsock, virtio-blk, native virtio-fs) and capture base snapshot.
         let api1 = format!("{}.1", temp_api_path(&guest.tmp_dir));
         let ev1 = format!("{}.1", temp_event_monitor_path(&guest.tmp_dir));
         let mut child = GuestCommand::new(&guest)
@@ -6991,7 +7001,19 @@ mod common_parallel {
             .args(["--cpus", "boot=2"])
             .args(["--memory", "size=512M"])
             .args(["--kernel", kernel_path.to_str().unwrap()])
-            .default_disks()
+            .args([
+                "--disk",
+                &format!(
+                    "path={}",
+                    guest.disk_config.disk(DiskType::OperatingSystem).unwrap()
+                ),
+                &format!(
+                    "path={}",
+                    guest.disk_config.disk(DiskType::CloudInit).unwrap()
+                ),
+                &format!("path={},readonly=on", blk_path.display()),
+            ])
+            .args(["--fs", &fs_params])
             .args(["--net", &net_params])
             .args(["--vsock", &format!("cid=3,socket={socket}")])
             .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
@@ -7006,10 +7028,12 @@ mod common_parallel {
         handle_child_output(r, &child.wait_with_output().unwrap());
         let _ = std::fs::remove_file(&socket);
 
-        // 2. Restore base, park unread RX buffers on both net and vsock, then snapshot incrementally.
+        // 2. Restore base with dirty-log cross-check enabled, exercise blk/fs/net/vsock RX,
+        //    then snapshot incrementally and assert pagemap_anon ⊆ manual dirty-log union.
         let api2 = format!("{}.2", temp_api_path(&guest.tmp_dir));
         let ev2 = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
         let mut child = GuestCommand::new(&guest)
+            .env("CUBE_VERIFY_DIRTY_LOG", "1")
             .args(["--log-stderr"])
             .args(["--api-socket", &api2])
             .args(["--event-monitor", &format!("path={ev2}")])
@@ -7022,6 +7046,21 @@ mod common_parallel {
             .unwrap();
         thread::sleep(Duration::from_secs(10));
         let r = std::panic::catch_unwind(|| {
+            // Exercise virtio-blk direct read + native virtio-fs read into guest RAM.
+            let io_hashes = guest
+                .ssh_command(
+                    "sudo dd if=/dev/vdc of=/dev/shm/blk_read.bin bs=1M count=4 iflag=direct status=none && \
+                     mkdir -p /tmp/myfs && sudo mount -t virtiofs myfs /tmp/myfs && \
+                     cp /tmp/myfs/fs_data.bin /dev/shm/fs_read.bin && \
+                     sha256sum /dev/shm/blk_read.bin /dev/shm/fs_read.bin | awk '{print $1}' | paste -sd' '",
+                )
+                .unwrap();
+            assert_eq!(
+                io_hashes.split_whitespace().collect::<Vec<_>>(),
+                vec![expected_blk.as_str(), expected_fs.as_str()],
+                "blk/virtiofs read data mismatch before incremental snapshot"
+            );
+
             // Guest script accepts TCP + vsock connections, holds buffers unread until /dev/shm/drain.
             let script = format!(
                 "\
@@ -7085,6 +7124,10 @@ ls -la /dev/shm; cat /dev/shm/rx_hold.log; exit 1"
             stderr.contains("Enabled KVM manual dirty-log tracking"),
             "expected KVM manual dirty-log to activate, stderr:\n{stderr}"
         );
+        assert!(
+            stderr.contains("Dirty-log cross-check passed"),
+            "expected pagemap_anon subset cross-check to pass, stderr:\n{stderr}"
+        );
         let _ = std::fs::remove_file(&socket);
 
         // 3. Restore from incremental snapshot, drain held buffers, and verify SHA-256.
@@ -7113,6 +7156,16 @@ ls -la /dev/shm; cat /dev/shm/rx_hold.log; exit 1"
                 parts,
                 vec![expected_net.as_str(), expected_vsock.as_str()],
                 "unread net/vsock RX buffers corrupted after incremental restore"
+            );
+            let io_after = guest
+                .ssh_command(
+                    "sha256sum /dev/shm/blk_read.bin /dev/shm/fs_read.bin | awk '{print $1}' | paste -sd' '",
+                )
+                .unwrap();
+            assert_eq!(
+                io_after.split_whitespace().collect::<Vec<_>>(),
+                vec![expected_blk.as_str(), expected_fs.as_str()],
+                "blk/virtiofs read buffers corrupted after incremental restore"
             );
         });
         kill_child(&mut child);
