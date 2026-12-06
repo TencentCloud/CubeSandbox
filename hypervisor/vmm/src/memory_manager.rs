@@ -2341,26 +2341,37 @@ impl MemoryManager {
         if self.dirty_log {
             return self.start_dirty_log();
         }
+        Ok(())
+    }
+
+    /// Enables KVM manual dirty-log tracking when THP is disabled and safe.
+    pub fn try_enable_manual_dirty_log(&mut self) {
+        self.try_enable_manual_dirty_log_with(self.thp_disabled || host_thp_is_never());
+    }
+
+    fn try_enable_manual_dirty_log_with(&mut self, no_thp: bool) {
         let has_virtio_mem = self
             .memory_zones
             .values()
             .any(|z| z.virtio_mem_zone().is_some());
-        if !self.log_dirty
+        if self.dirty_log
+            || !self.log_dirty
             || self.hugepages
+            || self.shared
             || has_virtio_mem
-            || !(self.thp_disabled || host_thp_is_never())
+            || !no_thp
         {
-            return Ok(());
+            return;
         }
         match self.vm.enable_manual_dirty_log_protect2() {
             Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(false) => return,
             Err(e) => {
                 warn!(
                     "Failed to enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 ({e}); \
                      falling back to pagemap"
                 );
-                return Ok(());
+                return;
             }
         }
         match self.start_dirty_log() {
@@ -2373,7 +2384,17 @@ impl MemoryManager {
                 let _ = self.vm.stop_dirty_log();
             }
         }
-        Ok(())
+    }
+
+    /// Disables KVM manual dirty-log tracking (e.g. before hotplugging external DMA).
+    pub fn disable_manual_dirty_log(&mut self) {
+        if !self.manual_dirty_log {
+            return;
+        }
+        self.manual_dirty_log = false;
+        self.dirty_log_accumulated.lock().unwrap().clear();
+        let _ = self.vm.stop_dirty_log();
+        info!("Disabled KVM manual dirty-log tracking; falling back to pagemap");
     }
 
     pub fn save_range_to_file(
@@ -4645,7 +4666,219 @@ mod sparse_full_tests {
 
 #[cfg(test)]
 mod manual_dirty_log_tests {
-    use super::{is_thp_never, merge_dirty_bitmap, HashMap};
+    use super::{is_thp_never, merge_dirty_bitmap, HashMap, MemoryConfig, MemoryManager};
+    use crate::pagemap_anon::host_page_size;
+    use anyhow::anyhow;
+    use hypervisor::{
+        DataMatch, HypervisorVmError, InterruptSourceConfig, IoEventAddress, IrqRoutingEntry,
+        UserMemoryRegion, Vcpu, Vm, VmOps,
+    };
+    use std::any::Any;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use vm_memory::bitmap::Bitmap;
+    use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemory};
+    use vm_migration::protocol::MemoryRange;
+    use vmm_sys_util::eventfd::EventFd;
+
+    type VmResult<T> = std::result::Result<T, HypervisorVmError>;
+
+    struct MockVm {
+        cap_result: Result<bool, &'static str>,
+        fail_start: bool,
+        dirty_log_active: AtomicBool,
+        start_calls: AtomicUsize,
+        stop_calls: AtomicUsize,
+        clear_calls: AtomicUsize,
+        dirty_bits: Mutex<HashMap<u32, Vec<u64>>>,
+    }
+
+    impl MockVm {
+        fn new(cap_supported: bool) -> Arc<Self> {
+            Arc::new(Self {
+                cap_result: Ok(cap_supported),
+                fail_start: false,
+                dirty_log_active: AtomicBool::new(false),
+                start_calls: AtomicUsize::new(0),
+                stop_calls: AtomicUsize::new(0),
+                clear_calls: AtomicUsize::new(0),
+                dirty_bits: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn new_failing(cap_result: Result<bool, &'static str>, fail_start: bool) -> Arc<Self> {
+            Arc::new(Self {
+                cap_result,
+                fail_start,
+                dirty_log_active: AtomicBool::new(false),
+                start_calls: AtomicUsize::new(0),
+                stop_calls: AtomicUsize::new(0),
+                clear_calls: AtomicUsize::new(0),
+                dirty_bits: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set_dirty(&self, slot: u32, words: Vec<u64>) {
+            self.dirty_bits.lock().unwrap().insert(slot, words);
+        }
+    }
+
+    impl Vm for MockVm {
+        #[cfg(target_arch = "x86_64")]
+        fn set_identity_map_address(&self, _: u64) -> VmResult<()> {
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn set_tss_address(&self, _: usize) -> VmResult<()> {
+            Ok(())
+        }
+        fn create_irq_chip(&self) -> VmResult<()> {
+            Ok(())
+        }
+        fn register_irqfd(&self, _: &EventFd, _: u32) -> VmResult<()> {
+            Ok(())
+        }
+        fn unregister_irqfd(&self, _: &EventFd, _: u32) -> VmResult<()> {
+            Ok(())
+        }
+        fn create_vcpu(&self, _: u8, _: Option<Arc<dyn VmOps>>) -> VmResult<Arc<dyn Vcpu>> {
+            unimplemented!()
+        }
+        #[cfg(target_arch = "aarch64")]
+        fn create_vgic(
+            &self,
+            _: hypervisor::arch::aarch64::gic::VgicConfig,
+        ) -> VmResult<Arc<Mutex<dyn hypervisor::arch::aarch64::gic::Vgic>>> {
+            unimplemented!()
+        }
+        fn register_ioevent(
+            &self,
+            _: &EventFd,
+            _: &IoEventAddress,
+            _: Option<DataMatch>,
+        ) -> VmResult<()> {
+            Ok(())
+        }
+        fn unregister_ioevent(&self, _: &EventFd, _: &IoEventAddress) -> VmResult<()> {
+            Ok(())
+        }
+        fn make_routing_entry(&self, _: u32, _: &InterruptSourceConfig) -> IrqRoutingEntry {
+            unimplemented!()
+        }
+        fn set_gsi_routing(&self, _: &[IrqRoutingEntry]) -> VmResult<()> {
+            Ok(())
+        }
+        fn make_user_memory_region(
+            &self,
+            slot: u32,
+            guest_phys_addr: u64,
+            memory_size: u64,
+            userspace_addr: u64,
+            _: bool,
+            _: bool,
+        ) -> UserMemoryRegion {
+            UserMemoryRegion {
+                slot,
+                guest_phys_addr,
+                memory_size,
+                userspace_addr,
+                flags: 0,
+            }
+        }
+        fn create_user_memory_region(&self, _: UserMemoryRegion) -> VmResult<()> {
+            Ok(())
+        }
+        fn remove_user_memory_region(&self, _: UserMemoryRegion) -> VmResult<()> {
+            Ok(())
+        }
+        #[cfg(target_arch = "aarch64")]
+        fn get_preferred_target(&self, _: &mut hypervisor::aarch64::VcpuInit) -> VmResult<()> {
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn enable_split_irq(&self) -> VmResult<()> {
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn enable_sgx_attribute(&self, _: std::fs::File) -> VmResult<()> {
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn get_clock(&self) -> VmResult<hypervisor::ClockData> {
+            unimplemented!()
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn set_clock(&self, _: &hypervisor::ClockData) -> VmResult<()> {
+            Ok(())
+        }
+        fn create_passthrough_device(&self) -> VmResult<vfio_ioctls::VfioDeviceFd> {
+            unimplemented!()
+        }
+        fn start_dirty_log(&self) -> VmResult<()> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_start {
+                return Err(HypervisorVmError::StartDirtyLog(anyhow!(
+                    "injected failure"
+                )));
+            }
+            self.dirty_log_active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_dirty_log(&self) -> VmResult<()> {
+            self.dirty_log_active.store(false, Ordering::SeqCst);
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn get_dirty_log(&self, slot: u32, _: u64, memory_size: u64) -> VmResult<Vec<u64>> {
+            let pages = (memory_size / host_page_size()) as usize;
+            let words = pages.div_ceil(64);
+            let mut res = vec![0u64; words];
+            if let Some(src) = self.dirty_bits.lock().unwrap().get(&slot) {
+                for (d, s) in res.iter_mut().zip(src.iter()) {
+                    *d = *s;
+                }
+            }
+            Ok(res)
+        }
+        fn enable_manual_dirty_log_protect2(&self) -> VmResult<bool> {
+            self.cap_result
+                .map_err(|msg| HypervisorVmError::EnableManualDirtyLogProtect2(anyhow!("{msg}")))
+        }
+        fn clear_dirty_log(&self, slot: u32, _: u64, bitmap: &[u64]) -> VmResult<()> {
+            self.clear_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(bits) = self.dirty_bits.lock().unwrap().get_mut(&slot) {
+                for (cur, clr) in bits.iter_mut().zip(bitmap.iter()) {
+                    *cur &= !*clr;
+                }
+            }
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn new_test_mm(vm: Arc<MockVm>, shared: bool) -> Arc<Mutex<MemoryManager>> {
+        let cfg = MemoryConfig {
+            size: 2 * 1024 * 1024,
+            shared,
+            ..Default::default()
+        };
+        MemoryManager::new(
+            vm,
+            &cfg,
+            Some(false),
+            40,
+            #[cfg(feature = "tdx")]
+            false,
+            None,
+            None,
+            None,
+            #[cfg(target_arch = "x86_64")]
+            None,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_is_thp_never() {
@@ -4653,6 +4886,38 @@ mod manual_dirty_log_tests {
         assert!(!is_thp_never("[always] madvise never\n"));
         assert!(!is_thp_never("always [madvise] never\n"));
         assert!(!is_thp_never(""));
+    }
+
+    #[test]
+    fn test_thp_disabled_by_default() {
+        let mm = new_test_mm(MockVm::new(true), false);
+        assert!(!mm.lock().unwrap().thp);
+        assert!(mm.lock().unwrap().thp_disabled);
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) },
+            1
+        );
+
+        let cfg = MemoryConfig {
+            size: 2 * 1024 * 1024,
+            thp: true,
+            ..Default::default()
+        };
+        let mm_thp = MemoryManager::new(
+            MockVm::new(true),
+            &cfg,
+            Some(false),
+            40,
+            #[cfg(feature = "tdx")]
+            false,
+            None,
+            None,
+            None,
+            #[cfg(target_arch = "x86_64")]
+            None,
+        )
+        .unwrap();
+        assert!(!mm_thp.lock().unwrap().thp_disabled);
     }
 
     #[test]
@@ -4675,5 +4940,81 @@ mod manual_dirty_log_tests {
             merge_dirty_bitmap(&mut acc, 0, &[0, 0]),
             vec![0b0111, 0b1000]
         );
+    }
+
+    #[test]
+    fn test_manual_dirty_log_enable_gates_and_disable() {
+        // Shared memory, non-never THP, or unsupported cap must not enable.
+        for (cap, shared, thp_never) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let vm = MockVm::new(cap);
+            let mm = new_test_mm(vm, shared);
+            mm.lock()
+                .unwrap()
+                .try_enable_manual_dirty_log_with(thp_never);
+            assert!(!mm.lock().unwrap().manual_dirty_log);
+        }
+
+        // Eligible VM enables cleanly, harvests VMM | KVM dirty bits, and disables on demand.
+        let vm = MockVm::new(true);
+        let mm = new_test_mm(vm.clone(), false);
+        let mut guard = mm.lock().unwrap();
+        guard.try_enable_manual_dirty_log_with(true);
+        assert!(guard.manual_dirty_log);
+        assert!(vm.dirty_log_active.load(Ordering::SeqCst));
+
+        let mapping = guard.guest_ram_mappings[0].clone();
+        let page_size = host_page_size() as usize;
+        vm.set_dirty(mapping.slot, vec![0b0010]);
+        guard
+            .guest_memory
+            .memory()
+            .find_region(GuestAddress(mapping.gpa))
+            .unwrap()
+            .bitmap()
+            .mark_dirty(page_size * 2, page_size);
+
+        let range = MemoryRange {
+            gpa: mapping.gpa,
+            length: mapping.size,
+        };
+        let mut acc = HashMap::new();
+        let (_, _, fresh, union) = guard
+            .harvest_region_dirty_bitmap(&guard.guest_memory.memory(), &mut acc, &range)
+            .unwrap();
+        assert_eq!(fresh[0] & 0b0110, 0b0110);
+        assert_eq!(union[0] & 0b0110, 0b0110);
+
+        guard
+            .dirty_log_accumulated
+            .lock()
+            .unwrap()
+            .insert(0, vec![1]);
+        guard.disable_manual_dirty_log();
+        assert!(!guard.manual_dirty_log);
+        assert!(!vm.dirty_log_active.load(Ordering::SeqCst));
+        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_enable_manual_dirty_log_error_and_rollback() {
+        // Capability ioctl error leaves manual_dirty_log off without starting dirty-log.
+        let vm = MockVm::new_failing(Err("EPERM"), false);
+        let mm = new_test_mm(vm.clone(), false);
+        mm.lock().unwrap().try_enable_manual_dirty_log_with(true);
+        assert!(!mm.lock().unwrap().manual_dirty_log);
+        assert_eq!(vm.start_calls.load(Ordering::SeqCst), 0);
+
+        // start_dirty_log() error rolls back via stop_dirty_log() and keeps manual_dirty_log off.
+        let vm = MockVm::new_failing(Ok(true), true);
+        let mm = new_test_mm(vm.clone(), false);
+        mm.lock().unwrap().try_enable_manual_dirty_log_with(true);
+        assert!(!mm.lock().unwrap().manual_dirty_log);
+        assert_eq!(vm.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 1);
     }
 }

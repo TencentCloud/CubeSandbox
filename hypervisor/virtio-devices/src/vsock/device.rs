@@ -135,6 +135,7 @@ where
             ) {
                 Ok(mut pkt) => {
                     if self.backend.write().unwrap().recv_pkt(&mut pkt).is_ok() {
+                        pkt.mark_dirty(desc_chain.memory());
                         pkt.hdr().len() as u32 + pkt.len()
                     } else {
                         // We are using a consuming iterator over the virtio buffers, so, if we can't
@@ -1178,5 +1179,50 @@ mod tests {
             ctx.handler.handle_event(&mut epoll_helper, &event).is_err(),
             "handle_event() should have failed"
         );
+    }
+
+    #[test]
+    fn test_rx_marks_dirty_bitmap() {
+        use crate::vsock::packet::VSOCK_PKT_HDR_SIZE;
+        use virtio_bindings::bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+        use vm_memory::bitmap::Bitmap;
+        use vm_memory::{Bytes, GuestAddress, GuestMemory};
+
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let hdr_gpa = 0x0040_0000usize;
+        let buf_gpa = hdr_gpa + page_size;
+        let payload_len = (page_size + 64) as u32;
+
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_epoll_handler_context();
+        ctx.guest_rxvq.dtable[0].set(
+            hdr_gpa as u64,
+            VSOCK_PKT_HDR_SIZE as u32,
+            (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16,
+            1,
+        );
+        ctx.guest_rxvq.dtable[1].set(
+            buf_gpa as u64,
+            (page_size * 3) as u32,
+            VRING_DESC_F_WRITE as u16,
+            0,
+        );
+        // Header len field sits at byte offset 24; TestBackend::recv_pkt keeps it intact.
+        test_ctx
+            .mem
+            .write_obj(payload_len.to_le(), GuestAddress((hdr_gpa + 24) as u64))
+            .unwrap();
+
+        let region = test_ctx.mem.find_region(GuestAddress(0)).unwrap();
+        region.bitmap().reset();
+
+        ctx.handler.backend.write().unwrap().set_pending_rx(true);
+        ctx.signal_rxq_event();
+
+        assert_eq!(ctx.guest_rxvq.used.idx.get(), 1);
+        assert!(region.bitmap().dirty_at(hdr_gpa));
+        assert!(region.bitmap().dirty_at(buf_gpa));
+        assert!(region.bitmap().dirty_at(buf_gpa + page_size));
+        assert!(!region.bitmap().dirty_at(buf_gpa + page_size * 2));
     }
 }

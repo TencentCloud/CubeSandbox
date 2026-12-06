@@ -6933,6 +6933,192 @@ mod common_parallel {
         handle_child_output(r, &output);
     }
 
+    // Verifies virtio-net RX and virtio-vsock RX writes sitting in unread guest
+    // socket buffers are captured in incremental snapshots (no dropped RX pages).
+    #[test]
+    fn test_snapshot_restore_incremental_net_and_vsock_rx() {
+        const PAYLOAD_LEN: usize = 32 * 1024;
+        const TCP_PORT: u16 = 19001;
+        const VSOCK_PORT: u32 = 19002;
+
+        let make_payload = |seed_init: u32| -> Vec<u8> {
+            let mut s = seed_init;
+            (0..PAYLOAD_LEN)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    s as u8
+                })
+                .collect()
+        };
+        let sha256_of = |dir: &std::path::Path, name: &str, data: &[u8]| -> String {
+            let p = dir.join(name);
+            std::fs::write(&p, data).unwrap();
+            let out = Command::new("sha256sum").arg(&p).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let base_dir = guest.tmp_dir.as_path().join("snapshot_base");
+        let inc_dir = guest.tmp_dir.as_path().join("snapshot_inc");
+        std::fs::create_dir(&base_dir).unwrap();
+        std::fs::create_dir(&inc_dir).unwrap();
+
+        let net_payload = make_payload(0x1357_9BDF);
+        let vsock_payload = make_payload(0x2468_ACE1);
+        let expected_net = sha256_of(guest.tmp_dir.as_path(), "net.bin", &net_payload);
+        let expected_vsock = sha256_of(guest.tmp_dir.as_path(), "vsock.bin", &vsock_payload);
+
+        // 1. Boot source VM and capture base snapshot.
+        let api1 = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let ev1 = format!("{}.1", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api1])
+            .args(["--event-monitor", &format!("path={ev1}")])
+            .args(["--cpus", "boot=2"])
+            .args(["--memory", "size=512M"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .args(["--net", &net_params])
+            .args(["--vsock", &format!("cid=3,socket={socket}")])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+            snapshot_and_check_events(&api1, base_dir.to_str().unwrap(), &ev1);
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+        let _ = std::fs::remove_file(&socket);
+
+        // 2. Restore base, park unread RX buffers on both net and vsock, then snapshot incrementally.
+        let api2 = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let ev2 = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--log-stderr"])
+            .args(["--api-socket", &api2])
+            .args(["--event-monitor", &format!("path={ev2}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", base_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let r = std::panic::catch_unwind(|| {
+            // Guest script accepts TCP + vsock connections, holds buffers unread until /dev/shm/drain.
+            let script = format!(
+                "\
+cat <<'EOF' > /dev/shm/rx_hold.py
+import hashlib, os, socket, time
+def recv_exact(c, n):
+    b = bytearray()
+    while len(b) < n:
+        chunk = c.recv(n - len(b))
+        if not chunk:
+            break
+        b.extend(chunk)
+    return bytes(b)
+ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ts.bind(('0.0.0.0', {TCP_PORT}))
+ts.listen(1)
+vs = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+vs.bind((socket.VMADDR_CID_ANY, {VSOCK_PORT}))
+vs.listen(1)
+open('/dev/shm/rx_listen', 'w').close()
+tc, _ = ts.accept()
+vc, _ = vs.accept()
+while not os.path.exists('/dev/shm/drain'):
+    time.sleep(0.05)
+nh = hashlib.sha256(recv_exact(tc, {PAYLOAD_LEN})).hexdigest()
+vh = hashlib.sha256(recv_exact(vc, {PAYLOAD_LEN})).hexdigest()
+open('/dev/shm/rx_hashes', 'w').write(nh + ' ' + vh + '\\n')
+EOF
+nohup python3 /dev/shm/rx_hold.py >/dev/shm/rx_hold.log 2>&1 </dev/null &
+for i in $(seq 1 50); do [ -f /dev/shm/rx_listen ] && exit 0; sleep 0.1; done
+ls -la /dev/shm; cat /dev/shm/rx_hold.log; exit 1"
+            );
+            guest.ssh_command(&script).unwrap();
+
+            let mut tcp = std::net::TcpStream::connect((guest.network.guest_ip.as_str(), TCP_PORT))
+                .expect("connect guest TCP RX listener");
+            tcp.write_all(&net_payload).unwrap();
+            tcp.flush().unwrap();
+
+            let mut vsock =
+                vsock_connect_port(&socket, VSOCK_PORT).expect("connect guest vsock RX listener");
+            vsock.write_all(&vsock_payload).unwrap();
+            vsock.flush().unwrap();
+
+            // Wait briefly for virtio-net/vsock RX handlers to deliver frames into guest RAM.
+            thread::sleep(Duration::from_secs(1));
+
+            std::fs::copy(
+                base_dir.join("memory-ranges"),
+                inc_dir.join("memory-ranges"),
+            )
+            .unwrap();
+            incremental_snapshot_and_check_events(&api2, inc_dir.to_str().unwrap(), &ev2);
+        });
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Enabled KVM manual dirty-log tracking"),
+            "expected KVM manual dirty-log to activate, stderr:\n{stderr}"
+        );
+        let _ = std::fs::remove_file(&socket);
+
+        // 3. Restore from incremental snapshot, drain held buffers, and verify SHA-256.
+        let api3 = format!("{}.3", temp_api_path(&guest.tmp_dir));
+        let ev3 = format!("{}.3", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api3])
+            .args(["--event-monitor", &format!("path={ev3}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", inc_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let r = std::panic::catch_unwind(|| {
+            guest.ssh_command("touch /dev/shm/drain").unwrap();
+            let hashes = guest
+                .ssh_command(
+                    "for i in $(seq 1 100); do [ -f /dev/shm/rx_hashes ] && cat /dev/shm/rx_hashes && exit 0; sleep 0.1; done; cat /dev/shm/rx_hold.log; exit 1",
+                )
+                .unwrap();
+            let parts: Vec<&str> = hashes.split_whitespace().collect();
+            assert_eq!(
+                parts,
+                vec![expected_net.as_str(), expected_vsock.as_str()],
+                "unread net/vsock RX buffers corrupted after incremental restore"
+            );
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+    }
+
     #[test]
     fn test_counters() {
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());

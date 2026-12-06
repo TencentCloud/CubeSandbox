@@ -126,8 +126,9 @@ subcommands selects how guest RAM is captured. The other snapshot artifacts
   starts from a clean window while `incremental` keeps the full union since restore.
 - When THP is enabled (`thp=on` on `always`/`madvise` hosts, where eager KVM
   dirty-logging would split 2 MiB hugepages), or with hugetlbfs, `virtio-mem`
-  zones, or kernels lacking the capability, VMM silently falls back to the
-  `pagemap_anon` / `soft-dirty` paths below.
+  zones, shared memory, external DMA / vhost-user devices (VFIO, vDPA,
+  vfio-user, vhost-user-blk/net/fs), or kernels lacking the capability, VMM
+  silently falls back to the `pagemap_anon` / `soft-dirty` paths below.
 
 #### Tracking backend comparison
 
