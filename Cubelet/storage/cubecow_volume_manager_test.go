@@ -678,20 +678,40 @@ func TestRollbackDeriveNewGenRejectsExistingDifferentOrigin(t *testing.T) {
 	assert.Nil(t, volume)
 }
 
-func TestResolveS3VolumePathsFillsEmptyDevicePath(t *testing.T) {
-	engine := &fakeCowEngine{activatePaths: map[string]string{
-		"sb-1-rootfs-gen0": "/dev/nvme1n1",
-	}}
-	s := &local{s3CowManager: &S3Cow{engine: engine}}
-	info := &StorageInfo{
-		Backend: cow.BackendS3,
-		Volumes: map[string]*BackendFileInfo{
-			"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
-			"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
-		},
-	}
-	require.NoError(t, s.resolveS3VolumePaths(context.Background(), info))
-	require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
-	require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
-	require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
+func TestResolveDynamicVolumePathsFillsEmptyDevicePath(t *testing.T) {
+	t.Run("s3", func(t *testing.T) {
+		engine := &fakeCowEngine{activatePaths: map[string]string{
+			"sb-1-rootfs-gen0": "/dev/nvme1n1",
+		}}
+		s := &local{s3CowManager: &S3Cow{engine: engine}}
+		info := &StorageInfo{
+			Backend: cow.BackendS3,
+			Volumes: map[string]*BackendFileInfo{
+				"root": {VolumeName: "sb-1-rootfs-gen0", Kind: cowKindVolume},
+				"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
+			},
+		}
+		require.NoError(t, s.resolveDynamicVolumePaths(context.Background(), info))
+		require.Equal(t, "/dev/nvme1n1", info.Volumes["root"].FilePath)
+		require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
+		require.Equal(t, []string{"sb-1-rootfs-gen0"}, engine.activatedVolumes)
+	})
+
+	t.Run("cubestor", func(t *testing.T) {
+		cubestor := &fakeCowVolumeManager{resolvePaths: map[string]string{
+			"sb-2-rootfs-gen0": "/dev/nvme2n1",
+		}}
+		s := &local{cubestorManager: cubestor}
+		info := &StorageInfo{
+			Backend: cow.BackendCubestor,
+			Volumes: map[string]*BackendFileInfo{
+				"root": {VolumeName: "sb-2-rootfs-gen0", Kind: cowKindSnapshot},
+				"keep": {VolumeName: "already", Kind: cowKindVolume, FilePath: "/dev/nvme0n1"},
+			},
+		}
+		require.NoError(t, s.resolveDynamicVolumePaths(context.Background(), info))
+		require.Equal(t, "/dev/nvme2n1", info.Volumes["root"].FilePath)
+		require.Equal(t, "/dev/nvme0n1", info.Volumes["keep"].FilePath)
+		require.Equal(t, []fakeCowResolveCall{{name: "sb-2-rootfs-gen0", kind: cowKindSnapshot}}, cubestor.resolveCalls)
+	})
 }

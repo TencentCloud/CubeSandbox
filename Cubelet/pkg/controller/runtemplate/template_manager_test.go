@@ -342,7 +342,7 @@ func TestS3RecoveryDoesNotPublishActiveWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
-	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id); err != nil {
+	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id, true); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := manager.store.ListGeneric()
@@ -353,7 +353,7 @@ func TestS3RecoveryDoesNotPublishActiveWriter(t *testing.T) {
 		t.Fatal("heartbeat published a package while its writer was active")
 	}
 	release()
-	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id); err != nil {
+	if err := manager.recoverMetadataHomes(context.Background(), root, "s3", id, true); err != nil {
 		t.Fatal(err)
 	}
 	rows, err = manager.store.ListGeneric()
@@ -500,4 +500,138 @@ func TestEnsureCubeRunTemplateRecoveryIsolatesBackends(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCubestorRecoveryPrefersLocalAndFallsBackAfterEviction(t *testing.T) {
+	manager := newReadyTemplateManager(t)
+	root := t.TempDir()
+	localRoot, sharedRoot := filepath.Join(root, "local"), filepath.Join(root, "shared")
+	storage.SetSnapshotCatalogRootsFor("cubestor", localRoot, sharedRoot)
+	t.Cleanup(func() { storage.SetSnapshotCatalogRootsFor("cubestor") })
+	id := "snap-recovery-local"
+	for _, r := range []string{localRoot, sharedRoot} {
+		home := filepath.Join(r, id)
+		path := metadataHomeConfigPath(home)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(`{}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.WriteSnapshotCatalogFor("cubestor", &storage.SnapshotCatalogEntry{SnapshotID: id, SnapshotPath: home, Backend: "cubestor"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storage.DeleteSnapshotCatalogFor("cubestor", id)
+	got, err := manager.EnsureCubeRunTemplate(context.Background(), id, "cubestor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Snapshot.Snapshot.Path != filepath.Join(localRoot, id, "metadata") {
+		t.Fatal(got.Snapshot.Snapshot.Path)
+	}
+	if err := os.RemoveAll(filepath.Join(localRoot, id)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = manager.EnsureCubeRunTemplate(context.Background(), id, "cubestor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Snapshot.Snapshot.Path != filepath.Join(sharedRoot, id, "metadata") {
+		t.Fatal(got.Snapshot.Snapshot.Path)
+	}
+}
+
+// Periodic discovery (ListLocalTemplates) and on-demand recovery must never
+// create spec symlinks inside shared snapshot directories (Hybrid, JFS),
+// otherwise a heartbeat scan on any node races RemoveCubestorSnapshotMetadata and
+// leaves behind a dangling <specDir> -> metadata entry (ENOTEMPTY).
+func TestRecoveryDoesNotMutateSharedBackendDirectories(t *testing.T) {
+	t.Run("cubestor", func(t *testing.T) {
+		manager := newReadyTemplateManager(t)
+		root := t.TempDir()
+		localRoot, sharedRoot := filepath.Join(root, "local"), filepath.Join(root, "shared")
+		storage.SetSnapshotCatalogRootsFor("cubestor", localRoot, sharedRoot)
+		t.Cleanup(func() { storage.SetSnapshotCatalogRootsFor("cubestor") })
+
+		id := "snap-cubestor-readonly-scan"
+		home := filepath.Join(sharedRoot, id)
+		path := metadataHomeConfigPath(home)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.WriteSnapshotCatalogFor("cubestor", &storage.SnapshotCatalogEntry{
+			SnapshotID:   id,
+			SnapshotPath: home,
+			SpecDir:      "2C2000M",
+			Backend:      "cubestor",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		storage.DeleteSnapshotCatalogFor("cubestor", id)
+
+		listed, err := manager.ListLocalTemplates(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if listed[id] != nil {
+			t.Fatalf("periodic ListLocalTemplates must not scan remote cubestor shared dir for %s", id)
+		}
+		got, err := manager.EnsureCubeRunTemplate(context.Background(), id, "cubestor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatalf("expected %s to be recovered on demand", id)
+		}
+		if _, err := os.Lstat(filepath.Join(home, "2C2000M")); !os.IsNotExist(err) {
+			t.Fatalf("cubestor recovery must not create spec symlink in shared dir, lstat err=%v", err)
+		}
+	})
+
+	t.Run("jfs", func(t *testing.T) {
+		manager := newReadyTemplateManager(t)
+		root := t.TempDir()
+		id := "snap-jfs-readonly-scan"
+		home := filepath.Join(root, storage.SnapshotKindPause, id)
+		path := metadataHomeConfigPath(home)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.WriteSnapshotCatalogFor("jfs", &storage.SnapshotCatalogEntry{
+			SnapshotID:   id,
+			SnapshotPath: home,
+			SpecDir:      "2C2000M",
+			Backend:      "jfs",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		storage.DeleteSnapshotCatalogFor("jfs", id)
+
+		oldRoot := recoverySnapshotKindRoot
+		t.Cleanup(func() { recoverySnapshotKindRoot = oldRoot })
+		recoverySnapshotKindRoot = func(backend, kind string) string {
+			if backend == "jfs" {
+				return filepath.Join(root, kind)
+			}
+			return ""
+		}
+
+		got, err := manager.EnsureCubeRunTemplate(context.Background(), id, "jfs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			t.Fatalf("expected %s to be recovered", id)
+		}
+		if _, err := os.Lstat(filepath.Join(home, "2C2000M")); !os.IsNotExist(err) {
+			t.Fatalf("jfs recovery must not create spec symlink in shared dir, lstat err=%v", err)
+		}
+	})
 }

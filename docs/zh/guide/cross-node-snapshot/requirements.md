@@ -1,4 +1,4 @@
-# 跨机迁移
+# 跨机迁移说明
 
 沙箱的跨机迁移指把一个正在机器 A 上运行的沙箱，迁移到另一台机器 B 上继续运行，并尽可能保留沙箱原来的运行状态。
 
@@ -8,7 +8,10 @@
 2. **宿主机维护。** 当机器需要升级内核、重启或下线时，可以提前迁走沙箱，减少任务中断。
 3. **负载均衡。** Agent 任务具有明显的动态特征，例如编译时 CPU 使用率很高，等待模型响应时资源使用率很低。跨机迁移可以帮助平台重新分配计算资源。
 
-Cube 默认使用的 `xfs` 后端只在源节点保存 rootfs、memory 和 metadata。跨机迁移需要使用共享后端，将暂停包或快照保存在所有兼容节点共同挂载的存储中，当前使用 **JuiceFS（`jfs`，预览版）**：部署方法见 [JuiceFS 服务配置](./juicefs.md)。
+Cube 默认使用的 `xfs` 后端只在源节点保存 rootfs、memory 和 metadata。跨机迁移需要使用共享后端，将暂停包或快照保存在所有兼容节点共同挂载的存储中，当前支持两种共享后端：
+
+- **Cubestor（`cubestor`，预览版）**：部署方法见 [Cubestor 服务配置](./cubestor.md)
+- **JuiceFS（`jfs`，预览版）**：部署方法见 [JuiceFS 服务配置](./juicefs.md)
 
 ## 跨机迁移条件
 
@@ -22,7 +25,7 @@ Cube 默认使用的 `xfs` 后端只在源节点保存 rootfs、memory 和 metad
 
 使用 cubemastercli 或者 SDK API 默认创建的模板使用 `xfs` 后端，使用该后端的模板创建的沙箱不支持跨机迁移。
 
-如果希望创建的沙箱支持跨机迁移，需要主动声明使用 `--backend jfs` 创建支持跨机的模板。
+如果希望创建的沙箱支持跨机迁移，需要主动声明使用 `--backend cubestor|jfs` 创建支持跨机的模板。
 
 ```bash
 # 创建 juicefs 模板
@@ -35,7 +38,7 @@ cubemastercli tpl create-from-image \
   --backend jfs
 ```
 
-> 已创建的模板不支持在 `xfs` 与 `jfs` 之间原地转换。
+> 已创建的模板不支持在 `xfs`、`cubestor` 与 `jfs` 之间原地转换。
 
 ### CPU、kernel 兼容
 

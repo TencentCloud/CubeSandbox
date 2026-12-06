@@ -151,6 +151,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		rsp.Ret.RetMsg = "sandbox is not running"
 		return rsp, nil
 	}
+	prevRestoreBaseID := cb.RestoreBaseID()
 
 	rootVolumeName, err := validateCommitSandboxTarget(cb)
 	if err != nil {
@@ -332,6 +333,9 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	} else {
 		rsp.OldRootfsDeleted = true
 	}
+	if prevRestoreBaseID != "" && prevRestoreBaseID != req.GetSnapshotID() {
+		s.bestEffortDetachSnapshotMemory(finalizeCtx, backend, prevRestoreBaseID, req.GetSandboxID())
+	}
 
 	stepLog.Infof("RollbackSandbox completed successfully: newRootfs=%s oldRootfs=%s oldDeleted=%t", rsp.RootfsVol, rsp.OldRootfsVol, rsp.OldRootfsDeleted)
 	return rsp, nil
@@ -511,17 +515,16 @@ func snapshotStateDir(metaDir string) string {
 // rootfs/memory snaps rollback opened for restore. Both are read-only
 // snapshots owned by the package, so nothing here deletes them.
 //
-// On S3 a successful restore must leave the memory snap attached: the VM reads
-// its pages from that NVMe device for the rest of its life, and detaching it
-// makes the guest fail I/O and die within a second. Its attachment goes away
-// with the package, which master refuses to delete while the sandbox holds a
-// runtime reference on the snapshot. The rootfs snap is only needed while
-// deriving the new generation from it, so it is released either way.
+// On S3 and Hybrid a successful restore must leave the memory snap attached:
+// the VM reads its pages from that block device for the rest of its life, and
+// detaching it makes the guest fail I/O and die within a second. The rootfs
+// snap is only needed while deriving the new generation from it, so it is
+// released either way.
 func deactivateRollbackPackageObjects(ctx context.Context, backend string, refs *storage.CowRollbackSnapshotRefs, restored bool) {
 	if refs == nil {
 		return
 	}
-	keepMemoryAttached := restored && storage.IsS3Backend(backend)
+	keepMemoryAttached := restored && (storage.IsS3Backend(backend) || storage.IsCubestorBackend(backend))
 	if !keepMemoryAttached && refs.Memory != nil && refs.Memory.Name != "" {
 		_ = deactivateRollbackObject(ctx, backend, refs.Memory.Name, refs.Memory.Kind)
 	}

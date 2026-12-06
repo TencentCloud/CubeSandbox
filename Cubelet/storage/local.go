@@ -73,6 +73,7 @@ type local struct {
 	s3CowEngine          *cubecow.Engine
 	cowManager           cowVolumeManager // XFS / xfscow Store (reflink handle)
 	s3CowManager         cowVolumeManager // S3 Store (s3 cubecow handle)
+	cubestorManager      cowVolumeManager // cubestor/nbdkit local-XFS overlay Store
 	s3InitCancel         context.CancelFunc
 	s3DeprecationOnce    sync.Once
 	jfsInitMu            sync.Mutex // serializes jfs handle initialization and close
@@ -201,8 +202,7 @@ func (l *local) resetCowNodeStorage() error {
 	// JFS is a cluster-wide namespace. A node reset must never call
 	// reset_node_storage on that handle because it would erase objects owned
 	// by every other node. Normal object lifecycle cleanup is driven by Cube.
-	l.Close()
-	return nil
+	return l.Close()
 }
 
 func (l *local) cleanupCowStateOnDisk() error {
@@ -242,15 +242,27 @@ func (l *local) reinitCowEngine() error {
 	return nil
 }
 
-// resolveS3VolumePaths fills empty S3 device paths for the volumes of one
-// sandbox. Call it from the request that is about to open those disks.
-// Recorded paths stay cleared across restarts; s3lvol reassigns /dev/nvme on
-// every activate.
-func (l *local) resolveS3VolumePaths(ctx context.Context, info *StorageInfo) error {
-	if info == nil || !IsS3Backend(storageBackendFromInfo(info)) {
+// isDynamicDeviceBackend reports whether backend hands out transient block
+// device paths (/dev/nvmeXn1, /dev/nbdN) that cannot be cached across restarts
+// and must be resolved on demand by the live request.
+func isDynamicDeviceBackend(backend string) bool {
+	return IsS3Backend(backend) || IsCubestorBackend(backend)
+}
+
+// resolveDynamicVolumePaths fills empty transient device paths for the volumes
+// of one sandbox on dynamically attached backends (s3, cubestor). Call it from
+// the request that is about to open those disks. Recorded paths stay cleared
+// across restarts because s3lvol and cubestord reassign /dev/nvme or /dev/nbd
+// on every attach.
+func (l *local) resolveDynamicVolumePaths(ctx context.Context, info *StorageInfo) error {
+	if info == nil {
 		return nil
 	}
-	store, err := l.storeForBackend(storageBackendFromInfo(info))
+	backend := storageBackendFromInfo(info)
+	if !isDynamicDeviceBackend(backend) {
+		return nil
+	}
+	store, err := l.storeForBackend(backend)
 	if err != nil {
 		return err
 	}
@@ -264,10 +276,10 @@ func (l *local) resolveS3VolumePaths(ctx context.Context, info *StorageInfo) err
 		}
 		path, err := store.ResolveDevPath(ctx, volume.VolumeName, kind)
 		if err != nil {
-			return fmt.Errorf("resolve s3 volume %s: %w", volume.VolumeName, err)
+			return fmt.Errorf("resolve %s volume %s: %w", backend, volume.VolumeName, err)
 		}
 		if strings.TrimSpace(path) == "" {
-			return fmt.Errorf("resolve s3 volume %s: empty device path", volume.VolumeName)
+			return fmt.Errorf("resolve %s volume %s: empty device path", backend, volume.VolumeName)
 		}
 		volume.FilePath = path
 	}
@@ -279,13 +291,11 @@ func (l *local) refreshCowPaths(info *StorageInfo) error {
 		return nil
 	}
 	backend := storageBackendFromInfo(info)
-	if IsS3Backend(backend) {
-		// On S3 a recorded device path is worse than none: s3lvol hands out a
-		// different /dev/nvmeXn1 on every activate, so a stale one points at
-		// another object's disk. Resolving it here is not an option either —
-		// that would activate every volume this node ever recorded, live or
-		// dead, outside any request. Drop it and let the request that needs a
-		// device resolve it (ResolveDevPath always activates on S3).
+	if isDynamicDeviceBackend(backend) {
+		// Dynamically attached backends hand out transient device paths. A
+		// stale /dev/nvmeXn1 or /dev/nbdN can later belong to another object,
+		// and resolving every recorded object here would exhaust devices.
+		// Drop paths and let the live request resolve only what it needs.
 		for _, volume := range info.Volumes {
 			if volume != nil && strings.TrimSpace(volume.VolumeName) != "" {
 				volume.FilePath = ""
@@ -389,12 +399,12 @@ func (l *local) recoverStorageInfo(ctx context.Context, id string, info *Storage
 	if info == nil {
 		return nil
 	}
-	if IsS3Backend(storageBackendFromInfo(info)) {
-		// Boot does nothing for an S3 sandbox. Every disk it needs is resolved
-		// and attached by the request that uses it, and a restarted Cubelet
-		// cannot tell a leftover from a disk a live sandbox is reading, so
-		// guessing would be unsafe. refreshCowPaths drops the stale device
-		// path, so there is nothing to persist here.
+	if isDynamicDeviceBackend(storageBackendFromInfo(info)) {
+		// Boot does nothing for a dynamically attached sandbox (s3, cubestor).
+		// Every disk it needs is resolved and attached by the request that uses
+		// it, and a restarted Cubelet cannot tell a leftover from a disk a live
+		// sandbox is reading, so guessing would be unsafe. refreshCowPaths
+		// drops the stale device path, so there is nothing to persist here.
 		return nil
 	}
 	if err := l.refreshCowPaths(info); err != nil {
@@ -499,6 +509,13 @@ func (l *local) loopUpdateStatus(context context.Context) {
 
 func (l *local) Close() error {
 	l.stopS3CowInitLoop()
+	var closeErr error
+	if cubestor, ok := l.cubestorManager.(*HybridStore); ok && cubestor != nil {
+		if err := cubestor.Close(context.Background()); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	l.cubestorManager = nil
 	if l.cowEngine != nil {
 		l.cowEngine.Close()
 		l.cowEngine = nil
@@ -506,7 +523,7 @@ func (l *local) Close() error {
 	l.clearS3Cow()
 	l.closeJFSCow()
 	l.cowManager = nil
-	return nil
+	return closeErr
 }
 
 func (l *local) initHostInfo() error {
@@ -783,6 +800,20 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 		if err := l.ensureCowManager(); err != nil {
 			return err
 		}
+		if l.config.Cow.Cubestor.Enable {
+			cubestor, err := newCubestorStore(l.config)
+			switch {
+			case err == nil:
+				l.cubestorManager = cubestor
+			case errors.Is(err, ErrCubestorNotReady):
+				// Same rollout window as startup: the backend is enabled but
+				// cubestor/mount.sh has not produced cubestor.conf yet.
+				CubeLog.Warnf("cubestor storage enabled but not ready yet: %v", err)
+				l.cubestorManager = nil
+			default:
+				return fmt.Errorf("reinitialize cubestor storage: %w", err)
+			}
+		}
 		l.startS3CowInitLoop(ctx)
 	} else {
 		if err := l.initEmptyDir(); err != nil {
@@ -896,11 +927,11 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		if err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
-		// readBackendFileInfo drops recorded S3 device paths. This restart is
-		// the request that opens those disks, so resolve them before cube.disk
-		// is emitted. An empty path becomes a virtio-block of "" and the VM
-		// fails to boot.
-		if err := l.resolveS3VolumePaths(ctx, info); err != nil {
+		// readBackendFileInfo drops recorded dynamic device paths (s3, cubestor).
+		// This restart is the request that opens those disks, so resolve them
+		// before cube.disk is emitted. An empty path becomes a virtio-block of ""
+		// and the VM fails to boot.
+		if err := l.resolveDynamicVolumePaths(ctx, info); err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
 		opts.StorageInfo = info
@@ -1071,9 +1102,10 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	backend := createContextStorageBackend(opts)
 	// Cross-node imports a sandbox-private memory volume. XFS template
 	// start / pause resume / FromSnap mmap the original snapshot file
-	// MAP_PRIVATE. Master's Resume CleanupTemplate is a no-op while the
+	// MAP_PRIVATE. Hybrid also reuses the immutable pause memory export.
+	// Master's Resume CleanupTemplate is a no-op while the
 	// live sandbox still holds that pause id; next Pause or Destroy
-	// unlinks the package (CH keeps the fd open). Same-node S3 pause
+	// removes the package after the old VM exits. Same-node S3 pause
 	// resume still clones onto sb-<id>-memory so deactivate of the
 	// package NVMe cannot yank the live disk; the package catalog is
 	// still kept for Snapshot last-restore, like XFS.
@@ -1143,20 +1175,36 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	if err != nil {
 		return "", "", err
 	}
-	devPath, err := store.ResolveDevPath(ctx, volumeName, normalizedKind)
+	var devPath string
+	// A runtime snapshot may still be publishing. Hybrid seals its completed
+	// memory before sharing it, allowing background upload during restore reads.
+	if resolver, ok := store.(snapshotMemoryResolver); ok &&
+		strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID]) != "" {
+		devPath, err = resolver.ResolveSnapshotMemory(ctx, volumeName, normalizedKind)
+	} else {
+		devPath, err = store.ResolveDevPath(ctx, volumeName, normalizedKind)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
 	}
 	return cowFileURLFromPath(devPath), "", nil
 }
 
+// snapshotMemoryResolver prepares an immutable runtime snapshot before its
+// memory is mapped by a restore. Capture paths must continue using ResolveDevPath.
+type snapshotMemoryResolver interface {
+	ResolveSnapshotMemory(context.Context, string, string) (string, error)
+}
+
 // pauseResumeClonesLiveMemory is true when same-node pause resume must
 // copy package memory onto a sandbox-private volume before Create
 // returns. XFS and jfs are false: the original snapshot file is the restore
-// image. S3 is true because the live disk is an NVMe lvol.
+// image. Hybrid also shares the immutable package export, whose live restore
+// binding keeps it attached until the next Pause or Destroy. Only S3 clones
+// because its live disk is an NVMe lvol.
 func pauseResumeClonesLiveMemory(backend string) bool {
 	normalized, err := cow.NormalizeBackend(backend)
-	return err == nil && !cow.IsReflinkBackend(normalized)
+	return err == nil && normalized == cow.BackendS3
 }
 
 // pauseResumeMemoryOwnerID is the sandbox that must own a private copy of the
@@ -1412,6 +1460,14 @@ func (l *local) storeForBackend(backend string) (cow.Store, error) {
 			return nil, ErrJFSNotConfigured
 		}
 		return nil, ErrJFSNotReady
+	case cow.BackendCubestor:
+		if l.cubestorManager != nil {
+			return l.cubestorManager, nil
+		}
+		if l.config == nil || !l.config.Cow.Cubestor.Enable {
+			return nil, ErrCubestorNotConfigured
+		}
+		return nil, ErrCubestorNotReady
 	default:
 		if l.cowManager != nil {
 			return l.cowManager, nil
@@ -1429,6 +1485,14 @@ func (l *local) storeForBackend(backend string) (cow.Store, error) {
 			return nil, ErrS3NotReady
 		}
 		return l.s3CowManager, nil
+	case cow.BackendCubestor:
+		if l.cubestorManager == nil {
+			if l.config == nil || !l.config.Cow.Cubestor.Enable {
+				return nil, ErrCubestorNotConfigured
+			}
+			return nil, ErrCubestorNotReady
+		}
+		return l.cubestorManager, nil
 	default:
 		if l.cowManager == nil {
 			return nil, fmt.Errorf("xfs cow store is not initialized")

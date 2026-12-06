@@ -100,9 +100,10 @@ Active client sessions
 
 #### 从 MinIO 迁移到其他对象存储
 
-修改配置文件使用其他对象存储：
+对象存储参数只在 `init.sh` 格式化卷时用到，因此**只需在控制节点的 `.one-click.env` 中配置**。计算节点挂载时只连接元数据引擎，对象存储信息由元数据引擎下发，不需要这些参数：
 
 ```bash
+# 控制节点
 ONE_CLICK_ENABLE_JFS=1
 
 # 可继续使用现有 Redis；新卷时必须是新的、空的元数据地址。
@@ -115,6 +116,8 @@ CUBE_JFS_BUCKET="https://<bucket>-<appid>.cos.<region>.myqcloud.com"
 CUBE_JFS_ACCESS_KEY="<COS-SecretId>"
 CUBE_JFS_SECRET_KEY="<COS-SecretKey>"
 ```
+
+计算节点的 `.one-click.env` 仍要写 `ONE_CLICK_ENABLE_JFS=1`，并在使用外部元数据引擎时同步 `CUBE_JFS_META_URL` / `CUBE_JFS_META_PASSWORD`（见下一节）。
 
 然后参考[one-click 安装部署](#one-click-安装部署)进行控制节点和计算节点初始化。
 
@@ -131,7 +134,7 @@ CUBE_JFS_META_URL="mysql://user:@(10.0.0.20:3306)/juicefs"
 CUBE_JFS_META_PASSWORD="password"
 ```
 
-新集群直接填写该地址后执行控制节点初始化即可。已有卷迁移时，先停止写入并卸载所有客户端，再用 `juicefs dump` 从旧元数据引擎导出、用 `juicefs load` 导入一个空的新元数据引擎，随后更新所有节点的 `CUBE_JFS_META_URL` 并重新挂载。对象存储密钥默认不会包含在 dump 中，需要在新元数据引擎上重新配置。参考 JuiceFS 官方的[元数据备份与迁移](https://juicefs.com/docs/zh/community/metadata_dump_load/)文档。
+新集群只需填写该地址并执行控制节点初始化即可建卷，**但所有节点（含计算节点）都要配置同一个 `CUBE_JFS_META_URL` 和 `CUBE_JFS_META_PASSWORD`**：计算节点挂载时直接连接该元数据引擎，不会继承控制节点的配置；未配置时会回退成 `<控制节点IP>:6380` 的内置 Redis，连不上外部引擎。已有卷迁移时，先停止写入并卸载所有客户端，再用 `juicefs dump` 从旧元数据引擎导出、用 `juicefs load` 导入一个空的新元数据引擎，随后更新所有节点的 `CUBE_JFS_META_URL` 并重新挂载。对象存储密钥默认不会包含在 dump 中，需要在新元数据引擎上重新配置。参考 JuiceFS 官方的[元数据备份与迁移](https://juicefs.com/docs/zh/community/metadata_dump_load/)文档。
 
 ## Kubernetes Helm 部署
 
@@ -300,19 +303,11 @@ cubeopscli node delete <node-id>
 
 `CUBE_JFS_CACHE_SIZE_MB` 默认 100 GiB，与[性能测试](/zh/blog/posts/2026-11-04-cubesandbox-juicefs-perf-benchmark)所用配置一致。注意它是一个**上限而不是预留空间**，缓存按需增长：
 
-- 磁盘可用空间不足 100 GiB 时挂载不会失败，读缓存只会增长到实际可用的大小；
-- JuiceFS 默认 `--free-space-ratio 0.1`：当缓存所在文件系统剩余空间低于 10% 时，客户端按近似 LRU 的 2-random 算法主动淘汰读缓存块，直到剩余空间回到阈值以上。被淘汰的块下次读取时需重新从对象存储拉取，缓存命中率下降；
-  
-  **请注意，该参数的 10% 是相对于该目录所在的数据盘总容量计算的**，即 `/data/cubelet/jfs-cache` 缓存目录所在数据盘 `/data` 总容量为 1000 GiB，那么即使 `/data/cubelet/jfs-cache` 已使用 100 GiB，剩余空间也高于 10%，该兜底永远不会触发，读缓存的实际限制就是 `CUBE_JFS_CACHE_SIZE_MB`。
-- 若磁盘被缓存之外的数据（Cubelet 数据、镜像、staging 等）持续占满，淘汰只能暂时腾出空间：客户端会反复淘汰以守住阈值，读缓存被持续压缩，越来越多读请求退化为直读对象存储，性能明显下降；
-- 剩余空间低于阈值的一半（默认 5%）时，staging 写入同样受限：JuiceFS 会提前上传 staging 中的块以释放空间，新写入可能退化为同步写对象存储。必要时可通过 `CUBE_JFS_MOUNT_OPTS` 调整 `--free-space-ratio`（例如 0.2）。
-- staging 没有独立配额：若数据盘被写满，`--writeback` 下的新写入会直接失败，快照、暂停等操作可能报错，因此必须为 staging 和其他数据预留空间。
-
-建议将缓存目录放在独立的快速数据盘上，`CUBE_JFS_CACHE_SIZE_MB` 不超过该盘可用空间的 70%–80%；数据盘较小（如 100–200 GiB）时按比例调小该值。读缓存的淘汰通常先由 `CUBE_JFS_CACHE_SIZE_MB` 触发；`--free-space-ratio` 更多是在缓存盘被其他数据（尤其是 staging 积压）持续填满时兜底，缓存盘越宽裕该兜底触发越晚，建议同时监控缓存盘整体使用率。
+> 磁盘可用空间不足 100 GiB 时挂载不会失败，读缓存只会增长到实际可用的大小；
 
 ## 镜像分发
 
-目标节点默认从 Cube 自己的镜像仓库拉取 JuiceFS 客户端镜像 `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1`。在 `.env` 里设置 `MIRROR=cn` 可改用 `-cn` 镜像，与其它组件镜像的规则一致。
+目标节点默认从 Cube 自己的镜像仓库拉取 JuiceFS 客户端镜像 `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2`。在 `.env` 里设置 `MIRROR=cn` 可改用 `-cn` 镜像，与其它组件镜像的规则一致。
 
 如果是离线环境，可以提前 `docker load` 下载镜像，并通过修改配置文件中的 `CUBE_JFS_IMAGE` 指向本地镜像名。Kubernetes 部署中改为在 values 里设置 `images.juicefs.repository` / `tag`。
 

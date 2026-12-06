@@ -45,8 +45,9 @@ var (
 	// cleanup stages above so the force-delete ordering can be tested without a
 	// live node cache (isTemplateInUse short-circuits to false when no healthy
 	// node is registered, which would mask the in-use guard entirely).
-	runInUseCheck     = isTemplateInUse
-	runFailActiveWork = failActiveTemplateWork
+	runInUseCheck        = isTemplateInUse
+	runFailActiveWork    = failActiveTemplateWork
+	cubestorCleanupNodes = healthyTemplateNodes
 )
 
 // templateCleanupLocator identifies a single cubelet that may hold artifacts
@@ -150,7 +151,7 @@ func hasActiveJFSJob(targets *templateCleanupTargets) bool {
 	if targets == nil || !targets.hasActiveJob() {
 		return false
 	}
-	if targets.Definition != nil && constants.IsJFSBackend(targets.Definition.StorageBackend) {
+	if targets.Definition != nil && constants.IsSharedRemoteBackend(targets.Definition.StorageBackend) {
 		return true
 	}
 	for _, job := range targets.Jobs {
@@ -162,7 +163,7 @@ func hasActiveJFSJob(targets *templateCleanupTargets) bool {
 		var req struct {
 			Backend string `json:"backend"`
 		}
-		if err := json.Unmarshal([]byte(job.RequestJSON), &req); err == nil && constants.IsJFSBackend(req.Backend) {
+		if err := json.Unmarshal([]byte(job.RequestJSON), &req); err == nil && constants.IsSharedRemoteBackend(req.Backend) {
 			return true
 		}
 	}
@@ -214,7 +215,11 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 			return err
 		}
 	}
-	if err := runReplicaCleanup(ctx, templateID, targets.Locators, backend); err != nil {
+	locators := targets.Locators
+	if constants.IsCubestorBackend(backend) {
+		locators = appendCubestorHealthyCleanupLocators(locators, targets.InstanceType)
+	}
+	if err := runReplicaCleanup(ctx, templateID, locators, backend); err != nil {
 		return err
 	}
 	if err := runArtifactCleanup(ctx, templateID, targets); err != nil {
@@ -362,6 +367,76 @@ func (t *templateCleanupTargets) addLocator(locator templateCleanupLocator) {
 		}
 	}
 	t.Locators = append(t.Locators, locator)
+}
+
+// appendCubestorHealthyCleanupLocators expands cubestor template/snapshot
+// cleanup targets to every healthy node for instanceType (deduplicated per
+// variant and node ID/IP) so non-origin nodes that cross-node attached a
+// cubestor object also detach their NBD/NVMe device and drop their local
+// overlay. Multi-variant templates expand each distinct TemplateVariantID so
+// peers clean up the physical variant IDs rather than only the logical ID.
+func appendCubestorHealthyCleanupLocators(locators []templateCleanupLocator, instanceType string) []templateCleanupLocator {
+	out := make([]templateCleanupLocator, len(locators))
+	copy(out, locators)
+	variants := make([]string, 0, len(out))
+	seenVariant := make(map[string]struct{}, len(out))
+	type nodeVariantKey struct {
+		node    string
+		variant string
+	}
+	seenNodeID := make(map[nodeVariantKey]struct{}, len(out))
+	seenNodeIP := make(map[nodeVariantKey]struct{}, len(out))
+	for _, loc := range out {
+		variantID := strings.TrimSpace(loc.TemplateVariantID)
+		if _, ok := seenVariant[variantID]; !ok {
+			seenVariant[variantID] = struct{}{}
+			variants = append(variants, variantID)
+		}
+		if id := strings.TrimSpace(loc.NodeID); id != "" {
+			seenNodeID[nodeVariantKey{node: id, variant: variantID}] = struct{}{}
+		}
+		if ip := strings.TrimSpace(loc.NodeIP); ip != "" {
+			seenNodeIP[nodeVariantKey{node: ip, variant: variantID}] = struct{}{}
+		}
+	}
+	if len(variants) == 0 {
+		variants = []string{""}
+	}
+	nodes := cubestorCleanupNodes(instanceType)
+	for _, variantID := range variants {
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			nodeID := strings.TrimSpace(n.ID())
+			nodeIP := strings.TrimSpace(n.HostIP())
+			if nodeID == "" && nodeIP == "" {
+				continue
+			}
+			if nodeID != "" {
+				if _, ok := seenNodeID[nodeVariantKey{node: nodeID, variant: variantID}]; ok {
+					continue
+				}
+			}
+			if nodeIP != "" {
+				if _, ok := seenNodeIP[nodeVariantKey{node: nodeIP, variant: variantID}]; ok {
+					continue
+				}
+			}
+			if nodeID != "" {
+				seenNodeID[nodeVariantKey{node: nodeID, variant: variantID}] = struct{}{}
+			}
+			if nodeIP != "" {
+				seenNodeIP[nodeVariantKey{node: nodeIP, variant: variantID}] = struct{}{}
+			}
+			out = append(out, templateCleanupLocator{
+				NodeID:            nodeID,
+				NodeIP:            nodeIP,
+				TemplateVariantID: variantID,
+			})
+		}
+	}
+	return out
 }
 
 func (t *templateCleanupTargets) hasCleanupState() bool {

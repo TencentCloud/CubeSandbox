@@ -77,7 +77,7 @@ func resolveRedoAffectedNodes(templateID, instanceType, backend string, needsFul
 	if needsFullRebuild {
 		return nil, false
 	}
-	if !constants.IsJFSBackend(pinnedCleanupBackend(backend)) {
+	if !constants.IsSharedRemoteBackend(pinnedCleanupBackend(backend)) {
 		return targets, true
 	}
 	if len(targets) == 0 {
@@ -309,17 +309,17 @@ func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType s
 		return err
 	}
 	backend = pinnedCleanupBackend(backend)
-	if constants.IsJFSBackend(backend) {
+	if constants.IsSharedRemoteBackend(backend) {
 		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, targets); err != nil {
-			return fmt.Errorf("mark old JFS template variant replicas unavailable before redo: %w", err)
+			return fmt.Errorf("mark old %s template variant replicas unavailable before redo: %w", backend, err)
 		}
 	}
 	if err := cleanupTemplateReplicasOnNodes(ctx, templateID, existingReplicas, targets, backend); err != nil {
 		return fmt.Errorf("cleanup template replicas before redo snapshot: %w", err)
 	}
-	if constants.IsJFSBackend(backend) {
+	if constants.IsSharedRemoteBackend(backend) {
 		if err := deleteJFSRedoReplicaRows(ctx, templateID, targets); err != nil {
-			return fmt.Errorf("delete old JFS template variant replicas before redo: %w", err)
+			return fmt.Errorf("delete old %s template variant replicas before redo: %w", backend, err)
 		}
 	}
 	return nil
@@ -720,7 +720,7 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		resumePhase = JobPhaseSnapshotting
 	}
 
-	jfsVariantRedo := constants.IsJFSBackend(storageBackendFromCreate(generatedReq))
+	jfsVariantRedo := constants.IsSharedRemoteBackend(storageBackendFromCreate(generatedReq))
 	if err := prepareRedoTemplateReplicas(ctx, req.TemplateID, generatedReq.InstanceType, existingReplicas, readyTargets, storageBackendFromCreate(generatedReq)); err != nil {
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseSnapshotting, err.Error())
 		return

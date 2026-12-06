@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/plugin"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -381,5 +384,70 @@ func TestExt4FsckArgs(t *testing.T) {
 	got = strings.Join(ext4FsckArgs("/dev/x", false), " ")
 	if got != "e2fsck -y /dev/x" {
 		t.Fatalf("snapshot args = %q", got)
+	}
+}
+
+func TestRepairRetainedRootfsResolvesDynamicBackendDevicePath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		backend string
+	}{
+		{name: "cubestor", backend: cow.BackendCubestor},
+		{name: "s3", backend: cow.BackendS3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diskPath := writeFakeExt4(t)
+			cfg := makeTestConfig(t)
+			cfg.StorageBackend = "cubecow"
+			volName := "sb-dyn-restart-rootfs-gen0"
+			mgr := &fakeCowVolumeManager{
+				resolvePaths: map[string]string{volName: diskPath},
+			}
+			s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}}
+			if tc.backend == cow.BackendCubestor {
+				s.cubestorManager = mgr
+			} else {
+				s.s3CowManager = mgr
+			}
+			if err := s.init(&plugin.InitContext{Context: context.Background()}); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
+			info := &StorageInfo{
+				Namespace: "default",
+				SandboxID: "dyn-restart",
+				Backend:   tc.backend,
+				Volumes: map[string]*BackendFileInfo{
+					"cube_rootfs_rw": {
+						Name:       "cube_rootfs_rw",
+						FilePath:   "/dev/nvme99n1",
+						VolumeName: volName,
+						Kind:       cowKindSnapshot,
+					},
+				},
+			}
+			if err := s.writeBackendFileInfo(ctx, "dyn-restart", info); err != nil {
+				t.Fatal(err)
+			}
+
+			var fsckTargets []string
+			restore := stubExt4Fsck(t, func(ctx context.Context, argv []string) (string, string, error) {
+				fsckTargets = append(fsckTargets, strings.Join(argv, " "))
+				return "clean", "", nil
+			})
+			defer restore()
+
+			if err := s.repairRetainedRootfs(ctx, "dyn-restart"); err != nil {
+				t.Fatalf("repairRetainedRootfs: %v", err)
+			}
+			if len(mgr.resolveCalls) != 1 || mgr.resolveCalls[0] != (fakeCowResolveCall{name: volName, kind: cowKindSnapshot}) {
+				t.Fatalf("resolveCalls = %+v, want [%s/%s]", mgr.resolveCalls, volName, cowKindSnapshot)
+			}
+			want := "e2fsck -fy " + diskPath
+			if len(fsckTargets) != 1 || fsckTargets[0] != want {
+				t.Fatalf("fsck calls = %v, want [%q]", fsckTargets, want)
+			}
+		})
 	}
 }

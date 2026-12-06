@@ -606,6 +606,7 @@ load_env_file() {
 ONE_CLICK_TOGGLE_KEYS=(
   ONE_CLICK_ENABLE_S3LVOL
   ONE_CLICK_ENABLE_JFS
+  ONE_CLICK_ENABLE_CUBESTOR
   ONE_CLICK_ENABLE_OBSERVABILITY
   CUBE_LOGS_BACKEND
   CUBE_SANDBOX_MINIO_ENABLED
@@ -2483,6 +2484,9 @@ DEPRECATED_KEYS = {
     # the old local-build knobs must not linger as kept-extra after upgrade.
     "CUBE_PROXY_IMAGE_TAG",
     "CUBE_PROXY_BASE_IMAGE",
+    # cubestord now runs as a Docker container image (CUBE_CUBESTOR_CUBESTORD_IMAGE);
+    # the old host binary path knob is obsolete.
+    "CUBE_CUBESTOR_CUBESTORD_PATH",
     # Build-machine knobs used to live in env.example and could leak into
     # .one-click.env. They now live in build.env.example and are unused at
     # install/runtime, so drop them on upgrade instead of keeping them extra.
@@ -2537,9 +2541,22 @@ LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS = {
 LEGACY_CUBE_PROXY_IMAGE_TAG_DEFAULT = "cube-proxy:one-click"
 
 
+LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
+    r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
+)
+
+
 def normalize_legacy_value(key, val, tmpl_val):
     if key == "CUBE_PROXY_CERT_DIR" and val in LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS:
         return tmpl_val, True
+    if key == "CUBE_CUBESTOR_CONTROL_SOCKET" and val == "/run/cubestord.ctl":
+        return tmpl_val, True
+    if key == "CUBE_CUBESTOR_CUBESTORD_IMAGE":
+        stripped = val.strip().strip('"').strip("'")
+        if not stripped or (
+            LEGACY_CUBESTORD_TCR_IMAGE_RE.match(stripped) and stripped != tmpl_val
+        ):
+            return tmpl_val, True
     return val, False
 
 

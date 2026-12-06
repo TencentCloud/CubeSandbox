@@ -87,6 +87,8 @@ func TestDeactivateRollbackPackageObjectsKeepsMemoryAfterRestore(t *testing.T) {
 	}{
 		{name: "s3 restore succeeded keeps memory attached", backend: "s3", restored: true, want: []string{"tpl-snap-1-rootfs"}},
 		{name: "s3 restore failed releases both", backend: "s3", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
+		{name: "cubestor restore succeeded keeps memory attached", backend: "cubestor", restored: true, want: []string{"tpl-snap-1-rootfs"}},
+		{name: "cubestor restore failed releases both", backend: "cubestor", restored: false, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 		{name: "xfs releases both as before", backend: "xfs", restored: true, want: []string{"tpl-snap-1-memory-snap", "tpl-snap-1-rootfs"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

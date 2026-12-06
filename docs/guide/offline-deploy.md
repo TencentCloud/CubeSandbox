@@ -96,13 +96,16 @@ Supplying the required container images is the most important part of offline pr
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | Required |
 | cube-lifecycle-manager | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:<tag>` | `CUBE_SANDBOX_CUBE_LCM_IMAGE` | Required |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | Required |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1` or `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Only when `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
 
 **2. Compute node (`./install-compute.sh`):**
 
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** (transparent egress proxy runs on every compute node) |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | `CUBE_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1`; `MIRROR=cn` selects the `-cn` host |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1` or `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Only when `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
 
 > **Resolve exact `<tag>` / `<release>` values:** extract the release bundle and run the following command from the bundle root:
 >
@@ -110,7 +113,7 @@ Supplying the required container images is the most important part of offline pr
 > grep -rhE '_IMAGE.*_DEFAULT="' scripts/
 > ```
 >
-> This prints the exact default `-int` and `-cn` references for `cube-proxy`, `cube-lifecycle-manager`, `cube-egress`, `minio`, and `juicefs`.
+> This prints the exact default `-int` and `-cn` references for `cube-proxy`, `cube-lifecycle-manager`, `cube-egress`, `minio`, `juicefs`, and `cubestord`.
 
 #### Approach B (`docker save` / `docker load`) Example
 
@@ -120,7 +123,7 @@ docker pull <image-ref-1>
 docker pull <image-ref-2>
 # ...
 
-# 2. Pack per node role (compute nodes only need cube-egress, keeping transfers small)
+# 2. Pack per node role (compute nodes only need cube-egress by default; also include juicefs/cubestord when enabling JFS or Cubestor)
 docker save -o cube-images-control.tar <image-1> <image-2> ...
 docker save -o cube-images-compute.tar <cube-egress-image>
 

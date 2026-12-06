@@ -35,7 +35,7 @@ PERL_IMAGE_ASSIGN="s{((?:IMAGE_TAG|CUBE_VERSION)=)${PERL_SEMVER}}{\$1\$ENV{VER}}
 # Component images that follow the release version (chart + one-click / CI).
 # openresty-tproxy is deliberately excluded: its tag tracks the OpenResty
 # version, not the release.
-COMPONENTS='cube-egress|cube-egress-net|cube-s3lvol|cube-master|cubemastercli|cube-api|cube-ops|cube-proxy|cube-webui|cube-lifecycle-manager|cube-templatecenter|cubelet|cube-shim|cube-kernel|cube-guest|cube-agent|cube-node-init|cube-wait-node-prep|cube-pvm-host-bootstrap'
+COMPONENTS='cube-egress|cube-egress-net|cube-s3lvol|cubestord|cube-master|cubemastercli|cube-api|cube-ops|cube-proxy|cube-webui|cube-lifecycle-manager|cube-templatecenter|cubelet|cube-shim|cube-kernel|cube-guest|cube-agent|cube-node-init|cube-wait-node-prep|cube-pvm-host-bootstrap'
 
 usage() {
 	sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -97,6 +97,13 @@ edit_expr() {
 	deploy/one-click/scripts/one-click/up-cube-lifecycle-manager.sh | \
 		deploy/one-click/scripts/one-click/up-cube-proxy.sh)
 		echo "s{:${PERL_SEMVER}}{:\$ENV{VER}}g"
+		;;
+	deploy/one-click/env.example | \
+		deploy/one-click/install.sh | \
+		deploy/one-click/scripts/systemd/cubestor-mount.sh)
+		# Only rewrite cubestord:<semver>; leave third-party image pins (such as
+		# juicefs:ce-v1.4.2) untouched.
+		echo "s{(cubestord:)${PERL_SEMVER}}{\$1\$ENV{VER}}g"
 		;;
 	deploy/one-click/terraform/tencentcloud/variables.tf)
 		# Only rewrite semvers on image-tag `default` lines (the bare image_tag
@@ -167,6 +174,9 @@ edit_expr() {
 
 FILES=(
 	deploy/one-click/scripts/systemd/cube-egress-start.sh
+	deploy/one-click/env.example
+	deploy/one-click/install.sh
+	deploy/one-click/scripts/systemd/cubestor-mount.sh
 	CubeEgress/Makefile
 	cube-lifecycle-manager/Makefile
 	cube-lifecycle-manager/README.md

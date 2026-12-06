@@ -1199,6 +1199,147 @@ test_mask_external_dep_services_remove_then_mask() {
   assert_contains "${path}" "systemctl daemon-reload"
 }
 
+test_cubestor_release_and_runtime_wiring() {
+  local builder="${ONE_CLICK_DIR}/build-release-bundle-builder.sh"
+  local bundle="${ONE_CLICK_DIR}/build-release-bundle.sh"
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  local cubelet_config="${ONE_CLICK_DIR}/scripts/common/cubelet_config.sh"
+  local cubelet_start="${ONE_CLICK_DIR}/scripts/systemd/cubelet-start.sh"
+  local mount_sh="${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh"
+  local release_images_wf="${ONE_CLICK_DIR}/../../.github/workflows/release-docker-images.yml"
+
+  # Only cubestorcli is built and packaged as a host binary; cubestord runs as
+  # a Docker container image built and published via release-docker-images.yml.
+  assert_contains "${builder}" 'track_cubestor'
+  assert_contains "${builder}" '/workspace/Cubestor/target/release/cubestorcli'
+  assert_not_contains "${builder}" '/workspace/Cubestor/target/release/cubestord'
+  assert_contains "${bundle}" '"${PACKAGE_ROOT}/cubestor/bin/cubestorcli"'
+  assert_not_contains "${bundle}" '"${PACKAGE_ROOT}/cubestor/bin/cubestord"'
+  assert_contains "${bundle}" '"${PACKAGE_ROOT}/scripts/cubestor"'
+  assert_contains "${install_sh}" 'install -m 0755 "${cubestor_payload}/bin/cubestorcli" /usr/local/bin/cubestorcli'
+  assert_not_contains "${install_sh}" 'install -m 0755 "${cubestor_payload}/bin/cubestord" /usr/local/bin/cubestord'
+  assert_file "${ONE_CLICK_DIR}/cubestord/Dockerfile"
+  assert_file "${ONE_CLICK_DIR}/cubestord/Dockerfile.dockerignore"
+  assert_contains "${release_images_wf}" '"dockerfile": "deploy/one-click/cubestord/Dockerfile"'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_not_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_PATH='
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${install_sh}" 'systemctl restart cube-sandbox-cubestor.service'
+  assert_contains "${mount_sh}" 'CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${mount_sh}" 'CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${mount_sh}" 'if docker image inspect "${CUBESTORD_IMAGE}" >/dev/null 2>&1; then'
+  # The documented workflow flips ONE_CLICK_ENABLE_CUBESTOR=1 *after* install, so
+  # cubestorcli must be staged whenever the payload exists, not only when the
+  # installer-time toggle is already on.
+  assert_contains "${install_sh}" 'if [[ -d "${cubestor_payload}" ]]; then'
+  assert_contains "${install_sh}" 'ONE_CLICK_ENABLE_CUBESTOR=1 but the release bundle has no cubestor payload'
+  # The share dir is bind-mounted onto itself, so findmnt -T returns the
+  # underlying XFS mount plus the JuiceFS entries: the readiness probe must
+  # match a line, not compare the whole output.
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MOUNT_OPTS=--writeback=false'
+  assert_contains "${mount_sh}" 'Cubestor requires JuiceFS writeback disabled'
+  # Upgrade merge migrates host-binary cubestord defaults to container defaults,
+  # updates old official TCR tags, drops CUBE_CUBESTOR_CUBESTORD_PATH, and keeps
+  # custom operator images intact.
+  local old_env="${TMP_DIR}/cubestor-old.env"
+  local merged_env="${TMP_DIR}/cubestor-merged.env"
+  local merged_diff="${TMP_DIR}/cubestor-merged.diff"
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
+CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
+CUBE_CUBESTOR_CUBESTORD_IMAGE=
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom'
+  local cubestor_unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cubestor.service"
+  assert_contains "${cubestor_unit}" 'grep -qx "fuse.juicefs"'
+  assert_not_contains "${cubestor_unit}" 'test "$(findmnt'
+  # Systemd expands single-dollar ${var} in ExecStartPost before bash sees it;
+  # shell-local variables must be escaped as $${var} or readiness loops forever.
+  assert_contains "${cubestor_unit}" '$${ctl}'
+  assert_contains "${cubestor_unit}" '$${ready}'
+  assert_not_contains "${cubestor_unit}" '"${ctl}"'
+  assert_not_contains "${cubestor_unit}" '"${ready}"'
+  assert_contains "${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh" '/usr/local/bin/cubestorcli'
+  assert_contains "${env_example}" 'CUBE_JFS_MOUNT_PATH=/data/cubelet/storage/jfs'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_LOCAL_DIR=/data/cubelet/storage/cubestor/local'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_SHARE_DIR=/data/cubelet/storage/cubestor/share'
+  # An upgrade replaces config.toml, so Cubelet's own start path must re-apply
+  # cow.cubestor from .one-click.env; otherwise a working Cubestor backend silently
+  # comes back disabled ("cubestor storage is not configured").
+  assert_contains "${cubelet_config}" 'write_cubelet_cubestor_config()'
+  assert_contains "${cubelet_start}" 'write_cubelet_cubestor_config'
+  assert_contains "${cubelet_start}" '${ONE_CLICK_ENABLE_CUBESTOR:-0}'
+  # The MinIO unit must create the artifact bucket: no blobstore call site
+  # enables create_bucket, so a missing bucket only surfaces after an ext4 build.
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 's3_bucket.py'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3_BUCKET'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3LVOL_BUCKET'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_OPS_S3_BUCKET'
+  # The local layer is capped with an XFS project quota (default 1024G). Keep the
+  # env default, the apply call on every service start, and the failure checks
+  # wired together: dropping any one of them silently removes the cap.
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_LOCAL_QUOTA=1024G'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_LOCAL_QUOTA="${CUBE_CUBESTOR_LOCAL_QUOTA:-1024G}"'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA"'
+  assert_contains "${install_sh}" 'source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"'
+  assert_contains "${install_sh}" 'check_cubestor_quota_preflight'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'cubestor_quota_apply "${LOCAL_DIR}"'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'cubestor_quota_describe'
+  # Both `check.sh dep` and end-to-end `check.sh` treat local XFS prjquota as
+  # advisory: emit a mild warning without remediation steps or aborting.
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'dep_warn'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'mounted without XFS prjquota'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'prjquota_enable_steps'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'die "CUBE_CUBESTOR_LOCAL_QUOTA='
+  # prjquota cannot be turned on by remounting, so the helper must probe the
+  # quota state instead of assuming success, and the documented fstab hint must
+  # name prjquota explicitly.
+  assert_contains "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "state -p"
+  assert_contains "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "prjquota"
+  # Descriptor limit: systemd does not expand ${VAR} in unit files, so the unit
+  # must leave the hard limit at the kernel ceiling and the entrypoint raises
+  # only the soft limit from the env. Dropping either half silently caps the knob.
+  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubestor.service" 'LimitNOFILE=524288:infinity'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'apply_nofile_limit'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MAX_OPEN_FILES'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES"'
+  # Reclaim defaults to level 2 (level 1 only drops orphans, so a busy node grows
+  # until the disk fills) with the documented 10G/100G free-space watermarks.
+  # These are one-click env defaults only: cubestor-mount.sh writes them into
+  # cubestor.conf on each start, so cubestord's own default (level 1) stays
+  # untouched for hand-run deployments.
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM=2'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_LOW=10G'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_HIGH=100G'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"'
+  # The env -> cubestor.conf bridge is what makes those values effective.
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'for key in reclaim reclaim-low reclaim-high'
+  # Cubelet bounds metadata calls tightly and `sync` separately: sharing one
+  # value either aborts healthy publishes or hides a wedged cubestord.
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_SYNC_TIMEOUT_MS="${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-300000}"'
+  assert_contains "${cubelet_start}" 'CUBE_CUBESTOR_SYNC_TIMEOUT_MS'
+  assert_contains "${cubelet_config}" 'sync_timeout_ms'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'sync_timeout_ms = 300000'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'command_timeout_ms = 30000'
+  # The helper ships with scripts/common, which the bundle already copies; a
+  # dedicated copy step would drift from that single source.
+  assert_contains "${bundle}" 'copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${PACKAGE_ROOT}/scripts/common"'
+}
+
 test_render_template_replaces_empty_directory
 test_render_template_rejects_non_empty_directory
 test_unit_prepare_hooks_are_wired
@@ -1252,5 +1393,6 @@ test_webui_postcheck_skips_when_disabled
 test_cube_runtime_images_prefer_local_cache
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
+test_cubestor_release_and_runtime_wiring
 
 echo "runtime file safety tests OK"

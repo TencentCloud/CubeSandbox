@@ -74,35 +74,39 @@ func TestRefreshAndAdmitHostUsesLocalcache(t *testing.T) {
 }
 
 func TestBindJFSTemplateVariant(t *testing.T) {
-	SetJFSTemplateVariantResolver(nil)
-	t.Cleanup(func() { SetJFSTemplateVariantResolver(nil) })
-	host := &node.Node{
-		InsID: "n1",
-		HostFacts: &node.HostFacts{
-			CPUIDHash:         "sha256:cpu",
-			HostKernelRelease: "5.15.0",
-		},
+	for _, backend := range []string{"jfs", "cubestor"} {
+		t.Run(backend, func(t *testing.T) {
+			SetJFSTemplateVariantResolver(nil)
+			t.Cleanup(func() { SetJFSTemplateVariantResolver(nil) })
+			host := &node.Node{
+				InsID: "n1",
+				HostFacts: &node.HostFacts{
+					CPUIDHash:         "sha256:cpu",
+					HostKernelRelease: "5.15.0",
+				},
+			}
+			c := &createSandboxContext{
+				selectHost: host,
+				cubeletReq: &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
+					constants.CubeAnnotationStorageBackend:           backend,
+					constants.CubeAnnotationAppSnapshotTemplateID:    "tpl-a",
+					constants.CubeAnnotationJFSTemplateVariantPolicy: hostcompat.VariantPolicyV1,
+				}},
+			}
+			SetJFSTemplateVariantResolver(func(_ context.Context, logicalID, compatKey string) (string, error) {
+				got, _, ok := hostcompat.TemplateVariantID(logicalID, "sha256:cpu", "5.15.0")
+				if !ok || compatKey == "" {
+					t.Fatalf("resolver received logical=%q compat=%q", logicalID, compatKey)
+				}
+				return got, nil
+			})
+			assert.NoError(t, c.bindJFSTemplateVariant())
+			want, _, ok := hostcompat.TemplateVariantID("tpl-a", "sha256:cpu", "5.15.0")
+			assert.True(t, ok)
+			assert.Equal(t, want, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
+			assert.Equal(t, "tpl-a", c.cubeletReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+		})
 	}
-	c := &createSandboxContext{
-		selectHost: host,
-		cubeletReq: &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend:           "jfs",
-			constants.CubeAnnotationAppSnapshotTemplateID:    "tpl-a",
-			constants.CubeAnnotationJFSTemplateVariantPolicy: hostcompat.VariantPolicyV1,
-		}},
-	}
-	SetJFSTemplateVariantResolver(func(_ context.Context, logicalID, compatKey string) (string, error) {
-		got, _, ok := hostcompat.TemplateVariantID(logicalID, "sha256:cpu", "5.15.0")
-		if !ok || compatKey == "" {
-			t.Fatalf("resolver received logical=%q compat=%q", logicalID, compatKey)
-		}
-		return got, nil
-	})
-	assert.NoError(t, c.bindJFSTemplateVariant())
-	want, _, ok := hostcompat.TemplateVariantID("tpl-a", "sha256:cpu", "5.15.0")
-	assert.True(t, ok)
-	assert.Equal(t, want, c.cubeletReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID])
-	assert.Equal(t, "tpl-a", c.cubeletReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
 }
 
 func TestBindJFSTemplateVariantLeavesLegacyTemplateLogical(t *testing.T) {

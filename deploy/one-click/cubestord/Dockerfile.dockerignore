@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# Build-context filter for deploy/one-click/cubestord/Dockerfile
+# (context = repository root).
+**
+!Cubestor
+!Cubestor/**
+Cubestor/target
+Cubestor/target/**
+Cubestor/.git
+Cubestor/.git/**

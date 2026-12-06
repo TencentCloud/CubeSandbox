@@ -127,7 +127,7 @@ images:
   # JuiceFS client image used by the format Job and per-node mount StatefulSet.
   juicefs:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs
-    tag: ce-v1.4.1
+    tag: ce-v1.4.2
     pullPolicy: IfNotPresent
 
   webui:

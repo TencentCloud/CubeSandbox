@@ -61,7 +61,7 @@ grep -q 'name: wait-volume-format' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must wait for the format Job" >&2; exit 1; }
 grep -q 'name: CUBE_JFS_ENABLED' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must configure Cubelet" >&2; exit 1; }
-grep -q 'cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/on.yaml" \
+grep -q 'cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must pull JuiceFS from TCR int" >&2; exit 1; }
 grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/usr/local/bin/juicefs"\]' "$TMP_DIR/on.yaml" \
   || { echo "mount template must run JuiceFS under the host mount lock" >&2; exit 1; }
@@ -125,13 +125,13 @@ fi
 helm template jfs-mirror "$CHART_DIR" $COMMON_SETS \
   --set cubeJuiceFS.enabled=true \
   --set-string global.imageRegistry=mirror.example.com > "$TMP_DIR/mirror.yaml"
-grep -q 'mirror.example.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/mirror.yaml" \
+grep -q 'mirror.example.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/mirror.yaml" \
   || { echo "global.imageRegistry must rewrite the JuiceFS image to the mirror host" >&2; exit 1; }
 
 helm template jfs-cn "$CHART_DIR" $COMMON_SETS \
   --set cubeJuiceFS.enabled=true \
   -f "$CHART_DIR/values-cn.yaml" > "$TMP_DIR/cn.yaml"
-grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/cn.yaml" \
+grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/cn.yaml" \
   || { echo "values-cn must render the JuiceFS image from the CN host" >&2; exit 1; }
 grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis:7-alpine' "$TMP_DIR/cn.yaml" \
   || { echo "values-cn must render the JuiceFS metadata Redis from the CN host" >&2; exit 1; }

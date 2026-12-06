@@ -96,13 +96,16 @@
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | 必需 |
 | cube-lifecycle-manager | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:<tag>` | `CUBE_SANDBOX_CUBE_LCM_IMAGE` | 必需 |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | 必需 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 或 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 仅当 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
 
 **2. 计算节点（`./install-compute.sh`）：**
 
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（出口透明代理运行在每个计算节点） |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | `CUBE_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 或 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 仅当 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
 
 > **查询精确版本 `<tag>` / `<release>`：** 先在准备机或目标机解压部署包，在解压后的根目录执行：
 >
@@ -110,7 +113,7 @@
 > grep -rhE '_IMAGE.*_DEFAULT="' scripts/
 > ```
 >
-> 即可查出当前版本对应的 `cube-proxy`、`cube-lifecycle-manager`、`cube-egress`、`minio` 和 `juicefs` 精确镜像地址（包含 `-int` 与 `-cn` 两种默认引用）。
+> 即可查出当前版本对应的 `cube-proxy`、`cube-lifecycle-manager`、`cube-egress`、`minio`、`juicefs` 和 `cubestord` 精确镜像地址（包含 `-int` 与 `-cn` 两种默认引用）。
 
 #### 方式 B（纯离线打包与导入）操作示例
 
@@ -120,7 +123,7 @@ docker pull <镜像引用1>
 docker pull <镜像引用2>
 # ...
 
-# 2. 按节点角色分别打包（计算节点只需打包 cube-egress，可大幅减小传输体积）
+# 2. 按节点角色分别打包（计算节点默认只需打包 cube-egress；若启用 JFS 或 Cubestor，请一并打包 juicefs / cubestord）
 docker save -o cube-images-control.tar <镜像1> <镜像2> ...
 docker save -o cube-images-compute.tar <cube-egress镜像>
 

@@ -27,6 +27,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -450,6 +451,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"sandbox_id":  sandboxID,
 		"node_id":     nodeID,
 	})
+	// executeSnapshotCreateJob already durably claimed RUNNING/10.
 	// A failed stage must stay open while its cleanup child runs; a panic ends both Error.
 	var captureSpan, registerSpan trace.Span
 	var captureErr, registerErr error
@@ -471,11 +473,6 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 			attribute.String(telemetry.AttrNodeID, nodeID),
 			attribute.String(telemetry.AttrNodeIP, nodeIP),
 		))
-	_ = updateTemplateImageJob(captureCtx, jobID, map[string]any{
-		"status":   JobStatusRunning,
-		"phase":    JobPhaseSnapshotting,
-		"progress": 10,
-	})
 
 	commitBackend := storageBackendFromCreate(createReq)
 	// The snapshot record is written in the same transaction as this job, so a
@@ -576,16 +573,7 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"phase":    JobPhaseRegistering,
 		"progress": 85,
 	})
-	if err := UpsertReplica(registerCtx, snapshotID, createReq.InstanceType, replica); err != nil {
-		registerErr = err
-		return failSnapshotCreateJob(registerCtx, jobID, snapshotID, nodeIP, snapshotPath, commitRsp, err, commitBackend)
-	}
-	setTemplateLocalityCache(snapshotID, []ReplicaStatus{replica})
-	registerTemplateReplicaForSnapshot(snapshotID, nodeID, 1)
 
-	if cacheErr := setTemplateRequestCache(snapshotID, storedReq); cacheErr != nil {
-		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
-	}
 	snapUpdates := map[string]any{
 		"status":                        StatusReady,
 		"last_error":                    "",
@@ -604,9 +592,11 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	exportUUIDs := ""
 	if constants.IsRemoteTrackedBackend(commitBackend) {
 		raw := strings.TrimSpace(commitRsp.GetRemoteUuids())
-		if constants.IsJFSBackend(commitBackend) {
+		if constants.IsJFSBackend(commitBackend) || constants.IsCubestorBackend(commitBackend) {
 			// JFS readiness tracks writeback drain, not a set of paths that
 			// another node must import. The shared namespace needs no UUIDs.
+			// Cubestor merges its local overlay into the same shared namespace in
+			// the background, so it settles the same way.
 			snapUpdates["export_uuids"] = ""
 			snapUpdates["remote_status"] = constants.RemoteStatusInProgress
 		} else if raw != "" {
@@ -620,20 +610,21 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 			snapUpdates["remote_status"] = constants.RemoteStatusFailed
 		}
 	}
-	if err := updateSnapshotFields(registerCtx, snapshotID, snapUpdates); err != nil {
-		registerErr = err
-		return failSnapshotCreateJob(registerCtx, jobID, snapshotID, nodeIP, snapshotPath, commitRsp, err, commitBackend)
-	}
-	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
-		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend, exportUUIDs, mode)
-	}
-	// Commit yields a single authoritative envd version; persist it (best-effort)
-	// to the snapshot definition annotation so created sandboxes inherit it.
+	// Persist the version in the same completion transaction as READY rather
+	// than a second read-modify-write transaction after exposing the snapshot.
 	if envdVersion := sanitizeEnvdVersion(commitRsp.GetEnvdVersion()); envdVersion != "" {
-		if err := persistTemplateEnvdVersion(registerCtx, snapshotID, envdVersion); err != nil {
-			logger.Warnf("persist snapshot envd version fail, snapshot=%s err=%v", snapshotID, err)
+		if storedReq.Annotations == nil {
+			storedReq.Annotations = make(map[string]string)
 		}
+		storedReq.Annotations[constants.CubeAnnotationComponentEnvdVersion] = envdVersion
+		payload, marshalErr := json.Marshal(storedReq)
+		if marshalErr != nil {
+			registerErr = marshalErr
+			return failSnapshotCreateJob(registerCtx, jobID, snapshotID, nodeIP, snapshotPath, commitRsp, marshalErr, commitBackend)
+		}
+		snapUpdates["request_json"] = string(payload)
 	}
+
 	resultPayload, _ := json.Marshal(map[string]any{
 		"snapshot_path":     snapshotPath,
 		"rootfs_vol":        commitRsp.GetRootfsVol(),
@@ -649,8 +640,11 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"origin_node_id":    nodeID,
 		"display_name":      "",
 	})
-	if err := updateTemplateImageJob(registerCtx, jobID, map[string]any{
+	if err := completeSnapshotCreate(registerCtx, snapshotID, createReq.InstanceType, replica, snapUpdates, jobID, map[string]any{
 		"status":          JobStatusReady,
+		"node_id":         nodeID,
+		"node_ip":         nodeIP,
+		"snapshot_path":   snapshotPath,
 		"phase":           JobPhaseRegistering,
 		"progress":        100,
 		"template_status": StatusReady,
@@ -658,12 +652,38 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"error_message":   "",
 	}); err != nil {
 		registerErr = err
-		return err
+		return failSnapshotCreateJob(registerCtx, jobID, snapshotID, nodeIP, snapshotPath, commitRsp, err, commitBackend)
+	}
+	// Publish caches and start readiness polling only after all database state
+	// commits atomically. A failure must never expose a ready replica.
+	setTemplateLocalityCache(snapshotID, []ReplicaStatus{replica})
+	registerTemplateReplicaForSnapshot(snapshotID, nodeID, 1)
+	templateDefinitionCache.Delete(snapshotID)
+	if cacheErr := setTemplateRequestCache(snapshotID, storedReq); cacheErr != nil {
+		logger.Warnf("set snapshot request cache failed: %v", cacheErr)
+	}
+	if snapUpdates["remote_status"] == constants.RemoteStatusInProgress {
+		remotestatus.WatchSnapshot(ctx, snapshotID, nodeID, nodeIP, commitBackend, exportUUIDs, mode)
 	}
 	success = true
 	publishCheckpoint(ctx)
 	logger.Infof("snapshot create finished successfully")
 	return nil
+}
+
+// completeSnapshotCreate is the single durable completion boundary. A crash
+// before it leaves RUNNING/CREATING for the existing reconciler; a crash after
+// it leaves the replica, snapshot and job consistently READY.
+func completeSnapshotCreate(ctx context.Context, snapshotID, instanceType string, replica ReplicaStatus, snapshotUpdates map[string]any, jobID string, jobUpdates map[string]any) error {
+	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := upsertReplicaTx(tx, snapshotID, instanceType, replica); err != nil {
+			return err
+		}
+		if err := updateSnapshotFieldsTx(tx, snapshotID, snapshotUpdates); err != nil {
+			return err
+		}
+		return updateTemplateImageJobTx(tx, jobID, jobUpdates)
+	})
 }
 
 func RollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapshotID, instanceType, backend string) (info *sandboxtypes.TemplateImageJobInfo, err error) {
@@ -974,12 +994,130 @@ func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, n
 // idempotent only while the row is still DELETED. DELETING still
 // conflicts as in-progress; after physical cleanup the row is gone and
 // DELETE returns not found.
+// ensureSnapshotRemoteSettled refuses to delete a package whose remote publish
+// has not finished yet.
+//
+// Only backends whose delete depends on the shared image are checked: XFS keeps
+// everything locally, and S3 delete removes its own uploaded objects without
+// coordinating with the uploader. For jfs/cubestor the shared image IS the
+// package, so deleting while a merge is still writing would either fail on the
+// local lock or leave a half-published image behind.
+func ensureSnapshotRemoteSettled(rec *models.SnapshotRecord, snapshotID string) error {
+	if rec == nil {
+		return nil
+	}
+	switch {
+	case constants.IsS3Backend(rec.Backend):
+		return nil
+	case !constants.IsRemoteTrackedBackend(rec.Backend):
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(rec.RemoteStatus)) {
+	case "", constants.RemoteStatusReady:
+		// Empty means the row predates remote tracking, or the backend never
+		// published remotely; both are safe to delete.
+		return nil
+	case constants.RemoteStatusFailed:
+		// A failed publish leaves nothing complete in the shared image, so the
+		// local artifacts are all that is left and deleting them is the only
+		// way to clean up.
+		return nil
+	default:
+		return fmt.Errorf("%w: snapshot %s is still publishing to the shared image (remote_status=%s)",
+			ErrTemplateAttemptInProgress, snapshotID, rec.RemoteStatus)
+	}
+}
+
+var (
+	cubestorDeleteRemoteWaitTimeout  = 60 * time.Second
+	cubestorDeleteRemotePollInterval = 100 * time.Millisecond
+)
+
+// waitForCubestorSnapshotRemoteSettled waits for an in-flight shared-remote
+// (cubestor or jfs) background publish to reach a terminal remote_status
+// (ready or failed) before DeleteSnapshot acquires its write locks. Non-shared
+// backends, already-settled rows, missing rows, and creating/deleting rows
+// return immediately so DeleteSnapshot's locked validation produces the exact
+// error.
+func waitForCubestorSnapshotRemoteSettled(ctx context.Context, snapshotID string) error {
+	return waitForCubestorSnapshotRemoteSettledWith(
+		ctx,
+		snapshotID,
+		getSnapshotRecord,
+		cubestorDeleteRemoteWaitTimeout,
+		cubestorDeleteRemotePollInterval,
+	)
+}
+
+func waitForCubestorSnapshotRemoteSettledWith(
+	ctx context.Context,
+	snapshotID string,
+	load func(context.Context, string) (*models.SnapshotRecord, error),
+	timeout time.Duration,
+	pollInterval time.Duration,
+) error {
+	shouldWait := func(rec *models.SnapshotRecord) bool {
+		if rec == nil || !constants.IsSharedRemoteBackend(rec.Backend) {
+			return false
+		}
+		if strings.EqualFold(rec.Status, StatusCreating) || strings.EqualFold(rec.Status, StatusDeleting) {
+			return false
+		}
+		return ensureSnapshotRemoteSettled(rec, snapshotID) != nil
+	}
+
+	rec, err := load(ctx, snapshotID)
+	if err != nil || !shouldWait(rec) {
+		return nil
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	if pollInterval <= 0 {
+		pollInterval = 100 * time.Millisecond
+	}
+
+	log.G(ctx).Infof("delete snapshot %s: waiting for %s remote_status=%s to settle (timeout=%s)",
+		snapshotID, rec.Backend, rec.RemoteStatus, timeout)
+
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		if time.Now().After(deadline) {
+			log.G(ctx).Warnf("delete snapshot %s: timed out waiting for %s remote_status=%s to settle after %s",
+				snapshotID, rec.Backend, rec.RemoteStatus, timeout)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+		rec, err = load(ctx, snapshotID)
+		if err != nil {
+			return nil
+		}
+		if !shouldWait(rec) {
+			if rec != nil {
+				log.G(ctx).Infof("delete snapshot %s: %s remote_status settled (status=%s remote_status=%q)",
+					snapshotID, rec.Backend, rec.Status, rec.RemoteStatus)
+			}
+			return nil
+		}
+	}
+}
+
 func DeleteSnapshot(ctx context.Context, requestID, snapshotID, instanceType string) (*sandboxtypes.TemplateImageJobInfo, error) {
 	if !isReady() {
 		return nil, ErrTemplateStoreNotInitialized
 	}
 	if strings.TrimSpace(requestID) == "" {
 		return nil, errors.New("requestID is required")
+	}
+	if err := waitForCubestorSnapshotRemoteSettled(ctx, snapshotID); err != nil {
+		return nil, err
 	}
 	var jobID string
 	reusedExistingJob := false
@@ -1018,6 +1156,16 @@ func DeleteSnapshot(ctx context.Context, requestID, snapshotID, instanceType str
 		}
 		if strings.EqualFold(rec.Status, StatusDeleting) {
 			return fmt.Errorf("%w: snapshot %s is already deleting", ErrTemplateAttemptInProgress, snapshotID)
+		}
+		// A shared-remote package (jfs, cubestor) is only deletable once every
+		// volume has reached the shared image. Cubestor publishes asynchronously:
+		// the snapshot RPC returns as soon as its data is durable locally, then a
+		// background merge copies the local overlay into the shared image. The
+		// merge needs an exclusive lock on each local overlay, so deleting
+		// mid-publish either fails with "in use" or, worse, removes a volume the
+		// publisher is halfway through copying.
+		if err := ensureSnapshotRemoteSettled(rec, snapshotID); err != nil {
+			return err
 		}
 		if _, err := getActiveSnapshotJobByResourceID(ctx, snapshotID); err == nil {
 			return fmt.Errorf("%w: snapshot %s already has an active snapshot operation", ErrTemplateAttemptInProgress, snapshotID)
@@ -1167,6 +1315,7 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 	defer func() {
 		endSnapshotStageSpan(cleanupSpan, spanErr, recover())
 	}()
+	cleanupFailed := false
 	if strings.TrimSpace(nodeIP) != "" && strings.TrimSpace(snapshotID) != "" {
 		rsp, cleanupErr := cubelet.CleanupTemplate(cleanupCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CleanupTemplateRequest{
 			RequestID:  uuid.NewString(),
@@ -1174,8 +1323,10 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 			Backend:    pinnedCleanupBackend(backend),
 		})
 		if cleanupErr != nil {
+			cleanupFailed = true
 			spanErr = errors.Join(spanErr, fmt.Errorf("cleanup template: %w", cleanupErr))
 		} else if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
+			cleanupFailed = true
 			msg := "cleanup template failed"
 			if rsp.GetRet() != nil && strings.TrimSpace(rsp.GetRet().GetRetMsg()) != "" {
 				msg = rsp.GetRet().GetRetMsg()
@@ -1186,10 +1337,36 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 	if delErr := deleteReplicasByTemplateID(cleanupCtx, snapshotID); delErr != nil {
 		spanErr = errors.Join(spanErr, delErr)
 	}
-	defErr := updateSnapshotFields(cleanupCtx, snapshotID, map[string]any{
+	snapFields := map[string]any{
 		"status":     StatusFailed,
 		"last_error": cause.Error(),
-	})
+	}
+	watchInProgress := false
+	if constants.IsRemoteTrackedBackend(backend) {
+		commitRejected := commitRsp != nil && (commitRsp.GetRet() == nil ||
+			int(commitRsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success))
+		if !commitRejected && cleanupFailed && (constants.IsJFSBackend(backend) || constants.IsCubestorBackend(backend)) {
+			// CommitSandbox either succeeded or its response was lost, and local
+			// cleanup failed, so Cubelet may still be publishing/writing back.
+			// Query Cubelet before settling to a terminal remote_status.
+			var remoteStatus string
+			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(cleanupCtx, snapshotID, nodeIP, backend)
+			snapFields["remote_status"] = remoteStatus
+		} else {
+			// Commit was explicitly rejected, or local cleanup succeeded (or
+			// backend is s3): settle remote_status out of pending so the failed
+			// row does not stay permanently undeletable.
+			snapFields["remote_status"] = constants.RemoteStatusFailed
+		}
+	}
+	defErr := updateSnapshotFields(cleanupCtx, snapshotID, snapFields)
+	if defErr == nil && watchInProgress {
+		mode := snapshotmode.Full
+		if commitRsp != nil {
+			mode = snapshotmode.Normalize(commitRsp.GetSnapshotMode())
+		}
+		remotestatus.WatchSnapshot(cleanupCtx, snapshotID, "", nodeIP, backend, "", mode)
+	}
 	jobErr := updateTemplateImageJob(cleanupCtx, jobID, map[string]any{
 		"status":          JobStatusFailed,
 		"phase":           JobPhaseRegistering,
@@ -1200,6 +1377,45 @@ func failSnapshotCreateJob(ctx context.Context, jobID, snapshotID, nodeIP, snaps
 	invalidateTemplateCaches(snapshotID)
 	spanErr = errors.Join(spanErr, defErr, jobErr)
 	return errors.Join(defErr, jobErr)
+}
+
+const uncertainRemoteStatusQueryTimeout = 5 * time.Second
+
+// resolveUncertainRemoteStatus queries Cubelet's actual publish state when a
+// jfs/cubestor snapshot create fails or times out with an uncertain commit
+// outcome. Only an explicit terminal answer (ready/failed) settles the row;
+// an active publish or unreachable node hands off to remote_status=inprogress
+// so DeleteSnapshot waits until remotestatus confirms publication has finished.
+func resolveUncertainRemoteStatus(ctx context.Context, snapshotID, nodeIP, backend string) (string, bool) {
+	hostIP := strings.TrimSpace(nodeIP)
+	snapshotID = strings.TrimSpace(snapshotID)
+	if hostIP == "" || snapshotID == "" {
+		// remotestatus skips rows with no host IP, so inprogress would strand
+		// the record forever.
+		return constants.RemoteStatusFailed, false
+	}
+	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uncertainRemoteStatusQueryTimeout)
+	defer cancel()
+	st, err := cubelet.SnapshotStatus(queryCtx, cubelet.GetCubeletAddr(hostIP), &snapshotv1.StatusRequest{
+		RequestId:  uuid.NewString(),
+		SnapshotId: snapshotID,
+		Backend:    backend,
+	})
+	if err != nil || st == nil {
+		log.G(ctx).Warnf("resolve uncertain remote_status for snapshot %s (%s) on %s failed, hand off to inprogress: %v",
+			snapshotID, backend, hostIP, err)
+		return constants.RemoteStatusInProgress, true
+	}
+	switch strings.ToLower(strings.TrimSpace(st.GetState())) {
+	case constants.RemoteStatusReady:
+		return constants.RemoteStatusReady, false
+	case constants.RemoteStatusFailed:
+		return constants.RemoteStatusFailed, false
+	}
+	if st.GetRemoteReady() {
+		return constants.RemoteStatusReady, false
+	}
+	return constants.RemoteStatusInProgress, true
 }
 
 var withStoreTx = func(ctx context.Context, fn func(*gorm.DB) error) error {
@@ -1387,16 +1603,18 @@ func snapshotDeleteLocators(targets *templateCleanupTargets) ([]templateCleanupL
 			NodeIP: replica.NodeIP,
 		})
 	}
-	if len(locators) > 0 {
-		return locators, nil
-	}
-	for _, locator := range targets.Locators {
-		if strings.TrimSpace(locator.NodeID) != "" || strings.TrimSpace(locator.NodeIP) != "" {
-			locators = append(locators, templateCleanupLocator{
-				NodeID: locator.NodeID,
-				NodeIP: locator.NodeIP,
-			})
+	if len(locators) == 0 {
+		for _, locator := range targets.Locators {
+			if strings.TrimSpace(locator.NodeID) != "" || strings.TrimSpace(locator.NodeIP) != "" {
+				locators = append(locators, templateCleanupLocator{
+					NodeID: locator.NodeID,
+					NodeIP: locator.NodeIP,
+				})
+			}
 		}
+	}
+	if constants.IsCubestorBackend(cleanupBackendFromTargets(targets)) {
+		locators = appendCubestorHealthyCleanupLocators(locators, targets.InstanceType)
 	}
 	return locators, nil
 }

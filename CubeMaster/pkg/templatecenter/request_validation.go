@@ -71,11 +71,14 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 	return selected, nil
 }
 
-// templateBuildTargets narrows the nodes a template is built on. JFS shares
-// files but not CPU/kernel restore compatibility, so one representative of
-// every known host-fact class builds a physical template variant.
+// templateBuildTargets narrows the nodes a template is built on.
+//
+// Shared-remote backends (jfs, cubestor) keep template objects in a shared
+// remote tree that every node mounts and partition templates by CPU/kernel
+// restore compatibility, so one representative of every known host-fact class
+// builds a physical variant.
 func templateBuildTargets(backend string, variants bool, nodes []*node.Node) []*node.Node {
-	if !constants.IsJFSBackend(backend) || !variants {
+	if !constants.IsSharedRemoteBackend(backend) || !variants {
 		return nodes
 	}
 	groups := make(map[string][]*node.Node)

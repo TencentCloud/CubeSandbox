@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -20,6 +21,7 @@ import (
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"gorm.io/gorm"
@@ -60,6 +62,7 @@ func (l *jobWriteLog) finalErrorMessage() string {
 
 type commitJobStubs struct {
 	commit    func(nodeIP string) (*cubeboxv1.CommitSandboxResponse, error)
+	status    func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error)
 	create    func(context.Context, string, *sandboxtypes.CreateCubeSandboxReq, string, string) error
 	cleanup   func(context.Context, string, *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error)
 	updateJob func(fields map[string]any) error
@@ -96,6 +99,9 @@ func stubCommitJob(t *testing.T, stubs commitJobStubs) *jobWriteLog {
 	patches.ApplyFunc(cubelet.CommitSandbox, func(_ context.Context, ep string, _ *cubeboxv1.CommitSandboxRequest) (*cubeboxv1.CommitSandboxResponse, error) {
 		return stubs.commit(ep)
 	})
+	if stubs.status != nil {
+		patches.ApplyFunc(cubelet.SnapshotStatus, stubs.status)
+	}
 	patches.ApplyFunc(cubelet.CleanupTemplate, func(ctx context.Context, ep string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
 		return stubs.cleanup(ctx, ep, req)
 	})
@@ -540,5 +546,158 @@ func TestCommitReadyWriteFailureFlagsRunSpanButKeepsBusinessWrite(t *testing.T) 
 	runSpan := spanNamed(t, rec, telemetry.SpanTemplateCommitRun)
 	if runSpan.Status().Code != codes.Error {
 		t.Errorf("run span status = %v, want Error when the final job write fails", runSpan.Status().Code)
+	}
+}
+
+func TestCommitCubestorWaitsForPublishBeforeReady(t *testing.T) {
+	origTimeout := cubestorCommitPublishTimeout
+	origStep := cubestorCommitPublishWaitStep
+	origPoll := cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout = time.Second
+	cubestorCommitPublishWaitStep = 20 * time.Millisecond
+	cubestorCommitPublishPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout = origTimeout
+		cubestorCommitPublishWaitStep = origStep
+		cubestorCommitPublishPollInterval = origPoll
+	})
+
+	var statusCalls int
+	var createdAfterReady bool
+	writes := stubCommitJob(t, commitJobStubs{
+		status: func(_ context.Context, ep string, req *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+			if ep != "10.0.0.1" {
+				t.Fatalf("SnapshotStatus ep = %q, want 10.0.0.1", ep)
+			}
+			if req.GetSnapshotId() != "tpl-commit-1" || req.GetBackend() != constants.SnapshotBackendCubestor {
+				t.Fatalf("unexpected SnapshotStatus req: %+v", req)
+			}
+			statusCalls++
+			if statusCalls < 2 {
+				return &snapshotv1.StatusResponse{State: constants.RemoteStatusInProgress}, nil
+			}
+			return &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true}, nil
+		},
+		create: func(context.Context, string, *sandboxtypes.CreateCubeSandboxReq, string, string) error {
+			createdAfterReady = statusCalls >= 2
+			return nil
+		},
+	})
+
+	createReq, storedReq := newCommitFixtureRequests()
+	createReq.Backend = constants.SnapshotBackendCubestor
+	storedReq.Backend = constants.SnapshotBackendCubestor
+
+	runTemplateCommitJob(context.Background(), "job-cubestor-ok", "sb-1", "node-a", "10.0.0.1", createReq, storedReq)
+
+	if statusCalls < 2 {
+		t.Fatalf("expected SnapshotStatus to poll until ready, got %d call(s)", statusCalls)
+	}
+	if !createdAfterReady {
+		t.Fatal("createDefinition must not run before cubestor publish reaches ready")
+	}
+	if got := writes.finalStatus(); got != JobStatusReady {
+		t.Fatalf("final job status = %q, want %q", got, JobStatusReady)
+	}
+}
+
+func TestCommitCubestorPublishFailureRollsBack(t *testing.T) {
+	origTimeout := cubestorCommitPublishTimeout
+	origStep := cubestorCommitPublishWaitStep
+	origPoll := cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout = time.Second
+	cubestorCommitPublishWaitStep = 20 * time.Millisecond
+	cubestorCommitPublishPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout = origTimeout
+		cubestorCommitPublishWaitStep = origStep
+		cubestorCommitPublishPollInterval = origPoll
+	})
+
+	createCalled := false
+	cleanupCalled := false
+	writes := stubCommitJob(t, commitJobStubs{
+		status: func(_ context.Context, _ string, _ *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+			return &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed, Message: "sync I/O error"}, nil
+		},
+		create: func(context.Context, string, *sandboxtypes.CreateCubeSandboxReq, string, string) error {
+			createCalled = true
+			return nil
+		},
+		cleanup: func(_ context.Context, _ string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
+			cleanupCalled = true
+			if req.GetBackend() != constants.SnapshotBackendCubestor {
+				t.Fatalf("cleanup backend = %q, want cubestor", req.GetBackend())
+			}
+			return successCleanup(), nil
+		},
+	})
+
+	createReq, storedReq := newCommitFixtureRequests()
+	createReq.Backend = constants.SnapshotBackendCubestor
+	storedReq.Backend = constants.SnapshotBackendCubestor
+
+	runTemplateCommitJob(context.Background(), "job-cubestor-fail", "sb-1", "node-a", "10.0.0.1", createReq, storedReq)
+
+	if createCalled {
+		t.Fatal("createDefinition must not be called when cubestor publish fails")
+	}
+	if !cleanupCalled {
+		t.Fatal("CleanupTemplate must be called on cubestor publish failure")
+	}
+	if got := writes.finalStatus(); got != JobStatusFailed {
+		t.Fatalf("final job status = %q, want %q", got, JobStatusFailed)
+	}
+	if msg := writes.finalErrorMessage(); !strings.Contains(msg, "sync I/O error") {
+		t.Fatalf("error_message = %q, want sync failure detail", msg)
+	}
+}
+
+func TestCommitCubestorPublishTimeoutRollsBack(t *testing.T) {
+	origTimeout := cubestorCommitPublishTimeout
+	origStep := cubestorCommitPublishWaitStep
+	origPoll := cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout = 30 * time.Millisecond
+	cubestorCommitPublishWaitStep = 10 * time.Millisecond
+	cubestorCommitPublishPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout = origTimeout
+		cubestorCommitPublishWaitStep = origStep
+		cubestorCommitPublishPollInterval = origPoll
+	})
+
+	createCalled := false
+	cleanupCalled := false
+	writes := stubCommitJob(t, commitJobStubs{
+		status: func(_ context.Context, _ string, _ *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+			return &snapshotv1.StatusResponse{State: constants.RemoteStatusInProgress}, nil
+		},
+		create: func(context.Context, string, *sandboxtypes.CreateCubeSandboxReq, string, string) error {
+			createCalled = true
+			return nil
+		},
+		cleanup: func(context.Context, string, *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
+			cleanupCalled = true
+			return successCleanup(), nil
+		},
+	})
+
+	createReq, storedReq := newCommitFixtureRequests()
+	createReq.Backend = constants.SnapshotBackendCubestor
+	storedReq.Backend = constants.SnapshotBackendCubestor
+
+	runTemplateCommitJob(context.Background(), "job-cubestor-timeout", "sb-1", "node-a", "10.0.0.1", createReq, storedReq)
+
+	if createCalled {
+		t.Fatal("createDefinition must not be called when cubestor publish times out")
+	}
+	if !cleanupCalled {
+		t.Fatal("CleanupTemplate must be called on cubestor publish timeout")
+	}
+	if got := writes.finalStatus(); got != JobStatusFailed {
+		t.Fatalf("final job status = %q, want %q", got, JobStatusFailed)
+	}
+	if msg := writes.finalErrorMessage(); !strings.Contains(msg, "timed out waiting for cubestor") {
+		t.Fatalf("error_message = %q, want timeout detail", msg)
 	}
 }

@@ -962,7 +962,7 @@ The one-click release tarball (`cube-sandbox-one-click-<version>-<arch>.tar.gz`)
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** on every compute node (transparent L7 egress proxy). Run `jq -r '.components["cube-egress"].version' release-manifest.json` (or `grep -A2 '"cube-egress"' release-manifest.json`) in the extracted bundle root to inspect the exact `<tag>` |
-| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | Only needed when `ONE_CLICK_ENABLE_JFS=1` | Required only if cross-node JuiceFS snapshots are enabled |
+| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | Only needed when `ONE_CLICK_ENABLE_JFS=1` | Required only if cross-node JuiceFS snapshots are enabled |
 
 Supply the compute-node image using either approach:
 

@@ -6,6 +6,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=./scripts/common/cubestor_quota.sh
+source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"
 
 # Install mode and upgrade-related flags (M3-1/M3-2/M3-3).
 #   --mode=install   full reinstall (existing config is reset)
@@ -1149,6 +1151,33 @@ check_cubelet_fs_preflight() {
   fi
 }
 
+# Cubestor caps its local layer with an XFS project quota, which only exists if
+# the data disk was mounted with prjquota. This cannot be fixed by remounting,
+# so warn during install instead of letting the quota silently go missing at
+# first service start. Not fatal: Cubestor still works, just without the cap.
+check_cubestor_quota_preflight() {
+  local quota_spec="${CUBE_CUBESTOR_LOCAL_QUOTA:-1024G}"
+  local local_dir="${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}"
+  local quota_mib mountpoint
+
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]] || return 0
+  quota_mib="$(cubestor_quota_parse_mib "${quota_spec}")" || return 0
+
+  mountpoint="$(cubestor_quota_mountpoint "${local_dir}")" || true
+  [[ -n "${mountpoint}" ]] || return 0
+  [[ "$(cubestor_quota_state "${mountpoint}")" == "on" ]] && return 0
+  # A bind-mounted subdirectory reports its own TARGET; the mount options live on
+  # the backing mount, so resolve that one before printing the hint.
+  local backing
+  backing="$(findmnt -rn -T "${mountpoint}" -o SOURCE 2>/dev/null | head -1)"
+  warn "Cubestor local quota (${quota_spec} -> ${quota_mib}MiB) cannot be enforced: ${mountpoint} is not mounted with prjquota.
+
+  Without it ${local_dir} shares the whole ${backing:-data} filesystem with Cubelet, the JuiceFS cache and CubeS3lvol.
+  To enable the cap: add 'prjquota' to the mount options of ${backing:-that filesystem} in /etc/fstab
+  (e.g. '${backing:-/dev/<data-disk>} <mountpoint> xfs defaults,noatime,prjquota 0 2'), remount it,
+  then restart cube-sandbox-cubestor.service. Set CUBE_CUBESTOR_LOCAL_QUOTA=0 to silence this warning."
+}
+
 check_cgroup_cpu_preflight() {
   local cgroot="/sys/fs/cgroup"
   local fstype
@@ -1671,6 +1700,17 @@ stop_existing_systemd_deployment() {
   # needs the new component on disk and the S3 endpoint an online flush writes
   # to, so it happens earlier -- see cube-s3lvol-hot-upgrade.sh. The unit is
   # deliberately not PartOf= these targets, so this stop does not reach it.
+  CUBESTOR_WAS_ACTIVE=0
+  CUBESTOR_WAS_ENABLED=0
+  if systemctl is-active --quiet cube-sandbox-cubestor.service 2>/dev/null; then
+    CUBESTOR_WAS_ACTIVE=1
+  fi
+  if systemctl is-enabled --quiet cube-sandbox-cubestor.service 2>/dev/null; then
+    CUBESTOR_WAS_ENABLED=1
+  fi
+  if [[ "${CUBESTOR_WAS_ACTIVE}" == "1" && "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" && "${CUBE_CUBESTOR_FRONTEND:-nvme}" == "nbd" ]]; then
+    log "WARNING: stopping cube-sandbox-cubestor.service in NBD mode drops active NBD connections; drain running sandboxes before upgrading"
+  fi
   systemctl disable --now \
     cube-sandbox-control.target \
     cube-sandbox-compute.target >/dev/null 2>&1 || true
@@ -1783,6 +1823,22 @@ start_systemd_target() {
     systemctl reset-failed cube-sandbox-jfs.service >/dev/null 2>&1 || true
   fi
 
+  # Cubestor is initialized and mounted explicitly with scripts/cubestor.
+  # Turning the installer switch off must remove stale boot enablement.
+  # When Cubestor was already active or enabled before an upgrade, restart it
+  # explicitly before starting the role target so cubestord comes up with the
+  # upgraded image and regenerated cubestor.conf before Cubelet starts (NVMe
+  # reconnects live sandboxes automatically; NBD requires draining first).
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" != "1" ]]; then
+    systemctl disable --now cube-sandbox-cubestor.service >/dev/null 2>&1 || true
+    systemctl reset-failed cube-sandbox-cubestor.service >/dev/null 2>&1 || true
+  elif [[ "${CUBESTOR_WAS_ACTIVE:-0}" == "1" || "${CUBESTOR_WAS_ENABLED:-0}" == "1" ]] \
+       || systemctl is-enabled --quiet cube-sandbox-cubestor.service 2>/dev/null; then
+    log "upgrading Cubestor data plane (cube-sandbox-cubestor.service, frontend=${CUBE_CUBESTOR_FRONTEND:-nvme})"
+    systemctl enable cube-sandbox-cubestor.service >/dev/null 2>&1 || true
+    systemctl restart cube-sandbox-cubestor.service
+  fi
+
   # CubeTemplateCenter is part of the default control-plane stack (CubeMaster
   # has no in-process build fallback). The control target's Wants= already
   # pulls it up; the explicit enable creates the .wants symlink so the unit
@@ -1878,6 +1934,7 @@ check_bpf_fs_preflight
 check_glibc_preflight
 check_compute_control_plane_preflight
 warn_compute_s3_missing
+check_cubestor_quota_preflight
 
 CUBE_SANDBOX_NODE_IP="$(detect_node_ip)"
 export CUBE_SANDBOX_NODE_IP
@@ -2006,8 +2063,8 @@ CUBE_JFS_SECRET_KEY="${CUBE_JFS_SECRET_KEY:-}"
 #   3. default    -> cube-sandbox-int.tencentcloudcr.com
 # MIRROR is validated further down; use the tolerant form here so a bad value
 # still reaches that check instead of silently selecting int.
-CUBE_JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
-CUBE_JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1"
+CUBE_JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
+CUBE_JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 if [[ -n "${CUBE_JFS_IMAGE:-}" ]]; then
   :
 elif [[ "${MIRROR:-}" == "cn" ]]; then
@@ -2048,6 +2105,113 @@ if [[ "${ONE_CLICK_ENABLE_JFS}" == "1" && -n "${CUBE_JFS_META_PASSWORD}" \
 fi
 if [[ "${ONE_CLICK_ENABLE_JFS}" == "1" && "${DEPLOY_ROLE}" != "compute" && -z "${CUBE_JFS_BUCKET}" ]]; then
   die "CUBE_JFS_BUCKET is required when JuiceFS is enabled"
+fi
+# Cubestor uses an independent JuiceFS volume only as its shared layer.
+ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-0}"
+case "${ONE_CLICK_ENABLE_CUBESTOR}" in
+  0|1) ;;
+  *) die "ONE_CLICK_ENABLE_CUBESTOR must be 0 or 1 (got: '${ONE_CLICK_ENABLE_CUBESTOR}')" ;;
+esac
+CUBE_CUBESTOR_META_URL="${CUBE_CUBESTOR_META_URL:-}"
+CUBE_CUBESTOR_META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD:-}"
+CUBE_CUBESTOR_VOLUME_NAME="${CUBE_CUBESTOR_VOLUME_NAME:-cubestor}"
+CUBE_CUBESTOR_STORAGE="${CUBE_CUBESTOR_STORAGE:-s3}"
+CUBE_CUBESTOR_BUCKET="${CUBE_CUBESTOR_BUCKET:-}"
+CUBE_CUBESTOR_ACCESS_KEY="${CUBE_CUBESTOR_ACCESS_KEY:-}"
+CUBE_CUBESTOR_SECRET_KEY="${CUBE_CUBESTOR_SECRET_KEY:-}"
+CUBE_CUBESTOR_JFS_IMAGE="${CUBE_CUBESTOR_JFS_IMAGE:-${CUBE_JFS_IMAGE}}"
+CUBE_CUBESTOR_JFS_CONTAINER_NAME="${CUBE_CUBESTOR_JFS_CONTAINER_NAME:-cube-sandbox-cubestor-jfs}"
+CUBE_CUBESTOR_SHARE_DIR="${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}"
+CUBE_CUBESTOR_LOCAL_DIR="${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}"
+# Local-layer cap enforced with an XFS project quota (see scripts/common/
+# cubestor_quota.sh). Kept as a size string because 20G/20480M/20GiB are all
+# accepted and normalised at apply time.
+CUBE_CUBESTOR_LOCAL_QUOTA="${CUBE_CUBESTOR_LOCAL_QUOTA:-1024G}"
+CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID="${CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID:-4242}"
+# Empty means "keep the unit's LimitNOFILE=524288:infinity default", so an unset
+# value never tightens the limit an operator already relies on.
+CUBE_CUBESTOR_MAX_OPEN_FILES="${CUBE_CUBESTOR_MAX_OPEN_FILES:-}"
+CUBE_CUBESTOR_CACHE_DIR="${CUBE_CUBESTOR_CACHE_DIR:-/data/cubelet/cubestor-jfs-cache}"
+CUBE_CUBESTOR_CACHE_SIZE_MB="${CUBE_CUBESTOR_CACHE_SIZE_MB:-102400}"
+CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"
+CUBE_CUBESTOR_FRONTEND="${CUBE_CUBESTOR_FRONTEND:-nvme}"
+case "${CUBE_CUBESTOR_FRONTEND}" in
+  nbd|nvme) ;;
+  *) die "CUBE_CUBESTOR_FRONTEND must be nbd or nvme (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
+esac
+CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
+CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
+CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
+CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
+CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
+CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
+CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
+# cubestord container image. Resolution priority mirrors CUBE_JFS_IMAGE /
+# cube-proxy / cube-egress:
+#   1. explicit custom CUBE_CUBESTOR_CUBESTORD_IMAGE
+#   2. MIRROR=cn -> cube-sandbox-cn.tencentcloudcr.com
+#   3. default   -> cube-sandbox-int.tencentcloudcr.com
+CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.8.0"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.8.0"
+if [[ -z "${CUBE_CUBESTOR_CUBESTORD_IMAGE:-}" ]]; then
+  if [[ "${MIRROR:-}" == "cn" ]]; then
+    CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT}"
+  else
+    CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT}"
+  fi
+elif [[ "${MIRROR:-}" == "cn" && "${CUBE_CUBESTOR_CUBESTORD_IMAGE}" == "${CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT}" ]]; then
+  CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT}"
+fi
+CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME="${CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME:-cube-sandbox-cubestord}"
+CUBE_CUBESTOR_VERIFY_CRC="${CUBE_CUBESTOR_VERIFY_CRC:-false}"
+case "${CUBE_CUBESTOR_VERIFY_CRC}" in
+  true|false|1|0) ;;
+  *) die "CUBE_CUBESTOR_VERIFY_CRC must be true, false, 1, or 0 (got: '${CUBE_CUBESTOR_VERIFY_CRC}')" ;;
+esac
+CUBE_CUBESTOR_VERIFY_POLICY="${CUBE_CUBESTOR_VERIFY_POLICY:-abort}"
+case "${CUBE_CUBESTOR_VERIFY_POLICY}" in
+  off|warn|error|abort|fence) ;;
+  *) die "CUBE_CUBESTOR_VERIFY_POLICY must be off, warn, error, abort, or fence (got: '${CUBE_CUBESTOR_VERIFY_POLICY}')" ;;
+esac
+CUBE_CUBESTOR_NBDS_MAX="${CUBE_CUBESTOR_NBDS_MAX:-1000}"
+CUBE_CUBESTOR_NBD_MAX_PART="${CUBE_CUBESTOR_NBD_MAX_PART:-15}"
+# Reclaim defaults to level 2 so a busy node evicts synced local copies once
+# free space drops below RECLAIM_LOW instead of growing until the disk fills.
+# The watermarks are free space inside the local quota, in the same G/M form as
+# CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB for cubestord.
+CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"
+CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"
+CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"
+CUBE_CUBESTOR_RECLAIM_INTERVAL="${CUBE_CUBESTOR_RECLAIM_INTERVAL:-60}"
+# Cubelet-side CLI bounds: metadata commands finish fast, `sync` merges into the
+# shared image and needs minutes. Empty leaves Cubelet's own defaults.
+CUBE_CUBESTOR_COMMAND_TIMEOUT_MS="${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-30000}"
+CUBE_CUBESTOR_SYNC_TIMEOUT_MS="${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-300000}"
+CUBE_CUBESTOR_CONFIG_PATH="${CUBE_CUBESTOR_CONFIG_PATH:-${INSTALL_PREFIX}/Cubelet/config/cubestor.conf}"
+CUBE_CUBESTOR_BLOCK_SIZE="${CUBE_CUBESTOR_BLOCK_SIZE:-1M}"
+CUBE_CUBESTOR_COMPRESS="${CUBE_CUBESTOR_COMPRESS:-lz4}"
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
+  if [[ "${DEPLOY_ROLE}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
+    CUBE_CUBESTOR_META_URL="redis://${ONE_CLICK_CONTROL_PLANE_IP}:6381/0"
+  elif [[ "${DEPLOY_ROLE}" != "compute" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
+    CUBE_CUBESTOR_META_URL="redis://${CUBE_SANDBOX_NODE_IP}:6381/0"
+  fi
+fi
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_BUCKET}" \
+      && "${DEPLOY_ROLE}" != "compute" && "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == "1" \
+      && -n "${CUBE_S3_ENDPOINT:-}" ]]; then
+  CUBE_CUBESTOR_BUCKET="${CUBE_S3_ENDPOINT%/}/cubestor"
+fi
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
+  die "CUBE_CUBESTOR_META_URL is required when Cubestor is enabled"
+fi
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -n "${CUBE_CUBESTOR_META_PASSWORD}" \
+      && "${CUBE_CUBESTOR_META_URL}" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@ ]]; then
+  die "do not set both CUBE_CUBESTOR_META_PASSWORD and a password in CUBE_CUBESTOR_META_URL"
+fi
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && "${DEPLOY_ROLE}" != "compute" \
+      && -z "${CUBE_CUBESTOR_BUCKET}" ]]; then
+  die "CUBE_CUBESTOR_BUCKET is required when Cubestor is enabled"
 fi
 RCOW_WAL_MB="${RCOW_WAL_MB:-32768}"
 RCOW_JOURNAL_MB="${RCOW_JOURNAL_MB:-1024}"
@@ -2233,6 +2397,7 @@ rm -rf \
   "${INSTALL_PREFIX}/cube-agent" \
   "${INSTALL_PREFIX}/cube-egress" \
   "${INSTALL_PREFIX}/cube-lifecycle-manager" \
+  "${INSTALL_PREFIX}/cubestor" \
   "${INSTALL_PREFIX}/scripts" \
   "${INSTALL_PREFIX}/CubeObservability" \
   "${INSTALL_PREFIX}/observability" \
@@ -2257,6 +2422,9 @@ if [[ "${DEPLOY_ROLE}" == "compute" ]]; then
   # the target it replaces is still running.
   copy_dir_contents "${PKG_ROOT}/systemd" "${INSTALL_PREFIX}/systemd"
   copy_dir_contents "${PKG_ROOT}/scripts" "${INSTALL_PREFIX}/scripts"
+  if [[ -d "${PKG_ROOT}/cubestor" ]]; then
+    copy_dir_contents "${PKG_ROOT}/cubestor" "${INSTALL_PREFIX}/cubestor"
+  fi
   if [[ -d "${PKG_ROOT}/observability" ]]; then
     copy_dir_contents "${PKG_ROOT}/observability" "${INSTALL_PREFIX}/observability"
   fi
@@ -2268,6 +2436,38 @@ else
   generate_templatecenter_config
   patch_cubemaster_external_deps
   cp -a "${PKG_ROOT}/." "${INSTALL_PREFIX}/"
+fi
+
+cubestor_payload="${INSTALL_PREFIX}/cubestor"
+# The bundler always ships the Cubestor CLI payload, and the documented
+# post-install workflow flips ONE_CLICK_ENABLE_CUBESTOR=1 in .one-click.env and
+# then runs scripts/cubestor/{init,mount}.sh, which expect cubestorcli on the
+# host (cubestord itself runs as a Docker container image). So stage cubestorcli
+# whenever the payload is present instead of keying that on the installer-time
+# toggle -- otherwise flipping the switch after install fails with
+# "cubestorcli is not executable: /usr/local/bin/cubestorcli".
+# The toggle keeps its other meanings: enabling the unit at boot and patching
+# Cubelet's [cow.cubestor] config (see scripts/systemd/cubestor-mount.sh).
+if [[ -d "${cubestor_payload}" ]]; then
+  ensure_dir "${cubestor_payload}"
+  ensure_file "${cubestor_payload}/bin/cubestorcli"
+  install -m 0755 "${cubestor_payload}/bin/cubestorcli" /usr/local/bin/cubestorcli
+  # cubestord now runs in Docker (and replaced the old nbdkit plugin); drop any
+  # stale host binaries/plugins from earlier schemes.
+  rm -f \
+    /usr/local/bin/cubestord \
+    /usr/local/bin/cubestor \
+    /usr/local/bin/nbdkit \
+    /usr/local/lib/cube-sandbox/nbdkit-overlay-plugin.so \
+    /usr/local/lib/cube-sandbox/nbdkit-cubestor-plugin.so
+  rmdir /usr/local/lib/cube-sandbox 2>/dev/null || true
+  [[ -e /usr/local/bin/cubestorcli ]] || die "missing Cubestor artifact: /usr/local/bin/cubestorcli"
+  if ldd /usr/local/bin/cubestorcli 2>&1 | grep -q 'not found'; then
+    ldd /usr/local/bin/cubestorcli >&2 || true
+    die "Cubestor artifact has unresolved shared libraries: /usr/local/bin/cubestorcli"
+  fi
+elif [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
+  die "ONE_CLICK_ENABLE_CUBESTOR=1 but the release bundle has no cubestor payload at ${cubestor_payload}"
 fi
 
 select_installed_kernel_vmlinux
@@ -2284,12 +2484,16 @@ mkdir -p \
   /data/log/Cubelet \
   /data/log/CubeShim \
   /data/log/CubeVmm \
+  /data/log/cubestor \
   /data/log/rcow \
   /data/cube-shim/disks \
   /data/snapshot_pack/disks \
   /data/cube-shared \
   /data/cube-shared/volume \
   /data/shared
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
+  mkdir -p "${CUBE_CUBESTOR_LOCAL_DIR}"
+fi
 
 # CubeS3lvol (s3lvol): per-machine WAL image. The package never ships it --
 # its size fixes the journal/WAL layout and it must not be copied between
@@ -2489,6 +2693,52 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_CACHE_SIZE_MB" "${CUBE_JFS_CACHE_S
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_MOUNT_OPTS" "${CUBE_JFS_MOUNT_OPTS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_BLOCK_SIZE" "${CUBE_JFS_BLOCK_SIZE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_JFS_COMPRESS" "${CUBE_JFS_COMPRESS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_ENABLE_CUBESTOR" "${ONE_CLICK_ENABLE_CUBESTOR}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_META_URL" "${CUBE_CUBESTOR_META_URL}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_META_PASSWORD" "${CUBE_CUBESTOR_META_PASSWORD}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_VOLUME_NAME" "${CUBE_CUBESTOR_VOLUME_NAME}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_STORAGE" "${CUBE_CUBESTOR_STORAGE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BUCKET" "${CUBE_CUBESTOR_BUCKET}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_ACCESS_KEY" "${CUBE_CUBESTOR_ACCESS_KEY}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SECRET_KEY" "${CUBE_CUBESTOR_SECRET_KEY}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_JFS_IMAGE" "${CUBE_CUBESTOR_JFS_IMAGE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_JFS_CONTAINER_NAME" "${CUBE_CUBESTOR_JFS_CONTAINER_NAME}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SHARE_DIR" "${CUBE_CUBESTOR_SHARE_DIR}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_DIR" "${CUBE_CUBESTOR_LOCAL_DIR}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA" "${CUBE_CUBESTOR_LOCAL_QUOTA}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID" "${CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES" "${CUBE_CUBESTOR_MAX_OPEN_FILES}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM" "${CUBE_CUBESTOR_RECLAIM}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_INTERVAL" "${CUBE_CUBESTOR_RECLAIM_INTERVAL}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS" "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SYNC_TIMEOUT_MS" "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_DIR" "${CUBE_CUBESTOR_CACHE_DIR}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_SIZE_MB" "${CUBE_CUBESTOR_CACHE_SIZE_MB}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MOUNT_OPTS" "${CUBE_CUBESTOR_MOUNT_OPTS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_FRONTEND" "${CUBE_CUBESTOR_FRONTEND}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBESTOR_NVME_IO_QUEUES}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORCLI_PATH" "${CUBE_CUBESTOR_CUBESTORCLI_PATH}"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORD_PATH"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORD_IMAGE" "${CUBE_CUBESTOR_CUBESTORD_IMAGE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME" "${CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_VERIFY_CRC" "${CUBE_CUBESTOR_VERIFY_CRC}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_VERIFY_POLICY" "${CUBE_CUBESTOR_VERIFY_POLICY}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBDS_MAX" "${CUBE_CUBESTOR_NBDS_MAX}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_MAX_PART" "${CUBE_CUBESTOR_NBD_MAX_PART}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONFIG_PATH" "${CUBE_CUBESTOR_CONFIG_PATH}"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBDKIT_PATH"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTOR_PLUGIN_PATH"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTOR_PATH"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_OVERLAY_PLUGIN_PATH"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_BLOCK_SIZE}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"

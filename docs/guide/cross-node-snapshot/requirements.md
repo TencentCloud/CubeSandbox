@@ -1,10 +1,13 @@
-# Cross-node migration requirements
+# Cross-node migration overview
 
 **Cross-node migration** here means restoring a Pause package or starting from a Snapshot on another node with Resume / FromSnap. It is not live migration of a running VM.
 
-The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Cross-node migration uses the shared **JuiceFS (`jfs`, Preview)** backend, mounted by every eligible node.
+The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Cross-node migration uses a shared backend mounted by every eligible node:
 
-See [JuiceFS service configuration](./juicefs.md) and [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
+- **Cubestor (`cubestor`, Preview)**: keeps runtime I/O on a node-local XFS working volume and uploads only dirty blocks to a shared JuiceFS baseline, keeping the hot path local while templates, snapshots, and pause packages remain visible to every node. See [Cubestor service configuration](./cubestor.md).
+- **JuiceFS (`jfs`, Preview)**: stores files on one JuiceFS mounted by every eligible node. See [JuiceFS service configuration](./juicefs.md).
+
+See also [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
 
 ## Requirements
 
@@ -12,7 +15,7 @@ Cross-node Resume / FromSnap requires all conditions below.
 
 ### Use a shared backend
 
-Pass `--backend jfs` when building the template. Templates, sandboxes, pause packages, and snapshots inherit that choice; a derived chain cannot change backend. Omitting the flag selects `xfs`.
+Pass `--backend cubestor|jfs` when building the template. Templates, sandboxes, pause packages, and snapshots inherit that choice; a derived chain cannot change backend. Omitting the flag selects `xfs`.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -24,7 +27,7 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs` and `jfs` in place.
+Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs`, `cubestor`, and `jfs` in place.
 
 ### The origin cannot schedule
 
@@ -44,7 +47,7 @@ External storage adds placement constraints:
 
 Master evaluates persisted database state:
 
-> Cross-node placement is allowed when the template uses the shared `jfs` backend and `remote_status == ready`.
+> Cross-node placement is allowed when the template uses a shared backend (`cubestor` or `jfs`) and `remote_status == ready`.
 
 The state machine is `pending → inprogress → ready / failed`. `ready` means rootfs, memory, and metadata are complete on the shared backend. Data that is not ready remains usable on the origin but cannot migrate. `xfs` leaves the status empty and therefore restores only on the origin.
 
