@@ -1398,8 +1398,8 @@ func TestCleanupHostDirVolumesResolvesSymlinkedBasePath(t *testing.T) {
 	// Simulate a deployment where an ancestor of hostDirBasePath is a symlink
 	// (e.g. /data -> /mnt/ssd/data). The kernel records fully resolved
 	// mountpoints in /proc/self/mountinfo, so cleanup must canonicalize the
-	// path before walking, otherwise mounts would leak and os.RemoveAll could
-	// wipe the real backing directory.
+	// base path before matching mounts, otherwise mounts would leak and block
+	// staging directory removal.
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
 	s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}}
@@ -1459,7 +1459,7 @@ func TestCleanupHostDirVolumesMissingSandboxDirIsNoop(t *testing.T) {
 func TestCleanupHostDirVolumesDoesNotFollowSymlinkedLeaf(t *testing.T) {
 	// Safety: if the per-sandbox leaf directory is ever replaced by a symlink,
 	// cleanup must only unlink the symlink itself and must NOT follow it into
-	// the target, otherwise os.RemoveAll would delete unrelated data.
+	// the target.
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"
 	s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}}
