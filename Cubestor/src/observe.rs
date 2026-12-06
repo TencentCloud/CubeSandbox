@@ -26,7 +26,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::stats::{self, VolumeStats};
 
@@ -471,6 +471,51 @@ pub fn record_backend(
     }
 }
 
+struct FailureLogSlot {
+    export: String,
+    op: &'static str,
+    errno: i32,
+    last: Instant,
+    suppressed: u64,
+}
+
+/// `Some(n)` means log this failure and `n` earlier copies were dropped.
+/// `None` means this copy is inside the throttle window.
+fn backend_warn_suppressed(
+    export: &str,
+    op: &'static str,
+    errno: i32,
+    interval: Duration,
+) -> Option<u64> {
+    const CAP: usize = 64;
+    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(slot) = slots
+        .iter_mut()
+        .find(|slot| slot.export == export && slot.op == op && slot.errno == errno)
+    {
+        if slot.last.elapsed() < interval {
+            slot.suppressed = slot.suppressed.saturating_add(1);
+            return None;
+        }
+        let suppressed = slot.suppressed;
+        slot.suppressed = 0;
+        slot.last = Instant::now();
+        return Some(suppressed);
+    }
+    if slots.len() >= CAP {
+        slots.clear();
+    }
+    slots.push(FailureLogSlot {
+        export: export.to_string(),
+        op,
+        errno,
+        last: Instant::now(),
+        suppressed: 0,
+    });
+    Some(0)
+}
+
 fn log_backend_failure(
     volume: &VolumeStats,
     op: BackendOp,
@@ -487,15 +532,35 @@ fn log_backend_failure(
     } else {
         Level::Warn
     };
-    log(
-        level,
-        format_args!(
-            "backend {} export {export} offset {offset} len {len} errno {}: {}",
-            op.name(),
-            err.errno,
-            err.message
-        ),
-    );
+    let suppressed = if level == Level::Warn {
+        match backend_warn_suppressed(export, op.name(), err.errno, Duration::from_secs(1)) {
+            Some(n) => n,
+            None => return,
+        }
+    } else {
+        0
+    };
+    if suppressed == 0 {
+        log(
+            level,
+            format_args!(
+                "backend {} export {export} offset {offset} len {len} errno {}: {}",
+                op.name(),
+                err.errno,
+                err.message
+            ),
+        );
+    } else {
+        log(
+            level,
+            format_args!(
+                "backend {} export {export} offset {offset} len {len} errno {}: {} suppressed {suppressed}",
+                op.name(),
+                err.errno,
+                err.message
+            ),
+        );
+    }
 }
 
 pub fn volume_opened() {
@@ -932,5 +997,21 @@ mod tests {
         assert!(text.contains("cubestor_nbd_requests_total{op=\"read\"} "));
         assert!(text.contains("cubestor_nbd_request_latency_seconds_bucket{le=\"0.0001\"} "));
         assert!(text.contains("cubestor_backend_ops_total{op=\"read\"}"));
+    }
+
+    #[test]
+    fn repeated_backend_warnings_are_throttled() {
+        let export = format!("throttle-{}", std::process::id());
+        let interval = Duration::from_secs(60);
+        assert_eq!(
+            backend_warn_suppressed(&export, "read", 9, interval),
+            Some(0)
+        );
+        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
+        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
+        assert_eq!(
+            backend_warn_suppressed(&export, "write", 9, interval),
+            Some(0)
+        );
     }
 }
