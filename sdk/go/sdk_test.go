@@ -2080,6 +2080,52 @@ func TestBuildTemplateOmitsBackendWhenBlank(t *testing.T) {
 	}
 }
 
+func TestBuildTemplateWarnsOnceForDeprecatedS3Backend(t *testing.T) {
+	prevLogf := s3DeprecatedLogf
+	s3DeprecatedWarnOnce = sync.Once{}
+	var warnings []string
+	s3DeprecatedLogf = func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() {
+		s3DeprecatedWarnOnce = sync.Once{}
+		s3DeprecatedLogf = prevLogf
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"jobID":"job-1","templateID":"tpl-1","status":"accepted"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
+	if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
+		Image:   "python:3.11-slim",
+		Backend: "jfs",
+	}); err != nil {
+		t.Fatalf("BuildTemplate jfs returned error: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("jfs backend must not emit s3 deprecation warning, got %v", warnings)
+	}
+
+	for _, backend := range []string{" S3 ", "s3"} {
+		if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
+			Image:   "python:3.11-slim",
+			Backend: backend,
+		}); err != nil {
+			t.Fatalf("BuildTemplate %q returned error: %v", backend, err)
+		}
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly 1 deprecation warning across repeated s3 builds, got %d (%v)", len(warnings), warnings)
+	}
+	if !strings.Contains(warnings[0], "deprecated") || !strings.Contains(warnings[0], "v1.0.0") || !strings.Contains(warnings[0], "jfs") {
+		t.Fatalf("unexpected warning message: %q", warnings[0])
+	}
+}
+
 func TestGetTemplateParsesNetworkFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/templates/tpl-network" {

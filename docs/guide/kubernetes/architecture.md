@@ -209,7 +209,7 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 | `wait-node-prep` (init) | `images.waitNodePrep` | Read-only hostPath `node-prep-ready` self-describing fingerprint; exits when matched so run containers can start |
 | `cubelet` | `images.cubelet` | Starts after self-stage; includes embedded network runtime and CubeVS tools |
 | `cube-egress` / `cube-egress-net` | matching images | Transparent egress proxy and host TPROXY rules |
-| `cube-s3lvol` | `images.cubeS3lvol` | Optional; SPDK NVMe/TCP target for S3 CoW / cross-node migration |
+| `cube-s3lvol` | `images.cubeS3lvol` | Optional (Deprecated); SPDK NVMe/TCP target for S3 CoW / cross-node migration |
 
 **Container names / volumeMount / securityContext / imagePullPolicy changes also recreate**.
 
@@ -492,7 +492,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 config source: auto-filled from the built-in MinIO when both are empty and `minio.enabled=true`; setting either explicitly requires `minio.enabled=false` (pick one, mutually exclusive) |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
 | `lifecycleManager.enabled` | `true` | Required when Proxy is enabled |
-| `cubeS3lvol.enabled` | `false` | Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
+| `cubeS3lvol.enabled` | `false` | (Deprecated) Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
 | `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |
 | `cubeOps.enabled` | `true` | CubeOps (JWT ops API; WebUI upstream) |

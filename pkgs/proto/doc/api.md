@@ -198,7 +198,7 @@ and then destroys the cubebox.
 | ----- | ---- | ----- | ----------- |
 | create_request | [RunCubeSandboxRequest](#cubelet-services-cubebox-v1-RunCubeSandboxRequest) |  | The RunCubeSandboxRequest to create the cubebox. Required annotations: - cube.master.appsnapshot.create: &#34;true&#34; - cube.master.appsnapshot.template.id: &#34;&lt;template_id&gt;&#34; |
 | snapshot_dir | [string](#string) |  | Custom snapshot directory path. If empty, uses default path. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 
 
 
@@ -314,7 +314,7 @@ Capability contains the container capabilities to add or drop
 | templateID | [string](#string) |  | Logical template ID. |
 | snapshotPath | [string](#string) |  | Snapshot path recorded on this node, if any. DEPRECATED in v4: cubelet resolves this from local catalog; legacy masters may still send it for backward compatibility but new masters MUST send empty. |
 | objects | [CowObjectRef](#cubelet-services-cubebox-v1-CowObjectRef) | repeated | cubecow objects that should be removed on this node. DEPRECATED in v4: cubelet derives objects from local catalog; legacy masters may still populate this for backward compatibility but new masters MUST send empty. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 
 
 
@@ -351,7 +351,7 @@ Capability contains the container capabilities to add or drop
 | sandboxID | [string](#string) |  | ID of the running sandbox to snapshot. |
 | templateID | [string](#string) |  | Logical template ID. |
 | snapshot_dir | [string](#string) |  | Custom snapshot directory path. If empty, uses default path. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 | snapshot_mode | [string](#string) |  | Snapshot artifact mode: &#34;full&#34; or &#34;fs-only&#34;. Empty means full. |
 
 
@@ -386,6 +386,7 @@ Capability contains the container capabilities to add or drop
 | shim_version | [string](#string) |  | cube-shim (and sibling cube-runtime) version bound when this snapshot was created. |
 | remote_uuids | [string](#string) |  | S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata). Filled before this RPC returns. Empty on xfs. |
 | snapshot_mode | [string](#string) |  | Canonical mode this commit actually produced: &#34;full&#34; or &#34;fs-only&#34;. |
+| rootfs_capture | [string](#string) |  | How the rootfs was captured: &#34;fs_frozen&#34;, &#34;vm_paused&#34; or &#34;live&#34;. Empty means unknown; a rootfs-only cross-node restore must not trust it. |
 
 
 
@@ -979,7 +980,7 @@ GetSandboxEventsResponse carries the matching events.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | requestID | [string](#string) |  | requestID reqID |
-| backend | [string](#string) |  | CoW backend to read metrics from (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend to read metrics from (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 
 
 
@@ -1344,7 +1345,7 @@ LifecycleHandler defines a specific action that should be taken in a lifecycle h
 | sandboxID | [string](#string) |  | Logical sandbox ID for logging / correlation. |
 | objects | [CowObjectRef](#cubelet-services-cubebox-v1-CowObjectRef) | repeated | cubecow objects that should be inspected on this node. |
 | meta_dir | [string](#string) |  | Snapshot metadata directory that must remain restorable. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 
 
 
@@ -1417,7 +1418,7 @@ the create-time readiness check and uses milliseconds.
 | build_rootfs_vol | [string](#string) |  | Build rootfs object name (template-build path only). Used to clean up the temporary writable layer during CleanupTemplate. |
 | build_rootfs_kind | [string](#string) |  | Build rootfs object kind. |
 | kind | [string](#string) |  | Catalog entry kind: &#34;template&#34; (AppSnapshot) or &#34;runtime_snapshot&#34; (CommitSandbox). Empty for pre-v4 legacy entries. |
-| backend | [string](#string) |  | CoW backend that produced this snapshot (xfs｜s3). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend that produced this snapshot (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
 
 
 
@@ -1638,7 +1639,7 @@ RestartStats is the sandbox-level restart bookkeeping exposed on List.
 | meta_dir | [string](#string) |  | Optional snapshot metadata directory. Empty means &#34;resolve from local catalog using snapshotID&#34;. |
 | new_gen | [uint32](#uint32) |  | New sandbox rootfs generation to derive. |
 | desired_size | [uint64](#uint64) |  | Minimum rootfs size after deriving the new generation. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means: use catalog, else xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means: use catalog, else xfs. |
 
 
 
@@ -1689,7 +1690,7 @@ RestartStats is the sandbox-level restart bookkeeping exposed on List.
 | network_type | [string](#string) |  | NetworkType default to tap |
 | namespace | [string](#string) |  | user define namespace |
 | cube_network_config | [CubeNetworkConfig](#cubelet-services-cubebox-v1-CubeNetworkConfig) | optional | Egress network policy for the sandbox template/runtime. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜s3). Empty means xfs. Used when Create restores from a snapshot / pause-snap. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. Used when Create restores from a snapshot / pause-snap. |
 | restart_policy | [string](#string) |  | restart_policy is Never, OnFailure or Always (RESTART_POLICY_* also accepted). Empty means Never. OnFailure and Always persist the request for later restarts. |
 | restart_backoff | [RestartBackoffConfig](#cubelet-services-cubebox-v1-RestartBackoffConfig) |  |  |
 | snapshot_mode | [string](#string) |  | snapshot_mode describes the snapshot this sandbox is created from: &#34;full&#34; (memory restore) or &#34;fs-only&#34; (cold boot). Empty means full. It is set by Master from the snapshot record; clients cannot set it. |
@@ -2566,7 +2567,7 @@ Service for handling image operations.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs. |
+| backend | [string](#string) |  | xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs. |
 
 
 
@@ -2583,7 +2584,7 @@ Service for handling image operations.
 | ----- | ---- | ----- | ----------- |
 | request_id | [string](#string) |  |  |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs | jfs | s3 (s3 is deprecated as of v0.9.0); empty defaults to xfs. |
+| backend | [string](#string) |  | xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs. |
 | wait_ready_ms | [int32](#int32) |  | When &gt; 0, hold the reply until the upload state is ready or failed, or this many milliseconds pass, so the caller learns of it at once instead of polling. A Cubelet without this field answers immediately. |
 
 
@@ -2656,7 +2657,7 @@ many snapshot packages on one node in a single RPC.
 | namespace | [string](#string) |  | namespace is the containerd namespace. |
 | volume_id | [string](#string) |  | volume_id is the CubeMaster VolumeRecord identifier. Used as the ref-count DB key for cross-sandbox deduplication. |
 | volume_base_dir | [string](#string) |  | volume_base_dir is the parent directory that Cubelet requires the plugin to mount this volume under. The plugin MUST return a host_path located inside this directory (typically &#34;&lt;volume_base_dir&gt;/&lt;plugin&gt;-&lt;volume_id&gt;&#34;). Cubelet rejects the attach if host_path is not within volume_base_dir. |
-| ref_count | [int64](#int64) |  | ref_count is the number of sandboxes already attached to this volume BEFORE this call (i.e. the pre-attach count). 0 → first attach; plugin should perform host-level setup. |
+| ref_count | [int64](#int64) |  | ref_count is the number of sandboxes already attached to this volume BEFORE this call (i.e. the pre-attach count). 0 → not mounted on the host (first attach on this node, or the mount was lost in a host reboot); plugin should perform host-level setup. |
 | private_data | [string](#string) |  | private_data is opaque plugin state returned by Create and persisted in t_cube_volume. CubeMaster forwards it on sandbox create so Attach can reuse Create-time context without a second control-plane round-trip. Max length: 1024 bytes. May be empty. |
 
 

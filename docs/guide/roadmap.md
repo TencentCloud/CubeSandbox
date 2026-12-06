@@ -24,9 +24,9 @@ Automatic detection and recovery of sandboxes in abnormal states — crashed VMs
 
 Richer scheduling capabilities including resource-aware placement, affinity/anti-affinity rules, and priority classes. Also covers operational tooling: live resource rebalancing and node drain with sandbox migration.
 
-### S3 Performance and Cost Optimization
+### Storage Performance and Cost Optimization
 
-Cross-node pause/resume and volumes already persist through S3-compatible object storage. Next is to cut both latency and bill: incremental uploads, better local cache, and cheaper storage classes so snapshot transfer and volume I/O stay fast without paying full-object prices every time.
+Shared snapshots (via JuiceFS) and persistent Volumes already support S3-compatible object storage. Next is to cut both latency and bill: better local caching, faster block/artifact transfers, and lower-cost storage classes for JuiceFS, S3 Volumes, and template artifacts.
 
 ### Filesystem-Only Snapshots
 

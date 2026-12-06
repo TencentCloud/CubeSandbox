@@ -232,7 +232,7 @@ const rows = [
   { category: 'platform', api: 'Secret.*', status: 'missing', cube: 'Deployment secret store', en: 'Cube has no E2B Secrets API; secrets belong to the deployment or CubeEgress.', zh: 'Cube 没有 E2B Secrets API；密钥由部署系统或 CubeEgress 管理。' },
   { category: 'platform', api: 'AsyncSandbox / async resources', status: 'missing', cube: 'Node.js SDK / executor', en: 'Cube Python is synchronous; use the native Node.js or Go SDKs for async code.', zh: 'Cube Python 是同步 API；异步场景请使用原生 Node.js 或 Go SDK。' },
   { category: 'extension', api: 'sandbox.rollback()', status: 'extension', cube: 'sandbox.rollback()', en: 'Cube restores filesystem and memory in place while retaining the sandbox ID. E2B has snapshots and forks but no equivalent in-place rollback method.', zh: 'Cube 可在保持沙箱 ID 不变的情况下原地恢复文件系统和内存；E2B 有快照和 fork，但没有等价的原地回滚方法。' },
-  { category: 'storage', api: 'Sandbox.create(template=snapshot_id)', status: 'partial', cube: 'Sandbox.create(template=snapshot_id)', en: 'Both SDKs can create a new sandbox from a snapshot ID. With E2B snapshots are always portable across the hosted fleet; with Cube, cross-node placement needs an S3-backed, remotely ready snapshot on a host-compatible node — same-node restores work with local storage.', zh: '双方都支持用快照 ID 创建新沙箱。E2B 的快照在托管集群内天然可跨节点恢复；Cube 的跨节点恢复要求快照使用 S3 后端、远端状态就绪且宿主机兼容，同节点恢复使用本地存储即可。' },
+  { category: 'storage', api: 'Sandbox.create(template=snapshot_id)', status: 'partial', cube: 'Sandbox.create(template=snapshot_id)', en: 'Both SDKs can create a new sandbox from a snapshot ID. With E2B snapshots are always portable across the hosted fleet; with Cube, cross-node placement needs a JuiceFS-backed (jfs), remotely ready snapshot on a host-compatible node — same-node restores work with local storage.', zh: '双方都支持用快照 ID 创建新沙箱。E2B 的快照在托管集群内天然可跨节点恢复；Cube 的跨节点恢复要求快照使用 JuiceFS 共享后端（jfs）、远端状态就绪且宿主机兼容，同节点恢复使用本地存储即可。' },
   { category: 'extension', api: 'Volume.create(driver=...) / VolumeMount(read_only=True)', status: 'extension', cube: 'cubesandbox.Volume', en: 'The shared volume workflow is E2B-compatible; these two options are Cube-only: picking an operator-installed volume driver and making a single attachment read-only.', zh: 'Volume 的增删改查与挂载是双方共有的 E2B 兼容工作流；只有这两个参数是 Cube 独有的：指定运维方安装的 Volume 驱动、把某一次挂载设为只读。' },
   { category: 'extension', api: 'sandbox.update_network(rules=...)', status: 'extension', cube: 'sandbox.update_network()', en: 'Cube adds ordered L7 rules: allow or deny by host, port, or path, plus audit and header injection.', zh: 'Cube 增加有序 L7 规则：可按主机、端口、路径放行或拒绝，并支持审计和请求头注入。' },
   { category: 'extension', api: 'Sandbox.create(distribution_scope=...)', status: 'extension', cube: 'Sandbox.create()', en: 'Cube can restrict eligible compute nodes or pin a sandbox to one node. E2B does not expose equivalent placement control in its public SDK.', zh: 'Cube 可以限制沙箱可调度的计算节点，或将其固定到单个节点；E2B 公共 SDK 没有等价的放置控制。' },
@@ -800,7 +800,7 @@ with Sandbox.create() as source:
     snapshot = source.create_snapshot()
 
 try:
-    # Cross-node placement requires an S3-backed, remotely ready snapshot.
+    # Cross-node placement requires a remotely ready shared snapshot (backend="jfs").
     with Sandbox.create(template=snapshot.snapshot_id) as restored:
         print(restored.files.read("/tmp/state.txt"))
 finally:
@@ -863,7 +863,7 @@ const zhComments = {
   '# Install e2b-code-interpreter and use its matching version.': '# 需要安装 e2b-code-interpreter，并与 e2b SDK 版本保持匹配。',
   '# Building can take several minutes and creates a project template.': '# 构建可能需要几分钟，并会在当前项目中创建模板。',
   '# Values are write-only.': '# 密钥值只可写入，不会由查询接口返回。',
-  '# Cross-node placement requires an S3-backed, remotely ready snapshot.': '# 跨节点调度要求快照使用 S3 后端，并且远端状态已经就绪。',
+  '# Cross-node placement requires a remotely ready shared snapshot (backend="jfs").': '# 跨节点调度要求使用共享后端（backend="jfs"）且远端状态已就绪的快照。',
   '# CUBE_VOLUME_DRIVER must name a configured Cube volume plugin.': '# CUBE_VOLUME_DRIVER 必须指向已经配置的 Cube Volume 插件。',
   '# Use a compute-node ID or host IP reported by CubeOps.': '# 使用 CubeOps 返回的计算节点 ID 或宿主机 IP。',
   '# The base sandbox-code template does not include Git.': '# 基础 sandbox-code 模板默认不包含 Git。',

@@ -725,7 +725,7 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0).
+        description: Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         required: false
         schema:
           type: string
@@ -1771,7 +1771,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Empty means xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
         keepMemory:
           type:
           - boolean
@@ -1832,7 +1832,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3"/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0).
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -2456,7 +2456,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
@@ -2870,7 +2870,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
         snapshotID:
           type: string
     RollbackResponse:
@@ -3300,7 +3300,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3312,7 +3312,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
     SnapshotListItem:
@@ -3333,7 +3333,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         createdAt:
           type:
           - string
@@ -3354,7 +3354,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
         status:

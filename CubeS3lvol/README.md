@@ -1,11 +1,10 @@
 # s3lvol
 
 > **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> CubeS3lvol (`backend=s3`) is deprecated and in maintenance-only mode (critical
-> bug fixes only; no new features). For cross-node pause/resume, snapshots, and
-> template sharing, migrate to the JuiceFS COW backend (`backend=jfs`; see
-> `docs/guide/cross-node-snapshot/juicefs.md`). S3 Volume plugins, S3 template
-> artifact storage (`s3Backed`), and CubeOps S3 warehouse are unaffected.
+> CubeS3lvol (`backend=s3`) is deprecated. For cross-node pause/resume,
+> snapshots, and template sharing, use JuiceFS (`backend=jfs`; see
+> `docs/guide/cross-node-snapshot/juicefs.md`). S3 Volume plugins and S3
+> template artifact storage (`s3Backed`) are unaffected.
 
 Block storage on S3: an NVMe/TCP target that keeps a volume's data in object
 storage, with the local disk used only for the WAL and the metadata journal.

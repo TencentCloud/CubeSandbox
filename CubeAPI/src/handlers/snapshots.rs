@@ -46,6 +46,7 @@ pub async fn create_snapshot(
 
     let mode = normalize_request(body.mode.as_deref(), body.memory, body.keep_memory)
         .map_err(|e| AppError::BadRequest(e.message()))?;
+    let requested_backend = body.backend.clone();
     let info: SnapshotInfo = state
         .services
         .snapshots
@@ -58,7 +59,14 @@ pub async fn create_snapshot(
         "create_snapshot: success"
     );
 
-    Ok((StatusCode::CREATED, Json(info)))
+    let mut headers = HeaderMap::new();
+    super::warn_and_attach_s3_deprecation(
+        "POST /sandboxes/{id}/snapshots",
+        requested_backend.as_deref(),
+        &mut headers,
+    );
+
+    Ok((StatusCode::CREATED, headers, Json(info)))
 }
 
 // ── GET /snapshots ────────────────────────────────────────────────────────
@@ -102,6 +110,11 @@ pub async fn list_snapshots(
             headers.insert("x-next-token", v);
         }
     }
+    super::warn_and_attach_s3_deprecation(
+        "GET /snapshots",
+        params.backend.as_deref(),
+        &mut headers,
+    );
 
     Ok((StatusCode::OK, headers, Json(items)))
 }
@@ -143,6 +156,7 @@ pub async fn rollback_sandbox(
         "rollback_sandbox"
     );
 
+    let requested_backend = body.backend.clone();
     let resp = state
         .services
         .snapshots
@@ -156,5 +170,12 @@ pub async fn rollback_sandbox(
         "rollback_sandbox: success"
     );
 
-    Ok((StatusCode::OK, Json(resp)))
+    let mut headers = HeaderMap::new();
+    super::warn_and_attach_s3_deprecation(
+        "POST /sandboxes/{id}/rollback",
+        requested_backend.as_deref(),
+        &mut headers,
+    );
+
+    Ok((StatusCode::OK, headers, Json(resp)))
 }

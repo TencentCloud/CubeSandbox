@@ -152,8 +152,15 @@ pub async fn create_template(
     State(state): State<AppState>,
     Json(body): Json<CreateTemplateRequest>,
 ) -> AppResult<impl IntoResponse> {
+    let requested_backend = body.backend.clone();
     let job = state.services.templates.create_template(body).await?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    let mut headers = HeaderMap::new();
+    super::warn_and_attach_s3_deprecation(
+        "POST /templates",
+        requested_backend.as_deref(),
+        &mut headers,
+    );
+    Ok((StatusCode::ACCEPTED, headers, Json(job)))
 }
 
 // ─── POST /templates/:templateID (rebuild) ────────────────────────────────────

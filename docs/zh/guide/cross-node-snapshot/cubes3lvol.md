@@ -1,11 +1,11 @@
 # CubeS3lvol 服务配置
 
 ::: warning 即将废弃（自 v0.9.0 起）
-CubeS3lvol（`backend=s3`）已自 **v0.9.0** 起标记为**即将废弃（Deprecated）**，计划在 **v1.0.0** 中移除（以 JuiceFS 后端达到 GA 为前提）；当前仅提供必要的关键缺陷修复，不再新增特性。
+CubeS3lvol（`backend=s3`）已自 **v0.9.0** 起标记为**即将废弃（Deprecated）**，计划在 **v1.0.0** 中移除。
 
-- **替代方案**：跨节点模板共享、暂停/恢复与快照能力请迁移至 [JuiceFS COW 后端（`backend=jfs`，当前为预览版）](./juicefs.md)；单机场景继续使用默认 `xfs` 后端。
-- **影响范围**：仅废弃 `CubeS3lvol`（`backend=s3`）；**S3 Volume 插件、S3 模板制品存储（`s3Backed`）、CubeOps S3 组件仓库以及 JuiceFS 对接 S3/COS/MinIO 均不受影响**。
-- **迁移说明**：已有的 `s3` 模板与快照不支持原地转换为 `jfs`，切换后端后需使用 `--backend jfs` 重新创建模板。
+- **替代方案**：跨节点模板共享、暂停/恢复与快照请改用 [JuiceFS（`backend=jfs`，预览版）](./juicefs.md)；单机场景继续使用默认的 `xfs` 后端。
+- **不受影响的功能**：仅 `CubeS3lvol`（`backend=s3`）即将废弃，**S3 Volume 插件、S3 模板制品存储（`s3Backed`）以及 JuiceFS 对接 S3/COS/MinIO 均不受影响**。
+- **存量资源说明**：已有的 `s3` 模板与快照不支持原地转换为 `jfs`，请使用 `--backend jfs` 重新创建模板。
 :::
 
 ### v1.0.0 移除前的 `s3` 资源清理清单
