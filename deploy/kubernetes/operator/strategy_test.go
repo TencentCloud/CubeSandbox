@@ -22,13 +22,13 @@ type fakeStrategy struct {
 
 func (*fakeStrategy) Name() string { return "test-strategy" }
 
-func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet) (bool, string, error) {
+func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet, _ []string) (bool, string, error) {
 	if !s.prepareReady && set.Annotations[upgradePhaseKey] == "" {
 		return false, "pausing", nil
 	}
 	s.prepared = append(s.prepared, node.Name)
 	if node.Name == s.failPrepare {
-		return false, "pausing", errors.New("drain blocked")
+		return false, "uploading", errors.New("drain blocked")
 	}
 	if !s.prepareReady {
 		return false, "pausing", nil
@@ -66,6 +66,10 @@ func TestStrategyErrorKeepsOtherNodesMoving(t *testing.T) {
 	}
 	if !slices.Equal(strategy.prepared, []string{first.Name, second.Name}) {
 		t.Fatalf("another in-progress node was blocked: %v", strategy.prepared)
+	}
+	failed, err := sets.Get(ctx, desiredSet(config, options, template, first.Name).Name, metav1.GetOptions{})
+	if err != nil || failed.Annotations[upgradePhaseKey] != "preparing:uploading" {
+		t.Fatalf("failed node must report the upload stage: %v %v", failed, err)
 	}
 	set, err := sets.Get(ctx, desiredSet(config, options, template, second.Name).Name, metav1.GetOptions{})
 	if err != nil || set.Annotations[upgradePhaseKey] != "finalizing:resuming" {

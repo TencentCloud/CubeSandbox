@@ -17,7 +17,7 @@
 {{- if ne $strategy.type "pause-resume" }}
 {{- fail "unsupported nodeRollout.upgradeStrategy.type (supported: pause-resume)" }}
 {{- end }}
-{{- if or (hasKey $strategy "drainTimeoutSeconds") (hasKey $strategy "pauseConcurrency") (hasKey $strategy "resumeConcurrency") }}
+{{- if or (hasKey $strategy "drainTimeoutSeconds") (hasKey $strategy "pauseConcurrency") (hasKey $strategy "resumeConcurrency") (hasKey $strategy "uploadPolicy") (hasKey $strategy "uploadTimeoutSeconds") }}
 {{- fail "pause-resume settings must be under nodeRollout.upgradeStrategy.pauseResume" }}
 {{- end }}
 {{- $external := .Values.externalControlPlane }}
@@ -25,6 +25,16 @@
 {{- fail "pause-resume requires CubeOps and CubeMaster endpoints" }}
 {{- end }}
 {{- $pause := $strategy.pauseResume | default dict }}
+{{- if hasKey $pause "uploadPolicy" }}
+{{- if or (not (kindIs "string" $pause.uploadPolicy)) (not (has $pause.uploadPolicy (list "" "local" "upload"))) }}
+{{- fail "nodeRollout.upgradeStrategy.pauseResume.uploadPolicy must be local or upload" }}
+{{- end }}
+{{- end }}
+{{- if hasKey $pause "uploadTimeoutSeconds" }}
+{{- if or (kindIs "string" $pause.uploadTimeoutSeconds) (not (regexMatch "^[1-9][0-9]*$" (toString $pause.uploadTimeoutSeconds))) }}
+{{- fail "nodeRollout.upgradeStrategy.pauseResume.uploadTimeoutSeconds must be a positive integer" }}
+{{- end }}
+{{- end }}
 {{- if or (lt (int $pause.drainTimeoutSeconds) 1) (lt (int $pause.pauseConcurrency) 1) (lt (int $pause.resumeConcurrency) 1) }}
 {{- fail "pause-resume requires a positive drain timeout and pause/resume concurrency" }}
 {{- end }}

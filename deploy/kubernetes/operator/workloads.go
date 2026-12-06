@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 
 	apps "k8s.io/api/apps/v1"
@@ -24,13 +25,47 @@ const (
 	provisioningKey   = "cube.tencent.com/provisioning"
 	collectorLabel    = "cube.tencent.com/node-otelcol-config"
 	collectorConfig   = "config-node-otelcol.yaml"
+	storageBackendKey = "cube.tencent.com/storage-backend"
 )
 
 type nodeWorkload struct {
-	Name         string               `json:"name"`
-	NamePrefix   string               `json:"namePrefix"`
-	NodeSelector map[string]string    `json:"nodeSelector"`
-	Template     core.PodTemplateSpec `json:"-"`
+	Name           string               `json:"name"`
+	NamePrefix     string               `json:"namePrefix"`
+	NodeSelector   map[string]string    `json:"nodeSelector"`
+	StorageBackend string               `json:"storageBackend"`
+	Template       core.PodTemplateSpec `json:"-"`
+}
+
+func storageBackend(set *apps.StatefulSet) string {
+	if backend := set.Annotations[storageBackendKey]; backend != "" {
+		return normalizeBackend(backend)
+	}
+	if set.Labels[componentLabel] == juiceComponent {
+		return "jfs"
+	}
+	return ""
+}
+
+func (s settings) storageChanges(config *core.ConfigMap, node *core.Node, live nodeSets) (desired []*apps.StatefulSet, changed bool, stopping []string) {
+	for _, workload := range s.Workloads {
+		if workload.StorageBackend == "" || !workload.matches(node) {
+			continue
+		}
+		target := workload.desired(config, s, node.Name)
+		desired = append(desired, target)
+		current := live[workload.Name]
+		if current == nil || scaledDown(current) || current.Annotations[hashKey] != target.Annotations[hashKey] {
+			changed = true
+			if current != nil && !scaledDown(current) {
+				backend := storageBackend(current)
+				if backend == "" {
+					backend = workload.StorageBackend
+				}
+				stopping = append(stopping, backend)
+			}
+		}
+	}
+	return desired, changed, stopping
 }
 
 type nodeSets map[string]*apps.StatefulSet
@@ -70,6 +105,9 @@ func (w nodeWorkload) desired(config *core.ConfigMap, options settings, node str
 	if w.Name != cubeNodeComponent {
 		delete(set.Annotations, upgradeStrategyKey)
 	}
+	if w.StorageBackend != "" {
+		set.Annotations[storageBackendKey] = w.StorageBackend
+	}
 	return set
 }
 
@@ -79,6 +117,9 @@ func applyTemplate(current, desired *apps.StatefulSet) {
 	}
 	current.Spec.Template = desired.Spec.Template
 	current.Annotations[hashKey] = desired.Annotations[hashKey]
+	if backend := desired.Annotations[storageBackendKey]; backend != "" {
+		current.Annotations[storageBackendKey] = backend
+	}
 }
 
 func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.ConfigMap, options settings, node *core.Node, live nodeSets, provisioning, inScope, canStart bool, stage position) (blocked, started bool, err error) {
@@ -94,11 +135,15 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 		}
 		current := live[workload.Name]
 		allowChange := provisioning || inScope
-		if workload.Name == juiceComponent && !provisioning {
-			if !recoveringNode || current == nil {
+		if workload.StorageBackend != "" && !provisioning {
+			switch {
+			case !stable(live[cubeNodeComponent]) && (current == nil || !stable(current)):
+				allowChange = current == nil && allowChange
+			case current != nil && recoveringNode:
+				allowChange = false
+			default:
 				continue
 			}
-			allowChange = false
 		}
 		desired := workload.desired(config, options, node.Name)
 		if workload.Name == otelComponent && allowChange && (canStart || provisioning) && (current == nil || current.Annotations[hashKey] != desired.Annotations[hashKey]) {
@@ -110,7 +155,7 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 			return blocked, started, err
 		}
 	}
-	for _, component := range []string{pvmComponent, juiceComponent, otelComponent} {
+	for _, component := range retireableComponents(live) {
 		if (component == pvmComponent) != (stage == beforeCubeNode) {
 			continue
 		}
@@ -123,6 +168,17 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 		}
 	}
 	return false, false, nil
+}
+
+func retireableComponents(live nodeSets) []string {
+	components := []string{pvmComponent, otelComponent}
+	for component, set := range live {
+		if storageBackend(set) != "" {
+			components = append(components, component)
+		}
+	}
+	slices.Sort(components)
+	return components
 }
 
 func (options settings) retireWorkload(name string, node *core.Node, inScope bool) bool {

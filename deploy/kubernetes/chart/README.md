@@ -910,6 +910,10 @@ CubeOps and CubeMaster, does not migrate TAPs, and leaves already-paused
 sandboxes alone. It does not preserve active connections. Its drain timeout
 and pause/resume concurrency settings live under `nodeRollout.upgradeStrategy.pauseResume`.
 
+`pauseResume.uploadPolicy` defaults to `local`: only storage replacement waits for
+its remote pause snapshots. Use `upload` to wait during Big Pod upgrades as well.
+See the [pause snapshot upload policy](https://cubesandbox.com/guide/kubernetes/upgrade#pause-snapshot-upload-policy).
+
 Before rolling a healthy node to new runtime images, the operator
 runs a temporary `*-prepull` Pod on that node. The old Big Pod stays up until
 the pre-pull succeeds. If it is stuck, check the pre-pull Pod events for image

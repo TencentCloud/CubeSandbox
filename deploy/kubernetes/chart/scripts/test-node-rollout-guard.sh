@@ -30,6 +30,19 @@ render | grep -F -A 1 'resourceNames: ["cube-node-template"]' | grep -Fx '    ve
 [[ $(settings --set "$scope.nodes=null,$scope.excludeNodes=null" --set-json "$scope.nodeSelector={}") == "$(settings)" ]]
 features=(--set cubeJuiceFS.enabled=true,observability.enabled=true)
 cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$scope.nodes={worker}" | sed -n '/^  template-/,$p')
+pause="$scope.upgradeStrategy.pauseResume"
+cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  template-/,$p')
+render | sed -n '/^  settings.json: |/{n;p;}' | jq -e '.upgradeStrategy.pauseResume | .uploadPolicy == "local" and .uploadTimeoutSeconds == 600' >/dev/null
+render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
+  (.upgradeStrategy.pauseResume | .uploadPolicy == "upload" and .uploadTimeoutSeconds == 1800) and
+  (.workloads[] | select(.name == "cube-juicefs") | .storageBackend == "jfs")
+' >/dev/null
+reject 'uploadPolicy must be local or upload' --set "$pause.uploadPolicy=true"
+reject 'uploadPolicy must be local or upload' --set "$pause.uploadPolicy=invalid"
+reject 'uploadTimeoutSeconds must be a positive integer' --set "$pause.uploadTimeoutSeconds=0"
+reject 'uploadTimeoutSeconds must be a positive integer' --set-json "$pause.uploadTimeoutSeconds=1.5"
+reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadPolicy=upload"
+reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadTimeoutSeconds=900"
 render "${features[@]}" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
   [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-node", "node-otelcol"]
 ' >/dev/null

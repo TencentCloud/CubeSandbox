@@ -175,7 +175,7 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` 用 `placement.compute`（**不含** `allow-pvm-bootstrap`）。`cube-node-pvm` 用 `placement.pvm`（含 `allow-pvm-bootstrap`），因此非 PVM 节点不会拉取 `cube-pvm-host-bootstrap` 大镜像。
 
-Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Big Pod 和 node Collector 的更新顺序；JuiceFS 与 Big Pod 共用一次暂停恢复。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 由格式化 Job 初始化共享卷，挂载通过
+Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Big Pod 和 node Collector 的更新顺序。JuiceFS 独立于 Big Pod，但两者共用一次暂停恢复；替换存储前，Operator 会等待对应暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 由格式化 Job 初始化共享卷，挂载通过
 `/data/cubelet` 传播。默认由独立 Redis StatefulSet 保存 JuiceFS 元数据
 （不复用 Cube 业务 Redis）；设置外部 `cubeJuiceFS.metadata.url` 时不创建它。
 无状态控制面（master/api/ops/webui/proxy/lifecycle/cubemastercli）

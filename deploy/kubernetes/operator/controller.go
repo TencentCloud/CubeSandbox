@@ -139,6 +139,12 @@ func (c *controller) loadConfig(ctx context.Context) (*core.ConfigMap, settings,
 			return nil, options, nil, fmt.Errorf("invalid workload %s", workload.Name)
 		}
 		workload.Template.Labels = labels.Merge(workload.Template.Labels, map[string]string{componentLabel: workload.Name})
+		if workload.StorageBackend != "" {
+			workload.StorageBackend = normalizeBackend(workload.StorageBackend)
+			if template != nil || workload.Name == cubeNodeComponent || workload.StorageBackend == "xfs" {
+				return nil, options, nil, fmt.Errorf("storage workload %s must use a remote backend and precede cube-node", workload.Name)
+			}
+		}
 		if workload.Name == cubeNodeComponent {
 			options.NamePrefix = workload.NamePrefix
 			template = &workload.Template
@@ -223,7 +229,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			c.upgradeActive = true
 		}
 		component := set.Labels[componentLabel]
-		if component == cubeNodeComponent || component == juiceComponent {
+		if component == cubeNodeComponent || storageBackend(set) != "" {
 			if err := c.reconcilePDB(ctx, set); err != nil {
 				reconcileErr = errors.Join(reconcileErr, err)
 			}
@@ -318,24 +324,18 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			continue
 		}
 		if operation := current.Annotations[restartOperationKey]; operation != "" {
-			reconcileErr = errors.Join(reconcileErr, c.reconcileRestart(ctx, options, node, current, live[juiceComponent], operation))
+			reconcileErr = errors.Join(reconcileErr, c.reconcileRestart(ctx, options, node, current, live, operation))
 			continue
 		}
 		currentHash, desiredHash := current.Annotations[hashKey], desired.Annotations[hashKey]
 		pull := pendingPrepull(current, pulling)
-		juice := live[juiceComponent]
-		juiceDesired, juiceEnabled := options.workload(juiceComponent, node)
-		var desiredJuice *apps.StatefulSet
-		if juiceEnabled {
-			desiredJuice = juiceDesired.desired(config, options, node.Name)
-		}
-		juiceChanged := desiredJuice != nil && (juice == nil || juice.Annotations[hashKey] != desiredJuice.Annotations[hashKey])
+		desiredStorage, storageChanged, stoppingBackends := options.storageChanges(config, node, live)
 		if phase == applyingPhase {
-			reconcileErr = errors.Join(reconcileErr, c.applyNodeUpgrade(ctx, current, desired, juice, desiredJuice))
+			reconcileErr = errors.Join(reconcileErr, c.applyNodeUpgrade(ctx, current, desired, live, desiredStorage))
 			continue
 		}
 		preparing := isPreparingPhase(phase)
-		cancelPreparation := preparing && (!inScope || (currentHash == desiredHash && !juiceChanged) || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
+		cancelPreparation := preparing && (!inScope || (currentHash == desiredHash && !storageChanged) || current.Annotations[upgradeStrategyKey] != options.strategy.Name())
 		cancelFinalization := inScope && phase != "" && !preparing && currentHash != desiredHash && stable(current)
 		if cancelPreparation || cancelFinalization {
 			if cancelPreparation {
@@ -346,7 +346,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		if finishProvisioning || (currentHash == desiredHash && (!inScope || !juiceChanged || (phase != "" && !preparing))) || (!inScope && (phase != "" || stable(current))) {
+		if finishProvisioning || (currentHash == desiredHash && (!inScope || !storageChanged || (phase != "" && !preparing))) || (!inScope && (phase != "" || stable(current))) {
 			c.cleanupPrepull(ctx, current, pull)
 			if !stable(current) {
 				if err := c.recoverStuckPod(ctx, current); err != nil {
@@ -411,7 +411,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			continue
 		}
-		ready, detail, err := options.strategy.Prepare(ctx, node, current)
+		ready, detail, err := options.strategy.Prepare(ctx, node, current, stoppingBackends)
 		if needsSlot && (ready || detail != "" || err != nil) {
 			unavailable++
 		}
@@ -424,14 +424,11 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			}
 			phase = current.Annotations[upgradePhaseKey]
 			c.upgradeActive = true
-			ready, detail, err = options.strategy.Prepare(ctx, node, current)
+			ready, detail, err = options.strategy.Prepare(ctx, node, current, stoppingBackends)
 		}
-		if err != nil {
+		if err != nil || !ready {
 			reconcileErr = errors.Join(reconcileErr, err)
-			continue
-		}
-		if !ready {
-			if phase != "" {
+			if phase != "" && (detail != "" || err == nil) {
 				if err := c.updateUpgradePhase(ctx, current, strategyPhase(preparingPhase, detail)); err != nil {
 					return errors.Join(reconcileErr, err)
 				}
@@ -441,7 +438,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if wasStable {
 			current.Annotations[lastReadyKey] = currentHash
 		}
-		if juiceChanged {
+		if storageChanged {
 			current.Annotations[upgradePhaseKey] = applyingPhase
 			_, err = sets.Update(ctx, current, metav1.UpdateOptions{})
 			reconcileErr = errors.Join(reconcileErr, err)
@@ -461,9 +458,9 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items))
 }
 
-func (c *controller) applyNodeUpgrade(ctx context.Context, current, desired, juice, desiredJuice *apps.StatefulSet) error {
-	if desiredJuice != nil {
-		blocked, _, err := c.reconcileAuxiliary(ctx, juice, desiredJuice, true, true)
+func (c *controller) applyNodeUpgrade(ctx context.Context, current, desired *apps.StatefulSet, live nodeSets, storage []*apps.StatefulSet) error {
+	for _, target := range storage {
+		blocked, _, err := c.reconcileAuxiliary(ctx, live[target.Labels[componentLabel]], target, true, true)
 		if err != nil || blocked {
 			return err
 		}

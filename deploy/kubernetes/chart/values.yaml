@@ -844,6 +844,10 @@ nodeRollout:
       drainTimeoutSeconds: 600
       pauseConcurrency: 8
       resumeConcurrency: 8
+      # local: wait only before replacing a storage workload; upload: wait before any rollout.
+      uploadPolicy: local
+      # Upload wait budget, independent of drainTimeoutSeconds.
+      uploadTimeoutSeconds: 600
   operator:
     replicas: 2
     resources:
@@ -1339,7 +1343,8 @@ cubeJuiceFS:
   root: "."
   cacheDir: /data/cubelet/jfs-cache
   cacheSizeMB: 102400
-  terminationGracePeriodSeconds: 120
+  # Extra time to unmount after the shutdown drain wait.
+  terminationGracePeriodSeconds: 30
   mountOptions:
     - --writeback
     - --prefetch

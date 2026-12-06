@@ -24,9 +24,11 @@ type upgradeStrategyConfig struct {
 }
 
 type pauseResumeConfig struct {
-	DrainTimeoutSeconds int `json:"drainTimeoutSeconds"`
-	PauseConcurrency    int `json:"pauseConcurrency"`
-	ResumeConcurrency   int `json:"resumeConcurrency"`
+	DrainTimeoutSeconds  int    `json:"drainTimeoutSeconds"`
+	PauseConcurrency     int    `json:"pauseConcurrency"`
+	ResumeConcurrency    int    `json:"resumeConcurrency"`
+	UploadPolicy         string `json:"uploadPolicy"`
+	UploadTimeoutSeconds int    `json:"uploadTimeoutSeconds"`
 }
 
 func (config pauseResumeConfig) drainTimeout() time.Duration {
@@ -35,7 +37,7 @@ func (config pauseResumeConfig) drainTimeout() time.Duration {
 
 type upgradeStrategy interface {
 	Name() string
-	Prepare(context.Context, *core.Node, *apps.StatefulSet) (ready bool, phase string, err error)
+	Prepare(context.Context, *core.Node, *apps.StatefulSet, []string) (ready bool, phase string, err error)
 	Finalize(context.Context, *core.Node, *apps.StatefulSet) (done bool, phase string, err error)
 	Abort(ctx context.Context, set *apps.StatefulSet, retiring bool) (done bool, err error)
 }

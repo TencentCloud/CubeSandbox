@@ -149,6 +149,29 @@ If you detect an issue during green-batch verification, the blue batch remains c
 - **Strict node matching**: An unmatched entry in `nodes` or a filter matching zero compute nodes fails `helm upgrade` immediately to prevent accidental changes.
 - **Retries and verification scope**: After fixing image pull errors, simply rerun `helm upgrade`. `helm upgrade --wait` waits only for the current batch; `helm test` checks the health of all nodes in the cluster.
 
+### Pause snapshot upload policy
+
+The default (`uploadPolicy: local`) fits most clusters: Big Pod upgrades resume locally without restarting storage Pods, while upgrading an independent storage workload (such as JuiceFS) waits for its pause snapshots to finish uploading first.
+
+Set `uploadPolicy: upload` if you also want Big Pod upgrades to wait for remote pause snapshots (for example, to preserve cross-node recovery):
+
+| What is being upgraded? | `local` (default) | `upload` |
+| --- | --- | --- |
+| Big Pod only | Resume locally without waiting for remote uploads (independent storage Pods stay running) | Wait for remote pause snapshots to upload before replacing the Big Pod |
+| Independent storage (e.g., JuiceFS) | Wait for pause snapshots on the storage being replaced to upload | Wait for all remote pause snapshots to upload before replacing storage |
+
+```yaml
+nodeRollout:
+  upgradeStrategy:
+    pauseResume:
+      uploadPolicy: upload
+      uploadTimeoutSeconds: 600 # Upload wait timeout, separate from drainTimeoutSeconds
+```
+
+- Changing `uploadPolicy` or `uploadTimeoutSeconds` does not change Pod templates, but can unblock a rollout already waiting for uploads.
+- After an upload timeout, the Operator does not replace Pods automatically, even if uploads finish later. Increase `uploadTimeoutSeconds` to continue the rollout, or reapply the previous workload settings to cancel it and resume sandboxes.
+- When raising timeouts, make sure `nodeRollout.rolloutTimeoutSeconds` and Helm `--timeout` cover both drain and upload.
+
 ::: tip Alternative: scaling in fresh nodes to replace old ones
 Use this approach only after [the first migration to unified compute workloads](#migrating-from-legacy-daemonsets) is complete.
 
@@ -217,7 +240,7 @@ To restart a node's Big Pod or JuiceFS without rolling out template changes, del
 kubectl -n cube-system delete pod <pod-name>
 ```
 
-The operator automatically pauses running sandboxes on the node and resumes them once the replacement Pod is ready. This works even when `nodeRollout.enabled=false` and does not apply pending template updates.
+The Operator pauses running sandboxes and resumes them once the replacement Pod is ready. This works even when `nodeRollout.enabled=false` and does not apply pending template changes. Manual deletion is limited by the Pod's termination grace period. To ensure snapshots finish uploading before storage is replaced, use `helm upgrade`.
 
 - **Do not use `--force` or `--grace-period=0`**: forced deletion skips sandbox pause, losing unsnapshotted memory and potentially leaving orphaned sandbox runtimes in Pod network mode.
 - **Do not run `kubectl drain` directly on active compute nodes**: PodDisruptionBudgets block eviction; follow **Retiring a compute node** below for node maintenance.
@@ -225,7 +248,7 @@ The operator automatically pauses running sandboxes on the node and resumes them
 ### Retiring a compute node
 
 1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
-2. Drain existing sandboxes on the node.
+2. Drain existing sandboxes on the node. If JuiceFS is enabled, confirm there are no pending uploads in the node's local cache.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
 4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
 
@@ -257,9 +280,9 @@ Do not use the legacy host cleanup script for a mode switch (it deletes runtime 
 
 ### Changing JuiceFS enablement or storage configuration
 
-Once enabled, Pod-template changes such as image and mount options follow `nodeRollout`. The operator isolates the selected node, pauses its running sandboxes, and replaces the mount Pod. After the mount is Ready, it also updates the Big Pod if needed, then resumes only the sandboxes paused by this rollout. No manual Pod deletion is needed.
+Once enabled, image and mount-option changes follow `nodeRollout`. If the Big Pod also changes, the Operator updates it after the new mount is ready.
 
-Enabling or disabling JuiceFS on an existing release requires drained compute nodes, a full `nodeRollout` without filters, and temporary `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling, remove all JuiceFS-backed sandboxes (including paused ones), and remove the acknowledgement after completion.
+To enable or disable JuiceFS on an existing release, drain compute nodes, use an unfiltered `nodeRollout`, and temporarily set `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling it, remove all JuiceFS-backed sandboxes (including paused ones) and confirm there are no pending uploads in the node caches. Remove the acknowledgement after the upgrade.
 
 **Do not switch the JuiceFS storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
 

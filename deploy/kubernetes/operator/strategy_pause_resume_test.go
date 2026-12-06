@@ -30,8 +30,9 @@ type pauseTestAPI struct {
 	conflict        bool
 	loseReply       bool
 	failPause       string
-	lateSandbox     string
+	lateSandbox     upgradeSandbox
 	sandboxes       map[string]int
+	snapshots       map[string]upgradeSandbox
 	resumed         []string
 	resumeErrors    map[string]masterStatus
 	isolationWrites []bool
@@ -56,11 +57,17 @@ func (api *pauseTestAPI) ServeHTTP(writer http.ResponseWriter, req *http.Request
 		}
 		data := []upgradeSandbox{}
 		for id, status := range api.sandboxes {
-			data = append(data, upgradeSandbox{ID: id, Status: status})
+			snapshot := api.snapshots[id]
+			snapshot.ID, snapshot.Status = id, status
+			data = append(data, snapshot)
 		}
-		if api.lateSandbox != "" {
-			api.sandboxes[api.lateSandbox] = sandboxRunning
-			api.lateSandbox = ""
+		if late := api.lateSandbox; late.ID != "" {
+			api.sandboxes[late.ID] = late.Status
+			if api.snapshots == nil {
+				api.snapshots = map[string]upgradeSandbox{}
+			}
+			api.snapshots[late.ID] = late
+			api.lateSandbox = upgradeSandbox{}
 		}
 		write(map[string]any{"ret": masterStatus{Code: masterSuccess}, "data": data})
 	case "/cube/sandbox/update":
@@ -146,7 +153,7 @@ func TestPauseResumeLifecycle(t *testing.T) {
 			strategy := newStrategy()
 			prepare := func(expected string, ready bool) {
 				t.Helper()
-				got, phase, err := strategy.Prepare(ctx, node, set)
+				got, phase, err := strategy.Prepare(ctx, node, set, nil)
 				if err != nil || got != ready || phase != expected {
 					t.Fatalf("prepare = %v, %s, %v; want %v, %s", got, phase, err, ready, expected)
 				}
@@ -211,7 +218,7 @@ func TestPauseResumeDropsOnlyUnavailableSnapshots(t *testing.T) {
 			}}
 			newStrategy, node, set, _ := pauseFixture(t, api)
 			strategy := newStrategy()
-			if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+			if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 				t.Fatal(err)
 			}
 			state, err := strategy.loadState(ctx, set)
@@ -277,7 +284,7 @@ func TestPauseResumeBusyAndAbort(t *testing.T) {
 	strategy := newStrategy()
 	ctx := context.Background()
 	prepare := func() (bool, error) {
-		ready, _, err := strategy.Prepare(ctx, node, set)
+		ready, _, err := strategy.Prepare(ctx, node, set, nil)
 		return ready, err
 	}
 	for range 2 {
@@ -343,7 +350,7 @@ func TestPauseResumeBatchesFromPersistedState(t *testing.T) {
 	newStrategy, node, set, _ := pauseFixture(t, api)
 	strategy := newStrategy()
 	ctx := context.Background()
-	if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+	if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 		t.Fatal(err)
 	}
 	state, err := strategy.loadState(ctx, set)
@@ -382,7 +389,7 @@ func TestPauseFailureDoesNotBlockNextBatch(t *testing.T) {
 	ctx := context.Background()
 	prepare := func(s *pauseResumeStrategy) {
 		t.Helper()
-		if ready, _, err := s.Prepare(ctx, node, set); ready || err != nil {
+		if ready, _, err := s.Prepare(ctx, node, set, nil); ready || err != nil {
 			t.Fatalf("node should still be draining: %v, %v", ready, err)
 		}
 	}
@@ -418,7 +425,7 @@ func TestFailedPauseUnknownBlocksReplacement(t *testing.T) {
 		ctx := context.Background()
 		requireProgress := func() {
 			t.Helper()
-			if ready, _, err := strategy.Prepare(ctx, node, set); ready || err != nil {
+			if ready, _, err := strategy.Prepare(ctx, node, set, nil); ready || err != nil {
 				t.Fatalf("expected drain to continue: ready=%t err=%v", ready, err)
 			}
 		}
@@ -443,12 +450,12 @@ func TestFailedPauseUnknownBlocksReplacement(t *testing.T) {
 		}
 		if retry {
 			requireProgress()
-			if ready, _, err := strategy.Prepare(ctx, node, set); !ready || err != nil {
+			if ready, _, err := strategy.Prepare(ctx, node, set, nil); !ready || err != nil {
 				t.Fatalf("expected drain after a successful retry: ready=%t err=%v", ready, err)
 			}
 		} else {
 			advance(time.Duration(strategy.config.DrainTimeoutSeconds) * time.Second)
-			if ready, _, err := strategy.Prepare(ctx, node, set); ready || err == nil {
+			if ready, _, err := strategy.Prepare(ctx, node, set, nil); ready || err == nil {
 				t.Fatalf("unknown sandbox must block replacement at timeout: ready=%t err=%v", ready, err)
 			}
 		}
@@ -460,7 +467,7 @@ func TestAbortWaitsForInFlightPause(t *testing.T) {
 	newStrategy, node, set, advance := pauseFixture(t, api)
 	ctx := context.Background()
 	strategy := newStrategy()
-	if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+	if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 		t.Fatal(err)
 	}
 	state, err := strategy.loadState(ctx, set)
@@ -504,11 +511,11 @@ func TestExplicitRetirementDoesNotWaitForPod(t *testing.T) {
 	newStrategy, node, set, advance := pauseFixture(t, api)
 	ctx := context.Background()
 	strategy := newStrategy()
-	if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+	if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 		t.Fatal(err)
 	}
 	advance(schedulerSync)
-	if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+	if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := strategy.pods.Delete(ctx, set.Name+"-0", metav1.DeleteOptions{}); err != nil {
@@ -531,27 +538,27 @@ func TestExplicitRetirementDoesNotWaitForPod(t *testing.T) {
 }
 
 func TestPauseResumeRechecksEmptyInventory(t *testing.T) {
-	api := &pauseTestAPI{healthy: true, ip: "pod-address", lateSandbox: "late", sandboxes: make(map[string]int)}
+	api := &pauseTestAPI{healthy: true, ip: "pod-address", lateSandbox: upgradeSandbox{ID: "late", Status: sandboxRunning}, sandboxes: make(map[string]int)}
 	newStrategy, node, set, advance := pauseFixture(t, api)
 	ctx := context.Background()
 	strategy := newStrategy()
 	delete(set.Annotations, upgradePhaseKey)
-	if ready, phase, err := strategy.Prepare(ctx, node, set); ready || phase != "" || err != nil {
+	if ready, phase, err := strategy.Prepare(ctx, node, set, nil); ready || phase != "" || err != nil {
 		t.Fatalf("an unstable Pod must not start preparation: %v, %s, %v", ready, phase, err)
 	}
 	set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "ready", UpdateRevision: "ready"}
-	if ready, phase, err := strategy.Prepare(ctx, node, set); ready || phase != "isolating" || err != nil {
+	if ready, phase, err := strategy.Prepare(ctx, node, set, nil); ready || phase != "isolating" || err != nil {
 		t.Fatalf("a stable Pod must request preparation: %v, %s, %v", ready, phase, err)
 	}
 	if _, err := strategy.loadState(ctx, set); !apierrors.IsNotFound(err) {
 		t.Fatalf("preparation must be armed before creating state: %v", err)
 	}
 	set.Annotations[upgradePhaseKey] = preparingPhase
-	if _, _, err := strategy.Prepare(ctx, node, set); err != nil {
+	if _, _, err := strategy.Prepare(ctx, node, set, nil); err != nil {
 		t.Fatal(err)
 	}
 	advance(schedulerSync)
-	if ready, phase, err := strategy.Prepare(ctx, node, set); ready || phase != "pausing" || err != nil {
+	if ready, phase, err := strategy.Prepare(ctx, node, set, nil); ready || phase != "pausing" || err != nil {
 		t.Fatalf("late placement must prevent replacement: %v, %s, %v", ready, phase, err)
 	}
 	api.mu.Lock()

@@ -43,6 +43,35 @@ func TestLoadConfigNetworkMode(t *testing.T) {
 			if template.Spec.HostNetwork != test.hostNetwork || options.strategy.Name() != pauseResume {
 				t.Fatalf("unexpected hostNetwork=%t strategy=%s", template.Spec.HostNetwork, options.strategy.Name())
 			}
+			policy := options.strategy.(*pauseResumeStrategy).config
+			if policy.UploadPolicy != uploadPolicyLocal || policy.UploadTimeoutSeconds != 600 {
+				t.Fatalf("unexpected default upload settings: %+v", policy)
+			}
+		})
+	}
+}
+
+func TestLoadConfigRejectsInvalidStorageRollout(t *testing.T) {
+	const compute = `{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}`
+	const storage = `{"name":"cube-juicefs","namePrefix":"cube-juicefs","nodeSelector":{"compute":"true"},"storageBackend":"jfs"}`
+	for _, scenario := range []struct{ name, workloads, upload, want string }{
+		{name: "compute as storage", workloads: strings.Replace(compute, `"name":`, `"storageBackend":"jfs","name":`, 1), want: "storage workload cube-node"},
+		{name: "storage after compute", workloads: compute + "," + storage, want: "storage workload cube-juicefs"},
+		{name: "local storage", workloads: strings.Replace(storage, `"jfs"`, `"xfs"`, 1) + "," + compute, want: "storage workload cube-juicefs"},
+		{name: "invalid policy", upload: `,"uploadPolicy":"invalid"`, want: "unsupported pause-resume uploadPolicy"},
+		{name: "negative timeout", upload: `,"uploadTimeoutSeconds":-1`, want: "positive uploadTimeoutSeconds"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			config, _ := rolloutFixture()
+			config.Data["template-cube-juicefs.yaml"] = config.Data["template-cube-node.yaml"]
+			if scenario.workloads != "" {
+				config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], compute, scenario.workloads, 1)
+			}
+			config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"resumeConcurrency":8`, `"resumeConcurrency":8`+scenario.upload, 1)
+			ctrl := &controller{client: fake.NewSimpleClientset(config), namespace: config.Namespace, templateName: config.Name}
+			if _, _, _, err := ctrl.loadConfig(context.Background()); err == nil || !strings.Contains(err.Error(), scenario.want) {
+				t.Fatalf("loadConfig error = %v, want %q", err, scenario.want)
+			}
 		})
 	}
 }

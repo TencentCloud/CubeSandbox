@@ -32,8 +32,11 @@ type upgradeNode struct {
 }
 
 type upgradeSandbox struct {
-	ID     string `json:"sandbox_id"`
-	Status int    `json:"status"`
+	ID           string `json:"sandbox_id"`
+	Status       int    `json:"status"`
+	Backend      string `json:"backend"`
+	PauseStatus  string `json:"pause_status"`
+	RemoteStatus string `json:"remote_status"`
 }
 
 type upgradeAPI struct {

@@ -209,7 +209,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			}
 			line += " " + workload.Name + "=" + state
 		}
-		for _, component := range []string{pvmComponent, juiceComponent, otelComponent} {
+		for _, component := range retireableComponents(live) {
 			if live[component] != nil && options.retireWorkload(component, &node, target) {
 				allReady = false
 				line += " " + component + "=retiring"
