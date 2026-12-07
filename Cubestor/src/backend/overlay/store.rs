@@ -2121,16 +2121,19 @@ impl Image {
     fn discard_shared_block<P: Into<u64>>(&self, page: P, blk: u32) -> Result<()> {
         let data_begin = self.data_begin_for_page(page)?;
         let off = data_begin + (u64::from(blk) - 1) * u64::from(self.block_size);
-        if let Some(fd) = self.shared.as_deref().and_then(|volume| volume.raw_fd()) {
-            return self.discard_block(fd, data_begin, blk);
-        }
-        let zeros = vec![0u8; self.block_size as usize];
+        let len = u64::from(self.block_size);
         let volume = self.shared.as_deref().ok_or_else(|| {
             Error::einval(format!(
                 "{}: shared fallback needs a shared file",
                 self.name
             ))
         })?;
+        if volume.can_punch_hole() {
+            return volume
+                .zero_range(off, len)
+                .map_err(|e| Error::from_io(&format!("discard {}", self.name), e));
+        }
+        let zeros = vec![0u8; self.block_size as usize];
         volume_write(volume, off, &zeros)
             .map_err(|e| Error::from_io(&format!("discard {}", self.name), e))
     }

@@ -944,7 +944,7 @@ fn nbd_errno(errno: i32, flags: u16) -> u32 {
     match errno {
         0 => NBD_SUCCESS,
         libc::EROFS | libc::EPERM | libc::EACCES => NBD_EPERM,
-        libc::EIO => NBD_EIO,
+        libc::EIO | libc::EBADF | libc::ENOTCONN | libc::ESTALE => NBD_EIO,
         libc::ENOMEM => NBD_ENOMEM,
         libc::EDQUOT | libc::EFBIG | libc::ENOSPC => NBD_ENOSPC,
         libc::ESHUTDOWN => NBD_ESHUTDOWN,
@@ -1174,4 +1174,18 @@ pub fn finish_request<W: Write>(
         send_structured_block_status(state, writer, req, extents_buf)
     };
     FinishStatus::Done(dead)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_fd_errors_map_to_eio() {
+        assert_eq!(nbd_errno(libc::EBADF, 0), NBD_EIO);
+        assert_eq!(nbd_errno(libc::ENOTCONN, 0), NBD_EIO);
+        assert_eq!(nbd_errno(libc::ESTALE, 0), NBD_EIO);
+        assert_eq!(nbd_errno(libc::EIO, 0), NBD_EIO);
+        assert_eq!(nbd_errno(libc::EINVAL, 0), NBD_EINVAL);
+    }
 }
