@@ -3032,3 +3032,36 @@ mod tests {
         assert!(!should_retry_without_pmu(&other));
     }
 }
+
+#[cfg(test)]
+mod vcpu_state_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn test_signal_thread_returns_when_thread_exited_without_flag() {
+        let handle = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(handle.is_finished());
+
+        let mut state = VcpuState {
+            handle: Some(handle),
+            ..Default::default()
+        };
+        assert!(!state.vcpu_run_interrupted.load(Ordering::SeqCst));
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            state.signal_thread();
+            state.join_thread().unwrap();
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("signal_thread() hung on an already-exited thread");
+    }
+}
