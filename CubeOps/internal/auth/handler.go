@@ -61,7 +61,7 @@ func (h *Handler) Login(c *gin.Context) {
 			return
 		}
 		logging.G(c.Request.Context()).Errorf("login failed: internal error: username=%q client_ip=%s error=%q", req.Username, c.ClientIP(), err.Error())
-		httputil.WriteError(c, http.StatusInternalServerError, "internal server error")
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, model.LoginResponse{
@@ -83,11 +83,13 @@ func (h *Handler) Session(c *gin.Context) {
 }
 
 // Logout handles POST /auth/logout.
+// JWT is stateless; the client discards the token.
 func (h *Handler) Logout(c *gin.Context) {
 	httputil.WriteNoContent(c)
 }
 
 // ChangePassword changes the authenticated user's password.
+// The username comes from the JWT, not the request body.
 func (h *Handler) ChangePassword(c *gin.Context) {
 	var req model.ChangePasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -115,7 +117,7 @@ func (h *Handler) ChangePassword(c *gin.Context) {
 		return
 	}
 	logging.G(c.Request.Context()).Errorf("password change failed: operator=%q result=error error=%q", username, err.Error())
-	httputil.WriteError(c, http.StatusInternalServerError, "internal server error")
+	httputil.WriteInternalError(c)
 }
 
 // Refresh handles POST /auth/refresh.
@@ -135,7 +137,7 @@ func (h *Handler) Refresh(c *gin.Context) {
 			return
 		}
 		logging.G(c.Request.Context()).Errorf("token refresh failed: internal error: client_ip=%s error=%q", c.ClientIP(), err.Error())
-		httputil.WriteError(c, http.StatusInternalServerError, "internal server error")
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, model.RefreshResponse{

@@ -62,13 +62,18 @@ func (s *Store) DB() *gorm.DB {
 	return s.db
 }
 
+// NewFromDB wraps an open database. It does not migrate or seed.
+func NewFromDB(db *gorm.DB) *Store {
+	return &Store{db: db}
+}
+
 // Close releases the database connection.
 func (s *Store) Close() error {
 	return dao.Close()
 }
 
-// bootstrapMasterKey loads the master key from t_system_setting, falling back to
-// t_agenthub_setting only when empty; if none exists, a new key is stored.
+// bootstrapMasterKey loads the master key from system settings, then the
+// legacy table, or creates one. A missing system-settings table stops startup.
 func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	// 1. Try the new system settings table.
 	b64, err := s.GetSystemSetting(ctx, "secret_master_key")
@@ -77,8 +82,7 @@ func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	}
 
 	if b64 == "" {
-		// 2. Fallback: during an upgrade the key may still live only in the legacy
-		//    table. An unmigrated DB fails fast on the read above with a clear error.
+		// Fall back to the legacy table when the system setting is empty.
 		b64, err = s.GetSetting(ctx, "secret_master_key")
 		if err != nil {
 			return fmt.Errorf("read master key from t_agenthub_setting: %w", err)
@@ -109,13 +113,13 @@ func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	return nil
 }
 
-// BootstrapJWTSecret returns JWT_SECRET when set, otherwise reuses or creates
-// the persisted signing secret in t_system_setting.
+// BootstrapJWTSecret returns JWT_SECRET when set, without overwriting the
+// stored secret. Otherwise it reuses or creates one.
 func (s *Store) BootstrapJWTSecret(ctx context.Context, envSecret string) (string, error) {
 	if envSecret != "" {
 		return envSecret, nil
 	}
-	// Concurrent starts converge on the same persisted secret.
+	// Concurrent starts converge on one secret.
 	generated, err := crypto.GenerateMasterKeyB64()
 	if err != nil {
 		return "", fmt.Errorf("generate JWT secret: %w", err)

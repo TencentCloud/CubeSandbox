@@ -55,54 +55,12 @@ const SDKInstanceType = "cubebox"
 // carry the alias keep working.
 const defaultAgentTemplateID = "wecom-ds-openclaw"
 
-// ── Error ───────────────────────────────────────────────────────────────────
-
-// Error is the service-layer error type. It carries an HTTP status code so
-// handlers can map service errors to HTTP responses uniformly, without each
-// handler hardcoding status codes. The Status field defaults to 500 when
-// zero; callers should use NewError / NewBadRequest / etc. to construct.
-type Error struct {
-	Status  int
-	Code    string // optional, e.g. "not_found", "conflict"; "" for generic
-	Message string
-	Cause   error // underlying error, if any; not serialized
-}
-
-func (e *Error) Error() string {
-	if e.Cause != nil {
-		return fmt.Sprintf("%s: %v", e.Message, e.Cause)
-	}
-	return e.Message
-}
-
-func (e *Error) Unwrap() error { return e.Cause }
-
-// NewError constructs an Error with the given status and message.
-func NewError(status int, msg string) *Error { return &Error{Status: status, Message: msg} }
-
-// NewBadRequest is a shortcut for NewError(http.StatusBadRequest, msg).
-func NewBadRequest(msg string) *Error { return &Error{Status: 400, Message: msg} }
-
-// NewNotFound is a shortcut for NewError(http.StatusNotFound, msg).
-func NewNotFound(msg string) *Error { return &Error{Status: 404, Message: msg, Code: "not_found"} }
-
-// NewConflict is a shortcut for NewError(http.StatusConflict, msg).
-func NewConflict(msg string) *Error { return &Error{Status: 409, Message: msg, Code: "conflict"} }
-
-// NewBadGateway is a shortcut for NewError(http.StatusBadGateway, msg).
-func NewBadGateway(msg string) *Error { return &Error{Status: 502, Message: msg} }
-
-// NewInternal is a shortcut for NewError(http.StatusInternalServerError, msg).
-func NewInternal(msg string) *Error { return &Error{Status: 500, Message: msg} }
-
-// wrapCMError maps a CubeMaster client error to a service Error. If the
-// error is a *cubemaster.CMError, the ret_code is mapped to the same HTTP
-// status that the handler previously produced via writeCMError.
+// wrapCMError maps a CubeMaster error onto an HTTP status.
+// Transport detail stays on Cause.
 func wrapCMError(err error) *Error {
 	var cmErr *cubemaster.CMError
 	if !errors.As(err, &cmErr) {
-		// Transport failures carry internal URLs; return a generic message.
-		return NewBadGateway("cubemaster unavailable")
+		return &Error{Status: http.StatusBadGateway, Message: "cubemaster unavailable", Cause: err}
 	}
 	switch {
 	case cmErr.IsNotFound():
@@ -117,6 +75,12 @@ func wrapCMError(err error) *Error {
 	default:
 		return NewBadGateway(fmt.Sprintf("cubemaster error %d: %s", cmErr.RetCode, cmErr.RetMsg))
 	}
+}
+
+// wrapEnvdError maps a sandbox-runtime failure to a 502.
+// Transport detail stays on Cause.
+func wrapEnvdError(action string, err error) *Error {
+	return &Error{Status: http.StatusBadGateway, Message: action + ": sandbox runtime unavailable", Cause: err}
 }
 
 // isCMNotFound reports whether err is a CubeMaster not-found, in either shape
@@ -601,7 +565,10 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 	// --- LLM config + domain + network ---
 	llmCfg, err := ResolveLLMConfig(ctx, s.Store)
 	if err != nil {
-		return nil, NewBadRequest(err.Error())
+		if errors.Is(err, ErrLLMAPIKeyNotConfigured) {
+			return nil, NewBadRequest(err.Error())
+		}
+		return nil, &Error{Status: http.StatusInternalServerError, Message: "failed to read LLM config", Cause: err}
 	}
 	llmModel := llmCfg.Model
 	if req.Model != "" {
@@ -615,7 +582,8 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 
 	networkConfig, err := AgenthubNetworkConfig(llmCfg)
 	if err != nil {
-		return nil, NewInternal("failed to build network config: " + err.Error())
+		// An invalid base URL is a client error.
+		return nil, NewBadRequest(err.Error())
 	}
 	// redact.Value masks the "secret" key by name so the plaintext API key
 	// never appears in logs.
@@ -759,7 +727,12 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 				Cause: err,
 			}
 		}
-		return nil, NewBadGateway("failed to create sandbox: " + err.Error())
+		var cmErr *cubemaster.CMError
+		if errors.As(err, &cmErr) {
+			// A classified CubeMaster error keeps its message.
+			return nil, &Error{Status: http.StatusBadGateway, Message: "failed to create sandbox: " + cmErr.Error(), Cause: err}
+		}
+		return nil, &Error{Status: http.StatusBadGateway, Message: "cubemaster unavailable", Cause: err}
 	}
 	var sbResult struct {
 		SandboxID string `json:"sandbox_id"`
@@ -814,7 +787,7 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 	applyOutput, err := s.applyFn(ctx, s.envdClient, sandboxID, domain, plan, applyOpts)
 	if err != nil {
 		s.CompensateDeleteSandbox(ctx, sandboxID, "apply_openclaw")
-		return nil, NewBadGateway("failed to apply OpenClaw config: " + err.Error())
+		return nil, wrapEnvdError("failed to apply OpenClaw config", err)
 	}
 
 	gatewayToken := s.resolveGatewayFn(ctx, s.envdClient, sandboxID, domain, openclawStatePath, generatedToken)
@@ -937,7 +910,7 @@ func (s *AgentHubService) RestartAgent(ctx context.Context, agentID string) (*Re
 	}
 	output, err := s.restartFn(inst)
 	if err != nil {
-		return nil, NewBadGateway("failed to restart: " + err.Error())
+		return nil, wrapEnvdError("failed to restart", err)
 	}
 	return &RestartAgentResult{ExitCode: output.ExitCode, Stdout: output.Stdout, Stderr: output.Stderr}, nil
 }
@@ -953,7 +926,7 @@ func (s *AgentHubService) UpgradeAgent(ctx context.Context, agentID string) (*Re
 	}
 	output, err := s.upgradeFn(inst)
 	if err != nil {
-		return nil, NewBadGateway("failed to upgrade: " + err.Error())
+		return nil, wrapEnvdError("failed to upgrade", err)
 	}
 	return &RestartAgentResult{ExitCode: output.ExitCode, Stdout: output.Stdout, Stderr: output.Stderr}, nil
 }
@@ -980,7 +953,7 @@ func (s *AgentHubService) SandboxAction(ctx context.Context, agentID, action str
 		reqBody["timeout"] = 86400
 	}
 	if _, err := s.CM.UpdateSandbox(ctx, reqBody); err != nil {
-		return nil, NewBadGateway("failed to " + action + " sandbox: " + err.Error())
+		return nil, wrapCMError(err)
 	}
 
 	newStatus := "running"
@@ -1052,7 +1025,7 @@ func (s *AgentHubService) UpdateWecomConfig(ctx context.Context, agentID, botID,
 		}
 		if _, err := s.applyFn(ctx, s.envdClient, inst.SandboxID, domain, plan, applyOpts); err != nil {
 			logging.G(ctx).Errorf("UpdateWecomConfig: failed to apply to running agent: err=%q", err.Error())
-			return nil, NewBadGateway("failed to apply WeCom config to running agent: " + err.Error())
+			return nil, wrapEnvdError("failed to apply WeCom config to running agent", err)
 		}
 	}
 
@@ -1202,7 +1175,7 @@ func (s *AgentHubService) CreateSnapshot(ctx context.Context, req CreateSnapshot
 		"create_request": map[string]interface{}{},
 	})
 	if err != nil {
-		return nil, NewBadGateway("failed to create snapshot: " + err.Error())
+		return nil, wrapCMError(err)
 	}
 	var snapResult struct {
 		Snapshot struct {
@@ -1274,14 +1247,11 @@ func (s *AgentHubService) RollbackAgent(ctx context.Context, agentID, snapshotID
 			return NewInternal("failed to restore OpenClaw state: " + err.Error())
 		}
 		output, restartErr := s.restartFn(inst)
-		if restartErr != nil || output.ExitCode != 0 {
-			errMsg := "unknown error"
-			if restartErr != nil {
-				errMsg = restartErr.Error()
-			} else if output != nil {
-				errMsg = output.Stderr
-			}
-			return NewBadGateway("OpenClaw restart failed after state restore: " + errMsg)
+		if restartErr != nil {
+			return wrapEnvdError("OpenClaw restart failed after state restore", restartErr)
+		}
+		if output.ExitCode != 0 {
+			return &Error{Status: http.StatusBadGateway, Message: "OpenClaw restart failed after state restore", Cause: errors.New(output.Stderr)}
 		}
 	} else {
 		if _, err := s.CM.RollbackSandbox(ctx, inst.SandboxID, map[string]interface{}{
@@ -1337,8 +1307,9 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 	// Step 2: find latest healthy snapshot.
 	snapshotID, err := s.Store.LatestHealthySnapshot(ctx, agentID)
 	if err != nil {
+		logging.G(ctx).Errorf("recover: failed to look up healthy snapshot: agentID=%q err=%q", agentID, err.Error())
 		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "failed to look up healthy snapshot: "+err.Error())
+		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "failed to look up healthy snapshot")
 		return nil, NewInternal("failed to look up healthy snapshot: " + err.Error())
 	}
 	if snapshotID == "" {
@@ -1361,8 +1332,9 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 			return nil, NewConflict("cannot recover: instance has no active OpenClaw state path")
 		}
 		if err := CopyOpenclawStateDir(*snap.OpenclawStateSnapshotPath, *inst.OpenclawStatePath); err != nil {
+			logging.G(ctx).Errorf("recover: state restore failed: agentID=%q err=%q", agentID, err.Error())
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "state restore failed: "+err.Error())
+			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "state restore failed")
 			return nil, NewInternal("failed to restore OpenClaw state: " + err.Error())
 		}
 	} else {
@@ -1371,24 +1343,26 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 			"sandbox_id":    inst.SandboxID,
 			"instance_type": SDKInstanceType,
 		}); err != nil {
+			logging.G(ctx).Errorf("recover: rollback failed: agentID=%q err=%q", agentID, err.Error())
 			_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "rollback failed: "+err.Error())
+			_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "rollback failed")
 			return nil, wrapCMError(err)
 		}
 	}
 
 	// Step 4: restart OpenClaw again after rollback.
 	output, err = s.restartFn(inst)
-	if err != nil || output.ExitCode != 0 {
-		postErr := restartErr
-		if err != nil {
-			postErr = err.Error()
-		} else if output != nil {
-			postErr = output.Stderr
-		}
+	if err != nil {
+		logging.G(ctx).Errorf("recover: post-rollback restart failed: agentID=%q err=%q", agentID, err.Error())
 		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
-		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "post-rollback restart failed: "+postErr)
-		return nil, NewInternal("OpenClaw restart failed after rollback: " + postErr)
+		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "post-rollback restart failed")
+		return nil, wrapEnvdError("OpenClaw restart failed after rollback", err)
+	}
+	if output.ExitCode != 0 {
+		logging.G(ctx).Errorf("recover: post-rollback restart failed: agentID=%q err=%q", agentID, output.Stderr)
+		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "error")
+		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "failed", "post-rollback restart failed")
+		return nil, &Error{Status: http.StatusBadGateway, Message: "OpenClaw restart failed after rollback", Cause: errors.New(output.Stderr)}
 	}
 
 	_ = s.Store.SetBaseSnapshotID(ctx, agentID, snapshotID)
@@ -1523,7 +1497,7 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 		if cloneOpenclawStatePath != "" {
 			_ = os.RemoveAll(cloneOpenclawStatePath)
 		}
-		return nil, NewBadGateway("failed to create clone sandbox: " + err.Error())
+		return nil, wrapCMError(err)
 	}
 	var sbResult struct {
 		SandboxID string `json:"sandbox_id"`
@@ -1578,7 +1552,7 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 			if cloneOpenclawStatePath != "" {
 				_ = os.RemoveAll(cloneOpenclawStatePath)
 			}
-			return nil, NewBadGateway("failed to apply OpenClaw config: " + applyErr.Error())
+			return nil, wrapEnvdError("failed to apply OpenClaw config", applyErr)
 		}
 		_ = applyOutput
 	}
@@ -1754,7 +1728,7 @@ func (s *AgentHubService) PublishTemplate(ctx context.Context, req PublishTempla
 				snapshotID = snapResult.SnapshotID
 			}
 			if snapshotID == "" {
-				return nil, NewBadGateway("CubeMaster returned empty snapshot_id: " + string(snapResp))
+				return nil, &Error{Status: http.StatusBadGateway, Message: "CubeMaster returned empty snapshot_id", Cause: fmt.Errorf("%s", snapResp)}
 			}
 
 			_ = s.Store.DB().WithContext(ctx).Exec(

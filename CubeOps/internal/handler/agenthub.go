@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/service"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"gorm.io/gorm"
 )
 
 // AgentHubHandler handles agenthub HTTP requests.
@@ -54,7 +55,7 @@ func writeServiceError(c *gin.Context, err error, instanceID string) {
 			ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), instanceID, "", 0)
 		}
 		logging.G(ctx).Errorf("agenthub: handler failed: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "internal server error")
+		httputil.WriteInternalError(c)
 		return
 	}
 	status := svcErr.Status
@@ -71,12 +72,12 @@ func writeServiceError(c *gin.Context, err error, instanceID string) {
 	if status >= 500 {
 		logging.G(ctx).Errorf("agenthub: handler failed: %v", err)
 	}
-	msg := svcErr.Message
-	// 500 messages often wrap store errors; 502/503 carry upstream CubeMaster detail.
+	// A 500 response is generic. Any other status keeps the service message.
 	if status == http.StatusInternalServerError {
-		msg = "internal server error"
+		httputil.WriteInternalError(c)
+		return
 	}
-	httputil.WriteError(c, status, msg)
+	httputil.WriteError(c, status, svcErr.Message)
 }
 
 // Register installs the agenthub routes on the given router group.
@@ -123,7 +124,7 @@ func (h *AgentHubHandler) ListInstances(c *gin.Context) {
 	instances, err := h.store.ListInstances(ctx, limit, offset)
 	if err != nil {
 		logging.G(ctx).Errorf("agenthub: failed to list instances: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to list instances: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, instances)
@@ -140,7 +141,8 @@ func (h *AgentHubHandler) DeleteInstance(c *gin.Context) {
 	httputil.WriteNoContent(c)
 }
 
-// compensateDeleteSandbox best-effort deletes a sandbox after Agent creation fails.
+// compensateDeleteSandbox best-effort deletes a sandbox after creation fails.
+// The error is only logged.
 func (h *AgentHubHandler) compensateDeleteSandbox(ctx context.Context, sandboxID, reason string) {
 	if _, err := h.cm.DeleteSandbox(ctx, map[string]interface{}{
 		"sandbox_id":    sandboxID,
@@ -159,7 +161,7 @@ func (h *AgentHubHandler) ListTemplates(c *gin.Context) {
 	templates, err := h.store.ListAgentTemplates(ctx, limit, offset)
 	if err != nil {
 		logging.G(ctx).Errorf("agenthub: failed to list templates: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to list templates: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, templates)
@@ -171,7 +173,7 @@ func (h *AgentHubHandler) DeleteTemplate(c *gin.Context) {
 	templateID := c.Param("templateID")
 	if err := h.store.DeleteAgentTemplate(ctx, templateID); err != nil {
 		logging.G(ctx).Errorf("agenthub: failed to delete template: templateID=%s: %v", templateID, err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to delete template: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	// Best-effort cleanup of related registrations.
@@ -203,7 +205,7 @@ func (h *AgentHubHandler) ListOperations(c *gin.Context) {
 	if err != nil {
 		ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 		logging.G(ctx).Errorf("agenthub: failed to list operations: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to list operations: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, ops)
@@ -270,7 +272,7 @@ func (h *AgentHubHandler) GetWecomConfig(c *gin.Context) {
 	if err != nil {
 		ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 		logging.G(ctx).Errorf("agenthub: failed to get wecom config: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to get wecom config: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, map[string]string{
@@ -387,7 +389,7 @@ func (h *AgentHubHandler) UpdateSettings(c *gin.Context) {
 		"llmCredentialMode": "llm_credential_mode",
 		"gatewayDomain":     "gateway_domain",
 	}
-	// Settings are validated before an atomic batch write.
+	// Validate every value before the atomic write.
 	prepared := make(map[string]string, len(body))
 	for jsonKey, value := range body {
 		if value == "" {
@@ -401,7 +403,7 @@ func (h *AgentHubHandler) UpdateSettings(c *gin.Context) {
 			enc, err := crypto.EncryptSecret(value)
 			if err != nil {
 				logging.G(ctx).Errorf("agenthub: failed to encrypt setting: key=%s: %v", jsonKey, err)
-				httputil.WriteError(c, http.StatusInternalServerError, "failed to update setting "+jsonKey)
+				httputil.WriteInternalError(c)
 				return
 			}
 			value = enc
@@ -410,7 +412,7 @@ func (h *AgentHubHandler) UpdateSettings(c *gin.Context) {
 	}
 	if err := h.store.SetSettingsTx(ctx, prepared); err != nil {
 		logging.G(ctx).Errorf("agenthub: failed to update settings atomically: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to update settings: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 
@@ -426,7 +428,7 @@ func (h *AgentHubHandler) ListSnapshots(c *gin.Context) {
 	if err != nil {
 		ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 		logging.G(ctx).Errorf("agenthub: failed to list snapshots: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to list snapshots: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusOK, snapshots)
@@ -452,7 +454,7 @@ func (h *AgentHubHandler) GatewayHealth(c *gin.Context) {
 	if err != nil {
 		ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 		logging.G(ctx).Errorf("agenthub: failed to get instance: %v", err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to get instance: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	if inst == nil {
@@ -578,8 +580,13 @@ func (h *AgentHubHandler) RegisterMarketTemplate(c *gin.Context) {
 		req.TemplateID, name, model, version,
 	).Error
 	if err != nil {
+		if isDuplicateKey(err) {
+			logging.G(ctx).Warnf("agenthub: template already registered: templateID=%s: %v", req.TemplateID, err)
+			httputil.WriteError(c, http.StatusConflict, "template already registered (deleted registration still holds this ID)")
+			return
+		}
 		logging.G(ctx).Errorf("agenthub: failed to register market template: templateID=%s: %v", req.TemplateID, err)
-		httputil.WriteError(c, http.StatusInternalServerError, "failed to register template: "+err.Error())
+		httputil.WriteInternalError(c)
 		return
 	}
 	httputil.WriteJSON(c, http.StatusCreated, map[string]string{"templateId": req.TemplateID})
@@ -603,7 +610,7 @@ func (h *AgentHubHandler) UpdateTemplate(c *gin.Context) {
 			*req.Name, templateID,
 		).Error; err != nil {
 			logging.G(ctx).Errorf("agenthub: failed to update template name: templateID=%s: %v", templateID, err)
-			httputil.WriteError(c, http.StatusInternalServerError, "failed to update template: "+err.Error())
+			httputil.WriteInternalError(c)
 			return
 		}
 	}
@@ -613,7 +620,7 @@ func (h *AgentHubHandler) UpdateTemplate(c *gin.Context) {
 			*req.Recommended, templateID,
 		).Error; err != nil {
 			logging.G(ctx).Errorf("agenthub: failed to update template recommended: templateID=%s: %v", templateID, err)
-			httputil.WriteError(c, http.StatusInternalServerError, "failed to update template: "+err.Error())
+			httputil.WriteInternalError(c)
 			return
 		}
 	}
@@ -661,7 +668,7 @@ func (h *AgentHubHandler) UpdateSnapshot(c *gin.Context) {
 		).Error; err != nil {
 			ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 			logging.G(ctx).Errorf("agenthub: failed to update snapshot name: %v", err)
-			httputil.WriteError(c, http.StatusInternalServerError, "failed to update snapshot: "+err.Error())
+			httputil.WriteInternalError(c)
 			return
 		}
 	}
@@ -672,7 +679,7 @@ func (h *AgentHubHandler) UpdateSnapshot(c *gin.Context) {
 		).Error; err != nil {
 			ctx = updateTraceAndLogger(ctx, cubelog.GetTraceInfo(ctx), agentID, "", 0)
 			logging.G(ctx).Errorf("agenthub: failed to update snapshot isHealthy: %v", err)
-			httputil.WriteError(c, http.StatusInternalServerError, "failed to update snapshot: "+err.Error())
+			httputil.WriteInternalError(c)
 			return
 		}
 	}
@@ -770,4 +777,16 @@ func (h *AgentHubHandler) PublishTemplate(c *gin.Context) {
 		"templateId": res.TemplateID,
 		"snapshotId": res.SnapshotID,
 	})
+}
+
+// isDuplicateKey reports a unique-key violation.
+func isDuplicateKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique constraint")
 }

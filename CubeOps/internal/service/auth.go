@@ -98,7 +98,7 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (string,
 	if err != nil {
 		return "", "", ErrInvalidRefreshToken
 	}
-	// Reject revoked refresh tokens.
+	// Reject a revoked refresh token.
 	revoked, err := s.store.IsRefreshTokenRevoked(ctx, claims.TokenID)
 	if err != nil {
 		return "", "", fmt.Errorf("check refresh token revocation: %w", err)
@@ -120,13 +120,14 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (string,
 		return "", "", fmt.Errorf("persist new refresh token: %w", err)
 	}
 	if err := s.store.RevokeRefreshToken(ctx, claims.TokenID); err != nil {
-		// The old token stays valid; log so the degradation is visible.
+		// Revocation failure is logged. The new tokens still stand.
 		logging.G(ctx).Warnf("refresh: failed to revoke old token: tokenID=%q err=%q", claims.TokenID, err.Error())
 	}
 	return accessToken, newRefreshToken, nil
 }
 
 // ChangePassword updates the authenticated user's password.
+// username comes from the auth context, not the request body.
 func (s *AuthService) ChangePassword(ctx context.Context, username, oldPassword, newPassword string) error {
 	if username == "" {
 		return ErrUnauthenticated
@@ -151,9 +152,9 @@ func (s *AuthService) ChangePassword(ctx context.Context, username, oldPassword,
 	if err := s.store.SetUserPassword(ctx, username, newHash); err != nil {
 		return fmt.Errorf("update password: %w", err)
 	}
-	// Revoke all existing refresh tokens for this user.
+	// Revoke this user's refresh tokens.
 	if err := s.store.RevokeAllRefreshTokensForUser(ctx, username); err != nil {
-		// Old sessions stay valid; log so the degradation is visible.
+		// Revocation failure is logged. The password change stands.
 		logging.G(ctx).Warnf("change password: failed to revoke refresh tokens: username=%q err=%q", username, err.Error())
 	}
 	return nil
