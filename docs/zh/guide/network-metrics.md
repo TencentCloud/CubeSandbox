@@ -362,8 +362,8 @@ http://<cubelet-node>:9998/v1/metrics/network
 内置可观测性方案已自动接入该端点：one-click 节点 Collector、为已有 Prometheus
 生成的 `prometheus/install.sh scrape-job` 输出，以及 Helm chart
 （`observability.enabled=true`）都会在 `cubesandbox-resource` 之外以
-`cubesandbox-network` 任务抓取该端点，固定每 `30s` 一次、超时 `10s`。内置 Grafana
-看板暂未展示这些指标，可在 Grafana Explore 中查询。详见[沙箱可观测性部署](./observability.md)。
+`cubesandbox-network` 任务抓取该端点，固定每 `30s` 一次、超时 `10s`。Grafana 的
+`cubesandbox-network` 看板展示这些指标。详见[沙箱可观测性部署](./observability.md)。
 
 以下手工配置仅适用于自建或外部托管的 Prometheus。不要把它追加到 `scrape-job`
 生成的文件中，该文件每次运行都会被重写；也不要让两个 Prometheus 任务同时抓取同一节点，

@@ -39,6 +39,14 @@
       "targetBlank": false
     },
     {
+      "title": "Network metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-network",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
       "title": "Logs",
       "type": "link",
       "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}",

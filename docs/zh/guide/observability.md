@@ -458,13 +458,14 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 | `cubesandbox-node.json` | 单节点沙箱资源汇总 | `cluster` → `node` |
 | `cubesandbox-sandbox.json` | 单沙箱 Host Sandbox 与 Guest Workload 详情 | `cluster` → `node` → `sandbox_id` → `container_id` |
 | `cubesandbox-components.json` | 组件抓取状态、Go 组件进程指标（CPU、内存、goroutine、文件描述符、运行时长）与 CubeProxy 请求/并发/延迟指标，并可跳转到组件日志 | `cluster` → `node` → `component` |
+| `cubesandbox-network.json` | CubeVS 流量、丢包、会话和 SNAT 端口占用 | `cluster` → `node` → `sandbox_ip` / `snat_ip` |
 | `cubesandbox-logs.json`（Loki）或 `cubesandbox-logs-elasticsearch.json`（ES） | 沙箱 stdout/stderr 日志趋势与检索，含 **Component logs** 分组 | 统一 UID `cubesandbox-logs` |
 
 ::: tip 看板口径说明
 - 指标看板覆盖 Cubelet 导出的全部 24 个指标族，下拉按 `cluster → node → sandbox_id → container_id` 逐级联动。
 - CPU 速率单位为使用核数；内存限额为已导出有限限额之和，不等同于物理机容量。
 - Host Sandbox 与 Guest Workload 记账口径不同，**不可直接相加**；缺样本不等于 `0`。
-- 内置看板暂未展示网络指标。可在 Grafana Explore 中查询 `cubesandbox_network_*`，指标说明与 PromQL 示例见 [网络指标](./network-metrics.md)。
+- 网络指标在 `cubesandbox-network`，维度是 `sandbox_ip`，不是 `sandbox_id`。见 [网络指标](./network-metrics.md)。
 - Loki 仅将低基数字段 `service_name`、`cubesandbox_cluster_id`、`host_name` 建为索引 label，`cubesandbox_sandbox_id` 与 `log_iostream` 保留为 structured metadata，避免产生高基数 stream。
 :::
 

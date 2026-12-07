@@ -151,6 +151,7 @@ test_component_build_inputs_exist() {
     grafana/dashboards/cubesandbox-node.json \
     grafana/dashboards/cubesandbox-sandbox.json \
     grafana/dashboards/cubesandbox-components.json \
+    grafana/dashboards/cubesandbox-network.json \
     grafana/dashboards/cubesandbox-logs.json \
     grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
     require_file "${ROOT_DIR}/CubeObservability/${observability_file}" \

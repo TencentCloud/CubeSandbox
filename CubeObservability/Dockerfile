@@ -11,6 +11,7 @@ RUN test -s /usr/share/cubesandbox/dashboards/cubesandbox-cluster.json \
     && test -s /usr/share/cubesandbox/dashboards/cubesandbox-node.json \
     && test -s /usr/share/cubesandbox/dashboards/cubesandbox-sandbox.json \
     && test -s /usr/share/cubesandbox/dashboards/cubesandbox-components.json \
+    && test -s /usr/share/cubesandbox/dashboards/cubesandbox-network.json \
     && test -s /usr/share/cubesandbox/dashboards/cubesandbox-logs.json \
     && test -s /usr/share/cubesandbox/dashboards/cubesandbox-logs-elasticsearch.json
 

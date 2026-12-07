@@ -1042,7 +1042,7 @@ metadata:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: grafana
 data:
-{{- range $dashboard := list "cubesandbox-cluster" "cubesandbox-node" "cubesandbox-sandbox" "cubesandbox-components" }}
+{{- range $dashboard := list "cubesandbox-cluster" "cubesandbox-node" "cubesandbox-sandbox" "cubesandbox-components" "cubesandbox-network" }}
   {{ $dashboard }}.json: |-
 {{ $.Files.Get (printf "files/cube-observability/grafana/dashboards/%s.json" $dashboard) | indent 4 }}
 {{- end }}

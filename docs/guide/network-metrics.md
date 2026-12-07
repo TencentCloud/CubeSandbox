@@ -409,7 +409,7 @@ The bundled observability stack already wires this endpoint for you: the
 one-click node Collector, the `prometheus/install.sh scrape-job` output for an
 existing Prometheus, and the Helm chart (`observability.enabled=true`) all
 scrape it as the `cubesandbox-network` job alongside `cubesandbox-resource`,
-every `30s` with a `10s` timeout. The bundled Grafana dashboards do not chart these series yet; query them in Grafana Explore. See
+every `30s` with a `10s` timeout. Grafana charts them on the `cubesandbox-network` dashboard. See
 [Sandbox Observability Deployment](./observability.md).
 
 Use the manual configuration below only for custom or externally managed

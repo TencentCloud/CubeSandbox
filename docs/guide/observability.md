@@ -459,13 +459,14 @@ Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service /
 | `cubesandbox-node.json` | Single-node sandbox resource totals | `cluster` → `node` |
 | `cubesandbox-sandbox.json` | Single-sandbox Host Sandbox & Guest Workload details | `cluster` → `node` → `sandbox_id` → `container_id` |
 | `cubesandbox-components.json` | Component scrape status, Go process metrics (CPU, memory, goroutines, file descriptors, uptime), and CubeProxy request/in-flight/latency metrics; links to the component logs | `cluster` → `node` → `component` |
+| `cubesandbox-network.json` | CubeVS traffic, drops, sessions, and SNAT port occupancy | `cluster` → `node` → `sandbox_ip` / `snat_ip` |
 | `cubesandbox-logs.json` (Loki) or `cubesandbox-logs-elasticsearch.json` (ES) | Sandbox stdout/stderr volume & log explorer, plus a **Component logs** row | Unified UID `cubesandbox-logs` |
 
 ::: tip Reading the Dashboards
 - Metrics selectors cascade from `cluster → node → sandbox_id → container_id` and cover all 24 exported metric families.
 - CPU rates are expressed in cores; memory limits are sums of exported finite limits, not physical host capacity.
 - Host Sandbox and Guest Workload use different accounting boundaries and **must not be added together**; missing data is not zero.
-- The bundled dashboards do not chart network metrics yet. Query `cubesandbox_network_*` in Grafana Explore; see [Network Metrics](./network-metrics.md) for the series and example PromQL.
+- Network metrics are on `cubesandbox-network`, keyed by `sandbox_ip` rather than `sandbox_id`. See [Network Metrics](./network-metrics.md).
 - Loki indexes only low-cardinality labels (`service_name`, `cubesandbox_cluster_id`, `host_name`) and keeps `cubesandbox_sandbox_id` and `log_iostream` as structured metadata to avoid high-cardinality streams.
 :::
 

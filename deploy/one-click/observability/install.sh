@@ -191,7 +191,8 @@ CubeSandbox Observability Suite — Component Versions:
       2) cubesandbox-node.json        (node metrics, Prometheus)
       3) cubesandbox-sandbox.json     (sandbox metrics, Prometheus)
       4) cubesandbox-components.json  (component metrics, Prometheus)
-      5) cubesandbox-logs*.json        (selected log backend)
+      5) cubesandbox-network.json     (network metrics, Prometheus)
+      6) cubesandbox-logs*.json       (selected log backend)
 EOF
 }
 
@@ -426,6 +427,7 @@ check_status() {
     echo "        -> Node Metrics      : ${graf_url%/}/d/cubesandbox-node"
     echo "        -> Sandbox Metrics   : ${graf_url%/}/d/cubesandbox-sandbox"
     echo "        -> Component Metrics : ${graf_url%/}/d/cubesandbox-components"
+    echo "        -> Network Metrics   : ${graf_url%/}/d/cubesandbox-network"
     echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
   else
     echo " [DOWN] Grafana Server           (${graf_url%/})"

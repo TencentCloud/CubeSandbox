@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard
+from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
 
 
 def iter_panels(panels):
@@ -67,7 +67,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_unique_ids_layout_and_mirrors(self):
         uids = set()
-        for level in LEVELS:
+        for level in (*LEVELS, "components", "network"):
             filename = f"cubesandbox-{level}.json"
             self.assertEqual((SOURCE / filename).read_bytes(), (CHART / filename).read_bytes())
             doc = json.loads((SOURCE / filename).read_text())
@@ -115,11 +115,22 @@ class DashboardTests(unittest.TestCase):
         for metric in ("cube_proxy_request_total", "cube_proxy_inflight_requests", "cube_proxy_upstream_response_seconds_bucket"):
             self.assertIn(metric, joined)
 
+    def test_all_network_metrics_charted(self):
+        source = (ROOT / "Cubelet/network/plugin_metrics.go").read_text()
+        metrics = set(re.findall(r'NewDesc\(\s*"(cubesandbox_network_[^"]+)"', source))
+        self.assertEqual(len(metrics), 13)
+        doc = network_dashboard()
+        expressions = "\n".join(target["expr"] for panel in doc["panels"] for target in panel.get("targets", []))
+        self.assertTrue(metrics.issubset(set(re.findall(r"cubesandbox_network_[a-z_]+", expressions))))
+        for panel in doc["panels"]:
+            for target in panel.get("targets", []):
+                self.assertIn('job="cubesandbox-network"', target["expr"])
+
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",
                          "deploy/one-click/observability/grafana/install.sh", "deploy/kubernetes/chart/templates/observability.yaml"):
             content = (ROOT / filename).read_text()
-            for level in list(LEVELS) + ["components"]:
+            for level in (*LEVELS, "components", "network"):
                 self.assertIn("cubesandbox-" + level, content, filename)
         self.assertFalse((SOURCE / "cubesandbox-host-sandbox.json").exists())
 
