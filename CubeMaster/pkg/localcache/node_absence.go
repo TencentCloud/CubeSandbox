@@ -5,6 +5,7 @@
 package localcache
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,23 @@ func AbsentSince(nodeID string) (since time.Time, ok bool) {
 		since = l.absence.noteAbsentLocked(nodeID, time.Now())
 	})
 	return since, ok
+}
+
+// NodeConfirmedGone reports whether a synced node view has lost the node a
+// route names. A route with a HostID is judged by AbsentSince; only a legacy
+// route without one falls back to an IP lookup. Before the first successful
+// sync nothing is confirmed gone, so a view still loading never drops a host.
+func NodeConfirmedGone(hostID, hostIP string) bool {
+	if hostID = strings.TrimSpace(hostID); hostID != "" {
+		_, gone := AbsentSince(hostID)
+		return gone
+	}
+	hostIP = strings.TrimSpace(hostIP)
+	if hostIP == "" || !l.synced.Load() {
+		return false
+	}
+	_, known := GetNodesByIp(hostIP)
+	return !known
 }
 
 // viewStaleAfter exceeds the worst-case sync (6 x 10s timeouts + 31s backoff);
