@@ -259,18 +259,15 @@ controlPlane:
     # multiple replicas can run concurrently without coordination. Increase
     # for higher API throughput and availability. Also feeds CubeMaster's
     # cluster-wide concurrency estimate.
-    replicas: 1
+    replicas: 2
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
-    # Default PVC is ReadWriteOnce: RollingUpdate with maxSurge would start a
-    # second Pod before the old one releases the volume and hang on multi-attach.
-    # Recreate deletes the old Pod first so the PVC can remount cleanly.
-    #
-    # If using shared storage (ReadWriteMany) or S3-only artifact storage
-    # (persistence.enabled=false), you can switch to RollingUpdate.
-    deploymentStrategy:
-      type: Recreate
+    # Empty picks automatically: inherits controlPlane.deploymentStrategy
+    # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
+    # Recreate when mounting an RWO PVC so a surge Pod never hangs on
+    # multi-attach. Set type explicitly to override.
+    deploymentStrategy: {}
     command: []
     args: []
     env: []
@@ -285,14 +282,13 @@ controlPlane:
       type: ClusterIP
       port: 8089
     persistence:
-      # Master persists artifact metadata in DB, but may cache ext4 files
-      # locally for faster distribution to nodes. If using S3-only storage
-      # (TC uploads to S3, Master fetches from S3), set enabled=false.
+      # Local disk cache for template artifacts. Disabled by default when
+      # controlPlane.artifactStore.s3Backed=true (S3/MinIO is the durable store
+      # and each Pod uses emptyDir scratch).
       #
-      # For multi-replica Master with shared storage, use ReadWriteMany
-      # access mode (requires a storage class that supports RWX, e.g., CBS
-      # with multi-attach or a shared filesystem like CFS).
-      enabled: true
+      # Enable only when keeping artifacts on a PVC or hostPath (requires
+      # ReadWriteMany for multi-replica Master, or replicas=1 for RWO).
+      enabled: false
       hostPath: ""
       existingClaim: ""
       # Empty falls back to persistence.storageClassName, then the cluster's
@@ -352,7 +348,12 @@ controlPlane:
   #     master.persistence.enabled=false (S3 is durable; the RWO PVC cannot
   #     attach on several nodes anyway) unless the claim is ReadWriteMany.
   artifactStore:
-    s3Backed: false
+    s3Backed: true
+    # Safety gate for existing releases upgrading from local/non-S3 artifact
+    # storage (master.persistence.enabled=true or no CUBE_S3_ENDPOINT) to
+    # s3Backed=true / persistence.enabled=false. Set true for the migration
+    # upgrade after confirming S3/MinIO readiness and template migration.
+    storageMigrationAck: false
     # Optional CUBE_S3_ADDRESSING_STYLE for Master and TC when s3Backed=true.
     # auto, path, or virtual overrides the legacy path-style setting; empty
     # preserves it. global.env or service env can override it.
@@ -381,14 +382,10 @@ controlPlane:
   # are wired automatically on both sides -- no manual conf editing, and no
   # way to end up with a CubeMaster that has nowhere to forward builds.
   templateCenter:
-    # Replica count. Recommended >1 setup is artifactStore.s3Backed=true,
-    # where replicas coordinate duplicate builds of one spec through DB
-    # session locks and every replica reads/writes the shared S3 bucket.
-    # Without S3, values > 1 are allowed but DEGRADED (the install notes print
-    # a warning): the artifact store is node-local, so replicas cannot read
-    # each other's ext4 or take over each other's builds, and duplicate builds
-    # of one spec run in parallel. See the artifactStore comment above.
-    replicas: 1
+    # Replica count. Default s3Backed=true allows replicas > 1, coordinating
+    # duplicate builds through DB session locks while sharing the S3 bucket.
+    # Without S3, values > 1 are degraded (node-local artifact store).
+    replicas: 2
     # Bypass the migration content preflight. Rarely needed: an applied version
     # that is absent from this image's migrations tree is only reported, so a
     # database ahead of the binary no longer blocks startup. Enable this only to
@@ -411,6 +408,19 @@ controlPlane:
       # default. Point this at another claim only if that claim is mounted by the
       # CubeMaster replica serving downloads as well.
       existingClaim: ""
+    # Per-Pod generic ephemeral volume (PVC created with each Pod and deleted
+    # automatically when the Pod terminates) for template build scratch
+    # (rootfs unpack and ext4 creation). Keeps large builds off the node's root
+    # disk while allowing multiple replicas and RollingUpdate without RWO
+    # multi-attach conflicts. Set enabled=false to fall back to emptyDir.
+    scratch:
+      enabled: true
+      size: 50Gi
+      # Empty falls back to persistence.storageClassName, then the cluster
+      # default StorageClass.
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
     # S3/MinIO artifact storage. When the global CUBE_S3_* environment variables
     # are set (typically via .Values.global.env, volumeS3, or built-in MinIO), TC
     # uploads built ext4 artifacts to S3 and reports a presigned URL; Cubelet
@@ -460,7 +470,7 @@ controlPlane:
 
   api:
     enabled: true
-    replicas: 1
+    replicas: 2
     command: []
     args: []
     env: []
@@ -527,7 +537,7 @@ webui:
   # Dashboard nginx. Proxies /opsapi and WebUI SDK paths to CubeOps.
   # CubeAPI is a separate Service for external E2B SDK clients.
   enabled: true
-  replicas: 1
+  replicas: 2
   podAnnotations: {}
   service:
     type: ClusterIP
@@ -545,7 +555,7 @@ cubeOps:
   enabled: true
   # CubeOps is stateless once blobs are in S3, so replicas may be > 1.
   # Chart MinIO is still a single StatefulSet; warehouse HA needs external S3/COS.
-  replicas: 1
+  replicas: 2
   deploymentStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -1030,7 +1040,7 @@ cubeProxy:
   # For production, point external DNS at the Ingress entrypoint.
   domain: cube.app
   podAnnotations: {}
-  replicas: 1
+  replicas: 2
   # Optional hint for external clients / docs (not used for in-cluster DNS).
   advertiseIP: ""
   # When true, Helm patches cluster CoreDNS so *.cubeProxy.domain rewrites to

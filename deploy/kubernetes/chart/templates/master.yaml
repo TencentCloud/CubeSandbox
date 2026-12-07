@@ -2,6 +2,16 @@
 {{- $styleName := "CUBE_S3_ADDRESSING_STYLE" }}
 {{- $serviceEnv := .Values.controlPlane.master.env | default list }}
 {{- $globalEnv := .Values.global.env | default list }}
+{{- $masterPersistence := .Values.controlPlane.master.persistence -}}
+{{- $masterUsesRwoPvc := and $masterPersistence.enabled (not $masterPersistence.hostPath) (not (has "ReadWriteMany" ($masterPersistence.accessModes | default list))) -}}
+{{- $masterStrategy := .Values.controlPlane.master.deploymentStrategy | default dict -}}
+{{- if not ($masterStrategy.type) -}}
+{{- if $masterUsesRwoPvc -}}
+{{- $masterStrategy = dict "type" "Recreate" -}}
+{{- else -}}
+{{- $masterStrategy = .Values.controlPlane.deploymentStrategy -}}
+{{- end -}}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,7 +21,7 @@ metadata:
     app.kubernetes.io/component: master
 spec:
   replicas: {{ .Values.controlPlane.master.replicas }}
-  {{- include "cube.deploymentStrategy" (dict "root" . "strategy" .Values.controlPlane.master.deploymentStrategy) | nindent 2 }}
+  {{- include "cube.deploymentStrategy" (dict "root" . "strategy" $masterStrategy) | nindent 2 }}
   selector:
     matchLabels:
       {{- include "cube.selectorLabels" . | nindent 6 }}

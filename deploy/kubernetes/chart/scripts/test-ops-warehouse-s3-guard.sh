@@ -41,6 +41,7 @@ extract_component_doc() {
 
 helm template ops-warehouse-no-s3 "$CHART_DIR" $COMMON_SETS \
   --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   > "$TMP_DIR/nos3.yaml"
 extract_component_doc ops "$TMP_DIR/nos3.yaml" "$TMP_DIR/ops-nos3.yaml"
 python3 - "$TMP_DIR/ops-nos3.yaml" <<'PY'
@@ -58,11 +59,13 @@ expect_fail ops-persistence-removed "$TMP_DIR/persist.err" \
 expect_fail ops-existing-secret-no-endpoint "$TMP_DIR/exist-noep.err" \
   'cubeOps.s3.existingSecret requires cubeOps.s3.endpoint' \
   --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set-string cubeOps.s3.existingSecret=my-ops-s3
 
 expect_fail ops-volume-secret-no-creds "$TMP_DIR/volsec.err" \
   'volumeS3.existingSecret' \
   --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set-string volumeS3.endpoint=https://cos.example \
   --set-string volumeS3.existingSecret=my-vol-s3
 
@@ -165,6 +168,7 @@ PY
 
 helm template cubeops-existing-secret "$CHART_DIR" $COMMON_SETS \
   --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set-string cubeOps.s3.endpoint=https://cos.example \
   --set-string cubeOps.s3.existingSecret=my-ops-s3 \
   > "$TMP_DIR/exist.yaml"
@@ -192,16 +196,19 @@ expect_fail ops-fs-replicas-emptydir "$TMP_DIR/fs-empty.err" \
 
 expect_fail artifact-fs-no-persist "$TMP_DIR/art-nopersist.err" \
   'emptyDir loses artifacts on restart' \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set controlPlane.artifactStore.backend=fs \
   --set controlPlane.master.persistence.enabled=false
 
 expect_fail artifact-fs-bad-root "$TMP_DIR/art-root.err" \
   'fsRoot must be under /data/CubeMaster/storage' \
+  --set controlPlane.artifactStore.s3Backed=false \
   --set controlPlane.artifactStore.backend=fs \
   --set-string controlPlane.artifactStore.fsRoot=/tmp/outside
 
 helm template cubeops-fs-rwo "$CHART_DIR" $COMMON_SETS \
   --set cubeOps.store.backend=fs \
+  --set cubeOps.replicas=1 \
   > "$TMP_DIR/fs-rwo.yaml"
 extract_component_doc ops "$TMP_DIR/fs-rwo.yaml" "$TMP_DIR/ops-fs-rwo.yaml"
 python3 - "$TMP_DIR/ops-fs-rwo.yaml" "$TMP_DIR/fs-rwo.yaml" <<'PY'

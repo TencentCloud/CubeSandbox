@@ -75,10 +75,10 @@
 {{- fail "cubeOps.s3.addressingStyle: virtual addressing requires external S3 data and download endpoints; bundled MinIO uses path style" }}
 {{- end }}
 {{- end }}
-{{- if and $s3Backed (eq $artifactBackend "fs") }}
+{{- if and .Values.controlPlane.enabled $s3Backed (eq $artifactBackend "fs") }}
 {{- fail "controlPlane.artifactStore.backend=fs cannot be combined with controlPlane.artifactStore.s3Backed=true" }}
 {{- end }}
-{{- if $s3Backed }}
+{{- if and .Values.controlPlane.enabled $s3Backed }}
 {{- /* s3Backed only works when a COMPLETE CUBE_S3_* set
 (ENDPOINT+BUCKET+ACCESS_KEY_ID+SECRET_ACCESS_KEY) actually reaches BOTH the
 cube-master and cube-templatecenter pods. The pods get it from exactly two
@@ -151,6 +151,35 @@ emptyDir are fine -- each Pod gets its own scratch. */ -}}
 {{- if and .Values.controlPlane.enabled (eq $artifactBackend "fs") $anyMultiReplica (not $sharedArtifactStore) }}
 {{- fail "controlPlane.artifactStore.backend=fs with master.replicas>1 or templateCenter.replicas>1 requires a ReadWriteMany artifact volume (CFS/NFS). An RWO disk is local to one replica" }}
 {{- end }}
+{{- $storageMigrationAck := ((.Values.controlPlane.artifactStore).storageMigrationAck) | default false -}}
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled (not $storageMigrationAck) }}
+{{- $liveMaster := lookup "apps/v1" "Deployment" .Release.Namespace (include "cube.masterName" .) }}
+{{- if $liveMaster }}
+{{- $liveHasPersistentStorage := false }}
+{{- range (dig "spec" "template" "spec" "volumes" (list) $liveMaster) }}
+{{- if eq (.name | default "") "cube-master-storage" }}
+{{- if or (hasKey . "persistentVolumeClaim") (hasKey . "hostPath") }}
+{{- $liveHasPersistentStorage = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $liveHasS3Env := false }}
+{{- range (dig "spec" "template" "spec" "containers" (list) $liveMaster) }}
+{{- if eq (.name | default "") "cube-master" }}
+{{- range (.env | default list) }}
+{{- if eq (.name | default "") "CUBE_S3_ENDPOINT" }}
+{{- $liveHasS3Env = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $droppingPersistence := and $liveHasPersistentStorage (not $masterPersistence.enabled) }}
+{{- $enablingS3FromLocal := and $s3Backed (not $liveHasS3Env) }}
+{{- if or $droppingPersistence $enablingS3FromLocal }}
+{{- fail (printf "existing %s/%s uses local/non-S3 template artifact storage (persistentVolume=%v, CUBE_S3_ENDPOINT=%v), while this upgrade sets controlPlane.artifactStore.s3Backed=%v and controlPlane.master.persistence.enabled=%v. Switching defaults silently would detach/delete the existing cube-master-storage volume and break downloads of local templates. To keep your existing local storage during upgrade, set controlPlane.artifactStore.s3Backed=false, controlPlane.master.persistence.enabled=true, controlPlane.master.replicas=1, and controlPlane.templateCenter.replicas=1. To migrate to S3-backed storage and HA replicas, ensure S3/MinIO is reachable and existing templates are migrated or can be rebuilt, then rerun with --set controlPlane.artifactStore.storageMigrationAck=true" .Release.Namespace (include "cube.masterName" .) $liveHasPersistentStorage $liveHasS3Env $s3Backed $masterPersistence.enabled) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- /*
 TC shares CubeMaster's artifact volume, so CubeMaster's access mode decides
 whether co-location is merely required or physically unavoidable. Reject the
@@ -170,6 +199,10 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if and .Values.controlPlane.enabled (eq $templateCenter.service.type "ClusterIP") $templateCenter.service.nodePort }}
 {{- fail "controlPlane.templateCenter.service.nodePort must be empty when service.type is ClusterIP" }}
+{{- end }}
+{{- $tcScratch := $templateCenter.scratch | default dict -}}
+{{- if and .Values.controlPlane.enabled ($tcScratch.enabled | default false) (not ($tcScratch.size | default "")) }}
+{{- fail "controlPlane.templateCenter.scratch.size is required when controlPlane.templateCenter.scratch.enabled=true" }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- if not .Values.security.hostPID }}
