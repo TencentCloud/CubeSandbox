@@ -33,12 +33,10 @@ master_checksum() { # master_checksum <rendered-file>
 }
 
 render default
-# Shared volume so multiple masters pass chart validation.
 render replicas-3 \
-  --set controlPlane.master.replicas=3 \
-  --set 'controlPlane.master.persistence.accessModes={ReadWriteMany}'
+  --set controlPlane.master.replicas=3
 render port-8090 --set controlPlane.master.service.port=8090
-render api-replicas --set controlPlane.api.replicas=2
+render api-replicas --set controlPlane.api.replicas=3
 
 default_nodes="$(master_nodes "$TMP_DIR/default.yaml")"
 three_nodes="$(master_nodes "$TMP_DIR/replicas-3.yaml")"
@@ -47,7 +45,7 @@ three_sum="$(master_checksum "$TMP_DIR/replicas-3.yaml")"
 port_sum="$(master_checksum "$TMP_DIR/port-8090.yaml")"
 api_sum="$(master_checksum "$TMP_DIR/api-replicas.yaml")"
 
-[ "$default_nodes" = "1" ] && ok || bad "default replicas: got '$default_nodes', want '1'"
+[ "$default_nodes" = "2" ] && ok || bad "default replicas: got '$default_nodes', want '2'"
 [ "$three_nodes" = "3" ] && ok || bad "replicas=3: got '$three_nodes', want '3'"
 printf '%s' "$default_sum" | grep -Eq '^[0-9a-f]{64}$' \
   && ok || bad "default checksum: got '$default_sum', want 64 hex chars"

@@ -161,7 +161,8 @@ expect_fail jfs-bad-root "clean relative path" \
   --set-string cubeJuiceFS.root=..
 expect_fail jfs-no-minio "storage.bucket is required" \
   --set cubeJuiceFS.enabled=true \
-  --set minio.enabled=false
+  --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false
 expect_fail jfs-external-no-creds "requires storage.existingSecret" \
   --set cubeJuiceFS.enabled=true \
   --set-string cubeJuiceFS.storage.bucket=https://bucket.example

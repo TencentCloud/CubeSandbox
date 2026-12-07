@@ -211,6 +211,7 @@ jobs:
           sh -n deploy/kubernetes/chart/files/cube-proxy/cube-proxy-entrypoint.sh
           bash -n deploy/kubernetes/images/scripts/cube-s3lvol-entrypoint.sh
           bash -n deploy/kubernetes/chart/files/cube-node-hostnet-preflight.sh
+          bash -n deploy/kubernetes/chart/files/artifact-store-preflight.sh
           bash -n deploy/kubernetes/chart/files/cubevs-cidr-preflight.sh
       # Cloud-free chart/image guard suite (deploy/kubernetes/*/scripts/
       # test-*.sh). Helm is installed above; every script is self-contained.

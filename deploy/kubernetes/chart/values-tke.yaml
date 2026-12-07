@@ -48,6 +48,9 @@ controlPlane:
   master:
     persistence:
       storageClassName: cube-cbs-wffc
+  templateCenter:
+    scratch:
+      storageClassName: cube-cbs-wffc
 
 mysql:
   persistence:

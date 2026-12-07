@@ -105,7 +105,8 @@ render service-override --set controlPlane.artifactStore.s3Backed=true \
 external_s3 normalized --set controlPlane.artifactStore.s3Backed=true \
   --set-string 'controlPlane.artifactStore.s3AddressingStyle= ViRtUaL ' \
   --set-string 'cubeOps.s3.addressingStyle= PaTh '
-render disabled --set-string controlPlane.artifactStore.s3AddressingStyle=virtual
+render disabled --set controlPlane.artifactStore.s3Backed=false \
+  --set-string controlPlane.artifactStore.s3AddressingStyle=virtual
 
 external_s3 volume-default --set cubeS3lvol.enabled=true
 external_s3 volume-virtual --set cubeS3lvol.enabled=true \

@@ -30,12 +30,14 @@ for path in state/volume-s3/passwd run/volume-s3 state/volume-cos/.passwd-cosfs 
 done
 assert_secret "$configured"
 
-external=$(render --set minio.enabled=false --set volumeS3.existingSecret=s3-conf \
+external=$(render --set minio.enabled=false --set controlPlane.artifactStore.s3Backed=false \
+  --set volumeS3.existingSecret=s3-conf \
   --set volumeS3.credentialsExistingSecret=volume-refs)
 printf '%s\n' "$external" | grep -Fq 'name: CUBE_S3_PASSWD_DIR'
 assert_secret "$external"
 
-if output=$(render --set minio.enabled=false --set volumeS3.credentialsExistingSecret=volume-refs 2>&1); then
+if output=$(render --set minio.enabled=false --set controlPlane.artifactStore.s3Backed=false \
+  --set volumeS3.credentialsExistingSecret=volume-refs 2>&1); then
   printf '%s\n' 'expected credentialsExistingSecret without an S3 backend to fail' >&2
   exit 1
 fi
