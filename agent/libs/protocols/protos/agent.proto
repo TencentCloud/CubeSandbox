@@ -64,6 +64,7 @@ service AgentService {
 	rpc CreateSandbox(CreateSandboxRequest) returns (google.protobuf.Empty);
 	rpc DestroySandbox(DestroySandboxRequest) returns (google.protobuf.Empty);
 	rpc OnlineCPUMem(OnlineCPUMemRequest) returns (google.protobuf.Empty);
+	rpc MountVirtioFs(MountVirtioFsRequest) returns (google.protobuf.Empty);
 	rpc ReseedRandomDev(ReseedRandomDevRequest) returns (google.protobuf.Empty);
 	rpc GetGuestDetails(GuestDetailsRequest) returns (GuestDetailsResponse);
 	rpc MemHotplugByProbe(MemHotplugByProbeRequest) returns (google.protobuf.Empty);
@@ -432,6 +433,24 @@ message OnlineCPUMemRequest {
 	// target_memory_mb so delayed ACPI memory-add workqueues cannot cause an
 	// early exit before new DIMMs appear.
 	uint64 target_memory_mb = 5;
+}
+
+message MountVirtioFsRequest {
+	// Target container id. Empty selects the sandbox's only container.
+	string container_id = 1;
+
+	// Virtiofs tag of the device the shim already hot-added via the VMM.
+	string tag = 2;
+
+	// Absolute path inside the container where the share is mounted.
+	string mount_point = 3;
+
+	// Mount the share read-only in the guest and in the container.
+	bool read_only = 4;
+
+	// Guest PCI BDF (for example "0000:00:0c.0") returned by VmAddFs so
+	// cube-agent can wait for the virtiofs driver bind uevent before mount.
+	string pci_addr = 5;
 }
 
 message ReseedRandomDevRequest {

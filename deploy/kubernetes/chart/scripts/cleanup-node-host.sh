@@ -20,6 +20,8 @@ TMP_CUBE="${TMP_CUBE:-/tmp/cube}"
 BOOTSTRAP_STATE="${BOOTSTRAP_STATE:-/var/lib/cube-node-bootstrap}"
 ANCHOR_PIN_DIR="${ANCHOR_PIN_DIR:-/run/cube-node-mntns}"
 ANCHOR_PIN_FILE="${ANCHOR_PIN_FILE:-${ANCHOR_PIN_DIR}/anchor}"
+CUBE_NETWORK_CIDR="${CUBE_NETWORK_CIDR:-172.16.0.0/18}"
+CUBE_NETWORK_DEVICE="${CUBE_NETWORK_DEVICE:-eth0}"
 DRY_RUN="${DRY_RUN:-0}"
 
 log() { printf '[cleanup-node-host] %s\n' "$*"; }
@@ -54,7 +56,20 @@ is_self_bind() {
   awk -v p="${target}" '$5 == p { root = $4 } END { exit !(root == p) }' /proc/self/mountinfo 2>/dev/null
 }
 
+ipv4_number() {
+  local first second third fourth
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  first=$((10#${BASH_REMATCH[1]})); second=$((10#${BASH_REMATCH[2]}))
+  third=$((10#${BASH_REMATCH[3]})); fourth=$((10#${BASH_REMATCH[4]}))
+  (( first <= 255 && second <= 255 && third <= 255 && fourth <= 255 )) || return 1
+  printf '%s\n' "$(((first << 24) | (second << 16) | (third << 8) | fourth))"
+}
+
 [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+network_address="$(ipv4_number "${CUBE_NETWORK_CIDR%/*}")" || { echo 'invalid CUBE_NETWORK_CIDR' >&2; exit 1; }
+network_bits="${CUBE_NETWORK_CIDR#*/}"
+[[ "${network_bits}" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || { echo 'invalid CUBE_NETWORK_CIDR prefix length' >&2; exit 1; }
+host_bits=$((32 - network_bits))
 
 log "unmounting Big Pod anchor mount namespace ${ANCHOR_PIN_DIR}"
 unmount_path "${ANCHOR_PIN_FILE}"
@@ -91,17 +106,40 @@ if command -v ip >/dev/null 2>&1; then
       run "ip link delete '${dev}' || true"
     fi
   done
-  # z* TAP leftovers from CubeVS naming
   while read -r ifc; do
-    [[ -n "${ifc}" ]] || continue
-    run "ip link delete '${ifc}' || true"
-  done < <(ip -o link show | awk -F': ' '$2 ~ /^z/ {print $2}' | cut -d'@' -f1 || true)
+    tap_address="$(ipv4_number "${ifc#z}")" || continue
+    if (( tap_address >> host_bits == network_address >> host_bits )); then
+      run "ip tuntap del dev '${ifc}' mode tap"
+    fi
+  done < <(ip -d -o link show type tun | awk '/ tun type tap / {sub(/:$/, "", $2); print $2}')
 fi
 
-if command -v iptables >/dev/null 2>&1; then
-  run "iptables -t mangle -F CUBE_TPROXY 2>/dev/null || true"
-  run "iptables -t nat -F CUBE_TPROXY 2>/dev/null || true"
+if command -v tc >/dev/null 2>&1 && [[ "${CUBE_NETWORK_DEVICE}" =~ ^[[:alnum:]_.-]+$ ]]; then
+  if tc filter show dev "${CUBE_NETWORK_DEVICE}" ingress pref 1 2>/dev/null | grep -q 'handle 0x1 from_world direct-action'; then
+    run "tc filter del dev '${CUBE_NETWORK_DEVICE}' ingress protocol all pref 1 handle 1 bpf"
+  fi
 fi
+
+for tool in iptables iptables-legacy; do
+  command -v "${tool}" >/dev/null 2>&1 || continue
+  for chain in TRANSPROXY CUBE_TPROXY; do
+    if "${tool}" -t mangle -S "${chain}" 2>/dev/null | grep -q -- '-i cube-dev'; then
+      if "${tool}" -t mangle -C PREROUTING -j "${chain}" >/dev/null 2>&1; then
+        run "${tool} -t mangle -D PREROUTING -j ${chain}"
+      fi
+      run "${tool} -t mangle -F ${chain}"
+      run "${tool} -t mangle -X ${chain}"
+    fi
+  done
+done
+
+for pin in from_world from_cube from_envoy mvmip_to_ifindex ifindex_to_mvmmeta \
+  remote_port_mapping local_port_mapping egress_sessions ingress_sessions snat_iplist direct_neigh \
+  allow_out allow_out_v2 allow_out_v3 deny_out dns_allow dns_allow_v2 dns_query_track dns_query_scratch \
+  dns_query_state dns_response_state sandbox_metrics dns_tail_calls dns_track_rl dns_events \
+  dns_parse_chunk dns_rev_chunk dns_finish dns_handle_response_prog dns_response_finish_prog; do
+  [[ ! -e "/sys/fs/bpf/${pin}" ]] || run "rm -f '/sys/fs/bpf/${pin}'"
+done
 
 log "done. Reinstall with:"
 log "  helm upgrade --install cube ./deploy/kubernetes/chart -n cube-system -f values-tke.yaml -f runtime-values.yaml"

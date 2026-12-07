@@ -315,6 +315,238 @@ func TestClassifyEgressFlowUDPAndICMPOnL7PortAreSNAT(t *testing.T) {
 	}
 }
 
+// TestClassifyEgressFlowProtoExactMatch covers the /56 lookup: an
+// (ip, port, proto) row matches only that protocol, and ICMP rows key on
+// port 0. Under deny-all, every other protocol or port on the same IP is
+// rejected because no shorter row covers it.
+func TestClassifyEgressFlowProtoExactMatch(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(160)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+	daddr := mustParseCIDRForTest(t, "192.0.2.40").IP
+	icmpHost := mustParseCIDRForTest(t, "192.0.2.41").IP
+
+	rows := []lpmKeyV3{
+		{Prefixlen: 56, IP: daddr, Port: htonsPort(993), Proto: ipprotoTCP},
+		{Prefixlen: 56, IP: daddr, Port: htonsPort(53), Proto: ipprotoUDP},
+		{Prefixlen: 56, IP: icmpHost, Port: 0, Proto: ipprotoICMP},
+	}
+	for i := range rows {
+		if err := allowInner.Put(&rows[i], &netPolicyValueV3{KeyPrefixlen: 56}); err != nil {
+			t.Fatalf("insert /56 row %+v: %v", rows[i], err)
+		}
+	}
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	denyValue := uint32(1)
+	if err := denyInner.Put(&denyAll, &denyValue); err != nil {
+		t.Fatalf("insert deny-all rule: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		daddr uint32
+		port  uint16
+		proto uint8
+		want  uint8
+	}{
+		{"tcp 993 allowed", daddr, 993, ipprotoTCP, flowVerdictSNAT},
+		{"udp 993 rejected", daddr, 993, ipprotoUDP, flowVerdictReject},
+		{"tcp 22 rejected", daddr, 22, ipprotoTCP, flowVerdictReject},
+		{"udp 53 allowed", daddr, 53, ipprotoUDP, flowVerdictSNAT},
+		{"tcp 53 rejected", daddr, 53, ipprotoTCP, flowVerdictReject},
+		{"icmp on port-rule host rejected", daddr, 0, ipprotoICMP, flowVerdictReject},
+		{"icmp allowed", icmpHost, 0, ipprotoICMP, flowVerdictSNAT},
+		{"tcp to icmp-only host rejected", icmpHost, 0, ipprotoTCP, flowVerdictReject},
+		{"udp to icmp-only host rejected", icmpHost, 0, ipprotoUDP, flowVerdictReject},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runEgressPolicyCaseProto(t, env.program, ifindex, tc.daddr, htonsPort(tc.port), tc.proto)
+			if got != tc.want {
+				t.Fatalf("verdict=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClassifyEgressFlowProtoRowCoexistsWithShorterRows locks in the
+// backward-compatible fallback the /56 lookup relies on: an existing
+// (ip, port)/48 L7 row and an ip/32 row keep matching, and a /56 row wins
+// only for its own protocol.
+func TestClassifyEgressFlowProtoRowCoexistsWithShorterRows(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(161)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+	l7Host := mustParseCIDRForTest(t, "192.0.2.50").IP
+	plainHost := mustParseCIDRForTest(t, "192.0.2.51").IP
+
+	l7Key := lpmKeyV3{Prefixlen: 48, IP: l7Host, Port: htonsPort(443)}
+	if err := allowInner.Put(&l7Key, &netPolicyValueV3{
+		Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, KeyPrefixlen: 48,
+	}); err != nil {
+		t.Fatalf("insert /48 L7 row: %v", err)
+	}
+	udpOnL7 := lpmKeyV3{Prefixlen: 56, IP: l7Host, Port: htonsPort(443), Proto: ipprotoUDP}
+	if err := allowInner.Put(&udpOnL7, &netPolicyValueV3{KeyPrefixlen: 56}); err != nil {
+		t.Fatalf("insert /56 udp row: %v", err)
+	}
+	plainKey := lpmKeyV3{Prefixlen: 32, IP: plainHost}
+	if err := allowInner.Put(&plainKey, &netPolicyValueV3{KeyPrefixlen: 32}); err != nil {
+		t.Fatalf("insert /32 row: %v", err)
+	}
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	denyValue := uint32(1)
+	if err := denyInner.Put(&denyAll, &denyValue); err != nil {
+		t.Fatalf("insert deny-all rule: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		daddr uint32
+		port  uint16
+		proto uint8
+		want  uint8
+	}{
+		{"tcp 443 falls back to /48 L7", l7Host, 443, ipprotoTCP, flowVerdictHTTPS},
+		{"udp 443 hits /56", l7Host, 443, ipprotoUDP, flowVerdictSNAT},
+		{"icmp falls back to /48 as SNAT", l7Host, 443, ipprotoICMP, flowVerdictSNAT},
+		{"tcp other port rejected", l7Host, 8443, ipprotoTCP, flowVerdictReject},
+		{"plain host tcp via /32", plainHost, 22, ipprotoTCP, flowVerdictSNAT},
+		{"plain host udp via /32", plainHost, 53, ipprotoUDP, flowVerdictSNAT},
+		{"plain host icmp via /32", plainHost, 0, ipprotoICMP, flowVerdictSNAT},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runEgressPolicyCaseProto(t, env.program, ifindex, tc.daddr, htonsPort(tc.port), tc.proto)
+			if got != tc.want {
+				t.Fatalf("verdict=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClassifyEgressFlowL7RowsAreTCPOnly: L7 rows are (ip, port, TCP)/56, so
+// UDP/ICMP to the same (ip, port) never hits them and is judged by whatever
+// plain row covers the address (an L3_ALLOWED companion /32 or a subnet), and
+// is rejected under deny-all when there is none. A legacy (ip, port)/48 L7 row
+// kept from an older release keeps its old verdict: UDP/ICMP that hits it is
+// SNAT.
+func TestClassifyEgressFlowL7RowsAreTCPOnly(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(162)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+	l7Only := mustParseCIDRForTest(t, "192.0.2.70").IP
+	withCompanion := mustParseCIDRForTest(t, "192.0.2.71").IP
+	inSubnet := mustParseCIDRForTest(t, "198.51.100.70").IP
+	legacy := mustParseCIDRForTest(t, "192.0.2.72").IP
+	dport := htonsPort(443)
+
+	l7Val := netPolicyValueV3{Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, KeyPrefixlen: 56}
+	for _, ip := range []uint32{l7Only, withCompanion, inSubnet} {
+		k := lpmKeyV3{Prefixlen: 56, IP: ip, Port: dport, Proto: ipprotoTCP}
+		if err := allowInner.Put(&k, &l7Val); err != nil {
+			t.Fatalf("insert /56 L7 row: %v", err)
+		}
+	}
+	legacyKey := lpmKeyV3{Prefixlen: 48, IP: legacy, Port: dport}
+	if err := allowInner.Put(&legacyKey, &netPolicyValueV3{
+		Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, KeyPrefixlen: 48,
+	}); err != nil {
+		t.Fatalf("insert legacy /48 L7 row: %v", err)
+	}
+	companion := lpmKeyV3{Prefixlen: 32, IP: withCompanion}
+	if err := allowInner.Put(&companion, &netPolicyValueV3{KeyPrefixlen: 32}); err != nil {
+		t.Fatalf("insert companion /32: %v", err)
+	}
+	subnet := mustParseCIDRForTest(t, "198.51.100.0/24")
+	subnetKey := lpmKeyV3{Prefixlen: subnet.Prefixlen, IP: subnet.IP}
+	if err := allowInner.Put(&subnetKey, &netPolicyValueV3{KeyPrefixlen: uint8(subnet.Prefixlen)}); err != nil {
+		t.Fatalf("insert subnet row: %v", err)
+	}
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	denyValue := uint32(1)
+	if err := denyInner.Put(&denyAll, &denyValue); err != nil {
+		t.Fatalf("insert deny-all rule: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		daddr uint32
+		port  uint16
+		proto uint8
+		want  uint8
+	}{
+		{"l7-only tcp", l7Only, 443, ipprotoTCP, flowVerdictHTTPS},
+		{"l7-only udp rejected", l7Only, 443, ipprotoUDP, flowVerdictReject},
+		{"l7-only icmp rejected", l7Only, 0, ipprotoICMP, flowVerdictReject},
+		{"companion tcp", withCompanion, 443, ipprotoTCP, flowVerdictHTTPS},
+		{"companion udp via /32", withCompanion, 443, ipprotoUDP, flowVerdictSNAT},
+		{"companion icmp via /32", withCompanion, 0, ipprotoICMP, flowVerdictSNAT},
+		{"subnet tcp", inSubnet, 443, ipprotoTCP, flowVerdictHTTPS},
+		{"subnet udp via subnet row", inSubnet, 443, ipprotoUDP, flowVerdictSNAT},
+		{"legacy /48 tcp", legacy, 443, ipprotoTCP, flowVerdictHTTPS},
+		{"legacy /48 udp keeps old SNAT", legacy, 443, ipprotoUDP, flowVerdictSNAT},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runEgressPolicyCaseProto(t, env.program, ifindex, tc.daddr, htonsPort(tc.port), tc.proto); got != tc.want {
+				t.Fatalf("verdict=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClassifyEgressFlowL7VerdictByRowForm: an L7 verdict on a /56 row does
+// not look at the protocol (the key already did), while a legacy /48 L7 row
+// sends only TCP to L7 and keeps UDP as SNAT.
+func TestClassifyEgressFlowL7VerdictByRowForm(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(163)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+	exact := mustParseCIDRForTest(t, "192.0.2.80").IP
+	legacy := mustParseCIDRForTest(t, "192.0.2.81").IP
+	dport := htonsPort(8443)
+
+	// A /56 L7 row keyed on UDP is never written today; it pins the rule
+	// that a /56 L7 hit is L7 whatever the protocol.
+	udp56 := lpmKeyV3{Prefixlen: 56, IP: exact, Port: dport, Proto: ipprotoUDP}
+	if err := allowInner.Put(&udp56, &netPolicyValueV3{
+		Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, KeyPrefixlen: 56,
+	}); err != nil {
+		t.Fatalf("insert /56 udp L7 row: %v", err)
+	}
+	legacyKey := lpmKeyV3{Prefixlen: 48, IP: legacy, Port: dport}
+	if err := allowInner.Put(&legacyKey, &netPolicyValueV3{
+		Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, KeyPrefixlen: 48,
+	}); err != nil {
+		t.Fatalf("insert /48 L7 row: %v", err)
+	}
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	denyValue := uint32(1)
+	if err := denyInner.Put(&denyAll, &denyValue); err != nil {
+		t.Fatalf("insert deny-all rule: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		daddr uint32
+		proto uint8
+		want  uint8
+	}{
+		{"/56 L7 hit by udp is L7", exact, ipprotoUDP, flowVerdictHTTPS},
+		{"/56 udp row not hit by tcp", exact, ipprotoTCP, flowVerdictReject},
+		{"/48 L7 tcp is L7", legacy, ipprotoTCP, flowVerdictHTTPS},
+		{"/48 L7 udp is SNAT", legacy, ipprotoUDP, flowVerdictSNAT},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runEgressPolicyCaseProto(t, env.program, ifindex, tc.daddr, dport, tc.proto); got != tc.want {
+				t.Fatalf("verdict=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyEgressFlowExpiredAllow(t *testing.T) {
 	env := loadEgressPolicyTestEnv(t)
 	tests := []struct {
@@ -452,6 +684,20 @@ func TestSessionPolicyRevoked(t *testing.T) {
 	}, ebpf.UpdateAny); err != nil {
 		t.Fatalf("seed L7 allow: %v", err)
 	}
+	// An L7-only host that deny_out also covers. Its rule is a TCP-only /56
+	// row, so a UDP session created while a legacy (ip, port)/48 row let UDP
+	// through is retired on the next generation.
+	l7Denied := mustParseCIDRForTest(t, "192.0.2.33")
+	l7DeniedKey := lpmKeyV3{Prefixlen: 56, IP: l7Denied.IP, Port: otherPort, Proto: ipprotoTCP}
+	if err := allowInner.Update(&l7DeniedKey, &netPolicyValueV3{
+		Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS, KeyPrefixlen: 56,
+	}, ebpf.UpdateAny); err != nil {
+		t.Fatalf("seed L7 allow for denied host: %v", err)
+	}
+	l7DeniedDeny := lpmKey{Prefixlen: 32, IP: l7Denied.IP}
+	if err := denyInner.Update(&l7DeniedDeny, &denyVal, ebpf.UpdateAny); err != nil {
+		t.Fatalf("seed deny for L7 host: %v", err)
+	}
 
 	tests := []struct {
 		name        string
@@ -525,6 +771,26 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: l7Host.IP, dport: otherPort,
 				packetClass: packetSNAT, l7Scheme: schemeNone, protocol: protoUDP,
+				sessPolicyVersion: 5, metaPolicyVersion: 6,
+			},
+			wantRevoked: false,
+			wantVersion: 6,
+		},
+		{
+			name: "UDP SNAT against a denied L7-only dest is revoked",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: l7Denied.IP, dport: otherPort,
+				packetClass: packetSNAT, l7Scheme: schemeNone, protocol: protoUDP,
+				sessPolicyVersion: 5, metaPolicyVersion: 6,
+			},
+			wantRevoked: true,
+			wantVersion: 5,
+		},
+		{
+			name: "TCP L7 against a denied L7-only dest is restamped",
+			tc: sessionRecheckCase{
+				ifindex: ifindex, daddr: l7Denied.IP, dport: otherPort,
+				packetClass: packetL7, l7Scheme: schemeHTTPS, protocol: protoTCP,
 				sessPolicyVersion: 5, metaPolicyVersion: 6,
 			},
 			wantRevoked: false,

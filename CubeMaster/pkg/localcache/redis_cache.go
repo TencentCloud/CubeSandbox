@@ -26,6 +26,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
+// errEmptyHostIP marks a cache hit without HostIP.
+var errEmptyHostIP = errors.New("get empty HostIP")
+
 type RedisNodeInfo struct {
 	InsID string `json:"InstanceID" redis:"ins_id"`
 
@@ -338,7 +341,8 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 }
 
 func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types.SandboxProxyMap, error) {
-	mapvalues, err := redis.StringMap(wrapredis.GetRedis().Do("HGETALL", key))
+	mapvalues, err := redis.StringMap(redisReadFn("HGETALL", key))
+	reportRouteRead(err)
 	if err != nil {
 		if errors.Is(err, redis.ErrNil) {
 			log.G(ctx).Debugf("no such key in redis:%s", key)
@@ -359,7 +363,7 @@ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types
 		delete(mapvalues, "HostIP")
 	} else {
 		log.G(ctx).Warnf("redis get empty, key: %s", key)
-		return nil, errors.New("get empty HostIP")
+		return nil, errEmptyHostIP
 	}
 	if hostID, ok := mapvalues["HostID"]; ok {
 		nodeIdIp.HostID = hostID

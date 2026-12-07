@@ -1,0 +1,121 @@
+syntax = "proto3";
+
+package sharedfs;
+
+// File operations for one shared directory. The daemon forwards each call
+// to the local file named by the volume. errno 0 means success.
+service SharedFs {
+  rpc Capabilities(Empty) returns (CapabilitiesResponse);
+  rpc ListVolumes(Empty) returns (ListVolumesResponse);
+  rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
+  rpc ReadAt(ReadAtRequest) returns (ReadAtResponse);
+  rpc WriteAt(WriteAtRequest) returns (WriteAtResponse);
+  rpc GetSize(GetSizeRequest) returns (GetSizeResponse);
+  rpc SyncData(VolumeRequest) returns (Errno);
+  rpc CloseVolume(VolumeRequest) returns (Errno);
+  rpc CreateVolume(CreateVolumeRequest) returns (OpenVolumeResponse);
+  rpc RemoveVolume(RemoveVolumeRequest) returns (RemoveVolumeResponse);
+  rpc SetSize(SetSizeRequest) returns (Errno);
+  rpc LockVolume(LockVolumeRequest) returns (Errno);
+  rpc UnlockVolume(VolumeRequest) returns (Errno);
+  rpc ZeroRange(ZeroRangeRequest) returns (Errno);
+  rpc SyncNamespace(Empty) returns (Errno);
+}
+
+message Empty {}
+
+message Errno {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message CapabilitiesResponse {
+  int32 errno = 1;
+  string message = 2;
+  uint32 caps = 3;
+}
+
+message ListVolumesResponse {
+  int32 errno = 1;
+  string message = 2;
+  repeated string names = 3;
+}
+
+message OpenVolumeRequest {
+  string name = 1;
+  bool writable = 2;
+}
+
+message OpenVolumeResponse {
+  int32 errno = 1;
+  string message = 2;
+  uint64 volume = 3;
+}
+
+message ReadAtRequest {
+  uint64 volume = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message ReadAtResponse {
+  int32 errno = 1;
+  string message = 2;
+  bytes data = 3;
+}
+
+message WriteAtRequest {
+  uint64 volume = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message WriteAtResponse {
+  int32 errno = 1;
+  string message = 2;
+}
+
+message GetSizeRequest {
+  uint64 volume = 1;
+}
+
+message GetSizeResponse {
+  int32 errno = 1;
+  string message = 2;
+  uint64 size_bytes = 3;
+}
+
+message VolumeRequest {
+  uint64 volume = 1;
+}
+
+message CreateVolumeRequest {
+  string name = 1;
+  uint64 size_bytes = 2;
+}
+
+message RemoveVolumeRequest {
+  string name = 1;
+}
+
+message RemoveVolumeResponse {
+  int32 errno = 1;
+  string message = 2;
+  bool removed = 3;
+}
+
+message SetSizeRequest {
+  uint64 volume = 1;
+  uint64 size_bytes = 2;
+}
+
+message LockVolumeRequest {
+  uint64 volume = 1;
+  bool nonblock = 2;
+}
+
+message ZeroRangeRequest {
+  uint64 volume = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}

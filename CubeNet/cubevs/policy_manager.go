@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -145,9 +146,12 @@ type DNSIPTTL struct {
 // carries the L7 scheme and the DNS-learned expiry. ExpiresAtNs == 0 marks a
 // static row.
 type allowMirrorEntry struct {
-	IP          string `json:"ip"`
-	Prefixlen   uint32 `json:"prefixlen"`
-	Port        uint16 `json:"port,omitempty"`
+	IP        string `json:"ip"`
+	Prefixlen uint32 `json:"prefixlen"`
+	Port      uint16 `json:"port,omitempty"`
+	// Proto is the IPPROTO_* of an exact (ip, port, proto)/56 row; 0 for
+	// every shorter row. Part of the row's identity, like Port.
+	Proto       uint8  `json:"proto,omitempty"`
 	Flags       uint8  `json:"flags,omitempty"`
 	Scheme      uint8  `json:"scheme,omitempty"`
 	ExpiresAtNs uint64 `json:"expires_at_ns,omitempty"`
@@ -197,6 +201,17 @@ type PolicySnapshot struct {
 	// Addresses learned after recovery go into DynamicLearned and merge with
 	// these rows on the same key.
 	AdoptedDynamic []allowMirrorEntry `json:"adopted_dynamic,omitempty"`
+
+	// AllowOutPorts and DomainPortRules are the port-scoped allow_out
+	// inputs (see port_rules.go). They live in their own fields so an older
+	// binary, which does not know them, drops them instead of reading them as
+	// any-port rules. PortRulesGeneration is the Generation they were last
+	// written at: an older binary keeps them in Extra but bumps Generation on
+	// its own converges, so on load a mismatch means they may be stale and
+	// they are discarded until the next control-plane push.
+	AllowOutPorts       []AllowOutPortRule `json:"allow_out_ports,omitempty"`
+	DomainPortRules     []DomainPortRule   `json:"domain_port_rules,omitempty"`
+	PortRulesGeneration uint64             `json:"port_rules_generation,omitempty"`
 
 	AllowMirror []allowMirrorEntry `json:"allow_mirror,omitempty"`
 	DenyMirror  []denyMirrorEntry  `json:"deny_mirror,omitempty"`
@@ -375,7 +390,10 @@ func (m *NetPolicyManager) LearnDNS(qname string, answers []DNSAnswer) error {
 	}
 	// Cheap pre-check outside apply, so an unmatched QName costs no diff and
 	// no persist. The mutate closure re-looks up under m.mu.
-	if m.lookupDomainRule(qname) == nil {
+	m.mu.Lock()
+	rs := m.domainRules
+	m.mu.Unlock()
+	if !rs.matches(qname) {
 		return errDNSNoMatchingRule
 	}
 	nowNs, err := currentNS()
@@ -384,7 +402,7 @@ func (m *NetPolicyManager) LearnDNS(qname string, answers []DNSAnswer) error {
 	}
 	name := normalizeQName(qname)
 	return m.apply(func(s *PolicySnapshot) error {
-		if m.domainRules.lookup(name) == nil {
+		if !m.domainRules.matches(name) {
 			return errDNSNoMatchingRule
 		}
 		if s.DynamicLearned == nil {
@@ -479,7 +497,9 @@ func (m *NetPolicyManager) applyUpdate(plan *netPolicyPlan) error {
 	m.snap.AllowOut = allowOutRulesFromPlan(plan.allowOutEntries)
 	m.snap.DenyOut = denyOutRulesFromPlan(effectiveDenyOutEntriesForReplace(plan))
 	m.snap.DomainRules = domainRulesFromPlan(plan.dnsAllowRules)
-	m.domainRules = buildDomainRuleSetFromPersisted(m.snap.DomainRules)
+	m.snap.AllowOutPorts = allowOutPortRulesFromPlan(plan.allowOutPortEntries)
+	m.snap.DomainPortRules = domainPortRulesFromPlan(plan.dnsPortRules)
+	m.domainRules = buildDomainIndex(m.snap.DomainRules, m.snap.DomainPortRules)
 
 	return m.convergeLocked()
 }
@@ -488,7 +508,7 @@ func (m *NetPolicyManager) applyUpdate(plan *netPolicyPlan) error {
 // desired, diff, write, persist. Caller must hold m.mu.
 func (m *NetPolicyManager) convergeLocked() error {
 	if m.domainRules == nil {
-		m.domainRules = buildDomainRuleSetFromPersisted(m.snap.DomainRules)
+		m.domainRules = buildDomainIndex(m.snap.DomainRules, m.snap.DomainPortRules)
 	}
 	nowNs, err := currentNS()
 	if err != nil {
@@ -516,6 +536,7 @@ func (m *NetPolicyManager) convergeLocked() error {
 	m.snap.DenyMirror = desired.denyOut
 	m.snap.DNSMirror = desired.dnsAllow
 	m.snap.Generation++
+	stampPortRulesGeneration(m.snap)
 	m.snap.UpdatedAtNs = nowNs
 	if err := m.persist(); err != nil {
 		// The maps already hold desired. Callers that deliver a DNS
@@ -583,7 +604,7 @@ func rematchDynamic(s *PolicySnapshot, rs *domainRuleSet, nowNs uint64) {
 				delete(entry.IPs, ip)
 			}
 		}
-		if len(entry.IPs) == 0 || rs.lookup(qname) == nil {
+		if len(entry.IPs) == 0 || !rs.matches(qname) {
 			delete(s.DynamicLearned, qname)
 		}
 	}
@@ -616,6 +637,11 @@ func computeEffective(s *PolicySnapshot, rs *domainRuleSet, nowNs uint64) desire
 			mergeAllowOutRow(rows, row.key, row.val)
 		}
 	}
+	for _, r := range s.AllowOutPorts {
+		for _, row := range r.rows() {
+			mergeAllowOutRow(rows, row.key, row.val)
+		}
+	}
 
 	// Rows recovered without a QName. Inserted after static rules, so a
 	// static row still wins the expiry, and before QName-owned rows, so a
@@ -635,7 +661,8 @@ func computeEffective(s *PolicySnapshot, rs *domainRuleSet, nowNs uint64) desire
 	// (ip, port) key resolves the same way on every apply.
 	for _, qname := range sortedQNames(s.DynamicLearned) {
 		rule := rs.lookup(qname)
-		if rule == nil {
+		portRules := rs.portRulesFor(qname)
+		if rule == nil && len(portRules) == 0 {
 			continue
 		}
 		entry := s.DynamicLearned[qname]
@@ -644,8 +671,15 @@ func computeEffective(s *PolicySnapshot, rs *domainRuleSet, nowNs uint64) desire
 			if ttl.ExpiresAtNs <= nowNs {
 				continue
 			}
-			for _, row := range learnedAllowOutRows(ip, rule, ttl.ExpiresAtNs) {
-				mergeAllowOutRow(rows, row.key, row.val)
+			if rule != nil {
+				for _, row := range learnedAllowOutRows(ip, rule, ttl.ExpiresAtNs) {
+					mergeAllowOutRow(rows, row.key, row.val)
+				}
+			}
+			if addr := parseIPv4(ip); addr != nil {
+				for _, row := range portRuleRows(ipToUint32(addr), portRules, ttl.ExpiresAtNs) {
+					mergeAllowOutRow(rows, row.key, row.val)
+				}
 			}
 		}
 	}
@@ -678,6 +712,7 @@ func computeEffective(s *PolicySnapshot, rs *domainRuleSet, nowNs uint64) desire
 			Ports:  r.Ports,
 		})
 	}
+	out.dnsAllow = appendPortRuleTracking(out.dnsAllow, s.DomainPortRules)
 	sortDNSMirror(out.dnsAllow)
 
 	return out
@@ -899,7 +934,11 @@ func diffDNSAllow(prev, next []dnsMirrorEntry) dnsAllowDiff {
 //
 //  1. dns_allow_v2 — stop matching revoked domains before anything else, so
 //     no new query is tracked under a rule that is going away
-//  2. allow_out_v3 deletions — strictly narrowing
+//  2. allow_out_v3 deletions — strictly narrowing. A (ip, port, TCP)/56 L7
+//     row replacing a deleted legacy (ip, port)/48 L7 row is written just
+//     before them when the trie has room (otherwise after them, with the
+//     other upserts): it authorizes TCP to that (ip, port), a subset of
+//     what the /48 row did, so writing it first never widens access
 //  3. deny_out insertions — strictly narrowing
 //  4. deny_out deletions — widening, so only after the desired denies exist
 //  5. allow_out_v3 insertions — the only step that opens access, so it is last
@@ -933,6 +972,19 @@ func (m *NetPolicyManager) applyDiffs(a allowOutDiff, d denyOutDiff, n dnsAllowD
 		if err != nil {
 			return err
 		}
+		// A /56 L7 row replacing a legacy /48 row goes in before the /48 row
+		// is deleted, so the TCP flow it carries never loses its match. Both
+		// rows are briefly present, so a full trie can refuse the write; such
+		// a row falls back to the normal order and is written after the
+		// deletions below.
+		replacements, rest := splitL7Replacements(a)
+		for i := range replacements {
+			r := replacements[i]
+			if err := allowInner.Update(&r.key, &r.val, ebpf.UpdateAny); err != nil {
+				rest = append(rest, r)
+			}
+		}
+		a.upsert = rest
 		for i := range a.del {
 			if err := allowInner.Delete(&a.del[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 				return fmt.Errorf("%s delete failed: %w", MapNameAllowOutV3, err)
@@ -1108,10 +1160,17 @@ func (m *NetPolicyManager) load() error {
 		snap.DynamicLearned = map[string]*DNSEntry{}
 	}
 	snap.Ifindex = m.ifindex
+	if hasPortRules(snap) && snap.PortRulesGeneration != snap.Generation {
+		// Written before a run of a binary that does not know port rules:
+		// they may no longer match the control plane's policy.
+		log.Printf("cubevs: ifindex %d: dropping port-scoped allow_out rules last written at generation %d, snapshot is at %d",
+			m.ifindex, snap.PortRulesGeneration, snap.Generation)
+		snap.AllowOutPorts, snap.DomainPortRules, snap.PortRulesGeneration = nil, nil, 0
+	}
 
 	m.mu.Lock()
 	m.snap = snap
-	m.domainRules = buildDomainRuleSetFromPersisted(snap.DomainRules)
+	m.domainRules = buildDomainIndex(snap.DomainRules, snap.DomainPortRules)
 	m.mu.Unlock()
 	return nil
 }
@@ -1177,7 +1236,11 @@ func snapshotHasInputs(s *PolicySnapshot) bool {
 	}
 	return len(s.AllowOut) > 0 || len(s.DenyOut) > 0 ||
 		len(s.DomainRules) > 0 || len(s.DynamicLearned) > 0 ||
-		len(s.AdoptedDynamic) > 0
+		len(s.AdoptedDynamic) > 0 || hasPortRules(s)
+}
+
+func hasPortRules(s *PolicySnapshot) bool {
+	return len(s.AllowOutPorts) > 0 || len(s.DomainPortRules) > 0
 }
 
 // adoptLiveLocked rebuilds DomainRules, AllowOut, DenyOut and AdoptedDynamic
@@ -1189,9 +1252,16 @@ func (m *NetPolicyManager) adoptLiveLocked() error {
 		return err
 	}
 	m.snap.DomainRules = domainRulesFromDNSMirror(m.snap.DNSMirror)
-	m.domainRules = buildDomainRuleSetFromPersisted(m.snap.DomainRules)
+	// A domain's port rules are not recoverable from dns_allow_v2: its
+	// tracking entry carries no ports. They come back with the next
+	// control-plane push; until then the domain is not learned (fail closed).
+	m.snap.DomainPortRules = nil
+	m.domainRules = buildDomainIndex(m.snap.DomainRules, nil)
 	m.snap.DenyOut = denyOutFromMirror(m.snap.DenyMirror)
-	m.snap.AllowOut, m.snap.AdoptedDynamic = adoptAllowInputs(m.snap.AllowMirror)
+	var rest []allowMirrorEntry
+	m.snap.AllowOutPorts, rest = adoptPortRuleRows(m.snap.AllowMirror)
+	m.snap.AllowOut, m.snap.AdoptedDynamic = adoptAllowInputs(rest)
+	stampPortRulesGeneration(m.snap)
 	clampAdoptedExpiry(m.snap.AdoptedDynamic, nowNs)
 	if m.snap.DynamicLearned == nil {
 		m.snap.DynamicLearned = map[string]*DNSEntry{}
@@ -1240,7 +1310,9 @@ func dropExpiredAdopted(s *PolicySnapshot, nowNs uint64) {
 func domainRulesFromDNSMirror(entries []dnsMirrorEntry) []DomainRule {
 	out := make([]DomainRule, 0, len(entries))
 	for _, e := range entries {
-		if e.Domain == "" {
+		// A port-rule tracking entry grants nothing by itself; adopting it
+		// as a plain domain rule would allow every port.
+		if e.Domain == "" || e.Flags&netPolicyFlagPortRule != 0 {
 			continue
 		}
 		var ports []L7Port
@@ -1267,7 +1339,8 @@ func denyOutFromMirror(entries []denyMirrorEntry) []DenyOutRule {
 // adoptAllowInputs splits a live allow_out_v3 mirror into static rules and
 // rows whose QName cannot be recovered. Static rows are the ones
 // expandAllowOutEntry would have written with a zero expiry: a plain CIDR
-// (prefix <= 32, port 0) or an L7 (ip, port)/48 row. Anything else, and every
+// (prefix <= 32, port 0) or an L7 port row ((ip, port, TCP)/56 or the legacy
+// (ip, port)/48). Anything else, and every
 // row with a TTL, is kept byte-for-byte in AdoptedDynamic so the next diff
 // does not delete it.
 func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEntry) {
@@ -1284,7 +1357,7 @@ func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEnt
 }
 
 func staticAllowMirrorRow(e allowMirrorEntry) bool {
-	if e.Prefixlen == 48 && e.Port != 0 {
+	if isL7AllowRow(e) {
 		return true
 	}
 	return e.Port == 0 && e.Prefixlen <= 32
@@ -1309,15 +1382,23 @@ func allowOutFromStaticMirror(rows []allowMirrorEntry) []AllowOutRule {
 	plains := make(map[plainKey]allowMirrorEntry, len(rows))
 	var plainOrder []plainKey
 
+	seenPort := make(map[string]map[uint16]struct{}, len(rows))
 	for _, e := range rows {
-		if e.Prefixlen == 48 {
+		if isL7AllowRow(e) {
 			g := groups[e.IP]
 			if g == nil {
 				g = &l7Group{}
 				groups[e.IP] = g
 				groupOrder = append(groupOrder, e.IP)
+				seenPort[e.IP] = map[uint16]struct{}{}
 			}
 			g.flags |= e.Flags
+			// A port can have a /56 row and a legacy /48 row written by an
+			// older release; they describe one tuple.
+			if _, dup := seenPort[e.IP][e.Port]; dup {
+				continue
+			}
+			seenPort[e.IP][e.Port] = struct{}{}
 			g.ports = append(g.ports, L7Port{Port: e.Port, Scheme: e.Scheme})
 			continue
 		}
@@ -1457,6 +1538,7 @@ func knownSnapshotKeys() map[string]struct{} {
 		"allow_out": {}, "deny_out": {}, "domain_rules": {},
 		"dynamic_learned": {}, "adopted_dynamic": {}, "allow_mirror": {},
 		"deny_mirror": {}, "dns_mirror": {},
+		"allow_out_ports": {}, "domain_port_rules": {}, "port_rules_generation": {},
 	}
 }
 
@@ -1554,6 +1636,7 @@ func allowMirrorEntryFromRow(key lpmKeyV3, val netPolicyValueV3) allowMirrorEntr
 		IP:          uint32ToIP(key.IP).String(),
 		Prefixlen:   key.Prefixlen,
 		Port:        ntohsPort(key.Port),
+		Proto:       key.Proto,
 		Flags:       val.Flags,
 		Scheme:      val.Scheme,
 		ExpiresAtNs: val.ExpiresAtNS,
@@ -1569,7 +1652,7 @@ func (e allowMirrorEntry) row() (lpmKeyV3, netPolicyValueV3, error) {
 	if ip == nil {
 		return lpmKeyV3{}, netPolicyValueV3{}, fmt.Errorf("invalid mirror IP: %s", e.IP) //nolint:err113
 	}
-	key := lpmKeyV3{Prefixlen: e.Prefixlen, IP: ipToUint32(ip), Port: htonsPort(e.Port)}
+	key := lpmKeyV3{Prefixlen: e.Prefixlen, IP: ipToUint32(ip), Port: htonsPort(e.Port), Proto: e.Proto}
 	val := netPolicyValueV3{
 		ExpiresAtNS:  e.ExpiresAtNs,
 		Flags:        e.Flags,
@@ -1674,7 +1757,10 @@ func lessLPMKeyV3(a, b lpmKeyV3) bool {
 	if a.IP != b.IP {
 		return a.IP < b.IP
 	}
-	return a.Port < b.Port
+	if a.Port != b.Port {
+		return a.Port < b.Port
+	}
+	return a.Proto < b.Proto
 }
 
 func lessLPMKey(a, b lpmKey) bool {
@@ -1700,7 +1786,10 @@ func sortAllowMirror(entries []allowMirrorEntry) {
 		if a.IP != b.IP {
 			return a.IP < b.IP
 		}
-		return a.Port < b.Port
+		if a.Port != b.Port {
+			return a.Port < b.Port
+		}
+		return a.Proto < b.Proto
 	})
 }
 

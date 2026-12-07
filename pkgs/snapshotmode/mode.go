@@ -91,6 +91,8 @@ const (
 	ErrFilesystemOnlyMultiContainer    = "snapshot_filesystem_only_multi_container_unsupported"
 	ErrFilesystemOnlyRestoreFailed     = "snapshot_filesystem_only_restore_failed"
 	ErrSnapshotMemoryMissing           = "snapshot_memory_missing"
+	ErrSnapshotRootfsCaptureUnsafe     = "snapshot_rootfs_capture_unsafe"
+	ErrSnapshotRootfsUnusable          = "snapshot_rootfs_unusable"
 	ErrSnapshotModeInvalid             = "snapshot_mode_invalid"
 	ErrSnapshotModeConflict            = "snapshot_mode_conflict"
 )
@@ -138,6 +140,8 @@ var identifierKinds = []struct {
 	{ErrFilesystemOnlySharedVolume, KindPrecondition},
 	{ErrFilesystemOnlyMultiContainer, KindPrecondition},
 	{ErrSnapshotMemoryMissing, KindPrecondition},
+	{ErrSnapshotRootfsCaptureUnsafe, KindPrecondition},
+	{ErrSnapshotRootfsUnusable, KindPrecondition},
 	{ErrFilesystemOnlyNodeUnknown, KindUnavailable},
 }
 

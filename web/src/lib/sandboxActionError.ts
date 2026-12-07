@@ -10,12 +10,16 @@ export function formatSandboxActionError(err: unknown, t: TranslateFn): string {
   const raw = err instanceof Error ? err.message : String(err);
   const status = err instanceof ApiError ? err.status : 0;
 
+  if (status === 409 && /resume rejected by sandbox count/i.test(raw)) {
+    return t('errors.resumeCapacity');
+  }
+
   if (status === 409 && /resume rejected by paused_resource_release_ratio/i.test(raw)) {
     // Cubelet rejects on whichever dimension overflows first, so handle both
     // the memory (MB) and the CPU (milli, "m") reason formats.
     //
     // NOTE: these regexes mirror the exact reason strings produced by
-    // resumeQuotaRejection in Cubelet/services/cubebox/update.go. They are a
+    // resumeQuotaRejection in Cubelet/services/cubebox/admission.go. They are a
     // cross-language contract; if the Go format strings change, update these
     // regexes too (the Go side guards its format via
     // TestResumeQuotaRejectionMessageFormat). On a mismatch we fall back to the
@@ -37,6 +41,10 @@ export function formatSandboxActionError(err: unknown, t: TranslateFn): string {
       });
     }
     return t('errors.resumeCapacity');
+  }
+
+  if (status === 500 && /resource admission unavailable:/i.test(raw)) {
+    return t('errors.admissionMetadata');
   }
 
   if (status === 409) {

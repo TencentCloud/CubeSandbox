@@ -234,10 +234,9 @@ wait on a new sandbox being started.
 
 Because both endpoints are toggle-style keys, to turn tracing back off set
 `OTEL_EXPORTER_OTLP_ENDPOINT=` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=`
-(both empty) in `.env` and re-run install — see the
-`ONE_CLICK_ENABLE_S3LVOL` note in
-[CubeS3lvol stop/upgrade semantics](#cubes3lvol-stopupgrade-semantics) for the
-`cp env.example .env` caveat.
+(both empty) in `.env` and re-run `install.sh` — avoid overwriting your existing
+`.env` with `cp env.example .env`, which resets all optional switches back to
+their defaults.
 
 One-click never installs a collector.
 
@@ -333,6 +332,11 @@ Before installation, you can explicitly set the current node's internal IP in `.
 If `CUBE_SANDBOX_NODE_IP` is explicitly set, the installation script will use that value directly; otherwise, the auto-detected node IP is persisted in the runtime environment and used to render `cube proxy` / DNS addresses.
 
 ### CubeS3lvol stop/upgrade semantics
+
+> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
+> CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`, `backend=s3`) is deprecated. Use
+> JuiceFS (`ONE_CLICK_ENABLE_JFS=1`, `backend=jfs`) for cross-node snapshots and
+> pause/resume. S3 Volume plugins and S3 artifact storage are unaffected.
 
 CubeS3lvol (s3lvol) is a `Wants=` member of the `cube-sandbox-*` role target. It
 is deliberately **not** `PartOf=` it (see the unit): stopping a role target does
@@ -827,6 +831,12 @@ sudo yum install -y python3 libaio libnuma libuuid
 - On the `systemd-resolved` path, the local CoreDNS address should appear only on the dedicated dummy link, not on the default network interface.
 
 ## Tencent Cloud Cluster Deployment (Terraform)
+
+> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
+> The Tencent Cloud Terraform deployer (`terraform/tencentcloud/`) is deprecated.
+> For new clusters, use [Hybrid Deployment (Recommended)](../../docs/guide/hybrid-deploy.md)
+> or [Kubernetes (Helm) Deployment](../../docs/guide/kubernetes/index.md). Existing
+> clusters can still be torn down with `./terraform/tencentcloud/destroy.sh`.
 
 > Full guide (architecture, resource list, TKE / PrivateDNS / CFS preflight, E2B and `*.cube.app` DNS, capacity planning, hardening, troubleshooting): [Tencent Cloud Cluster Deployment (Terraform)](../../docs/guide/tencentcloud-terraform-deploy.md).
 

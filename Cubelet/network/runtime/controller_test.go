@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
@@ -935,14 +936,11 @@ func TestUpdateNetworkPolicyRefoldsDNSResolvers(t *testing.T) {
 	if allow == nil {
 		t.Fatal("CubeVS received no allow_out")
 	}
-	var sawResolver bool
-	for _, target := range *allow {
-		if target == "169.254.0.53/32" {
-			sawResolver = true
-		}
+	if !slices.Contains(*allow, "169.254.0.53:53:udp") || !slices.Contains(*allow, "169.254.0.53:53:tcp") {
+		t.Errorf("resolver dropped by update: %v, DNS would break", *allow)
 	}
-	if !sawResolver {
-		t.Errorf("resolver CIDR dropped by update: %v, DNS would break", *allow)
+	if slices.Contains(*allow, "169.254.0.53/32") {
+		t.Errorf("resolver allowed on every port: %v, want UDP/TCP 53 only", *allow)
 	}
 }
 
@@ -963,13 +961,7 @@ func TestUpdateNetworkPolicyFallsBackToCallerResolvers(t *testing.T) {
 	}
 
 	allow := *c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
-	var sawResolver bool
-	for _, target := range allow {
-		if target == "169.254.0.53/32" {
-			sawResolver = true
-		}
-	}
-	if !sawResolver {
+	if !slices.Contains(allow, "169.254.0.53:53:udp") || !slices.Contains(allow, "169.254.0.53:53:tcp") {
 		t.Errorf("caller-supplied resolver was ignored for a legacy sandbox: %v", allow)
 	}
 

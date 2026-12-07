@@ -22,6 +22,26 @@ use std::convert::TryInto;
 use std::io;
 use thiserror::Error;
 
+/// Copy a virtio-fs tag into the 36-byte config field. A longer tag is an
+/// error. The field is NUL-padded when the tag is shorter, and is not
+/// NUL-terminated when the tag fills all 36 bytes.
+pub(crate) fn fill_virtiofs_tag(tag: &str) -> io::Result<[u8; 36]> {
+    let mut out = [0u8; 36];
+    let bytes = tag.as_bytes();
+    if bytes.len() > out.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "virtiofs tag is {} bytes; the maximum is {}",
+                bytes.len(),
+                out.len()
+            ),
+        ));
+    }
+    out[..bytes.len()].copy_from_slice(bytes);
+    Ok(out)
+}
+
 #[macro_use]
 mod device;
 pub mod balloon;

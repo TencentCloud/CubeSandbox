@@ -137,6 +137,18 @@ func TestBeginCompletePersistsBackendAndRemoteStatus(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMarkFailedWithVolumesRecordsReleasedIDs(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	seedPauseBinding(t, db, "sb", "snap", StatusCreating, "node-ip")
+
+	MarkFailedWithVolumes(context.Background(), "sb", "snap", "pause failed after detach",
+		[]string{"vol-a", "vol-a", ""})
+	rec, err := GetBySandbox(context.Background(), "sb")
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, rec.Status)
+	require.Equal(t, []string{"vol-a"}, rec.PluginVolumeIDs)
+}
+
 func TestTryDeletePausedNoBinding(t *testing.T) {
 	setupPauseDeleteTest(t)
 	destroys, cleans := mockCubeletOK(t)

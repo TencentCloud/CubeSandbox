@@ -61,6 +61,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | 沙箱代理路由 | `cube:v1:shared:sandbox:proxy:{sandboxID}` | Hash | shared | CubeMaster | CubeProxy | 无（生命周期由 `DEL` 管理） |
 | 沙箱路由 owner（host port） | `cube:v1:master:sandbox:route-owner:hostport:{id\|ip}:{node}:{hostPort}` | String | master | CubeMaster | CubeMaster | 无（驱逐时被新 owner 覆盖；pause/resume/delete 时尽力释放，见下文） |
 | 沙箱路由 owner（VM IP） | `cube:v1:master:sandbox:route-owner:vmip:{id\|ip}:{node}:{sandboxIP}` | String | master | CubeMaster | CubeMaster | 无（驱逐时被新 owner 覆盖；pause/resume/delete 时尽力释放，见下文） |
+| 沙箱路由失效事件流 | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
 | 实例信息 | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | 无 |
 | Describe 任务结果 | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / 外部 | 86400s（可配置） |
 | 实例 metadata（预留） | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | 无 |
@@ -72,6 +73,8 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | 沙箱操作锁（pause/resume/delete） | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | 按操作 SET NX EX：pause **180s**，resume/delete **120s**，其它 **60s**；解锁为 token 匹配的 Lua GET+DEL（不续期） |
 | CubeProxy 副本注册表 | `cube:v1:shared:cube_proxy:registry` | Hash | shared | CubeProxy | cube-lifecycle-manager | 无（心跳超时后由 `HDEL` 清理） |
 | CubeProxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | cube-lifecycle-manager | 无（`ZREMRANGEBYSCORE` 清理，默认 15s 过期） |
+
+`sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）。每个 CubeMaster 副本独立消费事件以快速失效本地路由；事件仅作 best-effort 提示，由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛。副本重启后从流末尾开始消费。
 
 ### 5.1 Hash 字段约定
 
@@ -141,6 +144,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | `node:metric` | 刷新式 TTL | 每次心跳写入后 `EXPIRE`（默认 600s）；活跃节点持续续期，下线节点自动过期清理 |
 | `node:endpoint` | 无 TTL | 由 CubeOps 维护：节点注册与每次心跳时 `HSET`，删除节点时 `HDEL`。CubeProxy 在 `ngx.shared.local_cache` 中以固定 10s TTL（命中不续期）缓存查询结果 |
 | `sandbox:proxy` | 无 TTL | CubeMaster 在创建和每次 resume 时写入；pause 和驱逐会删除其中的拨号字段（`SandboxIP` 和端口映射），保留其余字段；生命周期由 CubeMaster 在沙箱销毁时 `DEL`。**禁止**设置短于沙箱最大存活时间的 TTL |
+| `sandbox:route:events` | MAXLEN ~ | 每次 `XADD` 时裁剪（约 100000 条）；失效提示不归档 |
 | `sandbox:route-owner:*` | 无 TTL | 每个地址登记两次：`id:{HostID}` 和路由中写入的 `ip:{HostIP}`，因为 CubeProxy 先按 `node:endpoint[HostID]` 拨号，查不到再回退到 `HostIP`。任一索引上的 claim 都会驱逐旧 owner，因此无论是节点换了新 IP，还是其他节点接管了旧 IP，残留路由都能被发现。若一台在线节点换了 IP、另一台在线节点又拿到它的旧 IP，第一台节点上的沙箱可能被第二台上的 claim 驱逐：它在路由被重写前（对它 pause 再 resume，或重建沙箱）返回 502，但不会串到别的沙箱。create/resume 时写入索引；驱逐时由新 owner 直接覆盖被接管的条目。pause、delete，以及丢弃了某个地址的 resume，会通过 CAS Lua 释放沙箱自己的条目。释放是尽力而为：DEL 失败只记日志，claim 会保留到下一次写入或人工清理。设计上不设 TTL——暂停沙箱的存活时间可能超过任何固定 TTL，而残留 claim 无害（驱逐时会校验 owner 是否仍路由到该地址） |
 | `task:describe` | 固定 TTL | 写入后 `EXPIRE`，默认 86400s（`describe_task_expire_time`） |
 | `instance:info` / `instance:meta` | 无 TTL | 随实例生命周期管理；后续可按需补充 |

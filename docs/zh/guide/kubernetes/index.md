@@ -10,8 +10,8 @@
 当前版本的 K8s 部署是**预览版本**，已知问题：
 
 1. 计算节点资源紧张时，Pod 可能被 K8s 控制面错误驱逐，导致沙箱中断。该问题正在解决中。
-2. 计算节点升级目前存在一些已知问题（升级会重建 `cube-node`；Pod 网络下会中断该节点上的存量沙箱网络，默认宿主机网络下 netns 不随重建销毁）。请在部署之前先阅读[升级文档](./upgrade.md)。
-3. 默认hostNetwork可能与您的 CNI / Pod Security Admission（如 Cilium eBPF、`restricted` PSA）冲突。请先在非生产集群测试，详见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。
+2. 计算节点升级会重建 `cube-node` Big Pod，导致该节点存量沙箱短暂暂停且既有网络连接断开。生产环境升级计算节点**推荐采用分批蓝绿 / 灰度滚动升级**（已有节点分批隔离、升级与验证），详见[升级文档](./upgrade.md)。
+3. 如启用 `cubeNode.hostNetwork: true`，宿主机网络可能与您的 CNI / Pod Security Admission（如 Cilium eBPF、`restricted` PSA）冲突。请先在非生产集群测试，详见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。
 
 **上述问题将在后续版本逐步得到解决。欢迎试用 K8s 部署方式，通过 Issue 反馈问题与建议。**
 :::
@@ -21,8 +21,8 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Helm 安装](./install.md) | 从集群就绪到验证的完整步骤（推荐主路径） |
-| [架构说明](./architecture.md) | Chart 组件分层、四个 DaemonSet、启动顺序与数据流 |
-| [升级](./upgrade.md) | 控制面可滚动；计算面升级会 recreate Big Pod（默认宿主机网络下 netns 保留） |
+| [架构说明](./architecture.md) | Chart 组件分层、每节点 StatefulSet、启动顺序与数据流 |
+| [升级](./upgrade.md) | 控制面滚动升级；计算节点推荐分批蓝绿 / 灰度滚动升级 |
 | [常见问题](./faq.md) | 安装、调度、PVM、Proxy、Egress、升级排障 |
 
 ## 安装顺序（必读）
@@ -39,7 +39,7 @@
 ⑤ 验证
 ```
 
-控制面为原生 Deployment，计算面为原生 `apps/v1` DaemonSet；安装只需标准 Kubernetes / Helm。
+控制面使用原生 Deployment。Big Pod 以及启用的节点准备、存储和监控工作负载都由 Operator 按节点管理，每个组件在每个节点上对应一个 StatefulSet。安装只需标准 Kubernetes 和 Helm。
 
 ## 已测试环境
 

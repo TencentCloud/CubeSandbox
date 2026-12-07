@@ -50,6 +50,7 @@
     "unknown": "Unknown error",
     "actionFailed": "Action failed: {{message}}",
     "conflict": "{{message}}",
+    "admissionMetadata": "Sandbox resource metadata could not be read or validated. Ask an administrator to check the node logs and repair the record.",
     "resumeCapacity": "Insufficient node capacity to resume this sandbox. Free capacity and retry.",
     "resumeCapacityDetail": "Insufficient memory to resume (need {{need}}, used {{used}}, quota {{quota}})",
     "resumeCapacityDetailCpu": "Insufficient CPU to resume (need {{need}}, used {{used}}, quota {{quota}})"

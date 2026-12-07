@@ -49,7 +49,7 @@ export interface TemplateDetail extends TemplateSummary {
   createRequest?: unknown;
   networkType?: string | null;
   allowInternetAccess?: boolean | null;
-  /** CoW backend (xfs|s3). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
+  /** CoW backend (xfs|jfs|s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
   backend?: string | null;
 }
 
@@ -644,6 +644,28 @@ export const clusterApi = {
     }),
   clearNodeMachineType: (id: string) =>
     ops<void>(`/nodes/${encodeURIComponent(id)}/machine-type`, { method: 'DELETE' }),
+  // Node disposition / down-node recovery (CubeOps).
+  recoverNode: (id: string) =>
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/recovery`, { method: 'POST' }),
+  markNodeDown: (id: string) =>
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/down`, { method: 'POST' }),
+  destroyNodeSandboxes: (id: string, sandboxIDs: string[]) =>
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/sandboxes/destroy`, {
+      method: 'POST',
+      body: JSON.stringify({ sandbox_ids: sandboxIDs }),
+    }),
+  evacuateNode: (
+    id: string,
+    opts: { confirmNodeID?: string; sandboxIDs?: string[]; dryRun?: boolean } = {},
+  ) =>
+    ops<Record<string, unknown>>(`/nodes/${encodeURIComponent(id)}/evacuations`, {
+      method: 'POST',
+      body: JSON.stringify({
+        confirm_node_id: opts.confirmNodeID ?? '',
+        sandbox_ids: opts.sandboxIDs ?? [],
+        dry_run: Boolean(opts.dryRun),
+      }),
+    }),
   nodeQuota: (id: string) => ops<QuotaViewDto>(`/nodes/${id}/config/quota`),
   setNodeQuota: (id: string, spec: QuotaSpecDto) =>
     ops<{ view: QuotaViewDto; push: { applied: boolean; skip_reason?: string } }>(

@@ -248,6 +248,22 @@ enum tcp_nat_result {
 #define TCP_NAT_STATUS(ret)	((enum tcp_nat_result)((__u32)(ret)))
 #define TCP_NAT_IFINDEX(ret)	((__u32)((__u64)(ret) >> 32))
 
+/* Take a SNAT source port for a new flow to (dst_ip, dst_port, protocol).
+ *
+ * Each snat_iplist slot keeps its own cursor, and SetSNATIPs() replicates a
+ * short address list across the slots, so with a single SNAT address all the
+ * cursors walk the SAME port range. A cursor that falls in behind another one
+ * lands on the run of ports that cursor has just handed out. Toward a
+ * destination every sandbox shares, such as the cluster DNS server, those
+ * ports stay taken for the UDP replied timeout, so probing the next ports in
+ * order keeps colliding: the flow is dropped while most of the range is free,
+ * and every new flow of the sandboxes hashed to that slot fails the same way
+ * until the cursor leaves the run.
+ *
+ * The first probe uses the slot's cursor. Random retries reduce the chance
+ * of repeatedly probing the same run. Each probe advances the cursor past
+ * its candidate, wrapping at the end of the range.
+ */
 static __always_inline struct snat_ip *pick_snat_ip_port(__u32 mvm_ip, const struct session_key *ekey,
 							 __u16 *selected_port)
 {
@@ -274,12 +290,18 @@ static __always_inline struct snat_ip *pick_snat_ip_port(__u32 mvm_ip, const str
 	ikey.version = 0;
 	ikey.protocol = ekey->protocol;
 	for (i = 0; i < max_retries; i++) {
+		__u16 random_port = 0;
+
+		/* Helper calls must precede bpf_spin_lock. */
+		if (i)
+			random_port = MAX_PORT_START + bpf_get_prandom_u32() % (0x10000 - MAX_PORT_START);
+
 		bpf_spin_lock(&snat_ip->lock);
-		snat_port = snat_ip->max_port;
-		if (snat_ip->max_port == 0xffff)
+		snat_port = i == 0 ? snat_ip->max_port : random_port;
+		if (snat_port == 0xffff)
 			snat_ip->max_port = MAX_PORT_START;
 		else
-			snat_ip->max_port++;
+			snat_ip->max_port = snat_port + 1;
 		bpf_spin_unlock(&snat_ip->lock);
 
 		ikey.dst_port = bpf_htons(snat_port);
@@ -509,7 +531,7 @@ do_nat:
 	if (err)
 		return 0;
 
-	return sess->node_ifindex;
+	return egress_ifindex ? egress_ifindex : sess->node_ifindex;
 }
 
 /* Core UDP NAT implementation as a forced-inline helper.
@@ -646,7 +668,7 @@ do_nat:
 	if (err)
 		return 0;
 
-	return sess->node_ifindex;
+	return egress_ifindex ? egress_ifindex : sess->node_ifindex;
 }
 
 /* Non-inline wrapper used by dns_finish.
@@ -924,7 +946,7 @@ do_nat:
 			return TCP_NAT_DROP;
 
 		skb->mark = (skb->mark & ~cube_l7_mark_mask) | l7_mark;
-		return TCP_NAT_PACK(sess->node_ifindex, TCP_L7PROXY_OK);
+		return TCP_NAT_PACK(cubegw0_ifindex, TCP_L7PROXY_OK);
 	}
 
 	/* Node-local: caller injects cubegw0 into cube-dev. No header rewrite. */
@@ -971,7 +993,7 @@ do_nat:
 	 * unused for this status. */
 	if (sess->packet_class == HAIRPIN_PACKET)
 		return TCP_NAT_PACK(0, TCP_HAIRPIN_OK);
-	return TCP_NAT_PACK(sess->node_ifindex, TCP_NAT_OK);
+	return TCP_NAT_PACK(egress_ifindex ? egress_ifindex : sess->node_ifindex, TCP_NAT_OK);
 }
 
 static __always_inline bool dns_policy_enabled(const struct mvm_meta *mvm_meta)

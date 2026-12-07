@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 func writePackageMetadata(t *testing.T, body string) string {
@@ -42,8 +44,8 @@ func TestRecordWritableLayerKeepsTheRestOfTheDescriptor(t *testing.T) {
 	dir := writePackageMetadata(t, `{"kernel_version":"v1","image_version":"v2",`+
 		`"app_snapshot_container_id":"sandbox-x","vm_res":{"cpu":2,"memory":1073741824}}`)
 
-	if err := recordWritableLayer(dir, " disk/tpl-1_0 "); err != nil {
-		t.Fatalf("recordWritableLayer: %v", err)
+	if err := recordSnapshotPackage(dir, " disk/tpl-1_0 ", snapshotmode.CaptureFsFrozen); err != nil {
+		t.Fatalf("recordSnapshotPackage: %v", err)
 	}
 
 	fields := readPackageMetadata(t, dir)
@@ -69,26 +71,41 @@ func TestRecordWritableLayerKeepsTheRestOfTheDescriptor(t *testing.T) {
 }
 
 // An ordinary sandbox mounts "disk/<guest container id>", which is already the
-// value cold boot derives, so the descriptor must not gain a redundant field.
-func TestRecordWritableLayerSkipsOrdinarySandboxes(t *testing.T) {
-	body := `{"app_snapshot_container_id":"tpl-1_0"}`
-	dir := writePackageMetadata(t, body)
+// value cold boot derives, so the descriptor must not gain a redundant layer.
+// The capture is still recorded: it describes this commit, not the sandbox.
+func TestRecordSnapshotPackageSkipsTheLayerForOrdinarySandboxes(t *testing.T) {
+	dir := writePackageMetadata(t, `{"app_snapshot_container_id":"tpl-1_0"}`)
 
-	if err := recordWritableLayer(dir, ""); err != nil {
-		t.Fatalf("recordWritableLayer: %v", err)
+	if err := recordSnapshotPackage(dir, "", snapshotmode.CaptureVMPaused); err != nil {
+		t.Fatalf("recordSnapshotPackage: %v", err)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, snapshotPackageMetadataFile))
-	if err != nil {
-		t.Fatal(err)
+	fields := readPackageMetadata(t, dir)
+	if _, ok := fields[snapshotPackageWritableLayerKey]; ok {
+		t.Fatalf("writable layer recorded for an ordinary sandbox: %v", fields)
 	}
-	if string(raw) != body {
-		t.Fatalf("descriptor rewritten for an ordinary sandbox: %s", raw)
+	if got := string(fields[snapshotPackageRootfsCaptureKey]); got != `"vm_paused"` {
+		t.Fatalf("rootfs capture = %s, want vm_paused", got)
 	}
 }
 
-func TestRecordWritableLayerRejectsAMissingDescriptor(t *testing.T) {
-	if err := recordWritableLayer(t.TempDir(), "disk/tpl-1_0"); err == nil {
+// A legacy capture is the one value that makes a full snapshot unusable for a
+// cross-node cold boot on JFS, so it must survive the round trip unchanged.
+func TestRecordSnapshotPackageRecordsALiveCapture(t *testing.T) {
+	dir := writePackageMetadata(t, `{"app_snapshot_container_id":"tpl-1_0"}`)
+
+	if err := recordSnapshotPackage(dir, "disk/tpl-1_0", snapshotmode.CaptureLive); err != nil {
+		t.Fatalf("recordSnapshotPackage: %v", err)
+	}
+
+	fields := readPackageMetadata(t, dir)
+	if got := string(fields[snapshotPackageRootfsCaptureKey]); got != `"live"` {
+		t.Fatalf("rootfs capture = %s, want live", got)
+	}
+}
+
+func TestRecordSnapshotPackageRejectsAMissingDescriptor(t *testing.T) {
+	if err := recordSnapshotPackage(t.TempDir(), "disk/tpl-1_0", snapshotmode.CaptureFsFrozen); err == nil {
 		t.Fatal("expected an error: the package has no descriptor to update")
 	}
 }

@@ -9,6 +9,9 @@ import "errors"
 // can run again. Some data may already be gone.
 var ErrDestroyRetryable = errors.New("volume destroy can be retried")
 
+// ErrContentUnsupported reports a plugin that cannot presign volume content.
+var ErrContentUnsupported = errors.New("volume driver does not support content access")
+
 // InvalidArgumentError reports caller input rejected by a volume plugin.
 // Message must be safe to show to the caller and must not contain credentials
 // or internal execution diagnostics.

@@ -50,6 +50,7 @@
     "unknown": "未知错误",
     "actionFailed": "操作失败: {{message}}",
     "conflict": "{{message}}",
+    "admissionMetadata": "无法读取或校验沙箱资源元数据，请联系管理员检查节点日志并修复记录。",
     "resumeCapacity": "节点资源不足, 无法恢复该沙箱, 请先释放其他实例容量",
     "resumeCapacityDetail": "节点内存不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})",
     "resumeCapacityDetailCpu": "节点 CPU 不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})"

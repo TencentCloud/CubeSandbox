@@ -6,6 +6,7 @@ package cubebox
 
 import (
 	"context"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"testing"
 	"time"
 
@@ -33,7 +34,9 @@ func pausedForReplace(id string, endpoint sandboxstore.Endpoint) *cubeboxstore.C
 		PausedAt:  time.Now().Unix(),
 	})
 	sb.SandboxID = id
+	sb.OciRuntime = &cubeconfig.Runtime{Type: "io.containerd.cube.v2.task"}
 	sb.Endpoint = endpoint
+	sb.ResourceWithOverHead = &cubeboxstore.ResourceWithOverHead{HostCpuQ: resource.MustParse("1"), HostMemQ: resource.MustParse("512Mi")}
 	return sb
 }
 
@@ -162,7 +165,7 @@ func TestCreateRefusesPausedReplacementBeforeTheFlowRuns(t *testing.T) {
 	rsp, err := s.Create(context.Background(), resumeReplaceRequest("sb-resume"))
 	require.NoError(t, err)
 	assert.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.Ret.RetCode,
-		"PreConditionFailed skips create-flow failover, so the paused sandbox is not destroyed")
+		"the replace gate rejects the resume before the create flow starts")
 	assert.Zero(t, flow.createCalls, "the gate must run before the flow allocates anything")
 	assert.Zero(t, flow.destroyCalls, "a refused resume must not roll the sandbox back")
 }

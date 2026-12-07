@@ -63,6 +63,9 @@ type domainRuleSet struct {
 	exact     map[string]*domainRule
 	wildcards []*domainRule // sorted: longest suffix first
 	catchAll  *domainRule
+	// portRules indexes the domain port rules (see port_rules.go); nil when
+	// there are none. lookup never consults it.
+	portRules *domainPortRuleSet
 }
 
 // normalizeQName applies the same normalisation makeDNSAllowRule uses on rule

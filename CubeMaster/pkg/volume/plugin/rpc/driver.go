@@ -19,7 +19,9 @@ import (
 	vpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/volumeplugin/grpctarget"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -87,6 +89,25 @@ func (p *Plugin) Destroy(ctx context.Context, volumeID, privateData string) erro
 		return fmt.Errorf("rpc volume plugin %q destroy: %w", p.name, err)
 	}
 	return nil
+}
+
+// SignContent forwards a presign request to the remote Presign RPC.
+func (p *Plugin) SignContent(ctx context.Context, volumeID, privateData string, req plugin.ContentRequest) (*plugin.ContentURLs, error) {
+	resp, err := p.client.Presign(ctx, &vpb.PresignRequest{
+		VolumeId:     volumeID,
+		PrivateData:  privateData,
+		Op:           req.Op,
+		Path:         req.Path,
+		Recursive:    req.Recursive,
+		Continuation: req.Continuation,
+	})
+	if status.Code(err) == codes.Unimplemented {
+		return nil, fmt.Errorf("rpc volume plugin %q presign: %w", p.name, plugin.ErrContentUnsupported)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rpc volume plugin %q presign: %w", p.name, err)
+	}
+	return &plugin.ContentURLs{URLs: resp.GetUrls(), Prefix: resp.GetPrefix(), ExpiresAt: resp.GetExpiresAtUnix()}, nil
 }
 
 // Close closes the gRPC connection.

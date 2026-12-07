@@ -27,8 +27,6 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cgroups::freezer::FreezerState;
 use cube::rootfs;
-use cube::rootfs::ANNO_PROPAGATION_CONTAINER_UMNTS;
-use cube::rootfs::ANNO_PROPAGATION_EXEC_MNTS;
 use cube::utils::ANNO_APP_SNAPSHOT_CONTAINER_ID;
 use cube::utils::ANNO_CONTAINER_LOG_FORWARDING;
 use libc::{self, c_char, c_ushort, pid_t, winsize, TIOCSWINSZ};
@@ -53,9 +51,7 @@ use protocols::health::{HealthCheckResponse, VersionCheckResponse};
 use protocols::types::Interface;
 use rustjail::cgroups::notifier;
 use rustjail::cgroups::Manager;
-use rustjail::container::{
-    start_exec_process, BaseContainer, Container, LinuxContainer, EXEC_FIFO_FILENAME,
-};
+use rustjail::container::{BaseContainer, Container, LinuxContainer, EXEC_FIFO_FILENAME};
 use rustjail::process::Process;
 use rustjail::process::ProcessOperations;
 use rustjail::specconv::CreateOpts;
@@ -76,9 +72,13 @@ use crate::device::{
 use crate::fsfreeze;
 use crate::linux_abi::*;
 use crate::metrics::get_metrics;
-use crate::mount::add_virtiofs_storages;
-use crate::mount::{add_storages, baremount, STORAGE_HANDLER_LIST};
-use crate::namespace::{set_hostname_in_utsns, NSTYPEIPC, NSTYPEPID, NSTYPEUTS};
+use crate::mount::{
+    add_storages, baremount, is_mounted, mount_virtiofs_to_guest, remove_mounts,
+    STORAGE_HANDLER_LIST,
+};
+use crate::namespace::{
+    bind_mount_in_mntns, set_hostname_in_utsns, NSTYPEIPC, NSTYPEPID, NSTYPEUTS,
+};
 use crate::network::setup_guest_dns;
 use crate::pci;
 use crate::random;
@@ -115,6 +115,7 @@ const PROC_PATH_NFS_CLIENT_IDENT: &str = "/sys/fs/nfs/net/nfs_client/identifier"
 const CONTAINER_CUSTOM_FILE_BASE: &str = "/run/custom_file";
 const CONTAINER_HOSTNAME_FILE: &str = "/etc/hostname";
 const CONTAINER_HOSTS_FILE: &str = "/etc/hosts";
+const GUEST_VIRTIOFS_BASE: &str = "/run/virtiofs";
 
 // Convenience macro to obtain the scope logger
 macro_rules! sl {
@@ -208,13 +209,6 @@ impl AgentService {
             };
 
             debug!(sl!(), "container pid:{}", pid);
-            start_exec_process(
-                pid,
-                anno.get(ANNO_PROPAGATION_EXEC_MNTS),
-                anno.get(ANNO_PROPAGATION_CONTAINER_UMNTS),
-            )
-            .await
-            .map_err(|e| anyhow!(format!("Exec mount failed:{}", e.to_string())))?;
             return Ok(());
         }
 
@@ -1350,16 +1344,10 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
         let mut start = Instant::now();
 
         if req.start_mode == protocols::agent::StartMode::RESTORE.into() {
-            match add_virtiofs_storages(sl!(), req.storages.to_vec()).await {
-                Ok(_) => {}
-                Err(e) => {
-                    error!(sl!(), "add storages failed:{:?}", e);
-                    return Err(ttrpc_error!(
-                        ttrpc::Code::INTERNAL,
-                        format!("add storages failed:{:?}", e)
-                    ));
-                }
-            };
+            // Do not mount virtiofs here. A device hot-added while the VM was
+            // restoring is not mountable until the virtio-fs driver sends its
+            // bind uevent. MountVirtioFs has the PCI address and waits for
+            // that uevent, then mounts once. This request does not.
 
             // Memory restore keeps the snapshot UTS hostname (template build
             // used a tpl-* short prefix). Re-apply the current sandbox short
@@ -1644,6 +1632,18 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
                 )
             })?;
 
+        Ok(Empty::new())
+    }
+
+    async fn mount_virtio_fs(
+        &self,
+        _ctx: &TtrpcContext,
+        req: protocols::agent::MountVirtioFsRequest,
+    ) -> ttrpc::Result<Empty> {
+        is_allowed!(req);
+        mount_virtiofs_into_container(&self.sandbox, &req)
+            .await
+            .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, e))?;
         Ok(Empty::new())
     }
 
@@ -2611,6 +2611,311 @@ fn replace_hostname_in_hosts(hosts: &str, old: &str, new: &str) -> String {
     out
 }
 
+/// virtio spec 1.2, 5.11.4: the tag field is 36 bytes.
+const VIRTIOFS_TAG_MAX_LEN: usize = 36;
+
+/// One path segment. `.` and `..` would escape `/run/virtiofs`.
+fn valid_virtiofs_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= VIRTIOFS_TAG_MAX_LEN
+        && !tag.contains('\0')
+        && !tag.contains('/')
+        && !tag.chars().any(char::is_whitespace)
+        && tag != "."
+        && tag != ".."
+}
+
+/// Same rule as Cubelet `virtiofsDeviceTag` and the shim copy: keep a tag
+/// that already fits, otherwise `v` plus the first 32 hex characters of the
+/// SHA-256 of the volume id.
+fn resolve_virtiofs_tag(id: &str) -> Result<String> {
+    if id.len() <= VIRTIOFS_TAG_MAX_LEN {
+        if valid_virtiofs_tag(id) {
+            return Ok(id.to_string());
+        }
+        return Err(anyhow!("invalid virtiofs tag {:?}", id));
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        hex.push_str(&format!("{:02x}", byte));
+    }
+    Ok(format!("v{}", hex))
+}
+
+/// Absolute container path that stays below `/`. `.` and repeated slashes
+/// are ignored. Any `..` is rejected instead of being resolved.
+fn valid_container_mount_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    let mut saw = false;
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return false;
+        }
+        saw = true;
+    }
+    saw
+}
+
+/// Mount a hot-added virtiofs share into a running container.
+///
+/// The shim has already hot-added the device through the VMM. This mounts
+/// the share at /run/virtiofs/<tag> in the guest, then binds it over
+/// `req.mount_point` in the target container's mount namespace. The call is
+/// idempotent: repeating it with the same tag and mount point is a no-op.
+async fn mount_virtiofs_into_container(
+    sandbox: &Arc<Mutex<Sandbox>>,
+    req: &protocols::agent::MountVirtioFsRequest,
+) -> Result<()> {
+    let tag = resolve_virtiofs_tag(req.tag.trim())?;
+    if !valid_container_mount_path(&req.mount_point) {
+        return Err(anyhow!(
+            "mount_point must be an absolute path below /: {:?}",
+            req.mount_point
+        ));
+    }
+    let pci_addr = req.pci_addr.trim();
+    let guest_mount = format!("{}/{}", GUEST_VIRTIOFS_BASE, tag);
+
+    // Short critical section #1: validate target container exists before
+    // waiting on PCI uevent, and grab the dedicated virtiofs mount lock so
+    // `sandbox` is never held across uevent wait or blocking mount syscalls.
+    let virtiofs_mount_lock = {
+        let s = sandbox.lock().await;
+        let _ = resolve_mount_target(&s, &req.container_id)?;
+        s.virtiofs_mount_lock.clone()
+    };
+
+    // Hot-add learns the device by PCI address. A device created with the VM
+    // has no BDF here; the tag is already enumerated and mounted by tag.
+    if !pci_addr.is_empty() {
+        crate::device::wait_for_virtiofs_pci(sandbox, pci_addr)
+            .await
+            .with_context(|| format!("wait for virtiofs {} at pci {}", tag, pci_addr))?;
+    }
+
+    // Serialize guest `/run/virtiofs/<tag>` mount + container bind mount
+    // without blocking unrelated `Sandbox` RPCs (`exec`, `stats`, `wait`).
+    let _mount_guard = virtiofs_mount_lock.lock().await;
+
+    // Short critical section #2: re-resolve `(cid, pid)` after awaiting so a
+    // container that exited during the uevent wait is caught cleanly.
+    let (cid, pid) = {
+        let s = sandbox.lock().await;
+        resolve_mount_target(&s, &req.container_id)?
+    };
+
+    let mount_point = req.mount_point.clone();
+    let read_only = req.read_only;
+    let tag_for_mount = tag.clone();
+    let guest_mount_for_mount = guest_mount.clone();
+    let cid_for_err = cid.clone();
+    let logger = sl!();
+
+    // Run blocking `mount(2)`, `create_dir_all` (over FUSE), and `setns` thread
+    // join on Tokio's blocking pool so Tokio worker threads stay responsive.
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mounted_guest_now = if !is_mounted(&guest_mount_for_mount)? {
+            mount_virtiofs_to_guest(&logger, &tag_for_mount, &guest_mount_for_mount, read_only)
+                .with_context(|| {
+                    format!(
+                        "mount virtiofs {} at {}",
+                        tag_for_mount, guest_mount_for_mount
+                    )
+                })?;
+            true
+        } else {
+            false
+        };
+
+        let bind_res = (|| -> Result<()> {
+            match container_virtiofs_mount(pid, &mount_point, &tag_for_mount)? {
+                ContainerVirtiofsMount::ThisTag {
+                    read_only: mounted_ro,
+                } => {
+                    if mounted_ro != read_only {
+                        return Err(anyhow!(
+                            "virtiofs tag {} at {} is {}, refusing a {} mount",
+                            tag_for_mount,
+                            mount_point,
+                            if mounted_ro {
+                                "read-only"
+                            } else {
+                                "read-write"
+                            },
+                            if read_only { "read-only" } else { "read-write" },
+                        ));
+                    }
+                    return Ok(());
+                }
+                ContainerVirtiofsMount::Absent => {}
+                ContainerVirtiofsMount::Other => {
+                    return Err(anyhow!(io::Error::from_raw_os_error(libc::EEXIST))).context(
+                        format!(
+                            "mount point {} is already in use, not virtiofs tag {}",
+                            mount_point, tag_for_mount
+                        ),
+                    );
+                }
+            }
+            let root = PathBuf::from(format!("/proc/{}/root", pid));
+            let dest_dir = root.join(mount_point.trim_start_matches('/'));
+            create_dir_all(&dest_dir)
+                .with_context(|| format!("create mount target {}", dest_dir.display()))?;
+
+            let mnt_ns = format!("/proc/{}/ns/mnt", pid);
+            bind_mount_in_mntns(
+                &mnt_ns,
+                Path::new(&guest_mount_for_mount),
+                &mount_point,
+                read_only,
+            )
+            .with_context(|| {
+                format!(
+                    "bind {} into container {} at {}",
+                    guest_mount_for_mount, cid_for_err, mount_point
+                )
+            })
+        })();
+
+        if bind_res.is_err() && mounted_guest_now {
+            let _ = remove_mounts(&[guest_mount_for_mount.clone()]);
+            let _ = fs::remove_dir(&guest_mount_for_mount);
+        }
+        bind_res
+    })
+    .await
+    .map_err(|e| anyhow!("virtiofs mount blocking task failed: {}", e))??;
+
+    // Short critical section #3: record the storage reference once the guest
+    // and container mounts have both succeeded.
+    {
+        let mut s = sandbox.lock().await;
+        if s.containers.contains_key(&cid) {
+            s.record_container_storage(&cid, &guest_mount);
+        }
+    }
+
+    info!(
+        sl!(),
+        "virtiofs hotplug mounted";
+        "container" => &cid,
+        "tag" => &tag,
+        "mount_point" => &req.mount_point,
+        "read_only" => req.read_only
+    );
+    Ok(())
+}
+
+/// Resolve the container a dynamic mount targets. An empty id selects the
+/// sandbox's only container.
+fn resolve_mount_target(s: &Sandbox, container_id: &str) -> Result<(String, pid_t)> {
+    let cid = if container_id.is_empty() {
+        if s.containers.len() != 1 {
+            return Err(anyhow!(
+                "container_id is required: sandbox has {} containers",
+                s.containers.len()
+            ));
+        }
+        s.containers.keys().next().unwrap().clone()
+    } else {
+        container_id.to_string()
+    };
+    let ctr = s
+        .containers
+        .get(&cid)
+        .ok_or_else(|| anyhow!("Invalid container id"))?;
+    if ctr.init_process_pid <= 0 {
+        return Err(anyhow!("container {} has no running init process", cid));
+    }
+    Ok((cid, ctr.init_process_pid))
+}
+
+enum ContainerVirtiofsMount {
+    Absent,
+    ThisTag { read_only: bool },
+    Other,
+}
+
+/// How `dest` is mounted in `pid`'s mount namespace, relative to virtiofs `tag`.
+///
+/// mountinfo separates fields with spaces, so space, tab, newline and
+/// backslash in a path are stored as octal `\ooo` (`\040` is a space). The
+/// comparison uses the unescaped path. A hit also requires fstype `virtiofs`
+/// and source equal to `tag`. After open_tree the container's source is the
+/// tag, not `/run/virtiofs/<tag>`.
+fn container_virtiofs_mount(pid: pid_t, dest: &str, tag: &str) -> Result<ContainerVirtiofsMount> {
+    let mountinfo = fs::read_to_string(format!("/proc/{}/mountinfo", pid))
+        .with_context(|| format!("read mountinfo of pid {}", pid))?;
+    Ok(classify_container_mount(&mountinfo, dest, tag))
+}
+
+fn classify_container_mount(mountinfo: &str, dest: &str, tag: &str) -> ContainerVirtiofsMount {
+    let dest = normalize_mount_path(dest);
+    for line in mountinfo.lines() {
+        let Some((mount_point, fstype, source, read_only)) = parse_mountinfo_mount(line) else {
+            continue;
+        };
+        if normalize_mount_path(&mount_point) != dest {
+            continue;
+        }
+        if fstype == "virtiofs" && source == tag {
+            return ContainerVirtiofsMount::ThisTag { read_only };
+        }
+        return ContainerVirtiofsMount::Other;
+    }
+    ContainerVirtiofsMount::Absent
+}
+
+fn normalize_mount_path(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
+}
+
+/// `id parent major:minor root mount-point options [optional]* - fstype source super`
+fn parse_mountinfo_mount(line: &str) -> Option<(String, String, String, bool)> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    let separator = fields.iter().position(|field| *field == "-")?;
+    if separator < 6 || separator + 2 >= fields.len() {
+        return None;
+    }
+    let read_only = fields[5].split(',').any(|option| option == "ro");
+    Some((
+        unescape_mountinfo_field(fields[4]),
+        fields[separator + 1].to_string(),
+        unescape_mountinfo_field(fields[separator + 2]),
+        read_only,
+    ))
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let octal = &raw[i + 1..i + 4];
+            if let Ok(value) = u8::from_str_radix(octal, 8) {
+                out.push(value as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use nix::mount;
@@ -2625,6 +2930,67 @@ mod tests {
         skip_if_no_cap, skip_if_not_root,
     };
     use capctl::caps::Cap;
+
+    #[test]
+    fn test_container_virtiofs_mount() {
+        let pid = std::process::id() as pid_t;
+        assert!(matches!(
+            container_virtiofs_mount(pid, "/", "hostdir-0").unwrap(),
+            ContainerVirtiofsMount::Other
+        ));
+        assert!(matches!(
+            container_virtiofs_mount(pid, "/definitely/not/a/mount", "hostdir-0").unwrap(),
+            ContainerVirtiofsMount::Absent
+        ));
+        assert!(container_virtiofs_mount(0, "/", "hostdir-0").is_err());
+        assert!(valid_virtiofs_tag("hostdir-0"));
+        assert_eq!(resolve_virtiofs_tag("hostdir-0").unwrap(), "hostdir-0");
+        let long = "a".repeat(37);
+        assert_eq!(
+            resolve_virtiofs_tag(&long).unwrap(),
+            "v21ec055b38ce759cd4d0f477e9bdec2c"
+        );
+        assert!(!valid_virtiofs_tag(""));
+        assert!(!valid_virtiofs_tag("."));
+        assert!(!valid_virtiofs_tag(".."));
+        assert!(!valid_virtiofs_tag("a/b"));
+        assert!(!valid_virtiofs_tag("a b"));
+        assert!(valid_container_mount_path("/mnt/data"));
+        assert!(valid_container_mount_path("/mnt//data/"));
+        assert!(!valid_container_mount_path("/"));
+        assert!(!valid_container_mount_path("/.."));
+        assert!(!valid_container_mount_path("/data/../.."));
+        assert!(!valid_container_mount_path("relative"));
+
+        let same = "36 35 0:42 / /mnt/my\\040vol rw - virtiofs hostdir-0 rw\n";
+        assert!(matches!(
+            classify_container_mount(same, "/mnt/my vol", "hostdir-0"),
+            ContainerVirtiofsMount::ThisTag { read_only: false }
+        ));
+        let ro = "36 35 0:42 / /mnt/data ro,nosuid - virtiofs hostdir-0 ro\n";
+        assert!(matches!(
+            classify_container_mount(ro, "/mnt/data", "hostdir-0"),
+            ContainerVirtiofsMount::ThisTag { read_only: true }
+        ));
+        assert!(matches!(
+            classify_container_mount(same, "/mnt/my vol", "other-tag"),
+            ContainerVirtiofsMount::Other
+        ));
+        let other = "36 35 98:0 / /mnt/my\\040vol rw - ext4 /dev/vda rw\n";
+        assert!(matches!(
+            classify_container_mount(other, "/mnt/my vol", "hostdir-0"),
+            ContainerVirtiofsMount::Other
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_mount_target_requires_single_container() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let s = Sandbox::new(&logger).unwrap();
+        // No containers: an explicit id is unknown, an empty id is ambiguous.
+        assert!(resolve_mount_target(&s, "missing").is_err());
+        assert!(resolve_mount_target(&s, "").is_err());
+    }
 
     fn mk_ttrpc_context() -> TtrpcContext {
         TtrpcContext {

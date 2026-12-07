@@ -1,0 +1,138 @@
+# Overlay backend
+
+Local layer for writes, shared baseline for reads — keeping the hot path on the local node.
+
+An overlay export consists of two same-named files: a shared baseline readable by many nodes, and a local writable layer serving device I/O on this host. The daemon never creates files on open; `create`, `import`, `prepare`, `clone`, and `resize` belong to `cubestorcli`. Local and shared directories cannot be the same directory.
+
+| File | Location | Role |
+| --- | --- | --- |
+| Shared baseline | `shared-dir/<name>`, or plugin / gRPC | Published complete copy; readable from multiple nodes |
+| Local layer | `local-dir/<name>` | Per-node writable layer; created via `prepare` when absent |
+
+Plugins and gRPC provide the same volume operation contract; see [storage-plugin.md](storage-plugin.md).
+
+## Reads: where data comes from
+
+Written blocks always live on the local layer; only unwritten blocks fall through further.
+
+```
+virtual offset → chunk + map entry
+  ├── explicit zero     → return zeroes
+  ├── local block       → read local layer (or immutable parent when follow applies)
+  └── hole (ABSENT)
+        ├── shared baseline has block → read shared baseline
+        │                                 └── eligible for cache?
+        │                                       ├── yes → copy to local, set FROM_SHARED
+        │                                       └── no  → return directly
+        └── no data → return zeroes
+```
+
+Keep these paths distinct:
+
+- **Local block**: data written on this node or cached earlier from the shared baseline. When `FROM_SHARED` (high bit) is set, the content still matches the baseline and reads come from the local file; a later full-block overwrite clears the high bit, keeps the block number, and turns it into dirty local data to publish.
+- **Follow parent**: see the next section.
+- **Shared baseline**: used when the local map entry is `ABSENT` (for example after `prepare`, where headers exist locally without data blocks).
+- **Shared cache**: optional action after a baseline read, enabled by default (`shared-cache = all`). Only reads up to `shared-cache-max-io` (default 256 KiB) are cached so large scans do not fill the local disk. Cached pages become "local block + `FROM_SHARED`": future reads stay local and `sync` skips them. If local write quota is exhausted, caching is skipped while the read itself still succeeds.
+
+Extent queries (`base:allocation`) use the same classification to tell NBD which ranges hold allocated data and which read as zero.
+
+## Follow
+
+`clone` defaults to `--follow false`; passing `--follow true` sets `FOLLOW` in the local header (the daemon-side `follow` toggle defaults to `true`, allowing volumes marked `FOLLOW` to read from their parent). Its purpose is letting multiple clones on the same host read unchanged blocks from the parent file and **share the kernel page cache**. **This assumes the followed parent remains immutable** (no further writes; deleting or reclaiming the parent is allowed). Once the child writes a page, its delta bit is set and that page stays on the child's own copy. If the parent will keep receiving writes after cloning, keep the default `--follow false` (see [constraints.md](constraints.md) for all design assumptions).
+
+Follow is distinct from the shared-baseline path:
+
+| | Follow parent | Shared baseline |
+| --- | --- | --- |
+| When | Local map has a block, delta bit clear, follow allowed | Local map is a hole (`ABSENT`) |
+| Source | Parent file in the same `local-dir` | Shared baseline |
+| `FROM_SHARED` bit | Unrelated | May be set after a cache fill |
+| Holes | Holes **do not** follow; they continue to shared / zero | — |
+
+Activation requirements (checked at open; on mismatch the child reads its own local copy only):
+
+- Local header has `FOLLOW`, and the daemon / CLI has not disabled follow (`--follow false` or `follow = false`).
+- Parent exists in the same `local-dir`, named by `base_name`, with UUID equal to the child's `base_uuid`.
+- Matching `block_size`, `chunk_blocks`, `chunk_meta_offset`, and `chunk_meta_bytes`.
+- Parent chunk count, virtual size, and file length cover the child.
+
+Resize: parent growth, or child growth that does not exceed the parent, keeps follow active. A child grown past the parent, or mismatched chunk geometry, drops follow.
+
+Read details:
+
+- A coalesced read never crosses a chunk boundary.
+- Mapped local block with delta bit 0: try the same chunk-local block in the parent first; fall back to local if the parent cannot serve it.
+- Hole (`ABSENT`): does not follow the parent; continues to shared baseline or zeroes.
+- Roughly every 4096 follow reads, check whether the parent file still exists (`st_nlink > 0`); if unlinked, detach the parent and read the child's own copy.
+
+When `FOLLOW` is not enabled (`clone` defaults to `--follow false`, or daemon `follow = false`), unchanged pages are never read from the parent. See [volume-format.md](volume-format.md) for field/bitmap encoding and [data-plane.md](data-plane.md) for the I/O path.
+
+## Writes
+
+Full-block writes allocate or overwrite a physical block in the target chunk and set its delta bit. Sub-block writes perform read-modify-write (reading the existing page from local / parent / shared baseline) and write back a full block.
+
+If a write fails, uncommitted map changes are rolled back and the delta bit is not set prematurely, so an incomplete request never publishes nonexistent data.
+
+`write_zeroes` marks the page as explicit zero (`NO_HOLE` preserves existing block allocation). `FAST_ZERO` requires block-aligned ranges and returns `ENOTSUP` otherwise.
+
+`FUA` and `flush` share the same flush path: data writes complete first, then bitmaps and maps persist in the strict order described in [data-plane.md](data-plane.md). Concurrent flushes on the same volume coalesce into one round.
+
+Once a local layer is marked `SYNCED`, device writes are rejected. Clone a new layer to continue writing.
+
+## Local disk pressure fallback
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `shared-fallback-low` | 2048 MiB | At or below this free space, new device writes redirect to the shared baseline and set `FALLBACK` |
+| `shared-fallback-high` | 4096 MiB | Free space must recover to this level before writes return to local |
+
+Two watermarks provide hysteresis so writes do not flap at one threshold:
+
+- `high > low`: writes return to local once free space reaches `high`.
+- `high = 0`: writes return to local as soon as free space rises above `low`.
+- `low = 0` with `high` omitted or `0`: disables fallback. Setting `low = 0` with a positive `high` is rejected.
+
+During fallback, new writes go directly to the matching block on the shared baseline, while the local map entry clears back to `ABSENT` and its delta bit clears. Hot-path latency and stability degrade significantly, and concurrent fallback writes from multiple nodes to the same baseline would overwrite each other — this is a single-node disk-emergency escape hatch, not a multi-writer protocol. Monitor local capacity in production to avoid entering fallback.
+
+Default reclaim watermarks sit above the fallback band; see [reclaim-and-fallback.md](reclaim-and-fallback.md).
+
+## Prepare, clone, and sync
+
+```
+shared baseline → prepare (copy header + prefix)      → writable local layer
+local parent    → clone   (copy files + patch header) → writable local layer
+dirty local     → sync    (publish changed blocks)    → updated baseline + local SYNCED
+```
+
+See [control-plane.md](control-plane.md) for complete single-node and cross-node control-plane workflows.
+
+### prepare
+
+Creates a local layer from the shared baseline global header when no local file exists yet (common after moving a sandbox to another node): copies the global header with `FULL` cleared and copies the prefix before chunk 0 metadata without copying chunk maps, bitmaps, or data, then writes the local header. On the `local` backend, `prepare` is a no-op that succeeds immediately.
+
+### clone
+
+When the source local layer exists on this host, copies both local and shared files and patches only destination local identity (`uuid`, `base_*`, `FOLLOW`, `DELTA`, `priority`). When only the shared source exists locally, copies only the shared file without creating a local layer (materialized later by `prepare` / `attach`).
+
+### sync
+
+Publishes dirty local blocks to the shared baseline, skipping unchanged `DELTA` blocks and `FROM_SHARED` blocks. Shared allocation bitmaps (and CRC tables when `DATA_VERIFY` is set) persist before shared maps. On success, shared gets `FULL` and local is marked `SYNCED` (no further writes or re-sync without cloning). `mark-shared` updates only map flags. On `local`, `sync` accepts rate limits without copying data.
+
+## Open-time validation
+
+When both local and shared exist, open rejects mismatches in:
+
+- `block_size`, `chunk_blocks`, `chunk_count`
+- `chunk_meta_offset`, `chunk_meta_bytes`
+- `journal_size`, `local_header_begin`
+- chunk 0 `data_begin`
+
+Wrong byte-order mark, version > 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
+
+Each chunk has its own map cache loaded lazily in block-sized pages; allocation bitmaps load by page with `alloc_loaded_pages` tracked contiguously from chunk 0. Chunk 0 metadata is memory-mapped while later chunk metadata is written directly to the file.
+
+## Resize
+
+`cubestorcli resize` grows both local and shared; `cubestorcli local resize` grows the single file. Growth only, block-size aligned, and rejected while the volume is open.
+
+Existing chunk capacities, metadata offsets, and data locations stay unchanged; new capacity beyond current chunks is appended as sparse chunks and the header updates `virtual_size` and `chunk_count`. See [volume-format.md](volume-format.md).

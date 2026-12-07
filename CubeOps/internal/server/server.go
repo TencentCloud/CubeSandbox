@@ -80,6 +80,7 @@ func (s *Server) Start() error {
 	}
 	// Enable sandbox verification on node deletion via CubeMaster.
 	nodeSvc.SetSandboxInventoryChecker(nodemanagement.SandboxInventoryChecker(s.cm))
+	nodeSvc.SetMasterDispositionClient(s.cm)
 	// Wire the ops-agent push channel when configured; without a port the
 	// spec is still persisted and served via pull reconcile.
 	if s.cfg.OpsAgent.Port > 0 {
@@ -176,6 +177,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	authH.RegisterAuthed(authed)
 
 	clusterH.Register(authed)
+	internalH.RegisterDisposition(authed)
 	configH.Register(authed)
 	storeH.Register(authed)
 	agenthubH.Register(authed)

@@ -38,7 +38,7 @@ type pauseSnapshotConfig struct {
 	DestinationURL string  `json:"destination_url"`
 	MemoryVolURL   *string `json:"memory_vol_url,omitempty"`
 	// SnapshotType is the same wire value CommitSandbox passes to
-	// cube-runtime (--snapshot-type): soft-dirty, incremental, or full.
+	// cube-runtime (--snapshot-type): soft-dirty, incremental, sparse-full, or full.
 	SnapshotType string `json:"snapshot_type,omitempty"`
 }
 
@@ -745,20 +745,9 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
-	if err := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
-		SnapshotID:      snapID,
-		InstanceType:    "cubebox",
-		SpecDir:         specDir,
-		SnapshotPath:    layout.Home,
-		MetaDir:         layout.MetaDir,
-		RootfsVol:       rootfsObject.Name,
-		RootfsKind:      rootfsObject.Kind,
-		MemoryVol:       memoryObject.Name,
-		MemoryKind:      memoryObject.Kind,
-		RootfsSizeBytes: rootfsObject.SizeBytes,
-		Kind:            storage.CatalogKindPauseSnapshot,
-		Backend:         backend,
-	}); err != nil {
+	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
+		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject,
+	)); err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
@@ -1168,4 +1157,35 @@ func (s *service) bestEffortCleanupPauseSnapshot(ctx context.Context, requestID,
 		return false
 	}
 	return true
+}
+
+func buildPauseSnapshotCatalogEntry(
+	sb *cubeboxstore.CubeBox,
+	backend, snapID, specDir string,
+	layout snapshotWorkLayout,
+	rootfsObject, memoryObject *storage.CowSnapshotObject,
+) *storage.SnapshotCatalogEntry {
+	// Preserve component versions captured when the sandbox was created so
+	// cross-node or post-restart resume can re-resolve pinned local paths
+	// without falling back to snapshot/config.json.
+	CaptureForCubeBox(sb)
+	var frozenVersions map[string]string
+	if sb != nil {
+		frozenVersions = cloneStringMap(sb.ComponentVersions)
+	}
+	return &storage.SnapshotCatalogEntry{
+		SnapshotID:        snapID,
+		InstanceType:      "cubebox",
+		SpecDir:           specDir,
+		SnapshotPath:      layout.Home,
+		MetaDir:           layout.MetaDir,
+		RootfsVol:         rootfsObject.Name,
+		RootfsKind:        rootfsObject.Kind,
+		MemoryVol:         memoryObject.Name,
+		MemoryKind:        memoryObject.Kind,
+		RootfsSizeBytes:   rootfsObject.SizeBytes,
+		ComponentVersions: frozenVersions,
+		Kind:              storage.CatalogKindPauseSnapshot,
+		Backend:           backend,
+	}
 }

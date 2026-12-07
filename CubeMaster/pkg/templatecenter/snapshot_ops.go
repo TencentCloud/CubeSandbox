@@ -594,6 +594,10 @@ func runSnapshotCreateJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"status":                        StatusReady,
 		"last_error":                    "",
 		"rootfs_size_bytes_at_snapshot": commitRsp.GetRootfsSizeBytes(),
+		// An older Cubelet sends nothing here, which stays "unknown" rather
+		// than a safe-looking default: a rootfs restored cross-node must be
+		// proven quiesced, never assumed so.
+		"rootfs_capture": snapshotmode.NormalizeCapture(commitRsp.GetRootfsCapture()).String(),
 	}
 	// TTL means "usable for N seconds": anchor expiry to the CREATING→READY
 	// transition, not to the request submission (commit can take up to

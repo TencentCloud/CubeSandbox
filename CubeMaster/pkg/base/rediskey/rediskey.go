@@ -117,6 +117,11 @@ func LockSandbox(sandboxID string) string {
 	return join(Prefix, Version, ScopeMaster, "lock", "sandbox", sandboxID)
 }
 
+// SandboxRouteEvents is the Master-private stream of route invalidation hints.
+func SandboxRouteEvents() string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route", "events")
+}
+
 // ---- legacy key builders (read fallback / delete cleanup only) ----
 
 // LegacyNodeMetric is the bare node ID used before namespacing.

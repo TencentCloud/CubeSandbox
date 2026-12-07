@@ -539,3 +539,13 @@ func (c *Client) CountNodeSandboxes(ctx context.Context, hostID string) (int, er
 	}
 	return len(items), nil
 }
+
+// EvacuateNode rebuilds a lost node's restartable sandboxes elsewhere.
+func (c *Client) EvacuateNode(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
+	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/evacuate", body)
+}
+
+// DestroyNodeSandboxes destroys sandboxes on a lost node without calling it.
+func (c *Client) DestroyNodeSandboxes(ctx context.Context, nodeID string, body interface{}) (json.RawMessage, error) {
+	return c.post(ctx, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/sandboxes/destroy", body)
+}

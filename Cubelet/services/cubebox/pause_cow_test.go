@@ -16,7 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -489,6 +491,11 @@ func TestNewPauseSnapshotConfigCarriesSnapshotType(t *testing.T) {
 		t.Fatalf("roundtrip snapshot_type=%q", got.SnapshotType)
 	}
 
+	sparse := newPauseSnapshotConfig("/data/snap/pause-1", "file:///dev/cubecow/mem1", snapshotTypeSparseFull)
+	if sparse.SnapshotType != snapshotTypeSparseFull {
+		t.Fatalf("sparse snapshot_type=%q", sparse.SnapshotType)
+	}
+
 	empty := newPauseSnapshotConfig("/data/snap/pause-1", "", "")
 	if empty.MemoryVolURL != nil {
 		t.Fatalf("empty mem url should omit pointer, got %v", empty.MemoryVolURL)
@@ -614,4 +621,61 @@ func TestIsPauseSnapshotCatalogKind(t *testing.T) {
 	if isPauseSnapshotCatalogKind("snapshot") || isPauseSnapshotCatalogKind("template") || isPauseSnapshotCatalogKind("") {
 		t.Fatal("non-pause kinds must not keep")
 	}
+}
+
+func TestBuildPauseSnapshotCatalogEntryPreservesComponentVersions(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	metaDir := filepath.Join(home, "metadata")
+	require.NoError(t, os.MkdirAll(metaDir, 0o755))
+
+	sb := newCubeboxWithStatusForTest("sb-pause-versions", cubeboxstore.Status{
+		StartedAt: time.Now().UnixNano(),
+	})
+	sb.LocalRunTemplate = &templatetypes.LocalRunTemplate{
+		Componts: map[string]templatetypes.LocalComponent{
+			templatetypes.CubeComponentCubeShim: {
+				Component: templatetypes.MachineComponent{Version: "v0.8.0"},
+			},
+			templatetypes.CubeComponentCubeKernel: {
+				Component: templatetypes.MachineComponent{Version: "kernel-261116"},
+			},
+			templatetypes.CubeComponentCubeImage: {
+				Component: templatetypes.MachineComponent{Version: "guest-image-260820"},
+			},
+			templatetypes.CubeComponentCubeAgent: {
+				Component: templatetypes.MachineComponent{Version: "v0.8.0"},
+			},
+		},
+	}
+
+	entry := buildPauseSnapshotCatalogEntry(
+		sb,
+		"jfs",
+		"snap-pauseversions0000000000001",
+		"2C2000M",
+		snapshotWorkLayout{Home: home, MetaDir: metaDir},
+		&storage.CowSnapshotObject{Name: "tpl-snap-rootfs", Kind: storage.CowKindSnapshot, SizeBytes: 4096},
+		&storage.CowSnapshotObject{Name: "tpl-snap-mem", Kind: storage.CowKindSnapshot},
+	)
+
+	require.Equal(t, storage.CatalogKindPauseSnapshot, entry.Kind)
+	require.Equal(t, "jfs", entry.Backend)
+	require.Equal(t, map[string]string{
+		templatetypes.CubeComponentCubeShim:   "v0.8.0",
+		templatetypes.CubeComponentCubeKernel: "kernel-261116",
+		templatetypes.CubeComponentCubeImage:  "guest-image-260820",
+		templatetypes.CubeComponentCubeAgent:  "v0.8.0",
+	}, entry.ComponentVersions)
+
+	// Mutating the catalog entry must not mutate sandbox state.
+	entry.ComponentVersions[templatetypes.CubeComponentCubeImage] = "mutated"
+	require.Equal(t, "guest-image-260820", sb.ComponentVersions[templatetypes.CubeComponentCubeImage])
+	entry.ComponentVersions[templatetypes.CubeComponentCubeImage] = "guest-image-260820"
+
+	require.NoError(t, storage.WriteSnapshotCatalogFor("jfs", entry))
+	loaded, err := storage.ReadSnapshotCatalogAt(home)
+	require.NoError(t, err)
+	require.Equal(t, entry.ComponentVersions, loaded.ComponentVersions)
 }

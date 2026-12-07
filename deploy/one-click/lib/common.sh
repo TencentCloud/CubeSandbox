@@ -122,13 +122,17 @@ _version_compare_numbers() {
 }
 
 # Parse [v]X.Y.Z[-PRERELEASE][+BUILD] into unit-separator-delimited fields:
-# major\037minor\037patch\037prerelease. Return 1 when the core has extra
-# fields, non-ASCII digits, or invalid prerelease identifiers.
+# major\037minor\037patch\037prerelease. A trailing packaging arch suffix
+# (-amd64 or -arm64) is stripped before prerelease parsing. Return 1 when the
+# core has extra fields, non-ASCII digits, or invalid prerelease identifiers.
 _version_split_semver() {
   local LC_ALL=C
   local version="$1"
   version="${version#v}"
   version="${version%%+*}"
+  if [[ "${version}" =~ ^(.+)-(amd64|arm64)$ ]]; then
+    version="${BASH_REMATCH[1]}"
+  fi
 
   local core="${version%%-*}"
   local pre=""
@@ -249,10 +253,11 @@ _version_compare_prerelease() {
 }
 
 # semver_compare: Compare two semantic versions and print -1, 0, or 1 to stdout.
-# The comparison accepts an optional leading "v" and ignores build metadata
-# after "+". If either input cannot be parsed as semver, both original inputs
-# are compared with a C-locale lexical fallback instead. Set
-# ONE_CLICK_VERSION_COMPARE_DEBUG=1 to log fallback diagnostics to stderr.
+# The comparison accepts an optional leading "v", ignores build metadata after
+# "+", and strips a trailing packaging arch suffix (-amd64, -arm64), which is
+# not part of the version. If either input cannot be parsed as semver, both
+# original inputs are compared with a C-locale lexical fallback instead.
+# Set ONE_CLICK_VERSION_COMPARE_DEBUG=1 to log fallback diagnostics to stderr.
 # Matching prerelease identifiers such as rc1/rc10 sort by numeric suffix to
 # match deployment tag conventions.
 semver_compare() {
@@ -295,10 +300,10 @@ semver_compare() {
 }
 
 # version_lt: Return success when the first version is lower than the second
-# ONLY when both inputs are comparable semantic versions. This is used by the
-# upgrade downgrade guard, so legacy/SHA-like versions must not block upgrades.
-# Use semver_compare directly when lexical fallback for non-semver labels is
-# desired.
+# ONLY when both inputs are comparable semantic versions. Inputs are normalized
+# like semver_compare. This is used by the upgrade downgrade guard, so
+# legacy/SHA-like versions must not block upgrades. Use semver_compare directly
+# when lexical fallback for non-semver labels is desired.
 version_lt() {
   _version_split_semver "$1" >/dev/null || return 1
   _version_split_semver "$2" >/dev/null || return 1

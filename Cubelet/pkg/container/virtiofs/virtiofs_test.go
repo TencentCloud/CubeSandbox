@@ -158,16 +158,3 @@ func TestCheckVmRelativePath(t *testing.T) {
 		assert.True(t, result, "Expected the path to be recognized as relative")
 	})
 }
-
-func TestPropagationDir(t *testing.T) {
-
-	got := GenPropagationVirtioDirs()
-	t.Logf("got: %s", got)
-	expect := `[{"name":"virtio_ro"},{"name":"virtio_rw"}]`
-	assert.Equal(t, got, expect)
-
-	got = GenPropagationContainerDirs()
-	t.Logf("got: %s", got)
-	expect = `[{"name":"virtio_ro","container_dir":"/.container_ro"},{"name":"virtio_rw","container_dir":"/.container_rw"}]`
-	assert.Equal(t, got, expect)
-}

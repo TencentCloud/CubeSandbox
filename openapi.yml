@@ -158,7 +158,7 @@ paths:
         '408':
           description: The existing standard API request timeout expired before the synchronous delete completed
         '409':
-          description: Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable
+          description: Sandbox state conflicts with deletion
           content:
             application/json:
               schema:
@@ -170,7 +170,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed
+          description: Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time
           headers:
             Retry-After:
               schema:
@@ -537,7 +537,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Sandbox is already running
+          description: Sandbox is already running, or node capacity is insufficient to resume it
           content:
             application/json:
               schema:
@@ -725,7 +725,7 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | s3).
+        description: Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         required: false
         schema:
           type: string
@@ -1595,6 +1595,71 @@ paths:
                 $ref: '#/components/schemas/ApiError'
       security:
       - apiKeyAuth: []
+  /volumes/{volumeID}/content-url:
+    post:
+      tags:
+      - handlers::volumes
+      summary: Presign object-store URLs for reading one volume path.
+      description: The client sends the returned URLs to the object store itself.
+      operationId: volume_content_url
+      parameters:
+      - name: volumeID
+        in: path
+        description: Identifier of the volume
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VolumeContentRequest'
+        required: true
+      responses:
+        '200':
+          description: Presigned URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeContentUrls'
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Authentication error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Volume driver does not support content access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+      security:
+      - apiKeyAuth: []
 components:
   schemas:
     ApiError:
@@ -1771,7 +1836,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
         keepMemory:
           type:
           - boolean
@@ -1813,7 +1878,13 @@ components:
           - 'null'
           items:
             type: string
-          description: Allowed outbound CIDRs for CubeVS egress policy.
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         args:
           type:
           - array
@@ -1826,7 +1897,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -2450,7 +2521,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
@@ -2864,7 +2935,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
         snapshotID:
           type: string
     RollbackResponse:
@@ -3141,6 +3212,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean
@@ -3287,7 +3365,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3299,7 +3377,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
     SnapshotListItem:
@@ -3320,7 +3398,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         createdAt:
           type:
           - string
@@ -3341,7 +3419,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
         status:
@@ -3696,6 +3774,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean
@@ -3761,6 +3846,52 @@ components:
           description: Auth token returned by the volume plugin. Empty string when not applicable.
         volumeID:
           type: string
+    VolumeContentRequest:
+      type: object
+      description: Request body of POST /volumes/{volumeID}/content-url.
+      required:
+      - op
+      - path
+      properties:
+        continuation:
+          type:
+          - string
+          - 'null'
+          description: Continuation token from the previous ListObjectsV2 page.
+        op:
+          type: string
+          description: '`read`, `stat` or `list`.'
+        path:
+          type: string
+          description: Path inside the volume; `/` is the volume root.
+        recursive:
+          type: boolean
+          description: List every key under the path instead of one level.
+    VolumeContentUrls:
+      type: object
+      description: |-
+        Presigned object-store URLs for one volume path. The client sends them to
+        the object store itself; volume bytes never pass through Cube.
+      required:
+      - urls
+      - expiresAt
+      properties:
+        expiresAt:
+          type: integer
+          format: int64
+          description: Unix seconds after which the URLs are rejected.
+        prefix:
+          type: string
+          description: Key prefix a `list` URL lists under.
+        urls:
+          type: object
+          description: |-
+            `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+            marker) and `list` (ListObjectsV2), depending on `op`.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
     VolumeDetails:
       type: object
       description: Single-volume GET response, including admission state when supplied by CubeMaster.

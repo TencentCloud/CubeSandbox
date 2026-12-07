@@ -35,6 +35,7 @@ require (
 	github.com/tatsushid/go-fastping v0.0.0-20160109021039-d7bb493dee3e
 	github.com/tchap/go-patricia/v2 v2.3.3
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog v0.1.1-0.20260113105508-a996703fa42f
+	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/proto v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart v0.0.0-00010101000000-000000000000
 	github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode v0.0.0
@@ -222,6 +223,7 @@ require (
 replace (
 	github.com/gogo/googleapis => github.com/gogo/googleapis v1.3.2
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog => ../pkgs/CubeLog
+	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline => ../pkgs/kernelcmdline
 	github.com/tencentcloud/CubeSandbox/pkgs/proto => ../pkgs/proto
 	github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart => ../pkgs/sandboxrestart
 	google.golang.org/genproto => google.golang.org/genproto v0.0.0-20240123012728-ef4313101c80

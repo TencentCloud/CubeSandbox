@@ -6,16 +6,20 @@ on:
     paths:
       - 'Cubelet/Dockerfile'
       - 'deploy/kubernetes/chart/**'
+      - 'deploy/kubernetes/operator/**'
       - 'CubeObservability/**'
       - 'deploy/kubernetes/images/scripts/**'
+      - 'deploy/pvm/**'
       - 'scripts/bump-image.sh'
       - '.github/workflows/kubernetes-chart-check.yml'
   pull_request:
     paths:
       - 'Cubelet/Dockerfile'
       - 'deploy/kubernetes/chart/**'
+      - 'deploy/kubernetes/operator/**'
       - 'CubeObservability/**'
       - 'deploy/kubernetes/images/scripts/**'
+      - 'deploy/pvm/**'
       - 'scripts/bump-image.sh'
       - '.github/workflows/kubernetes-chart-check.yml'
   workflow_dispatch:
@@ -24,6 +28,21 @@ permissions:
   contents: read
 
 jobs:
+  operator:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/kubernetes/operator
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: deploy/kubernetes/operator/go.mod
+          cache-dependency-path: deploy/kubernetes/operator/go.sum
+      - run: |
+          go test -race ./...
+          go vet ./...
+          go build ./...
   chart:
     name: chart (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -111,12 +130,6 @@ jobs:
             echo "::error::conflicting Loki/Elasticsearch settings were accepted"
             exit 1
           fi
-          if helm template observability-invalid-host-network "${chart}" "${common[@]}" \
-            --set cubeNode.hostNetwork=false \
-            -s templates/observability.yaml >/dev/null 2>&1; then
-            echo "::error::loopback Cubelet metrics target was accepted with cubeNode.hostNetwork=false"
-            exit 1
-          fi
       - name: Check observability dashboards
         shell: bash
         run: |
@@ -143,20 +156,38 @@ jobs:
             --set-string mysql.password=test
             --set-string mysql.rootPassword=test
             --set-string redis.password=test
+            -s templates/observability.yaml
+            -s templates/node-operator.yaml
           )
           for backend in loki elasticsearch; do
             helm template "validate-${backend}" deploy/kubernetes/chart "${common[@]}" \
-              --set "observability.logs.backend=${backend}" \
-              -s templates/observability.yaml > "${tmp}/${backend}-rendered.yaml"
+              --set "observability.logs.backend=${backend}" > "${tmp}/${backend}-rendered.yaml"
           done
           helm template validate-external deploy/kubernetes/chart "${common[@]}" \
             --set observability.backend.enabled=false \
             --set observability.metrics.remoteWriteUrl=http://prometheus.example/api/v1/write \
             --set observability.logs.otlpEndpoint=http://loki.example/otlp \
             --set observability.metrics.auth.existingSecret=ci-auth \
-            --set observability.logs.auth.existingSecret=ci-auth \
-            -s templates/observability.yaml > "${tmp}/external-rendered.yaml"
-          python3 -c 'import pathlib,re,sys; root=pathlib.Path(sys.argv[1]); configs=[(p.stem,doc) for p in root.glob("*-rendered.yaml") for doc in p.read_text().split("---") if "  otelcol.yaml: |\n" in doc]; assert len(configs)==6, "expected node and component configs for three combinations"; [(root/(name+"-"+re.search(r"^  name: (.+)$",doc,re.M)[1]+"-config.yaml")).write_text("\n".join(line[4:] if line.startswith("    ") else line for line in doc.split("  otelcol.yaml: |\n",1)[1].splitlines())+"\n") for name,doc in configs]' "${tmp}"
+            --set observability.logs.auth.existingSecret=ci-auth > "${tmp}/external-rendered.yaml"
+          python3 -m venv "${tmp}/venv"
+          "${tmp}/venv/bin/python" -m pip install PyYAML
+          "${tmp}/venv/bin/python" - "${tmp}" <<'PY'
+          from pathlib import Path
+          import sys
+
+          import yaml
+
+          root = Path(sys.argv[1])
+          for scenario in ("loki", "elasticsearch", "external"):
+              manifests = (root / f"{scenario}-rendered.yaml").read_text()
+              config_maps = [doc.get("data", {}) for doc in yaml.safe_load_all(manifests)
+                             if doc and doc["kind"] == "ConfigMap"]
+              for role, key in (("component", "otelcol.yaml"), ("node", "config-node-otelcol.yaml")):
+                  configs = [data[key] for data in config_maps if key in data]
+                  if len(configs) != 1:
+                      raise SystemExit(f"{scenario}: expected one {role} collector config, found {len(configs)}")
+                  (root / f"{scenario}-{role}-config.yaml").write_text(configs[0])
+          PY
           chmod 0755 "${tmp}"
           chmod 0644 "${tmp}"/*-config.yaml
           for config in "${tmp}"/*-config.yaml; do
@@ -208,3 +239,5 @@ jobs:
             fi
           done
           exit "${status}"
+      - name: PVM setup RPM selection
+        run: bash deploy/pvm/test-pvm-setup-rpm.sh

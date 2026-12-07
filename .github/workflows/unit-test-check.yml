@@ -18,6 +18,8 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
+      - 'pkgs/kernelcmdline/**'
+      - 'pkgs/snapshotmode/**'
       - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
@@ -26,6 +28,7 @@ on:
       - 'hypervisor/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/cos/rpc/**'
       - 'tests/perf/**'
       - 'examples/cube-bench/**'
       - 'scripts/cow_pages.py'
@@ -36,6 +39,10 @@ on:
       - 'deploy/one-click/scripts/one-click/configure-source-training.sh'
       - 'deploy/one-click/tests/test_source_training_install.sh'
       - 'tests/unittest/run.sh'
+      - 'tests/unittest/select-components.sh'
+      - 'tests/unittest/select-components_test.sh'
+      - 'tests/unittest/unit-test-matrix.jq'
+      - 'tests/unittest/unit-test-matrix_test.sh'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/unit-test-check.yml'
@@ -56,6 +63,8 @@ on:
       - 'pkgs/CubeLog/**'
       - 'pkgs/proto/**'
       - 'pkgs/sandboxrestart/**'
+      - 'pkgs/kernelcmdline/**'
+      - 'pkgs/snapshotmode/**'
       - 'cube-lifecycle-manager/**'
       - 'Cubelet/**'
       - 'CubeEgress/**'
@@ -64,6 +73,7 @@ on:
       - 'hypervisor/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/cos/rpc/**'
       - 'tests/perf/**'
       - 'examples/cube-bench/**'
       - 'scripts/cow_pages.py'
@@ -74,6 +84,10 @@ on:
       - 'deploy/one-click/scripts/one-click/configure-source-training.sh'
       - 'deploy/one-click/tests/test_source_training_install.sh'
       - 'tests/unittest/run.sh'
+      - 'tests/unittest/select-components.sh'
+      - 'tests/unittest/select-components_test.sh'
+      - 'tests/unittest/unit-test-matrix.jq'
+      - 'tests/unittest/unit-test-matrix_test.sh'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/unit-test-check.yml'
@@ -99,8 +113,10 @@ on:
           - cubedb
           - blobstore
           - redisx
+          - kernelcmdline
           - cube-lifecycle-manager
           - cubelet
+          - cubevs
           - agent
           - hypervisor
           - volume-s3
@@ -109,6 +125,8 @@ on:
           - proto
           - cubebench
           - cubeegress
+          - sandboxrestart
+          - snapshotmode
 
 concurrency:
   group: unit-test-${{ github.event.pull_request.number || github.ref }}
@@ -140,6 +158,10 @@ jobs:
           bash -n tests/unittest/run.sh
           tests/unittest/run.sh --list >/dev/null
           tests/unittest/run.sh --help >/dev/null
+          bash -n tests/unittest/select-components.sh
+          bash tests/unittest/select-components_test.sh
+          bash -n tests/unittest/unit-test-matrix_test.sh
+          bash tests/unittest/unit-test-matrix_test.sh
 
       - name: Select components
         id: select
@@ -147,68 +169,51 @@ jobs:
         run: |
           set -euo pipefail
 
-          declare -A seen=()
           components=()
-
-          add_component() {
-            local name="$1"
-            if [[ -z "${seen[$name]+x}" ]]; then
-              seen["$name"]=1
-              components+=("$name")
+          load_components() {
+            local text="$1"
+            components=()
+            if [[ -n "${text}" ]]; then
+              mapfile -t components <<< "${text}"
             fi
-          }
-
-          add_all_components() {
-            add_component "CubeAPI"
-            add_component "CubeOps"
-            add_component "OpsAgent"
-            add_component "CubeProxy"
-            add_component "CubeMaster"
-            add_component "CubeTemplateCenter"
-            add_component "CubeShim"
-            add_component "cubecow"
-            add_component "cubelog"
-            add_component "cubedb"
-            add_component "blobstore"
-            add_component "redisx"
-            add_component "cube-lifecycle-manager"
-            add_component "cubelet"
-            add_component "agent"
-            add_component "hypervisor"
-            add_component "volume-s3"
-            add_component "volume-nfs"
-            add_component "volume-cos-rpc"
-            add_component "proto"
-            add_component "cubebench"
-            add_component "cubeegress"
           }
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             selected_component="${{ github.event.inputs.component || 'all' }}"
             case "${selected_component}" in
-              all) add_all_components ;;
-              cubeapi) add_component "CubeAPI" ;;
-              cubeops) add_component "CubeOps" ;;
-              opsagent) add_component "OpsAgent" ;;
-              cubeproxy) add_component "CubeProxy" ;;
-              cubemaster) add_component "CubeMaster" ;;
-              cubetemplatecenter) add_component "CubeTemplateCenter" ;;
-              cubeshim) add_component "CubeShim" ;;
-              cubecow) add_component "cubecow" ;;
-              cubelog) add_component "cubelog" ;;
-              cubedb) add_component "cubedb" ;;
-              blobstore) add_component "blobstore" ;;
-              redisx) add_component "redisx" ;;
-              cube-lifecycle-manager) add_component "cube-lifecycle-manager" ;;
-              cubelet) add_component "cubelet" ;;
-              agent) add_component "agent" ;;
-              hypervisor) add_component "hypervisor" ;;
-              volume-s3) add_component "volume-s3" ;;
-              volume-nfs) add_component "volume-nfs" ;;
-              volume-cos-rpc) add_component "volume-cos-rpc" ;;
-              proto) add_component "proto" ;;
-              cubebench) add_component "cubebench" ;;
-              cubeegress) add_component "cubeegress" ;;
+              all)
+                if ! selected_text="$(bash tests/unittest/select-components.sh --all)"; then
+                  echo "::error::component selection failed"
+                  exit 1
+                fi
+                load_components "${selected_text}"
+                ;;
+              cubeapi) components=("CubeAPI") ;;
+              cubeops) components=("CubeOps") ;;
+              opsagent) components=("OpsAgent") ;;
+              cubeproxy) components=("CubeProxy") ;;
+              cubemaster) components=("CubeMaster") ;;
+              cubetemplatecenter) components=("CubeTemplateCenter") ;;
+              cubeshim) components=("CubeShim") ;;
+              cubecow) components=("cubecow") ;;
+              cubelog) components=("cubelog") ;;
+              cubedb) components=("cubedb") ;;
+              blobstore) components=("blobstore") ;;
+              redisx) components=("redisx") ;;
+              kernelcmdline) components=("kernelcmdline") ;;
+              cube-lifecycle-manager) components=("cube-lifecycle-manager") ;;
+              cubelet) components=("cubelet") ;;
+              cubevs) components=("cubevs") ;;
+              agent) components=("agent") ;;
+              hypervisor) components=("hypervisor") ;;
+              volume-s3) components=("volume-s3") ;;
+              volume-nfs) components=("volume-nfs") ;;
+              volume-cos-rpc) components=("volume-cos-rpc") ;;
+              proto) components=("proto") ;;
+              cubebench) components=("cubebench") ;;
+              cubeegress) components=("cubeegress") ;;
+              sandboxrestart) components=("sandboxrestart") ;;
+              snapshotmode) components=("snapshotmode") ;;
               *)
                 echo "::error::unsupported component input: ${selected_component}"
                 exit 1
@@ -231,138 +236,11 @@ jobs:
 
             printf 'Changed files:\n%s\n' "${changed_files}"
 
-            while IFS= read -r file; do
-              [[ -n "${file}" ]] || continue
-              case "${file}" in
-                docker/Dockerfile.builder|.github/workflows/build-builder-image.yml|.github/workflows/unit-test-check.yml|Makefile)
-                  add_all_components
-                  ;;
-                tests/unittest/run.sh)
-                  # The aggregate runner has its own syntax/list/help validation
-                  # above; component source changes select their test lanes here.
-                  ;;
-                CubeAPI/*)
-                  add_component "CubeAPI"
-                  ;;
-                CubeOps/*)
-                  add_component "CubeOps"
-                  ;;
-                OpsAgent/*)
-                  add_component "OpsAgent"
-                  ;;
-                pkgs/cubedb/*)
-                  # cubedb is consumed locally by CubeOps, CubeMaster and
-                  # CubeTemplateCenter (replace => ../pkgs/cubedb), so its
-                  # changes must re-run their test sets too.
-                  add_component "cubedb"
-                  add_component "CubeOps"
-                  add_component "CubeMaster"
-                  add_component "CubeTemplateCenter"
-                  ;;
-                pkgs/redisx/*)
-                  add_component "redisx"
-                  add_component "CubeOps"
-                  add_component "CubeMaster"
-                  add_component "CubeTemplateCenter"
-                  ;;
-                pkgs/blobstore/*)
-                  add_component "blobstore"
-                  add_component "CubeOps"
-                  add_component "CubeMaster"
-                  add_component "CubeTemplateCenter"
-                  ;;
-                CubeProxy/*)
-                  add_component "CubeProxy"
-                  ;;
-                CubeMaster/*)
-                  # CubeTemplateCenter imports CubeMaster's pkg/* via
-                  # replace => ../CubeMaster, so CubeMaster changes must
-                  # re-run the TC test set too.
-                  add_component "CubeMaster"
-                  add_component "CubeTemplateCenter"
-                  ;;
-                CubeTemplateCenter/*)
-                  add_component "CubeTemplateCenter"
-                  ;;
-                CubeShim/*)
-                  add_component "CubeShim"
-                  ;;
-                CubeNet/cubevs/*)
-                  # cubevs is its own Go module with its own unit tests; run
-                  # those, and keep cubelet (it embeds the cubevs runtime).
-                  add_component "cubevs"
-                  add_component "cubelet"
-                  ;;
-                CubeNet/*)
-                  # The embedded network runtime lives under
-                  # Cubelet/network/runtime and is exercised by cubelet-test,
-                  # so CubeNet eBPF helper changes re-run the cubelet test set.
-                  add_component "cubelet"
-                  ;;
-                pkgs/CubeLog/*)
-                  # Consumers import CubeLog via replace => ../pkgs/CubeLog, so
-                  # CubeLog changes must re-run those test sets too.
-                  add_component "cubelog"
-                  add_component "CubeMaster"
-                  add_component "CubeTemplateCenter"
-                  add_component "cubelet"
-                  add_component "CubeOps"
-                  ;;
-                pkgs/proto/*)
-                  # Shared proto module; consumers import via replace =>
-                  # ../pkgs/proto. Changes re-run the consumer test sets
-                  # (CubeMaster, cubelet), the cos/rpc example (the only
-                  # example consuming pkgs/proto), and the module's own
-                  # unit tests -- importer `go test` never runs a
-                  # dependency's _test.go files.
-                  add_component "proto"
-                  add_component "CubeMaster"
-                  add_component "cubelet"
-                  add_component "volume-cos-rpc"
-                  ;;
-                cube-lifecycle-manager/*)
-                  add_component "cube-lifecycle-manager"
-                  ;;
-                cubecow/*)
-                  add_component "cubecow"
-                  ;;
-                Cubelet/*)
-                  # Cubelet's Go bindings consume the cubecow crate
-                  # (Cubelet/pkg/cubecow), so Cubelet changes exercise both the
-                  # cubelet and cubecow test sets.
-                  add_component "cubelet"
-                  add_component "cubecow"
-                  ;;
-                agent/*)
-                  add_component "agent"
-                  ;;
-                hypervisor/*)
-                  add_component "hypervisor"
-                  ;;
-                examples/volume/s3/*)
-                  # Standalone Go module, not covered by any component above.
-                  add_component "volume-s3"
-                  ;;
-                examples/volume/nfs/*)
-                  add_component "volume-nfs"
-                  ;;
-                examples/volume/cos/rpc/*)
-                  # Standalone Go module (the reference gRPC volume plugin and
-                  # the only example consuming pkgs/proto), not covered by any
-                  # component build above.
-                  add_component "volume-cos-rpc"
-                  ;;
-                CubeEgress/*)
-                  # Shell-based test set (see cubeegress-test in the Makefile).
-                  add_component "cubeegress"
-                  ;;
-                tests/perf/*|examples/cube-bench/*|scripts/cow_pages.py|scripts/test_cow_pages.py|scripts/source-training/*|\
-                deploy/one-click/install.sh|deploy/one-click/build-release-bundle*.sh|\
-                deploy/one-click/scripts/one-click/configure-source-training.sh|deploy/one-click/tests/test_source_training_install.sh)
-                  add_component "cubebench"
-                  ;;
-              esac
-            done <<< "${changed_files}"
+            if ! selected_text="$(printf '%s\n' "${changed_files}" | bash tests/unittest/select-components.sh)"; then
+              echo "::error::component selection failed"
+              exit 1
+            fi
+            load_components "${selected_text}"
           fi
 
           if [[ ${#components[@]} -eq 0 ]]; then
@@ -371,112 +249,7 @@ jobs:
             exit 0
           fi
 
-          matrix="$(
-            printf '%s\n' "${components[@]}" | jq -R -s -c '
-              split("\n")[:-1]
-              | map({
-                  component: .,
-                  display_name: (
-                    if . == "CubeAPI" then "CubeAPI"
-                    elif . == "CubeOps" then "CubeOps"
-                    elif . == "OpsAgent" then "OpsAgent"
-                    elif . == "CubeProxy" then "CubeProxy"
-                    elif . == "CubeMaster" then "CubeMaster"
-                    elif . == "CubeTemplateCenter" then "CubeTemplateCenter"
-                    elif . == "CubeShim" then "CubeShim"
-                    elif . == "cubecow" then "CubeCow"
-                    elif . == "cubelog" then "CubeLog"
-                    elif . == "cubedb" then "CubeDB"
-                    elif . == "blobstore" then "Blobstore"
-                    elif . == "redisx" then "Redis Cluster"
-                    elif . == "cube-lifecycle-manager" then "Cube Lifecycle Manager"
-                    elif . == "cubelet" then "Cubelet"
-                    elif . == "cubevs" then "CubeVS"
-                    elif . == "agent" then "Agent"
-                    elif . == "hypervisor" then "Hypervisor"
-                    elif . == "volume-s3" then "S3 Volume Plugin"
-                    elif . == "volume-nfs" then "NFS Volume Plugin"
-                    elif . == "volume-cos-rpc" then "COS RPC Volume Plugin"
-                    elif . == "proto" then "Proto"
-                    elif . == "cubebench" then "CubeBench"
-                    elif . == "cubeegress" then "CubeEgress"
-                    else error("unsupported component: " + .)
-                    end
-                  ),
-                  make_target: (
-                    if . == "CubeAPI" then "cube-api-test"
-                    elif . == "CubeOps" then "cubeops-test"
-                    elif . == "OpsAgent" then "ops-agent-test"
-                    elif . == "CubeProxy" then "cube-proxy-test"
-                    elif . == "CubeMaster" then "cubemaster-test"
-                    elif . == "CubeTemplateCenter" then "cubetemplatecenter-test"
-                    elif . == "CubeShim" then "shim-test"
-                    elif . == "cubecow" then "cubecow-test-native"
-                    elif . == "cubelog" then "cubelog-test"
-                    elif . == "cubedb" then "cubedb-test"
-                    elif . == "blobstore" then "blobstore-test"
-                    elif . == "redisx" then "redisx-test"
-                    elif . == "cube-lifecycle-manager" then "cube-lifecycle-manager-test"
-                    elif . == "cubelet" then "cubelet-test"
-                    elif . == "cubevs" then "cubevs-test"
-                    elif . == "agent" then "agent-test"
-                    elif . == "hypervisor" then "hypervisor-test"
-                    elif . == "volume-s3" then "cube-volume-s3-test"
-                    elif . == "volume-nfs" then "cube-volume-nfs-test"
-                    elif . == "volume-cos-rpc" then "cube-volume-cos-rpc-test"
-                    elif . == "proto" then "proto-test"
-                    elif . == "cubebench" then "cubebench-test"
-                    elif . == "cubeegress" then "cubeegress-test"
-                    else error("unsupported component: " + .)
-                    end
-                  ),
-                  requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "proto" and . != "cubebench" and . != "cubeegress"),
-                  run_mode: "root_make"
-                })
-              | [
-                  .[] as $component
-                  | if $component.component == "CubeMaster" then
-                      $component,
-                        ($component + {
-                          display_name: "CubeMaster Race",
-                          make_target: "test-race",
-                          run_mode: "cubemaster_builder"
-                        }),
-                        ($component + {
-                          display_name: "CubeMaster Docker",
-                          make_target: "test-docker",
-                          requires_builder: false,
-                          run_mode: "cubemaster_host"
-                        })
-                    elif $component.component == "CubeTemplateCenter" then
-                      $component,
-                        ($component + {
-                          display_name: "CubeTemplateCenter Docker",
-                          make_target: "test-docker",
-                          requires_builder: false,
-                          run_mode: "cubetemplatecenter_host"
-                        })
-                    elif $component.component == "cubelet" then
-                      $component,
-                        ($component + {
-                          display_name: "Cubelet Mount",
-                          make_target: "cubelet-mount-test"
-                        })
-                    else
-                      $component
-                    end
-                ]
-              | [
-                  .[] as $component
-                  | ["amd64", "arm64"][] as $arch
-                  | $component + {
-                        arch: $arch,
-                        runner: (if $arch == "amd64" then "ubuntu-latest" else "ubuntu-24.04-arm" end),
-                        display_name: ($component.display_name + " (" + $arch + ")")
-                      }
-                ]
-            '
-          )"
+          matrix="$(printf '%s\n' "${components[@]}" | jq -R -s -c -f tests/unittest/unit-test-matrix.jq)"
 
           echo "Selected matrix: ${matrix}"
           echo "has_work=true" >> "${GITHUB_OUTPUT}"

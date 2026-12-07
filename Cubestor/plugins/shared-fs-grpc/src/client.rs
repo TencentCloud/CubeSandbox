@@ -1,0 +1,429 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Synchronous client. Cubestor's shared store calls are blocking.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tonic::transport::Channel;
+
+use crate::proto::shared_fs_client::SharedFsClient;
+use crate::proto::shared_fs_server::SharedFsServer;
+use crate::proto::{
+    CreateVolumeRequest, Empty, GetSizeRequest, LockVolumeRequest, OpenVolumeRequest,
+    ReadAtRequest, RemoveVolumeRequest, SetSizeRequest, VolumeRequest, WriteAtRequest,
+    ZeroRangeRequest,
+};
+use crate::service::FsService;
+
+const CHUNK: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct BlockingClient {
+    inner: Arc<ClientInner>,
+    client: SharedFsClient<Channel>,
+}
+
+struct ClientInner {
+    runtime: tokio::runtime::Runtime,
+}
+
+impl BlockingClient {
+    pub fn connect(endpoint: &str) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let url = endpoint_url(endpoint);
+        let client = runtime.block_on(connect_channel(&url))?;
+        Ok(Self {
+            inner: Arc::new(ClientInner { runtime }),
+            client,
+        })
+    }
+
+    pub fn capabilities(&self) -> io::Result<u32> {
+        let mut client = self.client.clone();
+        let response = self.call(async move { client.capabilities(Empty {}).await })?;
+        check(response.errno, &response.message)?;
+        Ok(response.caps)
+    }
+
+    pub fn list_volumes(&self) -> io::Result<Vec<String>> {
+        let mut client = self.client.clone();
+        let response = self.call(async move { client.list_volumes(Empty {}).await })?;
+        check(response.errno, &response.message)?;
+        Ok(response.names)
+    }
+
+    pub fn open_volume(&self, name: &str, writable: bool) -> io::Result<u64> {
+        let mut client = self.client.clone();
+        let name = name.to_string();
+        let response = self.call(async move {
+            client
+                .open_volume(OpenVolumeRequest { name, writable })
+                .await
+        })?;
+        check(response.errno, &response.message)?;
+        Ok(response.volume)
+    }
+
+    pub fn read_at(&self, volume: u64, mut offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let n = rest.len().min(CHUNK);
+            let mut client = self.client.clone();
+            let response = self.call(async move {
+                client
+                    .read_at(ReadAtRequest {
+                        volume,
+                        offset,
+                        length: n as u32,
+                    })
+                    .await
+            })?;
+            check(response.errno, &response.message)?;
+            if response.data.len() != n {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("short read: got {} of {n}", response.data.len()),
+                ));
+            }
+            rest[..n].copy_from_slice(&response.data);
+            rest = &mut rest[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+
+    pub fn write_at(&self, volume: u64, mut offset: u64, buf: &[u8]) -> io::Result<()> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let n = rest.len().min(CHUNK);
+            let data = rest[..n].to_vec();
+            let mut client = self.client.clone();
+            let response = self.call(async move {
+                client
+                    .write_at(WriteAtRequest {
+                        volume,
+                        offset,
+                        data,
+                    })
+                    .await
+            })?;
+            check(response.errno, &response.message)?;
+            rest = &rest[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+
+    pub fn get_size(&self, volume: u64) -> io::Result<u64> {
+        let mut client = self.client.clone();
+        let response =
+            self.call(async move { client.get_size(GetSizeRequest { volume }).await })?;
+        check(response.errno, &response.message)?;
+        Ok(response.size_bytes)
+    }
+
+    pub fn sync_data(&self, volume: u64) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response =
+            self.call(async move { client.sync_data(VolumeRequest { volume }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn create_volume(&self, name: &str, size_bytes: u64) -> io::Result<u64> {
+        let mut client = self.client.clone();
+        let name = name.to_string();
+        let response = self.call(async move {
+            client
+                .create_volume(CreateVolumeRequest { name, size_bytes })
+                .await
+        })?;
+        check(response.errno, &response.message)?;
+        Ok(response.volume)
+    }
+
+    pub fn remove_volume(&self, name: &str) -> io::Result<bool> {
+        let mut client = self.client.clone();
+        let name = name.to_string();
+        let response =
+            self.call(async move { client.remove_volume(RemoveVolumeRequest { name }).await })?;
+        check(response.errno, &response.message)?;
+        Ok(response.removed)
+    }
+
+    pub fn set_size(&self, volume: u64, size_bytes: u64) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response =
+            self.call(async move { client.set_size(SetSizeRequest { volume, size_bytes }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn lock_volume(&self, volume: u64, nonblock: bool) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response = self.call(async move {
+            client
+                .lock_volume(LockVolumeRequest { volume, nonblock })
+                .await
+        })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn unlock_volume(&self, volume: u64) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response =
+            self.call(async move { client.unlock_volume(VolumeRequest { volume }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn zero_range(&self, volume: u64, offset: u64, length: u64) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response = self.call(async move {
+            client
+                .zero_range(ZeroRangeRequest {
+                    volume,
+                    offset,
+                    length,
+                })
+                .await
+        })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn sync_namespace(&self) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response = self.call(async move { client.sync_namespace(Empty {}).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn close_volume(&self, volume: u64) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let response =
+            self.call(async move { client.close_volume(VolumeRequest { volume }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    fn call<T, F>(&self, future: F) -> io::Result<T>
+    where
+        F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    {
+        let response = self.inner.runtime.block_on(future).map_err(status_io)?;
+        Ok(response.into_inner())
+    }
+}
+
+pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let dir = dir.to_path_buf();
+    std::thread::Builder::new()
+        .name("shared-fs-grpc".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("shared-fs grpc runtime");
+            runtime.block_on(async move {
+                let incoming = TcpListener::from_std(listener).expect("shared-fs grpc listener");
+                serve_listener(dir, incoming)
+                    .await
+                    .expect("shared-fs grpc server");
+            });
+        })?;
+    Ok(format!("http://{addr}"))
+}
+
+pub async fn serve_listener(dir: std::path::PathBuf, incoming: TcpListener) -> io::Result<()> {
+    use tokio_stream::StreamExt;
+
+    let service = FsService::open(&dir)?;
+    let nodelay_incoming = tokio_stream::wrappers::TcpListenerStream::new(incoming).map(|res| {
+        let stream = res?;
+        let _ = stream.set_nodelay(true);
+        Ok::<_, io::Error>(stream)
+    });
+    tonic::transport::Server::builder()
+        .tcp_nodelay(true)
+        .add_service(
+            SharedFsServer::new(service)
+                .max_decoding_message_size(8 * 1024 * 1024)
+                .max_encoding_message_size(8 * 1024 * 1024),
+        )
+        .serve_with_incoming(nodelay_incoming)
+        .await
+        .map_err(io::Error::other)
+}
+
+fn endpoint_url(endpoint: &str) -> String {
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
+    }
+}
+
+async fn connect_channel(url: &str) -> io::Result<SharedFsClient<Channel>> {
+    let start = std::time::Instant::now();
+    loop {
+        match Channel::from_shared(url.to_string())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(2))
+            .connect()
+            .await
+        {
+            Ok(channel) => {
+                return Ok(SharedFsClient::new(channel)
+                    .max_decoding_message_size(8 * 1024 * 1024)
+                    .max_encoding_message_size(8 * 1024 * 1024))
+            }
+            Err(error) if start.elapsed() < Duration::from_secs(2) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = error;
+            }
+            Err(error) => return Err(status_io(error)),
+        }
+    }
+}
+
+fn check(code: i32, message: &str) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        let _ = message;
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+fn status_io(status: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionRefused, status.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_read_write_sync_and_namespace_operations() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = vec![0u8; 4096];
+        header[72..80].copy_from_slice(&10u64.to_ne_bytes());
+        std::fs::write(dir.join("vol"), &header).unwrap();
+
+        let endpoint = spawn(&dir).unwrap();
+        let client = BlockingClient::connect(&endpoint).unwrap();
+        let caps = client.capabilities().unwrap();
+        assert_eq!(caps & crate::CAP_FALLBACK, crate::CAP_FALLBACK);
+        assert_eq!(client.list_volumes().unwrap(), vec!["vol".to_string()]);
+
+        let id = client.open_volume("vol", true).unwrap();
+        let mut got = [0u8; 8];
+        client.read_at(id, 72, &mut got).unwrap();
+        assert_eq!(u64::from_ne_bytes(got), 10);
+        assert!(client.get_size(id).unwrap() >= 4096);
+        client.sync_data(id).unwrap();
+        client.write_at(id, 4096, b"data").unwrap();
+        let mut data = [0u8; 4];
+        client.read_at(id, 4096, &mut data).unwrap();
+        assert_eq!(&data, b"data");
+        client.close_volume(id).unwrap();
+        let created = client.create_volume("fresh", 8192).unwrap();
+        assert_eq!(client.get_size(created).unwrap(), 8192);
+        client.lock_volume(created, true).unwrap();
+        client.unlock_volume(created).unwrap();
+        client.write_at(created, 0, b"hole").unwrap();
+        client.zero_range(created, 0, 4).unwrap();
+        client.sync_namespace().unwrap();
+        client.close_volume(created).unwrap();
+        assert!(client.remove_volume("fresh").unwrap());
+        assert!(!client.remove_volume("fresh").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocking_lock_does_not_deadlock_unlock_and_security_guards_hold() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-lock-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vol"), vec![0u8; 4096]).unwrap();
+        let outside = std::env::temp_dir().join(format!("cubestor-grpc-outside-{stamp}"));
+        std::fs::write(&outside, vec![1u8; 4096]).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).unwrap();
+
+        let endpoint = spawn(&dir).unwrap();
+        let client_a = BlockingClient::connect(&endpoint).unwrap();
+        let client_b = BlockingClient::connect(&endpoint).unwrap();
+
+        // Symlink escape must be refused (O_NOFOLLOW -> ELOOP).
+        let err = client_a.open_volume("escape", false).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+        // Oversized read_at must return EINVAL without allocating.
+        let id_a = client_a.open_volume("vol", true).unwrap();
+        let mut raw_client = client_a.client.clone();
+        let resp = client_a
+            .call(async move {
+                raw_client
+                    .read_at(ReadAtRequest {
+                        volume: id_a,
+                        offset: 0,
+                        length: u32::MAX,
+                    })
+                    .await
+            })
+            .unwrap();
+        assert_eq!(resp.errno, libc::EINVAL);
+
+        // Blocking flock on B must not block A's unlock_volume.
+        let id_b = client_b.open_volume("vol", true).unwrap();
+        client_a.lock_volume(id_a, false).unwrap();
+
+        let locked_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let locked_b_flag = std::sync::Arc::clone(&locked_b);
+        let client_b_thread = client_b.clone();
+        let waiter = std::thread::spawn(move || {
+            client_b_thread.lock_volume(id_b, false).unwrap();
+            locked_b_flag.store(true, std::sync::atomic::Ordering::Release);
+            client_b_thread.unlock_volume(id_b).unwrap();
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!locked_b.load(std::sync::atomic::Ordering::Acquire));
+
+        // Unlock from A must succeed immediately while B is blocked in flock.
+        client_a.unlock_volume(id_a).unwrap();
+        waiter.join().unwrap();
+        assert!(locked_b.load(std::sync::atomic::Ordering::Acquire));
+
+        client_a.close_volume(id_a).unwrap();
+        client_b.close_volume(id_b).unwrap();
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

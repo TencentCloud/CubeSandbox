@@ -46,6 +46,8 @@ func (h *InternalHandler) Register(r *gin.RouterGroup) {
 	// Cluster-wide quota policy for cubeopscli.
 	r.GET("/cluster/quota-defaults", h.GetClusterQuotaDefaults)
 	r.PUT("/cluster/quota-defaults", h.SetClusterQuotaDefaults)
+
+	h.RegisterDisposition(r)
 }
 
 func (h *InternalHandler) ListNodes(c *gin.Context) {

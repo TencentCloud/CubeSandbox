@@ -291,8 +291,7 @@ check_host_ports() {
   if [ -n "${conflicts}" ]; then
     fail "host port conflict: cube-node binds these ports on the host (cubeNode.hostNetwork=true) but something else already holds them
 ${conflicts}
-Stop the conflicting service. \"unknown\" means no reachable holder.
-cubeNode.hostNetwork=false is gated — see docs/guide/kubernetes/upgrade.md."
+Resolve the port conflict or switch to Pod networking after draining the node."
   fi
   log "host port check passed: ${HOST_PORT_RESERVED_PORTS}"
 }

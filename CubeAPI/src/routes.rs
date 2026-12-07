@@ -232,8 +232,18 @@ fn build_volume_routes(state: &AppState, auth_configured: bool) -> Router<AppSta
             "/volumes/:volumeID",
             get(volumes::get_volume).delete(volumes::delete_volume),
         );
+    // Every SDK content call signs at least once, and each signature forks
+    // the volume plugin.
+    let content = Router::new().route(
+        "/volumes/:volumeID/content-url",
+        post(volumes::volume_content_url),
+    );
 
-    with_auth(routes, state, auth_configured)
+    with_auth(routes, state, auth_configured).merge(with_auth_and_rate_limit(
+        content,
+        state,
+        auth_configured,
+    ))
 }
 
 fn with_auth(
@@ -1538,5 +1548,180 @@ mod tests {
         };
         let state = AppState::new(config, arc(NoopLogger)).await;
         TestServer::new(build_router(state)).expect("router should build")
+    }
+
+    #[tokio::test]
+    async fn s3_backend_requests_emit_deprecation_headers_without_blocking() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        tokio::spawn(async move {
+            let router = Router::new()
+                .route(
+                    "/cube/template/from-image",
+                    post(|| async {
+                        Json(serde_json::json!({
+                            "RequestID": "req-tpl",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "job": {
+                                "job_id": "job-1",
+                                "template_id": "tpl-1",
+                                "status": "PENDING"
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/cube/sandbox",
+                    post(|| async {
+                        Json(serde_json::json!({
+                            "RequestID": "req-sb",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "sandbox_id": "sb-1",
+                            "template_id": "tpl-1",
+                            "host_id": "h-1",
+                            "status": 1
+                        }))
+                    }),
+                )
+                .route(
+                    "/cube/snapshot",
+                    post(|| async {
+                        Json(serde_json::json!({
+                            "RequestID": "req-snap",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "snapshot": {
+                                "snapshot_id": "snap-1",
+                                "status": "READY",
+                                "mode": "full"
+                            }
+                        }))
+                    })
+                    .get(|| async {
+                        Json(serde_json::json!({
+                            "RequestID": "req-snap-list",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "data": [],
+                            "next_token": ""
+                        }))
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/sb-1/rollback",
+                    post(|| async {
+                        Json(serde_json::json!({
+                            "RequestID": "req-rb",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "sandbox_id": "sb-1",
+                            "snapshot_id": "snap-1",
+                            "operation_id": "op-1",
+                            "status": "READY"
+                        }))
+                    }),
+                );
+            axum::serve(listener, router)
+                .await
+                .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let assert_deprecation = |resp: &axum_test::TestResponse, expect_deprecated: bool| {
+            if expect_deprecated {
+                assert_eq!(
+                    resp.headers()
+                        .get("deprecation")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("true")
+                );
+                let warn = resp
+                    .headers()
+                    .get("warning")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                assert!(
+                    warn.contains("backend=s3")
+                        && warn.contains("v1.0.0")
+                        && warn.contains("migrate to jfs"),
+                    "unexpected warning header: {warn:?}"
+                );
+            } else {
+                assert!(resp.headers().get("deprecation").is_none());
+                assert!(resp.headers().get("warning").is_none());
+            }
+        };
+
+        for (backend, expect_deprecated) in [("s3", true), (" S3 ", true), ("jfs", false)] {
+            let tpl_resp = server
+                .post("/templates")
+                .json(&serde_json::json!({
+                    "image": "ubuntu:22.04",
+                    "backend": backend,
+                }))
+                .await;
+            assert_eq!(tpl_resp.status_code(), StatusCode::ACCEPTED);
+            assert_deprecation(&tpl_resp, expect_deprecated);
+
+            let sb_resp = server
+                .post("/sandboxes")
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "backend": backend,
+                }))
+                .await;
+            assert_eq!(sb_resp.status_code(), StatusCode::CREATED);
+            assert_deprecation(&sb_resp, expect_deprecated);
+
+            let sb_v2_resp = server
+                .post("/v2/sandboxes")
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "backend": backend,
+                }))
+                .await;
+            assert_eq!(sb_v2_resp.status_code(), StatusCode::CREATED);
+            assert_deprecation(&sb_v2_resp, expect_deprecated);
+
+            let snap_resp = server
+                .post("/sandboxes/sb-1/snapshots")
+                .json(&serde_json::json!({
+                    "backend": backend,
+                }))
+                .await;
+            assert_eq!(snap_resp.status_code(), StatusCode::CREATED);
+            assert_deprecation(&snap_resp, expect_deprecated);
+
+            let rb_resp = server
+                .post("/sandboxes/sb-1/rollback")
+                .json(&serde_json::json!({
+                    "snapshotID": "snap-1",
+                    "backend": backend,
+                }))
+                .await;
+            assert_eq!(rb_resp.status_code(), StatusCode::OK);
+            assert_deprecation(&rb_resp, expect_deprecated);
+
+            let list_resp = server
+                .get("/snapshots")
+                .add_query_param("backend", backend)
+                .await;
+            assert_eq!(list_resp.status_code(), StatusCode::OK);
+            assert_deprecation(&list_resp, expect_deprecated);
+        }
+
+        let omitted_resp = server
+            .post("/templates")
+            .json(&serde_json::json!({
+                "image": "ubuntu:22.04",
+            }))
+            .await;
+        assert_eq!(omitted_resp.status_code(), StatusCode::ACCEPTED);
+        assert_deprecation(&omitted_resp, false);
     }
 }

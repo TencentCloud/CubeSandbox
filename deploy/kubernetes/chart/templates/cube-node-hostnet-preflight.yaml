@@ -1,6 +1,6 @@
 {{- if .Values.cubeNode.enabled }}
 {{/*
-Pre-install/pre-upgrade/pre-rollback gate on cube-node's network mode; rules in
+Pre-install/pre-upgrade/pre-rollback gate on cube-node network changes; rules in
 files/cube-node-hostnet-preflight.sh. Like the cubevs CIDR preflight it is a Job
 on a control-plane node — it only needs the API, and Helm surfaces its failure
 message in the Hook logs. pre-rollback covers helm rollback / --atomic when the
@@ -12,6 +12,7 @@ has no Hook and cannot be gated.
   "helm.sh/hook-weight" "-109"
   "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded,hook-failed"
 -}}
+{{- $scope := include "cube.nodeRollout" . | fromJson -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -36,6 +37,15 @@ rules:
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -113,18 +123,22 @@ spec:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: RELEASE_NAMESPACE
               value: {{ .Release.Namespace | quote }}
-            - name: CUBE_NODE_DS_NAME
-              value: {{ include "cube.nodeName" . | quote }}
-            - name: CUBE_NODE_HOSTNETWORK_DESIRED
-              value: {{ ternary "true" "false" .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBE_LEGACY_DS_NAMES
+              value: {{ list (include "cube.nodeName" .) (include "cube.opsAgentName" .) (include "cube.nodePvmName" .) (include "cube.nodeBootstrapName" .) (include "cube.nodeInstallerName" .) (include "cube.juicefsName" .) (printf "%s-node-otelcol" (include "cube.fullname" .)) | join " " | quote }}
+            - name: CUBE_NODE_TEMPLATE_NAME
+              value: {{ include "cube.nodeTemplateName" . | quote }}
+            - name: CUBE_RELEASE_INSTANCE
+              value: {{ .Release.Name | quote }}
+            - name: CUBE_RELEASE_IS_INSTALL
+              value: {{ .Release.IsInstall | quote }}
             - name: CUBE_NODE_HOSTNETWORK_CHANGE_ACK
               value: {{ ternary "true" "false" .Values.cubeNode.hostNetworkChangeAck | quote }}
-            - name: CUBE_JUICEFS_DS_NAME
-              value: {{ include "cube.juicefsName" . | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
             - name: CUBE_JUICEFS_DESIRED_ENABLED
-              value: {{ ternary "true" "false" .Values.cubeJuiceFS.enabled | quote }}
-            - name: CUBE_JUICEFS_DESIRED_HASH
-              value: {{ include "cube.juicefsConfigHash" . | quote }}
+              value: {{ include "cube.juicefsEnabled" . | quote }}
+            - name: CUBE_ROLLOUT_ALL_NODES
+              value: {{ and $scope.enabled (not (or $scope.nodes $scope.nodeSelector $scope.excludeNodes)) | quote }}
             - name: CUBE_JUICEFS_LIFECYCLE_CHANGE_ACK
               value: {{ ternary "true" "false" .Values.cubeJuiceFS.lifecycleChangeAck | quote }}
           volumeMounts:

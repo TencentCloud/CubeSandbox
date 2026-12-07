@@ -340,7 +340,7 @@ remove_data() {
     /run/cube-pause-timings /run/cubelock.db /run/cube-let.pid \
     /var/log/cube-* /run/cube-* /var/run/cube-*
 
-  rm -f /run/vc/vm/*/cube.sock
+  rm -f /run/vc/vm/*/cube.sock /run/vc/vm/*/shim-ext.sock
 
   rm -f \
     /usr/local/bin/containerd-shim-cube-rs /usr/local/bin/cube-runtime \
@@ -429,7 +429,7 @@ check_installation() {
   check_path_glob runtime "${RUNTIME_DIR}" /run/cube-sandbox-one-click \
     /run/cube-sandbox-systemd /run/cube-containers /run/cube-pause-timings \
     /run/cubelock.db /run/cube-let.pid
-  check_path_glob runtime '/run/vc/vm/*/cube.sock'
+  check_path_glob runtime '/run/vc/vm/*/cube.sock' '/run/vc/vm/*/shim-ext.sock'
   if [[ -e /data/cubelet ]]; then
     if ! mountpoint -q /data/cubelet 2>/dev/null; then
       report_leftover data /data/cubelet

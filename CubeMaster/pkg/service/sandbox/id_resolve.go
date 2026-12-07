@@ -7,9 +7,12 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
@@ -46,8 +49,9 @@ func ResolveSandboxID(ctx context.Context, input string) (string, error) {
 		return "", err
 	}
 
-	entries := append(collectClusterSandboxIDs(ctx), collectPausedSandboxIDs(ctx)...)
-	cacheCollectedSandboxEntries(entries)
+	// Live scan entries come last so they win on duplicate IDs.
+	entries := append(collectPausedSandboxIDs(ctx), collectClusterSandboxIDs(ctx)...)
+	cacheCollectedSandboxEntries(ctx, entries)
 	clusterIDs := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		clusterIDs = append(clusterIDs, entry.SandboxID)
@@ -76,15 +80,44 @@ func mergeSandboxIDs(base, extra []string) []string {
 	return merged
 }
 
-func cacheCollectedSandboxEntries(entries []clusterSandboxEntry) {
+// cacheCollectedSandboxEntries seeds the cache from a cluster scan.
+func cacheCollectedSandboxEntries(ctx context.Context, entries []clusterSandboxEntry) {
+	// hosts maps each reported IP to its reporting node; last keeps scan order.
+	hosts := make(map[string]map[string]string, len(entries))
+	last := make(map[string]string, len(entries))
+	order := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.SandboxID == "" || entry.HostIP == "" {
 			continue
 		}
-		localcache.SetSandboxCache(entry.SandboxID, &localcache.SandboxCache{
-			SandboxID: entry.SandboxID,
-			HostID:    entry.HostID,
-			HostIP:    entry.HostIP,
+		if hosts[entry.SandboxID] == nil {
+			hosts[entry.SandboxID] = make(map[string]string, 2)
+			order = append(order, entry.SandboxID)
+		}
+		hosts[entry.SandboxID][entry.HostIP] = entry.HostID
+		last[entry.SandboxID] = entry.HostIP
+	}
+	for _, sandboxID := range order {
+		hostIP := last[sandboxID]
+		// A proxy host wins only if a scan reported it; the read is gated so an
+		// outage is not paid once per ghost.
+		if len(hosts[sandboxID]) > 1 {
+			var routedIP string
+			if localcache.RouteReadAllowed() && localcache.RouteReadBounded(ctx, func() {
+				if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
+					routedIP = pm.HostIP
+				}
+			}) {
+				if _, routed := hosts[sandboxID][routedIP]; routed && routedIP != "" {
+					hostIP = routedIP
+				}
+			}
+		}
+		// A scan must not overwrite a fresh route.
+		localcache.SetSandboxCacheIfAbsent(sandboxID, &localcache.SandboxCache{
+			SandboxID: sandboxID,
+			HostID:    hosts[sandboxID][hostIP],
+			HostIP:    hostIP,
 		})
 	}
 }
@@ -115,11 +148,17 @@ func collectPausedSandboxIDs(ctx context.Context) []clusterSandboxEntry {
 	return entries
 }
 
-func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
-	nodes := localcache.GetHealthyNodes(-1)
+// inventoryNodeList is the node set for inventory scans; tests override it.
+var inventoryNodeList = func() node.NodeList { return localcache.GetHealthyNodes(-1) }
+
+// scanHealthyNodeSandboxes lists sandbox ids on every inventory node, skipping
+// skipNodeID and keeping only wanted ids when wanted is non-nil.
+func scanHealthyNodeSandboxes(ctx context.Context, skipNodeID string, wanted map[string]struct{}) []clusterSandboxEntry {
+	nodes := inventoryNodeList()
 	if len(nodes) == 0 {
 		return nil
 	}
+	skipNodeID = strings.TrimSpace(skipNodeID)
 
 	var (
 		mu      sync.Mutex
@@ -130,6 +169,9 @@ func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
 	for _, nodeItem := range nodes {
 		if ctx.Err() != nil {
 			break
+		}
+		if nodeItem == nil || (skipNodeID != "" && nodeItem.ID() == skipNodeID) {
+			continue
 		}
 		nodeItem := nodeItem
 		wg.Add(1)
@@ -161,6 +203,11 @@ func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
 				if sandboxID == "" {
 					continue
 				}
+				if wanted != nil {
+					if _, ok := wanted[sandboxID]; !ok {
+						continue
+					}
+				}
 				mu.Lock()
 				entries = append(entries, clusterSandboxEntry{
 					SandboxID: sandboxID,
@@ -173,4 +220,40 @@ func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
 	}
 	wg.Wait()
 	return entries
+}
+
+func collectClusterSandboxIDs(ctx context.Context) []clusterSandboxEntry {
+	return scanHealthyNodeSandboxes(ctx, "", nil)
+}
+
+type peerSandboxHost struct {
+	NodeID string
+	NodeIP string
+}
+
+// existingSandboxHosts indexes the wanted sandboxes that already run on a peer,
+// excluding the source node. Candidates are ordered by node id.
+func existingSandboxHosts(ctx context.Context, sourceNodeID string, wanted map[string]struct{}) map[string][]peerSandboxHost {
+	if len(wanted) == 0 {
+		return nil
+	}
+	entries := scanHealthyNodeSandboxes(ctx, sourceNodeID, wanted)
+	if len(entries) == 0 {
+		return nil
+	}
+	sourceNodeID = strings.TrimSpace(sourceNodeID)
+	out := make(map[string][]peerSandboxHost, len(entries))
+	for _, entry := range entries {
+		if entry.HostID == "" || entry.HostID == sourceNodeID {
+			continue
+		}
+		out[entry.SandboxID] = append(out[entry.SandboxID], peerSandboxHost{NodeID: entry.HostID, NodeIP: entry.HostIP})
+	}
+	for id := range out {
+		sort.Slice(out[id], func(i, j int) bool { return out[id][i].NodeID < out[id][j].NodeID })
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

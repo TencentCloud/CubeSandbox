@@ -1,0 +1,158 @@
+# Cubestor Tests
+
+Copyright (C) 2026 Tencent. All rights reserved.  
+Author: Chengguang Xu <charliecgxu@tencent.com>  
+Tests in this directory are licensed under the Apache License 2.0 (see root `LICENSE`).
+
+[中文文档](README_zh.md)
+
+Testing is split into two layers: `cargo test` runs unit, integration, and backend conformance tests; `cubestor-verify` runs regression, special fault/race, performance, and soak suites and writes structured reports to a working directory.
+
+```text
+tests/
+├── integration.rs           # cubestord / cubestorcli integration tests
+├── backend_conformance.rs   # overlay and local Backend/Session contract tests
+├── device_cli.rs            # kernel NVMe/TCP attach/detach & recovery tests (ignored by default)
+├── cli_backend.rs           # CLI backend selection and option checks
+├── ratelimit_defer.rs       # non-blocking rate-limit deferring tests
+├── ratelimit_limit.rs       # rate-limit token bucket tests
+├── README.md                # English test guide
+├── README_zh.md             # Chinese test guide
+└── verify/                  # cubestor-verify runner
+```
+
+Kernel NBD tests allocate only from `/dev/nbd200` through `/dev/nbd800`. `cubestor-verify cleanup` only detaches devices carrying the `.cubestor-verify-sandbox` marker whose process command line points inside the target working directory, leaving unrelated host devices untouched.
+
+## Build
+
+Run from the `Cubestor` root directory. Default `cargo build --release` builds `cubestord` and `cubestorcli`.
+
+```bash
+cargo build --release
+cargo build -p cubestor-verify --release
+```
+
+The verification binary is placed at `target/release/cubestor-verify`.
+
+## cargo test
+
+Default `cargo test` requires **no root** and no kernel block devices. It covers config parsing, NBD/NVMe protocol handling, overlay lifecycle, local online cloning, plugins, rate limiting, and backend conformance. Tests requiring root and kernel devices (`/dev/nbd200..500` or `/dev/nvme-fabrics`) are marked `#[ignore]` and can be run explicitly with `-- --ignored`.
+
+```bash
+cargo test --workspace
+cargo test --test integration
+cargo test --test backend_conformance
+cargo test --test integration test_kernel_nbd_attach_mmap_devices_and_detach_fence -- --ignored
+cargo test --test device_cli -- --ignored
+```
+
+| Test | Coverage |
+| --- | --- |
+| `test_create_rw_zero_sync_clone_follow_and_delete` | create, read/write, write-zeroes, flush, online sync, follow clone, live base delete |
+| `test_high_concurrency_pipelined_rw_and_malformed_clients` | concurrent I/O, malformed clients, pipelined disconnect |
+| `test_kernel_nbd_attach_mmap_devices_and_detach_fence` (`#[ignore]`) | kernel NBD attach, `devices`, mmap+flush, detach fence |
+| `test_local_backend_config_clone_and_lock` | local config, online clone, exclusive lock |
+| `conformance_overlay_with_and_without_follow` | overlay backend contract with follow on and off |
+| `conformance_local` | local backend contract |
+| `tests/device_cli.rs` (`#[ignore]`) | kernel NVMe/TCP attach/detach, overlay clone, daemon restart recovery |
+
+## cubestor-verify
+
+```bash
+cubestor-verify <regression|special|perf|soak|all|cleanup> [options]
+```
+
+Common options:
+
+| Option | Meaning |
+| --- | --- |
+| `--work-dir DIR` | Sandbox and report output directory (or `CUBESTOR_VERIFY_WORKDIR`) |
+| `--frontend FILTER` | `all`, `direct`, `nbd-socket`, `nbd-kernel` |
+| `--backend FILTER` | `all`, `overlay`, `local` |
+| `--case TEXT` | Run only cases whose name contains `TEXT` |
+| `--threads N` | `cubestord` worker threads (default 8) |
+| `--nbd-min N` / `--nbd-max N` | NBD device range (min >= 128, default 200..800) |
+| `--no-kernel` | Skip cases requiring root and `/dev/nbd` |
+| `--keep` | Keep sandboxes even after passing |
+
+Failed sandboxes stay in `--work-dir` with `cubestord.log` and disk images for inspection. Clean up afterward with:
+
+```bash
+./target/release/cubestor-verify cleanup --work-dir /tmp/cubestor-verify-runs
+```
+
+Each suite writes `summary-<suite>.json` on completion.
+
+### regression
+
+Functional regression suite (~5–10 s):
+
+```bash
+./target/release/cubestor-verify regression --no-kernel --work-dir /tmp/cubestor-verify-runs
+./target/release/cubestor-verify regression --backend local
+./target/release/cubestor-verify regression --case overlay_lifecycle
+```
+
+| Case | Coverage |
+| --- | --- |
+| `reg.config_cli` | INI config, CLI overrides, `--listen --run`, `--daemon` |
+| `reg.backend_conformance.<backend>` | `overlay-follow`, `overlay-no-follow`, `local` backend contract |
+| `reg.nbd_protocol` | export listing, structured replies, block status, `FAST_ZERO`, malformed clients, pipeline drain |
+| `reg.overlay_lifecycle` | create, flush, sync, clone, live base delete, diff, check, export, `--follow false` restart |
+| `reg.data_correctness_matrix` | byte-exact DAG verification across write/RMW/write-zeroes/flush/sync/clone/prepare/delete |
+| `reg.local_lifecycle` | local create, sync, clone, list, delete |
+| `reg.kernel_io_fs_mmap.<backend>` | kernel NBD attach, `devices`, libaio verification, ext4 mount/mmap, detach fence |
+| `ctl.*` | CLI happy paths and argument/error validation |
+| `proto.*` | NBD options, commands, flags, bounds, read-only, FUA |
+
+### special
+
+Fault injection, concurrency races, control-plane scale, and corrupt-input isolation:
+
+```bash
+./target/release/cubestor-verify special --no-kernel --work-dir /tmp/cubestor-verify-runs
+./target/release/cubestor-verify special --case daemon_crash
+./target/release/cubestor-verify special --scale-images 2000 --scale-attach 128
+```
+
+| Case | Coverage |
+| --- | --- |
+| `spec.daemon_crash` | `SIGKILL` after writes; verifies page-cache data and metadata survive restart |
+| `spec.clone_chain_and_race` | multi-generation clone chain with concurrent base deletion during reads/writes |
+| `spec.slow_shared_tier` | compact shared layout; cold reads cache without clearing `SYNCED` |
+| `spec.scale_control_plane` | bulk create/list, wave concurrent attach/verify/detach, immediate sync |
+| `spec.corrupt_and_compat` | corrupt magic, out-of-range map index, base-name mismatch without breaking healthy exports |
+
+### perf
+
+Compares Cubestor against raw file, `local`, and `overlay` on the same host disk (requires root, `/dev/nbd`, and `fio`):
+
+```bash
+./target/release/cubestor-verify perf --size-mib 256 --runtime 30 --iodepth 8 --disks 16
+./target/release/cubestor-verify perf --save-baseline /tmp/cubestor-verify-runs/baseline.json
+./target/release/cubestor-verify perf --compare /tmp/cubestor-verify-runs/baseline.json --max-regression 10
+```
+
+| Case | Coverage |
+| --- | --- |
+| `perf.control_plane` | latencies for create, clone, attach, devices, detach, sync |
+| `perf.single_disk` | 4K random R/W and 128K sequential R/W on raw file, local, and overlay |
+| `perf.overlay_paths` | first-write alloc, steady overwrite, follow vs no-follow cold read, clone first CoW write |
+| `perf.multidisk` | aggregate IOPS, per-disk spread, and daemon RSS across multiple attached disks |
+
+### soak
+
+Long-running mixed burn-in combining page-signature I/O verification with concurrent clone/write/sync/check/delete chaos workers and RSS/fd/dmesg watchdog sampling (`soak-watchdog.csv`):
+
+```bash
+./target/release/cubestor-verify soak --duration 15s
+./target/release/cubestor-verify soak --duration 12h --io-disks 4 --chaos-workers 4 --sample-interval 30s
+```
+
+### all
+
+Runs `regression`, `special`, `perf`, and `soak` sequentially:
+
+```bash
+./target/release/cubestor-verify all --size-mib 64 --runtime 2 --duration 15s
+```
