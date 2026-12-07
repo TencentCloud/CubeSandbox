@@ -332,6 +332,14 @@ def _curl_until_ready(
         time.sleep(1)
 
 
+def _host_port_lookup_disabled(exc: Exception) -> bool:
+    """Recognize only CubeAPI's feature-gate 403, not an unrelated auth/gateway one."""
+    return (
+        getattr(exc, "status_code", None) == 403
+        and "CUBE_API_ALLOW_GET_HOST_PORT" in str(exc)
+    )
+
+
 def _wait_host_port_endpoint(sandbox_b, config: SdkE2EConfig) -> str:
     """Poll the SDK's exposed-port query until the endpoint appears.
 
@@ -347,7 +355,7 @@ def _wait_host_port_endpoint(sandbox_b, config: SdkE2EConfig) -> str:
                 return endpoint
             last = "empty endpoint"
         except Exception as exc:  # mapping not programmed yet (404), etc.
-            if getattr(exc, "status_code", None) == 403:
+            if _host_port_lookup_disabled(exc):
                 # A deployment setting, not a failure: the lookup is off by
                 # default and does not change while we poll.
                 pytest.skip(

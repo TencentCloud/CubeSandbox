@@ -388,20 +388,21 @@ impl SandboxService {
         sandbox_id: &str,
         container_port: i32,
     ) -> AppResult<crate::models::ExposedPortEndpoint> {
-        // Checked before anything else so a disabled deployment answers the
-        // same for every sandbox and port, and never asks CubeMaster.
+        // Port validation is independent of the deployment's feature gate.
+        if container_port <= 0 {
+            return Err(AppError::BadRequest(format!(
+                "containerPort {} is invalid",
+                container_port
+            )));
+        }
+        // A disabled deployment answers every valid lookup the same way and
+        // never asks CubeMaster.
         if !self.allow_get_host_port {
             return Err(AppError::Forbidden(
                 "host-port endpoint lookup is disabled on this deployment \
                  (CUBE_API_ALLOW_GET_HOST_PORT=false)"
                     .to_string(),
             ));
-        }
-        if container_port <= 0 {
-            return Err(AppError::BadRequest(format!(
-                "containerPort {} is invalid",
-                container_port
-            )));
         }
         let resp = self
             .cubemaster
@@ -2321,6 +2322,22 @@ mod tests {
         )
     }
 
+    // Build through the production config -> AppServices path so these tests
+    // also cover forwarding ServerConfig::allow_get_host_port to the service.
+    async fn spawn_app_services(app: Router, allow: bool) -> crate::services::AppServices {
+        let config = crate::config::ServerConfig {
+            allow_get_host_port: allow,
+            ..Default::default()
+        };
+        crate::services::AppServices::new(
+            &config,
+            CubeMasterClient::new(
+                crate::services::test_support::serve(app).await,
+                reqwest::Client::new(),
+            ),
+        )
+    }
+
     fn ret_envelope(ret_code: i32, ret_msg: &str) -> Json<Value> {
         Json(serde_json::json!({
             "requestID": "req-1",
@@ -2397,33 +2414,55 @@ mod tests {
         )
     }
 
-    // The host-port endpoint is off unless the deployment opts in: the lookup
-    // answers 403 for every sandbox and port without asking CubeMaster.
+    // The host-port endpoint is off unless the deployment opts in: a valid
+    // lookup answers 403 without asking CubeMaster.
     #[tokio::test]
     async fn exposed_port_endpoint_is_forbidden_by_default() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let service = spawn_fake_cubemaster(exposed_port_cubemaster(calls.clone())).await;
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), false)
+            .await
+            .sandboxes;
 
-        for port in [8080, 0] {
-            let err = service
-                .get_exposed_port_endpoint("sbx-1", port)
-                .await
-                .expect_err("lookup must be refused while disabled");
-            assert!(
-                matches!(err, AppError::Forbidden(ref m) if m.contains("CUBE_API_ALLOW_GET_HOST_PORT")),
-                "expected Forbidden naming the switch, got {err:?}"
-            );
-            assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
-        }
+        let err = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect_err("lookup must be refused while disabled");
+        assert!(
+            matches!(err, AppError::Forbidden(ref m) if m.contains("CUBE_API_ALLOW_GET_HOST_PORT")),
+            "expected Forbidden naming the switch, got {err:?}"
+        );
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_validates_port_regardless_of_gate() {
+        for allowed in [false, true] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), allowed)
+                .await
+                .sandboxes;
+            for port in [0, -1] {
+                let err = service
+                    .get_exposed_port_endpoint("sbx-1", port)
+                    .await
+                    .expect_err("an invalid port is always a bad request");
+                assert!(
+                    matches!(err, AppError::BadRequest(ref m) if m.contains("containerPort")),
+                    "allowed={allowed} port={port}: got {err:?}"
+                );
+                assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
     async fn exposed_port_endpoint_is_returned_when_allowed() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let service = spawn_fake_cubemaster(exposed_port_cubemaster(calls.clone()))
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), true)
             .await
-            .with_allow_get_host_port(true);
+            .sandboxes;
 
         let endpoint = service
             .get_exposed_port_endpoint("sbx-1", 8080)
