@@ -6,7 +6,7 @@
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
-    http::{header, StatusCode},
+    http::{header, StatusCode, Uri},
     response::IntoResponse,
     Json,
 };
@@ -148,6 +148,24 @@ fn validate_volume_name(body: &NewVolume) -> AppResult<()> {
     Ok(())
 }
 
+/// Require the raw request path to match the decoded `volume_id` verbatim.
+///
+/// `unified_auth` forwards `request.uri().path()` without percent-decoding,
+/// whereas Axum's `Path` extractor percent-decodes `:volumeID`. Valid volume
+/// IDs only use unreserved URI characters (`[A-Za-z0-9_-]`), so any
+/// percent-encoded form (for example `/volumes/%76ol-1/content-url`) is
+/// non-canonical and is rejected so the auth callback and CubeMaster always
+/// see the exact same volume ID.
+fn ensure_canonical_volume_path(uri: &Uri, volume_id: &str, suffix: &str) -> AppResult<()> {
+    let expected = format!("/volumes/{volume_id}{suffix}");
+    if uri.path() != expected {
+        return Err(AppError::BadRequest(
+            "volumeID must not be percent-encoded".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 // ── GET /volumes/{volumeID} ───────────────────────────────────────────────
 
 /// Get info for a single volume (includes auth token).
@@ -161,6 +179,7 @@ fn validate_volume_name(body: &NewVolume) -> AppResult<()> {
     ),
     responses(
         (status = 200, description = "Successfully retrieved a volume", body = VolumeDetails),
+        (status = 400, description = "Bad request",                     body = ApiError),
         (status = 401, description = "Authentication error",            body = ApiError),
         (status = 404, description = "Not found",                       body = ApiError),
         (status = 500, description = "Server error",                    body = ApiError),
@@ -169,8 +188,10 @@ fn validate_volume_name(body: &NewVolume) -> AppResult<()> {
 )]
 pub async fn get_volume(
     State(state): State<AppState>,
+    uri: Uri,
     Path(volume_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    ensure_canonical_volume_path(&uri, &volume_id, "")?;
     tracing::debug!(volume_id = %volume_id, "get_volume");
     let vol = state.services.volumes.get(&volume_id).await?;
     Ok((StatusCode::OK, Json(vol)))
@@ -201,9 +222,11 @@ pub async fn get_volume(
 )]
 pub async fn volume_content_url(
     State(state): State<AppState>,
+    uri: Uri,
     Path(volume_id): Path<String>,
     Json(body): Json<VolumeContentRequest>,
 ) -> AppResult<impl IntoResponse> {
+    ensure_canonical_volume_path(&uri, &volume_id, "/content-url")?;
     tracing::debug!(volume_id = %volume_id, op = %body.op, "volume_content_url");
     let urls = state
         .services
@@ -230,6 +253,7 @@ pub async fn volume_content_url(
     ),
     responses(
         (status = 204, description = "Successfully deleted a volume"),
+        (status = 400, description = "Bad request",          body = ApiError),
         (status = 401, description = "Authentication error", body = ApiError),
         (status = 404, description = "Not found",            body = ApiError),
         (status = 500, description = "Server error",         body = ApiError),
@@ -238,8 +262,10 @@ pub async fn volume_content_url(
 )]
 pub async fn delete_volume(
     State(state): State<AppState>,
+    uri: Uri,
     Path(volume_id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
+    ensure_canonical_volume_path(&uri, &volume_id, "")?;
     tracing::debug!(volume_id = %volume_id, "delete_volume");
     state.services.volumes.delete(&volume_id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -408,6 +434,166 @@ mod tests {
         assert_eq!(sign().await.status_code(), StatusCode::TOO_MANY_REQUESTS);
     }
 
+    #[tokio::test]
+    async fn content_url_callback_auth_enforces_per_volume_access() {
+        use axum::http::HeaderMap;
+
+        let seen: Arc<Mutex<Vec<(Option<String>, Option<String>, String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_for_cb = seen.clone();
+        let cb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cb_addr = cb_listener.local_addr().unwrap();
+        let cb_app = Router::new().route(
+            "/verify",
+            post(move |headers: HeaderMap| {
+                let seen = seen_for_cb.clone();
+                async move {
+                    let bearer = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let api_key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let path = headers
+                        .get("x-request-path")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let method = headers
+                        .get("x-request-method")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push((
+                        bearer.clone(),
+                        api_key.clone(),
+                        method.clone(),
+                        path.clone(),
+                    ));
+
+                    let caller = bearer
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .or(api_key.as_deref())
+                        .unwrap_or_default();
+                    let allowed = matches!(
+                        (caller, method.as_str(), path.as_str()),
+                        ("alice-key", "POST", "/volumes/vol-alice/content-url")
+                            | ("bob-key", "POST", "/volumes/vol-bob/content-url")
+                    );
+                    if allowed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(cb_listener, cb_app).await.unwrap() });
+
+        let (server, requests) = volume_server_with_config(
+            ServerConfig {
+                auth_callback_url: Some(format!("http://{cb_addr}/verify")),
+                ..ServerConfig::default()
+            },
+            StatusCode::OK,
+            json!({"ret": {"ret_code": 0, "ret_msg": "ok"}, "urls": {"file": "https://s3.example.com/b/k?sig"}, "expires_at": 42}),
+        )
+        .await;
+
+        // Missing credential is rejected before calling either callback or Master.
+        let unauth = server
+            .post("/volumes/vol-alice/content-url")
+            .json(&json!({"op": "read", "path": "/a.txt"}))
+            .await;
+        assert_eq!(unauth.status_code(), StatusCode::UNAUTHORIZED);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+
+        // Alice can read her own volume via X-API-Key.
+        let ok = server
+            .post("/volumes/vol-alice/content-url")
+            .add_header(
+                axum::http::HeaderName::from_static("x-api-key"),
+                axum::http::HeaderValue::from_static("alice-key"),
+            )
+            .json(&json!({"op": "read", "path": "/a.txt"}))
+            .await;
+        assert_eq!(ok.status_code(), StatusCode::OK);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // Alice is denied Bob's volume and Master is never invoked.
+        let denied = server
+            .post("/volumes/vol-bob/content-url")
+            .add_header(
+                axum::http::HeaderName::from_static("authorization"),
+                axum::http::HeaderValue::from_static("Bearer alice-key"),
+            )
+            .json(&json!({"op": "read", "path": "/secret.txt"}))
+            .await;
+        assert_eq!(denied.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // Verify exact headers forwarded to the callback.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (
+                    None,
+                    Some("alice-key".to_string()),
+                    "POST".to_string(),
+                    "/volumes/vol-alice/content-url".to_string(),
+                ),
+                (
+                    Some("Bearer alice-key".to_string()),
+                    None,
+                    "POST".to_string(),
+                    "/volumes/vol-bob/content-url".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_routes_reject_percent_encoded_volume_id() {
+        let (server, requests) = volume_server_with_master_response(
+            None,
+            StatusCode::OK,
+            json!({"ret": {"ret_code": 0, "ret_msg": "ok"}, "urls": {"file": "https://s3.example.com/b/k?sig"}, "expires_at": 42}),
+        )
+        .await;
+
+        for path in [
+            "/volumes/%76ol-1/content-url",
+            "/volumes/vol%2D1/content-url",
+            "/volumes/vol%5F1/content-url",
+        ] {
+            let response = server
+                .post(path)
+                .json(&json!({"op": "read", "path": "/a.txt"}))
+                .await;
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST,
+                "path={path}"
+            );
+        }
+
+        for response in [
+            server.get("/volumes/%76ol-1").await,
+            server.delete("/volumes/%76ol-1").await,
+        ] {
+            assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+        }
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "percent-encoded volume IDs must never reach CubeMaster"
+        );
+    }
+
     // Exercise the public route, service, HTTP client and serialized Master
     // request together, without provisioning any external storage.
     async fn volume_server() -> (TestServer, Requests) {
@@ -463,13 +649,34 @@ mod tests {
         let requests = Requests::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let master = Router::new()
-            .route("/cube/volume", post(create))
-            .route("/cube/volume/:id/content-url", post(create))
-            .route("/cube/volume/:id", get(|State((_, status, response)): State<(Requests, StatusCode, Value)>| async move {
-                (status, Json(response))
-            }))
-            .with_state((requests.clone(), status, response));
+        let master =
+            Router::new()
+                .route("/cube/volume", post(create))
+                .route("/cube/volume/:id/content-url", post(create))
+                .route(
+                    "/cube/volume/:id",
+                    get(
+                        |State((requests, status, response)): State<(
+                            Requests,
+                            StatusCode,
+                            Value,
+                        )>| async move {
+                            requests.lock().unwrap().push(json!({"op": "get"}));
+                            (status, Json(response))
+                        },
+                    )
+                    .delete(
+                        |State((requests, status, response)): State<(
+                            Requests,
+                            StatusCode,
+                            Value,
+                        )>| async move {
+                            requests.lock().unwrap().push(json!({"op": "delete"}));
+                            (status, Json(response))
+                        },
+                    ),
+                )
+                .with_state((requests.clone(), status, response));
         tokio::spawn(async move { axum::serve(listener, master).await.unwrap() });
         let config = ServerConfig {
             cubemaster_url: format!("http://{address}"),

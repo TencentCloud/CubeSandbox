@@ -15,7 +15,9 @@ export AUTH_CALLBACK_URL=https://your-auth-service/verify
 ./cube-api
 ```
 
-When `AUTH_CALLBACK_URL` is not set (the default), all requests are allowed without any credential check.
+When neither `AUTH_CALLBACK_URL` nor `CUBE_API_KEY` is set (the default), all requests are allowed without any credential check.
+
+For lightweight single-key deployments without a callback service, you can set `CUBE_API_KEY` instead — Cube API Server compares the extracted credential (`Authorization: Bearer` or `X-API-Key`) locally against that secret. If both `AUTH_CALLBACK_URL` and `CUBE_API_KEY` are set, callback mode takes priority. Single-key mode cannot distinguish individual callers or enforce per-resource ownership.
 
 ## How It Works
 
@@ -118,6 +120,51 @@ async def verify(request: Request):
 
     return Response(status_code=401)
 ```
+
+## Per-Resource Authorization (Volumes)
+
+Because Cube API Server forwards both the caller's credential and `X-Request-Path`, your callback can enforce **caller-to-resource** ownership even though Cube resources such as Volumes do not yet carry a built-in owner field.
+
+For single-volume routes, `X-Request-Path` includes the target `volumeID`:
+
+| Route | `X-Request-Method` | `X-Request-Path` | Notes |
+|---|---|---|---|
+| Direct content read (presigned URL) | `POST` | `/volumes/{volumeID}/content-url` | Read-only operation, but uses `POST` |
+| Get single volume | `GET` | `/volumes/{volumeID}` | Returns metadata and plugin `token` |
+| Delete volume | `DELETE` | `/volumes/{volumeID}` | Destructive |
+
+Cube API Server rejects percent-encoded `volumeID` path segments (for example `/volumes/%76ol-1/content-url`) with `400 Bad Request`, so the raw `volumeID` in `X-Request-Path` always matches the ID forwarded to CubeMaster.
+
+```python
+import re
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+
+VOLUME_CONTENT_RE = re.compile(r"^/volumes/([a-zA-Z0-9_-]+)/content-url$")
+ALLOWED_VOLUMES = {
+    "tenant-a-key": {"vol-a1", "vol-a2"},
+    "tenant-b-key": {"vol-b1"},
+}
+
+# Inside your /verify handler, after extracting `key`, `path`, and `method`:
+m = VOLUME_CONTENT_RE.fullmatch(path)
+if method == "POST" and m:
+    volume_id = m.group(1)
+    if volume_id in ALLOWED_VOLUMES.get(key, set()):
+        return {}                      # 200 → allow presigned URL issuance
+    return Response(status_code=403)   # deny access to another tenant's volume
+```
+
+::: warning Callback boundaries (headers only, no request body)
+Cube API Server only forwards headers (`Authorization` / `X-API-Key`, `X-Request-Path`, `X-Request-Method`) to the callback — it never forwards the request body and cannot filter response lists:
+
+- **`POST /volumes/{volumeID}/content-url`:** the callback sees `volumeID`, not the JSON body (`op`, `path`), so authorization is **per-volume**, not per sub-path inside the volume. Each presigned URL is scoped to one key or listing prefix and is valid for 15 minutes; once issued, it cannot be revoked early by the callback. Note also that read-only key policies matching only `GET`/`HEAD` must explicitly allow `POST /volumes/{volumeID}/content-url`.
+- **`POST /sandboxes` and `POST /v2/sandboxes`:** `volumeMounts` is inside the JSON request body, so the callback **cannot** inspect which volume a sandbox is mounting.
+- **`POST /volumes` and `POST /v2/volumes`:** `name` and `private_data` (such as `bucket` or `cred_ref`) are inside the request body and invisible to the callback.
+- **`GET /volumes`:** returns all volumes in the deployment; the callback can only allow all or deny, not filter by tenant.
+
+For end-to-end multi-tenant isolation on a shared deployment, gate or proxy `POST /sandboxes`, `POST /volumes`, `POST /v2/volumes`, and `GET /volumes` in your own backend/gateway (or block end-user credentials from calling them directly), and keep CubeMaster network-isolated from untrusted clients.
+:::
 
 ## Error Responses
 

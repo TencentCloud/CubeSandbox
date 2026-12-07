@@ -233,9 +233,45 @@ names every field that holds a default instead of a stored value:
 | API key rejected, or the store rejects the URL (expired, clock skew) | `AuthenticationException` |
 | Store unreachable or another store error | `VolumeException` |
 
-Authorization: anyone allowed to call the volume API of this deployment can
-read any volume's content, the same as mounting it into a sandbox. Keep
-per-tenant data in separate deployments until volumes carry an owner.
+**Authorization.** Cube volumes do not have a built-in owner field yet:
+
+- **No auth or single shared `CUBE_API_KEY`:** anyone allowed to call the
+  volume API of this deployment can read any volume's content, the same as
+  mounting it into a sandbox.
+- **Callback auth (`AUTH_CALLBACK_URL`):** CubeAPI forwards the caller's
+  credential (`Authorization: Bearer` or `X-API-Key`),
+  `X-Request-Method: POST`, and
+  `X-Request-Path: /volumes/{volumeID}/content-url` to your auth callback
+  before CubeMaster signs any URL. Percent-encoded `volumeID` segments are
+  rejected with HTTP 400, so the path seen by the callback always matches the
+  `volumeID` forwarded to CubeMaster. Your callback can therefore enforce
+  **per-caller, per-volume** access control on `POST /volumes/{id}/content-url`
+  as well as `GET`/`DELETE /volumes/{id}` (see
+  [Authentication](../../../docs/guide/authentication.md#per-resource-authorization-volumes)).
+
+Boundaries to keep in mind when using callback auth:
+
+- **URL scope and lifetime:** each presigned URL grants read-only
+  (`GET`/`HEAD`) access to a single object key or a single listing prefix
+  within that volume (never the whole bucket) for 15 minutes
+  (`Cache-Control: no-store`). Once issued, it cannot be revoked early by the
+  callback until it expires.
+- **Volume-level only:** CubeAPI forwards headers only, not the JSON body
+  (`op`, `path`), so the callback cannot restrict sub-paths inside a volume.
+- **`POST` method:** even though content reads are read-only, the endpoint uses
+  `POST`. A callback that restricts read-only keys to `GET`/`HEAD` must
+  explicitly allow `POST /volumes/{volumeID}/content-url`, and split rate
+  limits count it against `RATE_LIMIT_WRITE_PER_SEC`.
+- **Other endpoints in a shared multi-tenant cluster:** because the callback
+  never inspects request bodies or filters list responses, it cannot see
+  `volumeMounts` in `POST /sandboxes` / `POST /v2/sandboxes`, cannot see
+  `name` / `private_data` in `POST /volumes` / `POST /v2/volumes`, and cannot
+  scope `GET /volumes` per tenant. For end-to-end multi-tenant isolation on one
+  deployment, gate or proxy those endpoints in your own control plane (or keep
+  end-user credentials off them); otherwise keep tenants in separate
+  deployments.
+- **Network isolation:** CubeMaster (`POST /cube/volume/{id}/content-url`) has
+  no authentication and must only be reachable from CubeAPI.
 
 ### 5. Cross-sandbox data sharing
 
