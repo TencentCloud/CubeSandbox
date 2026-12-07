@@ -10,13 +10,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 )
 
@@ -32,9 +36,10 @@ func PrepareLocalSource(ctx context.Context, spec SourceSpec) (*PreparedSource, 
 		return withLocalDockerFallback(ctx, spec, source, err)
 	}
 	// In dockerless mode a redo re-resolves the source from the registry via
-	// skopeo, or from the local docker daemon when the registry cannot find it.
-	// This intentionally relaxes the docker-path requirement that the image
-	// still exist locally.
+	// skopeo, or from the local docker daemon when local fallback is enabled
+	// and the registry definitively reports the image missing or denied. This
+	// intentionally relaxes the docker-path requirement that the image still
+	// exist locally.
 	if hasDockerlessRootfsExportTools() {
 		source, err := prepareDockerlessSource(ctx, spec)
 		return withLocalDockerFallback(ctx, spec, source, err)
@@ -77,24 +82,157 @@ func PrepareSource(ctx context.Context, spec SourceSpec) (*PreparedSource, error
 	return prepareDockerSource(ctx, spec)
 }
 
-// registryLookupError marks a failure to find the image in its registry.
-// Failures after the registry resolved the image are not wrapped, so they never
-// trigger the local docker fallback.
-type registryLookupError struct{ err error }
+const localImageFallbackEnv = "CUBEMASTER_LOCAL_IMAGE_FALLBACK_ENABLED"
+
+// localImageFallbackEnabled reports whether TemplateCenter may fall back to an
+// image already present in the local docker daemon when the registry lookup
+// fails. Default is false: Docker Hub returns UNAUTHORIZED for both private
+// and nonexistent repositories, so enabling this lets any caller who can create
+// templates build from images cached in the host daemon (such as control-plane
+// images or private images pulled with other credentials) by guessing their
+// names.
+func localImageFallbackEnabled() bool {
+	if v := strings.TrimSpace(os.Getenv(localImageFallbackEnv)); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		return err == nil && enabled
+	}
+	return false
+}
+
+type registryLookupFailureKind int
+
+const (
+	registryLookupFailureOther registryLookupFailureKind = iota
+	registryLookupFailureNotFound
+	registryLookupFailureDenied
+)
+
+// registryLookupError marks a failure to resolve the image from its registry
+// along with how the registry responded. Only definitive not-found or denied
+// responses are eligible for the local docker fallback; failures after
+// resolution and transient registry errors are not wrapped, so they never
+// trigger the fallback.
+type registryLookupError struct {
+	err  error
+	kind registryLookupFailureKind
+}
 
 func (e *registryLookupError) Error() string { return e.err.Error() }
 func (e *registryLookupError) Unwrap() error { return e.err }
 
+func classifyNativeRegistryLookupError(err error) registryLookupFailureKind {
+	var terr *transport.Error
+	if !errors.As(err, &terr) {
+		return registryLookupFailureOther
+	}
+	// Check denied codes before not-found so auth rejections are never
+	// misclassified as not-found when explicit credentials were supplied.
+	hasNotFound := false
+	for _, diag := range terr.Errors {
+		switch diag.Code {
+		case transport.UnauthorizedErrorCode, transport.DeniedErrorCode:
+			return registryLookupFailureDenied
+		case transport.NameUnknownErrorCode, transport.ManifestUnknownErrorCode:
+			hasNotFound = true
+		}
+	}
+	if hasNotFound {
+		return registryLookupFailureNotFound
+	}
+	switch terr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return registryLookupFailureDenied
+	case http.StatusNotFound:
+		return registryLookupFailureNotFound
+	}
+	return registryLookupFailureOther
+}
+
+func classifySkopeoRegistryLookupError(err error) registryLookupFailureKind {
+	if err == nil || errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrPermission) {
+		return registryLookupFailureOther
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "executable file not found") || strings.Contains(lower, "permission denied") {
+		return registryLookupFailureOther
+	}
+	// Check denied markers before not-found so auth rejections are never
+	// misclassified as not-found when explicit credentials were supplied.
+	for _, marker := range []string{
+		"unauthorized:",
+		": unauthorized",
+		"401 unauthorized",
+		"401 (unauthorized)",
+		"authentication required",
+		"requested access to the resource is denied",
+		"access denied",
+		"denied:",
+		": denied",
+		"403 forbidden",
+		"403 (forbidden)",
+		"forbidden:",
+		": forbidden",
+		"status 401",
+		"status: 401",
+		"status code 401",
+		"registry 401",
+		"http 401",
+		"status 403",
+		"status: 403",
+		"status code 403",
+		"registry 403",
+		"http 403",
+	} {
+		if strings.Contains(lower, marker) {
+			return registryLookupFailureDenied
+		}
+	}
+	for _, marker := range []string{
+		"manifest_unknown",
+		"manifest unknown",
+		"name_unknown",
+		"name unknown",
+		"repository name not known",
+		"404 not found",
+		"404 (not found)",
+		"status 404",
+		"status: 404",
+		"status code 404",
+		"registry 404",
+		"http 404",
+		": not found",
+		"manifest not found",
+		"image not found",
+		"repository not found",
+	} {
+		if strings.Contains(lower, marker) {
+			return registryLookupFailureNotFound
+		}
+	}
+	return registryLookupFailureOther
+}
+
 // withLocalDockerFallback returns the registry-resolved source unchanged. Only
-// when the registry lookup failed and the docker daemon already holds the image
+// when CUBEMASTER_LOCAL_IMAGE_FALLBACK_ENABLED is enabled, the registry
+// definitively reported the image as missing or denied (and explicit registry
+// credentials were not rejected), and the docker daemon already holds the image
 // (built or loaded locally, never pushed) does it switch to that local copy.
 // The local image is never pulled and is not removed after the build.
 func withLocalDockerFallback(ctx context.Context, spec SourceSpec, source *PreparedSource, err error) (*PreparedSource, error) {
 	if err == nil {
 		return source, nil
 	}
+	if !localImageFallbackEnabled() {
+		return nil, err
+	}
 	var lookupErr *registryLookupError
 	if !errors.As(err, &lookupErr) || ValidateImageRef(spec.ImageRef) != nil {
+		return nil, err
+	}
+	if lookupErr.kind == registryLookupFailureOther {
+		return nil, err
+	}
+	if lookupErr.kind == registryLookupFailureDenied && (spec.RegistryUsername != "" || spec.RegistryPassword != "") {
 		return nil, err
 	}
 	local, localErr := prepareExistingDockerSource(ctx, spec)
@@ -110,6 +248,11 @@ func withLocalDockerFallback(ctx context.Context, spec SourceSpec, source *Prepa
 // the docker CLI or tar is missing: the engine API can find the image without
 // the CLI, but the docker export path runs `docker export` piped into tar, and
 // the native and dockerless preflights check for neither.
+//
+// Digest formatting intentionally stays on dockerInspectToPreparedSource's bare
+// sha256:... form (via firstNonEmptyDigest) rather than native/dockerless's
+// name@sha256:... form so existing docker-path fingerprints are unchanged; a
+// fallback image only changes artifact ID once it becomes resolvable remotely.
 func prepareExistingDockerSource(ctx context.Context, spec SourceSpec) (*PreparedSource, error) {
 	for _, tool := range []string{"docker", "tar"} {
 		if _, err := executableLookPath(tool); err != nil {
@@ -159,7 +302,11 @@ func prepareNativeSource(ctx context.Context, spec SourceSpec) (*PreparedSource,
 
 	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), platOpt, jobsOpt)
 	if err != nil {
-		return nil, &registryLookupError{fmt.Errorf("native export failed to resolve image %q (if this is a multi-arch index, verify the requested platform exists): %w", spec.ImageRef, err)}
+		wrapped := fmt.Errorf("native export failed to resolve image %q (if this is a multi-arch index, verify the requested platform exists): %w", spec.ImageRef, err)
+		if kind := classifyNativeRegistryLookupError(err); kind != registryLookupFailureOther {
+			return nil, &registryLookupError{err: wrapped, kind: kind}
+		}
+		return nil, wrapped
 	}
 
 	cfgFile, err := img.ConfigFile()
@@ -233,7 +380,11 @@ func prepareDockerlessSource(ctx context.Context, spec SourceSpec) (*PreparedSou
 	inspectOutput, err := skopeoOutput(ctx, authFile, "inspect", sourceRef)
 	if err != nil {
 		cleanup()
-		return nil, &registryLookupError{fmt.Errorf("skopeo inspect %s failed: %w", spec.ImageRef, err)}
+		wrapped := fmt.Errorf("skopeo inspect %s failed: %w", spec.ImageRef, err)
+		if kind := classifySkopeoRegistryLookupError(err); kind != registryLookupFailureOther {
+			return nil, &registryLookupError{err: wrapped, kind: kind}
+		}
+		return nil, wrapped
 	}
 	configOutput, err := skopeoOutput(ctx, authFile, "inspect", "--config", sourceRef)
 	if err != nil {
