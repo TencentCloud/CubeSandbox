@@ -4,6 +4,7 @@
 package warehouse
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -102,7 +103,7 @@ func (c FetchConfig) httpClient() *http.Client {
 }
 
 // DownloadRelease fetches a one-click asset into destPath.
-func (c FetchConfig) DownloadRelease(source, repo, tag, arch, destPath string) error {
+func (c FetchConfig) DownloadRelease(ctx context.Context, source, repo, tag, arch, destPath string) error {
 	tag = strings.TrimSpace(tag)
 	if tag == "" || strings.Contains(tag, "..") || strings.ContainsAny(tag, `/\`) {
 		return fmt.Errorf("invalid tag")
@@ -137,7 +138,7 @@ func (c FetchConfig) DownloadRelease(source, repo, tag, arch, destPath string) e
 		return fmt.Errorf("refusing download URL")
 	}
 
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}

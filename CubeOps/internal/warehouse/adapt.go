@@ -63,6 +63,7 @@ func (a *Adapter) Put(ctx context.Context, key string, r io.Reader, contentType 
 	opts := blobstore.PutOptions{ContentType: contentType, Size: -1}
 	if strings.HasPrefix(key, blobsPrefix) {
 		opts.IfNotExists = true
+		opts.CancelWithContext = true
 	}
 	info, err := a.Store.Put(ctx, key, r, opts)
 	if errors.Is(err, blobstore.ErrAlreadyExists) {
