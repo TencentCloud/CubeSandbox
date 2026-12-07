@@ -197,8 +197,8 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
     </td>
     <td width="33%">
       <strong>🚀 生产部署</strong><br/><br/>
-      支持在腾讯云上使用 Terraform 一键部署生产集群。同时支持在标准 K8s 集群中部署（preview）。<br/><br/>
-      <a href="./docs/zh/guide/tencentcloud-terraform-deploy.md">Terraform 部署 →</a> ·
+      推荐采用混合部署（Kubernetes Helm 控制面 + 物理机/虚拟机计算节点）构建生产集群，同时支持在标准 Kubernetes 集群中通过 Helm 部署（预览版）。<br/><br/>
+      <a href="./docs/zh/guide/hybrid-deploy.md">混合部署 →</a> ·
       <a href="./docs/zh/guide/kubernetes/">K8s 部署 →</a>
     </td>
     <td width="33%">
@@ -449,7 +449,7 @@ http://<控制节点 IP>:12088
 | **E2B API 对齐补齐** | 补齐与 E2B 规范的剩余差距，实现完整的兼容替代 |
 | **沙箱异常恢复** | 自动检测并恢复 VM Crash、shim 卡死、网络分区等异常，支持可配置恢复策略 |
 | **调度与运维能力增强** | 资源感知调度、亲和规则、在线均衡与带迁移的节点排空 |
-| **基于 S3 的性能与成本优化** | 增量上传、更好的缓存与更低成本存储层级，让 S3 快照/Volume I/O 更快、更便宜 |
+| **存储性能与成本优化** | 优化 JuiceFS 共享快照、S3 Volume 与模板制品存储的缓存命中、吞吐和存储成本 |
 | **只带文件系统的快照** | 只保存可写文件系统、跳过内存 dump，适合磁盘冷启动场景，克隆/恢复更快更省 |
 | **GPU 沙箱** | 把宿主机 GPU 透传到沙箱，Agent / 推理可在隔离 VM 内使用 CUDA，调度感知 GPU 库存 |
 

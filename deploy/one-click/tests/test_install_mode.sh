@@ -29,6 +29,19 @@ assert_contains() {
   grep -Fq -- "$2" "$1" || fail "expected $1 to contain: $2"
 }
 
+# assert_preflight_downgrade_rejected INSTALL_PREFIX BUNDLE_DIR PACKAGE_TAR
+# Assert preflight_upgrade refuses a downgrade and explains why.
+assert_preflight_downgrade_rejected() {
+  local inst="$1"
+  local bundle="$2"
+  local pkg="$3"
+  local err="${TMP_DIR}/preflight-downgrade.err"
+  if ( preflight_upgrade "${inst}" "${bundle}" "${pkg}" control 0 0 ) >/dev/null 2>"${err}"; then
+    fail "preflight_upgrade should reject downgrade: installed=${inst}, package=${bundle}"
+  fi
+  assert_contains "${err}" "refusing to downgrade"
+}
+
 make_install_dir() {
   local d="$1"
   mkdir -p "${d}"
@@ -418,9 +431,32 @@ EOF
   cat > "${bundle}/VERSION.txt" <<'EOF'
 release_version=v0.3.0
 EOF
-  if ( preflight_upgrade "${inst}" "${bundle}" "${pkg}" control 0 0 ) >/dev/null 2>&1; then
-    fail "preflight_upgrade should reject downgrade without allow flag"
-  fi
+  assert_preflight_downgrade_rejected "${inst}" "${bundle}" "${pkg}"
+
+  cat > "${inst}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-rc2-amd64
+EOF
+  cat > "${bundle}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-amd64
+EOF
+  preflight_upgrade "${inst}" "${bundle}" "${pkg}" control 0 0 >/dev/null 2>&1 \
+    || fail "preflight_upgrade should allow rc-to-stable upgrade with arch suffix"
+
+  cat > "${inst}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-amd64
+EOF
+  cat > "${bundle}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-rc2-amd64
+EOF
+  assert_preflight_downgrade_rejected "${inst}" "${bundle}" "${pkg}"
+
+  cat > "${inst}/VERSION.txt" <<'EOF'
+release_version=v0.9.0-amd64
+EOF
+  cat > "${bundle}/VERSION.txt" <<'EOF'
+release_version=v0.8.0-amd64
+EOF
+  assert_preflight_downgrade_rejected "${inst}" "${bundle}" "${pkg}"
 
   local backup_dir
   backup_dir="$(backup_before_upgrade "${inst}" 2>/dev/null)"

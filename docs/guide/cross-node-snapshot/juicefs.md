@@ -183,7 +183,7 @@ kubectl get job,daemonset,pod -n cube-system
 kubectl exec -n cube-system daemonset/cube-juicefs -c juicefs -- \
   findmnt -T /data/cubelet/storage/jfs
 
-kubectl exec -n cube-system daemonset/cube-node -c cubelet -- \
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
   findmnt -T /data/cubelet/storage/jfs
 ```
 

@@ -190,6 +190,23 @@ curl -s 'http://<cubeapi>:3000/sandboxes/<B>/exposed-ports/8080'
 #    "endpoint":"9.135.152.214:20006","hostIP":"9.135.152.214","hostPort":20006}
 ```
 
+### Endpoint lifetime and paused sandboxes
+
+The host port is not a stable identity of the sandbox:
+
+- **A paused sandbox has no endpoint.** Pausing releases its host ports and
+  sandbox IP, so the lookup answers **404** and the SDKs raise their
+  not-found error. The same happens when the sandbox's address was handed to
+  another sandbox. Resume or connect the sandbox, then query again.
+- **The endpoint changes** on every pause/resume and after a node restart. A
+  released host port can be handed to another sandbox, so query the endpoint
+  right before use and do not cache it.
+- **Direct dialing is not protected by CubeProxy.** Traffic to
+  `<nodeIP>:<hostPort>` goes straight to the sandbox: CubeProxy's routing and
+  traffic-token checks do not apply, and a stale endpoint may reach a
+  different sandbox. Authenticate requests at the application layer, or use
+  the CubeProxy domain (Option 1) when you need stable, protected access.
+
 ### Accessing from sandbox A
 
 ```bash

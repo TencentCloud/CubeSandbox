@@ -5,6 +5,12 @@
   "cpu": "CPU",
   "memory": "内存",
   "isolated": "已隔离",
+  "disposition": {
+    "state": {
+      "down": "失联",
+      "unhealthy": "失联"
+    }
+  },
   "tabs": {
     "nodes": "节点列表",
     "machineTypes": "机型管理"

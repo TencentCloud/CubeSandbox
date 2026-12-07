@@ -16,6 +16,7 @@ require (
 	github.com/tencentcloud/CubeSandbox/pkgs/CubeLog v0.1.1-0.20260113105508-a996703fa42f
 	github.com/tencentcloud/CubeSandbox/pkgs/blobstore v0.0.0
 	github.com/tencentcloud/CubeSandbox/pkgs/cubedb v0.0.0-00010101000000-000000000000
+	github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline v0.0.0
 	go.opentelemetry.io/otel v1.43.0
 	go.opentelemetry.io/otel/sdk v1.43.0
 	go.opentelemetry.io/otel/trace v1.43.0
@@ -150,6 +151,7 @@ require (
 	golang.org/x/mod v0.38.0 // indirect
 	golang.org/x/net v0.58.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/time v0.14.0 // indirect
 	golang.org/x/tools v0.48.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260401024825-9d38bb4040a9 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260420184626-e10c466a9529 // indirect
@@ -172,6 +174,8 @@ require (
 replace github.com/tencentcloud/CubeSandbox/CubeMaster => ../CubeMaster
 
 replace github.com/tencentcloud/CubeSandbox/pkgs/cubedb => ../pkgs/cubedb
+
+replace github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline => ../pkgs/kernelcmdline
 
 replace github.com/tencentcloud/CubeSandbox/Cubelet => ../Cubelet
 

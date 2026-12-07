@@ -25,6 +25,7 @@ COPY pkgs/proto/go.mod pkgs/proto/go.sum /pkgs/proto/
 COPY pkgs/sandboxrestart/go.mod /pkgs/sandboxrestart/
 COPY pkgs/redisx/go.mod pkgs/redisx/go.sum /pkgs/redisx/
 COPY pkgs/snapshotmode/go.mod /pkgs/snapshotmode/
+COPY pkgs/kernelcmdline/go.mod /pkgs/kernelcmdline/
 RUN go mod download
 
 COPY CubeMaster/ ./
@@ -35,6 +36,7 @@ COPY pkgs/proto/ /pkgs/proto/
 COPY pkgs/sandboxrestart/ /pkgs/sandboxrestart/
 COPY pkgs/redisx/ /pkgs/redisx/
 COPY pkgs/snapshotmode/ /pkgs/snapshotmode/
+COPY pkgs/kernelcmdline/ /pkgs/kernelcmdline/
 
 ENV CGO_ENABLED=0
 RUN set -eux; \

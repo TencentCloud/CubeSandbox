@@ -187,7 +187,7 @@ behavior.
   It is a Kubernetes delivery image that bundles the node-side runtime components required by the Cube Node Big Pod, including `Cubelet`, `cube-shim`, `cube-kernel-scf`, `cube-image`, `cube-vs`, and `cube-snapshot`. `cube-egress` is intentionally not bundled in this image because it is delivered as a separate sidecar image.
   If `CUBE_NODE_BASE_IMAGE` is set, the build script rebases that image instead
   and only replaces `/usr/local/bin/cube-node-entrypoint.sh`.
-- `cube-node-init` (`wait-pvm-host` + `cube-node-init`) runs on the **`cube-node-bootstrap`** DaemonSet; `cube-pvm-host-bootstrap` runs on **`cube-node-pvm`** (placement.pvm only).
+- `cube-node-init` (`wait-pvm-host` + `cube-node-init`) runs on the per-node **`cube-node-bootstrap`** StatefulSet; `cube-pvm-host-bootstrap` runs on **`cube-node-pvm`** where PVM is enabled.
 - `cube-wait-node-prep` is the Big Pod `wait-node-prep` **initContainer** and the bootstrap `write-node-prep-ready` hold container.
 - `cube-master` is built exactly like CI (`.github/workflows/release-docker-images.yml`):
   context = repository root, file = `CubeMaster/docker/Dockerfile`, with

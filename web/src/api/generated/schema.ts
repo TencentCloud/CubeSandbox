@@ -610,7 +610,7 @@ export interface components {
              * @description Lifetime from READY in seconds; omitted or zero means no expiration.
              */
             ttlSeconds?: number | null;
-            /** @description CoW backend (xfs | s3). Empty means xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs. */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
             keepMemory?: boolean | null;
@@ -626,12 +626,19 @@ export interface components {
             alias?: string | null;
             /** @description Allow internet (public) access. */
             allowInternetAccess?: boolean | null;
-            /** @description Allowed outbound CIDRs for CubeVS egress policy. */
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             /** @description Override container CMD args. */
             args?: string[] | null;
             /**
-             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
              *     Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
              */
             backend?: string | null;
@@ -941,7 +948,7 @@ export interface components {
              */
             autoPause?: boolean | null;
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
-            /** @description CoW backend (xfs | s3). Omitted = inherit from the template, else xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
@@ -1172,7 +1179,7 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/rollback. */
         RollbackRequest: {
-            /** @description CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog. */
             backend?: string | null;
             snapshotID: string;
         };
@@ -1292,10 +1299,30 @@ export interface components {
         };
         /** @description v2 log response. */
         SandboxLogsV2Response: {
+            /** @description True when more matching entries exist beyond the returned page. */
+            hasMore?: boolean;
             logs: components["schemas"]["SandboxLogEntry"][];
+            /**
+             * Format: int64
+             * @description Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+             */
+            nextCursor?: number | null;
+            /**
+             * Format: int64
+             * @description Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
+             */
+            nextCursorSeq?: number | null;
         };
         /** @description Network configuration for sandbox egress/ingress control. */
         SandboxNetworkConfig: {
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
@@ -1368,12 +1395,12 @@ export interface components {
         SnapshotInfo: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | s3). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
         };
@@ -1381,7 +1408,7 @@ export interface components {
         SnapshotListItem: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | s3). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
@@ -1389,7 +1416,7 @@ export interface components {
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
             originSandboxID?: string | null;
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
             status: string;
@@ -1540,6 +1567,14 @@ export interface components {
          */
         UpdateSandboxNetworkRequest: {
             allowInternetAccess?: boolean | null;
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
@@ -2466,7 +2501,7 @@ export interface operations {
                 nextToken?: string;
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
-                /** @description Filter by CoW backend (xfs | s3). */
+                /** @description Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
                 backend?: string;
             };
             header?: never;
@@ -3230,8 +3265,15 @@ export interface operations {
     get_sandbox_logs_v2: {
         parameters: {
             query?: {
+                /** @description Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond. */
                 cursor?: number;
+                /** @description Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped. */
+                cursorSeq?: number;
+                /** @description Max entries per page (default 1000, max 2000). */
                 limit?: number;
+                /** @description tail returns the newest entries; mutually exclusive with cursor and cursorSeq. */
+                tail?: boolean;
+                /** @description Accepted and ignored; kept so existing clients and generated types keep working. */
                 direction?: string;
             };
             header?: never;
@@ -3250,6 +3292,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SandboxLogsV2Response"];
+                };
+            };
+            /** @description Invalid cursor, cursorSeq or tail combination */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Sandbox not found */

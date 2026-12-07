@@ -55,6 +55,12 @@ pub enum SandboxState {
 pub struct SandboxNetworkConfig {
     #[serde(rename = "allowPublicTraffic", skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(
         rename = "allowOut",
         alias = "allow_out",
@@ -535,7 +541,7 @@ pub struct NewSandbox {
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
 
-    /// CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -1037,7 +1043,7 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | s3). Empty means xfs.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1063,10 +1069,10 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | s3).
+    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// S3 sync status (pending|running|ready|failed). Empty for xfs.
+    /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
     #[serde(rename = "remoteStatus", skip_serializing_if = "Option::is_none")]
     pub remote_status: Option<String>,
     /// Snapshot artifact mode. Always one of full | fs-only.
@@ -1087,7 +1093,7 @@ pub struct ListSnapshotsQuery {
     pub next_token: Option<String>,
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
-    /// Filter by CoW backend (xfs | s3).
+    /// Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     pub backend: Option<String>,
 }
 
@@ -1106,10 +1112,10 @@ pub struct SnapshotListItem {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | s3).
+    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// S3 sync status (pending|running|ready|failed). Empty for xfs.
+    /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
     #[serde(rename = "remoteStatus", skip_serializing_if = "Option::is_none")]
     pub remote_status: Option<String>,
     /// Snapshot artifact mode. Always one of full | fs-only.
@@ -1121,7 +1127,7 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -1187,6 +1193,15 @@ pub struct SandboxLogs {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLogsV2Response {
     pub logs: Vec<SandboxLogEntry>,
+    /// Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+    /// Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
+    #[serde(rename = "nextCursorSeq", skip_serializing_if = "Option::is_none")]
+    pub next_cursor_seq: Option<i64>,
+    /// True when more matching entries exist beyond the returned page.
+    #[serde(rename = "hasMore", default)]
+    pub has_more: bool,
 }
 
 /// Query params for v1 sandbox logs.
@@ -1201,14 +1216,23 @@ pub struct SandboxLogsQuery {
 /// Query params for v2 sandbox logs.
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-#[allow(dead_code)]
 pub struct SandboxLogsV2Query {
+    /// Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond.
     pub cursor: Option<i64>,
+    /// Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped.
+    #[serde(rename = "cursorSeq")]
+    pub cursor_seq: Option<i64>,
+    /// Max entries per page (default 1000, max 2000).
     #[serde(default = "default_log_limit")]
     pub limit: i32,
+    /// tail returns the newest entries; mutually exclusive with cursor and cursorSeq.
+    pub tail: Option<bool>,
+    /// Accepted and ignored; kept so existing clients and generated types keep working.
+    #[allow(dead_code)]
     pub direction: Option<String>,
 }
 
+/// Public v2 default; do not "align" it with the internal 200 without a breaking-change note.
 fn default_log_limit() -> i32 {
     1000
 }
@@ -1242,6 +1266,12 @@ fn default_log_limit() -> i32 {
 pub struct UpdateSandboxNetworkRequest {
     #[serde(rename = "allowInternetAccess", alias = "allow_internet_access")]
     pub allow_internet_access: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", alias = "allow_out", default)]
     pub allow_out: Option<Vec<String>>,
     #[serde(rename = "denyOut", alias = "deny_out", default)]
@@ -2226,7 +2256,12 @@ pub struct CreateTemplateRequest {
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
-    /// Allowed outbound CIDRs for CubeVS egress policy.
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", default)]
     pub allow_out: Option<Vec<String>>,
     /// Denied outbound CIDRs for CubeVS egress policy.
@@ -2243,7 +2278,7 @@ pub struct CreateTemplateRequest {
     /// Omitted or null defaults to true on CubeMaster.
     #[serde(rename = "with_cube_ca", default)]
     pub with_cube_ca: Option<bool>,
-    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]
     pub backend: Option<String>,

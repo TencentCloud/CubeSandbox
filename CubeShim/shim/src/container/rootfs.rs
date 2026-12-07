@@ -47,10 +47,13 @@ impl RootfsInfo {
         }
     }
 
-    //convert a relative path to an absolute path in the guest directory
+    //convert a relative path to an absolute path in the guest directory.
+    // virtio_ro / virtio_rw are the legacy shared channels. This shim does not
+    // create those devices; the per-volume mounts happen later via open_tree.
+    // Leaving the binds here makes cold boot fail before that mount runs.
     pub fn fix_virtiofs(&mut self) {
-        //fix mount.virtiofs_source
         if let Some(mounts) = self.mounts.as_mut() {
+            mounts.retain(|mnt| !is_legacy_virtiofs_channel(&mnt.virtiofs_id));
             for mnt in mounts {
                 let mut base = GUEST_VIRTIOFS_MNT_PATH_DEPRECATED.to_string();
                 if !mnt.virtiofs_id.is_empty() {
@@ -73,6 +76,10 @@ impl RootfsInfo {
             ovl_info.virtiofs_lower_dir = lowdirs;
         }
     }
+}
+
+fn is_legacy_virtiofs_channel(id: &str) -> bool {
+    id == "virtio_ro" || id == "virtio_rw"
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -163,6 +170,41 @@ mod tests {
                 GUEST_VIRTIOFS_MNT_PATH,
                 "123".to_string(),
                 "123".to_string()
+            )
+        );
+    }
+
+    fn mount_info(id: &str, source: &str) -> MountInfo {
+        MountInfo {
+            virtiofs_id: id.to_string(),
+            virtiofs_source: source.to_string(),
+            container_dest: "/mnt".to_string(),
+            r#type: "bind".to_string(),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fix_virtiofs_drops_legacy_channel_mounts() {
+        let mut rootfs = RootfsInfo {
+            pmem_file: None,
+            ero_image: None,
+            mounts: Some(vec![
+                mount_info("virtio_rw", "hostdir-0"),
+                mount_info("virtio_ro", "hostdir-1"),
+                mount_info("", "etc/resolv.conf"),
+            ]),
+            overlay_info: None,
+        };
+        rootfs.fix_virtiofs();
+        let mounts = rootfs.mounts.as_ref().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].virtiofs_id, "");
+        assert_eq!(
+            mounts[0].virtiofs_source,
+            format!(
+                "{}/{}",
+                GUEST_VIRTIOFS_MNT_PATH_DEPRECATED, "etc/resolv.conf"
             )
         );
     }

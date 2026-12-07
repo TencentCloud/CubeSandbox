@@ -1,0 +1,32 @@
+[workspace]
+members = [".", "plugins/shared-fs-so", "plugins/shared-fs-grpc", "tests/verify"]
+default-members = ["."]
+
+[package]
+name = "cubestor"
+version = "0.9.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Chengguang Xu <charliecgxu@tencent.com>"]
+description = "Block frontend and pluggable backend for cubestor volumes"
+
+[lib]
+name = "cubestor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cubestord"
+path = "src/bin/cubestord.rs"
+
+[[bin]]
+name = "cubestorcli"
+path = "src/bin/cubestorcli.rs"
+
+[dependencies]
+cubestor-shared-fs-grpc = { path = "plugins/shared-fs-grpc" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

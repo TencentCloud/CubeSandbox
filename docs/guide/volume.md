@@ -62,7 +62,7 @@ flowchart TB
 | **RefCount-driven host mounts** | When multiple sandboxes on the same node share a Volume, Cubelet mounts the backend once on the first attach (`0→1`), reuses it for subsequent sandboxes, and unmounts only after the last sandbox on that node is destroyed (`1→0`). |
 | **Delete protection** | CubeMaster tracks a cluster-wide reference count in `t_cube_volume`. While any node still references the Volume (`refcount ≠ 0`), `DELETE /volumes/{id}` returns **409** instead of deleting active data. |
 | **Per-sandbox access mode** | Read-write vs. read-only is a **per-attachment property**, not a global Volume property. One Volume can be mounted read-write in one sandbox and read-only in several reader sandboxes simultaneously. |
-| **Cross-node restore ready** | Volume storage is independent of the VM snapshot backend. With a cross-node-capable VM snapshot (`jfs` or `s3`), a sandbox can restore on another node and reattach the Volume as long as the target node has the same driver and backend access. |
+| **Cross-node restore ready** | Volume storage is independent of the VM snapshot backend. With a cross-node-capable VM snapshot (`jfs`), a sandbox can restore on another node and reattach the Volume as long as the target node has the same driver and backend access. |
 
 ### Lifecycle Overview
 
@@ -425,7 +425,7 @@ Volume.destroy(dataset.volume_id)
 
 In multi-tenant clusters, each user or workload may need to bind a Volume to its own bucket, prefix, and credentials without reconfiguring or restarting cluster components. Cube ≥ 0.8.0 adds `POST /v2/volumes` and dedicated SDK methods that forward an opaque `private_data` string (up to 1024 UTF-8 bytes) to the plugin at creation time.
 
-With the built-in `s3` plugin, after placing a credential reference file at `/etc/cube/s3-credentials/user-a.conf` (mode `0600`) on each CubeMaster and Cubelet host, you can bind a Volume dynamically:
+With the built-in `s3` plugin, after placing a credential reference file at `/etc/cube/s3-credentials/user-a.conf` (mode `0600`) on each CubeMaster and Cubelet host (on Kubernetes, set `volumeS3.credentialsExistingSecret` to mount a Secret containing `<cred_ref>.conf` keys), you can bind a Volume dynamically:
 
 ```python
 import json
@@ -460,7 +460,7 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 - **Filesystem-only snapshots**: record no mounts; re-declare `volumeMounts` on the create request if you want Volumes attached.
 - **Rollback**: restores VM memory and rootfs state while keeping the existing Volume attachment; Volume contents remain at their current state and are not rewound.
 - **Clone**: clones share the same Volume; writes through a read-write mount are visible to the source sandbox and other clones.
-- **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend s3` or `jfs` with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
+- **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend jfs` with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
 
 ### 4.6 Common Errors & Troubleshooting
 
@@ -484,6 +484,7 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 | TLS error on dotted bucket names | Use a dot-free bucket name or set `S3FS_EXTRA_OPTS=-ouse_path_request_style` (also typically needed for MinIO) |
 | Omitting `driver` hits the wrong plugin | Omitting `driver` picks the first `volume_plugins` entry; pass `driver` explicitly in multi-driver clusters |
 | Remote SDK file I/O fails | Verify `CUBE_PROXY_NODE_IP` is set and CubeProxy / CubeAPI are reachable |
+| Sandbox destroy fails with `DestroyStorageFailed` (`mounts remain` or `unexpected non-directory entry` under `/data/cubelet/hostdir/<sandboxID>`) | Hostdir cleanup fails closed and only removes empty staging directories to protect host data; detach any remaining mounts inside Cubelet's mount namespace (`nsenter -t <cubelet-pid> -m umount -l <path>`, see [Debugging and Troubleshooting](./volume-plugin.md#debugging-and-troubleshooting)) or remove leftover files manually, then retry destroy |
 
 ---
 

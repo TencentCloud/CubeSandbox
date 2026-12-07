@@ -138,12 +138,31 @@ func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *Cu
 	if cfg == nil || len(resolverCIDRs) == 0 || !needsDNSResolution(cfg) {
 		return cfg
 	}
-	for _, cidr := range resolverCIDRs {
-		if !slices.Contains(cfg.AllowOut, cidr) {
-			cfg.AllowOut = append(cfg.AllowOut, cidr)
+	for _, target := range ResolverAllowOutTargets(resolverCIDRs) {
+		if !slices.Contains(cfg.AllowOut, target) {
+			cfg.AllowOut = append(cfg.AllowOut, target)
 		}
 	}
 	return cfg
+}
+
+// ResolverAllowOutTargets turns the sandbox's resolver CIDRs into the
+// allow_out entries that keep them reachable: UDP and TCP port 53 only, so
+// the DNS exception a domain policy needs does not open every port on the
+// resolver. Resolver CIDRs are recorded as single-address /32s; anything else
+// (never produced today) cannot carry a port and keeps the any-port entry.
+func ResolverAllowOutTargets(resolverCIDRs []string) []string {
+	out := make([]string, 0, 2*len(resolverCIDRs))
+	for _, cidr := range resolverCIDRs {
+		addr := strings.TrimSuffix(strings.TrimSpace(cidr), "/32")
+		ip := net.ParseIP(addr)
+		if ip == nil || ip.To4() == nil {
+			out = append(out, cidr)
+			continue
+		}
+		out = append(out, ip.To4().String()+":53:udp", ip.To4().String()+":53:tcp")
+	}
+	return out
 }
 
 // needsDNSResolution reports whether any allow_out target or L7 rule host is a

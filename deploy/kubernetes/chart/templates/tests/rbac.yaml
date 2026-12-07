@@ -21,6 +21,12 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments", "daemonsets", "statefulsets"]
     verbs: ["get", "list"]
+  {{- if .Values.cubeNode.enabled }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "cube.nodeTemplateName" . | quote }}]
+    verbs: ["get"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

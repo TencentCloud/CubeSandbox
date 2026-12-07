@@ -6,8 +6,11 @@ set $redis_master_name "__CUBE_PROXY_REDIS_MASTER_NAME__";
 set $redis_sentinel_nodes "__CUBE_PROXY_REDIS_SENTINEL_NODES__";
 set $redis_sentinel_pd "__CUBE_PROXY_REDIS_SENTINEL_PASSWORD__";
 set $redis_index "__CUBE_PROXY_REDIS_DB__";
-set $timeout_min 500;
-set $timeout_max 700;
+# Route cache lifetime in seconds (random in [min, max]). A hit does not renew
+# it, so a route change is picked up within timeout_max even if CubeMaster's
+# purge failed. Smaller values mean more Redis reads per active sandbox.
+set $timeout_min 55;
+set $timeout_max 65;
 set $cube_proxy_host_ip "__CUBE_PROXY_HOST_IP__";
 
 # Auto-pause / auto-resume wiring. $cube_sidecar_addr points at the

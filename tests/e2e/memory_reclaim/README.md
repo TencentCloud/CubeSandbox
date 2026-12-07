@@ -18,3 +18,18 @@ To validate the upgrade path for an old template, redo that template with the up
 The default workload allocates and touches 1,536 MiB. The test waits for the Guest workload's ready marker before sampling the peak, so the complete mapping has been touched before release. It checks for at least a 1,024 MiB rise, then waits for released RSS to return within 384 MiB of the pre-workload baseline without enforcing a fixed reclamation latency. The result records the actual reclaimed amount for both cold boot and pause/resume.
 
 Use `--runtime-state-root` when the Cubelet containerd task-state directory differs from the standard `/data/cubelet/state` or `/data/cubelet/root` layouts. The script destroys its sandbox by default and waits for the API resource, shim process, and task-state directory to disappear. Cleanup failures make the E2E fail; `--keep-resources` is only intended for debugging.
+
+## Guest Kernel Cmdline Append E2E
+
+`cmdline_append.sh` verifies `cube.vm.kernel.cmdline.append` end-to-end: it builds a temporary template with DAMON/page_reporting parameters and an explicit `damon_reclaim.monitor_region_start/end` pair via CubeMaster's API (since CubeAPI `/templates` does not expose container annotations), creates a sandbox from that template via the SDK, and asserts that `/proc/cmdline` in the guest contains the injected parameters.
+
+```bash
+CUBE_MASTER_URL=http://127.0.0.1:8089 \
+CUBE_API_URL=http://127.0.0.1:3000 \
+CUBE_E2E_IMAGE=registry.example.com/sandbox-code:tag \
+CUBE_E2E_NODE=node-name \
+tests/e2e/memory_reclaim/cmdline_append.sh
+```
+
+- `--expected-memory-mib` (default `2048`, max `3072`): guest RAM in MiB for the temporary template and the sandbox restored from it. This script targets `amd64` only and rejects values above `3072` MiB so `damon_reclaim.monitor_region_end` matches the RAM size directly without crossing the 3 GiB PCI hole.
+- `--expect-kernel {none,default,damon}`: optionally checks the guest kernel build — `damon` requires `/sys/module/damon_reclaim/parameters/enabled` to be `Y` (requires a DAMON-enabled guest kernel), while `default` expects it to be absent (for the stock quickstart guest kernel).

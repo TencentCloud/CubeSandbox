@@ -202,13 +202,21 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 | `N > 0` | 从恢复时刻起重新开 N 秒窗口 |
 | `N < -1` | 拒绝请求并返回 HTTP 400 |
 
-可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`jfs` 或 `s3`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
+可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`--backend jfs`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
 
 ### Resume 后的 CubeProxy 缓存
 
 Resume 会重建 guest NIC／主机端口，并重写 Redis 沙箱代理路由。CubeMaster 随后调用 CubeProxy 的 `POST /admin/backend_cache/delete` 清理 `local_cache`，避免流量继续打到 pause 前的旧 IP；清理失败时，Resume 会直接返回错误。
 
-**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，旧路由不会自行过期，沙箱将一直不可达。
+CubeProxy 从 Redis 读到路由后缓存 `timeout_min`–`timeout_max` 秒（默认 55–65；one-click 在 `global.conf`，Helm 为 `cubeProxy.timeout.min/max`）。命中缓存不会延长这个时间，所以即使清理失败，路由变化也会在 `timeout_max` 秒内同步到所有副本。Redis 不可达期间，CubeProxy 会继续使用已过期（但未被清理）的条目，保证运行中的沙箱仍可访问。这个兜底没有时长上限：故障前漏掉清理的副本，在 Redis 恢复前会一直使用旧路由，请求可能转发给该地址的新主人。调小这两个值可以缩短这个窗口，代价是 Redis 读取增多：每个副本对每个活跃沙箱，每个缓存周期读一次路由。
+
+**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，resume 失败；CubeProxy 会继续把请求转发到暂停前的地址，直到缓存条目过期。
+
+Cubelet 完成暂停后，即使 Master 随后记录暂停元数据失败，沙箱路由在 resume 之前也不再带任何地址。如果调用 Cubelet 暂停超时，路由保持不变，因为沙箱可能仍在运行；若 Cubelet 实际已暂停并把地址分给了新沙箱，新沙箱的 claim 会驱逐这条路由，窗口约为一次沙箱创建的耗时。路由不带地址时，CubeProxy 返回 502 "The sandbox was not found"（未开启自动恢复时由暂停网关返回 503），`GET /sandboxes/{id}/exposed-ports/{port}` 返回 404。运行中的沙箱如果主机端口或沙箱 IP 被 Cubelet 分给了新沙箱（例如节点重启后），表现相同；这类情况计入 `cube_route_owner_evictions_total`，按地址类型和命中的节点索引（`id` 表示 HostID，`ip` 表示 HostIP）分标签。
+
+Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理是尽力而为，失败不会导致操作失败。漏掉清理的副本，或者清理到达时正在从 Redis 读取路由、并在清理之后才写入旧数据的副本，在缓存过期前（Redis 可用时最长 `timeout_max` 秒；Redis 故障期间见上文）可能把这个沙箱的流量转发给地址的新主人。即使清理成功，只要新路由删掉了某个容器端口，这个上限同样适用：失效操作只删除固定字段，被删端口的 `{sid}:{port}` 会保留到自己的 TTL 到期，跨节点请求该端口仍会拨到之前的 hostPort。整条剥离是安全的——`SandboxIP` 已不存在，读缓存时的完整性检查不会通过；只删部分端口则不然。请对 `cube_route_owner_purge_failures_total` 配置告警；如果这个窗口对你很重要，请保持较小的 `timeout_max`。
+
+**升级。** CubeProxy 需先于 CubeMaster 升级，或与之同时升级：旧版 CubeProxy 每次命中缓存都会续期，漏掉的清理会一直持续到它重启。旧版 CubeMaster 写入的路由没有 owner 索引，新沙箱拿到它们的地址时不会驱逐它们；仍存放在旧 key `bypass_host_proxy:{id}` 下的路由在 pause 时也不会被摘除拨号字段。升级完成后，请对升级前就在运行的每个沙箱执行一次 pause 再 resume（或重建）；升级后创建或 resume 的沙箱不受影响。
 
 轮换 `lifecycleManager.adminToken` 时，master、proxy、lifecycle-manager 会在同一次 `helm upgrade` 中依次滚动；滚动完成前发起的 Resume 可能因旧 token 仍被校验而失败。请等滚动结束后重试。
 
@@ -304,6 +312,19 @@ python examples/code-sandbox-quickstart/auto-kill.py
 - **集群一致性**：自动暂停由 `cube-lifecycle-manager` 协调。Helm chart 与 Terraform 一键部署默认都是两个温备副本。两个副本都消费生命周期事件、发现 CubeProxy 并处理恢复回调，由 Redis 租约选出一个副本执行空闲扫描、销毁和过期注册清理。leader 故障切换后沙箱可能多一次 pause/resume，下次请求会照常 auto-resume（见 [Kubernetes FAQ](kubernetes/faq.md)）。每沙箱 Redis 状态转换与 CubeMaster lifecycle lock 共同串行化跨副本的有效暂停/恢复操作。
 - **失败回退**：自动恢复 RPC 失败时，CubeProxy 直接对客户端返回 503 + `Retry-After`，不会让用户卡在长超时上；当沙箱已经被销毁（`killing` / `killed`），则返回 502（消息为 `The sandbox was not found`，与 E2B 对已销毁沙箱的回复一致），让客户端立即停止重试。
 - **故障排查**：控制节点上执行 `docker logs cube-lifecycle-manager` 查看运行日志，关键事件包括 `create event applied`、`auto-paused sandbox`、`auto-resumed sandbox`、`timeout-killed sandbox`。每个 CubeProxy 副本额外提供 `GET http://<node-ip>:8082/admin/healthz`，其中 `heartbeat_last_pushed_ms` 表示该副本最近一次向 manager 上报心跳的时间戳。管理端口默认为 `8082`；由于 CubeProxy 使用主机网络，当该端口已被占用时可通过 `CUBE_PROXY_ADMIN_PORT` 覆盖。
+
+### 跨 CubeMaster 副本的路由缓存（`sandbox_cache_ttl`）
+
+每个 CubeMaster 副本都会缓存沙箱所在的节点。沙箱被迁到其他节点（跨节点 resume 或节点疏散）或被销毁时，会通知其他副本并在下一次请求生效；`common.sandbox_cache_ttl` 决定漏掉通知时最长的不一致时间。
+
+| 场景 | 行为 |
+|------|------|
+| 沙箱在其他副本上被销毁 | 通知到达后，或最迟 `sandbox_cache_ttl` 后，`exec`、`info`、`update`、`timeout`、`refresh` 提示沙箱不存在 |
+| 沙箱迁到其他节点（跨节点 resume 或节点疏散） | 通知到达后，或最迟 `sandbox_cache_ttl` 后，请求转向新节点；原节点已下线或不健康时，首个请求会重新读取路由而无需等缓存过期，刷新结果最多复用 5 秒 |
+| resume 重写路由连续 3 次失败 | resume 接口返回错误，但沙箱已在新节点上运行；`sandbox:proxy` 保留 resume 之前的路由，直到后续被重写，因此重试若被调度到其他节点可能再创建一份实例。其他副本的缓存仍会过期，但这不会修正路由 |
+| Redis 500ms 内无响应 | 路由读取暂停 5 秒；已缓存节点的沙箱继续使用该节点，其余提示沙箱不存在 |
+
+`sandbox_cache_ttl` 默认 `1m`；小于 `1s` 的值会被提升为 `1s`；负值关闭过期，此时只靠通知和 2 小时的整体缓存重置收敛。`cube_route_resolve_total{mode,outcome}` 反映路由解析情况；`cube_route_events_total{direction="publish",result="queue_full"|"error"}` 统计未能投递的通知。后者应配置告警：通知丢失后，各副本只能靠 `sandbox_cache_ttl` 收敛。
 
 ### 暂停资源释放与节点调度配额
 

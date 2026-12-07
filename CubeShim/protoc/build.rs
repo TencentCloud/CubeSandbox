@@ -110,6 +110,7 @@ fn real_main() -> Result<(), std::io::Error> {
         "protos/google/protobuf/empty.proto",
         "protos/health.proto",
         "protos/oci.proto",
+        "protos/shim_ext.proto",
         "protos/types.proto",
     ];
 
@@ -185,6 +186,8 @@ fn real_main() -> Result<(), std::io::Error> {
         "src/csi.rs",
         "src/agent_ttrpc.rs",
         "src/agent.rs",
+        "src/shim_ext.rs",
+        "src/shim_ext_ttrpc.rs",
     ];
     use_serde(&protos, out_dir)?;
     rs_files

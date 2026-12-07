@@ -37,7 +37,7 @@ host:
 
 A quota of `0` means Cubelet derives a default from host resources — it does not mean unlimited. Derived defaults multiply detected host CPU by `cpu_overcommit_factor` (historical default `2.0`) and host memory by `mem_overcommit_factor` (historical default `1.25`). Set the factors to `1.0` for no overcommit without hard-coding machine size, or set `mcpu_limit` / `mem_limit` explicitly for load tests or high-density scenarios. These factors are node-local (`conf.yaml` only; not delivered via CubeOps Web/CLI). Raising a factor also raises the Capacity / `CpuTotal` / `MemMBTotal` values CubeMaster uses for watermark filters, so the physical free-resource threshold scales with the same ratio.
 
-Terraform environment variables are in [Tencent Cloud Cluster Deployment](./tencentcloud-terraform-deploy.md); compute-node environment variables are in [Multi-Node Cluster Deployment](./multi-node-deploy.md).
+Control-plane and compute-node deployment configuration is covered in [Hybrid Deployment](./hybrid-deploy.md) and [Multi-Node Cluster Deployment](./multi-node-deploy.md).
 
 ## Which configuration is active
 
@@ -131,7 +131,7 @@ Without scoring, filtering still runs, but selection leans toward the front of t
 | `score.enable_scorers` | Enabled scorers. Multi-node deployments usually enable `real_time_weighted_average` with its matching `plugin_conf`; without it the scorer is a no-op (Warn logged). |
 | `score.resource_weights` | Weight per scoring factor; each factor must also appear in `enable_weight_factors`. |
 | `node_max_mvm_num` / `node_max_mvm_num_conf` | Global or per-instance-type single-node MVM cap, combined with the Cubelet-reported value. |
-| `disk_usage_max_percent` | Disk watermark; nodes past it are excluded. |
+| `disk_usage_max_percent` | Disk watermark; a node is excluded once its data or storage disk passes it. Cubelet measures the data disk under `root` in `config.toml` (`/data/cubelet/root` by default) and the storage disk at the storage `data_path` (`/data/cubelet/storage` by default), or the cubecow pool. The system disk (`/`) is reported but never excludes a node. |
 | `affinityconf` / `node_affinity_selector_allowed_keys` | Affinity constraints by label, zone, instance type, and other selector keys. |
 
 :::
@@ -196,7 +196,7 @@ Confirm `score.enable_scorers` is on, `enable_weight_factors` includes the expec
 
 ## See also
 
+- [Hybrid Deployment](./hybrid-deploy.md)
 - [Multi-Node Cluster Deployment](./multi-node-deploy.md)
-- [Tencent Cloud Cluster Deployment (Terraform)](./tencentcloud-terraform-deploy.md)
 - [Service Management & Logs](./service-management.md)
 - [Templates Troubleshooting](./troubleshooting/templates.md)

@@ -3,7 +3,7 @@
 //
 
 use crate::common::utils::{ADDRESS_FILE, SHIM_PID_FILE};
-use crate::service::tools;
+use crate::service::{shim_ext, tools};
 use crate::telemetry::Guard;
 use crate::{common::utils, service::task_srv::TaskService};
 use async_trait::async_trait;
@@ -15,6 +15,7 @@ use containerd_shim::{
 
 use nix::sys::signal::Signal;
 use std::{fs, sync::Arc};
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct Service {
@@ -23,6 +24,7 @@ pub struct Service {
     exit: Arc<ExitSignal>,
     debug: bool,
     telemetry: Guard,
+    ext_daemon: Arc<Mutex<Option<shim_ext::ShimExtDaemon>>>,
 }
 
 #[async_trait]
@@ -36,6 +38,7 @@ impl Shim for Service {
             exit: Arc::new(ExitSignal::default()),
             debug: flags.debug,
             telemetry: Guard::for_action(&flags.action),
+            ext_daemon: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -68,6 +71,7 @@ impl Shim for Service {
         if let Ok(sk_file) = tools::read_address(ADDRESS_FILE) {
             let _ = fs::remove_file(sk_file.as_str());
         }
+        shim_ext::remove_socket_for_sandbox(&self.id);
 
         // Binary delete: also removes /data/cubelet/log/<id> so a crashed
         // shim does not leak host log files until a later live Task.Delete.
@@ -78,17 +82,29 @@ impl Shim for Service {
 
     async fn wait(&mut self) {
         self.exit.wait().await;
+        if let Some(daemon) = self.ext_daemon.lock().await.take() {
+            daemon.shutdown().await;
+        }
         self.telemetry.shutdown();
     }
 
     async fn create_task_service(&self, publisher: RemotePublisher) -> Self::T {
-        TaskService::new(
+        let task_srv = TaskService::new(
             self.id.clone(),
             self.ns.clone(),
             self.debug,
             self.exit.clone(),
             publisher,
         )
-        .await
+        .await;
+        let daemon = shim_ext::ShimExtDaemon::start(
+            &self.id,
+            task_srv.sandbox(),
+            task_srv.lifecycle_lock(),
+            task_srv.log(),
+        )
+        .await;
+        *self.ext_daemon.lock().await = Some(daemon);
+        task_srv
     }
 }

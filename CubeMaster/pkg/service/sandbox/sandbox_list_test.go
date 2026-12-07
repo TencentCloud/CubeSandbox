@@ -3,7 +3,53 @@
 
 package sandbox
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+)
+
+// TestDealRspDataPausedDoesNotOverwriteRoute covers a scan returning the
+// pre-resume PAUSED ghost on the origin node.
+func TestDealRspDataPausedDoesNotOverwriteRoute(t *testing.T) {
+	const id = routeTestSandboxID
+	deliver := func(t *testing.T, hostIP string) {
+		t.Helper()
+		resChan := make(chan *types.SandboxBriefData, 1)
+		done := make(chan struct{})
+		resChan <- &types.SandboxBriefData{
+			SandboxID: id, HostID: "node-a", HostIP: hostIP,
+			Status: int32(cubebox.ContainerState_CONTAINER_PAUSED),
+		}
+		close(resChan)
+		dealRspData(context.Background(), done, resChan, &types.ListCubeSandboxRes{})
+		<-done
+	}
+
+	localcache.DeleteSandboxCache(id)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(id) })
+	localcache.SetSandboxCache(id, &localcache.SandboxCache{SandboxID: id, HostIP: "10.0.0.1"})
+	localcache.ExpireSandboxCache(id)
+	deliver(t, "10.0.0.2")
+	assert.Equal(t, "10.0.0.1", localcache.GetSandboxCache(id).HostIP,
+		"a PAUSED scan must not overwrite even an expired route")
+
+	localcache.TombstoneSandboxCache(id)
+	deliver(t, "10.0.0.2")
+	assert.True(t, localcache.IsTombstone(localcache.GetSandboxCache(id)),
+		"a PAUSED scan must not resurrect a tombstone")
+
+	localcache.DeleteSandboxCache(id)
+	deliver(t, "10.0.0.2")
+	cached := localcache.GetSandboxCache(id)
+	require.NotNil(t, cached)
+	assert.Equal(t, "10.0.0.2", cached.HostIP, "an unknown ID may be seeded")
+}
 
 func TestParseCPUCount(t *testing.T) {
 	tests := []struct {

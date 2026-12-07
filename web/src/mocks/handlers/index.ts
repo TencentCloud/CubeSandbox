@@ -27,8 +27,10 @@ import {
   replaceNodeLabels,
   resetMockState,
   resumeSandbox,
+  setNodeDispositionLabel,
   setNodeMachineType,
 } from '../fixtures';
+import { destroyResult, evacuationResult, nodeState } from '../fixtures/disposition';
 import {
   createImportJobs,
   createPreinstallJobs,
@@ -163,6 +165,53 @@ export const handlers = [
     return result.ok
       ? new HttpResponse(null, { status: 204 })
       : opsError(result.status, result.error);
+  }),
+
+  // Node failure workflow: four operator actions with static results.
+  http.post('/opsapi/v1/nodes/:nodeID/down', async ({ params }) => {
+    await mockDelay();
+    const nodeID = String(params.nodeID);
+    setNodeDispositionLabel(nodeID, 'down');
+    return HttpResponse.json(nodeState(nodeID, 'down'));
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/recovery', async ({ params }) => {
+    await mockDelay();
+    const nodeID = String(params.nodeID);
+    setNodeDispositionLabel(nodeID, null);
+    return HttpResponse.json(nodeState(nodeID, 'healthy'));
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/sandboxes/destroy', async ({ params, request }) => {
+    await mockDelay();
+    const text = await request.text();
+    if (text.trim()) {
+      try {
+        JSON.parse(text);
+      } catch {
+        return opsError(400, 'invalid body');
+      }
+    }
+    return HttpResponse.json(destroyResult(String(params.nodeID)));
+  }),
+
+  http.post('/opsapi/v1/nodes/:nodeID/evacuations', async ({ params, request }) => {
+    await mockDelay();
+    let body: { confirm_node_id?: string; dry_run?: boolean } = {};
+    const text = await request.text();
+    if (text.trim()) {
+      try {
+        body = JSON.parse(text) as typeof body;
+      } catch {
+        return opsError(400, 'invalid body');
+      }
+    }
+    const nodeID = String(params.nodeID);
+    const dryRun = Boolean(body.dry_run);
+    if (!dryRun && (body.confirm_node_id ?? '').trim() !== nodeID) {
+      return opsError(409, 'confirm_node_id must match the node id');
+    }
+    return HttpResponse.json(evacuationResult(nodeID, dryRun));
   }),
 
   http.get('/cubeapi/v1/templates', async () => {

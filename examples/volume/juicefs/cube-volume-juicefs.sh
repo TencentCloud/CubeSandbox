@@ -124,26 +124,26 @@ volume_lock_acquire() {
 volume_lock_release() { flock -u 200; }
 
 # Mount the file system root for create/destroy. Safe to call repeatedly.
-ensure_admin_mount() {
-    mkdir -p "$LOCK_DIR" "$LOG_DIR"
-    exec 201>"${LOCK_DIR}/admin.lock"
-    flock -x -w "$LOCK_WAIT_SECONDS" 201 || die "timed out waiting for the admin mount lock"
-    if ! mountpoint -q "$ADMIN_MOUNT" 2>/dev/null; then
-        mkdir -p "$ADMIN_MOUNT"
-        log "juicefs: mounting file system root at ${ADMIN_MOUNT}"
-        # shellcheck disable=SC2086
-        # 200>&- 201>&-: the daemon must not inherit the lock descriptors. A
-        # flock is held by the open file description, so an inherited one
-        # outlives this process and would wedge the volume if we are killed
-        # before the EXIT trap runs.
-        juicefs mount -d "$META_URL" "$ADMIN_MOUNT" \
-            --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" \
-            --no-usage-report --log "${LOG_DIR}/admin.log" $MOUNT_OPTS >&2 200>&- 201>&- \
-            || { flock -u 201; return 1; }
-        mountpoint -q "$ADMIN_MOUNT" || { flock -u 201; return 1; }
+ensure_admin_mount() (
+    local state
+    mkdir -p "$LOCK_DIR" "$LOG_DIR" || return 1
+    exec 201>"${LOCK_DIR}/admin.lock" || return 1
+    flock -x -w "$LOCK_WAIT_SECONDS" 201 || { log "timed out waiting for the admin mount lock"; return 1; }
+    state=$(mount_state "$ADMIN_MOUNT") || return 1
+    if [[ "$state" == stale ]]; then
+        detach_stale_mount "$ADMIN_MOUNT" || return 1
+        state=$(mount_state "$ADMIN_MOUNT") || return 1
     fi
-    flock -u 201
-}
+    [[ "$state" == healthy ]] && return 0
+    [[ "$state" == unmounted ]] || return 1
+    mkdir -p "$ADMIN_MOUNT" || return 1
+    log "juicefs: mounting file system root at ${ADMIN_MOUNT}"
+    # shellcheck disable=SC2086
+    juicefs mount -d "$META_URL" "$ADMIN_MOUNT" \
+        --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" \
+        --no-usage-report --log "${LOG_DIR}/admin.log" $MOUNT_OPTS >&2 200>&- 201>&- || return 1
+    [[ "$(mount_state "$ADMIN_MOUNT")" == healthy ]]
+)
 
 # ---------------------------------------------------------------------------
 # CubeMaster hooks (control plane)
@@ -192,9 +192,55 @@ do_destroy() {
 # Cubelet hooks (data plane)
 # ---------------------------------------------------------------------------
 
-# Input:  --sandbox-id <id>  --namespace <ns>  --volume-id <vid>
-#         --ref-count <n>  --volume-base-dir <dir>  [--private-data <str>]
-# Output: {"host_path":"<volume-base-dir>/juicefs-<vid>","metadata":{...},"error":""}
+mount_state() {
+    local mnt="$1" parent fstype output
+    parent=$(realpath -m -- "$(dirname -- "$mnt")") || return 1
+    mnt="${parent%/}/$(basename -- "$mnt")"
+    fstype=$(MOUNT_PATH="$mnt" awk '
+        BEGIN {
+            escape[" "] = "\\040"; escape["\t"] = "\\011"
+            escape["\n"] = "\\012"; escape["\\"] = "\\134"
+            path = ENVIRON["MOUNT_PATH"]
+            for (index_ = 1; index_ <= length(path); index_++) {
+                char = substr(path, index_, 1)
+                target = target ((char in escape) ? escape[char] : char)
+            }
+        }
+        $5 == target {
+            for (field = 7; field < NF; field++) {
+                if ($field == "-") {
+                    type[$1] = $(field + 1)
+                    matches++
+                    if ($1 != $2) parent[$2] = 1
+                    break
+                }
+            }
+        }
+        END {
+            for (id in type) {
+                if (!(id in parent)) { top = type[id]; count++ }
+            }
+            if (matches && count != 1) exit 1
+            if (count) print top
+        }
+    ' /proc/self/mountinfo) || { log "could not determine top mount at ${mnt}"; return 1; }
+    if [[ -z "$fstype" ]]; then
+        echo unmounted
+    elif output=$(LC_ALL=C stat -- "$mnt" 2>&1); then
+        echo healthy
+    elif [[ "$fstype" == fuse || "$fstype" == fuse.* ]] && [[ "$output" == *'Transport endpoint is not connected' ]]; then
+        echo stale
+    else
+        log "$output"
+        return 1
+    fi
+}
+
+detach_stale_mount() {
+    log "juicefs: detaching disconnected mount at $1"
+    fusermount -uz "$1" >&2 || umount -l "$1" >&2
+}
+
 do_attach() {
     local sandbox_id="$1" volume_id="$2" ref_count="$3"
     log "attach sandbox=${sandbox_id} volumeID=${volume_id} refcount_before=${ref_count}"
@@ -204,11 +250,15 @@ do_attach() {
     volume_lock_acquire "$volume_id"
     trap 'volume_lock_release' EXIT
 
-    local mnt
+    local mnt state
     mnt="$(volume_mountpoint "$volume_id")"
-    if mountpoint -q "$mnt" 2>/dev/null; then
+    state=$(mount_state "$mnt") || die "could not inspect mount for ${volume_id}"
+    if [[ "$state" == healthy ]]; then
         log "juicefs: volume ${volume_id} already mounted at ${mnt}"
     else
+        if [[ "$state" == stale ]]; then
+            detach_stale_mount "$mnt" || die "could not detach disconnected mount for ${volume_id}"
+        fi
         mkdir -p "$mnt" "$LOG_DIR"
         log "juicefs: mounting $(volume_subdir "$volume_id") -> ${mnt}"
         # shellcheck disable=SC2086
@@ -217,7 +267,7 @@ do_attach() {
                 --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" \
                 --no-bgjob --no-usage-report \
                 --log "${LOG_DIR}/${volume_id}.log" $MOUNT_OPTS >&2 200>&- 201>&- \
-            || ! mountpoint -q "$mnt" 2>/dev/null; then
+            || [[ "$(mount_state "$mnt")" != healthy ]]; then
             rmdir "$mnt" 2>/dev/null || true
             die "juicefs mount failed for volume ${volume_id}"
         fi
@@ -248,11 +298,17 @@ do_detach() {
     volume_lock_acquire "$volume_id"
     trap 'volume_lock_release' EXIT
 
-    local mnt
+    local mnt state
     mnt="$(printf '%s' "$metadata_json" | jq -r '.mount_dir // empty' 2>/dev/null)"
     [[ -n "$mnt" ]] || mnt="$(volume_mountpoint "$volume_id")"
 
-    if mountpoint -q "$mnt" 2>/dev/null; then
+    state=$(mount_state "$mnt") || die "could not inspect mount for ${volume_id}"
+    if [[ "$state" == stale ]]; then
+        case "$MOUNT_OPTS" in
+            *--writeback*) log "disconnected mount for ${volume_id}; unflushed data may remain in ${CACHE_DIR}" ;;
+        esac
+        detach_stale_mount "$mnt" || die "could not detach disconnected mount for ${volume_id}"
+    elif [[ "$state" == healthy ]]; then
         # --flush (juicefs >= 1.4.0) waits for buffered writes to reach object
         # storage before unmounting. If it fails, say so: with --writeback the
         # data is still only in CACHE_DIR, and a lazy unmount does not wait.
@@ -261,7 +317,7 @@ do_detach() {
                 *--writeback*) die "flush failed for ${volume_id}; data may still be in ${CACHE_DIR}" ;;
             esac
             log "detach: flush failed for ${volume_id}, falling back to a lazy unmount"
-            umount -l "$mnt" 2>/dev/null || log "detach: lazy unmount also failed for ${mnt}"
+            umount -l "$mnt" >&2 || log "detach: lazy unmount also failed for ${mnt}"
         fi
     fi
     [[ -d "$mnt" ]] && { rmdir "$mnt" 2>/dev/null || log "could not remove ${mnt} (not empty?)"; }

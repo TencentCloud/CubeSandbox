@@ -99,6 +99,17 @@ func TestSnapshotCreateReservationFencesCleanup(t *testing.T) {
 	require.ErrorIs(t, ReserveSnapshotCreate(ctx, "snap-pin", "too-late", "node", ""), ErrSnapshotNotFound)
 }
 
+func TestEnsureSnapshotCreateReservationIsIdempotent(t *testing.T) {
+	db := snapshotReservationTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-a", Status: StatusReady}).Error)
+	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-b", Status: StatusReady}).Error)
+
+	require.NoError(t, EnsureSnapshotCreateReservation(ctx, "snap-a", "sb", "node-a", ""))
+	require.NoError(t, EnsureSnapshotCreateReservation(ctx, "snap-a", "sb", "node-a", ""))
+	require.Error(t, EnsureSnapshotCreateReservation(ctx, "snap-b", "sb", "node-a", ""))
+}
+
 func TestPromoteReservedSnapshotCreate(t *testing.T) {
 	db := snapshotReservationTestDB(t)
 	ctx := context.Background()
@@ -154,4 +165,29 @@ func TestSnapshotExpiryWaitsForAcceptedRollback(t *testing.T) {
 	rec, err = getSnapshotRecord(ctx, "snap-busy")
 	require.NoError(t, err)
 	require.Equal(t, StatusDeleted, rec.Status)
+}
+
+func TestPromotePendingSnapshotCreate(t *testing.T) {
+	db := snapshotReservationTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-keep", Status: StatusReady}).Error)
+
+	// A template-based sandbox has no reservation.
+	id, err := PromotePendingSnapshotCreate(ctx, "sb-none", "node-b", "10.0.0.2")
+	require.NoError(t, err)
+	require.Empty(t, id)
+
+	require.NoError(t, ReserveSnapshotCreate(ctx, "snap-keep", "sb-keep", "node-a", ""))
+	id, err = PromotePendingSnapshotCreate(ctx, "sb-keep", "node-b", "10.0.0.2")
+	require.NoError(t, err)
+	require.Equal(t, "snap-keep", id)
+	var active models.SnapshotRuntimeActive
+	require.NoError(t, db.Where("sandbox_id = ?", "sb-keep").First(&active).Error)
+	require.Equal(t, SnapshotRuntimeBindingMemoryBacking, active.BindingType)
+	require.Equal(t, "node-b", active.NodeID)
+
+	// Already promoted: nothing pending, no-op.
+	id, err = PromotePendingSnapshotCreate(ctx, "sb-keep", "node-b", "10.0.0.2")
+	require.NoError(t, err)
+	require.Empty(t, id)
 }

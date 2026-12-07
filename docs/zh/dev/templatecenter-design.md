@@ -135,6 +135,17 @@ CubeMaster 上对外暴露的 `/cube/template*` 路由：
 | GET / HEAD `/cube/template/artifact/download` | 反代到 TC | 文件服务 / S3 重定向 |
 | GET `/cube/rootfs-artifact?...` 等元数据接口 | CubeMaster（本地） | 返回的是 master 维护的 artifact 行与模板元数据 |
 
+当 artifact 存储后端为 `s3` 且 artifact 位于其中时，分发还会在
+`cube.master.rootfs.artifact.direct_url` 中给 Cubelet 一个对象存储预签名 URL，
+原有的 CubeMaster URL 与 token 保持不变。Cubelet 先用直连 URL 下载，不携带 Cube
+token；任何失败都会回退一次到 CubeMaster URL，并在那里续传已下载的部分；两条路径都由
+sha256 校验把关。在 CubeMaster 上设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`
+可让所有下载都走 CubeMaster。
+
+直连 URL 使用 CubeMaster 的 `CUBE_S3_*` 地址签名，因此 Cubelet 需要能访问该地址。
+访问不到时，下载会在连接超时（5 秒）或响应头超时（10 秒）后回退到 CubeMaster，而不是失败；响应体连续 30 秒没有数据时同样回退。
+运维说明见 one-click README 以及多节点、混合部署指南。
+
 `RegisterTemplateRoutes`（TC 进程）只注册**无缓存纯 DB 路由**与**artifact 下载 / 内部 API**子集。两份清单由合同测试钉住，保证“模板写路由不漂移到 TC”。
 
 ## 5. 配置

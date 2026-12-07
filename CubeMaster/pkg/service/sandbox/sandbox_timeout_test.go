@@ -9,6 +9,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/agiledragon/gomonkey/v2"
+
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -115,6 +118,39 @@ func TestSetTimeoutValidationAllowsNeverTimeout(t *testing.T) {
 	}
 	if rsp.EndAt != 0 {
 		t.Fatalf("timeout=-1 (NeverTimeout) must return EndAt=0 (never expires), got %d", rsp.EndAt)
+	}
+}
+
+func TestTimeoutRejectsTombstonedSandbox(t *testing.T) {
+	const sandboxID = "sb-timeout-tombstoned"
+	localcache.DeleteSandboxCache(sandboxID)
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
+	localcache.TombstoneSandboxCache(sandboxID)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
+		return nil, false
+	})
+
+	ctx := context.Background()
+
+	rsp := SetTimeout(ctx, &types.SetTimeoutRequest{
+		RequestID: "req-tombstoned",
+		SandboxID: sandboxID,
+		Timeout:   60,
+	})
+	if rsp.Ret.RetCode != int(errorcode.ErrorCode_NotFound) {
+		t.Fatalf("SetTimeout on tombstoned sandbox should be NotFound, got ret=%+v", rsp.Ret)
+	}
+
+	refreshRsp := Refresh(ctx, &types.RefreshSandboxRequest{
+		RequestID: "req-tombstoned",
+		SandboxID: sandboxID,
+		Duration:  60,
+	})
+	if refreshRsp.Ret.RetCode != int(errorcode.ErrorCode_NotFound) {
+		t.Fatalf("Refresh on tombstoned sandbox should be NotFound, got ret=%+v", refreshRsp.Ret)
 	}
 }
 
@@ -257,5 +293,41 @@ func TestSetTimeoutWithInstalledProviderNonZeroEndAtNormalizesToZero(t *testing.
 	}
 	if rsp.EndAt != 0 {
 		t.Fatalf("expected EndAt=0 normalized despite provider returning %d, got %d", provider.returnEndAt, rsp.EndAt)
+	}
+}
+
+// TestTimeoutFollowsRouteResolution covers a peer's destroy reaching SetTimeout
+// and Refresh through the shared resolver.
+func TestTimeoutFollowsRouteResolution(t *testing.T) {
+	const id = "sb-timeout-route"
+	tests := []struct {
+		name  string
+		gone  bool
+		proxy *basetypes.SandboxProxyMap
+		gate  bool
+		want  int
+	}{
+		{name: "peer destroy confirmed", gone: true, gate: true, want: int(errorcode.ErrorCode_NotFound)},
+		{name: "read unsure keeps the route", want: int(errorcode.ErrorCode_Success)},
+		{name: "proxy still names a host", proxy: &basetypes.SandboxProxyMap{SandboxID: id, HostIP: "10.0.0.1"},
+			gate: true, want: int(errorcode.ErrorCode_Success)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			seedCache(t, id, "10.0.0.9")
+			localcache.ExpireSandboxCache(id)
+			countProxyReads(t, tt.proxy)
+			stubProxyRouteGone(t, tt.gone)
+			stubRouteReadGate(t, tt.gate)
+
+			set := SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: id, Timeout: 60})
+			if set.Ret.RetCode != tt.want {
+				t.Fatalf("SetTimeout ret=%+v, want %d", set.Ret, tt.want)
+			}
+			refresh := Refresh(context.Background(), &types.RefreshSandboxRequest{SandboxID: id, Duration: 60})
+			if refresh.Ret.RetCode != tt.want {
+				t.Fatalf("Refresh ret=%+v, want %d", refresh.Ret, tt.want)
+			}
+		})
 	}
 }

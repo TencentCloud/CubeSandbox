@@ -77,11 +77,11 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 			},
 		},
 	}
-	// Always hand Cubelets / create-requests the CubeMaster download endpoint,
-	// never a direct S3 presigned URL. The endpoint is the one address the
-	// deployment guarantees every node can reach; it can then proxy to
-	// CubeTemplateCenter / S3 as needed. This avoids K8s multi-node drift where
-	// some nodes can dial the object store endpoint and others cannot.
+	// The stored request always carries the CubeMaster download endpoint, the
+	// one address the deployment guarantees every node can reach; it can then
+	// proxy to CubeTemplateCenter / S3 as needed. The optional direct S3 URL is
+	// added only at distribution time (artifactDirectDownloadURL) and is never
+	// persisted here, so nodes that cannot dial the object store still work.
 	downloadURL := buildDownloadURL(effectiveArtifactDownloadBaseURL(downloadBaseURL, artifact), artifact.ArtifactID, artifact.DownloadToken)
 	imageAnnotations := map[string]string{
 		constants.CubeAnnotationRootfsArtifactID:        artifact.ArtifactID,

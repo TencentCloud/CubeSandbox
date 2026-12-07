@@ -232,8 +232,23 @@ func (b *CreateContext) hasArtifactSnapshot() bool {
 	return ok
 }
 
+// IsRootfsOnlyRestore reports that Master asked for a full snapshot to be
+// used for its rootfs alone. Only Master's internal rebuild paths set it; the
+// public create entry strips it.
+func (b *CreateContext) IsRootfsOnlyRestore() bool {
+	if b == nil || b.ReqInfo == nil || b.IsCreateSnapshot() {
+		return false
+	}
+	ann := b.ReqInfo.GetAnnotations()
+	if !strings.EqualFold(strings.TrimSpace(ann[constants.MasterAnnotationRestoreRootfsOnly]), "true") {
+		return false
+	}
+	return b.hasArtifactSnapshot()
+}
+
 // IsColdBoot reports that this create starts a brand-new VM instead of
-// restoring guest memory. Restart and create-from-fs-only both qualify.
+// restoring guest memory. Restart, create-from-fs-only, and a rootfs-only
+// restore of a full snapshot all qualify.
 //
 // It is the first predicate every other restore decision consults: a cold boot
 // must never set app_snapshot_restore, a memory URL or a memory lineage.
@@ -244,7 +259,10 @@ func (b *CreateContext) IsColdBoot() bool {
 	if b.IsRestart {
 		return true
 	}
-	return b.GetSnapshotMode().IsFsOnly() && b.hasArtifactSnapshot()
+	if !b.hasArtifactSnapshot() {
+		return false
+	}
+	return b.GetSnapshotMode().IsFsOnly() || b.IsRootfsOnlyRestore()
 }
 
 // IsColdBootFromSnapshot is the narrower CBRI decision: only a create from an
@@ -271,9 +289,10 @@ func (b *CreateContext) IsPauseResume() bool {
 }
 
 // IsGuestMountRestore is true when Create restores a VM whose guest already
-// has virtiofs + container binds live in memory: pause resume or FromSnap.
-// Create-from-template only has appsnapshot.template.id — that memory is a
-// clean template and still needs virtio_rw mounted for newly attached volumes.
+// has this sandbox's virtiofs mounts live in memory: pause resume or FromSnap.
+// Create-from-template only has appsnapshot.template.id. That memory does not
+// contain this sandbox's volumes, so Cubelet still sends mounts and the shim
+// open_tree's them.
 func (b *CreateContext) IsGuestMountRestore() bool {
 	if b == nil || b.IsColdBoot() || b.ReqInfo == nil {
 		return false

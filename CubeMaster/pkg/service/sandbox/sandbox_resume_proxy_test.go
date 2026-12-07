@@ -5,19 +5,21 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func TestRefreshProxyMapAfterResumeRewritesSandboxIP(t *testing.T) {
 	origGet := getSandboxProxyMapFn
-	origSet := setSandboxProxyMapFn
+	origSet := rewriteSandboxProxyMapFn
 	defer func() {
 		getSandboxProxyMapFn = origGet
-		setSandboxProxyMapFn = origSet
+		rewriteSandboxProxyMapFn = origSet
 	}()
 
 	prev := &proxytypes.SandboxProxyMap{
@@ -41,7 +43,7 @@ func TestRefreshProxyMapAfterResumeRewritesSandboxIP(t *testing.T) {
 	}
 
 	var stored *proxytypes.SandboxProxyMap
-	setSandboxProxyMapFn = func(_ context.Context, proxy *proxytypes.SandboxProxyMap) error {
+	rewriteSandboxProxyMapFn = func(_ context.Context, proxy *proxytypes.SandboxProxyMap) error {
 		stored = proxy
 		return nil
 	}
@@ -89,15 +91,88 @@ func TestRefreshProxyMapAfterResumeRewritesSandboxIP(t *testing.T) {
 	}
 }
 
+// TestRefreshProxyMapAfterResumeRetriesWrite: a transient write failure after
+// Create succeeded must not leave the route on the origin node.
+func TestRefreshProxyMapAfterResumeRetriesWrite(t *testing.T) {
+	origGet := getSandboxProxyMapFn
+	origSet := rewriteSandboxProxyMapFn
+	t.Cleanup(func() {
+		getSandboxProxyMapFn = origGet
+		rewriteSandboxProxyMapFn = origSet
+	})
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+
+	tests := []struct {
+		name      string
+		failFirst int
+		wantErr   bool
+		wantCalls int
+	}{
+		{name: "recovers on the last attempt", failFirst: 2, wantCalls: 3},
+		{name: "gives up after three attempts", failFirst: 3, wantErr: true, wantCalls: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+				calls++
+				if calls <= tt.failFirst {
+					return errors.New("i/o timeout")
+				}
+				return nil
+			}
+			err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-1", "10.0.0.1",
+				&cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err=%v, wantErr=%v", err, tt.wantErr)
+			}
+			if calls != tt.wantCalls {
+				t.Fatalf("write attempts=%d, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// TestRefreshProxyMapAfterResumeWritesBackLocalCache covers caching the new host.
+func TestRefreshProxyMapAfterResumeWritesBackLocalCache(t *testing.T) {
+	origGet := getSandboxProxyMapFn
+	origSet := rewriteSandboxProxyMapFn
+	t.Cleanup(func() {
+		getSandboxProxyMapFn = origGet
+		rewriteSandboxProxyMapFn = origSet
+		localcache.DeleteSandboxCache("sb-1")
+	})
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error { return nil }
+
+	localcache.SetSandboxCache("sb-1", &localcache.SandboxCache{
+		SandboxID: "sb-1", HostID: "node-origin", HostIP: "10.0.0.1",
+	})
+
+	err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-2", "10.0.0.2",
+		&cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"})
+	if err != nil {
+		t.Fatalf("refreshProxyMapAfterResume: %v", err)
+	}
+
+	got := localcache.GetFreshSandboxCache("sb-1")
+	if got == nil {
+		t.Fatal("expected a fresh local cache entry after write")
+	}
+	if got.HostIP != "10.0.0.2" || got.HostID != "node-2" {
+		t.Fatalf("got=%+v, want new host node-2/10.0.0.2", got)
+	}
+}
+
 func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
 	origGet := getSandboxProxyMapFn
-	origSet := setSandboxProxyMapFn
+	origSet := rewriteSandboxProxyMapFn
 	defer func() {
 		getSandboxProxyMapFn = origGet
-		setSandboxProxyMapFn = origSet
+		rewriteSandboxProxyMapFn = origSet
 	}()
 	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
-	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
 		t.Fatal("must not write without SandboxIP")
 		return nil
 	}

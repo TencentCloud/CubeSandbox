@@ -53,20 +53,24 @@ External control plane:
   Cluster DNS: *.{{ .Values.cubeProxy.domain }} -> {{ include "cube.proxyServiceFQDN" . }} (patched into kube-system/coredns)
 {{- end }}
 
-Cube Node DaemonSet:
-  {{ include "cube.nodeName" . }}
-{{- if .Values.cubeNode.hostNetwork }}
-  Network: host — sandbox taps stay across Big Pod recreation;
-    NetworkPolicy cannot govern sandbox traffic; cubelet / s3lvol / egress
-    bind on the host; node identity is the node IP.
-  Set cubeNode.hostNetwork=false for the Pod network.
-{{- else }}
-  Network: Pod (NetworkPolicy applies to sandbox traffic, but recreating this
-  Pod destroys the netns and breaks networking for every sandbox on the node)
+Cube Node StatefulSets (one per compute node):
+  Operator: {{ include "cube.nodeOperatorName" . }}
+  Network: {{ ternary "Host" "Pod" .Values.cubeNode.hostNetwork }}. Rollouts pause and resume sandboxes; clients must reconnect.
+{{- if .Values.cubeNode.enabled }}
+{{- $rollout := include "cube.nodeRollout" . | fromJson }}
+{{- if or (not $rollout.enabled) $rollout.nodes $rollout.nodeSelector $rollout.excludeNodes }}
+  Rollout scope: {{ ternary "SCOPED" "FROZEN" $rollout.enabled }} (nodes={{ $rollout.nodes | toJson }}, nodeSelector={{ $rollout.nodeSelector | toJson }}, excludeNodes={{ $rollout.excludeNodes | toJson }})
+  Unselected compute nodes keep their current revision.
+  To resume full compute rollout, replace <chart> with the same chart reference:
+    helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values --wait \
+      --set nodeRollout.enabled=true \
+      --set 'nodeRollout.nodes={}' \
+      --set nodeRollout.nodeSelector=null \
+      --set 'nodeRollout.excludeNodes={}'
+{{- end }}
 {{- end }}
 {{- if .Values.cubeNode.hostNetworkChangeAck }}
-  NOTE: cubeNode.hostNetworkChangeAck only gates the one-time network-mode change
-  (pre-install/pre-upgrade/pre-rollback Hook); remove it after that upgrade.
+  NOTE: Remove cubeNode.hostNetworkChangeAck after migrating from the legacy DaemonSets.
 {{- end }}
 {{- if .Values.cubeNode.dns.sandbox.followNodeDns }}
   Sandbox guest DNS: follow node / cluster DNS (nameservers + search + options)
@@ -99,6 +103,13 @@ Status:
 {{- end }}
 {{- if eq (include "cube.startupGateEnabled" .) "true" }}
   PVM startup gate: on
+{{- end }}
+{{- if .Values.cubeS3lvol.enabled }}
+
+WARNING (DEPRECATED):
+  cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0.
+  For cross-node snapshots and pause/resume, migrate to the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
+  (S3 Volume plugins, S3-backed template artifacts, and CubeOps S3 warehouse are unaffected.)
 {{- end }}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}
 
@@ -157,11 +168,8 @@ NOTE: switching controlPlane.artifactStore.backend to fs does not require deleti
 {{- end }}
 Useful commands:
   kubectl get pods -n {{ .Release.Namespace }} -o wide
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeName" . }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeBootstrapName" . }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodeInstallerName" . }}
-{{- if .Values.bootstrap.pvmHostKernel.enabled }}
-  kubectl get daemonset -n {{ .Release.Namespace }} {{ include "cube.nodePvmName" . }}
+{{- if .Values.cubeNode.enabled }}
+  kubectl get statefulsets -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }},cube.tencent.com/managed-by=cube-node-operator
 {{- end }}
 {{- if eq (include "cube.proxyEnabled" .) "true" }}
   kubectl get deploy -n {{ .Release.Namespace }} {{ include "cube.proxyName" . }}

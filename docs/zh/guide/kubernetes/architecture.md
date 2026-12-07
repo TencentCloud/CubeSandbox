@@ -1,6 +1,6 @@
 # 架构说明
 
-本文说明 CubeSandbox **Kubernetes / Helm Chart** 的交付形态：组件分层、计算面四个 DaemonSet 的分工、安装与启动顺序，以及 DNS / Proxy / Egress 等运行期链路。
+本文说明 CubeSandbox 的 Kubernetes / Helm 组件分层、计算面逐节点 StatefulSet、安装顺序和运行期链路。
 
 安装步骤见 [Helm 安装](./install.md)。计算面镜像升级见 [升级](./upgrade.md)。排障见 [常见问题](./faq.md)。
 
@@ -18,10 +18,10 @@
 | 管理入口 | WebUI | Deployment + Service + ConfigMap | 静态控制台；`/opsapi/`、`/cubeapi/v1/` 反代到 CubeOps（依赖 `cubeOps.enabled`） |
 | 运维入口 | cubemastercli | Deployment | `kubectl exec` 用 CLI；注入本 Release 的 CubeMaster endpoint |
 | 依赖存储 | MySQL / Redis / MinIO | 内置 StatefulSet 或第三方 | 业务数据 / Proxy 与 lifecycle 状态 / S3 Volume 后端 |
-| 计算面 · 运行时 | `cube-node`（Big Pod） | 原生 `apps/v1` DaemonSet | `wait-node-prep` init + 内嵌 network runtime 的 cubelet + egress / 可选 s3lvol |
-| 计算面 · 产物 | `cube-node-installer` | 原生 `apps/v1` DaemonSet | 将 shim / kernel / guest 安装到宿主机 toolbox |
-| 计算面 · 节点引导 | `cube-node-bootstrap` | 原生 `apps/v1` DaemonSet | `wait-pvm-host`、`cube-node-init`、写 `node-prep-ready` |
-| 计算面 · PVM 宿主机 | `cube-node-pvm` | 原生 `apps/v1` DaemonSet（仅 `placement.pvm`） | PVM host kernel 安装（可 reboot）；管理 L0 污点并写指纹 |
+| 计算面 · 运行时 | `cube-node`（Big Pod） | Operator 管理的 StatefulSet，每节点一个 | Cubelet、egress 与可选 sidecar |
+| 计算面 · 产物 | `cube-node-installer` | 每节点由 Operator 管理的 StatefulSet | 将 shim / kernel / guest 安装到宿主机 toolbox |
+| 计算面 · 节点引导 | `cube-node-bootstrap` | 每节点由 Operator 管理的 StatefulSet | `wait-pvm-host`、`cube-node-init`、写 `node-prep-ready` |
+| 计算面 · PVM 宿主机 | `cube-node-pvm` | 每节点由 Operator 管理的 StatefulSet（仅 `placement.pvm`） | PVM host kernel 安装（可 reboot）；管理 L0 污点并写指纹 |
 | 数据面入口 | CubeProxy + 集群 DNS | Deployment；可选改写 CoreDNS | HTTP/HTTPS sandbox 入口；`*.domain` 泛解析 |
 | 生命周期 | cube-lifecycle-manager | Deployment + ClusterIP | sandbox pause/resume；经 Redis 发现 Proxy 副本 |
 
@@ -171,13 +171,11 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 模板产物；S3 Volume 插件（`volumeS3.*`）和 S3lvol/SPDK（`cubeS3lvol.s3.*`）
 使用各自独立的配置。
 
-### 2.3 计算面：四个核心 DaemonSet 与可选存储
+### 2.3 计算面：运行时 StatefulSet、节点准备与可选存储
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` 用 `placement.compute`（**不含** `allow-pvm-bootstrap`）。`cube-node-pvm` 用 `placement.pvm`（含 `allow-pvm-bootstrap`），因此非 PVM 节点不会拉取 `cube-pvm-host-bootstrap` 大镜像。
 
-四条核心计算面（Big Pod / installer / bootstrap / PVM）均为原生
-`apps/v1` DaemonSet。启用 `cubeJuiceFS` 后会在相同计算节点 placement
-增加第五个 `OnDelete` 挂载 DaemonSet；格式化 Job 初始化共享卷，挂载通过
+Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Big Pod 和 node Collector 的更新顺序。JuiceFS 独立于 Big Pod，但两者共用一次暂停恢复；替换存储前，Operator 会等待对应暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 由格式化 Job 初始化共享卷，挂载通过
 `/data/cubelet` 传播。默认由独立 Redis StatefulSet 保存 JuiceFS 元数据
 （不复用 Cube 业务 Redis）；设置外部 `cubeJuiceFS.metadata.url` 时不创建它。
 无状态控制面（master/api/ops/webui/proxy/lifecycle/cubemastercli）
@@ -185,10 +183,10 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 
 #### Big Pod：`cube-node`
 
-- `hostNetwork: true`（默认宿主机网络；`cubeNode.hostNetwork: false` 可改用 Pod 网络）；原生 `apps/v1` DaemonSet。
+- `hostNetwork: false`（默认）：Operator 管理的 Big Pod 使用 Pod 网络。`pause-resume` 也支持宿主网络。
 - **initContainer**：`wait-node-prep`（指纹匹配后 **exit 0**，不作为常驻 sidecar）。
-- 镜像 / 资源 / Pod template 变更会 **recreate** Big Pod。沙箱 tap 设备与 cubevs 钩子位于 Pod netns 中：宿主机网络下重建后保留，Pod 网络下会中断。详见 [升级](./upgrade.md)。
-- **NodeID** = `spec.nodeName`（`CUBE_SANDBOX_NODE_ID`）；**Endpoint** = `status.podIP`（`CUBE_SANDBOX_ENDPOINT_IP`，宿主机网络下即节点 IP）。由于同一节点上 `NodeID` 保持不变，Pod IP 变化后控制面（`CubeOps` / `CubeMaster`）与数据面（`CubeProxy`）均按 `NodeID` 动态解析最新 `Endpoint`，详见[节点相关操作 · 节点标识与动态 IP 解析](../node-operations.md#节点标识与动态-ip-解析)。
+- Pod 模板变更会重建 Big Pod。暂停恢复可恢复沙箱，但存量连接需要重连，见[升级](./upgrade.md)。
+- **NodeID** = `spec.nodeName`（`CUBE_SANDBOX_NODE_ID`）；**Endpoint** = `status.podIP`（`CUBE_SANDBOX_ENDPOINT_IP`）。同一节点的 NodeID 不变，控制面和代理用它解析当前 Endpoint。
 - toolbox **整树** hostPath：`/usr/local/services/cubetoolbox`。
 
 | 容器 | 镜像 | 职责 |
@@ -196,7 +194,7 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 | `wait-node-prep`（init） | `images.waitNodePrep` | 只读 hostPath `node-prep-ready` 自描述指纹；匹配后退出，主容器才启动 |
 | `cubelet` | `images.cubelet` | self-stage 后启动；包含内嵌 network runtime 和 CubeVS 工具 |
 | `cube-egress` / `cube-egress-net` | 对应镜像 | 透明出站代理与主机 TPROXY 规则 |
-| `cube-s3lvol` | `images.cubeS3lvol` | 可选；SPDK NVMe/TCP target，用于 S3 CoW / 跨机迁移 |
+| `cube-s3lvol` | `images.cubeS3lvol` | 可选（即将废弃）；SPDK NVMe/TCP target，用于 S3 CoW / 跨机迁移 |
 
 **容器名 / volumeMount / securityContext / imagePullPolicy 变更同样 recreate**。
 
@@ -215,12 +213,12 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 
 #### PVM：`cube-node-pvm`
 
-- 原生 `apps/v1` DaemonSet；仅当 `bootstrap.pvmHostKernel.enabled=true` 时创建；仅调度到 `placement.pvm`。
+- 每节点由 Operator 管理的 StatefulSet；仅当 `bootstrap.pvmHostKernel.enabled=true` 时创建；仅调度到 `placement.pvm`。
 - `startupGate` 默认开启：目标节点指纹未就绪时，Helm pre-install/pre-upgrade Hook 写入 `cube.tencent.com/pvm-not-ready=true:NoSchedule`，再逐节点探针 CNI；指纹已匹配则不写该污点。
 - 安装/升级前另有 cubevs CIDR Hook（weight `-110`）：`cubeNode.network.cidr`（默认 `172.16.0.0/18`）与集群 Service CIDR / ClusterIP 重叠则 fail-fast。
 - init：`pvm-host-bootstrap`；mutate 严格按 ensure taint → 删除本 namespace/本 release/本节点依赖 Pod → invalidate → Lease → mutate/reboot。
 - 成功路径按 write ready → verify live fingerprint → clear taint；主容器每 30 秒 reconcile 分裂态。
-- 只有 PVM DaemonSet 容忍临时门闩。CNI、kube-proxy 须以 `Exists` 或显式 key 容忍门闩。PVM 保持 Pod 网络。
+- 只有 PVM 工作负载容忍临时门闩。CNI、kube-proxy 须以 `Exists` 或显式 key 容忍门闩。PVM 保持 Pod 网络。
 - 升 PVM 镜像 **只 bump `images.pvmHostBootstrap`**，不 recreate Big Pod。
 
 为何拆成四个：产物安装与可 reboot 的 PVM 引导分离；非 PVM compute 节点不拉 PVM 大镜像；只升 Installer / Bootstrap / PVM 时可不碰 Big Pod template。
@@ -302,7 +300,7 @@ flowchart TD
 - `configureClusterDNS=true` 须配置 `cubeProxy.domain`。
 - compute-only 须配置 `externalControlPlane.masterEndpoint`。
 - `pvmHostKernel.enabled=true` 时 `placement.pvm` 须含 `allow-pvm-bootstrap`，且 **不得** 写在 `placement.compute`。
-- 已移除 `security.hostNetwork`；cube-node 的网络模式由 `cubeNode.hostNetwork` 控制（默认 true = 宿主机网络）。
+- 通过 `cubeNode.hostNetwork` 配置 Big Pod 网络；已移除 `security.hostNetwork`。
 
 调度：控制面用 `placement.controlPlane`；`cube-node` / installer / bootstrap 用 `placement.compute`；`cube-node-pvm` 用 `placement.pvm`。Chart 管理的容器经 `global.timezone` 注入 `TZ`（默认 `Asia/Shanghai`）。
 
@@ -463,13 +461,13 @@ externalControlPlane:
 | `externalControlPlane.enabled` | `false` | 外部 CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | 控制面调度 |
 | `placement.compute.nodeSelector` | `cube-node=true` | 计算面（不含 allow-pvm） |
-| `placement.pvm.nodeSelector` | 另含 `allow-pvm-bootstrap=true` | 仅 PVM 宿主机 DaemonSet |
+| `placement.pvm.nodeSelector` | 另含 `allow-pvm-bootstrap=true` | 仅 PVM 宿主机工作负载 |
 | `cubeProxy.domain` | `cube.app` | sandbox 域名 |
 | `cubeProxy.configureClusterDNS` | `true` | 是否写入集群 CoreDNS |
 | `cubeNode.dns.sandbox.followNodeDns` | `true` | guest 跟随节点 DNS |
 | `cubeNode.pvmGuestKernel.enabled` | `true` | 首次安装默认是否倾向 PVM guest |
-| `cubeNode.hostNetwork` | `true` | 宿主机网络；Pod 网络下 Pod 重建会中断该节点所有沙箱网络 |
-| `cubeNode.hostNetworkChangeAck` | `false` | 网络模式 preflight Hook 的一次性确认键 |
+| `cubeNode.hostNetwork` | `false` | `pause-resume` 支持宿主网络；切换模式前需排空 |
+| `cubeNode.hostNetworkChangeAck` | `false` | 旧 DaemonSet 迁移的一次性确认 |
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap（可能重启节点） |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | PVM 未就绪时使用 Node NoSchedule 污点硬门闩 |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | 当前 `kvm_pvm` 不支持 host KPTI |
@@ -478,9 +476,9 @@ externalControlPlane:
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 配置来源：都为空且 `minio.enabled=true` 时由内置 MinIO 自动填充；显式设置任一值需 `minio.enabled=false`（二选一，互斥） |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
 | `lifecycleManager.enabled` | `true` | Proxy 启用时必开 |
-| `cubeS3lvol.enabled` | `false` | Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
-| `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 DaemonSet |
-| `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用、关闭或修改存储配置前先 drain 计算节点，再为该次升级临时设置的确认键 |
+| `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
+| `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
+| `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |
 | `webui.enabled` | `true` | WebUI（要求 `cubeOps.enabled=true`） |
 
@@ -500,7 +498,7 @@ helm test <release> -n <namespace> --timeout 20m --logs
 
 ## 9. 所有权与卸载边界
 
-Chart 管理并随 release 卸载：控制面与计算面工作负载、内置 MySQL/Redis/MinIO、Proxy、CA/TLS/config Secret、Helm test RBAC、diagnostics ConfigMap 等。
+Helm 管理控制面、内置依赖和计算面模板 ConfigMap；Operator 管理每节点 StatefulSet。StatefulSet 的所有者是模板 ConfigMap，Helm 卸载删除该 ConfigMap 后，Kubernetes 会级联清理计算面工作负载。
 
 Chart **不**管理：节点 label/taint、第三方 DB、外部 DNS/LB、hostPath 数据、host kernel / GRUB / udev / fstab / XFS 等节点级持久修改。卸载后按平台 runbook 清理宿主机残留。
 

@@ -163,6 +163,11 @@ spec:
               mountPath: /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-s3.conf
               subPath: volume-s3.conf
               readOnly: true
+            {{- if .Values.volumeS3.credentialsExistingSecret }}
+            - name: volume-s3-credentials
+              mountPath: /etc/cube/s3-credentials
+              readOnly: true
+            {{- end }}
           {{- end }}
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
@@ -189,6 +194,12 @@ spec:
           secret:
             secretName: {{ include "cube.volumeS3SecretName" . }}
             defaultMode: 0400
+        {{- if .Values.volumeS3.credentialsExistingSecret }}
+        - name: volume-s3-credentials
+          secret:
+            secretName: {{ .Values.volumeS3.credentialsExistingSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
       {{- end }}
         - name: cube-egress-ca
           secret:

@@ -19,7 +19,7 @@ CubeObservability follows a three-layer architecture—**lightweight per-node co
 flowchart LR
   subgraph Node["Compute Node (per node)"]
     direction TB
-    Cubelet["Cubelet<br/>127.0.0.1:9998/v1/metrics/resource"]
+    Cubelet["Cubelet<br/>Pod IP:9998/v1/metrics/resource"]
     LogsDir["Sandbox Log Directory<br/>/data/cubelet/log/&lt;sandbox-id&gt;/{stdout,stderr}"]
     PodLogs["Component Logs<br/>/data/log/&lt;component&gt; files + /var/log/pods (Helm)"]
     OTel["OTel Collector Contrib<br/>prometheus + filelog<br/>(disk-backed offsets & send queue)"]
@@ -45,7 +45,7 @@ flowchart LR
 
 | Data Type | Source | Collection Method | Key Characteristics |
 | --- | --- | --- | --- |
-| **Sandbox resource metrics** | Local Cubelet `127.0.0.1:9998/v1/metrics/resource` | `prometheus` receiver periodic scrape | Covers all 24 exported metric families (CPU, memory, node sandbox counts) with `cluster` and `node` labels |
+| **Sandbox resource metrics** | Same-node Cubelet Pod IP at `/v1/metrics/resource` | `prometheus` receiver periodic scrape | Sandbox CPU, memory, and node sandbox counts with `cluster` and `node` labels |
 | **Sandbox stdio logs** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver continuous tail | Parses `sandbox_id` and `stdout`/`stderr` from path; continuous export is required because sandbox removal deletes local log files |
 | **Component logs** | Component log files under `/data/log/<component>/` (CubeMaster, CubeTemplateCenter, Cubelet, CubeAPI, CubeOps, CubeProxy); in Helm also allowlisted containers under `/var/log/pods` | one-click: `filelog` receivers in the node Collector (on by default, `CUBE_LOGS_COMPONENTS_ENABLED=false` turns them off); Helm: separate read-only `component-otelcol` DaemonSet (opt-in) | Tails from file end without replaying history; rotated `*.log.N` files are not read |
 | **Component metrics** | `/metrics` of components that serve it (CubeMaster, CubeTemplateCenter) | one-click: scrape job `cubesandbox-components` for targets that answer at install time; Helm: bundled Prometheus discovers Pods annotated `prometheus.io/scrape` | Labeled `component`, `node`, `cluster`; a component is covered once it exposes `/metrics` |
@@ -58,7 +58,7 @@ Each node's OTel Collector exports metrics and logs through independent pipeline
 | --- | --- | --- | --- |
 | **one-click first node** (default all-in-one) | Local systemd service | Installed on the same host (no separate monitoring control plane needed) | Set `ONE_CLICK_ENABLE_OBSERVABILITY=1` to install the full stack |
 | **one-click additional compute nodes** | Local systemd service | Pushes automatically to the first node | Provide the first node's private IP; installs Collector only |
-| **Kubernetes Helm** | Compute-node DaemonSet | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
+| **Kubernetes Helm** | Operator-managed per-node `node-otelcol` StatefulSet | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
 | **Standalone install** (independent of one-click/Helm) | Local systemd service | Supports full stack (`all`), backend-only (`backend`), or Collector-only (`cvm`) | Managed directly via `deploy/one-click/observability/install.sh` |
 
 ::: info Notes
@@ -100,7 +100,7 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | --- | --- | --- |
 | **Host OS** | 64-bit Linux (`amd64` / `arm64`), `systemd` | No extra host binaries required |
 | **CLI tools** | `curl`, `tar`, `python3` (used to safely unpack and verify the Loki release archive) | `helm`, `kubectl` |
-| **Cubelet requirement** | Cubelet running and exposing `127.0.0.1:9998/v1/metrics/resource` | Requires default `cubeNode.hostNetwork=true` so the node Collector can scrape `127.0.0.1:9998` |
+| **Cubelet requirement** | A ready Cubelet Pod exposes `9998/v1/metrics/resource` | The Collector discovers the Cubelet Pod on its own node |
 | **Persistent storage** | Local host disk (`/var/lib/cube-sandbox/*`) | Bundled backends use PVCs by default; requires an available `StorageClass` (set `persistence.enabled=false` only for disposable validation) |
 | **Grafana password** | Must set `CUBE_GRAFANA_ADMIN_PASSWORD` with **at least 16 characters** and no leading/trailing whitespace | Empty generates a release-scoped random Secret; inline `adminPassword` also requires at least 16 characters |
 
@@ -268,7 +268,7 @@ kubectl get secret -n cube-system \
 ```
 
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
-- **Collect component logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a second read-only DaemonSet that tails, from file end, the allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`, `cube-lifecycle-manager`) under `/var/log/pods` in the release namespace and the component log files under `hostPaths.dataLog` (`Cubelet/`, `cube-proxy/`). It also moves the CubeMaster and CubeTemplateCenter log files from a Pod-local `emptyDir` to `<hostPaths.dataLog>/<CubeMaster|CubeTemplateCenter>/<pod-name>/` on the node so the DaemonSet can read them; these per-Pod directories are not removed when a Pod is replaced. Verify component logs do not contain plaintext secrets before enabling.
+- **Collect component logs (optional):** add `--set observability.logs.components.enabled=true`. This deploys a separate read-only DaemonSet that tails, from file end, the allowlisted containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cubelet`, `cube-proxy`, `cube-lifecycle-manager`) under `/var/log/pods` in the release namespace and the component log files under `hostPaths.dataLog` (`Cubelet/`, `cube-proxy/`). It also moves the CubeMaster and CubeTemplateCenter log files from a Pod-local `emptyDir` to `<hostPaths.dataLog>/<CubeMaster|CubeTemplateCenter>/<pod-name>/` on the node so the DaemonSet can read them; these per-Pod directories are not removed when a Pod is replaced. Verify component logs do not contain plaintext secrets before enabling.
 - **Component metrics:** with `observability.enabled=true`, the CubeMaster and CubeTemplateCenter Pods carry `prometheus.io/scrape`, `prometheus.io/port`, and `prometheus.io/path` annotations, and the bundled Prometheus discovers them in the release namespace (job `cubesandbox-components`). An external Prometheus can use the same annotations.
 - All bundled monitoring Pods include readiness and liveness probes (no Alertmanager rules are installed).
 
@@ -280,7 +280,7 @@ kubectl get secret -n cube-system \
 | `observability.clusterId` | `cubesandbox` | Cluster label written to metrics and logs |
 | `observability.backend.enabled` | `true` | Deploy in-cluster Prometheus, selected log backend, and Grafana |
 | `observability.otelCollector.scrapeInterval` | `15s` | Cubelet scrape interval (must not be shorter than the fixed `10s` timeout) |
-| `observability.otelCollector.cubeletMetricsTarget` | `127.0.0.1:9998` | Node-local Cubelet endpoint (requires `cubeNode.hostNetwork=true`) |
+| `observability.otelCollector.cubeletMetricsTarget` | `""` | Discovers the local Cubelet Pod by default; a static endpoint can be specified |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | Per-node persistent directory for offsets, queues, and WAL |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | External metrics OTLP/HTTP or Remote Write URL (choose one) |
 | `observability.logs.backend` | `loki` | Log backend: `loki` or `elasticsearch` |
@@ -428,7 +428,7 @@ curl -fsS http://127.0.0.1:3100/ready
 #### Kubernetes Helm
 
 ```bash
-kubectl -n cube-system rollout status daemonset/cube-node-otelcol
+kubectl -n cube-system rollout status statefulset -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=node-otelcol
 # Only present when observability.logs.components.enabled=true
 kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ```

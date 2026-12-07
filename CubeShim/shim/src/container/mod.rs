@@ -15,18 +15,17 @@ use container_mgr::{ContainerInfo, ContainerState, TaskState};
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use exec::{resolve_pty_size, Exec, Tty};
-use oci_spec::runtime::{LinuxResources, Mount, Process, Spec};
+use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, oci};
 use serde_json;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::Mutex;
 use ttrpc::context::{self, Context};
 
-use crate::common::types::PropagationContainerMount;
-use crate::common::utils::{AsyncUtils, CPath, Utils};
+use crate::common::utils::{AsyncUtils, CPath};
 use crate::common::{
-    self, CResult, ANNO_PROPAGATION_CONTAINER_MNTS, CUBE_BIND_SHARE_GUEST_BASE_DIR,
-    CUBE_BIND_SHARE_TYPE, MOUNT_TYPE_BIND, MOUNT_TYPE_RBIND,
+    self, CResult, CUBE_BIND_SHARE_GUEST_BASE_DIR, CUBE_BIND_SHARE_TYPE, MOUNT_TYPE_BIND,
+    MOUNT_TYPE_RBIND,
 };
 use crate::container::rootfs::ANNO_CONTAINER_CUSTOM_FILE;
 use crate::log::{stat_defer, stat_defer::StatDefer, Log};
@@ -366,7 +365,6 @@ impl Container {
 
     fn get_storages(&mut self) -> CResult<Vec<agent::Storage>> {
         let mut storages = Vec::new();
-        let spec = self.spec.clone();
         let mounts = self.spec.mounts_mut().as_mut().unwrap();
         //bind-share
         for m in mounts.iter_mut() {
@@ -427,26 +425,6 @@ impl Container {
                     m.set_source(Some(PathBuf::from(src)));
                     continue;
                 }
-            }
-        }
-
-        let anno = spec.annotations().as_ref().unwrap();
-        if let Some(mount_str) = anno.get(ANNO_PROPAGATION_CONTAINER_MNTS) {
-            let pmounts = Utils::anno_to_obj::<Vec<PropagationContainerMount>>(mount_str)?;
-            for mnt in pmounts {
-                let mut m = Mount::default();
-                m.set_typ(Some(common::MOUNT_TYPE_BIND.to_string()));
-                m.set_destination(PathBuf::from(mnt.container_dir.clone()));
-                let mut mpath = CPath::new(CUBE_BIND_SHARE_GUEST_BASE_DIR);
-                mpath.join(mnt.name.as_str());
-                m.set_source(Some(mpath.to_path_buf()));
-                //propagation-mnt: Tell the agent not to overwrite the mountpoint if the path already exists
-                m.set_options(Some(vec![
-                    "propagation-mnt".to_string(),
-                    "bind".to_string(),
-                    "rslave".to_string(),
-                ]));
-                mounts.push(m);
             }
         }
 
@@ -606,6 +584,12 @@ impl Container {
             callee_act,
             self.log.clone(),
         )
+    }
+
+    /// Container id the guest agent knows. Template restore rewrites this to
+    /// the snapshot container id; a cold start keeps the task id.
+    pub fn guest_id(&self) -> &str {
+        &self.id
     }
 
     /// True when the guest has no process for this container yet, so the agent

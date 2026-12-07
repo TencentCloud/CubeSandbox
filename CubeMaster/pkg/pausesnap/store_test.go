@@ -32,6 +32,16 @@ func TestUniqueNonEmpty(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, uniqueNonEmpty([]string{" a ", "a", "", "b"}))
 }
 
+func TestVolumeReleaseIgnores(t *testing.T) {
+	ignoredIDs, ignoredVols := VolumeReleaseIgnores(map[string]*Record{
+		"ready":    {SnapshotID: "snap-1", Status: StatusReady},
+		"failed":   {SnapshotID: "snap-2", Status: StatusFailed, PluginVolumeIDs: []string{"vol-a"}},
+		"creating": {SnapshotID: "snap-3", Status: StatusCreating},
+	})
+	require.Equal(t, []string{"ready"}, ignoredIDs)
+	require.Equal(t, map[string]map[string]struct{}{"failed": {"vol-a": {}}}, ignoredVols)
+}
+
 func TestGenerateSnapshotIDFormat(t *testing.T) {
 	t.Parallel()
 

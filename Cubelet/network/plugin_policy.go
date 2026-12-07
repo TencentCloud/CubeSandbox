@@ -11,6 +11,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/netfile"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -148,11 +149,11 @@ func mergeDNSAllowOutCIDRs(ctx context.Context, cfg *networkruntime.CubeNetworkC
 		out = &networkruntime.CubeNetworkConfig{}
 	}
 	dnsAllowOutCIDRs := dnsServersToAllowOutCIDRs(ctx, dnsServers)
-	// CubeVS AllowOut entries are CIDR-only today and cannot express UDP/TCP port 53.
-	// These resolver CIDRs intentionally keep domain-based allow rules functional
-	// even when AllowInternetAccess=false; restricting them to DNS ports requires a
-	// network runtime/CubeVS policy-model extension.
-	out.AllowOut = appendUniqueString(out.AllowOut, dnsAllowOutCIDRs)
+	// The resolvers keep domain-based allow rules functional even when
+	// AllowInternetAccess=false. They are allowed on UDP/TCP port 53 only; the
+	// /32 list itself is returned and recorded so a later policy update can
+	// fold the same entries back in.
+	out.AllowOut = appendUniqueString(out.AllowOut, networkruntime.ResolverAllowOutTargets(dnsAllowOutCIDRs))
 	return out, dnsAllowOutCIDRs
 }
 
@@ -200,6 +201,11 @@ func isAllowOutDomainTarget(raw string) bool {
 	target := strings.TrimSpace(raw)
 	if target == "" {
 		return false
+	}
+	if strings.Contains(target, ":") {
+		// Port-scoped entries ("<domain>:<port>:tcp") and IPv6 literals: ask
+		// the predicate that mirrors what CubeVS installs.
+		return cubevs.IsAllowOutDomainTarget(target)
 	}
 	if isIPv4NetworkTarget(target) {
 		return false

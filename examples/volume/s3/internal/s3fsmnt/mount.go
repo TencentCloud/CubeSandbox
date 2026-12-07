@@ -5,8 +5,10 @@
 package s3fsmnt
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -53,9 +55,9 @@ type Spec struct {
 
 // Manager mounts and unmounts one s3fs process per volume.
 type Manager struct {
-	cfg           *config.Config
-	commandRunner func(string, ...string) ([]byte, error)
-	mountChecker  func(string) (bool, error)
+	cfg            *config.Config
+	commandRunner  func(string, ...string) ([]byte, error)
+	mountInspector func(string) (mountState, error)
 
 	// BeforeMount, when set, runs only when a mount is really about to happen
 	// (not for a volume that is already mounted); an error aborts the attach.
@@ -107,11 +109,11 @@ func (m *Manager) run(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
 }
 
-func (m *Manager) isMounted(path string) (bool, error) {
-	if m.mountChecker != nil {
-		return m.mountChecker(path)
+func (m *Manager) inspectMount(path string) (mountState, error) {
+	if m.mountInspector != nil {
+		return m.mountInspector(path)
 	}
-	return IsMountPoint(path)
+	return inspectMount(path)
 }
 
 // RemoveVolumePasswdFile deletes only the path derived for this dynamic volume.
@@ -273,9 +275,9 @@ func (m *Manager) Mount(baseDir, volumeID string) (string, error) {
 // MountWithSpec idempotently mounts one binding under baseDir and returns the
 // mountpoint. Callers must hold the per-volume lock.
 func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, retErr error) {
-	started := false
+	mountMayRemain := false
 	defer func() {
-		if retErr != nil && !started {
+		if retErr != nil && !mountMayRemain {
 			retErr = fmt.Errorf("%w: %w", ErrMountRolledBack, retErr)
 		}
 	}()
@@ -295,12 +297,20 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, 
 	// are cleaned up too.
 	m.RemoveStalePasswdFile()
 
-	mounted, err := m.isMounted(mnt)
+	state, err := m.inspectMount(mnt)
 	if err != nil {
+		mountMayRemain = true
 		return "", err
 	}
-	if mounted {
+	if state == mountHealthy {
 		return mnt, nil
+	}
+	if state == mountStale {
+		log.Printf("detaching disconnected S3 mount %q", mnt)
+		if err := m.unmount(mnt, "-uz"); err != nil {
+			mountMayRemain = true
+			return "", err
+		}
 	}
 
 	if m.BeforeMount != nil {
@@ -318,21 +328,22 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, 
 		return "", fmt.Errorf("create mount dir %q: %w", mnt, err)
 	}
 
-	started = true
+	mountMayRemain = true
 	out, runErr := m.run("s3fs", MountArgsFor(mnt, spec)...)
 
 	// s3fs can exit 0 even when authentication fails; require a real mountpoint.
 	// Conversely, if s3fs returned an error but the mount is active, preserve it
 	// and its credential file instead of damaging a mount still in use.
-	mounted, mntErr := m.isMounted(mnt)
+	state, mntErr := m.inspectMount(mnt)
 	if mntErr != nil {
 		return "", mntErr
 	}
-	if mounted {
+	if state == mountHealthy {
 		return mnt, nil
 	}
-	// rmdir fails on an active mount or a nonempty directory, even when
-	// mountpoint's exit status alone could not distinguish those states.
+	if state == mountStale {
+		return "", fmt.Errorf("s3fs left a disconnected mount at %q", mnt)
+	}
 	removeErr := syscall.Rmdir(mnt)
 	m.removeFailedDynamicPasswd(volumeID, spec)
 	if runErr != nil {
@@ -350,24 +361,17 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, 
 // Unmount removes the per-volume FUSE mount at mnt when it is still active and
 // deletes the mountpoint directory created at attach.
 func (m *Manager) Unmount(mnt string) error {
-	mounted, err := m.isMounted(mnt)
+	state, err := m.inspectMount(mnt)
 	if err != nil {
 		return err
 	}
-	if mounted {
-		unmounted := false
-		for _, args := range [][]string{
-			{"fusermount", "-u", mnt},
-			{"umount", "-l", mnt},
-		} {
-			if _, err := m.run(args[0], args[1:]...); err == nil {
-				unmounted = true
-				break
-			}
-		}
-		if !unmounted {
-			return fmt.Errorf("unmount %q failed", mnt)
-		}
+	if state == mountHealthy {
+		err = m.unmount(mnt, "-u")
+	} else if state == mountStale {
+		err = m.unmount(mnt, "-uz")
+	}
+	if err != nil {
+		return err
 	}
 	// A non-empty leftover directory is not fatal: the bucket data is intact and
 	// the next attach reuses the path.
@@ -375,21 +379,86 @@ func (m *Manager) Unmount(mnt string) error {
 	return nil
 }
 
-// IsMountPoint reports whether path is an active mountpoint, using mountpoint(1)
-// so FUSE mounts are detected the same way the shell implementation saw them.
-func IsMountPoint(path string) (bool, error) {
-	err := exec.Command("mountpoint", "-q", path).Run()
+func (m *Manager) unmount(path, fuseFlag string) error {
+	if _, err := m.run("fusermount", fuseFlag, path); err == nil {
+		return nil
+	}
+	if output, err := m.run("umount", "-l", path); err != nil {
+		return fmt.Errorf("unmount %q: %w: %s", path, err, output)
+	}
+	return nil
+}
+
+type mountState uint8
+
+const (
+	mountAbsent mountState = iota
+	mountHealthy
+	mountStale
+)
+
+func inspectMount(path string) (mountState, error) {
+	parent, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return mountAbsent, err
+	}
+	parent, err = filepath.EvalSymlinks(parent)
+	if errors.Is(err, fs.ErrNotExist) {
+		return mountAbsent, nil
+	}
+	if err != nil {
+		return mountAbsent, err
+	}
+	info, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return mountAbsent, err
+	}
+	defer info.Close()
+	return inspectMountInfo(info, filepath.Join(parent, filepath.Base(path)), func(path string) error {
+		_, err := os.Stat(path)
+		return err
+	})
+}
+
+var mountInfoUnescape = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+func inspectMountInfo(info io.Reader, path string, stat func(string) error) (mountState, error) {
+	entries := bufio.NewScanner(info)
+	types := make(map[string]string)
+	parents := make(map[string]bool)
+	for entries.Scan() {
+		before, after, ok := strings.Cut(entries.Text(), " - ")
+		fields := strings.Fields(before)
+		if !ok || len(fields) < 5 || mountInfoUnescape.Replace(fields[4]) != path {
+			continue
+		}
+		fstype, _, _ := strings.Cut(after, " ")
+		types[fields[0]] = fstype
+		if fields[0] != fields[1] {
+			parents[fields[1]] = true
+		}
+	}
+	if err := entries.Err(); err != nil || len(types) == 0 {
+		return mountAbsent, err
+	}
+	var topType string
+	for id, fstype := range types {
+		if !parents[id] {
+			if topType != "" {
+				return mountAbsent, fmt.Errorf("ambiguous top mount at %q", path)
+			}
+			topType = fstype
+		}
+	}
+	if topType == "" {
+		return mountAbsent, fmt.Errorf("no top mount at %q", path)
+	}
+	err := stat(path)
 	if err == nil {
-		return true, nil
+		return mountHealthy, nil
 	}
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		// mountpoint(1) missing from PATH, or the process could not be started.
-		return false, fmt.Errorf("mountpoint %q: %w", path, err)
+	if (topType == "fuse" || strings.HasPrefix(topType, "fuse.")) && errors.Is(err, syscall.ENOTCONN) {
+		return mountStale, nil
 	}
-	// util-linux documents 32 as "not a mountpoint". Ubuntu 20.04's mountpoint
-	// (util-linux 2.34, the one-click builder image) still uses 1 for the same
-	// case, matching `if mountpoint -q "$mnt"` in the old bash plugin. Any
-	// non-zero exit therefore means "not mounted".
-	return false, nil
+	return mountAbsent, fmt.Errorf("inspect mount %q: %w", path, err)
 }

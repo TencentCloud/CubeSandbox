@@ -725,7 +725,7 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | s3).
+        description: Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         required: false
         schema:
           type: string
@@ -1352,18 +1352,34 @@ paths:
           type: string
       - name: cursor
         in: query
+        description: Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond.
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: cursorSeq
+        in: query
+        description: Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped.
         required: false
         schema:
           type: integer
           format: int64
       - name: limit
         in: query
+        description: Max entries per page (default 1000, max 2000).
         required: false
         schema:
           type: integer
           format: int32
+      - name: tail
+        in: query
+        description: tail returns the newest entries; mutually exclusive with cursor and cursorSeq.
+        required: false
+        schema:
+          type: boolean
       - name: direction
         in: query
+        description: Accepted and ignored; kept so existing clients and generated types keep working.
         required: false
         schema:
           type: string
@@ -1374,6 +1390,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SandboxLogsV2Response'
+        '400':
+          description: Invalid cursor, cursorSeq or tail combination
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
           content:
@@ -1749,7 +1771,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
         keepMemory:
           type:
           - boolean
@@ -1791,7 +1813,13 @@ components:
           - 'null'
           items:
             type: string
-          description: Allowed outbound CIDRs for CubeVS egress policy.
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         args:
           type:
           - array
@@ -1804,7 +1832,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -2428,7 +2456,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
@@ -2842,7 +2870,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog.
+          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
         snapshotID:
           type: string
     RollbackResponse:
@@ -3090,10 +3118,25 @@ components:
       required:
       - logs
       properties:
+        hasMore:
+          type: boolean
+          description: True when more matching entries exist beyond the returned page.
         logs:
           type: array
           items:
             $ref: '#/components/schemas/SandboxLogEntry'
+        nextCursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+        nextCursorSeq:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
     SandboxNetworkConfig:
       type: object
       description: Network configuration for sandbox egress/ingress control.
@@ -3104,6 +3147,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean
@@ -3250,7 +3300,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3262,7 +3312,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
     SnapshotListItem:
@@ -3283,7 +3333,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | s3).
+          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         createdAt:
           type:
           - string
@@ -3304,7 +3354,7 @@ components:
           type:
           - string
           - 'null'
-          description: S3 sync status (pending|running|ready|failed). Empty for xfs.
+          description: Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
         snapshotID:
           type: string
         status:
@@ -3659,6 +3709,13 @@ components:
           - 'null'
           items:
             type: string
+          description: |-
+            Allowed outbound targets: IPv4 addresses and CIDRs, domains
+            (`api.example.com`, `*.example.com`), or a single IPv4 address or
+            domain limited to one port and protocol (`host:port:tcp`,
+            `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+            require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+            `denyOut`).
         allowPublicTraffic:
           type:
           - boolean

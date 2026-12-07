@@ -231,6 +231,12 @@ const (
 	// can know this, so Cubelet takes it as fact and refuses a restore it
 	// cannot satisfy instead of failing later on an unexplained catalog miss.
 	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
+	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"
+	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
+	// to cold-boot from the rootfs artifact alone (no guest memory).
+	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
 	// MasterAnnotationDesiredSandboxID asks createid to use this sandbox ID
 	// instead of generating a new one (Resume-from-pause / same-ID recreate).
 	MasterAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
@@ -250,6 +256,7 @@ const (
 	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
 	MasterAnnotationRootfsArtifactURL       = "cube.master.rootfs.artifact.url"
 	MasterAnnotationRootfsArtifactToken     = "cube.master.rootfs.artifact.token"
+	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
 	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
@@ -317,18 +324,25 @@ const (
 	AnnotationPmemContainerPrefix      = "pmem-cntr"
 	AnnotationPmemLangPrefix           = "pmem-lang"
 	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
-	AnnotationAppSnapshotCreate        = "cube.appsnapshot.create"
-	AnnotationAppSnapshotRestore       = "cube.appsnapshot.restore"
-	AnnotationAppSnapshotContainerID   = "cube.appsnapshot.container.id"
-	AnnotationSnapshotDisable          = "cube.snapshot.disable"
-	AnnotationAppSnapshotFinished      = "cube.appsnapshot.finished"
+	// AnnotationPmemOSImageID matches CubeShim's HYP_OS_IMAGE_ID for the built-in guest OS PMEM device.
+	AnnotationPmemOSImageID          = "pmem-cube-os-image"
+	AnnotationAppSnapshotCreate      = "cube.appsnapshot.create"
+	AnnotationAppSnapshotRestore     = "cube.appsnapshot.restore"
+	AnnotationAppSnapshotContainerID = "cube.appsnapshot.container.id"
+	AnnotationSnapshotDisable        = "cube.snapshot.disable"
+	AnnotationAppSnapshotFinished    = "cube.appsnapshot.finished"
 
 	DefaultSnapshotDir = "/usr/local/services/cubetoolbox/cube-snapshot"
 
 	AnnotationContaineRootfsPropagation = "cube.container.rootfs.propagation"
 
 	AnnotationVMKernelCmdlineAppend = "cube.vm.kernel.cmdline.append"
-	AnnotationVirtiofs              = "cube.virtiofs"
+	// AnnotationVirtiofs is the legacy virtio_ro/virtio_rw device list.
+	// Older shims mount volumes through this list and the propagation annotations.
+	AnnotationVirtiofs = "cube.virtiofs"
+	// AnnotationVirtiofsVolumes is one device per volume. Current shims open_tree
+	// these into the container. Older shims ignore the key.
+	AnnotationVirtiofsVolumes = "cube.virtiofs.volumes"
 
 	AnnotationPropagationMounts          = "cube.propagation.mounts"
 	AnnotationPropagationContainerMounts = "cube.propagation.container.mounts"

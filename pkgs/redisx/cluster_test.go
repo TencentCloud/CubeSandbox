@@ -30,6 +30,35 @@ func TestServerErrorsAreReturnedAsErrors(t *testing.T) {
 	}
 }
 
+func TestXReadStreamKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []interface{}
+		want    string
+		wantErr bool
+	}{
+		{name: "options before streams", args: []interface{}{"COUNT", 100, "BLOCK", 5000, "STREAMS", "route-events", "0-0"}, want: "route-events"},
+		{name: "case insensitive streams", args: []interface{}{"streams", "route-events", "0-0"}, want: "route-events"},
+		{name: "byte slice key", args: []interface{}{"STREAMS", []byte("route-events"), "0-0"}, want: "route-events"},
+		{name: "missing streams", args: []interface{}{"COUNT", 100, "route-events", "0-0"}, wantErr: true},
+		{name: "missing key and id", args: []interface{}{"STREAMS"}, wantErr: true},
+		{name: "missing id", args: []interface{}{"STREAMS", "route-events"}, wantErr: true},
+		{name: "multiple streams", args: []interface{}{"STREAMS", "route-a", "0-0", "route-b", "0-0"}, wantErr: true},
+		{name: "invalid key", args: []interface{}{"STREAMS", struct{}{}, "0-0"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, err := xreadStreamKey(tt.args)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("xreadStreamKey() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if key != tt.want {
+				t.Fatalf("xreadStreamKey() = %q, want %q", key, tt.want)
+			}
+		})
+	}
+}
+
 func TestClusterEndpoints(t *testing.T) {
 	for _, nodes := range []string{"", " , ", "redis-without-port", "redis:bad"} {
 		if _, err := NewCluster(nodes, "", 1, 2); err == nil {
@@ -222,6 +251,16 @@ func TestClusterCommands(t *testing.T) {
 	deleted, err := redis.Int(c.Do("DEL", a, b))
 	if err != nil || deleted != 2 {
 		t.Fatalf("cross-slot cleanup: %d %v", deleted, err)
+	}
+	stream := prefix + "events"
+	defer c.Do("DEL", stream)
+	entryID, err := redis.String(c.Do("XADD", stream, "*", "sandbox_id", "sb-1"))
+	if err != nil || entryID == "" {
+		t.Fatalf("XADD: %q %v", entryID, err)
+	}
+	streamReply, err := redis.Values(c.Do("XREAD", "COUNT", 10, "BLOCK", 1, "STREAMS", stream, "0-0"))
+	if err != nil || len(streamReply) != 1 {
+		t.Fatalf("XREAD route: %v %v", streamReply, err)
 	}
 	if _, err = c.Do("SELECT", 1); err == nil {
 		t.Fatal("accepted DB 1")

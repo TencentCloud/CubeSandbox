@@ -36,7 +36,7 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-> 加上 `--backend s3` 后，模板及其派生的沙箱 / 快照会走集群共享的 S3 CoW 后端，这是 [跨机 Pause / Resume / FromSnap](../cross-node-snapshot/requirements.md) 的前提。省略该标志则沿用历史 `xfs` 路径。
+> 加上 `--backend jfs` 后，模板及其派生的沙箱 / 快照会走集群共享的 JuiceFS CoW 后端（预览版），这是 [跨机 Pause / Resume / FromSnap](../cross-node-snapshot/requirements.md) 的前提。省略该标志则沿用默认的单机 `xfs` 路径。
 
 
 构建模板的过程可以暴露多个端口以及自定义探针路径，也可以传入环境变量
@@ -62,6 +62,19 @@ cubemastercli tpl create-from-image \
 ```
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
+
+::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
+
+如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
 
 ### 配置容器生命周期钩子
 

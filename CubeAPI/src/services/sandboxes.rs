@@ -5,7 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-use super::validate_allow_out_domains_require_deny_all;
+use super::{
+    normalize_l7_rule_target, validate_network_targets, validate_port_scoped_l7_conflicts,
+    L7RulePort,
+};
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
@@ -49,6 +52,8 @@ const MASK_REQUEST_HOST_PORT_PLACEHOLDER: &str = "${PORT}";
 const MCP_MAX_SERVERS: usize = 64;
 const MCP_SERVER_NAME_MAX_LEN: usize = 128;
 const MCP_GITHUB_PREFIX: &str = "github/";
+/// Matches CubeMaster's maxLogLimit / Cubelet's maxEventLimit.
+const MAX_SANDBOX_LOG_LIMIT: i32 = 2000;
 
 /// Environment variable names that may compromise sandbox isolation if injected
 /// at the runtime level (loader overrides, language runtime paths).
@@ -879,7 +884,7 @@ impl SandboxService {
     ) -> AppResult<SandboxLogs> {
         match self
             .cubemaster
-            .get_sandbox_logs(&self.build_logs_request(sandbox_id, start, limit))
+            .get_sandbox_logs(&self.build_logs_request(sandbox_id, start, None, None, limit))
             .await
         {
             Ok(resp) => {
@@ -899,16 +904,10 @@ impl SandboxService {
                     log_entries: resp.logs.into_iter().map(to_log_entry).collect(),
                 })
             }
-            Err(e) if e.is_endpoint_missing() => Ok(SandboxLogs {
-                logs: vec![SandboxLog {
-                    timestamp: chrono::Utc::now(),
-                    line: "(log streaming not yet available — CubeMaster endpoint pending implementation)".to_string(),
-                }],
-                log_entries: vec![],
-            }),
-            Err(e) if e.is_not_found() => {
-                Err(AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
-            }
+            Err(e) if e.is_not_found() => Err(AppError::NotFound(format!(
+                "sandbox {} not found",
+                sandbox_id
+            ))),
             Err(e) => Err(params_error_or_internal(e)),
         }
     }
@@ -917,11 +916,16 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         cursor: Option<i64>,
+        cursor_seq: Option<i64>,
+        tail: Option<bool>,
         limit: i32,
     ) -> AppResult<SandboxLogsV2Response> {
+        validate_log_cursor(cursor, cursor_seq, tail)?;
+        // Cap the upper bound only; limit<=0 is forwarded for the backend default.
+        let limit = limit.min(MAX_SANDBOX_LOG_LIMIT);
         match self
             .cubemaster
-            .get_sandbox_logs(&self.build_logs_request(sandbox_id, cursor, limit))
+            .get_sandbox_logs(&self.build_logs_request(sandbox_id, cursor, cursor_seq, tail, limit))
             .await
         {
             Ok(resp) => {
@@ -931,17 +935,11 @@ impl SandboxService {
 
                 Ok(SandboxLogsV2Response {
                     logs: resp.logs.into_iter().map(to_log_entry).collect(),
+                    next_cursor: (resp.next_cursor > 0).then_some(resp.next_cursor),
+                    next_cursor_seq: (resp.next_cursor > 0).then_some(resp.next_cursor_seq),
+                    has_more: resp.has_more,
                 })
             }
-            Err(e) if e.is_endpoint_missing() => Ok(SandboxLogsV2Response {
-                logs: vec![SandboxLogEntry {
-                    timestamp: chrono::Utc::now(),
-                    message: "(log streaming pending — CubeMaster endpoint not yet implemented)"
-                        .to_string(),
-                    level: ModelLogLevel::Info,
-                    fields: HashMap::new(),
-                }],
-            }),
             Err(e) if e.is_not_found() => Err(AppError::NotFound(format!(
                 "sandbox {} not found",
                 sandbox_id
@@ -1097,14 +1095,41 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
         cursor: Option<i64>,
+        cursor_seq: Option<i64>,
+        tail: Option<bool>,
         limit: i32,
     ) -> SandboxLogsRequest {
         SandboxLogsRequest {
             sandbox_id: sandbox_id.to_string(),
             cursor,
+            cursor_seq,
+            tail,
             limit,
         }
     }
+}
+
+/// A bare cursor stays valid (lossy: same-ms events are skipped); cursorSeq needs a cursor; tail takes neither.
+fn validate_log_cursor(
+    cursor: Option<i64>,
+    cursor_seq: Option<i64>,
+    tail: Option<bool>,
+) -> AppResult<()> {
+    let has_cursor = cursor.is_some_and(|c| c > 0);
+    if tail == Some(true) && (has_cursor || cursor_seq.is_some()) {
+        return Err(AppError::BadRequest(
+            "tail is mutually exclusive with cursor and cursorSeq".to_string(),
+        ));
+    }
+    if cursor_seq.is_some_and(|s| s < 0) {
+        return Err(AppError::BadRequest("cursorSeq must be >= 0".to_string()));
+    }
+    if cursor_seq.is_some() && !has_cursor {
+        return Err(AppError::BadRequest(
+            "cursorSeq requires cursor".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn should_extend_connect_timeout(
@@ -1301,8 +1326,10 @@ fn map_exposed_port_err(
         CubeMasterError::Api { ret_msg, .. }
             if ret_msg.contains("container port") || ret_msg.contains("proxy metadata") =>
         {
+            // The port is not exposed, or the sandbox has no address right
+            // now (paused, or its address was reassigned to another sandbox).
             AppError::NotFound(format!(
-                "sandbox {} container port {} is not exposed: {}",
+                "sandbox {} has no endpoint for container port {}: {}",
                 sandbox_id, container_port, ret_msg
             ))
         }
@@ -1960,11 +1987,17 @@ fn to_log_entry(log: crate::cubemaster::SandboxLogLine) -> SandboxLogEntry {
         "error" => ModelLogLevel::Error,
         _ => ModelLogLevel::Info,
     };
+    let mut fields = HashMap::new();
+    if let Some(module) = log.module {
+        if !module.is_empty() {
+            fields.insert("module".to_string(), module);
+        }
+    }
     SandboxLogEntry {
         timestamp: log.timestamp,
         message: log.message,
         level,
-        fields: HashMap::new(),
+        fields,
     }
 }
 
@@ -2063,17 +2096,14 @@ pub(crate) fn build_cube_network_config(
         .and_then(|n| n.allow_out.clone())
         .unwrap_or_default();
     let deny_out = network.and_then(|n| n.deny_out.clone()).unwrap_or_default();
-    validate_allow_out_domains_require_deny_all(
-        &allow_out,
-        &deny_out,
-        allow_internet_access == Some(false),
-    )?;
+    validate_network_targets(&allow_out, &deny_out, allow_internet_access == Some(false))?;
 
     if let Some(rs) = network.and_then(|n| n.rules.as_ref()) {
         for (index, rule) in rs.iter().enumerate() {
             validate_egress_rule_match(&rule.r#match, index)?;
             validate_egress_rule_injects(rule, index)?;
         }
+        validate_port_scoped_l7_conflicts(&allow_out, &l7_rule_ports(rs))?;
     }
 
     let rules: Vec<CubeEgressRule> = network
@@ -2126,6 +2156,46 @@ fn validate_egress_rule_injects(rule: &EgressRule, index: usize) -> AppResult<()
         }
     }
     Ok(())
+}
+
+/// The (host, port) tuples the L7 rules intercept, projected the way Cubelet
+/// hands them to CubeVS: a rule without port and scheme takes the default
+/// {80, 443}, a scheme alone takes that scheme's port, and a catch-all `*`
+/// rule (on either field) is not a per-host target.
+fn l7_rule_ports(rules: &[EgressRule]) -> Vec<L7RulePort> {
+    let mut out = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let m = &rule.r#match;
+        let is_catch_all = |v: &Option<String>| v.as_deref().is_some_and(|s| s.trim() == "*");
+        if is_catch_all(&m.sni) || is_catch_all(&m.host) {
+            continue;
+        }
+        let scheme = m.scheme.as_deref().map(str::to_ascii_lowercase);
+        let ports: Vec<u16> = match (m.port, scheme.as_deref()) {
+            (Some(port), _) => u16::try_from(port).into_iter().collect(),
+            (None, Some("http")) => vec![80],
+            (None, Some("https")) => vec![443],
+            (None, _) => vec![80, 443],
+        };
+        let hosts = [
+            m.sni
+                .as_deref()
+                .and_then(|s| normalize_l7_rule_target(s, true)),
+            m.host
+                .as_deref()
+                .and_then(|h| normalize_l7_rule_target(h, false)),
+        ];
+        for host in hosts.into_iter().flatten() {
+            for &port in &ports {
+                out.push(L7RulePort {
+                    host: host.clone(),
+                    port,
+                    rule_index: index,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Validate the port/scheme pair on one egress rule match, mirroring the
@@ -2236,10 +2306,11 @@ mod tests {
 
     use super::{
         build_cube_network_config, from_cubemaster_info, map_delete_cubemaster_err,
-        map_volume_mounts, parse_metadata_filter, parse_state_filter, resolve_lifecycle_flags,
-        sandbox_state_from_status, sandbox_state_from_str, template_alias_from_annotations,
-        validate_mask_request_host, SandboxService, RET_CODE_CONFLICT, RET_CODE_NOT_FOUND,
-        RET_CODE_TASK_RESUME_FAILED, RET_CODE_TASK_STATE_INVALID,
+        map_exposed_port_err, map_volume_mounts, parse_metadata_filter, parse_state_filter,
+        resolve_lifecycle_flags, sandbox_state_from_status, sandbox_state_from_str,
+        template_alias_from_annotations, validate_mask_request_host, SandboxService,
+        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_TASK_RESUME_FAILED,
+        RET_CODE_TASK_STATE_INVALID,
     };
     use crate::constants::TEMPLATE_ALIAS_ANNOTATION;
     use crate::cubemaster::{
@@ -2294,6 +2365,26 @@ mod tests {
                 "template_id": "tpl-1"
             }]
         }))
+    }
+
+    // A paused or displaced sandbox has no endpoint; CubeMaster reports it as
+    // a container-port error, which must reach the caller as 404, not 500.
+    #[test]
+    fn exposed_port_without_endpoint_is_not_found() {
+        let map = map_exposed_port_err("sbx-1", 8080);
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "container port 8080 has no endpoint: the sandbox is paused or its address was reassigned".into(),
+        });
+        assert!(
+            matches!(err, AppError::NotFound(ref m) if m.contains("has no endpoint for container port 8080")),
+            "got {err:?}"
+        );
+        let err = map(CubeMasterError::Api {
+            ret_code: 130400,
+            ret_msg: "redis down".into(),
+        });
+        assert!(matches!(err, AppError::Internal(_)), "got {err:?}");
     }
 
     fn params_error_reason() -> &'static str {
@@ -3310,7 +3401,7 @@ mod tests {
         assert!(logs.log_entries.is_empty());
 
         let logs_v2 = service
-            .get_logs_v2("sbx-1", None, 200)
+            .get_logs_v2("sbx-1", None, None, None, 200)
             .await
             .expect("null logs must not fail GET /v2/sandboxes/{id}/logs");
         assert!(logs_v2.logs.is_empty());
@@ -3335,11 +3426,139 @@ mod tests {
         .await;
 
         let logs_v2 = service
-            .get_logs_v2("sbx-1", None, 200)
+            .get_logs_v2("sbx-1", None, None, None, 200)
             .await
             .expect("populated logs must decode");
         assert_eq!(logs_v2.logs.len(), 1);
         assert_eq!(logs_v2.logs[0].message, "create req start");
+    }
+
+    #[test]
+    fn validate_log_cursor_accepts_complete_bare_and_empty_cursors() {
+        assert!(super::validate_log_cursor(None, None, None).is_ok());
+        assert!(super::validate_log_cursor(None, None, Some(true)).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), None, None).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), Some(0), None).is_ok());
+        assert!(super::validate_log_cursor(Some(1000), Some(7), Some(false)).is_ok());
+    }
+
+    #[test]
+    fn validate_log_cursor_rejects_orphan_or_conflicting_cursors() {
+        for (cursor, seq, tail) in [
+            (None, Some(0), None),
+            (Some(1000), Some(-1), None),
+            (Some(1000), Some(0), Some(true)),
+            (Some(1000), None, Some(true)),
+            (None, Some(0), Some(true)),
+            (Some(0), Some(0), None),
+        ] {
+            let err = super::validate_log_cursor(cursor, seq, tail)
+                .expect_err("invalid cursor combination must be rejected");
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "{cursor:?}/{seq:?}/{tail:?} -> {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_forwards_cursor_seq_zero_and_returns_next_seq_zero() {
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn logs_handler(State(c): State<Capture>, Json(body): Json<Value>) -> Json<Value> {
+            *c.body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-1",
+                "ret": { "ret_code": 0, "ret_msg": "" },
+                "logs": [],
+                "nextCursor": 1784695200000_i64,
+                "nextCursorSeq": 0,
+                "hasMore": true
+            }))
+        }
+
+        let capture = Capture::default();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/logs", post(logs_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let page = service
+            .get_logs_v2("sbx-1", Some(1000), Some(0), None, 10)
+            .await
+            .expect("valid composite cursor should succeed");
+
+        let sent = capture.body.lock().await.clone().expect("request captured");
+        assert_eq!(sent["cursor"], 1000);
+        assert_eq!(
+            sent["cursorSeq"], 0,
+            "seq 0 must be serialized, not dropped"
+        );
+        assert_eq!(page.next_cursor, Some(1784695200000));
+        assert_eq!(
+            page.next_cursor_seq,
+            Some(0),
+            "seq 0 must survive the response"
+        );
+        let json = serde_json::to_value(&page).expect("response serializes");
+        assert_eq!(json["nextCursorSeq"], 0);
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_bare_cursor_keeps_the_ms_only_request() {
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn logs_handler(State(c): State<Capture>, Json(body): Json<Value>) -> Json<Value> {
+            *c.body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-1",
+                "ret": { "ret_code": 0, "ret_msg": "" },
+                "logs": [],
+                "nextCursor": 1784695200000_i64,
+                "nextCursorSeq": 3,
+                "hasMore": false
+            }))
+        }
+
+        let capture = Capture::default();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route("/cube/sandbox/logs", post(logs_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let page = service
+            .get_logs_v2("sbx-1", Some(1000), None, None, 10)
+            .await
+            .expect("a bare cursor stays valid");
+
+        let sent = capture.body.lock().await.clone().expect("request captured");
+        assert_eq!(sent["cursor"], 1000);
+        assert!(
+            sent.get("cursorSeq").is_none(),
+            "a bare cursor must not invent a cursorSeq: {sent}"
+        );
+        assert_eq!(page.next_cursor_seq, Some(3), "new fields stay available");
+    }
+
+    #[tokio::test]
+    async fn get_logs_v2_rejects_orphan_cursor_seq_before_calling_cubemaster() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+
+        let err = service
+            .get_logs_v2("sbx-1", None, Some(0), None, 10)
+            .await
+            .expect_err("cursorSeq without cursor must be rejected");
+        assert_bad_request(err, "cursorSeq requires cursor");
     }
 
     #[tokio::test]
@@ -4214,6 +4433,136 @@ mod tests {
                 validate_mask_request_host(value).is_err(),
                 "expected {value:?} to be rejected"
             );
+        }
+    }
+
+    fn l7_rule(
+        sni: Option<&str>,
+        host: Option<&str>,
+        scheme: Option<&str>,
+        port: Option<i32>,
+    ) -> EgressRule {
+        EgressRule {
+            name: "r".to_string(),
+            r#match: EgressRuleMatch {
+                sni: sni.map(str::to_string),
+                host: host.map(str::to_string),
+                scheme: scheme.map(str::to_string),
+                port,
+                ..Default::default()
+            },
+            action: EgressRuleAction {
+                allow: true,
+                audit: None,
+                inject: None,
+            },
+        }
+    }
+
+    /// Builds a deny-all network config; Err carries the error message.
+    fn network_with(allow_out: &[&str], rules: Vec<EgressRule>) -> Result<(), String> {
+        build_cube_network_config(
+            Some(false),
+            Some(&SandboxNetworkConfig {
+                allow_public_traffic: None,
+                allow_out: Some(allow_out.iter().map(|s| s.to_string()).collect()),
+                deny_out: None,
+                mask_request_host: None,
+                rules: Some(rules),
+            }),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn network_context_rejects_port_scoped_tcp_on_l7_host_and_port() {
+        let cases = [
+            (
+                "api.example.com:443:tcp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "api.example.com:80:tcp",
+                l7_rule(None, Some("api.example.com"), None, None),
+            ),
+            (
+                "api.example.com:8443:tcp",
+                l7_rule(
+                    None,
+                    Some("API.Example.com.:8443"),
+                    Some("https"),
+                    Some(8443),
+                ),
+            ),
+            (
+                "198.51.100.1:80:tcp",
+                l7_rule(None, Some("198.51.100.1"), Some("http"), None),
+            ),
+            (
+                "*.example.com:443:TCP",
+                l7_rule(Some("*.example.com"), None, Some("https"), None),
+            ),
+            (
+                "198.51.100.1/32:443:tcp",
+                l7_rule(None, Some("198.51.100.1"), None, None),
+            ),
+            (
+                "198.51.100.1:443:tcp",
+                l7_rule(None, Some("198.51.100.1/32"), None, None),
+            ),
+            (
+                "api.example.com:443:tcp",
+                l7_rule(None, Some("api.example.com:https"), Some("https"), None),
+            ),
+            (
+                "198.51.100.1:80:tcp",
+                l7_rule(None, Some("198.51.100.1:http"), Some("http"), None),
+            ),
+        ];
+        for (target, rule) in cases {
+            let err = network_with(&[target], vec![rule]).unwrap_err();
+            assert!(
+                err.contains("conflicts with network.rules[0]"),
+                "{target}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_context_accepts_port_scoped_entries_that_do_not_hit_an_l7_port() {
+        let cases = [
+            (
+                "api.example.com:443:udp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "api.example.com:22:tcp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "api.example.com:80:tcp",
+                l7_rule(Some("api.example.com"), None, Some("https"), None),
+            ),
+            (
+                "other.example.com:443:tcp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "api.example.com:443:tcp",
+                l7_rule(Some("*"), None, None, None),
+            ),
+            (
+                "api.example.com:443:tcp",
+                l7_rule(Some("*.example.com"), None, None, None),
+            ),
+            (
+                "api.example.com:icmp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+        ];
+        for (target, rule) in cases {
+            network_with(&[target], vec![rule]).unwrap_or_else(|e| panic!("{target}: {e}"));
         }
     }
 

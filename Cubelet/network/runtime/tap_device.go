@@ -285,11 +285,8 @@ func openTapFdByName(name string) (*os.File, error) {
 }
 
 // restoreTap reconciles a live TAP discovered after restart: link up, MTU, and
-// ARP. It does not call AttachFilter. That work pays synchronize_rcu once per
-// missing inner map, so the controller attaches recovered devices in the
-// background and compensates on acquire. Recovery never opens a TAP fd: fd
-// ownership is acquired lazily by GetTapFile or by the explicit reusable probe
-// after cleanup.
+// ARP. The caller attaches the filter before bringing the link up. Recovery
+// leaves FD acquisition to GetTapFile or to the reusable probe after cleanup.
 func restoreTap(tap *tapDevice, mtu int, mvmMacAddr string, cubeDevIdx int) (*tapDevice, error) {
 	if tap == nil {
 		return nil, fmt.Errorf("tap is nil")
@@ -310,6 +307,9 @@ func restoreTap(tap *tapDevice, mtu int, mvmMacAddr string, cubeDevIdx int) (*ta
 	if !ok {
 		return nil, fmt.Errorf("%s is not tap", name)
 	}
+	if sysTap.Index != tap.Index {
+		return nil, fmt.Errorf("TAP %s ifindex changed from %d to %d", name, tap.Index, sysTap.Index)
+	}
 
 	restored := &tapDevice{
 		Name:         name,
@@ -320,11 +320,6 @@ func restoreTap(tap *tapDevice, mtu int, mvmMacAddr string, cubeDevIdx int) (*ta
 		PortMappings: append([]PortMapping(nil), tap.PortMappings...),
 	}
 
-	if link.Attrs().Flags&net.FlagUp == 0 {
-		if err := netlink.LinkSetUp(link); err != nil {
-			return nil, err
-		}
-	}
 	if sysTap.MTU != mtu {
 		if err := netlink.LinkSetMTU(sysTap, mtu); err != nil {
 			return nil, err
@@ -332,6 +327,11 @@ func restoreTap(tap *tapDevice, mtu int, mvmMacAddr string, cubeDevIdx int) (*ta
 	}
 	if err := systemnet.AddARPEntry(restored.IP, mvmMacAddr, cubeDevIdx); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return nil, err
+	}
+	if link.Attrs().Flags&net.FlagUp == 0 {
+		if err := netlink.LinkSetUp(link); err != nil {
+			return nil, err
+		}
 	}
 	return restored, nil
 }

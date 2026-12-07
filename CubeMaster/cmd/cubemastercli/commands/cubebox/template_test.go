@@ -754,6 +754,50 @@ func TestParseContainerOverridesEnableInjectEnvd(t *testing.T) {
 	}
 }
 
+func TestParseContainerOverridesKernelCmdlineAppend(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{
+		"--kernel-cmdline-append", "page_reporting.page_reporting_order=6",
+		"--kernel-cmdline-append", "damon_reclaim.monitor_region_start=4096",
+		"--kernel-cmdline-append", "damon_reclaim.monitor_region_end=5368709120",
+	})
+	overrides, err := parseContainerOverrides(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if overrides == nil || overrides.Annotations == nil {
+		t.Fatal("expected annotations to be set")
+	}
+	want := `["page_reporting.page_reporting_order=6","damon_reclaim.monitor_region_start=4096","damon_reclaim.monitor_region_end=5368709120"]`
+	if got := overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; got != want {
+		t.Fatalf("annotation=%q, want %q", got, want)
+	}
+}
+
+func TestParseContainerOverridesRejectsInvalidKernelCmdline(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{"--kernel-cmdline-append", "init=/bin/sh"})
+	overrides, err := parseContainerOverrides(ctx)
+	if err == nil {
+		t.Fatal("expected error for non-allowlisted kernel cmdline param")
+	}
+	if overrides != nil {
+		t.Fatalf("expected overrides to be nil, got %+v", overrides)
+	}
+}
+
+func TestParseContainerOverridesEmptyKernelCmdline(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{"--kernel-cmdline-append", ""})
+	overrides, err := parseContainerOverrides(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if overrides == nil {
+		t.Fatal("expected overrides to be non-nil because the flag was set")
+	}
+	if v, ok := overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		t.Fatalf("expected no cmdline annotation, got %q", v)
+	}
+}
+
 func TestParseContainerOverridesUser(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--user", "1000:1000"})
 	overrides, err := parseContainerOverrides(ctx)
@@ -1286,6 +1330,34 @@ func TestTemplateDeleteCommandForce(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotIDs, tt.wantIDs) {
 				t.Fatalf("deleted %v, want %v", gotIDs, tt.wantIDs)
+			}
+		})
+	}
+}
+
+func TestWarnDeprecatedTemplateBackend(t *testing.T) {
+	tests := []struct {
+		name     string
+		backend  string
+		wantWarn bool
+	}{
+		{name: "s3 warns", backend: "s3", wantWarn: true},
+		{name: "S3 with whitespace warns", backend: " S3 ", wantWarn: true},
+		{name: "jfs does not warn", backend: "jfs", wantWarn: false},
+		{name: "xfs does not warn", backend: "xfs", wantWarn: false},
+		{name: "empty does not warn", backend: "", wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			warnDeprecatedTemplateBackend(&buf, tt.backend)
+			got := buf.String()
+			if tt.wantWarn && !strings.Contains(got, "deprecated as of v0.9.0") {
+				t.Fatalf("expected deprecation warning for %q, got %q", tt.backend, got)
+			}
+			if !tt.wantWarn && got != "" {
+				t.Fatalf("expected no warning for %q, got %q", tt.backend, got)
 			}
 		})
 	}

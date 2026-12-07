@@ -517,6 +517,7 @@ dependencies = [
  "protoc",
  "serde",
  "serde_json",
+ "sha2",
  "time",
  "tokio",
  "ttrpc 0.5.8",
@@ -678,6 +679,17 @@ dependencies = [
  "regex",
  "termion",
  "tokio",
+]
+
+[[package]]
+name = "cube-shim-ext-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "protoc",
+ "tokio",
+ "ttrpc 0.5.8",
 ]
 
 [[package]]

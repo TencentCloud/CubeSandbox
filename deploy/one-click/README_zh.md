@@ -198,7 +198,7 @@ Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateC
 
 CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
 
-由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行安装——`cp env.example .env` 的注意事项见 [CubeS3lvol 的停止与升级语义](#cubes3lvol-的停止与升级语义) 中的 `ONE_CLICK_ENABLE_S3LVOL` 说明。
+由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行 `install.sh` 即可——请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
 
 one-click 不会安装任何接收端。
 
@@ -275,6 +275,9 @@ sudo ./down.sh
 ```
 
 ### CubeS3lvol 的停止与升级语义
+
+> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
+> CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）即将废弃，跨机快照与暂停恢复请改用 JuiceFS（`ONE_CLICK_ENABLE_JFS=1`、`backend=jfs`）。S3 Volume 插件与 S3 制品存储不受影响。
 
 CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员被统一管理：
 
@@ -483,6 +486,8 @@ CUBE_S3_BUCKET=cube-volumes
 CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 ```
 
+模板分发也会用到这个地址：模板制品存放在 S3 时，CubeMaster 会把基于控制节点 `CUBE_S3_ENDPOINT` 签名的预签名 URL 下发给 Cubelet，由 Cubelet 直接下载。计算节点需要能访问该地址；使用 HTTPS 时还需信任其证书，Cubelet 环境中的代理设置同样生效。访问不到时，Cubelet 会在短暂超时后改为通过 CubeMaster 下载。若希望始终通过 CubeMaster 下载，在控制节点 `.one-click.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` 并重启 `cube-sandbox-cubemaster`。
+
 `cube proxy` 和它的 DNS 解析在 one-click 里是必选能力，`.env` 中这两个值必须保持为 `1`：
 
 ```bash
@@ -677,6 +682,9 @@ sudo yum install -y python3 libaio libnuma libuuid
 - 若使用 `systemd-resolved` 路径，正常情况下默认网卡不应承载本地 CoreDNS 地址；该地址应只出现在专用 dummy link 上。
 
 ## 腾讯云集群部署 (Terraform)
+
+> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
+> 腾讯云 Terraform 部署器（`terraform/tencentcloud/`）即将废弃，新建集群请改用[混合部署（推荐）](../../docs/zh/guide/hybrid-deploy.md)或[Kubernetes（Helm）部署](../../docs/zh/guide/kubernetes/index.md)。存量集群仍可使用 `./terraform/tencentcloud/destroy.sh` 拆除。
 
 > 完整指南（架构图、资源清单、TKE / PrivateDNS / CFS 前置条件、E2B 与 `*.cube.app` 域名、容量规划、加固与排障）请参阅文档站：[腾讯云集群部署（Terraform）](../../docs/zh/guide/tencentcloud-terraform-deploy.md)。
 

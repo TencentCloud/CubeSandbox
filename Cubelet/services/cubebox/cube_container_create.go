@@ -56,6 +56,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/uid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
@@ -606,7 +607,7 @@ func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeS
 	if !flowOpts.IsRetoreSnapshot() {
 		additionalSandboxOpt, err = WithCubeFsAnnotation(ctx, realReq, sandBox)
 		if err != nil {
-			return nil, fmt.Errorf("failed to set cube fs annotation opt: %w", err)
+			return nil, ret.WrapWithDefaultError(err, errorcode.ErrorCode_InvalidParamFormat)
 		}
 	}
 
@@ -837,9 +838,9 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 	return nil
 }
 
-// hostDirRootfsMounts renders the plan as container rootfs mounts, for creates
-// that build new containers; memory restore and template builds use other
-// transports. The source is the volume's channel name, resolved by the shim.
+// hostDirRootfsMounts renders the plan as container rootfs mounts for creates
+// that build a new container. Memory restore and template builds use the
+// propagation annotations instead. The source is the legacy channel name.
 func hostDirRootfsMounts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]virtiofs.CubeRootfsMount, error) {
 	if flowOpts == nil || flowOpts.StorageInfo == nil {
 		return nil, nil
@@ -927,7 +928,7 @@ func WithCubeFsAnnotation(ctx context.Context,
 			return nil, err
 		}
 		if limit != nil {
-			virtiofsConfig.RateLimiter = *limit
+			virtiofsConfig.RateLimiter = limit
 		}
 
 		if sandBox.VirtiofsMap == nil {
@@ -950,7 +951,14 @@ func WithCubeFsAnnotation(ctx context.Context,
 			s.Annotations = make(map[string]string)
 		}
 		for k, v := range sandBox.FirstContainer().Annotations {
-			s.Annotations[k] = v
+			if k == constants.AnnotationVMKernelCmdlineAppend {
+				if err := kernelcmdline.ValidateUserParams(v); err != nil {
+					return err
+				}
+			}
+			if err := kernelcmdline.MergeAnnotation(s.Annotations, k, v); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

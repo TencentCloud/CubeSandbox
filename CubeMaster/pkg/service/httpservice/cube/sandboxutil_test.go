@@ -17,13 +17,14 @@ const knownSandboxTestID = "0123456789abcdef0123456789abcdef"
 
 func registerKnownSandboxTestID(t *testing.T) {
 	t.Helper()
-	localcache.SetSandboxCache(knownSandboxTestID, &localcache.SandboxCache{
-		SandboxID: knownSandboxTestID,
-		HostIP:    "10.0.0.1",
-	})
-	t.Cleanup(func() {
-		localcache.DeleteSandboxCache(knownSandboxTestID)
-	})
+	seedSandboxRoute(t, knownSandboxTestID, "10.0.0.1")
+}
+
+// seedSandboxRoute puts a sandbox host in the local route cache.
+func seedSandboxRoute(t *testing.T, sandboxID, hostIP string) {
+	t.Helper()
+	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{SandboxID: sandboxID, HostIP: hostIP})
+	t.Cleanup(func() { localcache.DeleteSandboxCache(sandboxID) })
 }
 
 // minimalTestConfig is a bare-minimum configuration that passes validate().

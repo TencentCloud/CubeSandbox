@@ -37,3 +37,26 @@ func SetNodeForTest(n *node.Node) {
 	}
 	l.cache.Set(n.ID(), n, cache.NoExpiration)
 }
+
+// ResetRouteBreakerForTest clears the breaker and returns a restore func.
+func ResetRouteBreakerForTest() func() {
+	routeReadNextProbe.Store(0)
+	return func() { routeReadNextProbe.Store(0) }
+}
+
+// TripRouteBreakerForTest blocks routing reads for the given duration.
+func TripRouteBreakerForTest(after time.Duration) {
+	routeReadNextProbe.Store(time.Now().Add(after).UnixNano())
+}
+
+// SetRouteReadBoundForTest overrides the bounded-read wait; returns a restore func.
+func SetRouteReadBoundForTest(d time.Duration) func() {
+	prev := routeReadBound
+	routeReadBound = d
+	return func() { routeReadBound = prev }
+}
+
+// RouteReadInflightForTest reports bounded reads that have not returned.
+func RouteReadInflightForTest() int32 {
+	return routeReadInflight.Load()
+}

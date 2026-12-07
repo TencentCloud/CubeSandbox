@@ -48,6 +48,8 @@ service CubeboxMgr {
   // CleanupOrphanStorageFiles scans configured emptydir format roots, drops
   // files that have no live sandbox owner, and reports the action taken.
   rpc CleanupOrphanStorageFiles(CleanupOrphanStorageFilesRequest) returns (CleanupOrphanStorageFilesResponse);
+  // GetSandboxEvents returns events from the Cubelet owning the sandbox.
+  rpc GetSandboxEvents(GetSandboxEventsRequest) returns (GetSandboxEventsResponse);
 }
 
 // SELinuxOption are the labels to be applied to the container.
@@ -612,7 +614,7 @@ message RunCubeSandboxRequest {
 
   // Egress network policy for the sandbox template/runtime.
   optional CubeNetworkConfig cube_network_config = 16;
-  // CoW backend from Master (xfs｜s3). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   // Used when Create restores from a snapshot / pause-snap.
   string backend = 17;
 
@@ -895,7 +897,7 @@ message AppSnapshotRequest {
 
   // Custom snapshot directory path. If empty, uses default path.
   string snapshot_dir = 2;
-  // CoW backend from Master (xfs｜s3). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 3;
 }
 
@@ -945,7 +947,7 @@ message CommitSandboxRequest {
   string templateID = 3;
   // Custom snapshot directory path. If empty, uses default path.
   string snapshot_dir = 4;
-  // CoW backend from Master (xfs｜s3). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 5;
   // Snapshot artifact mode: "full" or "fs-only". Empty means full.
   string snapshot_mode = 6;
@@ -991,6 +993,9 @@ message CommitSandboxResponse {
   string remote_uuids = 18;
   // Canonical mode this commit actually produced: "full" or "fs-only".
   string snapshot_mode = 19;
+  // How the rootfs was captured: "fs_frozen", "vm_paused" or "live".
+  // Empty means unknown; a rootfs-only cross-node restore must not trust it.
+  string rootfs_capture = 20;
 }
 
 message RollbackSandboxRequest {
@@ -1014,7 +1019,7 @@ message RollbackSandboxRequest {
   uint32 new_gen = 7;
   // Minimum rootfs size after deriving the new generation.
   uint64 desired_size = 8;
-  // CoW backend from Master (xfs｜s3). Empty means: use catalog, else xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means: use catalog, else xfs.
   string backend = 9;
 }
 
@@ -1067,7 +1072,7 @@ message CleanupTemplateRequest {
   // cubelet derives objects from local catalog; legacy masters may still
   // populate this for backward compatibility but new masters MUST send empty.
   repeated CowObjectRef objects = 4;
-  // CoW backend from Master (xfs｜s3). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 5;
 }
 
@@ -1092,7 +1097,7 @@ message ListSandboxSnapshotsRequest {
   repeated CowObjectRef objects = 3;
   // Snapshot metadata directory that must remain restorable.
   string meta_dir = 4;
-  // CoW backend from Master (xfs｜s3). Empty means xfs.
+  // CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 5;
 }
 
@@ -1170,7 +1175,7 @@ message LocalSnapshotInfo {
   // Catalog entry kind: "template" (AppSnapshot) or "runtime_snapshot"
   // (CommitSandbox). Empty for pre-v4 legacy entries.
   string kind = 14;
-  // CoW backend that produced this snapshot (xfs｜s3). Empty means xfs.
+  // CoW backend that produced this snapshot (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 15;
 }
 
@@ -1204,7 +1209,7 @@ message GetLocalSnapshotResponse {
 message GetStorageMetricsRequest {
   // requestID reqID
   string requestID = 1;
-  // CoW backend to read metrics from (xfs｜s3). Empty means xfs.
+  // CoW backend to read metrics from (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
   string backend = 2;
 }
 
@@ -1295,4 +1300,49 @@ message CleanupOrphanStorageFilesResponse {
   cubelet.services.errorcode.v1.Ret ret = 2;
   // Orphan files cubelet found (and possibly removed).
   repeated StorageOrphanEntry orphans = 3;
+}
+
+// GetSandboxEventsRequest queries a sandbox's node-local events.
+message GetSandboxEventsRequest {
+  // requestID reqID
+  string requestID = 1;
+  // Sandbox ID whose events should be returned. Required.
+  string sandboxID = 2;
+  // Limit caps the number of entries returned (default 200, max 2000).
+  int32 limit = 3;
+  // Cursor is a Unix-ms timestamp; 0 reads from the beginning.
+  int64 cursor = 4;
+  // Tail returns the newest limit entries; mutually exclusive with cursor.
+  bool tail = 5;
+  // Index within the cursor's millisecond (nextCursorSeq); unset keeps the legacy
+  // ms-exclusive cursor, which skips same-ms events at a page boundary.
+  optional int64 cursorSeq = 6;
+}
+
+// SandboxEvent is one line of the node-shared shim req log, matched by sandbox ID.
+message SandboxEvent {
+  // RFC3339Nano UTC timestamp; invalid timestamps are skipped.
+  string timestamp = 1;
+  // Log level; always "info" today (shim log carries no level).
+  string level = 2;
+  // Raw log content of the shim log line.
+  string message = 3;
+  // Module field from the shim log line (e.g. "Shim"). May be empty.
+  string module = 4;
+}
+
+// GetSandboxEventsResponse carries the matching events.
+message GetSandboxEventsResponse {
+  // requestID reqID
+  string requestID = 1;
+  // Ret.
+  cubelet.services.errorcode.v1.Ret ret = 2;
+  // Matching events, oldest first, up to limit entries.
+  repeated SandboxEvent events = 3;
+  // Last entry's Unix-ms ts; pass back as cursor together with nextCursorSeq.
+  int64 nextCursor = 4;
+  // hasMore marks a further page (forward mode only; tail is the last page).
+  bool hasMore = 5;
+  // Last entry's index within its millisecond; pass back as cursorSeq.
+  int64 nextCursorSeq = 6;
 }
