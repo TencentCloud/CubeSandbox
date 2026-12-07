@@ -26,6 +26,11 @@ func WriteError(c *gin.Context, status int, msg string) {
 	c.JSON(status, model.APIError{Error: msg})
 }
 
+// WriteInternalError writes a generic 500. The caller logs the real error.
+func WriteInternalError(c *gin.Context) {
+	WriteError(c, http.StatusInternalServerError, "internal server error")
+}
+
 func WriteErrorCode(c *gin.Context, status int, code, msg string) {
 	c.JSON(status, model.APIError{Error: msg, Code: code})
 }

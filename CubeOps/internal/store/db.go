@@ -62,22 +62,18 @@ func (s *Store) DB() *gorm.DB {
 	return s.db
 }
 
+// NewFromDB wraps an open database. It does not migrate or seed.
+func NewFromDB(db *gorm.DB) *Store {
+	return &Store{db: db}
+}
+
 // Close releases the database connection.
 func (s *Store) Close() error {
 	return dao.Close()
 }
 
-// bootstrapMasterKey loads or creates the master encryption key.
-//
-// Resolution order (R15 dual-read for safe rollback):
-//  1. t_system_setting.secret_master_key (new table, post-migration)
-//  2. t_agenthub_setting.secret_master_key (old table, pre-migration / rollback)
-//  3. Generate a new key and persist to t_system_setting.
-//
-// The migration that copies the key to t_system_setting intentionally does
-// NOT delete it from t_agenthub_setting, so rolling back to the old CubeAPI
-// binary (which reads from t_agenthub_setting) still finds the original key
-// and can decrypt existing enc:v1 secrets.
+// bootstrapMasterKey loads the master key from system settings, then the
+// legacy table, or creates one. A missing system-settings table stops startup.
 func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	// 1. Try the new system settings table.
 	b64, err := s.GetSystemSetting(ctx, "secret_master_key")
@@ -86,10 +82,7 @@ func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	}
 
 	if b64 == "" {
-		// 2. Fallback: read from the old agenthub settings table.
-		//    This covers the upgrade window where the migration has run
-		//    (key copied to t_system_setting) but also the case where
-		//    CubeOps starts against a DB that hasn't been migrated yet.
+		// Fall back to the legacy table when the system setting is empty.
 		b64, err = s.GetSetting(ctx, "secret_master_key")
 		if err != nil {
 			return fmt.Errorf("read master key from t_agenthub_setting: %w", err)
@@ -120,18 +113,13 @@ func (s *Store) bootstrapMasterKey(ctx context.Context) error {
 	return nil
 }
 
-// BootstrapJWTSecret loads or creates the JWT signing secret from t_system_setting.
-// If JWT_SECRET env var is set, it takes priority and is NOT overwritten.
-// Otherwise, a random 32-byte secret is generated, persisted to the system
-// settings table, and returned.  This allows zero-config deployment — the
-// secret is auto-generated on first run and reused on subsequent runs.
+// BootstrapJWTSecret returns JWT_SECRET when set, without overwriting the
+// stored secret. Otherwise it reuses or creates one.
 func (s *Store) BootstrapJWTSecret(ctx context.Context, envSecret string) (string, error) {
 	if envSecret != "" {
 		return envSecret, nil
 	}
-	// Use GetOrCreateSystemSetting (INSERT IGNORE + read-back) so that
-	// concurrent starts (process restart overlap, multi-replica) all
-	// converge on the same value instead of overwriting each other.
+	// Concurrent starts converge on one secret.
 	generated, err := crypto.GenerateMasterKeyB64()
 	if err != nil {
 		return "", fmt.Errorf("generate JWT secret: %w", err)
