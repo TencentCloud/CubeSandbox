@@ -80,6 +80,8 @@ type NodeInstall struct {
 // ErrImportClaimLost indicates that a warehouse import no longer owns its job.
 var ErrImportClaimLost = errors.New("warehouse import claim lost")
 
+// InsertWarehouseItem does not check an import claim. An import must use
+// InsertClaimedWarehouseItem.
 func (s *Store) InsertWarehouseItem(ctx context.Context, item WarehouseItem) (inserted bool, err error) {
 	return insertWarehouseItem(s.db.WithContext(ctx), item)
 }
@@ -329,7 +331,22 @@ func (s *Store) TouchImportJob(ctx context.Context, id, token string) (bool, err
 	if res.Error != nil {
 		return false, fmt.Errorf("touch import job: %w", res.Error)
 	}
-	return res.RowsAffected == 1, nil
+	if res.RowsAffected == 1 {
+		return true, nil
+	}
+	// Zero changed rows can still mean this claim owns the job.
+	var one int
+	err := s.db.WithContext(ctx).Raw(
+		`SELECT 1 FROM t_component_import_job WHERE id = ? AND status = ? AND claim_token = ? LIMIT 1`,
+		id, ImportRunning, token,
+	).Row().Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("confirm import job claim: %w", err)
+	}
+	return true, nil
 }
 
 // RequeueImportJob returns a running job to pending so another replica can

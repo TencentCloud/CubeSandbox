@@ -721,6 +721,14 @@ func testTouchImportJob(t *testing.T, s *store.Store) {
 	if ok, err := s.ClaimImportJob(ctx, "touch-1", "owner", time.Minute); err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
+	for i := 0; i < 2; i++ {
+		if ok, err := s.TouchImportJob(ctx, "touch-1", "owner"); err != nil || !ok {
+			t.Fatalf("same-second touch %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	if ok, err := s.TouchImportJob(ctx, "touch-1", "other"); err != nil || ok {
+		t.Fatalf("foreign same-second touch: ok=%v err=%v", ok, err)
+	}
 	past := backdateImportJob(t, s, "touch-1")
 	ok, err := s.TouchImportJob(ctx, "touch-1", "owner")
 	if err != nil || !ok {
