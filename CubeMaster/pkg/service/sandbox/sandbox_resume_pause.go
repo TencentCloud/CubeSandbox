@@ -19,7 +19,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/retry"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -35,7 +34,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -143,23 +141,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
 	log.G(ctx).Infof("pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, hostIP)
-	pauseAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-		attribute.String(telemetry.AttrSnapshotID, snapID),
-	}
-	if nodeID != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrNodeID, nodeID))
-	}
-	if hostIP != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrNodeIP, hostIP))
-	}
-	if b := strings.TrimSpace(req.Backend); b != "" {
-		pauseAttrs = append(pauseAttrs, attribute.String(telemetry.AttrBackend, b))
-	}
-	if s := updateStagesFrom(ctx); s != nil {
-		s.annotate(pauseAttrs...)
-		ctx = s.enter(ctx, s.runtime, pauseAttrs...)
-	}
+	ctx = enterPauseRuntimeStage(ctx, req.SandboxID, snapID, nodeID, hostIP, req.Backend)
 	cubeRsp, err := cubelet.UpdateWithTimeout(ctx, calleeEndpoint, cubeletReq, pauseCubeletRPCTimeout)
 	if err != nil || cubeRsp == nil || cubeRsp.GetRet() == nil {
 		msg := "cubelet pause response is nil"
@@ -206,9 +188,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// them now. Waiting for Complete would keep the route alive when the
 	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
 	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, hostIP)
-	if s := updateStagesFrom(ctx); s != nil {
-		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
-	}
+	ctx = enterPauseFinalizeStage(ctx, req.SandboxID, snapID, nodeID, hostIP, req.Backend)
 	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
 		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
@@ -769,21 +749,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
 		}
 		if attempt == 0 {
-			resumeAttrs := []attribute.KeyValue{
-				attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-				attribute.String(telemetry.AttrSnapshotID, snapID),
-				attribute.Bool(telemetry.AttrCrossNode, crossNode),
-			}
-			if targetIP != "" {
-				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-			}
-			if b := strings.TrimSpace(rec.Backend); b != "" {
-				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
-			}
-			if s := updateStagesFrom(ctx); s != nil {
-				s.annotate(resumeAttrs...)
-				ctx = s.enter(ctx, s.runtime, resumeAttrs...)
-			}
+			ctx = enterResumeRuntimeStage(ctx, req.SandboxID, snapID, targetIP, rec.Backend, crossNode)
 		}
 		result, err = createWithVolumeAdmission(ctx, calleeEndpoint, cubeletReq, volumeIDs)
 		if err != nil || result.rsp.GetRet() == nil || result.createdSandboxID != "" || !resumeCapacityRejected(result.rsp) || !canMove || attempt+1 == maxResumePlacementAttempts {
@@ -844,20 +810,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			return rsp
 		}
 	}
-	if s := updateStagesFrom(ctx); s != nil {
-		finalAttrs := []attribute.KeyValue{
-			attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-			attribute.String(telemetry.AttrSnapshotID, snapID),
-			attribute.Bool(telemetry.AttrCrossNode, crossNode),
-		}
-		if targetIP != "" {
-			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-		}
-		if b := strings.TrimSpace(rec.Backend); b != "" {
-			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrBackend, b))
-		}
-		ctx = s.enter(ctx, s.finalize, finalAttrs...)
-	}
+	ctx = enterResumeFinalizeStage(ctx, req.SandboxID, snapID, targetIP, rec.Backend, crossNode)
 	if !replay {
 		// Same as normal Create: apply node 0→1 (and only those) to Master.
 		if !guarded {

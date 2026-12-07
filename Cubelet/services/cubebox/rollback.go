@@ -7,7 +7,6 @@ package cubebox
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -19,13 +18,10 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 )
@@ -45,19 +41,6 @@ const (
 
 // Indirection so tests can observe which package objects rollback detaches.
 var deactivateRollbackObject = storage.DeactivateObjectFor
-
-// endRollbackTrace must be deferred directly so recover() observes the in-flight panic.
-func endRollbackTrace(stage *trace.Span, root trace.Span, rsp *cubebox.RollbackSandboxResponse) {
-	code := int(rsp.GetRet().GetRetCode())
-	if r := recover(); r != nil {
-		panicked := errors.New("rollback panicked")
-		telemetry.End(*stage, panicked)
-		telemetry.End(root, panicked)
-		panic(r)
-	}
-	telemetry.EndWithCode(*stage, code)
-	telemetry.EndWithCode(root, code)
-}
 
 type rollbackRestoreConfig struct {
 	SourceURL    string               `json:"source_url"`
@@ -86,32 +69,10 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		Ret:        &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
 
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanRollback,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
-		))
-
-	var stageSpan trace.Span
-	endStage := func() {
-		if stageSpan == nil {
-			return
-		}
-		telemetry.EndWithCode(stageSpan, int(rsp.GetRet().GetRetCode()))
-		stageSpan = nil
-	}
-	startStage := func(name string, attrs ...attribute.KeyValue) context.Context {
-		endStage()
-		stageCtx, active := telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
-		stageSpan = active
-		return stageCtx
-	}
+	ctx, rt := startRollbackTrace(ctx, req, rsp)
 	// Registered first so it runs last: closes the active stage and the root,
 	// marking both failed on a panic and re-raising the original value.
-	defer endRollbackTrace(&stageSpan, span, rsp)
+	defer rt.finish()
 
 	if err := validateRollbackSandboxRequest(req); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -124,14 +85,11 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 
-	startStage(telemetry.SpanRollbackLock, attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()))
+	rt.startLock()
 	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
 	defer unlock()
 	defer s.holdProbes(req.GetSandboxID())()
-	prepareCtx := startStage(telemetry.SpanRollbackPrepare,
-		attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-		attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
-	)
+	prepareCtx := rt.startPrepare()
 
 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
 		"step":       "rollbackSandbox",
@@ -166,9 +124,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 	stepLog = stepLog.WithFields(CubeLog.Fields{"backend": backend})
-	if stageSpan != nil {
-		stageSpan.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
-	}
+	rt.setBackend(backend)
 
 	rootfsVol, memoryVol, memoryKind, metaDir, err := resolveRollbackTargets(prepareCtx, backend, req)
 	if err != nil {
@@ -239,11 +195,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		return rsp, nil
 	}
 
-	restoreCtx := startStage(telemetry.SpanRollbackRestore,
-		attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-		attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
-		attribute.String(telemetry.AttrBackend, backend),
-	)
+	restoreCtx := rt.startRestore(backend)
 
 	rollbackTime := time.Now().UTC()
 	var rollbackTask containerd.Task
@@ -282,10 +234,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	cleanupNewRootfs = false
 	restored = true
 
-	finalizeCtx := startStage(telemetry.SpanRollbackFinalize,
-		attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-		attribute.String(telemetry.AttrSnapshotID, req.GetSnapshotID()),
-	)
+	finalizeCtx := rt.startFinalize()
 
 	// Scrub any "terminated" markers a concurrent path may have stamped
 	// onto the in-memory Status while shim's delete_vm + resume_vm_with_config

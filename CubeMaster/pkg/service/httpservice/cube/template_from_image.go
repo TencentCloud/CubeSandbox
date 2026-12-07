@@ -18,15 +18,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -105,8 +102,8 @@ func handleRedoTemplateAction(c *gin.Context) {
 
 func createTemplateFromImage(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
-	ctx, span := telemetry.Start(r.Context(), telemetry.SpanTemplateImageSubmit)
-	defer func() { telemetry.EndWithCode(span, retCode) }()
+	ctx, submitTrace := traceTemplateImageSubmit(r.Context())
+	defer func() { submitTrace.finish(retCode) }()
 
 	req, envdPayload, err := parseCreateTemplateFromImageRequest(r)
 	if err != nil {
@@ -143,12 +140,7 @@ func createTemplateFromImage(r *http.Request, rt *CubeLog.RequestTrace) interfac
 		}
 	}
 	if job != nil && normalizedReq != nil {
-		span.SetAttributes(
-			attribute.String(telemetry.AttrJobID, job.JobID),
-			attribute.String(telemetry.AttrTemplateID, normalizedReq.TemplateID),
-			attribute.String(telemetry.AttrRequestID, normalizedReq.RequestID),
-			attribute.String(telemetry.AttrInstanceType, normalizedReq.InstanceType),
-		)
+		submitTrace.setJob(job.JobID, normalizedReq.TemplateID, normalizedReq.RequestID, normalizedReq.InstanceType)
 	}
 	retCode = int(errorcode.ErrorCode_Success)
 	// Only a job still awaiting a build (PENDING) needs forwarding to TC.
@@ -158,7 +150,7 @@ func createTemplateFromImage(r *http.Request, rt *CubeLog.RequestTrace) interfac
 	// only ever accepts PENDING/RUNNING build jobs it created, so a
 	// non-PENDING job forwarded here would 404 and get wrongly marked FAILED.
 	if job != nil && job.Status == templatecenter.JobStatusPending {
-		go forwardBuildJobToTemplateCenter(job.JobID, normalizedReq, requestBaseURL(r), envdPayload, trace.SpanContextFromContext(ctx))
+		go forwardBuildJobToTemplateCenter(job.JobID, normalizedReq, requestBaseURL(r), envdPayload, traceParentFromContext(ctx))
 	}
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	return &types.CreateTemplateFromImageRes{

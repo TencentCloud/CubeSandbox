@@ -16,14 +16,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -47,21 +44,9 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 	requestID = strings.TrimSpace(requestID)
 	reusedExistingJob := false
 	jobID := ""
-	ctx, submitSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitSubmit,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, requestID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	ctx, endSubmit := traceTemplateCommitSubmit(ctx, requestID, sandboxID, templateID, nodeID, nodeIP)
 	defer func() {
-		attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reusedExistingJob)}
-		if jobID != "" {
-			attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
-		}
-		submitSpan.SetAttributes(attrs...)
-		telemetry.End(submitSpan, err)
+		endSubmit(jobID, reusedExistingJob, err)
 	}()
 
 	if !isReady() {
@@ -177,7 +162,7 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 	// job invisible to the response. Match the sibling SubmitTemplateImage()
 	// path: detach the context (so HTTP client disconnects do not cancel the
 	// background work) and dispatch onto a fresh goroutine.
-	jobCtx := telemetry.DetachTrace(detachTemplateImageJobContext(ctx, "template_commit", map[string]any{
+	jobCtx := detachTemplateTrace(detachTemplateImageJobContext(ctx, "template_commit", map[string]any{
 		"job_id":          jobID,
 		"template_id":     templateID,
 		"attempt_no":      attemptNo,
@@ -281,16 +266,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		"node_id":     nodeID,
 		"node_ip":     nodeIP,
 	})
-	ctx, runSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitRun,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrRequestID, createReq.RequestID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
-	var snapshotSpan, registerSpan trace.Span
+	ctx, runTrace := startTemplateCommitRun(ctx, jobID, createReq.RequestID, templateID, sandboxID, nodeID, nodeIP)
 	// End spans after recover so a panic does not leak them.
 	defer func() {
 		if r := recover(); r != nil {
@@ -304,16 +280,9 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 				"error_message": jobErr.Error(),
 			})
 		}
-		telemetry.End(registerSpan, jobErr)
-		telemetry.End(snapshotSpan, jobErr)
-		telemetry.End(runSpan, jobErr)
+		runTrace.finish(jobErr)
 	}()
-	snapshotCtx, snapshotSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitSnapshot,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
+	snapshotCtx := runTrace.startSnapshot(ctx, sandboxID, templateID, nodeIP)
 	_ = updateTemplateImageJob(snapshotCtx, jobID, map[string]any{
 		"status":   JobStatusRunning,
 		"phase":    JobPhaseSnapshotting,
@@ -331,8 +300,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	})
 	commitCancel()
 	if err != nil {
-		telemetry.End(snapshotSpan, err)
-		snapshotSpan = nil
+		runTrace.endSnapshotErr(err)
 		errMsg := fmt.Sprintf("cubelet CommitSandbox transport error: %v", err)
 		logger.Errorf("%s", errMsg)
 		jobErr = errors.New(errMsg)
@@ -349,8 +317,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	// this site is the only one that historically wrote `!= 0`, which silently
 	// flipped every successful commit into a FAILED job with empty error_message.
 	retCode := int(commitRsp.GetRet().GetRetCode())
-	telemetry.EndWithCode(snapshotSpan, retCode)
-	snapshotSpan = nil
+	runTrace.endSnapshotCode(retCode)
 	if commitRsp.GetRet() == nil || retCode != int(errorcode.ErrorCode_Success) {
 		errMsg := buildCommitFailureMessage(commitRsp)
 		logger.Errorf("cubelet CommitSandbox returned non-success: %s snapshot_path=%q", errMsg, commitRsp.GetSnapshotPath())
@@ -364,11 +331,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		return
 	}
 
-	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
+	registerCtx := runTrace.startRegister(ctx, jobID, templateID)
 	snapshotPath := commitRsp.GetSnapshotPath()
 	_ = updateTemplateImageJob(registerCtx, jobID, map[string]any{
 		"phase":         JobPhaseRegistering,
@@ -390,19 +353,9 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		// path) because partial-failure rollback may need to remove a half-
 		// written entry. The bounded RPC timeout protects the goroutine from
 		// a hung cubelet.
-		cleanupCtx, cleanupSpan := telemetry.StartIfTraced(registerCtx, telemetry.SpanTemplateCommitCleanup,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrTemplateID, templateID),
-				attribute.String(telemetry.AttrNodeIP, nodeIP),
-			))
+		cleanupCtx, cleanupTrace := traceTemplateCommitCleanup(registerCtx, templateID, nodeIP)
 		var spanErr error
-		defer func() {
-			if r := recover(); r != nil {
-				telemetry.End(cleanupSpan, errors.New("cleanup panicked"))
-				panic(r)
-			}
-			telemetry.End(cleanupSpan, spanErr)
-		}()
+		defer cleanupTrace.finish(&spanErr)
 		rpcCtx, rpcCancel := context.WithTimeout(cleanupCtx, cleanupTemplateRPCTimeout)
 		cleanupRsp, cleanupErr := cubelet.CleanupTemplate(rpcCtx, cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CleanupTemplateRequest{
 			RequestID:  uuid.NewString(),

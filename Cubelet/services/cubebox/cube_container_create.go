@@ -63,7 +63,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/taskio"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/volumefile"
 	cgroupp "github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup"
@@ -1609,15 +1608,15 @@ func (l *local) runContainer(
 	if newContainer == nil {
 		newContainer = l.client.NewContainer
 	}
-	containerCtx, containerSpan := telemetry.Start(ctx, telemetry.SpanRuntimeContainer)
+	containerCtx, endContainer := traceRuntimeContainer(ctx)
 	c, err := newContainer(containerCtx, ci.ID, cOpts...)
 	if err != nil {
-		telemetry.End(containerSpan, err)
+		endContainer(err)
 		workflow.RecordCreateMetric(ctx, ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, err.Error()),
 			constants.CubeNewContainerId, time.Since(start))
 		return ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, fmt.Errorf("failed to create container [%s]: %w", ci.ID, err).Error())
 	}
-	telemetry.End(containerSpan, nil)
+	endContainer(nil)
 	workflow.RecordCreateMetric(ctx, err, constants.CubeNewContainerId, time.Since(start))
 
 	ci.Container = c
@@ -1679,7 +1678,7 @@ func (l *local) runContainer(
 	}
 
 	taskStart := time.Now()
-	taskCtx, taskSpan := telemetry.Start(ctx, telemetry.SpanRuntimeTask)
+	taskCtx, endTask := traceRuntimeTask(ctx)
 	task, err := c.NewTask(taskCtx, ioCreater, taskOpts...)
 	if err != nil {
 		// Reap for every container, not only the pod. CubeShim answers
@@ -1699,10 +1698,10 @@ func (l *local) runContainer(
 			withdrawIntent = func() {}
 		}
 		taskErr := transformError(err)
-		telemetry.End(taskSpan, taskErr)
+		endTask(taskErr)
 		return taskErr
 	}
-	telemetry.End(taskSpan, nil)
+	endTask(nil)
 	workflow.RecordCreateMetric(ctx, err,
 		constants.CubeShimCreatetId,
 		time.Since(taskStart))
@@ -1747,12 +1746,12 @@ func (l *local) runContainer(
 	}
 	ci.ExitCh = exitCh
 
-	startCtx, startSpan := telemetry.Start(ctx, telemetry.SpanRuntimeStart)
+	startCtx, endStart := traceRuntimeStart(ctx)
 	if err := task.Start(startCtx); err != nil {
-		telemetry.End(startSpan, err)
+		endStart(err)
 		return ret.Err(errorcode.ErrorCode_StartTaskFailed, err.Error())
 	}
-	telemetry.End(startSpan, nil)
+	endStart(nil)
 
 	ci.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
 		status.Pid = task.Pid()
