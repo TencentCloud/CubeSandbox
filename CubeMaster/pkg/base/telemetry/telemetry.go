@@ -208,6 +208,28 @@ func EndWithCode(span trace.Span, code int) {
 	span.End()
 }
 
+// Attr is an OpenTelemetry span attribute so callers do not import otel/attribute directly.
+type Attr = attribute.KeyValue
+
+func Str(k, v string) Attr         { return attribute.String(k, v) }
+func Int(k string, v int) Attr     { return attribute.Int(k, v) }
+func Int64(k string, v int64) Attr { return attribute.Int64(k, v) }
+func Bool(k string, v bool) Attr   { return attribute.Bool(k, v) }
+
+func withAttrs(attrs []Attr) []trace.SpanStartOption {
+	if len(attrs) == 0 {
+		return nil
+	}
+	return []trace.SpanStartOption{trace.WithAttributes(attrs...)}
+}
+
+// SetAttrs records attributes on the active span in ctx.
+func SetAttrs(ctx context.Context, attrs ...Attr) {
+	if len(attrs) > 0 {
+		trace.SpanFromContext(ctx).SetAttributes(attrs...)
+	}
+}
+
 // RecordRetCode records a business return code on the active span in ctx without ending it.
 func RecordRetCode(ctx context.Context, code int) {
 	span := trace.SpanFromContext(ctx)
@@ -217,28 +239,50 @@ func RecordRetCode(ctx context.Context, code int) {
 	}
 }
 
-// Stage starts a span and returns a finish function that ends it with err.
-func Stage(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
+// Span wraps an active trace.Span without exposing go.opentelemetry.io/otel types to callers.
+type Span struct{ span trace.Span }
+
+func (s Span) SetAttrs(attrs ...Attr) {
+	if s.span != nil && len(attrs) > 0 {
+		s.span.SetAttributes(attrs...)
+	}
+}
+
+func (s Span) End(err error)    { End(s.span, err) }
+func (s Span) EndCode(code int) { EndWithCode(s.span, code) }
+
+func StartSpan(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx, span := Start(ctx, name, withAttrs(attrs)...)
+	return ctx, Span{span: span}
+}
+
+func StartSpanIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx, span := StartIfTraced(ctx, name, withAttrs(attrs)...)
+	return ctx, Span{span: span}
+}
+
+func StartClientSpan(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	opts := append([]trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindClient)}, withAttrs(attrs)...)
 	ctx, span := Start(ctx, name, opts...)
+	return ctx, Span{span: span}
+}
+
+func StartClientSpanIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	opts := append([]trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindClient)}, withAttrs(attrs)...)
+	ctx, span := StartIfTraced(ctx, name, opts...)
+	return ctx, Span{span: span}
+}
+
+// Stage starts a span and returns a finish function that ends it with err.
+func Stage(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	ctx, span := Start(ctx, name, withAttrs(attrs)...)
 	return ctx, func(err error) { End(span, err) }
 }
 
 // StageIfTraced starts a span only inside an existing trace and returns a finish function.
-func StageIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
-	ctx, span := StartIfTraced(ctx, name, opts...)
+func StageIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	ctx, span := StartIfTraced(ctx, name, withAttrs(attrs)...)
 	return ctx, func(err error) { End(span, err) }
-}
-
-// StageCode starts a span and returns a finish function that ends it with a business return code.
-func StageCode(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
-	ctx, span := Start(ctx, name, opts...)
-	return ctx, func(code int) { EndWithCode(span, code) }
-}
-
-// StageCodeIfTraced starts a span only inside an existing trace and returns a code finish function.
-func StageCodeIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
-	ctx, span := StartIfTraced(ctx, name, opts...)
-	return ctx, func(code int) { EndWithCode(span, code) }
 }
 
 // mdCarrier preserves the lower-case keys required by gRPC metadata.

@@ -17,141 +17,15 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 )
 
-func detachTemplateTrace(base, traceFrom context.Context) context.Context {
-	return telemetry.DetachTrace(base, traceFrom)
-}
-
-func traceArtifactCleanup(ctx context.Context, artifactID, templateID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageCleanupMaster,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-}
-
-func traceTemplateWait(ctx context.Context, templateID string) func() {
-	_, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateWait,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	return func() { span.End() }
-}
-
-func distributeSpanAttrs(artifact *models.RootfsArtifact, templateID, jobID string) []attribute.KeyValue {
-	attrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrJobID, jobID),
-		attribute.String(telemetry.AttrTemplateID, templateID),
+func distributeSpanAttrs(artifact *models.RootfsArtifact, templateID, jobID string) []telemetry.Attr {
+	attrs := []telemetry.Attr{
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
 	}
 	if artifact != nil {
-		attrs = append(attrs, attribute.String(telemetry.AttrArtifactID, artifact.ArtifactID))
+		attrs = append(attrs, telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID))
 	}
 	return attrs
-}
-
-func traceDistribute(ctx context.Context, artifact *models.RootfsArtifact, templateID, jobID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDistribute,
-		trace.WithAttributes(distributeSpanAttrs(artifact, templateID, jobID)...))
-}
-
-func traceNodeSlot(ctx context.Context, nodeID, jobID, templateID string) func() {
-	_, end := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-	return func() { end(nil) }
-}
-
-type nodeRPCSpan struct {
-	span trace.Span
-}
-
-func (s nodeRPCSpan) endErr(err error) {
-	telemetry.End(s.span, err)
-}
-
-func (s nodeRPCSpan) endCode(code int) {
-	telemetry.EndWithCode(s.span, code)
-}
-
-func traceNodeImage(ctx context.Context, nodeID, artifactID, jobID, templateID string) (context.Context, nodeRPCSpan) {
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateNodeImage,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-	return ctx, nodeRPCSpan{span: span}
-}
-
-func traceImageReconcile(ctx context.Context, jobID, templateID string) (context.Context, func(error)) {
-	return telemetry.Stage(ctx, telemetry.SpanTemplateImageReconcile,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-}
-
-func traceImageComplete(ctx context.Context, jobID, templateID, artifactID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageComplete,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-		))
-}
-
-func traceTemplateRegistry(ctx context.Context, jobID, templateID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateRegistry,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-}
-
-func traceTemplateFinalize(ctx context.Context, jobID, templateID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateFinalize,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-}
-
-func traceImageRegister(ctx context.Context, jobID, artifactID, templateID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-}
-
-func traceTemplateReplicate(ctx context.Context, templateID, jobID, artifactID string) (context.Context, func(error)) {
-	return telemetry.StageIfTraced(ctx, telemetry.SpanTemplateReplicate,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-		))
-}
-
-func traceNodeSnapshot(ctx context.Context, nodeID, artifactID, jobID, templateID string) (context.Context, nodeRPCSpan) {
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateNodeSnapshot,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
-	return ctx, nodeRPCSpan{span: span}
-}
-
-func dbReadSpan(ctx context.Context, table string) (context.Context, trace.Span) {
-	return telemetry.StartIfTraced(ctx, telemetry.SpanTemplateDB,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrOperation, "select"),
-			attribute.String(telemetry.AttrTable, table),
-		))
 }
 
 // A missing snapshot is the normal fallback to a template definition.
@@ -163,41 +37,28 @@ func endSnapshotReadSpan(span trace.Span, err error) {
 }
 
 func traceSnapshotDBRead(ctx context.Context, table string) (context.Context, func(error)) {
-	ctx, span := dbReadSpan(ctx, table)
+	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateDB,
+		trace.WithAttributes(
+			attribute.String(telemetry.AttrOperation, "select"),
+			attribute.String(telemetry.AttrTable, table),
+		))
 	return ctx, func(err error) { endSnapshotReadSpan(span, err) }
 }
 
-func traceDBRead(ctx context.Context, table string) (context.Context, func(error)) {
-	ctx, span := dbReadSpan(ctx, table)
-	return ctx, func(err error) { telemetry.End(span, err) }
+func derefErr(errp *error) error {
+	if errp == nil {
+		return nil
+	}
+	return *errp
 }
 
-func traceTemplateCache(ctx context.Context, templateID string) func(cacheHit bool) {
-	_, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCache,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	return func(cacheHit bool) {
-		span.SetAttributes(attribute.Bool(telemetry.AttrCacheHit, cacheHit))
-		span.End()
+// r must come from a recover() called directly by the deferred function, never via a helper.
+func endSnapshotStageSpan(span trace.Span, err error, r any) {
+	if r != nil {
+		telemetry.End(span, errors.Join(err, fmt.Errorf("snapshot stage panicked: %v", r)))
+		panic(r)
 	}
-}
-
-func traceTemplateCommitSubmit(ctx context.Context, requestID, sandboxID, templateID, nodeID, nodeIP string) (context.Context, func(jobID string, reused bool, err error)) {
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitSubmit,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, requestID),
-			attribute.String(telemetry.AttrSandboxID, sandboxID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-			attribute.String(telemetry.AttrNodeIP, nodeIP),
-		))
-	return ctx, func(jobID string, reused bool, err error) {
-		attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reused)}
-		if jobID != "" {
-			attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
-		}
-		span.SetAttributes(attrs...)
-		telemetry.End(span, err)
-	}
+	telemetry.End(span, err)
 }
 
 type templateCommitRunTrace struct {
@@ -256,9 +117,7 @@ func (t *templateCommitRunTrace) finish(jobErr error) {
 	telemetry.End(t.runSpan, jobErr)
 }
 
-type commitCleanupSpan struct {
-	span trace.Span
-}
+type commitCleanupSpan struct{ span trace.Span }
 
 func traceTemplateCommitCleanup(ctx context.Context, templateID, nodeIP string) (context.Context, commitCleanupSpan) {
 	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitCleanup,
@@ -275,66 +134,34 @@ func (c commitCleanupSpan) finish(errp *error) {
 		telemetry.End(c.span, errors.New("cleanup panicked"))
 		panic(r)
 	}
-	telemetry.End(c.span, *errp)
-}
-
-// r must come from a recover() called directly by the deferred closure, never via a helper.
-func endSnapshotStageSpan(span trace.Span, err error, r any) {
-	if r != nil {
-		telemetry.End(span, errors.Join(err, fmt.Errorf("snapshot stage panicked: %v", r)))
-		panic(r)
-	}
-	telemetry.End(span, err)
+	telemetry.End(c.span, derefErr(errp))
 }
 
 type snapshotPrepareStageKey struct{}
-
-type snapshotPrepareStage struct {
-	span trace.Span
-}
-
-func withSnapshotPrepareStage(ctx context.Context, stage *snapshotPrepareStage) context.Context {
-	return context.WithValue(ctx, snapshotPrepareStageKey{}, stage)
-}
-
-func snapshotPrepareStageFrom(ctx context.Context) *snapshotPrepareStage {
-	stage, _ := ctx.Value(snapshotPrepareStageKey{}).(*snapshotPrepareStage)
-	return stage
-}
-
-func (s *snapshotPrepareStage) end(err error) {
-	if s == nil || s.span == nil {
-		return
-	}
-	telemetry.End(s.span, err)
-	s.span = nil
-}
-
-// finish must be deferred directly so recover() observes an in-flight panic.
-func (s *snapshotPrepareStage) finish(errp *error) {
-	var err error
-	if errp != nil {
-		err = *errp
-	}
-	endSnapshotStageSpan(s.span, err, recover())
-}
-
 type snapshotRegisterStageKey struct{}
 
-type snapshotRegisterStage struct {
-	span trace.Span
+// snapshotStage holds a single span handed off across synchronous snapshot stages.
+type snapshotStage struct{ span trace.Span }
+
+func withSnapshotPrepareStage(ctx context.Context, s *snapshotStage) context.Context {
+	return context.WithValue(ctx, snapshotPrepareStageKey{}, s)
 }
 
-func withSnapshotRegisterStage(ctx context.Context, stage *snapshotRegisterStage) context.Context {
-	return context.WithValue(ctx, snapshotRegisterStageKey{}, stage)
+func snapshotPrepareStageFrom(ctx context.Context) *snapshotStage {
+	s, _ := ctx.Value(snapshotPrepareStageKey{}).(*snapshotStage)
+	return s
 }
 
-func snapshotRegisterStageFrom(ctx context.Context) *snapshotRegisterStage {
-	stage, _ := ctx.Value(snapshotRegisterStageKey{}).(*snapshotRegisterStage)
-	return stage
+func withSnapshotRegisterStage(ctx context.Context, s *snapshotStage) context.Context {
+	return context.WithValue(ctx, snapshotRegisterStageKey{}, s)
 }
 
-func (s *snapshotRegisterStage) end(err error) {
+func snapshotRegisterStageFrom(ctx context.Context) *snapshotStage {
+	s, _ := ctx.Value(snapshotRegisterStageKey{}).(*snapshotStage)
+	return s
+}
+
+func (s *snapshotStage) end(err error) {
 	if s == nil || s.span == nil {
 		return
 	}
@@ -343,20 +170,18 @@ func (s *snapshotRegisterStage) end(err error) {
 }
 
 // finish must be deferred directly so recover() observes an in-flight panic.
-func (s *snapshotRegisterStage) finish() {
-	endSnapshotStageSpan(s.span, nil, recover())
+func (s *snapshotStage) finish(errp *error) {
+	endSnapshotStageSpan(s.span, derefErr(errp), recover())
 }
 
-func (s *snapshotRegisterStage) contextFor(ctx context.Context) context.Context {
+func (s *snapshotStage) contextFor(ctx context.Context) context.Context {
 	if s != nil && s.span != nil {
 		return trace.ContextWithSpan(ctx, s.span)
 	}
 	return ctx
 }
 
-type snapshotCreatePrepareTrace struct {
-	span trace.Span
-}
+type snapshotCreatePrepareTrace struct{ span trace.Span }
 
 func traceSnapshotCreatePrepare(ctx context.Context, requestID, sandboxID, nodeID, nodeIP string) (context.Context, snapshotCreatePrepareTrace) {
 	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreatePrepare,
@@ -374,21 +199,25 @@ func (t snapshotCreatePrepareTrace) setBackend(backend string) {
 }
 
 // finish must be deferred directly so recover() observes an in-flight panic.
-func (t snapshotCreatePrepareTrace) finish(stage *snapshotPrepareStage, jobID, snapshotID *string, reused *bool, errp *error) {
+func (t snapshotCreatePrepareTrace) finish(stage *snapshotStage, jobID, snapshotID *string, reused *bool, errp *error) {
 	r := recover()
-	attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, *reused)}
-	if *jobID != "" {
+	var attrs []attribute.KeyValue
+	if reused != nil {
+		attrs = append(attrs, attribute.Bool(telemetry.AttrReused, *reused))
+	}
+	if jobID != nil && *jobID != "" {
 		attrs = append(attrs, attribute.String(telemetry.AttrJobID, *jobID))
 	}
-	if *snapshotID != "" {
+	if snapshotID != nil && *snapshotID != "" {
 		attrs = append(attrs, attribute.String(telemetry.AttrSnapshotID, *snapshotID))
 	}
 	t.span.SetAttributes(attrs...)
-	if stage != nil && *errp == nil && r == nil {
+	err := derefErr(errp)
+	if stage != nil && err == nil && r == nil {
 		stage.span = t.span
 		return
 	}
-	endSnapshotStageSpan(t.span, *errp, r)
+	endSnapshotStageSpan(t.span, err, r)
 }
 
 type snapshotCreateJobTrace struct {
@@ -396,9 +225,7 @@ type snapshotCreateJobTrace struct {
 	registerSpan trace.Span
 }
 
-func newSnapshotCreateJobTrace() *snapshotCreateJobTrace {
-	return &snapshotCreateJobTrace{}
-}
+func newSnapshotCreateJobTrace() *snapshotCreateJobTrace { return &snapshotCreateJobTrace{} }
 
 // finish must be deferred directly so recover() observes an in-flight panic.
 func (t *snapshotCreateJobTrace) finish(captureErrp, registerErrp *error) {
@@ -408,8 +235,8 @@ func (t *snapshotCreateJobTrace) finish(captureErrp, registerErrp *error) {
 		telemetry.End(t.registerSpan, panicErr)
 		panic(r)
 	}
-	telemetry.End(t.captureSpan, *captureErrp)
-	telemetry.End(t.registerSpan, *registerErrp)
+	telemetry.End(t.captureSpan, derefErr(captureErrp))
+	telemetry.End(t.registerSpan, derefErr(registerErrp))
 }
 
 func (t *snapshotCreateJobTrace) startCapture(ctx context.Context, jobID, snapshotID, sandboxID, nodeID, nodeIP string) context.Context {
@@ -449,11 +276,9 @@ func (t *snapshotCreateJobTrace) startRegister(ctx context.Context, jobID, snaps
 	return registerCtx
 }
 
-type snapshotRollbackPrepareTrace struct {
-	span trace.Span
-}
+type snapshotRollbackPrepareTrace struct{ span trace.Span }
 
-func traceSnapshotRollbackPrepare(ctx context.Context, stage *snapshotPrepareStage, requestID, sandboxID, snapshotID string) (context.Context, snapshotRollbackPrepareTrace) {
+func traceSnapshotRollbackPrepare(ctx context.Context, stage *snapshotStage, requestID, sandboxID, snapshotID string) (context.Context, snapshotRollbackPrepareTrace) {
 	prepareCtx, span := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackPrepare,
 		trace.WithAttributes(
 			attribute.String(telemetry.AttrRequestID, requestID),
@@ -488,13 +313,11 @@ type snapshotRollbackJobTrace struct {
 	registerSpan trace.Span
 }
 
-func newSnapshotRollbackJobTrace() *snapshotRollbackJobTrace {
-	return &snapshotRollbackJobTrace{}
-}
+func newSnapshotRollbackJobTrace() *snapshotRollbackJobTrace { return &snapshotRollbackJobTrace{} }
 
 // finish must be deferred directly so recover() observes an in-flight panic.
 func (t *snapshotRollbackJobTrace) finish(errp *error) {
-	endSnapshotStageSpan(t.activeSpan, *errp, recover())
+	endSnapshotStageSpan(t.activeSpan, derefErr(errp), recover())
 }
 
 func (t *snapshotRollbackJobTrace) startRestore(ctx context.Context, jobID, snapshotID, sandboxID, nodeID, nodeIP, backend string) context.Context {
@@ -560,21 +383,12 @@ func (t *snapshotRollbackJobTrace) handoffOrEndRegister(ctx context.Context) {
 	t.activeSpan = nil
 }
 
-type snapshotCleanupTrace struct {
-	span trace.Span
-}
-
-func traceSnapshotCreateCleanup(ctx context.Context, jobID, snapshotID, nodeIP string) (context.Context, snapshotCleanupTrace) {
+func traceSnapshotCreateCleanup(ctx context.Context, jobID, snapshotID, nodeIP string) (context.Context, *snapshotStage) {
 	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotCreateCleanup,
 		trace.WithAttributes(
 			attribute.String(telemetry.AttrJobID, jobID),
 			attribute.String(telemetry.AttrSnapshotID, snapshotID),
 			attribute.String(telemetry.AttrNodeIP, nodeIP),
 		))
-	return ctx, snapshotCleanupTrace{span: span}
-}
-
-// finish must be deferred directly so recover() observes an in-flight panic.
-func (t snapshotCleanupTrace) finish(errp *error) {
-	endSnapshotStageSpan(t.span, *errp, recover())
+	return ctx, &snapshotStage{span: span}
 }

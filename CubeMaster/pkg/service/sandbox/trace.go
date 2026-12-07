@@ -8,7 +8,6 @@ import (
 	"context"
 	"strings"
 	"sync"
-	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -59,48 +58,6 @@ func (q *queueTrace) endQueueSpan() {
 	q.queueSpanEnd.Do(func() { q.queueSpan.End() })
 }
 
-type cubeletRPCSpan struct {
-	span trace.Span
-}
-
-func traceCreateCubelet(ctx context.Context, attempt int, nodeID string) (context.Context, cubeletRPCSpan) {
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateCubelet,
-		trace.WithAttributes(
-			attribute.Int(telemetry.AttrAttempt, attempt),
-			attribute.String(telemetry.AttrNodeID, nodeID),
-		))
-	return ctx, cubeletRPCSpan{span: span}
-}
-
-func (s cubeletRPCSpan) endErr(err error) {
-	telemetry.End(s.span, err)
-}
-
-func (s cubeletRPCSpan) endCode(code int) {
-	telemetry.EndWithCode(s.span, code)
-}
-
-func traceCreateRedis(ctx context.Context) func(error) {
-	_, end := telemetry.Stage(ctx, telemetry.SpanCreateRedis)
-	return end
-}
-
-func traceCreateSpec(ctx context.Context) func() {
-	_, span := telemetry.Start(ctx, telemetry.SpanCreateSpec)
-	return func() { span.End() }
-}
-
-func traceCreateSchedule(ctx context.Context) func(error) {
-	_, end := telemetry.Stage(ctx, telemetry.SpanCreateSchedule)
-	return end
-}
-
-func traceCreateBackoff(ctx context.Context, wait time.Duration) func() {
-	_, span := telemetry.Start(ctx, telemetry.SpanCreateBackoff,
-		trace.WithAttributes(attribute.Int64(telemetry.AttrWaitMS, wait.Milliseconds())))
-	return func() { span.End() }
-}
-
 type updateStages struct {
 	root     context.Context
 	prepare  string
@@ -139,7 +96,11 @@ func (s *updateStages) finish(rspp **types.Res) {
 		s.end(int(errorcode.ErrorCode_MasterInternalError))
 		panic(r)
 	}
-	s.end(int((*rspp).Ret.RetCode))
+	code := int(errorcode.ErrorCode_MasterInternalError)
+	if rspp != nil && *rspp != nil && (*rspp).Ret != nil {
+		code = (*rspp).Ret.RetCode
+	}
+	s.end(code)
 }
 
 func (s *updateStages) enter(base context.Context, name string, attrs ...attribute.KeyValue) context.Context {

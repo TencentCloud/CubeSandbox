@@ -410,12 +410,13 @@ func TestStageAndRecordRetCodeHelpers(t *testing.T) {
 	_, finishUntraced := StageIfTraced(context.Background(), SpanTemplateDB)
 	finishUntraced(nil)
 
-	ctx, finishRoot := Stage(context.Background(), SpanCreate)
+	ctx, finishRoot := Stage(context.Background(), SpanCreate, Str(AttrRequestID, "req-1"))
+	SetAttrs(ctx, Str(AttrSandboxID, "sb-1"))
 	RecordRetCode(ctx, 500)
 	_, finishChild := StageIfTraced(ctx, SpanTemplateDB)
 	finishChild(errors.New("db failure"))
-	_, finishCodeChild := StageCodeIfTraced(ctx, SpanCreateCubelet)
-	finishCodeChild(SuccessCode)
+	_, codeChild := StartSpanIfTraced(ctx, SpanCreateCubelet)
+	codeChild.EndCode(SuccessCode)
 	finishRoot(nil)
 	flush()
 

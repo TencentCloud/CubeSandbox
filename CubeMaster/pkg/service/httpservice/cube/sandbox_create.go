@@ -12,6 +12,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
@@ -83,10 +84,17 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		metadata = webhook.UserMetadata(req.Labels)
 	}
 
-	ctx, createTrace := traceSandboxCreate(ctx, req)
+	ctx, createSpan := telemetry.StartSpan(ctx, telemetry.SpanCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.RequestID),
+		telemetry.Str(telemetry.AttrInstanceType, req.InstanceType),
+	)
 
 	defer func() {
-		createTrace.finish(req, int(rt.RetCode))
+		createSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrTemplateID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]),
+			telemetry.Str(AttrCreateMode, createMode(req)),
+		)
+		createSpan.EndCode(int(rt.RetCode))
 	}()
 
 	if err := createSandboxDealCubeboxCreateReqWithTemplateFn(ctx, req); err != nil {
@@ -115,7 +123,10 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	ret := createSandboxRunFn(ctx, req)
 	releaseUndispatchedSnapshotCreate(ctx, req, ret)
 	if ret != nil && ret.Ret != nil && ret.Ret.RetCode == int(errorcode.ErrorCode_Success) {
-		createTrace.setCreated(ret.SandboxID, ret.HostID)
+		createSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrSandboxID, ret.SandboxID),
+			telemetry.Str(telemetry.AttrNodeID, ret.HostID),
+		)
 		if err := registerCreatedSandboxRuntimeRef(ctx, req, ret); err != nil {
 			log.G(ctx).Warnf("register snapshot runtime ref after create failed: %v", err)
 		}
@@ -171,7 +182,8 @@ func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCube
 	if !strings.EqualFold(strings.TrimSpace(kind), templatecenter.TemplateKindSnapshot) {
 		return nil
 	}
-	ctx, endRef := traceRegisterRef(ctx, templateID)
+	ctx, endRef := telemetry.Stage(ctx, telemetry.SpanRegisterRef,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	defer func() { endRef(err) }()
 	if strings.TrimSpace(req.Annotations[constants.CubeAnnotationRuntimeSnapshotID]) == templateID &&
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationDesiredSandboxID]) == ret.SandboxID {

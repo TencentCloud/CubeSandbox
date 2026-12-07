@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/chi"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
@@ -210,9 +211,13 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 		CalleeAction: "CreateImage",
 	}
 
-	ctx, endTrace := traceImageCreate(ctx, req)
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrArtifactID,
+			req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]),
+	)
 	// Defer before recovery so it records the recovered response code.
-	defer func() { endTrace(rsp) }()
+	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	log.G(ctx).Errorf("CreateImageRequest:requestID=%s spec=%s", req.GetRequestID(), cubeimages.SafePrintImageSpec(req.GetSpec()))

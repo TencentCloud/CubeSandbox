@@ -27,6 +27,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -74,9 +75,15 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 
 	createReq := req.GetCreateRequest()
-	ctx, endTrace := traceAppSnapshot(ctx, req)
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageAppSnapshot,
+		telemetry.Str(telemetry.AttrRequestID, createReq.GetRequestID()),
+		telemetry.Str(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+	)
 	// Defer before recovery so it records the recovered response code.
-	defer func() { endTrace(rsp) }()
+	defer func() {
+		span.SetAttrs(telemetry.Str(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
+	}()
 
 	if createReq == nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat

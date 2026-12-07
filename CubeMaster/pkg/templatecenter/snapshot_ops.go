@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -189,7 +190,7 @@ func SubmitSandboxSnapshotWithTTL(ctx context.Context, requestID, sandboxID, hos
 		expiresAt = &expiry
 	}
 
-	stage := &snapshotPrepareStage{}
+	stage := &snapshotStage{}
 	ctx = withSnapshotPrepareStage(ctx, stage)
 	defer stage.finish(&err)
 
@@ -624,7 +625,7 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	if strings.TrimSpace(requestID) == "" {
 		return nil, errors.New("requestID is required")
 	}
-	stage := &snapshotPrepareStage{}
+	stage := &snapshotStage{}
 	prepareCtx, prepTrace := traceSnapshotRollbackPrepare(ctx, stage, requestID, sandboxID, snapshotID)
 	ctx = withSnapshotPrepareStage(ctx, stage)
 	defer stage.finish(&err)
@@ -1602,7 +1603,7 @@ func executeSnapshotCreateJob(ctx context.Context, info *sandboxtypes.TemplateIm
 	})
 	defer cancel()
 	jobCtx = withCheckpointNotification(jobCtx, req, sandboxID)
-	jobCtx = detachTemplateTrace(jobCtx, ctx)
+	jobCtx = telemetry.DetachTrace(jobCtx, ctx)
 	createReq, storedReq, err := buildSnapshotRequests(req, info.TemplateID, displayName)
 	if err != nil {
 		return nil, err
@@ -1646,10 +1647,10 @@ func executeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.Template
 		"node_ip":     nodeIP,
 	})
 	defer cancel()
-	jobCtx = detachTemplateTrace(jobCtx, ctx)
-	registerStage := &snapshotRegisterStage{}
+	jobCtx = telemetry.DetachTrace(jobCtx, ctx)
+	registerStage := &snapshotStage{}
 	jobCtx = withSnapshotRegisterStage(jobCtx, registerStage)
-	defer registerStage.finish()
+	defer registerStage.finish(nil)
 	snapshotPrepareStageFrom(ctx).end(nil)
 	if err := runSnapshotRollbackJob(jobCtx, info.JobID, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend); err != nil {
 		registerStage.end(err)

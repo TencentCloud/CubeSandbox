@@ -165,28 +165,64 @@ func EndWithCode(span trace.Span, code int) {
 	span.End()
 }
 
-// Stage starts a span and returns a finish function that ends it with err.
-func Stage(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
+// Attr is an OpenTelemetry span attribute so callers do not import otel/attribute directly.
+type Attr = attribute.KeyValue
+
+func Str(k, v string) Attr { return attribute.String(k, v) }
+
+func withAttrs(attrs []Attr) []trace.SpanStartOption {
+	if len(attrs) == 0 {
+		return nil
+	}
+	return []trace.SpanStartOption{trace.WithAttributes(attrs...)}
+}
+
+// Span wraps an active trace.Span without exposing go.opentelemetry.io/otel types to callers.
+type Span struct{ span trace.Span }
+
+func (s Span) SetAttrs(attrs ...Attr) {
+	if s.span != nil && len(attrs) > 0 {
+		s.span.SetAttributes(attrs...)
+	}
+}
+
+func (s Span) End(err error)    { End(s.span, err) }
+func (s Span) EndCode(code int) { EndWithCode(s.span, code) }
+
+func StartSpan(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx, span := Start(ctx, name, withAttrs(attrs)...)
+	return ctx, Span{span: span}
+}
+
+func StartSpanIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx, span := StartIfTraced(ctx, name, withAttrs(attrs)...)
+	return ctx, Span{span: span}
+}
+
+func StartGRPC(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx = ExtractGRPC(ctx)
+	opts := append([]trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}, withAttrs(attrs)...)
 	ctx, span := Start(ctx, name, opts...)
+	return ctx, Span{span: span}
+}
+
+func StartGRPCIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, Span) {
+	ctx = ExtractGRPC(ctx)
+	opts := append([]trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}, withAttrs(attrs)...)
+	ctx, span := StartIfTraced(ctx, name, opts...)
+	return ctx, Span{span: span}
+}
+
+// Stage starts a span and returns a finish function that ends it with err.
+func Stage(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	ctx, span := Start(ctx, name, withAttrs(attrs)...)
 	return ctx, func(err error) { End(span, err) }
 }
 
 // StageIfTraced starts a span only inside an existing trace and returns a finish function.
-func StageIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
-	ctx, span := StartIfTraced(ctx, name, opts...)
+func StageIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Context, func(error)) {
+	ctx, span := StartIfTraced(ctx, name, withAttrs(attrs)...)
 	return ctx, func(err error) { End(span, err) }
-}
-
-// StageCode starts a span and returns a finish function that ends it with a business return code.
-func StageCode(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
-	ctx, span := Start(ctx, name, opts...)
-	return ctx, func(code int) { EndWithCode(span, code) }
-}
-
-// StageCodeIfTraced starts a span only inside an existing trace and returns a code finish function.
-func StageCodeIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
-	ctx, span := StartIfTraced(ctx, name, opts...)
-	return ctx, func(code int) { EndWithCode(span, code) }
 }
 
 // mdCarrier preserves the lower-case keys required by gRPC metadata.

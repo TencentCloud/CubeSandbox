@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -33,9 +34,17 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
-	ctx, pauseRoot := traceUpdate(ctx, req, action)
-	// Registered before the logging defer so it ends last, once rsp is final.
-	defer func() { pauseRoot.finish(rsp) }()
+	ctx = telemetry.ExtractGRPC(ctx)
+	if action == constants.UpdateActionPause {
+		var span telemetry.Span
+		ctx, span = telemetry.StartGRPC(ctx, telemetry.SpanPause,
+			telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+			telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
+			telemetry.Str(telemetry.AttrAction, action),
+		)
+		// Registered before the logging defer so it ends last, once rsp is final.
+		defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
+	}
 	rt := &CubeLog.RequestTrace{
 		Action:       "Update",
 		RequestID:    req.RequestID,
@@ -77,9 +86,15 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	}
 	rt.CalleeAction = action
 
-	endPauseLock := pauseRoot.startLock(ctx, req.SandboxID)
+	var endPauseLock func(error)
+	if action == constants.UpdateActionPause {
+		_, endPauseLock = telemetry.StageIfTraced(ctx, telemetry.SpanPauseLock,
+			telemetry.Str(telemetry.AttrSandboxID, req.SandboxID))
+	}
 	unlock := s.sandboxLifecycleLocks.Lock(req.SandboxID)
-	endPauseLock()
+	if endPauseLock != nil {
+		endPauseLock(nil)
+	}
 	defer unlock()
 	defer recov.HandleCrash(func(panicError interface{}) {
 		log.G(ctx).Fatalf("Update panic info:%s, stack:%s", panicError, string(debug.Stack()))

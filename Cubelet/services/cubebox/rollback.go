@@ -72,7 +72,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	ctx, rt := startRollbackTrace(ctx, req, rsp)
 	// Registered first so it runs last: closes the active stage and the root,
 	// marking both failed on a panic and re-raising the original value.
-	defer rt.finish()
+	defer endRollbackTrace(&rt.stage, rt.root, rt.rsp)
 
 	if err := validateRollbackSandboxRequest(req); err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat

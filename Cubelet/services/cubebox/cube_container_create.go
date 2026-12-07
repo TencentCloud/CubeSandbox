@@ -63,6 +63,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/taskio"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/volumefile"
 	cgroupp "github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup"
@@ -1608,7 +1609,7 @@ func (l *local) runContainer(
 	if newContainer == nil {
 		newContainer = l.client.NewContainer
 	}
-	containerCtx, endContainer := traceRuntimeContainer(ctx)
+	containerCtx, endContainer := telemetry.Stage(ctx, telemetry.SpanRuntimeContainer)
 	c, err := newContainer(containerCtx, ci.ID, cOpts...)
 	if err != nil {
 		endContainer(err)
@@ -1678,7 +1679,7 @@ func (l *local) runContainer(
 	}
 
 	taskStart := time.Now()
-	taskCtx, endTask := traceRuntimeTask(ctx)
+	taskCtx, endTask := telemetry.Stage(ctx, telemetry.SpanRuntimeTask)
 	task, err := c.NewTask(taskCtx, ioCreater, taskOpts...)
 	if err != nil {
 		// Reap for every container, not only the pod. CubeShim answers
@@ -1746,7 +1747,7 @@ func (l *local) runContainer(
 	}
 	ci.ExitCh = exitCh
 
-	startCtx, endStart := traceRuntimeStart(ctx)
+	startCtx, endStart := telemetry.Stage(ctx, telemetry.SpanRuntimeStart)
 	if err := task.Start(startCtx); err != nil {
 		endStart(err)
 		return ret.Err(errorcode.ErrorCode_StartTaskFailed, err.Error())

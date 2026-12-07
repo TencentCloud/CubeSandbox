@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
@@ -735,7 +736,11 @@ func healthyTemplateNodes(instanceType string) []*node.Node {
 }
 
 func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *sandboxtypes.CreateCubeSandboxReq, targets []*node.Node, opts replicaRunOptions) ([]ReplicaStatus, error) {
-	ctx, endReplicate := traceTemplateReplicate(ctx, templateID, opts.JobID, opts.ArtifactID)
+	ctx, endReplicate := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateReplicate,
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+		telemetry.Str(telemetry.AttrJobID, opts.JobID),
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+	)
 	variantBuild := strings.EqualFold(
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true",
 	)
@@ -758,9 +763,13 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			endSlot := traceNodeSlot(ctx, target.ID(), opts.JobID, templateID)
+			_, endSlot := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
+				telemetry.Str(telemetry.AttrNodeID, target.ID()),
+				telemetry.Str(telemetry.AttrJobID, opts.JobID),
+				telemetry.Str(telemetry.AttrTemplateID, templateID),
+			)
 			sem <- struct{}{}
-			endSlot()
+			endSlot(nil)
 			defer func() { <-sem }()
 
 			replica, envdVersion := createReplicaOnNode(ctx, target, templateID, req, opts)
@@ -922,10 +931,15 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		LastErrorPhase:  ReplicaPhaseSnapshotting,
 		CleanupRequired: true,
 	}
-	rpcCtx, rpcSpan := traceNodeSnapshot(ctx, target.ID(), opts.ArtifactID, opts.JobID, templateID)
+	rpcCtx, rpcSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateNodeSnapshot,
+		telemetry.Str(telemetry.AttrNodeID, target.ID()),
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+		telemetry.Str(telemetry.AttrJobID, opts.JobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	nodeReq, err := cloneCreateRequest(req)
 	if err != nil {
-		rpcSpan.endErr(err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
@@ -936,7 +950,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		if target.HostFacts == nil {
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = "jfs template variant requires node host facts"
-			rpcSpan.endErr(errors.New(replica.ErrorMessage))
+			rpcSpan.End(errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
 		variantID, _, ok := hostcompat.TemplateVariantID(
@@ -945,7 +959,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		if !ok {
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = "jfs template variant requires cpuid_hash and host_kernel_release"
-			rpcSpan.endErr(errors.New(replica.ErrorMessage))
+			rpcSpan.End(errors.New(replica.ErrorMessage))
 			return replica, ""
 		}
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
@@ -955,7 +969,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 	ensureRuntimeTemplateRequest(nodeReq)
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
 	if err != nil {
-		rpcSpan.endErr(err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
@@ -966,12 +980,12 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		Backend:       storageBackendFromCreate(nodeReq),
 	})
 	if err != nil {
-		rpcSpan.endErr(err)
+		rpcSpan.End(err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
 		return replica, ""
 	}
-	rpcSpan.endCode(int(rsp.GetRet().GetRetCode()))
+	rpcSpan.EndCode(int(rsp.GetRet().GetRetCode()))
 	if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
 		replica.Phase = ReplicaPhaseFailed
 		if rsp.GetRet() != nil {
@@ -1960,9 +1974,11 @@ func syncCreateRedoImageJobAliasTx(tx *gorm.DB, templateID, alias string) error 
 
 func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 	cacheStart := time.Now()
-	endCache := traceTemplateCache(ctx, templateID)
+	_, cacheSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateCache,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	cached, cacheHit, cacheErr := getCachedTemplateRequest(templateID)
-	endCache(cacheHit)
+	cacheSpan.SetAttrs(telemetry.Bool(telemetry.AttrCacheHit, cacheHit))
+	cacheSpan.End(nil)
 	if cacheErr != nil {
 		return nil, cacheErr
 	}
@@ -2008,7 +2024,10 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
 			}
-			defCtx, endDefRead := traceDBRead(ctx, constants.TemplateDefinitionTableName)
+			defCtx, endDefRead := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDB,
+				telemetry.Str(telemetry.AttrOperation, "select"),
+				telemetry.Str(telemetry.AttrTable, constants.TemplateDefinitionTableName),
+			)
 			def, err := GetDefinition(defCtx, templateID)
 			endDefRead(err)
 			reportTemplateMetric(ctx, constants.MySQL, store.dbAddr, constants.ActionTemplateGetDefinition, time.Since(dbStart), 0)

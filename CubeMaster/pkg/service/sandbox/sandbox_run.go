@@ -26,6 +26,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -467,7 +468,10 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.masterRsp.HostIP = c.selectHost.HostIP()
 	}
 	calleeEndpoint := cubelet.GetCubeletAddr(c.selectHost.HostIP())
-	rpcCtx, rpcTrace := traceCreateCubelet(c.ctx, int(c.retryTimes)+1, c.selectHost.ID())
+	rpcCtx, rpcSpan := telemetry.StartSpan(c.ctx, telemetry.SpanCreateCubelet,
+		telemetry.Int(telemetry.AttrAttempt, int(c.retryTimes)+1),
+		telemetry.Str(telemetry.AttrNodeID, c.selectHost.ID()),
+	)
 	c.cubeletStartTime = time.Now()
 	result, err := createWithVolumeAdmission(rpcCtx, calleeEndpoint, c.cubeletReq, nil)
 	c.cubeletRsp, c.volumeGuarded = result.rsp, result.guarded
@@ -480,27 +484,27 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.volumeAdmissionFailed = true
 		switch {
 		case err != nil:
-			rpcTrace.endErr(err)
+			rpcSpan.End(err)
 			if status, ok := ret.FromError(err); ok {
 				c.setMasterRsp(int(status.Code()), status.Message())
 			} else {
 				c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "plugin volume Create outcome unknown")
 			}
 		case c.cubeletRsp.GetRet() == nil:
-			rpcTrace.endCode(int(errorcode.ErrorCode_Unknown))
+			rpcSpan.EndCode(int(errorcode.ErrorCode_Unknown))
 			c.setMasterRsp(int(errorcode.ErrorCode_Unknown), "missing plugin volume Create result")
 		default:
 			status := c.cubeletRsp.GetRet()
-			rpcTrace.endCode(int(status.GetRetCode()))
+			rpcSpan.EndCode(int(status.GetRetCode()))
 			c.setMasterRsp(int(status.GetRetCode()), status.GetRetMsg())
 		}
 		return false
 	}
 	if err != nil {
-		rpcTrace.endErr(err)
+		rpcSpan.End(err)
 		return c.errRetry(err)
 	}
-	rpcTrace.endCode(int(c.cubeletRsp.GetRet().GetRetCode()))
+	rpcSpan.EndCode(int(c.cubeletRsp.GetRet().GetRetCode()))
 	retry := c.errorCodeRetry()
 	if result.failureSettled && !retry {
 		status := c.cubeletRsp.GetRet()
@@ -552,7 +556,7 @@ func (c *createSandboxContext) dealSuccResult() {
 		var redisErr error
 		g.Go(func() error {
 			redisStart := time.Now()
-			endRedis := traceCreateRedis(c.ctx)
+			_, endRedis := telemetry.Stage(c.ctx, telemetry.SpanCreateRedis)
 			defer func() { endRedis(redisErr) }()
 			redisErr = c.setProxyToRedis()
 			c.redisCost = time.Since(redisStart)
@@ -560,8 +564,8 @@ func (c *createSandboxContext) dealSuccResult() {
 		})
 		g.Go(func() error {
 			specStart := time.Now()
-			endSpec := traceCreateSpec(c.ctx)
-			defer endSpec()
+			_, endSpec := telemetry.Stage(c.ctx, telemetry.SpanCreateSpec)
+			defer endSpec(nil)
 			c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
 			return nil
@@ -718,7 +722,7 @@ func (c *createSandboxContext) schedule() (err error) {
 		return nil
 	}
 
-	endSchedule := traceCreateSchedule(c.ctx)
+	_, endSchedule := telemetry.Stage(c.ctx, telemetry.SpanCreateSchedule)
 	defer func() { endSchedule(err) }()
 
 	c.selectHost, err = scheduler.Select(c.selctx)
@@ -743,9 +747,10 @@ func (c *createSandboxContext) backoffRetryDelay() {
 	}
 
 	if c.delay > 0 {
-		endBackoff := traceCreateBackoff(c.ctx, c.delay)
+		_, endBackoff := telemetry.Stage(c.ctx, telemetry.SpanCreateBackoff,
+			telemetry.Int64(telemetry.AttrWaitMS, c.delay.Milliseconds()))
 		time.Sleep(c.delay)
-		endBackoff()
+		endBackoff(nil)
 	}
 }
 

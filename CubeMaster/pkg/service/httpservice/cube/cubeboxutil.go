@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
@@ -430,7 +431,7 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
-	ctx, endTemplate := traceCreateTemplate(ctx)
+	ctx, endTemplate := telemetry.Stage(ctx, telemetry.SpanCreateTemplate)
 	defer func() { endTemplate(err) }()
 
 	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
@@ -503,7 +504,8 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		return errors.New("templateID is empty")
 	}
 	stageStart := time.Now()
-	requestCtx, endRequest := traceTemplateRequest(ctx, templateID)
+	requestCtx, endRequest := telemetry.Stage(ctx, telemetry.SpanTemplateRequest,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
 	endRequest(err)
@@ -512,7 +514,8 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
 	stageStart = time.Now()
-	kindCtx, endKind := traceTemplateKind(ctx, templateID)
+	kindCtx, endKind := telemetry.Stage(ctx, telemetry.SpanTemplateKind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
 	endKind(err)
@@ -523,9 +526,10 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart = time.Now()
 	if shared || skipTemplateLocalityReady(ctx, templateID) {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
-		markTemplateLocalitySkipped(ctx)
+		telemetry.SetAttrs(ctx, telemetry.Bool(telemetry.AttrLocalitySkipped, true))
 	} else {
-		localityCtx, endLocality := traceTemplateLocality(ctx, templateID)
+		localityCtx, endLocality := telemetry.Stage(ctx, telemetry.SpanTemplateLocality,
+			telemetry.Str(telemetry.AttrTemplateID, templateID))
 		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
 		endLocality(err)
@@ -543,7 +547,8 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		resolved.Kind = templateKind
 	}
 	bindStart := time.Now()
-	endBind := traceTemplateBind(ctx, templateID)
+	_, endBind := telemetry.Stage(ctx, telemetry.SpanTemplateBind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	defer func() {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
 		endBind(err)

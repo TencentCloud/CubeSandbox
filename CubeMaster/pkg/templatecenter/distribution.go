@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
@@ -214,7 +215,8 @@ func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica
 }
 
 func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string) (readyTargets []*node.Node, expected, ready, failed int32, err error) {
-	ctx, endDistribute := traceDistribute(ctx, artifact, templateID, jobID)
+	ctx, endDistribute := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDistribute,
+		distributeSpanAttrs(artifact, templateID, jobID)...)
 	defer func() { endDistribute(err) }()
 	if err = ensureArtifactDistributable(ctx, artifact); err != nil {
 		return nil, 0, 0, 0, err
@@ -306,7 +308,8 @@ func distributionWorkerCount() int {
 // write selects how per-node replica rows are persisted; placement rows are always
 // recorded, so cleanup and the sweep see the real ext4 coverage.
 func distributeRootfsArtifactToNodes(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string, targets []*node.Node, write replicaWrite) ([]*node.Node, int32, int32, int32, error) {
-	ctx, endDistribute := traceDistribute(ctx, artifact, templateID, jobID)
+	ctx, endDistribute := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateDistribute,
+		distributeSpanAttrs(artifact, templateID, jobID)...)
 	readyTargets, expected, ready, failed, err := distributeRootfsArtifactToNodesCore(ctx, req, generatedReq, artifact, templateID, jobID, targets, write)
 	endDistribute(err)
 	return readyTargets, expected, ready, failed, err
@@ -349,12 +352,21 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			endSlot := traceNodeSlot(ctx, target.ID(), jobID, templateID)
+			_, endSlot := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateNodeSlot,
+				telemetry.Str(telemetry.AttrNodeID, target.ID()),
+				telemetry.Str(telemetry.AttrJobID, jobID),
+				telemetry.Str(telemetry.AttrTemplateID, templateID),
+			)
 			sem <- struct{}{}
-			endSlot()
+			endSlot(nil)
 			defer func() { <-sem }()
 
-			rpcCtx, rpcSpan := traceNodeImage(ctx, target.ID(), artifact.ArtifactID, jobID, templateID)
+			rpcCtx, rpcSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateNodeImage,
+				telemetry.Str(telemetry.AttrNodeID, target.ID()),
+				telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
+				telemetry.Str(telemetry.AttrJobID, jobID),
+				telemetry.Str(telemetry.AttrTemplateID, templateID),
+			)
 			var replica ReplicaStatus
 			if write != replicaWriteNone {
 				replica = buildReplicaForDistribution(target, generatedReq, artifact.ArtifactID, jobID)
@@ -364,9 +376,9 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 				Spec:      spec,
 			})
 			if err != nil {
-				rpcSpan.endErr(err)
+				rpcSpan.End(err)
 			} else {
-				rpcSpan.endCode(int(rsp.GetRet().GetRetCode()))
+				rpcSpan.EndCode(int(rsp.GetRet().GetRetCode()))
 			}
 			lock.Lock()
 			defer lock.Unlock()

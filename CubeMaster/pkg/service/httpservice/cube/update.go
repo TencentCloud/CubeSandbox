@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
@@ -30,7 +31,7 @@ func handleUpdateAction(c *gin.Context) {
 	}
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
 	defer func() {
-		recordHTTPRetCode(c.Request.Context(), retCode)
+		telemetry.RecordRetCode(c.Request.Context(), retCode)
 	}()
 	req := &types.UpdateRequest{}
 	if err := utils.DecodeHttpBody(c.Request.Body, req); err != nil {

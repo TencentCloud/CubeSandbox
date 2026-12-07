@@ -27,6 +27,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow/provider"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -529,7 +530,7 @@ func (e *Engine) AddFlow(k string, f *Workflow) {
 
 func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error) {
 	if flow, ok := e.workflows[do]; ok {
-		ctx, endFlow := traceWorkflow(ctx, do, flow.ID())
+		ctx, endFlow := startFlowStage(ctx, do, telemetry.SpanWorkflow, telemetry.Str(telemetry.AttrWorkflow, flow.ID()))
 		defer func() { endFlow(err) }()
 
 		start := time.Now()
@@ -672,7 +673,7 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 	if rt == nil {
 		return fmt.Errorf("missing trace info in context")
 	}
-	stepCtx, endStep := traceStep(ctx, do, step.ID())
+	stepCtx, endStep := startFlowStage(ctx, do, telemetry.SpanStep, telemetry.Str(telemetry.AttrStep, step.ID()))
 	eg, ctxWithCancel := errgroup.WithContext(stepCtx)
 	for i := range step.Actions {
 		flow := step.Actions[i]
@@ -680,7 +681,8 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 		eg.Go(func() (err error) {
 			// Registered before HandleCrash so it runs after it on panic
 			// unwinding, and records the error HandleCrash synthesised.
-			actionCtx, endAction := traceAction(ctxWithCancel, do, flow.ID())
+			actionCtx, endAction := startFlowStage(ctxWithCancel, do, telemetry.SpanAction,
+				telemetry.Str(telemetry.AttrWorkflow, do), telemetry.Str(telemetry.AttrAction, flow.ID()))
 			defer func() { endAction(err) }()
 			defer recov.HandleCrash(func(panicError interface{}) {
 				err = ret.Errorf(errorcode.ErrorCode_Unknown, "flow[%v] do %s panic :%v %v", flow.ID(), do, panicError, string(debug.Stack()))
@@ -780,7 +782,7 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 	// Use a fresh deadline for rollback while retaining the create trace parent.
 	createCtx := ctx
 	ctx = namespaces.WithNamespace(context.Background(), namespace)
-	ctx = detachFlowTrace(ctx, createCtx)
+	ctx = telemetry.DetachTrace(ctx, createCtx)
 	timeout := config.GetCommon().CommonTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second

@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
 )
 
@@ -88,16 +89,22 @@ func (r *Reporter) Report(ctx context.Context, jobID string, fields map[string]a
 	backoff := reportBaseBackoff
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		attemptCtx, endAttempt := traceReportAttempt(ctx, terminal, jobID, attempt)
+		attemptCtx, attemptSpan := ctx, telemetry.Span{}
+		if terminal {
+			attemptCtx, attemptSpan = telemetry.StartClientSpanIfTraced(ctx, telemetry.SpanTemplateArtifactReportAttempt,
+				telemetry.Str(telemetry.AttrJobID, jobID),
+				telemetry.Int(telemetry.AttrAttempt, attempt),
+			)
+		}
 		retryable, err := r.postOnce(attemptCtx, url, body)
 		if err == nil {
-			endAttempt(nil)
+			attemptSpan.End(nil)
 			if attempt > 1 {
 				log.G(ctx).Infof("report status succeeded on attempt %d: job_id=%s", attempt, jobID)
 			}
 			return nil
 		}
-		endAttempt(err)
+		attemptSpan.End(err)
 		lastErr = err
 		if !retryable {
 			return err
@@ -110,7 +117,14 @@ func (r *Reporter) Report(ctx context.Context, jobID string, fields map[string]a
 
 		// Use a timer rather than time.Sleep so a canceled context aborts
 		// the wait immediately.
-		waitCtx, endBackoff := traceReportBackoff(ctx, terminal, jobID, attempt, backoff)
+		waitCtx, endBackoff := ctx, func(error) {}
+		if terminal {
+			waitCtx, endBackoff = telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactReportBackoff,
+				telemetry.Str(telemetry.AttrJobID, jobID),
+				telemetry.Int(telemetry.AttrAttempt, attempt),
+				telemetry.Int64(telemetry.AttrWaitMS, backoff.Milliseconds()),
+			)
+		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-waitCtx.Done():
@@ -139,7 +153,7 @@ func (r *Reporter) postOnce(ctx context.Context, url string, body []byte) (retry
 	if r.token != "" {
 		req.Header.Set(constants.TemplateCallbackTokenHeader, r.token)
 	}
-	injectReportTrace(ctx, req.Header)
+	telemetry.InjectHTTP(ctx, req.Header)
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -102,8 +103,8 @@ func handleRedoTemplateAction(c *gin.Context) {
 
 func createTemplateFromImage(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
-	ctx, submitTrace := traceTemplateImageSubmit(r.Context())
-	defer func() { submitTrace.finish(retCode) }()
+	ctx, submitSpan := telemetry.StartSpan(r.Context(), telemetry.SpanTemplateImageSubmit)
+	defer func() { submitSpan.EndCode(retCode) }()
 
 	req, envdPayload, err := parseCreateTemplateFromImageRequest(r)
 	if err != nil {
@@ -140,7 +141,12 @@ func createTemplateFromImage(r *http.Request, rt *CubeLog.RequestTrace) interfac
 		}
 	}
 	if job != nil && normalizedReq != nil {
-		submitTrace.setJob(job.JobID, normalizedReq.TemplateID, normalizedReq.RequestID, normalizedReq.InstanceType)
+		submitSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrJobID, job.JobID),
+			telemetry.Str(telemetry.AttrTemplateID, normalizedReq.TemplateID),
+			telemetry.Str(telemetry.AttrRequestID, normalizedReq.RequestID),
+			telemetry.Str(telemetry.AttrInstanceType, normalizedReq.InstanceType),
+		)
 	}
 	retCode = int(errorcode.ErrorCode_Success)
 	// Only a job still awaiting a build (PENDING) needs forwarding to TC.

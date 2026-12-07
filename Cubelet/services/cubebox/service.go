@@ -34,6 +34,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/createid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
@@ -335,7 +336,12 @@ func (s *service) gatePausedReplace(ctx context.Context, req *cubebox.RunCubeSan
 }
 
 func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
-	ctx, tr := traceCreate(ctx, req)
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrInstanceType, req.GetInstanceType()),
+		telemetry.Str(telemetry.AttrTemplateID,
+			req.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+	)
 	rsp := &cubebox.RunCubeSandboxResponse{
 		RequestID: req.RequestID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
@@ -357,11 +363,18 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		}
 	}()
 	// Registered first, so it runs after the defers below have filled rsp in.
-	defer func() { tr.finish(rsp) }()
+	defer func() {
+		span.SetAttrs(telemetry.Str(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
+	}()
 
 	// Stamped before any early failure so a failed restore is still attributed to the resume path.
 	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		tr.markResume(req)
+		span.SetAttrs(
+			telemetry.Str(telemetry.AttrAction, "resume"),
+			telemetry.Str(telemetry.AttrSnapshotID,
+				strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])),
+		)
 	}
 	if b := strings.TrimSpace(req.GetBackend()); b != "" {
 		if req.Annotations == nil {
@@ -393,9 +406,10 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
 	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		lockCtx, endLock := traceCreateLock(ctx, sid)
+		lockCtx, endLock := telemetry.Stage(ctx, telemetry.SpanCreateLock,
+			telemetry.Str(telemetry.AttrSandboxID, sid))
 		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, sid)
-		endLock()
+		endLock(nil)
 		if lockErr != nil {
 			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry Resume after 2 seconds"
 			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
@@ -764,7 +778,8 @@ func getAllocatedPort(createInfo *workflow.CreateContext) []*cubebox.PortMapping
 }
 
 func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
-	ctx, endTrace := traceDestroy(ctx, req.GetSandboxID())
+	ctx, span := telemetry.StartGRPCIfTraced(ctx, telemetry.SpanDelete,
+		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()))
 	if s.restarts != nil {
 		s.restarts.Stop(req.GetSandboxID())
 	}
@@ -774,7 +789,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 		ExtInfo:   map[string][]byte{},
 	}
-	defer func() { endTrace(rsp) }()
+	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 	start := time.Now()
 	destroyInfo := &workflow.DestroyContext{
 		DestroyInfo: req,

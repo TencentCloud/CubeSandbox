@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -44,9 +45,20 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 	requestID = strings.TrimSpace(requestID)
 	reusedExistingJob := false
 	jobID := ""
-	ctx, endSubmit := traceTemplateCommitSubmit(ctx, requestID, sandboxID, templateID, nodeID, nodeIP)
+	ctx, submitSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateCommitSubmit,
+		telemetry.Str(telemetry.AttrRequestID, requestID),
+		telemetry.Str(telemetry.AttrSandboxID, sandboxID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+		telemetry.Str(telemetry.AttrNodeID, nodeID),
+		telemetry.Str(telemetry.AttrNodeIP, nodeIP),
+	)
 	defer func() {
-		endSubmit(jobID, reusedExistingJob, err)
+		attrs := []telemetry.Attr{telemetry.Bool(telemetry.AttrReused, reusedExistingJob)}
+		if jobID != "" {
+			attrs = append(attrs, telemetry.Str(telemetry.AttrJobID, jobID))
+		}
+		submitSpan.SetAttrs(attrs...)
+		submitSpan.End(err)
 	}()
 
 	if !isReady() {
@@ -162,7 +174,7 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 	// job invisible to the response. Match the sibling SubmitTemplateImage()
 	// path: detach the context (so HTTP client disconnects do not cancel the
 	// background work) and dispatch onto a fresh goroutine.
-	jobCtx := detachTemplateTrace(detachTemplateImageJobContext(ctx, "template_commit", map[string]any{
+	jobCtx := telemetry.DetachTrace(detachTemplateImageJobContext(ctx, "template_commit", map[string]any{
 		"job_id":          jobID,
 		"template_id":     templateID,
 		"attempt_no":      attemptNo,
