@@ -85,6 +85,9 @@
             - name: CUBE_COS_LOCK_DIR
               value: {{ printf "%s/run/volume-cos" .Values.hostPaths.dataCubelet | quote }}
             {{- end }}
+            {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.cubeNode.env "collector" "node")) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.cubeNode.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

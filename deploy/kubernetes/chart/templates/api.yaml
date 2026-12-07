@@ -70,6 +70,9 @@ spec:
               value: {{ .Values.controlPlane.api.sandboxDomain | quote }}
             - name: CUBE_API_ALLOW_GET_HOST_PORT
               value: {{ .Values.controlPlane.api.allowGetHostPort | default false | quote }}
+            {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.controlPlane.api.env "collector" "component")) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.controlPlane.api.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

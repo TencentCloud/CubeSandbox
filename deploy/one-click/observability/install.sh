@@ -14,6 +14,7 @@ OTELCOL_VERSION="0.162.0"
 PROMETHEUS_VERSION="3.13.4"
 LOKI_VERSION="3.7.9"
 ELASTICSEARCH_VERSION="8.17.3"
+TEMPO_VERSION="2.10.10"
 GRAFANA_VERSION="10.4.18"
 
 log() { echo "[cube-observability] $*" >&2; }
@@ -139,6 +140,19 @@ logs_backend() {
   esac
 }
 
+traces_enabled() {
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) return 0 ;;
+    0|false) return 1 ;;
+    *) die "CUBE_TRACES_ENABLED must be 0 or 1 (also accepts true or false)" ;;
+  esac
+}
+
+# Tempo is bundled only when traces are on and no external receiver is set.
+bundled_tempo() {
+  traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" ]]
+}
+
 usage() {
   cat <<'EOF'
 Usage: ./deploy/one-click/observability/install.sh <command> [sub-action]
@@ -157,11 +171,12 @@ Commands:
                       scrape-job emits a job for an external Prometheus; it installs nothing
   loki                Manage Loki 3.7.9 (:3100, OTLP)          [install|render|uninstall]
   elasticsearch | es  Manage optional Elasticsearch log backend [install|render|uninstall]
+  tempo               Manage Tempo 2.10.10 (OTLP/gRPC :4417)   [install|render|uninstall]
   grafana             Manage Grafana OSS 10.4.18 (:3001)       [install|dashboards|render|uninstall]
   dashboards          Import datasources & final dashboards into an existing Grafana via HTTP API
   status              Check Cubelet, Collector, Prometheus, selected logs backend, and Grafana
-  render              Render config files without installing   [all|cvm|prometheus|loki|es|grafana]
-  uninstall           Uninstall components                     [all|backend|cvm|prometheus|loki|es|grafana]
+  render              Render config files without installing   [all|cvm|prometheus|loki|es|tempo|grafana]
+  uninstall           Uninstall components                     [all|backend|cvm|prometheus|loki|es|tempo|grafana]
   versions            Print pinned component versions and dashboard summary
 
 Common Environment Variables:
@@ -174,6 +189,9 @@ Common Environment Variables:
   CUBE_LOGS_OTLP_HTTP_ENDPOINT      OTLP logs base URL (default Loki: http://<loki-ip>:3100/otlp)
   CUBE_LOGS_ES_ENDPOINT             Optional Elasticsearch URL instead of OTLP
   CUBE_LOGS_ES_INDEX                Optional Elasticsearch index name (default: cubesandbox-logs)
+  CUBE_TRACES_ENABLED               Collect component traces (0/1, default 0); bundles Tempo when no endpoint is set
+  CUBE_TRACES_GUEST_ENABLED         Also pull cube-agent spans inside sandboxes (0/1, default 0)
+  CUBE_TRACES_OTLP_ENDPOINT         External OTLP/gRPC trace receiver (default bundled Tempo: http://<tempo-ip>:4417)
   GRAFANA_URL                       Existing Grafana URL for 'dashboards' command (default: http://127.0.0.1:3001)
 EOF
 }
@@ -185,6 +203,7 @@ CubeSandbox Observability Suite — Component Versions:
   - Prometheus LTS                  : v${PROMETHEUS_VERSION} (default :9092, OTLP + Remote Write enabled)
   - Loki (default logs backend)      : v${LOKI_VERSION} (default :3100, native OTLP/HTTP)
   - Elasticsearch (optional)         : v${ELASTICSEARCH_VERSION} (default :9200)
+  - Tempo (traces, optional)         : v${TEMPO_VERSION} (OTLP/gRPC :4417, query 127.0.0.1:3200)
   - Grafana OSS                     : v${GRAFANA_VERSION} (default :3001, schemaVersion: 39)
   - Dashboards                      :
       1) cubesandbox-cluster.json     (cluster metrics, Prometheus)
@@ -193,6 +212,7 @@ CubeSandbox Observability Suite — Component Versions:
       4) cubesandbox-components.json  (component metrics, Prometheus)
       5) cubesandbox-network.json     (network metrics, Prometheus)
       6) cubesandbox-logs*.json       (selected log backend)
+      7) cubesandbox-traces.json      (traces, Prometheus span metrics + Tempo; when traces are on)
 EOF
 }
 
@@ -212,6 +232,14 @@ install_backend() {
       "${SCRIPT_DIR}/elasticsearch/install.sh" install
       ;;
   esac
+
+  if bundled_tempo; then
+    log "=== Installing Tempo ${TEMPO_VERSION} (OTLP/gRPC :4417) for traces ==="
+    "${SCRIPT_DIR}/tempo/install.sh" install
+    export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+  else
+    "${SCRIPT_DIR}/tempo/install.sh" uninstall >/dev/null 2>&1 || true
+  fi
 
   log "=== [3/3] Installing Grafana ${GRAFANA_VERSION} (:3001) & Provisioning Dashboards ==="
   export CUBE_GRAFANA_PROMETHEUS_URL="${CUBE_GRAFANA_PROMETHEUS_URL:-http://127.0.0.1:9092}"
@@ -247,6 +275,9 @@ install_all() {
   else
     export CUBE_LOGS_ES_ENDPOINT="${CUBE_LOGS_ES_ENDPOINT:-http://127.0.0.1:9200}"
   fi
+  if traces_enabled; then
+    export CUBE_TRACES_OTLP_ENDPOINT="${CUBE_TRACES_OTLP_ENDPOINT:-http://127.0.0.1:4417}"
+  fi
   "${SCRIPT_DIR}/otelcol/install.sh" install
 
   log "=== Full observability stack installed successfully ==="
@@ -275,6 +306,10 @@ install_cvm() {
       export CUBE_LOGS_ES_ENDPOINT="http://${control_ip}:9200"
       log "auto-derived CUBE_LOGS_ES_ENDPOINT=${CUBE_LOGS_ES_ENDPOINT} from one-click control plane IP"
     fi
+  fi
+  if traces_enabled && [[ -z "${CUBE_TRACES_OTLP_ENDPOINT:-}" && -n "${control_ip}" ]]; then
+    export CUBE_TRACES_OTLP_ENDPOINT="http://${control_ip}:4417"
+    log "auto-derived CUBE_TRACES_OTLP_ENDPOINT=${CUBE_TRACES_OTLP_ENDPOINT} from one-click control plane IP"
   fi
 
   "${SCRIPT_DIR}/otelcol/install.sh" "${sub_action}"
@@ -422,6 +457,14 @@ check_status() {
     fi
   fi
 
+  if bundled_tempo; then
+    if curl -fsS --max-time 2 "http://127.0.0.1:3200/ready" >/dev/null 2>&1; then
+      echo " [OK]   Tempo Server             (127.0.0.1:3200/ready)"
+    else
+      echo " [DOWN] Tempo Server             (127.0.0.1:3200/ready)"
+    fi
+  fi
+
   if curl -fsS --max-time 2 "${graf_url%/}/api/health" >/dev/null 2>&1; then
     echo " [OK]   Grafana Server           (${graf_url%/})"
     echo "        -> Cluster Metrics   : ${graf_url%/}/d/cubesandbox-cluster"
@@ -430,6 +473,9 @@ check_status() {
     echo "        -> Component Metrics : ${graf_url%/}/d/cubesandbox-components"
     echo "        -> Network Metrics   : ${graf_url%/}/d/cubesandbox-network"
     echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
+    if traces_enabled; then
+      echo "        -> Traces Dashboard  : ${graf_url%/}/d/cubesandbox-traces"
+    fi
   else
     echo " [DOWN] Grafana Server           (${graf_url%/})"
   fi
@@ -450,6 +496,13 @@ render_configs() {
       local metrics_otlp="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
       if [[ -z "${metrics_otlp}" && -z "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
         metrics_otlp="http://127.0.0.1:9092/api/v1/otlp"
+      fi
+      if bundled_tempo; then
+        "${SCRIPT_DIR}/tempo/install.sh" render
+        export CUBE_GRAFANA_TEMPO_URL="${CUBE_GRAFANA_TEMPO_URL:-http://127.0.0.1:3200}"
+      fi
+      if traces_enabled; then
+        export CUBE_TRACES_OTLP_ENDPOINT="${CUBE_TRACES_OTLP_ENDPOINT:-http://127.0.0.1:4417}"
       fi
       CUBE_METRICS_OTLP_HTTP_ENDPOINT="${metrics_otlp}" \
         "${SCRIPT_DIR}/otelcol/install.sh" render
@@ -474,11 +527,14 @@ render_configs() {
     elasticsearch|es)
       "${SCRIPT_DIR}/elasticsearch/install.sh" render
       ;;
+    tempo)
+      "${SCRIPT_DIR}/tempo/install.sh" render
+      ;;
     grafana)
       "${SCRIPT_DIR}/grafana/install.sh" render
       ;;
     *)
-      die "unknown render target: ${target} (expected all|cvm|prometheus|loki|es|grafana)"
+      die "unknown render target: ${target} (expected all|cvm|prometheus|loki|es|tempo|grafana)"
       ;;
   esac
 }
@@ -489,12 +545,14 @@ uninstall_target() {
     all)
       "${SCRIPT_DIR}/otelcol/install.sh" uninstall || true
       "${SCRIPT_DIR}/grafana/install.sh" uninstall || true
+      "${SCRIPT_DIR}/tempo/install.sh" uninstall || true
       "${SCRIPT_DIR}/loki/install.sh" uninstall || true
       "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall || true
       "${SCRIPT_DIR}/prometheus/install.sh" uninstall || true
       ;;
     backend)
       "${SCRIPT_DIR}/grafana/install.sh" uninstall || true
+      "${SCRIPT_DIR}/tempo/install.sh" uninstall || true
       "${SCRIPT_DIR}/loki/install.sh" uninstall || true
       "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall || true
       "${SCRIPT_DIR}/prometheus/install.sh" uninstall || true
@@ -511,11 +569,14 @@ uninstall_target() {
     elasticsearch|es)
       "${SCRIPT_DIR}/elasticsearch/install.sh" uninstall
       ;;
+    tempo)
+      "${SCRIPT_DIR}/tempo/install.sh" uninstall
+      ;;
     grafana)
       "${SCRIPT_DIR}/grafana/install.sh" uninstall
       ;;
     *)
-      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|loki|es|grafana)"
+      die "unknown uninstall target: ${target} (expected all|backend|cvm|prometheus|loki|es|tempo|grafana)"
       ;;
   esac
 }
@@ -544,6 +605,9 @@ case "${cmd}" in
     ;;
   elasticsearch|es)
     "${SCRIPT_DIR}/elasticsearch/install.sh" "${1:-install}"
+    ;;
+  tempo)
+    "${SCRIPT_DIR}/tempo/install.sh" "${1:-install}"
     ;;
   grafana)
     "${SCRIPT_DIR}/grafana/install.sh" "${1:-install}"

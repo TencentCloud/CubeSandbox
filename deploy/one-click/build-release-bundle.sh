@@ -1036,6 +1036,7 @@ for _mf in \
   prometheus/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${PACKAGE_ROOT}/observability/${_mf}"
 done
@@ -1046,6 +1047,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
@@ -1130,6 +1132,7 @@ for _mf in \
   prometheus/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${DIST_ROOT}/observability/${_mf}"
 done
@@ -1140,6 +1143,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"

@@ -2597,8 +2597,6 @@ if [[ "${DEPLOY_ROLE}" == control ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_API_ALLOW_GET_HOST_PORT" "${CUBE_API_ALLOW_GET_HOST_PORT:-false}"
 MIRROR="${MIRROR:-}"
 case "${MIRROR}" in
@@ -2877,6 +2875,16 @@ for _obs_key in "${ONE_CLICK_OBSERVABILITY_INTENT_KEYS[@]}"; do
     remove_env_kv "${RUNTIME_ENV_FILE}" "${_obs_key}"
   fi
 done
+
+resolve_one_click_trace_env
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"
+# An empty value here would override a CUBE_GUEST_TRACE set in a unit drop-in.
+if [[ "${CUBE_GUEST_TRACE}" == "1" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE" "1"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_GUEST_TRACE"
+fi
 
 chmod +x "${INSTALL_PREFIX}/Cubelet/bin/"*
 chmod +x "${INSTALL_PREFIX}/cube-vs/network/bin/"* 2>/dev/null || true

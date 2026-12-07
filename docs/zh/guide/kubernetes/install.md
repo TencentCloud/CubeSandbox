@@ -164,7 +164,7 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 **链路追踪（可选）**
 
-如需将沙箱生命周期 span 导出到外部 OTLP/gRPC 接收端，请在各组件的 `env` 数组中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
+如需导出沙箱生命周期 span，请随可观测栈设置 `observability.traces.enabled=true`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
 
 
 ## 5. Helm 安装
@@ -318,53 +318,35 @@ bootstrap:
 
 ### 8.4 链路追踪配置
 
-链路追踪默认关闭，chart 也不会安装任何接收端。如需导出沙箱生命周期 span，请在**安装前**
-为 `runtime-values.yaml` 中各组件的 `env` 数组添加 `OTEL_EXPORTER_OTLP_ENDPOINT`。
-
-接收端为外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo
-的 OTLP/gRPC 接收端均可。该值的格式为 `http://<receiver-host>:<OTLP-gRPC-port>`
-（明文），其中 `receiver-host` 为接收端实际的 IP 或 DNS 名称，`OTLP-gRPC-port`
-为其 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。
-例如：
+链路追踪默认关闭，属于可观测栈的一部分，随可观测开关一起开启：
 
 ```yaml
-controlPlane:
-  api:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  master:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  templateCenter:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-cubeNode:
-  env:
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: http://10.0.0.5:4317
+observability:
+  enabled: true
+  traces:
+    enabled: true
+    # 可选：对之后新建的沙箱同时拉取 cube-agent span
+    guest:
+      enabled: true
+    # 可选：外部 OTLP/gRPC 接收端；为空时使用集群内 Tempo
+    otlpEndpoint: ""
 ```
 
-这些就是普通的 Helm values：该 overlay 由与第 5 节相同的 `helm upgrade --install` 命令合并，因此全新安装与升级都适用。组件的 `env` 数组会**整体替换** chart 默认值，请保留 chart 已为该组件设置的条目，而不是直接覆盖整个列表。
+chart 会为 CubeAPI、CubeMaster、CubeTemplateCenter（指向 `component-otelcol` Service）以及 cube-node Pod（指向节点 IP 上的 `node-otelcol`，Cubelet 及其启动的 CubeShim 继承该设置）设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`，因此同一条 `helm upgrade --install` 会滚动一次这些 Pod。Collector 补充集群与节点资源属性，导出到 Tempo（或 `observability.traces.otlpEndpoint`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。将 `observability.traces.enabled=false` 后重新应用即可关闭。
 
-如需再次关闭链路追踪，请为各组件把端点设为显式空字符串（`value: ""`），并用与第 5 节相同的 `helm upgrade --install` 命令重新应用——空值即关闭导出。
+若要直接导出到自备的 OTLP/**gRPC** 接收端，可在对应组件的 `env` 数组（`controlPlane.api.env`、`controlPlane.master.env`、`controlPlane.templateCenter.env`、`cubeNode.env`）中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`（或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`），取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，chart 不会再改动该组件的导出地址。组件的 `env` 数组会**替换** chart 默认值，请保留 chart 已为该组件设置的条目。
 
-`cubeNode.env` 同时作用于 Cubelet **和** 它启动的 CubeShim。Helm 会把更新后的 env 应用到计算节点 Pod（无需额外手动滚动重建），因此 Pod 生效后，现有沙箱的 CubeMaster/Cubelet 请求 span 即可正常产出。
-
-CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程：已在运行的 shim 会保留原有设置，只有新起的 shim 才继承更新后的 env，因此仅 CubeShim 的 span 取决于是否新建了 shim 进程。
+CubeShim 是 Cubelet 内嵌的 containerd shim 管理器启动的独立进程：已在运行的 shim 保留旧设置，只有新建的 shim 才继承更新后的环境变量，因此仅 CubeShim 的 span 需要等待新的 shim 进程创建。
 
 各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
 
-可按 trace ID 在后端查询，或用 TraceQL，例如：
+查看 trace 时，可在后端按 trace ID 检索，或使用 TraceQL，例如：
 
 ```traceql
 { resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
 ```
 
-被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
-
+被追踪的工作流、可用于检索的 span 属性以及阶段耗时的解读方法，见 [分布式链路追踪](../tracing.md)。
 
 ---
 

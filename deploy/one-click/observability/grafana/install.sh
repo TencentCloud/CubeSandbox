@@ -7,6 +7,7 @@
 #   - cubesandbox-cluster.json / cubesandbox-node.json / cubesandbox-sandbox.json
 #   - cubesandbox-components.json / cubesandbox-network.json
 #   - cubesandbox-logs.json (selected log backend)
+#   - cubesandbox-traces.json and a Tempo datasource (when traces are on)
 # Also supports importing datasources & dashboards into an existing Grafana
 # instance via HTTP API (`./install.sh dashboards`).
 set -euo pipefail
@@ -193,6 +194,18 @@ loki_url() {
   printf '%s' "${value}"
 }
 
+traces_enabled() {
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Empty when traces go to an external receiver that Grafana cannot query here.
+tempo_url() {
+  printf '%s' "${CUBE_GRAFANA_TEMPO_URL:-}"
+}
+
 logs_dashboard_file() {
   if [[ "$(logs_backend)" == "elasticsearch" ]]; then
     printf '%s/cubesandbox-logs-elasticsearch.json' "${DASHBOARD_DIR}"
@@ -295,6 +308,9 @@ require_config() {
   else
     require_http_url "Elasticsearch datasource URL" "$(elasticsearch_url)"
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    require_http_url "Tempo datasource URL" "$(tempo_url)"
+  fi
   if [[ -n "${CUBE_METRICS_AUTHORIZATION:-}" && -n "${CUBE_METRICS_REMOTE_WRITE_TOKEN:-}" ]]; then
     die "set only one of CUBE_METRICS_AUTHORIZATION and CUBE_METRICS_REMOTE_WRITE_TOKEN"
   fi
@@ -325,7 +341,7 @@ require_config() {
     die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
   fi
   local dashboard
-  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
+  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-traces; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
   done
   [[ -f "${DASHBOARD_DIR}/cubesandbox-logs.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs.json"
@@ -517,6 +533,16 @@ EOF
       fi
     fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    cat >> "${datasource_file}" <<EOF
+  - name: Tempo
+    type: tempo
+    uid: tempo
+    access: proxy
+    url: $(yaml_dquote "$(tempo_url)")
+    editable: true
+EOF
+  fi
 
   cat > "${PROVISIONING_DIR}/dashboards/cubesandbox.yaml" <<EOF
 apiVersion: 1
@@ -540,6 +566,11 @@ EOF
   done
   rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-host-sandbox.json"
   cp -f "$(logs_dashboard_file)" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  if traces_enabled; then
+    cp -f "${DASHBOARD_DIR}/cubesandbox-traces.json" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
+  else
+    rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
+  fi
 }
 
 write_unit() {
@@ -605,6 +636,9 @@ install_service() {
   log "Component metrics: $(health_url)/d/cubesandbox-components"
   log "Network metrics:   $(health_url)/d/cubesandbox-network"
   log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
+  if traces_enabled; then
+    log "Traces dashboard:  $(health_url)/d/cubesandbox-traces"
+  fi
 }
 
 upsert_datasource_api() {
@@ -713,9 +747,19 @@ EOF
 EOF
     upsert_datasource_api "${target_url}" "elasticsearch" "${datasource_payload}" "${auth_args[@]}"
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    cat > "${datasource_payload}" <<EOF
+{"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy","url":"$(json_escape "$(tempo_url)")"}
+EOF
+    upsert_datasource_api "${target_url}" "tempo" "${datasource_payload}" "${auth_args[@]}"
+  fi
 
   local dash_file payload
-  for dash_file in "${DASHBOARD_DIR}/cubesandbox-cluster.json" "${DASHBOARD_DIR}/cubesandbox-node.json" "${DASHBOARD_DIR}/cubesandbox-sandbox.json" "${DASHBOARD_DIR}/cubesandbox-components.json" "${DASHBOARD_DIR}/cubesandbox-network.json" "$(logs_dashboard_file)"; do
+  local -a dash_files=("${DASHBOARD_DIR}/cubesandbox-cluster.json" "${DASHBOARD_DIR}/cubesandbox-node.json" "${DASHBOARD_DIR}/cubesandbox-sandbox.json" "${DASHBOARD_DIR}/cubesandbox-components.json" "${DASHBOARD_DIR}/cubesandbox-network.json" "$(logs_dashboard_file)")
+  if traces_enabled; then
+    dash_files+=("${DASHBOARD_DIR}/cubesandbox-traces.json")
+  fi
+  for dash_file in "${dash_files[@]}"; do
     payload="$(mktemp)"
     printf '{"dashboard":' > "${payload}"
     cat "${dash_file}" >> "${payload}"
@@ -733,6 +777,9 @@ EOF
   log "Component metrics: ${target_url}/d/cubesandbox-components"
   log "Network metrics:   ${target_url}/d/cubesandbox-network"
   log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
+  if traces_enabled; then
+    log "Traces dashboard:  ${target_url}/d/cubesandbox-traces"
+  fi
   rm -f "${datasource_payload}"
 }
 

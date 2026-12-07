@@ -112,6 +112,13 @@
 {{- fail (printf "invalid observability.logs.components.containers entry %q" $container) -}}
 {{- end -}}
 {{- end -}}
+{{- $tracesEnabled := $outputs.tracesEnabled -}}
+{{- $deployTempo := $outputs.deployTempo -}}
+{{- $tempoPort := int $outputs.tempoPort -}}
+{{- if and $tracesEnabled (eq $outputs.tracesOtlp "") -}}
+{{- fail "observability.traces.enabled=true requires observability.traces.otlpEndpoint when the in-cluster backend is disabled" -}}
+{{- end -}}
+{{- $componentCollectorMetrics := or $componentMetricsEnabled $tracesEnabled -}}
 {{- $logsAuthSecret := $outputs.logsAuthSecret -}}
 {{- $logsAuthorizationKey := $outputs.logsAuthorizationKey -}}
 {{- $logsTenantKey := $outputs.logsTenantKey -}}
@@ -124,10 +131,12 @@
 {{- $grafanaAdminPassword := $obs.backend.grafana.adminPassword | default "" -}}
 {{- $promPersistence := $obs.backend.prometheus.persistence | default dict -}}
 {{- $lokiPersistence := $obs.backend.loki.persistence | default dict -}}
+{{- $tempoPersistence := $obs.backend.tempo.persistence | default dict -}}
 {{- $esPersistence := $obs.backend.elasticsearch.persistence | default dict -}}
 {{- $grafanaPersistence := $obs.backend.grafana.persistence | default dict -}}
 {{- $promClaim := $promPersistence.existingClaim | default (printf "%s-prometheus-data" $fullname) -}}
 {{- $lokiClaim := $lokiPersistence.existingClaim | default (printf "%s-loki-data" $fullname) -}}
+{{- $tempoClaim := $tempoPersistence.existingClaim | default (printf "%s-tempo-data" $fullname) -}}
 {{- $esClaim := $esPersistence.existingClaim | default (printf "%s-elasticsearch-data" $fullname) -}}
 {{- $grafanaClaim := $grafanaPersistence.existingClaim | default (printf "%s-grafana-data" $fullname) -}}
 {{- $metricsAuthSecretData := dict -}}
@@ -199,7 +208,7 @@ subjects:
     name: {{ include "cube.nodeServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-{{- if or $controlComponentLogsEnabled $componentMetricsEnabled }}
+{{- if or $controlComponentLogsEnabled $componentMetricsEnabled $tracesEnabled }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -243,6 +252,12 @@ metadata:
 data:
   otelcol.yaml: |
     receivers:
+{{- if $tracesEnabled }}
+      otlp:
+        protocols:
+          grpc:
+            endpoint: "${env:POD_IP}:4317"
+{{- end }}
 {{- if $componentMetricsEnabled }}
       prometheus/components:
         config:
@@ -351,12 +366,18 @@ data:
       batch:
         send_batch_size: 1024
         timeout: 5s
+{{- if $tracesEnabled }}
+{{ include "cube.observability.spanmetricsConnector" . }}
+{{- end }}
     exporters:
-{{- if $componentMetricsEnabled }}
+{{- if $componentCollectorMetrics }}
 {{- include "cube.observability.metricsExporter" . }}
 {{- end }}
 {{- if $controlComponentLogsEnabled }}
 {{- include "cube.observability.logsExporter" . }}
+{{- end }}
+{{- if $tracesEnabled }}
+{{- include "cube.observability.tracesExporter" . }}
 {{- end }}
     extensions:
       health_check:
@@ -388,6 +409,32 @@ data:
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
 {{- end }}
+{{- if $tracesEnabled }}
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource/common, batch]
+          exporters: [otlp/traces, spanmetrics]
+        metrics/spanmetrics:
+          receivers: [spanmetrics]
+          processors: [memory_limiter, resource/common, batch]
+          exporters: [{{ if ne $metricsRw "" }}prometheus_remote_write{{ else }}otlp_http/metrics{{ end }}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $componentOtelName }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: component-otelcol
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: component-otelcol
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -407,11 +454,11 @@ spec:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: component-otelcol
       annotations:
-        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
+        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "traces" $obs.traces "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
 {{- if and $controlComponentLogsEnabled (ne $logsAuthSecret "") }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
-{{- if and $componentMetricsEnabled (ne $metricsAuthSecret "") }}
+{{- if and $componentCollectorMetrics (ne $metricsAuthSecret "") }}
         checksum/metrics-auth-secret: {{ $metricsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
     spec:
@@ -455,8 +502,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentMetricsEnabled "logs" $controlComponentLogsEnabled)) }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentCollectorMetrics "logs" $controlComponentLogsEnabled)) }}
 {{- . | nindent 12 }}
+{{- end }}
+{{- if $tracesEnabled }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
 {{- end }}
           {{- with $obs.otelCollector.resources }}
           resources:
@@ -536,6 +588,26 @@ spec:
     requests:
       storage: {{ $lokiPersistence.size | default "20Gi" | quote }}
   {{- $sc := include "cube.persistenceStorageClassName" (dict "root" . "component" $lokiPersistence) -}}
+  {{- if $sc }}
+  storageClassName: {{ $sc | quote }}
+  {{- end }}
+{{- end }}
+{{- if and $deployTempo $tempoPersistence.enabled (not ($tempoPersistence.existingClaim | default "")) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $tempoClaim }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+spec:
+  accessModes:
+    {{- toYaml ($tempoPersistence.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ $tempoPersistence.size | default "20Gi" | quote }}
+  {{- $sc := include "cube.persistenceStorageClassName" (dict "root" . "component" $tempoPersistence) -}}
   {{- if $sc }}
   storageClassName: {{ $sc | quote }}
   {{- end }}
@@ -644,6 +716,7 @@ spec:
             - "--web.enable-lifecycle"
             - "--web.enable-remote-write-receiver"
             - "--web.enable-otlp-receiver"
+            - "--enable-feature=created-timestamp-zero-ingestion"
           ports:
             - name: http
               containerPort: {{ $promPort }}
@@ -930,6 +1003,137 @@ spec:
       port: {{ $esPort }}
       targetPort: {{ $esPort }}
 {{- end }}
+{{- if $deployTempo }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-tempo-config
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    server:
+      http_listen_port: {{ $tempoPort }}
+      grpc_listen_address: 127.0.0.1
+      grpc_listen_port: 9095
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: 0.0.0.0:4317
+    compactor:
+      compaction:
+        block_retention: {{ $obs.backend.tempo.retention | default "360h" }}
+    storage:
+      trace:
+        backend: local
+        wal:
+          path: /var/lib/tempo/wal
+        local:
+          path: /var/lib/tempo/blocks
+    usage_report:
+      reporting_enabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-tempo
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "cube.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: tempo
+  template:
+    metadata:
+      annotations:
+        checksum/tempo-config: {{ printf "%s-%s" (toJson $obs.backend.tempo) .Chart.Version | sha256sum | quote }}
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: tempo
+    spec:
+      securityContext:
+        fsGroup: 10001
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      containers:
+        - name: tempo
+          image: {{ $obs.backend.tempo.image | quote }}
+          imagePullPolicy: {{ $obs.backend.tempo.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "-config.file=/etc/tempo/tempo.yaml"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+          ports:
+            - name: http
+              containerPort: {{ $tempoPort }}
+            - name: otlp-grpc
+              containerPort: 4317
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tempo
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/tempo
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-tempo-config
+        - name: data
+{{- if $tempoPersistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $tempoClaim }}
+{{- else }}
+          emptyDir: {}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-tempo
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+spec:
+  selector:
+    {{- include "cube.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: tempo
+  ports:
+    - name: http
+      port: {{ $tempoPort }}
+      targetPort: {{ $tempoPort }}
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -1022,6 +1226,15 @@ data:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if $deployTempo }}
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: {{ $outputs.tempoSvcUrl | quote }}
+        isDefault: false
+        editable: true
+{{- end }}
   dashboards.yaml: |
     apiVersion: 1
     providers:
@@ -1053,6 +1266,10 @@ data:
 {{- else }}
 {{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json" | indent 4 }}
 {{- end }}
+{{- end }}
+{{- if $tracesEnabled }}
+  cubesandbox-traces.json: |-
+{{ .Files.Get "files/cube-observability/grafana/dashboards/cubesandbox-traces.json" | indent 4 }}
 {{- end }}
 {{- if eq $grafanaSecret "" }}
 ---

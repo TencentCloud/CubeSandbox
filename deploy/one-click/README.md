@@ -219,47 +219,42 @@ plugin or S3lvol. Their connection settings still come from `CUBE_S3_*`.
 
 ### OpenTelemetry tracing (optional)
 
-Tracing is off by default. Configure it **before install** by setting
-`OTEL_EXPORTER_OTLP_ENDPOINT` in `.env` and (re-)running `install.sh` — it
-applies to both a fresh install and an upgrade.
-
-You can instead set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. If both are set,
-the traces-specific address takes precedence. Both values must be empty to
-disable tracing.
-
-The receiver is an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry
-Collector or a Tempo OTLP/gRPC receiver. The value is
-`http://<receiver-host>:<OTLP-gRPC-port>` for plaintext, where `receiver-host`
-and `OTLP-gRPC-port` are the receiver's actual IP or DNS name and gRPC listener
-port. Use the receiver's OTLP/gRPC address, not a Grafana/Tempo query URL. For
-example:
+Tracing is off by default. Turn it on with the bundled observability stack in
+the `.env` next to `install.sh`, then (re-)run `install.sh`:
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+ONE_CLICK_ENABLE_OBSERVABILITY=1
+CUBE_TRACES_ENABLED=1
+# Optional: also pull cube-agent spans from sandboxes started afterwards.
+CUBE_TRACES_GUEST_ENABLED=1
 ```
+
+The installer writes `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`
+(the node Collector) into `.one-click.env`, which every unit loads via
+`EnvironmentFile`, and restarts CubeAPI, CubeMaster, CubeTemplateCenter, and
+Cubelet. The Collector forwards spans to the bundled Tempo on the first node
+(`:4417`) and writes span metrics to Prometheus for the `cubesandbox-traces`
+Grafana dashboard. Set `CUBE_TRACES_OTLP_ENDPOINT` to send traces to an
+external OTLP/gRPC receiver instead. Set `CUBE_TRACES_ENABLED=0` and re-run
+`install.sh` to turn tracing off.
 
 Spans come from the sandbox lifecycle services — CubeAPI, CubeMaster,
 CubeTemplateCenter, Cubelet, and the CubeShim that Cubelet launches. Each exports
 under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`,
 `cubelet`, `cube-shim`), so do **not** set a shared `OTEL_SERVICE_NAME`.
 
-The installer persists the endpoint into `.one-click.env`, which every unit loads
-via `EnvironmentFile`; re-running install picks up the new value for CubeAPI,
-CubeMaster, CubeTemplateCenter, and Cubelet, so their request spans for existing
-sandboxes are exported.
+CubeShim is a separate process Cubelet launches per sandbox and inherits
+Cubelet's environment only when a new shim process starts, so an
+already-running shim keeps its previous setting and only CubeShim spans wait on
+a new sandbox being started.
 
-The CubeShim is the exception: it is a separate process Cubelet launches per
-sandbox and inherits Cubelet's environment only when a new shim process starts,
-so an already-running shim keeps its previous setting and only CubeShim spans
-wait on a new sandbox being started.
-
-Because both endpoints are toggle-style keys, to turn tracing back off set
-`OTEL_EXPORTER_OTLP_ENDPOINT=` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=`
-(both empty) in `.env` and re-run `install.sh` — avoid overwriting your existing
-`.env` with `cp env.example .env`, which resets all optional switches back to
-their defaults.
-
-One-click never installs a collector.
+To export straight to your own OTLP/**gRPC** receiver without the Collector,
+set `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the
+traces-specific value takes precedence) to
+`http://<receiver-host>:<OTLP-gRPC-port>`. The installer never overwrites an
+endpoint set this way; set both to empty and re-run `install.sh` to stop. Avoid
+overwriting your existing `.env` with `cp env.example .env`, which resets all
+optional switches back to their defaults.
 
 To inspect a trace, look it up in your tracing backend by trace ID, or with
 TraceQL, e.g.

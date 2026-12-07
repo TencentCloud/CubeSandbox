@@ -224,6 +224,8 @@ write_unit() {
     web_config_arg=" \\
   --web.config.file=${WEB_CONFIG_PATH}"
   fi
+  # created-timestamp-zero-ingestion gives new OTLP counters (span metrics) a 0
+  # at their start time, so rate() also counts their first flush.
   cat > "${destination}" <<EOF
 [Unit]
 Description=CubeSandbox central Prometheus
@@ -242,6 +244,7 @@ ExecStart=${BIN_PATH} \\
   --web.listen-address=$(listen_address) \\
   --web.enable-otlp-receiver \\
   --web.enable-remote-write-receiver \\
+  --enable-feature=created-timestamp-zero-ingestion \\
   --web.enable-lifecycle${web_config_arg}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
