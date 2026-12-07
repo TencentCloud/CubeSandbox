@@ -38,6 +38,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/createid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
@@ -529,8 +530,18 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		release, rejected := s.cubeboxMgr.admitAndReserveResume(ctx, sid)
+	if constants.IsCubeRuntime(ctx) {
+		if err := createid.Assign(createInfo); err != nil {
+			rerr, _ := ret.FromError(err)
+			rsp.Ret = &errorcode.Ret{RetCode: rerr.Code(), RetMsg: rerr.Message()}
+			return rsp, nil
+		}
+		defer func() {
+			if createInfo.ResumeCapacityRejected {
+				rsp.ExtInfo[cubebox.ExtResumeCapacityRejected] = []byte("true")
+			}
+		}()
+		release, rejected := s.cubeboxMgr.admitAndReserve(ctx, createInfo)
 		if rejected != nil {
 			rsp.Ret.RetMsg = rejected.RetMsg
 			rsp.Ret.RetCode = rejected.RetCode
@@ -547,7 +558,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			id = strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
 		}
 		if id == "" && constants.IsCubeRuntime(ctx) {
-			id = utils.GenerateID()
+			id = createInfo.SandboxID
 			if req.Annotations == nil {
 				req.Annotations = map[string]string{}
 			}
@@ -588,10 +599,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	if strings.Contains(rsp.Ret.RetMsg, "because File name too long") {
 		rsp.Ret.RetCode = errorcode.ErrorCode_SquashfsMountFailed
 	}
-	// Fallback restore when create failed without running failover (for example
-	// on PreConditionFailed after local.Create removed the PAUSED row). Both
-	// this path and failover's Destroy check PausedTombstoneGuard so neither can
-	// overwrite a row owned by a newer attempt.
+	// Restores the PAUSED tombstone if failover did not.
 	if !ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, createInfo.PausedTombstone,
 			createInfo.PausedTombstoneGuard); err != nil {

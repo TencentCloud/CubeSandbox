@@ -259,7 +259,8 @@ func (c *createSandboxContext) Handle() {
 			log.G(c.ctx).Fatalf("Handle panic:%+v", string(debug.Stack()))
 			c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "panic fatal error")
 		} else {
-			c.setMasterRsp(int(c.cubeletRsp.GetRet().GetRetCode()), c.cubeletRsp.GetRet().GetRetMsg())
+			code := clientVisibleCreateCode(int(c.cubeletRsp.GetRet().GetRetCode()))
+			c.setMasterRsp(code, c.cubeletRsp.GetRet().GetRetMsg())
 		}
 
 		close(c.done)
@@ -694,6 +695,17 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		}
 	}()
 
+	if c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_HostResourcesNotEnough {
+		c.loopRetry = false
+		c.reschedule = !c.directHost
+		if c.reschedule && c.retryTimes < l.CreateRetryConf.MaxRetry() {
+			c.selctx.AddLastBadNode(c.selectHost)
+			return true
+		}
+		c.setMasterRsp(int(errorcode.ErrorCode_SelectNodesNoRes), c.cubeletRsp.GetRet().GetRetMsg())
+		return false
+	}
+
 	if errorcode.IsExcludesRetryCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode())) {
 		c.loopRetry = false
 		c.reschedule = false
@@ -815,6 +827,14 @@ func (c *createSandboxContext) dealMetric() {
 	baseRt.CalleeAction = constants.ActionBufferHandle
 	baseRt.Cost = c.startHandleTime.Sub(c.startTime)
 	CubeLog.Trace(baseRt)
+}
+
+// Hides the node-local capacity code from the client.
+func clientVisibleCreateCode(code int) int {
+	if code == int(cubeleterrorcode.ErrorCode_HostResourcesNotEnough) {
+		return int(errorcode.ErrorCode_SelectNodesNoRes)
+	}
+	return code
 }
 
 func (c *createSandboxContext) setMasterRsp(code int, msg string) {

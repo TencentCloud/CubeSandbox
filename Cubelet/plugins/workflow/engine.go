@@ -141,6 +141,14 @@ type CreateContext struct {
 
 	Failover bool
 
+	// ReserveResources refines the early admission with the resolved host
+	// demand before cgroup allocation. A non-nil callback also keeps failed
+	// Create rollback synchronous so its reservation outlives partial resources.
+	ReserveResources func(*cubeboxstore.ResourceWithOverHead) error
+
+	// This pause resume does not fit the node.
+	ResumeCapacityRejected bool
+
 	UserData *cubeboxstore.UserData
 
 	CubeBoxCreated bool
@@ -567,7 +575,9 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 			if err := e.parallelRunSteps(do, ctx, opts, step); err != nil {
 
 				if ret.IsErrorCode(err, errorcode.ErrorCode_PreConditionFailed) {
-					return err
+					if do != flow_create || opts.(*CreateContext).ReserveResources == nil {
+						return err
+					}
 				}
 
 				if flow_create == do {
@@ -757,7 +767,8 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 		e.failover(ctx, opts, true)
 		return
 	}
-	if opts.PausedTombstone != nil {
+	if opts.PausedTombstone != nil || opts.ReserveResources != nil {
+		// Admitted creates retain their reservation until rollback completes.
 		// Same-node resume reuses the paused sandbox's ID. Finish rolling back
 		// its partial allocations and restoring the PAUSED tombstone before
 		// service.Create releases the per-sandbox lifecycle lock and resume
@@ -865,6 +876,11 @@ func (e *Engine) Init(ctx context.Context, opts *InitInfo) error {
 }
 
 func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
+	// An admitted attempt cannot release its lease with allocations left
+	// behind. Reject this unsupported combination before running any step.
+	if opts != nil && opts.ReserveResources != nil && !opts.Failover {
+		return ret.Err(errorcode.ErrorCode_Unknown, "admitted creates require failure rollback")
+	}
 	err := e.run(flow_create, ctx, opts)
 	return err
 }

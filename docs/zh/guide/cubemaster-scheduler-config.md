@@ -166,6 +166,14 @@ cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
 
 标准扩容顺序：装节点 → 确认节点健康、上报正常 → 对需要的模板执行 redo → 等任务成功 → 放流量。
 
+## 节点侧容量准入
+
+CubeMaster 按节点周期上报的用量做调度，并发创建时上报数据可能有短暂滞后。为防止节点超卖，Cubelet 在分配资源前会按本机实时用量核对 CPU、内存和 `mvm_limit`（覆盖新建和从暂停恢复）：
+
+- **新建沙箱**：单台节点余量不足（CPU、内存或 `mvm_limit` 已满）时，CubeMaster 会自动排除该节点并改选其他节点；全部候选节点都不足（或请求指定了固定节点）时，返回资源不足错误。
+- **从暂停恢复**：同样会核对目标节点余量。当配置了 `paused_resource_release_ratio > 0` 且原节点已被占满时，若快照支持跨节点恢复（已就绪的 S3 / JFS 且未绑定宿主机目录），CubeMaster 会自动尝试换到其他兼容节点；否则返回 409 容量不足。
+- **节点重启后的额度恢复**：节点进程异常退出后，尚未回收的沙箱记录仍会计入已用额度，待后台回收（DeadGC）清理完成后自动释放。
+
 ## 排障
 
 ### 创建报 no more resource
@@ -193,6 +201,10 @@ sudo tail -F /data/log/Cubelet/Cubelet-req.log
 ### 创建集中在少数节点
 
 确认 `score.enable_scorers` 已启用、`enable_weight_factors` 包含预期因子、`priority_select_num` 大于 1。再检查各节点的模板副本是否都可用——`template_locality` 会把缺副本的节点排除出候选集。
+
+### 资源元数据异常（HTTP 500）
+
+如果创建或恢复返回 500 且提示无法读取或校验沙箱资源元数据，调高 `host.quota` 无法解决；请到对应节点日志中搜索 `resource admission unavailable`，按日志中的沙箱 ID 清理或修复异常记录。
 
 ## 相关文档
 

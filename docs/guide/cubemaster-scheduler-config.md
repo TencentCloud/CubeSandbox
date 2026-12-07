@@ -166,6 +166,14 @@ cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
 
 Standard scale-out order: install node → confirm health and fresh reports → redo needed templates → wait for jobs → open traffic.
 
+## Node-side capacity admission
+
+CubeMaster schedules from periodic node reports, which can lag concurrent creates. To prevent oversubscription, Cubelet verifies local real-time CPU, memory, and `mvm_limit` before allocating resources (for both new sandboxes and pause resumes):
+
+- **New sandboxes**: When a node lacks capacity (CPU, memory, or `mvm_limit`), CubeMaster excludes it and tries other candidates; if all candidates are full (or the request pins a node), the request fails with insufficient resources.
+- **Resuming from pause**: Remaining node capacity is checked again on resume. If `paused_resource_release_ratio > 0` freed part of the reservation and the original node is now full, CubeMaster automatically tries other compatible nodes when the snapshot supports cross-node restore (remote-ready S3/JFS without host mounts); otherwise it returns HTTP 409.
+- **Quota recovery after node restart**: Any uncleaned sandbox records after an unexpected node restart remain counted until background cleanup (DeadGC) finishes and frees their quota.
+
 ## Troubleshooting
 
 ### Creates fail with no more resource
@@ -193,6 +201,10 @@ A request with affinity or cluster labels finds no candidates: compare Cubelet's
 ### Creates concentrate on a few nodes
 
 Confirm `score.enable_scorers` is on, `enable_weight_factors` includes the expected factors, and `priority_select_num` is above 1. Also check that every node has usable template replicas — `template_locality` shrinks the candidate set otherwise.
+
+### Resource metadata errors (HTTP 500)
+
+If a create or resume fails with HTTP 500 reporting unreadable or invalid sandbox resource metadata, raising `host.quota` will not help. Search the node logs for `resource admission unavailable` to identify and clean up or repair the affected sandbox record.
 
 ## See also
 
