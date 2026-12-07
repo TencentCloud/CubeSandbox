@@ -645,7 +645,7 @@ WEB_UI_UPSTREAM=http://host.docker.internal:3010
 CUBE_API_BIND=0.0.0.0:3000
 CUBE_API_HEALTH_ADDR=127.0.0.1:3000
 CUBE_API_SANDBOX_DOMAIN=cube.app
-CUBE_API_ALLOW_GET_HOST_PORT=false
+# CUBE_API_ALLOW_GET_HOST_PORT=false
 ```
 
 `CUBE_API_ALLOW_GET_HOST_PORT` controls whether CubeAPI returns a sandbox's
@@ -654,7 +654,9 @@ CUBE_API_ALLOW_GET_HOST_PORT=false
 mapping needs. It is off by default, so the lookup answers 403. It only hides the
 address and is not a security boundary: the host port stays reachable for
 anyone who can reach the node IP. See
-[Sandbox-to-Sandbox Access](../../docs/guide/sandbox-to-sandbox.md).
+[Sandbox-to-Sandbox Access](../../docs/guide/sandbox-to-sandbox.md). The
+template line is commented, so copying `env.example` on upgrade keeps an
+enabled deployment enabled; an uncommented `=false` in `.env` turns it off.
 
 During installation, the following steps are performed:
 

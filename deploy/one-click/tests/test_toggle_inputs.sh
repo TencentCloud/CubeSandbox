@@ -522,8 +522,23 @@ test_allow_get_host_port_can_be_turned_off_on_upgrade() {
   reset_toggle_vars
 }
 
+# `cp env.example .env` on upgrade carries only a commented default, so it is
+# not intent and must keep an enabled runtime enabled.
+test_copied_template_keeps_allow_get_host_port() {
+  local dotenv="${TMP_DIR}/allow-host-port-template.env"
+  cp "${ONE_CLICK_DIR}/env.example" "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "true" ]] \
+    || fail "copied template disabled CUBE_API_ALLOW_GET_HOST_PORT (got '${CUBE_API_ALLOW_GET_HOST_PORT}')"
+  unset MERGED_ALLOW_GET_HOST_PORT
+  reset_toggle_vars
+}
+
 test_toggle_keys_registry
 test_allow_get_host_port_can_be_turned_off_on_upgrade
+test_copied_template_keeps_allow_get_host_port
 test_dotenv_default_value_is_explicit
 test_process_env_is_explicit
 test_dotenv_beats_process_env

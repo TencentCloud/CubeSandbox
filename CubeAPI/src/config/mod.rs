@@ -152,6 +152,23 @@ fn parse_bool_flag(value: &str) -> bool {
     )
 }
 
+/// The raw `CUBE_API_ALLOW_GET_HOST_PORT` value when it is set but is neither
+/// a recognized yes nor no, so startup can warn that it was read as false.
+pub fn unrecognized_allow_get_host_port() -> Option<String> {
+    std::env::var("CUBE_API_ALLOW_GET_HOST_PORT")
+        .ok()
+        .filter(|v| is_unrecognized_bool_flag(v))
+}
+
+fn is_unrecognized_bool_flag(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    !v.is_empty()
+        && !matches!(
+            v.as_str(),
+            "1" | "true" | "yes" | "on" | "0" | "false" | "no" | "off"
+        )
+}
+
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
@@ -186,7 +203,7 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bool_flag;
+    use super::{is_unrecognized_bool_flag, parse_bool_flag};
 
     #[test]
     fn parse_bool_flag_accepts_only_explicit_yes() {
@@ -195,6 +212,21 @@ mod tests {
         }
         for no in ["", "0", "false", "no", "off", "ture", "enabled"] {
             assert!(!parse_bool_flag(no), "{no:?} should keep it disabled");
+        }
+    }
+
+    #[test]
+    fn unrecognized_bool_flag_flags_only_typos() {
+        for known in [
+            "", " ", "1", "TRUE", " yes ", "On", "0", "false", "No", "OFF",
+        ] {
+            assert!(!is_unrecognized_bool_flag(known), "{known:?} is recognized");
+        }
+        for typo in ["ture", "enabled", "2", "y"] {
+            assert!(
+                is_unrecognized_bool_flag(typo),
+                "{typo:?} should be flagged"
+            );
         }
     }
 }

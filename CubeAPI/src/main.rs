@@ -190,6 +190,13 @@ fn main() -> anyhow::Result<()> {
         allow_get_host_port = cfg.allow_get_host_port,
         "cube-api starting"
     );
+    // Config is read before tracing exists, so report a mistyped switch here.
+    if let Some(raw) = config::unrecognized_allow_get_host_port() {
+        tracing::warn!(
+            value = %raw,
+            "CUBE_API_ALLOW_GET_HOST_PORT is not 1/true/yes/on or 0/false/no/off; treated as false"
+        );
+    }
 
     // ── Tokio runtime ──────────────────────────────────────────────────────
     let mut builder = tokio::runtime::Builder::new_multi_thread();
