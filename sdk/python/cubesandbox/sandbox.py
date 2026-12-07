@@ -312,6 +312,10 @@ class Sandbox:
                 making outbound traffic to the public internet.
             network: Egress network policy. Accepts keys:
                 - ``allow_out`` / ``deny_out``: lists of CIDRs or hostnames (L3/L4).
+                  ``allow_out`` entries may also be limited to one port and protocol:
+                  ``"<ip|domain>:<port>:tcp"``, ``"<ip|domain>:<port>:udp"`` or
+                  ``"<ip|domain>:icmp"`` (a CubeSandbox extension). Domains,
+                  port-scoped ones included, require deny-all.
                 - ``mask_request_host``: Host authority forwarded to user services;
                   ``${PORT}`` expands to the requested sandbox port.
                 - ``rules``: list of :class:`~cubesandbox.Rule` dataclasses (or

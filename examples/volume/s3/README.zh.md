@@ -152,6 +152,7 @@ sudo install -m 0600 volume-s3.conf.example \
 | `CREDENTIALS` | `static`（默认）或 `instance_role`¹ | 否 |
 | `BUCKET` | 默认与旧版 Volume 的存储桶；描述里省略 `bucket` 时的回退值 | 是² |
 | `ENDPOINT` | S3 兼容 Endpoint 地址（见下表） | 是 |
+| `CONTENT_ENDPOINT` | SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`）时，内容 URL 按这个地址签名；默认等于 `ENDPOINT`。SDK 会直接连接它，`ENDPOINT` 是 SDK 访问不到的内网地址时需要设置。`cred_ref` 文件自己设置了 `ENDPOINT` 时，只使用该文件里的 `CONTENT_ENDPOINT`。 | 否 |
 | `REGION` | SigV4 签名地域，默认 `us-east-1` | 否 |
 | `S3FS_EXTRA_OPTS` | 额外的 s3fs 挂载选项，空格分隔（如 MinIO 需要的 `-ouse_path_request_style`）。多选项值可以加引号以便该文件仍能被 `source`，插件会自行剥离引号。设置了 `-ouse_path_request_style` 时，插件自己的 S3 客户端也会切换为 path-style 寻址。 | 否 |
 | `ADDRESSING_STYLE` | `auto`（默认）、`path` 或 `virtual`。控制面客户端与 s3fs 使用同一种桶寻址方式。未显式设置时，`S3FS_EXTRA_OPTS` 中的 path-style 选项会推导为 `path`；显式设置（包括 `auto`）与同一文件中的 path-style 选项冲突时会报错。 | 否 |

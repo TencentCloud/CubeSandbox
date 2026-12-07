@@ -114,10 +114,6 @@ const (
 		"outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic."
 )
 
-// validateAllowOutDomainsRequireDenyAll mirrors the current server contract:
-// allowing specific domains is meaningful only when all other egress is denied,
-// either by allowInternetAccess=false (defaultDenyAll) or by listing
-// 0.0.0.0/0 in denyOut. Returns nil when allowOut carries no domain target.
 // buildNetworkPayload translates NetworkOptions into the API's camelCase
 // network object, validating it the same way the server will. Shared by sandbox
 // creation and Sandbox.UpdateNetwork so both accept identical input.
@@ -160,7 +156,25 @@ func buildNetworkPayload(opts NetworkOptions, internetAccessDisabled bool) (map[
 	return network, nil
 }
 
+// validateAllowOutDomainsRequireDenyAll mirrors the current server contract.
+// Port-scoped allowOut entries ("<host>:<port>:tcp", "<host>:<port>:udp",
+// "<host>:icmp") must be well formed and denyOut takes none. Allowing specific
+// domains (port-scoped ones included) is meaningful only when all other egress
+// is denied, either by allowInternetAccess=false (defaultDenyAll) or by listing
+// 0.0.0.0/0 in denyOut. Mirrors the Python and Node SDKs.
 func validateAllowOutDomainsRequireDenyAll(allowOut, denyOut []string, defaultDenyAll bool) error {
+	for _, target := range allowOut {
+		if t := strings.TrimSpace(target); isPortScopedTarget(t) {
+			if _, err := parsePortScopedTarget(t); err != nil {
+				return err
+			}
+		}
+	}
+	for _, target := range denyOut {
+		if t := strings.TrimSpace(target); isPortScopedTarget(t) {
+			return badRequestError(fmt.Sprintf("invalid deny_out target '%s': deny_out does not support port-scoped targets", t))
+		}
+	}
 	hasDomain := false
 	for _, target := range allowOut {
 		if isDomainAllowOutTarget(target) {
@@ -176,14 +190,97 @@ func validateAllowOutDomainsRequireDenyAll(allowOut, denyOut []string, defaultDe
 			return nil
 		}
 	}
-	return &APIError{StatusCode: 400, Message: allowOutDomainRequiresDenyAll, Kind: apiErrorKindAPI}
+	return badRequestError(allowOutDomainRequiresDenyAll)
+}
+
+func badRequestError(message string) error {
+	return &APIError{StatusCode: 400, Message: message, Kind: apiErrorKindAPI}
+}
+
+// isPortScopedTarget reports whether an allowOut entry uses the port-scoped
+// syntax. IPv6 literals and CIDRs also contain ':' but are not port-scoped.
+func isPortScopedTarget(target string) bool {
+	addr, _, _ := strings.Cut(target, "/")
+	isIPv6 := strings.Contains(addr, ":") && net.ParseIP(addr) != nil
+	return strings.Contains(target, ":") && !isIPv6
+}
+
+// parsePortScopedTarget parses "<host>:<port>:tcp|udp" or "<host>:icmp" and
+// returns the host. Mirrors the server: a port requires tcp or udp, icmp takes
+// no port, and the host is a single IPv4 address (optionally "<ip>/32") or a
+// domain, not a CIDR.
+func parsePortScopedTarget(target string) (string, error) {
+	bad := func(reason string) error {
+		return badRequestError(fmt.Sprintf("invalid allow_out target '%s': %s", target, reason))
+	}
+	const wantSyntax = "want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp"
+	parts := strings.Split(target, ":")
+	switch len(parts) {
+	case 2:
+		if !strings.EqualFold(parts[1], "icmp") {
+			return "", bad(wantSyntax)
+		}
+	case 3:
+		switch proto := strings.ToLower(parts[2]); {
+		case proto == "icmp":
+			return "", bad("icmp takes no port, use <host>:icmp")
+		case proto != "tcp" && proto != "udp":
+			return "", bad("protocol must be tcp or udp")
+		case !isCanonicalPort(parts[1]):
+			return "", bad("port must be a decimal number in 1-65535")
+		}
+	default:
+		return "", bad(wantSyntax)
+	}
+
+	host := parts[0]
+	if addr, prefix, ok := strings.Cut(host, "/"); ok {
+		// "<ip>/32" names the same single address; anything wider cannot carry a port.
+		if ip := net.ParseIP(addr); prefix != "32" || ip == nil || ip.To4() == nil {
+			return "", bad("a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR")
+		}
+		host = addr
+	}
+	switch {
+	case host == "":
+		return "", bad("empty host")
+	case net.ParseIP(host) != nil:
+		if net.ParseIP(host).To4() == nil {
+			return "", badRequestError("unsupported allow_out IP target: " + target)
+		}
+		return host, nil
+	case isDottedDecimalLike(host):
+		return "", badRequestError("unsupported allow_out IP target: " + target)
+	case !isDomainAllowOutTarget(host):
+		return "", badRequestError("invalid allow_out domain target: " + target)
+	}
+	return host, nil
+}
+
+// isCanonicalPort accepts a decimal port in 1-65535 without a sign or leading zero.
+func isCanonicalPort(s string) bool {
+	if s == "" || len(s) > 5 || s[0] == '0' {
+		return false
+	}
+	n := 0
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+		n = n*10 + int(ch-'0')
+	}
+	return n <= 65535
 }
 
 // isDomainAllowOutTarget reports whether target is a DNS name (vs. an IP or
-// CIDR). "*." wildcards are accepted; bare IPs and dotted-decimal-like values
-// are not domains.
+// CIDR), port-scoped ones included. "*." wildcards are accepted; bare IPs and
+// dotted-decimal-like values are not domains.
 func isDomainAllowOutTarget(target string) bool {
 	target = strings.TrimSpace(target)
+	if isPortScopedTarget(target) {
+		host, err := parsePortScopedTarget(target)
+		return err == nil && net.ParseIP(host) == nil
+	}
 	if target == "" || strings.Contains(target, "/") {
 		return false
 	}

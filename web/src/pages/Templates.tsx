@@ -52,7 +52,7 @@ interface CreateFormState {
   envVars: string;
   forbidInternet: boolean;
   // advanced
-  useS3Backend: boolean;
+  backend: 'xfs' | 'jfs' | 's3';
   networkType: string;
   nodes: string;
   command: string;
@@ -77,7 +77,7 @@ const INITIAL_FORM: CreateFormState = {
   memory: '',
   envVars: '',
   forbidInternet: false,
-  useS3Backend: false,
+  backend: 'xfs',
   networkType: '',
   nodes: '',
   command: '',
@@ -148,7 +148,7 @@ function buildCreateBody(state: CreateFormState): Record<string, unknown> {
   setList('env', state.envVars);
   if (state.forbidInternet) body.allowInternetAccess = false;
 
-  if (state.useS3Backend) body.backend = 's3';
+  if (state.backend !== 'xfs') body.backend = state.backend;
   setStr('networkType', state.networkType);
   setList('nodes', state.nodes);
   setList('command', state.command);
@@ -500,16 +500,30 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                   </div>
                 </div>
 
-                {/* s3 backend */}
-                <label className="flex items-center gap-2 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 rounded border"
-                    checked={form.useS3Backend}
-                    onChange={(e) => update('useS3Backend', e.target.checked)}
-                  />
-                  <span className="text-sm">{t('create.useS3Backend')}</span>
-                </label>
+                {/* storage backend */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-muted-foreground">
+                    {t('create.backend')}
+                  </label>
+                  <select
+                    value={form.backend}
+                    onChange={(e) =>
+                      update('backend', e.target.value as CreateFormState['backend'])
+                    }
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background px-3 text-sm text-foreground outline-none transition-colors focus:border-primary/60 focus:ring-2 focus:ring-primary/15"
+                  >
+                    <option value="xfs">{t('create.backendOptions.xfs')}</option>
+                    <option value="jfs">{t('create.backendOptions.jfs')}</option>
+                    <option value="s3">{t('create.backendOptions.s3')}</option>
+                  </select>
+                  {form.backend === 's3' ? (
+                    <p className="text-xs text-amber-600 dark:text-amber-400">
+                      {t('create.backendS3DeprecatedWarning')}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">{t('create.backendHint')}</p>
+                  )}
+                </div>
 
                 {/* with_cube_ca */}
                 <label className="flex items-center gap-2 cursor-pointer select-none">

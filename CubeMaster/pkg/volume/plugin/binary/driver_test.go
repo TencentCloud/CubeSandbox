@@ -46,6 +46,10 @@ func runTestBinaryPlugin() int {
 	op := flags.String("op", "", "operation")
 	flags.String("volume-id", "", "volume ID")
 	flags.String("name", "", "volume name")
+	flags.String("content-op", "", "presign op")
+	flags.String("path", "", "presign path")
+	flags.Bool("recursive", false, "presign recursive")
+	flags.String("continuation", "", "presign continuation")
 	if os.Getenv("CUBESANDBOX_TEST_BINARY_LEGACY") != "1" {
 		flags.String("private-data", "", "opaque state")
 	}
@@ -179,6 +183,30 @@ func TestPrivateDataArgs(t *testing.T) {
 				assertTestBinaryArgs(t, argsPath, want)
 			})
 		}
+	}
+}
+
+func TestSignContent(t *testing.T) {
+	p, argsPath := newTestBinaryPlugin(t, "")
+	t.Setenv("CUBESANDBOX_TEST_BINARY_CUSTOM", "1")
+	t.Setenv("CUBESANDBOX_TEST_BINARY_EXIT", "0")
+	t.Setenv("CUBESANDBOX_TEST_BINARY_STDOUT", `{"urls":{"list":"https://s3.example.com/b?sig"},"prefix":"volumes/v/a/","expires_at":42,"error":""}`)
+	got, err := p.SignContent(context.Background(), "v", "state", plugin.ContentRequest{Op: "list", Path: "a", Recursive: true, Continuation: "tok"})
+	if err != nil {
+		t.Fatalf("SignContent: %v", err)
+	}
+	want := plugin.ContentURLs{URLs: map[string]string{"list": "https://s3.example.com/b?sig"}, Prefix: "volumes/v/a/", ExpiresAt: 42}
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("SignContent = %+v", *got)
+	}
+	assertTestBinaryArgs(t, argsPath, []string{"--op", "presign", "--volume-id", "v", "--content-op", "list",
+		"--private-data", "state", "--path", "a", "--recursive", "--continuation", "tok"})
+
+	t.Setenv("CUBESANDBOX_TEST_BINARY_STDOUT", `{"error":"credential reference unreadable"}`)
+	t.Setenv("CUBESANDBOX_TEST_BINARY_EXIT", "1")
+	if _, err := p.SignContent(context.Background(), "v", "", plugin.ContentRequest{Op: "read", Path: "f"}); err == nil ||
+		!strings.Contains(err.Error(), "credential reference unreadable") {
+		t.Fatalf("SignContent error = %v", err)
 	}
 }
 

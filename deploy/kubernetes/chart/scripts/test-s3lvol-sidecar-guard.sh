@@ -31,18 +31,15 @@ extract_big_pod() {
   output="$2"
   python3 - "$input" "$output" <<'PY'
 import pathlib
-import re
 import sys
 
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "\nkind: DaemonSet\n" in f"\n{doc}\n"
-    and "\n    app.kubernetes.io/component: cube-node\n" in f"\n{doc}\n"
-    and re.search(r"(?m)^apiVersion:\s*apps/v1\s*$", doc)
+    if "  template-cube-node.yaml: |" in doc
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
 pathlib.Path(sys.argv[2]).write_text(matches[0].strip() + "\n")
 PY
 }
@@ -73,6 +70,7 @@ echo "ok: default render has no cube-s3lvol sidecar"
 
 helm template s3lvol-on "$CHART_DIR" $COMMON_SETS \
   --set cubeS3lvol.enabled=true \
+  --set nodeRollout.upgradeStrategy.pauseResume.drainTimeoutSeconds=1 \
   > "$TMP_DIR/on.yaml"
 extract_big_pod "$TMP_DIR/on.yaml" "$TMP_DIR/on-node.yaml"
 
@@ -98,7 +96,7 @@ import sys
 
 text = pathlib.Path(sys.argv[1]).read_text()
 # NODE_NAME in the cube-s3lvol container must be spec.nodeName (not the Pod name).
-block = re.search(r"- name: cube-s3lvol\n(.*?)(?:\n      volumes:|\Z)", text, re.S)
+block = re.search(r"\n        - name: cube-s3lvol\n(.*?)(?=\n        - name:|\n      volumes:|\Z)", text, re.S)
 if not block:
     raise SystemExit("cube-s3lvol container block not found")
 body = block.group(1)
@@ -114,8 +112,8 @@ if "livenessProbe:" in body:
     raise SystemExit("cube-s3lvol must not have a livenessProbe")
 if "timeoutSeconds: 8" not in body:
     raise SystemExit("s3lvol probes must allow the 5s RPC timeout (timeoutSeconds >= 8)")
-if "terminationGracePeriodSeconds: 180" not in text:
-    raise SystemExit("enabling cube-s3lvol must raise terminationGracePeriodSeconds to at least 180")
+if "timeout 11 sh -c" not in body or "terminationGracePeriodSeconds: 191" not in text:
+    raise SystemExit("cube-s3lvol needs its 180-second shutdown budget after sandbox drain")
 if not re.search(
     r"- name: s3lvol-shm\s+hostPath:\s+path: /dev/shm/cube-s3lvol\s+type: DirectoryOrCreate",
     text,
@@ -170,5 +168,39 @@ grep -q 'name: RCOW_LVS_NAME' "$TMP_DIR/lvs.yaml" \
 grep -q 'rcow-explicit' "$TMP_DIR/lvs.yaml" \
   || { echo "explicit lvsName must appear in the sidecar env" >&2; exit 1; }
 echo "ok: cubeS3lvol.lvsName override is rendered"
+
+# helm template skips templates/NOTES.txt (it populates release.Info.Notes, not
+# manifests), so render NOTES.txt through a temporary ConfigMap wrapper in a
+# scratch copy of the chart to verify conditional deprecation output offline.
+NOTES_CHART="$TMP_DIR/notes-chart"
+cp -r "$CHART_DIR" "$NOTES_CHART"
+cp "$NOTES_CHART/templates/NOTES.txt" "$NOTES_CHART/notes-copy.txt"
+cat <<'EOF' > "$NOTES_CHART/templates/zz-notes-check.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-check
+data:
+  notes: |2
+{{ tpl (.Files.Get "notes-copy.txt") . | indent 4 }}
+EOF
+
+helm template s3lvol-notes-off "$NOTES_CHART" $COMMON_SETS \
+  --show-only templates/zz-notes-check.yaml \
+  > "$TMP_DIR/notes-off.yaml"
+if grep -q 'cubeS3lvol (backend=s3) is deprecated' "$TMP_DIR/notes-off.yaml"; then
+  echo "NOTES.txt must not emit cubeS3lvol deprecation warning when cubeS3lvol.enabled=false" >&2
+  exit 1
+fi
+
+helm template s3lvol-notes-on "$NOTES_CHART" $COMMON_SETS \
+  --set cubeS3lvol.enabled=true \
+  --show-only templates/zz-notes-check.yaml \
+  > "$TMP_DIR/notes-on.yaml"
+grep -q 'cubeS3lvol (backend=s3) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0' "$TMP_DIR/notes-on.yaml" \
+  || { echo "NOTES.txt must emit cubeS3lvol deprecation warning when cubeS3lvol.enabled=true" >&2; exit 1; }
+grep -q 'cubeJuiceFS.enabled=true' "$TMP_DIR/notes-on.yaml" \
+  || { echo "NOTES.txt deprecation warning must reference cubeJuiceFS.enabled=true" >&2; exit 1; }
+echo "ok: NOTES.txt emits deprecation warning only when cubeS3lvol.enabled=true"
 
 echo "cube-s3lvol sidecar guard passed"

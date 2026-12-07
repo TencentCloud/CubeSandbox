@@ -42,12 +42,17 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 	return nil
 }
 func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) error {
+	return Assign(opts)
+}
+
+// Assign gives admission and the workflow the same ID before any allocations.
+func Assign(opts *workflow.CreateContext) error {
 	if opts == nil {
 		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "opts nil")
 	}
 
-	// A restart already knows its sandbox ID. Do not mint a new one.
-	if workflow.ReuseFor(opts).CubeboxMeta && opts.SandboxID != "" {
+	// Admission and restart flows already know their sandbox ID.
+	if opts.SandboxID != "" {
 		return nil
 	}
 

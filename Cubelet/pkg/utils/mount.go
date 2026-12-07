@@ -11,7 +11,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,14 +30,10 @@ func IsLikelyNotMountPoint(file string) (bool, error) {
 }
 
 func IsMountPoint(dst string) (bool, error) {
-	if mntInfo, err := mount.Lookup(dst); err == nil {
-		if mntInfo.Mountpoint == dst {
-			return true, nil
-		}
-		return false, nil
-	} else {
-		return false, err
+	if dst == "" {
+		return false, errors.New("mount point path is empty")
 	}
+	return mountinfo.Mounted(dst)
 }
 
 func isLikelyNotMountPointStatx(file string) (bool, error) {

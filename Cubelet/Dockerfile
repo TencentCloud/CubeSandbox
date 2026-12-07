@@ -29,6 +29,7 @@ COPY pkgs/CubeLog/ /workspace/pkgs/CubeLog/
 COPY pkgs/proto/ /workspace/pkgs/proto/
 COPY pkgs/sandboxrestart/ /workspace/pkgs/sandboxrestart/
 COPY pkgs/snapshotmode/ /workspace/pkgs/snapshotmode/
+COPY pkgs/kernelcmdline/ /workspace/pkgs/kernelcmdline/
 COPY CubeNet/ /workspace/CubeNet/
 COPY Cubelet/ /workspace/Cubelet/
 COPY examples/volume/s3/ /workspace/volume-s3/
@@ -68,6 +69,8 @@ RUN set -eux; \
       -o /out/bin/cubecli ./cmd/cubecli; \
     gcc -O2 -Wall -Wextra -Werror \
       -o /out/bin/cube-mntns-init ./cmd/cube-mntns-init/csrc/main.c; \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" go build -trimpath -ldflags '-s -w' \
+      -o /out/bin/cube-net-init ./cmd/cube-net-init; \
     cd /workspace/volume-s3; \
     go mod download; \
     CGO_ENABLED=0 GOOS=linux GOARCH="${goarch}" go build -trimpath -ldflags '-s -w' \
@@ -129,6 +132,7 @@ RUN chmod +x /tmp/docker-install-volume-deps.sh \
 COPY --from=builder /out/Cubelet ${IMAGE_ROOT}/Cubelet
 COPY --from=builder /out/cube-vs ${IMAGE_ROOT}/cube-vs
 COPY --from=builder /out/bin/cube-mntns-init /usr/local/bin/cube-mntns-init
+COPY --from=builder /out/bin/cube-net-init /usr/local/bin/cube-net-init
 COPY examples/volume/cos/binary/cube-volume-cos.sh ${IMAGE_ROOT}/Cubelet/plugin/cube-volume-cos
 COPY examples/volume/cos/volume-cos.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-cos.conf.example
 COPY examples/volume/s3/volume-s3.conf.example ${IMAGE_ROOT}/Cubelet/plugin/volume-s3.conf.example

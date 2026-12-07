@@ -129,6 +129,7 @@ Payload `id` 和原始正文在重试及多订阅 fanout 间不变。按 payload
 | `event_data.network_egress.allowed_cidrs` | 请求 IPv4 IP/CIDR；IP → `/32`，CIDR 规范化；空 `null` | 不是完整策略 diff；保留显式 DNS IP |
 | `event_data.network_egress.denied_cidrs` | 请求 IPv4 deny；internet false 覆盖为 `["0.0.0.0/0"]`；空 `null` | Internet true/nil 使用本次请求 DenyOut |
 | `event_data.network_egress.allowed_domains` | AllowOut 域名/通配符，转小写去尾点；空 `null` | 无 L7 Rules/Inject/凭据或节点注入 DNS |
+| `event_data.network_egress.allowed_ports` | 限定端口的 AllowOut 条目，规范为 `<host>:<port>:tcp\|udp` 或 `<host>:icmp`（IPv4 规范化、去掉 `/32`，域名转小写去尾点，去重）；请求中没有这类条目时**省略** | `v2` 之外的 CubeSandbox 扩展；拒绝未知字段的严格解码器在使用这类策略前需要更新。不会出现在 `allowed_cidrs` / `allowed_domains` 中；不含节点注入的 resolver 条目 |
 | `event_data.pause_mode` | 当前已确认暂停路径为 `"full"` | 不是内部 snapshot_type |
 | `event_data.resume_mode` | 当前暂停/用户快照恢复路径为 `"restore"` | 不承诺未来所有路径 |
 | `event_data.kill_reason` | 保留显式原因；已知用户请求 `"request"`，超时 `"timeout"`，无来源 `"unknown"` | 不含内部错误文本，不额外通知清理 |

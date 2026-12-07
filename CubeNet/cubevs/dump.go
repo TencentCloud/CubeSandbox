@@ -152,9 +152,12 @@ type DNSAllowRuleDump struct {
 	Wildcard   bool   `json:"wildcard"`
 	L7Required bool   `json:"l7_required"`
 	L3Allowed  bool   `json:"l3_allowed"`
-	Flags      uint8  `json:"flags"`
-	NameLen    uint32 `json:"name_len"`
-	Prefixlen  uint32 `json:"prefixlen"`
+	// PortRule marks a tracking-only entry for a domain that has only
+	// port-scoped allow_out entries; it grants nothing by itself.
+	PortRule  bool   `json:"port_rule"`
+	Flags     uint8  `json:"flags"`
+	NameLen   uint32 `json:"name_len"`
+	Prefixlen uint32 `json:"prefixlen"`
 	// L7 port tuples the userspace built from rules sharing this host.
 	// Empty when the datapath falls back to the default {80/http, 443/https}.
 	PortCount uint8             `json:"port_count"`
@@ -538,7 +541,7 @@ func dumpPolicyInnerMap(innerMapID uint32, now uint64) ([]PolicyEntryDump, error
 			Static:     value.ExpiresAtNS == 0,
 		}
 		// v3 carries the port in the key and the scheme in the value, so a
-		// single (ip, port)/48 entry is reported as one L7 (port, scheme)
+		// single (ip, port[, proto]) entry is reported as one L7 (port, scheme)
 		// tuple; ip-only / subnet entries carry no port.
 		if key.Port != 0 && value.Scheme != L7SchemeNone {
 			entry.PortCount = 1
@@ -558,6 +561,10 @@ func dumpPolicyInnerMap(innerMapID uint32, now uint64) ([]PolicyEntryDump, error
 }
 
 func dumpLPMCIDRV3(key lpmKeyV3) string {
+	if key.Prefixlen > 48 {
+		return fmt.Sprintf("%s/%d:%d:%s", uint32ToIP(key.IP).String(), key.Prefixlen,
+			ntohsPort(key.Port), protocolName(key.Proto))
+	}
 	if key.Port != 0 {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}
@@ -881,6 +888,7 @@ func dumpDNSAllowRule(key dnsAllowKey, value dnsAllowValue) (DNSAllowRuleDump, e
 		Wildcard:   wildcard,
 		L7Required: value.Flags&uint8(netPolicyFlagL7Required) != 0,
 		L3Allowed:  value.Flags&uint8(netPolicyFlagL3Allowed) != 0,
+		PortRule:   value.Flags&uint8(netPolicyFlagPortRule) != 0,
 		Flags:      value.Flags,
 		NameLen:    value.NameLen,
 		Prefixlen:  key.Prefixlen,

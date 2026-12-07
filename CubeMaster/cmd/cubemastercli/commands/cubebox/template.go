@@ -28,6 +28,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	api "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/urfave/cli"
 )
@@ -918,7 +919,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringFlag{Name: "writable-layer-size", Usage: "immutable writable layer size, e.g. 20Gi"},
 		cli.StringSliceFlag{Name: "expose-port", Usage: "container port to expose for the template; repeat the flag to specify multiple ports"},
 		cli.StringFlag{Name: "instance-type", Value: "cubebox", Usage: "instance type"},
-		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|s3|jfs; jfs keeps volumes and snapshots on the JuiceFS mount); omit to keep the historical xfs path"},
+		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|jfs|s3; jfs keeps volumes and snapshots on the JuiceFS mount; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0); omit to keep the historical xfs path"},
 		cli.StringFlag{Name: "network-type", Value: "tap", Usage: "network type"},
 		cli.StringSliceFlag{Name: "node", Usage: "create template only on the specified node id or host ip; repeat to specify multiple nodes"},
 		cli.BoolFlag{Name: "allow-internet-access", Usage: "set allowInternetAccess on the network config for the generated template request"},
@@ -945,6 +946,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.BoolTFlag{Name: "with-cube-ca", Usage: "bake the CubeEgress root CA at /etc/cube/ca/cube-root-ca.crt into the template rootfs so sandboxes trust CubeEgress's MITM. Pass --with-cube-ca=false to skip (default: true)"},
 		cli.BoolFlag{Name: "enable-inject-envd", Usage: "enable cubesandbox-envd injection for this template build"},
 		cli.StringFlag{Name: "envd-path", Usage: "local envd binary path to upload when --enable-inject-envd is set; defaults to the CLI-embedded envd if available"},
+		cli.StringSliceFlag{Name: "kernel-cmdline-append", Usage: "append guest kernel cmdline params; repeat for multiple params; only page_reporting.* and damon_reclaim.* are allowed, e.g. --kernel-cmdline-append page_reporting.page_reporting_order=6 --kernel-cmdline-append damon_reclaim.enabled=Y"},
 		cli.BoolFlag{Name: "detach, no-wait", Usage: "submit and exit immediately instead of watching the job to completion"},
 		cli.DurationFlag{Name: "interval", Value: defaultWatchInterval, Usage: "poll interval while watching the job"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
@@ -977,6 +979,8 @@ var TemplateCreateFromImageCommand = cli.Command{
 		if err != nil {
 			return err
 		}
+		backend := c.String("backend")
+		warnDeprecatedTemplateBackend(os.Stderr, backend)
 		req := &types.CreateTemplateFromImageReq{
 			Request:        &types.Request{RequestID: uuid.New().String()},
 			SourceImageRef: c.String("image"),
@@ -987,7 +991,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 			ExposedPorts:       exposedPorts,
 			InstanceType:       c.String("instance-type"),
 			NetworkType:        c.String("network-type"),
-			Backend:            c.String("backend"),
+			Backend:            backend,
 			RegistryUsername:   c.String("registry-username"),
 			RegistryPassword:   c.String("registry-password"),
 			Qos:                qosConfig,
@@ -1786,9 +1790,10 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 	cpuMillicores := c.Int("cpu")
 	memoryMB := c.Int("memory")
 	enableInjectEnvd := c.Bool("enable-inject-envd")
+	kernelCmdline := c.StringSlice("kernel-cmdline-append")
 	user := strings.TrimSpace(c.String("user"))
 
-	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && user == "" {
+	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
 		return nil, nil
 	}
 
@@ -1868,5 +1873,28 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 		overrides.Annotations[constants.CubeAnnotationsInjectEnvd] = constants.CubeAnnotationsInjectEnvdOptIn
 	}
+	if len(kernelCmdline) > 0 {
+		if overrides.Annotations == nil {
+			overrides.Annotations = map[string]string{}
+		}
+		raw, err := jsoniter.Marshal(kernelCmdline)
+		if err != nil {
+			return nil, fmt.Errorf("marshal kernel cmdline append failed: %w", err)
+		}
+		// Validate here so bad params fail at submit time, not at build time.
+		filtered, err := kernelcmdline.Validate(string(raw))
+		if err != nil {
+			return nil, err
+		}
+		if filtered != "" {
+			overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		}
+	}
 	return overrides, nil
+}
+
+func warnDeprecatedTemplateBackend(w io.Writer, backend string) {
+	if strings.EqualFold(strings.TrimSpace(backend), "s3") {
+		fmt.Fprintln(w, "WARNING: --backend s3 (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to --backend jfs (JuiceFS).")
+	}
 }

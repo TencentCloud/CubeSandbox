@@ -1,5 +1,22 @@
 # CubeS3lvol 服务配置
 
+::: warning 即将废弃（自 v0.9.0 起）
+CubeS3lvol（`backend=s3`）已自 **v0.9.0** 起标记为**即将废弃（Deprecated）**，计划在 **v1.0.0** 中移除。
+
+- **替代方案**：跨节点模板共享、暂停/恢复与快照请改用 [JuiceFS（`backend=jfs`，预览版）](./juicefs.md)；单机场景继续使用默认的 `xfs` 后端。
+- **不受影响的功能**：仅 `CubeS3lvol`（`backend=s3`）即将废弃，**S3 Volume 插件、S3 模板制品存储（`s3Backed`）以及 JuiceFS 对接 S3/COS/MinIO 均不受影响**。
+- **存量资源说明**：已有的 `s3` 模板与快照不支持原地转换为 `jfs`，请使用 `--backend jfs` 重新创建模板。
+:::
+
+### v1.0.0 移除前的 `s3` 资源清理清单
+
+在关闭 CubeS3lvol 或升级至 v1.0.0 之前，请按以下顺序排空并清理存量 `s3` 资源：
+
+1. **排空运行中与已暂停的沙箱**：恢复或删除所有基于 `s3` 模板创建的沙箱，等待在途的暂停/快照上传任务完成（或主动清理）。停止 CubeS3lvol 后，保存在 `s3` 后端上的已暂停沙箱与暂停包将无法恢复。
+2. **清理 `s3` 快照**：通过 `cubemastercli cubebox snapshot list` 查看 `BACKEND` 为 `s3` 的快照，并使用 `cubemastercli cubebox snapshot delete --snapshot-id <snapshot-id>` 逐一删除。
+3. **重建并清理 `s3` 模板**：通过 `cubemastercli cubebox template list` 筛选 `BACKEND` 为 `s3` 的模板，使用 `--backend jfs`（或默认 `xfs`）重建所需模板后，执行 `cubemastercli cubebox template delete --template-id <template-id>` 删除旧模板。
+4. **关闭服务并清理底层存储**：关闭 CubeS3lvol（one-click 设置 `ONE_CLICK_ENABLE_S3LVOL=0`，Helm 设置 `cubeS3lvol.enabled=false`），删除各计算节点上的本地 WAL 文件（`/data/cubelet/rcow/wal_bdev.img`），并清空/删除专用的 `cube-s3lvol` 对象存储桶（请勿误删 `cube-volumes`、`s3Backed` 模板制品桶、CubeOps S3 桶或 JuiceFS 桶）。
+
 `backend=s3` 通过 CubeS3lvol 将暂停包和快照发布到共享 S3。本文保留原有的部署、WAL 规划、性能基准和排障说明。跨机调度与 CPU / kernel 条件见[跨机恢复条件](./requirements.md)。
 
 ::: tip 部署范围

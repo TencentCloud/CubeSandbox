@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +74,7 @@ type local struct {
 	cowManager           cowVolumeManager // XFS / xfscow Store (reflink handle)
 	s3CowManager         cowVolumeManager // S3 Store (s3 cubecow handle)
 	s3InitCancel         context.CancelFunc
+	s3DeprecationOnce    sync.Once
 	jfsInitMu            sync.Mutex // serializes jfs handle initialization and close
 	jfsStateMu           sync.RWMutex
 	jfsCowEngine         *cubecow.Engine
@@ -237,6 +239,38 @@ func (l *local) reinitCowEngine() error {
 	}
 	// S3 handle is published only by startS3CowInitLoop after metadata base
 	// succeeds; do not bind it synchronously here.
+	return nil
+}
+
+// resolveS3VolumePaths fills empty S3 device paths for the volumes of one
+// sandbox. Call it from the request that is about to open those disks.
+// Recorded paths stay cleared across restarts; s3lvol reassigns /dev/nvme on
+// every activate.
+func (l *local) resolveS3VolumePaths(ctx context.Context, info *StorageInfo) error {
+	if info == nil || !IsS3Backend(storageBackendFromInfo(info)) {
+		return nil
+	}
+	store, err := l.storeForBackend(storageBackendFromInfo(info))
+	if err != nil {
+		return err
+	}
+	for _, volume := range info.Volumes {
+		if volume == nil || strings.TrimSpace(volume.VolumeName) == "" || strings.TrimSpace(volume.FilePath) != "" {
+			continue
+		}
+		kind := volume.Kind
+		if strings.TrimSpace(kind) == "" {
+			kind = cowKindVolume
+		}
+		path, err := store.ResolveDevPath(ctx, volume.VolumeName, kind)
+		if err != nil {
+			return fmt.Errorf("resolve s3 volume %s: %w", volume.VolumeName, err)
+		}
+		if strings.TrimSpace(path) == "" {
+			return fmt.Errorf("resolve s3 volume %s: empty device path", volume.VolumeName)
+		}
+		volume.FilePath = path
+	}
 	return nil
 }
 
@@ -862,6 +896,13 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		if err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
+		// readBackendFileInfo drops recorded S3 device paths. This restart is
+		// the request that opens those disks, so resolve them before cube.disk
+		// is emitted. An empty path becomes a virtio-block of "" and the VM
+		// fails to boot.
+		if err := l.resolveS3VolumePaths(ctx, info); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
+		}
 		opts.StorageInfo = info
 		return nil
 	}
@@ -1422,6 +1463,24 @@ func destroyStorageBackend(info *StorageInfo, opts *workflow.DestroyContext) str
 	return cow.BackendXFS
 }
 
+// rootfsGenerationFromAnnotations maps Master's rootfs generation onto the
+// on-disk name; missing values keep gen 0.
+func rootfsGenerationFromAnnotations(ann map[string]string) uint32 {
+	return parseUint32Annotation(ann[constants.MasterAnnotationRootfsGeneration])
+}
+
+func parseUint32Annotation(raw string) uint32 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(v)
+}
+
 func optionalCreateContextBackend(opts *workflow.CreateContext) string {
 	if opts == nil || opts.ReqInfo == nil {
 		return ""
@@ -1448,45 +1507,76 @@ func (l *local) allocateSnapshotRootfs(ctx context.Context, opts *workflow.Creat
 	if err != nil {
 		return nil, err
 	}
+	// The ownership generation doubles as the rootfs generation. A sandbox
+	// rebuilt on another node must never reuse the source node's on-disk name,
+	// which matters on the shared JFS namespace and on S3 import alike.
+	gen := rootfsGenerationFromAnnotations(opts.ReqInfo.GetAnnotations())
+	volume, err := l.createSnapshotRootfsFor(ctx, opts, store, sandboxID, templateID, gen, desiredSizeBytes, result)
+	if err != nil {
+		return nil, err
+	}
+	// A full snapshot restored for its rootfs alone was captured while the
+	// guest was running, so the image is crash-consistent rather than clean.
+	// Replay its journal before the VM boots on it. A filesystem-only capture
+	// is already clean, and every other create has no snapshot rootfs at all.
+	if rootfsOnlySnapshotRestore(opts) {
+		if err := repairSnapshotRootfs(ctx, volume.FilePath); err != nil {
+			// Unusable image: report failure and delete this attempt's artifact
+			// so a retry cannot inherit it.
+			if delErr := store.DeleteByKind(ctx, volume.VolumeName, cowKindVolume); delErr != nil {
+				log.G(ctx).Warnf("snapshot rootfs cleanup %s after repair failure: %v", volume.VolumeName, delErr)
+			}
+			return nil, fmt.Errorf("%s: sandbox %s: %w", snapshotmode.ErrSnapshotRootfsUnusable, sandboxID, err)
+		}
+	}
+	return volume, nil
+}
+
+// createSnapshotRootfsFor materializes the rootfs a restore runs on.
+func (l *local) createSnapshotRootfsFor(
+	ctx context.Context, opts *workflow.CreateContext, store cow.Store,
+	sandboxID, templateID string, gen uint32, desiredSizeBytes uint64, result *StorageInfo,
+) (*cowVolume, error) {
 	// Cross-node: no package here to clone from, so the sandbox imports the
 	// rootfs straight onto the name a clone would have produced.
 	if imp := CrossNodeSandboxImport(opts.ReqInfo.GetAnnotations()); imp != nil {
-		name, dev, err := imp.Rootfs(ctx, 0)
+		name, dev, err := imp.Rootfs(ctx, gen)
 		if err != nil {
 			return nil, err
 		}
-		return newCowVolume(name, cowKindVolume, 0, dev), nil
+		return newCowVolume(name, cowKindVolume, gen, dev), nil
 	}
 	// Cold start and same-node Pause Resume: always clone the package rootfs
 	// snapshot into a sandbox-private RW volume (sb-<id>-rootfs-genN). Do not
 	// attach the package snap as the live disk — S3 snaps are RO and Commit
 	// requires a volume source (volume follows sandbox lifecycle).
-	volume, err := store.CreateSandboxRootfsFromTemplate(ctx, sandboxID, templateID, 0, desiredSizeBytes)
+	volume, err := store.CreateSandboxRootfsFromTemplate(ctx, sandboxID, templateID, gen, desiredSizeBytes)
 	if err == nil || !errors.Is(err, ErrCowObjectAlreadyExists) ||
-		!staleResumeRootfsReplaceable(backend, opts, sandboxID, result) {
+		!staleResumeRootfsReplaceable(createContextStorageBackend(opts), opts, sandboxID, result) {
 		return volume, err
 	}
-	return replaceStaleResumeRootfs(ctx, store, sandboxID, templateID, desiredSizeBytes, err)
+	return replaceStaleResumeRootfs(ctx, store, sandboxID, templateID, gen, desiredSizeBytes, err)
 }
 
-// replaceStaleResumeRootfs replaces sb-<id>-rootfs-gen0 left by an earlier
-// failed resume: resolve the pause source, keep gen0 while it is in use or
-// the check cannot tell, then delete it and derive it again from the source.
+// replaceStaleResumeRootfs replaces the sb-<id>-rootfs-gen<gen> volume left by
+// an earlier failed resume: resolve the pause source, keep the volume while it
+// is in use or the check cannot tell, then delete it and derive it again from
+// the source.
 //
 // Not covered: the check and delete are not atomic; when leases are
-// unavailable gen0 is kept; a gen0 already removed outside cubecow has no
-// path left to check.
-func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, templateID string, desiredSizeBytes uint64, existsErr error) (*cowVolume, error) {
-	name := SandboxRootfsName(sandboxID, 0)
+// unavailable the volume is kept; a volume already removed outside cubecow has
+// no path left to check.
+func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64, existsErr error) (*cowVolume, error) {
+	name := SandboxRootfsName(sandboxID, gen)
 	source := cowTemplateRootfsName(templateID)
 	if _, err := store.ResolveDevPath(ctx, source, cowKindSnapshot); err != nil {
 		return nil, fmt.Errorf("%w; keeping it: resolving %s to derive it again failed: %w", existsErr, source, err)
 	}
 	path, err := store.ResolveDevPath(ctx, name, cowKindSnapshot)
-	// gen0 may have been removed outside cubecow (by hand, say) after the
-	// collision. It is still deleted below: in FICLONE mode (the xfs default)
-	// the engine keeps the name taken until it is deleted, and DeleteByKind
-	// treats an object that is not found as deleted.
+	// The volume may have been removed outside cubecow (by hand, say) after
+	// the collision. It is still deleted below: in FICLONE mode (the xfs
+	// default) the engine keeps the name taken until it is deleted, and
+	// DeleteByKind treats an object that is not found as deleted.
 	gone := isCowSemantic(err, cubecow.SemNotFound)
 	if err != nil && !gone {
 		return nil, fmt.Errorf("%w; resolving the existing copy failed: %w", existsErr, err)
@@ -1517,7 +1607,7 @@ func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, t
 		log.G(ctx).Warnf("resume %s: removed %s left by an earlier failed resume, deriving it again from %s",
 			sandboxID, name, source)
 	}
-	volume, err := store.CreateSandboxRootfsFromTemplate(ctx, sandboxID, templateID, 0, desiredSizeBytes)
+	volume, err := store.CreateSandboxRootfsFromTemplate(ctx, sandboxID, templateID, gen, desiredSizeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("replacing %s left by an earlier failed resume: deriving it again from %s failed: %w",
 			name, source, err)
@@ -1525,7 +1615,7 @@ func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, t
 	return volume, nil
 }
 
-// staleResumeRootfsReplaceable reports whether an existing sb-<id>-rootfs-gen0
+// staleResumeRootfsReplaceable reports whether the existing sb-<id>-rootfs-gen<gen> volume
 // may be considered for deletion and a fresh derive. It holds only for a
 // same-node resume of a local PAUSED sandbox on the local xfs backend; the
 // caller still checks that no process on this node has the object open:
@@ -1533,10 +1623,10 @@ func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, t
 //     holds the sandbox lifecycle lock for the whole create, and the rollback
 //     of an earlier failed resume finished under that lock, so no other create
 //     or destroy on this node is using the object.
-//   - jfs keeps gen0 on a JuiceFS mount shared by every node, and a resume
-//     there can run on any of them: the VM of a failed attempt on another
-//     node may still hold gen0, and neither the lock, the PAUSED row nor a
-//     check on this node can see it.
+//   - jfs keeps the volume on a JuiceFS mount shared by every node, and a
+//     resume there can run on any of them: the VM of a failed attempt on
+//     another node may still hold it, and neither the lock, the PAUSED row
+//     nor a check on this node can see it.
 //   - S3 reuses its writable volume on a retry and keeps its own semantics.
 //   - A second Default emptyDir volume of this same create collides with the
 //     rootfs derived a moment ago; that one must not be deleted. Without the
@@ -1545,20 +1635,26 @@ func staleResumeRootfsReplaceable(backend string, opts *workflow.CreateContext, 
 	if normalized, err := cow.NormalizeBackend(backend); err != nil || normalized != cow.BackendXFS {
 		return false
 	}
-	if opts == nil || !opts.IsPauseResume() || result == nil {
+	if opts == nil || opts.ReqInfo == nil || !opts.IsPauseResume() || result == nil {
 		return false
 	}
 	paused := opts.PausedTombstone
 	if paused == nil || opts.PausedTombstoneGuard == nil || paused.SandboxID != sandboxID {
 		return false
 	}
-	name := SandboxRootfsName(sandboxID, 0)
+	name := SandboxRootfsName(sandboxID, rootfsGenerationFromAnnotations(opts.ReqInfo.GetAnnotations()))
 	for _, v := range result.Volumes {
 		if v != nil && v.VolumeName == name {
 			return false
 		}
 	}
 	return true
+}
+
+// rootfsOnlySnapshotRestore reports that this create boots a fresh VM on a
+// full snapshot's rootfs instead of restoring its memory.
+func rootfsOnlySnapshotRestore(opts *workflow.CreateContext) bool {
+	return opts != nil && !opts.IsRestart && opts.IsRootfsOnlyRestore()
 }
 
 func (l *local) dealCubeboxSnapV1Medium(ctx context.Context, opts *workflow.CreateContext, sandboxID, templateID, name, sizeStr string, result *StorageInfo) error {

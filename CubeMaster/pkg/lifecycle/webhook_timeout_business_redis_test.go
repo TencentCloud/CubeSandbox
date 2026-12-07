@@ -104,7 +104,7 @@ func TestBusinessRedisTimeoutRuntimeHTTP(t *testing.T) {
 	defer sandbox.SetTimeoutProvider(nil)
 	sandbox.SetWebhookPublisher(r.Publisher())
 	defer sandbox.SetWebhookPublisher(nil)
-	localcache.SetSandboxCache("sb-destroy-authority", &localcache.SandboxCache{SandboxID: "sb-destroy-authority"})
+	localcache.SetSandboxCache("sb-destroy-authority", &localcache.SandboxCache{SandboxID: "sb-destroy-authority", HostIP: "127.0.0.1"})
 	defer localcache.DeleteSandboxCache("sb-destroy-authority")
 	rsp := sandbox.SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: "sb-destroy-authority", Timeout: 5})
 	require.Equal(t, 200, rsp.Ret.RetCode)

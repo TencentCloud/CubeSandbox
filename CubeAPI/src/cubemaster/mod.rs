@@ -578,6 +578,24 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// POST /cube/volume/{volume_id}/content-url — presign object-store URLs.
+    pub async fn volume_content_url(
+        &self,
+        volume_id: &str,
+        body: &impl Serialize,
+    ) -> Result<VolumeContentUrlResponse, CubeMasterError> {
+        validate_volume_id(volume_id)?;
+        let url = format!("{}/cube/volume/{}/content-url", self.base_url, volume_id);
+        let resp = self
+            .inner
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// GET /cube/capabilities — the snapshot modes this Master accepts;
     /// empty means filesystem-only is unsupported.
     pub async fn get_capabilities(&self) -> Result<CapabilitiesResponse, CubeMasterError> {
@@ -830,7 +848,7 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_resume: bool,
 
-    /// CoW backend (xfs | s3). Omitted keeps the historical Cubelet default.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted keeps the historical Cubelet default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -2437,7 +2455,7 @@ pub struct CreateTemplateFromImageReq {
     /// Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca: Option<bool>,
-    /// CoW backend ("xfs" | "s3"); empty means historical xfs path.
+    /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3345,6 +3363,18 @@ pub struct CubeMasterVolumeDetails {
     pub volume: CubeMasterVolume,
     pub in_flight_creates: Option<i64>,
     pub deleting: Option<bool>,
+}
+
+/// POST /cube/volume/{volume_id}/content-url — response.
+#[derive(Debug, Deserialize)]
+pub struct VolumeContentUrlResponse {
+    pub ret: RetCode,
+    #[serde(default)]
+    pub urls: HashMap<String, String>,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 /// DELETE /cube/volume/{volume_id} — response.

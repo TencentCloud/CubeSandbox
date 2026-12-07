@@ -30,6 +30,7 @@ When containerd needs to create a sandbox, it spawns `containerd-shim-cube-rs` a
 | Topic | Path |
 |-------|------|
 | Extended shim API (shimapi) | [`docs/shimapi/`](./docs/shimapi/README.md) |
+| Sandbox annotations, including `cube.virtiofs` | [`docs/annotations.md`](./docs/annotations.md) |
 
 ## Sub-components
 

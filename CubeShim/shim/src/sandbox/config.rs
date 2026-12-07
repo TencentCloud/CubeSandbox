@@ -18,6 +18,8 @@ use crate::sandbox::pmem::{Pmem, ANNO_PMEM};
 pub const ANNO_VM_RES: &str = "cube.vmmres";
 pub const ANNO_VMM_FS: &str = "cube.fs";
 pub const ANNO_VIRTIOFS: &str = "cube.virtiofs";
+/// Per-volume devices. Older shims ignore this key and keep using ANNO_VIRTIOFS.
+pub const ANNO_VIRTIOFS_VOLUMES: &str = "cube.virtiofs.volumes";
 pub const ANNO_CUBE_VIPS: &str = "cube.net.vips";
 pub const ANNO_SNAPSHOT_DISABLE: &str = "cube.snapshot.disable";
 pub const ANNO_SNAPSHOT_NOTIFY: &str = "cube.snapshot.healthcheck";
@@ -229,10 +231,16 @@ impl Config {
             ));
         }
 
-        let mut virtiofs = Vec::new();
-        if let Some(anno) = anno.get(ANNO_VIRTIOFS) {
-            virtiofs = Utils::anno_to_obj::<Vec<VirtioFs>>(anno)?;
-        }
+        // New Cubelet sends cube.virtiofs.volumes. An older Cubelet sends
+        // virtio_ro/virtio_rw; those channels are expanded into one device per
+        // directory. This shim does not create virtio_rw.
+        let virtiofs = super::virtiofs_tag::load_virtiofs_devices(
+            anno.get(ANNO_VIRTIOFS_VOLUMES).map(String::as_str),
+            anno.get(ANNO_VIRTIOFS).map(String::as_str),
+            anno.get(crate::container::rootfs::ANNOTATION_K_ROOTFS_INFO)
+                .map(String::as_str),
+            anno.get("cube.propagation.exec.mounts").map(String::as_str),
+        )?;
         let extra_kernel_params = if let Some(params) = anno.get(ANNO_VM_KERNEL_CMDLINE_APPEND) {
             let params_vec = Utils::anno_to_obj::<Vec<String>>(params)?;
             params_vec
@@ -362,16 +370,36 @@ impl VmResource {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Fs {
     pub backendfs_config: Option<BackendFsConfig>,
+    #[serde(default)]
     pub rate_limiter_config: Option<RateLimiterConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct VirtioFsMount {
+    pub container_path: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct VirtioFs {
     pub id: String,
-    #[serde(default)]
+    /// Legacy channel mount (`virtio_ro` / `virtio_rw`). Empty for a per-volume
+    /// device, which is mounted by tag under `/run/virtiofs/<id>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub propagation_mount_name: String,
+    /// Set by the shim after a hot-add. Cubelet does not send it. Empty means
+    /// mount by tag.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pci_bdf: String,
     pub backendfs_config: Option<BackendFsConfig>,
+    /// Present only when filesystem QoS is set. Absent means no limiter.
+    #[serde(default)]
     pub rate_limiter_config: Option<RateLimiterConfig>,
+    /// Container paths this device is mounted at. Empty when the guest memory
+    /// already has the mount and the shim only reconnects the host backend.
+    #[serde(default)]
+    pub mounts: Vec<VirtioFsMount>,
 }
 
 #[cfg(test)]

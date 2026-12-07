@@ -26,6 +26,7 @@ protoc = { path = "../protoc"}
 ttrpc = { version = "=0.5.8", features = ["async"]}
 serde = { version = "=1.0.209", features = ["rc", "derive"]}
 serde_json = "=1.0.128"
+sha2 = "=0.10.9"
 time = "=0.3.36"
 anyhow = { workspace = true }
 async-trait = {optional = true, version="=0.1.88"}

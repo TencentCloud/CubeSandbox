@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeboximages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
@@ -576,9 +577,10 @@ func getExposedPorts(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandbo
 	}
 	return nil
 }
+
 func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 
-	for _, cnt := range req.Containers {
+	for i, cnt := range req.Containers {
 		if cnt.Resources == nil {
 			return errors.New("request Resources nil")
 		}
@@ -632,7 +634,7 @@ func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 		if err := checkAndGetProbe(c, cnt); err != nil {
 			return err
 		}
-		if err := checkAndGetContainerAnnotation(c, cnt); err != nil {
+		if err := checkAndGetContainerAnnotation(c, cnt, i == 0); err != nil {
 			return err
 		}
 		if err := checkAndGetContainerHooks(c, cnt); err != nil {
@@ -669,7 +671,33 @@ func checkAndGetImageSpec(c *cubebox.ContainerConfig, cnt *types.Container) erro
 	return nil
 }
 
-func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container) error {
+// ValidateVMKernelCmdline validates and normalizes the guest kernel cmdline
+// annotation using the shared pkgs/kernelcmdline policy.
+func ValidateVMKernelCmdline(raw string) (string, error) {
+	return kernelcmdline.Validate(raw)
+}
+
+func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container,
+	isFirst bool) error {
+	// This annotation is outside the cube.master.* namespace and is not passed
+	// through by the generic annotation filter; validate it before CubeShim sees it.
+	if raw, ok := cnt.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		// The cmdline is sandbox-wide and only first-container annotations are copied,
+		// so a value on any other container would be silently dropped.
+		if !isFirst {
+			return fmt.Errorf("annotation %q must be set on the first container; "+
+				"the guest kernel command line is sandbox-wide",
+				constants.CubeAnnotationVMKernelCmdlineAppend)
+		}
+		filtered, err := ValidateVMKernelCmdline(raw)
+		if err != nil {
+			return err
+		}
+		if filtered != "" {
+			c.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		}
+	}
+
 	for k, v := range cnt.Annotations {
 
 		if !strings.HasPrefix(k, "cube.") &&
@@ -969,6 +997,8 @@ func checkAndGetVolumes(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSan
 	return nil
 }
 
+var errVolumeNotFound = errors.New("volume not found")
+
 // resolveVolumeRecord looks up a VolumeRecord by volumeID from the DB.
 func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 	var record dbmodels.VolumeRecord
@@ -977,7 +1007,7 @@ func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 		First(&record).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("volume not found: %s", volumeID)
+			return nil, fmt.Errorf("%w: %s", errVolumeNotFound, volumeID)
 		}
 		return nil, fmt.Errorf("db error: %w", err)
 	}
@@ -1015,6 +1045,13 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 	if req.Annotations == nil {
 		return errors.New("annotation param is nil")
+	}
+
+	// This annotation is read from the first container, with no sandbox-request
+	// passthrough; reject a sandbox-level value rather than silently dropping it.
+	if _, ok := req.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		return fmt.Errorf("annotation %q must be set on the first container, not the sandbox request",
+			constants.CubeAnnotationVMKernelCmdlineAppend)
 	}
 
 	if out.Annotations == nil {

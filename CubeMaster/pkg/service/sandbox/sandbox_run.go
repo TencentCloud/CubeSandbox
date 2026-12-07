@@ -50,6 +50,9 @@ import (
 var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
 
+// publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
+var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
+
 // JFSTemplateVariantResolver verifies that the variant selected for a
 // target host-fact class was built successfully. Templatecenter wires the DB
 // lookup during CubeMaster initialization.
@@ -136,6 +139,22 @@ func createOriginRequestFromContext(ctx context.Context) *types.CreateCubeSandbo
 		return nil
 	}
 	v, _ := ctx.Value(createOriginRequestKey{}).(*types.CreateCubeSandboxReq)
+	return v
+}
+
+type evacuationReplayKey struct{}
+
+func withEvacuationReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, evacuationReplayKey{}, true)
+}
+
+// IsEvacuationReplay reports an evacuation rebuild, which must not rewrite
+// the durable spec or lifecycle timeout.
+func IsEvacuationReplay(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(evacuationReplayKey{}).(bool)
 	return v
 }
 
@@ -240,7 +259,8 @@ func (c *createSandboxContext) Handle() {
 			log.G(c.ctx).Fatalf("Handle panic:%+v", string(debug.Stack()))
 			c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "panic fatal error")
 		} else {
-			c.setMasterRsp(int(c.cubeletRsp.GetRet().GetRetCode()), c.cubeletRsp.GetRet().GetRetMsg())
+			code := clientVisibleCreateCode(int(c.cubeletRsp.GetRet().GetRetCode()))
+			c.setMasterRsp(code, c.cubeletRsp.GetRet().GetRetMsg())
 		}
 
 		close(c.done)
@@ -340,26 +360,50 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if logicalID == "" {
 		return nil
 	}
-	if c.selectHost.HostFacts == nil {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
-	}
-	variantID, _, ok := hostcompat.TemplateVariantID(
-		logicalID,
-		c.selectHost.HostFacts.CPUIDHash,
-		c.selectHost.HostFacts.HostKernelRelease,
-	)
-	if !ok {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
-			c.selectHost.ID(), logicalID)
-	}
 	if jfsTemplateVariantResolver == nil {
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
 			"JFS template variant resolver is not initialized")
 	}
+	rootfsOnly := strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true")
+	var variantID string
+	var hasHostFacts bool
+	if c.selectHost.HostFacts != nil {
+		variantID, _, hasHostFacts = hostcompat.TemplateVariantID(
+			logicalID,
+			c.selectHost.HostFacts.CPUIDHash,
+			c.selectHost.HostFacts.HostKernelRelease,
+		)
+	}
+	if !hasHostFacts {
+		if !rootfsOnly {
+			if c.selectHost.HostFacts == nil {
+				return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+					"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
+			}
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+				"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
+				c.selectHost.ID(), logicalID)
+		}
+		// Rootfs-only cold boot does not restore guest memory, so any READY
+		// variant of the template shares the same rootfs image.
+		resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, "")
+		if err != nil || strings.TrimSpace(resolved) == "" {
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
+				"JFS template %s has no ready variant for rootfs-only boot on node %s: %v",
+				logicalID, c.selectHost.ID(), err)
+		}
+		annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
+		return nil
+	}
 	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, variantID)
 	if err != nil {
+		if rootfsOnly {
+			resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, "")
+			if err == nil && strings.TrimSpace(resolved) != "" {
+				annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
+				return nil
+			}
+		}
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
 			"JFS template %s has no ready variant for node %s: %v",
 			logicalID, c.selectHost.ID(), err)
@@ -427,6 +471,13 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.cubeletEndTime = time.Now()
 	}()
 
+	// Rebuild creates reuse the sandbox id; record the selected node even when
+	// the create fails so a retry can tell its own instance apart.
+	if c.masterRsp != nil && c.selectHost != nil &&
+		strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID]) != "" {
+		c.masterRsp.HostID = c.selectHost.ID()
+		c.masterRsp.HostIP = c.selectHost.HostIP()
+	}
 	calleeEndpoint := cubelet.GetCubeletAddr(c.selectHost.HostIP())
 	rpcCtx, rpcSpan := telemetry.Start(c.ctx, telemetry.SpanCreateCubelet,
 		trace.WithAttributes(
@@ -644,6 +695,17 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		}
 	}()
 
+	if c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_HostResourcesNotEnough {
+		c.loopRetry = false
+		c.reschedule = !c.directHost
+		if c.reschedule && c.retryTimes < l.CreateRetryConf.MaxRetry() {
+			c.selctx.AddLastBadNode(c.selectHost)
+			return true
+		}
+		c.setMasterRsp(int(errorcode.ErrorCode_SelectNodesNoRes), c.cubeletRsp.GetRet().GetRetMsg())
+		return false
+	}
+
 	if errorcode.IsExcludesRetryCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode())) {
 		c.loopRetry = false
 		c.reschedule = false
@@ -767,6 +829,14 @@ func (c *createSandboxContext) dealMetric() {
 	CubeLog.Trace(baseRt)
 }
 
+// Hides the node-local capacity code from the client.
+func clientVisibleCreateCode(code int) int {
+	if code == int(cubeleterrorcode.ErrorCode_HostResourcesNotEnough) {
+		return int(errorcode.ErrorCode_SelectNodesNoRes)
+	}
+	return code
+}
+
 func (c *createSandboxContext) setMasterRsp(code int, msg string) {
 	c.setMasterRspOnce.Do(func() {
 		c.hasSetRet = true
@@ -823,6 +893,11 @@ func (c *createSandboxContext) setProxyToRedis() error {
 
 		if err := setSandboxProxyMapFn(c.ctx, proxy); err != nil {
 			return err
+		}
+		// A fresh ID is cached nowhere; a rebuild may reuse an ID peers still route.
+		desiredID := strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID])
+		if IsEvacuationReplay(c.ctx) || desiredID != "" {
+			publishSandboxRouteInvalidateFn(c.ctx, proxy.SandboxID)
 		}
 		// Surface the token to the master response only after the proxy
 		// metadata is durably in Redis — avoids the window where API

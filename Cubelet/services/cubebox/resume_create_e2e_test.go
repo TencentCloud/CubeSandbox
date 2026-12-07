@@ -7,6 +7,7 @@ package cubebox
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,20 +55,23 @@ func runningForCreateTest(id string) *cubeboxstore.CubeBox {
 	return sb
 }
 
+var admissionConfigOnce sync.Once
+
 func resumeCreateService(t *testing.T, resuming *cubeboxstore.CubeBox,
 	rows []*cubeboxstore.CubeBox, flow workflow.Flow,
 	ratio float64, cpu int, mem string) (*service, *storeViewCubeboxAPI) {
 	t.Helper()
-	_, err := config.Init("", true)
-	require.NoError(t, err)
+	admissionConfigOnce.Do(func() {
+		_, err := config.Init("", true)
+		require.NoError(t, err)
+	})
 	hostConf := config.GetHostConf()
+	oldQuota := hostConf.Quota
 	hostConf.Quota.PausedResourceReleaseRatio = ratio
 	hostConf.Quota.Cpu = cpu
 	hostConf.Quota.Mem = mem
 	t.Cleanup(func() {
-		hostConf.Quota.PausedResourceReleaseRatio = 0
-		hostConf.Quota.Cpu = 0
-		hostConf.Quota.Mem = ""
+		hostConf.Quota = oldQuota
 	})
 
 	byID := make(map[string]*cubeboxstore.CubeBox, len(rows))
@@ -101,7 +105,7 @@ func TestCreateFromPausePropagatesAdmissionRejection(t *testing.T) {
 	assert.Contains(t, rsp.Ret.RetMsg, "need 2048MB + used 8192MB > mem quota 8192MB")
 	assert.Zero(t, flow.createCalls, "a rejected resume must not allocate anything")
 	assert.Zero(t, flow.destroyCalls)
-	assert.Empty(t, s.cubeboxMgr.resumeReserved)
+	assert.Empty(t, s.cubeboxMgr.reserved)
 }
 
 // defer release() must run on the success path.
@@ -119,7 +123,7 @@ func TestCreateFromPauseReleasesReservationOnSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode)
 	assert.Equal(t, 1, flow.createCalls)
-	assert.Empty(t, s.cubeboxMgr.resumeReserved, "release must run when Create returns")
+	assert.Empty(t, s.cubeboxMgr.reserved, "release must run when Create returns")
 }
 
 // defer release() must also run when the create flow fails, otherwise the
@@ -140,7 +144,7 @@ func TestCreateFromPauseReleasesReservationOnFlowFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode)
 	assert.Equal(t, 1, flow.createCalls)
-	assert.Empty(t, s.cubeboxMgr.resumeReserved, "release must run on the error path too")
+	assert.Empty(t, s.cubeboxMgr.reserved, "release must run on the error path too")
 }
 
 // The store row changes under a still-held reservation. Once the first create
@@ -162,7 +166,7 @@ func TestCreateFromPauseReservationFollowsStoreRow(t *testing.T) {
 	rsp1, err := s.Create(context.Background(), resumeCreateRequest(paused1.ID))
 	require.NoError(t, err)
 	assert.Equal(t, errorcode.ErrorCode_Success, rsp1.Ret.RetCode)
-	assert.Empty(t, s.cubeboxMgr.resumeReserved)
+	assert.Empty(t, s.cubeboxMgr.reserved)
 
 	rsp2, err := s.Create(context.Background(), resumeCreateRequest(paused2.ID))
 	require.NoError(t, err)
@@ -273,12 +277,12 @@ func TestCreateFromPauseLocalCreateRestoresTombstoneAndRetriesUnderAdmission(t *
 	rsp1, err := s.Create(context.Background(), resumeCreateRequest(paused.ID))
 	require.NoError(t, err)
 	assert.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp1.Ret.RetCode,
-		"PreConditionFailed short-circuits create-flow failover, so this drives the synchronous restore alone")
+		"a late precondition failure must retain the paused record for retry")
 	assert.Contains(t, rsp1.Ret.RetMsg, "failed to replace paused sandbox")
 	assert.Equal(t, 1, flow.createCalls)
 	require.NotNil(t, flow.tombstone, "local.Create must hand the clean PAUSED snapshot to CreateContext")
 	assert.Equal(t, []string{paused.ID}, store.deletedIDs)
-	assert.Empty(t, s.cubeboxMgr.resumeReserved, "release() must run on the failure path")
+	assert.Empty(t, s.cubeboxMgr.reserved, "release() must run on the failure path")
 
 	// service.Create put the tombstone back. The row is a clean PAUSED record:
 	// no user-delete marker and no Removing flag, because the snapshot was
@@ -305,7 +309,7 @@ func TestCreateFromPauseLocalCreateRestoresTombstoneAndRetriesUnderAdmission(t *
 	assert.Contains(t, rsp2.Ret.RetMsg, "resume rejected by paused_resource_release_ratio policy")
 	assert.Contains(t, rsp2.Ret.RetMsg, "need 2048MB + used 8192MB > mem quota 8192MB")
 	assert.Equal(t, 1, flow.createCalls, "a rejected retry must never reach the create flow again")
-	assert.Empty(t, s.cubeboxMgr.resumeReserved)
+	assert.Empty(t, s.cubeboxMgr.reserved)
 }
 
 // If Create-from-pause fails in an earlier workflow step (e.g. storage/network)

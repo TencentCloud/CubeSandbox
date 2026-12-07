@@ -120,8 +120,10 @@ func allowKey(t *testing.T, ip string, port uint16) lpmKeyV3 {
 	}
 	key := lpmKeyV3{Prefixlen: 32, IP: ipToUint32(addr)}
 	if port != 0 {
-		key.Prefixlen = 48
+		// L7 rows are (ip, port, TCP)/56.
+		key.Prefixlen = 56
 		key.Port = htonsPort(port)
+		key.Proto = ipprotoTCP
 	}
 	return key
 }
@@ -184,7 +186,7 @@ func TestRevokeDomainRetiresLearnedRowsImmediately(t *testing.T) {
 	requireNoAllowRow(t, ifindex, "1.2.3.4", 0)
 }
 
-// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /48
+// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /56
 // rows an L7 domain rule teaches.
 func TestRevokeL7DomainRetiresLearnedPortRows(t *testing.T) {
 	const ifindex = uint32(702)
@@ -1085,10 +1087,10 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 				ports: []l7PortEntry{{Port: htonsPort(8080), Scheme: L7SchemeHTTP}},
 			},
 			want: []allowOutRow{{
-				key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(8080)},
+				key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 				val: netPolicyValueV3{
 					ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-					Scheme: L7SchemeHTTP, KeyPrefixlen: 48,
+					Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
 				},
 			}},
 		},
@@ -1097,17 +1099,17 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			rule: domainRule{flags: uint8(netPolicyFlagL7Required)},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(80)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(80), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTP, KeyPrefixlen: 48,
+						Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
 					},
 				},
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(443)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(443), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTPS, KeyPrefixlen: 48,
+						Scheme: L7SchemeHTTPS, KeyPrefixlen: 56,
 					},
 				},
 			},
@@ -1120,11 +1122,11 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 48, IP: addr, Port: htonsPort(8080)},
+					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires,
 						Flags:       uint8(netPolicyFlagL7Required | netPolicyFlagL3Allowed),
-						Scheme:      L7SchemeHTTP, KeyPrefixlen: 48,
+						Scheme:      L7SchemeHTTP, KeyPrefixlen: 56,
 					},
 				},
 				{
@@ -1442,8 +1444,8 @@ func TestCatchAllIsWrittenAndLearned(t *testing.T) {
 	portsByIP := map[string][]uint16{}
 	for _, row := range got.allowOut {
 		portsByIP[row.IP] = append(portsByIP[row.IP], row.Port)
-		if row.Prefixlen != 48 || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
-			t.Fatalf("learned row %+v, want a /48 L7 row without L3_ALLOWED", row)
+		if row.Prefixlen != 56 || row.Proto != ipprotoTCP || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
+			t.Fatalf("learned row %+v, want a /56 TCP L7 row without L3_ALLOWED", row)
 		}
 	}
 	if !samePorts(portsByIP["1.2.3.4"], []uint16{8080}) {
@@ -1624,5 +1626,39 @@ func TestPartialApplyRollsBackToMirror(t *testing.T) {
 	}
 	if _, ok := allowRow(t, ifindex, "5.6.7.8", 0); ok {
 		t.Fatal("rolled-back address reappeared")
+	}
+}
+
+// TestAllowMirrorProtoRoundTrip ensures Proto is part of a mirror row's
+// identity: two /56 rows differing only in protocol stay distinct through
+// row()/allowMirrorEntryFromRow and the allow diff.
+func TestAllowMirrorProtoRoundTrip(t *testing.T) {
+	addr := ipToUint32(net.IPv4(192, 0, 2, 60))
+	tcpKey := lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(53), Proto: ipprotoTCP}
+	udpKey := lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(53), Proto: ipprotoUDP}
+	val := netPolicyValueV3{KeyPrefixlen: 56}
+
+	tcp := allowMirrorEntryFromRow(tcpKey, val)
+	udp := allowMirrorEntryFromRow(udpKey, val)
+	if tcp.Proto != ipprotoTCP || udp.Proto != ipprotoUDP {
+		t.Fatalf("proto not mirrored: tcp=%+v udp=%+v", tcp, udp)
+	}
+	for _, e := range []allowMirrorEntry{tcp, udp} {
+		key, gotVal, err := e.row()
+		if err != nil {
+			t.Fatalf("row(): %v", err)
+		}
+		if key.Proto != e.Proto || key.Prefixlen != 56 || gotVal.KeyPrefixlen != 56 {
+			t.Fatalf("row() lost identity: key=%+v val=%+v", key, gotVal)
+		}
+	}
+
+	d := diffAllowOut([]allowMirrorEntry{tcp}, []allowMirrorEntry{tcp, udp})
+	if len(d.del) != 0 || len(d.upsert) != 1 || d.upsert[0].key != udpKey {
+		t.Fatalf("diff did not treat protocols as distinct rows: %+v", d)
+	}
+	d = diffAllowOut([]allowMirrorEntry{tcp, udp}, []allowMirrorEntry{udp})
+	if len(d.upsert) != 0 || len(d.del) != 1 || d.del[0] != tcpKey {
+		t.Fatalf("diff did not delete only the tcp row: %+v", d)
 	}
 }

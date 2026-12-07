@@ -22,3 +22,6 @@ const ExtVolumeCreateRolledBack = "cube-volume-create-rolled-back"
 // ExtVolumeCreateReportFailed confirms Create completed before Cubelet
 // failed to collect the volume reference report.
 const ExtVolumeCreateReportFailed = "cube-volume-create-report-failed"
+
+// Create-from-pause did not fit this node.
+const ExtResumeCapacityRejected = "cube.resume.capacity_rejected"

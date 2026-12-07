@@ -16,7 +16,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -154,7 +153,7 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
-		hostID, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		hostID, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 			rsp.Ret.RetMsg = "sandbox not found"
@@ -266,7 +265,7 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		_, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		_, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
@@ -343,21 +342,29 @@ type hostSource int
 
 const (
 	hostSourceNone hostSource = iota
-	hostSourceCache
-	hostSourceProxy
+	hostSourceRoute
 	hostSourcePause
 )
 
-// resolveSandboxHost tries cache, then proxy map, then pause snapshot.
+// resolveSandboxHost tries the route, then the pause binding.
 func resolveSandboxHost(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
-	if v := localcache.GetSandboxCache(sandboxID); v != nil && v.HostIP != "" {
-		return v.HostID, v.HostIP, hostSourceCache
+	if hostID, hostIP, ok := SandboxHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourceRoute
 	}
-	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok && proxyMap != nil && proxyMap.HostIP != "" {
-		return proxyMap.HostID, proxyMap.HostIP, hostSourceProxy
+	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourcePause
 	}
-	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil && rec.NodeIP != "" {
-		return rec.NodeID, rec.NodeIP, hostSourcePause
+	return "", "", hostSourceNone
+}
+
+// resolveSandboxHostAuthoritative reads the shared route, with the pause-binding
+// fallback.
+func resolveSandboxHostAuthoritative(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
+	if res := sandboxRouteAuthoritative(ctx, sandboxID); res.Host.IP != "" {
+		return res.Host.ID, res.Host.IP, hostSourceRoute
+	}
+	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourcePause
 	}
 	return "", "", hostSourceNone
 }

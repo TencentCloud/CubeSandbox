@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/profile"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // DefaultProfile is the profile label used when no profile has routed the
@@ -96,6 +97,7 @@ const (
 	rescheduleReasonBackoff      = "backoff"
 	rescheduleReasonAdmission    = "admission"
 	rescheduleReasonOther        = "other"
+	rescheduleReasonNodeCapacity = "node_capacity"
 )
 
 const (
@@ -281,6 +283,8 @@ func rescheduleReason(code errorcode.ErrorCode) string {
 	case code == errorcode.ErrorCode_ReqCubeAPIFailed:
 		// errRetry (cubelet RPC failure) always synthesizes this code.
 		return rescheduleReasonRPCError
+	case code == errorcode.MasterCode(cubeleterrorcode.ErrorCode_HostResourcesNotEnough):
+		return rescheduleReasonNodeCapacity
 	case errorcode.IsCircutBreakCode(code):
 		return rescheduleReasonCircuitBreak
 	case errorcode.IsReuseCode(code):

@@ -37,7 +37,7 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-> Pass `--backend s3` to store the template (and every sandbox / snapshot derived from it) on the cluster-shared S3 CoW backend. That is required for [cross-node Pause / Resume / FromSnap](../cross-node-snapshot/requirements.md). Omit the flag to keep the historical `xfs` path.
+> Pass `--backend jfs` to store the template (and every sandbox / snapshot derived from it) on the cluster-shared JuiceFS CoW backend (Preview). That is required for [cross-node Pause / Resume / FromSnap](../cross-node-snapshot/requirements.md). Omit the flag to keep the default single-node `xfs` path.
 
 Template creation can expose multiple ports, use a custom probe path, and pass environment variables:
 
@@ -62,6 +62,19 @@ cubemastercli tpl create-from-image \
 ```
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
+
+::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
+
+If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --kernel-cmdline-append page_reporting.page_reporting_order=6
+```
+
+:::
 
 ### Configure container lifecycle hooks
 

@@ -44,10 +44,18 @@ local function new_redis_obj()
         return true
     end
     function obj:auth()
-        return true
+        if self._pipeline then
+            table.insert(self._pipeline, { cmd = "auth" })
+            return
+        end
+        return "OK"
     end
     function obj:select()
-        return true
+        if self._pipeline then
+            table.insert(self._pipeline, { cmd = "select" })
+            return
+        end
+        return "OK"
     end
     function obj:set_keepalive()
         return true
@@ -64,8 +72,10 @@ local function new_redis_obj()
         self._pipeline = {}
     end
     function obj:commit_pipeline()
-        state.pipeline_commits = state.pipeline_commits + 1
         local pipe = rawget(self, "_pipeline") or {}
+        if pipe[1] and pipe[1].cmd ~= "auth" then
+            state.pipeline_commits = state.pipeline_commits + 1
+        end
         local results = {}
         for _, item in ipairs(pipe) do
             if item.cmd == "set" then

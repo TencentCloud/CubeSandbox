@@ -39,7 +39,6 @@ var (
 // Returns handled=false when there is no pause binding (caller should Destroy).
 func TryDeletePaused(ctx context.Context, requestID, sandboxID, hostIP string) (handled bool, err error) {
 	sandboxID = strings.TrimSpace(sandboxID)
-	hostIP = strings.TrimSpace(hostIP)
 	if sandboxID == "" {
 		return false, nil
 	}
@@ -49,6 +48,16 @@ func TryDeletePaused(ctx context.Context, requestID, sandboxID, hostIP string) (
 			return false, nil
 		}
 		return false, err
+	}
+	return TryDeletePausedWithRecord(ctx, requestID, sandboxID, hostIP, rec)
+}
+
+// TryDeletePausedWithRecord is TryDeletePaused with the record already loaded.
+func TryDeletePausedWithRecord(ctx context.Context, requestID, sandboxID, hostIP string, rec *Record) (handled bool, err error) {
+	sandboxID = strings.TrimSpace(sandboxID)
+	hostIP = strings.TrimSpace(hostIP)
+	if sandboxID == "" {
+		return false, nil
 	}
 	if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
 		return false, nil

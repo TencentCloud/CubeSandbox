@@ -9,3 +9,15 @@ value: {{ .Values.bootstrap.pvmHostKernel.startupGate.priorityValue }}
 globalDefault: false
 description: "CubeSandbox PVM bootstrap must run while dependent workloads are gated."
 {{- end }}
+{{- if .Values.cubeNode.enabled }}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ include "cube.computePriorityClassName" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+value: 500000
+globalDefault: false
+description: "CubeSandbox compute workloads."
+{{- end }}

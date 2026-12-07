@@ -27,3 +27,5 @@
 !pkgs/sandboxrestart/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/kernelcmdline
+!pkgs/kernelcmdline/**

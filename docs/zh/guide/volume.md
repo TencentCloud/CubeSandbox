@@ -62,7 +62,7 @@ flowchart TB
 | **引用计数自动管挂载** | 同一节点上多个沙箱挂载同一个 Volume 时，Cubelet 只在首个沙箱创建时挂载一次（`0→1`），后续沙箱复用已有挂载；直到该节点最后一个沙箱销毁（`1→0`）才卸载。 |
 | **安全删除保护** | CubeMaster 在 `t_cube_volume` 维护集群级引用计数；只要仍有节点持有挂载（`refcount ≠ 0`），`DELETE /volumes/{id}` 会返回 **409**，防止误删使用中的数据。 |
 | **单沙箱读写/只读隔离** | 读写与只读是**每次挂载的属性**而非卷的全局属性。同一个 Volume 可以同时以读写方式挂给写入沙箱，以只读方式挂给多个只读沙箱。 |
-| **兼容跨机恢复** | Volume 数据存放在共享后端，与 VM Snapshot 后端解耦；使用支持跨机的快照（`jfs` / `s3`）时，沙箱可在其他配置了相同驱动的节点上恢复并自动重新挂载。 |
+| **兼容跨机恢复** | Volume 数据存放在共享后端，与 VM Snapshot 后端解耦；使用支持跨机的快照（`jfs`）时，沙箱可在其他配置了相同驱动的节点上恢复并自动重新挂载。 |
 
 ### 生命周期速览
 
@@ -425,7 +425,7 @@ Volume.destroy(dataset.volume_id)
 
 在多租户场景下，不同用户可能需要将 Volume 绑定到各自独立的存储桶、目录前缀与凭证，而不希望每次都修改集群配置或重启服务。Cube ≥ 0.8.0 提供 `POST /v2/volumes` 及对应 SDK 方法，允许在创建卷时向插件透传不透明的 `private_data` 字符串（最长 1024 字节）。
 
-以内置 `s3` 插件为例，在各 CubeMaster / Cubelet 主机预先放置凭证引用文件 `/etc/cube/s3-credentials/user-a.conf`（权限 `0600`）后，即可按卷动态指定桶与前缀：
+以内置 `s3` 插件为例，在各 CubeMaster / Cubelet 主机预先放置凭证引用文件 `/etc/cube/s3-credentials/user-a.conf`（权限 `0600`）后（Kubernetes 部署可通过 Helm 配置 `volumeS3.credentialsExistingSecret` 挂载包含 `<cred_ref>.conf` 键的 Secret），即可按卷动态指定桶与前缀：
 
 ```python
 import json
@@ -460,7 +460,7 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 - **fs-only 快照**：仅包含根文件系统，不记录挂载配置；从 fs-only 快照创建沙箱时，如需挂载卷必须重新声明 `volumeMounts`。
 - **Rollback（回滚）**：恢复 VM 内存和根文件系统状态，保留当前外部 Volume 挂载；Volume 内数据保持最新状态，不会回滚到快照时刻。
 - **Clone（克隆）**：克隆出的沙箱共享同一个 Volume；读写挂载的修改对源沙箱及其他克隆可见。
-- **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend s3` 或 `jfs` 且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
+- **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend jfs` 且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
 
 ### 4.6 常见错误与排障
 
@@ -484,6 +484,7 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 | 桶名含点号导致 TLS 校验失败 | 改用无点号桶名，或在配置中设置 `S3FS_EXTRA_OPTS=-ouse_path_request_style`（MinIO 通常也需要） |
 | 省略 `driver` 时没走到预期插件 | 省略 `driver` 取 `volume_plugins` 列表第一项；多驱动集群建议显式指定 `driver` |
 | 远程 SDK 读写挂载目录失败 | 检查是否设置了 `CUBE_PROXY_NODE_IP`，以及 CubeProxy / CubeAPI 网络连通性 |
+| 沙箱销毁失败并报 `DestroyStorageFailed`（日志提示 `/data/cubelet/hostdir/<sandboxID>` 存在 `mounts remain` 或 `unexpected non-directory entry`） | Hostdir 清理采用 fail-closed 机制，仅删除空 staging 目录以防止误删宿主机数据；按 [调试与排障](./volume-plugin.md#调试与排障) 进入 Cubelet mount namespace 卸载残留挂载（`nsenter -t <cubelet-pid> -m umount -l <path>`）或清理异常残留文件后再重试销毁 |
 
 ---
 

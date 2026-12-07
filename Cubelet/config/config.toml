@@ -1,7 +1,6 @@
 oom_score = 0
 root = "/data/cubelet/root"
-# Dedicated space for metadata.
-#mount -t tmpfs -o size=1024m none /data/cubelet/state/
+# Durable metadata; cubelet migrates an old tmpfs here and never mounts one.
 state = "/data/cubelet/state"
 version = 3
 pid_file = "/run/cube-let.pid"
@@ -253,14 +252,14 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
 
   [plugins."io.containerd.snapshotter.v1.overlayfs"]
     # Dedicated space for metadata.
-    #mount -t tmpfs -o size=300m none /data/cubelet/state/
     root_path = "/data/cubelet/state"
     # Dedicated space for unpacked image and snapshot data.
     data_path = "/data/cubelet/root"
+    # No fdatasync per snapshot transaction.
+    no_sync = true
 
   [plugins."io.containerd.metadata.v1.bolt"]
     # Dedicated space.
-    #mount -t tmpfs -o size=300m none /data/cubelet/state/
     root_path = "/data/cubelet/state"
     content_sharing_policy = "shared"
     no_sync = true

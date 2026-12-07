@@ -37,7 +37,7 @@ host:
 
 A quota of `0` means Cubelet derives a default from host resources — it does not mean unlimited. Derived defaults multiply detected host CPU by `cpu_overcommit_factor` (historical default `2.0`) and host memory by `mem_overcommit_factor` (historical default `1.25`). Set the factors to `1.0` for no overcommit without hard-coding machine size, or set `mcpu_limit` / `mem_limit` explicitly for load tests or high-density scenarios. These factors are node-local (`conf.yaml` only; not delivered via CubeOps Web/CLI). Raising a factor also raises the Capacity / `CpuTotal` / `MemMBTotal` values CubeMaster uses for watermark filters, so the physical free-resource threshold scales with the same ratio.
 
-Terraform environment variables are in [Tencent Cloud Cluster Deployment](./tencentcloud-terraform-deploy.md); compute-node environment variables are in [Multi-Node Cluster Deployment](./multi-node-deploy.md).
+Control-plane and compute-node deployment configuration is covered in [Hybrid Deployment](./hybrid-deploy.md) and [Multi-Node Cluster Deployment](./multi-node-deploy.md).
 
 ## Which configuration is active
 
@@ -166,6 +166,14 @@ cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
 
 Standard scale-out order: install node → confirm health and fresh reports → redo needed templates → wait for jobs → open traffic.
 
+## Node-side capacity admission
+
+CubeMaster schedules from periodic node reports, which can lag concurrent creates. To prevent oversubscription, Cubelet verifies local real-time CPU, memory, and `mvm_limit` before allocating resources (for both new sandboxes and pause resumes):
+
+- **New sandboxes**: When a node lacks capacity (CPU, memory, or `mvm_limit`), CubeMaster excludes it and tries other candidates; if all candidates are full (or the request pins a node), the request fails with insufficient resources.
+- **Resuming from pause**: Remaining node capacity is checked again on resume. If `paused_resource_release_ratio > 0` freed part of the reservation and the original node is now full, CubeMaster automatically tries other compatible nodes when the snapshot supports cross-node restore (remote-ready S3/JFS without host mounts); otherwise it returns HTTP 409.
+- **Quota recovery after node restart**: Any uncleaned sandbox records after an unexpected node restart remain counted until background cleanup (DeadGC) finishes and frees their quota.
+
 ## Troubleshooting
 
 ### Creates fail with no more resource
@@ -194,9 +202,13 @@ A request with affinity or cluster labels finds no candidates: compare Cubelet's
 
 Confirm `score.enable_scorers` is on, `enable_weight_factors` includes the expected factors, and `priority_select_num` is above 1. Also check that every node has usable template replicas — `template_locality` shrinks the candidate set otherwise.
 
+### Resource metadata errors (HTTP 500)
+
+If a create or resume fails with HTTP 500 reporting unreadable or invalid sandbox resource metadata, raising `host.quota` will not help. Search the node logs for `resource admission unavailable` to identify and clean up or repair the affected sandbox record.
+
 ## See also
 
+- [Hybrid Deployment](./hybrid-deploy.md)
 - [Multi-Node Cluster Deployment](./multi-node-deploy.md)
-- [Tencent Cloud Cluster Deployment (Terraform)](./tencentcloud-terraform-deploy.md)
 - [Service Management & Logs](./service-management.md)
 - [Templates Troubleshooting](./troubleshooting/templates.md)

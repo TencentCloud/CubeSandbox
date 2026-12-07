@@ -243,6 +243,30 @@ function _M.select_mod(self, redis)
     return redis:select(self.redis_index)
 end
 
+-- Revalidate credentials and reset the database on every checkout, including
+-- reused sockets. Skipping these checks would retain revoked credentials or
+-- another caller's selected DB. Batch only the setup commands: application
+-- commands must not be sent until both replies have been checked.
+local function initialize_session(self, redis)
+    redis:init_pipeline()
+    self:auth_mod(redis)
+    self:select_mod(redis)
+    local replies, err = redis:commit_pipeline()
+    if not replies or err then
+        return nil, err or "Redis session initialization failed"
+    end
+    for i = 1, 2 do
+        local reply = replies[i]
+        if type(reply) == "table" and reply[1] == false then
+            return nil, reply[2]
+        end
+        if reply ~= "OK" then
+            return nil, "unexpected Redis session initialization reply"
+        end
+    end
+    return true
+end
+
 function _M.set_keepalive_mod(redis)
     -- put it into the connection pool of size 100, with 60 seconds max idle time
     return redis:set_keepalive(60000, 1000)
@@ -263,13 +287,7 @@ local function exec_pipeline(self, reqs)
         return {}, cerr
     end
 
-    ok, err = self:auth_mod(redis)
-    if not ok or err then
-        pcall(function() redis:close() end)
-        return {}, err
-    end
-
-    ok, err = self:select_mod(redis)
+    ok, err = initialize_session(self, redis)
     if not ok or err then
         pcall(function() redis:close() end)
         return {}, err
@@ -379,13 +397,7 @@ local function exec_command(self, cmd, ...)
         return nil, cerr
     end
 
-    ok, err = self:auth_mod(redis)
-    if not ok or err then
-        pcall(function() redis:close() end)
-        return nil, err
-    end
-
-    ok, err = self:select_mod(redis)
+    ok, err = initialize_session(self, redis)
     if not ok or err then
         pcall(function() redis:close() end)
         return nil, err

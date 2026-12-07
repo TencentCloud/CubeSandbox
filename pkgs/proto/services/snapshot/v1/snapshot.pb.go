@@ -29,7 +29,7 @@ type StatusRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	RequestId  string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	SnapshotId string                 `protobuf:"bytes,2,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
-	// xfs | s3; empty defaults to xfs.
+	// xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
 	Backend string `protobuf:"bytes,3,opt,name=backend,proto3" json:"backend,omitempty"`
 	// When > 0, hold the reply until the upload state is ready or failed, or
 	// this many milliseconds pass, so the caller learns of it at once instead
@@ -195,7 +195,7 @@ func (x *StatusResponse) GetRootfsDeletable() string {
 type StatusQuery struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	SnapshotId string                 `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
-	// xfs | s3; empty defaults to xfs.
+	// xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
 	Backend       string `protobuf:"bytes,2,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

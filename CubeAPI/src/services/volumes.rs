@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     cubemaster::{CreateVolumeRequest, CubeMasterClient, CubeMasterError, ListVolumesRequest},
     error::{AppError, AppResult},
-    models::{Volume, VolumeAndToken, VolumeDetails},
+    models::{Volume, VolumeAndToken, VolumeContentRequest, VolumeContentUrls, VolumeDetails},
 };
 
 fn new_request_id() -> String {
@@ -30,6 +30,12 @@ fn cm_err_to_app(e: CubeMasterError) -> AppError {
         }
         CubeMasterError::Api { ret_code, .. } if *ret_code == 400 || *ret_code == 130400 => {
             AppError::BadRequest(e.to_string())
+        }
+        CubeMasterError::Api { ret_code, .. } if *ret_code == 130501 => {
+            AppError::NotImplemented(e.to_string())
+        }
+        CubeMasterError::Api { ret_code, .. } if *ret_code == 130429 => {
+            AppError::TooManyRequests(e.to_string())
         }
         _ => AppError::Internal(anyhow::anyhow!("{e}")),
     }
@@ -129,6 +135,28 @@ impl VolumeService {
             token: details.volume.token,
             in_flight_creates: details.in_flight_creates,
             deleting: details.deleting,
+        })
+    }
+
+    // ── POST /volumes/{volumeID}/content-url ──────────────────────────────
+
+    /// Presign object-store URLs for one volume path.
+    pub async fn content_url(
+        &self,
+        volume_id: &str,
+        req: &VolumeContentRequest,
+    ) -> AppResult<VolumeContentUrls> {
+        let resp = self
+            .cubemaster
+            .volume_content_url(volume_id, req)
+            .await
+            .map_err(cm_err_to_app)?;
+
+        resp.ret.into_result().map_err(cm_err_to_app)?;
+        Ok(VolumeContentUrls {
+            urls: resp.urls,
+            prefix: resp.prefix,
+            expires_at: resp.expires_at,
         })
     }
 

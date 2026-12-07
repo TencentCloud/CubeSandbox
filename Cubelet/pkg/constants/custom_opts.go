@@ -15,8 +15,13 @@ import (
 
 type cubeRuntimeKey struct{}
 
+// True for a Cube microVM runtime.
+func IsCubeRuntimeType(t string) bool {
+	return strings.HasPrefix(t, "io.containerd.cube")
+}
+
 func WithRuntimeType(ctx context.Context, t string) context.Context {
-	if strings.HasPrefix(t, "io.containerd.cube") {
+	if IsCubeRuntimeType(t) {
 		return context.WithValue(ctx, cubeRuntimeKey{}, struct{}{})
 	}
 

@@ -88,8 +88,8 @@ func (l *local) snapshotPausedTombstoneForReplace(desired string, sb *cubeboxsto
 // A same-node resume reuses its sandbox ID, and the create flow deletes the
 // PAUSED row before saving its replacement. If the create then fails, the node
 // would have no local record for that ID: a retry would be classified as a
-// cross-node restore, skipping both admitAndReserveResume and
-// gatePausedReplace and reopening #2042.
+// cross-node restore, skipping both admitAndReserve and gatePausedReplace
+// and reopening #2042.
 //
 // Conversely, if a late rollback runs after a retry has already started or
 // stored a newer RUNNING/CREATED/PAUSED row (or after the user deleted the

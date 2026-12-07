@@ -107,6 +107,16 @@ func (c *Cluster) doOnce(command string, args ...interface{}) (interface{}, erro
 			return nil, err
 		}
 	}
+	if command == "XREAD" {
+		// args[0] is a COUNT/BLOCK option, not the key, so bind explicitly.
+		key, err := xreadStreamKey(args)
+		if err != nil {
+			return nil, err
+		}
+		if err := redisc.BindConn(raw, key); err != nil {
+			return nil, err
+		}
+	}
 	// Retry only server-declared MOVED/ASK/TRYAGAIN rejection. A transport
 	// timeout can follow an applied write, so never replay it automatically.
 	retry, err := redisc.RetryConn(raw, 8, 25*time.Millisecond)
@@ -115,6 +125,33 @@ func (c *Cluster) doOnce(command string, args ...interface{}) (interface{}, erro
 	}
 	defer retry.Close()
 	return normalizeReply(retry.Do(command, args...))
+}
+
+// xreadStreamKey returns the stream key after STREAMS. Multi-key XREAD is
+// rejected because it can span slots.
+func xreadStreamKey(args []interface{}) (string, error) {
+	idx := -1
+	for i, a := range args {
+		if s, ok := a.(string); ok && strings.EqualFold(s, "STREAMS") {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx+1 >= len(args) {
+		return "", errors.New("XREAD requires STREAMS key id")
+	}
+	rest := args[idx+1:]
+	if len(rest)%2 != 0 {
+		return "", errors.New("XREAD STREAMS requires matching keys and ids")
+	}
+	if len(rest) != 2 {
+		return "", errors.New("XREAD supports a single stream key only")
+	}
+	key, err := redis.String(rest[0], nil)
+	if err != nil {
+		return "", fmt.Errorf("invalid XREAD stream key: %w", err)
+	}
+	return key, nil
 }
 
 // Keep the redigo contract for callers that discard replies and inspect errors.

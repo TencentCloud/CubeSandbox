@@ -21,19 +21,16 @@ extract_big_pod() {
   output="$2"
   python3 - "$input" "$output" <<'PY'
 import pathlib
-import re
 import sys
 
 documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
 matches = [
     doc for doc in documents
-    if "\nkind: DaemonSet\n" in f"\n{doc}\n"
-    and "\n    app.kubernetes.io/component: cube-node\n" in f"\n{doc}\n"
-    and re.search(r"(?m)^apiVersion:\s*apps/v1\s*$", doc)
+    if "  template-cube-node.yaml: |" in doc
 ]
 if len(matches) != 1:
-    raise SystemExit(f"expected one cube-node DaemonSet, found {len(matches)}")
-pathlib.Path(sys.argv[2]).write_text(matches[0].strip() + "\n")
+    raise SystemExit(f"expected one cube-node Pod template, found {len(matches)}")
+pathlib.Path(sys.argv[2]).write_text(matches[0].split("  template-cube-node.yaml: |", 1)[1].split("\n  template-", 1)[0].split("\n  config-", 1)[0])
 PY
 }
 
@@ -45,8 +42,6 @@ import pathlib
 import sys
 
 lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
-start = lines.index("  template:")
-lines = lines[start:]
 normalized = []
 skip_indent = None
 for line in lines:
@@ -115,8 +110,6 @@ assert_recreate_change_detected timezone \
   --set-string global.timezone=UTC
 assert_recreate_change_detected network \
   --set-string cubeNode.network.ethName=eth9
-assert_recreate_change_detected host-network \
-  --set cubeNode.hostNetwork=false
 assert_recreate_change_detected egress \
   --set cubeEgress.adminPort=9092
 assert_recreate_change_detected s3lvol \

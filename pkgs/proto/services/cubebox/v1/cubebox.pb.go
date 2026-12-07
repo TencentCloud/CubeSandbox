@@ -3057,7 +3057,7 @@ type RunCubeSandboxRequest struct {
 	Namespace string `protobuf:"bytes,15,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Egress network policy for the sandbox template/runtime.
 	CubeNetworkConfig *CubeNetworkConfig `protobuf:"bytes,16,opt,name=cube_network_config,json=cubeNetworkConfig,proto3,oneof" json:"cube_network_config,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	// Used when Create restores from a snapshot / pause-snap.
 	Backend string `protobuf:"bytes,17,opt,name=backend,proto3" json:"backend,omitempty"`
 	// restart_policy is Never, OnFailure or Always (RESTART_POLICY_* also accepted).
@@ -4751,7 +4751,7 @@ type AppSnapshotRequest struct {
 	CreateRequest *RunCubeSandboxRequest `protobuf:"bytes,1,opt,name=create_request,json=createRequest,proto3" json:"create_request,omitempty"`
 	// Custom snapshot directory path. If empty, uses default path.
 	SnapshotDir string `protobuf:"bytes,2,opt,name=snapshot_dir,json=snapshotDir,proto3" json:"snapshot_dir,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend       string `protobuf:"bytes,3,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5000,7 +5000,7 @@ type CommitSandboxRequest struct {
 	TemplateID string `protobuf:"bytes,3,opt,name=templateID,proto3" json:"templateID,omitempty"`
 	// Custom snapshot directory path. If empty, uses default path.
 	SnapshotDir string `protobuf:"bytes,4,opt,name=snapshot_dir,json=snapshotDir,proto3" json:"snapshot_dir,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend string `protobuf:"bytes,5,opt,name=backend,proto3" json:"backend,omitempty"`
 	// Snapshot artifact mode: "full" or "fs-only". Empty means full.
 	SnapshotMode  string `protobuf:"bytes,6,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
@@ -5120,7 +5120,10 @@ type CommitSandboxResponse struct {
 	// Filled before this RPC returns. Empty on xfs.
 	RemoteUuids string `protobuf:"bytes,18,opt,name=remote_uuids,json=remoteUuids,proto3" json:"remote_uuids,omitempty"`
 	// Canonical mode this commit actually produced: "full" or "fs-only".
-	SnapshotMode  string `protobuf:"bytes,19,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
+	SnapshotMode string `protobuf:"bytes,19,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
+	// How the rootfs was captured: "fs_frozen", "vm_paused" or "live".
+	// Empty means unknown; a rootfs-only cross-node restore must not trust it.
+	RootfsCapture string `protobuf:"bytes,20,opt,name=rootfs_capture,json=rootfsCapture,proto3" json:"rootfs_capture,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5288,6 +5291,13 @@ func (x *CommitSandboxResponse) GetSnapshotMode() string {
 	return ""
 }
 
+func (x *CommitSandboxResponse) GetRootfsCapture() string {
+	if x != nil {
+		return x.RootfsCapture
+	}
+	return ""
+}
+
 type RollbackSandboxRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// requestID reqID
@@ -5310,7 +5320,7 @@ type RollbackSandboxRequest struct {
 	NewGen uint32 `protobuf:"varint,7,opt,name=new_gen,json=newGen,proto3" json:"new_gen,omitempty"`
 	// Minimum rootfs size after deriving the new generation.
 	DesiredSize uint64 `protobuf:"varint,8,opt,name=desired_size,json=desiredSize,proto3" json:"desired_size,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means: use catalog, else xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means: use catalog, else xfs.
 	Backend       string `protobuf:"bytes,9,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5623,7 +5633,7 @@ type CleanupTemplateRequest struct {
 	// cubelet derives objects from local catalog; legacy masters may still
 	// populate this for backward compatibility but new masters MUST send empty.
 	Objects []*CowObjectRef `protobuf:"bytes,4,rep,name=objects,proto3" json:"objects,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend       string `protobuf:"bytes,5,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5777,7 +5787,7 @@ type ListSandboxSnapshotsRequest struct {
 	Objects []*CowObjectRef `protobuf:"bytes,3,rep,name=objects,proto3" json:"objects,omitempty"`
 	// Snapshot metadata directory that must remain restorable.
 	MetaDir string `protobuf:"bytes,4,opt,name=meta_dir,json=metaDir,proto3" json:"meta_dir,omitempty"`
-	// CoW backend from Master (xfs｜s3). Empty means xfs.
+	// CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend       string `protobuf:"bytes,5,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -6141,7 +6151,7 @@ type LocalSnapshotInfo struct {
 	// Catalog entry kind: "template" (AppSnapshot) or "runtime_snapshot"
 	// (CommitSandbox). Empty for pre-v4 legacy entries.
 	Kind string `protobuf:"bytes,14,opt,name=kind,proto3" json:"kind,omitempty"`
-	// CoW backend that produced this snapshot (xfs｜s3). Empty means xfs.
+	// CoW backend that produced this snapshot (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend       string `protobuf:"bytes,15,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -6475,7 +6485,7 @@ type GetStorageMetricsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// requestID reqID
 	RequestID string `protobuf:"bytes,1,opt,name=requestID,proto3" json:"requestID,omitempty"`
-	// CoW backend to read metrics from (xfs｜s3). Empty means xfs.
+	// CoW backend to read metrics from (xfs｜jfs｜s3, s3 deprecated). Empty means xfs.
 	Backend       string `protobuf:"bytes,2,opt,name=backend,proto3" json:"backend,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -7778,7 +7788,7 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"templateID\x12!\n" +
 	"\fsnapshot_dir\x18\x04 \x01(\tR\vsnapshotDir\x12\x18\n" +
 	"\abackend\x18\x05 \x01(\tR\abackend\x12#\n" +
-	"\rsnapshot_mode\x18\x06 \x01(\tR\fsnapshotMode\"\xc1\x05\n" +
+	"\rsnapshot_mode\x18\x06 \x01(\tR\fsnapshotMode\"\xe8\x05\n" +
 	"\x15CommitSandboxResponse\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x124\n" +
 	"\x03ret\x18\x02 \x01(\v2\".cubelet.services.errorcode.v1.RetR\x03ret\x12\x1c\n" +
@@ -7807,7 +7817,8 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\fenvd_version\x18\x10 \x01(\tR\venvdVersion\x12!\n" +
 	"\fshim_version\x18\x11 \x01(\tR\vshimVersion\x12!\n" +
 	"\fremote_uuids\x18\x12 \x01(\tR\vremoteUuids\x12#\n" +
-	"\rsnapshot_mode\x18\x13 \x01(\tR\fsnapshotMode\"\xa3\x02\n" +
+	"\rsnapshot_mode\x18\x13 \x01(\tR\fsnapshotMode\x12%\n" +
+	"\x0erootfs_capture\x18\x14 \x01(\tR\rrootfsCapture\"\xa3\x02\n" +
 	"\x16RollbackSandboxRequest\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x12\x1c\n" +
 	"\tsandboxID\x18\x02 \x01(\tR\tsandboxID\x12\x1e\n" +
