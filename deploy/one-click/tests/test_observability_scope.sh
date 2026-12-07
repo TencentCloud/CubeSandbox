@@ -263,8 +263,16 @@ grep -Fq 'exporters: [otlp/traces, spanmetrics]' "${TMP_DIR}/traces.yaml" || fai
 if render_components "${TMP_DIR}/traces-missing.yaml" CUBE_TRACES_ENABLED=1; then
   fail "traces without an endpoint must be rejected"
 fi
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_TRACES_ENABLED=1 CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/traces-only.yaml" \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "traces-only render failed"
+grep -Fq 'exporters: [otlp/traces]' "${TMP_DIR}/traces-only.yaml" || fail "traces-only pipeline must omit spanmetrics"
 if command -v otelcol-contrib >/dev/null 2>&1; then
   otelcol-contrib validate --config="file:${TMP_DIR}/traces.yaml" >/dev/null || fail "traces Collector config is invalid"
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces-only.yaml" >/dev/null || fail "traces-only Collector config is invalid"
 fi
 
 traces_all="${TMP_DIR}/traces-all"

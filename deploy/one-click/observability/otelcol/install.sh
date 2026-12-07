@@ -174,8 +174,8 @@ require_install_config() {
       die "CUBE_TRACES_ENABLED=1 requires CUBE_TRACES_OTLP_ENDPOINT (OTLP/gRPC, e.g. http://<tempo-ip>:4417)"
     require_http_url "CUBE_TRACES_OTLP_ENDPOINT" "${CUBE_TRACES_OTLP_ENDPOINT}"
   fi
-  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || \
-    die "set CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or combine metrics + logs"
+  [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || is_toggle_enabled "${CUBE_TRACES_ENABLED:-0}" || \
+    die "set a metrics, logs, or traces exporter (CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or CUBE_TRACES_ENABLED=1)"
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
     die "set only one of CUBE_METRICS_OTLP_HTTP_ENDPOINT and CUBE_METRICS_REMOTE_WRITE_URL to avoid duplicate metric ingestion"
   fi
