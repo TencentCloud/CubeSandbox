@@ -50,6 +50,11 @@ static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
 	bpf_map_update_elem(&egress_sessions, &pkey, &sess, BPF_ANY);
 }
 
+/* from_world can tail-call the DNS response pipeline. Linux 5.4 rejects
+ * any program mixing tail calls and BPF subcalls, even on separate protocol
+ * branches. Force every NAT helper inline instead of relying on clang's
+ * version-dependent inlining decisions.
+ */
 static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3,
 					 struct tcphdr *l4, struct mvm_port *mvm_port)
 {
@@ -174,7 +179,7 @@ static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l
 	return redirect_inbound(skb, mvm_port->ifindex, meta);
 }
 
-static int tcp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4)
+static __always_inline int tcp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4)
 {
 	__u32 old_daddr, new_daddr, tcp_csum_off;
 	struct ingress_session *isess;
@@ -380,7 +385,7 @@ static __always_inline bool udp_nat_rewrite(struct __sk_buff *skb,
 	return true;
 }
 
-static int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct udphdr *l4)
+static __always_inline int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct udphdr *l4)
 {
 	struct dns_response_state *rstate;
 	struct session_key key = {};
