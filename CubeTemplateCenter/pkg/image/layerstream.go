@@ -197,7 +197,8 @@ func resolveLayers(scans [][]scanEntry) *layerPlan {
 			}
 			i := strings.LastIndexByte(a, '/')
 			if i < 0 {
-				return false
+				o, ok := opaqueAt[""]
+				return ok && o > layer
 			}
 			a = a[:i]
 		}
@@ -334,7 +335,8 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 			continue
 		}
 		h := *hdr
-		h.Name, h.Format = p, tar.FormatUnknown
+		// mke2fs writes a hard link whose mode carries S_IFREG as an empty file.
+		h.Name, h.Format, h.Mode = p, tar.FormatUnknown, h.Mode&0o7777
 		switch h.Typeflag {
 		case tar.TypeGNUSparse:
 			h.Typeflag = tar.TypeReg
@@ -528,7 +530,7 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 		return fmt.Errorf("%w: %s", errLayerStreamUnsupported, plan.unsupported)
 	}
 
-	sink, wait, err := startMke2fs(ctx, ext4Path, estimatedSizeBytes)
+	sink, wait, err := startMke2fs(ctx, ext4Path, layerStreamImageSize(estimatedSizeBytes, len(plan.owner)))
 	if err != nil {
 		return err
 	}
@@ -574,6 +576,14 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 		return err
 	}
 	return shrinkAndAlign(ctx, ext4Path)
+}
+
+// layerStreamImageSize sizes the sparse image so that mke2fs's default of one
+// inode per 16 KiB covers every entry twice over, leaving room for implicit
+// parent directories and the hook output. Raising -N instead would lower the
+// inode density and keep resize2fs -M from shrinking the image.
+func layerStreamImageSize(estimatedSizeBytes int64, entries int) int64 {
+	return max(estimatedSizeBytes, int64(entries)*32<<10)
 }
 
 // startMke2fs creates the image at sizeBytes and starts mke2fs reading a tar
