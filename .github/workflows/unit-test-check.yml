@@ -285,6 +285,11 @@ jobs:
           go test -mod=readonly -race -count=1 -v -timeout=10m
           ./internal/store -run '^(TestClaimImportJob|TestTouchImportJob|TestInsertClaimedWarehouseItem)$'
 
+      - name: Test CubeOps warehouse importer
+        if: matrix.component == 'CubeOps'
+        working-directory: CubeOps
+        run: go test -mod=readonly -race -count=1 ./internal/warehouse/...
+
       - name: Detect builder changes
         id: builder_changes
         if: matrix.requires_builder

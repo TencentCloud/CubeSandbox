@@ -131,8 +131,7 @@ func (im *Importer) Run(ctx context.Context) {
 	}
 }
 
-// ReleaseHeld returns in-flight jobs to pending so a rolling update does not
-// wait out claimStaleAfter.
+// ReleaseHeld is only for shutdown. It returns in-flight jobs to pending.
 func (im *Importer) ReleaseHeld(ctx context.Context) {
 	im.heldMu.Lock()
 	im.stopping = true
@@ -165,9 +164,8 @@ func (im *Importer) claimJob(ctx context.Context, id, token string, cancel conte
 func (im *Importer) unmarkHeld(ctx context.Context, id string) {
 	im.heldMu.Lock()
 	defer im.heldMu.Unlock()
-	// If shutdown already canceled the importer, leave the claim for
-	// ReleaseHeld even if the worker has already returned.
-	if ctx.Err() == nil {
+	// During shutdown, keep the claim for ReleaseHeld.
+	if !im.stopping && ctx.Err() == nil {
 		delete(im.held, id)
 	}
 }
