@@ -201,9 +201,9 @@
       prometheus/cubelet_resource_metrics:
         config:
           scrape_configs:
-{{- range $job := list (dict "name" "cubesandbox-resource" "path" "/v1/metrics/resource") (dict "name" "cubesandbox-network" "path" "/v1/metrics/network") }}
+{{- range $job := list (dict "name" "cubesandbox-resource" "path" "/v1/metrics/resource" "interval" ($obs.otelCollector.scrapeInterval | default "15s")) (dict "name" "cubesandbox-network" "path" "/v1/metrics/network" "interval" "30s") }}
             - job_name: {{ $job.name }}
-              scrape_interval: {{ $obs.otelCollector.scrapeInterval | default "15s" | quote }}
+              scrape_interval: {{ $job.interval | quote }}
               scrape_timeout: "10s"
               metrics_path: {{ $job.path }}
 {{- if $discoverCubelet }}

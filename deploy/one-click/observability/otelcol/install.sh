@@ -24,6 +24,7 @@ UNIT_NAME="cube-sandbox-otelcol.service"
 UNIT_DIR="${CUBE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 UNIT_PATH="${UNIT_DIR}/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
+CUBELET_NETWORK_METRICS_URL="http://127.0.0.1:9998/v1/metrics/network"
 # "<component> <directory under /data/log>"; a component missing on this node
 # just has no files to read.
 COMPONENT_LOG_DIRS=(
@@ -261,6 +262,36 @@ check_cubelet_metrics() {
   fi
   rm -f "${body}"
   log "cubelet metrics endpoint returned 200"
+  check_cubelet_network_metrics
+}
+
+# Warn rather than fail so an older Cubelet without /v1/metrics/network still
+# collects resource metrics.
+check_cubelet_network_metrics() {
+  local body http_code
+  body="$(mktemp)"
+  http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_NETWORK_METRICS_URL}" || true)"
+  case "${http_code}" in
+    200)
+      if grep -Eq '^cubesandbox_network_exporter_up\{[^}]*\}[[:space:]]+0([[:space:]]|$)' "${body}"; then
+        log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 200 with cubesandbox_network_exporter_up 0; check Cubelet logs"
+      elif grep -q '^cubesandbox_network_exporter_up' "${body}"; then
+        log "cubelet network metrics endpoint returned 200"
+      else
+        log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 200 without cubesandbox_network_exporter_up; the cubesandbox-network job will export no network series"
+      fi
+      ;;
+    404)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 404; this Cubelet predates network metrics, so cubesandbox-network scrapes nothing until Cubelet is upgraded"
+      ;;
+    503)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned 503 (two network scrapes already running); check for duplicate Prometheus jobs scraping this node"
+      ;;
+    *)
+      log "WARNING: ${CUBELET_NETWORK_METRICS_URL} returned ${http_code:-curl-failed}; network metrics will be missing until it serves 200"
+      ;;
+  esac
+  rm -f "${body}"
 }
 
 arch_name() {
@@ -395,8 +426,8 @@ write_otel_config() {
           static_configs:
             - targets: ["127.0.0.1:9998"]
         - job_name: cubesandbox-network
-          scrape_interval: 5s
-          scrape_timeout: 3s
+          scrape_interval: 30s
+          scrape_timeout: 10s
           metrics_path: /v1/metrics/network
           static_configs:
             - targets: ["127.0.0.1:9998"]
@@ -788,10 +819,10 @@ EOF
   systemctl is-active --quiet "${UNIT_NAME}" || die "collector failed to start; journalctl -u ${UNIT_NAME}"
   curl -fsS --max-time 5 http://127.0.0.1:13133/ >/dev/null
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and remote-writing as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} and remote-writing as node=${node}"
   fi
   if [[ -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
-    log "metrics: scraping Cubelet sandbox resources from ${CUBELET_METRICS_URL} and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
+    log "metrics: scraping Cubelet resource and network metrics from ${CUBELET_METRICS_URL} and ${CUBELET_NETWORK_METRICS_URL} and exporting via OTLP/HTTP (${CUBE_METRICS_OTLP_HTTP_ENDPOINT%/}/v1/metrics) as node=${node}"
   fi
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
   if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]]; then

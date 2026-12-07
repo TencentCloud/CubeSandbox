@@ -337,29 +337,33 @@ uninstall_service() {
 # installs nothing: it is the "bring your own Prometheus" path, as opposed to
 # 'render', which renders the configuration of the Prometheus server installed
 # by this script.
-emit_cubelet_scrape_job() {
-  local node="$1"
+emit_job_header() {
+  local path="$1" interval="5s" timeout="3s"
+  if [[ "${path}" == /v1/metrics/network ]]; then
+    interval="30s"
+    timeout="10s"
+  fi
   cat <<EOF
-scrape_configs:
-  - job_name: cubesandbox-resource
-    scrape_interval: 5s
-    scrape_timeout: 3s
-    metrics_path: /v1/metrics/resource
+  - job_name: cubesandbox-${path##*/metrics/}
+    scrape_interval: ${interval}
+    scrape_timeout: ${timeout}
+    metrics_path: ${path}
     static_configs:
-      - targets: ["${node}:9998"]
-        labels:
-          cluster: $(yaml_dquote "${cluster}")
-          node: $(yaml_dquote "${node}")
-  - job_name: cubesandbox-network
-    scrape_interval: 5s
-    scrape_timeout: 3s
-    metrics_path: /v1/metrics/network
-    static_configs:
+EOF
+}
+
+emit_cubelet_scrape_job() {
+  local node="$1" path
+  printf 'scrape_configs:\n'
+  for path in /v1/metrics/resource /v1/metrics/network; do
+    emit_job_header "${path}"
+    cat <<EOF
       - targets: ["${node}:9998"]
         labels:
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
 EOF
+  done
 }
 
 # Same job pair for a node list read from a file (read per pass: a single
@@ -367,13 +371,7 @@ EOF
 emit_cubelet_scrape_jobs() {
   local list_file="$1" path node
   for path in /v1/metrics/resource /v1/metrics/network; do
-    cat <<EOF
-  - job_name: cubesandbox-${path##*/metrics/}
-    scrape_interval: 5s
-    scrape_timeout: 3s
-    metrics_path: ${path}
-    static_configs:
-EOF
+    emit_job_header "${path}"
     while IFS= read -r node || [[ -n "${node}" ]]; do
       [[ -z "${node}" || "${node}" == \#* ]] && continue
       require_safe_label "node" "${node}"
@@ -406,8 +404,9 @@ render_scrape_job() {
     emit_cubelet_scrape_job "${node}" > "${output}.tmp"
   fi
   mv "${output}.tmp" "${output}"
-  log "wrote ${output}"
+  log "wrote ${output} (cubesandbox-resource every 5s, cubesandbox-network every 30s)"
   log "merge these jobs into the existing Prometheus"
+  log "this file is regenerated on every run; keep custom jobs in a separate scrape config file"
   log "Cubelet listens on all addresses. Allow only the Prometheus server to reach port 9998"
 }
 

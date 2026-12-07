@@ -149,7 +149,7 @@ Commands:
                       - compute role : installs OTel Collector pointing to ONE_CLICK_CONTROL_PLANE_IP
   all                 Install full stack on a single CVM node:
                       Prometheus + selected logs backend (Loki default) + Grafana
-                      + OTel Collector (Cubelet sandbox resources + sandbox stdout/stderr logs)
+                      + OTel Collector (Cubelet resource and network metrics + sandbox stdout/stderr logs)
   backend             Install central observability backend on current host:
                       Prometheus + selected logs backend (Loki default) + Grafana
   cvm | otelcol       Install/upgrade OTel Collector systemd service on a CVM compute node
@@ -343,10 +343,11 @@ check_status() {
   echo " CubeSandbox Observability Health Status"
   echo "============================================================"
 
-  local http_code body_tmp
+  local http_code resource_http_code body_tmp
   body_tmp="$(mktemp)"
-  http_code="$(curl -sS --max-time 2 -o "${body_tmp}" -w "%{http_code}" "http://127.0.0.1:9998/v1/metrics/resource" 2>/dev/null || echo "000")"
-  if [[ "${http_code}" == "200" ]]; then
+  resource_http_code="$(curl -sS --max-time 2 -o "${body_tmp}" -w "%{http_code}" "http://127.0.0.1:9998/v1/metrics/resource" 2>/dev/null || true)"
+  resource_http_code="${resource_http_code:-000}"
+  if [[ "${resource_http_code}" == "200" ]]; then
     if grep -q "cubesandbox_node_sandbox_count" "${body_tmp}" 2>/dev/null; then
       echo " [OK]   Cubelet Resource Metrics (127.0.0.1:9998/v1/metrics/resource, HTTP 200)"
       echo "        -> Cubelet Version    : ${cubelet_ver}"
@@ -359,12 +360,36 @@ check_status() {
       echo "        -> Cubelet Version    : ${cubelet_ver}"
       echo "        -> Check              : resource-metrics plugin configuration and first-sample readiness"
     fi
-  elif [[ "${http_code}" == "404" ]]; then
+  elif [[ "${resource_http_code}" == "404" ]]; then
     echo " [WARN] Cubelet Resource Metrics returned HTTP 404 (127.0.0.1:9998/v1/metrics/resource)"
     echo "        -> Cubelet Version    : ${cubelet_ver}"
     echo "        -> Check              : deployed Cubelet build and resource-metrics endpoint configuration"
   else
     echo " [SKIP] Cubelet Resource Metrics (127.0.0.1:9998 not listening on this host; version=${cubelet_ver})"
+  fi
+
+  http_code="$(curl -sS --max-time 5 -o "${body_tmp}" -w "%{http_code}" "http://127.0.0.1:9998/v1/metrics/network" 2>/dev/null || true)"
+  http_code="${http_code:-000}"
+  if [[ "${http_code}" == "200" ]]; then
+    if grep -Eq '^cubesandbox_network_exporter_up\{[^}]*\}[[:space:]]+0([[:space:]]|$)' "${body_tmp}" 2>/dev/null; then
+      echo " [WARN] Cubelet Network Metrics: a source reports cubesandbox_network_exporter_up 0"
+      echo "        -> Check              : Cubelet logs and the troubleshooting table in docs/guide/network-metrics.md"
+    elif grep -q '^cubesandbox_network_exporter_up' "${body_tmp}" 2>/dev/null; then
+      echo " [OK]   Cubelet Network Metrics  (127.0.0.1:9998/v1/metrics/network, HTTP 200)"
+    else
+      echo " [WARN] Cubelet Network Metrics returned HTTP 200 without cubesandbox_network_exporter_up"
+    fi
+  elif [[ "${http_code}" == "404" ]]; then
+    echo " [WARN] Cubelet Network Metrics returned HTTP 404 (127.0.0.1:9998/v1/metrics/network)"
+    echo "        -> Cubelet Version    : ${cubelet_ver}"
+    echo "        -> Check              : this Cubelet predates network metrics; upgrade it to collect them"
+  elif [[ "${http_code}" == "503" ]]; then
+    echo " [WARN] Cubelet Network Metrics returned HTTP 503 (two network scrapes already running)"
+    echo "        -> Check              : duplicate Prometheus jobs scraping this node"
+  elif [[ "${http_code}" == "000" && "${resource_http_code}" == "000" ]]; then
+    echo " [SKIP] Cubelet Network Metrics (127.0.0.1:9998 not listening on this host)"
+  else
+    echo " [WARN] Cubelet Network Metrics probe failed (127.0.0.1:9998/v1/metrics/network, HTTP ${http_code})"
   fi
   rm -f "${body_tmp}"
 

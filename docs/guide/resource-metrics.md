@@ -127,7 +127,10 @@ scrape_configs:
 Replace the target with each Cubelet node's address on the trusted management network.
 
 To generate this job instead of writing it by hand, run the one-click installer
-in `scrape-job` mode. It only writes a file and installs nothing:
+in `scrape-job` mode. It only writes a file and installs nothing. The file also
+contains the `cubesandbox-network` job for [Network Metrics](./network-metrics.md)
+(every `30s` with a `10s` timeout), and it is rewritten on every run, so keep
+custom jobs in a separate file:
 
 ```bash
 # Current node, taken from CUBE_SANDBOX_NODE_IP or the default route
