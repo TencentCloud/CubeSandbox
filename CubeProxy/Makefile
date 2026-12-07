@@ -42,6 +42,7 @@ test:
 	bash tests/test_admin_access_log.sh
 	bash tests/test_lua_syntax.sh
 	@set -e; if command -v lua >/dev/null 2>&1; then \
+		lua tests/redis_iresty_session_test.lua; \
 		lua tests/redis_iresty_sentinel_test.lua; \
 		lua tests/redis_cluster_test.lua; \
 		lua tests/backend_cache_test.lua; \
@@ -55,6 +56,7 @@ test:
 		lua tests/activity_test.lua; \
 		lua tests/metrics_test.lua; \
 	elif command -v luajit >/dev/null 2>&1; then \
+		luajit tests/redis_iresty_session_test.lua; \
 		luajit tests/redis_iresty_sentinel_test.lua; \
 		luajit tests/redis_cluster_test.lua; \
 		luajit tests/backend_cache_test.lua; \
@@ -68,7 +70,7 @@ test:
 		luajit tests/activity_test.lua; \
 		luajit tests/metrics_test.lua; \
 	else \
-		echo "lua or luajit is required: redis_iresty_sentinel_test.lua redis_cluster_test.lua backend_cache_test.lua sandbox_backend_cache_test.lua sandbox_route_lookup_test.lua sandbox_backend_route_cache_test.lua sandbox_state_test.lua request_host_test.lua rewrite_phase_route_test.lua path_rewrite_phase_route_test.lua activity_test.lua metrics_test.lua" >&2; \
+		echo "lua or luajit is required: redis_iresty_session_test.lua redis_iresty_sentinel_test.lua redis_cluster_test.lua backend_cache_test.lua sandbox_backend_cache_test.lua sandbox_route_lookup_test.lua sandbox_backend_route_cache_test.lua sandbox_state_test.lua request_host_test.lua rewrite_phase_route_test.lua path_rewrite_phase_route_test.lua activity_test.lua metrics_test.lua" >&2; \
 		exit 1; \
 	fi
 
