@@ -67,6 +67,12 @@ CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 
 
 使用包含新版 Cube Agent 的模板。旧版 Agent 不支持拉取接口时，CubeShim 会停止轮询。Guest Span 采用尽力上报，沙箱在下一次轮询前退出时，缓存中的 span 可能丢失。
 
+### Lifecycle Manager 超时回收
+
+在 Lifecycle Manager 进程上配置 OTLP/gRPC 地址可启用超时回收追踪。使用 Helm 时，将 `OTEL_EXPORTER_OTLP_ENDPOINT`（或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`）添加到 `lifecycleManager.env`。
+
+`clm.sweep.kill` Span 记录沙箱 ID、空闲时长及配置的超时阈值。子 Span `clm.cubemaster.kill` 记录 CubeMaster 的业务返回码，并随 `DELETE /cube/sandbox` 传递追踪上下文。要在同一条 Trace 中看到 CubeMaster 和 Cubelet 的 Span，还需要这些组件支持删除追踪。
+
 ### Rust envd REST 追踪
 
 要启用 Rust envd 追踪，请在 envd 启动时读取的沙箱环境中设置
