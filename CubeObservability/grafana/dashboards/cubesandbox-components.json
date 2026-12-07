@@ -25,7 +25,7 @@
     {
       "title": "Component logs",
       "type": "link",
-      "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}&${component:queryparam}",
+      "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false

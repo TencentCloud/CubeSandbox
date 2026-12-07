@@ -301,9 +301,22 @@ component_metrics_targets() {
   [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
   [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
   local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+  local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-0}"
+  local proxy_host proxy_port
   if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
-    case "${CUBE_PROXY_METRICS_ENABLE:-0}" in
-      1|true|on|yes) echo "cube-proxy 127.0.0.1:${proxy_listen##*:}" ;;
+    case "${proxy_enable,,}" in
+      1|true|on|yes)
+        proxy_port="${proxy_listen##*:}"
+        proxy_host="${proxy_listen%:"${proxy_port}"}"
+        case "${proxy_host,,}" in
+          ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1")
+            echo "cube-proxy 127.0.0.1:${proxy_port}"
+            ;;
+          *)
+            echo "cube-proxy ${proxy_listen}"
+            ;;
+        esac
+        ;;
     esac
   fi
   return 0

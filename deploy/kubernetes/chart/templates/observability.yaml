@@ -42,8 +42,14 @@
 {{- end -}}
 {{- end -}}
 {{- $controlComponentLogsEnabled := and $componentLogsEnabled (gt (len $controlComponentContainers) 0) -}}
-{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (has "cube-proxy" $controlComponentContainers) -}}
+{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) -}}
 {{- $proxyLogDir := clean .Values.cubeProxy.logs.hostPath -}}
+{{- if and $proxyLogFilesEnabled (not (hasPrefix "/" $proxyLogDir)) -}}
+{{- fail "cubeProxy.logs.hostPath must be an absolute path" -}}
+{{- end -}}
+{{- if and $proxyLogFilesEnabled (or (eq $proxyLogDir "/") (contains ".." $proxyLogDir)) -}}
+{{- fail "cubeProxy.logs.hostPath must not be the host root or contain '..'" -}}
+{{- end -}}
 {{- $componentMetricsEnabled := ($obs.metrics.components | default dict).enabled | default false -}}
 {{- $proxyMetrics := .Values.cubeProxy.metrics | default dict -}}
 {{- $proxyMetricsListen := $proxyMetrics.listen | default "127.0.0.1:18082" -}}

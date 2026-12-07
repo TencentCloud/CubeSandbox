@@ -451,7 +451,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ::: tip 看板口径说明
 - 指标看板覆盖 Cubelet 导出的全部 24 个指标族，下拉按 `cluster → node → sandbox_id → container_id` 逐级联动。
 - CPU 速率单位为使用核数；内存限额为已导出有限限额之和，不等同于物理机容量。
-- Host Sandbox 与 Guest Workload 记账口径不同，**不可直接相加**；缺样本不等于 `0`。
+- Host Sandbox 与 Guest Workload 记账口径不同，**不可直接相加**；节点心跳指标（`cubesandbox_node_sandbox_count`）正常上报时，无活跃沙箱或无限额样本的聚合时序面板会回落显示为 `0`（采集链路中断时仍显示 `No data`），且因 Cubelet 默认 `export_scopes = ["host_sandbox"]`，Guest Workload 与 Guest lifecycle 分组默认折叠。
 - Loki 仅将低基数字段 `service_name`、`cubesandbox_cluster_id`、`host_name` 建为索引 label，`cubesandbox_sandbox_id` 与 `log_iostream` 保留为 structured metadata，避免产生高基数 stream。
 :::
 

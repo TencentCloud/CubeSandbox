@@ -115,6 +115,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(doc, components_dashboard())
         self.assertEqual((SOURCE / "cubesandbox-components.json").read_bytes(), (CHART / "cubesandbox-components.json").read_bytes())
         self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "cluster", "node", "component"])
+        self.assertIn("${node:queryparam}&${component:queryparam}", doc["links"][0]["url"])
         for panel in doc["panels"]:
             for target in panel.get("targets", []):
                 self.assertIn('job="cubesandbox-components"', target["expr"])

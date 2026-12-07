@@ -236,7 +236,7 @@ def components_dashboard():
     add("Goroutines", [(f"go_goroutines{{{scope}}}", legend)])
     add("Open file descriptors", [(f"process_open_fds{{{scope}}}", legend)])
     add("Uptime", [(f"time() - process_start_time_seconds{{{scope}}}", legend)], "s")
-    links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}&${component:queryparam}",
+    links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
               "includeVars": False, "keepTime": True, "targetBlank": False}]
     links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
     return {"id": None, "uid": "cubesandbox-components", "title": "CubeSandbox · Component Metrics",

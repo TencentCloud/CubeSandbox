@@ -451,7 +451,7 @@ Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service /
 ::: tip Reading the Dashboards
 - Metrics selectors cascade from `cluster → node → sandbox_id → container_id` and cover all 24 exported metric families.
 - CPU rates are expressed in cores; memory limits are sums of exported finite limits, not physical host capacity.
-- Host Sandbox and Guest Workload use different accounting boundaries and **must not be added together**; missing data is not zero.
+- Host Sandbox and Guest Workload use different accounting boundaries and **must not be added together**. While node heartbeat metrics (`cubesandbox_node_sandbox_count`) are arriving, aggregate time-series panels with no matching workload or limit series render as `0` (broken telemetry still renders as `No data`), and Guest Workload / Guest lifecycle rows start collapsed because Cubelet defaults to `export_scopes = ["host_sandbox"]`.
 - Loki indexes only low-cardinality labels (`service_name`, `cubesandbox_cluster_id`, `host_name`) and keeps `cubesandbox_sandbox_id` and `log_iostream` as structured metadata to avoid high-cardinality streams.
 :::
 
