@@ -21,6 +21,11 @@ import (
 	"syscall"
 )
 
+// ComputeFileSHA256 returns the hex-encoded SHA-256 digest and byte size of path.
+func ComputeFileSHA256(path string) (string, int64, error) {
+	return computeFileSHA256(path)
+}
+
 func computeFileSHA256(path string) (string, int64, error) {
 	f, err := os.Open(path) // NOCC:Path Traversal()
 	if err != nil {

@@ -5,6 +5,8 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,18 +19,25 @@ import (
 // fakeArtifactStore is an in-memory artifactUploader: the post-build stage is
 // exercised end to end (upload -> reclaim) without a live bucket.
 type fakeArtifactStore struct {
-	backend    string
-	uploadErr  error
-	presignErr error
-	uploads    []string
+	backend       string
+	uploadErr     error
+	presignErr    error
+	omitUploadSum bool
+	uploads       []string
+	uploadSHA256s []string
 }
 
 func (f *fakeArtifactStore) Upload(_ context.Context, artifactID, localPath, sha256 string) (string, string, error) {
+	f.uploadSHA256s = append(f.uploadSHA256s, sha256)
 	if f.uploadErr != nil {
 		return "", "", f.uploadErr
 	}
 	f.uploads = append(f.uploads, artifactID)
-	return "bucket/" + artifactID + ".ext4", "uploaded-sum", nil
+	sum := "uploaded-sum"
+	if f.omitUploadSum {
+		sum = ""
+	}
+	return "bucket/" + artifactID + ".ext4", sum, nil
 }
 
 func (f *fakeArtifactStore) BackendName() string { return f.backend }
@@ -101,7 +110,8 @@ func TestUploadBuiltArtifactFillsSHA256FromUpload(t *testing.T) {
 	ext4Path, _ := writeBuiltArtifact(t, root, "rfs-upload-003")
 	store := &fakeArtifactStore{backend: "s3"}
 
-	for _, tt := range []struct{ in, want string }{{"", "uploaded-sum"}, {"sha", "sha"}} {
+	cases := []struct{ in, want string }{{"", "uploaded-sum"}, {"sha", "sha"}}
+	for i, tt := range cases {
 		result := &image.BuildResult{Ext4Path: ext4Path, SHA256: tt.in}
 		if _, err := uploadBuiltArtifact(t.Context(), store, "rfs-upload-003", result, log.G(t.Context())); err != nil {
 			t.Fatalf("uploadBuiltArtifact: %v", err)
@@ -109,6 +119,38 @@ func TestUploadBuiltArtifactFillsSHA256FromUpload(t *testing.T) {
 		if result.SHA256 != tt.want {
 			t.Fatalf("SHA256 = %q, want %q", result.SHA256, tt.want)
 		}
+		if got := store.uploadSHA256s[i]; got != tt.in {
+			t.Fatalf("Upload sha256 arg = %q, want %q", got, tt.in)
+		}
+	}
+}
+
+// If a blobstore driver returns an empty digest after Upload, fall back to
+// hashing the local ext4 before reporting BUILT, and fail if hashing fails.
+func TestUploadBuiltArtifactFallsBackToLocalSHA256(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", root)
+	ext4Path, _ := writeBuiltArtifact(t, root, "rfs-upload-004")
+	store := &fakeArtifactStore{backend: "s3", omitUploadSum: true}
+
+	raw, err := os.ReadFile(ext4Path)
+	if err != nil {
+		t.Fatalf("read ext4: %v", err)
+	}
+	wantSum := sha256.Sum256(raw)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	result := &image.BuildResult{Ext4Path: ext4Path}
+	if _, err := uploadBuiltArtifact(t.Context(), store, "rfs-upload-004", result, log.G(t.Context())); err != nil {
+		t.Fatalf("uploadBuiltArtifact: %v", err)
+	}
+	if result.SHA256 != wantHex {
+		t.Fatalf("fallback SHA256 = %q, want %q", result.SHA256, wantHex)
+	}
+
+	missingResult := &image.BuildResult{Ext4Path: filepath.Join(root, "rfs-upload-004", "missing.ext4")}
+	if _, err := uploadBuiltArtifact(t.Context(), store, "rfs-upload-004", missingResult, log.G(t.Context())); err == nil {
+		t.Fatal("expected an error when upload returns no sha256 and local fallback fails")
 	}
 }
 
