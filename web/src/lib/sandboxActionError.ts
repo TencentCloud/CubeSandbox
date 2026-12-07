@@ -10,6 +10,10 @@ export function formatSandboxActionError(err: unknown, t: TranslateFn): string {
   const raw = err instanceof Error ? err.message : String(err);
   const status = err instanceof ApiError ? err.status : 0;
 
+  if (status === 409 && /resume rejected by sandbox count/i.test(raw)) {
+    return t('errors.resumeCapacity');
+  }
+
   if (status === 409 && /resume rejected by paused_resource_release_ratio/i.test(raw)) {
     // Cubelet rejects on whichever dimension overflows first, so handle both
     // the memory (MB) and the CPU (milli, "m") reason formats.

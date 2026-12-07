@@ -74,17 +74,24 @@ func TestNodeQuotaRejectionHonorsConfiguredBackoff(t *testing.T) {
 	require.Positive(t, c.delay)
 }
 
-func TestNodeQuotaRejectionHonorsRetryExclusion(t *testing.T) {
-	errorcode.InitCubeCodeRetryMap(&config.Config{CubeletConf: &config.CubeletConf{ExcludeLoopRetryCode: []string{"HostResourcesNotEnough"}}})
-	t.Cleanup(func() { errorcode.InitCubeCodeRetryMap(config.GetConfig()) })
+func TestPinnedCreateDoesNotRescheduleWithRetryBudgetLeft(t *testing.T) {
+	errorcode.InitCubeCodeRetryMap(config.GetConfig())
 	before := l
 	l = &local{CreateRetryConf: &wrapconcurrent.ConcurrentHandle{}}
 	l.CreateRetryConf.SetMaxRetry(5)
 	t.Cleanup(func() { l = before })
-	c := &createSandboxContext{ctx: context.Background(), selctx: selctx.New("excluded"), selectHost: &node.Node{InsID: "full"},
+	c := &createSandboxContext{
+		ctx: context.Background(), directHost: true, selctx: selctx.New("pinned"),
+		selectHost: &node.Node{InsID: "full"}, retryTimes: 0,
 		masterRsp:  &types.CreateCubeSandboxRes{Ret: &types.Ret{}},
-		cubeletRsp: &cubebox.RunCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_HostResourcesNotEnough}}}
+		cubeletRsp: &cubebox.RunCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_HostResourcesNotEnough, RetMsg: "full"}},
+	}
 	require.False(t, c.errorCodeRetry())
 	require.False(t, c.reschedule)
-	require.False(t, c.selctx.FilterOut(c.selectHost))
+	require.Equal(t, int(errorcode.ErrorCode_SelectNodesNoRes), c.masterRsp.Ret.RetCode)
+}
+
+func TestClientVisibleCreateCodeHidesNodeCapacity(t *testing.T) {
+	require.Equal(t, int(errorcode.ErrorCode_SelectNodesNoRes), clientVisibleCreateCode(int(cubeleterrorcode.ErrorCode_HostResourcesNotEnough)))
+	require.Equal(t, int(cubeleterrorcode.ErrorCode_Conflict), clientVisibleCreateCode(int(cubeleterrorcode.ErrorCode_Conflict)))
 }

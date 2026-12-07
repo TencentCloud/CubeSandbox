@@ -188,13 +188,10 @@ func aggregateSandboxResources(sbs []*cubeboxstore.CubeBox, releaseRatio float64
 	dataDiskMB := int64(0)
 	storageDiskMB := int64(0)
 	for _, sb := range sbs {
-		status := sb.GetStatus()
-		if status == nil {
+		if sb == nil {
 			continue
 		}
-		// Snapshot the status once (single RLock + copy) and reuse it for both
-		// the good-state gate and the paused check below.
-		state := status.Get().State()
+		state := sb.CurrentState()
 		if !isContainerInGoodState(state) {
 			continue
 		}
@@ -203,9 +200,11 @@ func aggregateSandboxResources(sbs []*cubeboxstore.CubeBox, releaseRatio float64
 				state == cubebox.ContainerState_CONTAINER_PAUSING)
 
 		if sb.ResourceWithOverHead != nil {
-			mem, cpu := accountedSandboxResources(sb.ResourceWithOverHead, state, ratio)
-			cpuMilli = saturatedAdd(cpuMilli, cpu)
-			memBytes = saturatedAdd(memBytes, mem)
+			if isMicroVMRow(sb) {
+				mem, cpu := accountedSandboxResources(sb.ResourceWithOverHead, state, ratio)
+				cpuMilli = saturatedAdd(cpuMilli, cpu)
+				memBytes = saturatedAdd(memBytes, mem)
+			}
 			dataDiskMB += sb.ResourceWithOverHead.HostDataDiskMB
 			storageDiskMB += sb.ResourceWithOverHead.HostStorageDiskMB
 		}

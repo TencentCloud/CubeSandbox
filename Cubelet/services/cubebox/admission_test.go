@@ -20,6 +20,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/createid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	cubeboxpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
@@ -416,4 +417,63 @@ func TestCreateAndResumeShareProductionAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_Conflict, rsp.Ret.RetCode)
 	require.Equal(t, 1, flow.createCalls, "resume must fail before allocating workflow resources")
+}
+
+func TestAdmissionCrossNodeResumeWithoutLocalRow(t *testing.T) {
+	s, _ := resumeCreateService(t, nil, []*cubeboxstore.CubeBox{runningForCreateTest("full")}, &fakeCreateFlow{}, 1, 1000, "2Gi")
+	_, rejected := s.cubeboxMgr.admitAndReserve(context.Background(), admissionOpts("remote", true))
+	require.NotNil(t, rejected)
+	require.Equal(t, errorcode.ErrorCode_Conflict, rejected.RetCode)
+	require.Contains(t, rejected.RetMsg, "paused_resource_release_ratio")
+}
+
+func TestAdmissionOCIRowConsumesSandboxSlotOnly(t *testing.T) {
+	oci := runningForCreateTest("oci")
+	oci.OciRuntime.Type = "io.containerd.runc.v2"
+	oci.ResourceWithOverHead = nil
+	s, _ := resumeCreateService(t, nil, []*cubeboxstore.CubeBox{oci, runningForCreateTest("micro")}, &fakeCreateFlow{}, 0, 4000, "8Gi")
+	q := &config.GetHostConf().Quota
+	old := q.MvmLimit
+	q.MvmLimit = 2
+	t.Cleanup(func() { q.MvmLimit = old })
+	_, rejected := s.cubeboxMgr.admitAndReserve(context.Background(), admissionOpts("new", false))
+	require.NotNil(t, rejected)
+	require.Contains(t, rejected.RetMsg, "sandbox count")
+	require.NotContains(t, rejected.RetMsg, "paused_resource_release_ratio")
+}
+
+func TestAdmissionUsesResolvedQuotaWhenUnset(t *testing.T) {
+	s, _ := resumeCreateService(t, nil, nil, &fakeCreateFlow{}, 0, 0, "0")
+	q := s.cubeboxMgr.admissionLimits()
+	require.Positive(t, q.cpuMilli)
+	require.Positive(t, q.memMB)
+}
+
+func TestCreateMarksResumeCapacityRejection(t *testing.T) {
+	s, _ := resumeCreateService(t, nil, []*cubeboxstore.CubeBox{runningForCreateTest("full")}, &fakeCreateFlow{}, 1, 1000, "2Gi")
+	rsp, err := s.Create(context.Background(), admissionOpts("remote", true).ReqInfo)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Conflict, rsp.Ret.RetCode)
+	require.Equal(t, "true", string(rsp.ExtInfo[cubeboxpb.ExtResumeCapacityRejected]))
+}
+
+func TestAdmissionScanDoesNotRaceStoreCopy(t *testing.T) {
+	row := runningForCreateTest("run")
+	s, _ := resumeCreateService(t, nil, []*cubeboxstore.CubeBox{row}, &fakeCreateFlow{}, 0, 8000, "16Gi")
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				release, rejected := s.cubeboxMgr.admitAndReserve(context.Background(), admissionOpts(fmt.Sprintf("n-%d-%d", i, j), false))
+				if rejected == nil {
+					release()
+				}
+				_ = row.DeepCopy()
+				_ = s.cubeboxMgr.CollectAllocated()
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func counterValue(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {
@@ -104,7 +105,7 @@ func TestRecordReschedule(t *testing.T) {
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_ConnHostFailed)
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_SelectNodesFailed)
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_DBError)
-	RecordReschedule(DefaultProfile, errorcode.ErrorCode(130591))
+	RecordReschedule(DefaultProfile, errorcode.MasterCode(cubeleterrorcode.ErrorCode_HostResourcesNotEnough))
 	if got := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonNodeCapacity); got != capacityBefore+1 {
 		t.Fatalf("node_capacity delta = %v, want 1", got-capacityBefore)
 	}

@@ -1822,7 +1822,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Paused sandbox cannot be admitted for internal resume because node capacity is exhausted */
+            /** @description Sandbox state conflicts with deletion */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1831,7 +1831,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Unexpected backend error, including unreadable or invalid microVM resource metadata during internal resume */
+            /** @description Unexpected backend error */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -1840,7 +1840,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed */
+            /** @description Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying DELETE */
@@ -2290,7 +2290,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Sandbox is already running */
+            /** @description Sandbox is already running, or node capacity is insufficient to resume it */
             409: {
                 headers: {
                     [name: string]: unknown;

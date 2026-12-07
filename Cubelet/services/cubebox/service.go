@@ -536,6 +536,11 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			rsp.Ret = &errorcode.Ret{RetCode: rerr.Code(), RetMsg: rerr.Message()}
 			return rsp, nil
 		}
+		defer func() {
+			if createInfo.ResumeCapacityRejected {
+				rsp.ExtInfo[cubebox.ExtResumeCapacityRejected] = []byte("true")
+			}
+		}()
 		release, rejected := s.cubeboxMgr.admitAndReserve(ctx, createInfo)
 		if rejected != nil {
 			rsp.Ret.RetMsg = rejected.RetMsg
@@ -594,10 +599,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	if strings.Contains(rsp.Ret.RetMsg, "because File name too long") {
 		rsp.Ret.RetCode = errorcode.ErrorCode_SquashfsMountFailed
 	}
-	// Fallback restore when create failed without running failover (for example
-	// on PreConditionFailed after local.Create removed the PAUSED row). Both
-	// this path and failover's Destroy check PausedTombstoneGuard so neither can
-	// overwrite a row owned by a newer attempt.
+	// Restores the PAUSED tombstone if failover did not.
 	if !ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, createInfo.PausedTombstone,
 			createInfo.PausedTombstoneGuard); err != nil {

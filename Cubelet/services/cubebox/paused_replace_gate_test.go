@@ -165,7 +165,7 @@ func TestCreateRefusesPausedReplacementBeforeTheFlowRuns(t *testing.T) {
 	rsp, err := s.Create(context.Background(), resumeReplaceRequest("sb-resume"))
 	require.NoError(t, err)
 	assert.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.Ret.RetCode,
-		"PreConditionFailed skips create-flow failover, so the paused sandbox is not destroyed")
+		"the replace gate rejects the resume before the create flow starts")
 	assert.Zero(t, flow.createCalls, "the gate must run before the flow allocates anything")
 	assert.Zero(t, flow.destroyCalls, "a refused resume must not roll the sandbox back")
 }

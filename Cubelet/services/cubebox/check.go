@@ -29,6 +29,11 @@ import (
 
 const debugStdoutFIFOFlags = syscall.O_RDWR | syscall.O_CREAT
 
+var (
+	maxCPUQuantity = *resource.NewMilliQuantity(math.MaxInt64, resource.DecimalSI)
+	maxMemQuantity = *resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
+)
+
 func checkParam(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest) error {
 	if err := checkKernelCmdlineAnnotation(realReq); err != nil {
 		return err
@@ -197,8 +202,7 @@ func parseResourceDemand(c *cubebox.ContainerConfig) (resource.Quantity, resourc
 	cpu, cpuErr := resource.ParseQuantity(c.GetResources().GetCpu())
 	mem, memErr := resource.ParseQuantity(c.GetResources().GetMem())
 	if cpuErr != nil || memErr != nil || cpu.Sign() < 0 || mem.Sign() < 0 ||
-		cpu.Cmp(*resource.NewMilliQuantity(math.MaxInt64, resource.DecimalSI)) > 0 ||
-		mem.Cmp(*resource.NewQuantity(math.MaxInt64, resource.DecimalSI)) > 0 {
+		cpu.Cmp(maxCPUQuantity) > 0 || mem.Cmp(maxMemQuantity) > 0 {
 		return cpu, mem, fmt.Errorf("invalid CPU or memory request for container %q", c.GetName())
 	}
 	return cpu, mem, nil

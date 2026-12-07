@@ -64,6 +64,8 @@ type Input struct {
 	// set, candidates must share this label and the source cpuid_hash; the
 	// host_kernel_release comparison is skipped.
 	SourceMachineType string
+	// Nodes already rejected for this restore.
+	ExcludeNodes []string
 }
 
 // Placement is the chosen host. CrossNode is true only after origin failed
@@ -126,7 +128,8 @@ func MachineTypeLabel(labels map[string]string) string {
 // when origin cannot, PinToOrigin is false, and CanCrossNode is true.
 func Decide(ctx context.Context, in Input) (*Placement, error) {
 	origin := lookupNodeFn(in.OriginNodeID, in.OriginNodeIP)
-	if origin != nil && nodeInRequestedScope(origin, in.RequestedScope) && originSchedulable(ctx, origin, in) {
+	if origin != nil && !nodeExcluded(origin.ID(), origin.HostIP(), in.ExcludeNodes) &&
+		nodeInRequestedScope(origin, in.RequestedScope) && originSchedulable(ctx, origin, in) {
 		return placementFromNode(origin, false), nil
 	}
 
@@ -199,7 +202,7 @@ func Decide(ctx context.Context, in Input) (*Placement, error) {
 		if c.NodeID == "" && c.NodeIP == "" {
 			continue
 		}
-		if sameNode(c.NodeID, c.NodeIP, excludeID, excludeIP) {
+		if sameNode(c.NodeID, c.NodeIP, excludeID, excludeIP) || nodeExcluded(c.NodeID, c.NodeIP, in.ExcludeNodes) {
 			continue
 		}
 		if !scopeAllows(c.NodeID, c.NodeIP, in.RequestedScope) {
@@ -437,6 +440,19 @@ func scopeAllows(nodeID, nodeIP string, scope []string) bool {
 			continue
 		}
 		if item == strings.TrimSpace(nodeID) || item == strings.TrimSpace(nodeIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeExcluded(id, ip string, excluded []string) bool {
+	for _, item := range excluded {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if sameNode(id, ip, item, item) {
 			return true
 		}
 	}

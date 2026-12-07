@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
-
-	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -61,9 +59,6 @@ func (l *local) admitAndReserve(ctx context.Context, opts *workflow.CreateContex
 		return noop, &errorcode.Ret{RetCode: errorcode.ErrorCode_InvalidParamFormat, RetMsg: err.Error()}
 	}
 	id := opts.SandboxID
-	if id == "" {
-		return noop, &errorcode.Ret{RetCode: errorcode.ErrorCode_InvalidParamFormat, RetMsg: "admission requires a sandbox ID"}
-	}
 	quota := l.admissionLimits()
 	l.admissionMu.Lock()
 	defer l.admissionMu.Unlock()
@@ -89,6 +84,7 @@ func (l *local) admitAndReserve(ctx context.Context, opts *workflow.CreateContex
 	}
 	lease := &resourceReservation{resourceDemand: demand, resume: opts.IsPauseResume()}
 	if rejected := l.checkAdmissionLocked(ctx, id, lease, quota); rejected != nil {
+		noteResumeCapacityRejection(opts, lease, rejected)
 		return noop, rejected
 	}
 	if l.reserved == nil {
@@ -110,6 +106,7 @@ func (l *local) admitAndReserve(ctx context.Context, opts *workflow.CreateContex
 			resume:         lease.resume,
 		}
 		if rejected := l.checkAdmissionLocked(ctx, id, next, quota); rejected != nil {
+			noteResumeCapacityRejection(opts, next, rejected)
 			return ret.Err(rejected.RetCode, rejected.RetMsg)
 		}
 		lease.resourceDemand = next.resourceDemand
@@ -123,6 +120,19 @@ func (l *local) admitAndReserve(ctx context.Context, opts *workflow.CreateContex
 			delete(l.reserved, id)
 		}
 	}, nil
+}
+
+func noteResumeCapacityRejection(opts *workflow.CreateContext, lease *resourceReservation, rejected *errorcode.Ret) {
+	if opts != nil && lease != nil && lease.resume && rejected != nil && rejected.RetCode == errorcode.ErrorCode_Conflict {
+		opts.ResumeCapacityRejected = true
+	}
+}
+
+func isMicroVMRow(sb *cubeboxstore.CubeBox) bool {
+	if sb == nil || sb.OciRuntime == nil {
+		return sb != nil
+	}
+	return constants.IsCubeRuntimeType(sb.OciRuntime.Type)
 }
 
 func admissionMetadataError(ctx context.Context, id, detail string) *errorcode.Ret {
@@ -142,23 +152,19 @@ func (l *local) checkAdmissionLocked(ctx context.Context, id string, next *resou
 	count := int64(len(sbs))
 	for _, sb := range sbs {
 		if sb == nil {
-			return admissionMetadataError(ctx, id, "nil sandbox row")
+			continue
 		}
 		// OCI rows share this store but do not carry microVM host resources.
 		// Keep their slot in the existing sandbox-count quota, but do not
 		// validate or charge them against microVM CPU/memory admission.
-		if sb.OciRuntime != nil && !strings.HasPrefix(sb.OciRuntime.Type, "io.containerd.cube") {
+		if !isMicroVMRow(sb) {
 			byID[sb.ID] = resourceDemand{}
 			if sb.SandboxID != "" {
 				byID[sb.SandboxID] = resourceDemand{}
 			}
 			continue
 		}
-		st := sb.GetStatus()
-		if st == nil {
-			return admissionMetadataError(ctx, sb.ID, "missing sandbox status")
-		}
-		state := st.Get().State()
+		state := sb.CurrentState()
 		if isContainerInGoodState(state) && !validHostResources(sb.ResourceWithOverHead) {
 			return admissionMetadataError(ctx, sb.ID, "missing or invalid resource metadata")
 		}
@@ -187,32 +193,28 @@ func (l *local) checkAdmissionLocked(ctx context.Context, id string, next *resou
 	counted, exists := byID[id]
 	needMem, needCPU := max(next.memBytes-counted.memBytes, 0), max(next.cpuMilli-counted.cpuMilli, 0)
 	newSlot := !exists
-	memQuota, cpuQuota := q.memMB, q.cpuMilli
-	if needMem == 0 {
-		memQuota = 0
-	}
-	if needCPU == 0 {
-		cpuQuota = 0
-	}
 	// Carry fractional bytes into the requested MiB only after summing them.
 	usedMB := bytesToMB(usedMem)
 	reason := resumeQuotaRejection(resumeQuotaCheck{
 		usedMemMB: usedMB, needMemMB: roundedMB(saturatedAdd(usedMem, needMem)) - usedMB,
-		memQuotaMB: memQuota, usedCPUMilli: usedCPU, needCPUMilli: needCPU, cpuQuotaMilli: cpuQuota,
+		memQuotaMB: q.memMB, usedCPUMilli: usedCPU, needCPUMilli: needCPU, cpuQuotaMilli: q.cpuMilli,
 	})
-	if reason == "" && newSlot && q.MvmLimit > 0 && count >= int64(q.MvmLimit) {
-		reason = fmt.Sprintf("sandbox count %d >= quota %d", count, q.MvmLimit)
+	if reason != "" {
+		code, prefix := errorcode.ErrorCode_HostResourcesNotEnough, "node capacity exhausted: "
+		if next.resume {
+			// Keep the WebUI's existing 409 and reason format for resume.
+			code, prefix = errorcode.ErrorCode_Conflict, "resume rejected by paused_resource_release_ratio policy: "
+		}
+		return &errorcode.Ret{RetCode: code, RetMsg: prefix + reason}
 	}
-
-	if reason == "" {
-		return nil
+	if newSlot && q.MvmLimit > 0 && count >= int64(q.MvmLimit) {
+		msg := fmt.Sprintf("sandbox count %d >= quota %d", count, q.MvmLimit)
+		if next.resume {
+			return &errorcode.Ret{RetCode: errorcode.ErrorCode_Conflict, RetMsg: "resume rejected by sandbox count: " + msg}
+		}
+		return &errorcode.Ret{RetCode: errorcode.ErrorCode_HostResourcesNotEnough, RetMsg: "node capacity exhausted: " + msg}
 	}
-	code, prefix := errorcode.ErrorCode_HostResourcesNotEnough, "node capacity exhausted: "
-	if next.resume {
-		// Keep the WebUI's existing 409 and reason format for resume.
-		code, prefix = errorcode.ErrorCode_Conflict, "resume rejected by paused_resource_release_ratio policy: "
-	}
-	return &errorcode.Ret{RetCode: code, RetMsg: prefix + reason}
+	return nil
 }
 
 func requestDemand(req *cubebox.RunCubeSandboxRequest) (resourceDemand, error) {
@@ -279,11 +281,11 @@ func resumeQuotaRejection(c resumeQuotaCheck) string {
 	// CPU variant) in sync with that regex, or the frontend silently falls back
 	// to a generic message. TestResumeQuotaRejectionMessageFormat locks the
 	// format on this side.
-	if c.memQuotaMB > 0 && saturatedAdd(c.usedMemMB, c.needMemMB) > c.memQuotaMB {
+	if c.needMemMB > 0 && c.memQuotaMB > 0 && saturatedAdd(c.usedMemMB, c.needMemMB) > c.memQuotaMB {
 		return fmt.Sprintf("need %dMB + used %dMB > mem quota %dMB",
 			c.needMemMB, c.usedMemMB, c.memQuotaMB)
 	}
-	if c.cpuQuotaMilli > 0 && saturatedAdd(c.usedCPUMilli, c.needCPUMilli) > c.cpuQuotaMilli {
+	if c.needCPUMilli > 0 && c.cpuQuotaMilli > 0 && saturatedAdd(c.usedCPUMilli, c.needCPUMilli) > c.cpuQuotaMilli {
 		return fmt.Sprintf("need %dm + used %dm > cpu quota %dm",
 			c.needCPUMilli, c.usedCPUMilli, c.cpuQuotaMilli)
 	}
@@ -292,6 +294,5 @@ func resumeQuotaRejection(c resumeQuotaCheck) string {
 
 func validHostResources(r *cubeboxstore.ResourceWithOverHead) bool {
 	return r != nil && r.HostCpuQ.Sign() >= 0 && r.HostMemQ.Sign() >= 0 &&
-		r.HostCpuQ.Cmp(*resource.NewMilliQuantity(math.MaxInt64, resource.DecimalSI)) <= 0 &&
-		r.HostMemQ.Cmp(*resource.NewQuantity(math.MaxInt64, resource.DecimalSI)) <= 0
+		r.HostCpuQ.Cmp(maxCPUQuantity) <= 0 && r.HostMemQ.Cmp(maxMemQuantity) <= 0
 }

@@ -144,7 +144,10 @@ type CreateContext struct {
 	// ReserveResources refines the early admission with the resolved host
 	// demand before cgroup allocation. A non-nil callback also keeps failed
 	// Create rollback synchronous so its reservation outlives partial resources.
-	ReserveResources func(*cubeboxstore.ResourceWithOverHead) error `json:"-"`
+	ReserveResources func(*cubeboxstore.ResourceWithOverHead) error
+
+	// This pause resume does not fit the node.
+	ResumeCapacityRejected bool
 
 	UserData *cubeboxstore.UserData
 
@@ -876,7 +879,7 @@ func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
 	// An admitted attempt cannot release its lease with allocations left
 	// behind. Reject this unsupported combination before running any step.
 	if opts != nil && opts.ReserveResources != nil && !opts.Failover {
-		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "admitted creates require failure rollback")
+		return ret.Err(errorcode.ErrorCode_Unknown, "admitted creates require failure rollback")
 	}
 	err := e.run(flow_create, ctx, opts)
 	return err
