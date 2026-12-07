@@ -237,3 +237,5 @@ jobs:
             fi
           done
           exit "${status}"
+      - name: PVM setup RPM selection
+        run: bash deploy/pvm/test-pvm-setup-rpm.sh
