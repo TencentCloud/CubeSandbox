@@ -14,6 +14,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/tcclient"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -53,27 +54,30 @@ func isRetryableTCStatus(code int) bool {
 func submitBuildJobWithRetry(ctx context.Context, endpoint, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL, envdSHA string, envdData []byte) error {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		attemptCtx, attemptTrace := traceTemplateSubmitAttempt(ctx, jobID, attempt+1)
+		attemptCtx, attemptSpan := telemetry.StartClientSpan(ctx, telemetry.SpanTemplateSubmitAttempt,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Int(telemetry.AttrAttempt, attempt+1),
+		)
 		err := submitBuildJobFn(attemptCtx, endpoint, jobID, req, downloadBaseURL, envdSHA, envdData)
 		if err == nil {
-			attemptTrace.end(nil)
+			attemptSpan.End(nil)
 			return nil
 		}
 		var statusErr *tcclient.StatusError
 		if errors.As(err, &statusErr) {
-			attemptTrace.setHTTPStatus(statusErr.StatusCode)
+			attemptSpan.SetAttrs(telemetry.Int("http.response.status_code", statusErr.StatusCode))
 			if statusErr.StatusCode == http.StatusConflict {
-				attemptTrace.markDuplicate()
-				attemptTrace.end(nil)
+				attemptSpan.SetAttrs(telemetry.Bool(telemetry.AttrDuplicate, true))
+				attemptSpan.End(nil)
 				log.G(ctx).Infof("forward to templatecenter: job %s already submitted (409), treating as success", jobID)
 				return nil
 			}
-			attemptTrace.end(err)
+			attemptSpan.End(err)
 			if !isRetryableTCStatus(statusErr.StatusCode) {
 				return err
 			}
 		} else {
-			attemptTrace.end(err)
+			attemptSpan.End(err)
 		}
 		lastErr = err
 		if attempt >= len(forwardBuildJobRetryDelays) {
@@ -82,7 +86,11 @@ func submitBuildJobWithRetry(ctx context.Context, endpoint, jobID string, req *t
 		wait := forwardBuildJobRetryDelays[attempt]
 		log.G(ctx).Warnf("forward to templatecenter: transient error (attempt %d/%d), retrying in %s: job_id=%s err=%v",
 			attempt+1, len(forwardBuildJobRetryDelays)+1, wait, jobID, err)
-		waitCtx, endWait := traceTemplateDispatchBackoff(ctx, jobID, attempt+1, wait)
+		waitCtx, endWait := telemetry.Stage(ctx, telemetry.SpanTemplateDispatchBackoff,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Int(telemetry.AttrAttempt, attempt+1),
+			telemetry.Int64(telemetry.AttrWaitMS, wait.Milliseconds()),
+		)
 		select {
 		case <-waitCtx.Done():
 			endWait(waitCtx.Err())
@@ -132,7 +140,7 @@ var updateTemplateImageJobFn = templatecenter.UpdateTemplateImageJob
 // by TestForwardBuildJobFailed*.
 func markForwardBuildJobFailed(ctx context.Context, jobID, msg string) {
 	// Persist failure even if the dispatch deadline has expired.
-	failCtx, failCancel := context.WithTimeout(detachHTTPTrace(context.Background(), ctx), 10*time.Second)
+	failCtx, failCancel := context.WithTimeout(telemetry.DetachTrace(context.Background(), ctx), 10*time.Second)
 	defer failCancel()
 	if err := updateTemplateImageJobFn(failCtx, jobID, map[string]any{
 		"status":        templatecenter.JobStatusFailed,
@@ -150,7 +158,10 @@ func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFrom
 	if req != nil {
 		templateID = req.TemplateID
 	}
-	callCtx, endDispatch := traceTemplateImageDispatch(callCtx, jobID, templateID)
+	callCtx, endDispatch := telemetry.Stage(callCtx, telemetry.SpanTemplateImageDispatch,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	var dispatchErr error
 	defer func() { endDispatch(dispatchErr) }()
 

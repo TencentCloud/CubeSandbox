@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"gorm.io/gorm"
 )
 
@@ -233,7 +234,10 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 	logger.Warnf("found %d job(s) stuck at BUILT for over %s; replaying the post-build pipeline", len(jobs), threshold)
 
 	for _, job := range jobs {
-		jobCtx, endJob := traceImageReconcile(ctx, job.JobID, job.TemplateID)
+		jobCtx, endJob := telemetry.Stage(ctx, telemetry.SpanTemplateImageReconcile,
+			telemetry.Str(telemetry.AttrJobID, job.JobID),
+			telemetry.Str(telemetry.AttrTemplateID, job.TemplateID),
+		)
 		result, err := remoteBuildResultFromResultJSON(job.ResultJSON)
 		if err != nil {
 			// Nothing to replay from. Fail with an actionable message instead

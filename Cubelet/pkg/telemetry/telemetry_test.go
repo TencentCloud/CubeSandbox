@@ -287,18 +287,19 @@ func TestDetachTraceKeepsParentButNotCancellation(t *testing.T) {
 	t.Fatal("cleanup span was not exported")
 }
 
-func TestStageHelpersPreserveErrorAndCodeSemantics(t *testing.T) {
+func TestStageAndSpanHelpersPreserveSemantics(t *testing.T) {
 	exp, flush := setupTest(t)
 
 	_, finishUntraced := StageIfTraced(context.Background(), SpanWorkflow)
 	finishUntraced(nil)
 
-	ctx, finishRoot := StageCode(context.Background(), SpanCreate)
-	_, finishChild := StageIfTraced(ctx, SpanStep)
+	ctx, root := StartGRPC(context.Background(), SpanCreate, Str(AttrRequestID, "req-1"))
+	_, finishChild := StageIfTraced(ctx, SpanStep, Str(AttrStep, "prepare"))
 	finishChild(errors.New("step failed"))
-	_, finishCodeChild := StageCodeIfTraced(ctx, SpanAction)
-	finishCodeChild(int(errorcode.ErrorCode_CreateStorageFailed))
-	finishRoot(SuccessCode)
+	_, codeChild := StartSpanIfTraced(ctx, SpanAction, Str(AttrAction, "mount"))
+	codeChild.EndCode(int(errorcode.ErrorCode_CreateStorageFailed))
+	root.SetAttrs(Str(AttrSandboxID, "sb-1"))
+	root.EndCode(SuccessCode)
 	flush()
 
 	spans := exp.snapshot()

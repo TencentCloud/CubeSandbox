@@ -15,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"gorm.io/gorm"
 )
 
@@ -43,7 +44,10 @@ func cleanupFailedRootfsArtifact(ctx context.Context, artifact *models.RootfsArt
 	if artifact == nil {
 		return nil
 	}
-	ctx, endCleanup := traceArtifactCleanup(ctx, artifact.ArtifactID, templateID)
+	ctx, endCleanup := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageCleanupMaster,
+		telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	err := cleanupArtifactFully(ctx, artifact.ArtifactID, instanceType, templateID)
 	endCleanup(err)
 	return err

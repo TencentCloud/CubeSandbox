@@ -15,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
@@ -83,7 +84,11 @@ func finishTemplateImageJobAfterArtifact(
 		"template_id": req.TemplateID,
 		"artifact_id": artifact.ArtifactID,
 	})
-	ctx, endComplete := traceImageComplete(ctx, jobID, req.TemplateID, artifact.ArtifactID)
+	ctx, endComplete := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageComplete,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
+	)
 	defer func() { endComplete(err) }()
 
 	readyTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, req, generatedReq, artifact, req.TemplateID, jobID)
@@ -152,7 +157,10 @@ func finishTemplateImageJobAfterArtifact(
 			return listErr
 		}
 	}
-	registryCtx, endRegistry := traceTemplateRegistry(ctx, jobID, req.TemplateID)
+	registryCtx, endRegistry := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateRegistry,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+	)
 	var info *TemplateInfo
 	storedReq, registryErr := normalizeStoredTemplateRequest(generatedReq, true)
 	if registryErr == nil {
@@ -184,7 +192,10 @@ func finishTemplateImageJobAfterArtifact(
 	if persistErr != nil {
 		err = persistErr
 	} else {
-		finalizeCtx, endFinalize = traceTemplateFinalize(ctx, jobID, req.TemplateID)
+		finalizeCtx, endFinalize = telemetry.StageIfTraced(ctx, telemetry.SpanTemplateFinalize,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		)
 		info, claimWarning, err = finalizeTemplateReplicas(finalizeCtx, req.TemplateID, jobID, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), replicas)
 	}
 	if err != nil {

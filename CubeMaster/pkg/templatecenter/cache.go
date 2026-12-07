@@ -14,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
@@ -116,9 +117,10 @@ func (g *templateFetchGroup) Do(ctx context.Context, key string, fn func() (inte
 	g.mu.Lock()
 	if call, ok := g.calls[key]; ok {
 		g.mu.Unlock()
-		endWait := traceTemplateWait(ctx, key)
+		_, endWait := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateWait,
+			telemetry.Str(telemetry.AttrTemplateID, key))
 		<-call.done
-		endWait()
+		endWait(nil)
 		return call.val, call.err
 	}
 	call := &templateFetchCall{done: make(chan struct{})}

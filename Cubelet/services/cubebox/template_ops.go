@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -262,14 +263,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		}
 		rootfsErr, snapshotErr = runLegacySnapshot(
 			func() (err error) {
-				rootfsCtx, phase := ct.startRootfs(frozenCtx)
-				defer phase.end(&err)
+				rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+				defer endCommitPhase(phase, &err)
 				rootfsObject, err = storage.CommitRootfsFor(rootfsCtx, backend, sourceRootfs, rsp.TemplateID)
 				return err
 			},
 			func() (err error) {
-				captureCtx, phase := ct.startCapture(frozenCtx, snapshotTypeForCmd)
-				defer phase.end(&err)
+				captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+					telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+				defer endCommitPhase(phase, &err)
 				return captureLegacyCommitMemory(cb, rsp.TemplateID, func() error {
 					// Legacy cube-runtime clears soft-dirty state as soon as
 					// memory capture succeeds. Durably invalidate the old
@@ -299,8 +301,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() (err error) {
-			captureCtx, phase := ct.startCapture(frozenCtx, snapshotTypeForCmd)
-			defer phase.end(&err)
+			captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+				telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+			defer endCommitPhase(phase, &err)
 			// A filesystem-only capture only reads the rootfs: it must not
 			// touch the memory lineage, because it cannot become the base of
 			// the next incremental commit.
@@ -343,8 +346,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			return snapshotCaptureError(captureErr, shimCapability)
 		}, func() (err error) {
-			rootfsCtx, phase := ct.startRootfs(frozenCtx)
-			defer phase.end(&err)
+			rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+			defer endCommitPhase(phase, &err)
 			type rootfsCommitResult struct {
 				object *storage.CowSnapshotObject
 				err    error
@@ -378,8 +381,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotResumeTimeout)
 			defer cancel()
-			resumeSpanCtx, phase := ct.startResume(resumeCtx)
-			defer phase.end(&err)
+			resumeSpanCtx, phase := ct.startSubPhase(resumeCtx, telemetry.SpanTemplateCommitResume)
+			defer endCommitPhase(phase, &err)
 			err = errors.Join(leaseErr, s.resumeSnapshotWithShim(resumeSpanCtx, cb, rsp.TemplateID))
 			return err
 		})

@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 )
 
@@ -229,7 +230,10 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 			if err := checkDiskSpace(ctx, storeDir, estimatedPhase2); err != nil {
 				return BuildResult{}, err
 			}
-			streamCtx, endStream := traceStreamExt4(ctx, opts.ArtifactID, source.ExportMode)
+			streamCtx, endStream := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageStreamExt4,
+				telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+				telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+			)
 			streamErr := createExt4ImageStreaming(streamCtx, source, workDir, tmpExt4Path, estimatedPhase2, opts.PostRootfsExport)
 			if streamErr != nil {
 				endStream(streamErr)
@@ -290,7 +294,10 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 		}
 	}()
 
-	rootfsCtx, endRootfs := traceExportRootfs(ctx, source.ExportMode)
+	rootfsCtx, endRootfs := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageRootfs,
+		telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+		telemetry.Bool(telemetry.AttrPullDeferred, source.ExportMode != ExportModeDocker),
+	)
 	if isLocalFastFS(storeDir) {
 		if err := exportImageRootfs(rootfsCtx, source, storeRootfsDir); err != nil {
 			endRootfs(err)
@@ -326,7 +333,10 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 	}
 	endRootfs(nil)
 
-	ext4Ctx, endExt4 := traceBuildExt4(ctx, opts.ArtifactID, source.ExportMode)
+	ext4Ctx, endExt4 := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageExt4,
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+		telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+	)
 	if err := createExt4Image(ext4Ctx, storeRootfsDir, tmpExt4Path); err != nil {
 		endExt4(err)
 		_ = os.Remove(tmpExt4Path)

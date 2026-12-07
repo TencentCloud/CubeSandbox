@@ -7,128 +7,14 @@ package cubebox
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
-
-func traceAppSnapshot(ctx context.Context, req *cubebox.AppSnapshotRequest) (context.Context, func(*cubebox.AppSnapshotResponse)) {
-	createReq := req.GetCreateRequest()
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanImageAppSnapshot,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, createReq.GetRequestID()),
-			attribute.String(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
-		))
-	return ctx, func(rsp *cubebox.AppSnapshotResponse) {
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
-	}
-}
-
-func traceRuntimeContainer(ctx context.Context) (context.Context, func(error)) {
-	return telemetry.Stage(ctx, telemetry.SpanRuntimeContainer)
-}
-
-func traceRuntimeTask(ctx context.Context) (context.Context, func(error)) {
-	return telemetry.Stage(ctx, telemetry.SpanRuntimeTask)
-}
-
-func traceRuntimeStart(ctx context.Context) (context.Context, func(error)) {
-	return telemetry.Stage(ctx, telemetry.SpanRuntimeStart)
-}
-
-func traceProbe(ctx context.Context) func(error) {
-	_, end := telemetry.Stage(ctx, telemetry.SpanProbe)
-	return end
-}
-
-type createTrace struct {
-	span trace.Span
-}
-
-func traceCreate(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (context.Context, *createTrace) {
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreate,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrInstanceType, req.GetInstanceType()),
-			attribute.String(telemetry.AttrTemplateID,
-				req.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
-		))
-	return ctx, &createTrace{span: span}
-}
-
-func (t *createTrace) markResume(req *cubebox.RunCubeSandboxRequest) {
-	t.span.SetAttributes(
-		attribute.String(telemetry.AttrAction, "resume"),
-		attribute.String(telemetry.AttrSnapshotID,
-			strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])),
-	)
-}
-
-func (t *createTrace) finish(rsp *cubebox.RunCubeSandboxResponse) {
-	t.span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
-	telemetry.EndWithCode(t.span, int(rsp.GetRet().GetRetCode()))
-}
-
-func traceCreateLock(ctx context.Context, sandboxID string) (context.Context, func()) {
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateLock,
-		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sandboxID)))
-	return ctx, func() { span.End() }
-}
-
-func traceDestroy(ctx context.Context, sandboxID string) (context.Context, func(*cubebox.DestroyCubeSandboxResponse)) {
-	ctx, end := telemetry.StageCodeIfTraced(telemetry.ExtractGRPC(ctx), telemetry.SpanDelete,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sandboxID)))
-	return ctx, func(rsp *cubebox.DestroyCubeSandboxResponse) {
-		end(int(rsp.GetRet().GetRetCode()))
-	}
-}
-
-type pauseRootTrace struct {
-	span trace.Span
-}
-
-func traceUpdate(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, action string) (context.Context, *pauseRootTrace) {
-	ctx = telemetry.ExtractGRPC(ctx)
-	if action != constants.UpdateActionPause {
-		return ctx, nil
-	}
-	ctx, span := telemetry.Start(ctx, telemetry.SpanPause,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrAction, action),
-		))
-	return ctx, &pauseRootTrace{span: span}
-}
-
-func (t *pauseRootTrace) finish(rsp *cubebox.UpdateCubeSandboxResponse) {
-	if t == nil {
-		return
-	}
-	telemetry.EndWithCode(t.span, int(rsp.GetRet().GetRetCode()))
-}
-
-func (t *pauseRootTrace) startLock(ctx context.Context, sandboxID string) func() {
-	if t == nil {
-		return func() {}
-	}
-	_, span := telemetry.StartIfTraced(ctx, telemetry.SpanPauseLock,
-		trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sandboxID)))
-	return func() { span.End() }
-}
 
 type pauseTrace struct {
 	rootCtx   context.Context
@@ -191,7 +77,7 @@ func (t *pauseTrace) detach(base context.Context) context.Context {
 	return telemetry.DetachTrace(base, t.stageCtx)
 }
 
-// endRollbackTrace must be deferred directly so recover() observes the in-flight panic.
+// endRollbackTrace must be deferred directly so recover() observes an in-flight panic.
 func endRollbackTrace(stage *trace.Span, root trace.Span, rsp *cubebox.RollbackSandboxResponse) {
 	code := int(rsp.GetRet().GetRetCode())
 	if r := recover(); r != nil {
@@ -231,32 +117,14 @@ func startRollbackTrace(ctx context.Context, req *cubebox.RollbackSandboxRequest
 	}
 }
 
-func (t *rollbackTrace) endStage() {
-	if t.stage == nil {
-		return
-	}
-	telemetry.EndWithCode(t.stage, int(t.rsp.GetRet().GetRetCode()))
-	t.stage = nil
-}
-
 func (t *rollbackTrace) startStage(name string, attrs ...attribute.KeyValue) context.Context {
-	t.endStage()
+	if t.stage != nil {
+		telemetry.EndWithCode(t.stage, int(t.rsp.GetRet().GetRetCode()))
+		t.stage = nil
+	}
 	stageCtx, active := telemetry.StartIfTraced(t.ctx, name, trace.WithAttributes(attrs...))
 	t.stage = active
 	return stageCtx
-}
-
-// finish must be deferred directly so recover() observes an in-flight panic.
-func (t *rollbackTrace) finish() {
-	code := int(t.rsp.GetRet().GetRetCode())
-	if r := recover(); r != nil {
-		panicked := errors.New("rollback panicked")
-		telemetry.End(t.stage, panicked)
-		telemetry.End(t.root, panicked)
-		panic(r)
-	}
-	telemetry.EndWithCode(t.stage, code)
-	telemetry.EndWithCode(t.root, code)
 }
 
 func (t *rollbackTrace) startLock() {
@@ -299,7 +167,11 @@ func endCommitPhase(span trace.Span, errp *error) {
 		telemetry.End(span, errors.New("commit phase panicked"))
 		panic(r)
 	}
-	telemetry.End(span, *errp)
+	var err error
+	if errp != nil {
+		err = *errp
+	}
+	telemetry.End(span, err)
 }
 
 type commitTrace struct {
@@ -380,43 +252,11 @@ func (t *commitTrace) markPublishIncomplete() {
 	}
 }
 
-type commitPhaseSpan struct {
-	span trace.Span
-}
-
-// end must be deferred directly so recover() observes an in-flight panic.
-func (p commitPhaseSpan) end(errp *error) {
-	if r := recover(); r != nil {
-		telemetry.End(p.span, errors.New("commit phase panicked"))
-		panic(r)
+func (t *commitTrace) startSubPhase(ctx context.Context, name string, extra ...attribute.KeyValue) (context.Context, trace.Span) {
+	attrs := []attribute.KeyValue{
+		attribute.String(telemetry.AttrSandboxID, t.sandboxID),
+		attribute.String(telemetry.AttrTemplateID, t.templateID),
 	}
-	telemetry.End(p.span, *errp)
-}
-
-func (t *commitTrace) startRootfs(ctx context.Context) (context.Context, commitPhaseSpan) {
-	c, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitRootfs,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-			attribute.String(telemetry.AttrTemplateID, t.templateID),
-		))
-	return c, commitPhaseSpan{span: span}
-}
-
-func (t *commitTrace) startCapture(ctx context.Context, snapshotType string) (context.Context, commitPhaseSpan) {
-	c, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitCapture,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-			attribute.String(telemetry.AttrTemplateID, t.templateID),
-			attribute.String(telemetry.AttrSnapshotType, snapshotType),
-		))
-	return c, commitPhaseSpan{span: span}
-}
-
-func (t *commitTrace) startResume(ctx context.Context) (context.Context, commitPhaseSpan) {
-	c, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateCommitResume,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrSandboxID, t.sandboxID),
-			attribute.String(telemetry.AttrTemplateID, t.templateID),
-		))
-	return c, commitPhaseSpan{span: span}
+	attrs = append(attrs, extra...)
+	return telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
 }

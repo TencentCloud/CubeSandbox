@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
@@ -59,7 +60,7 @@ func handleSandboxCommitAction(c *gin.Context) {
 	// Business failures return HTTP 200, so flag them on the GinMiddleware route span.
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
 	defer func() {
-		recordHTTPRetCode(c.Request.Context(), retCode)
+		telemetry.RecordRetCode(c.Request.Context(), retCode)
 	}()
 	req := &commitTemplateRequest{}
 	if err := common.GetBodyReq(c.Request, req); err != nil {
