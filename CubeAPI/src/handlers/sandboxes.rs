@@ -34,6 +34,7 @@ use crate::{
     responses(
         (status = 200, description = "Exposed port endpoint", body = ExposedPortEndpoint),
         (status = 400, description = "Invalid container port", body = ApiError),
+        (status = 403, description = "Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled)", body = ApiError),
         (status = 404, description = "Sandbox not found or port not exposed", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
     )

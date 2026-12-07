@@ -333,6 +333,11 @@ cp env.example .env
   格式检查；自托管环境默认 `false`，服务端鉴权不受影响；
 - `CUBE_PROXY_NODE_IP`：无法解析 wildcard sandbox DNS 时使用；
 - `CUBE_PROXY_PORT_HTTP`：默认 `80`；
+- `cases/network/test_sandbox_to_sandbox.py` 中的 hostPort（`nodeIP:hostPort`）
+  用例要求被测部署设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`（Helm：
+  `controlPlane.api.allowGetHostPort`）；该开关默认关闭，关闭时这 5 个用例会在
+  开始前被跳过，其中包括 CubeProxy 暂停后地址复用不串路由的回归用例，E2E 部署
+  应开启该开关以保留这部分覆盖；
 - `CUBE_SANDBOX_DOMAIN`：默认 `cube.app`；
 - `SDK_E2E_DEFAULT_TIMEOUT`：显式 connect、cleanup resume 等操作的默认
   超时，默认 `120` 秒；

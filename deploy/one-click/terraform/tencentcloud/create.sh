@@ -935,6 +935,7 @@ setup_env() {
 	export TF_VAR_cube_lifecycle_manager_leader_retry_interval="${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}"
 	export TF_VAR_cube_admin_token="${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}"
 	export TF_VAR_cube_proxy_heartbeat_interval_ms="${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}"
+	export TF_VAR_cube_api_allow_get_host_port="${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}"
 	# cube-proxy admin port (host-network admin listener, auto-pause coordination).
 	# Mirrors the systemd path's CUBE_PROXY_ADMIN_PORT; the TF default stays 8082.
 	export TF_VAR_cube_proxy_admin_port="${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}"
@@ -4456,6 +4457,7 @@ TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL='${TF_VAR_cube_lifecyc
 TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL='${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}'
 TENCENTCLOUD_CUBE_ADMIN_TOKEN='${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}'
 TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS='${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}'
+TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT='${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}'
 TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT='${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}'
 TENCENTCLOUD_ENABLE_PUBLIC_NETWORK='${TF_VAR_enable_public_network:-${TENCENTCLOUD_ENABLE_PUBLIC_NETWORK:-false}}'
 TENCENTCLOUD_LOCAL_BUNDLE='${LOCAL_BUNDLE:-${TENCENTCLOUD_LOCAL_BUNDLE:-}}'
@@ -4677,6 +4679,7 @@ write_resolved_tfvars_file() {
 		--arg cube_lifecycle_manager_leader_retry_interval "${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}" \
 		--arg cube_admin_token "${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}" \
 		--argjson cube_proxy_heartbeat_interval_ms "$(_number_or_default "${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}" 5000)" \
+		--argjson cube_api_allow_get_host_port "$(_bool_json "${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}")" \
 		--argjson cube_proxy_admin_port "$(_number_or_default "${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}" 8082)" \
 		'{
 			vpc_name: $vpc_name,
@@ -4735,6 +4738,7 @@ write_resolved_tfvars_file() {
 			cube_lifecycle_manager_leader_retry_interval: $cube_lifecycle_manager_leader_retry_interval,
 			cube_admin_token: $cube_admin_token,
 			cube_proxy_heartbeat_interval_ms: $cube_proxy_heartbeat_interval_ms,
+			cube_api_allow_get_host_port: $cube_api_allow_get_host_port,
 			cube_proxy_admin_port: $cube_proxy_admin_port,
 		}
 		| with_entries(select(.value != "" and .value != null))' >"$tmp"

@@ -187,7 +187,16 @@ service port (same pattern as `test_mask_request_host.py`), which makes them
 scheduler-placement independent: the CubeProxy route resolves cross-node via
 the host-port mapping, and same-node pairs exercise the in-software hairpin
 loopback while cross-node pairs traverse the wire, both satisfying the same
-assertions. Neither group needs public internet.
+assertions. Neither group needs public internet. Five cases need the
+deployment to set `CUBE_API_ALLOW_GET_HOST_PORT=true`: the three host-port
+mapping cases, the pause/resume endpoint case, and the paused-address-reuse
+case, which uses the exposed-port lookup to tell when a new sandbox got A's
+released address. With the default (off) a module fixture probes the lookup
+once, sees CubeAPI's gate 403, and skips all five before building the template
+or creating sandboxes. **This also drops the CubeProxy cross-tenant routing
+regression (paused-address reuse) on default deployments**, so the live E2E
+deployment should enable the switch. Only the gate's own 403 (naming
+`CUBE_API_ALLOW_GET_HOST_PORT`) skips; any other 403 fails the case.
 
 `cases/lifecycle/test_pause_resume_network.py` covers the same create-time
 policies after an SDK pause + connect resume:

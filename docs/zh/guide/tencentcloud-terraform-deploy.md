@@ -338,6 +338,7 @@ export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
 | `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL` | `3s` | leader 续约间隔。必须小于租约 TTL 的一半 |
 | `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL` | `1s` | 备副本重试抢租约的间隔。必须大于 0 且小于租约 TTL |
 | `TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS` | `5000` | cube-proxy 注册心跳间隔（毫秒） |
+| `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT` | `false` | 允许 cube-api 在 `GET /sandboxes/{id}/exposed-ports/{port}`（SDK `get_exposed_port_endpoint`）中返回沙箱的 `nodeIP:hostPort`，基于母机端口映射的[沙箱间互访](/zh/guide/sandbox-to-sandbox)需要它。为 `false` 时该查询返回 403。只隐藏地址，不是安全边界（见[网络加固](/zh/guide/network-hardening)） |
 | `TENCENTCLOUD_CUBE_ADMIN_TOKEN` | 空 | cube-lifecycle-manager 调用 cube-proxy `/admin/*` 接口时使用的共享 token。留空则自动生成；自定义值至少 16 个字符 |
 | `TENCENTCLOUD_ENABLE_PUBLIC_NETWORK` | `false` | cube-api / cube-proxy / cube-webui 的网络暴露模式。**默认 `false`**：关联内网 CLB，仅 VPC 内网（经跳板机 / VPN）可访问；设为 `true` 则关联公网 CLB，对公网开放，安全组同步放行 `0.0.0.0/0`。cube-master 始终为内网 CLB，不受此开关影响。开启公网前请阅读[公网服务加固建议](#公网服务加固建议) |
 

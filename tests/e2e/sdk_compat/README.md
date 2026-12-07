@@ -382,6 +382,12 @@ Optional:
   issue keys in another format. Server-side authentication remains enabled.
 - `CUBE_PROXY_NODE_IP`: useful when wildcard sandbox DNS is unavailable from the runner.
 - `CUBE_PROXY_PORT_HTTP`: defaults to `80`.
+- Host-port (`nodeIP:hostPort`) cases in `cases/network/test_sandbox_to_sandbox.py`
+  need the deployment under test to set `CUBE_API_ALLOW_GET_HOST_PORT=true`
+  (Helm: `controlPlane.api.allowGetHostPort`). It is off by default, in which
+  case those five cases are skipped up front, including the CubeProxy
+  paused-address-reuse regression; enable it on the E2E deployment to keep
+  that coverage.
 - `CUBE_SANDBOX_DOMAIN`: defaults to `cube.app`.
 - `SDK_E2E_DEFAULT_TIMEOUT`: default timeout for operations such as explicit
   connect and cleanup resume. Defaults to `120`.

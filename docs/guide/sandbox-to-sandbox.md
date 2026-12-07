@@ -159,7 +159,23 @@ sandbox — **no CubeProxy involved**.
 
 - cubemaster `cubelet_conf.enable_exposed_port: true` (default);
 - the template declares the service port (see "Template build: declare the
-  service port" above).
+  service port" above);
+- CubeAPI allows host-port endpoint lookup. It is **off by default**, and
+  `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
+  then answer **403**. Enable it at install time:
+  - one-click: `CUBE_API_ALLOW_GET_HOST_PORT=true` in `.env`;
+  - Helm: `controlPlane.api.allowGetHostPort: true`;
+  - Tencent Cloud Terraform: `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`.
+
+> **Not a security boundary.** The switch only controls whether the API
+> returns the `nodeIP:hostPort` address. It does not close the host port:
+> CubeVS accepts host-port traffic from any source that can reach the node IP,
+> host ports are allocated sequentially from 20000, and this path skips
+> CubeProxy's routing and `allow_public_traffic` token checks. With the switch
+> off, a caller that guesses or scans the address still reaches the sandbox.
+> Restrict who can reach node IPs with network policy (`deny_out` on
+> sandboxes) and host/VPC firewalls. Put services that need access control
+> behind Option 1 instead.
 
 ### Discovering the allocated host port
 
@@ -269,7 +285,9 @@ Both should use a template that declares the corresponding port (see
 Setup, run commands, and expected outputs are documented in that directory's
 README. If the curl from A gets ECONNREFUSED (exit code 2),
 `sandbox-port-mapping.py` prints a troubleshooting checklist (port not
-exposed, `enable_exposed_port` off, egress policy blocking).
+exposed, `enable_exposed_port` off, egress policy blocking). If the endpoint
+lookup itself fails with 403, enable `CUBE_API_ALLOW_GET_HOST_PORT` (see
+Option 2 prerequisites).
 
 ## Common pitfalls
 

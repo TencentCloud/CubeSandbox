@@ -83,6 +83,7 @@ export TF_VAR_cube_lifecycle_manager_leader_renew_interval="${TF_VAR_cube_lifecy
 export TF_VAR_cube_lifecycle_manager_leader_retry_interval="${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}"
 export TF_VAR_cube_admin_token="${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}"
 export TF_VAR_cube_proxy_heartbeat_interval_ms="${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}"
+export TF_VAR_cube_api_allow_get_host_port="${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}"
 export TF_VAR_cube_proxy_admin_port="${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}"
 
 mkdir -p "$SCRIPT_DIR/.kube"

@@ -512,7 +512,16 @@ WEB_UI_UPSTREAM=http://host.docker.internal:3010
 CUBE_API_BIND=0.0.0.0:3000
 CUBE_API_HEALTH_ADDR=127.0.0.1:3000
 CUBE_API_SANDBOX_DOMAIN=cube.app
+# CUBE_API_ALLOW_GET_HOST_PORT=false
 ```
+
+`CUBE_API_ALLOW_GET_HOST_PORT` 控制 CubeAPI 是否返回沙箱的 `nodeIP:hostPort`
+（`GET /sandboxes/{id}/exposed-ports/{port}`，SDK `get_exposed_port_endpoint`），
+通过母机端口映射做沙箱互访时需要它。默认关闭，此时查询返回 403。它只隐藏地址，
+不是安全边界：能访问节点 IP 的任何人仍可访问 hostPort。详见
+[沙箱间互访](../../docs/zh/guide/sandbox-to-sandbox.md)。模板中该行是注释状态，
+升级时直接复制 `env.example` 不会关闭已开启的部署；在 `.env` 中取消注释写
+`=false` 才会关闭。
 
 安装过程中会做这些事：
 

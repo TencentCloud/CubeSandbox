@@ -577,6 +577,12 @@ variable "cube_proxy_heartbeat_interval_ms" {
   }
 }
 
+variable "cube_api_allow_get_host_port" {
+  description = "Let cube-api answer GET /sandboxes/{id}/exposed-ports/{port} (SDK get_exposed_port_endpoint) with a sandbox's nodeIP:hostPort, which sandbox-to-sandbox access over host-port mapping needs. Off by default: the lookup answers 403. This only hides the address and is NOT a security boundary; the host port stays reachable for anyone who can reach the node IP. Renders CUBE_API_ALLOW_GET_HOST_PORT."
+  type        = bool
+  default     = false
+}
+
 variable "cube_proxy_metrics_enabled" {
   description = "Enable CubeProxy Prometheus request metrics (opt-in; disabled by default). When enabled, CubeProxy serves GET /metrics on cube_proxy_metrics_listen."
   type        = bool

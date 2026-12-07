@@ -339,6 +339,7 @@ export TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS=2
 | `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL` | `3s` | How often the leader renews its lease. Must be less than half of the lease TTL |
 | `TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL` | `1s` | How often a standby retries acquiring the lease. Must be greater than 0 and less than the lease TTL |
 | `TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS` | `5000` | cube-proxy registry heartbeat interval in milliseconds |
+| `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT` | `false` | Let cube-api return a sandbox's `nodeIP:hostPort` from `GET /sandboxes/{id}/exposed-ports/{port}` (SDK `get_exposed_port_endpoint`), which host-port [sandbox-to-sandbox access](/guide/sandbox-to-sandbox) needs. While `false` the lookup answers 403. Only hides the address; not a security boundary (see [Network Hardening](/guide/network-hardening)) |
 | `TENCENTCLOUD_CUBE_ADMIN_TOKEN` | empty | Shared token for cube-lifecycle-manager -> cube-proxy `/admin/*` calls. Leave empty to auto-generate; custom values must be at least 16 characters |
 | `TENCENTCLOUD_ENABLE_PUBLIC_NETWORK` | `false` | Network exposure mode for cube-api / cube-proxy / cube-webui. **Default `false`**: VPC-internal CLBs, reachable only from inside the VPC (via jumpserver / VPN). Set to `true` for public CLBs reachable from the internet, with the security group opening `0.0.0.0/0` accordingly. cube-master always stays VPC-internal. Read [Hardening the Public-Facing Services](#hardening-the-public-facing-services) before enabling |
 

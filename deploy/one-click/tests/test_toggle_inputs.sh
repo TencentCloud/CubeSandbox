@@ -50,6 +50,7 @@ reset_toggle_vars() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_API_ALLOW_GET_HOST_PORT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -72,6 +73,7 @@ run_toggle_roundtrip() {
   CUBE_PVM_ENABLE="${MERGED_PVM:-}"
   OTEL_EXPORTER_OTLP_ENDPOINT="${MERGED_OTEL:-}"
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${MERGED_TRACES_OTEL:-}"
+  CUBE_API_ALLOW_GET_HOST_PORT="${MERGED_ALLOW_GET_HOST_PORT:-}"
   apply_one_click_toggles 2>/dev/null
 }
 
@@ -85,6 +87,7 @@ test_toggle_keys_registry() {
     CUBE_PVM_ENABLE \
     OTEL_EXPORTER_OTLP_ENDPOINT \
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
+    CUBE_API_ALLOW_GET_HOST_PORT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -489,7 +492,53 @@ test_rcow_log_non_default_dotenv_beats_process_env() {
   reset_rcow_log_vars
 }
 
+# Host-port endpoint lookup is a security-motivated switch: writing the
+# template default (false) back into .env must turn an enabled runtime off,
+# and a run without intent must keep whatever the runtime had.
+test_allow_get_host_port_can_be_turned_off_on_upgrade() {
+  local dotenv="${TMP_DIR}/allow-host-port-off.env"
+  echo "CUBE_API_ALLOW_GET_HOST_PORT=false" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "false" ]] \
+    || fail "expected .env CUBE_API_ALLOW_GET_HOST_PORT=false to disable the runtime true (got '${CUBE_API_ALLOW_GET_HOST_PORT}')"
+
+  dotenv="${TMP_DIR}/allow-host-port-absent.env"
+  echo "CUBE_SANDBOX_MYSQL_PORT=3307" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "true" ]] \
+    || fail "expected no-intent run to keep the merged CUBE_API_ALLOW_GET_HOST_PORT=true"
+
+  reset_toggle_vars
+  CUBE_API_ALLOW_GET_HOST_PORT=false
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${TMP_DIR}/absent.env"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "false" ]] \
+    || fail "expected process-env CUBE_API_ALLOW_GET_HOST_PORT=false to disable the runtime true"
+  unset MERGED_ALLOW_GET_HOST_PORT
+  reset_toggle_vars
+}
+
+# `cp env.example .env` on upgrade carries only a commented default, so it is
+# not intent and must keep an enabled runtime enabled.
+test_copied_template_keeps_allow_get_host_port() {
+  local dotenv="${TMP_DIR}/allow-host-port-template.env"
+  cp "${ONE_CLICK_DIR}/env.example" "${dotenv}"
+  reset_toggle_vars
+  MERGED_ALLOW_GET_HOST_PORT=true
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${CUBE_API_ALLOW_GET_HOST_PORT}" == "true" ]] \
+    || fail "copied template disabled CUBE_API_ALLOW_GET_HOST_PORT (got '${CUBE_API_ALLOW_GET_HOST_PORT}')"
+  unset MERGED_ALLOW_GET_HOST_PORT
+  reset_toggle_vars
+}
+
 test_toggle_keys_registry
+test_allow_get_host_port_can_be_turned_off_on_upgrade
+test_copied_template_keeps_allow_get_host_port
 test_dotenv_default_value_is_explicit
 test_process_env_is_explicit
 test_dotenv_beats_process_env
