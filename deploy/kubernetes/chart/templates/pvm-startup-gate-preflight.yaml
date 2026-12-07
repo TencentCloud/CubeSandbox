@@ -6,13 +6,6 @@
 -}}
 {{- $preflightBase := include "cube.fullname" . | trunc 43 | trimSuffix "-" -}}
 {{- $preflightClusterName := printf "cube-pf-%s-%s" $preflightBase (include "cube.releaseIdentityHash" .) -}}
-{{- $nodeSelector := "" -}}
-{{- $first := true -}}
-{{- range $key := keys .Values.placement.pvm.nodeSelector | sortAlpha -}}
-{{- if not $first -}}{{- $nodeSelector = print $nodeSelector "," -}}{{- end -}}
-{{- $nodeSelector = printf "%s%s=%s" $nodeSelector $key (index $.Values.placement.pvm.nodeSelector $key) -}}
-{{- $first = false -}}
-{{- end -}}
 {{- $pullSecrets := list -}}
 {{- range .Values.imagePullSecrets -}}
 {{- $pullSecrets = append $pullSecrets .name -}}
@@ -39,9 +32,6 @@ rules:
     resources: ["nodes"]
     # patch/update: preflight auto-ensures pvm-not-ready on not-ready pvm nodes
     verbs: ["get", "list", "patch", "update"]
-  - apiGroups: ["apps"]
-    resources: ["deployments", "daemonsets"]
-    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -69,9 +59,12 @@ metadata:
   annotations:
     {{- toYaml $hookAnnotations | nindent 4 }}
 rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["list"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "create", "delete"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
@@ -124,6 +117,33 @@ spec:
         - key: {{ .Values.bootstrap.pvmHostKernel.startupGate.taintKey }}
           operator: Exists
           effect: {{ .Values.bootstrap.pvmHostKernel.startupGate.effect }}
+      securityContext:
+        fsGroup: 65532
+      initContainers:
+        - name: select-rollout-nodes
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeNodeOperator "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubeNodeOperator.pullPolicy }}
+          args: ["--select-rollout-nodes", "--workload=cube-node-pvm"]
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.nodeRollout.operator.resources | nindent 12 }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: TEMPLATE_NAME
+              value: {{ include "cube.nodeTemplateName" . | quote }}
+            - name: ROLLOUT_SELECTION
+              value: {{ dict "compute" .Values.placement.compute.nodeSelector "pvm" .Values.placement.pvm.nodeSelector "rollout" (include "cube.nodeRollout" . | fromJson) | toJson | quote }}
+          volumeMounts:
+            - name: targets
+              mountPath: /work
       containers:
         - name: preflight
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.pvmHostBootstrap "context" $) | quote }}
@@ -134,8 +154,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: NODE_SELECTOR
-              value: {{ $nodeSelector | quote }}
             - name: TAINT_KEY
               value: {{ .Values.bootstrap.pvmHostKernel.startupGate.taintKey | quote }}
             - name: TAINT_EFFECT
@@ -160,4 +178,11 @@ spec:
               value: {{ .Values.bootstrap.pvmHostKernel.desiredKernelPattern | quote }}
             - name: KERNEL_BOOT_ARGS
               value: {{ .Values.bootstrap.pvmHostKernel.bootArgs | quote }}
+          volumeMounts:
+            - name: targets
+              mountPath: /work
+              readOnly: true
+      volumes:
+        - name: targets
+          emptyDir: {}
 {{- end }}

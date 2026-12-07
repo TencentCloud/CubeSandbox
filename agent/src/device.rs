@@ -313,6 +313,37 @@ pub async fn wait_for_pmem_device(sandbox: &Arc<Mutex<Sandbox>>, devpath: &str) 
     Ok(())
 }
 
+// Same shape as CubeVirtioBlkPciMatcher. virtio-fs has no child device node,
+// and its virtio `add` uevent is emitted before probe registers the mount tag.
+// The `bind` uevent is the one that arrives after the driver is ready.
+#[derive(Debug)]
+struct CubeVirtioFsPciMatcher {
+    prefix: String,
+}
+
+impl CubeVirtioFsPciMatcher {
+    fn new(pcipath: &str) -> Self {
+        Self {
+            prefix: format!("{}/{}", create_pci_root_bus_path(), pcipath),
+        }
+    }
+}
+
+impl UeventMatcher for CubeVirtioFsPciMatcher {
+    fn is_match(&self, uev: &Uevent) -> bool {
+        uev.action == U_EVENT_ACTION_BIND
+            && uev.subsystem == "virtio"
+            && uev.devpath.starts_with(&self.prefix)
+    }
+}
+
+#[instrument]
+pub async fn wait_for_virtiofs_pci(sandbox: &Arc<Mutex<Sandbox>>, pcipath: &str) -> Result<()> {
+    let matcher = CubeVirtioFsPciMatcher::new(pcipath);
+    wait_for_uevent(sandbox, matcher).await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PciMatcher {
     devpath: String,
@@ -863,6 +894,26 @@ mod tests {
     use oci::Linux;
     use std::iter::FromIterator;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_virtiofs_pci_matcher_waits_for_driver_bind() {
+        let matcher = CubeVirtioFsPciMatcher::new("0000:00:0c.0");
+        let devpath = format!("{}/0000:00:0c.0/virtio11", create_pci_root_bus_path());
+
+        let mut add_ev = Uevent::default();
+        add_ev.action = U_EVENT_ACTION_ADD.into();
+        add_ev.subsystem = "virtio".into();
+        add_ev.devpath = devpath.clone();
+        assert!(!matcher.is_match(&add_ev));
+
+        let mut bind_ev = add_ev.clone();
+        bind_ev.action = U_EVENT_ACTION_BIND.into();
+        assert!(matcher.is_match(&bind_ev));
+
+        let mut wrong_bdf = bind_ev;
+        wrong_bdf.devpath = format!("{}/0000:00:0d.0/virtio12", create_pci_root_bus_path());
+        assert!(!matcher.is_match(&wrong_bdf));
+    }
 
     #[test]
     fn test_update_device_cgroup() {

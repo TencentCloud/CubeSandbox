@@ -39,6 +39,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"gorm.io/gorm"
@@ -436,6 +437,9 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			if initErr = sandboxstatus.Init(store.db); initErr != nil {
 				return
 			}
+			if initErr = snapshotsource.Init(store.db); initErr != nil {
+				return
+			}
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
@@ -472,11 +476,16 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 
 func resolveReadyJFSTemplateVariant(ctx context.Context, templateID, variantID string) (string, error) {
 	var replica models.TemplateReplica
-	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+	q := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
 		Select("template_variant_id").
-		Where("template_id = ? AND template_variant_id = ? AND status = ? AND cleanup_required = ?",
-			strings.TrimSpace(templateID), strings.TrimSpace(variantID), ReplicaStatusReady, false).
-		First(&replica).Error
+		Where("template_id = ? AND status = ? AND cleanup_required = ?",
+			strings.TrimSpace(templateID), ReplicaStatusReady, false)
+	if vid := strings.TrimSpace(variantID); vid != "" {
+		q = q.Where("template_variant_id = ?", vid)
+	} else {
+		q = q.Where("template_variant_id <> ''")
+	}
+	err := q.First(&replica).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", ErrTemplateHasNoReadyReplica
@@ -523,6 +532,10 @@ func configureSnapshotRuntimeRefHooks() {
 // still surface them here so future callers of the hook can react.
 func configureSandboxSpecHooks() {
 	sandbox.SetAfterCreateSandboxSuccessHook(func(ctx context.Context, sandboxID, hostID, hostIP string, req *sandboxtypes.CreateCubeSandboxReq) error {
+		if sandbox.IsEvacuationReplay(ctx) {
+			// Keep the original launch source for later fallback.
+			return nil
+		}
 		storedReq, err := cloneCreateRequest(req)
 		if err != nil {
 			return err

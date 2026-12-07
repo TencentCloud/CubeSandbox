@@ -27,9 +27,11 @@ import (
 // --------------------
 // artifact_url is a presigned GET URL with a finite validity (7 days, the
 // SigV4 maximum), but the artifact itself lives far longer. Every consumer of
-// the URL sits on the CubeMaster/TC serving side -- the download endpoint now
-// proxies S3 through a stable CubeMaster URL rather than handing the raw URL to
-// cubelets -- so freshness is Master's concern, not CubeTemplateCenter's (TC
+// the URL sits on the CubeMaster/TC serving side -- the download endpoint
+// proxies S3 through a stable CubeMaster URL, and the optional direct URL
+// given to Cubelets is signed fresh per distribution
+// (artifact_direct_download.go) -- so freshness is Master's concern, not
+// CubeTemplateCenter's (TC
 // only ever WRITES the URL at build time). Re-signing lazily at each use beats
 // a periodic DB rewrite on every
 // axis: no background sweep, no concurrent-write guarding, no row churn, and

@@ -11,7 +11,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 )
@@ -53,7 +52,7 @@ func SetTimeout(ctx context.Context, req *types.SetTimeoutRequest) (rsp *types.S
 		return
 	}
 
-	if !sandboxExists(ctx, req.SandboxID) {
+	if _, ok := SandboxHostIP(ctx, req.SandboxID); !ok {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 		rsp.Ret.RetMsg = "sandbox not found"
 		return
@@ -104,7 +103,7 @@ func Refresh(ctx context.Context, req *types.RefreshSandboxRequest) (rsp *types.
 		return
 	}
 
-	if !sandboxExists(ctx, req.SandboxID) {
+	if _, ok := SandboxHostIP(ctx, req.SandboxID); !ok {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 		rsp.Ret.RetMsg = "sandbox not found"
 		return
@@ -116,16 +115,6 @@ func Refresh(ctx context.Context, req *types.RefreshSandboxRequest) (rsp *types.
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", webhook.LifecycleFields{EndAtMS: rsp.EndAt})
 	}
 	return
-}
-
-func sandboxExists(ctx context.Context, sandboxID string) bool {
-	if v := localcache.GetSandboxCache(sandboxID); v != nil {
-		return true
-	}
-	if _, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok {
-		return true
-	}
-	return false
 }
 
 func refreshTimeoutMeta(ctx context.Context, sandboxID string, timeoutSeconds int) int64 {

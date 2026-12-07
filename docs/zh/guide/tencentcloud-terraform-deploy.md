@@ -1,5 +1,12 @@
 # 腾讯云集群部署（Terraform）
 
+::: warning 即将废弃（自 v0.9.0 起）
+腾讯云 Terraform 部署器（`deploy/one-click/terraform/tencentcloud/`）已自 **v0.9.0** 起标记为**即将废弃（Deprecated）**，计划在 **v1.0.0** 中移除。
+
+- **替代方案**：新建集群（含腾讯云 TKE + CVM / 裸金属架构）请改用[混合部署（推荐）](./hybrid-deploy.md)或[Kubernetes（Helm）部署](./kubernetes/)。
+- **存量集群拆除**：请勿用该部署器新建集群。通过 `./terraform/tencentcloud/destroy.sh` 拆除存量集群的能力**在 v1.0.0 之后仍可使用**——请保留最后一个包含 `deploy/one-click/terraform/tencentcloud/` 的发布包（如 v0.9.x），并妥善保存本地 `terraform.tfstate`、`.env` 及腾讯云凭证，直至所有云资源销毁完成。
+:::
+
 本指南介绍如何使用发布包中自带的 Terraform 部署器，在腾讯云上一键拉起一个**集群版** Cube Sandbox：托管的 TKE 控制面运行 `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-lifecycle-manager` / `cube-webui`，后端使用云数据库 MySQL + Redis，并配备一个或多个 CVM PVM 计算节点。一台跳板机（SSH 端口为 `443`）作为构建主机和私有 VPC 的堡垒机。
 
 ::: tip 网络加固

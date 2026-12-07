@@ -11,7 +11,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func TestCheckReqVolumes(t *testing.T) {
@@ -270,6 +273,54 @@ func TestCheckContainerNames(t *testing.T) {
 			return nil
 		}()
 		assert.Error(t, err)
+	})
+}
+
+func TestCheckParamRejectsMisplacedKernelCmdline(t *testing.T) {
+	ctx := context.Background()
+	key := constants.AnnotationVMKernelCmdlineAppend
+	container := func(name string, annotations map[string]string) *cubebox.ContainerConfig {
+		return &cubebox.ContainerConfig{
+			Name:        name,
+			Resources:   &cubebox.Resource{Cpu: "1000m", Mem: "1024Mi"},
+			Annotations: annotations,
+		}
+	}
+
+	t.Run("sandbox level rejected", func(t *testing.T) {
+		err := checkParam(ctx, &cubebox.RunCubeSandboxRequest{
+			Annotations: map[string]string{key: `["damon_reclaim.enabled=Y"]`},
+			Containers:  []*cubebox.ContainerConfig{container("c0", nil)},
+		})
+		assert.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_InvalidParamFormat), "err=%v", err)
+	})
+
+	t.Run("non-first container rejected", func(t *testing.T) {
+		err := checkParam(ctx, &cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				container("c0", nil),
+				container("c1", map[string]string{key: `["damon_reclaim.enabled=Y"]`}),
+			},
+		})
+		assert.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_InvalidParamFormat), "err=%v", err)
+	})
+
+	t.Run("first container invalid value rejected", func(t *testing.T) {
+		err := checkParam(ctx, &cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				container("c0", map[string]string{key: `["init=/bin/sh"]`}),
+			},
+		})
+		assert.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_InvalidParamFormat), "err=%v", err)
+	})
+
+	t.Run("first container valid value accepted", func(t *testing.T) {
+		err := checkParam(ctx, &cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{
+				container("c0", map[string]string{key: `["damon_reclaim.enabled=Y"]`}),
+			},
+		})
+		assert.NoError(t, err)
 	})
 }
 

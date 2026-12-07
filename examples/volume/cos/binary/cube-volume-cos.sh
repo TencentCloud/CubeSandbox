@@ -60,8 +60,8 @@ set -euo pipefail
 # Where this script lives; config file sits in the same directory unless overridden.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="${CUBE_COS_CONFIG:-${SCRIPT_DIR}/volume-cos.conf}"
-LOCK_DIR="/run/cube-volume-cos"
-PASSWD_FILE="/etc/cube/.passwd-cosfs"
+LOCK_DIR="${CUBE_COS_LOCK_DIR:-/run/cube-volume-cos}"
+PASSWD_FILE="${CUBE_COS_PASSWD_FILE:-/etc/cube/.passwd-cosfs}"
 
 # Parent directory Cubelet requires cosfs mounts to live under.
 # Cubelet passes --volume-base-dir on attach (default /data/cube-shared/volume).
@@ -201,6 +201,50 @@ cos_remove_dir() {
 # FUSE ops — cosfs mounts one COS subfolder per volume on the node
 # ---------------------------------------------------------------------------
 
+mount_state() {
+    local mnt="$1" parent fstype output
+    parent=$(realpath -m -- "$(dirname -- "$mnt")") || return 1
+    mnt="${parent%/}/$(basename -- "$mnt")"
+    fstype=$(MOUNT_PATH="$mnt" awk '
+        BEGIN {
+            escape[" "] = "\\040"; escape["\t"] = "\\011"
+            escape["\n"] = "\\012"; escape["\\"] = "\\134"
+            path = ENVIRON["MOUNT_PATH"]
+            for (index_ = 1; index_ <= length(path); index_++) {
+                char = substr(path, index_, 1)
+                target = target ((char in escape) ? escape[char] : char)
+            }
+        }
+        $5 == target {
+            for (field = 7; field < NF; field++) {
+                if ($field == "-") {
+                    type[$1] = $(field + 1)
+                    matches++
+                    if ($1 != $2) parent[$2] = 1
+                    break
+                }
+            }
+        }
+        END {
+            for (id in type) {
+                if (!(id in parent)) { top = type[id]; count++ }
+            }
+            if (matches && count != 1) exit 1
+            if (count) print top
+        }
+    ' /proc/self/mountinfo) || { log "could not determine top mount at ${mnt}"; return 1; }
+    if [[ -z "$fstype" ]]; then
+        echo unmounted
+    elif output=$(LC_ALL=C stat -- "$mnt" 2>&1); then
+        echo healthy
+    elif [[ "$fstype" == fuse || "$fstype" == fuse.* ]] && [[ "$output" == *'Transport endpoint is not connected' ]]; then
+        echo stale
+    else
+        log "$output"
+        return 1
+    fi
+}
+
 # Mount BUCKET:/volumes/<volume_id> at <volume-base-dir>/cos-<volume_id>.
 # Safe to call twice: skips if already mounted.
 cosfs_mount_volume() {
@@ -209,10 +253,12 @@ cosfs_mount_volume() {
     mnt="$(volume_mountpoint "$volume_id")"
     local endpoint="https://cos.${REGION}.myqcloud.com"
 
-    if mountpoint -q "$mnt" 2>/dev/null; then
-        log "cosfs: volume ${volume_id} already mounted at ${mnt}"
-        return 0
-    fi
+    local state
+    state=$(mount_state "$mnt") || return 1
+    case "$state" in
+        healthy) return 0 ;;
+        stale) detach_stale_mount "$mnt" || return 1 ;;
+    esac
 
     mkdir -p "$mnt"
     log "cosfs: mounting ${BUCKET}:/$(cos_subdir "$volume_id") -> ${mnt}"
@@ -228,7 +274,7 @@ cosfs_mount_volume() {
     rc=$?
     set -e
     # cosfs may exit 0 even when auth fails; require a real mountpoint.
-    if [[ "$rc" -ne 0 ]] || ! mountpoint -q "$mnt" 2>/dev/null; then
+    if [[ "$rc" -ne 0 || "$(mount_state "$mnt")" != healthy ]]; then
         log "ERROR: cosfs mount failed for ${volume_id}: ${out}"
         rmdir "$mnt" 2>/dev/null || true
         return 1
@@ -240,18 +286,25 @@ cosfs_mount_volume() {
 cosfs_unmount_volume() {
     local mnt="$1"
 
-    if mountpoint -q "$mnt" 2>/dev/null; then
-        log "cosfs: unmounting ${mnt}"
-        fusermount -u "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
-        log "cosfs: unmounted ${mnt}"
-    else
-        log "cosfs: ${mnt} not mounted, skipping unmount"
-    fi
+    local state
+    state=$(mount_state "$mnt") || return 1
+    case "$state" in
+        healthy)
+            log "cosfs: unmounting ${mnt}"
+            fusermount -u "$mnt" >&2 || umount -l "$mnt" >&2 || return 1
+            ;;
+        stale) detach_stale_mount "$mnt" || return 1 ;;
+    esac
 
     if [[ -d "$mnt" ]]; then
         rmdir "$mnt" && log "cosfs: removed mount dir ${mnt}" \
             || log "cosfs: could not remove ${mnt} (not empty?)"
     fi
+}
+
+detach_stale_mount() {
+    log "cosfs: detaching disconnected mount at $1"
+    fusermount -uz "$1" >&2 || umount -l "$1" >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -377,7 +430,7 @@ do_detach() {
     [[ -n "$mnt" ]] || mnt="$(volume_mountpoint "$volume_id")"
 
     # Step 3: last user gone — unmount FUSE (COS data stays until destroy)
-    cosfs_unmount_volume "$mnt"
+    cosfs_unmount_volume "$mnt" || { err_json "cosfs unmount failed for ${volume_id}"; return 1; }
 
     log "detach done volumeID=${volume_id} (COS data preserved; delete volume to remove backend data)"
     ok_json

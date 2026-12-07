@@ -5,6 +5,12 @@
   "cpu": "CPU",
   "memory": "Memory",
   "isolated": "Isolated",
+  "disposition": {
+    "state": {
+      "down": "Down",
+      "unhealthy": "Unreachable"
+    }
+  },
   "tabs": {
     "nodes": "Nodes",
     "machineTypes": "Machine types"

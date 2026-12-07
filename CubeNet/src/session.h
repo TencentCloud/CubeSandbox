@@ -176,11 +176,17 @@ enum flow_verdict {
  *
  * Priority: allow_out_v3 > deny_out > default allow.
  *
- *   1. Look up (daddr, dport)/48 in allow_out_v3. LPM automatically falls
- *      back to a matching /32 or subnet entry. A non-expired L7_REQUIRED
- *      entry returns FLOW_HTTP / FLOW_HTTPS only for TCP: L7 intercept is a
- *      TCP TPROXY path. UDP and ICMP that hit the same allow entry return
- *      FLOW_SNAT. Any other non-expired allow entry returns FLOW_SNAT.
+ *   1. Look up (daddr, dport, protocol)/56 in allow_out_v3. LPM
+ *      automatically falls back to a matching (daddr, dport)/48, /32 or
+ *      subnet entry. A non-expired L7_REQUIRED entry written as an exact
+ *      (ip, port, proto)/56 row returns FLOW_HTTP / FLOW_HTTPS whatever the
+ *      protocol: the row's key already names the protocol it authorizes
+ *      (userspace writes L7 rows with proto TCP, so UDP and ICMP never hit
+ *      them and fall back to the plain /32 or subnet row, if any). A legacy
+ *      (ip, port)/48 L7 row kept from an older release matches every
+ *      protocol, so only its TCP goes to L7; UDP and ICMP keep the old
+ *      FLOW_SNAT verdict. Any other non-expired allow entry returns
+ *      FLOW_SNAT.
  *   2. Else if deny_out matches a /32 (or wider) entry, the flow is
  *      rejected (FLOW_REJECT).
  *   3. Otherwise the flow is allowed via SNAT (default allow).
@@ -188,8 +194,8 @@ enum flow_verdict {
  * Traffic to mvm_gateway_ip is internal (destined for cube-dev) and always
  * allowed regardless of policy.
  *
- * The L7 (/48) lookup is performed FIRST, before the deny check. This is
- * the key fix for DNS-learned L7 entries: those are stored as (ip, port)/48
+ * The exact (/56) lookup is performed FIRST, before the deny check. This is
+ * the key fix for DNS-learned L7 entries: those are stored as (ip, port, TCP)/56
  * in allow_out_v3, but the old session_policy_allowed() used a hardcoded
  * /32 key and could never match them, so an already-authorized L7 flow fell
  * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
@@ -206,19 +212,26 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 	if (daddr == mvm_gateway_ip)
 		return FLOW_SNAT;
 
-	/* 1) Allow: the /48 lookup resolves an exact L7 rule or falls back
-	 * to a plain /32/subnet rule in the same LPM trie.
+	/* 1) Allow: the /56 lookup resolves an exact (ip, port, proto) rule or
+	 * falls back to an (ip, port)/48 L7 rule or a plain /32/subnet rule in
+	 * the same LPM trie.
 	 */
 	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
 	if (inner_map) {
-		key.prefixlen = 48;
+		key.prefixlen = 56;
 		key.ip = daddr;
 		key.port = dport;
+		key.proto = protocol;
 		value = bpf_map_lookup_elem(inner_map, &key);
 		if (value && (value->expires_at_ns == 0 ||
 			      value->expires_at_ns > now)) {
+			/* key_prefixlen == 56: an exact (ip, port, proto) L7 row,
+			 * hit only by the protocol it names. Shorter: a legacy
+			 * (ip, port)/48 L7 row, whose L7 intercept is TCP-only.
+			 */
 			if ((value->flags & NET_POLICY_FLAG_L7_REQUIRED) &&
-			    protocol == IPPROTO_TCP) {
+			    (value->key_prefixlen == 56 ||
+			     protocol == IPPROTO_TCP)) {
 				if (value->scheme == L7_SCHEME_HTTP)
 					return FLOW_HTTP;
 				if (value->scheme == L7_SCHEME_HTTPS)

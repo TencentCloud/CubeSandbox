@@ -903,6 +903,9 @@ enabled and the operator left volumeS3.endpoint empty, fill from chart MinIO
 {{ include "cube.volumeS3ConfAssign" (dict "key" "SECRET_ACCESS_KEY" "value" .secretAccessKey) }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "BUCKET" "value" .bucket) }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "ENDPOINT" "value" .endpoint) }}
+{{- if .contentEndpoint }}
+{{ include "cube.volumeS3ConfAssign" (dict "key" "CONTENT_ENDPOINT" "value" .contentEndpoint) }}
+{{- end }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "REGION" "value" .region) }}
 {{- if .extraOpts }}
 {{ include "cube.volumeS3ConfAssign" (dict "key" "S3FS_EXTRA_OPTS" "value" .extraOpts) }}
@@ -1194,20 +1197,6 @@ change bind without editing multiple places.
 {{- end -}}
 
 {{/*
-cube-node / installer / bootstrap use native apps/v1 DaemonSet.
-*/}}
-{{- define "cube.nodeDaemonSetAPIVersion" -}}
-apps/v1
-{{- end -}}
-
-{{/*
-cube-node-pvm uses a native apps/v1 DaemonSet.
-*/}}
-{{- define "cube.nodePvmDaemonSetAPIVersion" -}}
-apps/v1
-{{- end -}}
-
-{{/*
 Render a Deployment strategy block.
 
 Call with the root context to use controlPlane.deploymentStrategy, or with
@@ -1240,11 +1229,9 @@ strategy:
 {{- default (printf "cube-pvm-%s-%s" $base (include "cube.releaseIdentityHash" .)) .Values.bootstrap.pvmHostKernel.startupGate.priorityClassName -}}
 {{- end -}}
 
-{{/*
-Kubernetes API path prefix for the cube-node DaemonSet (health-test).
-*/}}
-{{- define "cube.nodeDaemonSetAPIPath" -}}
-/apis/apps/v1/namespaces
+{{- define "cube.computePriorityClassName" -}}
+{{- $base := include "cube.fullname" . | trunc 39 | trimSuffix "-" -}}
+{{- printf "cube-compute-%s-%s" $base (include "cube.releaseIdentityHash" .) -}}
 {{- end -}}
 
 {{/*
@@ -1708,15 +1695,9 @@ sock={{ include "cube.s3lvolSocketPath" . }}; test -S "${sock}" && python3 /opt/
 {{- define "cube.nodeTerminationGracePeriodSeconds" -}}
 {{- $grace := int (.Values.cubeNode.terminationGracePeriodSeconds | default 30) -}}
 {{- if eq (include "cube.s3lvolEnabled" .) "true" -}}
-{{- $s3lvolGrace := int (((.Values.cubeS3lvol).terminationGracePeriodSeconds) | default 180) -}}
-{{- if gt $s3lvolGrace $grace -}}
-{{- $s3lvolGrace -}}
-{{- else -}}
-{{- $grace -}}
+{{- $grace = max $grace (int (.Values.cubeS3lvol.terminationGracePeriodSeconds | default 180)) -}}
 {{- end -}}
-{{- else -}}
-{{- $grace -}}
-{{- end -}}
+{{- add (include "cube.shutdownWaitSeconds" .) $grace -}}
 {{- end -}}
 
 {{- define "cube.artifactStoreBackend" -}}

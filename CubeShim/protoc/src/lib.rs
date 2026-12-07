@@ -11,4 +11,6 @@ pub mod empty;
 pub mod health;
 pub mod health_ttrpc;
 pub mod oci;
+pub mod shim_ext;
+pub mod shim_ext_ttrpc;
 pub mod types;

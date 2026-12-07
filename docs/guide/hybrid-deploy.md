@@ -4,7 +4,7 @@ This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **co
 
 ::: tip Why Choose Hybrid Deployment?
 - **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
-- **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` DaemonSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
+- **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
 :::
 
 ::: warning Production Security Notice
@@ -94,7 +94,7 @@ For production, **using external HA MySQL (or PostgreSQL), external HA Redis (ma
   - **Option B: No external S3 (Filesystem / PVC mode — minimal setup)**
     - Disable built-in MinIO (`minio.enabled: false`) and S3 artifact storage (`controlPlane.artifactStore.s3Backed: false`), switch both template artifacts and the component warehouse to filesystem storage (`controlPlane.artifactStore.backend: fs`, `cubeOps.store.backend: fs`), enable `controlPlane.master.persistence.enabled: true` with `controlPlane.templateCenter.colocateWithMaster: true`, and set `cubeOps.store.fs.publicURL` to the node-reachable `http://<K8s-CubeOps-Reachable-Addr>` (requires an available `StorageClass`). With the default `ReadWriteOnce` PVC, set `replicas: 1` for `master`, `templateCenter`, and `cubeOps` (multi-replica `fs` mode requires a `ReadWriteMany` shared PVC such as CFS/NFS).
     - Template builds, template distribution, and component warehouse downloads work over HTTP without S3; the S3 Volume plugin remains disabled (compute-node install logs a warning and continues).
-- **Observability Planning (Optional: Metrics, Logs & Dashboards)**: Because sandboxes run on bare-metal / VM hosts outside Kubernetes (`cube-node-otelcol` schedules `DESIRED=0` Pods in hybrid mode, which is expected), sandbox resource metrics and `stdout`/`stderr` logs are collected by the local systemd service `cube-sandbox-otelcol.service` on each compute node. To enable observability, choose one of two backend options (for full metric semantics and PromQL/LogQL queries, see [Sandbox Observability Deployment](./observability.md); for request tracing, see [Distributed Tracing](./tracing.md)):
+- **Observability Planning (Optional: Metrics, Logs & Dashboards)**: Hybrid mode does not create `node-otelcol` StatefulSets. The local systemd service `cube-sandbox-otelcol.service` on each compute node collects sandbox resource metrics and `stdout`/`stderr` logs. To enable observability, choose one of two backend options (for full metric semantics and PromQL/LogQL queries, see [Sandbox Observability Deployment](./observability.md); for request tracing, see [Distributed Tracing](./tracing.md)):
   - **External Observability Platform (Recommended for Production)**: Push directly from compute nodes to your existing Prometheus (or VictoriaMetrics) + Loki / Elasticsearch + Grafana stack. No built-in observability components are needed in Kubernetes (you can still optionally enable `observability.logs.components.enabled: true` to ship K8s control-plane container logs).
   - **Built-in Observability Stack on Kubernetes (Turnkey)**: Enable `observability.enabled: true` in Helm to deploy Prometheus (`9092`) + Loki (`3100`) or Elasticsearch (`9200`) + Grafana (`3001`, with 4 pre-provisioned dashboards; requires a `StorageClass`). Because the chart creates `ClusterIP` Services by default, apply companion internal `LoadBalancer` / `NodePort` Services so out-of-cluster compute nodes can ingest metrics and logs.
 
@@ -144,7 +144,7 @@ Because the data plane runs on external physical machines / VMs, **do not** add 
 Create `hybrid-control-plane-values.yaml` in a dedicated local deployment directory (for example, `~/cube-deploy/`, kept separate from the source repository to protect database, Redis, and S3 credentials). The example below uses the recommended production setup with **external HA MySQL + external HA Redis + external S3** (if using a private registry, merge the private-registry fields from [Section 5: Offline & Private Registry Deployment](#offline-deployment) into this file):
 
 ```yaml
-# Key switch: disable all in-cluster compute DaemonSets (cube-node / installer / bootstrap / pvm)
+# Disable in-cluster compute workloads
 cubeNode:
   enabled: false
 
@@ -499,7 +499,7 @@ Run all commands below as **root** (`sudo su root`) on each compute node.
   3. After rebooting, load and persist `kvm_pvm`:
 
   ```bash
-  uname -r               # Expected to include opencloudos9.cubesandbox.pvm.host
+  uname -r               # Expected to include cubesandbox
   modprobe kvm_pvm
   echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
   ls -la /dev/kvm
@@ -638,7 +638,7 @@ sudo ./install-compute.sh
 In hybrid mode, `install-compute.sh` automatically:
 
 1. Installs `Cubelet` (with embedded network runtime / CubeVS), `CubeShim`, the guest kernel (standard or PVM based on `CUBE_PVM_ENABLE`), guest rootfs image, `cube-agent.ext4`, `ops-agent`, and `CubeEgress` runtime units.
-2. Writes `meta_server_endpoint` (`OPS_ADDR`) and `cubemaster_http_addr` (`MASTER_ADDR`) into `Cubelet/dynamicconf/conf.yaml` — when `CubeMaster` distributes template artifacts, `Cubelet` automatically rewrites download URLs to `cubemaster_http_addr`, so compute nodes never need to resolve in-cluster Kubernetes DNS names.
+2. Writes `meta_server_endpoint` (`OPS_ADDR`) and `cubemaster_http_addr` (`MASTER_ADDR`) into `Cubelet/dynamicconf/conf.yaml` — when `CubeMaster` distributes template artifacts, `Cubelet` automatically rewrites download URLs to `cubemaster_http_addr`, so compute nodes never need to resolve in-cluster Kubernetes DNS names. When template artifacts are stored in S3, CubeMaster also hands Cubelet a presigned URL on its own `CUBE_S3_ENDPOINT`; compute nodes use it only if they can reach that endpoint (and trust its certificate for HTTPS), and otherwise fall back to `cubemaster_http_addr`. To always download through CubeMaster, set `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` in Helm `global.env`.
 3. Configures `ops-agent` against K8s `CubeOps` and starts listening on `0.0.0.0:8890`.
 4. Pulls the cluster CubeEgress MITM root CA (`cube-root-ca.crt` and `cube-root-ca.key`) from K8s `CubeMaster` via `http://<MASTER_ADDR>/cube/ca/...`, keeping template-baked CA certificates and compute-node `CubeEgress` signing keys in sync.
 5. If `ONE_CLICK_ENABLE_OBSERVABILITY=1` is set in `.env`, installs and starts the local OpenTelemetry Collector (`cube-sandbox-otelcol.service`) to scrape Cubelet metrics and export sandbox `stdout`/`stderr` logs to the configured backend.
@@ -677,16 +677,16 @@ Validate the hybrid cluster across four layers: **Control Plane -> Data Plane ->
 
 ### 4.1 Control Plane Checks (Kubernetes)
 
-1. **Verify all control-plane Pods are Ready and no in-cluster compute DaemonSets exist**:
+1. **Verify all control-plane Pods are Ready and no in-cluster compute StatefulSets exist**:
 
 ```bash
 kubectl get pods -n cube-system -o wide
-kubectl get ds -n cube-system
+kubectl -n cube-system get statefulsets -l app.kubernetes.io/instance=cube,cube.tencent.com/managed-by=cube-node-operator
 ```
 
 Expected:
 - `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, `cube-webui`, `cube-cubemastercli` (plus built-in MySQL / Redis and optional Prometheus / Loki or ES / Grafana / `component-otelcol` if enabled) are all `Running` and `Ready`.
-- `kubectl get ds -n cube-system` shows no `cube-node`, `cube-node-installer`, `cube-node-bootstrap`, or `cube-node-pvm` DaemonSets (if `observability.enabled=true`, `cube-node-otelcol` having `DESIRED=0` is expected because bare-metal / VM nodes run the systemd Collector locally).
+- The compute StatefulSet query returns no resources.
 
 2. **Verify Service endpoints**:
 
@@ -751,7 +751,7 @@ df -T /data/cubelet            # Expected: xfs
 ls -la /dev/kvm                # Expected: present and readable/writable
 
 # PVM VMs only:
-uname -r                       # Expected: includes opencloudos9.cubesandbox.pvm.host
+uname -r                       # Expected: includes cubesandbox
 lsmod | grep kvm_pvm           # Expected: kvm_pvm loaded
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # Expected: =1
 ```

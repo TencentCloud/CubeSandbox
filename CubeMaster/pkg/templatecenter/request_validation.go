@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -184,6 +185,9 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 	if err := validateTemplateContainerUser(cloned.ContainerOverrides); err != nil {
 		return nil, err
 	}
+	if err := validateTemplateKernelCmdline(cloned.ContainerOverrides); err != nil {
+		return nil, err
+	}
 	for _, hook := range []struct {
 		name string
 		argv []string
@@ -215,6 +219,23 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 		return nil, err
 	}
 	return &cloned, nil
+}
+
+// validateTemplateKernelCmdline rejects an invalid cmdline annotation before
+// the build job is created, so the direct API fails fast like the CLI.
+func validateTemplateKernelCmdline(overrides *types.ContainerOverrides) error {
+	if overrides == nil {
+		return nil
+	}
+	raw, ok := overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]
+	if !ok {
+		return nil
+	}
+	if _, err := kernelcmdline.Validate(raw); err != nil {
+		return fmt.Errorf("container_overrides.annotations[%q]: %w",
+			constants.CubeAnnotationVMKernelCmdlineAppend, err)
+	}
+	return nil
 }
 
 func templateResources(req *types.CreateTemplateFromImageReq) qos.TemplateResources {
@@ -299,6 +320,14 @@ func hasDenyAllIPv4Target(targets []string) bool {
 
 func isDomainAllowOutTarget(target string) bool {
 	target = strings.TrimSpace(target)
+	// A port-scoped entry ("<host>:<port>:tcp|udp", "<host>:icmp") is a domain
+	// target when its host is; its full syntax is validated by CubeAPI and
+	// Cubelet. IPv6 literals and CIDRs also contain ':' and are not.
+	if addr, _, _ := strings.Cut(target, "/"); strings.Contains(target, ":") &&
+		!(strings.Contains(addr, ":") && net.ParseIP(addr) != nil) {
+		host, _, _ := strings.Cut(target, ":")
+		return isDomainAllowOutTarget(host)
+	}
 	if target == "" || strings.Contains(target, "/") || net.ParseIP(target) != nil {
 		return false
 	}

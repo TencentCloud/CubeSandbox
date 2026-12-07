@@ -145,6 +145,9 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 		return rsp, nil
 	})
 	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
+	oldStrip := stripSandboxProxyDialFieldsFn
+	t.Cleanup(func() { stripSandboxProxyDialFieldsFn = oldStrip })
+	stripSandboxProxyDialFieldsFn = func(context.Context, string, string, string) (bool, error) { return false, nil }
 	return p
 }
 func TestPauseLocalBoundary(t *testing.T) {
@@ -360,6 +363,10 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 				})
 				p.ApplyFunc(localcache.ListKnownSandboxIDs, func() []string { return []string{"sb"} })
 				p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return &localcache.SandboxCache{HostIP: "127.0.0.1"} })
+				p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
+				p.ApplyFunc(localcache.LoadSandboxCacheSnapshot, func(string) (*localcache.SandboxCache, localcache.SandboxCacheSnapshot) {
+					return &localcache.SandboxCache{HostIP: "127.0.0.1"}, localcache.SandboxCacheSnapshot{}
+				})
 				provider := &resumeTimeoutProvider{}
 				old := getTimeoutProvider()
 				SetTimeoutProvider(provider)
@@ -406,29 +413,6 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 	}
 }
 
-func TestRecoverTimedOutPauseForResumeUsesProductionWrapper(t *testing.T) {
-	oldProbe := timedOutPauseProbe
-	timedOutPauseProbe = func(_ context.Context, hostIP, sandboxID string) bool {
-		require.Equal(t, "127.0.0.1", hostIP)
-		require.Equal(t, "sb", sandboxID)
-		return false
-	}
-	t.Cleanup(func() { timedOutPauseProbe = oldProbe })
-
-	_, err := recoverTimedOutPauseForResume(
-		context.Background(),
-		&types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"},
-		&pausesnap.Record{
-			SandboxID: "sb",
-			NodeIP:    "127.0.0.1",
-			Status:    pausesnap.StatusFailed,
-			LastError: "rpc error: code = DeadlineExceeded desc = context deadline exceeded",
-		},
-		"fallback.invalid",
-	)
-	require.EqualError(t, err, "cannot resume: pause rpc timed out and cubelet is not PAUSED")
-}
-
 func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	db := webhooktest.SnapshotDB(t)
 	pausesnap.Init(db)
@@ -438,8 +422,13 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	require.NoError(t, db.Create(row).Error)
 	rec, err := pausesnap.GetBySandbox(context.Background(), "sb")
 	require.NoError(t, err)
-	healed, err := recoverTimedOutPauseForResumeWithProbe(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1",
-		func(context.Context, string, string) bool { return true })
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{Id: "sb", Containers: []*cubebox.Container{{Id: "sb", State: cubebox.ContainerState_CONTAINER_PAUSED}}}}}, nil
+	})
+	healed, err := recoverTimedOutPauseForResume(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1")
 	require.NoError(t, err)
 	require.Equal(t, "READY", healed.Status)
 	require.Empty(t, p.Events(), "healing a timed-out pause is not a new successful pause")

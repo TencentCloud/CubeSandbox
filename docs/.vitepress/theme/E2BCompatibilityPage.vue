@@ -190,7 +190,7 @@ const cubeApi = [
       { m: 'GET', path: '/volumes', status: 'ok', en: 'Aligned.', zh: '一致。' },
       { m: 'GET', path: '/volumes/{id}', status: 'ok', en: 'Aligned (misses domain).', zh: '一致（缺 domain 字段）。' },
       { m: 'DELETE', path: '/volumes/{id}', status: 'ok', en: 'Aligned; 404 returns False.', zh: '一致；404 返回 False。' },
-      { m: '*', path: '/volumecontent/**', status: 'missing', en: 'The whole volume-content group (7 endpoints); mount the volume and use sandbox.files.', zh: '卷内容 API 整组缺失（7 个端点）；请先挂载，再通过 sandbox.files 访问。' }
+      { m: '*', path: '/volumecontent/**', status: 'missing', en: 'Not served, so the official E2B SDK cannot read volume content. The Cube Python SDK reads it through POST /volumes/{id}/content-url and presigned object-store URLs instead.', zh: '不提供，因此官方 E2B SDK 无法读取卷内容。Cube Python SDK 改为通过 POST /volumes/{id}/content-url 获取预签名 URL，直接读取对象存储。' }
     ]
   },
   {
@@ -225,14 +225,14 @@ const rows = [
   { category: 'storage', api: 'create / list / delete_snapshot', status: 'partial', cube: 'Sandbox.*_snapshot()', en: 'Create, list, and delete work, including by name. Not supported: paginator-style listing — Cube returns a list plus a next-token tuple.', zh: '创建、查询、删除（含按名称）都可用。不支持：分页器式查询——Cube 返回列表加 next_token 二元组。' },
   { category: 'storage', api: 'sandbox.fork()', status: 'compatible', cube: 'sandbox.fork()', en: 'Native on Cube with the same semantics as E2B.', zh: '已原生支持，语义与 E2B 一致。' },
   { category: 'storage', api: 'Volume.create / connect / list / destroy', status: 'partial', cube: 'cubesandbox.Volume', en: 'CRUD and mounts work. Not supported: E2B-style driver names — Cube uses operator-installed drivers, and adds optional names and per-mount read-only mode.', zh: '增删改查与挂载可用。不支持：E2B 风格的驱动名称——Cube 使用运维方安装的驱动，另支持可选名称和单次挂载只读。' },
-  { category: 'storage', api: 'volume.read_file / write_file / list', status: 'missing', cube: 'Mount, then sandbox.files', en: 'Cube has no standalone volume-content service; mount it and use sandbox.files.', zh: 'Cube 没有独立的 Volume 内容服务；请先挂载，再通过 sandbox.files 访问。' },
+  { category: 'storage', api: 'volume.read_file / write_file / list', status: 'partial', cube: 'Volume.read_file / list / get_info / exists', en: 'Read-only, Python SDK only: the SDK reads the object store directly with presigned URLs (s3 volume plugin). write_file, make_dir, update_metadata and remove raise NotImplementedError; to write, mount the volume and use sandbox.files.', zh: '只读，仅 Python SDK：SDK 用预签名 URL 直接读取对象存储（s3 卷插件）。write_file、make_dir、update_metadata 和 remove 抛出 NotImplementedError；写入请先挂载，再通过 sandbox.files 访问。' },
   { category: 'storage', api: 'Template.build() fluent API', status: 'mapped', cube: 'Cube Template / cubemastercli', en: 'Not wire-compatible; Cube builds templates from OCI images with its own tooling.', zh: '模板系统不互通；Cube 基于 OCI 镜像构建，有自己的模板工具。' },
   { category: 'platform', api: 'sandbox.get_mcp_token()', status: 'partial', cube: 'Cube SDK mcp option', en: 'Works with the Cube SDKs, which start the gateway inside the sandbox and return the URL and token. Not supported: the E2B SDK\'s own token endpoint — use the Cube SDKs for MCP.', zh: 'Cube SDK 可用：在沙箱内启动网关并返回地址和令牌。不支持：E2B SDK 自身的令牌接口——使用 MCP 请改用 Cube SDK。' },
   { category: 'platform', api: 'Sandbox.create(iam=...)', status: 'missing', cube: 'CubeEgress injection', en: 'E2B workload identity is not implemented; Cube keeps credentials outside the guest instead.', zh: '未实现 E2B workload identity；Cube 将凭据保留在 Guest 之外。' },
   { category: 'platform', api: 'Secret.*', status: 'missing', cube: 'Deployment secret store', en: 'Cube has no E2B Secrets API; secrets belong to the deployment or CubeEgress.', zh: 'Cube 没有 E2B Secrets API；密钥由部署系统或 CubeEgress 管理。' },
   { category: 'platform', api: 'AsyncSandbox / async resources', status: 'missing', cube: 'Node.js SDK / executor', en: 'Cube Python is synchronous; use the native Node.js or Go SDKs for async code.', zh: 'Cube Python 是同步 API；异步场景请使用原生 Node.js 或 Go SDK。' },
   { category: 'extension', api: 'sandbox.rollback()', status: 'extension', cube: 'sandbox.rollback()', en: 'Cube restores filesystem and memory in place while retaining the sandbox ID. E2B has snapshots and forks but no equivalent in-place rollback method.', zh: 'Cube 可在保持沙箱 ID 不变的情况下原地恢复文件系统和内存；E2B 有快照和 fork，但没有等价的原地回滚方法。' },
-  { category: 'storage', api: 'Sandbox.create(template=snapshot_id)', status: 'partial', cube: 'Sandbox.create(template=snapshot_id)', en: 'Both SDKs can create a new sandbox from a snapshot ID. With E2B snapshots are always portable across the hosted fleet; with Cube, cross-node placement needs an S3-backed, remotely ready snapshot on a host-compatible node — same-node restores work with local storage.', zh: '双方都支持用快照 ID 创建新沙箱。E2B 的快照在托管集群内天然可跨节点恢复；Cube 的跨节点恢复要求快照使用 S3 后端、远端状态就绪且宿主机兼容，同节点恢复使用本地存储即可。' },
+  { category: 'storage', api: 'Sandbox.create(template=snapshot_id)', status: 'partial', cube: 'Sandbox.create(template=snapshot_id)', en: 'Both SDKs can create a new sandbox from a snapshot ID. With E2B snapshots are always portable across the hosted fleet; with Cube, cross-node placement needs a JuiceFS-backed (jfs), remotely ready snapshot on a host-compatible node — same-node restores work with local storage.', zh: '双方都支持用快照 ID 创建新沙箱。E2B 的快照在托管集群内天然可跨节点恢复；Cube 的跨节点恢复要求快照使用 JuiceFS 共享后端（jfs）、远端状态就绪且宿主机兼容，同节点恢复使用本地存储即可。' },
   { category: 'extension', api: 'Volume.create(driver=...) / VolumeMount(read_only=True)', status: 'extension', cube: 'cubesandbox.Volume', en: 'The shared volume workflow is E2B-compatible; these two options are Cube-only: picking an operator-installed volume driver and making a single attachment read-only.', zh: 'Volume 的增删改查与挂载是双方共有的 E2B 兼容工作流；只有这两个参数是 Cube 独有的：指定运维方安装的 Volume 驱动、把某一次挂载设为只读。' },
   { category: 'extension', api: 'sandbox.update_network(rules=...)', status: 'extension', cube: 'sandbox.update_network()', en: 'Cube adds ordered L7 rules: allow or deny by host, port, or path, plus audit and header injection.', zh: 'Cube 增加有序 L7 规则：可按主机、端口、路径放行或拒绝，并支持审计和请求头注入。' },
   { category: 'extension', api: 'Sandbox.create(distribution_scope=...)', status: 'extension', cube: 'Sandbox.create()', en: 'Cube can restrict eligible compute nodes or pin a sandbox to one node. E2B does not expose equivalent placement control in its public SDK.', zh: 'Cube 可以限制沙箱可调度的计算节点，或将其固定到单个节点；E2B 公共 SDK 没有等价的放置控制。' },
@@ -682,10 +682,11 @@ finally:
 
 volume = Volume.create("docs-data")
 try:
-    # Mount the volume, then use sandbox.files to reach its contents.
+    # Writes go through a mounted sandbox; reads need no sandbox.
     with Sandbox.create(volume_mounts={"/data": volume}) as sandbox:
         sandbox.files.write("/data/hello.txt", "hello")
-        print(sandbox.files.read("/data/hello.txt"))
+    print(volume.read_file("/hello.txt"))
+    print([entry.name for entry in volume.list("/")])
 finally:
     Volume.destroy(volume.volume_id)`
   },
@@ -800,7 +801,7 @@ with Sandbox.create() as source:
     snapshot = source.create_snapshot()
 
 try:
-    # Cross-node placement requires an S3-backed, remotely ready snapshot.
+    # Cross-node placement requires a remotely ready shared snapshot (backend="jfs").
     with Sandbox.create(template=snapshot.snapshot_id) as restored:
         print(restored.files.read("/tmp/state.txt"))
 finally:
@@ -863,7 +864,7 @@ const zhComments = {
   '# Install e2b-code-interpreter and use its matching version.': '# 需要安装 e2b-code-interpreter，并与 e2b SDK 版本保持匹配。',
   '# Building can take several minutes and creates a project template.': '# 构建可能需要几分钟，并会在当前项目中创建模板。',
   '# Values are write-only.': '# 密钥值只可写入，不会由查询接口返回。',
-  '# Cross-node placement requires an S3-backed, remotely ready snapshot.': '# 跨节点调度要求快照使用 S3 后端，并且远端状态已经就绪。',
+  '# Cross-node placement requires a remotely ready shared snapshot (backend="jfs").': '# 跨节点调度要求使用共享后端（backend="jfs"）且远端状态已就绪的快照。',
   '# CUBE_VOLUME_DRIVER must name a configured Cube volume plugin.': '# CUBE_VOLUME_DRIVER 必须指向已经配置的 Cube Volume 插件。',
   '# Use a compute-node ID or host IP reported by CubeOps.': '# 使用 CubeOps 返回的计算节点 ID 或宿主机 IP。',
   '# The base sandbox-code template does not include Git.': '# 基础 sandbox-code 模板默认不包含 Git。',

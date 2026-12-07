@@ -19,7 +19,7 @@ import (
 
 	"github.com/moby/sys/mountinfo"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"golang.org/x/sys/unix"
@@ -193,19 +193,20 @@ func (l *local) cleanupHostDirVolumes(ctx context.Context, info *StorageInfo) er
 	if info == nil || info.SandboxID == "" || len(info.HostDirBackendInfos) == 0 {
 		return nil
 	}
+	if err := pathutil.ValidateSafeID(info.SandboxID); err != nil {
+		return fmt.Errorf("cleanupHostDirVolumes: %w", err)
+	}
 
 	// Resolve symlinks on the parent (hostDirBasePath and its ancestors) only,
 	// not on the per-sandbox leaf component. The kernel records fully resolved
 	// mountpoints in /proc/self/mountinfo, so when any ancestor of
 	// hostDirBasePath is a symlink (e.g. /data -> /mnt/ssd/data),
-	// IsMountPoint's string comparison would otherwise miss the mounts, leaking
-	// them and letting os.RemoveAll wipe the real backing directory.
+	// mountinfo prefix matching would otherwise miss the mounts.
 	//
 	// We deliberately do NOT EvalSymlinks the leaf <sandboxID>: if that
 	// component were ever replaced by a symlink, resolving it would make
-	// os.RemoveAll follow the link and delete the target's contents (a
-	// link-following deletion hazard). Keeping the leaf unresolved means
-	// RemoveAll only unlinks the symlink itself.
+	// cleanup follow the link. Keeping the leaf unresolved means we only
+	// unlink the symlink itself.
 	resolvedBase, err := filepath.EvalSymlinks(hostDirBasePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -215,50 +216,96 @@ func (l *local) cleanupHostDirVolumes(ctx context.Context, info *StorageInfo) er
 	}
 	sandboxDir := filepath.Join(resolvedBase, info.SandboxID)
 
-	if _, err := os.Lstat(sandboxDir); err != nil {
+	fi, err := os.Lstat(sandboxDir)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("cleanupHostDirVolumes: stat %s: %w", sandboxDir, err)
 	}
-
-	if err := detachHostDirMounts(sandboxDir); err != nil {
-		log.G(ctx).Warnf("cleanupHostDirVolumes: skip removeAll %s: %v", sandboxDir, err)
-		return err
-	}
-
-	if err := filepath.WalkDir(sandboxDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() || path == sandboxDir {
-			return nil
-		}
-		mounted, err := utils.IsMountPoint(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("check mount point %s: %w", path, err)
-		}
-		if mounted {
-			if err := unix.Unmount(path, unix.MNT_DETACH); err != nil &&
-				!errors.Is(err, unix.EINVAL) && !os.IsNotExist(err) {
-				return fmt.Errorf("unmount %s: %w", path, err)
-			}
-			return filepath.SkipDir
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(sandboxDir); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("cleanupHostDirVolumes: remove %s: %w", sandboxDir, err)
 		}
 		return nil
-	}); err != nil {
-		log.G(ctx).Warnf("cleanupHostDirVolumes: skip removeAll %s: %v", sandboxDir, err)
-		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("cleanupHostDirVolumes: refusing to remove non-directory %s", sandboxDir)
 	}
 
-	if err := os.RemoveAll(sandboxDir); err != nil {
-		log.G(ctx).Warnf("cleanupHostDirVolumes: removeAll %s: %v", sandboxDir, err)
+	if err := detachHostDirMounts(sandboxDir); err != nil {
+		log.G(ctx).Warnf("cleanupHostDirVolumes: skip remove %s: %v", sandboxDir, err)
+		return err
+	}
+	if err := ensureNoHostDirMounts(ctx, sandboxDir); err != nil {
+		return err
+	}
+	if err := removeEmptyHostDirTree(sandboxDir); err != nil {
+		log.G(ctx).Warnf("cleanupHostDirVolumes: remove %s: %v; leftover files or mounts must be removed manually before destroy can succeed", sandboxDir, err)
 		return err
 	}
 	return nil
+}
+
+// ensureNoHostDirMounts fails closed when mountinfo still lists a mount at or
+// under sandboxDir after detach. It does not stat the mountpoint: a deleted
+// FUSE source makes lstat return ENOENT while the mount is still live.
+func ensureNoHostDirMounts(ctx context.Context, sandboxDir string) error {
+	remaining, err := listHostDirMounts(mountinfo.PrefixFilter(sandboxDir))
+	if err != nil {
+		return fmt.Errorf("cleanupHostDirVolumes: list mounts under %s: %w", sandboxDir, err)
+	}
+	paths := uniqueMountpoints(remaining)
+	if len(paths) == 0 {
+		return nil
+	}
+	log.G(ctx).Warnf("cleanupHostDirVolumes: mounts remain under %s: %v; detach them inside the cubelet mount namespace: nsenter -t %d -m umount -l <path>",
+		sandboxDir, paths, os.Getpid())
+	return fmt.Errorf("cleanupHostDirVolumes: mounts remain under %s: %s", sandboxDir, strings.Join(paths, ", "))
+}
+
+// removeEmptyHostDirTree removes sandboxDir bottom-up with os.Remove (rmdir)
+// only. Callers must run detachHostDirMounts and ensureNoHostDirMounts first:
+// this function does not independently probe mount points, and relies on
+// aborting on any non-directory entry plus rmdir-only removal to ensure host
+// files are never deleted.
+func removeEmptyHostDirTree(sandboxDir string) error {
+	var dirs []string
+	err := filepath.WalkDir(sandboxDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
+			return fmt.Errorf("refusing to remove unexpected non-directory entry %s in hostdir staging tree", path)
+		}
+		dirs = append(dirs, path)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Remove(dirs[i]); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("rmdir %s: %w", dirs[i], err)
+		}
+	}
+	return nil
+}
+
+func uniqueMountpoints(mounts []*mountinfo.Info) []string {
+	seen := make(map[string]struct{}, len(mounts))
+	paths := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		if m == nil || m.Mountpoint == "" {
+			continue
+		}
+		if _, ok := seen[m.Mountpoint]; ok {
+			continue
+		}
+		seen[m.Mountpoint] = struct{}{}
+		paths = append(paths, m.Mountpoint)
+	}
+	return paths
 }
 
 // detachHostDirMounts lazily unmounts every mount that mountinfo lists at or
@@ -274,15 +321,7 @@ func detachHostDirMounts(sandboxDir string) error {
 		return fmt.Errorf("list mounts under %s: %w", sandboxDir, err)
 	}
 
-	seen := make(map[string]struct{}, len(mounts))
-	targets := make([]string, 0, len(mounts))
-	for _, m := range mounts {
-		if _, ok := seen[m.Mountpoint]; ok {
-			continue
-		}
-		seen[m.Mountpoint] = struct{}{}
-		targets = append(targets, m.Mountpoint)
-	}
+	targets := uniqueMountpoints(mounts)
 	sort.SliceStable(targets, func(i, j int) bool {
 		return len(targets[i]) > len(targets[j])
 	})

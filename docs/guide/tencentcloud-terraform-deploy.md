@@ -1,5 +1,12 @@
 # Tencent Cloud Cluster Deployment (Terraform)
 
+::: warning Deprecated since v0.9.0
+The Tencent Cloud Terraform deployer (`deploy/one-click/terraform/tencentcloud/`) is **deprecated as of v0.9.0** and is scheduled for removal in **v1.0.0**.
+
+- **What to use instead**: For new clusters (including Tencent Cloud TKE + CVM/bare metal), use [Hybrid Deployment (Recommended)](./hybrid-deploy.md) or [Kubernetes (Helm) Deployment](./kubernetes/).
+- **Existing clusters**: Do not use this deployer for new clusters. Teardown via `./terraform/tencentcloud/destroy.sh` **remains supported past v1.0.0** — keep the last release bundle that ships `deploy/one-click/terraform/tencentcloud/` (e.g., v0.9.x), and retain your local `terraform.tfstate`, `.env`, and Tencent Cloud credentials until all provisioned resources are destroyed.
+:::
+
 This guide explains how to use the Terraform deployer shipped in the release bundle to stand up a **clustered** Cube Sandbox on Tencent Cloud in one shot: a managed TKE control plane running `cube-master` / `cube-api` / `cube-ops` / `cube-proxy` / `cube-lifecycle-manager` / `cube-webui`, backed by cloud MySQL + Redis, with one or more CVM PVM compute nodes. A jumpserver (SSH on port `443`) acts as the build host and the bastion for the otherwise-private VPC.
 
 ::: tip Network Hardening

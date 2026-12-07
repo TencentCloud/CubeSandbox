@@ -298,6 +298,31 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 {"error":""}
 ```
 
+#### Presign (optional)
+
+CubeMaster calls Presign when the SDK reads volume content (`Volume.read_file`, `list`, `get_info`, `exists`). The plugin returns presigned object-store URLs; the SDK sends them to the store itself, so file bytes never pass through Cube. binary plugins implement it as `--op presign`, rpc plugins as `VolumeControllerService.Presign` with the same fields (`op` for `--content-op`, `expires_at_unix` for `expires_at`; errors as a gRPC status). An rpc server that leaves `Presign` unimplemented, and a builtin driver, return HTTP 501. A binary plugin without the op fails the call with HTTP 500 and its own error, so report an unknown `--op` as a normal error reply. CubeMaster runs at most 32 Presign calls at a time and answers 429 beyond that. Presign must not contact the store: SigV4 signing is local.
+
+| Direction | Field | Type | Description |
+|-----------|-------|------|-------------|
+| Input | `--volume-id` | string | Volume to read |
+| Input | `--private-data` | string | Persisted state returned by Create; omitted when empty |
+| Input | `--content-op` | string | `read`, `stat` or `list` |
+| Input | `--path` | string | Volume-relative path, validated by CubeMaster (no leading `/`, no `.`/`..`/empty segment); omitted for the root. `read` is never called for the root |
+| Input | `--recursive` | bool | `list` only: list without a delimiter |
+| Input | `--continuation` | string | `list` only: `NextContinuationToken` of the previous page |
+| Output | `urls` | map[string]string | `read`: `file` (GET on the object). `stat`: `file` (HEAD on the object), `dir` (HEAD on `<key>/`), `list` (ListObjectsV2 of `<key>/`, `max-keys=1`); only `dir` (HEAD on the volume prefix) for the root. `list`: `list` (ListObjectsV2) |
+| Output | `prefix` | string | `list` only: the key prefix the list URL lists under |
+| Output | `expires_at` | int64 | Unix seconds; CubeMaster rejects a reply that is already expired |
+| Output | `error` | string | `""` on success |
+
+The plugin chooses the bucket, prefix, credentials, endpoint and lifetime from `private_data`, and is responsible for scoping: the URLs must not reach keys outside the volume. CubeMaster only checks that the URLs the op needs are present and not expired; it does not check their host or key.
+
+```bash
+/opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
+
+{"urls":{"file":"https://s3.example.com/bucket/volumes/my-vol/data/a.csv?X-Amz-Signature=..."},"expires_at":1767000000,"error":""}
+```
+
 ### 1.6 `private_data` Contract
 
 - Legacy `POST /volumes` keeps its existing `name` / `driver` schema; `POST /v2/volumes` accepts optional `private_data` and forwards it unchanged to CubeMaster `POST /cube/volume`.
@@ -312,7 +337,7 @@ RPC plugins implement the two gRPC services in [`pkgs/proto/services/volumeplugi
 
 | Service | Caller | RPCs |
 |---------|--------|------|
-| `VolumeControllerService` | CubeMaster | `Create`, `Destroy` |
+| `VolumeControllerService` | CubeMaster | `Create`, `Destroy`, `Presign` (optional) |
 | `VolumePluginService` | Cubelet | `Attach`, `Detach` |
 
 | File | Description |

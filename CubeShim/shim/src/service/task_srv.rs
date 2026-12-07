@@ -275,6 +275,11 @@ pub struct TaskService {
     id: String,
     //ns: String,
     sandbox: Arc<Mutex<sb::SandBox>>,
+    /// Serializes VM lifecycle transitions (`create`, container `delete`,
+    /// `update`, `pause`, `resume`, `shutdown`) with `ShimExt` mutations such
+    /// as `HotplugVirtioFs`, without blocking read/exec/io Task RPCs.
+    /// Lock order: `lifecycle_lock` -> `sandbox`.
+    lifecycle_lock: Arc<Mutex<()>>,
     log: Log,
     //debug: bool,
     exit: Arc<ExitSignal>,
@@ -301,15 +306,29 @@ impl TaskService {
         forward_event(rx, publisher, ns.clone(), log.clone()).await;
 
         let sb = sb::SandBox::new(id.clone(), log.clone(), debug, tx.clone());
+        let sandbox = Arc::new(Mutex::new(sb));
         TaskService {
             id,
             //ns,
-            sandbox: Arc::new(Mutex::new(sb)),
+            sandbox,
+            lifecycle_lock: Arc::new(Mutex::new(())),
             log,
             //debug: debug,
             exit,
             tx_containerd: tx,
         }
+    }
+
+    pub(crate) fn sandbox(&self) -> Arc<Mutex<sb::SandBox>> {
+        self.sandbox.clone()
+    }
+
+    pub(crate) fn lifecycle_lock(&self) -> Arc<Mutex<()>> {
+        self.lifecycle_lock.clone()
+    }
+
+    pub(crate) fn log(&self) -> Log {
+        self.log.clone()
     }
 
     async fn tx_event(&self, topic: String, event: Box<dyn MessageDyn>) {
@@ -350,6 +369,7 @@ impl Task for TaskService {
             start.elapsed().as_millis()
         );
 
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb = self.sandbox.lock().await;
         if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
@@ -576,6 +596,11 @@ impl Task for TaskService {
             stat_defer::CALLEE_ACT_DEL_CONTAINER.to_string(),
             self.log.clone(),
         );
+        let _lifecycle = if req.exec_id.is_empty() {
+            Some(self.lifecycle_lock.lock().await)
+        } else {
+            None
+        };
         let mut sb = self.sandbox.lock().await;
         // After PauseToSnapshot the MicroVM is already gone; Cubelet Destroy may
         // still call Delete to reap the task. Treat delete-while-paused as
@@ -700,6 +725,7 @@ impl Task for TaskService {
         infof!(self.log, "update req start, id:{}", &req.id);
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let outcome = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
             let mut sb = self.sandbox.lock().await;
             if sb.paused().await {
                 errf!(self.log, "sandbox not in normal state");
@@ -775,6 +801,7 @@ impl Task for TaskService {
     ) -> TtrpcResult<api::Empty> {
         infof!(self.log, "shutdown req start");
 
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb = self.sandbox.lock().await;
         // After PauseToSnapshot the sandbox is Paused (MicroVM already gone).
         // Allow shutdown so Cubelet can reap the shim; skip destroy_sandbox
@@ -1012,6 +1039,7 @@ impl Task for TaskService {
                 "current pause operations are only supported at the pod level".to_string(),
             ));
         }
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb: tokio::sync::MutexGuard<'_, sb::SandBox> = self.sandbox.lock().await;
         if !sb.normal().await {
             errf!(self.log, "sandbox not in normal state");
@@ -1038,6 +1066,7 @@ impl Task for TaskService {
                 "current resume operations are only supported at the pod level.".to_string(),
             ));
         }
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb: tokio::sync::MutexGuard<'_, sb::SandBox> = self.sandbox.lock().await;
         if !sb.paused().await {
             errf!(self.log, "sandbox not in paused state");

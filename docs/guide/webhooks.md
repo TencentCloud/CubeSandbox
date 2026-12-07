@@ -148,6 +148,7 @@ complete E2B field/operation parity. Paths below are relative to the JSON root.
 | `event_data.network_egress.allowed_cidrs` | Requested IPv4 IP/CIDR; IP → `/32`, CIDR normalized; empty `null` | Not a complete policy diff; explicit DNS IPs remain |
 | `event_data.network_egress.denied_cidrs` | Requested IPv4 denies; internet false overrides with `["0.0.0.0/0"]`; empty `null` | Internet true/nil uses this request's DenyOut |
 | `event_data.network_egress.allowed_domains` | AllowOut domains/wildcards, lowercased and trailing dot removed; empty `null` | No L7 Rules/Inject/credentials or node-injected DNS |
+| `event_data.network_egress.allowed_ports` | Port-scoped AllowOut entries normalized to `<host>:<port>:tcp\|udp` or `<host>:icmp` (IPv4 canonical, `/32` dropped, domain lowercased without trailing dot, duplicates removed); **omitted** when the request has none | CubeSandbox extension to `v2`; strict decoders that reject unknown keys need updating before such policies are used. Not reflected in `allowed_cidrs` / `allowed_domains`; no node-injected resolver entries |
 | `event_data.pause_mode` | `"full"` on the current confirmed pause path | Not internal snapshot_type |
 | `event_data.resume_mode` | `"restore"` on current pause/user-snapshot restore paths | No claim about future paths |
 | `event_data.kill_reason` | Explicit reason preserved; known user request `"request"`, timeout `"timeout"`, absent source `"unknown"` | No internal error text or extra cleanup events |

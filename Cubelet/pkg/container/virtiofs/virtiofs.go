@@ -27,13 +27,22 @@ const virtioFsSharePath = "/data/cubelet/"
 type VirtiofsConfig struct {
 	ID                    string                `json:"id,omitempty"`
 	PropagationMountName  string                `json:"propagation_mount_name,omitempty"`
-	RateLimiter           disk.RateLimiter      `json:"rate_limiter_config"`
+	RateLimiter           *disk.RateLimiter     `json:"rate_limiter_config,omitempty"`
 	VirtioBackendFsConfig VirtioBackendFsConfig `json:"backendfs_config"`
+	// Mounts is where this device lands in the container. The shim applies it
+	// with open_tree unless the guest memory already has the mount.
+	Mounts []VirtioFsMount `json:"mounts,omitempty"`
+}
+
+// VirtioFsMount is one container path served by a virtiofs device.
+type VirtioFsMount struct {
+	ContainerPath string `json:"container_path"`
+	ReadOnly      bool   `json:"read_only"`
 }
 
 type VirtioBackendFsConfig struct {
 	SharedDir   string   `json:"shared_dir"`
-	AllowedDirs []string `json:"allowed_dirs"`
+	AllowedDirs []string `json:"allowed_dirs,omitempty"`
 	ReadOnly    bool     `json:"read_only"`
 	Cache       int      `json:"cache"`
 	// RemapFilter makes restore-time allowed_dirs authoritative for serialized
@@ -68,14 +77,8 @@ type CubeRootfsMount struct {
 }
 
 type VirtioMounts struct {
-	HostSource     string `json:"-"`
 	VirtiofsSource string `json:"source"`
 	Destination    string `json:"dest"`
-}
-
-type PropagationContainerDirs struct {
-	Name         string `json:"name"`
-	ContainerDir string `json:"container_dir"`
 }
 
 var emptyShareDirPath string
@@ -83,6 +86,39 @@ var emptyShareDirPath string
 func Init(dataDir string) {
 	emptyShareDirPath = filepath.Join(dataDir, "empty_share")
 	_ = os.MkdirAll(emptyShareDirPath, os.ModeDir|0755)
+}
+
+// Channel is the legacy device tag shared by every volume of one access mode.
+func Channel(readOnly bool) string {
+	if readOnly {
+		return constants.PropagationVirtioRo
+	}
+	return constants.PropagationVirtioRw
+}
+
+func GenEmptyVirtiofsConfig(readOnly bool, cache int) (*VirtiofsConfig, error) {
+	virtiofsConfig, _ := GenVirtiofsConfig(nil)
+	virtiofsConfig.VirtioBackendFsConfig.SharedDir = emptyShareDirPath
+	virtiofsConfig.VirtioBackendFsConfig.AllowedDirs = nil
+	virtiofsConfig.VirtioBackendFsConfig.Cache = cache
+	virtiofsConfig.VirtioBackendFsConfig.ReadOnly = readOnly
+	virtiofsConfig.ID = Channel(readOnly)
+	virtiofsConfig.PropagationMountName = virtiofsConfig.ID
+	return virtiofsConfig, nil
+}
+
+func GenPropagationVirtioDirs() string {
+	return fmt.Sprintf(`[{"name":"%s"},{"name":"%s"}]`, constants.PropagationVirtioRo, constants.PropagationVirtioRw)
+}
+
+func GenPropagationContainerDirs() string {
+	const s = `[{"name":"%s","container_dir":"%s"},{"name":"%s","container_dir":"%s"}]`
+	return fmt.Sprintf(s, constants.PropagationVirtioRo, constants.PropagationContainerDirRo,
+		constants.PropagationVirtioRw, constants.PropagationContainerDirRw)
+}
+
+func GenPropagationContainerUmounts() string {
+	return GenPropagationContainerDirs()
 }
 
 func CheckVmRelativePath(path string) bool {
@@ -129,25 +165,6 @@ func GenVirtiofsConfig(shared []string) (*VirtiofsConfig, error) {
 	}
 	virtiofsConfig.VirtioBackendFsConfig.AllowedDirs = shareDirs
 
-	return virtiofsConfig, nil
-}
-
-// Channel is the device tag that carries a volume of the given access mode.
-func Channel(readOnly bool) string {
-	if readOnly {
-		return constants.PropagationVirtioRo
-	}
-	return constants.PropagationVirtioRw
-}
-
-func GenEmptyVirtiofsConfig(readOnly bool, cache int) (*VirtiofsConfig, error) {
-	virtiofsConfig, _ := GenVirtiofsConfig([]string{})
-	virtiofsConfig.VirtioBackendFsConfig.SharedDir = emptyShareDirPath
-	virtiofsConfig.VirtioBackendFsConfig.AllowedDirs = nil
-	virtiofsConfig.VirtioBackendFsConfig.Cache = cache
-	virtiofsConfig.VirtioBackendFsConfig.ReadOnly = readOnly
-	virtiofsConfig.ID = Channel(readOnly)
-	virtiofsConfig.PropagationMountName = virtiofsConfig.ID
 	return virtiofsConfig, nil
 }
 
@@ -201,21 +218,4 @@ func (i *CubeRootfsInfo) ShareDirs() []string {
 		shareDir = append(shareDir, i.Overlay.HostLowerDir...)
 	}
 	return shareDir
-}
-
-func GenPropagationVirtioDirs() string {
-
-	return fmt.Sprintf(`[{"name":"%s"},{"name":"%s"}]`, constants.PropagationVirtioRo, constants.PropagationVirtioRw)
-}
-
-func GenPropagationContainerDirs() string {
-	const s = `[{"name":"%s","container_dir":"%s"},{"name":"%s","container_dir":"%s"}]`
-	return fmt.Sprintf(s, constants.PropagationVirtioRo, constants.PropagationContainerDirRo,
-		constants.PropagationVirtioRw, constants.PropagationContainerDirRw)
-}
-
-func GenPropagationContainerUmounts() string {
-	const s = `[{"name":"%s","container_dir":"%s"},{"name":"%s","container_dir":"%s"}]`
-	return fmt.Sprintf(s, constants.PropagationVirtioRo, constants.PropagationContainerDirRo,
-		constants.PropagationVirtioRw, constants.PropagationContainerDirRw)
 }

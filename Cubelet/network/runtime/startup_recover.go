@@ -549,9 +549,6 @@ func (s *NetworkController) restoreLegacyActiveTap(tap *tapDevice, record *State
 	if creatingRecord.Kind != StateFileCreating {
 		return nil, false, fmt.Errorf("legacy migration expected creating state, found %s at %s", creatingRecord.Kind, creatingRecord.Path)
 	}
-	if err := s.restoreRecoveredTap(managed); err != nil {
-		return creatingRecord, true, err
-	}
 	if err := s.replaceCubeVSTap(managed.TapIfIndex, net.ParseIP(managed.SandboxIP).To4(), managed.SandboxID, managed.CubeNetworkConfig); err != nil {
 		return creatingRecord, true, err
 	}
@@ -563,6 +560,9 @@ func (s *NetworkController) restoreLegacyActiveTap(tap *tapDevice, record *State
 	}
 	managed.tap.PortMappings = append([]PortMapping(nil), managed.PortMappings...)
 	if err := s.reconcilePortMappingsForTap(managed.tap, managed.PortMappings); err != nil {
+		return creatingRecord, true, err
+	}
+	if err := s.restoreRecoveredTap(managed); err != nil {
 		return creatingRecord, true, err
 	}
 	if err := s.store.CommitSuccess(managed.SandboxID); err != nil {
@@ -632,14 +632,20 @@ func (s *NetworkController) recoverActiveTap(tap *tapDevice, record *StateRecord
 	// datapath state before exposing the network again.
 	tap.PortMappings = append([]PortMapping(nil), record.State.PortMappings...)
 	managed := &managedState{persistedState: *record.State, tap: tap}
-	if err := s.restoreRecoveredTap(managed); err != nil {
-		return fmt.Errorf("restore active TAP for sandbox %s: %w", managed.SandboxID, err)
+	if managed.TapIfIndex != 0 && managed.TapIfIndex != tap.Index {
+		return fmt.Errorf("active TAP %s ifindex changed from %d to %d", tap.Name, managed.TapIfIndex, tap.Index)
 	}
+	managed.TapIfIndex = tap.Index
+	managed.TapName = tap.Name
+	managed.SandboxIP = tap.IP.String()
 	if err := s.restoreRecoveredCubeVSMetadata(managed); err != nil {
 		return fmt.Errorf("restore CubeVS metadata for active sandbox %s: %w", managed.SandboxID, err)
 	}
 	if err := s.claimRecoveredSuccessResources(managed); err != nil {
 		return fmt.Errorf("claim resources for active sandbox %s: %w", managed.SandboxID, err)
+	}
+	if err := s.restoreRecoveredTap(managed); err != nil {
+		return fmt.Errorf("restore active TAP for sandbox %s: %w", managed.SandboxID, err)
 	}
 	if managed.PersistMetadata == nil {
 		managed.PersistMetadata = s.persistMetadata(nil, managed.TapName, managed.SandboxIP)
@@ -712,18 +718,12 @@ func (s *NetworkController) recoverStateWithoutTap(record *StateRecord, processe
 }
 
 func (s *NetworkController) restoreRecoveredTap(state *managedState) error {
-	if state == nil {
-		return fmt.Errorf("state is nil")
-	}
 	if err := s.ensureHostRoute(); err != nil {
 		return err
 	}
 	baseTap := state.tap
-	if baseTap == nil {
-		baseTap = &tapDevice{
-			Name: state.TapName,
-			IP:   net.ParseIP(state.SandboxIP).To4(),
-		}
+	if err := s.ensureAttachFilter(baseTap.Index); err != nil {
+		return fmt.Errorf("attach filter before restoring %s: %w", baseTap.Name, err)
 	}
 	baseTap.PortMappings = append([]PortMapping(nil), state.PortMappings...)
 	tap, err := s.tapAdapter.Restore(baseTap, s.cfg.MvmMtu, s.cfg.MVMMacAddr, s.cubeDev.Index)

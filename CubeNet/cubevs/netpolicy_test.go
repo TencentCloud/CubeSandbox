@@ -13,7 +13,7 @@ import (
 )
 
 func TestSplitAllowOutTargets(t *testing.T) {
-	cidrs, domains, err := splitAllowOutTargets([]string{
+	cidrs, domains, ports, err := splitAllowOutTargets([]string{
 		" 8.8.8.8 ",
 		"10.0.0.0/8",
 		"api.example.com",
@@ -32,6 +32,9 @@ func TestSplitAllowOutTargets(t *testing.T) {
 	if !reflect.DeepEqual(domains, wantDomains) {
 		t.Fatalf("domains=%v, want %v", domains, wantDomains)
 	}
+	if len(ports) != 0 {
+		t.Fatalf("ports=%v, want none", ports)
+	}
 }
 
 func TestSplitAllowOutTargetsRejectsInvalidTargets(t *testing.T) {
@@ -48,7 +51,7 @@ func TestSplitAllowOutTargetsRejectsInvalidTargets(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, _, err := splitAllowOutTargets(tt.targets); err == nil {
+			if _, _, _, err := splitAllowOutTargets(tt.targets); err == nil {
 				t.Fatalf("splitAllowOutTargets(%v) returned nil error", tt.targets)
 			}
 		})

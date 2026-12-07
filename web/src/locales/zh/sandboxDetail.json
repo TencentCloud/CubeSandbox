@@ -8,11 +8,12 @@
   "logs": "事件",
   "logsDesc": "最新事件条目，10s 自动刷新。",
   "logsLoading": "加载中…",
-  "logsEmpty": "暂无日志。",
+  "logsEmpty": "暂无事件。",
   "logsEntries": "条",
+  "logsLimitHint": "最新 {{limit}} 条",
   "logsRefresh": "立即刷新",
-  "logsUnavailable": "沙箱已结束，日志停止刷新。",
-  "logsError": "日志加载失败，请稍后重试。",
+  "logsUnavailable": "沙箱已结束，事件停止刷新。",
+  "logsError": "事件加载失败，请稍后重试。",
   "refreshFailed": "状态刷新失败，当前显示的是上次成功获取的数据。",
   "backToList": "返回沙箱列表",
   "unavailable": {
@@ -49,6 +50,7 @@
     "unknown": "未知错误",
     "actionFailed": "操作失败: {{message}}",
     "conflict": "{{message}}",
+    "admissionMetadata": "无法读取或校验沙箱资源元数据，请联系管理员检查节点日志并修复记录。",
     "resumeCapacity": "节点资源不足, 无法恢复该沙箱, 请先释放其他实例容量",
     "resumeCapacityDetail": "节点内存不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})",
     "resumeCapacityDetailCpu": "节点 CPU 不足, 无法恢复 (还需 {{need}}, 已用 {{used}}, 配额 {{quota}})"

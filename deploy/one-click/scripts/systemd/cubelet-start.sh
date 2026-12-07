@@ -38,7 +38,8 @@ mkdir -p \
   /data/cube-shim/disks \
   /data/snapshot_pack/disks \
   /data/cube-shared \
-  /data/cube-shared/volume
+  /data/cube-shared/volume \
+  /data/cubelet/state
 
 if [[ -f "${PID_FILE}" ]]; then
   existing_pid="$(<"${PID_FILE}")"

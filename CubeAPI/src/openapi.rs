@@ -22,7 +22,8 @@ use crate::{
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
         TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeDetails,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
+        VolumeContentUrls, VolumeDetails,
     },
 };
 
@@ -97,6 +98,7 @@ impl Modify for SecurityAddon {
         handlers::volumes::create_volume,
         handlers::volumes::create_volume_v2,
         handlers::volumes::get_volume,
+        handlers::volumes::volume_content_url,
         handlers::volumes::delete_volume
     ),
     components(schemas(
@@ -154,6 +156,8 @@ impl Modify for SecurityAddon {
         NewVolumeV2,
         Volume,
         VolumeAndToken,
+        VolumeContentRequest,
+        VolumeContentUrls,
         VolumeDetails
     )),
     modifiers(&SecurityAddon),
@@ -204,5 +208,21 @@ mod tests {
         assert!(one_of.iter().any(|schema| {
             schema["type"] == "object" && schema["additionalProperties"]["type"] == "array"
         }));
+    }
+
+    #[test]
+    fn sandbox_logs_v2_documents_legacy_and_composite_cursor_params() {
+        let document = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let params = document["paths"]["/v2/sandboxes/{sandboxID}/logs"]["get"]["parameters"]
+            .as_array()
+            .expect("v2 logs should document its query parameters");
+        let names: Vec<&str> = params.iter().filter_map(|p| p["name"].as_str()).collect();
+
+        for expected in ["cursor", "cursorSeq", "limit", "tail", "direction"] {
+            assert!(
+                names.contains(&expected),
+                "missing `{expected}` in {names:?}"
+            );
+        }
     }
 }

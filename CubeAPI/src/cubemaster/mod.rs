@@ -227,7 +227,8 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
-    /// POST /cube/sandbox/logs — fetch sandbox stdout/stderr logs.
+    /// POST /cube/sandbox/logs — fetch sandbox event logs.
+    /// ✅ Implemented on CubeMaster (proxied to the owning Cubelet).
     pub async fn get_sandbox_logs(
         &self,
         req: &SandboxLogsRequest,
@@ -577,6 +578,24 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// POST /cube/volume/{volume_id}/content-url — presign object-store URLs.
+    pub async fn volume_content_url(
+        &self,
+        volume_id: &str,
+        body: &impl Serialize,
+    ) -> Result<VolumeContentUrlResponse, CubeMasterError> {
+        validate_volume_id(volume_id)?;
+        let url = format!("{}/cube/volume/{}/content-url", self.base_url, volume_id);
+        let resp = self
+            .inner
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// GET /cube/capabilities — the snapshot modes this Master accepts;
     /// empty means filesystem-only is unsupported.
     pub async fn get_capabilities(&self) -> Result<CapabilitiesResponse, CubeMasterError> {
@@ -829,7 +848,7 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_resume: bool,
 
-    /// CoW backend (xfs | s3). Omitted keeps the historical Cubelet default.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted keeps the historical Cubelet default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -1809,6 +1828,11 @@ pub struct SandboxLogsRequest {
     pub sandbox_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<i64>,
+    /// Some(0) is a valid index and is serialized; None keeps the ms-only cursor.
+    #[serde(rename = "cursorSeq", skip_serializing_if = "Option::is_none")]
+    pub cursor_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<bool>,
     pub limit: i32,
 }
 
@@ -1817,6 +1841,12 @@ pub struct SandboxLogsResponse {
     pub ret: RetCode,
     #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub logs: Vec<SandboxLogLine>,
+    #[serde(default, rename = "nextCursor")]
+    pub next_cursor: i64,
+    #[serde(default, rename = "nextCursorSeq")]
+    pub next_cursor_seq: i64,
+    #[serde(default, rename = "hasMore")]
+    pub has_more: bool,
 }
 
 /// A bare `#[serde(default)]` only covers a *missing* field, so an explicit
@@ -1836,6 +1866,8 @@ pub struct SandboxLogLine {
     pub message: String,
     #[serde(default)]
     pub level: String,
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
 // ─── Snapshot APIs ─────────────────────────────────────────────────────
@@ -2423,7 +2455,7 @@ pub struct CreateTemplateFromImageReq {
     /// Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca: Option<bool>,
-    /// CoW backend ("xfs" | "s3"); empty means historical xfs path.
+    /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3331,6 +3363,18 @@ pub struct CubeMasterVolumeDetails {
     pub volume: CubeMasterVolume,
     pub in_flight_creates: Option<i64>,
     pub deleting: Option<bool>,
+}
+
+/// POST /cube/volume/{volume_id}/content-url — response.
+#[derive(Debug, Deserialize)]
+pub struct VolumeContentUrlResponse {
+    pub ret: RetCode,
+    #[serde(default)]
+    pub urls: HashMap<String, String>,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 /// DELETE /cube/volume/{volume_id} — response.

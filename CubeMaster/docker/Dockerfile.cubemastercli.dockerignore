@@ -18,6 +18,8 @@
 !pkgs/proto/**
 !pkgs/redisx
 !pkgs/redisx/**
+!pkgs/kernelcmdline
+!pkgs/kernelcmdline/**
 !Cubelet
 !Cubelet/**
 !CubeOps

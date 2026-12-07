@@ -8,7 +8,6 @@
 set -eu
 
 : "${POD_NAMESPACE:?POD_NAMESPACE is required}"
-: "${NODE_SELECTOR:?NODE_SELECTOR is required}"
 : "${TAINT_KEY:?TAINT_KEY is required}"
 : "${TAINT_EFFECT:?TAINT_EFFECT is required}"
 : "${PREFLIGHT_TIMEOUT_SECONDS:?PREFLIGHT_TIMEOUT_SECONDS is required}"
@@ -23,6 +22,11 @@ set -eu
 KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-}"
 IMAGE_PULL_SECRET_NAMES="${IMAGE_PULL_SECRET_NAMES:-}"
 PREFLIGHT_NODE_CONCURRENCY="${PREFLIGHT_NODE_CONCURRENCY:-8}"
+nodes="$(cat "${PREFLIGHT_TARGET_FILE:-/work/target-nodes.txt}")"
+if [ -z "$nodes" ]; then
+  printf 'PVM preflight: no rollout targets\n' >&2
+  exit 0
+fi
 
 fail() {
   printf 'PVM preflight: %s\n' "$*" >&2
@@ -62,12 +66,6 @@ tolerates_gate() {
   '
 }
 
-nodes="$(kubectl get nodes -l "$NODE_SELECTOR" -o name)"
-if [ -z "$nodes" ]; then
-  printf 'PVM preflight: no nodes match placement.pvm (%s); nothing to gate\n' "$NODE_SELECTOR" >&2
-  exit 0
-fi
-
 render_image_pull_secrets() {
   [ -n "$IMAGE_PULL_SECRET_NAMES" ] || return 0
   printf '  imagePullSecrets:\n'
@@ -90,10 +88,17 @@ check_pod_name_for() {
   printf 'pvm-check-%s-%s-%s' "$safe" "$suffix" "$RELEASE_NAME" | cut -c1-63
 }
 
+yaml_single_quote() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
 create_check_pod() {
   pod_name=$1
   node_name=$2
   require_fingerprint=$3
+  state_dir_yaml="$(yaml_single_quote "$STATE_DIR")"
+  desired_kernel_pattern_yaml="$(yaml_single_quote "$DESIRED_KERNEL_PATTERN")"
+  kernel_boot_args_yaml="$(yaml_single_quote "$KERNEL_BOOT_ARGS")"
 
   {
     cat <<EOF
@@ -128,13 +133,13 @@ EOF
         - name: HOST_ROOT
           value: /host
         - name: STATE_DIR
-          value: "${STATE_DIR}"
+          value: '${state_dir_yaml}'
         - name: PVM_ENABLED
           value: "1"
         - name: DESIRED_KERNEL_PATTERN
-          value: "${DESIRED_KERNEL_PATTERN}"
+          value: '${desired_kernel_pattern_yaml}'
         - name: KERNEL_BOOT_ARGS
-          value: "${KERNEL_BOOT_ARGS}"
+          value: '${kernel_boot_args_yaml}'
       volumeMounts:
         - name: host-root
           mountPath: /host

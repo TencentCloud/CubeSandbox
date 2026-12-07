@@ -256,6 +256,7 @@ pub async fn create_sandbox(
         )
         .await;
 
+    let requested_backend = body.backend.clone();
     let created = state.services.sandboxes.create_sandbox(body).await?;
     let sandbox_id = created.sandbox_id.clone();
 
@@ -269,7 +270,14 @@ pub async fn create_sandbox(
         )
         .await;
 
-    Ok((StatusCode::CREATED, Json(created)))
+    let mut headers = HeaderMap::new();
+    super::warn_and_attach_s3_deprecation(
+        "POST /sandboxes",
+        requested_backend.as_deref(),
+        &mut headers,
+    );
+
+    Ok((StatusCode::CREATED, headers, Json(created)))
 }
 
 // ─── POST /v2/sandboxes ────────────────────────────────────────────────────────
@@ -361,8 +369,8 @@ pub async fn fork_sandbox(
         (status = 204, description = "Sandbox deleted"),
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 408, description = "The existing standard API request timeout expired before the synchronous delete completed"),
-        (status = 409, description = "Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable", body = ApiError),
-        (status = 503, description = "Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed", body = ApiError,
+        (status = 409, description = "Sandbox state conflicts with deletion", body = ApiError),
+        (status = 503, description = "Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time", body = ApiError,
             headers(
                 ("Retry-After" = u64, description = "Seconds a client should wait before retrying DELETE")
             )
@@ -444,7 +452,7 @@ pub async fn pause_sandbox(
         (status = 201, description = "Sandbox resumed", body = Sandbox),
         (status = 400, description = "Invalid timeout value", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
-        (status = 409, description = "Sandbox is already running", body = ApiError),
+        (status = 409, description = "Sandbox is already running, or node capacity is insufficient to resume it", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
         (status = 503, description = "A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry", body = ApiError,
             headers(
@@ -630,6 +638,7 @@ pub async fn get_sandbox_logs(
     ),
     responses(
         (status = 200, description = "Structured sandbox logs", body = SandboxLogsV2Response),
+        (status = 400, description = "Invalid cursor, cursorSeq or tail combination", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
@@ -652,7 +661,13 @@ pub async fn get_sandbox_logs_v2(
     let logs = state
         .services
         .sandboxes
-        .get_logs_v2(&sandbox_id, params.cursor, params.limit)
+        .get_logs_v2(
+            &sandbox_id,
+            params.cursor,
+            params.cursor_seq,
+            params.tail,
+            params.limit,
+        )
         .await?;
     state
         .logger

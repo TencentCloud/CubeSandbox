@@ -6,7 +6,7 @@
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -14,8 +14,8 @@ use axum::{
 use crate::{
     error::{AppError, AppResult},
     models::{
-        ApiError, NewVolume, NewVolumeV2, Volume, VolumeAndToken, VolumeDetails,
-        MAX_VOLUME_NAME_LEN, MAX_VOLUME_PRIVATE_DATA_LEN,
+        ApiError, NewVolume, NewVolumeV2, Volume, VolumeAndToken, VolumeContentRequest,
+        VolumeContentUrls, VolumeDetails, MAX_VOLUME_NAME_LEN, MAX_VOLUME_PRIVATE_DATA_LEN,
     },
     state::AppState,
 };
@@ -176,6 +176,47 @@ pub async fn get_volume(
     Ok((StatusCode::OK, Json(vol)))
 }
 
+// ── POST /volumes/{volumeID}/content-url ──────────────────────────────────
+
+/// Presign object-store URLs for reading one volume path.
+///
+/// The client sends the returned URLs to the object store itself.
+#[utoipa::path(
+    post,
+    path = "/volumes/{volumeID}/content-url",
+    params(
+        ("volumeID" = String, Path, description = "Identifier of the volume")
+    ),
+    request_body = VolumeContentRequest,
+    responses(
+        (status = 200, description = "Presigned URLs", body = VolumeContentUrls),
+        (status = 400, description = "Bad request", body = ApiError),
+        (status = 401, description = "Authentication error", body = ApiError),
+        (status = 404, description = "Not found", body = ApiError),
+        (status = 429, description = "Too many requests", body = ApiError),
+        (status = 500, description = "Server error", body = ApiError),
+        (status = 501, description = "Volume driver does not support content access", body = ApiError),
+    ),
+    security(("apiKeyAuth" = []))
+)]
+pub async fn volume_content_url(
+    State(state): State<AppState>,
+    Path(volume_id): Path<String>,
+    Json(body): Json<VolumeContentRequest>,
+) -> AppResult<impl IntoResponse> {
+    tracing::debug!(volume_id = %volume_id, op = %body.op, "volume_content_url");
+    let urls = state
+        .services
+        .volumes
+        .content_url(&volume_id, &body)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(urls),
+    ))
+}
+
 // ── DELETE /volumes/{volumeID} ────────────────────────────────────────────
 
 /// Delete a volume.
@@ -301,6 +342,72 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn content_url_forwards_the_request_and_maps_refusals() {
+        let (server, requests) = volume_server_with_master_response(
+            None,
+            StatusCode::OK,
+            json!({"ret": {"ret_code": 0, "ret_msg": "ok"}, "urls": {"file": "https://s3.example.com/b/k?sig"}, "expires_at": 42}),
+        )
+        .await;
+        let response = server
+            .post("/volumes/v1/content-url")
+            .json(&json!({"op": "read", "path": "/a.txt"}))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        assert_eq!(response.header("cache-control"), "no-store");
+        assert_eq!(
+            response.json::<Value>(),
+            json!({"urls": {"file": "https://s3.example.com/b/k?sig"}, "expiresAt": 42})
+        );
+        assert_eq!(
+            requests.lock().unwrap().pop().unwrap(),
+            json!({"op": "read", "path": "/a.txt"})
+        );
+
+        for (ret_code, status) in [
+            (130501, StatusCode::NOT_IMPLEMENTED),
+            (130429, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let (server, _) = volume_server_with_master_response(
+                None,
+                StatusCode::OK,
+                json!({"ret": {"ret_code": ret_code, "ret_msg": "refused"}}),
+            )
+            .await;
+            let response = server
+                .post("/volumes/v1/content-url")
+                .json(&json!({"op": "read", "path": "/a.txt"}))
+                .await;
+            assert_eq!(response.status_code(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_url_is_rate_limited_with_auth() {
+        let (server, _) = volume_server_with_config(
+            ServerConfig {
+                cube_api_key: Some("key".to_string()),
+                rate_limit_write_per_sec: Some(1),
+                ..ServerConfig::default()
+            },
+            StatusCode::OK,
+            json!({"ret": {"ret_code": 0, "ret_msg": "ok"}, "urls": {"file": "https://s3.example.com/b/k?sig"}, "expires_at": 42}),
+        )
+        .await;
+        let sign = || {
+            server
+                .post("/volumes/v1/content-url")
+                .add_header(
+                    axum::http::HeaderName::from_static("x-api-key"),
+                    axum::http::HeaderValue::from_static("key"),
+                )
+                .json(&json!({"op": "read", "path": "/a.txt"}))
+        };
+        assert_eq!(sign().await.status_code(), StatusCode::OK);
+        assert_eq!(sign().await.status_code(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
     // Exercise the public route, service, HTTP client and serialized Master
     // request together, without provisioning any external storage.
     async fn volume_server() -> (TestServer, Requests) {
@@ -329,6 +436,22 @@ mod tests {
         status: StatusCode,
         response: Value,
     ) -> (TestServer, Requests) {
+        volume_server_with_config(
+            ServerConfig {
+                cube_api_key: key,
+                ..ServerConfig::default()
+            },
+            status,
+            response,
+        )
+        .await
+    }
+
+    async fn volume_server_with_config(
+        config: ServerConfig,
+        status: StatusCode,
+        response: Value,
+    ) -> (TestServer, Requests) {
         async fn create(
             State((requests, status, response)): State<(Requests, StatusCode, Value)>,
             Json(body): Json<Value>,
@@ -342,6 +465,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let master = Router::new()
             .route("/cube/volume", post(create))
+            .route("/cube/volume/:id/content-url", post(create))
             .route("/cube/volume/:id", get(|State((_, status, response)): State<(Requests, StatusCode, Value)>| async move {
                 (status, Json(response))
             }))
@@ -349,8 +473,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, master).await.unwrap() });
         let config = ServerConfig {
             cubemaster_url: format!("http://{address}"),
-            cube_api_key: key,
-            ..ServerConfig::default()
+            ..config
         };
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(crate::routes::build_router(state)).unwrap();

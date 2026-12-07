@@ -138,7 +138,11 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 		{
 			table:   "t_cube_sandbox_spec",
 			columns: []string{"sandbox_id", "request_json", "backfilled", "backend"},
-			indexes: []string{"idx_sandbox_spec_deleted_at", "idx_sandbox_spec_backend"},
+			indexes: []string{
+				"idx_sandbox_spec_deleted_at",
+				"idx_sandbox_spec_backend",
+				"idx_sandbox_spec_host_id",
+			},
 		},
 		{
 			table:   "t_cube_instance_info",
@@ -157,6 +161,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "origin_sandbox_id", "origin_node_id",
 				"backend", "remote_status", "request_json", "export_uuids",
+				"rootfs_capture",
 			},
 			absent: []string{"retain"},
 			indexes: []string{

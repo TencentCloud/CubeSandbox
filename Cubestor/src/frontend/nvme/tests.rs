@@ -1,0 +1,497 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+use std::io::Read;
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use super::controller::{export_from_nqn, nqn_for_export, DISCOVERY_NQN};
+use super::server::{NvmeConfig, NvmeServer};
+use super::wire::{self, Pdu};
+use crate::backend::local::{self, LocalBackend};
+use crate::core::{Backend, IoFlags};
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+struct Reply {
+    status: u16,
+    dw0: u32,
+    data: Vec<u8>,
+}
+
+#[test]
+fn tcp_discovery_and_read_write() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!("/tmp/cubestor-nvme-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let size = 8 * 1024 * 1024;
+    local::create(&root, "disk", size, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 2,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let discovery = TcpStream::connect(addr).unwrap();
+    arm(&discovery);
+    connect_queue(&discovery, DISCOVERY_NQN, 0, 0xffff, 1);
+    enable(&discovery, 2);
+    let log = get_log(&discovery, 3, 0x70, 0, 4096);
+    assert_eq!(u64::from_le_bytes(log[8..16].try_into().unwrap()), 1);
+    let advertised = c_str(&log[1024 + 256..1024 + 512]);
+    assert_eq!(advertised, nqn);
+    assert_eq!(export_from_nqn(&advertised), Some("disk"));
+    drop(discovery);
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 4);
+    let id_ctrl = identify(&admin, 5, 1, 0);
+    assert_eq!(
+        u16::from_le_bytes(id_ctrl[78..80].try_into().unwrap()),
+        cntlid
+    );
+    assert_eq!(id_ctrl[77], 5);
+    assert_eq!(u32::from_le_bytes(id_ctrl[516..520].try_into().unwrap()), 1);
+    assert_eq!(c_str(&id_ctrl[768..1024]), nqn);
+    let id_ns = identify(&admin, 6, 0, 1);
+    assert_eq!(
+        u64::from_le_bytes(id_ns[0..8].try_into().unwrap()),
+        size / 512
+    );
+    assert_eq!(id_ns[130], 9);
+
+    let queues = set_feature(&admin, 7, 0x07, 1);
+    assert_eq!(queues & 0xffff, 1);
+
+    let io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 8);
+
+    let mut inline_data = vec![0xA5u8; 4096];
+    inline_data[0] = 0x11;
+    inline_data[4095] = 0x22;
+    write_inline(&io, 9, 0, &inline_data);
+
+    let mut r2t_data = vec![0x5Au8; 32 * 1024];
+    r2t_data[0] = 0x33;
+    let last = r2t_data.len() - 1;
+    r2t_data[last] = 0x44;
+    write_r2t(&io, 10, 8192 / 512, &r2t_data);
+
+    let got = read_lba(&io, 11, 0, 4096);
+    assert_eq!(got, inline_data);
+    let got = read_lba(&io, 12, 8192 / 512, r2t_data.len());
+    assert_eq!(got, r2t_data);
+    command(&io, 13, 0, 1, &[], 0, 0);
+    drop(io);
+    drop(admin);
+
+    drop(server);
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let session = backend.open("disk", true).unwrap();
+    let mut check = vec![0u8; 4096];
+    session.pread(&mut check, 0, IoFlags::default()).unwrap();
+    assert_eq!(check, inline_data);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_subsystem_is_rejected() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-miss-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let sock = TcpStream::connect(server.bound_addr()).unwrap();
+    arm(&sock);
+    wire::send_icreq(sock.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(sock.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&sock, "nqn.2026-11.io.cubestor:missing", 0, 0xffff, 1, 0);
+    assert_ne!(reply.status, 0);
+    drop(sock);
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn icreq_digest_is_rejected() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-digest-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let sock = TcpStream::connect(server.bound_addr()).unwrap();
+    arm(&sock);
+    wire::send_icreq(sock.as_raw_fd(), 0x3).unwrap();
+    assert!(
+        wire::read_pdu(sock.as_raw_fd()).is_err(),
+        "ICReq digest must be rejected"
+    );
+    drop(sock);
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn keep_alive_timeout_releases_the_volume() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-kato-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+    let mut admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    wire::send_icreq(admin.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(admin.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&admin, &nqn, 0, 0xffff, 1, 1_000);
+    assert_eq!(reply.status, 0, "connect status {:#x}", reply.status);
+    let cntlid = reply.dw0 as u16;
+    enable(&admin, 4);
+    let mut io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    connect_queue(&io, &nqn, 1, cntlid, 8);
+
+    thread::sleep(Duration::from_millis(400));
+    let _ = identify(&admin, 10, 1, 0);
+    thread::sleep(Duration::from_millis(400));
+    let _ = identify(&admin, 12, 1, 0);
+    thread::sleep(Duration::from_millis(2_200));
+    assert!(connection_closed(&mut admin));
+    assert!(connection_closed(&mut io));
+    let mut released = false;
+    for _ in 0..20 {
+        if local::delete(&root, "disk").is_ok() {
+            released = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(released, "volume lock released after keep-alive timeout");
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn connection_closed(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    match stream.read(&mut buf) {
+        Ok(0) | Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+fn arm(stream: &TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+}
+
+fn connect_queue(stream: &TcpStream, nqn: &str, qid: u16, cntlid: u16, cid: u16) -> u16 {
+    wire::send_icreq(stream.as_raw_fd(), 0).unwrap();
+    match wire::read_pdu(stream.as_raw_fd()).unwrap() {
+        Pdu::IcResp { digest, maxdata } => {
+            assert_eq!(digest, 0);
+            assert!(maxdata >= 4096);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let reply = connect_raw(stream, nqn, qid, cntlid, cid, 0);
+    assert_eq!(
+        reply.status, 0,
+        "connect qid {qid} status {:#x}",
+        reply.status
+    );
+    reply.dw0 as u16
+}
+
+fn connect_raw(
+    stream: &TcpStream,
+    nqn: &str,
+    qid: u16,
+    cntlid: u16,
+    cid: u16,
+    kato_ms: u32,
+) -> Reply {
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x7f;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[4] = 0x01;
+    sqe[32..36].copy_from_slice(&1024u32.to_le_bytes());
+    sqe[39] = wire::SGL_IN_CAPSULE;
+    sqe[42..44].copy_from_slice(&qid.to_le_bytes());
+    sqe[44..46].copy_from_slice(&31u16.to_le_bytes());
+    sqe[46] = 1 << 2;
+    sqe[48..52].copy_from_slice(&kato_ms.to_le_bytes());
+    let mut data = vec![0u8; 1024];
+    data[16..18].copy_from_slice(&cntlid.to_le_bytes());
+    put_str(&mut data[256..512], nqn);
+    put_str(
+        &mut data[512..768],
+        "nqn.2014-08.org.nvmexpress:uuid:cubestor-test",
+    );
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, &data).unwrap();
+    recv(stream)
+}
+
+fn enable(stream: &TcpStream, cid: u16) {
+    let cc = 1u32 | (6 << 16) | (4 << 20);
+    property(stream, cid, 0x00, 0x14, cc);
+    let csts = property(stream, cid + 1, 0x04, 0x1c, 0);
+    assert_eq!(csts.dw0 & 1, 1);
+}
+
+fn property(stream: &TcpStream, cid: u16, fctype: u8, offset: u32, value: u32) -> Reply {
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x7f;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[4] = fctype;
+    sqe[44..48].copy_from_slice(&offset.to_le_bytes());
+    sqe[48..52].copy_from_slice(&value.to_le_bytes());
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, &[]).unwrap();
+    let reply = recv(stream);
+    assert_eq!(
+        reply.status, 0,
+        "property {fctype:#x} status {:#x}",
+        reply.status
+    );
+    reply
+}
+
+fn identify(stream: &TcpStream, cid: u16, cns: u8, nsid: u32) -> Vec<u8> {
+    let reply = command(stream, cid, 0x06, nsid, &[], u32::from(cns), 0);
+    assert_eq!(reply.data.len(), 4096);
+    reply.data
+}
+
+fn get_log(stream: &TcpStream, cid: u16, lid: u8, offset: u64, len: usize) -> Vec<u8> {
+    let numd = (len / 4) as u32 - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x02;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[32..36].copy_from_slice(&(len as u32).to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[40..44].copy_from_slice(&(u32::from(lid) | (numd << 16)).to_le_bytes());
+    sqe[48..52].copy_from_slice(&(offset as u32).to_le_bytes());
+    sqe[52..56].copy_from_slice(&((offset >> 32) as u32).to_le_bytes());
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, &[]).unwrap();
+    let reply = recv(stream);
+    assert_eq!(reply.status, 0, "get log status {:#x}", reply.status);
+    assert_eq!(reply.data.len(), len);
+    reply.data
+}
+
+fn set_feature(stream: &TcpStream, cid: u16, fid: u8, value: u32) -> u32 {
+    let reply = command(stream, cid, 0x09, 0, &[], u32::from(fid), value);
+    reply.dw0
+}
+
+fn write_inline(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
+    let reply = rw(stream, cid, 0x01, slba, data, true);
+    assert_eq!(reply.status, 0, "inline write {:#x}", reply.status);
+}
+
+fn write_r2t(stream: &TcpStream, cid: u16, slba: u64, data: &[u8]) {
+    let nlb = (data.len() as u32 / 512) - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = 0x01;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    sqe[39] = wire::SGL_TRANSPORT;
+    sqe[40..44].copy_from_slice(&(slba as u32).to_le_bytes());
+    sqe[44..48].copy_from_slice(&((slba >> 32) as u32).to_le_bytes());
+    sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, &[]).unwrap();
+    match wire::read_pdu(stream.as_raw_fd()).unwrap() {
+        Pdu::R2t {
+            cid: got,
+            ttag,
+            offset,
+            length,
+        } => {
+            assert_eq!(got, cid);
+            assert_eq!(offset, 0);
+            assert_eq!(length as usize, data.len());
+            wire::send_h2c(stream.as_raw_fd(), cid, ttag, 0, data, true).unwrap();
+        }
+        other => panic!("expected R2T, got {other:?}"),
+    }
+    let reply = recv(stream);
+    assert_eq!(reply.status, 0, "r2t write {:#x}", reply.status);
+}
+
+fn read_lba(stream: &TcpStream, cid: u16, slba: u64, len: usize) -> Vec<u8> {
+    let reply = rw(stream, cid, 0x02, slba, &vec![0u8; len], false);
+    assert_eq!(reply.status, 0, "read {:#x}", reply.status);
+    assert_eq!(reply.data.len(), len);
+    reply.data
+}
+
+fn rw(stream: &TcpStream, cid: u16, opcode: u8, slba: u64, data: &[u8], inline: bool) -> Reply {
+    let nlb = (data.len() as u32 / 512) - 1;
+    let mut sqe = [0u8; 64];
+    sqe[0] = opcode;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    sqe[32..36].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    sqe[39] = if inline {
+        wire::SGL_IN_CAPSULE
+    } else {
+        wire::SGL_TRANSPORT
+    };
+    sqe[40..44].copy_from_slice(&(slba as u32).to_le_bytes());
+    sqe[44..48].copy_from_slice(&((slba >> 32) as u32).to_le_bytes());
+    sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+    let payload = if inline { data } else { &[][..] };
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, payload).unwrap();
+    recv(stream)
+}
+
+fn command(
+    stream: &TcpStream,
+    cid: u16,
+    opcode: u8,
+    nsid: u32,
+    data: &[u8],
+    cdw10: u32,
+    cdw11: u32,
+) -> Reply {
+    let mut sqe = [0u8; 64];
+    sqe[0] = opcode;
+    sqe[1] = 0x40;
+    sqe[2..4].copy_from_slice(&cid.to_le_bytes());
+    sqe[4..8].copy_from_slice(&nsid.to_le_bytes());
+    if opcode == 0x06 {
+        sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+        sqe[39] = wire::SGL_TRANSPORT;
+    }
+    sqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+    sqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+    wire::send_capsule_cmd(stream.as_raw_fd(), &sqe, data).unwrap();
+    let reply = recv(stream);
+    assert_eq!(
+        reply.status, 0,
+        "opcode {opcode:#x} status {:#x}",
+        reply.status
+    );
+    reply
+}
+
+fn recv(stream: &TcpStream) -> Reply {
+    let mut data = Vec::new();
+    loop {
+        match wire::read_pdu(stream.as_raw_fd()) {
+            Ok(Pdu::C2h { data: chunk, .. }) => data.extend_from_slice(&chunk),
+            Ok(Pdu::CapsuleResp { cqe }) => {
+                return Reply {
+                    status: u16::from_le_bytes([cqe[14], cqe[15]]) >> 1,
+                    dw0: u32::from_le_bytes(cqe[0..4].try_into().unwrap()),
+                    data,
+                };
+            }
+            Ok(other) => panic!("unexpected pdu {other:?}"),
+            Err(err) => panic!("recv failed: {err}"),
+        }
+    }
+}
+
+fn put_str(dst: &mut [u8], src: &str) {
+    dst.fill(0);
+    let n = src.len().min(dst.len() - 1);
+    dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+}
+
+fn c_str(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}

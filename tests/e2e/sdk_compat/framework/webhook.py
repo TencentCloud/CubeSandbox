@@ -119,7 +119,11 @@ def assert_payload(event, label, *, template=None, metadata=None, execution=None
         assert data["set_timeout"] == deadline
     if "network_egress" in data:
         actual = data["network_egress"]
-        assert set(actual) == {"allowed_cidrs", "denied_cidrs", "allowed_domains"}
+        # allowed_ports is a CubeSandbox extension, present only for
+        # port-scoped allow_out entries.
+        assert set(actual) - {"allowed_ports"} == {"allowed_cidrs", "denied_cidrs", "allowed_domains"}
+        if "allowed_ports" in actual:
+            assert isinstance(actual["allowed_ports"], list) and actual["allowed_ports"]
         for values in actual.values():
             assert values is None or isinstance(values, list)
         if network is not None:

@@ -43,8 +43,9 @@ type Res struct {
 }
 
 type Ret struct {
-	RetCode int    `json:"ret_code"`
-	RetMsg  string `json:"ret_msg"`
+	RetCode   int    `json:"ret_code"`
+	RetMsg    string `json:"ret_msg"`
+	RetReason string `json:"ret_reason,omitempty"`
 }
 
 type HostChangeEvent struct {

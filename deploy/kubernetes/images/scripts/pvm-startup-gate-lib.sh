@@ -95,16 +95,9 @@ drain_startup_gate_dependents() {
   while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
     [ -n "${pod_name:-}" ] || continue
     [ "$component" = "cube-node-pvm" ] && continue
-    log "evicting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
-    cat <<EOF | kubectl create --raw \
-      "/api/v1/namespaces/${NAMESPACE}/pods/${pod_name}/eviction" -f - >/dev/null \
-      || fail "failed to evict dependent pod/${pod_name}; check PodDisruptionBudget"
-{
-  "apiVersion": "policy/v1",
-  "kind": "Eviction",
-  "metadata": {"name": "${pod_name}", "namespace": "${NAMESPACE}"}
-}
-EOF
+    log "deleting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
+    kubectl -n "$NAMESPACE" delete pod "$pod_name" --wait=false --ignore-not-found >/dev/null \
+      || fail "failed to delete dependent pod/${pod_name}"
   done <<EOF
 $(startup_gate_list_dependents)
 EOF

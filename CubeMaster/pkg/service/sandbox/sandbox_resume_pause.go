@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/retry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
@@ -37,6 +38,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -45,8 +47,42 @@ const (
 	// one Update RPC and returns ext_info. On RPC timeout Master records FAILED;
 	// Resume may heal only for timeout + Cubelet PAUSED. Explicit Cubelet
 	// failure cannot Resume (delete only).
-	pauseCubeletRPCTimeout = 120 * time.Second
+	pauseCubeletRPCTimeout     = 120 * time.Second
+	maxResumePlacementAttempts = 3
 )
+
+func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
+}
+
+func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string, crossNode bool) *cubebox.RunCubeSandboxRequest {
+	cubeletReq := &cubebox.RunCubeSandboxRequest{
+		RequestID:    req.RequestID,
+		InstanceType: instanceType,
+		Annotations: map[string]string{
+			constants.CubeAnnotationDesiredSandboxID:          req.SandboxID,
+			constants.CubeAnnotationRuntimeSnapshotID:         snapID,
+			constants.CubeAnnotationRuntimeSnapshotAttachedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			constants.CubeAnnotationPauseSnapshotID:           snapID,
+		},
+	}
+	if rec == nil {
+		return cubeletReq
+	}
+	if b := strings.TrimSpace(rec.Backend); b != "" {
+		cubeletReq.Backend = b
+		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
+	}
+	if constants.IsS3Backend(rec.Backend) {
+		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
+			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
+		}
+		if crossNode {
+			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
+		}
+	}
+	return cubeletReq
+}
 
 var decidePauseResumePlacementFn = restoreplace.Decide
 
@@ -147,7 +183,8 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// (node 1→0). Timeout / nil-response paths have no ext_info (do not adjust).
 	volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg)
+		released := volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
+		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg, released)
 		return rsp
 	}
 
@@ -165,11 +202,15 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		// Pause itself succeeded — same-node Resume does not need uuids;
 		// Complete records remote_status=failed when uuids are empty.
 	}
+	// Cubelet has released the host ports and sandbox IP, so stop routing to
+	// them now. Waiting for Complete would keep the route alive when the
+	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
+	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, hostIP)
 	if s := updateStagesFrom(ctx); s != nil {
 		ctx = s.enter(ctx, s.finalize, pauseAttrs...)
 	}
 	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs, exportUUIDs); err != nil {
-		pausesnap.MarkFailed(ctx, req.SandboxID, snapID, err.Error())
+		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
 		return rsp
@@ -204,81 +245,142 @@ func isPauseBusyReject(msg string) bool {
 // finalizePauseCubeletFailure records a definitive Cubelet Pause failure.
 // Busy rejects are retryable (VM still running): drop the CREATING binding so
 // CLM/auto-pause can try again. Any other failure stays terminal FAILED.
-func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string) {
+func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string, released ...[]string) {
 	if isPauseBusyReject(msg) {
 		log.G(ctx).Infof("pause busy reject; aborting binding sandbox=%s snap=%s: %s",
 			sandboxID, snapID, strings.TrimSpace(msg))
 		pausesnap.Abort(ctx, sandboxID, snapID)
 		return
 	}
-	// Definitive Cubelet failure after work may have started: cannot Resume
-	// (delete only).
+	// Definitive Cubelet failure: cannot Resume (delete only). Record volumes
+	// whose 1→0 was already applied.
+	var volumeIDs []string
+	if len(released) > 0 {
+		volumeIDs = released[0]
+	}
+	if len(volumeIDs) > 0 {
+		pausesnap.MarkFailedWithVolumes(ctx, sandboxID, snapID, msg, volumeIDs)
+		return
+	}
 	pausesnap.MarkFailed(ctx, sandboxID, snapID, msg)
 }
 
-func cubeletReportsPaused(ctx context.Context, hostIP, sandboxID string) bool {
-	return cubeletReportsState(ctx, hostIP, sandboxID, cubebox.ContainerState_CONTAINER_PAUSED)
+func probeCubeletRunning(ctx context.Context, hostIP, sandboxID string) (bool, error) {
+	if strings.TrimSpace(hostIP) == "" {
+		return false, nil
+	}
+	container, err := probeCubeletSandbox(ctx, hostIP, sandboxID)
+	if err != nil {
+		return false, err
+	}
+	return container != nil && container.GetState() == cubebox.ContainerState_CONTAINER_RUNNING, nil
 }
 
 func cubeletReportsRunning(ctx context.Context, hostIP, sandboxID string) bool {
-	return cubeletReportsState(ctx, hostIP, sandboxID, cubebox.ContainerState_CONTAINER_RUNNING)
+	running, _ := probeCubeletRunning(ctx, hostIP, sandboxID)
+	return running
 }
 
-func cubeletReportsState(ctx context.Context, hostIP, sandboxID string, want cubebox.ContainerState) bool {
-	if strings.TrimSpace(hostIP) == "" {
-		return false
-	}
+func nodeInViewHealthy(hostID, hostIP string) bool {
+	n, ok := localcache.LookupNode(hostID, hostIP)
+	return ok && n != nil && n.Healthy && !n.IsMarkedDown()
+}
+
+func probeCubeletSandbox(ctx context.Context, hostIP, sandboxID string) (*cubebox.Container, error) {
 	listRsp, err := cubelet.List(ctx, cubelet.GetCubeletAddr(hostIP), &cubebox.ListCubeSandboxRequest{
 		Id: &sandboxID,
 	})
-	if err != nil || listRsp == nil {
-		return false
+	if err != nil {
+		return nil, err
+	}
+	if listRsp == nil {
+		return nil, errors.New("empty Cubelet response")
+	}
+	if len(listRsp.GetItems()) == 0 {
+		return nil, nil
 	}
 	for _, item := range listRsp.GetItems() {
 		if item.GetId() != sandboxID {
 			continue
 		}
-		for _, c := range item.GetContainers() {
-			if c.GetId() == sandboxID && c.GetState() == want {
-				return true
+		for _, container := range item.GetContainers() {
+			if container.GetId() == sandboxID {
+				return container, nil
 			}
 		}
 	}
-	return false
+	return nil, errors.New("Cubelet response has no matching sandbox container")
 }
 
-// recoverTimedOutPauseForResume heals a Master FAILED pause binding only when
-// the failure was an RPC timeout and Cubelet already reports PAUSED. Completes
-// READY with empty plugin-volume list (no ext_info → do not adjust refcount).
-var timedOutPauseProbe = cubeletReportsPaused
+var (
+	errPauseSnapshotFailed  = errors.New("cannot resume: pause snapshot status=FAILED")
+	errPauseResumeNoHost    = errors.New("cannot resume: pause rpc timed out (no host to probe)")
+	errPauseResumeGone      = errors.New("cannot resume: pause rpc timed out and sandbox has exited or is missing")
+	errResumeAlreadyRunning = errors.New("sandbox is already running")
+)
+
+const resumeUnrecoverable = "resume_unrecoverable"
+
+// rewriteSandboxProxyMapFn rewrites a resumed route and invalidates peers.
+var rewriteSandboxProxyMapFn = func(ctx context.Context, proxy *proxytypes.SandboxProxyMap) error {
+	err := publishSandboxProxyMap(ctx, proxy)
+	// A failed write may still have applied.
+	localcache.PublishSandboxRouteInvalidate(ctx, proxy.SandboxID)
+	return err
+}
 
 func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string) (*pausesnap.Record, error) {
-	return recoverTimedOutPauseForResumeWithProbe(ctx, req, rec, hostIP, timedOutPauseProbe)
-}
-
-func recoverTimedOutPauseForResumeWithProbe(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string,
-	reportsPaused func(context.Context, string, string) bool) (*pausesnap.Record, error) {
-	if req == nil || rec == nil {
-		return nil, errors.New("cannot resume: pause snapshot status=FAILED")
-	}
 	if !isPauseTimeoutFailure(rec) {
-		msg := "cannot resume: pause snapshot status=FAILED"
 		if e := strings.TrimSpace(rec.LastError); e != "" {
-			msg = fmt.Sprintf("%s (%s)", msg, e)
+			return nil, fmt.Errorf("%w (%s)", errPauseSnapshotFailed, e)
 		}
-		return nil, errors.New(msg)
+		return nil, errPauseSnapshotFailed
 	}
+	nodeID := strings.TrimSpace(rec.NodeID)
 	probeIP := strings.TrimSpace(hostIP)
 	if ip := strings.TrimSpace(rec.NodeIP); ip != "" {
 		probeIP = ip
 	}
+	currentHost := false
+	if nodeID != "" {
+		if node, ok := localcache.GetNode(nodeID); ok && node.HostIP() != "" {
+			probeIP, currentHost = node.HostIP(), node.Healthy
+		}
+	}
 	if probeIP == "" {
-		return nil, fmt.Errorf("cannot resume: pause rpc timed out (no host to probe)")
+		if nodeID != "" {
+			return nil, errors.New("cannot resume: pause source node has no registered address yet")
+		}
+		return nil, errPauseResumeNoHost
 	}
-	if !reportsPaused(ctx, probeIP, req.SandboxID) {
-		return nil, fmt.Errorf("cannot resume: pause rpc timed out and cubelet is not PAUSED")
+	container, err := probeCubeletSandbox(ctx, probeIP, req.SandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("cannot resume: probe after pause rpc timeout: %w", err)
 	}
-	nodeID := strings.TrimSpace(rec.NodeID)
+	if container == nil {
+		if currentHost {
+			return nil, errPauseResumeGone
+		}
+		return nil, errors.New("cannot resume: sandbox not found at the last known pause address")
+	}
+	switch container.GetState() {
+	case cubebox.ContainerState_CONTAINER_RUNNING:
+		if err := pausesnap.Delete(ctx, rec.SnapshotID); err != nil {
+			return nil, fmt.Errorf("cannot resume: clear timed-out pause binding: %w", err)
+		}
+		return nil, errResumeAlreadyRunning
+	case cubebox.ContainerState_CONTAINER_PAUSED:
+	case cubebox.ContainerState_CONTAINER_EXITED:
+		switch container.GetRestartStats().GetRestartState() {
+		case "", "Succeeded", "Failed", "GaveUp":
+			if currentHost {
+				return nil, errPauseResumeGone
+			}
+		}
+		fallthrough
+	default:
+		return nil, fmt.Errorf("cannot resume: pause rpc timed out and cubelet reports %s", container.GetState())
+	}
 	if nodeID == "" {
 		if n, ok := localcache.GetNodesByIp(probeIP); ok {
 			nodeID = n.ID()
@@ -387,10 +489,11 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) string {
 	hostIP = strings.TrimSpace(hostIP)
 	candidates := []string{hostIP}
-	var pmHostID string
+	proxyHost, pmHostID := "", ""
 	if pm, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && pm != nil {
-		if ip := strings.TrimSpace(pm.HostIP); ip != "" && ip != hostIP {
-			candidates = append(candidates, ip)
+		proxyHost = strings.TrimSpace(pm.HostIP)
+		if proxyHost != "" && proxyHost != hostIP {
+			candidates = append(candidates, proxyHost)
 			pmHostID = pm.HostID
 		}
 	}
@@ -410,6 +513,91 @@ func runningHostForLostResume(ctx context.Context, sandboxID, hostIP string) str
 		return ip
 	}
 	return ""
+}
+
+// existingCrossNodeResumeTarget returns the peer a previous resume created the
+// sandbox on. The shared proxy map is authoritative; the request host is a
+// second candidate.
+func existingCrossNodeResumeTarget(
+	ctx context.Context,
+	rec *pausesnap.Record,
+	createReq *types.CreateCubeSandboxReq,
+	hostIP string,
+) (nodeID, nodeIP string, ok bool, err error) {
+	if rec == nil || createRequestHasHostMount(createReq) ||
+		!restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus) {
+		return "", "", false, nil
+	}
+	originID := strings.TrimSpace(rec.NodeID)
+	originIP := strings.TrimSpace(rec.NodeIP)
+	type resumeCandidate struct{ hostID, hostIP string }
+	var candidates []resumeCandidate
+	addCandidate := func(hostID, candidateIP string) {
+		hostID = strings.TrimSpace(hostID)
+		candidateIP = strings.TrimSpace(candidateIP)
+		isOrigin := false
+		switch {
+		case hostID != "" && originID != "":
+			// A known stable ID wins over a reused IP.
+			isOrigin = hostID == originID
+		case candidateIP != "":
+			isOrigin = candidateIP == originIP
+		}
+		if candidateIP == "" || isOrigin {
+			return
+		}
+		for _, existing := range candidates {
+			if existing.hostIP == candidateIP {
+				return
+			}
+		}
+		candidates = append(candidates, resumeCandidate{hostID: hostID, hostIP: candidateIP})
+	}
+
+	auth := sandboxRouteAuthoritative(ctx, rec.SandboxID)
+	// A degraded route must earn adoption through a live probe, never a guess.
+	routeInconclusive := auth.Source == routeSourceStaleFallback ||
+		(auth.Source == routeSourceNone && !localcache.RouteReadHealthy())
+	if routeInconclusive {
+		log.G(ctx).Warnf("resume: sandbox=%s route read is not authoritative; requiring a live probe before scheduling",
+			rec.SandboxID)
+	}
+	addCandidate(auth.Host.ID, auth.Host.IP)
+	addCandidate("", hostIP)
+
+	for _, candidate := range candidates {
+		running, probeErr := probeCubeletRunning(ctx, candidate.hostIP, rec.SandboxID)
+		if probeErr != nil {
+			if nodeInViewHealthy(candidate.hostID, candidate.hostIP) {
+				return "", "", false, fmt.Errorf(
+					"resume: sandbox %s may run on %s but liveness is unknown: %w",
+					rec.SandboxID, candidate.hostIP, probeErr)
+			}
+			log.G(ctx).Warnf("resume: sandbox=%s liveness probe on %s failed and the node is not healthy: %v; not adopting",
+				rec.SandboxID, candidate.hostIP, probeErr)
+			continue
+		}
+		if !running {
+			continue
+		}
+		nodeID = candidate.hostID
+		if nodeID == "" {
+			if n, found := localcache.GetNodesByIp(candidate.hostIP); found && n != nil {
+				nodeID = n.ID()
+			}
+		}
+		if nodeID == "" {
+			return "", "", false, fmt.Errorf("resume: sandbox %s already runs on %s but its node id is unknown",
+				rec.SandboxID, candidate.hostIP)
+		}
+		return nodeID, candidate.hostIP, true, nil
+	}
+	if routeInconclusive {
+		return "", "", false, fmt.Errorf(
+			"resume: sandbox %s route is not authoritative and no live instance was found; retry later",
+			rec.SandboxID)
+	}
+	return "", "", false, nil
 }
 
 // resumeFromPauseSnapshot asks Cubelet to Create with only sandboxID + snapID;
@@ -435,6 +623,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 				return rsp
 			}
 			rsp.Ret.RetMsg = fmt.Sprintf("no pause snapshot for sandbox %s", req.SandboxID)
+			rsp.Ret.RetReason = resumeUnrecoverable
 		} else {
 			rsp.Ret.RetMsg = fmt.Sprintf("load pause snapshot: %v", err)
 		}
@@ -446,6 +635,13 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			if healErr != nil {
 				rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 				rsp.Ret.RetMsg = healErr.Error()
+				switch {
+				case errors.Is(healErr, errResumeAlreadyRunning):
+					rsp.Ret.RetCode = int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
+					rsp.Ret.RetMsg = fmt.Sprintf("sandbox %s is already running", req.SandboxID)
+				case errors.Is(healErr, errPauseSnapshotFailed), errors.Is(healErr, errPauseResumeNoHost), errors.Is(healErr, errPauseResumeGone):
+					rsp.Ret.RetReason = resumeUnrecoverable
+				}
 				return rsp
 			}
 			rec = healed
@@ -462,9 +658,43 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	snapID := rec.SnapshotID
 
 	createReq := loadResumeSandboxSpec(ctx, req.SandboxID)
+	// A previous attempt may have resumed the sandbox on a peer and only
+	// failed to commit; the shared proxy map names that peer.
+	if nodeID, nodeIP, ok, perr := existingCrossNodeResumeTarget(ctx, rec, createReq, hostIP); perr != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+		rsp.Ret.RetMsg = perr.Error()
+		return rsp
+	} else if ok {
+		restartPolicy := ""
+		if createReq != nil {
+			restartPolicy = createReq.RestartPolicy
+		}
+		if commitErr := commitSandboxMove(ctx, req.SandboxID, nodeID, nodeIP, restartPolicy, "", nil, nil, nil); commitErr != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", nodeIP, commitErr)
+			return rsp
+		}
+		// Republish so every replica follows the adopted host.
+		publishSandboxRouteInvalidateFn(ctx, req.SandboxID)
+		localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
+			SandboxID: req.SandboxID,
+			HostID:    nodeID,
+			HostIP:    nodeIP,
+		})
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s already runs on %s; committing the recorded move",
+			req.SandboxID, nodeIP)
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
+		rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
+		return finishResume(ctx, rsp, req, rec, createReq, snapID, nodeIP)
+	}
 	volumeIDs, err := resumePluginVolumeIDs(rec.PluginVolumeIDs, createReq)
-	if err == nil {
+	if err != nil {
+		rsp.Ret.RetReason = resumeUnrecoverable
+	} else {
 		err = validatePauseResumeVolumes(volumeIDs)
+		if errors.Is(err, errVolumeNotFound) {
+			rsp.Ret.RetReason = resumeUnrecoverable
+		}
 	}
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
@@ -480,90 +710,89 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		instanceType = cubebox.InstanceType_cubebox.String()
 	}
 
-	placement, err := resumePlacement(ctx, rec, instanceType, createReq)
-	if err != nil {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
-		rsp.Ret.RetMsg = err.Error()
-		return rsp
-	}
-	targetIP := strings.TrimSpace(hostIP)
-	targetNodeID := strings.TrimSpace(rec.NodeID)
-	if rec.NodeIP != "" {
-		targetIP = rec.NodeIP
-	}
-	if placement != nil {
-		if id := strings.TrimSpace(placement.NodeID); id != "" {
-			targetNodeID = id
+	placeIn := pauseResumePlacementInput(rec, instanceType, createReq)
+	canMove := !placeIn.PinToOrigin && restoreplace.CanCrossNode(placeIn.Backend, placeIn.RemoteStatus)
+	var (
+		placement      *restoreplace.Placement
+		targetIP       string
+		targetNodeID   string
+		crossNode      bool
+		cubeletReq     *cubebox.RunCubeSandboxRequest
+		calleeEndpoint string
+		result         volumeCreateResult
+		excluded       []string
+	)
+	for attempt := 0; attempt < maxResumePlacementAttempts; attempt++ {
+		var perr error
+		if attempt == 0 {
+			placement, perr = resumePlacement(ctx, rec, instanceType, createReq)
+			if perr != nil {
+				rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				rsp.Ret.RetMsg = perr.Error()
+				return rsp
+			}
+		} else {
+			placeIn.ExcludeNodes = append([]string(nil), excluded...)
+			placement, perr = decidePauseResumePlacementFn(ctx, placeIn)
+			if perr != nil {
+				log.G(ctx).Infof("resume-from-pause: no further node for sandbox=%s: %v", req.SandboxID, perr)
+				break
+			}
 		}
-		if ip := strings.TrimSpace(placement.NodeIP); ip != "" {
-			targetIP = ip
+		targetIP = strings.TrimSpace(hostIP)
+		targetNodeID = strings.TrimSpace(rec.NodeID)
+		if rec.NodeIP != "" {
+			targetIP = rec.NodeIP
 		}
-	}
-	targetIP = localcache.ResolveNodeIP(targetNodeID, targetIP)
-	if targetIP == "" {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
-		rsp.Ret.RetMsg = "resume placement returned no host IP"
-		return rsp
-	}
-
-	// Thin Create: identity + snapshot binding. Containers/volumes come from
-	// Cubelet sandbox_spec.json. Recreate-needed network fields are also
-	// injected from Master sandboxspec (same store snapshot/template commit
-	// uses) so legacy pause packages without cube_network_config still
-	// rebuild egress policy; Cubelet prefers packed values when present.
-	cubeletReq := &cubebox.RunCubeSandboxRequest{
-		RequestID:    req.RequestID,
-		InstanceType: instanceType,
-		Annotations: map[string]string{
-			constants.CubeAnnotationDesiredSandboxID:          req.SandboxID,
-			constants.CubeAnnotationRuntimeSnapshotID:         snapID,
-			constants.CubeAnnotationRuntimeSnapshotAttachedAt: time.Now().UTC().Format(time.RFC3339Nano),
-			constants.CubeAnnotationPauseSnapshotID:           snapID,
-		},
-	}
-	if b := strings.TrimSpace(rec.Backend); b != "" {
-		cubeletReq.Backend = b
-		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
-	}
-	if constants.IsS3Backend(rec.Backend) {
-		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
+		if placement != nil {
+			if id := strings.TrimSpace(placement.NodeID); id != "" {
+				targetNodeID = id
+			}
+			if ip := strings.TrimSpace(placement.NodeIP); ip != "" {
+				targetIP = ip
+			}
 		}
-	}
-	crossNode := placement != nil && placement.CrossNode
-	if crossNode {
-		// Only Master knows the target holds no replica. Saying so lets
-		// Cubelet import the package up front instead of inferring it from a
-		// catalog miss, and lets it reject a restore it cannot serve.
-		if constants.IsS3Backend(rec.Backend) {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
+		targetIP = localcache.ResolveNodeIP(targetNodeID, targetIP)
+		if targetIP == "" {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+			rsp.Ret.RetMsg = "resume placement returned no host IP"
+			return rsp
 		}
+		crossNode = placement != nil && placement.CrossNode
+		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID, crossNode)
+		fillResumeRecreateFields(ctx, req.SandboxID, cubeletReq, createReq)
+		calleeEndpoint = cubelet.GetCubeletAddr(targetIP)
+		if crossNode {
+			log.G(ctx).Infof("resume-from-pause: cross-node sandbox=%s snap=%s origin=%s target=%s",
+				req.SandboxID, snapID, rec.NodeIP, targetIP)
+		} else {
+			log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
+		}
+		if attempt == 0 {
+			resumeAttrs := []attribute.KeyValue{
+				attribute.String(telemetry.AttrSandboxID, req.SandboxID),
+				attribute.String(telemetry.AttrSnapshotID, snapID),
+				attribute.Bool(telemetry.AttrCrossNode, crossNode),
+			}
+			if targetIP != "" {
+				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
+			}
+			if b := strings.TrimSpace(rec.Backend); b != "" {
+				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
+			}
+			if s := updateStagesFrom(ctx); s != nil {
+				s.annotate(resumeAttrs...)
+				ctx = s.enter(ctx, s.runtime, resumeAttrs...)
+			}
+		}
+		result, err = createWithVolumeAdmission(ctx, calleeEndpoint, cubeletReq, volumeIDs)
+		if err != nil || result.rsp.GetRet() == nil || result.createdSandboxID != "" || !resumeCapacityRejected(result.rsp) || !canMove || attempt+1 == maxResumePlacementAttempts {
+			break
+		}
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected for capacity; trying another node",
+			req.SandboxID, targetNodeID, targetIP)
+		excluded = append(excluded, targetNodeID, targetIP)
 	}
-	fillResumeRecreateFields(ctx, req.SandboxID, cubeletReq, createReq)
-
-	calleeEndpoint := cubelet.GetCubeletAddr(targetIP)
-	if crossNode {
-		log.G(ctx).Infof("resume-from-pause: cross-node sandbox=%s snap=%s origin=%s target=%s",
-			req.SandboxID, snapID, rec.NodeIP, targetIP)
-	} else {
-		log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
-	}
-	resumeAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-		attribute.String(telemetry.AttrSnapshotID, snapID),
-		attribute.Bool(telemetry.AttrCrossNode, crossNode),
-	}
-	if targetIP != "" {
-		resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-	}
-	if b := strings.TrimSpace(rec.Backend); b != "" {
-		resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
-	}
-	if s := updateStagesFrom(ctx); s != nil {
-		s.annotate(resumeAttrs...)
-		ctx = s.enter(ctx, s.runtime, resumeAttrs...)
-	}
-	result, err := createWithVolumeAdmission(ctx, calleeEndpoint, cubeletReq, volumeIDs)
 	cubeRsp, guarded := result.rsp, result.guarded
 	if guarded && result.createdSandboxID != "" && (err != nil || volumeCreateReportFailed(cubeRsp)) {
 		originIP := strings.TrimSpace(rec.NodeIP)
@@ -593,36 +822,96 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	}
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
+	replay := false
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
-		return rsp
+		// The earlier attempt may have resumed on this target and only failed to
+		// commit; record the move instead of creating again.
+		replay = crossNode && targetNodeID != "" &&
+			int(cubeRsp.GetRet().GetRetCode()) == int(cubeleterrorcode.ErrorCode_PreConditionFailed) &&
+			sandboxOnTarget(ctx, targetIP, req.SandboxID)
+		if !replay {
+			return rsp
+		}
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s already runs on %s; committing the recorded move",
+			req.SandboxID, targetIP)
 	}
-	if got := strings.TrimSpace(cubeRsp.GetSandboxID()); got != "" && got != req.SandboxID {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_Unknown)
-		rsp.Ret.RetMsg = fmt.Sprintf("pause resume returned different sandboxID %q (want %q)", got, req.SandboxID)
-		return rsp
+	// A replay skips the create-only side effects below; the first attempt
+	// applied them before its commit failed.
+	if !replay {
+		if got := strings.TrimSpace(cubeRsp.GetSandboxID()); got != "" && got != req.SandboxID {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_Unknown)
+			rsp.Ret.RetMsg = fmt.Sprintf("pause resume returned different sandboxID %q (want %q)", got, req.SandboxID)
+			return rsp
+		}
 	}
 	if s := updateStagesFrom(ctx); s != nil {
-		ctx = s.enter(ctx, s.finalize, resumeAttrs...)
+		finalAttrs := []attribute.KeyValue{
+			attribute.String(telemetry.AttrSandboxID, req.SandboxID),
+			attribute.String(telemetry.AttrSnapshotID, snapID),
+			attribute.Bool(telemetry.AttrCrossNode, crossNode),
+		}
+		if targetIP != "" {
+			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
+		}
+		if b := strings.TrimSpace(rec.Backend); b != "" {
+			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrBackend, b))
+		}
+		ctx = s.enter(ctx, s.finalize, finalAttrs...)
 	}
-	// Same as normal Create: apply node 0→1 (and only those) to Master.
-	if !guarded {
-		volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
-	}
+	if !replay {
+		// Same as normal Create: apply node 0→1 (and only those) to Master.
+		if !guarded {
+			volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
+		}
 
-	// Resume recreates the guest NIC / host ports. Normal Create writes Redis
-	// proxy metadata in dealSuccResult; thin resume Create must rewrite it or
-	// CubeProxy keeps routing to the pre-pause SandboxIP (same-node 504).
-	if err := refreshProxyMapAfterResume(ctx, req.SandboxID, targetNodeID, targetIP, cubeRsp); err != nil {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
-		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
-		return rsp
+		// Resume recreates the guest NIC / host ports. Normal Create writes Redis
+		// proxy metadata in dealSuccResult; thin resume Create must rewrite it or
+		// CubeProxy keeps routing to the pre-pause SandboxIP (same-node 504).
+		// The create succeeded but the shared route was not written; a retry may
+		// create again.
+		if err := refreshProxyMapAfterResume(ctx, req.SandboxID, targetNodeID, targetIP, cubeRsp); err != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+			rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
+			return rsp
+		}
 	}
-	// Drop CubeProxy local_cache so the new SandboxIP is used immediately
-	// (cache hits renew TTL and would otherwise keep routing to the old NIC).
-	// A purge that fails leaves the sandbox unreachable for good, so it has
-	// to reach the caller — but only after the bookkeeping below, which
-	// describes a sandbox that is by now running whatever the proxy thinks.
-	purgeErr := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP)
+	// Cross-node resume moves the sandbox; update both durable placement rows.
+	resumeNodeID := targetNodeID
+	if placement != nil && strings.TrimSpace(placement.NodeID) != "" {
+		resumeNodeID = strings.TrimSpace(placement.NodeID)
+	}
+	if crossNode {
+		restartPolicy := ""
+		if createReq != nil {
+			restartPolicy = createReq.RestartPolicy
+		}
+		if err := commitSandboxMove(ctx, req.SandboxID, resumeNodeID, targetIP, restartPolicy, "", nil, nil, nil); err != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+			rsp.Ret.RetMsg = fmt.Sprintf("resume moved sandbox to %s but durable move failed: %v", targetIP, err)
+			return rsp
+		}
+		if replay {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
+			rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
+		}
+	}
+	return finishResume(ctx, rsp, req, rec, createReq, snapID, targetIP)
+}
+
+// finishResume performs the post-commit resume cleanup and success hooks.
+func finishResume(
+	ctx context.Context,
+	rsp *types.Res,
+	req *types.UpdateRequest,
+	rec *pausesnap.Record,
+	createReq *types.CreateCubeSandboxReq,
+	snapID, targetIP string,
+) *types.Res {
+	var proxyErr error
+	if err := cubeproxy.InvalidateBackendCache(ctx, req.SandboxID, targetIP); err != nil {
+		log.G(ctx).Warnf("resume %s: invalidate proxy cache: %v", req.SandboxID, err)
+		proxyErr = err
+	}
 
 	// After Create the sandbox has a private rootfs, while reflink memory
 	// restore may still use the pause package. The origin's PAUSED tombstone
@@ -645,11 +934,11 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 	}
 	runAfterUpdateSandboxSuccessHook(ctx, req.SandboxID, req.InstanceType, "resume", req.RequestID)
 
-	if purgeErr != nil {
+	if proxyErr != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
 		rsp.Ret.RetMsg = fmt.Sprintf(
 			"sandbox %s resumed on %s but CubeProxy kept its pre-pause route and will not reach it: %v",
-			req.SandboxID, targetIP, purgeErr)
+			req.SandboxID, targetIP, proxyErr)
 		log.G(ctx).Errorf("resume: %s", rsp.Ret.RetMsg)
 	} else if lifecyclePublisher.Enabled() {
 		template, fields := webhook.PrepareLifecycle(createReq)
@@ -746,9 +1035,8 @@ func fillResumeRecreateFields(ctx context.Context, sandboxID string, out *cubebo
 	}
 }
 
-// refreshProxyMapAfterResume rewrites sandbox→backend routing for CubeProxy.
-// Preserves AllowPublicTraffic / TrafficAccessToken / MaskRequestHost /
-// CreatedAt from the pre-pause entry when present.
+// refreshProxyMapAfterResume rewrites sandbox→backend routing, keeping policy
+// fields from the pre-pause entry and leaving the old route on write failure.
 func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP string, cubeRsp *cubebox.RunCubeSandboxResponse) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	hostID = strings.TrimSpace(hostID)
@@ -801,13 +1089,14 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 		}
 	}
 
-	if err := setSandboxProxyMapFn(ctx, proxy); err != nil {
+	// Retry to ride out Cluster transport errors and short Redis failovers.
+	bf := &wait.Backoff{Steps: 3, Duration: 100 * time.Millisecond, Factor: 2, Jitter: 0.3}
+	if err := retry.DoWithBackoff(func() error { return rewriteSandboxProxyMapFn(ctx, proxy) }, bf); err != nil {
 		return err
 	}
+	// Write back the new host; the publish echo only expired the entry.
 	localcache.SetSandboxCache(sandboxID, &localcache.SandboxCache{
-		SandboxID: sandboxID,
-		HostID:    hostID,
-		HostIP:    hostIP,
+		SandboxID: sandboxID, HostID: proxy.HostID, HostIP: proxy.HostIP,
 	})
 	log.G(ctx).Infof("resume: refreshed proxy map sandbox=%s host=%s sandboxIP=%s ports=%v",
 		sandboxID, hostIP, proxy.SandboxIP, proxy.ContainerToHostPorts)
@@ -847,7 +1136,7 @@ func validatePauseResumeVolumes(volumeIDs []string) error {
 			continue
 		}
 		if _, err := resolveVolumeRecord(vid); err != nil {
-			return fmt.Errorf("cannot resume: volume %s is unavailable (%v)", vid, err)
+			return fmt.Errorf("cannot resume: volume %s is unavailable (%w)", vid, err)
 		}
 	}
 	return nil
@@ -861,24 +1150,12 @@ func lookupPauseSnapshotID(ctx context.Context, sandboxID string) string {
 	return ""
 }
 
-// resolvePauseHost prefers the pause-snap replica node, then cache/proxy.
-func resolvePauseHost(ctx context.Context, sandboxID string) (string, string, bool) {
+// pauseBindingHost returns the node a pause binding points at.
+func pauseBindingHost(ctx context.Context, sandboxID string) (string, string, bool) {
 	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil && rec.NodeIP != "" {
 		return rec.NodeID, rec.NodeIP, true
 	}
-	if v := localcache.GetSandboxCache(sandboxID); v != nil && v.HostIP != "" {
-		return v.HostID, v.HostIP, true
-	}
-	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok && proxyMap != nil {
-		return proxyMap.HostID, proxyMap.HostIP, true
-	}
 	return "", "", false
-}
-
-// resolvePauseHostIP prefers the pause-snap replica node, then cache/proxy.
-func resolvePauseHostIP(ctx context.Context, sandboxID string) (string, bool) {
-	_, ip, ok := resolvePauseHost(ctx, sandboxID)
-	return ip, ok
 }
 
 // resumePlacement returns where Resume should Create. Same-node cases

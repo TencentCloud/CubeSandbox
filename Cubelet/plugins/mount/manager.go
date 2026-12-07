@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/containerd/log"
@@ -69,7 +70,7 @@ func init() {
 
 			metadb := filepath.Join(root, "mounts.db")
 
-			db, err := bolt.Open(metadb, 0600, nil)
+			db, err := bolt.Open(metadb, 0600, utils.MakeBoltDBOption())
 			if err != nil {
 				return nil, fmt.Errorf("failed to open database file: %w", err)
 			}

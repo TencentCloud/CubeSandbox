@@ -173,6 +173,7 @@ help:
 	@printf "  cubelet-test  Run Cubelet unit tests with coverage in Docker\n"
 	@printf "  cubelet-test-fast Run Cubelet unit tests without coverage in Docker\n"
 	@printf "  cubelet-mount-test Run Cubelet mount tests in privileged Docker\n"
+	@printf "  cubevs-test   Run CubeVS unit tests in privileged Docker\n"
 	@printf "  cube-proxy-test Run CubeProxy unit tests locally\n"
 	@printf "  cube-api-test Run CubeAPI unit tests in Docker\n"
 	@printf "  cubeops-test  Run CubeOps unit tests in Docker\n"
@@ -181,7 +182,12 @@ help:
 	@printf "  cubedb-test   Run CubeDB unit tests on the host\n"
 	@printf "  blobstore-test Run pkgs/blobstore unit tests on the host\n"
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
+	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
+	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
+	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
+	@printf "  cubebench-test Run CubeBench tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
 	@printf "  cube-lifecycle-manager-test Run cube-lifecycle-manager unit tests in Docker\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
@@ -539,6 +545,10 @@ cubelet-test: builder-image
 cubelet-test-fast: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && make test-fast'
 
+.PHONY: cubelet-admission-race-test
+cubelet-admission-race-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go mod download && make proto && go test -race -short -gcflags=all=-l -count=1 -p=2 -timeout=5m ./services/cubebox ./plugins/cube/internals/cgroup -run TestAdmission\|TestCreateAndResume\|TestCreateHoldsAdmission\|TestCreateFromPause\|TestCreateRejectsBefore\|TestCreateKeepsAssigned\|TestResumeQuota\|TestAdmittedCreate'
+
 # Keep the ordinary Cubelet gate unprivileged while still exercising tests that
 # call mount(2) in CI. Run every storage test protected by requireRoot; the full
 # package also contains unrelated timing-sensitive tests. Patchoverlay's other
@@ -548,7 +558,7 @@ cubelet-test-fast: builder-image
 # cleanup or a later unprivileged builder may require ownership repair.
 .PHONY: cubelet-mount-test
 cubelet-mount-test: builder-image
-	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_tmpfs.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_tmpfs_test.go cmd/cubelet/root_shared_mount_test.go'
+	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk && cd /workspace/Cubelet && go mod download && CI=true go test -count=1 ./plugins/snapshots/overlay/patchoverlay -run TestRemoveDirectory && CI=true go test -count=1 ./storage -run TestNewExt4\|TestParam\|TestCreateDestroy\|TestCleanupTemplateLocalData\|TestCreateWithTimeoutCtx\|TestCreateWithInvalidParam\|TestCreateCubeboxBySnap\|TestInit\|TestSnapCreateCubebox\|TestCleanupHostDirVolumes\|TestRemoveEmptyHostDirTree && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 ./cmd/cube-mntns-init && CUBELET_REQUIRE_MOUNT_TESTS=1 CI=true go test -count=1 cmd/cubelet/state_disk.go cmd/cubelet/root_shared_mount.go cmd/cubelet/state_disk_test.go cmd/cubelet/root_shared_mount_test.go && CI=true go test -count=1 ./pkg/utils -run TestIsMountPoint'
 
 .PHONY: cube-proxy-test
 cube-proxy-test:
@@ -581,6 +591,17 @@ blobstore-test:
 .PHONY: sandboxrestart-test
 sandboxrestart-test:
 	cd pkgs/sandboxrestart && go test ./...
+
+# pkgs/snapshotmode is stdlib-only, so no module download is needed.
+.PHONY: snapshotmode-test
+snapshotmode-test:
+	cd pkgs/snapshotmode && go test ./...
+
+# pkgs/kernelcmdline is stdlib-only shared security policy.
+.PHONY: kernelcmdline-test
+kernelcmdline-test:
+	cd pkgs/kernelcmdline && go test ./...
+
 .PHONY: redisx-test
 redisx-test:
 	cd pkgs/redisx && go test ./...
@@ -723,6 +744,8 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/blobstore fmt
 	@printf '  %-8s %s\n' "FMT" "sandboxrestart"
 	@$(MAKE) -C pkgs/sandboxrestart fmt
+	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
+	@$(MAKE) -C pkgs/kernelcmdline fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"

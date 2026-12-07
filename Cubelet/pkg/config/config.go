@@ -79,8 +79,8 @@ type HostConfigQuota struct {
 	//                    behaviour (the safe zero-value default).
 	//   1.0           -- release everything: maximum density, resume is purely
 	//                    best-effort and rejected when the node can no longer
-	//                    fit the sandbox (see admitAndReserveResume in the
-	//                    cubebox service's Create-from-pause path).
+	//                    fit the sandbox (see admitAndReserve in the cubebox
+	//                    service's Create path).
 	//   0 < r < 1     -- release a fraction r and reserve (1-r) as headroom. A
 	//                    pause-heavy node then (a) keeps room for its own
 	//                    resumes and (b), because the reserved quota still shows

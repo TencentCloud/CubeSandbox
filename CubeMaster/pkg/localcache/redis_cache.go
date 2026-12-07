@@ -26,6 +26,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
+// errEmptyHostIP marks a cache hit without HostIP.
+var errEmptyHostIP = errors.New("get empty HostIP")
+
 type RedisNodeInfo struct {
 	InsID string `json:"InstanceID" redis:"ins_id"`
 
@@ -338,7 +341,8 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 }
 
 func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types.SandboxProxyMap, error) {
-	mapvalues, err := redis.StringMap(wrapredis.GetRedis().Do("HGETALL", key))
+	mapvalues, err := redis.StringMap(redisReadFn("HGETALL", key))
+	reportRouteRead(err)
 	if err != nil {
 		if errors.Is(err, redis.ErrNil) {
 			log.G(ctx).Debugf("no such key in redis:%s", key)
@@ -359,7 +363,7 @@ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types
 		delete(mapvalues, "HostIP")
 	} else {
 		log.G(ctx).Warnf("redis get empty, key: %s", key)
-		return nil, errors.New("get empty HostIP")
+		return nil, errEmptyHostIP
 	}
 	if hostID, ok := mapvalues["HostID"]; ok {
 		nodeIdIp.HostID = hostID
@@ -440,10 +444,36 @@ func (l *local) setInstanceInfoMapToRedis(ctx context.Context, key string, info 
 	return nil
 }
 
+// replaceSandboxRouteScript writes a route Hash in one atomic step. It deletes
+// the dial fields (SandboxIP and numeric container-port fields) the new route
+// does not carry, clears HostID when asked, HSETs the new fields and refreshes
+// the safety TTL. A bare HSET merge would keep a dropped port's old host port
+// in the Hash, and CubeProxy dials whatever dial field it finds.
+//
+// KEYS[1] route key; ARGV[1] TTL seconds (0: none); ARGV[2] "1" to clear
+// HostID; ARGV[3..] field/value pairs. Returns the number of fields deleted.
+const replaceSandboxRouteScript = `
+local keep = {}
+for i = 3, #ARGV, 2 do keep[ARGV[i]] = true end
+local del = {}
+for _, k in ipairs(redis.call('HKEYS', KEYS[1])) do
+  if (k == 'SandboxIP' or string.match(k, '^%d+$')) and not keep[k] then del[#del + 1] = k end
+end
+if ARGV[2] == '1' then del[#del + 1] = 'HostID' end
+if #del > 0 then redis.call('HDEL', KEYS[1], unpack(del)) end
+redis.call('HSET', KEYS[1], unpack(ARGV, 3))
+local ttl = tonumber(ARGV[1])
+if ttl and ttl > 0 then redis.call('EXPIRE', KEYS[1], ttl) end
+return #del
+`
+
+// setByPassProsyToRedis replaces the route stored at key with byPassProsy.
+// Identity and access fields absent from byPassProsy are left in place; dial
+// fields absent from it are removed.
 func (l *local) setByPassProsyToRedis(ctx context.Context, key string, byPassProsy *types.SandboxProxyMap) (err error) {
 	start := time.Now()
 	defer func() {
-		traceRedis(ctx, "Create", "HSET", key, start, err)
+		traceRedis(ctx, "Create", "EVAL", key, start, err)
 	}()
 
 	fieldValues := []interface{}{
@@ -469,26 +499,18 @@ func (l *local) setByPassProsyToRedis(ctx context.Context, key string, byPassPro
 	for k, v := range byPassProsy.ContainerToHostPorts {
 		fieldValues = append(fieldValues, k, v)
 	}
-	conn := wrapredis.GetRedis()
-	// Clear HostID before writing when absent so readers never observe a new
-	// HostIP paired with a stale HostID from a previous node.
+	// Clear HostID when absent so readers never observe a new HostIP paired
+	// with a stale HostID from a previous node. The safety TTL keeps a missed
+	// DEL on teardown from leaving a stale route forever; normal teardown
+	// still removes the key explicitly.
+	clearHostID := "0"
 	if byPassProsy.HostID == "" {
-		if _, err = conn.Do("HDEL", key, "HostID"); err != nil {
-			log.G(ctx).Errorf("setByPassProsyToRedis HDEL HostID %s failed: %v", key, err)
-			return err
-		}
+		clearHostID = "1"
 	}
-	_, err = conn.Do("HSET", redis.Args{key}.AddFlat(fieldValues)...)
-	if err != nil {
-		log.G(ctx).Errorf("redis set error, key: %s, err: %s", key, err)
+	args := redis.Args{replaceSandboxRouteScript, 1, key, sandboxProxyTTLSec(), clearHostID}.AddFlat(fieldValues)
+	if _, err = wrapredis.GetRedis().Do("EVAL", args...); err != nil {
+		log.G(ctx).Errorf("redis replace route error, key: %s, err: %s", key, err)
 		return err
-	}
-	// Refresh a safety fallback TTL so a missed DEL on teardown cannot leave a
-	// stale route forever; normal teardown still removes the key explicitly.
-	if ttl := sandboxProxyTTLSec(); ttl > 0 {
-		if _, e := conn.Do("EXPIRE", key, ttl); e != nil {
-			log.G(ctx).Errorf("setByPassProsyToRedis EXPIRE %s failed: %v", key, e)
-		}
 	}
 	if log.IsDebug() {
 		log.G(ctx).Debugf("setByPassProsyToRedis:%s,%s", key, fieldValues)

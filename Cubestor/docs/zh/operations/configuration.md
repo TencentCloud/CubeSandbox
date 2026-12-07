@@ -1,0 +1,126 @@
+# 配置
+
+示例文件位于 `config/cubestord.conf.example`。
+
+```
+cubestord --config /etc/cubestor/cubestord.conf
+cubestorcli --config /etc/cubestor/cubestord.conf list volume
+```
+
+键名大小写不敏感，`_` 和 `-` 等价。布尔值接受 `1/0`、`true/false`、`yes/no`、`on/off`。
+
+## `[common]`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `threads` | 在线 CPU 数乘 4，再限制在 16 到 256 之间 | 工作线程数，至少 1。NBD 和 NVMe 相同 |
+| `conn-batch` | 8 | 一次 epoll 唤醒最多连续处理的事件数，至少 1 |
+| `readonly` | false | 所有导出只读 |
+| `pidfile` | 不创建 | 启动时非阻塞排他 `flock`，进程退出前一直持有 |
+| `log-level` | `info` | `error`、`warn`、`info`、`debug` |
+| `log-file` | 不写文件 | 启动时打开，之后追加 |
+| `stats-file` | 不写 | Prometheus 文本的输出路径 |
+| `metrics` | false | 打开每请求的 iops、带宽、延迟和错误计数。`--debug` 也会打开 |
+| `multi-instance` | false | false 时第二个 `cubestord` 因实例锁退出 |
+| `verify-policy` | `off` | `DATA_VERIFY` 卷读校验失败时的处理策略：`off`、`warn`、`error`、`abort`、`fence` |
+| `control-socket` | 不监听 | stats 通道。路径或本机回环 `ADDR:PORT`（命令行对应 `--control`）。必须显式写，不会从数据监听地址推导 |
+
+## `[frontend]`
+
+`type` 省略时是 `nvme`，默认监听 `127.0.0.1:4420`。
+
+### `type = nvme`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:4420` | 本机回环 TCP |
+| `io-queues` | 4 | I/O 队列上限，至少 1 |
+| `vol-read-iops` | 0 | 每个卷各自的读 IOPS，0 不限制 |
+| `vol-read-bandwidth` | 0 | 每个卷各自的读带宽，字节/秒，后缀 K/M/G/T |
+| `vol-write-iops` | 0 | 每个卷各自的写 IOPS。flush 算 1 次，不计字节 |
+| `vol-write-bandwidth` | 0 | 每个卷各自的写带宽 |
+
+### `type = nbd`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:10809` | 本机回环 TCP。非回环地址被拒绝 |
+| `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
+
+`io-queues` 出现在 NBD 段里会报错。
+
+## `[backend]`
+
+`type` 可以省略：同时有 `local-dir` 和 shared 存储配置时视为 overlay，只有 `dir` 时视为 local。两边的目录键混用会报错。
+
+### `type = overlay`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `local-dir` | 必填 | 本机可写层 |
+| `shared-dir` | 与 `shared-plugin-so`、`shared-plugin-grpc` 三选一 | 内置基线目录。不能和 local 是同一目录 |
+| `shared-plugin-so` | 与 `shared-dir`、`shared-plugin-grpc` 三选一 | 进程内 C ABI `.so` 路径 |
+| `shared-plugin-so-config` | 空 | 原样传给 `.so` 的 `init`。目录参考插件把它当作目录路径 |
+| `shared-plugin-grpc` | 与 `shared-dir`、`shared-plugin-so` 三选一 | gRPC 转发进程地址，`HOST:PORT` 或 URL |
+| `follow` | true | 未改写的页是否读本地父卷 |
+| `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存 |
+| `shared-cache-max-io` | `256K` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
+| `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
+| `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
+| `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位删已 sync 的 local |
+| `reclaim-low` | 按磁盘算 | MiB。见 [回收与回退](../design/reclaim-and-fallback.md) |
+| `reclaim-high` | low 的两倍 | MiB，必须大于 low |
+| `reclaim-interval` | 60 | 守护进程两轮回收的间隔秒数 |
+| `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
+| `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
+| `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |
+| `shared-write-iops` / `shared-write-bandwidth` | 0 | 同上，写 |
+
+没有 `shared-dir` 时，`cubestorcli` 的 create、sync、clone、delete、info、check、list、prepare、diff、export 走已配置的 `.so` 或 gRPC。离线 sync 从打开 shared 卷到发布结束持有独占锁；只读命令不加这把锁。
+
+### `type = local`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `dir` | 必填 | 镜像目录 |
+| `follow` | true | 同目录父卷 |
+| `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
+
+`reclaim` 只删除 local 文件。插件或 gRPC 模式下，它通过对应的 shared store 检查卷是否存在并读取 header，不删除 shared 数据。store 如果没有声明 shared fallback，把 `shared-fallback-low` 设为 0，并且不要把 `shared-fallback-high` 写成正数。省略 high 会和 low 一起关掉。
+
+local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-plugin-so-config`、`shared-plugin-grpc`、`shared-fallback-*`、`shared-cache*`、`reclaim*`、`shared-read-*`、`shared-write-*`。
+
+## `[cli]`
+
+只影响 `cubestorcli sync`，守护进程不读。
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `sync-iops` | 0 | 每秒拷贝操作数。一次合并后的范围算 1 次。命令行 `--iops` 优先 |
+| `sync-bandwidth` | 0 | 每秒字节数。命令行 `--bandwidth` 优先 |
+
+## 一份可直接改的例子
+
+```ini
+[common]
+threads = 16
+readonly = false
+pidfile = /run/cubestord.pid
+log-level = info
+metrics = false
+log-file = /var/log/cubestord.log
+stats-file = /run/cubestord.stats
+control-socket = /run/cubestord.ctl
+
+[frontend]
+type = nvme
+listen = 127.0.0.1:4420
+
+[backend]
+type = overlay
+local-dir = /var/lib/cubestor/local
+shared-dir = /var/lib/cubestor/shared
+follow = true
+```
+
+把 `[frontend] type` 改成 `nbd`、`listen` 改成 `127.0.0.1:10809` 就是 NBD 数据面。把 `[backend]` 改成 `type = local` 和 `dir = ...` 就是单目录。

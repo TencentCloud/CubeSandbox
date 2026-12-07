@@ -558,6 +558,164 @@ func (*DestroyResponse) Descriptor() ([]byte, []int) {
 	return file_services_volumeplugin_v1_volumeplugin_proto_rawDescGZIP(), []int{8}
 }
 
+type PresignRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId string                 `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	// private_data is the plugin state returned by Create. May be empty.
+	PrivateData string `protobuf:"bytes,2,opt,name=private_data,json=privateData,proto3" json:"private_data,omitempty"`
+	// op is read, stat or list.
+	Op string `protobuf:"bytes,3,opt,name=op,proto3" json:"op,omitempty"`
+	// path is volume-relative and already validated by CubeMaster: no leading
+	// "/", no empty, "." or ".." segment. Empty is the volume root, which is
+	// never read.
+	Path string `protobuf:"bytes,4,opt,name=path,proto3" json:"path,omitempty"`
+	// recursive lists without a delimiter (list only).
+	Recursive bool `protobuf:"varint,5,opt,name=recursive,proto3" json:"recursive,omitempty"`
+	// continuation is the previous page's NextContinuationToken (list only).
+	Continuation  string `protobuf:"bytes,6,opt,name=continuation,proto3" json:"continuation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresignRequest) Reset() {
+	*x = PresignRequest{}
+	mi := &file_services_volumeplugin_v1_volumeplugin_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresignRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresignRequest) ProtoMessage() {}
+
+func (x *PresignRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_services_volumeplugin_v1_volumeplugin_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresignRequest.ProtoReflect.Descriptor instead.
+func (*PresignRequest) Descriptor() ([]byte, []int) {
+	return file_services_volumeplugin_v1_volumeplugin_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *PresignRequest) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
+}
+
+func (x *PresignRequest) GetPrivateData() string {
+	if x != nil {
+		return x.PrivateData
+	}
+	return ""
+}
+
+func (x *PresignRequest) GetOp() string {
+	if x != nil {
+		return x.Op
+	}
+	return ""
+}
+
+func (x *PresignRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *PresignRequest) GetRecursive() bool {
+	if x != nil {
+		return x.Recursive
+	}
+	return false
+}
+
+func (x *PresignRequest) GetContinuation() string {
+	if x != nil {
+		return x.Continuation
+	}
+	return ""
+}
+
+type PresignResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// urls holds, by op: read "file" (GET on the object); stat "file" (HEAD on
+	// the object), "dir" (HEAD on "<key>/") and "list" (ListObjectsV2 of
+	// "<key>/", max-keys=1), or only "dir" (HEAD on the volume prefix) for the
+	// root; list "list" (ListObjectsV2). The URLs must not reach keys outside
+	// the volume.
+	Urls map[string]string `protobuf:"bytes,1,rep,name=urls,proto3" json:"urls,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// prefix is the key prefix a list URL lists under (list only).
+	Prefix string `protobuf:"bytes,2,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	// expires_at_unix is when the URLs expire, in Unix seconds.
+	ExpiresAtUnix int64 `protobuf:"varint,3,opt,name=expires_at_unix,json=expiresAtUnix,proto3" json:"expires_at_unix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresignResponse) Reset() {
+	*x = PresignResponse{}
+	mi := &file_services_volumeplugin_v1_volumeplugin_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresignResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresignResponse) ProtoMessage() {}
+
+func (x *PresignResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_services_volumeplugin_v1_volumeplugin_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresignResponse.ProtoReflect.Descriptor instead.
+func (*PresignResponse) Descriptor() ([]byte, []int) {
+	return file_services_volumeplugin_v1_volumeplugin_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *PresignResponse) GetUrls() map[string]string {
+	if x != nil {
+		return x.Urls
+	}
+	return nil
+}
+
+func (x *PresignResponse) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+func (x *PresignResponse) GetExpiresAtUnix() int64 {
+	if x != nil {
+		return x.ExpiresAtUnix
+	}
+	return 0
+}
+
 var File_services_volumeplugin_v1_volumeplugin_proto protoreflect.FileDescriptor
 
 const file_services_volumeplugin_v1_volumeplugin_proto_rawDesc = "" +
@@ -600,13 +758,28 @@ const file_services_volumeplugin_v1_volumeplugin_proto_rawDesc = "" +
 	"\x0eDestroyRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
 	"\fprivate_data\x18\x03 \x01(\tR\vprivateDataJ\x04\b\x02\x10\x03\"\x11\n" +
-	"\x0fDestroyResponse2\xef\x01\n" +
+	"\x0fDestroyResponse\"\xb6\x01\n" +
+	"\x0ePresignRequest\x12\x1b\n" +
+	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12!\n" +
+	"\fprivate_data\x18\x02 \x01(\tR\vprivateData\x12\x0e\n" +
+	"\x02op\x18\x03 \x01(\tR\x02op\x12\x12\n" +
+	"\x04path\x18\x04 \x01(\tR\x04path\x12\x1c\n" +
+	"\trecursive\x18\x05 \x01(\bR\trecursive\x12\"\n" +
+	"\fcontinuation\x18\x06 \x01(\tR\fcontinuation\"\xdb\x01\n" +
+	"\x0fPresignResponse\x12O\n" +
+	"\x04urls\x18\x01 \x03(\v2;.cubelet.services.volumeplugin.v1.PresignResponse.UrlsEntryR\x04urls\x12\x16\n" +
+	"\x06prefix\x18\x02 \x01(\tR\x06prefix\x12&\n" +
+	"\x0fexpires_at_unix\x18\x03 \x01(\x03R\rexpiresAtUnix\x1a7\n" +
+	"\tUrlsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x012\xef\x01\n" +
 	"\x13VolumePluginService\x12k\n" +
 	"\x06Attach\x12/.cubelet.services.volumeplugin.v1.AttachRequest\x1a0.cubelet.services.volumeplugin.v1.AttachResponse\x12k\n" +
-	"\x06Detach\x12/.cubelet.services.volumeplugin.v1.DetachRequest\x1a0.cubelet.services.volumeplugin.v1.DetachResponse2\xf6\x01\n" +
+	"\x06Detach\x12/.cubelet.services.volumeplugin.v1.DetachRequest\x1a0.cubelet.services.volumeplugin.v1.DetachResponse2\xe6\x02\n" +
 	"\x17VolumeControllerService\x12k\n" +
 	"\x06Create\x12/.cubelet.services.volumeplugin.v1.CreateRequest\x1a0.cubelet.services.volumeplugin.v1.CreateResponse\x12n\n" +
-	"\aDestroy\x120.cubelet.services.volumeplugin.v1.DestroyRequest\x1a1.cubelet.services.volumeplugin.v1.DestroyResponseBXZVgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1;volumepluginv1b\x06proto3"
+	"\aDestroy\x120.cubelet.services.volumeplugin.v1.DestroyRequest\x1a1.cubelet.services.volumeplugin.v1.DestroyResponse\x12n\n" +
+	"\aPresign\x120.cubelet.services.volumeplugin.v1.PresignRequest\x1a1.cubelet.services.volumeplugin.v1.PresignResponseBXZVgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1;volumepluginv1b\x06proto3"
 
 var (
 	file_services_volumeplugin_v1_volumeplugin_proto_rawDescOnce sync.Once
@@ -620,7 +793,7 @@ func file_services_volumeplugin_v1_volumeplugin_proto_rawDescGZIP() []byte {
 	return file_services_volumeplugin_v1_volumeplugin_proto_rawDescData
 }
 
-var file_services_volumeplugin_v1_volumeplugin_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_services_volumeplugin_v1_volumeplugin_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_services_volumeplugin_v1_volumeplugin_proto_goTypes = []any{
 	(*PluginVolumeSource)(nil), // 0: cubelet.services.volumeplugin.v1.PluginVolumeSource
 	(*AttachRequest)(nil),      // 1: cubelet.services.volumeplugin.v1.AttachRequest
@@ -631,25 +804,31 @@ var file_services_volumeplugin_v1_volumeplugin_proto_goTypes = []any{
 	(*CreateResponse)(nil),     // 6: cubelet.services.volumeplugin.v1.CreateResponse
 	(*DestroyRequest)(nil),     // 7: cubelet.services.volumeplugin.v1.DestroyRequest
 	(*DestroyResponse)(nil),    // 8: cubelet.services.volumeplugin.v1.DestroyResponse
-	nil,                        // 9: cubelet.services.volumeplugin.v1.AttachResponse.MetadataEntry
-	nil,                        // 10: cubelet.services.volumeplugin.v1.DetachRequest.MetadataEntry
+	(*PresignRequest)(nil),     // 9: cubelet.services.volumeplugin.v1.PresignRequest
+	(*PresignResponse)(nil),    // 10: cubelet.services.volumeplugin.v1.PresignResponse
+	nil,                        // 11: cubelet.services.volumeplugin.v1.AttachResponse.MetadataEntry
+	nil,                        // 12: cubelet.services.volumeplugin.v1.DetachRequest.MetadataEntry
+	nil,                        // 13: cubelet.services.volumeplugin.v1.PresignResponse.UrlsEntry
 }
 var file_services_volumeplugin_v1_volumeplugin_proto_depIdxs = []int32{
-	9,  // 0: cubelet.services.volumeplugin.v1.AttachResponse.metadata:type_name -> cubelet.services.volumeplugin.v1.AttachResponse.MetadataEntry
-	10, // 1: cubelet.services.volumeplugin.v1.DetachRequest.metadata:type_name -> cubelet.services.volumeplugin.v1.DetachRequest.MetadataEntry
-	1,  // 2: cubelet.services.volumeplugin.v1.VolumePluginService.Attach:input_type -> cubelet.services.volumeplugin.v1.AttachRequest
-	3,  // 3: cubelet.services.volumeplugin.v1.VolumePluginService.Detach:input_type -> cubelet.services.volumeplugin.v1.DetachRequest
-	5,  // 4: cubelet.services.volumeplugin.v1.VolumeControllerService.Create:input_type -> cubelet.services.volumeplugin.v1.CreateRequest
-	7,  // 5: cubelet.services.volumeplugin.v1.VolumeControllerService.Destroy:input_type -> cubelet.services.volumeplugin.v1.DestroyRequest
-	2,  // 6: cubelet.services.volumeplugin.v1.VolumePluginService.Attach:output_type -> cubelet.services.volumeplugin.v1.AttachResponse
-	4,  // 7: cubelet.services.volumeplugin.v1.VolumePluginService.Detach:output_type -> cubelet.services.volumeplugin.v1.DetachResponse
-	6,  // 8: cubelet.services.volumeplugin.v1.VolumeControllerService.Create:output_type -> cubelet.services.volumeplugin.v1.CreateResponse
-	8,  // 9: cubelet.services.volumeplugin.v1.VolumeControllerService.Destroy:output_type -> cubelet.services.volumeplugin.v1.DestroyResponse
-	6,  // [6:10] is the sub-list for method output_type
-	2,  // [2:6] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	11, // 0: cubelet.services.volumeplugin.v1.AttachResponse.metadata:type_name -> cubelet.services.volumeplugin.v1.AttachResponse.MetadataEntry
+	12, // 1: cubelet.services.volumeplugin.v1.DetachRequest.metadata:type_name -> cubelet.services.volumeplugin.v1.DetachRequest.MetadataEntry
+	13, // 2: cubelet.services.volumeplugin.v1.PresignResponse.urls:type_name -> cubelet.services.volumeplugin.v1.PresignResponse.UrlsEntry
+	1,  // 3: cubelet.services.volumeplugin.v1.VolumePluginService.Attach:input_type -> cubelet.services.volumeplugin.v1.AttachRequest
+	3,  // 4: cubelet.services.volumeplugin.v1.VolumePluginService.Detach:input_type -> cubelet.services.volumeplugin.v1.DetachRequest
+	5,  // 5: cubelet.services.volumeplugin.v1.VolumeControllerService.Create:input_type -> cubelet.services.volumeplugin.v1.CreateRequest
+	7,  // 6: cubelet.services.volumeplugin.v1.VolumeControllerService.Destroy:input_type -> cubelet.services.volumeplugin.v1.DestroyRequest
+	9,  // 7: cubelet.services.volumeplugin.v1.VolumeControllerService.Presign:input_type -> cubelet.services.volumeplugin.v1.PresignRequest
+	2,  // 8: cubelet.services.volumeplugin.v1.VolumePluginService.Attach:output_type -> cubelet.services.volumeplugin.v1.AttachResponse
+	4,  // 9: cubelet.services.volumeplugin.v1.VolumePluginService.Detach:output_type -> cubelet.services.volumeplugin.v1.DetachResponse
+	6,  // 10: cubelet.services.volumeplugin.v1.VolumeControllerService.Create:output_type -> cubelet.services.volumeplugin.v1.CreateResponse
+	8,  // 11: cubelet.services.volumeplugin.v1.VolumeControllerService.Destroy:output_type -> cubelet.services.volumeplugin.v1.DestroyResponse
+	10, // 12: cubelet.services.volumeplugin.v1.VolumeControllerService.Presign:output_type -> cubelet.services.volumeplugin.v1.PresignResponse
+	8,  // [8:13] is the sub-list for method output_type
+	3,  // [3:8] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_services_volumeplugin_v1_volumeplugin_proto_init() }
@@ -663,7 +842,7 @@ func file_services_volumeplugin_v1_volumeplugin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_volumeplugin_v1_volumeplugin_proto_rawDesc), len(file_services_volumeplugin_v1_volumeplugin_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

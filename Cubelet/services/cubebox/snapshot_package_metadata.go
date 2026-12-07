@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 // snapshotPackageMetadataFile is the package descriptor the shim writes next to
@@ -18,13 +20,41 @@ import (
 const snapshotPackageMetadataFile = "metadata.json"
 
 // snapshotPackageWritableLayerKey is the descriptor field Cubelet adds after a
-// filesystem-only capture.
+// capture: the overlay upper directory the captured rootfs was mounted on.
 const snapshotPackageWritableLayerKey = "rootfs_writable_layer"
 
-// recordWritableLayer records the overlay upper directory the captured rootfs
-// was mounted on, so a cold boot mounts that directory instead of deriving a
-// name from a container id. An empty layer means the descriptor the shim wrote
-// is already correct.
+// snapshotPackageRootfsCaptureKey records how that rootfs was committed. A
+// rootfs-only cross-node restore trusts this image, so the artifact itself has
+// to say whether the guest was quiesced when it was taken.
+const snapshotPackageRootfsCaptureKey = "rootfs_capture"
+
+// recordSnapshotPackage records what a cold boot needs: the overlay upper
+// directory and how the rootfs was committed. An empty layer means the shim's
+// descriptor is already correct; the capture is always written.
+func recordSnapshotPackage(specDir, layer string, capture snapshotmode.Capture) error {
+	layer = strings.TrimSpace(layer)
+	return mutateSnapshotPackageMetadata(specDir, "snapshot metadata",
+		func(fields map[string]json.RawMessage) error {
+			if layer != "" {
+				encoded, err := json.Marshal(layer)
+				if err != nil {
+					return fmt.Errorf("encode writable layer: %w", err)
+				}
+				fields[snapshotPackageWritableLayerKey] = encoded
+			}
+			encoded, err := json.Marshal(capture.String())
+			if err != nil {
+				return fmt.Errorf("encode rootfs capture: %w", err)
+			}
+			fields[snapshotPackageRootfsCaptureKey] = encoded
+			return nil
+		})
+}
+
+// recordWritableLayer records only the overlay upper directory. Pause packages
+// are resumed from their memory image and are never a cross-node snapshot
+// source, so they carry no capture marker and a package without a descriptor
+// stays a no-op.
 func recordWritableLayer(specDir, layer string) error {
 	layer = strings.TrimSpace(layer)
 	if layer == "" {

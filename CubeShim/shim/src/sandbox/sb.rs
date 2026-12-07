@@ -14,7 +14,7 @@ use containerd_shim::event::Event;
 use containerd_shim::protos::events::task::TaskOOM;
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
-use cube_hypervisor::config::RestoreConfig;
+use cube_hypervisor::config::{BackendFsConfig, RestoreConfig};
 use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig};
 use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
@@ -34,12 +34,8 @@ use super::snapshot_mode::{
     ERR_THAW_FAILED,
 };
 use crate::capabilities;
-use crate::common::types::PropagationMount;
-use crate::common::utils::{self, AsyncUtils, CPath, Utils};
-use crate::common::{
-    CResult, ANNO_PROPAGATION_MNTS, CUBE_BIND_SHARE_GUEST_BASE_DIR, CUBE_BIND_SHARE_TYPE,
-    GUEST_VIRTIOFS_MNT_PATH_DEPRECATED,
-};
+use crate::common::utils::{self, AsyncUtils, Utils};
+use crate::common::{CResult, GUEST_VIRTIOFS_MNT_PATH_DEPRECATED};
 use crate::container::container_mgr::ContainerInfo;
 use crate::container::{exec::Tty, Container, GUEST_DEV_SHM};
 use crate::guest_trace::TracePuller;
@@ -168,6 +164,25 @@ pub struct SandBox {
     tx_oom_exited: Option<Sender<()>>,
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     trace_puller: Arc<Mutex<Option<TracePuller>>>,
+}
+
+/// Absolute container path that stays below `/`. `.` and repeated slashes
+/// are ignored. Any `..` is rejected instead of being resolved.
+fn valid_container_mount_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    let mut saw = false;
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return false;
+        }
+        saw = true;
+    }
+    saw
 }
 
 impl SandBox {
@@ -477,8 +492,9 @@ impl SandBox {
         }
         // Pause / FromSnap: keep virtiofs devices (restore_virtiofs_configs)
         // but do not ask the agent to remount — guest mountpoints are already live.
+        // Every other start, including template build and restart, mounts here.
         let skip_virtiofs_guest_mount = self.app_snapshot_restore() && self.guest_mount_restore();
-        if !self.app_snapshot_create() && !skip_virtiofs_guest_mount {
+        if !skip_virtiofs_guest_mount {
             for fs in self.conf.virtiofs.iter() {
                 debugf!(self.log, "add virtiofs: {:?}", fs.id.clone());
                 let mut virtiofs = agent::Storage {
@@ -488,13 +504,7 @@ impl SandBox {
                     options: vec![].into(),
                     ..Default::default()
                 };
-                if fs.propagation_mount_name.is_empty() {
-                    virtiofs.mount_point = Utils::virtiofs_guest_base(fs.id.clone());
-                } else {
-                    let mut cp = CPath::new(CUBE_BIND_SHARE_GUEST_BASE_DIR);
-                    cp.join(fs.propagation_mount_name.as_str());
-                    virtiofs.mount_point = cp.to_str().unwrap_or_default().to_string();
-                }
+                virtiofs.mount_point = Utils::virtiofs_guest_base(fs.id.clone());
                 storages.push(virtiofs);
             }
         } else if skip_virtiofs_guest_mount {
@@ -502,21 +512,6 @@ impl SandBox {
                 self.log,
                 "memory restore: skip virtio-fs storages for agent (guest mounts kept)"
             );
-        }
-
-        let anno = self.spec.annotations().as_ref().unwrap();
-        if let Some(mounts_str) = anno.get(ANNO_PROPAGATION_MNTS) {
-            let mounts = Utils::anno_to_obj::<Vec<PropagationMount>>(mounts_str)?;
-            for mnt in mounts {
-                let mut mpath = CPath::new(CUBE_BIND_SHARE_GUEST_BASE_DIR);
-                mpath.join(mnt.name.as_str());
-                let s = agent::Storage {
-                    driver: CUBE_BIND_SHARE_TYPE.to_string(),
-                    mount_point: mpath.to_str().unwrap_or_default().to_string(),
-                    ..Default::default()
-                };
-                storages.push(s);
-            }
         }
 
         let shm = agent::Storage {
@@ -1214,11 +1209,41 @@ impl SandBox {
             })
             .await?;
 
+        let add_missing_virtiofs = !self.guest_mount_restore();
+        let fs_configs = Utils::restore_virtiofs_configs(&self.conf.virtiofs);
         let ch = self.ch.as_mut().unwrap().lock().await;
         trace
             .start(telemetry::SPAN_RESTORE_VM)
             .run(ch.restore_vm(config))
             .await?;
+
+        // Restore only reconnects the backends of virtiofs devices that
+        // already exist in the snapshot; it never creates new ones. A guest
+        // restored from a template therefore has none of this sandbox's
+        // devices, so hot-add them (the guest enumerates them via ACPI)
+        // before the agent mounts them by tag. Pause resume and FromSnap
+        // keep the devices from their own snapshot and skip this.
+        if add_missing_virtiofs {
+            let mut added = Vec::new();
+            for fs_config in fs_configs {
+                let id = fs_config.id.clone().unwrap_or_default();
+                match ch.add_fs(fs_config).await {
+                    Ok(bdf) => added.push((id, bdf)),
+                    Err(e) if e.contains("IdentifierNotUnique") || e.contains("not unique") => {
+                        debugf!(self.log, "virtiofs already in restored vm:{}", id);
+                    }
+                    Err(e) => {
+                        return Err(format!("add virtiofs {} after restore failed:{}", id, e));
+                    }
+                }
+            }
+            drop(ch);
+            for (id, bdf) in added {
+                if let Some(fs) = self.conf.virtiofs.iter_mut().find(|fs| fs.id == id) {
+                    fs.pci_bdf = bdf;
+                }
+            }
+        }
         /*
         let ev = ch
             .wait_notify(Duration::from_nanos(self.ctx.timeout_nano as u64))
@@ -1265,8 +1290,48 @@ impl SandBox {
             self.app_snapshot_create(),
         )?;
         c.create_container(trace).await?;
+        // One place for every start that does not already have the mounts in
+        // guest memory: pause/resume and FromSnap return before any RPC.
+        // On a template restore the agent keeps the snapshot container id and
+        // does not register the new task id, so mount into the guest id.
+        self.mount_configured_virtiofs(c.guest_id()).await?;
         containers.insert(id, c);
 
+        Ok(())
+    }
+
+    /// Bind each `cube.virtiofs` mount into the container. Devices were created
+    /// with the VM; this only performs the guest mount and open_tree.
+    async fn mount_configured_virtiofs(&self, container_id: &str) -> CResult<()> {
+        if self.guest_mount_restore() {
+            return Ok(());
+        }
+        let Some(client) = self.client.as_ref() else {
+            if self.conf.virtiofs.iter().any(|fs| !fs.mounts.is_empty()) {
+                return Err("agent client is None".to_string());
+            }
+            return Ok(());
+        };
+        let agent_client = client.lock().await.clone();
+        for fs in &self.conf.virtiofs {
+            for m in &fs.mounts {
+                let req = agent::MountVirtioFsRequest {
+                    container_id: container_id.to_string(),
+                    tag: fs.id.clone(),
+                    mount_point: m.container_path.clone(),
+                    read_only: m.read_only,
+                    pci_addr: fs.pci_bdf.clone(),
+                    ..Default::default()
+                };
+                let ctx = context::with_timeout(5 * 1000 * 1000 * 1000);
+                agent_client.mount_virtio_fs(ctx, &req).await.map_err(|e| {
+                    format!(
+                        "mount virtiofs {} at {} failed:{}",
+                        fs.id, m.container_path, e
+                    )
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -1546,6 +1611,168 @@ impl SandBox {
         }
 
         Ok(())
+    }
+
+    /// Hot-add a virtiofs share to the running sandbox and mount it into a
+    /// container. Entry point of the shim extension service
+    /// (see protoc/protos/shim_ext.proto).
+    ///
+    /// Callers serialize against VM lifecycle transitions (`PauseToSnapshot`,
+    /// `SnapshotCapture`, `RollbackSnapshot`, `Shutdown`) and concurrent
+    /// hotplug calls via `TaskService::lifecycle_lock`, so `sandbox` is only
+    /// locked for brief in-memory reads/updates and never held across VMM or
+    /// guest agent RPCs (keeping `state`, `stats`, `exec`, `wait`, etc. free).
+    pub async fn hotplug_virtiofs(
+        sandbox: &Arc<Mutex<Self>>,
+        req: &protoc::shim_ext::HotplugVirtioFsRequest,
+    ) -> CResult<String> {
+        let tag = match super::virtiofs_tag::resolve_virtiofs_tag(req.tag.trim()) {
+            Ok(tag) => tag,
+            Err(e) => return Err(e),
+        };
+        if req.shared_dir.trim().is_empty() {
+            return Err("shared_dir is empty".to_string());
+        }
+        if !valid_container_mount_path(&req.mount_path) {
+            return Err(format!(
+                "mount_path must be an absolute path below /: {:?}",
+                req.mount_path
+            ));
+        }
+
+        // Short critical section #1: check sandbox state and existing virtiofs
+        // table, then clone the VMM/agent handles and drop `sandbox` before I/O.
+        let (existing_bdf, ch, client, log) = {
+            let sb = sandbox.lock().await;
+            let existing_bdf = sb
+                .check_hotplug_virtiofs_ready(&tag, &req.shared_dir, req.read_only)
+                .await?;
+            let ch = sb.ch.as_ref().ok_or("hypervisor is None")?.clone();
+            let client = sb.client.as_ref().ok_or("agent client is None")?.clone();
+            (existing_bdf, ch, client, sb.log.clone())
+        };
+
+        // Hot-add the PCI device outside `sandbox` lock unless a previous call
+        // already registered `tag`. A device created by this call is removed
+        // again if the guest mount fails. A reused device is left in place.
+        let added_now = existing_bdf.is_none();
+        let pci_addr = match existing_bdf {
+            Some(bdf) => bdf,
+            None => {
+                let backend = BackendFsConfig {
+                    shared_dir: req.shared_dir.clone(),
+                    read_only: req.read_only,
+                    ..Default::default()
+                };
+                let fs_config = FsConfig {
+                    id: Some(tag.clone()),
+                    tag: tag.clone(),
+                    num_queues: 1,
+                    queue_size: 1024,
+                    backendfs_config: Some(backend.clone()),
+                    ..Default::default()
+                };
+                let bdf = ch
+                    .lock()
+                    .await
+                    .add_fs(fs_config)
+                    .await
+                    .map_err(|e| format!("hot-add virtiofs {} failed:{}", tag, e))?;
+
+                // Short critical section #2: remember the device in this process
+                // so a pause or snapshot taken before the shim exits still
+                // sees it. The annotation is not updated. The next shim
+                // rebuilds the list from `cube.virtiofs.volumes`.
+                {
+                    let mut sb = sandbox.lock().await;
+                    sb.conf.virtiofs.push(config::VirtioFs {
+                        id: tag.clone(),
+                        pci_bdf: bdf.clone(),
+                        backendfs_config: Some(backend),
+                        mounts: Vec::new(),
+                        ..Default::default()
+                    });
+                }
+                infof!(
+                    log,
+                    "virtiofs hot-added tag:{} bdf:{} dir:{}",
+                    tag,
+                    bdf,
+                    req.shared_dir
+                );
+                bdf
+            }
+        };
+
+        // Clone `AgentServiceClient` and release `client` mutex immediately so
+        // concurrent `stats` / `exec` / `wait` RPCs are not blocked either.
+        let agent_client = client.lock().await.clone();
+        let agent_req = agent::MountVirtioFsRequest {
+            container_id: req.container_id.clone(),
+            tag: tag.clone(),
+            mount_point: req.mount_path.clone(),
+            read_only: req.read_only,
+            pci_addr,
+            ..Default::default()
+        };
+        let ctx = context::with_timeout(25 * 1000 * 1000 * 1000);
+        if let Err(e) = agent_client.mount_virtio_fs(ctx, &agent_req).await {
+            if added_now {
+                {
+                    let mut sb = sandbox.lock().await;
+                    sb.conf.virtiofs.retain(|fs| fs.id != tag);
+                }
+                if let Err(remove_err) = ch.lock().await.remove_device(&tag).await {
+                    errf!(
+                        log,
+                        "roll back hot-added virtiofs {} failed:{}",
+                        tag,
+                        remove_err
+                    );
+                }
+            }
+            return Err(format!("agent mount virtiofs {} failed:{}", tag, e));
+        }
+
+        Ok(Utils::virtiofs_guest_base(tag))
+    }
+
+    async fn check_hotplug_virtiofs_ready(
+        &self,
+        tag: &str,
+        shared_dir: &str,
+        read_only: bool,
+    ) -> CResult<Option<String>> {
+        if !self.inited || !self.normal().await {
+            return Err("sandbox not running".to_string());
+        }
+        if self.snapshot_is_frozen().await {
+            return Err("sandbox is frozen for snapshot".to_string());
+        }
+        let existing = self.conf.virtiofs.iter().find(|fs| fs.id == tag).map(|fs| {
+            let (dir, backend_ro) = fs
+                .backendfs_config
+                .as_ref()
+                .map(|c| (c.shared_dir.as_str(), c.read_only))
+                .unwrap_or(("", false));
+            (dir, backend_ro, fs.pci_bdf.clone())
+        });
+        match existing {
+            Some((dir, backend_ro, bdf)) if dir == shared_dir => {
+                if backend_ro && !read_only {
+                    return Err(format!(
+                        "virtiofs tag {} is shared read-only on host, cannot mount read-write",
+                        tag
+                    ));
+                }
+                Ok(Some(bdf))
+            }
+            Some((dir, _, _)) => Err(format!(
+                "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
+                tag, dir, shared_dir
+            )),
+            None => Ok(None),
+        }
     }
 
     async fn add_device(&mut self) -> CResult<()> {
@@ -2836,7 +3063,6 @@ mod tests {
         sb.conf.app_snapshot_restore = true;
         sb.conf.virtiofs = vec![config::VirtioFs {
             id: "virtio_rw".to_string(),
-            propagation_mount_name: "virtio_rw".to_string(),
             ..Default::default()
         }];
         sb
@@ -2894,5 +3120,115 @@ mod tests {
         assert!(
             virtiofs_sources(&from_tpl.get_storages().unwrap()).contains(&"virtio_rw".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn hotplug_virtiofs_rejects_invalid_requests() {
+        let sb = Arc::new(Mutex::new(new_ut_sandbox()));
+        let base = protoc::shim_ext::HotplugVirtioFsRequest {
+            tag: "vol1".to_string(),
+            shared_dir: "/data/vol1".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        };
+
+        let mut req = base.clone();
+        req.tag = "a/b".to_string();
+        assert!(SandBox::hotplug_virtiofs(&sb, &req)
+            .await
+            .unwrap_err()
+            .contains("tag"));
+
+        let mut req = base.clone();
+        req.shared_dir = String::new();
+        assert!(SandBox::hotplug_virtiofs(&sb, &req)
+            .await
+            .unwrap_err()
+            .contains("shared_dir"));
+
+        let mut req = base.clone();
+        req.mount_path = "relative".to_string();
+        assert!(SandBox::hotplug_virtiofs(&sb, &req)
+            .await
+            .unwrap_err()
+            .contains("mount_path"));
+
+        for tag in ["..", ".", "vol\0", "vol 1"] {
+            let mut req = base.clone();
+            req.tag = tag.to_string();
+            assert!(
+                SandBox::hotplug_virtiofs(&sb, &req)
+                    .await
+                    .unwrap_err()
+                    .contains("tag"),
+                "{}",
+                tag
+            );
+        }
+        for path in ["/", "/..", "/data/../.."] {
+            let mut req = base.clone();
+            req.mount_path = path.to_string();
+            assert!(
+                SandBox::hotplug_virtiofs(&sb, &req)
+                    .await
+                    .unwrap_err()
+                    .contains("mount_path"),
+                "{}",
+                path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hotplug_virtiofs_checks_frozen_and_existing_share_rules() {
+        let mut sb = new_ut_sandbox();
+        sb.inited = true;
+        sb.conf.virtiofs.push(config::VirtioFs {
+            id: "ro_tag".to_string(),
+            pci_bdf: "0000:00:07.0".to_string(),
+            backendfs_config: Some(super::BackendFsConfig {
+                shared_dir: "/host/ro".to_string(),
+                read_only: true,
+                ..Default::default()
+            }),
+            mounts: Vec::new(),
+            ..Default::default()
+        });
+
+        // Re-using the same read-only tag with read_only=true reuses its PCI BDF.
+        assert_eq!(
+            sb.check_hotplug_virtiofs_ready("ro_tag", "/host/ro", true)
+                .await
+                .unwrap(),
+            Some("0000:00:07.0".to_string())
+        );
+
+        // Requesting read-write mount on a read-only host share is rejected.
+        assert!(sb
+            .check_hotplug_virtiofs_ready("ro_tag", "/host/ro", false)
+            .await
+            .unwrap_err()
+            .contains("read-only"));
+
+        // Re-sharing an existing tag with a different host directory is rejected.
+        assert!(sb
+            .check_hotplug_virtiofs_ready("ro_tag", "/host/other", true)
+            .await
+            .unwrap_err()
+            .contains("already shares"));
+
+        // Snapshot-frozen sandboxes reject hotplug immediately.
+        *sb.snapshot_frozen.lock().await = SnapshotFreezeState::Frozen {
+            id: "snap-1".to_string(),
+            deadline: super::Instant::now() + super::Duration::from_secs(30),
+            hold: SnapshotHold::Rootfs {
+                mount_point: "/".to_string(),
+            },
+        };
+        assert!(sb
+            .check_hotplug_virtiofs_ready("new_tag", "/host/new", false)
+            .await
+            .unwrap_err()
+            .contains("frozen for snapshot"));
     }
 }

@@ -180,6 +180,7 @@ var VolumePluginService_ServiceDesc = grpc.ServiceDesc{
 const (
 	VolumeControllerService_Create_FullMethodName  = "/cubelet.services.volumeplugin.v1.VolumeControllerService/Create"
 	VolumeControllerService_Destroy_FullMethodName = "/cubelet.services.volumeplugin.v1.VolumeControllerService/Destroy"
+	VolumeControllerService_Presign_FullMethodName = "/cubelet.services.volumeplugin.v1.VolumeControllerService/Presign"
 )
 
 // VolumeControllerServiceClient is the client API for VolumeControllerService service.
@@ -193,6 +194,9 @@ type VolumeControllerServiceClient interface {
 	Create(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
 	// Destroy permanently deletes a volume and its backend data.
 	Destroy(ctx context.Context, in *DestroyRequest, opts ...grpc.CallOption) (*DestroyResponse, error)
+	// Presign signs object-store URLs the SDK uses to read volume content
+	// directly. Optional: when it is unimplemented, content reads return 501.
+	Presign(ctx context.Context, in *PresignRequest, opts ...grpc.CallOption) (*PresignResponse, error)
 }
 
 type volumeControllerServiceClient struct {
@@ -223,6 +227,16 @@ func (c *volumeControllerServiceClient) Destroy(ctx context.Context, in *Destroy
 	return out, nil
 }
 
+func (c *volumeControllerServiceClient) Presign(ctx context.Context, in *PresignRequest, opts ...grpc.CallOption) (*PresignResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PresignResponse)
+	err := c.cc.Invoke(ctx, VolumeControllerService_Presign_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VolumeControllerServiceServer is the server API for VolumeControllerService service.
 // All implementations must embed UnimplementedVolumeControllerServiceServer
 // for forward compatibility.
@@ -234,6 +248,9 @@ type VolumeControllerServiceServer interface {
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
 	// Destroy permanently deletes a volume and its backend data.
 	Destroy(context.Context, *DestroyRequest) (*DestroyResponse, error)
+	// Presign signs object-store URLs the SDK uses to read volume content
+	// directly. Optional: when it is unimplemented, content reads return 501.
+	Presign(context.Context, *PresignRequest) (*PresignResponse, error)
 	mustEmbedUnimplementedVolumeControllerServiceServer()
 }
 
@@ -249,6 +266,9 @@ func (UnimplementedVolumeControllerServiceServer) Create(context.Context, *Creat
 }
 func (UnimplementedVolumeControllerServiceServer) Destroy(context.Context, *DestroyRequest) (*DestroyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Destroy not implemented")
+}
+func (UnimplementedVolumeControllerServiceServer) Presign(context.Context, *PresignRequest) (*PresignResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Presign not implemented")
 }
 func (UnimplementedVolumeControllerServiceServer) mustEmbedUnimplementedVolumeControllerServiceServer() {
 }
@@ -308,6 +328,24 @@ func _VolumeControllerService_Destroy_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VolumeControllerService_Presign_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PresignRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VolumeControllerServiceServer).Presign(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VolumeControllerService_Presign_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VolumeControllerServiceServer).Presign(ctx, req.(*PresignRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VolumeControllerService_ServiceDesc is the grpc.ServiceDesc for VolumeControllerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -322,6 +360,10 @@ var VolumeControllerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Destroy",
 			Handler:    _VolumeControllerService_Destroy_Handler,
+		},
+		{
+			MethodName: "Presign",
+			Handler:    _VolumeControllerService_Presign_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -1,0 +1,710 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `cubestord` — Cubestor storage service.
+//!
+//! Configuration comes from `--config FILE`, then command-line options override
+//! the same keys. Backend parameters may appear before `--backend`.
+
+use std::env;
+use std::fs;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{self, Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use cubestor::config::{self, AppConfig};
+use cubestor::control::{self, control_path_beside, ListenAddr};
+use cubestor::io_util::{fsync_fd, lock_file_ex, lock_file_try, pwrite_full};
+use cubestor::observe;
+
+static SIGNAL_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_term_signal(sig: libc::c_int) {
+    let fd = SIGNAL_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        // SAFETY: `write` is async-signal-safe and `fd` is the process-global non-blocking signal pipe.
+        unsafe {
+            libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+fn install_signal_handlers() -> Result<OwnedFd, String> {
+    // SAFETY: Ignoring SIGPIPE is async-signal-safe and standard for network daemons.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2` to populate.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(format!("pipe2: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded; `fds[0]` is exclusively owned by `read_fd` while `fds[1]` stays open for signal delivery.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    SIGNAL_PIPE_WRITE.store(fds[1], Ordering::SeqCst);
+    // SAFETY: `on_term_signal` only calls async-signal-safe `write` on `SIGNAL_PIPE_WRITE`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+    }
+    Ok(read_fd)
+}
+
+fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
+    let timeout = backend
+        .maintenance_interval_ms()
+        .and_then(|ms| i32::try_from(ms).ok())
+        .unwrap_or(-1);
+    let mut pfd = libc::pollfd {
+        fd: sig_read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        pfd.revents = 0;
+        // SAFETY: `&mut pfd` points to 1 valid `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc == 0 {
+            backend.maintain();
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 && drain_signals(sig_read) {
+            break;
+        }
+    }
+}
+
+/// Read every pending signal byte. `true` means the process should stop.
+fn drain_signals(sig_read: &OwnedFd) -> bool {
+    let mut stop = false;
+    let mut buf = [0u8; 32];
+    loop {
+        // SAFETY: `sig_read` is open and `buf` is a valid mutable 32-byte buffer.
+        let n = unsafe { libc::read(sig_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n as usize] {
+            if b == libc::SIGUSR1 as u8 {
+                observe::log_snapshot();
+            } else {
+                stop = true;
+            }
+        }
+    }
+    stop
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage:\n\
+         \x20 cubestord --config FILE [--frontend nvme|nbd] [--backend overlay|local] [overrides]\n\
+         \x20 cubestord --frontend nvme --listen ADDR:PORT --backend overlay --local-dir DIR --shared-dir DIR\n\
+         \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
+         \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\n\
+         Common: --threads N --conn-batch N --metrics --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
+         \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
+         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
+         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809)\n\
+         Backend overlay: --local-dir DIR --shared-dir DIR [--follow[=BOOL]]\n\
+         \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
+         \x20        [--shared-cache off|all]  (default all)\n\
+         \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
+         \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
+         Backend local: --dir DIR [--follow[=BOOL]]\n\
+         Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
+         \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
+         \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\
+         \x20        --local-read-iops N --local-read-bandwidth BYTES\n\
+         \x20        --local-write-iops N --local-write-bandwidth BYTES\n\
+         \x20        --shared-read-iops N --shared-read-bandwidth BYTES\n\
+         \x20        --shared-write-iops N --shared-write-bandwidth BYTES"
+    );
+}
+
+const INSTANCE_DIR: &str = "/run/cubestor/instances";
+const INSTANCE_LOCK: &str = "/run/cubestor/cubestord.lock";
+
+struct InstanceGuard {
+    _file: OwnedFd,
+    path: PathBuf,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn open_lock_file(path: &std::path::Path, create: bool) -> Result<OwnedFd, String> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create(true).mode(0o644);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    // SAFETY: `file.into_raw_fd()` transfers unique ownership of the open descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) })
+}
+
+fn reap_dead_instances() -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(INSTANCE_DIR) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = text.parse::<u32>() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(file) = open_lock_file(&path, false) else {
+            continue;
+        };
+        match lock_file_try(file.as_raw_fd()) {
+            Ok(true) => {
+                if !cubestor::frontend::nbd::daemon_pid_alive(pid) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => return Err(format!("lock {}: {err}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Default mode holds `cubestord.lock` across `fork()` for the daemon lifetime
+/// and refuses to start while another default-mode `cubestord` holds it.
+fn acquire_singleton_guard(multi_instance: bool) -> Result<Option<OwnedFd>, String> {
+    fs::create_dir_all(INSTANCE_DIR).map_err(|err| format!("create {INSTANCE_DIR}: {err}"))?;
+    reap_dead_instances()?;
+    if multi_instance {
+        return Ok(None);
+    }
+    let singleton = open_lock_file(std::path::Path::new(INSTANCE_LOCK), true)?;
+    match lock_file_try(singleton.as_raw_fd()) {
+        Ok(true) => Ok(Some(singleton)),
+        Ok(false) => Err("cubestord is already running".to_string()),
+        Err(err) => Err(format!("lock {INSTANCE_LOCK}: {err}")),
+    }
+}
+
+/// Records `/run/cubestor/instances/<pid>` using the final daemon PID (after
+/// any `--daemon` fork) and holds an exclusive flock for the process lifetime.
+fn register_instance(endpoint: &str) -> Result<InstanceGuard, String> {
+    fs::create_dir_all(INSTANCE_DIR).map_err(|err| format!("create {INSTANCE_DIR}: {err}"))?;
+    let path = PathBuf::from(INSTANCE_DIR).join(process::id().to_string());
+    let file = open_lock_file(&path, true)?;
+    lock_file_ex(file.as_raw_fd()).map_err(|err| format!("lock {}: {err}", path.display()))?;
+    // SAFETY: `file` is a valid open writable lockfile descriptor.
+    if unsafe { libc::ftruncate(file.as_raw_fd(), 0) } < 0 {
+        return Err(format!(
+            "truncate {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let body = format!("{endpoint}\n");
+    pwrite_full(file.as_raw_fd(), body.as_bytes(), 0)
+        .map_err(|err| format!("write {}: {err}", path.display()))?;
+    Ok(InstanceGuard { _file: file, path })
+}
+
+fn daemon_endpoint(cfg: &AppConfig) -> Option<String> {
+    match &cfg.frontend {
+        config::FrontendConfig::Nbd(nbd) => Some(nbd.listen.to_string()),
+        config::FrontendConfig::Nvme(nvme) => Some(nvme.listen.clone()),
+    }
+}
+
+fn lock_pidfile(path: &PathBuf) -> Result<OwnedFd, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .open(path)
+        .map_err(|e| format!("open pidfile {}: {e}", path.display()))?;
+    // SAFETY: `file.into_raw_fd()` transfers unique ownership of the open descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
+    match lock_file_try(fd.as_raw_fd()) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!("pidfile {} is already locked", path.display()));
+        }
+        Err(e) => return Err(format!("lock pidfile {}: {e}", path.display())),
+    }
+    // SAFETY: `fd` is a valid open writable pidfile descriptor.
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), 0) } < 0 {
+        return Err(format!(
+            "truncate pidfile {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let contents = format!("{}\n", process::id());
+    pwrite_full(fd.as_raw_fd(), contents.as_bytes(), 0)
+        .map_err(|e| format!("write pidfile {}: {e}", path.display()))?;
+    fsync_fd(fd.as_raw_fd()).map_err(|e| format!("sync pidfile {}: {e}", path.display()))?;
+    Ok(fd)
+}
+
+/// Write end of the pipe that tells the original process whether startup finished.
+struct DaemonPipe(OwnedFd);
+
+impl DaemonPipe {
+    fn ready(self) {
+        let _ = write_all_fd(self.0.as_raw_fd(), &[0]);
+    }
+
+    fn fail(self, msg: &str) {
+        let mut buf = Vec::with_capacity(1 + msg.len().min(4000));
+        buf.push(1);
+        buf.extend(msg.as_bytes().iter().take(4000));
+        let _ = write_all_fd(self.0.as_raw_fd(), &buf);
+    }
+}
+
+fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        // SAFETY: `buf` is a valid byte slice; `fd` is an open pipe descriptor.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        buf = &buf[n as usize..];
+    }
+    true
+}
+
+fn read_fd(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is a valid mutable byte slice; `fd` is an open pipe descriptor.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
+    }
+}
+
+/// Parent blocks until the child has bound its listener. The child keeps `Ok`.
+fn daemonize() -> Result<DaemonPipe, String> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2` to populate.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(format!("pipe2: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded, returning two newly opened fds owned exclusively here.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    // SAFETY: `daemonize` runs during startup while `cubestord` is single-threaded
+    // before spawning any worker or background threads.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!("fork: {}", std::io::Error::last_os_error()));
+    }
+    if pid > 0 {
+        drop(write_fd);
+        return match read_daemon_status(read_fd.as_raw_fd()) {
+            Ok(()) => process::exit(0),
+            Err(err) => Err(err),
+        };
+    }
+    drop(read_fd);
+    // SAFETY: Ignoring SIGPIPE in the newly forked daemon child.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    // SAFETY: `setsid` takes no arguments and detaches the child into a new session.
+    if unsafe { libc::setsid() } < 0 {
+        let err = format!("setsid: {}", std::io::Error::last_os_error());
+        DaemonPipe(write_fd).fail(&err);
+        process::exit(1);
+    }
+    redirect_stdio();
+    observe::enable_syslog();
+    Ok(DaemonPipe(write_fd))
+}
+
+fn read_daemon_status(fd: RawFd) -> Result<(), String> {
+    let mut buf = [0u8; 4096];
+    let n = read_fd(fd, &mut buf).map_err(|err| format!("read daemon status: {err}"))?;
+    if n == 0 {
+        return Err("daemon exited during startup".into());
+    }
+    if buf[0] == 0 {
+        return Ok(());
+    }
+    let mut msg = String::from_utf8_lossy(&buf[1..n]).into_owned();
+    loop {
+        match read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => msg.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(err) => return Err(format!("read daemon status: {err}")),
+        }
+    }
+    if msg.is_empty() {
+        Err("daemon exited during startup".into())
+    } else {
+        Err(msg)
+    }
+}
+
+fn redirect_stdio() {
+    // SAFETY: `c"/dev/null"` is a valid NUL-terminated static path string.
+    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if devnull >= 0 {
+        // SAFETY: `devnull >= 0` is open; redirecting stdin/stdout/stderr and closing extra fd.
+        unsafe {
+            libc::dup2(devnull, libc::STDIN_FILENO);
+            libc::dup2(devnull, libc::STDOUT_FILENO);
+            libc::dup2(devnull, libc::STDERR_FILENO);
+            if devnull > 2 {
+                libc::close(devnull);
+            }
+        }
+    }
+}
+
+fn fail_startup(notify: &mut Option<DaemonPipe>, msg: String) -> Result<i32, String> {
+    if let Some(pipe) = notify.take() {
+        pipe.fail(&msg);
+    }
+    Err(msg)
+}
+
+fn run() -> Result<i32, String> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return Ok(if args.len() <= 1 { 1 } else { 0 });
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("cubestord {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+
+    let (cfg, runtime) = config::load(&args)?;
+    let _singleton_lock = acquire_singleton_guard(cfg.common.multi_instance)?;
+    if matches!(cfg.frontend, config::FrontendConfig::Nbd(_)) {
+        cubestor::frontend::nbd::cleanup_stale_bindings(daemon_endpoint(&cfg).as_deref());
+    }
+    if let Some(path) = &cfg.common.log_file {
+        observe::open_log_file(path)?;
+    }
+    if cfg.common.collect_metrics(runtime.debug) {
+        observe::set_metrics_enabled(true);
+    }
+    let mut notify = if runtime.daemonize && runtime.run_cmd.is_none() {
+        Some(daemonize()?)
+    } else {
+        None
+    };
+    let sig_read = match install_signal_handlers() {
+        Ok(fd) => fd,
+        Err(err) => return fail_startup(&mut notify, err),
+    };
+    let AppConfig {
+        common,
+        frontend,
+        volume_ratelimit,
+        backend,
+        ..
+    } = cfg;
+    let pidfile_lock = if let Some(ref pf) = common.pidfile {
+        match lock_pidfile(pf) {
+            Ok(fd) => Some(fd),
+            Err(err) => return fail_startup(&mut notify, err),
+        }
+    } else {
+        None
+    };
+    observe::info(format_args!(
+        "cubestord starting threads {:?} conn-batch {} metrics {} debug {} readonly {}",
+        common.threads,
+        common.conn_batch,
+        common.collect_metrics(runtime.debug),
+        runtime.debug,
+        common.readonly
+    ));
+    let backend = match config::build_backend_with_verify(
+        &backend,
+        &volume_ratelimit,
+        common.verify_policy,
+    ) {
+        Ok(backend) => backend,
+        Err(err) => return fail_startup(&mut notify, err.message),
+    };
+    let server = match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
+        Ok(server) => server,
+        Err(err) => return fail_startup(&mut notify, err.message),
+    };
+    let control_addr = common.control_socket.clone().or_else(|| {
+        server
+            .listen_path()
+            .map(|path| ListenAddr::Unix(control_path_beside(&path)))
+    });
+    let control = match control_addr {
+        Some(addr) => match control::ControlServer::start(addr) {
+            Ok(control) => Some(control),
+            Err(err) => {
+                server.shutdown();
+                return fail_startup(&mut notify, err);
+            }
+        },
+        None => None,
+    };
+    let endpoint = server.bound_endpoint().unwrap_or_default();
+    let _instance_guard = match register_instance(&endpoint) {
+        Ok(guard) => guard,
+        Err(err) => {
+            drop(control);
+            server.shutdown();
+            return fail_startup(&mut notify, err);
+        }
+    };
+    if let Some(pipe) = notify.take() {
+        pipe.ready();
+    }
+
+    let exit_code = if let Some(ref cmd) = runtime.run_cmd {
+        run_command(cmd, &server.run_env(), &sig_read, backend.as_ref())?
+    } else {
+        wait_for_signal(&sig_read, backend.as_ref());
+        0
+    };
+
+    observe::info(format_args!("cubestord stopping"));
+    observe::log_snapshot();
+    drop(control);
+    server.shutdown();
+    if let Some(ref pf) = common.pidfile {
+        let _ = fs::remove_file(pf);
+    }
+    drop(pidfile_lock);
+    Ok(exit_code)
+}
+
+fn run_command(
+    cmd: &str,
+    env_vars: &[(&'static str, String)],
+    sig_read: &OwnedFd,
+    backend: &dyn cubestor::core::Backend,
+) -> Result<i32, String> {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(cmd);
+    // Own process group so a stop signal can reach the command and its children
+    // without the daemon sharing that group.
+    command.process_group(0);
+    for (key, value) in env_vars {
+        command.env(key, value);
+    }
+    // SAFETY: `pre_exec` closure only invokes async-signal-safe `libc::signal` to reset handlers.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGUSR1, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to run '{cmd}': {e}"))?;
+    let pidfd = open_pidfd(child.id());
+    let maintain_ms = backend
+        .maintenance_interval_ms()
+        .and_then(|ms| i32::try_from(ms).ok())
+        .unwrap_or(-1);
+    loop {
+        let mut pfds = [
+            libc::pollfd {
+                fd: sig_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_ref().map(|fd| fd.as_raw_fd()).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pidfd.is_some() { 2 } else { 1 };
+        let timeout = if pidfd.is_some() {
+            maintain_ms
+        } else {
+            capped_timeout(maintain_ms, 200)
+        };
+        // SAFETY: `pfds` contains `nfds` (1 or 2) valid `pollfd` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+        if rc == 0 {
+            backend.maintain();
+            if pidfd.is_none() {
+                if let Some(code) = reap_if_exited(&mut child)? {
+                    return Ok(code);
+                }
+            }
+            continue;
+        }
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll: {}", std::io::Error::last_os_error()));
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 && drain_signals(sig_read) {
+            return Ok(stop_child(&mut child));
+        }
+        if pidfd.is_some() && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+            return Ok(exit_code(status));
+        }
+    }
+}
+
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    // libc 0.2.155 does not export pidfd_open. The number is the same on the
+    // 64-bit Linux ABIs this daemon is built for.
+    let nr: libc::c_long = if cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )) {
+        434
+    } else {
+        return None;
+    };
+    // SAFETY: `nr` is Linux `SYS_pidfd_open` (434) taking `(pid_t, flags)`.
+    let fd = unsafe { libc::syscall(nr, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd >= 0` is a freshly opened pidfd owned exclusively here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+}
+
+fn capped_timeout(maintain_ms: i32, cap_ms: i32) -> i32 {
+    if maintain_ms < 0 {
+        cap_ms
+    } else {
+        maintain_ms.min(cap_ms)
+    }
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    if let Some(sig) = status.signal() {
+        return 128 + sig;
+    }
+    1
+}
+
+fn reap_if_exited(child: &mut Child) -> Result<Option<i32>, String> {
+    match child.try_wait() {
+        Ok(Some(status)) => Ok(Some(exit_code(status))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(format!("wait: {err}")),
+    }
+}
+
+fn signal_child_group(pid: i32, sig: i32) {
+    // SAFETY: Signaling the child's dedicated process group (`-pid`), falling back to `pid`.
+    if unsafe { libc::kill(-pid, sig) } != 0 {
+        // SAFETY: Sending signal `sig` to child process `pid`.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// Stop a `--run` command. Exit 0 matches the daemon's signal shutdown.
+fn stop_child(child: &mut Child) -> i32 {
+    if reap_if_exited(child).ok().flatten().is_some() {
+        return 0;
+    }
+    let pid = child.id() as i32;
+    signal_child_group(pid, libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            return 0;
+        }
+        if Instant::now() >= deadline {
+            signal_child_group(pid, libc::SIGKILL);
+            let _ = child.wait();
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn main() {
+    match run() {
+        Ok(code) => process::exit(code),
+        Err(msg) => {
+            eprintln!("cubestord: {msg}");
+            process::exit(1);
+        }
+    }
+}

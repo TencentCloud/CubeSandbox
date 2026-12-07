@@ -140,6 +140,7 @@ func snapshotInfoFromRecord(rec *models.SnapshotRecord, replicas []ReplicaStatus
 		StorageBackend:            rec.Backend,
 		Backend:                   rec.Backend,
 		Mode:                      snapshotmode.Normalize(rec.Mode).String(),
+		RootfsCapture:             snapshotmode.NormalizeCapture(rec.RootfsCapture).String(),
 		RemoteStatus:              rec.RemoteStatus,
 		RootfsSizeBytesAtSnapshot: rec.RootfsSizeBytesAtSnapshot,
 		LastError:                 rec.LastError,

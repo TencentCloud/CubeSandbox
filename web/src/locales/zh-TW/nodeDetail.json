@@ -7,8 +7,15 @@
     "versions": "元件版本",
     "localTemplates": "本地範本",
     "localTemplatesDesc": "已快取到該節點的範本副本，點選可檢視範本詳細資料。",
-    "sandboxes": "執行中沙箱",
-    "sandboxesDesc": "當前排程到該節點的沙箱執行個體。"
+    "sandboxes": "節點沙箱",
+    "sandboxesDesc": "當前排程到該節點的沙箱執行個體。",
+    "total": "總數",
+    "states": {
+      "running": "執行中",
+      "paused": "已暫停",
+      "pausing": "暫停中",
+      "unknown": "未知"
+    }
   },
   "fields": {
     "cpu": "CPU",
@@ -92,6 +99,34 @@
     "confirm": "確認修改",
     "invalidInteger": "{{field}}必須是非負整數。",
     "invalidMem": "記憶體配額格式錯誤：需為數字（可帶小數）+ Ki/Mi/Gi/Ti 單位，如 262144Mi。"
+  },
+  "disposition": {
+    "title": "節點處置",
+    "state": {
+      "down": "失聯",
+      "unhealthy": "失聯"
+    },
+    "recover": "恢復節點",
+    "recoverHint": "恢復只清除失聯標籤，不會刪除任何沙箱。節點重新投用前請另行恢復排程。",
+    "confirm": "確認",
+    "cancel": "取消",
+    "destroy": "銷毀全部沙箱",
+    "markDown": "標記失聯",
+    "unhealthyHint": "該節點已停止上報。若主機確實不可用，請標記為失聯，以便控制面接管其沙箱。",
+    "plan": "遷移計畫",
+    "evacuate": "遷移沙箱",
+    "evacuateConfirmHint": "請確認主機已斷電，輸入 {{nodeID}} 以執行跨機疏散：",
+    "confirmEvacuate": "確認遷移",
+    "recovered": "節點已恢復。",
+    "markedDown": "節點已標記為失聯。",
+    "destroyed": "已提交沙箱銷毀。",
+    "evacuated": "遷移已執行。",
+    "planEmpty": "沒有受影響的沙箱。",
+    "planSandbox": "沙箱",
+    "planSource": "恢復來源",
+    "planResult": "結果",
+    "planReason": "原因",
+    "planTarget": "目標節點"
   },
   "labels": {
     "add": "新增標籤",

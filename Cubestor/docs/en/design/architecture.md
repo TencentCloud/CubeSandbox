@@ -1,0 +1,126 @@
+# Architecture
+
+Cubestor fully separates the control plane from the data plane: `cubestorcli` creates and publishes volumes; `cubestord` performs volume I/O. New writes stay on the node; unchanged data is read from the shared baseline or a parent volume; changed blocks are published when other nodes need them.
+
+Pluggability is the other half of that split: protocol frontend, volume backend, and shared baseline each swap independently. The hot path talks only through shared interfaces. Changing NBD / NVMe, overlay / local, or directory / in-process plugin / gRPC does not change the volume format or the other layers.
+
+## Two binaries
+
+| Binary | Responsibility |
+| --- | --- |
+| `cubestord` | Listen on NBD / NVMe and perform volume I/O |
+| `cubestorcli` | Create, import, clone, sync, check, delete, resize, attach |
+
+This split keeps lifecycle work off the hot path. A daemon crash does not leave a half-created volume. CLI header edits do not race a live session rewriting the same page.
+
+```
+guest / host process
+        ↓  NBD or NVMe over TCP
+     cubestord
+        ├── local layer
+        │     └── parent volume (follow unchanged blocks)
+        └── shared baseline
+
+     cubestorcli
+        └── operates volume files directly
+```
+
+Listeners accept loopback only. Remote machines share data through the baseline, then attach locally. Cubestor does not expose the block protocol on the network.
+
+## Pluggable layers
+
+One `cubestord` run fixes one frontend and one backend; the shared baseline is chosen separately. The three layers are orthogonal—extend one without touching the others:
+
+```
+client / guest
+        │
+        ▼
+┌───────────────────────────────┐
+│  protocol frontend (pluggable)│
+│    NBD  ·  NVMe               │
+└───────────────┬───────────────┘
+                │  Session
+                │  pread / pwrite / flush / write_zeroes / extents
+                ▼
+┌───────────────────────────────┐
+│  volume backend (pluggable)   │
+│    overlay  ·  local          │
+└───────┬───────────────┬───────┘
+        │               │
+        ▼               ▼
+   local layer         shared baseline (pluggable, overlay only)
+   (host files)          ├── directory (`shared-dir`)
+                         ├── C ABI .so (`shared-plugin-so`)
+                         └── gRPC (`shared-plugin-grpc`)
+```
+
+| Layer | Provided today | When you swap it |
+| --- | --- | --- |
+| Protocol frontend | NBD, NVMe | Different block protocol; volume format and backend stay |
+| Volume backend | `overlay`, `local` | Different layout / publish semantics; frontend and shared adapters stay |
+| Shared baseline | `shared-dir` / `shared-plugin-so` / `shared-plugin-grpc` | Different data store; headers, maps, publish / reclaim stay in the main program |
+
+The three shared-baseline adapters expose the same volume operations. See [storage-plugin.md](storage-plugin.md). Volume format, block maps, publish order, and reclaim stay in the main program so adapters do not each reinvent them.
+
+One daemon instance has one frontend and one backend. Change either by starting another process. `--multi-instance` allows several daemons; each is still one frontend / backend pair.
+
+## Backend modes
+
+| Mode | Layout | Use |
+| --- | --- | --- |
+| `overlay` | `local-dir` + shared baseline | Multi-node shared baseline |
+| `local` | One volume file in one directory | Single-node, no publish |
+
+## Read / write path
+
+NBD and NVMe collapse to the same operations: byte-range read, write, flush, write-zeroes, and extent query. The protocol layer does not interpret the volume format.
+
+```
+client block request
+  → protocol frontend (byte range, rate limit)
+  → open volume
+  → look up block map
+       ├── local block   → read / write local layer
+       ├── shared data   → read shared baseline
+       ├── follow parent → read unchanged blocks
+       └── no data       → return zeroes
+```
+
+After open, the block map is demand-loaded by page. With a 4 KiB block size, one map page holds 1024 entries (4 MiB of virtual space).
+
+## Control plane and data plane
+
+- **Control plane**: `cubestorcli` create / import / clone / sync / check / delete / resize. Headers are complete before a volume is served. If the daemon finds a missing file at open, it fails; it does not create one. Same-host local+shared vs shared-only remote flows: [control plane](control-plane.md).
+- **Data plane**: reads and writes on an open volume. Data hits disk first; the map updates next; flush then persists bitmaps and maps in a fixed order. See [data plane](data-plane.md).
+
+The stats channel is separate and only answers `cubestorcli stats`. Without `control-socket` / `--control` there is no stats listener, and it is never derived from the data listen address.
+
+## Startup and shutdown
+
+Startup order keeps a half-ready process from looking available:
+
+1. Parse config; CLI overrides same-named file keys.
+2. Without `--multi-instance`, take `/run/cubestor/cubestord.lock` exclusively; exit with `already running` if held.
+3. If `--pidfile` is set, lock it non-blocking until exit.
+4. Open backend directories; start reclaim when overlay reclaim level > 0.
+5. Bind the frontend; fail if the address is taken.
+6. Bind the control channel if configured; on failure close the frontend and exit.
+7. Record the listen address under `/run/cubestor/instances/<pid>`.
+8. With `--run CMD`, pass the address in the environment and stop when the child exits; otherwise wait for signals.
+
+The `--daemon` parent exits only after step 7 succeeds. On startup failure it prints an error and exits non-zero. With `--listen` port 0, the instance record stores the kernel-assigned port, not the literal `:0`.
+
+| Signal | Behavior |
+| --- | --- |
+| `SIGTERM` / `SIGINT` / `SIGHUP` | Stop accepting, flush writable volumes, write a metrics snapshot, remove pidfile and control socket, exit |
+| `SIGUSR1` | Log current metrics and refresh `--stats-file` without interrupting I/O |
+
+The same signals apply during `--run`; stop signals finish the child first.
+
+## Threads
+
+When `threads` is omitted, NBD and NVMe default to online CPUs × 4, clamped to 16–256.
+
+`conn-batch` defaults to 8: the maximum events handled per wake. NBD uses `EPOLLONESHOT`: one worker owns a connection at a time, so requests on that connection do not run in parallel and write / flush order stays stable. A connection stalled on a rate limit is not re-armed into epoll until a timer wakes it; other connections keep running. NVMe uses the same thread count and batch limit; admin and I/O commands on one connection run on that connection's own queues.
+
+See [constraints.md](constraints.md) for design assumptions and explicit limits.

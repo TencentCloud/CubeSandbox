@@ -45,3 +45,7 @@ func New(ctx context.Context, db *gorm.DB, declared DeclaredVersionInfo) (*Servi
 // SandboxInventoryChecker is the deletion-flow sandbox counter; deploy
 // *cubemaster.Client via Service.SetSandboxInventoryChecker.
 type SandboxInventoryChecker = service.SandboxInventoryChecker
+
+// MasterDispositionClient is the CubeMaster surface for the node failure
+// workflow; deploy *cubemaster.Client via Service.SetMasterDispositionClient.
+type MasterDispositionClient = service.MasterDispositionClient

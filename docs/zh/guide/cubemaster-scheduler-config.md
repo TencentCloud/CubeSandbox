@@ -37,7 +37,7 @@ host:
 
 配额里的 `0` 表示让 Cubelet 按宿主机资源自动推导，不是无限。自动推导时会对检测到的 CPU 乘以 `cpu_overcommit_factor`（历史默认 `2.0`）、对内存乘以 `mem_overcommit_factor`（历史默认 `1.25`）。不想超卖时可把两个 factor 都设为 `1.0`，而不必手填机器规格；压测或高密度场景也可继续显式设置 `mcpu_limit` / `mem_limit`。这两个 factor 是节点本地配置（只改 `conf.yaml`，Web/CLI 不会下发）。调高 factor 时，CubeMaster 用作水位过滤的 Capacity / `CpuTotal` / `MemMBTotal` 也会按同一比例抬高，物理空闲资源门限随之放大。
 
-Terraform 部署的环境变量见[腾讯云集群部署](./tencentcloud-terraform-deploy.md)，计算节点的环境变量见[多机集群部署](./multi-node-deploy.md)。
+控制面与计算节点的部署配置见[混合部署](./hybrid-deploy.md)与[多机集群部署](./multi-node-deploy.md)。
 
 ## 哪份配置在生效
 
@@ -131,7 +131,7 @@ flowchart LR
 | `score.enable_scorers` | 启用评分器。多机部署通常启用 `real_time_weighted_average`，且必须配好对应的 `plugin_conf`，否则该评分器不生效（有 Warn 日志）。 |
 | `score.resource_weights` | 各打分因子的权重；因子必须同时列在 `enable_weight_factors` 里。 |
 | `node_max_mvm_num` / `node_max_mvm_num_conf` | 全局或按实例类型限制单节点 MVM 数，与 Cubelet 上报值共同决定实际上限。 |
-| `disk_usage_max_percent` | 磁盘水位阈值，超过的节点被排除。 |
+| `disk_usage_max_percent` | 磁盘水位阈值，节点的数据盘或存储盘任一超过即被排除。Cubelet 在 `config.toml` 的 `root` 下统计数据盘（默认 `/data/cubelet/root`），在存储插件的 `data_path` 统计存储盘（默认 `/data/cubelet/storage`），或使用 cubecow 存储池的数据。系统盘（`/`）照常上报，但不会因此排除节点。 |
 | `affinityconf` / `node_affinity_selector_allowed_keys` | 按标签、可用区、机型等做亲和约束。 |
 
 :::
@@ -166,6 +166,14 @@ cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
 
 标准扩容顺序：装节点 → 确认节点健康、上报正常 → 对需要的模板执行 redo → 等任务成功 → 放流量。
 
+## 节点侧容量准入
+
+CubeMaster 按节点周期上报的用量做调度，并发创建时上报数据可能有短暂滞后。为防止节点超卖，Cubelet 在分配资源前会按本机实时用量核对 CPU、内存和 `mvm_limit`（覆盖新建和从暂停恢复）：
+
+- **新建沙箱**：单台节点余量不足（CPU、内存或 `mvm_limit` 已满）时，CubeMaster 会自动排除该节点并改选其他节点；全部候选节点都不足（或请求指定了固定节点）时，返回资源不足错误。
+- **从暂停恢复**：同样会核对目标节点余量。当配置了 `paused_resource_release_ratio > 0` 且原节点已被占满时，若快照支持跨节点恢复（已就绪的 S3 / JFS 且未绑定宿主机目录），CubeMaster 会自动尝试换到其他兼容节点；否则返回 409 容量不足。
+- **节点重启后的额度恢复**：节点进程异常退出后，尚未回收的沙箱记录仍会计入已用额度，待后台回收（DeadGC）清理完成后自动释放。
+
 ## 排障
 
 ### 创建报 no more resource
@@ -194,9 +202,13 @@ sudo tail -F /data/log/Cubelet/Cubelet-req.log
 
 确认 `score.enable_scorers` 已启用、`enable_weight_factors` 包含预期因子、`priority_select_num` 大于 1。再检查各节点的模板副本是否都可用——`template_locality` 会把缺副本的节点排除出候选集。
 
+### 资源元数据异常（HTTP 500）
+
+如果创建或恢复返回 500 且提示无法读取或校验沙箱资源元数据，调高 `host.quota` 无法解决；请到对应节点日志中搜索 `resource admission unavailable`，按日志中的沙箱 ID 清理或修复异常记录。
+
 ## 相关文档
 
+- [混合部署](./hybrid-deploy.md)
 - [多机集群部署](./multi-node-deploy.md)
-- [腾讯云集群部署（Terraform）](./tencentcloud-terraform-deploy.md)
 - [服务管理与日志](./service-management.md)
 - [模板相关排障](./troubleshooting/templates.md)

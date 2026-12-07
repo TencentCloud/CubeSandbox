@@ -29,6 +29,9 @@ NETWORK_MASK_REQUEST_HOST = "network_mask_request_host"
 NETWORK_L7_CUSTOM_PORT = "network_l7_custom_port"
 # CubeVS domain allow_out + DNS A learning (exact / leading "*.").
 NETWORK_DNS_ALLOW = "network_dns_allow"
+# Port- and protocol-scoped allow_out entries ("<host>:<port>:tcp|udp",
+# "<host>:icmp"), a CubeSandbox extension the E2B SDK passes through.
+NETWORK_PORT_SCOPED = "network_port_scoped"
 # Built-in deny of sandbox-private / link-local CIDRs when public egress is on.
 NETWORK_ALWAYS_DENIED = "network_always_denied"
 # CubeEgress L7 rules: inject, first-match, deny, TLS MITM, SNI/host.
@@ -69,6 +72,7 @@ E2B_CAPABILITIES = frozenset(
         NETWORK_ALLOW_DENY,
         NETWORK_PUBLIC_ACCESS,
         NETWORK_MASK_REQUEST_HOST,
+        NETWORK_PORT_SCOPED,
         MCP_GATEWAY,
     }
 )
@@ -86,6 +90,7 @@ CUBESANDBOX_CAPABILITIES = frozenset(
         NETWORK_PUBLIC_ACCESS,
         NETWORK_MASK_REQUEST_HOST,
         NETWORK_DNS_ALLOW,
+        NETWORK_PORT_SCOPED,
         NETWORK_ALWAYS_DENIED,
         NETWORK_L7_EGRESS,
         NETWORK_NODE_LOCAL,
