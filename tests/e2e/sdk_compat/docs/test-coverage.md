@@ -241,6 +241,8 @@ resource contention test or multi-worker safety validation.
 
 ### 2.8 Volume
 
+`cases/volume/test_runtime_attach.py` covers attaching a plugin volume to a sandbox that is already running (CubeMaster `/cube/sandbox/volume/attach`, CubeSandbox only). It checks an idempotent re-attach, path and read-only conflicts, rejection while paused, and that the mount and file survive resume, snapshot plus rollback, create-from-snapshot, and an OnFailure restart. A shim that does not declare the hotplug capability is not covered here; that check needs a binary swap on the node.
+
 `cases/volume/` covers Volume Plugin CRUD, sandbox bind/unbind and delete-while-bound behavior. It also verifies that one Volume can remain writable in one sandbox while a concurrent attachment is read-only in another sandbox, including read access and rejected create, write, rename and delete operations. These cases are CubeSandbox-only, default to the S3 driver, and run with `--run-e2e` unless `SDK_E2E_VOLUME_PLUGIN=false`.
 
 `cases/volume/test_private_data.py` requires **CubeAPI, CubeMaster and

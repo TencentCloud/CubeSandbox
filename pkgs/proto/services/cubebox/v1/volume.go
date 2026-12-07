@@ -7,6 +7,11 @@ package cubebox
 // from volume records.
 const AnnotationPluginVolumeSources = "plugin-volume-sources"
 
+// AnnotationRuntimeVolumeHotplug is the Update annotation that carries one
+// plugin volume to attach to a running sandbox. CubeMaster writes it and
+// Cubelet reads it. It is not stored on the sandbox spec.
+const AnnotationRuntimeVolumeHotplug = "cube.runtime.volume.hotplug"
+
 // ExtPausePluginVolumeIDs is the complete JSON list of plugin volumes in a
 // pause package, including volumes still referenced by the node after Pause.
 const ExtPausePluginVolumeIDs = "cube-pause-plugin-volume-ids"

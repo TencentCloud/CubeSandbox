@@ -14,6 +14,7 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -345,4 +346,181 @@ func (l *local) detachPluginVolumes(
 		create.PluginVolumeRollback = append([]workflow.VolumeRefEvent{}, opts.VolumeRefEvents...)
 	}
 	return nil
+}
+
+// HotplugPrepare is the node-side result of preparing one hotplug. Master
+// uses RolledBack / NotStarted to settle the volume reservation. Neither flag
+// means the outcome is unknown and the reservation must stay.
+type HotplugPrepare struct {
+	BindPath   string
+	Added      bool
+	RolledBack bool
+	NotStarted bool
+	Events     []workflow.VolumeRefEvent
+}
+
+// PrepareHotplugPluginVolume attaches one plugin volume to a running sandbox
+// and records it in the sandbox storage info, using the same bind path and
+// refcount as a volume mounted at create. Added is false when that record
+// was already there.
+func PrepareHotplugPluginVolume(ctx context.Context, sandboxID, namespace, volumeID, driver, privateData, containerPath string, readOnly bool) (HotplugPrepare, error) {
+	if localStorage == nil || localStorage.db == nil {
+		return HotplugPrepare{NotStarted: true}, fmt.Errorf("storage is not ready")
+	}
+	info, err := localStorage.readBackendFileInfoRaw(ctx, sandboxID)
+	if err != nil {
+		if errors.Is(err, utils.ErrorKeyNotFound) {
+			return HotplugPrepare{NotStarted: true}, fmt.Errorf("sandbox storage info not found")
+		}
+		return HotplugPrepare{}, err
+	}
+	if info.PluginVolumeBackendInfos == nil {
+		info.PluginVolumeBackendInfos = map[string]*PluginVolumeBackendInfo{}
+	}
+	if existing := info.PluginVolumeBackendInfos[volumeID]; existing != nil {
+		if host := info.HostDirBackendInfos[volumeID]; host != nil && host.ReadOnly != readOnly {
+			return HotplugPrepare{NotStarted: true}, fmt.Errorf("volume %s is already attached readonly=%v", volumeID, host.ReadOnly)
+		}
+		if existing.BindPath == "" {
+			return HotplugPrepare{NotStarted: true}, fmt.Errorf("volume %s is attached without a bind path", volumeID)
+		}
+		return HotplugPrepare{BindPath: existing.BindPath}, nil
+	}
+
+	ns, ok := namespaces.Namespace(ctx)
+	if !ok || ns == "" {
+		ns = namespace
+		if ns == "" {
+			return HotplugPrepare{NotStarted: true}, fmt.Errorf("sandbox namespace is empty")
+		}
+		ctx = namespaces.WithNamespace(ctx, ns)
+	}
+	if info.Namespace == "" {
+		info.Namespace = ns
+	}
+	if info.SandboxID == "" {
+		info.SandboxID = sandboxID
+	}
+
+	raw, err := json.Marshal([]pluginVolumeSourceEntry{{
+		Name:        volumeID,
+		Driver:      driver,
+		PrivateData: privateData,
+	}})
+	if err != nil {
+		return HotplugPrepare{NotStarted: true}, err
+	}
+	opts := &workflow.CreateContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: sandboxID},
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			Annotations: map[string]string{
+				cubebox.AnnotationPluginVolumeSources: string(raw),
+			},
+			Containers: []*cubebox.ContainerConfig{{
+				VolumeMounts: []*cubebox.VolumeMounts{{
+					Name:          volumeID,
+					ContainerPath: containerPath,
+					Readonly:      readOnly,
+				}},
+			}},
+		},
+	}
+	vol := &cubebox.Volume{Name: volumeID, VolumeSource: &cubebox.VolumeSource{}}
+	if err := localStorage.attachPluginVolume(ctx, opts, vol, info); err != nil {
+		return hotplugAttachFailure(ctx, sandboxID, volumeID, info, opts, err)
+	}
+	recorded := info.PluginVolumeBackendInfos[volumeID]
+	if recorded == nil || recorded.BindPath == "" {
+		prepared, rerr := hotplugAttachFailure(ctx, sandboxID, volumeID, info, opts, fmt.Errorf("volume %s attach did not record a bind path", volumeID))
+		if rerr == nil {
+			return prepared, fmt.Errorf("volume %s attach did not record a bind path", volumeID)
+		}
+		return prepared, rerr
+	}
+	if err := localStorage.writeBackendFileInfo(ctx, sandboxID, info); err != nil {
+		prepared, rerr := hotplugAttachFailure(ctx, sandboxID, volumeID, info, opts, err)
+		if rerr != nil {
+			return prepared, rerr
+		}
+		return prepared, err
+	}
+	return HotplugPrepare{BindPath: recorded.BindPath, Added: true}, nil
+}
+
+func hotplugAttachFailure(ctx context.Context, sandboxID, volumeID string, info *StorageInfo, opts *workflow.CreateContext, cause error) (HotplugPrepare, error) {
+	var notStarted *volume.AttachNotStartedError
+	if errors.As(cause, &notStarted) || (opts != nil && !opts.PluginVolumeAttachAttempted) {
+		return HotplugPrepare{NotStarted: true}, cause
+	}
+	if info != nil && info.PluginVolumeBackendInfos[volumeID] != nil {
+		events, rerr := releaseHotplugBackend(ctx, info, volumeID)
+		if rerr != nil {
+			_ = localStorage.writeBackendFileInfo(ctx, sandboxID, info)
+			return HotplugPrepare{}, cause
+		}
+		if werr := localStorage.writeBackendFileInfo(ctx, sandboxID, info); werr != nil {
+			return HotplugPrepare{}, werr
+		}
+		return HotplugPrepare{RolledBack: true, Events: events}, cause
+	}
+	if opts != nil && opts.PluginVolumeRollback != nil {
+		return HotplugPrepare{RolledBack: true, Events: append([]workflow.VolumeRefEvent{}, opts.PluginVolumeRollback...)}, cause
+	}
+	return HotplugPrepare{}, cause
+}
+
+// ReleaseHotplugPluginVolume detaches one plugin volume this hotplug call
+// added and drops it from the stored storage info. A volume that was already
+// attached before the call is left for sandbox destroy. The returned events
+// are the node refcount transitions Master must apply; a nil error with
+// RolledBack false is not used — callers treat a returned error as unknown.
+func ReleaseHotplugPluginVolume(ctx context.Context, sandboxID, volumeID string) ([]workflow.VolumeRefEvent, error) {
+	if localStorage == nil || localStorage.db == nil {
+		return nil, fmt.Errorf("storage is not ready")
+	}
+	info, err := localStorage.readBackendFileInfoRaw(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if info.PluginVolumeBackendInfos[volumeID] == nil {
+		return nil, nil
+	}
+	events, err := releaseHotplugBackend(ctx, info, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	if err := localStorage.writeBackendFileInfo(ctx, sandboxID, info); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+func releaseHotplugBackend(ctx context.Context, info *StorageInfo, volumeID string) ([]workflow.VolumeRefEvent, error) {
+	pbi := info.PluginVolumeBackendInfos[volumeID]
+	if pbi == nil {
+		return nil, nil
+	}
+	one := &StorageInfo{
+		SandboxID: info.SandboxID,
+		Namespace: info.Namespace,
+		PluginVolumeBackendInfos: map[string]*PluginVolumeBackendInfo{
+			volumeID: pbi,
+		},
+	}
+	create := &workflow.CreateContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: info.SandboxID},
+		PluginVolumeIDs:  []string{volumeID},
+	}
+	if err := localStorage.detachPluginVolumes(ctx, one, &workflow.DestroyContext{
+		BaseWorkflowInfo:     workflow.BaseWorkflowInfo{IsRollBack: true},
+		CreateVolumeRollback: create,
+	}); err != nil {
+		log.G(ctx).Errorf("[plugin_volume] roll back hotplug %s: %v", volumeID, err)
+		return nil, err
+	}
+	delete(info.PluginVolumeBackendInfos, volumeID)
+	if info.HostDirBackendInfos != nil {
+		delete(info.HostDirBackendInfos, volumeID)
+	}
+	return append([]workflow.VolumeRefEvent{}, create.PluginVolumeRollback...), nil
 }

@@ -980,6 +980,25 @@ type UpdateNetworkRes struct {
 	Ret       *Ret   `json:"ret,omitempty"`
 }
 
+// AttachVolumeRequest is the wire shape for POST /cube/sandbox/volume/attach.
+// VolumeID is an existing plugin volume. The mount is recorded into the
+// sandbox's cold-start spec after the node accepts it.
+type AttachVolumeRequest struct {
+	RequestID     string `json:"requestID"`
+	SandboxID     string `json:"sandboxID"`
+	InstanceType  string `json:"instanceType"`
+	VolumeID      string `json:"volumeID"`
+	ContainerPath string `json:"containerPath"`
+	ReadOnly      bool   `json:"readonly"`
+}
+
+// AttachVolumeRes is the master-side response for /cube/sandbox/volume/attach.
+type AttachVolumeRes struct {
+	RequestID string `json:"requestID,omitempty"`
+	SandboxID string `json:"sandboxID,omitempty"`
+	Ret       *Ret   `json:"ret,omitempty"`
+}
+
 // SetTimeoutRequest is the wire shape for POST /cube/sandbox/timeout.
 // Mirrors CubeAPI's SandboxTimeoutRequest field-for-field. `timeout` is the
 // new idle TTL in seconds counted from "now": the master refreshes the

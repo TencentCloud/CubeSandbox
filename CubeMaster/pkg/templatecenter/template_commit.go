@@ -146,6 +146,7 @@ func SubmitTemplateCommit(ctx context.Context, requestID, sandboxID, nodeID, nod
 			retryOfJobID = latestJob.JobID
 		}
 		record := newCommitTemplateImageJobRecord(jobID, requestID, templateID, nodeID, nodeIP, createReq, requestSnapshot, attemptNo, retryOfJobID)
+		record.SandboxID = sandboxID
 		if createErr := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).Create(record).Error; createErr != nil {
 			// Concurrent writer may have inserted the same (request_id, COMMIT)
 			// tuple between our lookup and create. Fall back to idempotent reuse.

@@ -69,6 +69,10 @@ type doer interface {
 type Options struct {
 	TTL           time.Duration
 	RetryInterval time.Duration
+	// FailFast returns ErrLockNotAcquired on the first missed SET NX.
+	// Attach uses it so a pause, resume, delete, or other holder is a
+	// conflict instead of a wait that can outlast the caller's deadline.
+	FailFast bool
 	// Value is an optional debug prefix stored with the random lock token
 	// (e.g. "pause"). Ownership always uses a per-acquire UUID suffix.
 	Value string
@@ -130,9 +134,7 @@ func acquire(ctx context.Context, r doer, key, val string, opts Options) error {
 	if ttlSec < 1 {
 		ttlSec = 1
 	}
-	ticker := time.NewTicker(opts.RetryInterval)
-	defer ticker.Stop()
-
+	var ticker *time.Ticker
 	for {
 		reply, err := r.Do("SET", key, val, "NX", "EX", ttlSec)
 		if err != nil {
@@ -140,6 +142,13 @@ func acquire(ctx context.Context, r doer, key, val string, opts Options) error {
 		}
 		if s, ok := reply.(string); ok && s == "OK" {
 			return nil
+		}
+		if opts.FailFast {
+			return ErrLockNotAcquired
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(opts.RetryInterval)
+			defer ticker.Stop()
 		}
 		select {
 		case <-ctx.Done():
