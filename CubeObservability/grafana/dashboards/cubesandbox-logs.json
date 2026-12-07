@@ -44,6 +44,14 @@
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
     }
   ],
   "liveNow": false,
@@ -61,7 +69,7 @@
       },
       "id": 1,
       "options": {
-        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. Component logs are the CubeSandbox services' own log files and stdout, collected by one-click and by Helm (observability.logs.components.enabled).",
+        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. Component logs are the CubeSandbox services' own log files and stdout, opt-in via CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).",
         "mode": "markdown"
       },
       "pluginVersion": "10.4.0",

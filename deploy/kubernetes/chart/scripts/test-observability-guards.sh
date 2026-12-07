@@ -61,10 +61,11 @@ grep -Fq 'key: cube.tencent.com/cube-control' "$TMP_DIR/components.yaml"
 grep -Fq 'key: cube.tencent.com/cube-node' "$TMP_DIR/components.yaml"
 echo "OK component log allowlist, read-only mount, security context, and placement"
 
-for glob in CubeMaster/*/*.log CubeTemplateCenter/*/*.log Cubelet/*.log cube-proxy/*.log; do
+for glob in CubeMaster/*/*.log CubeMaster/*/*.log.1 CubeTemplateCenter/*/*.log CubeTemplateCenter/*/*.log.1 Cubelet/*.log Cubelet/*.log.1 cube-proxy/*.log 'cube-proxy/*.log.[0-9]*'; do
   grep -Fq "\"/data/log/${glob}\"" "$TMP_DIR/components.yaml"
 done
 grep -Fq 'logs/component_files:' "$TMP_DIR/components.yaml"
+grep -Fq 'transform/redact_component_logs:' "$TMP_DIR/components.yaml"
 grep -Fq 'mountPath: "/data/log"' "$TMP_DIR/components.yaml"
 helm template obs "$CHART_DIR" -n cube-system \
   --set-string mysql.password=render-only \
@@ -78,8 +79,31 @@ grep -Fq 'path: "/data/log/CubeMaster"' "$TMP_DIR/component-pods.yaml"
 grep -Fq 'path: "/data/log/CubeTemplateCenter"' "$TMP_DIR/component-pods.yaml"
 [ "$(grep -c 'prometheus.io/scrape: "true"' "$TMP_DIR/component-pods.yaml")" -eq 2 ]
 grep -Fq 'job_name: cubesandbox-components' "$TMP_DIR/default.yaml"
+grep -Fq 'regex: (?:cube-)?(.+)' "$TMP_DIR/default.yaml"
 grep -Fq 'serviceAccountName: obs-cube-prometheus' "$TMP_DIR/default.yaml"
-echo "OK component log files on the node and annotated metrics discovery"
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=127.0.0.1:18082 \
+  -s templates/proxy.yaml > "$TMP_DIR/proxy-loopback.yaml"
+if grep -Fq 'prometheus.io/scrape:' "$TMP_DIR/proxy-loopback.yaml"; then
+  echo "loopback cube-proxy metrics listener must not be annotated for Prometheus scraping" >&2
+  exit 1
+fi
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=0.0.0.0:18082 \
+  -s templates/proxy.yaml > "$TMP_DIR/proxy-metrics.yaml"
+grep -Fq 'prometheus.io/scrape: "true"' "$TMP_DIR/proxy-metrics.yaml"
+grep -Fq 'prometheus.io/port: "18082"' "$TMP_DIR/proxy-metrics.yaml"
+echo "OK component log files on the node, redaction, and annotated metrics discovery"
 
 render --set observability.logs.components.enabled=true \
   --set observability.logs.backend=elasticsearch > "$TMP_DIR/elasticsearch.yaml"
@@ -175,8 +199,12 @@ for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesa
   fi
   python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$src"
 done
-grep -Fq 'Component logs (Kubernetes Helm opt-in)' \
+grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs.json"
-grep -Fq 'Component logs (Kubernetes Helm opt-in)' \
+grep -Fq '"title": "Component log query"' \
+  "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs.json"
+grep -Fq '"title": "Component logs"' \
+  "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
+grep -Fq '"title": "Component log query"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
 echo "OK dashboards are valid JSON, in sync, and expose the component-log row"

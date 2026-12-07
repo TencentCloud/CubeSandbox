@@ -189,22 +189,28 @@ render_components() {
     CUBE_METRICS_COMPONENT_TARGETS=cube-master=127.0.0.1:1 \
     "${@:2}" bash "${OTEL_INSTALLER}" render >/dev/null 2>&1
 }
+default_out="${TMP_DIR}/default-components.yaml"
+render_components "${default_out}" || fail "default render without component logs failed"
+if grep -Fq 'filelog/component_' "${default_out}"; then
+  fail "component logs must be opt-in by default (CUBE_LOGS_COMPONENTS_ENABLED=false)"
+fi
+if grep -Fq 'cubesandbox-components' "${default_out}"; then
+  fail "a component that does not serve /metrics must not be scraped"
+fi
 components_out="${TMP_DIR}/components.yaml"
-render_components "${components_out}" || fail "render with component logs failed"
+render_components "${components_out}" CUBE_LOGS_COMPONENTS_ENABLED=true || \
+  fail "render with component logs enabled failed"
 for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
   grep -Fq "/data/log/${dir}/*.log" "${components_out}" || fail "component logs do not read /data/log/${dir}"
 done
+for dir in CubeMaster CubeTemplateCenter Cubelet CubeOps; do
+  grep -Fq "/data/log/${dir}/*.log.1" "${components_out}" || fail "component logs do not follow rotated ${dir}/*.log.1"
+done
+grep -Fq '/data/log/cube-proxy/*.log.[0-9]*' "${components_out}" || fail "component logs do not follow rotated cube-proxy logs"
 grep -Fq 'logs/components:' "${components_out}" || fail "component logs pipeline missing"
+grep -Fq 'transform/redact_component_logs:' "${components_out}" || fail "component logs redaction processor missing"
 grep -Fq 'service.name: cubesandbox-cube-master' "${components_out}" || fail "component service.name missing"
-if grep -Fq 'cubesandbox-components' "${components_out}"; then
-  fail "a component that does not serve /metrics must not be scraped"
-fi
-render_components "${TMP_DIR}/no-components.yaml" CUBE_LOGS_COMPONENTS_ENABLED=false || \
-  fail "render with component logs disabled failed"
-if grep -Fq 'filelog/component_' "${TMP_DIR}/no-components.yaml"; then
-  fail "CUBE_LOGS_COMPONENTS_ENABLED=false still collects component logs"
-fi
 if render_components "${TMP_DIR}/bad-targets.yaml" CUBE_METRICS_COMPONENT_TARGETS='cube master=x'; then
   fail "malformed CUBE_METRICS_COMPONENT_TARGETS must be rejected"
 fi
-echo "OK component logs are collected by default and component metrics only from serving targets"
+echo "OK component logs are opt-in with rotation + redaction, and component metrics only scrape serving targets"

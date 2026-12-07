@@ -47,8 +47,8 @@ flowchart LR
 | --- | --- | --- | --- |
 | **沙箱资源指标** | 同节点 Cubelet Pod IP 的 `/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 沙箱 CPU、内存与节点沙箱计数，附带 `cluster` / `node` 标签 |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
-| **组件日志** | `/data/log/<组件>/` 下的组件日志文件（CubeMaster、CubeTemplateCenter、Cubelet、CubeAPI、CubeOps、CubeProxy）；Helm 下另含 `/var/log/pods` 中允许列表内的容器 | one-click：节点 Collector 中的 `filelog` receiver（默认开启，`CUBE_LOGS_COMPONENTS_ENABLED=false` 关闭）；Helm：独立只读 `component-otelcol` DaemonSet（需显式开启） | 从文件末尾开始采集，不回放历史日志；不读取轮转后的 `*.log.N` |
-| **组件指标** | 提供 `/metrics` 的组件（CubeMaster、CubeTemplateCenter） | one-click：安装时可访问的目标加入抓取任务 `cubesandbox-components`；Helm：内置 Prometheus 自动发现带 `prometheus.io/scrape` 注解的 Pod | 带 `component`、`node`、`cluster` 标签；组件提供 `/metrics` 后即可纳入 |
+| **组件日志** | `/data/log/<组件>/` 下的组件日志文件（CubeMaster、CubeTemplateCenter、Cubelet、CubeAPI、CubeOps、CubeProxy）；Helm 下另含 `/var/log/pods` 中允许列表内的容器 | one-click：节点 Collector 中的 `filelog` receiver（默认关闭，`CUBE_LOGS_COMPONENTS_ENABLED=true` 开启）；Helm：独立只读 `component-otelcol` DaemonSet（需显式开启） | 从文件末尾开始采集，不回放历史日志；跟踪刚轮转的文件（`*.log.1` 及 nginx `*.log.<时间戳>`）并排除 `*.gz`，管道内会对常见敏感 query 参数与鉴权头做脱敏 |
+| **组件指标** | 提供 `/metrics` 的组件（CubeMaster、CubeTemplateCenter，以及开启后的 CubeProxy） | one-click：安装时可访问的目标加入抓取任务 `cubesandbox-components`；Helm：内置 Prometheus 自动发现带 `prometheus.io/scrape` 注解的 Pod | 带 `component`、`node`、`cluster` 标签；组件提供 `/metrics` 后即可纳入 |
 
 每个计算节点上的 OTel Collector 通过独立管道分别上报指标和日志，并将文件读取游标与 OTLP 发送队列持久化到本机磁盘（systemd 为 `/var/lib/cube-sandbox/otelcol/storage`，Helm 为 `/var/lib/cube-sandbox/otelcol-k8s`），进程重启或后端短暂抖动时可续传。
 
@@ -269,7 +269,7 @@ kubectl get secret -n cube-system \
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
 - **开启组件日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。这会启动独立的只读 DaemonSet，从文件末尾采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的日志，以及 `hostPaths.dataLog` 下的组件日志文件（`Cubelet/`、`cube-proxy/`）。同时 CubeMaster 和 CubeTemplateCenter 的日志文件会从 Pod 内的 `emptyDir` 改为写到节点上的 `<hostPaths.dataLog>/<CubeMaster|CubeTemplateCenter>/<Pod 名>/`，供该 DaemonSet 读取；Pod 被替换后这些目录不会自动删除。开启前请确认组件日志不含明文密钥。
-- **组件指标**：`observability.enabled=true` 时，CubeMaster 和 CubeTemplateCenter 的 Pod 带有 `prometheus.io/scrape`、`prometheus.io/port`、`prometheus.io/path` 注解，内置 Prometheus 会在当前 namespace 中自动发现它们（抓取任务 `cubesandbox-components`）。外部 Prometheus 也可以按同样的注解抓取。
+- **组件指标**：`observability.enabled=true` 时，CubeMaster 和 CubeTemplateCenter 的 Pod（以及开启 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 时的 CubeProxy Pod）带有 `prometheus.io/scrape`、`prometheus.io/port`、`prometheus.io/path` 注解，内置 Prometheus 会在当前 namespace 中自动发现它们（抓取任务 `cubesandbox-components`）。外部 Prometheus 也可以按同样的注解抓取。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查
@@ -530,8 +530,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY` | `false` | 跳过 ES TLS 校验（仅限临时诊断） |
 | **采集微调** | `CUBE_LOGS_SANDBOX_ID` | `*` | 仅 systemd：限制采集单个沙箱 ID（排障时使用） |
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
-| | `CUBE_LOGS_COMPONENTS_ENABLED` | `true` | 仅 systemd：采集 `/data/log/<组件>/` 下的组件日志文件 |
-| | `CUBE_METRICS_COMPONENT_TARGETS` | `cube-master=127.0.0.1:8089,cube-templatecenter=127.0.0.1:8090` | 仅 systemd：`<组件>=<host>:<port>` 列表；只抓取安装时能访问 `/metrics` 的目标，节点上新增组件后需重新执行安装 |
+| | `CUBE_LOGS_COMPONENTS_ENABLED` | `false` | 仅 systemd：按需开启 `/data/log/<组件>/` 下的组件日志文件采集（开启前请确认日志不含明文密钥，管道内会对常见敏感 query 参数和鉴权头脱敏） |
+| | `CUBE_METRICS_COMPONENT_TARGETS` | `cube-master=127.0.0.1:8089,cube-templatecenter=127.0.0.1:8090,cube-proxy=127.0.0.1:18082` | 仅 systemd：`<组件>=<host>:<port>` 列表；只抓取安装时能访问 `/metrics` 的目标，节点上新增组件后需重新执行安装 |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |

@@ -1806,3 +1806,17 @@ prometheus.io/port: {{ .port | quote }}
 prometheus.io/path: /metrics
 {{- end }}
 {{- end -}}
+
+{{/* Annotate CubeProxy only when metrics are enabled on a non-loopback address reachable by Prometheus. */}}
+{{- define "cube.proxyMetricsAnnotations" -}}
+{{- if and .Values.observability.enabled .Values.cubeProxy.metrics.enabled -}}
+{{- $listen := trim (.Values.cubeProxy.metrics.listen | default "") -}}
+{{- if regexMatch ":[0-9]+$" $listen -}}
+{{- $port := regexReplaceAll "^.*:([0-9]+)$" $listen "$1" -}}
+{{- $host := trimSuffix (printf ":%s" $port) $listen -}}
+{{- if not (or (hasPrefix "127." $host) (eq $host "localhost") (eq $host "[::1]") (eq $host "::1")) -}}
+{{- include "cube.componentMetricsAnnotations" (dict "root" . "port" $port) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

@@ -36,8 +36,10 @@
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
 {{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
 {{- $dataLog := trimSuffix "/" .Values.hostPaths.dataLog -}}
-{{- /* Log files on the node: CubeMaster and TC write per-Pod directories (see cube.componentLogFiles). */ -}}
-{{- $componentLogFiles := dict "cube-master" "CubeMaster/*/*.log" "cube-templatecenter" "CubeTemplateCenter/*/*.log" "cubelet" "Cubelet/*.log" "cube-proxy" "cube-proxy/*.log" -}}
+{{- /* Log files on the node: CubeMaster and TC write per-Pod directories (see cube.componentLogFiles).
+       Include immediate rotated files (*.log.1 for RollFileWriter, *.log.[0-9]* for nginx)
+       and exclude compressed archives so live rotations drain without replaying history. */ -}}
+{{- $componentLogFiles := dict "cube-master" (list "CubeMaster/*/*.log" "CubeMaster/*/*.log.1") "cube-templatecenter" (list "CubeTemplateCenter/*/*.log" "CubeTemplateCenter/*/*.log.1") "cubelet" (list "Cubelet/*.log" "Cubelet/*.log.1") "cube-proxy" (list "cube-proxy/*.log" "cube-proxy/*.log.[0-9]*") -}}
 {{- if and $componentLogsEnabled (not $obs.logs.enabled) -}}
 {{- fail "observability.logs.components.enabled requires observability.logs.enabled=true" -}}
 {{- end -}}
@@ -174,10 +176,14 @@ data:
             field: resource["cubesandbox.component.name"]
             value: {{ $container | quote }}
 {{- end }}
-{{- range $component, $glob := $componentLogFiles }}
+{{- range $component, $globs := $componentLogFiles }}
       filelog/component_file_{{ replace "-" "_" $component }}:
         include:
+{{- range $glob := $globs }}
           - {{ printf "%s/%s" $dataLog $glob | quote }}
+{{- end }}
+        exclude:
+          - {{ printf "%s/**/*.gz" $dataLog | quote }}
         start_at: end
         storage: file_storage
         include_file_path: true
@@ -206,6 +212,13 @@ data:
           - key: cubesandbox.cluster.id
             value: {{ $obs.clusterId | default "cubesandbox" | quote }}
             action: upsert
+      transform/redact_component_logs:
+        error_mode: ignore
+        log_statements:
+          - context: log
+            statements:
+              - replace_pattern(body, "(?i)([?&](?:password|passwd|pwd|secret|token|access_token|refresh_token|id_token|api_key|apikey|authorization|sig|signature|q-signature|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&\\s\"']+", "$$1[REDACTED]")
+              - replace_pattern(body, "(?i)((?:authorization|x-cube-admin-token)[\"'\\s]*[:=][\"'\\s]*(?:bearer\\s+|basic\\s+)?)[^\\s\"',;}]+", "$$1[REDACTED]")
 {{- if ne $logsEs "" }}
       transform/es_flat:
         error_mode: ignore
@@ -288,12 +301,12 @@ data:
 {{- range $container := $componentLogContainers }}
         logs/component_{{ replace "-" "_" $container }}:
           receivers: [filelog/component_{{ replace "-" "_" $container }}]
-          processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
+          processors: [memory_limiter, resource/common, transform/redact_component_logs{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
         logs/component_files:
           receivers: [{{ range $i, $component := keys $componentLogFiles | sortAlpha }}{{ if $i }}, {{ end }}filelog/component_file_{{ replace "-" "_" $component }}{{ end }}]
-          processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
+          processors: [memory_limiter, resource/common, transform/redact_component_logs{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 ---
 apiVersion: apps/v1
@@ -537,7 +550,7 @@ data:
             regex: (.+)
             target_label: __metrics_path__
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
-            regex: (.+)
+            regex: (?:cube-)?(.+)
             replacement: cube-$1
             target_label: component
           - source_labels: [__meta_kubernetes_pod_node_name]

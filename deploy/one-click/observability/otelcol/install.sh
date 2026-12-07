@@ -23,17 +23,20 @@ BIN_PATH="/usr/local/bin/otelcol-contrib"
 UNIT_NAME="cube-sandbox-otelcol.service"
 UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
-# <component> <directory under /data/log>; components absent on a node simply
-# have no files to read.
+# <component> <directory under /data/log> <rotation mode>; components absent
+# on a node simply have no files to read.
+#   roll  = CubeLog RollFileWriter (*.log -> *.log.1)
+#   daily = daily-named *.log files (e.g. cube-api-YYYY-MM-DD.log)
+#   nginx = nginx rotate_nginx_log.sh (*.log -> *.log.<timestamp> before gzip)
 COMPONENT_LOG_DIRS=(
-  "cube-master CubeMaster"
-  "cube-templatecenter CubeTemplateCenter"
-  "cubelet Cubelet"
-  "cube-api CubeAPI"
-  "cube-ops CubeOps"
-  "cube-proxy cube-proxy"
+  "cube-master CubeMaster roll"
+  "cube-templatecenter CubeTemplateCenter roll"
+  "cubelet Cubelet roll"
+  "cube-api CubeAPI daily"
+  "cube-ops CubeOps roll"
+  "cube-proxy cube-proxy nginx"
 )
-DEFAULT_COMPONENT_METRICS_TARGETS="cube-master=127.0.0.1:8089,cube-templatecenter=127.0.0.1:8090"
+DEFAULT_COMPONENT_METRICS_TARGETS="cube-master=127.0.0.1:8089,cube-templatecenter=127.0.0.1:8090,cube-proxy=127.0.0.1:18082"
 
 log() { echo "[cube-otelcol] $*" >&2; }
 die() { echo "[cube-otelcol] ERROR: $*" >&2; exit 1; }
@@ -206,13 +209,13 @@ require_install_config() {
   if [[ -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]]; then
     require_safe_sandbox_glob "CUBE_LOGS_SANDBOX_ID" "${CUBE_LOGS_SANDBOX_ID:-*}"
     require_start_at "CUBE_LOGS_FILE_START_AT" "${CUBE_LOGS_FILE_START_AT:-beginning}"
-    require_bool "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-true}"
+    require_bool "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-false}"
   fi
   local entry
-  for entry in $(component_metrics_targets); do
+  while IFS= read -r entry; do
     [[ "${entry}" =~ ^[a-z0-9-]+=[A-Za-z0-9_.-]+:[0-9]+$ ]] || \
       die "CUBE_METRICS_COMPONENT_TARGETS entries must look like <component>=<host>:<port>, got ${entry}"
-  done
+  done < <(component_metrics_targets)
 }
 
 component_metrics_targets() {
@@ -224,13 +227,13 @@ component_metrics_targets() {
 # component to a node.
 reachable_component_metrics_targets() {
   local entry
-  for entry in $(component_metrics_targets); do
+  while IFS= read -r entry; do
     if curl -fsS --max-time 2 -o /dev/null "http://${entry#*=}/metrics" 2>/dev/null; then
       printf '%s\n' "${entry}"
     else
       log "metrics: ${entry%%=*} is not serving http://${entry#*=}/metrics on this node; not scraping it"
     fi
-  done
+  done < <(component_metrics_targets)
 }
 
 metrics_authorization() {
@@ -308,7 +311,7 @@ write_otel_config() {
   local cluster metrics_url metrics_otlp_endpoint metrics_auth metrics_tenant
   local logs_endpoint es_endpoint es_index es_user es_password es_api_key es_tls_skip
   local logs_enabled logs_exporter_name logs_auth logs_tenant sandbox_glob
-  local file_start_at need_file_storage components_logs component_targets entry component directory
+  local file_start_at need_file_storage components_logs component_targets entry component directory rotate_mode
   cluster="$(cluster_id)"
   metrics_url="${CUBE_METRICS_REMOTE_WRITE_URL:-}"
   metrics_otlp_endpoint="${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}"
@@ -338,7 +341,7 @@ write_otel_config() {
   sandbox_glob="${CUBE_LOGS_SANDBOX_ID:-*}"
   file_start_at="${CUBE_LOGS_FILE_START_AT:-beginning}"
   components_logs="false"
-  if [[ "${logs_enabled}" == "true" && "${CUBE_LOGS_COMPONENTS_ENABLED:-true}" == "true" ]]; then
+  if [[ "${logs_enabled}" == "true" && "${CUBE_LOGS_COMPONENTS_ENABLED:-false}" == "true" ]]; then
     components_logs="true"
   fi
   component_targets=""
@@ -415,11 +418,27 @@ EOF
     fi
     if [[ "${components_logs}" == "true" ]]; then
       for entry in "${COMPONENT_LOG_DIRS[@]}"; do
-        read -r component directory <<<"${entry}"
+        read -r component directory rotate_mode <<<"${entry}"
         cat <<EOF
   filelog/component_${component//-/_}:
     include:
       - /data/log/${directory}/*.log
+EOF
+        case "${rotate_mode}" in
+          roll)
+            cat <<EOF
+      - /data/log/${directory}/*.log.1
+EOF
+            ;;
+          nginx)
+            cat <<EOF
+      - /data/log/${directory}/*.log.[0-9]*
+EOF
+            ;;
+        esac
+        cat <<EOF
+    exclude:
+      - /data/log/${directory}/*.gz
     start_at: end
     storage: file_storage
     include_file_path: true
@@ -507,6 +526,17 @@ EOF
       - key: log_iostream
         value: "none"
         action: insert
+EOF
+    fi
+    if [[ "${components_logs}" == "true" ]]; then
+      cat <<'EOF'
+  transform/redact_component_logs:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "(?i)([?&](?:password|passwd|pwd|secret|token|access_token|refresh_token|id_token|api_key|apikey|authorization|sig|signature|q-signature|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&\\s\"']+", "$$1[REDACTED]")
+          - replace_pattern(body, "(?i)((?:authorization|x-cube-admin-token)[\"'\\s]*[:=][\"'\\s]*(?:bearer\\s+|basic\\s+)?)[^\\s\"',;}]+", "$$1[REDACTED]")
 EOF
     fi
     printf 'exporters:\n'
@@ -696,14 +726,14 @@ EOF
       printf '    logs/components:\n      receivers: ['
       local first="true"
       for entry in "${COMPONENT_LOG_DIRS[@]}"; do
-        read -r component directory <<<"${entry}"
+        read -r component directory rotate_mode <<<"${entry}"
         [[ "${first}" == "true" ]] || printf ', '
         printf 'filelog/component_%s' "${component//-/_}"
         first="false"
       done
       cat <<EOF
 ]
-      processors: [memory_limiter, resource/logs_common, attributes/logs_common, batch]
+      processors: [memory_limiter, resource/logs_common, attributes/logs_common, transform/redact_component_logs, batch]
       exporters: [${logs_exporter_name}]
 EOF
     fi
@@ -766,8 +796,8 @@ EOF
     else
       log "logs: reading sandbox (${CUBE_LOGS_SANDBOX_ID:-*}) records from ${CUBE_LOGS_FILE_START_AT:-beginning} and exporting with OTLP/HTTP as node=${node}"
     fi
-    if [[ "${CUBE_LOGS_COMPONENTS_ENABLED:-true}" == "true" ]]; then
-      log "logs: reading new component log lines under /data/log/<component>/ (CUBE_LOGS_COMPONENTS_ENABLED=false turns this off)"
+    if [[ "${CUBE_LOGS_COMPONENTS_ENABLED:-false}" == "true" ]]; then
+      log "logs: reading new component log lines under /data/log/<component>/ (CUBE_LOGS_COMPONENTS_ENABLED=true)"
     fi
   fi
 }

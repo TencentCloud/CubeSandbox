@@ -253,11 +253,12 @@ def simplify_logs(document, elasticsearch):
             panel["options"]["content"] = (
                 "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. "
                 + ("Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. " if elasticsearch else "Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. ")
-                + "Component logs are the CubeSandbox services' own log files and stdout, collected by one-click and by Helm (observability.logs.components.enabled).")
+                + "Component logs are the CubeSandbox services' own log files and stdout, opt-in via CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).")
         for child in panel.get("panels", []):
             child["gridPos"]["y"] += y - old_y
         y += panel["gridPos"]["h"]
     document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
+    document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
     if elasticsearch:
         for item in document["templating"]["list"]:
             if item["name"] not in ("node", "sandbox_id"):
