@@ -2417,7 +2417,7 @@ mod tests {
     // The host-port endpoint is off unless the deployment opts in: a valid
     // lookup answers 403 without asking CubeMaster.
     #[tokio::test]
-    async fn exposed_port_endpoint_is_forbidden_by_default() {
+    async fn exposed_port_endpoint_is_forbidden_when_disabled() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), false)
             .await
