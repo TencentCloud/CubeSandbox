@@ -296,9 +296,9 @@ configure_bootloader() {
   boot_args="$(shell_quote "$KERNEL_BOOT_ARGS")"
   target_release="$(shell_quote "$TARGET_KERNEL_RELEASE")"
   if [ -x "$(host_path /usr/sbin/grubby)" ]; then
-    host_sh "PVM_KERNEL_BOOT_ARGS=${boot_args}; PVM_TARGET_RELEASE=${target_release}; pvm_kernel=/boot/vmlinuz-\$PVM_TARGET_RELEASE; test -e \"\$pvm_kernel\"; grubby --set-default \"\$pvm_kernel\"; if [ -n \"\$PVM_KERNEL_BOOT_ARGS\" ]; then grubby --update-kernel \"\$pvm_kernel\" --args \"\$PVM_KERNEL_BOOT_ARGS\"; fi"
+    host_sh "PVM_KERNEL_BOOT_ARGS=${boot_args}; PVM_TARGET_RELEASE=${target_release}; pvm_kernel=/boot/vmlinuz-\$PVM_TARGET_RELEASE; test -e \"\$pvm_kernel\" || exit 1; grubby --set-default \"\$pvm_kernel\"; if [ -n \"\$PVM_KERNEL_BOOT_ARGS\" ]; then grubby --update-kernel \"\$pvm_kernel\" --args \"\$PVM_KERNEL_BOOT_ARGS\"; fi"
   elif [ -x "$(host_path /usr/sbin/update-grub)" ] || [ -x "$(host_path /usr/sbin/grub-mkconfig)" ]; then
-    host_sh "PVM_KERNEL_BOOT_ARGS=${boot_args}; PVM_TARGET_RELEASE=${target_release}; test -e \"/boot/vmlinuz-\$PVM_TARGET_RELEASE\"; if [ -f /etc/default/grub ]; then sed -i \"s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\\\"Advanced options for Ubuntu>Ubuntu, with Linux \${PVM_TARGET_RELEASE}\\\"|\" /etc/default/grub; if [ -n \"\$PVM_KERNEL_BOOT_ARGS\" ]; then if grep -q '^GRUB_CMDLINE_LINUX=' /etc/default/grub; then sed -i \"s|^GRUB_CMDLINE_LINUX=\\\"\\(.*\\)\\\"|GRUB_CMDLINE_LINUX=\\\"\\1 \${PVM_KERNEL_BOOT_ARGS}\\\"|\" /etc/default/grub; else printf 'GRUB_CMDLINE_LINUX=\\\"%s\\\"\\n' \"\$PVM_KERNEL_BOOT_ARGS\" >> /etc/default/grub; fi; fi; fi; if command -v update-grub >/dev/null 2>&1; then update-grub; elif command -v grub-mkconfig >/dev/null 2>&1; then grub-mkconfig -o /boot/grub/grub.cfg; fi"
+    host_sh "PVM_KERNEL_BOOT_ARGS=${boot_args}; PVM_TARGET_RELEASE=${target_release}; test -e \"/boot/vmlinuz-\$PVM_TARGET_RELEASE\" || exit 1; if [ -f /etc/default/grub ]; then sed -i \"s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\\\"Advanced options for Ubuntu>Ubuntu, with Linux \${PVM_TARGET_RELEASE}\\\"|\" /etc/default/grub; if [ -n \"\$PVM_KERNEL_BOOT_ARGS\" ]; then if grep -q '^GRUB_CMDLINE_LINUX=' /etc/default/grub; then sed -i \"s|^GRUB_CMDLINE_LINUX=\\\"\\(.*\\)\\\"|GRUB_CMDLINE_LINUX=\\\"\\1 \${PVM_KERNEL_BOOT_ARGS}\\\"|\" /etc/default/grub; else printf 'GRUB_CMDLINE_LINUX=\\\"%s\\\"\\n' \"\$PVM_KERNEL_BOOT_ARGS\" >> /etc/default/grub; fi; fi; fi; if command -v update-grub >/dev/null 2>&1; then update-grub; elif command -v grub-mkconfig >/dev/null 2>&1; then grub-mkconfig -o /boot/grub/grub.cfg; fi"
   else
     fail "no supported bootloader tool found in host root"
   fi
@@ -320,10 +320,11 @@ reboot_count_name() {
 clear_reboot_counts() {
   rm -f "$(host_path "$STATE_DIR/reboot-count")" \
     "$(host_path "$STATE_DIR/boot-args-reboot-count")"
-  if [ -n "${TARGET_KERNEL_RELEASE:-}" ]; then
-    rm -f "$(host_path "$STATE_DIR/$(reboot_count_name reboot-count)")" \
-      "$(host_path "$STATE_DIR/$(reboot_count_name boot-args-reboot-count)")"
-  fi
+  # Drop release-scoped counters from an earlier failed upgrade. IfAbsent fast
+  # path has no TARGET_KERNEL_RELEASE, so a suffix-only cleanup would leave
+  # reboot-count-<release> and the next Always attempt would fail immediately.
+  rm -f "$(host_path "$STATE_DIR")"/reboot-count-* \
+    "$(host_path "$STATE_DIR")"/boot-args-reboot-count-*
 }
 
 request_reboot_or_fail() {
@@ -348,7 +349,7 @@ request_reboot_or_fail() {
     exit 1
   fi
 
-  fail "${not_ready_message}; reboot_enabled=${REBOOT_ENABLED}, reboot_count=${count}/${REBOOT_MAX_COUNT}, missing_boot_args=$(node_prep_missing_boot_args)"
+  fail "${not_ready_message}; reboot_enabled=${REBOOT_ENABLED}, reboot_count=${count}/${REBOOT_MAX_COUNT}, missing_boot_args=$(node_prep_missing_boot_args), current_kernel=${current_kernel:-unknown}, desired_pattern=${DESIRED_KERNEL_PATTERN}"
 }
 
 current_kernel="$(uname -r || true)"
@@ -391,6 +392,14 @@ fi
 if [ -n "$TARGET_KERNEL_RELEASE" ]; then
   log "expected kernel from packaged artifact: ${TARGET_KERNEL_RELEASE}"
   [ "$current_kernel" = "$TARGET_KERNEL_RELEASE" ] || package_matches=0
+fi
+
+# Fail before drain, install, or reboot when the packaged release cannot satisfy
+# the configured pattern. helm --reuse-values keeps a previous chart default
+# such as pvm.host, which does not match an *.cubesandbox.oc9.* RPM release.
+if [ -n "$TARGET_KERNEL_RELEASE" ] && [ -n "$DESIRED_KERNEL_PATTERN" ] \
+  && ! printf '%s' "$TARGET_KERNEL_RELEASE" | grep -q "$DESIRED_KERNEL_PATTERN"; then
+  fail "packaged kernel ${TARGET_KERNEL_RELEASE} does not match DESIRED_KERNEL_PATTERN=${DESIRED_KERNEL_PATTERN}; update bootstrap.pvmHostKernel.desiredKernelPattern before upgrading (helm --reuse-values keeps the previous chart default)"
 fi
 
 # Fast path: live kernel matches the pattern and, when a package is staged,

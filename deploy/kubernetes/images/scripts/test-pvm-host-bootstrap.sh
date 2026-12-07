@@ -73,7 +73,12 @@ shift
 if [ "${1:-}" = /bin/sh ] && [ "${2:-}" = -c ]; then
   cmd="$3"
   case "$cmd" in
-    "command -v dnf"*) exit 1 ;;
+    "command -v dnf"*)
+      if [ "${TEST_HAS_DNF:-0}" = 1 ]; then
+        exit 0
+      fi
+      exit 1
+      ;;
     "command -v rpm"*) exit 0 ;;
     *"rpm -ivh"*) printf '%s\n' "$cmd" >> "$TEST_LOG" ;;
     *"rpm -Uvh"*) printf '%s\n' "$cmd" >> "$TEST_LOG" ;;
@@ -128,6 +133,10 @@ reset_state() {
 run_bootstrap() {
   reset_state
   write_rpms
+  if [ -n "${TEST_SEED_REBOOT_COUNT:-}" ]; then
+    mkdir -p "$TMP_DIR/host/state"
+    printf '1\n' > "$TMP_DIR/host/state/${TEST_SEED_REBOOT_COUNT}"
+  fi
   PATH="$TMP_DIR/bin:$PATH" \
   TEST_LOG="$TMP_DIR/bootstrap.log" \
   KUBECTL_LOG="$TMP_DIR/kubectl.log" \
@@ -143,7 +152,7 @@ run_bootstrap() {
   PVM_KERNEL_DEVEL_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-devel.rpm" \
   PVM_KERNEL_HEADERS_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-headers.rpm" \
   PVM_KERNEL_DEB_PATH="${PVM_KERNEL_DEB_PATH:-$TMP_DIR/artifacts/missing.deb}" \
-  DESIRED_KERNEL_PATTERN='cubesandbox\.\(oc9\|pvm\.host\)' \
+  DESIRED_KERNEL_PATTERN="${DESIRED_KERNEL_PATTERN:-cubesandbox\\.\\(oc9\\|pvm\\.host\\)}" \
   KERNEL_BOOT_ARGS= \
   REBOOT_COORDINATED=true \
   NODE_NAME=test-node \
@@ -380,5 +389,56 @@ if grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"; then
   exit 1
 fi
 grep -q 'dpkg -i' "$TMP_DIR/bootstrap.log"
+
+# 10. A stale desiredKernelPattern (for example pvm.host kept by helm --reuse-values)
+#     must fail before any package install or reboot.
+TEST_UNAME="$STOCK_RELEASE" \
+DESIRED_KERNEL_PATTERN='pvm.host' \
+REBOOT_ENABLED=true \
+REBOOT_MAX_COUNT=1 \
+  run_bootstrap && {
+  echo "stale desiredKernelPattern unexpectedly installed the packaged kernel" >&2
+  exit 1
+}
+grep -q 'does not match DESIRED_KERNEL_PATTERN' "$TMP_DIR/output.log"
+if grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"; then
+  echo "stale desiredKernelPattern reached rpm install" >&2
+  exit 1
+fi
+if grep -q 'grubby' "$TMP_DIR/bootstrap.log"; then
+  echo "stale desiredKernelPattern reached the bootloader" >&2
+  exit 1
+fi
+unset DESIRED_KERNEL_PATTERN
+
+# 11. Hosts with dnf install the five-package set through dnf, not rpm -ivh.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_HAS_DNF=1 \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "dnf install unexpectedly skipped the required reboot" >&2
+  exit 1
+}
+grep -F "dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3" "$TMP_DIR/bootstrap.log" >/dev/null
+if grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"; then
+  echo "dnf host fell back to rpm -ivh" >&2
+  exit 1
+fi
+unset TEST_HAS_DNF
+
+# 12. IfAbsent fast path clears release-scoped reboot counters left by a failed upgrade.
+TEST_UNAME="$LEGACY_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+TEST_SEED_REBOOT_COUNT="reboot-count-${OC9_RELEASE}" \
+REBOOT_ENABLED=true \
+REBOOT_MAX_COUNT=1 \
+  run_bootstrap
+grep -q 'upgradePolicy=IfAbsent; fast path' "$TMP_DIR/output.log"
+if [ -e "$TMP_DIR/host/state/reboot-count-${OC9_RELEASE}" ]; then
+  echo "IfAbsent fast path left reboot-count-${OC9_RELEASE}" >&2
+  exit 1
+fi
+unset TEST_SEED_REBOOT_COUNT
 
 echo "PVM host bootstrap tests passed"

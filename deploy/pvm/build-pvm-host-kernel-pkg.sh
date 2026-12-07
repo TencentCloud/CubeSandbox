@@ -96,10 +96,12 @@ install_dist_rpm_builddeps() {
         return 0
     fi
 
-    log "Generating kernel.spec to resolve dist-rpm BuildRequires"
+    local dist="${DIST_RPM_DIST:-oc9}"
+    dist="${dist#.}"
+    log "Generating kernel.spec to resolve dist-rpm BuildRequires (DIST=${dist})"
     (
         cd "${SRC_DIR}"
-        make dist-specfile CONFIG="generic-release"
+        make dist-specfile CONFIG="generic-release" DIST="${dist}"
     )
 
     local spec="${SRC_DIR}/dist/rpm/SOURCES/kernel.spec"

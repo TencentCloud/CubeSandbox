@@ -714,12 +714,16 @@ jobs:
           shopt -s nullglob
           core_matches=(/tmp/cube-pvm-host-dl/kernel-core-[0-9]*.x86_64.rpm)
           shopt -u nullglob
-          if [[ "${#core_matches[@]}" -ne 1 ]]; then
-            echo "expected exactly one kernel-core RPM on ${KERNEL_PVM_RELEASE_TAG}, found ${#core_matches[@]}" >&2
+          if [[ "${#core_matches[@]}" -eq 0 ]]; then
+            echo "pinned PVM release ${KERNEL_PVM_RELEASE_TAG} has no kernel-core RPM (split host RPM contract); update deploy/release-assets.yaml" >&2
             ls -la /tmp/cube-pvm-host-dl >&2 || true
             exit 1
           fi
-          rpm_version="$(basename "${core_matches[0]}")"
+          mapfile -t core_matches < <(printf '%s\n' "${core_matches[@]}" | sort -V)
+          if [[ "${#core_matches[@]}" -gt 1 ]]; then
+            echo "multiple kernel-core RPMs on ${KERNEL_PVM_RELEASE_TAG}; using newest $(basename "${core_matches[${#core_matches[@]}-1]}")" >&2
+          fi
+          rpm_version="$(basename "${core_matches[${#core_matches[@]}-1]}")"
           rpm_version="${rpm_version#kernel-core-}"
           rpm_version="${rpm_version%.x86_64.rpm}"
           kernel_version="${rpm_version%%-*}"

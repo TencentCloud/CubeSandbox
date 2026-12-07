@@ -499,7 +499,7 @@ Run all commands below as **root** (`sudo su root`) on each compute node.
   3. After rebooting, load and persist `kvm_pvm`:
 
   ```bash
-  uname -r               # Expected to include opencloudos9.cubesandbox.pvm.host
+  uname -r               # Expected to include cubesandbox
   modprobe kvm_pvm
   echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
   ls -la /dev/kvm
@@ -751,7 +751,7 @@ df -T /data/cubelet            # Expected: xfs
 ls -la /dev/kvm                # Expected: present and readable/writable
 
 # PVM VMs only:
-uname -r                       # Expected: includes opencloudos9.cubesandbox.pvm.host
+uname -r                       # Expected: includes cubesandbox
 lsmod | grep kvm_pvm           # Expected: kvm_pvm loaded
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # Expected: =1
 ```

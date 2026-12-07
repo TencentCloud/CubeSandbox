@@ -266,7 +266,7 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
   --set "nodeRollout.nodes={<node>}"
 ```
 
-   未打 `maintenance` 污点的存量节点会被跳过保护，不会发生驱逐或重启。
+   未打 `maintenance` 污点的节点不会被驱逐、换核或重启（会在变更前直接拦截）。
 
 4. 节点重启恢复后，确认 `uname -r` 已切到新内核且 `kvm_pvm` 正常（维护污点会在节点就绪后自动清除）。取消节点隔离并推进下一批；全部完成后将 `bootstrap.pvmHostKernel.upgradePolicy` 改回默认值 `IfAbsent`。
 

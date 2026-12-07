@@ -54,10 +54,12 @@ ONE_CLICK_ARCH="${ONE_CLICK_ARCH:-amd64}"
 MIRROR="${MIRROR:-}"
 ONE_CLICK_ARTIFACT="${ONE_CLICK_ARTIFACT:-cube-sandbox-one-click-${VERSION}-${ONE_CLICK_ARCH}.tar.gz}"
 PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
-PVM_KERNEL_META_RPM_ARTIFACT="${PVM_KERNEL_META_RPM_ARTIFACT:-kernel-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
-PVM_KERNEL_MODULES_RPM_ARTIFACT="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-kernel-modules-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
-PVM_KERNEL_DEVEL_RPM_ARTIFACT="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-kernel-devel-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
-PVM_KERNEL_HEADERS_RPM_ARTIFACT="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-kernel-headers-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+# Empty companion names are derived from PVM_KERNEL_RPM_ARTIFACT so overriding
+# only the kernel-core filename cannot leave the other four packages behind.
+PVM_KERNEL_META_RPM_ARTIFACT="${PVM_KERNEL_META_RPM_ARTIFACT:-}"
+PVM_KERNEL_MODULES_RPM_ARTIFACT="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-}"
+PVM_KERNEL_DEVEL_RPM_ARTIFACT="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-}"
+PVM_KERNEL_HEADERS_RPM_ARTIFACT="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-}"
 PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbc75224fca7e_6.6.117-gbc75224fca7e-1_amd64.deb}"
 case "${MIRROR}" in
   cn|CN|cnb|CNB)
@@ -1048,6 +1050,13 @@ derive_pvm_rpm_url() {
   printf '%s%s-%s\n' "${core_url%%kernel-core-*}" "${package_name}" "${core_url##*kernel-core-}"
 }
 
+derive_pvm_rpm_artifact() {
+  local core_artifact="$1"
+  local package_name="$2"
+  [[ "${core_artifact}" == kernel-core-* ]] || return 1
+  printf '%s-%s\n' "${package_name}" "${core_artifact#kernel-core-}"
+}
+
 fill_pvm_host_package_urls() {
   local pvm_base custom_core_url=0
   load_release_asset_pins
@@ -1055,16 +1064,21 @@ fill_pvm_host_package_urls() {
   [[ -n "${PVM_KERNEL_RPM_URL}" ]] && custom_core_url=1
   PVM_KERNEL_RPM_URL="${PVM_KERNEL_RPM_URL:-${pvm_base}/${PVM_KERNEL_RPM_ARTIFACT}}"
   PVM_KERNEL_DEB_URL="${PVM_KERNEL_DEB_URL:-${pvm_base}/${PVM_KERNEL_DEB_ARTIFACT}}"
+  local meta_artifact modules_artifact devel_artifact headers_artifact
+  meta_artifact="${PVM_KERNEL_META_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel || true)}"
+  modules_artifact="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-modules || true)}"
+  devel_artifact="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-devel || true)}"
+  headers_artifact="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-headers || true)}"
   if [[ "${custom_core_url}" == "1" ]]; then
     PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel || true)}"
     PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-modules || true)}"
     PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-devel || true)}"
     PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-headers || true)}"
   else
-    PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-${pvm_base}/${PVM_KERNEL_META_RPM_ARTIFACT}}"
-    PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-${pvm_base}/${PVM_KERNEL_MODULES_RPM_ARTIFACT}}"
-    PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-${pvm_base}/${PVM_KERNEL_DEVEL_RPM_ARTIFACT}}"
-    PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-${pvm_base}/${PVM_KERNEL_HEADERS_RPM_ARTIFACT}}"
+    PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-${pvm_base}/${meta_artifact}}"
+    PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-${pvm_base}/${modules_artifact}}"
+    PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-${pvm_base}/${devel_artifact}}"
+    PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-${pvm_base}/${headers_artifact}}"
   fi
   [[ -n "${PVM_KERNEL_META_RPM_URL}" && -n "${PVM_KERNEL_MODULES_RPM_URL}" \
     && -n "${PVM_KERNEL_DEVEL_RPM_URL}" && -n "${PVM_KERNEL_HEADERS_RPM_URL}" ]] \

@@ -266,7 +266,7 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
   --set "nodeRollout.nodes={<node>}"
 ```
 
-   Nodes without the `maintenance` taint are left untouched and will not be rebooted.
+   The upgrade stops before draining, changing kernels, or rebooting any node without the `maintenance` taint.
 
 4. After the node reboots, confirm the new kernel (`uname -r`) and `modprobe kvm_pvm`. The maintenance taint is cleared automatically once the node is ready. Uncordon the node, repeat for the remaining batches, and return `bootstrap.pvmHostKernel.upgradePolicy` to its default (`IfAbsent`) when finished.
 

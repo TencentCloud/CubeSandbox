@@ -265,7 +265,6 @@ jobs:
 
       - name: Build DEB package
         run: |
-          DIST_RPM_DIST=oc9 \
           WORK_DIR="${GITHUB_WORKSPACE}/pvm-host-build" \
           OUTPUT_DIR="${GITHUB_WORKSPACE}/pvm-host-build/output" \
             bash deploy/pvm/build-pvm-host-kernel-pkg.sh
@@ -358,6 +357,18 @@ jobs:
               exit 1
             fi
           done
+          core_rpm=(pvm-host-build/output/kernel-core-[0-9]*.oc9.x86_64.rpm)
+          config_dir="$(mktemp -d)"
+          (
+            cd "${config_dir}"
+            rpm2cpio "${core_rpm[0]}" | cpio -id --quiet
+          )
+          config_file=( "${config_dir}"/boot/config-* )
+          if [[ ! -f "${config_file[0]}" ]] || ! grep -q '^CONFIG_KVM_PVM=m$' "${config_file[0]}"; then
+            echo "kernel-core ${core_rpm[0]} is missing CONFIG_KVM_PVM=m" >&2
+            exit 1
+          fi
+          rm -rf "${config_dir}"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4

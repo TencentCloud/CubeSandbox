@@ -3540,11 +3540,12 @@ step6_replace_kernel() {
 			if printf '%s' "$current_kernel" | grep -q 'cubesandbox\.\(oc9\|pvm\.host\)'; then
 				local kvm_check
 				kvm_check=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
-				if echo "$kvm_check" | grep -q "kvm_pvm"; then
-					echo -e "  ${GREEN}✓ ${label} is already running PVM kernel ${current_kernel} (/dev/kvm + kvm_pvm ready); skipping replacement${NC}"
-					echo -e "  ${CYAN}  (set CUBE_UPGRADE_PVM_KERNEL=1 to upgrade to ${kernel_release})${NC}"
-					return 0
+				if ! echo "$kvm_check" | grep -q "kvm_pvm"; then
+					echo -e "  ${YELLOW}⚠ ${label} is already on PVM kernel ${current_kernel}, but kvm_pvm was not confirmed; still skipping replacement${NC}"
 				fi
+				echo -e "  ${GREEN}✓ ${label} is already running PVM kernel ${current_kernel}; skipping replacement${NC}"
+				echo -e "  ${CYAN}  (set CUBE_UPGRADE_PVM_KERNEL=1 to upgrade to ${kernel_release})${NC}"
+				return 0
 			fi
 		fi
 	fi
@@ -3822,17 +3823,26 @@ step7_reboot_and_verify() {
 
 		echo -e "  ${YELLOW}New kernel version: ${new_kernel}${NC}"
 
-		if echo "$new_kernel" | grep -qi "cubesandbox"; then
+		local kernel_ok=0
+		if [ "$upgrade_pvm" = "1" ] || [ "$upgrade_pvm" = "true" ] \
+			|| [ "${REINSTALL:-0}" = "1" ] || [ "${REINSTALL:-0}" = "true" ]; then
+			if [ "$new_kernel" = "$target_release" ]; then
+				kernel_ok=1
+			fi
+		elif echo "$new_kernel" | grep -qi "cubesandbox"; then
+			kernel_ok=1
+		fi
+		if [ "$kernel_ok" -eq 1 ]; then
 			echo ""
 			_draw_box "${GREEN}" "Kernel replacement succeeded! CubeSandbox PVM kernel"
 		else
 			echo ""
-			_draw_box "${RED}" "Kernel verification failed! No cubesandbox marker"
+			_draw_box "${RED}" "Kernel verification failed"
 			# The node booted the wrong kernel (grub default / cmdline did not take).
-			# Fail now: proceeding would only resurface as a confusing "/dev/kvm
-			# missing" / compute-install failure later. The caller records this node
-			# as failed; re-run create.sh (optionally TENCENTCLOUD_REINSTALL=1) to retry.
-			echo -e "  ${YELLOW}Node did not boot the CubeSandbox PVM kernel (uname -r: ${new_kernel:-unknown}); aborting this node.${NC}"
+			# An upgrade must land on target_release; a legacy cubesandbox kernel is
+			# not success. Fail now so this does not resurface later as a missing
+			# /dev/kvm error. Re-run create.sh (optionally TENCENTCLOUD_REINSTALL=1).
+			echo -e "  ${YELLOW}Node did not boot the expected CubeSandbox PVM kernel (uname -r: ${new_kernel:-unknown}; upgrade expects ${target_release}); aborting this node.${NC}"
 			return 1
 		fi
 
