@@ -51,22 +51,40 @@ def selector(metric, level, guest=False, node_only=False):
 def panel_builder():
     panels = []
     y = 0
+    next_id = 0
+    active_row = None
+    row_y = 0
 
-    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None):
-        nonlocal y
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None, collapsed=False):
+        nonlocal y, next_id, active_row, row_y
+        next_id += 1
         width = 24 if full or kind in ("row", "text", "table") else 12
         h = height if height is not None else (1 if kind == "row" else 5 if kind == "text" else 8)
-        last = panels[-1] if panels else None
+        if kind == "row":
+            active_row = None
+            x, py = 0, y
+            y += h
+            panel = {"id": next_id, "title": title, "type": kind,
+                     "gridPos": {"h": h, "w": width, "x": x, "y": py}, "description": description,
+                     "collapsed": collapsed, "panels": []}
+            panels.append(panel)
+            if collapsed:
+                active_row = panel
+                row_y = y
+            return panel
+        container = active_row["panels"] if active_row is not None else panels
+        last = container[-1] if container else None
         if width == 12 and last and last["gridPos"]["w"] == 12 and last["gridPos"]["x"] == 0:
             x, py = 12, last["gridPos"]["y"]
+        elif active_row is not None:
+            x, py = 0, row_y
+            row_y += h
         else:
             x, py = 0, y
             y += h
-        panel = {"id": len(panels) + 1, "title": title, "type": kind,
+        panel = {"id": next_id, "title": title, "type": kind,
                  "gridPos": {"h": h, "w": width, "x": x, "y": py}, "description": description}
-        if kind == "row":
-            panel.update(collapsed=False, panels=[])
-        elif kind == "text":
+        if kind == "text":
             panel["options"] = {"mode": "markdown", "content": description}
         else:
             table = kind == "table"
@@ -81,7 +99,7 @@ def panel_builder():
                 options={"showHeader": True, "cellHeight": "sm"} if table else
                         {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]},
                          "tooltip": {"mode": "multi", "sort": "desc"}})
-        panels.append(panel)
+        container.append(panel)
         return panel
 
     return panels, add
@@ -89,9 +107,21 @@ def panel_builder():
 
 def dashboard(level):
     panels, base_add = panel_builder()
+    node_count = selector("cubesandbox_node_sandbox_count", level, node_only=True)
+    node_available = selector("cubesandbox_node_sandbox_available_count", level, node_only=True)
+    heartbeat = f"0 * sum(max by (cluster,node) ({node_count}))"
 
-    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False):
-        panel = base_add(title, queries, unit, kind, description, full)
+    def anchor_zero(expr, label_text=""):
+        fallback = heartbeat
+        for label in ("sandbox_id", "container_id"):
+            if "{{" + label + "}}" in label_text:
+                fallback = f'label_replace({fallback}, "{label}", "none", "", "")'
+        return f"({expr}) or on() ({fallback})"
+
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, collapsed=False, zero_fill=True):
+        if kind == "timeseries" and zero_fill and queries:
+            queries = [(anchor_zero(expr, label_text), label_text) for expr, label_text in queries]
+        panel = base_add(title, queries, unit, kind, description, full, collapsed=collapsed)
         if kind == "table":
             target_level = "node" if level == "cluster" else "sandbox"
             url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
@@ -123,32 +153,33 @@ def dashboard(level):
              "Host Sandbox measures the host cgroup (including runtime); Guest Workload measures the workload inside the sandbox. "
              "These are sandbox resource totals, **not physical node/cluster capacity**, and must not be added together. "
              "CPU rates are cores; throttled time is seconds/second. Limits are sums of exported finite limits, not physical capacity. "
-             "No sample is not zero. Guest rates exclude observed epoch-change windows; they are not exact rollback accounting. "
+             "When node heartbeat metrics (`cubesandbox_node_sandbox_count`) are arriving, aggregate time-series panels with no matching workload or limit series fall back to 0 so healthy idle clusters stay distinct from lost telemetry (which renders as No data). "
+             "A finite-limit value of 0 means no finite cgroup limit was exported; unlimited limits are omitted and are not a zero cap. "
+             "Guest Workload and Guest lifecycle rows are collapsed by default because Cubelet defaults to `export_scopes = [\"host_sandbox\"]`; expand them when `guest_workload` or `all` is enabled. "
+             "Guest rates exclude observed epoch-change windows; they are not exact rollback accounting. "
              "Dropdowns are scoped by cluster → node → sandbox → guest container, and refresh with the selected time range. "
              "Node inventory counters are node context, not a sandbox running-state count.")
     add("About", kind="text", description=about)
     add("Inventory and sample coverage", kind="row")
-    node_count = selector("cubesandbox_node_sandbox_count", level, node_only=True)
-    node_available = selector("cubesandbox_node_sandbox_available_count", level, node_only=True)
-    add("Node context: sandbox inventory / available samples", [(f"sum(max by (cluster,node) ({node_count}))", "Inventory"), (f"sum(max by (cluster,node) ({node_available}))", "Available samples")])
+    add("Node context: sandbox inventory / available samples", [(f"sum(max by (cluster,node) ({node_count}))", "Inventory"), (anchor_zero(f"sum(max by (cluster,node) ({node_available}))", "Available samples"), "Available samples")], zero_fill=False)
     add("Host / guest sampled workloads", [(f'count({s("cubesandbox_host_sandbox_memory_current_bytes")})', "Host samples"), (f'count({s("cubesandbox_guest_workload_memory_current_bytes", True)})', "Guest samples")])
     for guest in (False, True):
         prefix = "cubesandbox_guest_workload_" if guest else "cubesandbox_host_sandbox_"
         scope_name = "Guest Workload" if guest else "Host Sandbox"
-        add(scope_name + " · CPU", kind="row")
+        add(scope_name + " · CPU", kind="row", collapsed=guest)
         usage = prefix + "cpu_usage_seconds_total"
         limit = prefix + "cpu_limit_cores"
         add("CPU usage / exported limit", [(aggregate(rate(usage, guest), guest), legend("Usage", guest)), (aggregate(s(limit, guest), guest), legend("Finite limit", guest))], "cores")
         match = identity if guest else "cluster,node,sandbox_id"
         utilization = f'100 * {aggregate(f"({rate(usage, guest)} and on ({match}) ({s(limit, guest)} > 0))", guest)} / {aggregate(f"(({s(limit, guest)} > 0) and on ({match}) {rate(usage, guest)})", guest)}'
-        add("CPU utilization · positive-limit samples only", [(utilization, legend("Utilization", guest))], "percent", description="Usage and denominator include only identities with an exported positive CPU limit.")
+        add("CPU utilization · positive-limit samples only", [(utilization, legend("Utilization", guest))], "percent", description="Usage and denominator include only identities with an exported positive CPU limit. Falls back to 0 while node metrics are reporting.")
         add("CPU user / system usage", [(aggregate(rate(prefix + "cpu_user_seconds_total", guest), guest), legend("User", guest)), (aggregate(rate(prefix + "cpu_system_seconds_total", guest), guest), legend("System", guest))], "cores")
         add("CPU throttled time rate", [(aggregate(rate(prefix + "cpu_throttled_seconds_total", guest), guest), legend("Throttled s/s", guest))], "short")
         periods = aggregate(rate(prefix + "cpu_periods_total", guest), guest)
         throttled = aggregate(rate(prefix + "cpu_throttled_periods_total", guest), guest)
         add("CPU scheduling / throttled periods per second", [(periods, legend("Periods/s", guest)), (throttled, legend("Throttled periods/s", guest))], "ops")
         add("CPU throttled-period ratio", [(f"100 * {throttled} / ({periods} > 0)", legend("Throttled periods", guest))], "percent")
-        add(scope_name + " · Memory", kind="row")
+        add(scope_name + " · Memory", kind="row", collapsed=guest)
         current = prefix + "memory_current_bytes"
         memory_limit = prefix + "memory_limit_bytes"
         failures = prefix + "memory_failures_total"
@@ -160,7 +191,7 @@ def dashboard(level):
         if level != "sandbox":
             group = "cluster,node" if level == "cluster" else "cluster,node,sandbox_id"
             add("Workload memory · drill down", [(f'sum by ({group}) ({s(current, guest)})', "Memory")], "bytes", "table", full=True)
-    add("Guest lifecycle · current epoch", kind="row")
+    add("Guest lifecycle · current epoch", kind="row", collapsed=True)
     epoch = s("cubesandbox_guest_workload_metrics_epoch", True)
     started = s("cubesandbox_guest_workload_metrics_epoch_start_time_seconds", True)
     add("Current guest epoch generation", [(epoch, "{{node}} / {{sandbox_id}} / {{container_id}}")], "short", "table", description="Generation is an identity-local gauge, never sum generations across workloads.", full=True)
