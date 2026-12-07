@@ -1320,6 +1320,46 @@ pub struct SetTimeoutRequest {
     pub timeout: i32,
 }
 
+/// Request body for POST /sandboxes/{id}/volumes.
+///
+/// Mounts one existing plugin volume into a running sandbox. The same volume
+/// at the same path and read-only flag is success; a different path or flag
+/// is rejected by CubeMaster.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AttachVolumeRequest {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    /// Absolute container path below `/`.
+    pub path: String,
+    #[serde(rename = "readOnly", default)]
+    pub read_only: bool,
+}
+
+/// Rejects a volume id or mount path CubeMaster would refuse, so the public
+/// API returns 400 before the node call.
+pub fn validate_attach_volume(req: &AttachVolumeRequest) -> Result<(), String> {
+    let volume_id = req.volume_id.trim();
+    if volume_id.is_empty()
+        || volume_id.len() > 128
+        || volume_id == "."
+        || volume_id == ".."
+        || volume_id.contains('/')
+        || volume_id.contains('\0')
+        || volume_id.chars().any(char::is_whitespace)
+    {
+        return Err("invalid volume id".to_string());
+    }
+    let path = req.path.trim();
+    if !path.starts_with('/')
+        || path == "/"
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err("container path must be an absolute path below /".to_string());
+    }
+    Ok(())
+}
+
 /// Validates the timeout value for SetTimeoutRequest.
 ///
 /// Accepts:

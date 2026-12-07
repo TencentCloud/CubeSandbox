@@ -135,7 +135,7 @@ function validateVolumeId(volumeId: string): string {
   return volumeId;
 }
 
-function resolveVolumeId(volume: Volume | VolumeInfo | string): string {
+export function resolveVolumeId(volume: Volume | VolumeInfo | string): string {
   if (volume instanceof Volume || volume instanceof VolumeInfo) {
     return volume.volumeId;
   }
@@ -152,7 +152,7 @@ function resolveVolumeId(volume: Volume | VolumeInfo | string): string {
  * POSIX path with no ``.``/``..`` segments. The backend validates as well;
  * this turns a malicious or typo'd path into a clean error at the call site.
  */
-function validateMountPath(path: string): string {
+export function validateMountPath(path: string): string {
   if (typeof path !== "string" || !path) {
     throw new Error(`volume mount path must be a non-empty string, got ${JSON.stringify(path)}`);
   }

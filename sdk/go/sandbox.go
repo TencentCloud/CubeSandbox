@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -183,6 +184,59 @@ func (s *Sandbox) Resume(ctx context.Context, timeout *time.Duration) error {
 		payload["timeout"] = timeoutPayloadSeconds(*timeout)
 	}
 	return s.client.doJSON(ctx, http.MethodPost, path, payload, nil, http.StatusOK, http.StatusCreated, http.StatusNoContent)
+}
+
+// AttachVolume mounts an existing plugin volume into this running sandbox
+// (POST /sandboxes/:id/volumes).
+//
+// path must be an absolute container path below "/". Sending the same volume,
+// path, and read-only flag again succeeds. A different path or flag is rejected.
+//
+// A missing volume is ErrVolumeNotFound. A missing sandbox is ErrSandboxNotFound.
+// 409 means the sandbox is paused, not running, or the shim cannot hot-plug.
+//
+// The call uses a 160s budget so it is not cut off by the 30s control-plane
+// default while CubeAPI waits up to 120s.
+func (s *Sandbox) AttachVolume(ctx context.Context, volumeID, path string, readOnly bool) error {
+	if err := s.ensureClient(); err != nil {
+		return err
+	}
+	volumeID = strings.TrimSpace(volumeID)
+	path = strings.TrimSpace(path)
+	if err := validateVolumeID(volumeID); err != nil {
+		return err
+	}
+	if err := validateAttachPath(path); err != nil {
+		return err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, attachVolumeRequestTimeout)
+		defer cancel()
+	}
+	httpClient := *s.client.controlHTTP
+	httpClient.Timeout = 0
+	reqPath := "/sandboxes/" + url.PathEscape(s.SandboxID) + "/volumes"
+	payload := map[string]any{
+		"volumeID": volumeID,
+		"path":     path,
+		"readOnly": readOnly,
+	}
+	return s.client.doJSONWith(&httpClient, ctx, http.MethodPost, reqPath, payload, nil, http.StatusNoContent)
+}
+
+const attachVolumeRequestTimeout = 160 * time.Second
+
+func validateAttachPath(path string) error {
+	if path == "" || !strings.HasPrefix(path, "/") || path == "/" || strings.ContainsRune(path, 0) {
+		return fmt.Errorf("cubesandbox: container path must be an absolute path below /")
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("cubesandbox: container path must not contain '.' or '..'")
+		}
+	}
+	return nil
 }
 
 // SetTimeout updates the sandbox idle timeout (POST /sandboxes/:id/timeout).

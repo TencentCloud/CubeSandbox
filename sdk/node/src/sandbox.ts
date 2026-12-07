@@ -13,6 +13,7 @@ import {
   CubeSandboxError,
   SandboxNotFoundError,
   TemplateNotFoundError,
+  VolumeNotFoundError,
 } from "./exceptions.js";
 import { Filesystem } from "./filesystem.js";
 import { Execution, SnapshotInfo } from "./models.js";
@@ -25,7 +26,12 @@ import {
 import { Pty } from "./pty.js";
 import { createIdleTimeout, parseNdjsonStream, type RunCodeCallbacks } from "./stream.js";
 import { buildDataDispatcher, controlFetch, dataScheme } from "./transport.js";
-import { serializeVolumeMounts, type VolumeMountsArg } from "./volume.js";
+import {
+  resolveVolumeId,
+  serializeVolumeMounts,
+  validateMountPath,
+  type VolumeMountsArg,
+} from "./volume.js";
 
 export const JUPYTER_PORT = 49999;
 /** Port the in-sandbox ``mcp-gateway`` listens on (E2B-compatible). */
@@ -259,8 +265,12 @@ async function checkControlResponse(resp: {
     throw new AuthenticationError(msg, code);
   }
   if (code === 404) {
-    if (msg.toLowerCase().includes("template")) {
+    const lower = msg.toLowerCase();
+    if (lower.includes("template")) {
       throw new TemplateNotFoundError(msg, code);
+    }
+    if (lower.includes("volume not found")) {
+      throw new VolumeNotFoundError(msg, code);
     }
     throw new SandboxNotFoundError(msg, code);
   }
@@ -861,6 +871,37 @@ export class Sandbox {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    await checkControlResponse(resp);
+  }
+
+  /**
+   * POST /sandboxes/:id/volumes — mount an existing volume into this sandbox.
+   *
+   * `volume` is a Volume, VolumeInfo, or volume id. `path` is an absolute
+   * container path below `/`. The same volume, path, and readOnly flag can
+   * be sent again. A different path or flag is rejected.
+   */
+  async attachVolume(
+    volume: Parameters<typeof resolveVolumeId>[0],
+    path: string,
+    readOnly = false,
+  ): Promise<void> {
+    const volumeID = resolveVolumeId(volume);
+    const mountPath = validateMountPath(path);
+    if (mountPath === "/") {
+      throw new Error("volume mount path must be below '/'");
+    }
+    // Match CubeAPI's 120s pause/resume budget, plus the same headroom Python uses.
+    const resp = await controlFetch(
+      this.config,
+      `${this.config.apiUrl}/sandboxes/${this.sandboxId}/volumes`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ volumeID, path: mountPath, readOnly }),
+        signal: AbortSignal.timeout(160_000),
+      },
+    );
     await checkControlResponse(resp);
   }
 

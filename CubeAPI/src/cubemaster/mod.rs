@@ -179,6 +179,25 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// POST /cube/sandbox/volume/attach — mount one plugin volume into a running sandbox.
+    pub async fn attach_sandbox_volume(
+        &self,
+        req: &SandboxAttachVolumeRequest,
+    ) -> Result<SandboxAttachVolumeResponse, CubeMasterError> {
+        let url = format!("{}/cube/sandbox/volume/attach", self.base_url);
+        let mut headers = reqwest::header::HeaderMap::new();
+        crate::telemetry::inject(&mut headers);
+        let resp = self
+            .inner
+            .post(&url)
+            .headers(headers)
+            .json(req)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// POST /cube/sandbox/timeout — set absolute TTL for a sandbox.
     pub async fn set_sandbox_timeout(
         &self,
@@ -1759,6 +1778,36 @@ pub struct SandboxNetworkRequest {
 #[allow(dead_code)]
 pub struct SandboxNetworkResponse {
     #[serde(rename = "RequestID", alias = "requestID")]
+    pub request_id: String,
+    #[serde(rename = "sandboxID", default)]
+    pub sandbox_id: String,
+    pub ret: RetCode,
+}
+
+// ─── Attach a plugin volume to a running sandbox ──────────────────────────
+// POST /cube/sandbox/volume/attach
+
+#[derive(Debug, Serialize)]
+pub struct SandboxAttachVolumeRequest {
+    #[serde(rename = "requestID")]
+    pub request_id: String,
+    #[serde(rename = "sandboxID")]
+    pub sandbox_id: String,
+    #[serde(rename = "instanceType")]
+    pub instance_type: String,
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    #[serde(rename = "containerPath")]
+    pub container_path: String,
+    /// CubeMaster's wire field is `readonly`, not `readOnly`.
+    #[serde(rename = "readonly")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct SandboxAttachVolumeResponse {
+    #[serde(rename = "requestID", alias = "RequestID", default)]
     pub request_id: String,
     #[serde(rename = "sandboxID", default)]
     pub sandbox_id: String,

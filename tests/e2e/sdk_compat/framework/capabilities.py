@@ -47,8 +47,8 @@ NETWORK_SANDBOX_TO_SANDBOX = "network_sandbox_to_sandbox"
 PLATFORM_LIFECYCLE = "platform_lifecycle"
 HOST_MOUNT = "host_mount"
 VOLUME_PLUGIN = "volume_plugin"
-# Attach a plugin volume to a sandbox that is already running. CubeMaster
-# POST /cube/sandbox/volume/attach; there is no E2B or CubeAPI equivalent.
+# Attach a plugin volume to a sandbox that is already running, through the
+# CubeSandbox SDK (POST /sandboxes/{id}/volumes). There is no E2B equivalent.
 VOLUME_RUNTIME_ATTACH = "volume_runtime_attach"
 AUTH_SIMPLE_KEY = "auth_simple_key"
 # E2B-compatible `mcp` create option served by the in-sandbox mcp-gateway.

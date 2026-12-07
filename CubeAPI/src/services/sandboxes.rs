@@ -17,8 +17,9 @@ use crate::{
         CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
         DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
-        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
-        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
+        SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest,
+        SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
+        VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -39,6 +40,9 @@ const RET_CODE_CONFLICT: i32 = 130409;
 /// state (e.g. a cold boot whose guest artifacts are missing on this node).
 /// It is a 409, not a server fault: retrying the same node cannot succeed.
 const RET_CODE_PRECONDITION: i32 = 130568;
+const RET_CODE_INVALID_PARAM: i32 = 130483;
+/// `errorcode.MasterUnavailable`: Redis lock or another dependency is down.
+const RET_CODE_UNAVAILABLE: i32 = 130503;
 const RET_CODE_TASK_STATE_INVALID: i32 = 130490;
 const RET_CODE_TASK_RESUME_FAILED: i32 = 130589;
 /// Sentinel for a fork result with neither sandbox nor ret (130502 is
@@ -948,6 +952,33 @@ impl SandboxService {
         }
     }
 
+    /// Mount one existing plugin volume into a running sandbox.
+    pub async fn attach_volume(
+        &self,
+        sandbox_id: &str,
+        volume_id: &str,
+        container_path: &str,
+        read_only: bool,
+    ) -> AppResult<()> {
+        let req = SandboxAttachVolumeRequest {
+            request_id: new_request_id(),
+            sandbox_id: sandbox_id.to_string(),
+            instance_type: self.instance_type.clone(),
+            volume_id: volume_id.to_string(),
+            container_path: container_path.to_string(),
+            read_only,
+        };
+        let resp = self
+            .cubemaster
+            .attach_sandbox_volume(&req)
+            .await
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        resp.ret
+            .into_result()
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        Ok(())
+    }
+
     pub async fn set_timeout(&self, sandbox_id: &str, timeout: i32) -> AppResult<()> {
         let req = SandboxTimeoutRequest {
             request_id: new_request_id(),
@@ -1344,6 +1375,41 @@ fn internal_error(error: impl std::fmt::Display) -> AppError {
 // parse_response converts every non-success ret_code into CubeMasterError::Api before
 // the envelope reaches the caller, so a rejection of the client's own input has to be
 // classified here — the ret.into_result()/ensure_* checks never observe it.
+fn map_attach_volume_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
+    match e {
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_NOT_FOUND || ret_code == RET_CODE_NOT_FOUND_AT_CUBELET =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} not found")
+            } else {
+                ret_msg
+            };
+            AppError::NotFound(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_CONFLICT || ret_code == RET_CODE_PRECONDITION =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} cannot attach the volume")
+            } else {
+                ret_msg
+            };
+            AppError::Conflict(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_INVALID_PARAM => {
+            AppError::BadRequest(ret_msg)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: ret_msg,
+                retry_after: 1,
+            }
+        }
+        other => params_error_or_internal(other),
+    }
+}
+
 fn params_error_or_internal(e: CubeMasterError) -> AppError {
     if let CubeMasterError::Api { ret_code, ret_msg } = &e {
         if *ret_code == RET_CODE_PRECONDITION {

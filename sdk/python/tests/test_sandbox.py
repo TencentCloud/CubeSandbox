@@ -1481,6 +1481,38 @@ class TestSetTimeout:
                 sb.set_timeout(120)
 
 
+# ── POST /sandboxes/:id/volumes ───────────────────────────────────────────────
+
+class TestAttachVolume:
+    def test_attach_volume_sends_id_path_and_read_only(self):
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", return_value=mock_response(status=204)) as m:
+            sb.attach_volume("vol-1", "/data/vol", read_only=True)
+        assert m.call_args.args[0] == f"{sb._config.api_url}/sandboxes/{SANDBOX_ID}/volumes"
+        assert m.call_args.kwargs["json"] == {
+            "volumeID": "vol-1",
+            "path": "/data/vol",
+            "readOnly": True,
+        }
+
+    def test_attach_volume_rejects_root(self):
+        sb = make_sandbox()
+        with pytest.raises(ValueError):
+            sb.attach_volume("vol-1", "/")
+
+    def test_attach_volume_missing_volume_is_not_a_missing_sandbox(self):
+        from cubesandbox import VolumeNotFoundError
+
+        sb = make_sandbox()
+        with patch.object(
+            sb._session,
+            "post",
+            return_value=mock_response({"message": "plugin volume not found"}, status=404),
+        ):
+            with pytest.raises(VolumeNotFoundError):
+                sb.attach_volume("vol-missing", "/data/vol")
+
+
 # ── properties / get_host ─────────────────────────────────────────────────────
 
 class TestProperties:
