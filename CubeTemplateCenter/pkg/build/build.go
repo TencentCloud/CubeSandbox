@@ -379,13 +379,12 @@ func runBuildLocked(
 		if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
 			return err
 		}
-		if envdPayload != nil {
-			envdPayload.ReleaseData()
-		}
 		caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
 		return err
 	}
 	result, err := image.BuildExt4(ctx, source, opts)
+	// BuildExt4 may run PostRootfsExport again when it falls back to another build path.
+	envdPayload.ReleaseData()
 	if !pullProgressFlushed {
 		// Dockerless / native modes stream pull progress during BuildExt4, so
 		// flush only once all pull callbacks can no longer fire.

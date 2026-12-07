@@ -1515,7 +1515,7 @@ _tcr_login_retry() {
 
 # ---------------------------------------------------------------
 # cache_base_images — pre-pull the base images that build_images.sh builds FROM
-#   (e.g. alpine:3.21, ubuntu:24.04, rust:1.85-alpine) from the PUBLIC Tencent
+#   (e.g. alpine:3.21, ubuntu:24.04, ubuntu:26.04, rust:1.85-alpine) from the PUBLIC Tencent
 #   registry mirror (cube-sandbox-image.tencentcloudcr.com/opensource/*) onto the
 #   jumpserver and retag them to their canonical docker.io names. This MUST run
 #   before build_and_push_images: the component Dockerfiles build FROM these
@@ -1564,6 +1564,7 @@ cache_base_images() {
 	for _img in \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/alpine:3.21>alpine:3.21" \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/ubuntu:24.04>ubuntu:24.04" \
+		"cube-sandbox-image.tencentcloudcr.com/opensource/ubuntu:26.04>ubuntu:26.04" \
 		"cube-sandbox-image.tencentcloudcr.com/opensource/rust:1.85-alpine>rust:1.85-alpine"; do
 		_src="${_img%%>*}" _dst="${_img##*>}"
 		"${js_ssh[@]}" root@"${js_pub_ip}" \
