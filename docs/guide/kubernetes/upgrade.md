@@ -245,6 +245,31 @@ The Operator pauses running sandboxes and resumes them once the replacement Pod 
 - **Do not use `--force` or `--grace-period=0`**: forced deletion skips sandbox pause, losing unsnapshotted memory and potentially leaving orphaned sandbox runtimes in Pod network mode.
 - **Do not run `kubectl drain` directly on active compute nodes**: PodDisruptionBudgets block eviction; follow **Retiring a compute node** below for node maintenance.
 
+### Upgrading the PVM host kernel on existing nodes
+
+Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that already run a PVM kernel (only newly added non-PVM nodes install the kernel and reboot automatically).
+
+To upgrade existing PVM nodes during a maintenance window, roll them out one node or batch at a time:
+
+1. Isolate the target node and drain running sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
+2. Mark the node for maintenance so the upgrade is authorized to reboot it:
+
+```bash
+kubectl taint node <node> cube.tencent.com/pvm-not-ready=maintenance:NoSchedule --overwrite
+```
+
+3. Upgrade only the targeted node(s):
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yaml --wait --timeout 20m \
+  --set bootstrap.pvmHostKernel.upgradePolicy=Always \
+  --set "nodeRollout.nodes={<node>}"
+```
+
+   The upgrade stops before draining, changing kernels, or rebooting any node without the `maintenance` taint.
+
+4. After the node reboots, confirm the new kernel (`uname -r`) and `modprobe kvm_pvm`. The maintenance taint is cleared automatically once the node is ready. Uncordon the node, repeat for the remaining batches, and return `bootstrap.pvmHostKernel.upgradePolicy` to its default (`IfAbsent`) when finished.
+
 ### Retiring a compute node
 
 1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.

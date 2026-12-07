@@ -35,6 +35,7 @@ var (
 	ErrorCode_CubeletUnHealthy  ErrorCode = 130408
 	ErrorCode_TooManyRequests   ErrorCode = 130429
 	ErrorCode_ClientCancel      ErrorCode = 130499
+	ErrorCode_NotImplemented    ErrorCode = 130501
 
 	errorCode_value = map[string]int32{
 		"Success":                200,
@@ -54,6 +55,7 @@ var (
 		"TooManyRequests":        130429,
 		"ClientCancel":           130499,
 		"AuthFailed":             130401,
+		"NotImplemented":         130501,
 	}
 	errorCode_name = map[int32]string{
 		200:    "Success",
@@ -73,6 +75,7 @@ var (
 		130406: "NotFoundAtCubelet",
 		130429: "TooManyRequests",
 		130499: "ClientCancel",
+		130501: "NotImplemented",
 	}
 )
 

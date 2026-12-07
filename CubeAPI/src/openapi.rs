@@ -22,7 +22,8 @@ use crate::{
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
         TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeDetails,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
+        VolumeContentUrls, VolumeDetails,
     },
 };
 
@@ -97,6 +98,7 @@ impl Modify for SecurityAddon {
         handlers::volumes::create_volume,
         handlers::volumes::create_volume_v2,
         handlers::volumes::get_volume,
+        handlers::volumes::volume_content_url,
         handlers::volumes::delete_volume
     ),
     components(schemas(
@@ -154,6 +156,8 @@ impl Modify for SecurityAddon {
         NewVolumeV2,
         Volume,
         VolumeAndToken,
+        VolumeContentRequest,
+        VolumeContentUrls,
         VolumeDetails
     )),
     modifiers(&SecurityAddon),

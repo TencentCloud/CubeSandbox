@@ -47,8 +47,42 @@ const (
 	// one Update RPC and returns ext_info. On RPC timeout Master records FAILED;
 	// Resume may heal only for timeout + Cubelet PAUSED. Explicit Cubelet
 	// failure cannot Resume (delete only).
-	pauseCubeletRPCTimeout = 120 * time.Second
+	pauseCubeletRPCTimeout     = 120 * time.Second
+	maxResumePlacementAttempts = 3
 )
+
+func resumeCapacityRejected(rsp *cubebox.RunCubeSandboxResponse) bool {
+	return string(rsp.GetExtInfo()[cubebox.ExtResumeCapacityRejected]) == "true"
+}
+
+func resumeCreateRequest(req *types.UpdateRequest, rec *pausesnap.Record, instanceType, snapID string, crossNode bool) *cubebox.RunCubeSandboxRequest {
+	cubeletReq := &cubebox.RunCubeSandboxRequest{
+		RequestID:    req.RequestID,
+		InstanceType: instanceType,
+		Annotations: map[string]string{
+			constants.CubeAnnotationDesiredSandboxID:          req.SandboxID,
+			constants.CubeAnnotationRuntimeSnapshotID:         snapID,
+			constants.CubeAnnotationRuntimeSnapshotAttachedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			constants.CubeAnnotationPauseSnapshotID:           snapID,
+		},
+	}
+	if rec == nil {
+		return cubeletReq
+	}
+	if b := strings.TrimSpace(rec.Backend); b != "" {
+		cubeletReq.Backend = b
+		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
+	}
+	if constants.IsS3Backend(rec.Backend) {
+		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
+			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
+		}
+		if crossNode {
+			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
+		}
+	}
+	return cubeletReq
+}
 
 var decidePauseResumePlacementFn = restoreplace.Decide
 
@@ -676,91 +710,89 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		instanceType = cubebox.InstanceType_cubebox.String()
 	}
 
-	placement, err := resumePlacement(ctx, rec, instanceType, createReq)
-	if err != nil {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
-		rsp.Ret.RetMsg = err.Error()
-		return rsp
-	}
-	targetIP := strings.TrimSpace(hostIP)
-	targetNodeID := strings.TrimSpace(rec.NodeID)
-	if rec.NodeIP != "" {
-		targetIP = rec.NodeIP
-	}
-	if placement != nil {
-		if id := strings.TrimSpace(placement.NodeID); id != "" {
-			targetNodeID = id
+	placeIn := pauseResumePlacementInput(rec, instanceType, createReq)
+	canMove := !placeIn.PinToOrigin && restoreplace.CanCrossNode(placeIn.Backend, placeIn.RemoteStatus)
+	var (
+		placement      *restoreplace.Placement
+		targetIP       string
+		targetNodeID   string
+		crossNode      bool
+		cubeletReq     *cubebox.RunCubeSandboxRequest
+		calleeEndpoint string
+		result         volumeCreateResult
+		excluded       []string
+	)
+	for attempt := 0; attempt < maxResumePlacementAttempts; attempt++ {
+		var perr error
+		if attempt == 0 {
+			placement, perr = resumePlacement(ctx, rec, instanceType, createReq)
+			if perr != nil {
+				rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+				rsp.Ret.RetMsg = perr.Error()
+				return rsp
+			}
+		} else {
+			placeIn.ExcludeNodes = append([]string(nil), excluded...)
+			placement, perr = decidePauseResumePlacementFn(ctx, placeIn)
+			if perr != nil {
+				log.G(ctx).Infof("resume-from-pause: no further node for sandbox=%s: %v", req.SandboxID, perr)
+				break
+			}
 		}
-		if ip := strings.TrimSpace(placement.NodeIP); ip != "" {
-			targetIP = ip
+		targetIP = strings.TrimSpace(hostIP)
+		targetNodeID = strings.TrimSpace(rec.NodeID)
+		if rec.NodeIP != "" {
+			targetIP = rec.NodeIP
 		}
-	}
-	targetIP = localcache.ResolveNodeIP(targetNodeID, targetIP)
-	if targetIP == "" {
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
-		rsp.Ret.RetMsg = "resume placement returned no host IP"
-		return rsp
-	}
-
-	crossNode := placement != nil && placement.CrossNode
-
-	// Thin Create: identity + snapshot binding. Containers/volumes come from
-	// Cubelet sandbox_spec.json. Recreate-needed network fields are also
-	// injected from Master sandboxspec (same store snapshot/template commit
-	// uses) so legacy pause packages without cube_network_config still
-	// rebuild egress policy; Cubelet prefers packed values when present.
-	cubeletReq := &cubebox.RunCubeSandboxRequest{
-		RequestID:    req.RequestID,
-		InstanceType: instanceType,
-		Annotations: map[string]string{
-			constants.CubeAnnotationDesiredSandboxID:          req.SandboxID,
-			constants.CubeAnnotationRuntimeSnapshotID:         snapID,
-			constants.CubeAnnotationRuntimeSnapshotAttachedAt: time.Now().UTC().Format(time.RFC3339Nano),
-			constants.CubeAnnotationPauseSnapshotID:           snapID,
-		},
-	}
-	if b := strings.TrimSpace(rec.Backend); b != "" {
-		cubeletReq.Backend = b
-		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
-	}
-	if constants.IsS3Backend(rec.Backend) {
-		if raw := strings.TrimSpace(rec.ExportUUIDs); raw != "" {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
+		if placement != nil {
+			if id := strings.TrimSpace(placement.NodeID); id != "" {
+				targetNodeID = id
+			}
+			if ip := strings.TrimSpace(placement.NodeIP); ip != "" {
+				targetIP = ip
+			}
 		}
-	}
-	if crossNode {
-		// Only Master knows the target holds no replica. Saying so lets
-		// Cubelet import the package up front instead of inferring it from a
-		// catalog miss, and lets it reject a restore it cannot serve.
-		if constants.IsS3Backend(rec.Backend) {
-			cubeletReq.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
+		targetIP = localcache.ResolveNodeIP(targetNodeID, targetIP)
+		if targetIP == "" {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_SelectNodesFailed)
+			rsp.Ret.RetMsg = "resume placement returned no host IP"
+			return rsp
 		}
+		crossNode = placement != nil && placement.CrossNode
+		cubeletReq = resumeCreateRequest(req, rec, instanceType, snapID, crossNode)
+		fillResumeRecreateFields(ctx, req.SandboxID, cubeletReq, createReq)
+		calleeEndpoint = cubelet.GetCubeletAddr(targetIP)
+		if crossNode {
+			log.G(ctx).Infof("resume-from-pause: cross-node sandbox=%s snap=%s origin=%s target=%s",
+				req.SandboxID, snapID, rec.NodeIP, targetIP)
+		} else {
+			log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
+		}
+		if attempt == 0 {
+			resumeAttrs := []attribute.KeyValue{
+				attribute.String(telemetry.AttrSandboxID, req.SandboxID),
+				attribute.String(telemetry.AttrSnapshotID, snapID),
+				attribute.Bool(telemetry.AttrCrossNode, crossNode),
+			}
+			if targetIP != "" {
+				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
+			}
+			if b := strings.TrimSpace(rec.Backend); b != "" {
+				resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
+			}
+			if s := updateStagesFrom(ctx); s != nil {
+				s.annotate(resumeAttrs...)
+				ctx = s.enter(ctx, s.runtime, resumeAttrs...)
+			}
+		}
+		result, err = createWithVolumeAdmission(ctx, calleeEndpoint, cubeletReq, volumeIDs)
+		if err != nil || result.rsp.GetRet() == nil || result.createdSandboxID != "" || !resumeCapacityRejected(result.rsp) || !canMove || attempt+1 == maxResumePlacementAttempts {
+			break
+		}
+		log.G(ctx).Infof("resume-from-pause: sandbox=%s node=%s/%s rejected for capacity; trying another node",
+			req.SandboxID, targetNodeID, targetIP)
+		excluded = append(excluded, targetNodeID, targetIP)
 	}
-	fillResumeRecreateFields(ctx, req.SandboxID, cubeletReq, createReq)
-
-	calleeEndpoint := cubelet.GetCubeletAddr(targetIP)
-	if crossNode {
-		log.G(ctx).Infof("resume-from-pause: cross-node sandbox=%s snap=%s origin=%s target=%s",
-			req.SandboxID, snapID, rec.NodeIP, targetIP)
-	} else {
-		log.G(ctx).Infof("resume-from-pause: sandbox=%s snap=%s host=%s", req.SandboxID, snapID, targetIP)
-	}
-	resumeAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-		attribute.String(telemetry.AttrSnapshotID, snapID),
-		attribute.Bool(telemetry.AttrCrossNode, crossNode),
-	}
-	if targetIP != "" {
-		resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
-	}
-	if b := strings.TrimSpace(rec.Backend); b != "" {
-		resumeAttrs = append(resumeAttrs, attribute.String(telemetry.AttrBackend, b))
-	}
-	if s := updateStagesFrom(ctx); s != nil {
-		s.annotate(resumeAttrs...)
-		ctx = s.enter(ctx, s.runtime, resumeAttrs...)
-	}
-	result, err := createWithVolumeAdmission(ctx, calleeEndpoint, cubeletReq, volumeIDs)
 	cubeRsp, guarded := result.rsp, result.guarded
 	if guarded && result.createdSandboxID != "" && (err != nil || volumeCreateReportFailed(cubeRsp)) {
 		originIP := strings.TrimSpace(rec.NodeIP)
@@ -813,7 +845,18 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		}
 	}
 	if s := updateStagesFrom(ctx); s != nil {
-		ctx = s.enter(ctx, s.finalize, resumeAttrs...)
+		finalAttrs := []attribute.KeyValue{
+			attribute.String(telemetry.AttrSandboxID, req.SandboxID),
+			attribute.String(telemetry.AttrSnapshotID, snapID),
+			attribute.Bool(telemetry.AttrCrossNode, crossNode),
+		}
+		if targetIP != "" {
+			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrNodeIP, targetIP))
+		}
+		if b := strings.TrimSpace(rec.Backend); b != "" {
+			finalAttrs = append(finalAttrs, attribute.String(telemetry.AttrBackend, b))
+		}
+		ctx = s.enter(ctx, s.finalize, finalAttrs...)
 	}
 	if !replay {
 		// Same as normal Create: apply node 0→1 (and only those) to Master.

@@ -159,6 +159,9 @@
     - [DetachRequest.MetadataEntry](#cubelet-services-volumeplugin-v1-DetachRequest-MetadataEntry)
     - [DetachResponse](#cubelet-services-volumeplugin-v1-DetachResponse)
     - [PluginVolumeSource](#cubelet-services-volumeplugin-v1-PluginVolumeSource)
+    - [PresignRequest](#cubelet-services-volumeplugin-v1-PresignRequest)
+    - [PresignResponse](#cubelet-services-volumeplugin-v1-PresignResponse)
+    - [PresignResponse.UrlsEntry](#cubelet-services-volumeplugin-v1-PresignResponse-UrlsEntry)
   
     - [VolumeControllerService](#cubelet-services-volumeplugin-v1-VolumeControllerService)
     - [VolumePluginService](#cubelet-services-volumeplugin-v1-VolumePluginService)
@@ -2252,6 +2255,7 @@ Service for handling cubesandbox
 | TaskPauseFailed | 130588 |  |
 | TaskResumeFailed | 130589 |  |
 | UpdateNetworkFailed | 130590 |  |
+| HostResourcesNotEnough | 130591 |  |
 | InitCommandPathError | 130445 |  |
 | ContainerStateExitedByUser | 130451 |  |
 | PullImageFailed | 130456 |  |
@@ -2816,6 +2820,59 @@ Embedded in cubebox.VolumeSource.
 
 
 
+
+<a name="cubelet-services-volumeplugin-v1-PresignRequest"></a>
+
+### PresignRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| volume_id | [string](#string) |  |  |
+| private_data | [string](#string) |  | private_data is the plugin state returned by Create. May be empty. |
+| op | [string](#string) |  | op is read, stat or list. |
+| path | [string](#string) |  | path is volume-relative and already validated by CubeMaster: no leading &#34;/&#34;, no empty, &#34;.&#34; or &#34;..&#34; segment. Empty is the volume root, which is never read. |
+| recursive | [bool](#bool) |  | recursive lists without a delimiter (list only). |
+| continuation | [string](#string) |  | continuation is the previous page&#39;s NextContinuationToken (list only). |
+
+
+
+
+
+
+<a name="cubelet-services-volumeplugin-v1-PresignResponse"></a>
+
+### PresignResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| urls | [PresignResponse.UrlsEntry](#cubelet-services-volumeplugin-v1-PresignResponse-UrlsEntry) | repeated | urls holds, by op: read &#34;file&#34; (GET on the object); stat &#34;file&#34; (HEAD on the object), &#34;dir&#34; (HEAD on &#34;&lt;key&gt;/&#34;) and &#34;list&#34; (ListObjectsV2 of &#34;&lt;key&gt;/&#34;, max-keys=1), or only &#34;dir&#34; (HEAD on the volume prefix) for the root; list &#34;list&#34; (ListObjectsV2). The URLs must not reach keys outside the volume. |
+| prefix | [string](#string) |  | prefix is the key prefix a list URL lists under (list only). |
+| expires_at_unix | [int64](#int64) |  | expires_at_unix is when the URLs expire, in Unix seconds. |
+
+
+
+
+
+
+<a name="cubelet-services-volumeplugin-v1-PresignResponse-UrlsEntry"></a>
+
+### PresignResponse.UrlsEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [string](#string) |  |  |
+
+
+
+
+
  
 
  
@@ -2833,6 +2890,7 @@ RPC-type plugins implement this service alongside VolumePluginService (Node).
 | ----------- | ------------ | ------------- | ------------|
 | Create | [CreateRequest](#cubelet-services-volumeplugin-v1-CreateRequest) | [CreateResponse](#cubelet-services-volumeplugin-v1-CreateResponse) | Create provisions a new volume in the backend storage. |
 | Destroy | [DestroyRequest](#cubelet-services-volumeplugin-v1-DestroyRequest) | [DestroyResponse](#cubelet-services-volumeplugin-v1-DestroyResponse) | Destroy permanently deletes a volume and its backend data. |
+| Presign | [PresignRequest](#cubelet-services-volumeplugin-v1-PresignRequest) | [PresignResponse](#cubelet-services-volumeplugin-v1-PresignResponse) | Presign signs object-store URLs the SDK uses to read volume content directly. Optional: when it is unimplemented, content reads return 501. |
 
 
 <a name="cubelet-services-volumeplugin-v1-VolumePluginService"></a>

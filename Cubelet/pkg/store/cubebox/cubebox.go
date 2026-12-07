@@ -315,6 +315,20 @@ func (cb *CubeBox) mainContainerStatus() *StatusStorage {
 	return cb.FirstContainer().Status
 }
 
+// Read-only state. No status counts as CREATED.
+func (cb *CubeBox) CurrentState() cubebox.ContainerState {
+	if cb == nil {
+		return cubebox.ContainerState_CONTAINER_UNKNOWN
+	}
+	if st := cb.mainContainerStatus(); st != nil {
+		return st.Get().State()
+	}
+	if cb.Status != nil {
+		return cb.Status.Get().State()
+	}
+	return cubebox.ContainerState_CONTAINER_CREATED
+}
+
 func (cb *CubeBox) GetStatus() *StatusStorage {
 	if cb.mainContainerStatus() != nil {
 		cb.Status = cb.mainContainerStatus()

@@ -4,11 +4,11 @@
 from .sandbox import Sandbox, NEVER_TIMEOUT
 from ._config import Config
 from ._models import Execution, Result, Logs, ExecutionError, OutputMessage, SnapshotInfo, SandboxInfo, SandboxState
-from ._exceptions import CubeSandboxError, SandboxNotFoundError, ApiError, TemplateNotFoundError, VolumeNotFoundError, FilesystemNotFoundError, PartialWriteError
+from ._exceptions import CubeSandboxError, SandboxNotFoundError, ApiError, TemplateNotFoundError, VolumeNotFoundError, FilesystemNotFoundError, PartialWriteError, AuthenticationException, VolumeException, VolumeNotFoundException, VolumePathNotFoundException
 from ._commands import CommandResult
 from ._pty import Pty, PtyHandle, PtyOutput, PtySize
 from ._template import Template, TemplateInfo, TemplateBuild
-from ._volume import Volume, VolumeInfo, VolumeMount
+from ._volume import Volume, VolumeEntryStat, VolumeFileType, VolumeInfo, VolumeMount
 from ._policy import Rule, Match, Action, Inject
 
 __all__ = [
@@ -30,6 +30,10 @@ __all__ = [
     "ApiError",
     "FilesystemNotFoundError",
     "PartialWriteError",
+    "AuthenticationException",
+    "VolumeException",
+    "VolumeNotFoundException",
+    "VolumePathNotFoundException",
     "CommandResult",
     "Pty",
     "PtyHandle",
@@ -40,6 +44,8 @@ __all__ = [
     "TemplateBuild",
     "Volume",
     "VolumeInfo",
+    "VolumeEntryStat",
+    "VolumeFileType",
     "VolumeMount",
     "Rule",
     "Match",

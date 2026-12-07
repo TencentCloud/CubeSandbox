@@ -502,7 +502,7 @@ kubectl get secret -n cube-system \
   3. 重启后加载并持久化 `kvm_pvm` 模块：
 
   ```bash
-  uname -r               # 期望包含 opencloudos9.cubesandbox.pvm.host
+  uname -r               # 期望包含 cubesandbox
   modprobe kvm_pvm
   echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
   ls -la /dev/kvm
@@ -752,7 +752,7 @@ df -T /data/cubelet            # 期望文件系统为 xfs
 ls -la /dev/kvm                # 期望存在且可读写
 
 # 仅 PVM 虚拟机需要核对以下三项：
-uname -r                       # 期望包含 opencloudos9.cubesandbox.pvm.host
+uname -r                       # 期望包含 cubesandbox
 lsmod | grep kvm_pvm           # 期望已加载 kvm_pvm
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # 期望 =1
 ```

@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func counterValue(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {
@@ -98,11 +99,16 @@ func TestRecordReschedule(t *testing.T) {
 	circuitBefore := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonCircuitBreak)
 	admissionBefore := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonAdmission)
 	otherBefore := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonOther)
+	capacityBefore := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonNodeCapacity)
 
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_ReqCubeAPIFailed)
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_ConnHostFailed)
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_SelectNodesFailed)
 	RecordReschedule(DefaultProfile, errorcode.ErrorCode_DBError)
+	RecordReschedule(DefaultProfile, errorcode.MasterCode(cubeleterrorcode.ErrorCode_HostResourcesNotEnough))
+	if got := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonNodeCapacity); got != capacityBefore+1 {
+		t.Fatalf("node_capacity delta = %v, want 1", got-capacityBefore)
+	}
 
 	if got := counterValue(t, schedulerReschedules, DefaultProfile, rescheduleReasonRPCError); got != rpcBefore+1 {
 		t.Fatalf("rpc_error delta = %v, want 1", got-rpcBefore)

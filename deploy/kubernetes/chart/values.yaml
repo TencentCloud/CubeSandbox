@@ -1408,7 +1408,20 @@ cubeJuiceFS:
 bootstrap:
   pvmHostKernel:
     enabled: true
-    desiredKernelPattern: pvm.host
+    # Controls whether nodes already running a PVM host kernel (matching
+    # desiredKernelPattern) are upgraded to the packaged release:
+    # - IfAbsent (default): install and reboot only on non-PVM hosts. Existing
+    #   PVM hosts stay on their current kernel (zero unexpected reboots).
+    # - Always: upgrade existing PVM hosts when uname -r differs from the
+    #   packaged release. Requires startupGate.enabled=true and the node-level
+    #   maintenance taint (cube.tencent.com/pvm-not-ready=maintenance:NoSchedule);
+    #   combine with nodeRollout.nodes / nodeRollout.nodeSelector for controlled
+    #   canary/batch rollouts.
+    upgradePolicy: IfAbsent
+    # Basic regular expression matching both the RPM build
+    # (e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64) and the DEB build
+    # (e.g. 6.6.117-opencloudos9.cubesandbox.pvm.host-g<sha>).
+    desiredKernelPattern: 'cubesandbox\.\(oc9\|pvm\.host\)'
     # KPTI (Kernel Page-Table Isolation) is disabled here because kvm_pvm on the
     # CubeSandbox host kernel does not currently support KPTI and boot fails
     # when it is on. This is a deliberate performance/compatibility choice for
@@ -1424,9 +1437,21 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
+      # at the matching meta, modules, devel, and headers RPMs. In download
+      # mode an empty companion URL is derived from rpmUrl, which must name a
+      # kernel-core RPM. A legacy monolithic kernel URL is not accepted.
       rpmPath: /artifacts/kernel-pvm-host.rpm
+      metaRpmPath: /artifacts/kernel-pvm-host-meta.rpm
+      modulesRpmPath: /artifacts/kernel-pvm-host-modules.rpm
+      develRpmPath: /artifacts/kernel-pvm-host-devel.rpm
+      headersRpmPath: /artifacts/kernel-pvm-host-headers.rpm
       debPath: /artifacts/linux-image-pvm-host.deb
       rpmUrl: ""
+      metaRpmUrl: ""
+      modulesRpmUrl: ""
+      develRpmUrl: ""
+      headersRpmUrl: ""
       debUrl: ""
       sha256: ""
     reboot:
@@ -1555,6 +1580,10 @@ volumeS3:
   # Written into volume-s3.conf. Leave empty when minio.enabled=true (filled
   # from chart MinIO). Set only with minio.enabled=false for an external store.
   endpoint: ""
+  # Endpoint the SDK reads volume content from (CONTENT_ENDPOINT). The SDK
+  # connects to it directly, so set it when endpoint, or chart MinIO, is not
+  # reachable from SDK clients. Empty means endpoint. Works with chart MinIO.
+  contentEndpoint: ""
   accessKeyId: ""
   secretAccessKey: ""
   bucket: ""

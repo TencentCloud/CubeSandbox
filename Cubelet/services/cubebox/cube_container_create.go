@@ -568,9 +568,7 @@ func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info)
 
 func (l *local) cleanupAfterEnvdInitFailure(flowOpts *workflow.CreateContext,
 	realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
-	// CubeMaster already compensates create failures on the main path, but
-	// cubelet workflow failover skips PreConditionFailed and runtime-local
-	// callers still benefit from immediate teardown close to the runtime.
+	// Local teardown after envd init fails.
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), envdInitCleanupTimeout)
 	defer cancel()
 	if sandBox.Namespace != "" {

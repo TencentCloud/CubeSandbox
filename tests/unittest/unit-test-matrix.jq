@@ -93,6 +93,10 @@ split("\n")[:-1]
       elif $component.component == "cubelet" then
         $component,
           ($component + {
+            display_name: "Cubelet Admission Race",
+            make_target: "cubelet-admission-race-test"
+          }),
+          ($component + {
             display_name: "Cubelet Mount",
             make_target: "cubelet-mount-test"
           })

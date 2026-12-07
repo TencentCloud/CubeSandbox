@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"syscall"
 
@@ -27,6 +28,11 @@ import (
 )
 
 const debugStdoutFIFOFlags = syscall.O_RDWR | syscall.O_CREAT
+
+var (
+	maxCPUQuantity = *resource.NewMilliQuantity(math.MaxInt64, resource.DecimalSI)
+	maxMemQuantity = *resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
+)
 
 func checkParam(ctx context.Context, realReq *cubebox.RunCubeSandboxRequest) error {
 	if err := checkKernelCmdlineAnnotation(realReq); err != nil {
@@ -185,29 +191,21 @@ func checkContainerVolumes(ctx context.Context, c *cubebox.ContainerConfig) erro
 	return nil
 }
 
-func checkResource(ctx context.Context, containerReq *cubebox.ContainerConfig) error {
-	if containerReq.GetResources() == nil {
-		return fmt.Errorf("should provide resources param")
-	}
+func checkResource(_ context.Context, c *cubebox.ContainerConfig) error {
+	_, _, err := parseResourceDemand(c)
+	return err
+}
 
-	if cpuStr := containerReq.GetResources().GetCpu(); cpuStr == "" {
-		return fmt.Errorf("should provide resources.cpu param")
-	} else {
-		_, err := resource.ParseQuantity(cpuStr)
-		if err != nil {
-			return fmt.Errorf("invalid resources.cpu param")
-		}
+// Zero remains valid. Negative quantities and values that cannot be accounted
+// in bytes/millicpu are rejected consistently before entering any workflow.
+func parseResourceDemand(c *cubebox.ContainerConfig) (resource.Quantity, resource.Quantity, error) {
+	cpu, cpuErr := resource.ParseQuantity(c.GetResources().GetCpu())
+	mem, memErr := resource.ParseQuantity(c.GetResources().GetMem())
+	if cpuErr != nil || memErr != nil || cpu.Sign() < 0 || mem.Sign() < 0 ||
+		cpu.Cmp(maxCPUQuantity) > 0 || mem.Cmp(maxMemQuantity) > 0 {
+		return cpu, mem, fmt.Errorf("invalid CPU or memory request for container %q", c.GetName())
 	}
-
-	if memStr := containerReq.GetResources().GetMem(); memStr == "" {
-		return fmt.Errorf("should provide resources.mem param")
-	} else {
-		_, err := resource.ParseQuantity(memStr)
-		if err != nil {
-			return fmt.Errorf("invalid resources.mem param")
-		}
-	}
-	return nil
+	return cpu, mem, nil
 }
 
 func checkProbe(ctx context.Context, containerReq *cubebox.ContainerConfig) error {

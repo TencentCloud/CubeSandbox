@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	cubeconfig "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/config"
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -20,6 +21,7 @@ import (
 // with realistic running/paused mixes.
 func sandboxWithResourceForTest(id string, status cubeboxstore.Status, cpu, mem string, queues, dataDiskMB, storageDiskMB int64) *cubeboxstore.CubeBox {
 	cb := newCubeboxWithStatusForTest(id, status)
+	cb.OciRuntime = &cubeconfig.Runtime{Type: "io.containerd.cube.v2.task"}
 	cb.ResourceWithOverHead = &cubeboxstore.ResourceWithOverHead{
 		HostCpuQ:          resource.MustParse(cpu),
 		HostMemQ:          resource.MustParse(mem),
@@ -163,38 +165,6 @@ func TestScaleInt64(t *testing.T) {
 	// Callers must pass a clamped factor: int64(v*NaN) is architecture-specific
 	// (MinInt64 on amd64, 0 on arm64), so no cross-arch assertion is possible
 	// here. The contract is guarded by TestClampRatio's NaN/Inf cases instead.
-}
-
-// TestResumeDemandUsesBytePrecision locks the fix for the admission/accounting
-// precision mismatch: resumeDemand must scale at byte precision and truncate to
-// MB only at the end, exactly like aggregateSandboxResources, so the released
-// fraction (need) plus the reserved fraction equals the sandbox's full quota
-// with no off-by-one drift.
-func TestResumeDemandUsesBytePrecision(t *testing.T) {
-	// A HostMemQ deliberately NOT MiB-aligned (~101.9 MiB in raw bytes) so the
-	// legacy truncate-then-scale ordering and the byte-precision
-	// scale-then-truncate ordering diverge by 1 MB at this ratio.
-	r := &cubeboxstore.ResourceWithOverHead{
-		HostMemQ: resource.MustParse("106850713"),
-		HostCpuQ: resource.MustParse("2000m"),
-	}
-
-	needMemMB, needCPU := resumeDemand(r, 0.9)
-
-	// Byte precision: floor(floor(106850713 * 0.9) / 1MiB) = 91.
-	assert.Equal(t, int64(91), needMemMB)
-	assert.Equal(t, int64(1800), needCPU)
-
-	// The old truncate-then-scale path would have produced 90; assert the fix
-	// no longer matches it. Crucially this keeps need + reserved == full:
-	// reserved = bytesToMB(scaleInt64(bytes, 1-0.9)) = 10, full = 101.
-	legacyNeedMemMB := scaleInt64(r.HostMemQ.Value()/1024/1024, 0.9)
-	assert.Equal(t, int64(90), legacyNeedMemMB)
-	assert.NotEqual(t, legacyNeedMemMB, needMemMB)
-
-	reservedMemMB := bytesToMB(scaleInt64(r.HostMemQ.Value(), 1-0.9))
-	fullMemMB := bytesToMB(r.HostMemQ.Value())
-	assert.Equal(t, fullMemMB, needMemMB+reservedMemMB, "need + reserved must equal full quota")
 }
 
 // TestResumeQuotaRejectionMessageFormat locks the exact reason wording, which

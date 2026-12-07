@@ -9,6 +9,7 @@ on:
       - 'deploy/kubernetes/operator/**'
       - 'CubeObservability/**'
       - 'deploy/kubernetes/images/scripts/**'
+      - 'deploy/pvm/**'
       - 'scripts/bump-image.sh'
       - '.github/workflows/kubernetes-chart-check.yml'
   pull_request:
@@ -18,6 +19,7 @@ on:
       - 'deploy/kubernetes/operator/**'
       - 'CubeObservability/**'
       - 'deploy/kubernetes/images/scripts/**'
+      - 'deploy/pvm/**'
       - 'scripts/bump-image.sh'
       - '.github/workflows/kubernetes-chart-check.yml'
   workflow_dispatch:
@@ -237,3 +239,5 @@ jobs:
             fi
           done
           exit "${status}"
+      - name: PVM setup RPM selection
+        run: bash deploy/pvm/test-pvm-setup-rpm.sh

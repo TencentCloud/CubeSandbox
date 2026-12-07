@@ -298,6 +298,31 @@ sequenceDiagram
 {"error":""}
 ```
 
+#### Presign（可选）
+
+SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。binary 插件以 `--op presign` 实现，rpc 插件以 `VolumeControllerService.Presign` 实现，字段相同（`--content-op` 对应 `op`，`expires_at` 对应 `expires_at_unix`；错误以 gRPC status 返回）。未实现 `Presign` 的 rpc 服务和 builtin 驱动返回 HTTP 501；没有该 op 的 binary 插件返回 HTTP 500 并带上插件自己的错误信息，因此遇到未知的 `--op` 请按普通错误回复。CubeMaster 同时最多执行 32 个 Presign，超出时返回 429。Presign 不得访问对象存储：SigV4 签名在本地完成。
+
+| 方向 | 字段 | 类型 | 说明 |
+|------|------|------|------|
+| 输入 | `--volume-id` | string | 要读取的卷 |
+| 输入 | `--private-data` | string | Create 返回并持久化的状态；为空时不传 |
+| 输入 | `--content-op` | string | `read`、`stat` 或 `list` |
+| 输入 | `--path` | string | 卷内相对路径，CubeMaster 已校验（无开头 `/`，无 `.`、`..` 或空段）；卷根不传。卷根不会调用 `read` |
+| 输入 | `--recursive` | bool | 仅 `list`：不带分隔符列出 |
+| 输入 | `--continuation` | string | 仅 `list`：上一页的 `NextContinuationToken` |
+| 输出 | `urls` | map[string]string | `read`：`file`（对象 GET）。`stat`：`file`（对象 HEAD）、`dir`（`<key>/` 的 HEAD）、`list`（`<key>/` 的 ListObjectsV2，`max-keys=1`）；卷根只有 `dir`（卷前缀的 HEAD）。`list`：`list`（ListObjectsV2） |
+| 输出 | `prefix` | string | 仅 `list`：list URL 所列的 key 前缀 |
+| 输出 | `expires_at` | int64 | Unix 秒；已过期的回复会被 CubeMaster 拒绝 |
+| 输出 | `error` | string | 成功时为 `""` |
+
+bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` 决定，访问范围也由插件负责：返回的 URL 不得访问卷以外的 key。CubeMaster 只检查该操作需要的 URL 是否齐全、是否已过期，不检查其 host 和 key。
+
+```bash
+/opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
+
+{"urls":{"file":"https://s3.example.com/bucket/volumes/my-vol/data/a.csv?X-Amz-Signature=..."},"expires_at":1767000000,"error":""}
+```
+
 ### 1.6 `private_data` 契约
 
 - 旧接口 `POST /volumes` 保持 `name` / `driver` 定义不变；新接口 `POST /v2/volumes` 接受可选 `private_data` 并原样转发给 CubeMaster `POST /cube/volume`。
@@ -312,7 +337,7 @@ sequenceDiagram
 
 | Service | 调用方 | RPC 方法 |
 |---------|--------|----------|
-| `VolumeControllerService` | CubeMaster | `Create`、`Destroy` |
+| `VolumeControllerService` | CubeMaster | `Create`、`Destroy`、`Presign`（可选） |
 | `VolumePluginService` | Cubelet | `Attach`、`Detach` |
 
 | 文件 | 说明 |
