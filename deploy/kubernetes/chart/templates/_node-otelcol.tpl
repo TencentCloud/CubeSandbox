@@ -38,6 +38,55 @@
   | toJson -}}
 {{- end -}}
 
+{{/* Metrics exporter shared by the node and component Collectors. */}}
+{{- define "cube.observability.metricsExporter" -}}
+{{- $outputs := include "cube.observability.outputs" . | fromJson -}}
+{{- $metricsRw := $outputs.metricsRw -}}
+{{- $metricsOtlp := $outputs.metricsOtlp -}}
+{{- $metricsAuthSecret := $outputs.metricsAuthSecret -}}
+{{- $metricsAuthorizationKey := $outputs.metricsAuthorizationKey -}}
+{{- $metricsTenantKey := $outputs.metricsTenantKey }}
+{{- if ne $metricsRw "" }}
+      prometheus_remote_write:
+        http:
+          endpoint: {{ $metricsRw | quote }}
+{{- if and (ne $metricsAuthSecret "") (or (ne $metricsAuthorizationKey "") (ne $metricsTenantKey "")) }}
+          headers:
+{{- if ne $metricsAuthorizationKey "" }}
+            Authorization: "${env:CUBE_METRICS_AUTHORIZATION}"
+{{- end }}
+{{- if ne $metricsTenantKey "" }}
+            X-Scope-OrgID: "${env:CUBE_METRICS_TENANT_ID}"
+{{- end }}
+{{- end }}
+        wal:
+          directory: /var/lib/otelcol/prom_rw
+        resource_to_telemetry_conversion:
+          enabled: true
+{{- else }}
+      otlp_http/metrics:
+        endpoint: {{ $metricsOtlp | quote }}
+        compression: gzip
+{{- if and (ne $metricsAuthSecret "") (or (ne $metricsAuthorizationKey "") (ne $metricsTenantKey "")) }}
+        headers:
+{{- if ne $metricsAuthorizationKey "" }}
+          Authorization: "${env:CUBE_METRICS_AUTHORIZATION}"
+{{- end }}
+{{- if ne $metricsTenantKey "" }}
+          X-Scope-OrgID: "${env:CUBE_METRICS_TENANT_ID}"
+{{- end }}
+{{- end }}
+        sending_queue:
+          enabled: true
+          storage: file_storage
+          queue_size: 1000
+          block_on_overflow: true
+        retry_on_failure:
+          enabled: true
+          max_elapsed_time: 0
+{{- end }}
+{{- end -}}
+
 {{- define "cube.nodeOtelcol.config" -}}
 {{- $outputs := include "cube.observability.outputs" . | fromJson -}}
 {{- $obs := .Values.observability -}}
@@ -151,45 +200,7 @@
         timeout: 5s
 
     exporters:
-{{- if ne $metricsRw "" }}
-      prometheus_remote_write:
-        http:
-          endpoint: {{ $metricsRw | quote }}
-{{- if and (ne $metricsAuthSecret "") (or (ne $metricsAuthorizationKey "") (ne $metricsTenantKey "")) }}
-          headers:
-{{- if ne $metricsAuthorizationKey "" }}
-            Authorization: "${env:CUBE_METRICS_AUTHORIZATION}"
-{{- end }}
-{{- if ne $metricsTenantKey "" }}
-            X-Scope-OrgID: "${env:CUBE_METRICS_TENANT_ID}"
-{{- end }}
-{{- end }}
-        wal:
-          directory: /var/lib/otelcol/prom_rw
-        resource_to_telemetry_conversion:
-          enabled: true
-{{- else }}
-      otlp_http/metrics:
-        endpoint: {{ $metricsOtlp | quote }}
-        compression: gzip
-{{- if and (ne $metricsAuthSecret "") (or (ne $metricsAuthorizationKey "") (ne $metricsTenantKey "")) }}
-        headers:
-{{- if ne $metricsAuthorizationKey "" }}
-          Authorization: "${env:CUBE_METRICS_AUTHORIZATION}"
-{{- end }}
-{{- if ne $metricsTenantKey "" }}
-          X-Scope-OrgID: "${env:CUBE_METRICS_TENANT_ID}"
-{{- end }}
-{{- end }}
-        sending_queue:
-          enabled: true
-          storage: file_storage
-          queue_size: 1000
-          block_on_overflow: true
-        retry_on_failure:
-          enabled: true
-          max_elapsed_time: 0
-{{- end }}
+{{- include "cube.observability.metricsExporter" . }}
 {{- if $logsEnabled }}
 {{- if ne $logsEs "" }}
       elasticsearch/logs:

@@ -1645,14 +1645,17 @@ observability:
       existingSecret: ""
       authorizationKey: metrics-authorization
       tenantIdKey: ""
+    # Scrape /metrics of CubeMaster and CubeTemplateCenter through the
+    # component Collector (placement: logs.components.nodeSelector/affinity/tolerations).
+    components:
+      enabled: true
   logs:
     # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
     enabled: true
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the component log files under hostPaths.dataLog. Enabling this moves
-    # CubeMaster/CubeTemplateCenter log files to <dataLog>/<component>/<pod> on
-    # the node. The separate Collector runs on Linux nodes and only reads the
-    # selected paths.
+    # plus the Cubelet and CubeProxy log files already on the node
+    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). The separate
+    # Collector runs on Linux nodes and only reads the selected paths.
     components:
       enabled: false
       hostPath: /var/log/pods

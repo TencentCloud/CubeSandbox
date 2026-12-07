@@ -253,21 +253,30 @@ def simplify_logs(document, elasticsearch):
             panel["options"]["content"] = (
                 "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. "
                 + ("Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. " if elasticsearch else "Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. ")
-                + "Component logs are the CubeSandbox services' own log files and stdout, opt-in via CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).")
+                + "Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).")
         for child in panel.get("panels", []):
             child["gridPos"]["y"] += y - old_y
         y += panel["gridPos"]["h"]
     document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
     document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
-    if elasticsearch:
-        for item in document["templating"]["list"]:
-            if item["name"] not in ("node", "sandbox_id"):
-                continue
+    # Cluster and node come from every CubeSandbox stream, so nodes that run
+    # only control-plane components are selectable too.
+    for item in document["templating"]["list"]:
+        if item["name"] not in ("cluster", "node", "sandbox_id"):
+            continue
+        service = "cubesandbox-sandbox" if item["name"] == "sandbox_id" else "cubesandbox-*"
+        if elasticsearch:
             query = json.loads(item["query"])
-            query["query"] = "service_name.keyword:cubesandbox-sandbox AND cubesandbox_cluster_id.keyword:${cluster:lucene}"
+            query["query"] = "service_name.keyword:" + service
+            if item["name"] != "cluster":
+                query["query"] += " AND cubesandbox_cluster_id.keyword:${cluster:lucene}"
             if item["name"] == "sandbox_id":
                 query["query"] += " AND host_name.keyword:${node:lucene}"
             item["query"] = item["definition"] = json.dumps(query)
+        elif item["name"] != "sandbox_id":
+            stream = '{service_name=~"cubesandbox-.+"' + ("" if item["name"] == "cluster" else ', cubesandbox_cluster_id=~"${cluster:regex}"') + "}"
+            item["query"]["stream"] = stream
+            item["definition"] = f"label_values({stream}, {item['query']['label']})"
     return document
 
 

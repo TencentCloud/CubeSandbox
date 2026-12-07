@@ -183,34 +183,40 @@ render_components() {
   env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
     CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+    CUBE_SYSTEMD_UNIT_DIR="${units}" \
     CUBE_OTEL_CONFIG_OUTPUT="$1" \
     CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
     CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
-    CUBE_METRICS_COMPONENT_TARGETS=cube-master=127.0.0.1:1 \
     "${@:2}" bash "${OTEL_INSTALLER}" render >/dev/null 2>&1
 }
-default_out="${TMP_DIR}/default-components.yaml"
-render_components "${default_out}" || fail "default render without component logs failed"
+units="${TMP_DIR}/units"
+mkdir -p "${units}"
+touch "${units}/cube-sandbox-cubemaster.service" "${units}/cube-sandbox-cube-proxy.service"
+default_out="${TMP_DIR}/components-default.yaml"
+render_components "${default_out}" || fail "default component render failed"
+grep -Fq 'job_name: cubesandbox-components' "${default_out}" || fail "component metrics must be on by default"
+grep -Fq '"127.0.0.1:8089"' "${default_out}" || fail "installed CubeMaster is not scraped"
+if grep -Fq '"127.0.0.1:8090"' "${default_out}"; then
+  fail "CubeTemplateCenter without a unit on this node must not be scraped"
+fi
+if grep -Fq '18082' "${default_out}"; then
+  fail "CubeProxy must not be scraped unless CUBE_PROXY_METRICS_ENABLE is set"
+fi
 if grep -Fq 'filelog/component_' "${default_out}"; then
-  fail "component logs must be opt-in by default (CUBE_LOGS_COMPONENTS_ENABLED=false)"
+  fail "component logs must be opt-in"
 fi
-if grep -Fq 'cubesandbox-components' "${default_out}"; then
-  fail "a component that does not serve /metrics must not be scraped"
-fi
-components_out="${TMP_DIR}/components.yaml"
-render_components "${components_out}" CUBE_LOGS_COMPONENTS_ENABLED=true || \
-  fail "render with component logs enabled failed"
+render_components "${TMP_DIR}/components-on.yaml" \
+  CUBE_LOGS_COMPONENTS_ENABLED=true CUBE_PROXY_METRICS_ENABLE=1 || fail "component logs render failed"
+grep -Fq '"127.0.0.1:18082"' "${TMP_DIR}/components-on.yaml" || fail "enabled CubeProxy metrics are not scraped"
 for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
-  grep -Fq "/data/log/${dir}/*.log" "${components_out}" || fail "component logs do not read /data/log/${dir}"
+  grep -Fq "/data/log/${dir}/*.log" "${TMP_DIR}/components-on.yaml" || fail "component logs do not read /data/log/${dir}"
 done
-for dir in CubeMaster CubeTemplateCenter Cubelet CubeOps; do
-  grep -Fq "/data/log/${dir}/*.log.1" "${components_out}" || fail "component logs do not follow rotated ${dir}/*.log.1"
-done
-grep -Fq '/data/log/cube-proxy/*.log.[0-9]*' "${components_out}" || fail "component logs do not follow rotated cube-proxy logs"
-grep -Fq 'logs/components:' "${components_out}" || fail "component logs pipeline missing"
-grep -Fq 'transform/redact_component_logs:' "${components_out}" || fail "component logs redaction processor missing"
-grep -Fq 'service.name: cubesandbox-cube-master' "${components_out}" || fail "component service.name missing"
-if render_components "${TMP_DIR}/bad-targets.yaml" CUBE_METRICS_COMPONENT_TARGETS='cube master=x'; then
-  fail "malformed CUBE_METRICS_COMPONENT_TARGETS must be rejected"
+grep -Fq 'logs/components:' "${TMP_DIR}/components-on.yaml" || fail "component logs pipeline missing"
+render_components "${TMP_DIR}/components-off.yaml" CUBE_METRICS_COMPONENTS_ENABLED=false || fail "metrics-off render failed"
+if grep -Fq 'cubesandbox-components' "${TMP_DIR}/components-off.yaml"; then
+  fail "CUBE_METRICS_COMPONENTS_ENABLED=false still scrapes components"
 fi
-echo "OK component logs are opt-in with rotation + redaction, and component metrics only scrape serving targets"
+if render_components "${TMP_DIR}/bad.yaml" CUBE_LOGS_COMPONENTS_ENABLED=yes; then
+  fail "non-boolean component switches must be rejected"
+fi
+echo "OK component metrics follow installed units and component logs are opt-in"

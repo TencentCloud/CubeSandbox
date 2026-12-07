@@ -602,6 +602,7 @@ install_service() {
   log "Cluster metrics: $(health_url)/d/cubesandbox-cluster"
   log "Node metrics:    $(health_url)/d/cubesandbox-node"
   log "Sandbox metrics: $(health_url)/d/cubesandbox-sandbox"
+  log "Component metrics: $(health_url)/d/cubesandbox-components"
   log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
 }
 
@@ -728,6 +729,7 @@ EOF
   log "Cluster metrics: ${target_url}/d/cubesandbox-cluster"
   log "Node metrics:    ${target_url}/d/cubesandbox-node"
   log "Sandbox metrics: ${target_url}/d/cubesandbox-sandbox"
+  log "Component metrics: ${target_url}/d/cubesandbox-components"
   log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
   rm -f "${datasource_payload}"
 }

@@ -156,10 +156,6 @@ spec:
         {{- if and (eq .Values.cubeProxy.tls.mode "selfSigned") $rotateOnSanChange }}
         checksum/proxy-cert: {{ $certChecksum | quote }}
         {{- end }}
-        {{- $proxyMetricsAnnotations := include "cube.proxyMetricsAnnotations" . }}
-        {{- if $proxyMetricsAnnotations }}
-        {{- $proxyMetricsAnnotations | nindent 8 }}
-        {{- end }}
       {{- with .Values.cubeProxy.podAnnotations }}
         {{- toYaml . | nindent 8 }}
       {{- end }}

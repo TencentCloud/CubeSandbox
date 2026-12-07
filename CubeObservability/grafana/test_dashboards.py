@@ -72,6 +72,9 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(any(p["type"] == "logs" for p in doc["panels"]))
             self.assertTrue(any(p["title"] == "Component logs" and not p["collapsed"] for p in doc["panels"]))
             self.assertTrue(any(p["title"] == "Component log query" and p["type"] == "logs" for p in doc["panels"]))
+            for item in doc["templating"]["list"]:
+                if item["name"] in ("cluster", "node"):
+                    self.assertNotIn("cubesandbox-sandbox", json.dumps(item["query"]), "control-plane nodes must be selectable")
         variables = {v["name"]: v for v in doc["templating"]["list"]}
         self.assertIn("${cluster:lucene}", variables["node"]["query"])
         self.assertIn("${cluster:lucene}", variables["sandbox_id"]["query"])
