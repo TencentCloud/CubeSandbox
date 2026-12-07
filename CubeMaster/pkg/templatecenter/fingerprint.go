@@ -61,29 +61,49 @@ func buildTemplateSpecFingerprintWithCA(req *types.CreateTemplateFromImageReq, s
 	return buildTemplateSpecFingerprintWithEnvdSHA(req, sourceImageDigest, cubeEgressCAFingerprint, "")
 }
 
-// buildTemplateSpecFingerprintWithEnvdSHA hashes only what goes into the rootfs
-// bytes: the image, the baked CubeEgress CA and the injected envd. Everything
-// else in the request (writable layer size, ports, instance and network type,
-// DNS, annotations, lifecycle, runtime overrides) is applied per template from
-// that template's own request, so templates that differ only there share one
-// artifact.
+type fingerprintTemplateUser struct {
+	RunAsUser     *types.Int64Value `json:"run_as_user,omitempty"`
+	RunAsGroup    *types.Int64Value `json:"run_as_group,omitempty"`
+	RunAsUsername string            `json:"run_as_username,omitempty"`
+}
+
+func fingerprintUserIdentity(req *types.CreateTemplateFromImageReq) *fingerprintTemplateUser {
+	if req == nil || req.ContainerOverrides == nil || req.ContainerOverrides.SecurityContext == nil {
+		return nil
+	}
+	sc := req.ContainerOverrides.SecurityContext
+	if sc.RunAsUser == nil && sc.RunAsGroup == nil && sc.RunAsUsername == "" {
+		return nil
+	}
+	return &fingerprintTemplateUser{
+		RunAsUser:     sc.RunAsUser,
+		RunAsGroup:    sc.RunAsGroup,
+		RunAsUsername: sc.RunAsUsername,
+	}
+}
+
+// buildTemplateSpecFingerprintWithEnvdSHA hashes what changes the rootfs bytes
+// (source image digest, baked CubeEgress CA, injected envd) plus the template
+// user identity (RunAsUser/RunAsGroup/RunAsUsername), which is resolved against
+// /etc/passwd at build time and stored with the artifact.
+//
+// Other request fields (writable size, ports, instance/network type, DNS,
+// lifecycle, runtime overrides, runtime-only SecurityContext fields) are
+// applied per template. Excluding Annotations relies on the only
+// build-affecting annotation (cube.master.inject_envd) being covered by
+// envd_binary_sha256 (template_from_image_multipart.go requires the payload
+// alongside it); any future build-time annotation must enter this payload.
 func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint, envdSHA string) string {
 	type fingerprintPayload struct {
-		SourceImageDigest string `json:"source_image_digest"`
-		// The template user is resolved against this rootfs and stored with
-		// the artifact; templates that reuse the artifact inherit it.
-		SecurityContext         *types.ContainerSecurityContext `json:"security_context,omitempty"`
-		CubeEgressCAFingerprint string                          `json:"cube_egress_ca_fingerprint,omitempty"`
-		EnvdBinarySHA256        string                          `json:"envd_binary_sha256,omitempty"`
-		RuntimeCATrustVersion   string                          `json:"runtime_ca_trust_version,omitempty"`
-	}
-	var securityContext *types.ContainerSecurityContext
-	if req.ContainerOverrides != nil {
-		securityContext = req.ContainerOverrides.SecurityContext
+		SourceImageDigest       string                   `json:"source_image_digest"`
+		User                    *fingerprintTemplateUser `json:"user,omitempty"`
+		CubeEgressCAFingerprint string                   `json:"cube_egress_ca_fingerprint,omitempty"`
+		EnvdBinarySHA256        string                   `json:"envd_binary_sha256,omitempty"`
+		RuntimeCATrustVersion   string                   `json:"runtime_ca_trust_version,omitempty"`
 	}
 	payload, _ := json.Marshal(fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
-		SecurityContext:         securityContext,
+		User:                    fingerprintUserIdentity(req),
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
 		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
