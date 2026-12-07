@@ -179,7 +179,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "cube-node requires placement.compute.nodeSelector, otherwise host-mutating bootstrap may run on all nodes" }}
 {{- end }}
 {{- $pvmSelector := ((.Values.placement).pvm).nodeSelector | default dict -}}
+{{- $pvmUpgradePolicy := (.Values.bootstrap.pvmHostKernel.upgradePolicy | default "IfAbsent") | toString -}}
+{{- if not (has $pvmUpgradePolicy (list "IfAbsent" "Always")) }}
+{{- fail (printf "bootstrap.pvmHostKernel.upgradePolicy must be IfAbsent or Always (got %q)" $pvmUpgradePolicy) }}
+{{- end }}
 {{- if .Values.bootstrap.pvmHostKernel.enabled }}
+{{- if and (eq $pvmUpgradePolicy "Always") (not .Values.bootstrap.pvmHostKernel.startupGate.enabled) }}
+{{- fail "bootstrap.pvmHostKernel.upgradePolicy=Always requires bootstrap.pvmHostKernel.startupGate.enabled=true so existing PVM nodes are guarded by the maintenance taint" }}
+{{- end }}
 {{- if not (hasKey $pvmSelector "cube.tencent.com/allow-pvm-bootstrap") }}
 {{- fail "bootstrap.pvmHostKernel.enabled=true requires placement.pvm.nodeSelector to include cube.tencent.com/allow-pvm-bootstrap=true (PVM workload only; keep it out of placement.compute so non-PVM nodes skip the PVM image)" }}
 {{- end }}

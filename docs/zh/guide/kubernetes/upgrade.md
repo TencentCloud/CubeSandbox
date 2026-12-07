@@ -245,6 +245,31 @@ Operator 会暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复
 - **请勿使用 `--force` 或 `--grace-period=0`**：强删会跳过沙箱暂停，导致未快照的运行状态丢失，且在 Pod 网络模式下可能残留孤儿沙箱进程。
 - **请勿直接对计算节点执行 `kubectl drain`**：默认 PDB 会拦截驱逐，节点维护请按下方「下线计算节点」流程操作。
 
+### 受控升级存量节点的 PVM 宿主机内核
+
+日常 `helm upgrade` **不会**升级已有 PVM 节点的宿主机内核，也不会触发节点重启（仅新加入的非 PVM 节点会自动安装内核并重启）。
+
+如需在维护窗口内升级存量 PVM 节点的内核，建议单机或分批推进：
+
+1. 隔离目标节点并排空运行中的沙箱：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
+2. 为目标节点打上维护污点，授权本次换核与重启：
+
+```bash
+kubectl taint node <node> cube.tencent.com/pvm-not-ready=maintenance:NoSchedule --overwrite
+```
+
+3. 仅对目标节点执行升级：
+
+```bash
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yaml --wait --timeout 20m \
+  --set bootstrap.pvmHostKernel.upgradePolicy=Always \
+  --set "nodeRollout.nodes={<node>}"
+```
+
+   未打 `maintenance` 污点的节点不会被驱逐、换核或重启（会在变更前直接拦截）。
+
+4. 节点重启恢复后，确认 `uname -r` 已切到新内核且 `kvm_pvm` 正常（维护污点会在节点就绪后自动清除）。取消节点隔离并推进下一批；全部完成后将 `bootstrap.pvmHostKernel.upgradePolicy` 改回默认值 `IfAbsent`。
+
 ### 下线计算节点
 
 1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
