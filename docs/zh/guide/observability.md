@@ -47,8 +47,8 @@ flowchart LR
 | --- | --- | --- | --- |
 | **沙箱资源指标** | 同节点 Cubelet Pod IP 的 `/v1/metrics/resource` | `prometheus` receiver 定时抓取 | 沙箱 CPU、内存与节点沙箱计数，附带 `cluster` / `node` 标签 |
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
-| **组件指标** | CubeMaster、CubeTemplateCenter 的 `/metrics`（one-click 下 `CUBE_PROXY_METRICS_ENABLE=1` 时还包括 CubeProxy） | one-click：节点 Collector，只抓本机装有 systemd unit 的组件；Helm：`component-otelcol` DaemonSet，只抓本节点上的 Pod | 默认开启；抓取任务 `cubesandbox-components`，带 `component`、`node`、`cluster` 标签，与沙箱指标走同一个指标出口 |
-| **组件日志** | one-click：`/data/log/<组件>/*.log`；Helm：`/var/log/pods` 下允许列表内的容器，以及节点上已有的 Cubelet、CubeProxy 日志文件 | one-click：节点 Collector；Helm：`component-otelcol` DaemonSet | 默认关闭；从文件末尾开始采集，不回放历史日志。开启前请确认组件日志不含明文密钥 |
+| **组件指标** | CubeMaster、CubeTemplateCenter 的 `/metrics`（开启 CubeProxy 指标时还包括 CubeProxy：one-click 下 `CUBE_PROXY_METRICS_ENABLE=1`；Helm 下 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082`） | one-click：节点 Collector，只抓本机装有 systemd unit 的组件；Helm：控制面 `component-otelcol` DaemonSet，只抓本节点上的 Pod | 默认开启；抓取任务 `cubesandbox-components`，带 `component`、`node`、`cluster` 标签，与沙箱指标走同一个指标出口 |
+| **组件日志** | one-click：`/data/log/<组件>/*.log`；Helm：`/var/log/pods` 下允许列表内的容器，以及节点上已有的 Cubelet、CubeProxy 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点上的 Cubelet） | 默认关闭；从文件末尾开始采集，不回放历史日志。开启前请确认组件日志不含明文密钥 |
 
 组件可观测不会修改组件自身的配置或 Pod 定义，开关只影响 Collector。
 
@@ -270,8 +270,8 @@ kubectl get secret -n cube-system \
 ```
 
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
-- **组件指标（默认开启）**：`component-otelcol` DaemonSet 抓取本节点上 CubeMaster、CubeTemplateCenter 的 `/metrics`，与沙箱指标一起导出。可用 `--set observability.metrics.components.enabled=false` 关闭。
-- **开启组件日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。同一个 DaemonSet 会从文件末尾采集当前 namespace 下白名单容器（默认 `cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cubelet`、`cube-proxy`、`cube-lifecycle-manager`）在 `/var/log/pods` 中的日志，以及节点上已有的 Cubelet、CubeProxy 日志文件。CubeMaster 和 CubeTemplateCenter 的日志文件仍留在 Pod 内，只采集它们的容器输出。开启前请确认组件日志不含明文密钥。
+- **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 CubeMaster、CubeTemplateCenter 的 `/metrics`（若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 时也自动抓取 CubeProxy），与沙箱指标一起导出。可用 `--set observability.metrics.components.enabled=false` 关闭。
+- **开启组件日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol` 采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`、`cube-lifecycle-manager`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及 Cubelet 日志文件，均从文件末尾开始。CubeMaster 和 CubeTemplateCenter 的日志文件仍留在 Pod 内，只采集它们的容器输出。开启前请确认组件日志不含明文密钥。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查
@@ -288,7 +288,7 @@ kubectl get secret -n cube-system \
 | `observability.logs.backend` | `loki` | 日志后端：`loki` 或 `elasticsearch` |
 | `observability.logs.otlpEndpoint` / `esEndpoint` | `""` | 外部日志 OTLP（Loki）或 Elasticsearch 地址（二选一） |
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet 抓取组件 `/metrics` |
-| `observability.logs.components.enabled` | `false` | 通过同一个 DaemonSet 采集组件日志 |
+| `observability.logs.components.enabled` | `false` | 采集组件日志（控制面由 `component-otelcol`、计算节点 Cubelet 由 `node-otelcol` 采集） |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
 | `observability.backend.grafana.existingSecret` | `""` | 外部管理的 Grafana 管理员 Secret（`admin-user` / `admin-password`） |
@@ -533,8 +533,8 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_ES_TLS_INSECURE_SKIP_VERIFY` | `false` | 跳过 ES TLS 校验（仅限临时诊断） |
 | **采集微调** | `CUBE_LOGS_SANDBOX_ID` | `*` | 仅 systemd：限制采集单个沙箱 ID（排障时使用） |
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
-| **组件** | `CUBE_METRICS_COMPONENTS_ENABLED` | `true` | 抓取本机已安装组件的 `/metrics` |
-| | `CUBE_LOGS_COMPONENTS_ENABLED` | `false` | 上报 `/data/log/<组件>/*.log` 的新增日志 |
+| **组件** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | 抓取本机已安装组件的 `/metrics`（`1`/`0`，兼容 `true`/`false`） |
+| | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | 上报 `/data/log/<组件>/*.log` 的新增日志（`1`/`0`，兼容 `true`/`false`） |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |

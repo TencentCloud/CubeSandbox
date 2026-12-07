@@ -400,6 +400,7 @@ check_status() {
     echo "        -> Cluster Metrics   : ${graf_url%/}/d/cubesandbox-cluster"
     echo "        -> Node Metrics      : ${graf_url%/}/d/cubesandbox-node"
     echo "        -> Sandbox Metrics   : ${graf_url%/}/d/cubesandbox-sandbox"
+    echo "        -> Component Metrics : ${graf_url%/}/d/cubesandbox-components"
     echo "        -> Logs Dashboard    : ${graf_url%/}/d/cubesandbox-logs/cubesandbox-logs"
   else
     echo " [DOWN] Grafana Server           (${graf_url%/})"

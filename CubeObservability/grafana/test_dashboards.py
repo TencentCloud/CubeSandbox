@@ -70,8 +70,11 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual((SOURCE / filename).read_bytes(), (CHART / filename).read_bytes())
             self.assertFalse(any("stderr share" in p["title"] or "Top sandboxes" in p["title"] for p in doc["panels"]))
             self.assertTrue(any(p["type"] == "logs" for p in doc["panels"]))
-            self.assertTrue(any(p["title"] == "Component logs" and not p["collapsed"] for p in doc["panels"]))
-            self.assertTrue(any(p["title"] == "Component log query" and p["type"] == "logs" for p in doc["panels"]))
+            rows = [p for p in doc["panels"] if p["title"] == "Component logs"]
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["collapsed"])
+            self.assertFalse(any(p["title"] == "Component log query" for p in doc["panels"]))
+            self.assertTrue(any(p["title"] == "Component log query" and p["type"] == "logs" for p in rows[0]["panels"]))
             for item in doc["templating"]["list"]:
                 if item["name"] in ("cluster", "node"):
                     self.assertNotIn("cubesandbox-sandbox", json.dumps(item["query"]), "control-plane nodes must be selectable")

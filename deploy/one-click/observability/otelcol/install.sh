@@ -73,6 +73,22 @@ require_bool() {
   esac
 }
 
+require_toggle() {
+  local name="$1"
+  local value="$2"
+  case "${value}" in
+    0|1|true|false) ;;
+    *) die "${name} must be 0 or 1 (also accepts true or false)" ;;
+  esac
+}
+
+is_toggle_enabled() {
+  case "${1:-0}" in
+    1|true) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 require_start_at() {
   local name="$1"
   local value="$2"
@@ -145,8 +161,8 @@ require_http_url() {
 
 require_install_config() {
   local es_endpoint="${CUBE_LOGS_ES_ENDPOINT:-${CUBE_LOGS_ELASTICSEARCH_ENDPOINT:-}}"
-  require_bool "CUBE_METRICS_COMPONENTS_ENABLED" "${CUBE_METRICS_COMPONENTS_ENABLED:-true}"
-  require_bool "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-false}"
+  require_toggle "CUBE_METRICS_COMPONENTS_ENABLED" "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"
+  require_toggle "CUBE_LOGS_COMPONENTS_ENABLED" "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"
   [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" || -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" || -n "${CUBE_LOGS_OTLP_HTTP_ENDPOINT:-}" || -n "${es_endpoint}" ]] || \
     die "set CUBE_METRICS_OTLP_HTTP_ENDPOINT, CUBE_METRICS_REMOTE_WRITE_URL, CUBE_LOGS_ES_ENDPOINT, CUBE_LOGS_OTLP_HTTP_ENDPOINT, or combine metrics + logs"
   if [[ -n "${CUBE_METRICS_REMOTE_WRITE_URL:-}" && -n "${CUBE_METRICS_OTLP_HTTP_ENDPOINT:-}" ]]; then
@@ -329,11 +345,11 @@ write_otel_config() {
   sandbox_glob="${CUBE_LOGS_SANDBOX_ID:-*}"
   file_start_at="${CUBE_LOGS_FILE_START_AT:-beginning}"
   components_logs="false"
-  if [[ "${logs_enabled}" == "true" && "${CUBE_LOGS_COMPONENTS_ENABLED:-false}" == "true" ]]; then
+  if [[ "${logs_enabled}" == "true" ]] && is_toggle_enabled "${CUBE_LOGS_COMPONENTS_ENABLED:-0}"; then
     components_logs="true"
   fi
   component_targets=""
-  if [[ "${CUBE_METRICS_COMPONENTS_ENABLED:-true}" == "true" ]]; then
+  if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}"; then
     component_targets="$(component_metrics_targets)"
   fi
   need_file_storage="false"

@@ -48,47 +48,57 @@ def selector(metric, level, guest=False, node_only=False):
     return metric + "{" + ",".join(labels) + "}"
 
 
-def dashboard(level):
+def panel_builder():
     panels = []
     y = 0
-    ident = 0
 
-    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False):
-        nonlocal y, ident
-        ident += 1
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None):
+        nonlocal y
         width = 24 if full or kind in ("row", "text", "table") else 12
+        h = height if height is not None else (1 if kind == "row" else 5 if kind == "text" else 8)
         last = panels[-1] if panels else None
-        x = 0
         if width == 12 and last and last["gridPos"]["w"] == 12 and last["gridPos"]["x"] == 0:
-            x = 12
-            py = last["gridPos"]["y"]
+            x, py = 12, last["gridPos"]["y"]
         else:
-            py = y
-            y += 1 if kind == "row" else 5 if kind == "text" else 8
-        panel = {"id": ident, "title": title, "type": kind,
-                 "gridPos": {"h": 1 if kind == "row" else 5 if kind == "text" else 8,
-                             "w": width, "x": x, "y": py}, "description": description}
+            x, py = 0, y
+            y += h
+        panel = {"id": len(panels) + 1, "title": title, "type": kind,
+                 "gridPos": {"h": h, "w": width, "x": x, "y": py}, "description": description}
         if kind == "row":
             panel.update(collapsed=False, panels=[])
         elif kind == "text":
             panel["options"] = {"mode": "markdown", "content": description}
         else:
-            panel.update(datasource=DS, targets=[{"refId": chr(65 + i), "expr": expr,
-                        "legendFormat": legend, "range": kind != "table", "instant": kind == "table",
-                        "format": "table" if kind == "table" else "time_series"}
-                        for i, (expr, legend) in enumerate(queries or [])],
-                        fieldConfig={"defaults": {"unit": unit, "noValue": "No sample / not exported",
-                                     "color": {"mode": "palette-classic"}}, "overrides": []},
-                        options={"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]},
-                                 "tooltip": {"mode": "multi", "sort": "desc"}})
-            if kind == "table":
-                target_level = "node" if level == "cluster" else "sandbox"
-                url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
-                if target_level == "sandbox":
-                    url += '&var-sandbox_id=${__data.fields.sandbox_id}'
-                panel["fieldConfig"]["overrides"] = [{"matcher": {"id": "byName", "options": "node" if level == "cluster" else "sandbox_id"}, "properties": [{"id": "links", "value": [{"title": "Open details", "url": url}]}]}]
-                panel["options"] = {"showHeader": True, "cellHeight": "sm"}
+            table = kind == "table"
+            panel.update(
+                datasource=DS,
+                targets=[{"refId": chr(65 + i), "expr": expr, "legendFormat": legend,
+                          "range": not table, "instant": table,
+                          "format": "table" if table else "time_series"}
+                         for i, (expr, legend) in enumerate(queries or [])],
+                fieldConfig={"defaults": {"unit": unit, "noValue": "No sample / not exported",
+                             "color": {"mode": "palette-classic"}}, "overrides": []},
+                options={"showHeader": True, "cellHeight": "sm"} if table else
+                        {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]},
+                         "tooltip": {"mode": "multi", "sort": "desc"}})
         panels.append(panel)
+        return panel
+
+    return panels, add
+
+
+def dashboard(level):
+    panels, base_add = panel_builder()
+
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False):
+        panel = base_add(title, queries, unit, kind, description, full)
+        if kind == "table":
+            target_level = "node" if level == "cluster" else "sandbox"
+            url = f'/d/cubesandbox-{target_level}?var-cluster=${{__data.fields.cluster}}&var-node=${{__data.fields.node}}'
+            if target_level == "sandbox":
+                url += '&var-sandbox_id=${__data.fields.sandbox_id}'
+            panel["fieldConfig"]["overrides"] = [{"matcher": {"id": "byName", "options": "node" if level == "cluster" else "sandbox_id"}, "properties": [{"id": "links", "value": [{"title": "Open details", "url": url}]}]}]
+        return panel
 
     identity = "cluster,node,sandbox_id,container_id"
 
@@ -175,44 +185,26 @@ COMPONENT_JOB = 'job="cubesandbox-components"'
 
 def components_dashboard():
     scope = f'{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
-    component_var = variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)
     templating = [variables("cluster")[0],
                   variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOB}}}, cluster)"),
                   variable("node", "Node", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}"}}, node)', True),
-                  component_var]
+                  variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)]
     legend = "{{component}} {{node}} {{instance}}"
-    panels = [
-        {"title": "About", "type": "text", "gridPos": {"h": 3, "w": 24, "x": 0, "y": 0},
-         "options": {"mode": "markdown", "content": "### Component metrics\nProcess metrics of the CubeSandbox components that serve `/metrics` "
-                     "(scrape job `cubesandbox-components`). A component appears here once it exposes the endpoint; "
-                     "its logs are in the Logs dashboard under Component logs."}},
-        ("Scrape status (1 = up)", f"up{{{scope}}}", "short", "table", 0, 3, 24, 6),
-        ("Targets up", f"sum by (component) (up{{{scope}}})", "short", "timeseries", 0, 9, 12, 8),
-        ("CPU usage", f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", "cores", "timeseries", 12, 9, 12, 8),
-        ("Resident memory", f"process_resident_memory_bytes{{{scope}}}", "bytes", "timeseries", 0, 17, 12, 8),
-        ("Goroutines", f"go_goroutines{{{scope}}}", "short", "timeseries", 12, 17, 12, 8),
-        ("Open file descriptors", f"process_open_fds{{{scope}}}", "short", "timeseries", 0, 25, 12, 8),
-        ("Uptime", f"time() - process_start_time_seconds{{{scope}}}", "s", "timeseries", 12, 25, 12, 8),
-    ]
-    for ident, panel in enumerate(panels, 1):
-        if isinstance(panel, dict):
-            panel["id"] = ident
-            continue
-        title, expr, unit, kind, x, y, w, h = panel
-        table = kind == "table"
-        panels[ident - 1] = {
-            "id": ident, "title": title, "type": kind, "datasource": DS,
-            "gridPos": {"h": h, "w": w, "x": x, "y": y},
-            "targets": [{"refId": "A", "expr": expr, "legendFormat": "{{component}}" if title == "Targets up" else legend,
-                         "range": not table, "instant": table, "format": "table" if table else "time_series"}],
-            "fieldConfig": {"defaults": {"unit": unit, "noValue": "No sample / not exported", "color": {"mode": "palette-classic"}}, "overrides": []},
-            "options": {"showHeader": True, "cellHeight": "sm"} if table else
-                       {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
-        }
-        if table:
-            panels[ident - 1]["transformations"] = [{"id": "organize", "options": {
-                "excludeByName": {name: True for name in ("Time", "__name__", "job", "cubesandbox_cluster_id", "host_name", "service_instance_id", "service_name")},
-                "renameByName": {"Value": "up"}}}]
+    panels, add = panel_builder()
+    add("About", kind="text", height=3,
+        description="### Component metrics\nProcess metrics of the CubeSandbox components that serve `/metrics` "
+                    "(scrape job `cubesandbox-components`). A component appears here once it exposes the endpoint; "
+                    "its logs are in the Logs dashboard under Component logs.")
+    status = add("Scrape status (1 = up)", [(f"up{{{scope}}}", legend)], "short", "table", height=6)
+    status["transformations"] = [{"id": "organize", "options": {
+        "excludeByName": {name: True for name in ("Time", "__name__", "job", "cubesandbox_cluster_id", "host_name", "service_instance_id", "service_name")},
+        "renameByName": {"Value": "up"}}}]
+    add("Targets up", [(f"sum by (component) (up{{{scope}}})", "{{component}}")])
+    add("CPU usage", [(f"rate(process_cpu_seconds_total{{{scope}}}[$__rate_interval])", legend)], "cores")
+    add("Resident memory", [(f"process_resident_memory_bytes{{{scope}}}", legend)], "bytes")
+    add("Goroutines", [(f"go_goroutines{{{scope}}}", legend)])
+    add("Open file descriptors", [(f"process_open_fds{{{scope}}}", legend)])
+    add("Uptime", [(f"time() - process_start_time_seconds{{{scope}}}", legend)], "s")
     links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}&${component:queryparam}",
               "includeVars": False, "keepTime": True, "targetBlank": False}]
     links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
@@ -223,40 +215,60 @@ def components_dashboard():
 
 
 COMPONENT_LOG_ROW = "Component logs"
-COMPONENT_LOG_PANELS = {"Component log volume", "Component error-like log volume", "Component log query"}
+COMPONENT_LOG_PANELS = ("Component log volume", "Component error-like log volume", "Component log query")
 
 
-def expand_component_logs(document):
-    panels = []
+def collapse_component_logs(document):
+    children = {}
+    top = []
+    row = None
     for panel in document["panels"]:
-        panels.append(panel)
         if panel["type"] == "row" and panel["title"].startswith(COMPONENT_LOG_ROW):
+            for child in panel.pop("panels", []):
+                children[child["title"]] = child
             panel["title"] = COMPONENT_LOG_ROW
-            panel["collapsed"] = False
-            panels.extend(panel.pop("panels", []))
-            panel["panels"] = []
-    for panel in panels:
-        if panel["title"] in COMPONENT_LOG_PANELS:
-            panel["description"] = panel["description"].replace("Component container log", "Component log").replace(" (Helm component logs)", "")
-    document["panels"] = panels
+            panel["collapsed"] = True
+            row = panel
+            top.append(panel)
+        elif panel["title"] in COMPONENT_LOG_PANELS:
+            children[panel["title"]] = panel
+        else:
+            top.append(panel)
+    if row is not None:
+        nested = []
+        for title in COMPONENT_LOG_PANELS:
+            child = children.get(title)
+            if child is None:
+                continue
+            child["description"] = child["description"].replace("Component container log", "Component log").replace(" (Helm component logs)", "")
+            nested.append(child)
+        row["panels"] = nested
+    document["panels"] = top
 
 
 def simplify_logs(document, elasticsearch):
-    expand_component_logs(document)
-    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", COMPONENT_LOG_ROW} | COMPONENT_LOG_PANELS
+    collapse_component_logs(document)
+    keep = {"About", "Sandbox logs", "Sandbox log volume by stream", "Sandbox stdout/stderr log query", COMPONENT_LOG_ROW}
     document["panels"] = [panel for panel in document["panels"] if panel["title"] in keep]
     y = 0
     for panel in document["panels"]:
-        old_y = panel["gridPos"]["y"]
         panel["gridPos"].update(x=0, y=y, w=24)
         if panel["type"] == "text":
             panel["options"]["content"] = (
                 "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. "
                 + ("Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. " if elasticsearch else "Sandbox ID is a regex text filter so historical IDs remain searchable without high-cardinality index labels. The text filter uses RE2. ")
-                + "Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).")
-        for child in panel.get("panels", []):
-            child["gridPos"]["y"] += y - old_y
+                + "Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=1 (one-click) or observability.logs.components.enabled=true (Helm).")
         y += panel["gridPos"]["h"]
+        if panel["type"] == "row" and panel.get("collapsed"):
+            cy = y
+            for i, child in enumerate(panel.get("panels", [])):
+                if child["type"] == "logs":
+                    child["gridPos"].update(x=0, y=cy, w=24)
+                    cy += child["gridPos"]["h"]
+                else:
+                    child["gridPos"].update(x=12 * (i % 2), y=cy, w=12)
+                    if i % 2 == 1:
+                        cy += child["gridPos"]["h"]
     document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
     document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
     # Cluster and node come from every CubeSandbox stream, so nodes that run

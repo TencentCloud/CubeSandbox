@@ -35,8 +35,22 @@
 {{- $componentLogsEnabled := $componentLogs.enabled | default false -}}
 {{- $componentLogPath := clean ($componentLogs.hostPath | default "/var/log/pods") -}}
 {{- $componentLogContainers := $componentLogs.containers | default (list "cube-master" "cube-api" "cube-ops" "cube-templatecenter" "cubelet" "cube-proxy" "cube-lifecycle-manager") -}}
-{{- $componentLogDirs := dict "cubelet" (printf "%s/Cubelet" (trimSuffix "/" .Values.hostPaths.dataLog)) "cube-proxy" (clean .Values.cubeProxy.logs.hostPath) -}}
+{{- $controlComponentContainers := list -}}
+{{- range $container := $componentLogContainers -}}
+{{- if ne $container "cubelet" -}}
+{{- $controlComponentContainers = append $controlComponentContainers $container -}}
+{{- end -}}
+{{- end -}}
+{{- $controlComponentLogsEnabled := and $componentLogsEnabled (gt (len $controlComponentContainers) 0) -}}
+{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (has "cube-proxy" $controlComponentContainers) -}}
+{{- $proxyLogDir := clean .Values.cubeProxy.logs.hostPath -}}
 {{- $componentMetricsEnabled := ($obs.metrics.components | default dict).enabled | default false -}}
+{{- $proxyMetrics := .Values.cubeProxy.metrics | default dict -}}
+{{- $proxyMetricsListen := $proxyMetrics.listen | default "127.0.0.1:18082" -}}
+{{- $proxyMetricsPort := regexFind ":[0-9]+$" $proxyMetricsListen | trimPrefix ":" -}}
+{{- $proxyMetricsHost := trimSuffix (printf ":%s" $proxyMetricsPort) $proxyMetricsListen | lower -}}
+{{- $proxyMetricsLoopback := or (hasPrefix "127." $proxyMetricsHost) (has $proxyMetricsHost (list "" "localhost" "[::1]" "::1")) -}}
+{{- $proxyMetricsReachable := and $componentMetricsEnabled (eq (include "cube.proxyEnabled" .) "true") ($proxyMetrics.enabled | default false) (ne $proxyMetricsPort "") (not $proxyMetricsLoopback) -}}
 {{- if and $componentLogsEnabled (not $obs.logs.enabled) -}}
 {{- fail "observability.logs.components.enabled requires observability.logs.enabled=true" -}}
 {{- end -}}
@@ -141,7 +155,7 @@ subjects:
     name: {{ include "cube.nodeServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-{{- if or $componentLogsEnabled $componentMetricsEnabled }}
+{{- if or $controlComponentLogsEnabled $componentMetricsEnabled }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -197,13 +211,24 @@ data:
                     names: [{{ .Release.Namespace | quote }}]
                   selectors:
                     - role: pod
-                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component in (master,templatecenter)" .Release.Name | quote }}
+                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component in (master,templatecenter%s)" .Release.Name (ternary ",cube-proxy" "" $proxyMetricsReachable) | quote }}
                       field: "spec.nodeName=${env:CUBE_NODE_NAME}"
               relabel_configs:
-                - source_labels: [__meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
                   action: keep
-                  regex: "(cubemaster|templatecenter);true"
+                  regex: {{ ternary "(master;cubemaster|templatecenter;templatecenter|cube-proxy;admin);true" "(master;cubemaster|templatecenter;templatecenter);true" $proxyMetricsReachable | quote }}
+{{- if $proxyMetricsReachable }}
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component, __meta_kubernetes_pod_ip]
+                  regex: "cube-proxy;([^:]+)"
+                  target_label: __address__
+                  replacement: "$$1:{{ $proxyMetricsPort }}"
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component, __meta_kubernetes_pod_ip]
+                  regex: "cube-proxy;(.*:.*)"
+                  target_label: __address__
+                  replacement: "[$$1]:{{ $proxyMetricsPort }}"
+{{- end }}
                 - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+                  regex: "(?:cube-)?(.+)"
                   target_label: component
                   replacement: "cube-$$1"
                 - source_labels: [__meta_kubernetes_pod_name]
@@ -213,20 +238,20 @@ data:
                 - target_label: cluster
                   replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
 {{- end }}
-{{- if $componentLogsEnabled }}
-{{- range $component, $dir := $componentLogDirs }}
-      filelog/component_file_{{ replace "-" "_" $component }}:
+{{- if $controlComponentLogsEnabled }}
+{{- if $proxyLogFilesEnabled }}
+      filelog/component_file_cube_proxy:
         include:
-          - {{ printf "%s/*.log" $dir | quote }}
+          - {{ printf "%s/*.log" $proxyLogDir | quote }}
         start_at: end
         storage: file_storage
         include_file_path: true
         resource:
-          service.name: {{ printf "cubesandbox-%s" $component | quote }}
+          service.name: "cubesandbox-cube-proxy"
           cubesandbox.log.source: "component"
-          cubesandbox.component.name: {{ $component | quote }}
+          cubesandbox.component.name: "cube-proxy"
 {{- end }}
-{{- range $container := $componentLogContainers }}
+{{- range $container := $controlComponentContainers }}
       filelog/component_{{ replace "-" "_" $container }}:
         include:
           - {{ printf "%s/%s_*_*/%s/*.log" (trimSuffix "/" $componentLogPath) $.Release.Namespace $container | quote }}
@@ -266,7 +291,7 @@ data:
           - key: cubesandbox.cluster.id
             value: {{ $obs.clusterId | default "cubesandbox" | quote }}
             action: upsert
-{{- if and $componentLogsEnabled (ne $logsEs "") }}
+{{- if and $controlComponentLogsEnabled (ne $logsEs "") }}
       transform/es_flat:
         error_mode: ignore
         log_statements:
@@ -286,59 +311,8 @@ data:
 {{- if $componentMetricsEnabled }}
 {{- include "cube.observability.metricsExporter" . }}
 {{- end }}
-{{- if $componentLogsEnabled }}
-{{- if ne $logsEs "" }}
-      elasticsearch/logs:
-        endpoints: [{{ $logsEs | quote }}]
-        logs_index: {{ $obs.logs.esIndex | default "cubesandbox-logs" | quote }}
-        mapping:
-          allowed_modes: [raw]
-{{- if and (ne $logsAuthSecret "") (or (ne $logsAuthorizationKey "") (ne $logsTenantKey "")) }}
-        headers:
-{{- if ne $logsAuthorizationKey "" }}
-          Authorization: "${env:CUBE_LOGS_AUTHORIZATION}"
-{{- end }}
-{{- if ne $logsTenantKey "" }}
-          X-Scope-OrgID: "${env:CUBE_LOGS_TENANT_ID}"
-{{- end }}
-{{- end }}
-        sending_queue:
-          enabled: true
-          num_consumers: 10
-          queue_size: 1000
-          block_on_overflow: true
-          batch:
-            flush_timeout: 2s
-            min_size: 0
-            max_size: 5000000
-            sizer: bytes
-        retry:
-          enabled: true
-          max_retries: 5
-          initial_interval: 100ms
-          max_interval: 1m
-{{- else }}
-      otlp_http/logs:
-        endpoint: {{ $logsOtlp | quote }}
-        compression: gzip
-{{- if and (ne $logsAuthSecret "") (or (ne $logsAuthorizationKey "") (ne $logsTenantKey "")) }}
-        headers:
-{{- if ne $logsAuthorizationKey "" }}
-          Authorization: "${env:CUBE_LOGS_AUTHORIZATION}"
-{{- end }}
-{{- if ne $logsTenantKey "" }}
-          X-Scope-OrgID: "${env:CUBE_LOGS_TENANT_ID}"
-{{- end }}
-{{- end }}
-        sending_queue:
-          enabled: true
-          storage: file_storage
-          queue_size: 1000
-          block_on_overflow: true
-        retry_on_failure:
-          enabled: true
-          max_elapsed_time: 0
-{{- end }}
+{{- if $controlComponentLogsEnabled }}
+{{- include "cube.observability.logsExporter" . }}
 {{- end }}
     extensions:
       health_check:
@@ -356,17 +330,19 @@ data:
           processors: [memory_limiter, resource/common, batch]
           exporters: [{{ if ne $metricsRw "" }}prometheus_remote_write{{ else }}otlp_http/metrics{{ end }}]
 {{- end }}
-{{- if $componentLogsEnabled }}
-{{- range $container := $componentLogContainers }}
+{{- if $controlComponentLogsEnabled }}
+{{- range $container := $controlComponentContainers }}
         logs/component_{{ replace "-" "_" $container }}:
           receivers: [filelog/component_{{ replace "-" "_" $container }}]
           processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
 {{- end }}
+{{- if $proxyLogFilesEnabled }}
         logs/component_files:
-          receivers: [{{ range $i, $component := keys $componentLogDirs | sortAlpha }}{{ if $i }}, {{ end }}filelog/component_file_{{ replace "-" "_" $component }}{{ end }}]
+          receivers: [filelog/component_file_cube_proxy]
           processors: [memory_limiter, resource/common{{ if ne $logsEs "" }}, transform/es_flat{{ end }}, batch]
           exporters: [{{ if ne $logsEs "" }}elasticsearch/logs{{ else }}otlp_http/logs{{ end }}]
+{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -387,8 +363,8 @@ spec:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: component-otelcol
       annotations:
-        checksum/config: {{ printf "%s-%s-%s" (toJson $componentLogs) (toJson $obs.metrics) .Chart.Version | sha256sum | quote }}
-{{- if and $componentLogsEnabled (ne $logsAuthSecret "") }}
+        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
+{{- if and $controlComponentLogsEnabled (ne $logsAuthSecret "") }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}
 {{- if and $componentMetricsEnabled (ne $metricsAuthSecret "") }}
@@ -401,6 +377,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if or $componentLogs.nodeSelector $componentLogs.affinity $componentLogs.tolerations }}
       {{- with $componentLogs.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -412,6 +389,9 @@ spec:
       {{- with $componentLogs.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- else }}
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
       {{- end }}
       containers:
         - name: otelcol-components
@@ -446,33 +426,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-{{- if and $componentMetricsEnabled (ne $metricsAuthSecret "") (ne $metricsAuthorizationKey "") }}
-            - name: CUBE_METRICS_AUTHORIZATION
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $metricsAuthSecret | quote }}
-                  key: {{ $metricsAuthorizationKey | quote }}
-{{- end }}
-{{- if and $componentMetricsEnabled (ne $metricsAuthSecret "") (ne $metricsTenantKey "") }}
-            - name: CUBE_METRICS_TENANT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $metricsAuthSecret | quote }}
-                  key: {{ $metricsTenantKey | quote }}
-{{- end }}
-{{- if and $componentLogsEnabled (ne $logsAuthSecret "") (ne $logsAuthorizationKey "") }}
-            - name: CUBE_LOGS_AUTHORIZATION
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $logsAuthSecret | quote }}
-                  key: {{ $logsAuthorizationKey | quote }}
-{{- end }}
-{{- if and $componentLogsEnabled (ne $logsAuthSecret "") (ne $logsTenantKey "") }}
-            - name: CUBE_LOGS_TENANT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $logsAuthSecret | quote }}
-                  key: {{ $logsTenantKey | quote }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" $componentMetricsEnabled "logs" $controlComponentLogsEnabled)) }}
+{{- . | nindent 12 }}
 {{- end }}
           {{- with $obs.otelCollector.resources }}
           resources:
@@ -484,13 +439,13 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/otelcol
-{{- if $componentLogsEnabled }}
+{{- if $controlComponentLogsEnabled }}
             - name: component-logs
               mountPath: {{ $componentLogPath | quote }}
               readOnly: true
-{{- range $component, $dir := $componentLogDirs }}
-            - name: {{ printf "%s-log-files" $component }}
-              mountPath: {{ $dir | quote }}
+{{- if $proxyLogFilesEnabled }}
+            - name: cube-proxy-log-files
+              mountPath: {{ $proxyLogDir | quote }}
               readOnly: true
 {{- end }}
 {{- end }}
@@ -502,15 +457,15 @@ spec:
           hostPath:
             path: {{ printf "%s-components" $otelStateHostPath | quote }}
             type: DirectoryOrCreate
-{{- if $componentLogsEnabled }}
+{{- if $controlComponentLogsEnabled }}
         - name: component-logs
           hostPath:
             path: {{ $componentLogPath | quote }}
             type: Directory
-{{- range $component, $dir := $componentLogDirs }}
-        - name: {{ printf "%s-log-files" $component }}
+{{- if $proxyLogFilesEnabled }}
+        - name: cube-proxy-log-files
           hostPath:
-            path: {{ $dir | quote }}
+            path: {{ $proxyLogDir | quote }}
             type: DirectoryOrCreate
 {{- end }}
 {{- end }}
@@ -1140,33 +1095,8 @@ spec:
                 secretKeyRef:
                   name: {{ ternary $grafanaSecret $grafanaGeneratedSecretName (ne $grafanaSecret "") | quote }}
                   key: {{ ternary ($obs.backend.grafana.adminPasswordKey | default "admin-password") "admin-password" (ne $grafanaSecret "") | quote }}
-{{- if and (ne $metricsAuthSecret "") (ne $metricsAuthorizationKey "") }}
-            - name: CUBE_METRICS_AUTHORIZATION
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $metricsAuthSecret | quote }}
-                  key: {{ $metricsAuthorizationKey | quote }}
-{{- end }}
-{{- if and (ne $metricsAuthSecret "") (ne $metricsTenantKey "") }}
-            - name: CUBE_METRICS_TENANT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $metricsAuthSecret | quote }}
-                  key: {{ $metricsTenantKey | quote }}
-{{- end }}
-{{- if and $obs.logs.enabled (ne $logsAuthSecret "") (ne $logsAuthorizationKey "") }}
-            - name: CUBE_LOGS_AUTHORIZATION
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $logsAuthSecret | quote }}
-                  key: {{ $logsAuthorizationKey | quote }}
-{{- end }}
-{{- if and $obs.logs.enabled (ne $logsAuthSecret "") (ne $logsTenantKey "") }}
-            - name: CUBE_LOGS_TENANT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $logsAuthSecret | quote }}
-                  key: {{ $logsTenantKey | quote }}
+{{- with (include "cube.observability.authEnv" (dict "root" . "metrics" true "logs" $obs.logs.enabled)) }}
+{{- . | nindent 12 }}
 {{- end }}
           ports:
             - name: http

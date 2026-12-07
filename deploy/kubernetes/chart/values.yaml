@@ -1645,8 +1645,9 @@ observability:
       existingSecret: ""
       authorizationKey: metrics-authorization
       tenantIdKey: ""
-    # Scrape /metrics of CubeMaster and CubeTemplateCenter through the
-    # component Collector (placement: logs.components.nodeSelector/affinity/tolerations).
+    # Scrape /metrics of CubeMaster, CubeTemplateCenter, and (when
+    # cubeProxy.metrics.enabled=true with a non-loopback cubeProxy.metrics.listen)
+    # CubeProxy through the control-plane component Collector (placement.controlPlane).
     components:
       enabled: true
   logs:
@@ -1654,8 +1655,9 @@ observability:
     enabled: true
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
     # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). The separate
-    # Collector runs on Linux nodes and only reads the selected paths.
+    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # run in node-otelcol on compute nodes.
     components:
       enabled: false
       hostPath: /var/log/pods
@@ -1667,29 +1669,6 @@ observability:
         - cubelet
         - cube-proxy
         - cube-lifecycle-manager
-      nodeSelector:
-        kubernetes.io/os: linux
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: cube.tencent.com/cube-control
-                    operator: In
-                    values: ["true"]
-              - matchExpressions:
-                  - key: cube.tencent.com/cube-node
-                    operator: In
-                    values: ["true"]
-      tolerations:
-        - key: cube.tencent.com/control
-          operator: Equal
-          value: "true"
-          effect: NoSchedule
-        - key: cube.tencent.com/compute
-          operator: Equal
-          value: "true"
-          effect: NoSchedule
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).

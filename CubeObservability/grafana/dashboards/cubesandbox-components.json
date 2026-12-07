@@ -148,6 +148,7 @@
   },
   "panels": [
     {
+      "id": 1,
       "title": "About",
       "type": "text",
       "gridPos": {
@@ -156,25 +157,26 @@
         "x": 0,
         "y": 0
       },
+      "description": "### Component metrics\nProcess metrics of the CubeSandbox components that serve `/metrics` (scrape job `cubesandbox-components`). A component appears here once it exposes the endpoint; its logs are in the Logs dashboard under Component logs.",
       "options": {
         "mode": "markdown",
         "content": "### Component metrics\nProcess metrics of the CubeSandbox components that serve `/metrics` (scrape job `cubesandbox-components`). A component appears here once it exposes the endpoint; its logs are in the Logs dashboard under Component logs."
-      },
-      "id": 1
+      }
     },
     {
       "id": 2,
       "title": "Scrape status (1 = up)",
       "type": "table",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 6,
         "w": 24,
         "x": 0,
         "y": 3
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -224,15 +226,16 @@
       "id": 3,
       "title": "Targets up",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
         "y": 9
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -272,15 +275,16 @@
       "id": 4,
       "title": "CPU usage",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
         "y": 9
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -320,15 +324,16 @@
       "id": 5,
       "title": "Resident memory",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
         "y": 17
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -368,15 +373,16 @@
       "id": 6,
       "title": "Goroutines",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
         "y": 17
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -416,15 +422,16 @@
       "id": 7,
       "title": "Open file descriptors",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
         "y": 25
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {
@@ -464,15 +471,16 @@
       "id": 8,
       "title": "Uptime",
       "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$datasource"
-      },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
         "y": 25
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
       },
       "targets": [
         {

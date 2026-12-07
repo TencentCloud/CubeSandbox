@@ -69,7 +69,7 @@
       },
       "id": 1,
       "options": {
-        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=true (one-click) or observability.logs.components.enabled=true (Helm).",
+        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=1 (one-click) or observability.logs.components.enabled=true (Helm).",
         "mode": "markdown"
       },
       "pluginVersion": "10.4.0",
@@ -232,7 +232,7 @@
       "type": "logs"
     },
     {
-      "collapsed": false,
+      "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
@@ -242,231 +242,232 @@
       "id": 5,
       "title": "Component logs",
       "type": "row",
-      "panels": []
-    },
-    {
-      "datasource": {
-        "type": "elasticsearch",
-        "uid": "$es_datasource"
-      },
-      "description": "Component log lines per component.",
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "stacking": {
-              "group": "A",
-              "mode": "normal"
-            }
-          },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 24,
-        "x": 0,
-        "y": 24
-      },
-      "id": 20,
-      "options": {
-        "legend": {
-          "calcs": [
-            "sum",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
+      "panels": [
         {
-          "bucketAggs": [
-            {
-              "field": "cubesandbox_component_name.keyword",
-              "id": "3",
-              "settings": {
-                "min_doc_count": "1",
-                "order": "desc",
-                "orderBy": "_count",
-                "size": "10"
+          "datasource": {
+            "type": "elasticsearch",
+            "uid": "$es_datasource"
+          },
+          "description": "Component log lines per component.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 60,
+                "lineWidth": 1,
+                "stacking": {
+                  "group": "A",
+                  "mode": "normal"
+                }
               },
-              "type": "terms"
+              "unit": "short"
             },
-            {
-              "field": "@timestamp",
-              "id": "2",
-              "settings": {
-                "interval": "auto",
-                "min_doc_count": "0",
-                "trimEdges": "0"
-              },
-              "type": "date_histogram"
-            }
-          ],
-          "datasource": {
-            "type": "elasticsearch",
-            "uid": "$es_datasource"
+            "overrides": []
           },
-          "metrics": [
-            {
-              "id": "1",
-              "type": "count"
-            }
-          ],
-          "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query)",
-          "refId": "A",
-          "timeField": "@timestamp"
-        }
-      ],
-      "title": "Component log volume",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "elasticsearch",
-        "uid": "$es_datasource"
-      },
-      "description": "Component log lines matching error, fatal, or panic.",
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 24
           },
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 24,
-        "x": 0,
-        "y": 31
-      },
-      "id": 21,
-      "options": {
-        "legend": {
-          "calcs": [
-            "sum",
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "right",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "bucketAggs": [
-            {
-              "field": "cubesandbox_component_name.keyword",
-              "id": "3",
-              "settings": {
-                "min_doc_count": "1",
-                "order": "desc",
-                "orderBy": "_count",
-                "size": "10"
-              },
-              "type": "terms"
+          "id": 20,
+          "options": {
+            "legend": {
+              "calcs": [
+                "sum",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
             },
-            {
-              "field": "@timestamp",
-              "id": "2",
-              "settings": {
-                "interval": "auto",
-                "min_doc_count": "0",
-                "trimEdges": "0"
-              },
-              "type": "date_histogram"
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
             }
-          ],
-          "datasource": {
-            "type": "elasticsearch",
-            "uid": "$es_datasource"
           },
-          "metrics": [
+          "targets": [
             {
-              "id": "1",
-              "type": "count"
+              "bucketAggs": [
+                {
+                  "field": "cubesandbox_component_name.keyword",
+                  "id": "3",
+                  "settings": {
+                    "min_doc_count": "1",
+                    "order": "desc",
+                    "orderBy": "_count",
+                    "size": "10"
+                  },
+                  "type": "terms"
+                },
+                {
+                  "field": "@timestamp",
+                  "id": "2",
+                  "settings": {
+                    "interval": "auto",
+                    "min_doc_count": "0",
+                    "trimEdges": "0"
+                  },
+                  "type": "date_histogram"
+                }
+              ],
+              "datasource": {
+                "type": "elasticsearch",
+                "uid": "$es_datasource"
+              },
+              "metrics": [
+                {
+                  "id": "1",
+                  "type": "count"
+                }
+              ],
+              "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query)",
+              "refId": "A",
+              "timeField": "@timestamp"
             }
           ],
-          "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query) AND Body:(error OR fatal OR panic)",
-          "refId": "A",
-          "timeField": "@timestamp"
-        }
-      ],
-      "title": "Component error-like log volume",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "elasticsearch",
-        "uid": "$es_datasource"
-      },
-      "description": "Component logs for the selected components.",
-      "gridPos": {
-        "h": 12,
-        "w": 24,
-        "x": 0,
-        "y": 38
-      },
-      "id": 22,
-      "options": {
-        "dedupStrategy": "none",
-        "enableLogDetails": true,
-        "prettifyLogMessage": false,
-        "showCommonLabels": false,
-        "showLabels": true,
-        "showTime": true,
-        "sortOrder": "Descending",
-        "wrapLogMessage": true
-      },
-      "targets": [
+          "title": "Component log volume",
+          "type": "timeseries"
+        },
         {
-          "bucketAggs": [
-            {
-              "field": "@timestamp",
-              "id": "2",
-              "settings": {
-                "interval": "auto"
-              },
-              "type": "date_histogram"
-            }
-          ],
           "datasource": {
             "type": "elasticsearch",
             "uid": "$es_datasource"
           },
-          "metrics": [
-            {
-              "id": "1",
-              "settings": {
-                "limit": "1000"
+          "description": "Component log lines matching error, fatal, or panic.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 60,
+                "lineWidth": 1
               },
-              "type": "logs"
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 24
+          },
+          "id": 21,
+          "options": {
+            "legend": {
+              "calcs": [
+                "sum",
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "bucketAggs": [
+                {
+                  "field": "cubesandbox_component_name.keyword",
+                  "id": "3",
+                  "settings": {
+                    "min_doc_count": "1",
+                    "order": "desc",
+                    "orderBy": "_count",
+                    "size": "10"
+                  },
+                  "type": "terms"
+                },
+                {
+                  "field": "@timestamp",
+                  "id": "2",
+                  "settings": {
+                    "interval": "auto",
+                    "min_doc_count": "0",
+                    "trimEdges": "0"
+                  },
+                  "type": "date_histogram"
+                }
+              ],
+              "datasource": {
+                "type": "elasticsearch",
+                "uid": "$es_datasource"
+              },
+              "metrics": [
+                {
+                  "id": "1",
+                  "type": "count"
+                }
+              ],
+              "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query) AND Body:(error OR fatal OR panic)",
+              "refId": "A",
+              "timeField": "@timestamp"
             }
           ],
-          "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query)",
-          "refId": "A",
-          "timeField": "@timestamp"
+          "title": "Component error-like log volume",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "elasticsearch",
+            "uid": "$es_datasource"
+          },
+          "description": "Component logs for the selected components.",
+          "gridPos": {
+            "h": 12,
+            "w": 24,
+            "x": 0,
+            "y": 31
+          },
+          "id": 22,
+          "options": {
+            "dedupStrategy": "none",
+            "enableLogDetails": true,
+            "prettifyLogMessage": false,
+            "showCommonLabels": false,
+            "showLabels": true,
+            "showTime": true,
+            "sortOrder": "Descending",
+            "wrapLogMessage": true
+          },
+          "targets": [
+            {
+              "bucketAggs": [
+                {
+                  "field": "@timestamp",
+                  "id": "2",
+                  "settings": {
+                    "interval": "auto"
+                  },
+                  "type": "date_histogram"
+                }
+              ],
+              "datasource": {
+                "type": "elasticsearch",
+                "uid": "$es_datasource"
+              },
+              "metrics": [
+                {
+                  "id": "1",
+                  "settings": {
+                    "limit": "1000"
+                  },
+                  "type": "logs"
+                }
+              ],
+              "query": "cubesandbox_log_source.keyword:\"component\" AND cubesandbox_component_name.keyword:$component AND cubesandbox_cluster_id.keyword:$cluster AND host_name.keyword:$node AND ($log_query)",
+              "refId": "A",
+              "timeField": "@timestamp"
+            }
+          ],
+          "title": "Component log query",
+          "type": "logs"
         }
-      ],
-      "title": "Component log query",
-      "type": "logs"
+      ]
     }
   ],
   "refresh": "10s",

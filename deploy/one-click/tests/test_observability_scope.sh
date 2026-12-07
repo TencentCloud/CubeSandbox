@@ -206,14 +206,21 @@ if grep -Fq 'filelog/component_' "${default_out}"; then
   fail "component logs must be opt-in"
 fi
 render_components "${TMP_DIR}/components-on.yaml" \
-  CUBE_LOGS_COMPONENTS_ENABLED=true CUBE_PROXY_METRICS_ENABLE=1 || fail "component logs render failed"
+  CUBE_LOGS_COMPONENTS_ENABLED=1 CUBE_PROXY_METRICS_ENABLE=1 || fail "component logs render failed"
 grep -Fq '"127.0.0.1:18082"' "${TMP_DIR}/components-on.yaml" || fail "enabled CubeProxy metrics are not scraped"
 for dir in CubeMaster CubeTemplateCenter Cubelet CubeAPI CubeOps cube-proxy; do
   grep -Fq "/data/log/${dir}/*.log" "${TMP_DIR}/components-on.yaml" || fail "component logs do not read /data/log/${dir}"
 done
 grep -Fq 'logs/components:' "${TMP_DIR}/components-on.yaml" || fail "component logs pipeline missing"
-render_components "${TMP_DIR}/components-off.yaml" CUBE_METRICS_COMPONENTS_ENABLED=false || fail "metrics-off render failed"
+render_components "${TMP_DIR}/components-on-compat.yaml" \
+  CUBE_LOGS_COMPONENTS_ENABLED=true || fail "legacy true value for component logs failed"
+grep -Fq 'logs/components:' "${TMP_DIR}/components-on-compat.yaml" || fail "legacy true value did not enable component logs"
+render_components "${TMP_DIR}/components-off.yaml" CUBE_METRICS_COMPONENTS_ENABLED=0 || fail "metrics-off render failed"
 if grep -Fq 'cubesandbox-components' "${TMP_DIR}/components-off.yaml"; then
+  fail "CUBE_METRICS_COMPONENTS_ENABLED=0 still scrapes components"
+fi
+render_components "${TMP_DIR}/components-off-compat.yaml" CUBE_METRICS_COMPONENTS_ENABLED=false || fail "legacy false value failed"
+if grep -Fq 'cubesandbox-components' "${TMP_DIR}/components-off-compat.yaml"; then
   fail "CUBE_METRICS_COMPONENTS_ENABLED=false still scrapes components"
 fi
 if render_components "${TMP_DIR}/bad.yaml" CUBE_LOGS_COMPONENTS_ENABLED=yes; then

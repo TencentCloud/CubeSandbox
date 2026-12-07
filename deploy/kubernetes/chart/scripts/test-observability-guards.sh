@@ -65,11 +65,10 @@ grep -Fq 'mountPath: "/var/log/pods"' "$TMP_DIR/components.yaml"
 grep -Fq 'readOnly: true' "$TMP_DIR/components.yaml"
 grep -Fq 'allowPrivilegeEscalation: false' "$TMP_DIR/components.yaml"
 grep -Fq 'drop: ["ALL"]' "$TMP_DIR/components.yaml"
-grep -Fq 'key: cube.tencent.com/cube-control' "$TMP_DIR/components.yaml"
-grep -Fq 'key: cube.tencent.com/cube-node' "$TMP_DIR/components.yaml"
 grep -Fq '"/data/log/Cubelet/*.log"' "$TMP_DIR/components.yaml"
 grep -Fq '"/data/log/cube-proxy/*.log"' "$TMP_DIR/components.yaml"
 grep -Fq 'logs/component_files:' "$TMP_DIR/components.yaml"
+grep -Fq 'logs/component_cubelet:' "$TMP_DIR/components.yaml"
 echo "OK component log allowlist, read-only mount, security context, and placement"
 
 render --set observability.logs.components.enabled=true \
@@ -135,7 +134,19 @@ if grep -Fq 'hostNetwork: true' "$TMP_DIR/component-ds.yaml" ||
   echo "component Collector runs on the Pod network; probes must target the Pod IP" >&2
   exit 1
 fi
-echo "OK Collector probes match their health_check listen addresses"
+grep -Fq 'cube.tencent.com/cube-control: "true"' "$TMP_DIR/component-ds.yaml"
+if grep -Fq 'cube-node' "$TMP_DIR/component-ds.yaml"; then
+  echo "component Collector must run only on control-plane nodes by default" >&2
+  exit 1
+fi
+grep -Fq 'filelog/component_cubelet:' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'filelog/component_file_cubelet:' "$TMP_DIR/node-cm.yaml"
+if grep -Fq 'component_cubelet' "$TMP_DIR/component-cm.yaml" ||
+   grep -Fq 'component_file_cubelet' "$TMP_DIR/component-cm.yaml"; then
+  echo "cubelet component logs belong in node-otelcol, not component-otelcol" >&2
+  exit 1
+fi
+echo "OK Collector probes, plane separation, and health_check listen addresses"
 
 render --set-string observability.metrics.remoteWriteUrl=http://prom.example:9090/api/v1/write \
   > "$TMP_DIR/remote-write.yaml"
@@ -154,6 +165,34 @@ if render --set observability.logs.components.enabled=true \
 fi
 grep -Fq 'hostPath must not be the host root' "$TMP_DIR/unsafe-path.err"
 echo "OK unsafe component log host path rejected"
+
+render --set cubeProxy.metrics.enabled=true > "$TMP_DIR/proxy-loopback.yaml"
+if grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-loopback.yaml"; then
+  echo "loopback cubeProxy.metrics.listen must not be scraped across Pods" >&2
+  exit 1
+fi
+render --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=0.0.0.0:18082 > "$TMP_DIR/proxy-reachable.yaml"
+yaml_doc "$TMP_DIR/proxy-reachable.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'regex: "(?:cube-)?(.+)"' "$TMP_DIR/proxy-cm.yaml"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  awk '/^  otelcol\.yaml: \|/{flag=1;next} flag{sub(/^    /,""); print}' "$TMP_DIR/proxy-cm.yaml" > "$TMP_DIR/proxy-otel.yaml"
+  POD_IP=127.0.0.1 CUBE_NODE_NAME=node-1 otelcol-contrib validate --config="file:$TMP_DIR/proxy-otel.yaml"
+fi
+echo "OK CubeProxy metrics scraped only when non-loopback listen is enabled"
+
+render --set observability.clusterId=cluster-a > "$TMP_DIR/cluster-a.yaml"
+render --set observability.clusterId=cluster-b > "$TMP_DIR/cluster-b.yaml"
+hash_a="$(yaml_doc "$TMP_DIR/cluster-a.yaml" 'kind: DaemonSet' | grep 'checksum/config:' | awk '{print $2}')"
+hash_b="$(yaml_doc "$TMP_DIR/cluster-b.yaml" 'kind: DaemonSet' | grep 'checksum/config:' | awk '{print $2}')"
+if [ -z "$hash_a" ] || [ "$hash_a" = "$hash_b" ]; then
+  echo "component-otelcol checksum/config must change when clusterId changes" >&2
+  exit 1
+fi
+echo "OK component-otelcol checksum/config tracks Collector config inputs"
 
 # Grafana reads dashboards from the chart copy; CubeObservability owns the source.
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$CHART_DIR")")")"
