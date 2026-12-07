@@ -274,6 +274,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | 创建卷 | `POST /volumes` | `Volume.create(...)` | `client.CreateVolume` | `Volume.create(...)` |
 | 携带 `private_data` 创建（≥ 0.8.0） | `POST /v2/volumes` | `Volume.create_with_private_data(...)` | `client.CreateVolumeWithPrivateData` | `Volume.createWithPrivateData(...)` |
 | 查询单个卷（含 `token`） | `GET /volumes/{volumeID}` | `Volume.get_info(...)` / `Volume.connect(...)` | `client.GetVolume` | `Volume.getInfo(...)` / `Volume.connect(...)` |
+| 不启动沙箱直读卷内容（预签名 URL） | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 | 删除卷（使用中返回 409） | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | 挂载到沙箱（读写 / 只读） | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 
@@ -452,7 +453,17 @@ Volume.destroy(vol.volume_id)
 > - 动态 S3 卷所使用的桶必须预先存在（不会自动建桶），且目标前缀必须为空。
 > - 完整配置方法见 [`examples/volume/s3/README.zh.md#动态桶与凭证引用`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md#动态桶与凭证引用)。
 
-### 4.5 配合快照、回滚、克隆与跨机恢复
+### 4.5 不启动沙箱直读卷内容与鉴权
+
+对于实现了 `Presign` 钩子的卷插件（例如默认内置的 `s3` 插件），Python SDK 支持在不启动沙箱的情况下直接读取卷内容（`vol.read_file`、`vol.list`、`vol.get_info`、`vol.exists`）。每次调用先通过 CubeAPI（`POST /volumes/{volumeID}/content-url`）获取短期只读预签名 URL（有效期 15 分钟，仅覆盖该卷内的单个对象 key 或单个列举前缀），再由 SDK 直连对象存储读取，文件数据不经过 Cube。完整方法与元数据说明见 [Python SDK Volume 文档](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.zh.md#4-不启动沙箱直接读取卷内容)。
+
+**鉴权模型与边界：**
+
+- Cube Volume 目前还没有内置 owner（归属者）。未开启鉴权或仅使用单个共享 `CUBE_API_KEY` 时，具备卷 API 访问权限的调用方可以读取集群内任意卷。
+- 开启 CubeAPI **回调鉴权**（`AUTH_CALLBACK_URL`）后，CubeAPI 会在 CubeMaster 签名之前将调用方凭证（`Authorization: Bearer` 或 `X-API-Key`）、`X-Request-Method: POST` 和 `X-Request-Path: /volumes/{volumeID}/content-url` 转发给回调服务（带百分号编码的 `volumeID` 会被直接返回 HTTP 400）。业务方可在回调中对 `POST /volumes/{id}/content-url`、`GET /volumes/{id}` 与 `DELETE /volumes/{id}` 做**按调用方 × 卷 ID** 的访问控制。
+- 注意回调边界：回调只接收 Header、不接收请求体，因此无法限制卷内子路径，也无法校验 `POST /sandboxes` 请求体中的 `volumeMounts`、`POST /v2/volumes` 中的 `private_data` 或按租户过滤 `GET /volumes`；此外预签名 URL 一旦签出，15 分钟内无法通过回调提前吊销。回调示例与多租户隔离建议见[鉴权配置 — 按资源 ID 鉴权](./authentication.md#按资源-id-鉴权以-volume-为例)。
+
+### 4.6 配合快照、回滚、克隆与跨机恢复
 
 Volume 采用**外部引用（external-reference）**语义——快照只保存卷 ID、容器挂载路径与只读标志，**不会复制 Volume 中的数据**：
 
@@ -462,7 +473,7 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 - **Clone（克隆）**：克隆出的沙箱共享同一个 Volume；读写挂载的修改对源沙箱及其他克隆可见。
 - **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend jfs` 且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
 
-### 4.6 常见错误与排障
+### 4.7 常见错误与排障
 
 #### SDK 常见异常
 

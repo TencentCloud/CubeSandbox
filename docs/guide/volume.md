@@ -274,6 +274,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | Create volume | `POST /volumes` | `Volume.create(...)` | `client.CreateVolume` | `Volume.create(...)` |
 | Create with `private_data` (≥ 0.8.0) | `POST /v2/volumes` | `Volume.create_with_private_data(...)` | `client.CreateVolumeWithPrivateData` | `Volume.createWithPrivateData(...)` |
 | Get single volume (incl. `token`) | `GET /volumes/{volumeID}` | `Volume.get_info(...)` / `Volume.connect(...)` | `client.GetVolume` | `Volume.getInfo(...)` / `Volume.connect(...)` |
+| Read volume content directly (presigned URL) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 | Delete volume (409 if mounted) | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | Mount into sandbox (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 
@@ -452,7 +453,17 @@ Volume.destroy(vol.volume_id)
 > - Dynamic S3 volumes require the target bucket to already exist (never auto-created) and the prefix to be empty.
 > - See [`examples/volume/s3/README.md#dynamic-buckets-and-credential-references`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md) for complete setup details.
 
-### 4.5 Snapshots, Rollback, Clone & Cross-Node Restore
+### 4.5 Direct Volume Content Read & Authorization
+
+For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python SDK can read volume contents without starting a sandbox (`vol.read_file`, `vol.list`, `vol.get_info`, `vol.exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
+
+**Authorization model:**
+
+- Cube Volumes do not carry a built-in owner yet. With no authentication or a single shared `CUBE_API_KEY`, any caller with API access can read any volume.
+- With CubeAPI **callback authentication** (`AUTH_CALLBACK_URL`), CubeAPI forwards the caller's credential (`Authorization: Bearer` or `X-API-Key`), `X-Request-Method: POST`, and `X-Request-Path: /volumes/{volumeID}/content-url` before CubeMaster signs any URL (percent-encoded `volumeID`s are rejected with HTTP 400). Your callback can enforce **per-caller, per-volume** access control on `POST /volumes/{id}/content-url`, `GET /volumes/{id}`, and `DELETE /volumes/{id}`.
+- Keep callback boundaries in mind: the callback sees headers only (no JSON body), so it cannot restrict sub-paths inside a volume, cannot inspect `volumeMounts` in `POST /sandboxes` or `private_data` in `POST /v2/volumes`, and cannot filter `GET /volumes` per tenant. Also, once a presigned URL is issued, it remains valid for 15 minutes and cannot be revoked early by the callback. See [Authentication — Per-Resource Authorization](./authentication.md#per-resource-authorization-volumes) for an example callback and multi-tenant isolation guidance.
+
+### 4.6 Snapshots, Rollback, Clone & Cross-Node Restore
 
 Volumes follow **external-reference** semantics — snapshots record the Volume ID, container mount path, and read-only flag, but **do not copy Volume data**:
 
@@ -462,7 +473,7 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 - **Clone**: clones share the same Volume; writes through a read-write mount are visible to the source sandbox and other clones.
 - **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend jfs` with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
 
-### 4.6 Common Errors & Troubleshooting
+### 4.7 Common Errors & Troubleshooting
 
 #### Common SDK Errors
 
