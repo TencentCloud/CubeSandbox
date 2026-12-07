@@ -7,6 +7,7 @@
 #   - cubesandbox-cluster.json / cubesandbox-node.json / cubesandbox-sandbox.json
 #   - cubesandbox-components.json / cubesandbox-network.json
 #   - cubesandbox-logs.json (selected log backend)
+#   - cubesandbox-traces.json and a Tempo datasource (when traces are on)
 # Also supports importing datasources & dashboards into an existing Grafana
 # instance via HTTP API (`./install.sh dashboards`).
 set -euo pipefail
@@ -228,6 +229,18 @@ loki_url() {
   printf '%s' "${value}"
 }
 
+traces_enabled() {
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Empty when traces go to an external receiver that Grafana cannot query here.
+tempo_url() {
+  printf '%s' "${CUBE_GRAFANA_TEMPO_URL:-}"
+}
+
 logs_dashboard_file() {
   if [[ "$(logs_backend)" == "elasticsearch" ]]; then
     printf '%s/cubesandbox-logs-elasticsearch.json' "${DASHBOARD_DIR}"
@@ -328,6 +341,9 @@ require_config() {
   port="${address##*:}"
   [[ "${port}" -ge 1 && "${port}" -le 65535 ]] || die "Grafana listen port must be between 1 and 65535"
   require_http_url "Prometheus datasource URL" "$(prometheus_url)"
+  if [[ -n "$(tempo_url)" ]]; then
+    require_http_url "Tempo datasource URL" "$(tempo_url)"
+  fi
   if [[ -n "${CUBE_METRICS_AUTHORIZATION:-}" && -n "${CUBE_METRICS_REMOTE_WRITE_TOKEN:-}" ]]; then
     die "set only one of CUBE_METRICS_AUTHORIZATION and CUBE_METRICS_REMOTE_WRITE_TOKEN"
   fi
@@ -365,7 +381,7 @@ require_config() {
     fi
   fi
   local dashboard
-  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
+  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-traces; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
   done
   if logs_enabled; then
@@ -575,6 +591,16 @@ EOF
     fi
   fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    cat >> "${datasource_file}" <<EOF
+  - name: Tempo
+    type: tempo
+    uid: tempo
+    access: proxy
+    url: $(yaml_dquote "$(tempo_url)")
+    editable: true
+EOF
+  fi
   chmod 0600 "${datasource_file}"
 
   cat > "${PROVISIONING_DIR}/dashboards/cubesandbox.yaml" <<EOF
@@ -602,6 +628,11 @@ EOF
     cp -f "$(logs_dashboard_file)" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
   else
     rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  fi
+  if traces_enabled; then
+    cp -f "${DASHBOARD_DIR}/cubesandbox-traces.json" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
+  else
+    rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
   fi
 }
 
@@ -670,6 +701,9 @@ install_service() {
   log "Network metrics:   $(health_url)/d/cubesandbox-network"
   if logs_enabled; then
     log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
+  fi
+  if traces_enabled; then
+    log "Traces dashboard:  $(health_url)/d/cubesandbox-traces"
   fi
 }
 
@@ -794,6 +828,12 @@ EOF
     upsert_datasource_api "${target_url}" "elasticsearch" "${datasource_payload}" "${auth_args[@]}"
   fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    cat > "${datasource_payload}" <<EOF
+{"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy","url":"$(json_escape "$(tempo_url)")"}
+EOF
+    upsert_datasource_api "${target_url}" "tempo" "${datasource_payload}" "${auth_args[@]}"
+  fi
 
   local -a dash_files=(
     "${DASHBOARD_DIR}/cubesandbox-cluster.json"
@@ -804,6 +844,9 @@ EOF
   )
   if logs_enabled; then
     dash_files+=("$(logs_dashboard_file)")
+  fi
+  if traces_enabled; then
+    dash_files+=("${DASHBOARD_DIR}/cubesandbox-traces.json")
   fi
   local dash_file payload
   for dash_file in "${dash_files[@]}"; do
@@ -825,6 +868,9 @@ EOF
   log "Network metrics:   ${target_url}/d/cubesandbox-network"
   if logs_enabled; then
     log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
+  fi
+  if traces_enabled; then
+    log "Traces dashboard:  ${target_url}/d/cubesandbox-traces"
   fi
   rm -f "${datasource_payload}"
 }

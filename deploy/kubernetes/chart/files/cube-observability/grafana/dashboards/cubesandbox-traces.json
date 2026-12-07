@@ -1,0 +1,383 @@
+{
+  "id": null,
+  "uid": "cubesandbox-traces",
+  "title": "CubeSandbox · Traces",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "style": "dark",
+  "timezone": "browser",
+  "tags": [
+    "cubesandbox",
+    "traces"
+  ],
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "title": "Logs",
+      "type": "link",
+      "url": "/d/cubesandbox-logs",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1,
+        "current": {},
+        "options": [],
+        "hide": 0,
+        "multi": false,
+        "includeAll": false,
+        "skipUrlSync": false
+      },
+      {
+        "name": "tempo",
+        "label": "Tempo",
+        "type": "datasource",
+        "query": "tempo",
+        "refresh": 1,
+        "current": {},
+        "options": [],
+        "hide": 0,
+        "multi": false,
+        "includeAll": false,
+        "skipUrlSync": false
+      },
+      {
+        "name": "cluster",
+        "label": "Cluster",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$datasource"
+        },
+        "query": {
+          "query": "label_values(cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\"}, cluster)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values(cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\"}, cluster)",
+        "refresh": 2,
+        "sort": 1,
+        "hide": 0,
+        "multi": false,
+        "includeAll": false,
+        "options": [],
+        "skipUrlSync": false,
+        "current": {}
+      },
+      {
+        "name": "service",
+        "label": "Service",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$datasource"
+        },
+        "query": {
+          "query": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\"}, service_name)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\"}, service_name)",
+        "refresh": 2,
+        "sort": 1,
+        "hide": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "skipUrlSync": false,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "allValue": ".*"
+      },
+      {
+        "name": "sandbox_id",
+        "label": "Sandbox ID",
+        "type": "textbox",
+        "query": "",
+        "hide": 0,
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": [],
+        "skipUrlSync": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "About",
+      "type": "text",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "description": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces.",
+      "options": {
+        "mode": "markdown",
+        "content": "### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). Enter a sandbox ID to list its traces."
+      }
+    },
+    {
+      "id": 2,
+      "title": "Spans per second by service",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\"}[$__rate_interval]))) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "legendFormat": "{{service_name}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Error spans per second by service",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (service_name) (rate(traces_span_metrics_calls_total{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\",status_code=\"STATUS_CODE_ERROR\"}[$__rate_interval]))) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "legendFormat": "{{service_name}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "P95 server span duration",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(histogram_quantile(0.95, sum by (le, service_name, span_name) (rate(traces_span_metrics_duration_milliseconds_bucket{cluster=~\"${cluster:regex}\",service_name=~\"${service:regex}\",span_kind=\"SPAN_KIND_SERVER\"}[$__rate_interval]))) >= 0) or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job=\"cubesandbox-resource\",cluster=~\"${cluster:regex}\"})), \"service_name\", \"none\", \"\", \"\"))",
+          "legendFormat": "{{service_name}} {{span_name}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Recent traces",
+      "type": "table",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "description": "",
+      "datasource": {
+        "type": "tempo",
+        "uid": "${tempo}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "${tempo}"
+          },
+          "queryType": "traceql",
+          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && resource.service.name =~ \"${service:pipe}\" }",
+          "limit": 20,
+          "tableType": "traces"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 6,
+      "title": "Traces for sandbox ID",
+      "type": "table",
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "description": "",
+      "datasource": {
+        "type": "tempo",
+        "uid": "${tempo}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "${tempo}"
+          },
+          "queryType": "traceql",
+          "query": "{ resource.cubesandbox.cluster.id = \"${cluster}\" && span.cube.sandbox_id = \"${sandbox_id}\" }",
+          "limit": 20,
+          "tableType": "traces"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No sample / not exported",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    }
+  ]
+}

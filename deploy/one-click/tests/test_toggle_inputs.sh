@@ -482,6 +482,41 @@ EOF
     || fail "empty traces sampler keys must clear merged values on upgrade"
 }
 
+trace_env() {
+  env -i PATH="${PATH}" bash -c '
+    source "$1/lib/common.sh"
+    shift
+    export "$@"
+    resolve_one_click_trace_env
+    printf "%s|%s\n" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" "${CUBE_GUEST_TRACE:-}"
+  ' _ "${ONE_CLICK_DIR}" "$@"
+}
+
+# The switches own only the Collector address; a direct endpoint is kept and
+# turning tracing off clears what the installer wrote earlier.
+test_trace_switches_map_to_component_env() {
+  local managed="http://127.0.0.1:4317" direct="http://10.0.0.9:4317"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1)" == "|" ]] || fail "tracing must default off"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1)" == "${managed}|" ]] \
+    || fail "CUBE_TRACES_ENABLED=1 must export to the local Collector"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=true CUBE_TRACES_GUEST_ENABLED=1)" == "${managed}|1" ]] \
+    || fail "guest tracing must follow CUBE_TRACES_GUEST_ENABLED"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_GUEST_ENABLED=1)" == "|" ]] \
+    || fail "guest tracing must require CUBE_TRACES_ENABLED"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=0 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${managed}")" == "|" ]] \
+    || fail "disabling observability must clear the installer-managed endpoint"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 ONE_CLICK_OBSERVABILITY_ROLE=backend CUBE_TRACES_ENABLED=1)" == "|" ]] \
+    || fail "a backend-only host has no Collector to export to"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|" ]] \
+    || fail "a direct traces endpoint must be kept"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT="${direct}")" == "|" ]] \
+    || fail "a direct generic endpoint must not be shadowed by the Collector address"
+  [[ "$(trace_env CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|" ]] \
+    || fail "legacy direct export must keep working with the switch off"
+  if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=yes >/dev/null 2>&1; then
+    fail "non-boolean CUBE_TRACES_ENABLED must be rejected"
+  fi
+}
 
 
 # Host-port endpoint lookup is a security-motivated switch: writing the
@@ -654,5 +689,6 @@ test_ops_ratio_no_intent_keeps_merged_zero() {
 test_ops_ratio_process_env_beats_merged_zero
 test_ops_ratio_dotenv_beats_process_env
 test_ops_ratio_no_intent_keeps_merged_zero
+test_trace_switches_map_to_component_env
 
 echo "test_toggle_inputs: all tests passed"

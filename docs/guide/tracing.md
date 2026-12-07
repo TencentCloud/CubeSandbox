@@ -43,9 +43,20 @@ A few boundaries are worth knowing:
 
 ## Enabling tracing
 
-Tracing is off by default. For lifecycle tracing, point each component's `OTEL_EXPORTER_OTLP_ENDPOINT` at an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry Collector or a Tempo OTLP/gRPC endpoint — using `http://<receiver-host>:<OTLP-gRPC-port>`.
+Tracing is off by default. Turn it on as part of the bundled observability stack, next to metrics and logs:
 
-Alternatively set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; it takes precedence when both are set. Tracing is off only when both are empty.
+| Switch | one-click | Helm | Default |
+|---|---|---|---|
+| Observability | `ONE_CLICK_ENABLE_OBSERVABILITY` | `observability.enabled` | off |
+| Traces | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | off |
+| Guest spans | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | off |
+| External receiver | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | empty: bundled Tempo |
+
+The installer points every component at the local OTel Collector: `127.0.0.1:4317` for one-click, and for Helm the `component-otelcol` Service (control plane) or `node-otelcol` on the node IP (Cubelet and CubeShim). The Collector adds the `cubesandbox.cluster.id` and `host.name` resource attributes, exports to Tempo or the external OTLP/gRPC receiver, and writes span metrics to Prometheus for the `cubesandbox-traces` Grafana dashboard. A process reads the endpoint only at startup, so turning tracing on or off restarts CubeAPI, CubeMaster, CubeTemplateCenter, and Cubelet once. See [Observability](./observability.md) for installation.
+
+### Direct export without the Collector
+
+A component can still export straight to an OTLP/**gRPC** receiver by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which takes precedence) to `http://<receiver-host>:<OTLP-gRPC-port>`. An endpoint set this way is never overwritten by the switches above. Spans exported directly do not reach the bundled dashboard.
 
 With tracing enabled, the default `parentbased_always_on` samples every new root and honors both sampled and unsampled parents. To sample about 10% of new roots, use these settings alongside the endpoint in one-click `.env` or the corresponding Helm component `env` arrays:
 
@@ -60,12 +71,12 @@ Plan for the resulting span volume: at full sampling, one canary creation emitte
 
 CubeAPI, CubeMaster, CubeTemplateCenter and Cubelet can include `trace_id` and `span_id` in structured logs carrying a valid span context. Unsampled requests can still have these IDs; an ID does not guarantee a trace was exported.
 
-Deploy the receiver and query backend separately. Each lifecycle component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
+Each component exports under its own service name (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do not set a shared `OTEL_SERVICE_NAME`.
 
-Configuration is environment-based and follows the install method:
+Per install method:
 
-- **Bare metal / one-click**: set the endpoint in the `.env` next to `install.sh` before installing or upgrading. To disable tracing, explicitly clear both endpoint keys and re-run the installer — see [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional).
-- **Kubernetes**: add it to the per-component `env` arrays — see [Helm Install · Tracing configuration](./kubernetes/install.md#_8-4-tracing-configuration).
+- **Bare metal / one-click**: set the switches in the `.env` next to `install.sh` and re-run it — see [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional).
+- **Kubernetes**: set the `observability.traces.*` values — see [Helm Install · Tracing configuration](./kubernetes/install.md#_8-4-tracing-configuration).
 
 Cubelet launches a fresh CubeShim process per sandbox; the process lives alongside its sandbox and inherits Cubelet's environment at process start, so an already-running shim keeps its previous setting.
 
@@ -73,7 +84,7 @@ Cubelet registers containerd's `task.Wait` before `task.Start`. After the task s
 
 ### Guest tracing for cube-agent
 
-Guest RPC tracing is off by default. To enable it, set `CUBE_GUEST_TRACE=1` in the worker service environment inherited by CubeShim and configure `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+Guest RPC tracing is off by default. Turn it on with `CUBE_TRACES_GUEST_ENABLED=1` (one-click) or `observability.traces.guest.enabled=true` (Helm) together with the traces switch; this sets `CUBE_GUEST_TRACE=1` in the environment CubeShim inherits from Cubelet. With direct export, set `CUBE_GUEST_TRACE=1` there yourself next to the OTLP endpoint.
 
 CubeShim pulls spans over the existing guest ttrpc connection and exports them over the host's OTLP/gRPC connection. The default poll interval is 15 seconds. Set `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` in the same worker environment to an integer from 5 to 300. Invalid values fall back to 15 seconds. CubeShim skips the poll when it has no pending guest spans or when the lifecycle client is busy. The guest holds up to 256 spans and returns up to 32 per batch. Sandbox initialization, container creation, and container startup each produce a `cube-agent` span when the Shim parent is sampled. Guest spans contain trace identifiers, the operation name, timing, and the sandbox ID supplied by Shim.
 

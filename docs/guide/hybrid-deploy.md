@@ -935,7 +935,7 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
 #     grafana:
