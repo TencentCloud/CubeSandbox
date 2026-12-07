@@ -16,8 +16,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -46,13 +44,12 @@ func cleanupFailedRootfsArtifact(ctx context.Context, artifact *models.RootfsArt
 	if artifact == nil {
 		return nil
 	}
-	ctx, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageCleanupMaster,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrArtifactID, artifact.ArtifactID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
+	ctx, endCleanup := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageCleanupMaster,
+		telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	err := cleanupArtifactFully(ctx, artifact.ArtifactID, instanceType, templateID)
-	telemetry.End(span, err)
+	endCleanup(err)
 	return err
 }
 

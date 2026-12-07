@@ -26,8 +26,6 @@ import (
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
@@ -35,19 +33,17 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		RequestID: req.RequestID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	ctx = telemetry.ExtractGRPC(ctx)
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
-	var pauseRoot trace.Span
+	ctx = telemetry.ExtractGRPC(ctx)
 	if action == constants.UpdateActionPause {
-		ctx, pauseRoot = telemetry.Start(ctx, telemetry.SpanPause,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-				attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-				attribute.String(telemetry.AttrAction, action),
-			))
+		var span telemetry.Span
+		ctx, span = telemetry.StartGRPC(ctx, telemetry.SpanPause,
+			telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+			telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()),
+			telemetry.Str(telemetry.AttrAction, action),
+		)
 		// Registered before the logging defer so it ends last, once rsp is final.
-		defer func() { telemetry.EndWithCode(pauseRoot, int(rsp.GetRet().GetRetCode())) }()
+		defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 	}
 	rt := &CubeLog.RequestTrace{
 		Action:       "Update",
@@ -90,14 +86,14 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	}
 	rt.CalleeAction = action
 
-	var pauseLockSpan trace.Span
-	if pauseRoot != nil {
-		_, pauseLockSpan = telemetry.StartIfTraced(ctx, telemetry.SpanPauseLock,
-			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
+	var endPauseLock func(error)
+	if action == constants.UpdateActionPause {
+		_, endPauseLock = telemetry.StageIfTraced(ctx, telemetry.SpanPauseLock,
+			telemetry.Str(telemetry.AttrSandboxID, req.SandboxID))
 	}
 	unlock := s.sandboxLifecycleLocks.Lock(req.SandboxID)
-	if pauseLockSpan != nil {
-		pauseLockSpan.End()
+	if endPauseLock != nil {
+		endPauseLock(nil)
 	}
 	defer unlock()
 	defer recov.HandleCrash(func(panicError interface{}) {

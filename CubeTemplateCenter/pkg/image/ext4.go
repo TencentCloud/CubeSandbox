@@ -17,8 +17,6 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // virtio-pmem requires the backing file size to be a multiple of 2 MiB.
@@ -223,14 +221,13 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 			if err := checkDiskSpace(ctx, storeDir, estimatedPhase2); err != nil {
 				return BuildResult{}, err
 			}
-			streamCtx, streamSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageStreamExt4,
-				trace.WithAttributes(
-					attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
-					attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
-				))
+			streamCtx, endStream := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageStreamExt4,
+				telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+				telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+			)
 			streamErr := createExt4ImageStreaming(streamCtx, source, workDir, tmpExt4Path, estimatedPhase2, opts.PostRootfsExport)
 			if streamErr != nil {
-				telemetry.End(streamSpan, streamErr)
+				endStream(streamErr)
 				if errors.Is(streamErr, ErrPostExportPermanent) {
 					_ = os.RemoveAll(workDir)
 					_ = os.Remove(tmpExt4Path)
@@ -241,16 +238,16 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 				_ = os.Remove(tmpExt4Path)
 			} else {
 				if err := os.Rename(tmpExt4Path, ext4Path); err != nil { // NOCC:Path Traversal()
-					telemetry.End(streamSpan, err)
+					endStream(err)
 					_ = os.Remove(tmpExt4Path)
 					return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 				}
 				shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
 				if err != nil {
-					telemetry.End(streamSpan, err)
+					endStream(err)
 					return BuildResult{}, err
 				}
-				telemetry.End(streamSpan, nil)
+				endStream(nil)
 				_ = os.RemoveAll(workDir)
 				keepStoreDir = true
 				return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
@@ -288,28 +285,27 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 		}
 	}()
 
-	rootfsCtx, rootfsSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageRootfs,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
-			attribute.Bool(telemetry.AttrPullDeferred, source.ExportMode != ExportModeDocker),
-		))
+	rootfsCtx, endRootfs := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageRootfs,
+		telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+		telemetry.Bool(telemetry.AttrPullDeferred, source.ExportMode != ExportModeDocker),
+	)
 	if isLocalFastFS(storeDir) {
 		if err := exportImageRootfs(rootfsCtx, source, storeRootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
+			endRootfs(err)
 			return BuildResult{}, err
 		}
 	} else {
 		rootfsDir := filepath.Join(workDir, "rootfs")
 		if err := os.MkdirAll(rootfsDir, 0o755); err != nil {
-			telemetry.End(rootfsSpan, err)
+			endRootfs(err)
 			return BuildResult{}, err
 		}
 		if err := exportImageRootfs(rootfsCtx, source, rootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
+			endRootfs(err)
 			return BuildResult{}, err
 		}
 		if err := relocateRootfsToArtifactStore(rootfsCtx, rootfsDir, storeRootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
+			endRootfs(err)
 			return BuildResult{}, err
 		}
 	}
@@ -322,33 +318,32 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 
 	if opts.PostRootfsExport != nil {
 		if err := opts.PostRootfsExport(rootfsCtx, storeRootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
+			endRootfs(err)
 			return BuildResult{}, err
 		}
 	}
-	telemetry.End(rootfsSpan, nil)
+	endRootfs(nil)
 
-	ext4Ctx, ext4Span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageExt4,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
-			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
-		))
+	ext4Ctx, endExt4 := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageExt4,
+		telemetry.Str(telemetry.AttrArtifactID, opts.ArtifactID),
+		telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+	)
 	if err := createExt4Image(ext4Ctx, storeRootfsDir, tmpExt4Path); err != nil {
-		telemetry.End(ext4Span, err)
+		endExt4(err)
 		_ = os.Remove(tmpExt4Path)
 		return BuildResult{}, err
 	}
 	if err := os.Rename(tmpExt4Path, ext4Path); err != nil { // NOCC:Path Traversal()
-		telemetry.End(ext4Span, err)
+		endExt4(err)
 		_ = os.Remove(tmpExt4Path)
 		return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 	}
 	shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
 	if err != nil {
-		telemetry.End(ext4Span, err)
+		endExt4(err)
 		return BuildResult{}, err
 	}
-	telemetry.End(ext4Span, nil)
+	endExt4(nil)
 	keepStoreDir = true
 	return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
 }

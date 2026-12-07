@@ -1609,15 +1609,15 @@ func (l *local) runContainer(
 	if newContainer == nil {
 		newContainer = l.client.NewContainer
 	}
-	containerCtx, containerSpan := telemetry.Start(ctx, telemetry.SpanRuntimeContainer)
+	containerCtx, endContainer := telemetry.Stage(ctx, telemetry.SpanRuntimeContainer)
 	c, err := newContainer(containerCtx, ci.ID, cOpts...)
 	if err != nil {
-		telemetry.End(containerSpan, err)
+		endContainer(err)
 		workflow.RecordCreateMetric(ctx, ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, err.Error()),
 			constants.CubeNewContainerId, time.Since(start))
 		return ret.Err(errorcode.ErrorCode_NewContainerMetaDataFailed, fmt.Errorf("failed to create container [%s]: %w", ci.ID, err).Error())
 	}
-	telemetry.End(containerSpan, nil)
+	endContainer(nil)
 	workflow.RecordCreateMetric(ctx, err, constants.CubeNewContainerId, time.Since(start))
 
 	ci.Container = c
@@ -1679,7 +1679,7 @@ func (l *local) runContainer(
 	}
 
 	taskStart := time.Now()
-	taskCtx, taskSpan := telemetry.Start(ctx, telemetry.SpanRuntimeTask)
+	taskCtx, endTask := telemetry.Stage(ctx, telemetry.SpanRuntimeTask)
 	task, err := c.NewTask(taskCtx, ioCreater, taskOpts...)
 	if err != nil {
 		// Reap for every container, not only the pod. CubeShim answers
@@ -1699,10 +1699,10 @@ func (l *local) runContainer(
 			withdrawIntent = func() {}
 		}
 		taskErr := transformError(err)
-		telemetry.End(taskSpan, taskErr)
+		endTask(taskErr)
 		return taskErr
 	}
-	telemetry.End(taskSpan, nil)
+	endTask(nil)
 	workflow.RecordCreateMetric(ctx, err,
 		constants.CubeShimCreatetId,
 		time.Since(taskStart))
@@ -1747,12 +1747,12 @@ func (l *local) runContainer(
 	}
 	ci.ExitCh = exitCh
 
-	startCtx, startSpan := telemetry.Start(ctx, telemetry.SpanRuntimeStart)
+	startCtx, endStart := telemetry.Stage(ctx, telemetry.SpanRuntimeStart)
 	if err := task.Start(startCtx); err != nil {
-		telemetry.End(startSpan, err)
+		endStart(err)
 		return ret.Err(errorcode.ErrorCode_StartTaskFailed, err.Error())
 	}
-	telemetry.End(startSpan, nil)
+	endStart(nil)
 
 	ci.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
 		status.Pid = task.Pid()

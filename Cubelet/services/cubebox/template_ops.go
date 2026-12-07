@@ -27,9 +27,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxRequest) (*cubebox.CommitSandboxResponse, error) {
@@ -39,33 +36,10 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		TemplateID: strings.TrimSpace(req.GetTemplateID()),
 		Ret:        &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanTemplateCommit,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-			attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-		))
+	ctx, ct := startCommitTrace(ctx, req, rsp)
 	// Defer before recovery so it records the recovered response code.
-	defer func() {
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
-	}()
-
-	var phaseSpan trace.Span
-	endPhase := func() {
-		if phaseSpan != nil {
-			telemetry.EndWithCode(phaseSpan, int(rsp.GetRet().GetRetCode()))
-			phaseSpan = nil
-		}
-	}
-	startPhase := func(name string, attrs ...attribute.KeyValue) context.Context {
-		endPhase()
-		phaseCtx, active := telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
-		phaseSpan = active
-		return phaseCtx
-	}
-	defer endPhase()
+	defer ct.finish()
+	defer ct.endPhase()
 
 	if rsp.TemplateID == "" {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -116,15 +90,12 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	stepLog = stepLog.WithFields(CubeLog.Fields{"backend": backend})
-	span.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+	ct.setBackend(backend)
 
-	startPhase(telemetry.SpanTemplateCommitLock, attribute.String(telemetry.AttrSandboxID, rsp.SandboxID))
+	ct.startLock()
 	unlock := s.sandboxLifecycleLocks.Lock(rsp.SandboxID)
 	defer unlock()
-	prepareCtx := startPhase(telemetry.SpanTemplateCommitPrepare,
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	)
+	prepareCtx := ct.startPrepare()
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(prepareCtx, rsp.SandboxID)
 	if err != nil {
@@ -285,17 +256,12 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// resolved. AppSnapshot keeps using the default full type via its own
 	// call site.
 	stepLog = stepLog.WithFields(CubeLog.Fields{"snapshotType": snapshotTypeForCmd, "snapshotMode": mode})
-	span.SetAttributes(attribute.String(telemetry.AttrSnapshotType, snapshotTypeForCmd))
-	endPhase()
+	ct.setSnapshotType(snapshotTypeForCmd)
+	ct.endPhase()
 	frozenCtx, frozenCancel := detachedSnapshotWorkContext(ctx)
 	defer frozenCancel()
 	var bindingErr error
 	var snapshotErr, rootfsErr, resumeErr error
-	phaseAttrs := []attribute.KeyValue{
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	}
-	captureAttrs := append(phaseAttrs, attribute.String(telemetry.AttrSnapshotType, snapshotTypeForCmd))
 
 	// The legacy sequence: commit rootfs first, then capture memory, which is
 	// v0.7.1 behaviour for this entry point and deliberately differs from
@@ -310,16 +276,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		}
 		rootfsErr, snapshotErr = runLegacySnapshot(
 			func() (err error) {
-				rootfsCtx, span := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitRootfs,
-					trace.WithAttributes(phaseAttrs...))
-				defer endCommitPhase(span, &err)
+				rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+				defer endCommitPhase(phase, &err)
 				rootfsObject, err = storage.CommitRootfsFor(rootfsCtx, backend, sourceRootfs, rsp.TemplateID)
 				return err
 			},
 			func() (err error) {
-				captureCtx, span := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitCapture,
-					trace.WithAttributes(captureAttrs...))
-				defer endCommitPhase(span, &err)
+				captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+					telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+				defer endCommitPhase(phase, &err)
 				return captureLegacyCommitMemory(cb, rsp.TemplateID, func() error {
 					// Legacy cube-runtime clears soft-dirty state as soon as
 					// memory capture succeeds. Durably invalidate the old
@@ -348,9 +313,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() (err error) {
-			captureCtx, captureSpan := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitCapture,
-				trace.WithAttributes(captureAttrs...))
-			defer endCommitPhase(captureSpan, &err)
+			captureCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitCapture,
+				telemetry.Str(telemetry.AttrSnapshotType, snapshotTypeForCmd))
+			defer endCommitPhase(phase, &err)
 			// A filesystem-only capture only reads the rootfs: it must not
 			// touch the memory lineage, because it cannot become the base of
 			// the next incremental commit.
@@ -390,9 +355,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			return snapshotCaptureError(captureErr, shimCapability)
 		}, func() (err error) {
-			rootfsCtx, span := telemetry.StartIfTraced(frozenCtx, telemetry.SpanTemplateCommitRootfs,
-				trace.WithAttributes(phaseAttrs...))
-			defer endCommitPhase(span, &err)
+			rootfsCtx, phase := ct.startSubPhase(frozenCtx, telemetry.SpanTemplateCommitRootfs)
+			defer endCommitPhase(phase, &err)
 			rootfsObject, err = storage.CommitRootfsFor(rootfsCtx, backend, sourceRootfs, rsp.TemplateID)
 			if err != nil {
 				return err
@@ -408,12 +372,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 			}
 			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotResumeTimeout)
 			defer cancel()
-			resumeSpanCtx, span := telemetry.StartIfTraced(resumeCtx, telemetry.SpanTemplateCommitResume,
-				trace.WithAttributes(
-					attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-					attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-				))
-			defer endCommitPhase(span, &err)
+			resumeSpanCtx, phase := ct.startSubPhase(resumeCtx, telemetry.SpanTemplateCommitResume)
+			defer endCommitPhase(phase, &err)
 			return errors.Join(leaseErr, s.resumeSnapshotWithShim(resumeSpanCtx, cb, rsp.TemplateID))
 		})
 		// The declaration was wrong for this shim: it rejected the action before
@@ -468,15 +428,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		return rsp, nil
 	}
 	rsp.RootfsCapture = capture.String()
-	publishPhaseCtx := startPhase(telemetry.SpanTemplateCommitPublish,
-		attribute.String(telemetry.AttrSandboxID, rsp.SandboxID),
-		attribute.String(telemetry.AttrTemplateID, rsp.TemplateID),
-	)
-	markPublishIncomplete := func() {
-		if phaseSpan != nil {
-			phaseSpan.SetStatus(codes.Error, "publish incomplete")
-		}
-	}
+	publishPhaseCtx := ct.startPublish()
+	markPublishIncomplete := ct.markPublishIncomplete
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
 	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, payload.HasMemory()); err != nil {
 		cleanupArtifacts()
@@ -592,15 +545,6 @@ func validateFilesystemOnlyCapture(cb *cubeboxstore.CubeBox, mode snapshotmode.M
 			snapshotmode.ErrFilesystemOnlyMultiContainer, n)
 	}
 	return nil
-}
-
-// Re-panic after marking the phase so the existing recovery handles the response.
-func endCommitPhase(span trace.Span, errp *error) {
-	if r := recover(); r != nil {
-		telemetry.End(span, errors.New("commit phase panicked"))
-		panic(r)
-	}
-	telemetry.End(span, *errp)
 }
 
 func s3ExportIncomplete(backend, raw string) bool {

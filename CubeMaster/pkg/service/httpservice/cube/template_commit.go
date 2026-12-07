@@ -18,9 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // submitTemplateCommitFn indirects templatecenter.SubmitTemplateCommit so tests
@@ -61,13 +58,9 @@ type templateBuildStatusResponse struct {
 func handleSandboxCommitAction(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	// Business failures return HTTP 200, so flag them on the GinMiddleware route span.
-	span := trace.SpanFromContext(c.Request.Context())
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
 	defer func() {
-		span.SetAttributes(attribute.Int(telemetry.AttrRetCode, retCode))
-		if retCode != telemetry.SuccessCode {
-			span.SetStatus(codes.Error, "")
-		}
+		telemetry.RecordRetCode(c.Request.Context(), retCode)
 	}()
 	req := &commitTemplateRequest{}
 	if err := common.GetBodyReq(c.Request, req); err != nil {

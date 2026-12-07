@@ -34,8 +34,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -77,17 +75,14 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 
 	createReq := req.GetCreateRequest()
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanImageAppSnapshot,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, createReq.GetRequestID()),
-			attribute.String(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
-		))
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageAppSnapshot,
+		telemetry.Str(telemetry.AttrRequestID, createReq.GetRequestID()),
+		telemetry.Str(telemetry.AttrTemplateID, createReq.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
+	)
 	// Defer before recovery so it records the recovered response code.
 	defer func() {
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, rsp.GetSandboxID()))
-		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
+		span.SetAttrs(telemetry.Str(telemetry.AttrSandboxID, rsp.GetSandboxID()))
+		span.EndCode(int(rsp.GetRet().GetRetCode()))
 	}()
 
 	if createReq == nil {

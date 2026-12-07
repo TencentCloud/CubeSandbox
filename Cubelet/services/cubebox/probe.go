@@ -86,10 +86,10 @@ func newEnvdHTTPClient() *http.Client {
 
 func (l *local) doProbe(ctx context.Context, c *cubebox.ContainerConfig, ci *cubeboxstore.Container) (retErr error) {
 	startTime := time.Now()
-	_, span := telemetry.Start(ctx, telemetry.SpanProbe)
+	_, endProbe := telemetry.Stage(ctx, telemetry.SpanProbe)
 	defer func() {
 		workflow.RecordCreateMetric(ctx, retErr, constants.CubeProbeId, time.Since(startTime))
-		telemetry.End(span, retErr)
+		endProbe(retErr)
 	}()
 
 	telnetCh := make(chan error, 1)

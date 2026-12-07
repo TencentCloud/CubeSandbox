@@ -29,8 +29,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/s3store"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -100,12 +98,12 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	if req.Request != nil {
 		requestID = req.Request.RequestID
 	}
-	ctx, buildSpan := telemetry.Start(ctx, telemetry.SpanTemplateImageBuild, trace.WithAttributes(
-		attribute.String(telemetry.AttrJobID, jobID),
-		attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		attribute.String(telemetry.AttrRequestID, requestID),
-	))
-	defer func() { telemetry.End(buildSpan, err) }()
+	ctx, endBuild := telemetry.Stage(ctx, telemetry.SpanTemplateImageBuild,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		telemetry.Str(telemetry.AttrRequestID, requestID),
+	)
+	defer func() { endBuild(err) }()
 
 	logger := log.G(ctx).WithFields(map[string]any{
 		"job_id":      jobID,
@@ -157,8 +155,8 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	// Step 2: Pull image. Progress callbacks stream into the shared Redis
 	// live-snapshot sink so any CubeMaster replica can serve the progress query.
 	pullProgress := newPullProgressSink(ctx, jobID).withReporter(reporter)
-	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImagePrepareSource,
-		trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
+	prepareCtx, prepareSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateImagePrepareSource,
+		telemetry.Str(telemetry.AttrJobID, jobID))
 	source, err := image.PrepareSource(prepareCtx, image.SourceSpec{
 		ImageRef:         req.SourceImageRef,
 		RegistryUsername: req.RegistryUsername,
@@ -167,12 +165,12 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		OnPullProgress:   pullProgress.onProgress,
 	})
 	if source != nil {
-		prepareSpan.SetAttributes(
-			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
-			attribute.Bool(telemetry.AttrPullDeferred, source.ExportMode != image.ExportModeDocker),
+		prepareSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+			telemetry.Bool(telemetry.AttrPullDeferred, source.ExportMode != image.ExportModeDocker),
 		)
 	}
-	telemetry.End(prepareSpan, err)
+	prepareSpan.End(err)
 	if err != nil {
 		pullProgress.flush(false)
 		errMsg := fmt.Sprintf("pull image fail: %v", err)
@@ -184,10 +182,10 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		// Cleanup must run even if the build was canceled.
 		cleanupBase := telemetry.DetachTrace(context.Background(), ctx)
 		defer func() {
-			cleanupCtx, cleanupSpan := telemetry.StartIfTraced(cleanupBase, telemetry.SpanTemplateArtifactCleanup,
-				trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
+			cleanupCtx, endCleanup := telemetry.StageIfTraced(cleanupBase, telemetry.SpanTemplateArtifactCleanup,
+				telemetry.Str(telemetry.AttrJobID, jobID))
 			source.Cleanup(cleanupCtx)
-			telemetry.End(cleanupSpan, nil)
+			endCleanup(nil)
 		}()
 	}
 	// Docker/Podman engine pulls complete inside PrepareSource; dockerless and
@@ -249,17 +247,16 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	// between goroutines; the DB session lock excludes sibling TC replicas.
 	// DB-less tests use only the in-process mutex. After waiting, reuse a
 	// READY artifact another job already produced.
-	_, waitSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageBuildLockWait,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	_, waitSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateImageBuildLockWait,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+	)
 	unlockLocal := artifactBuildLocks.Lock(fingerprint)
 	defer unlockLocal()
 
 	db := getDB()
 	if db == nil {
-		telemetry.End(waitSpan, nil)
+		waitSpan.End(nil)
 		return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 	}
 
@@ -269,27 +266,27 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		acquired := false
 		err := lock.WithBuildLock(ctx, db, fingerprint, func() error {
 			acquired = true
-			telemetry.End(waitSpan, nil)
+			waitSpan.End(nil)
 			return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 		})
 		if acquired {
 			return err
 		}
 		if !errors.Is(err, lock.ErrBuildInProgress) {
-			telemetry.End(waitSpan, err)
+			waitSpan.End(err)
 			return err
 		}
 		logger.Infof("another replica is building spec %s, waiting to reuse", fingerprint[:16])
 
 		if existing, ok := reuseExistingArtifact(ctx, db, fingerprint, s3CfgEnabled, s3Client); ok {
-			waitSpan.SetAttributes(attribute.Bool(telemetry.AttrReused, true))
-			telemetry.End(waitSpan, nil)
+			waitSpan.SetAttrs(telemetry.Bool(telemetry.AttrReused, true))
+			waitSpan.End(nil)
 			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 
 		select {
 		case <-ctx.Done():
-			telemetry.End(waitSpan, ctx.Err())
+			waitSpan.End(ctx.Err())
 			return ctx.Err()
 		case <-time.After(lockPollInterval):
 		}
@@ -341,7 +338,7 @@ func runBuildLocked(
 			logger.Infof("artifact already built by a sibling job, reusing: artifact_id=%s path=%s", existing.ArtifactID, existing.Ext4Path)
 			// The reused ext4 already contains the CA baked at build time; report
 			// the fingerprint we resolved so CubeMaster records it consistently.
-			trace.SpanFromContext(ctx).SetAttributes(attribute.Bool(telemetry.AttrReused, true))
+			telemetry.SetAttrs(ctx, telemetry.Bool(telemetry.AttrReused, true))
 			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 	}
@@ -392,13 +389,12 @@ func runBuildLocked(
 		// Remove the half-written store dir so a failed build does not leak
 		// disk. BuildExt4 cleans up on its own error paths, but a partially
 		// created dir (or a PostRootfsExport failure) can survive.
-		cleanupCtx, cleanupSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCleanup,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrArtifactID, artifactID),
-			))
+		cleanupCtx, endCleanup := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactCleanup,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrArtifactID, artifactID),
+		)
 		cleanupErr := cleanupArtifactResidue(cleanupCtx, artifactID)
-		telemetry.End(cleanupSpan, cleanupErr)
+		endCleanup(cleanupErr)
 		if cleanupErr != nil {
 			logger.Warnf("cleanup artifact residue after failed build: %v", cleanupErr)
 		}
@@ -417,14 +413,13 @@ func runBuildLocked(
 	artifactURL := ""
 	uploaded := false
 	if s3CfgEnabled && s3Client != nil {
-		publishCtx, publishSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrArtifactID, artifactID),
-				attribute.String(telemetry.AttrStorageBackend, s3Client.BackendName()),
-			))
+		publishCtx, endPublish := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrArtifactID, artifactID),
+			telemetry.Str(telemetry.AttrStorageBackend, s3Client.BackendName()),
+		)
 		url, err := uploadBuiltArtifact(publishCtx, s3Client, artifactID, &result, logger)
-		telemetry.End(publishSpan, err)
+		endPublish(err)
 		if err != nil {
 			logger.Errorf("%v", err)
 			reportFailed(templatecenter.JobPhaseBuildingExt4, err.Error())
@@ -559,13 +554,12 @@ func reportArtifactBuilt(
 			payload["artifact_url"] = blobstore.ObjectLocator("s3", objectKey)
 		}
 	}
-	callbackCtx, callbackSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-		))
+	callbackCtx, endCallback := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrArtifactID, artifactID),
+	)
 	err := reporter.Report(callbackCtx, jobID, payload)
-	telemetry.End(callbackSpan, err)
+	endCallback(err)
 	if err != nil {
 		logger.Errorf("report BUILT status fail: %v", err)
 		return fmt.Errorf("report BUILT status: %w", err)

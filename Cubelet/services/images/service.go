@@ -34,8 +34,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 )
 
@@ -213,16 +211,13 @@ func (s *service) CreateImage(ctx context.Context, req *images.CreateImageReques
 		CalleeAction: "CreateImage",
 	}
 
-	ctx = telemetry.ExtractGRPC(ctx)
-	ctx, span := telemetry.Start(ctx, telemetry.SpanImageCreate,
-		trace.WithSpanKind(trace.SpanKindServer),
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-			attribute.String(telemetry.AttrArtifactID,
-				req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]),
-		))
+	ctx, span := telemetry.StartGRPC(ctx, telemetry.SpanImageCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.GetRequestID()),
+		telemetry.Str(telemetry.AttrArtifactID,
+			req.GetSpec().GetAnnotations()[constants.MasterAnnotationRootfsArtifactID]),
+	)
 	// Defer before recovery so it records the recovered response code.
-	defer func() { telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode())) }()
+	defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	log.G(ctx).Errorf("CreateImageRequest:requestID=%s spec=%s", req.GetRequestID(), cubeimages.SafePrintImageSpec(req.GetSpec()))
