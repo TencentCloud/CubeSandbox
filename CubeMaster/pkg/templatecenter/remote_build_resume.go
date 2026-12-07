@@ -18,10 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -234,7 +231,7 @@ func mergeRemoteBuildReport(prior string, finalResult []byte) []byte {
 
 // DetachRemoteBuildResumeContext preserves logging and trace context without request cancellation.
 func DetachRemoteBuildResumeContext(ctx context.Context, jobID, artifactID string) context.Context {
-	return telemetry.DetachTrace(
+	return detachTemplateTrace(
 		detachTemplateImageJobContext(ctx, "template_image_resume_remote", map[string]any{
 			"job_id":      jobID,
 			"artifact_id": artifactID,
@@ -327,14 +324,9 @@ func prepareTemplateImageJobAfterRemoteBuild(ctx context.Context, jobID string, 
 		"build_mode":  "remote",
 	})
 	logger.Infof("resume step 1/3: register remote-built artifact")
-	registerCtx, registerSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageRegister,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, result.ArtifactID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	registerCtx, endRegister := traceImageRegister(ctx, jobID, result.ArtifactID, req.TemplateID)
 	artifact, generatedReq, adopted, err := register(registerCtx, req, result)
-	telemetry.End(registerSpan, err)
+	endRegister(err)
 	if err != nil {
 		if leaveBuiltOnRegisterError || errors.Is(err, errArtifactRegisterRetryable) {
 			// The live callback returns 500 so TC retries while retaining the

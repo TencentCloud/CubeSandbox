@@ -18,10 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // templateJobStatusUpdatableColumns is the whitelist of image_jobs columns
@@ -171,14 +168,8 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	var callbackErr error
-	var callbackSpan trace.Span
-	if builtReport {
-		ctx = telemetry.ExtractHTTP(ctx, c.Request.Header)
-		ctx, callbackSpan = telemetry.Start(ctx, telemetry.SpanTemplateImageCallback,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
-	}
-	defer func() { telemetry.End(callbackSpan, callbackErr) }()
+	ctx, endCallback := traceTemplateJobCallback(ctx, c.Request.Header, jobID, builtReport)
+	defer func() { endCallback(callbackErr) }()
 
 	// Conditional update: guards live in the UPDATE's WHERE (not a preceding
 	// SELECT). Terminal jobs cannot be rewritten, and a retried BUILT report

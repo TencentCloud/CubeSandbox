@@ -16,7 +16,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
@@ -27,9 +26,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -174,11 +170,7 @@ func createSnapshotGinHandler(c *gin.Context) {
 	resp := createSnapshot(c.Request, rt)
 	// Snapshot create returns HTTP 200 on business failures, so flag the real ret_code.
 	if sr, ok := resp.(*snapshotResponse); ok && sr.Res != nil && sr.Res.Ret != nil {
-		span := trace.SpanFromContext(c.Request.Context())
-		span.SetAttributes(attribute.Int(telemetry.AttrRetCode, sr.Res.Ret.RetCode))
-		if sr.Res.Ret.RetCode != telemetry.SuccessCode {
-			span.SetStatus(codes.Error, "")
-		}
+		recordHTTPRetCode(c.Request.Context(), sr.Res.Ret.RetCode)
 	}
 	common.WriteAPI(c, resp)
 }
@@ -404,13 +396,9 @@ func handleSnapshotStorageAction(c *gin.Context) {
 func handleSandboxRollbackAction(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	extendSnapshotWriteDeadline(c.Writer)
-	span := trace.SpanFromContext(c.Request.Context())
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
 	defer func() {
-		span.SetAttributes(attribute.Int(telemetry.AttrRetCode, retCode))
-		if retCode != telemetry.SuccessCode {
-			span.SetStatus(codes.Error, "")
-		}
+		recordHTTPRetCode(c.Request.Context(), retCode)
 	}()
 	req := &snapshotRollbackRequest{}
 	if err := common.GetBodyReq(c.Request, req); err != nil {
@@ -420,9 +408,7 @@ func handleSandboxRollbackAction(c *gin.Context) {
 		return
 	}
 	requestID := firstNonEmptyTrimmed(req.RequestID, req.LegacyRequestID)
-	if requestID != "" {
-		span.SetAttributes(attribute.String(telemetry.AttrRequestID, requestID))
-	}
+	setSpanRequestID(c.Request.Context(), requestID)
 	pathSandboxID := c.Param("sandbox_id")
 	if req.SandboxID == "" {
 		req.SandboxID = pathSandboxID
@@ -462,10 +448,7 @@ func handleSandboxRollbackAction(c *gin.Context) {
 			return
 		}
 	}
-	span.SetAttributes(
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID),
-		attribute.String(telemetry.AttrSnapshotID, strings.TrimSpace(req.SnapshotID)),
-	)
+	setSpanRollbackTarget(c.Request.Context(), req.SandboxID, strings.TrimSpace(req.SnapshotID))
 	ctx, cancel := snapshotExecutionContext(c.Request.Context(), map[string]any{
 		"RequestId":  requestID,
 		"Action":     "RollbackSnapshot",
@@ -489,7 +472,7 @@ func handleSandboxRollbackAction(c *gin.Context) {
 	rt.RequestID = requestID
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	retCode = int(errorcode.ErrorCode_Success)
-	span.SetAttributes(attribute.String(telemetry.AttrJobID, info.JobID))
+	setSpanJobID(c.Request.Context(), info.JobID)
 	common.WriteAPI(c, &operationResponse{
 		Res: &types.Res{
 			RequestID: requestID,
@@ -515,7 +498,7 @@ func snapshotExecutionContext(parent context.Context, fields map[string]any) (co
 	if rt := CubeLog.GetTraceInfo(parent); rt != nil {
 		base = CubeLog.WithRequestTrace(base, rt.DeepCopy())
 	}
-	base = telemetry.DetachTrace(base, parent)
+	base = detachHTTPTrace(base, parent)
 	return context.WithTimeout(log.WithLogger(base, log.G(parent).WithFields(fields)), templatecenter.SnapshotOperationTimeout())
 }
 
@@ -557,10 +540,7 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		}
 	}
 	requestID := firstNonEmptyTrimmed(req.RequestID, req.LegacyRequestID)
-	span := trace.SpanFromContext(r.Context())
-	if requestID != "" {
-		span.SetAttributes(attribute.String(telemetry.AttrRequestID, requestID))
-	}
+	setSpanRequestID(r.Context(), requestID)
 	sandboxID := strings.TrimSpace(req.SandboxID)
 	if sandboxID == "" {
 		return &snapshotResponse{
@@ -578,12 +558,12 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			}},
 		}
 	}
-	span.SetAttributes(attribute.String(telemetry.AttrSandboxID, sandboxID))
+	setSpanSandboxID(r.Context(), sandboxID)
 	if resolved, ret := sandbox.NormalizeSandboxIDParam(r.Context(), req.SandboxID); ret != nil {
 		return &snapshotResponse{Res: &types.Res{Ret: ret}}
 	} else {
 		req.SandboxID = resolved
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, resolved))
+		setSpanSandboxID(r.Context(), resolved)
 	}
 	mode := snapshotmode.Full
 	if req.Mode != nil {
@@ -651,10 +631,7 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	}
 	rt.RequestID = requestID
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
-	trace.SpanFromContext(r.Context()).SetAttributes(
-		attribute.String(telemetry.AttrSnapshotID, info.TemplateID),
-		attribute.String(telemetry.AttrJobID, info.JobID),
-	)
+	setSpanSnapshotCreated(r.Context(), info.TemplateID, info.JobID)
 	return &snapshotResponse{
 		Res: &types.Res{
 			RequestID: requestID,

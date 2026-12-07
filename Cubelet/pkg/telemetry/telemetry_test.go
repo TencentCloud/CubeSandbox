@@ -286,3 +286,39 @@ func TestDetachTraceKeepsParentButNotCancellation(t *testing.T) {
 	}
 	t.Fatal("cleanup span was not exported")
 }
+
+func TestStageHelpersPreserveErrorAndCodeSemantics(t *testing.T) {
+	exp, flush := setupTest(t)
+
+	_, finishUntraced := StageIfTraced(context.Background(), SpanWorkflow)
+	finishUntraced(nil)
+
+	ctx, finishRoot := StageCode(context.Background(), SpanCreate)
+	_, finishChild := StageIfTraced(ctx, SpanStep)
+	finishChild(errors.New("step failed"))
+	_, finishCodeChild := StageCodeIfTraced(ctx, SpanAction)
+	finishCodeChild(int(errorcode.ErrorCode_CreateStorageFailed))
+	finishRoot(SuccessCode)
+	flush()
+
+	spans := exp.snapshot()
+	if len(spans) != 3 {
+		t.Fatalf("want 3 spans, got %d", len(spans))
+	}
+	byName := make(map[string]sdktrace.ReadOnlySpan, len(spans))
+	for _, s := range spans {
+		byName[s.Name()] = s
+	}
+	if byName[SpanCreate].Status().Code != codes.Unset {
+		t.Errorf("root status = %v, want Unset", byName[SpanCreate].Status().Code)
+	}
+	if byName[SpanStep].Status().Code != codes.Error || byName[SpanStep].Status().Description != statusError {
+		t.Errorf("step status = (%v, %q), want (Error, %q)", byName[SpanStep].Status().Code, byName[SpanStep].Status().Description, statusError)
+	}
+	if byName[SpanAction].Status().Code != codes.Error {
+		t.Errorf("action status = %v, want Error", byName[SpanAction].Status().Code)
+	}
+	if got := attr(t, byName[SpanAction], AttrRetCode).AsInt64(); got != int64(errorcode.ErrorCode_CreateStorageFailed) {
+		t.Errorf("action ret_code = %d, want CreateStorageFailed", got)
+	}
+}

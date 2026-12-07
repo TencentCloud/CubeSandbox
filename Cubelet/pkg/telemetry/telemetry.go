@@ -165,6 +165,30 @@ func EndWithCode(span trace.Span, code int) {
 	span.End()
 }
 
+// Stage starts a span and returns a finish function that ends it with err.
+func Stage(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
+	ctx, span := Start(ctx, name, opts...)
+	return ctx, func(err error) { End(span, err) }
+}
+
+// StageIfTraced starts a span only inside an existing trace and returns a finish function.
+func StageIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(error)) {
+	ctx, span := StartIfTraced(ctx, name, opts...)
+	return ctx, func(err error) { End(span, err) }
+}
+
+// StageCode starts a span and returns a finish function that ends it with a business return code.
+func StageCode(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
+	ctx, span := Start(ctx, name, opts...)
+	return ctx, func(code int) { EndWithCode(span, code) }
+}
+
+// StageCodeIfTraced starts a span only inside an existing trace and returns a code finish function.
+func StageCodeIfTraced(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, func(int)) {
+	ctx, span := StartIfTraced(ctx, name, opts...)
+	return ctx, func(code int) { EndWithCode(span, code) }
+}
+
 // mdCarrier preserves the lower-case keys required by gRPC metadata.
 type mdCarrier metadata.MD
 

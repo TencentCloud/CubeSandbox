@@ -14,7 +14,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"gorm.io/gorm"
@@ -201,7 +200,7 @@ func (e *Executor) Submit(jobID string, req *types.CreateTemplateFromImageReq, d
 
 // SubmitContext preserves the caller trace; Shutdown controls build cancellation.
 func (e *Executor) SubmitContext(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL, envdSHA string, envdData []byte) error {
-	jobCtx := telemetry.DetachTrace(e.rootCtx, ctx)
+	jobCtx := detachBuildTrace(e.rootCtx, ctx)
 	if err := e.lookupJob(jobCtx, jobID, req); err != nil {
 		return err
 	}

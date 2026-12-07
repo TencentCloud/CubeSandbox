@@ -15,11 +15,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // distributionFailure decides whether a distribution outcome is terminal, and
@@ -86,13 +83,8 @@ func finishTemplateImageJobAfterArtifact(
 		"template_id": req.TemplateID,
 		"artifact_id": artifact.ArtifactID,
 	})
-	ctx, completeSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageComplete,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-			attribute.String(telemetry.AttrArtifactID, artifact.ArtifactID),
-		))
-	defer func() { telemetry.End(completeSpan, err) }()
+	ctx, endComplete := traceImageComplete(ctx, jobID, req.TemplateID, artifact.ArtifactID)
+	defer func() { endComplete(err) }()
 
 	readyTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, req, generatedReq, artifact, req.TemplateID, jobID)
 	// Logged at Info even on success: before this, the only way to tell a
@@ -160,11 +152,7 @@ func finishTemplateImageJobAfterArtifact(
 			return listErr
 		}
 	}
-	registryCtx, registrySpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateRegistry,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	registryCtx, endRegistry := traceTemplateRegistry(ctx, jobID, req.TemplateID)
 	var info *TemplateInfo
 	storedReq, registryErr := normalizeStoredTemplateRequest(generatedReq, true)
 	if registryErr == nil {
@@ -172,7 +160,7 @@ func finishTemplateImageJobAfterArtifact(
 			StorageBackend: req.Backend,
 		})
 	}
-	telemetry.End(registrySpan, registryErr)
+	endRegistry(registryErr)
 	if registryErr != nil {
 		err = registryErr
 		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
@@ -191,20 +179,16 @@ func finishTemplateImageJobAfterArtifact(
 		JobID:      jobID,
 	})
 	claimWarning := ""
-	var finalizeSpan trace.Span
+	endFinalize := func(error) {}
 	finalizeCtx := ctx
 	if persistErr != nil {
 		err = persistErr
 	} else {
-		finalizeCtx, finalizeSpan = telemetry.StartIfTraced(ctx, telemetry.SpanTemplateFinalize,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-			))
+		finalizeCtx, endFinalize = traceTemplateFinalize(ctx, jobID, req.TemplateID)
 		info, claimWarning, err = finalizeTemplateReplicas(finalizeCtx, req.TemplateID, jobID, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), replicas)
 	}
 	if err != nil {
-		telemetry.End(finalizeSpan, err)
+		endFinalize(err)
 		if builtFreshArtifact {
 			if cleanupErr := cleanupFailedRootfsArtifact(ctx, artifact, req.InstanceType, req.TemplateID); cleanupErr != nil {
 				logger.Errorf("cleanup fresh rootfs artifact after create template error fail: %v", cleanupErr)
@@ -248,7 +232,7 @@ func finishTemplateImageJobAfterArtifact(
 	if spanErr == nil && info.Status == StatusFailed {
 		spanErr = errors.New("template status failed")
 	}
-	telemetry.End(finalizeSpan, spanErr)
+	endFinalize(spanErr)
 	if jobStatus == JobStatusFailed {
 		return fmt.Errorf("template creation failed: %s", errorMessage)
 	}
