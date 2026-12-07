@@ -1628,15 +1628,26 @@ impl SandBox {
     ) -> CResult<String> {
         let tag = match super::virtiofs_tag::resolve_virtiofs_tag(req.tag.trim()) {
             Ok(tag) => tag,
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(capabilities::coded_hotplug(
+                    capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                    e,
+                ))
+            }
         };
         if req.shared_dir.trim().is_empty() {
-            return Err("shared_dir is empty".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                "shared_dir is empty",
+            ));
         }
         if !valid_container_mount_path(&req.mount_path) {
-            return Err(format!(
-                "mount_path must be an absolute path below /: {:?}",
-                req.mount_path
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                format!(
+                    "mount_path must be an absolute path below /: {:?}",
+                    req.mount_path
+                ),
             ));
         }
 
@@ -1647,8 +1658,26 @@ impl SandBox {
             let existing_bdf = sb
                 .check_hotplug_virtiofs_ready(&tag, &req.shared_dir, req.read_only)
                 .await?;
-            let ch = sb.ch.as_ref().ok_or("hypervisor is None")?.clone();
-            let client = sb.client.as_ref().ok_or("agent client is None")?.clone();
+            let ch = sb
+                .ch
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "hypervisor is None",
+                    )
+                })?
+                .clone();
+            let client = sb
+                .client
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "agent client is None",
+                    )
+                })?
+                .clone();
             (existing_bdf, ch, client, sb.log.clone())
         };
 
@@ -1672,12 +1701,12 @@ impl SandBox {
                     backendfs_config: Some(backend.clone()),
                     ..Default::default()
                 };
-                let bdf = ch
-                    .lock()
-                    .await
-                    .add_fs(fs_config)
-                    .await
-                    .map_err(|e| format!("hot-add virtiofs {} failed:{}", tag, e))?;
+                let bdf = ch.lock().await.add_fs(fs_config).await.map_err(|e| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_DEVICE_FAILED,
+                        format!("hot-add virtiofs {} failed:{}", tag, e),
+                    )
+                })?;
 
                 // Short critical section #2: remember the device in this process
                 // so a pause or snapshot taken before the shim exits still
@@ -1731,7 +1760,10 @@ impl SandBox {
                     );
                 }
             }
-            return Err(format!("agent mount virtiofs {} failed:{}", tag, e));
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_MOUNT_FAILED,
+                format!("agent mount virtiofs {} failed:{}", tag, e),
+            ));
         }
 
         Ok(Utils::virtiofs_guest_base(tag))
@@ -1744,10 +1776,16 @@ impl SandBox {
         read_only: bool,
     ) -> CResult<Option<String>> {
         if !self.inited || !self.normal().await {
-            return Err("sandbox not running".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_NOT_RUNNING,
+                "sandbox not running",
+            ));
         }
         if self.snapshot_is_frozen().await {
-            return Err("sandbox is frozen for snapshot".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_FROZEN,
+                "sandbox is frozen for snapshot",
+            ));
         }
         let existing = self.conf.virtiofs.iter().find(|fs| fs.id == tag).map(|fs| {
             let (dir, backend_ro) = fs
@@ -1760,16 +1798,22 @@ impl SandBox {
         match existing {
             Some((dir, backend_ro, bdf)) if dir == shared_dir => {
                 if backend_ro && !read_only {
-                    return Err(format!(
-                        "virtiofs tag {} is shared read-only on host, cannot mount read-write",
-                        tag
+                    return Err(capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_CONFLICT,
+                        format!(
+                            "virtiofs tag {} is shared read-only on host, cannot mount read-write",
+                            tag
+                        ),
                     ));
                 }
                 Ok(Some(bdf))
             }
-            Some((dir, _, _)) => Err(format!(
-                "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
-                tag, dir, shared_dir
+            Some((dir, _, _)) => Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_CONFLICT,
+                format!(
+                    "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
+                    tag, dir, shared_dir
+                ),
             )),
             None => Ok(None),
         }
@@ -2590,6 +2634,7 @@ fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::capabilities;
     use nix::sys::socket::{socketpair, AddressFamily, SockFlag, SockType};
     use oci_spec::runtime::SpecBuilder;
     use opentelemetry::trace::Status;
@@ -3134,10 +3179,12 @@ mod tests {
 
         let mut req = base.clone();
         req.tag = "a/b".to_string();
-        assert!(SandBox::hotplug_virtiofs(&sb, &req)
-            .await
-            .unwrap_err()
-            .contains("tag"));
+        let err = SandBox::hotplug_virtiofs(&sb, &req).await.unwrap_err();
+        assert!(
+            err.starts_with(capabilities::ERR_HOTPLUG_INVALID_ARGUMENT),
+            "{err}"
+        );
+        assert!(err.contains("tag"));
 
         let mut req = base.clone();
         req.shared_dir = String::new();
@@ -3204,11 +3251,12 @@ mod tests {
         );
 
         // Requesting read-write mount on a read-only host share is rejected.
-        assert!(sb
+        let err = sb
             .check_hotplug_virtiofs_ready("ro_tag", "/host/ro", false)
             .await
-            .unwrap_err()
-            .contains("read-only"));
+            .unwrap_err();
+        assert!(err.starts_with(capabilities::ERR_HOTPLUG_CONFLICT), "{err}");
+        assert!(err.contains("read-only"));
 
         // Re-sharing an existing tag with a different host directory is rejected.
         assert!(sb

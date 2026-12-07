@@ -1033,6 +1033,28 @@ func fillResumeRecreateFields(ctx context.Context, sandboxID string, out *cubebo
 	if err := applyRestartPolicy(createReq, out); err != nil {
 		log.G(ctx).Warnf("resume: restore restart policy for %s: %v", sandboxID, err)
 	}
+	copyResumePluginAnnotations(out, createReq)
+}
+
+// copyResumePluginAnnotations puts the cold-start plugin volume records onto
+// the thin Resume request. The pause package already contains those volumes;
+// Resume rejects the package when the request does not list the same sources.
+func copyResumePluginAnnotations(out *cubebox.RunCubeSandboxRequest, createReq *types.CreateCubeSandboxReq) {
+	if out == nil || createReq == nil || len(createReq.Annotations) == 0 {
+		return
+	}
+	if out.Annotations == nil {
+		out.Annotations = map[string]string{}
+	}
+	for _, key := range []string{AnnotationPluginVolumeSources, AnnotationPluginVolumeMounts} {
+		if strings.TrimSpace(out.Annotations[key]) != "" {
+			continue
+		}
+		if strings.TrimSpace(createReq.Annotations[key]) == "" {
+			continue
+		}
+		out.Annotations[key] = createReq.Annotations[key]
+	}
 }
 
 // refreshProxyMapAfterResume rewrites sandbox→backend routing, keeping policy

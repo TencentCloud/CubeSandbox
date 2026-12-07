@@ -396,6 +396,7 @@ const (
 	UpdateActionPause        = "pause"
 	UpdateActionResume       = "resume"
 	UpdateActionNetwork      = "network"
+	UpdateActionAttachVolume = "attach-volume"
 	PreStopTypePause         = "pause"
 	PreStopTypeDestroy       = "destroy"
 )

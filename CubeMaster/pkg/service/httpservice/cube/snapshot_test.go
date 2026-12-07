@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -287,6 +288,14 @@ func TestSnapshotErrorCodeClassifiesStableIdentifiers(t *testing.T) {
 			// like an identifier must not turn a 404 into a 400.
 			err:  fmt.Errorf("%w: snapshot %s", templatecenter.ErrSnapshotNotFound, snapshotmode.ErrSnapshotModeInvalid),
 			want: int(errorcode.ErrorCode_NotFound),
+		},
+		{
+			err:  fmt.Errorf("%w: %v", sandboxlock.ErrLockNotAcquired, context.DeadlineExceeded),
+			want: int(errorcode.ErrorCode_Conflict),
+		},
+		{
+			err:  sandboxlock.ErrRedisUnavailable,
+			want: int(errorcode.ErrorCode_MasterUnavailable),
 		},
 	}
 	for _, tc := range cases {

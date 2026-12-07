@@ -136,6 +136,28 @@ func restartDisabled() bool {
 	return config.GetCommon().DisableRestartPolicy
 }
 
+// noteHotplug replaces the request a later restart will rebuild from.
+// The copy taken at create stays in memory until this process exits, so a
+// hotplug has to refresh it. A restart that has already begun keeps the
+// request it captured.
+func (m *restartMgr) noteHotplug(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
+	if m == nil || sandboxID == "" || req == nil || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
+		return
+	}
+	stored := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	if stored.Annotations == nil {
+		stored.Annotations = map[string]string{}
+	}
+	stored.Annotations[constants.MasterAnnotationDesiredSandboxID] = sandboxID
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run := m.runs[sandboxID]
+	if run == nil {
+		return
+	}
+	run.req = stored
+}
+
 // Start begins probes for a sandbox whose policy keeps a request.
 func (m *restartMgr) Start(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
 	if m == nil || restartDisabled() || sandboxID == "" || req == nil {

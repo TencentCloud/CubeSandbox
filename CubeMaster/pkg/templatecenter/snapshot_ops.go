@@ -23,6 +23,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -41,6 +42,45 @@ const (
 	snapshotIDPrefix           = "snap-"
 	maxSnapshotTTLSeconds      = int64((1<<63 - 1) / int64(time.Second))
 )
+
+// ErrSnapshotRollbackMountsChanged rejects a rollback whose snapshot was taken
+// before a plugin volume was attached, or after one was removed. Restoring
+// that guest would drop the devices the live spec still records.
+var ErrSnapshotRollbackMountsChanged = errors.New("plugin volume mounts changed since the snapshot")
+
+// holdSandboxLifecycleLock is the Redis lock shared with pause, delete, and
+// volume attach. It covers only the prepare step that reads the sandbox spec
+// and records the job. The capture and restore RPCs stay outside the lock so
+// a long snapshot keeps the caller's deadline and does not block delete.
+// Tests replace it; production must not run that prepare step without the lock.
+var holdSandboxLifecycleLock = func(ctx context.Context, sandboxID, op string, fn func(context.Context) error) error {
+	return sandboxlock.WithLock(ctx, sandboxID, sandboxlock.Options{
+		Value: op,
+		TTL:   sandboxlock.DefaultTTL,
+	}, fn)
+}
+
+func rejectRollbackMountDrift(ctx context.Context, sandboxID string, snap *models.SnapshotRecord) error {
+	if snap == nil {
+		return nil
+	}
+	current, err := loadSandboxCreateRequestFn(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	stored, err := requestFromSnapshotJSON(snap.RequestJSON)
+	if err != nil {
+		return err
+	}
+	same, err := sandbox.PluginVolumeMountsEqual(current, stored)
+	if err != nil {
+		return err
+	}
+	if same {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", snapshotmode.ErrSnapshotRollbackMountsChanged, ErrSnapshotRollbackMountsChanged)
+}
 
 func snapshotRequestLockKey(requestID string) string {
 	return snapshotRequestLockPrefix + strings.TrimSpace(requestID)
@@ -159,13 +199,20 @@ func SubmitSandboxSnapshotWithTTL(ctx context.Context, requestID, sandboxID, hos
 		endSnapshotStageSpan(stage.span, err, recover())
 	}()
 
-	jobID, reusedExistingJob, originReq, err := prepareSnapshotCreateJob(ctx, requestID, sandboxID, nodeID, nodeIP, displayName, backend, mode, ttlSeconds, expiresAt)
+	var originReq *sandboxtypes.CreateCubeSandboxReq
+	var reusedExistingJob bool
+	var jobID string
+	err = holdSandboxLifecycleLock(ctx, sandboxID, "snapshot", func(lockCtx context.Context) error {
+		var callErr error
+		jobID, reusedExistingJob, originReq, callErr = prepareSnapshotCreateJob(lockCtx, requestID, sandboxID, nodeID, nodeIP, displayName, backend, mode, ttlSeconds, expiresAt)
+		return callErr
+	})
 	if err != nil {
-		return nil, err
+		return info, err
 	}
 	info, err = GetTemplateImageJobInfo(ctx, jobID)
 	if err != nil {
-		return nil, err
+		return info, err
 	}
 	if reusedExistingJob {
 		return resumeSnapshotCreateJob(ctx, info, originReq, sandboxID, nodeID, nodeIP, displayName)
@@ -673,6 +720,16 @@ func RollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	if strings.TrimSpace(requestID) == "" {
 		return nil, errors.New("requestID is required")
 	}
+	return rollbackSandboxToSnapshot(ctx, requestID, sandboxID, snapshotID, instanceType, backend)
+}
+
+func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapshotID, instanceType, backend string) (info *sandboxtypes.TemplateImageJobInfo, err error) {
+	if !isReady() {
+		return nil, ErrTemplateStoreNotInitialized
+	}
+	if strings.TrimSpace(requestID) == "" {
+		return nil, errors.New("requestID is required")
+	}
 	stage := &snapshotPrepareStage{}
 	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanSnapshotRollbackPrepare,
 		trace.WithAttributes(
@@ -693,146 +750,151 @@ func RollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	var replica ReplicaStatus
 	var nodeID string
 	var nodeIP string
-	if err := withSnapshotWriteLocks([]string{
-		snapshotSandboxLockKey(sandboxID),
-		snapshotResourceLockKey(snapshotID),
-		snapshotRequestLockKey(requestID),
-	}, func() (err error) {
-		ctx := prepareCtx
-		defer func() {
-			attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reusedExistingJob)}
-			if jobID != "" {
-				attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
-			}
-			if nodeID != "" {
-				attrs = append(attrs, attribute.String(telemetry.AttrNodeID, nodeID))
-			}
-			if nodeIP != "" {
-				attrs = append(attrs, attribute.String(telemetry.AttrNodeIP, nodeIP))
-			}
-			prepareSpan.SetAttributes(attrs...)
-		}()
-		if existing, err := getTemplateImageJobByRequestID(ctx, requestID); err == nil {
-			if existing.Operation != JobOperationSnapshotRollback {
-				return fmt.Errorf("%w: request %s is already bound to %s", ErrTemplateAttemptInProgress, requestID, existing.Operation)
-			}
-			if !snapshotRollbackRequestMatches(existing.RequestJSON, requestID, sandboxID, snapshotID) {
-				return fmt.Errorf("%w: request %s payload does not match existing snapshot rollback job", ErrTemplateAttemptInProgress, requestID)
-			}
-			jobID = existing.JobID
-			reusedExistingJob = true
-			if err := json.Unmarshal([]byte(existing.RequestJSON), &existingRequest); err != nil {
+	if err := holdSandboxLifecycleLock(ctx, sandboxID, "rollback", func(context.Context) error {
+		return withSnapshotWriteLocks([]string{
+			snapshotSandboxLockKey(sandboxID),
+			snapshotResourceLockKey(snapshotID),
+			snapshotRequestLockKey(requestID),
+		}, func() (err error) {
+			ctx := prepareCtx
+			defer func() {
+				attrs := []attribute.KeyValue{attribute.Bool(telemetry.AttrReused, reusedExistingJob)}
+				if jobID != "" {
+					attrs = append(attrs, attribute.String(telemetry.AttrJobID, jobID))
+				}
+				if nodeID != "" {
+					attrs = append(attrs, attribute.String(telemetry.AttrNodeID, nodeID))
+				}
+				if nodeIP != "" {
+					attrs = append(attrs, attribute.String(telemetry.AttrNodeIP, nodeIP))
+				}
+				prepareSpan.SetAttributes(attrs...)
+			}()
+			if existing, err := getTemplateImageJobByRequestID(ctx, requestID); err == nil {
+				if existing.Operation != JobOperationSnapshotRollback {
+					return fmt.Errorf("%w: request %s is already bound to %s", ErrTemplateAttemptInProgress, requestID, existing.Operation)
+				}
+				if !snapshotRollbackRequestMatches(existing.RequestJSON, requestID, sandboxID, snapshotID) {
+					return fmt.Errorf("%w: request %s payload does not match existing snapshot rollback job", ErrTemplateAttemptInProgress, requestID)
+				}
+				jobID = existing.JobID
+				reusedExistingJob = true
+				if err := json.Unmarshal([]byte(existing.RequestJSON), &existingRequest); err != nil {
+					return err
+				}
+				return nil
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
 
-		rec, err := getSnapshotRecord(ctx, snapshotID)
-		if err != nil {
-			if errors.Is(err, ErrSnapshotNotFound) {
-				return wrapSnapshotNotFound(snapshotID)
+			rec, err := getSnapshotRecord(ctx, snapshotID)
+			if err != nil {
+				if errors.Is(err, ErrSnapshotNotFound) {
+					return wrapSnapshotNotFound(snapshotID)
+				}
+				return err
 			}
-			return err
-		}
-		if err := validateSnapshotNewUse(rec, time.Now()); err != nil {
-			return err
-		}
-		// Rollback is a memory restore. A filesystem-only artifact has no
-		// memory to load, and its disk alone would reset the guest silently.
-		if snapshotmode.Normalize(rec.Mode).IsFsOnly() {
-			return fmt.Errorf("%s: %w: %s", snapshotmode.ErrFilesystemOnlyRollback, ErrFilesystemOnlyRollback, snapshotID)
-		}
-		if rec.OriginSandboxID != sandboxID {
-			return fmt.Errorf("%w: snapshot %s does not belong to sandbox %s", ErrTemplateAttemptInProgress, snapshotID, sandboxID)
-		}
-		sandboxInfo, err := getSandboxData(ctx, sandboxID, instanceType)
-		if err != nil {
-			return err
-		}
-		nodeID = strings.TrimSpace(sandboxInfo.HostID)
-		nodeIP = strings.TrimSpace(sandboxInfo.HostIP)
-		if rec.OriginNodeID != "" && nodeID != "" && rec.OriginNodeID != nodeID {
-			return fmt.Errorf("%w: snapshot %s is pinned to node %s, sandbox is on %s", ErrTemplateAttemptInProgress, snapshotID, rec.OriginNodeID, nodeID)
-		}
-		if _, err := getActiveSnapshotJobBySandboxID(ctx, sandboxID); err == nil {
-			return fmt.Errorf("%w: sandbox %s already has an active snapshot operation", ErrTemplateAttemptInProgress, sandboxID)
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if _, err := getActiveSnapshotJobByResourceID(ctx, snapshotID); err == nil {
-			return fmt.Errorf("%w: snapshot %s already has an active snapshot operation", ErrTemplateAttemptInProgress, snapshotID)
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if err := ensureSnapshotNodeWritable(ctx, nodeID, nodeIP, false); err != nil {
-			return err
-		}
-		replica, err = getSnapshotReadyReplica(ctx, snapshotID, rec.OriginNodeID)
-		if err != nil {
-			return err
-		}
-		newGen, err = allocateNextRollbackGen(ctx, sandboxID)
-		if err != nil {
-			return err
-		}
-		// Rollback derives the sandbox rootfs from a cubecow snapshot. Reflink
-		// snapshots are not resizable, so the restored rootfs must keep the
-		// committed snapshot size instead of expanding to the current spec size.
-		desiredSize = 0
-		// Client-supplied backend is ignored. Rollback follows the snapshot
-		// row, then the sandbox spec Master persisted at create.
-		clientBackend := strings.TrimSpace(backend)
-		backend = strings.TrimSpace(rec.Backend)
-		if backend == "" {
-			if createReq, loadErr := loadSandboxCreateRequest(ctx, sandboxID); loadErr == nil {
-				backend = strings.TrimSpace(storageBackendFromCreate(createReq))
+			if err := validateSnapshotNewUse(rec, time.Now()); err != nil {
+				return err
 			}
-		}
-		if clientBackend != "" && !strings.EqualFold(clientBackend, backend) {
-			log.G(ctx).Infof("snapshot rollback ignores client backend=%s; using persisted backend=%s snapshot=%s", clientBackend, backend, snapshotID)
-		}
-		prepareSpan.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
-		payload, err := marshalSnapshotRollbackRequest(requestID, sandboxID, snapshotID, nodeID, nodeIP, newGen, desiredSize, backend)
-		if err != nil {
-			return err
-		}
-		attemptNo, retryOfJobID, err := nextSnapshotAttempt(ctx, snapshotID)
-		if err != nil {
-			return err
-		}
-		jobID = uuid.NewString()
-		record := &models.TemplateImageJob{
-			JobID:        jobID,
-			TemplateID:   snapshotID,
-			RequestID:    requestID,
-			SandboxID:    sandboxID,
-			ResourceType: JobResourceTypeSnapshot,
-			ResourceID:   snapshotID,
-			AttemptNo:    attemptNo,
-			RetryOfJobID: retryOfJobID,
-			Operation:    JobOperationSnapshotRollback,
-			NodeID:       nodeID,
-			NodeIP:       nodeIP,
-			InstanceType: instanceType,
-			Status:       JobStatusPending,
-			Phase:        JobPhaseRollbackPreparing,
-			Progress:     0,
-			RequestJSON:  payload,
-		}
-		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			current, err := lockSnapshotRecordTx(tx, snapshotID)
+			// Rollback is a memory restore. A filesystem-only artifact has no
+			// memory to load, and its disk alone would reset the guest silently.
+			if snapshotmode.Normalize(rec.Mode).IsFsOnly() {
+				return fmt.Errorf("%s: %w: %s", snapshotmode.ErrFilesystemOnlyRollback, ErrFilesystemOnlyRollback, snapshotID)
+			}
+			if err := rejectRollbackMountDrift(ctx, sandboxID, rec); err != nil {
+				return err
+			}
+			if rec.OriginSandboxID != sandboxID {
+				return fmt.Errorf("%w: snapshot %s does not belong to sandbox %s", ErrTemplateAttemptInProgress, snapshotID, sandboxID)
+			}
+			sandboxInfo, err := getSandboxData(ctx, sandboxID, instanceType)
 			if err != nil {
 				return err
 			}
-			if err := validateSnapshotNewUse(current, time.Now()); err != nil {
+			nodeID = strings.TrimSpace(sandboxInfo.HostID)
+			nodeIP = strings.TrimSpace(sandboxInfo.HostIP)
+			if rec.OriginNodeID != "" && nodeID != "" && rec.OriginNodeID != nodeID {
+				return fmt.Errorf("%w: snapshot %s is pinned to node %s, sandbox is on %s", ErrTemplateAttemptInProgress, snapshotID, rec.OriginNodeID, nodeID)
+			}
+			if _, err := getActiveSnapshotJobBySandboxID(ctx, sandboxID); err == nil {
+				return fmt.Errorf("%w: sandbox %s already has an active snapshot operation", ErrTemplateAttemptInProgress, sandboxID)
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
+			if _, err := getActiveSnapshotJobByResourceID(ctx, snapshotID); err == nil {
+				return fmt.Errorf("%w: snapshot %s already has an active snapshot operation", ErrTemplateAttemptInProgress, snapshotID)
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
+			if err := ensureSnapshotNodeWritable(ctx, nodeID, nodeIP, false); err != nil {
+				return err
+			}
+			replica, err = getSnapshotReadyReplica(ctx, snapshotID, rec.OriginNodeID)
+			if err != nil {
+				return err
+			}
+			newGen, err = allocateNextRollbackGen(ctx, sandboxID)
+			if err != nil {
+				return err
+			}
+			// Rollback derives the sandbox rootfs from a cubecow snapshot. Reflink
+			// snapshots are not resizable, so the restored rootfs must keep the
+			// committed snapshot size instead of expanding to the current spec size.
+			desiredSize = 0
+			// Client-supplied backend is ignored. Rollback follows the snapshot
+			// row, then the sandbox spec Master persisted at create.
+			clientBackend := strings.TrimSpace(backend)
+			backend = strings.TrimSpace(rec.Backend)
+			if backend == "" {
+				if createReq, loadErr := loadSandboxCreateRequest(ctx, sandboxID); loadErr == nil {
+					backend = strings.TrimSpace(storageBackendFromCreate(createReq))
+				}
+			}
+			if clientBackend != "" && !strings.EqualFold(clientBackend, backend) {
+				log.G(ctx).Infof("snapshot rollback ignores client backend=%s; using persisted backend=%s snapshot=%s", clientBackend, backend, snapshotID)
+			}
+			prepareSpan.SetAttributes(attribute.String(telemetry.AttrBackend, backend))
+			payload, err := marshalSnapshotRollbackRequest(requestID, sandboxID, snapshotID, nodeID, nodeIP, newGen, desiredSize, backend)
+			if err != nil {
+				return err
+			}
+			attemptNo, retryOfJobID, err := nextSnapshotAttempt(ctx, snapshotID)
+			if err != nil {
+				return err
+			}
+			jobID = uuid.NewString()
+			record := &models.TemplateImageJob{
+				JobID:        jobID,
+				TemplateID:   snapshotID,
+				RequestID:    requestID,
+				SandboxID:    sandboxID,
+				ResourceType: JobResourceTypeSnapshot,
+				ResourceID:   snapshotID,
+				AttemptNo:    attemptNo,
+				RetryOfJobID: retryOfJobID,
+				Operation:    JobOperationSnapshotRollback,
+				NodeID:       nodeID,
+				NodeIP:       nodeIP,
+				InstanceType: instanceType,
+				Status:       JobStatusPending,
+				Phase:        JobPhaseRollbackPreparing,
+				Progress:     0,
+				RequestJSON:  payload,
+			}
+			return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				current, err := lockSnapshotRecordTx(tx, snapshotID)
+				if err != nil {
+					return err
+				}
+				if err := validateSnapshotNewUse(current, time.Now()); err != nil {
+					return err
+				}
+				if err := rejectActiveSnapshotJobTx(tx, snapshotID); err != nil {
+					return err
+				}
+				return tx.Table(constants.TemplateImageJobTableName).Create(record).Error
+			})
 		})
 	}); err != nil {
 		return nil, err

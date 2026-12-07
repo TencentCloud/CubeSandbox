@@ -28,6 +28,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(SandboxAction+"/:sandbox_id/fork", handleForkSandboxFromSandboxAction)
 	g.POST(SandboxUpdateAction, handleUpdateAction)
 	g.POST(SandboxNetworkAction, handleSandboxNetworkAction)
+	g.POST(SandboxVolumeAttachAction, handleSandboxVolumeAttachAction)
 	g.POST(SandboxTimeoutAction, handleSandboxTimeoutAction)
 	g.POST(SandboxRefreshAction, handleSandboxRefreshAction)
 	g.POST(SandboxExecAction, handleExecAction)

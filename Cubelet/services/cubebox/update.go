@@ -22,7 +22,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -59,7 +58,7 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		InstanceID:   req.SandboxID,
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	log.G(ctx).Infof("Update:%s", redactUpdateRequest(req))
 	start := time.Now()
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -137,6 +136,8 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return res, err
 	case constants.UpdateActionNetwork:
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolume:
+		return s.attachVolume(ctx, req, sb, rsp)
 	case constants.UpdateActionResume:
 		// Resume is Master Create(same sandboxID from pause snap), not Update(resume).
 		rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"

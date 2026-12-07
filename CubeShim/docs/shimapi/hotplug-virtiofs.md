@@ -58,10 +58,15 @@ public API are tracked separately in #2177.
 
 ## Errors
 
-- Invalid tag, shared_dir or mount_path.
-- Sandbox not running, or the VMM hot-add fails.
-- Tag already shares a different directory.
-- Target container unknown, ambiguous (empty id with several containers),
-  or not running.
-- cube-agent cannot mount the share in the guest or bind it into the
-  container.
+A failure is a ttrpc error, not a field on `HotplugVirtioFsResponse`. The
+message is `code: reason`. The code is stable; the reason is the detail.
+
+| Code | When |
+|---|---|
+| `shim_error_hotplug_invalid_argument` | Tag, shared_dir, or mount_path is not usable. |
+| `shim_error_hotplug_not_running` | The sandbox is not running. |
+| `shim_error_hotplug_frozen` | A snapshot freeze is in progress. |
+| `shim_error_hotplug_conflict` | The tag already shares another directory, or a read-only host share is asked to mount read-write. |
+| `shim_error_hotplug_unavailable` | The VMM or the guest agent is not connected. |
+| `shim_error_hotplug_device_failed` | The VMM rejected the hot-added device. |
+| `shim_error_hotplug_mount_failed` | The guest agent could not mount the share. The agent reason follows the code. |

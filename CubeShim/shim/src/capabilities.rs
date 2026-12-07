@@ -37,6 +37,8 @@ pub const CAP_UPDATE_ROLLBACK_SNAPSHOT: &str = "update.rollback_snapshot";
 pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
 /// Failures carry a stable `code: message` prefix.
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
+/// Hotplug one virtiofs volume into a running sandbox.
+pub const CAP_EXT_HOTPLUG_VIRTIOFS: &str = "ext.hotplug_virtiofs";
 
 // ── coded error prefixes ─────────────────────────────────────────────────────
 
@@ -44,6 +46,20 @@ pub const CAP_ERRORS_CODED: &str = "errors.coded";
 pub const ERR_UNKNOWN_ACTION: &str = "shim_error_unknown_action";
 /// Pause (or rollback) refused because exec sessions are still open.
 pub const ERR_PAUSE_BUSY: &str = "shim_error_pause_busy";
+/// Hotplug request fields are not usable.
+pub const ERR_HOTPLUG_INVALID_ARGUMENT: &str = "shim_error_hotplug_invalid_argument";
+/// The sandbox is not running, so it cannot take a hotplug.
+pub const ERR_HOTPLUG_NOT_RUNNING: &str = "shim_error_hotplug_not_running";
+/// A snapshot freeze is in progress.
+pub const ERR_HOTPLUG_FROZEN: &str = "shim_error_hotplug_frozen";
+/// The tag is already attached with a different directory or read-only mode.
+pub const ERR_HOTPLUG_CONFLICT: &str = "shim_error_hotplug_conflict";
+/// The VMM or the guest agent is not available.
+pub const ERR_HOTPLUG_UNAVAILABLE: &str = "shim_error_hotplug_unavailable";
+/// The VMM rejected the hot-added virtiofs device.
+pub const ERR_HOTPLUG_DEVICE_FAILED: &str = "shim_error_hotplug_device_failed";
+/// The guest agent failed to mount the share into the container.
+pub const ERR_HOTPLUG_MOUNT_FAILED: &str = "shim_error_hotplug_mount_failed";
 
 /// The pre-capability wording, unchanged.
 pub const MSG_UNKNOWN_ACTION: &str = "unknown update ext action: ";
@@ -60,6 +76,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_ROLLBACK_SNAPSHOT, 1),
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
     (CAP_ERRORS_CODED, 1),
+    (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
 ];
 
 // ── Update action names ──────────────────────────────────────────────────────
@@ -140,6 +157,12 @@ pub fn coded_pause_busy() -> String {
 /// True when `message` carries the coded pause-busy prefix.
 pub fn is_coded_pause_busy(message: &str) -> bool {
     message.contains(ERR_PAUSE_BUSY)
+}
+
+/// `code: message`. Hotplug failures use this so a caller can branch on the
+/// code and still read the reason.
+pub fn coded_hotplug(code: &str, message: impl std::fmt::Display) -> String {
+    format!("{code}: {message}")
 }
 
 #[cfg(test)]
