@@ -45,6 +45,7 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	if runReq.Annotations == nil {
 		runReq.Annotations = map[string]string{}
 	}
+	runReq.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
 	// Pause snapshot captures the sandbox at its current resized spec, so clear
 	// any prior template snapshot boot-spec override before packing.
 	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotCPU)
@@ -231,6 +232,8 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	}
 	req.Annotations[constants.MasterAnnotationRuntimeSnapshotAttachedAt] = attachedAt
 	req.Annotations[constants.MasterAnnotationStorageBackend] = b.backend
+	// Older pause packages may still carry the original Create request's version.
+	req.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
 	if strings.TrimSpace(req.GetBackend()) == "" {
 		req.Backend = b.backend
 	}

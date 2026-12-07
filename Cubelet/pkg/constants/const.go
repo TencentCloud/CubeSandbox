@@ -251,6 +251,9 @@ const (
 	// on Master).
 	AnnotationPauseDeleteTombstone = "cube.pause.delete_tombstone"
 
+	// AppSnapshotVersionV2 selects the catalog-aware CoW snapshot format.
+	AppSnapshotVersionV2 = "v2"
+
 	MasterAnnotationAppSnapshotVersion      = "cube.master.appsnapshot.version"
 	MasterAnnotationRootfsArtifactID        = "cube.master.rootfs.artifact.id"
 	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
