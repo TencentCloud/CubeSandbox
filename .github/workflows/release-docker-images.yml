@@ -711,44 +711,51 @@ jobs:
             --dir /tmp/cube-pvm-host-dl \
             --pattern "*.deb" || true
 
-          rpm_src=""
-          deb_src=""
           shopt -s nullglob
-          for f in /tmp/cube-pvm-host-dl/*.rpm; do
-            base="$(basename "${f}")"
-            case "${base}" in
-              kernel-*opencloudos9.cubesandbox.pvm.host*.x86_64.rpm)
-                case "${base}" in
-                  *headers*) continue ;;
-                esac
-                rpm_src="${f}"
-                break
-                ;;
-            esac
+          core_matches=(/tmp/cube-pvm-host-dl/kernel-core-[0-9]*.x86_64.rpm)
+          shopt -u nullglob
+          if [[ "${#core_matches[@]}" -ne 1 ]]; then
+            echo "expected exactly one kernel-core RPM on ${KERNEL_PVM_RELEASE_TAG}, found ${#core_matches[@]}" >&2
+            ls -la /tmp/cube-pvm-host-dl >&2 || true
+            exit 1
+          fi
+          rpm_version="$(basename "${core_matches[0]}")"
+          rpm_version="${rpm_version#kernel-core-}"
+          rpm_version="${rpm_version%.x86_64.rpm}"
+          kernel_version="${rpm_version%%-*}"
+          declare -A staged_names=(
+            [kernel]="kernel-pvm-host-meta.rpm"
+            [kernel-core]="kernel-pvm-host.rpm"
+            [kernel-modules]="kernel-pvm-host-modules.rpm"
+            [kernel-devel]="kernel-pvm-host-devel.rpm"
+            [kernel-headers]="kernel-pvm-host-headers.rpm"
+          )
+          for package in kernel kernel-core kernel-modules kernel-devel kernel-headers; do
+            src="/tmp/cube-pvm-host-dl/${package}-${rpm_version}.x86_64.rpm"
+            if [[ ! -f "${src}" ]]; then
+              echo "missing ${package}-${rpm_version}.x86_64.rpm on ${KERNEL_PVM_RELEASE_TAG}" >&2
+              ls -la /tmp/cube-pvm-host-dl >&2 || true
+              exit 1
+            fi
+            install -m 0644 "${src}" "cube-pvm-host-bootstrap-ctx/artifacts/${staged_names[${package}]}"
           done
-          for f in /tmp/cube-pvm-host-dl/*.deb; do
-            base="$(basename "${f}")"
-            case "${base}" in
-              linux-image-*opencloudos9.cubesandbox.pvm.host*_amd64.deb)
-                case "${base}" in
-                  *-dbg_*) continue ;;
-                esac
-                deb_src="${f}"
-                break
-                ;;
+          shopt -s nullglob
+          deb_matches=()
+          for f in /tmp/cube-pvm-host-dl/linux-image-*"${kernel_version}"*opencloudos9.cubesandbox.pvm.host*_amd64.deb; do
+            case "$(basename "${f}")" in
+              *-dbg_*) continue ;;
             esac
+            deb_matches+=("${f}")
           done
           shopt -u nullglob
-
-          [[ -n "${rpm_src}" ]] \
-            || { echo "missing main PVM host kernel RPM on ${KERNEL_PVM_RELEASE_TAG}" >&2; ls -la /tmp/cube-pvm-host-dl >&2 || true; exit 1; }
-          [[ -n "${deb_src}" ]] \
-            || { echo "missing main PVM host kernel DEB on ${KERNEL_PVM_RELEASE_TAG}" >&2; ls -la /tmp/cube-pvm-host-dl >&2 || true; exit 1; }
-
-          install -m 0644 "${rpm_src}" cube-pvm-host-bootstrap-ctx/artifacts/kernel-pvm-host.rpm
-          install -m 0644 "${deb_src}" cube-pvm-host-bootstrap-ctx/artifacts/linux-image-pvm-host.deb
+          if [[ "${#deb_matches[@]}" -ne 1 ]]; then
+            echo "expected exactly one linux-image DEB for kernel ${kernel_version} on ${KERNEL_PVM_RELEASE_TAG}, found ${#deb_matches[@]}" >&2
+            printf '%s\n' "${deb_matches[@]}" >&2
+            exit 1
+          fi
+          install -m 0644 "${deb_matches[0]}" cube-pvm-host-bootstrap-ctx/artifacts/linux-image-pvm-host.deb
           echo "asset_tag=${KERNEL_PVM_RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
-          echo "staged rpm=$(basename "${rpm_src}") deb=$(basename "${deb_src}") from ${KERNEL_PVM_RELEASE_TAG}"
+          echo "staged rpms for ${rpm_version} deb=$(basename "${deb_matches[0]}") from ${KERNEL_PVM_RELEASE_TAG}"
 
       - name: Build and push per-arch image
         uses: docker/build-push-action@v6

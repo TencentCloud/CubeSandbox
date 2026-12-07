@@ -22,7 +22,9 @@
 #   TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS allow the built-in demo passwords on a non-interactive run (0)
 #   TENCENTCLOUD_LOCAL_BUNDLE            path to cube-sandbox-one-click-*.tar.gz (auto-detected inside a bundle)
 #   TENCENTCLOUD_PVM_KERNEL_VMLINUX      path to vmlinux-pvm (only if the bundle ships none)
-#   TENCENTCLOUD_PVM_KERNEL_RPM_URL      PVM kernel RPM URL (OpenCloudOS mirror default)
+#   TENCENTCLOUD_PVM_KERNEL_RPM_URL      kernel-core RPM URL (companions are derived from it;
+#                                        a legacy monolithic kernel-*-pvm.host URL is rejected)
+#   CUBE_UPGRADE_PVM_KERNEL              upgrade existing PVM host kernels to the target release (0)
 #   TENCENTCLOUD_SSH_PORT                SSH port on compute nodes through the jumpserver (22)
 #   TENCENTCLOUD_SSH_PRIVATE_KEY_PATH    SSH private key (default ./.ssh/id_rsa, auto-generated)
 #   TENCENTCLOUD_SSH_PUBLIC_KEY_PATH     SSH public key  (default ./.ssh/id_rsa.pub)
@@ -3499,6 +3501,11 @@ step6_replace_kernel() {
 	local rpm_name
 	rpm_name=$(basename "$pvm_kernel_url")
 	local rpm_file="/tmp/${rpm_name}"
+	if [ "${pvm_kernel_url/kernel-core-/}" = "$pvm_kernel_url" ]; then
+		echo -e "${RED}✗ TENCENTCLOUD_PVM_KERNEL_RPM_URL must name a kernel-core RPM, for example kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm${NC}" >&2
+		echo -e "${RED}  A legacy monolithic kernel-*-pvm.host RPM URL is not a complete host set.${NC}" >&2
+		return 1
+	fi
 
 	# SSH to the target node (through the jumpserver proxy)
 	local ssh_opts=(
@@ -3512,114 +3519,123 @@ step6_replace_kernel() {
 		"${JUMP_PROXY_OPTS[@]}"
 	)
 
-	# Pre-check
+	# Default behavior protects existing PVM hosts from unexpected kernel swaps:
+	# - Non-PVM hosts always install the five-package PVM kernel set.
+	# - Hosts already running the target release skip replacement.
+	# - Hosts already running another PVM kernel (e.g. legacy pvm.host or an
+	#   older .oc9 build) skip replacement unless CUBE_UPGRADE_PVM_KERNEL=1 or
+	#   TENCENTCLOUD_REINSTALL=1 is explicitly set.
+	local kernel_release current_kernel upgrade_pvm
+	kernel_release="${rpm_name#kernel-core-}"
+	kernel_release="${kernel_release%.rpm}"
+	upgrade_pvm="${CUBE_UPGRADE_PVM_KERNEL:-0}"
 	if [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ]; then
-		local kvm_check
-		kvm_check=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
-		if echo "$kvm_check" | grep -q "kvm_pvm"; then
-			echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready; the ${label} PVM kernel is already installed, skipping replacement${NC}"
+		current_kernel=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "uname -r" 2>/dev/null | tr -d '[:space:]' || true)
+		if [ "$current_kernel" = "$kernel_release" ]; then
+			echo -e "  ${GREEN}✓ ${label} is already running ${kernel_release}; skipping kernel replacement${NC}"
 			echo -e "  ${CYAN}  (set TENCENTCLOUD_REINSTALL=1 to force a reinstall)${NC}"
 			return 0
 		fi
+		if [ "$upgrade_pvm" != "1" ] && [ "$upgrade_pvm" != "true" ]; then
+			if printf '%s' "$current_kernel" | grep -q 'cubesandbox\.\(oc9\|pvm\.host\)'; then
+				local kvm_check
+				kvm_check=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
+				if echo "$kvm_check" | grep -q "kvm_pvm"; then
+					echo -e "  ${GREEN}✓ ${label} is already running PVM kernel ${current_kernel} (/dev/kvm + kvm_pvm ready); skipping replacement${NC}"
+					echo -e "  ${CYAN}  (set CUBE_UPGRADE_PVM_KERNEL=1 to upgrade to ${kernel_release})${NC}"
+					return 0
+				fi
+			fi
+		fi
 	fi
 
-	# 1) Download the RPM on the jumpserver (reusing a previously cached copy).
-	#    Reuse the cache only when the file is NON-EMPTY ([ -s ]): a prior failed
-	#    `wget -O` leaves a 0-byte file that would otherwise be treated as cached
-	#    and distributed/installed as a broken RPM on every rerun. On download
-	#    failure, remove the partial file (no poisoned cache) and surface FAILED so
-	#    the marker check below actually aborts (the old `|| echo FAILED` made the
-	#    remote command exit 0, so a failed download was treated as success).
-	echo -e "  ${CYAN}[1/5] Downloading the PVM kernel RPM on the jumpserver...${NC}"
-	echo -e "  URL: ${pvm_kernel_url}"
-	local _rpm_dl_out
-	_rpm_dl_out=$(ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
-    if [ -s ${rpm_file} ]; then
+	local pvm_meta_url pvm_modules_url pvm_devel_url pvm_headers_url
+	pvm_meta_url="${pvm_kernel_url/kernel-core-/kernel-}"
+	pvm_modules_url="${pvm_kernel_url/kernel-core-/kernel-modules-}"
+	pvm_devel_url="${pvm_kernel_url/kernel-core-/kernel-devel-}"
+	pvm_headers_url="${pvm_kernel_url/kernel-core-/kernel-headers-}"
+	local -a rpm_urls=(
+		"$pvm_kernel_url"
+		"$pvm_meta_url"
+		"$pvm_modules_url"
+		"$pvm_devel_url"
+		"$pvm_headers_url"
+	)
+	local -a rpm_files=()
+	local url
+	for url in "${rpm_urls[@]}"; do
+		rpm_files+=("/tmp/$(basename "$url")")
+	done
+
+	# 1) Download the five RPMs on the jumpserver. Reuse a cache entry only when
+	#    the file is non-empty; a failed wget must not leave a 0-byte package.
+	echo -e "  ${CYAN}[1/5] Downloading the PVM host RPM set on the jumpserver...${NC}"
+	local idx _rpm_dl_out
+	for idx in 0 1 2 3 4; do
+		echo -e "  URL: ${rpm_urls[$idx]}"
+		_rpm_dl_out=$(ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
+    if [ -s '${rpm_files[$idx]}' ]; then
       echo 'CACHED'
-    elif wget -q --timeout=30 --tries=3 '${pvm_kernel_url}' -O ${rpm_file} && [ -s ${rpm_file} ]; then
+    elif wget -q --timeout=30 --tries=3 '${rpm_urls[$idx]}' -O '${rpm_files[$idx]}' && [ -s '${rpm_files[$idx]}' ]; then
       echo 'DOWNLOADED'
     else
-      rm -f ${rpm_file}
+      rm -f '${rpm_files[$idx]}'
       echo 'FAILED'
     fi
   " 2>&1) || true
-	if ! printf '%s' "$_rpm_dl_out" | grep -qE 'DOWNLOADED|CACHED'; then
-		echo ""
-		echo -e "${RED}✗ RPM download failed${NC}"
-		printf '%s\n' "$_rpm_dl_out" | sed 's/^/    /'
-		return 1
-	fi
-	echo -e "${GREEN}✓ RPM ready (jumpserver:${rpm_file})${NC}"
+		if ! printf '%s' "$_rpm_dl_out" | grep -qE 'DOWNLOADED|CACHED'; then
+			echo ""
+			echo -e "${RED}✗ RPM download failed${NC}"
+			printf '%s\n' "$_rpm_dl_out" | sed 's/^/    /'
+			return 1
+		fi
+	done
+	echo -e "${GREEN}✓ RPM set ready on the jumpserver${NC}"
 
-	# 2) Distribute the RPM from the jumpserver to the target node
+	# 2) Distribute the RPMs from the jumpserver to the target node
 	echo ""
-	echo -e "  ${CYAN}[2/5] Distributing the RPM from the jumpserver to ${label} (${target_ip})...${NC}"
+	echo -e "  ${CYAN}[2/5] Distributing the RPM set from the jumpserver to ${label} (${target_ip})...${NC}"
 	ssh -i "${key_file}" -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR root@"${js_public_ip}" "
-    scp -i /root/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 ${rpm_file} root@${target_ip}:${rpm_file}
+    scp -i /root/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 ${rpm_files[*]} root@${target_ip}:/tmp/
   " 2>&1 || {
 		echo -e "${RED}✗ RPM distribution failed${NC}"
 		return 1
 	}
-	echo -e "${GREEN}✓ RPM distributed to ${label}${NC}"
+	echo -e "${GREEN}✓ RPM set distributed to ${label}${NC}"
 
-	# 3) Install the RPM
+	# 3) Install the five-package set. installonly packages are installed with
+	#    -i so the previous kernel remains for rollback; kernel-headers is upgraded.
 	echo ""
-	echo -e "  ${CYAN}[3/5] Installing the PVM kernel RPM...${NC}"
-
-	local rpm_basename already_installed
-	rpm_basename="${rpm_name%.rpm}"
-	already_installed=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "rpm -q '${rpm_basename}' 2>&1" || true)
-	if echo "$already_installed" | grep -q "^${rpm_basename}"; then
-		echo -e "${GREEN}✓ Kernel RPM already installed, skipping${NC}"
-	else
-		local install_ok=0
-		local install_out install_exit
-
-		_is_install_success() {
-			local out="$1"
-			local filtered
-			filtered=$(echo "$out" | grep -v "dracut-install:" || true)
-			echo "$filtered" | grep -qE "(#+.*#+|Verifying|installed|already)"
-		}
-
-		echo -e "  ${CYAN}Trying: rpm -ivh --oldpackage --nodeps${NC}"
-		install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-			"sudo rpm -ivh --oldpackage --nodeps --nosignature '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-		echo "$install_out" | grep -v "^EXIT:" || true
-		install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-		[ "$install_exit" = "0" ] || _is_install_success "$install_out" && install_ok=1
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "  ${YELLOW}Trying dnf install...${NC}"
-			install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-				"sudo dnf install -y --nogpgcheck '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-			echo "$install_out" | grep -v "^EXIT:" || true
-			install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-			[ "$install_exit" = "0" ] || echo "$install_out" | grep -qiE "(Complete|Nothing to do|already|Installed)" && install_ok=1
-		fi
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "  ${YELLOW}Trying rpm --force...${NC}"
-			install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" \
-				"sudo rpm -ivh --force --nodeps --nosignature '${rpm_file}' 2>&1; echo EXIT:\$?") || true
-			echo "$install_out" | grep -v "^EXIT:" || true
-			install_exit=$(echo "$install_out" | grep "^EXIT:" | head -1 | cut -d: -f2 || echo "1")
-			[ "$install_exit" = "0" ] || _is_install_success "$install_out" && install_ok=1
-		fi
-
-		if [ "$install_ok" -eq 0 ]; then
-			echo ""
-			echo -e "${RED}✗ RPM installation failed${NC}"
-			echo "$install_out" | grep -v "^EXIT:" | tail -10
-			return 1
-		fi
+	echo -e "  ${CYAN}[3/5] Installing the PVM host RPM set...${NC}"
+	local install_out
+	install_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "
+    set -e
+    core='${rpm_files[0]}'
+    meta='${rpm_files[1]}'
+    modules='${rpm_files[2]}'
+    devel='${rpm_files[3]}'
+    headers='${rpm_files[4]}'
+    if command -v dnf >/dev/null 2>&1; then
+      dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3 \
+        \"\$core\" \"\$meta\" \"\$modules\" \"\$devel\" \"\$headers\"
+    else
+      rpm -ivh --oldpackage --replacepkgs --nosignature \"\$core\" \"\$meta\" \"\$modules\" \"\$devel\"
+      rpm -Uvh --oldpackage --replacepkgs --nosignature \"\$headers\"
+    fi
+    echo EXIT:0
+  " 2>&1) || true
+	echo "$install_out" | grep -v "^EXIT:" || true
+	if ! printf '%s\n' "$install_out" | grep -q '^EXIT:0$'; then
+		echo ""
+		echo -e "${RED}✗ RPM installation failed${NC}"
+		printf '%s\n' "$install_out" | grep -v "^EXIT:" | tail -20
+		return 1
 	fi
 	echo ""
 	echo -e "${GREEN}✓ RPM installation complete${NC}"
 
-	# 4) Update the cmdline
+	# 4) Update the cmdline. grub2-mkconfig can reset the default entry, so the
+	#    exact kernel is selected after this script finishes.
 	echo ""
 	echo -e "  ${CYAN}[4/5] Updating the kernel cmdline...${NC}"
 
@@ -3642,38 +3658,33 @@ step6_replace_kernel() {
 		echo -e "  ${GREEN}✓ cmdline update complete${NC}"
 	fi
 
-	# 5) Set the default kernel
+	# 5) Set the default kernel to the release just installed.
 	echo ""
-	echo -e "  ${CYAN}[5/5] Setting CubeSandbox as the default boot entry...${NC}"
+	echo -e "  ${CYAN}[5/5] Setting ${kernel_release} as the default boot entry...${NC}"
 
 	local set_default_out
-	set_default_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" '
+	set_default_out=$(ssh "${ssh_opts[@]}" root@"${target_ip}" "
     set -e
-    CUBE_KERNEL=$(ls /boot/vmlinuz-*cubesandbox* 2>/dev/null | head -1)
-    if [ -z "$CUBE_KERNEL" ]; then
-      echo "ERROR: cubesandbox kernel file not found"
+    CUBE_KERNEL=/boot/vmlinuz-${kernel_release}
+    if [ ! -e \"\$CUBE_KERNEL\" ]; then
+      echo \"ERROR: \$CUBE_KERNEL not found\"
       exit 1
     fi
-    echo "Found kernel: $CUBE_KERNEL"
-
-    if command -v grubby &>/dev/null; then
-      grubby --set-default="$CUBE_KERNEL"
-      echo "grubby default kernel: $(grubby --default-kernel)"
-    elif command -v grub2-set-default &>/dev/null && [ -f /boot/grub2/grub.cfg ]; then
-      ENTRY=$(awk -F"'\''" '\''/menuentry.*cubesandbox/ {print $2; exit}'\'' /boot/grub2/grub.cfg)
-      if [ -n "$ENTRY" ]; then
-        grub2-set-default "$ENTRY"
-        echo "grub2 default entry: $ENTRY"
+    echo \"Found kernel: \$CUBE_KERNEL\"
+    if command -v grubby >/dev/null 2>&1; then
+      grubby --set-default=\"\$CUBE_KERNEL\"
+      echo \"grubby default kernel: \$(grubby --default-kernel)\"
+    elif [ -f /etc/default/grub ]; then
+      sed -i \"s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\\\"Advanced options for OpenCloudOS>OpenCloudOS (${kernel_release}) \$(uname -m)\\\"|\" /etc/default/grub
+      if [ -x /usr/sbin/grub2-mkconfig ] && [ -d /boot/grub2 ]; then
+        grub2-mkconfig -o /boot/grub2/grub.cfg
       fi
+      echo \"Set via /etc/default/grub: ${kernel_release}\"
     else
-      KERNEL_VER=$(basename "$CUBE_KERNEL" | sed "s/^vmlinuz-//")
-      if [ -n "$KERNEL_VER" ] && [ -f /etc/default/grub ]; then
-        sed -i "s/^GRUB_DEFAULT=.*/GRUB_DEFAULT=\"Advanced options for OpenCloudOS>OpenCloudOS ($KERNEL_VER) $(uname -m)\"/" /etc/default/grub
-        [ -x /usr/sbin/grub2-mkconfig ] && grub2-mkconfig -o /boot/grub2/grub.cfg 2>/dev/null || true
-        echo "Set via /etc/default/grub: $KERNEL_VER"
-      fi
+      echo \"ERROR: no grubby or /etc/default/grub\"
+      exit 1
     fi
-  ' 2>&1) || true
+  " 2>&1) || true
 
 	echo "$set_default_out"
 
@@ -3721,15 +3732,32 @@ step7_reboot_and_verify() {
 		"${JUMP_PROXY_OPTS[@]}"
 	)
 
-	# Pre-check: if /dev/kvm exists and the kvm_pvm module is available, skip the reboot
+	# Pre-check aligned with step6_replace_kernel:
+	# - When CUBE_UPGRADE_PVM_KERNEL=1, skip reboot only if the host is already
+	#   running the target kernel release with /dev/kvm + kvm_pvm ready.
+	# - Otherwise, skip reboot whenever /dev/kvm + kvm_pvm is already ready.
+	local pvm_kernel_url rpm_name target_release upgrade_pvm
+	pvm_kernel_url="${TENCENTCLOUD_PVM_KERNEL_RPM_URL:-https://mirrors.opencloudos.tech/opencloudos/9.6/extras/x86_64/os/Packages/kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+	rpm_name=$(basename "$pvm_kernel_url")
+	target_release="${rpm_name#kernel-core-}"
+	target_release="${target_release%.rpm}"
+	upgrade_pvm="${CUBE_UPGRADE_PVM_KERNEL:-0}"
 	if [ "${REINSTALL:-0}" != "1" ] && [ "${REINSTALL:-0}" != "true" ]; then
-		local kvm_check
+		local kvm_check current_kernel
+		current_kernel=$(ssh "${ssh_opts[@]}" root@"${public_ip}" "uname -r" 2>/dev/null | tr -d '[:space:]' || true)
 		kvm_check=$(ssh "${ssh_opts[@]}" root@"${public_ip}" "ls -la /dev/kvm 2>&1 && modinfo kvm_pvm 2>&1" 2>&1) || true
 		if echo "$kvm_check" | grep -q "kvm_pvm"; then
-			echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready; the ${label} PVM kernel is already ready, skipping reboot${NC}"
-			echo ""
-			# Jump directly to the install check section
-			local has_kvm="/dev/kvm"
+			if [ "$upgrade_pvm" != "1" ] && [ "$upgrade_pvm" != "true" ]; then
+				echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready (${current_kernel}); skipping reboot${NC}"
+				echo ""
+				local has_kvm="/dev/kvm"
+			elif [ "$current_kernel" = "$target_release" ]; then
+				echo -e "  ${GREEN}✓ /dev/kvm + kvm_pvm ready on target release ${target_release}; skipping reboot${NC}"
+				echo ""
+				local has_kvm="/dev/kvm"
+			else
+				echo -e "  ${CYAN}CUBE_UPGRADE_PVM_KERNEL is enabled and ${label} is running ${current_kernel} (target ${target_release}); rebooting to activate new kernel${NC}"
+			fi
 		fi
 	fi
 
