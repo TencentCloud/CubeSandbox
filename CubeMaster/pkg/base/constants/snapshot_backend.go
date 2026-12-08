@@ -18,9 +18,13 @@ const (
 	// volume every node mounts. Another node restores a package straight
 	// from the origin's tree once JuiceFS has uploaded its blocks.
 	SnapshotBackendJFS = "jfs"
+	// SnapshotBackendCubestor exposes a node-local writable layer over a
+	// shared baseline through cubestord (NBD or NVMe/TCP), publishing
+	// asynchronously for cross-node restore and pause/resume.
+	SnapshotBackendCubestor = "cubestor"
 
 	// RemoteStatus* are remote publish states on snapshot / pause-snapshot
-	// rows (s3 upload, jfs). Empty on xfs. Create starts pending;
+	// rows (s3 upload, jfs, cubestor). Empty on xfs. Create starts pending;
 	// after Pause/Commit persist uuids the row becomes inprogress; a
 	// background loop queries Cubelet Status and writes ready/failed.
 	RemoteStatusPending    = "pending"
@@ -30,7 +34,8 @@ const (
 	RemoteStatusFailed     = "failed"
 )
 
-// NormalizeSnapshotBackend maps create/pause backend input onto xfs | s3 | jfs.
+// NormalizeSnapshotBackend maps create/pause backend input onto
+// xfs | s3 | jfs | cubestor.
 // Empty and historical cubecow aliases become xfs.
 func NormalizeSnapshotBackend(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -40,9 +45,11 @@ func NormalizeSnapshotBackend(raw string) (string, error) {
 		return SnapshotBackendS3, nil
 	case SnapshotBackendJFS, "juicefs":
 		return SnapshotBackendJFS, nil
+	case SnapshotBackendCubestor:
+		return SnapshotBackendCubestor, nil
 	default:
-		return "", fmt.Errorf("unsupported backend %q (want %q, %q or %q)", raw,
-			SnapshotBackendXFS, SnapshotBackendS3, SnapshotBackendJFS)
+		return "", fmt.Errorf("unsupported backend %q (want %q, %q, %q or %q)", raw,
+			SnapshotBackendXFS, SnapshotBackendS3, SnapshotBackendJFS, SnapshotBackendCubestor)
 	}
 }
 
@@ -85,19 +92,37 @@ func IsJFSBackend(backend string) bool {
 	return err == nil && normalized == SnapshotBackendJFS
 }
 
+// IsCubestorBackend reports whether backend is the node-local writable layer
+// over a shared baseline. Its shared half lives in one JuiceFS directory that
+// every node mounts, so a template must be built exactly once, like a JFS
+// template.
+func IsCubestorBackend(backend string) bool {
+	normalized, err := NormalizeSnapshotBackend(backend)
+	return err == nil && normalized == SnapshotBackendCubestor
+}
+
+// IsSharedRemoteBackend reports whether backend keeps its template and
+// snapshot objects in a remote tree that every node mounts. Building the same
+// template concurrently on several nodes would race on identical object names
+// in that tree, so such a backend must build on a single node.
+func IsSharedRemoteBackend(backend string) bool {
+	return IsJFSBackend(backend) || IsCubestorBackend(backend)
+}
+
 // IsRemoteTrackedBackend reports whether rows of backend carry
-// remote_status / export_uuids (s3 export, jfs shared volume).
+// remote_status / export_uuids (s3 export, jfs shared volume, cubestor
+// publish).
 func IsRemoteTrackedBackend(backend string) bool {
-	return IsS3Backend(backend) || IsJFSBackend(backend)
+	return IsS3Backend(backend) || IsJFSBackend(backend) || IsCubestorBackend(backend)
 }
 
 // RemoteTrackedBackends lists the backends the remote_status poller scans.
 func RemoteTrackedBackends() []string {
-	return []string{SnapshotBackendS3, SnapshotBackendJFS}
+	return []string{SnapshotBackendS3, SnapshotBackendJFS, SnapshotBackendCubestor}
 }
 
 // SnapshotRemoteStatus returns the default remote_status for a normalized
-// backend. s3 and jfs start pending; xfs leaves the column empty.
+// backend. s3, jfs and cubestor start pending; xfs leaves the column empty.
 func SnapshotRemoteStatus(backend string) string {
 	if IsRemoteTrackedBackend(backend) {
 		return RemoteStatusPending

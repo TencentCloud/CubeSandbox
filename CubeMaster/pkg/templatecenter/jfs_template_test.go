@@ -21,11 +21,11 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-// jfs keeps replica rows meaning "built the shared package": distribution
-// only caches the ext4 and must not fabricate replica rows, on any alias
-// or spelling of the backend.
+// jfs and cubestor keep replica rows meaning "built the shared package":
+// distribution only caches the ext4 and must not fabricate replica rows, on any
+// alias or spelling of the backend.
 func TestDistributionReplicaWriteMode(t *testing.T) {
-	for _, backend := range []string{"jfs", "JuiceFS", "juicefs"} {
+	for _, backend := range []string{"jfs", "JuiceFS", "juicefs", "cubestor", "Cubestor"} {
 		if got := jobReplicaWrite(backend); got != replicaWriteNone {
 			t.Fatalf("backend %q must not write replica rows during distribution, got %v", backend, got)
 		}
@@ -34,6 +34,40 @@ func TestDistributionReplicaWriteMode(t *testing.T) {
 		if got := jobReplicaWrite(backend); got != replicaWriteOwner {
 			t.Fatalf("backend %q must write owner replica rows during distribution, got %v", backend, got)
 		}
+	}
+}
+
+// cubestor partitions template builds by CPU/kernel host-fact class (one
+// representative per class, just like JFS) so each incompatible class gets its
+// own physical memory+rootfs variant on the shared remote store. Non-variant
+// builds still collapse to a single node so two writers cannot race on the
+// same unvarianted build rootfs name.
+func TestTemplateBuildTargetsBuildsCubestorPerHostFactGroup(t *testing.T) {
+	a, b := testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2")
+	c, unknown := testNode("c", "10.0.0.3"), testNode("unknown", "10.0.0.4")
+	a.HostFacts = &node.HostFacts{CPUIDHash: "cpu-a", HostKernelRelease: "5.15.0"}
+	b.HostFacts = &node.HostFacts{CPUIDHash: "cpu-a", HostKernelRelease: "5.15.0"}
+	c.HostFacts = &node.HostFacts{CPUIDHash: "cpu-b", HostKernelRelease: "6.6.0"}
+	a.SetSchedulingDisabled(true)
+
+	for i := 0; i < 20; i++ {
+		got := templateBuildTargets("cubestor", true, []*node.Node{a, b, c, unknown})
+		if len(got) != 2 {
+			t.Fatalf("cubestor targets = %+v, want one per known host-fact group", got)
+		}
+		seen := map[string]string{}
+		for _, n := range got {
+			seen[n.HostFacts.CPUIDHash+"|"+n.HostFacts.HostKernelRelease] = n.ID()
+		}
+		if seen["cpu-a|5.15.0"] != "b" || seen["cpu-b|6.6.0"] != "c" {
+			t.Fatalf("selected groups = %v, want schedulable b and c", seen)
+		}
+	}
+	if got := templateBuildTargets("cubestor", false, []*node.Node{a, b, c}); len(got) != 3 {
+		t.Fatalf("non-template cubestor targets = %d, want every node", len(got))
+	}
+	if got := templateBuildTargets("cubestor", true, nil); len(got) != 0 {
+		t.Fatalf("cubestor targets of no node = %d", len(got))
 	}
 }
 
@@ -200,4 +234,128 @@ func TestDeleteJFSTemplateCleansUpOwningLocatorOnly(t *testing.T) {
 	if len(got) != 1 || got[0].NodeID != "a" {
 		t.Fatalf("jfs cleanup locators = %+v, want only the owning locator", got)
 	}
+}
+
+func TestDeleteCubestorTemplateCleansUpEveryHealthyNode(t *testing.T) {
+	origReplicaCleanup, origArtifactCleanup := runReplicaCleanup, runArtifactCleanup
+	origMetadataCleanup, origJobCleanup := runMetadataCleanup, runTemplateJobCleanup
+	origInUse, origNodes := runInUseCheck, cubestorCleanupNodes
+	t.Cleanup(func() {
+		runReplicaCleanup, runArtifactCleanup = origReplicaCleanup, origArtifactCleanup
+		runMetadataCleanup, runTemplateJobCleanup = origMetadataCleanup, origJobCleanup
+		runInUseCheck, cubestorCleanupNodes = origInUse, origNodes
+	})
+	noop := func(context.Context, string) error { return nil }
+	runArtifactCleanup = func(context.Context, string, *templateCleanupTargets) error { return nil }
+	runMetadataCleanup, runTemplateJobCleanup = noop, noop
+	runInUseCheck = func(context.Context, string, string) (bool, error) { return false, nil }
+	cubestorCleanupNodes = func(string) []*node.Node {
+		return []*node.Node{
+			testNode("a", "10.0.0.1"),
+			testNode("b", "10.0.0.2"),
+			testNode("c", "10.0.0.3"),
+		}
+	}
+
+	var got []templateCleanupLocator
+	runReplicaCleanup = func(_ context.Context, _ string, locators []templateCleanupLocator, _ string) error {
+		got = locators
+		return nil
+	}
+	err := deleteTemplateWithTargets(context.Background(), "tpl-cubestor", &templateCleanupTargets{
+		InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		Definition:   &models.TemplateDefinition{TemplateID: "tpl-cubestor", Status: StatusReady, StorageBackend: "cubestor"},
+		Locators:     []templateCleanupLocator{{NodeID: "a", NodeIP: "10.0.0.1"}},
+	}, DeleteTemplateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []templateCleanupLocator{
+		{NodeID: "a", NodeIP: "10.0.0.1"},
+		{NodeID: "b", NodeIP: "10.0.0.2"},
+		{NodeID: "c", NodeIP: "10.0.0.3"},
+	}, got)
+}
+
+func TestDeleteCubestorTemplateExpandsEveryVariantToHealthyNodes(t *testing.T) {
+	origReplicaCleanup, origArtifactCleanup := runReplicaCleanup, runArtifactCleanup
+	origMetadataCleanup, origJobCleanup := runMetadataCleanup, runTemplateJobCleanup
+	origInUse, origNodes := runInUseCheck, cubestorCleanupNodes
+	t.Cleanup(func() {
+		runReplicaCleanup, runArtifactCleanup = origReplicaCleanup, origArtifactCleanup
+		runMetadataCleanup, runTemplateJobCleanup = origMetadataCleanup, origJobCleanup
+		runInUseCheck, cubestorCleanupNodes = origInUse, origNodes
+	})
+	noop := func(context.Context, string) error { return nil }
+	runArtifactCleanup = func(context.Context, string, *templateCleanupTargets) error { return nil }
+	runMetadataCleanup, runTemplateJobCleanup = noop, noop
+	runInUseCheck = func(context.Context, string, string) (bool, error) { return false, nil }
+	cubestorCleanupNodes = func(string) []*node.Node {
+		return []*node.Node{
+			testNode("a", "10.0.0.1"),
+			testNode("b", "10.0.0.2"),
+			testNode("c", "10.0.0.3"),
+		}
+	}
+
+	var got []templateCleanupLocator
+	runReplicaCleanup = func(_ context.Context, _ string, locators []templateCleanupLocator, _ string) error {
+		got = locators
+		return nil
+	}
+	err := deleteTemplateWithTargets(context.Background(), "tpl-cubestor", &templateCleanupTargets{
+		InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		Definition:   &models.TemplateDefinition{TemplateID: "tpl-cubestor", Status: StatusReady, StorageBackend: "cubestor"},
+		Locators: []templateCleanupLocator{
+			{NodeID: "a", NodeIP: "10.0.0.1", TemplateVariantID: "tpl-cubestor-hf1-v1"},
+			{NodeID: "c", NodeIP: "10.0.0.3", TemplateVariantID: "tpl-cubestor-hf1-v2"},
+		},
+	}, DeleteTemplateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []templateCleanupLocator{
+		{NodeID: "a", NodeIP: "10.0.0.1", TemplateVariantID: "tpl-cubestor-hf1-v1"},
+		{NodeID: "c", NodeIP: "10.0.0.3", TemplateVariantID: "tpl-cubestor-hf1-v2"},
+		{NodeID: "b", NodeIP: "10.0.0.2", TemplateVariantID: "tpl-cubestor-hf1-v1"},
+		{NodeID: "c", NodeIP: "10.0.0.3", TemplateVariantID: "tpl-cubestor-hf1-v1"},
+		{NodeID: "a", NodeIP: "10.0.0.1", TemplateVariantID: "tpl-cubestor-hf1-v2"},
+		{NodeID: "b", NodeIP: "10.0.0.2", TemplateVariantID: "tpl-cubestor-hf1-v2"},
+	}, got)
+}
+
+func TestCubestorRedoCleanupExpandsSelectedVariantToHealthyNodes(t *testing.T) {
+	origNodes := cubestorCleanupNodes
+	origCleanupRPC := cleanupTemplateOnCubelet
+	origAddr := getCubeletAddrForDelete
+	t.Cleanup(func() {
+		cubestorCleanupNodes = origNodes
+		cleanupTemplateOnCubelet = origCleanupRPC
+		getCubeletAddrForDelete = origAddr
+	})
+
+	a, b, c := testNode("a", "10.0.0.1"), testNode("b", "10.0.0.2"), testNode("c", "10.0.0.3")
+	a.HostFacts = &node.HostFacts{CPUIDHash: "cpu-a", HostKernelRelease: "5.15.0"}
+	b.HostFacts = &node.HostFacts{CPUIDHash: "cpu-a", HostKernelRelease: "5.15.0"}
+	c.HostFacts = &node.HostFacts{CPUIDHash: "cpu-b", HostKernelRelease: "6.6.0"}
+	variantA, _, ok := hostcompat.TemplateVariantID("tpl-cs", "cpu-a", "5.15.0")
+	require.True(t, ok)
+	variantB, _, ok := hostcompat.TemplateVariantID("tpl-cs", "cpu-b", "6.6.0")
+	require.True(t, ok)
+
+	cubestorCleanupNodes = func(string) []*node.Node { return []*node.Node{a, b, c} }
+	getCubeletAddrForDelete = func(ip string) string { return ip }
+	var cleaned []string
+	cleanupTemplateOnCubelet = func(_ context.Context, addr string, req *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
+		cleaned = append(cleaned, addr+"|"+req.GetTemplateID()+"|"+req.GetBackend())
+		return &cubeboxv1.CleanupTemplateResponse{}, nil
+	}
+
+	replicas := []models.TemplateReplica{
+		{NodeID: "a", NodeIP: "10.0.0.1", InstanceType: "cubebox", TemplateVariantID: variantA, Status: ReplicaStatusReady},
+		{NodeID: "c", NodeIP: "10.0.0.3", InstanceType: "cubebox", TemplateVariantID: variantB, Status: ReplicaStatusReady},
+	}
+	err := cleanupTemplateReplicasOnNodes(context.Background(), "tpl-cs", replicas, []*node.Node{a}, "cubestor")
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"10.0.0.1|" + variantA + "|cubestor",
+		"10.0.0.2|" + variantA + "|cubestor",
+		"10.0.0.3|" + variantA + "|cubestor",
+	}, cleaned)
 }

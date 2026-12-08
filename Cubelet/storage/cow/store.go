@@ -21,10 +21,11 @@ import (
 )
 
 // Backend names. Config still uses storage_backend=cubecow for the XFS path;
-// Store.Name() reports the logical subclass name (xfscow / s3).
+// Store.Name() reports the logical subclass name (xfscow / s3 / cubestor).
 const (
-	NameXfsCow = "xfscow"
-	NameS3     = "s3"
+	NameXfsCow   = "xfscow"
+	NameS3       = "s3"
+	NameCubestor = "cubestor"
 )
 
 // Object kinds match cubecow volume vs snapshot objects.

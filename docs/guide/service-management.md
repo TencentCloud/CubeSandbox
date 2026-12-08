@@ -290,6 +290,7 @@ CubeSandbox has multiple log sources, including component-specific in-container 
 | CubeAPI | `/data/log/CubeAPI/` | `cube-api-YYYY-MM-DD.log` (daily-rotated) |
 | CubeShim | `/data/log/CubeShim/` | `cube-shim-req.log`, `cube-shim-stat.log` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` | `vmm.log` (one entry per sandbox creation) |
+| cubestord | `/data/log/cubestor/` | `cubestord.log` (Cubestor storage data plane; hourly rotation, see below) |
 | cube-proxy | `/data/log/cube-proxy/` | `error.log`, `access.log` (see below) |
 
 Common commands:
@@ -360,6 +361,18 @@ user/group and the `create` owner/group to that account; otherwise logrotate
 cannot switch identity and a newly-created file may not be reopenable.
 The `0640` mode in this example applies to files created by `logrotate`; the
 CubeShim and VMM writers themselves continue to use the process umask.
+
+`cubestord`'s log (`/data/log/cubestor/cubestord.log`) shares the **same**
+policy file and timer (appended to the path list above), so its rotation
+cadence, retention count, and `rename` + `create` strategy match CubeShim and
+VMM. Although `cubestord` also holds an append descriptor open, it checks the
+path's inode once per second: after the host completes `rename` + `create`, the
+next write lands in the new file without any signal, and `copytruncate` is
+likewise **unsupported** (otherwise writes would continue from the pre-truncate
+offset and leave leading holes). The path is configured via `log-file` in
+`cubestor.conf`; one-click creates the directory alongside other components
+when `ONE_CLICK_ENABLE_CUBESTOR=1`, and any manual change to `log-file` must be
+mirrored in the logrotate policy.
 
 ### Rotating S3lvol logs
 

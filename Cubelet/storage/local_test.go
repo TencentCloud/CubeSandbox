@@ -1946,6 +1946,79 @@ func TestRecoverStorageStateSkipsS3Entries(t *testing.T) {
 	require.Equal(t, "/dev/mapper/stale", loaded.Volumes["test"].FilePath)
 }
 
+func TestRecoverStorageStateSkipsCubestorEntries(t *testing.T) {
+	cfg := makeTestConfig(t)
+	cfg.StorageBackend = "cubecow"
+	cubestor := &fakeCowVolumeManager{}
+	s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}, cubestorManager: cubestor}
+	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
+
+	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
+	info := &StorageInfo{
+		Namespace: "default",
+		SandboxID: "cubestor-recover-test",
+		Backend:   cow.BackendCubestor,
+		Volumes: map[string]*BackendFileInfo{
+			"test": {
+				Name:       "test",
+				FilePath:   "/dev/nvme9n1",
+				VolumeName: "sb-cubestor-recover-test-rootfs-gen0",
+				Kind:       cowKindSnapshot,
+			},
+		},
+	}
+	require.NoError(t, s.writeBackendFileInfo(ctx, "cubestor-recover-test", info))
+
+	require.NoError(t, s.RecoverStorageState(ctx))
+	require.Empty(t, cubestor.resolveCalls)
+
+	loaded, err := s.readBackendFileInfoRaw(ctx, "cubestor-recover-test")
+	require.NoError(t, err)
+	require.Equal(t, "/dev/nvme9n1", loaded.Volumes["test"].FilePath)
+}
+
+func TestCreateRestartReusesCubestorResolvesDevicePath(t *testing.T) {
+	cfg := makeTestConfig(t)
+	cfg.StorageBackend = "cubecow"
+	cubestor := &fakeCowVolumeManager{
+		resolvePaths: map[string]string{
+			"sb-cubestor-restart-rootfs-gen0": "/dev/nvme3n1",
+		},
+	}
+	s := &local{config: cfg, cowManager: &fakeCowVolumeManager{}, cubestorManager: cubestor}
+	assert.NoError(t, s.init(&plugin.InitContext{Context: context.Background()}))
+
+	ctx := namespaces.WithNamespace(context.Background(), namespaces.Default)
+	recorded := &StorageInfo{
+		Namespace: "default",
+		SandboxID: "cubestor-restart",
+		Backend:   cow.BackendCubestor,
+		Volumes: map[string]*BackendFileInfo{
+			"cube_rootfs_rw": {
+				Name:       "cube_rootfs_rw",
+				FilePath:   "/dev/nvme9n1",
+				VolumeName: "sb-cubestor-restart-rootfs-gen0",
+				Kind:       cowKindSnapshot,
+			},
+		},
+	}
+	require.NoError(t, s.writeBackendFileInfo(ctx, "cubestor-restart", recorded))
+
+	opts := &workflow.CreateContext{
+		IsRestart:        true,
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "cubestor-restart"},
+	}
+	require.NoError(t, s.Create(ctx, opts))
+
+	got, ok := opts.StorageInfo.(*StorageInfo)
+	require.True(t, ok)
+	require.Equal(t, "/dev/nvme3n1", got.Volumes["cube_rootfs_rw"].FilePath)
+	require.Equal(t, []fakeCowResolveCall{{
+		name: "sb-cubestor-restart-rootfs-gen0",
+		kind: cowKindSnapshot,
+	}}, cubestor.resolveCalls)
+}
+
 func TestRecoverSandboxStorageIgnoresMissingStorageInfo(t *testing.T) {
 	cfg := makeTestConfig(t)
 	cfg.StorageBackend = "cubecow"

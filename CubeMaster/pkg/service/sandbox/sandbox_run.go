@@ -340,9 +340,9 @@ func (c *createSandboxContext) handleCubelet() {
 	}
 }
 
-// bindJFSTemplateVariant resolves a template ID to the JFS package built for
-// the selected node's restore-compatibility class. Legacy
-// JFS templates carry no variant policy and keep their original ID.
+// bindJFSTemplateVariant resolves a template ID to the shared-remote (JFS or
+// Cubestor) package built for the selected node's restore-compatibility class.
+// Legacy templates carry no variant policy and keep their original ID.
 func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if c == nil || c.cubeletReq == nil || c.selectHost == nil {
 		return nil
@@ -352,7 +352,7 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 		return nil
 	}
 	delete(annotations, constants.CubeAnnotationJFSTemplateVariantID)
-	if !constants.IsJFSBackend(annotations[constants.CubeAnnotationStorageBackend]) ||
+	if !constants.IsSharedRemoteBackend(annotations[constants.CubeAnnotationStorageBackend]) ||
 		annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] != hostcompat.VariantPolicyV1 {
 		return nil
 	}

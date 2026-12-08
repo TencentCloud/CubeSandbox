@@ -972,14 +972,15 @@ func cleanupFailedPauseResume(ctx context.Context, endpoint string, create *cube
 
 // pausePackageNodes returns the origin to drop a PAUSED tombstone on (empty
 // for same-node) and the node that should evaluate pause-package cleanup.
-// Cross-node JFS cleanup goes to the target so its live-sandbox keep gate
-// retains the shared package until the next Pause or Destroy.
+// Cross-node shared-remote cleanup (JFS, cubestor) goes to the target so its
+// live-sandbox keep gate retains the shared package until the next Pause or
+// Destroy instead of deleting remote images out from under the resumed VM.
 func pausePackageNodes(recordNodeIP, targetIP, backend string) (origin, packageNode string) {
 	origin = strings.TrimSpace(recordNodeIP)
 	if origin == "" || origin == targetIP {
 		return "", targetIP
 	}
-	if constants.IsJFSBackend(backend) {
+	if constants.IsSharedRemoteBackend(backend) {
 		return origin, targetIP
 	}
 	return origin, origin

@@ -41,15 +41,17 @@ import (
 // a kernel mismatch requires rebuilding the snapshot/template replica, but does
 // not by itself require rebuilding the rootfs ext4 artifact.
 type SnapshotCatalogEntry struct {
-	SnapshotID   string `json:"snapshot_id"`
-	InstanceType string `json:"instance_type,omitempty"`
-	SpecDir      string `json:"spec_dir,omitempty"`
-	SnapshotPath string `json:"snapshot_path"`
-	MetaDir      string `json:"meta_dir"`
-	RootfsVol    string `json:"rootfs_vol"`
-	RootfsKind   string `json:"rootfs_kind"`
-	MemoryVol    string `json:"memory_vol"`
-	MemoryKind   string `json:"memory_kind"`
+	// Version 1 packages capture metadata locally and require atomic remote publication.
+	CubestorMetadataVersion int    `json:"cubestor_metadata_version,omitempty"`
+	SnapshotID              string `json:"snapshot_id"`
+	InstanceType            string `json:"instance_type,omitempty"`
+	SpecDir                 string `json:"spec_dir,omitempty"`
+	SnapshotPath            string `json:"snapshot_path"`
+	MetaDir                 string `json:"meta_dir"`
+	RootfsVol               string `json:"rootfs_vol"`
+	RootfsKind              string `json:"rootfs_kind"`
+	MemoryVol               string `json:"memory_vol"`
+	MemoryKind              string `json:"memory_kind"`
 	// MetadataVol/Kind is the S3 package metadata volume (cloned from the
 	// node-local base snapshot or a parent package metadata volume).
 	// Empty on XFS (plain directory). The node-local base volume/snapshot
@@ -119,13 +121,14 @@ type snapshotCatalogNS struct {
 
 var (
 	snapshotCatalogMu sync.RWMutex
-	// snapshotCatalogs keeps XFS, S3 and jfs catalogs in separate
+	// snapshotCatalogs keeps XFS, S3, jfs and cubestor catalogs in separate
 	// namespaces. Backend is chosen by the request (or which root was
 	// registered), never by a field inside catalog.json.
 	snapshotCatalogs = map[string]*snapshotCatalogNS{
-		cow.BackendXFS: {index: map[string]*SnapshotCatalogEntry{}},
-		cow.BackendS3:  {index: map[string]*SnapshotCatalogEntry{}},
-		cow.BackendJFS: {index: map[string]*SnapshotCatalogEntry{}},
+		cow.BackendXFS:      {index: map[string]*SnapshotCatalogEntry{}},
+		cow.BackendS3:       {index: map[string]*SnapshotCatalogEntry{}},
+		cow.BackendJFS:      {index: map[string]*SnapshotCatalogEntry{}},
+		cow.BackendCubestor: {index: map[string]*SnapshotCatalogEntry{}},
 	}
 )
 
@@ -238,6 +241,9 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 	if entry.MetaDir == "" {
 		entry.MetaDir = filepath.Join(entry.SnapshotPath, SnapshotMetadataDir)
 	}
+	if isCubestorBackend(backend) && isStrictSubpathOf(entry.SnapshotPath, CubestorLocalStorageRoot()) {
+		entry.CubestorMetadataVersion = 1
+	}
 	catalogDir := entry.MetaDir
 	if entry.CreatedAt == "" {
 		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -267,10 +273,21 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		return err
 	}
+	if entry.CubestorMetadataVersion > 0 {
+		if err := syncCubestorPath(tmp); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if entry.CubestorMetadataVersion > 0 {
+		if err := syncCubestorMetadataTree(entry.SnapshotPath); err != nil {
+			return err
+		}
+	}
+
 	snapshotCatalogMu.Lock()
 	catalogNSLocked(backend).index[entry.SnapshotID] = cloneCatalogEntry(entry)
 	snapshotCatalogMu.Unlock()
@@ -322,7 +339,7 @@ func GetLocalSnapshotFor(ctx context.Context, backend, snapshotID string) (*Snap
 	key := catalogBackendKey(backend)
 	snapshotCatalogMu.RLock()
 	if ns := snapshotCatalogs[key]; ns != nil && ns.index != nil {
-		if cached, ok := ns.index[snapshotID]; ok {
+		if cached, ok := ns.index[snapshotID]; ok && (!isCubestorBackend(key) || cubestorCatalogPresent(cached)) {
 			out := cloneCatalogEntry(cached)
 			snapshotCatalogMu.RUnlock()
 			return out, nil
@@ -414,7 +431,7 @@ func catalogFilePatterns(backend, root, snapshotID string) []string {
 		id = snapshotID
 	}
 	patterns := []string{filepath.Join(root, id, SnapshotMetadataDir, snapshotCatalogFileName)}
-	if !isS3CatalogBackend(backend) {
+	if catalogBackendKey(backend) == cow.BackendXFS {
 		// Legacy XFS: <root>/cubebox/<id>/<specDir>/catalog.json
 		if snapshotID != "" {
 			patterns = append(patterns, filepath.Join(root, "*", snapshotID, "*", snapshotCatalogFileName))
@@ -435,6 +452,9 @@ func findSnapshotCatalogOnDisk(backend, snapshotID string) (*SnapshotCatalogEntr
 			}
 			for _, m := range matches {
 				entry, err := readSnapshotCatalogFile(m)
+				if err == nil && isCubestorBackend(backend) {
+					err = rebaseCubestorCatalog(entry, m)
+				}
 				if err != nil {
 					continue
 				}
@@ -456,6 +476,9 @@ func scanSnapshotCatalogsUnderRoot(backend, root string) ([]*SnapshotCatalogEntr
 		}
 		for _, m := range matches {
 			entry, err := readSnapshotCatalogFile(m)
+			if err == nil && isCubestorBackend(backend) {
+				err = rebaseCubestorCatalog(entry, m)
+			}
 			if err != nil {
 				continue
 			}
@@ -508,11 +531,16 @@ func ReadSnapshotCatalogAt(snapshotPath string) (*SnapshotCatalogEntry, error) {
 		return nil, ErrSnapshotCatalogNotFound
 	}
 	clean := filepath.Clean(snapshotPath)
-	entry, err := readSnapshotCatalogFile(filepath.Join(clean, snapshotCatalogFileName))
-	if err == nil {
-		return entry, nil
+	path := filepath.Join(clean, snapshotCatalogFileName)
+	entry, err := readSnapshotCatalogFile(path)
+	if err != nil {
+		path = filepath.Join(clean, S3SnapshotMetadataDir, snapshotCatalogFileName)
+		entry, err = readSnapshotCatalogFile(path)
 	}
-	return readSnapshotCatalogFile(filepath.Join(clean, S3SnapshotMetadataDir, snapshotCatalogFileName))
+	if err == nil && isCubestorBackend(entry.Backend) {
+		err = rebaseCubestorCatalog(entry, path)
+	}
+	return entry, err
 }
 
 func cloneCatalogEntry(in *SnapshotCatalogEntry) *SnapshotCatalogEntry {

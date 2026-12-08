@@ -963,7 +963,7 @@ helmTest:
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（每台计算节点运行透明出站代理）；可在解压后的发布包根目录执行 `jq -r '.components["cube-egress"].version' release-manifest.json`（或 `grep -A2 '"cube-egress"' release-manifest.json`）查看精确 `<tag>` |
-| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
+| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
 
 提供计算节点镜像有两种方式，任选其一：
 

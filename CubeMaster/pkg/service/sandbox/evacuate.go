@@ -435,7 +435,7 @@ func hasSnapshotIDPrefix(id string) bool {
 }
 
 func crossNodeBackend(backend string) bool {
-	return constants.IsJFSBackend(backend) || constants.IsS3Backend(backend)
+	return constants.IsSharedRemoteBackend(backend) || constants.IsS3Backend(backend)
 }
 
 func isPausedState(phase string) bool {

@@ -129,23 +129,23 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 	templateID := logicalTemplateID
-	if backend == cow.BackendJFS &&
+	if (backend == cow.BackendJFS || backend == cow.BackendCubestor) &&
 		createReq.GetAnnotations()[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
 		templateID = strings.TrimSpace(createReq.GetAnnotations()[constants.MasterAnnotationJFSTemplateVariantID])
 		if templateID == "" {
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-			rsp.Ret.RetMsg = fmt.Sprintf("annotation %s is required for a variant JFS template",
-				constants.MasterAnnotationJFSTemplateVariantID)
+			rsp.Ret.RetMsg = fmt.Sprintf("annotation %s is required for a variant %s template",
+				constants.MasterAnnotationJFSTemplateVariantID, backend)
 			return rsp, nil
 		}
 		if err := pathutil.ValidateSafeID(templateID); err != nil {
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-			rsp.Ret.RetMsg = fmt.Sprintf("invalid JFS template variant ID: %v", err)
+			rsp.Ret.RetMsg = fmt.Sprintf("invalid %s template variant ID: %v", backend, err)
 			return rsp, nil
 		}
 		// Storage workflow plugins still read the established template-id
 		// annotation. AppSnapshot is an internal one-shot request, so point its
-		// temporary sandbox at the selected JFS template variant.
+		// temporary sandbox at the selected shared template variant.
 		createReq.Annotations[constants.MasterAnnotationAppSnapshotTemplateID] = templateID
 	}
 
@@ -327,7 +327,9 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
-	memoryObject, err = storage.CreateMemoryVolumeFor(ctx, backend, templateID, memorySizeBytes)
+	memoryObject, snapshotType, err := prepareAppSnapshotMemoryArtifact(
+		ctx, stepLog, backend, templateID, memorySizeBytes,
+	)
 	if err != nil {
 		stepLog.Errorf("Failed to create template memory volume: %v", err)
 		cleanupSnapshotObjects()
@@ -348,10 +350,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 
 	stepLog.Info("Step 4: Capturing sandbox snapshot through shim...")
-	// AppSnapshot builds a brand-new template from a fresh sandbox: there is
-	// no base memory blob to overlay onto, so we always ask for a full memory
-	// snapshot. Incremental is reserved for CommitSandbox where the running
-	// sandbox is bound to a prior snapshot whose memory file we can clone.
 	frozenCtx, frozenCancel := detachedSnapshotWorkContext(ctx)
 	defer frozenCancel()
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(frozenCtx, sandboxID)
@@ -382,7 +380,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	runLegacy := func() (snapshotErr, rootfsErr error) {
 		return runLegacySnapshot(
 			func() error {
-				return s.captureLegacyMemory(frozenCtx, cb, sandboxID, spec, layout.MetaWork, memoryObject.DevPath, snapshotTypeFull)
+				return s.captureLegacyMemory(frozenCtx, cb, sandboxID, spec, layout.MetaWork, memoryObject.DevPath, snapshotType)
 			},
 			func() (err error) {
 				rootfsObject, err = storage.CommitRootfsFromBuildFor(frozenCtx, backend, templateID)
@@ -398,7 +396,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 			captureStarted = true
 			captureErr := s.captureSnapshotWithShim(
 				frozenCtx, cb, templateID, layout.MetaWork,
-				memoryObject.DevPath, snapshotTypeFull, "", snapshotmode.Full,
+				memoryObject.DevPath, snapshotType, "", snapshotmode.Full,
 			)
 			if captureErr == nil {
 				captureErr = recordSnapshotPackage(layout.MetaWork, effectiveSandboxWritableLayer(cb), snapshotmode.CaptureVMPaused)
@@ -513,11 +511,39 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	}
 	temporaryCubeboxDestroyed = true
 
+	// Flush buffered VMM memory writes out of the kernel block-device page
+	// cache before detaching and syncing to shared storage (matching
+	// CommitSandbox and Pause).
+	if storage.IsCubestorBackend(backend) && memoryObject != nil && memoryObject.Name != "" {
+		if err := storage.FlushObjectCacheFor(ctx, backend, memoryObject.Name, memoryObject.Kind); err != nil {
+			cleanupSnapshotObjects()
+			layout.discardTmpDir()
+			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to flush template memory cache: %v", err)
+			return rsp, nil
+		}
+	}
+
 	if err := deactivateCowSnapshotObjectsOn(ctx, stepLog, backend, memoryObject, rootfsObject); err != nil {
 		cleanupSnapshotObjects()
 		layout.discardTmpDir()
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to deactivate snapshot objects: %v", err)
+		return rsp, nil
+	}
+
+	// A template must be complete in the shared store before it is announced as
+	// READY. Runtime snapshots have the cubestorPublisher merging their package in
+	// the background; template construction has nobody, so without this the
+	// memory image would exist only in this node's local XFS overlay. A peer
+	// cloning from the template would then read an empty shared image, and a
+	// restart on a node without that overlay would silently boot a zeroed
+	// memory. Publishing here is what makes the template usable off-node.
+	if err := publishTemplateMemoryObject(ctx, stepLog, backend, memoryObject); err != nil {
+		cleanupSnapshotObjects()
+		layout.discardTmpDir()
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to publish template memory to shared storage: %v", err)
 		return rsp, nil
 	}
 
@@ -576,9 +602,13 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		Kind:              storage.CatalogKindTemplate,
 	})
 	if catalogErr != nil {
-		if backend == cow.BackendJFS {
+		if backend == cow.BackendJFS || backend == cow.BackendCubestor {
+			cleanupCtx, cleanupCancel := detachedSnapshotWorkContext(ctx)
+			defer cleanupCancel()
+			cleanupSnapshotObjectsOn(cleanupCtx)
+			os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist jfs template catalog: %v", catalogErr)
+			rsp.Ret.RetMsg = fmt.Sprintf("failed to persist %s template catalog: %v", backend, catalogErr)
 			return rsp, nil
 		}
 		// Catalog write failures do not invalidate the snapshot: master will
@@ -714,6 +744,30 @@ func (s *service) getCubeboxSnapshotSpec(ctx context.Context, sandboxID string) 
 	}
 
 	return result, nil
+}
+
+// prepareAppSnapshotMemoryArtifact returns the memory volume the VMM dumps into
+// and the capture type that matches it. It runs before Step 4 because the volume
+// must exist before the freeze/capture transaction starts.
+//
+// AppSnapshot builds a template from a freshly cold-booted temporary sandbox:
+// there is no prior memory restore base to overlay onto, so it always allocates
+// a fresh empty memory volume and requests a full capture. Incremental capture
+// is reserved for CommitSandbox/Pause where the running sandbox was restored
+// from an existing snapshot whose memory image can be cloned.
+func prepareAppSnapshotMemoryArtifact(
+	ctx context.Context,
+	stepLog *log.CubeWrapperLogEntry,
+	backend, templateID string,
+	memorySizeBytes uint64,
+) (*storage.CowSnapshotObject, string, error) {
+	created, createErr := createMemoryVolumeFor(ctx, backend, templateID, memorySizeBytes)
+	if createErr != nil {
+		return nil, "", createErr
+	}
+	stepLog.Infof("app snapshot memory: created empty volume %s/%s, snapshot type=%s",
+		created.Name, created.Kind, snapshotTypeFull)
+	return created, snapshotTypeFull, nil
 }
 
 // snapshotTypeFull asks the VM to capture every memory page
@@ -948,6 +1002,18 @@ func alignUp(value, alignment uint64) uint64 {
 
 func cleanupCowSnapshotObjects(ctx context.Context, stepLog *log.CubeWrapperLogEntry, memoryObject, rootfsObject *storage.CowSnapshotObject) bool {
 	return cleanupCowSnapshotObjectsOn(ctx, stepLog, "", memoryObject, rootfsObject)
+}
+
+// publishTemplateMemoryObject merges a finished template's memory image into the
+// shared store. Backends without a shared layer (xfs) are a no-op.
+//
+// Only template construction calls this: it is the one path whose artifact has
+// no background publisher, and whose memory must be readable from every node.
+func publishTemplateMemoryObject(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject *storage.CowSnapshotObject) error {
+	if memoryObject == nil || strings.TrimSpace(memoryObject.Name) == "" {
+		return nil
+	}
+	return storage.PublishTemplateMemoryFor(ctx, backend, memoryObject.Name)
 }
 
 func cleanupCowSnapshotObjectsOn(ctx context.Context, stepLog *log.CubeWrapperLogEntry, backend string, memoryObject, rootfsObject *storage.CowSnapshotObject) bool {

@@ -33,9 +33,9 @@ func requireCowStore() (cow.Store, error) {
 	return requireCowStoreFor(cow.BackendXFS)
 }
 
-// requireCowStoreFor returns the [cow.Store] for the given backend type
-// (request `type`: xfs｜s3). Empty / unknown aliases are normalized via
-// [cow.NormalizeBackend].
+// requireCowStoreFor returns the [cow.Store] for the given backend type.
+// Only XFS needs the default cubecow manager; independently initialized
+// backends such as S3, JFS and cubestor must not be blocked on that handle.
 func requireCowStoreFor(backend string) (cow.Store, error) {
 	if localStorage == nil {
 		return nil, fmt.Errorf("storage is not initialized")
@@ -43,10 +43,16 @@ func requireCowStoreFor(backend string) (cow.Store, error) {
 	if !localStorage.useCowStorage() {
 		return nil, fmt.Errorf("storage backend is not cubecow")
 	}
-	if err := localStorage.ensureCowManager(); err != nil {
+	normalized, err := cow.NormalizeBackend(backend)
+	if err != nil {
 		return nil, err
 	}
-	store, err := StoreFor(backend)
+	if normalized == cow.BackendXFS {
+		if err := localStorage.ensureCowManager(); err != nil {
+			return nil, err
+		}
+	}
+	store, err := StoreFor(normalized)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +120,9 @@ func requireCowUploader(backend string) (cow.Uploader, error) {
 	}
 	if normalized == cow.BackendJFS {
 		return jfsUploader{}, nil
+	}
+	if normalized == cow.BackendCubestor {
+		return cubestorUploaderFor()
 	}
 	if normalized != cow.BackendS3 {
 		return noopUploader{}, nil
@@ -230,8 +239,36 @@ func CommitRootfs(ctx context.Context, source *CowSnapshotObject, id string) (*C
 	return CommitRootfsFor(ctx, cow.BackendXFS, source, id)
 }
 
+// publishingStore is an optional extension of [cow.Store] for backends that
+// publish asynchronously. Runtime snapshots and pauses call
+// CommitSnapshotRootfs so the clone is not forced into the shared image on the
+// request's critical path; template construction keeps using
+// CommitTemplateRootfs, which must publish before returning because nothing
+// else will.
+//
+// follow reports whether the source rootfs is permanently frozen after this
+// commit (true for Pause, false for live-sandbox CommitSandbox snapshots) so
+// backends like Hybrid can enable parent page-cache read-through safely.
+type publishingStore interface {
+	CommitSnapshotRootfs(ctx context.Context, sourceName, snapshotID string, follow bool) (*cowVolume, error)
+}
+
 // CommitRootfsFor is [CommitRootfs] on the Store selected by backend (request `type`).
+// Use this for live-sandbox snapshots where the source rootfs will continue
+// accepting writes after commit.
 func CommitRootfsFor(ctx context.Context, backend string, source *CowSnapshotObject, id string) (*CowSnapshotObject, error) {
+	return commitRootfsFor(ctx, backend, source, id, false)
+}
+
+// CommitPauseRootfsFor commits a paused sandbox's rootfs into tpl-<id>-rootfs
+// on the Store selected by backend. Unlike [CommitRootfsFor], Pause never
+// resumes writes to the live source rootfs, so backends like Hybrid may enable
+// parent follow read-through on the clone.
+func CommitPauseRootfsFor(ctx context.Context, backend string, source *CowSnapshotObject, id string) (*CowSnapshotObject, error) {
+	return commitRootfsFor(ctx, backend, source, id, true)
+}
+
+func commitRootfsFor(ctx context.Context, backend string, source *CowSnapshotObject, id string, follow bool) (*CowSnapshotObject, error) {
 	store, err := requireCowStoreFor(backend)
 	if err != nil {
 		return nil, err
@@ -239,7 +276,12 @@ func CommitRootfsFor(ctx context.Context, backend string, source *CowSnapshotObj
 	if source == nil || source.Name == "" {
 		return nil, fmt.Errorf("source rootfs is required")
 	}
-	volume, err := store.CommitTemplateRootfs(ctx, source.Name, id)
+	var volume *cowVolume
+	if async, ok := store.(publishingStore); ok && async != nil {
+		volume, err = async.CommitSnapshotRootfs(ctx, source.Name, id, follow)
+	} else {
+		volume, err = store.CommitTemplateRootfs(ctx, source.Name, id)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -329,6 +371,53 @@ func DeactivateObjectFor(ctx context.Context, backend, name, kind string) error 
 		return err
 	}
 	return store.DeactivateByKind(ctx, name, kind)
+}
+
+// cacheFlusher is implemented by backends (such as Hybrid) that keep captured
+// snapshot memory devices attached for warm local reuse and only need to push
+// dirty block-device pages down to the storage daemon without fsync or detach.
+type cacheFlusher interface {
+	FlushDeviceLight(ctx context.Context, name, kind string) error
+}
+
+// FlushObjectCacheFor writes back dirty kernel block-device pages for name on
+// backend without issuing an fsync/NBD_CMD_FLUSH or detaching the device.
+// Backends that do not implement cacheFlusher return nil.
+func FlushObjectCacheFor(ctx context.Context, backend, name, kind string) error {
+	store, err := requireCowStoreFor(backend)
+	if err != nil {
+		return err
+	}
+	flusher, ok := store.(cacheFlusher)
+	if !ok || flusher == nil {
+		return nil
+	}
+	return flusher.FlushDeviceLight(ctx, name, kind)
+}
+
+// templatePublisher is implemented by backends that keep a local overlay over a
+// shared store and therefore must explicitly publish a template's memory image.
+// Backends without that layering do not implement it, and publishing is a no-op.
+type templatePublisher interface {
+	PublishTemplateMemory(ctx context.Context, name string) error
+}
+
+// PublishTemplateMemoryFor merges a template memory image into the shared store
+// on the Store for backend.
+//
+// Template construction is the only caller: runtime snapshots publish through
+// the background cubestorPublisher instead. A backend that does not layer a local
+// overlay over a shared store has nothing to publish and returns nil.
+func PublishTemplateMemoryFor(ctx context.Context, backend, name string) error {
+	store, err := requireCowStoreFor(backend)
+	if err != nil {
+		return err
+	}
+	publisher, ok := store.(templatePublisher)
+	if !ok || publisher == nil {
+		return nil
+	}
+	return publisher.PublishTemplateMemory(ctx, name)
 }
 
 // ResolveObjectPath resolves a CoW object to a device/file path on the default Store.
@@ -454,7 +543,8 @@ func InspectObjectsFor(ctx context.Context, backend string, refs []CowObjectRef)
 		status.Kind = kind
 		info, err := store.GetVolumeInfo(ctx, ref.Name)
 		if err != nil {
-			if isCowSemantic(err, cubecow.SemNotFound) {
+			if errors.Is(err, ErrCowObjectMissing) ||
+				isCowSemantic(err, cubecow.SemNotFound) {
 				statuses = append(statuses, status)
 				continue
 			}

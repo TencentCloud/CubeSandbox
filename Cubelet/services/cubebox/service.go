@@ -961,10 +961,12 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	// Pause keep-tombstone / tombstone delete still owns the pause snap.
 	pauseSnapToGC := ""
 	abortedPauseSnapToGC := ""
+	restoreBaseToDetach := ""
 	if getErr == nil {
 		pauseSnapToGC = pauseSnapIDToGCOnDestroy(req, sb)
 		if sb != nil && !isPauseKeepTombstone(req) && !isPauseDeleteTombstone(req) {
 			abortedPauseSnapToGC = abortedPauseSnapshotID(sb)
+			restoreBaseToDetach = sb.RestoreBaseID()
 		}
 	}
 
@@ -982,6 +984,14 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			rsp.Ret.RetMsg = getErr.Error()
 			return rsp, nil
 		}
+		var tombstoneSnapID, tombstoneBackend string
+		if sb != nil {
+			tombstoneSnapID = stampedPauseSnapshotID(sb)
+			tombstoneBackend, _ = storageBackendFromAnnotations(req.GetAnnotations())
+			if b := pauseCatalogBackend(sb); b != "" {
+				tombstoneBackend = b
+			}
+		}
 		_ = runc.Clean(ctx, req.SandboxID)
 		if delErr := s.cubeboxMgr.cubeboxManger.Delete(ctx, &cubes.DeleteOption{CubeboxID: req.SandboxID}); delErr != nil {
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
@@ -989,6 +999,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			return rsp, nil
 		}
 		s.cubeboxMgr.advancePausedTombstoneEpochIfTracked(req.SandboxID)
+		if tombstoneSnapID != "" {
+			s.detachPausedTombstoneMemoryAsync(ctx, tombstoneBackend, tombstoneSnapID, req.SandboxID)
+		}
 		rsp.Ret.RetCode = errorcode.ErrorCode_Success
 		rsp.Ret.RetMsg = "success"
 		return rsp, nil
@@ -1008,7 +1021,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 		}
 	}
-	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "") {
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "" || restoreBaseToDetach != "") {
 		backend, _ := storageBackendFromAnnotations(req.GetAnnotations())
 		if sb != nil {
 			if b := pauseCatalogBackend(sb); b != "" {
@@ -1023,6 +1036,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 				clearAbortedPauseSnapshotStamp(sb)
 				_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 			}
+		}
+		if restoreBaseToDetach != "" && restoreBaseToDetach != pauseSnapToGC {
+			s.bestEffortDetachSnapshotMemory(ctx, backend, restoreBaseToDetach, req.SandboxID)
 		}
 	}
 	return rsp, nil

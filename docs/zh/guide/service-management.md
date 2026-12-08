@@ -290,6 +290,7 @@ CubeSandbox 有多种日志来源，其中也包括各组件自己的容器内�
 | CubeAPI | `/data/log/CubeAPI/` | `cube-api-YYYY-MM-DD.log`（按天滚动） |
 | CubeShim | `/data/log/CubeShim/` | `cube-shim-req.log`、`cube-shim-stat.log` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` | `vmm.log`（每次创建沙箱都会写 VMM 日志）|
+| cubestord | `/data/log/cubestor/` | `cubestord.log`（Cubestor 存储数据面；小时轮转，见下文）|
 | cube-proxy | `/data/log/cube-proxy/` | `error.log`、`access.log`（见下文）|
 
 常用命令：
@@ -330,6 +331,8 @@ Kubernetes / Helm 仍需手工安装：把下面的示例保存为 `/etc/logrota
 
 示例使用 `root root`，因为随附的一键部署 systemd 服务以 root 运行。如果 CubeShim 或 VMM 使用其他账号运行，请把 `su` 的 user/group 和 `create` 的 owner/group 都改成对应账号；否则 logrotate 无法切换身份，新建文件也可能无法被 reopen。
 示例中的 `0640` 只适用于 `logrotate` 创建的文件；CubeShim 和 VMM writer 本身仍遵循进程的 umask。
+
+`cubestord` 的日志 `/data/log/cubestor/cubestord.log` 使用**同一个**策略文件和定时器（追加在上面的路径列表里），因此轮转周期、保留份数、`rename` + `create` 方式都与 CubeShim/VMM 一致。它虽然也长期持有 append 描述符，但和 VMM 不同，会每秒检查一次路径的 inode：宿主机完成 `rename` + `create` 后，下一次写入即落到新文件，因此不需要信号触发 reopen，同样**不能使用 `copytruncate`**（否则会从截断前的偏移继续写，留下前段空洞）。该路径由 `cubestor.conf` 的 `log-file` 决定；一键部署在 `ONE_CLICK_ENABLE_CUBESTOR=1` 时随其它组件一起创建目录，若手工改动 `log-file`，需要同步修改策略文件里的对应路径。
 
 ### S3lvol 日志轮转
 

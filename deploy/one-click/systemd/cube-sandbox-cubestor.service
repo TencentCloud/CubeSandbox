@@ -1,0 +1,35 @@
+[Unit]
+Description=Cube Sandbox Cubestor shared data plane (cubestord + JuiceFS)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+Before=cube-sandbox-cubelet.service
+ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
+RequiresMountsFor=/data/cubelet
+
+[Service]
+Type=exec
+# Soft limit stays at the historical 524288 so existing nodes keep the same
+# starting point; the hard limit is left at the kernel ceiling (fs.nr_open) so
+# the entrypoint can raise only the soft limit to CUBE_CUBESTOR_MAX_OPEN_FILES
+# without CAP_SYS_RESOURCE. systemd does not expand ${VAR} here, which is why
+# the effective value is applied from cubestor-mount.sh instead of this file.
+LimitNOFILE=524288:infinity
+EnvironmentFile=-/usr/local/services/cubetoolbox/.one-click.env
+ExecStart=/usr/bin/bash /usr/local/services/cubetoolbox/scripts/systemd/cubestor-mount.sh start
+# Readiness gate: cubestord's control endpoint (Unix socket or loopback TCP)
+# must be reachable AND the share dir must be a JuiceFS mount. The mount check
+# matches a LINE, not the whole output: the share dir is bind-mounted onto
+# itself on top of the data disk, so `findmnt -T` reports the underlying xfs
+# mount plus the JuiceFS entries. Comparing the entire output to "fuse.juicefs"
+# never matches and left the unit stuck in activating until TimeoutStartSec.
+ExecStartPost=/usr/bin/bash -c 'ctl="$${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"; for i in $$(seq 1 120); do ready=0; if [[ "$${ctl}" == /* ]]; then [[ -S "$${ctl}" ]] && ready=1; else h="$${ctl%:*}"; p="$${ctl##*:}"; (exec 3<>"/dev/tcp/$${h}/$${p}") >/dev/null 2>&1 && ready=1; fi; [[ "$${ready}" == "1" ]] && findmnt -rn -T "$${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}" -o FSTYPE 2>/dev/null | grep -qx "fuse.juicefs" && exit 0; sleep 1; done; exit 1'
+ExecStop=/usr/bin/bash /usr/local/services/cubetoolbox/scripts/systemd/cubestor-mount.sh stop
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=120s
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=cube-sandbox-control.target
+WantedBy=cube-sandbox-compute.target

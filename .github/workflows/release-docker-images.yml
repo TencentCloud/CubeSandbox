@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
+        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cubestord, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
         required: false
         type: string
         default: all
@@ -207,6 +207,7 @@ jobs:
               "cube-egress",
               "cube-egress-net",
               "cube-s3lvol",
+              "cubestord",
               "cube-master",
               "cubemastercli",
               "cube-templatecenter",
@@ -258,6 +259,13 @@ jobs:
                   "dockerfile": "deploy/kubernetes/images/cube-s3lvol/Dockerfile",
                   "cache_scope": "cube-s3lvol",
                   "arches": ["amd64"],
+              },
+              {
+                  "component": "cubestord",
+                  "image": "cubestord",
+                  "context": ".",
+                  "dockerfile": "deploy/one-click/cubestord/Dockerfile",
+                  "cache_scope": "cubestord",
               },
               {
                   "component": "cube-master",
