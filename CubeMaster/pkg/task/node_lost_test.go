@@ -121,12 +121,12 @@ func TestReleaseNodeLostPauseBindingRespectsLiveResumeTarget(t *testing.T) {
 	defer p.Reset()
 	p.ApplyFunc(taskNodeMarkedDown, func(nodeID, _ string) bool { return nodeID == "node-a" })
 
-	releaseNodeLostPauseBinding(ctx, "sb-live-target", "node-a", "10.0.0.1")
+	require.True(t, releaseNodeLostPauseBinding(ctx, "sb-live-target", "node-a", "10.0.0.1"))
 	rec, err := pausesnap.GetBySandbox(ctx, "sb-live-target")
 	require.NoError(t, err)
 	require.Equal(t, pausesnap.StatusResuming, rec.Status)
 
-	releaseNodeLostPauseBinding(ctx, "sb-same-lost", "node-a", "10.0.0.1")
+	require.False(t, releaseNodeLostPauseBinding(ctx, "sb-same-lost", "node-a", "10.0.0.1"))
 	_, err = pausesnap.GetBySandbox(ctx, "sb-same-lost")
 	require.ErrorIs(t, err, pausesnap.ErrNotFound)
 }

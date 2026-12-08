@@ -19,15 +19,16 @@ import (
 )
 
 // releaseNodeLostPauseBinding removes the pause binding of a sandbox on an
-// unreachable node, keeping a RESUMING binding whose dispatch target is still live.
-func releaseNodeLostPauseBinding(ctx context.Context, sandboxID, lostNodeID, lostNodeIP string) {
+// unreachable node, returning true when a RESUMING binding dispatched to a live
+// target was kept so the caller skips deleting shared route/policy state.
+func releaseNodeLostPauseBinding(ctx context.Context, sandboxID, lostNodeID, lostNodeIP string) bool {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
-		return
+		return false
 	}
 	pause, err := pausesnap.GetBySandbox(ctx, sandboxID)
 	if err != nil || pause == nil || strings.TrimSpace(pause.SnapshotID) == "" {
-		return
+		return false
 	}
 	if pause.Status == pausesnap.StatusResuming {
 		if dispatch, ok := pausesnap.ParseResumeMarker(pause.LastError); ok && (dispatch.NodeID != "" || dispatch.NodeIP != "") {
@@ -36,13 +37,14 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID, lostNodeID, los
 			if !sameLost && !taskNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP) {
 				log.G(ctx).Infof("node-lost destroy: keep RESUMING binding %s for sandbox %s dispatched to live target %s/%s",
 					pause.SnapshotID, sandboxID, dispatch.NodeID, dispatch.NodeIP)
-				return
+				return true
 			}
 		}
 	}
 	if err := pausesnap.DeleteForLostNode(ctx, pause.SnapshotID); err != nil {
 		log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)
 	}
+	return false
 }
 
 // ReleaseUnreferencedNodeVolumes applies one 1→0 per unreferenced candidate volume.
