@@ -65,7 +65,7 @@ cubemastercli tpl create-from-image \
 
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
 
-如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+如果需要在模板中调优 guest 内存回收行为，可通过 `--kernel-cmdline-append` 追加内核参数（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -74,7 +74,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-当参数中包含 `damon_reclaim.*` 且未显式指定 `monitor_region_start`/`monitor_region_end` 时，CubeShim 会在构建模板时根据模板 RAM 自动派生这两个边界。如需覆盖可显式传入；两个边界必须为正整数且 `start < end`。派生区间只覆盖模板的启动内存（boot RAM）：若模板以 `max_memory` 大于 `memory` 构建，恢复后热插的内存会落在监控区间之外，DAMON 不会回收；如需覆盖请显式传入 `monitor_region_end`。
+关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [Guest 内存回收配置](../memory-reclaim.md)。
 
 :::
 

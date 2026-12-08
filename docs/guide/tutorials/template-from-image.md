@@ -65,7 +65,7 @@ The same field on `POST /templates` is `user`. The template build stays privileg
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
-If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -74,7 +74,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-When the parameters include `damon_reclaim.*` and no explicit `monitor_region_start`/`monitor_region_end`, CubeShim derives both bounds from the template RAM at build time. Pass an explicit pair to override; both bounds must be positive and `start < end`. The derived range covers the template's boot RAM only: if the template is built with `max_memory` greater than `memory`, memory hotplugged after restore falls outside the monitored region and is not reclaimed by DAMON; pass an explicit `monitor_region_end` to cover it.
+For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Guest Memory Reclaim](../memory-reclaim.md).
 
 :::
 

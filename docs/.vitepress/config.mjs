@@ -291,6 +291,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
+                { text: 'Guest Memory Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
               ]
@@ -542,6 +543,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
+                { text: 'Guest 内存回收配置', link: '/zh/guide/memory-reclaim' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
               ]
