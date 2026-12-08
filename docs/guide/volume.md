@@ -8,6 +8,8 @@ CubeSandbox's Volume system is compatible with the E2B Volume protocol and uses 
 >
 > - Basic Volume features (create, list, get, delete, mount, per-sandbox read-only mount, multi-sandbox sharing): require **Cube platform ≥ 0.6.0** (CubeAPI, CubeMaster, and Cubelet must all be upgraded) and **`cubesandbox` Python SDK ≥ 0.6.0**.
 > - Dynamic per-volume bindings via `private_data` (`POST /v2/volumes`): require **CubeAPI, every serving CubeMaster, and Cubelet ≥ 0.8.0**, a plugin supporting the contract, and **Python / Go / Node SDK ≥ 0.8.0**. This endpoint never falls back to `POST /volumes`.
+> - Runtime Volume attach (`POST /sandboxes/{id}/volumes`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, Cubelet, CubeShim, and `cube-agent` with `HotplugVirtioFs` support), plus **Python / Go / Node SDK ≥ 0.9.0**.
+> - Direct Volume content read (`POST /volumes/{id}/content-url`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, and a plugin implementing the `Presign` hook such as the bundled `s3` plugin), plus **Python SDK ≥ 0.9.0**.
 
 ---
 
@@ -20,15 +22,15 @@ flowchart TB
     User["User / SDK (Python · Go · Node.js) / REST API"]
 
     subgraph CP["Control Plane"]
-        API["CubeAPI<br/>/volumes · /v2/volumes"]
+        API["CubeAPI<br/>/volumes · /v2/volumes · content-url<br/>/sandboxes/{id}/volumes"]
         Master["CubeMaster<br/>Metadata DB (t_cube_volume) · Cross-Node RefCount"]
-        CtrlPlugin["Volume Plugin · Controller<br/>Create / Destroy"]
+        CtrlPlugin["Volume Plugin · Controller<br/>Create / Destroy / Presign"]
         API --> Master
         Master --> CtrlPlugin
     end
 
     subgraph DP["Data Plane (per compute node)"]
-        Cubelet["Cubelet<br/>Node-Local RefCount · Bind Mount"]
+        Cubelet["Cubelet<br/>Node-Local RefCount · Bind Mount / Hotplug"]
         NodePlugin["Volume Plugin · Node<br/>Attach / Detach"]
         VirtioFS["virtiofs Share Dir"]
         VM1["MicroVM Sandbox A<br/>/workspace (rw)"]
@@ -62,14 +64,14 @@ flowchart TB
 | **RefCount-driven host mounts** | When multiple sandboxes on the same node share a Volume, Cubelet mounts the backend once on the first attach (`0→1`), reuses it for subsequent sandboxes, and unmounts only after the last sandbox on that node is destroyed (`1→0`). |
 | **Delete protection** | CubeMaster tracks a cluster-wide reference count in `t_cube_volume`. While any node still references the Volume (`refcount ≠ 0`), `DELETE /volumes/{id}` returns **409** instead of deleting active data. |
 | **Per-sandbox access mode** | Read-write vs. read-only is a **per-attachment property**, not a global Volume property. One Volume can be mounted read-write in one sandbox and read-only in several reader sandboxes simultaneously. |
-| **Cross-node restore ready** | Volume storage is independent of the VM snapshot backend. With a cross-node-capable VM snapshot (`jfs`), a sandbox can restore on another node and reattach the Volume as long as the target node has the same driver and backend access. |
+| **Cross-node restore ready** | Volume storage is independent of the VM snapshot backend. With a cross-node-capable VM snapshot (`cubestor` or `jfs`), a sandbox can restore on another node and reattach the Volume as long as the target node has the same driver and backend access. |
 
 ### Lifecycle Overview
 
 | Stage | Trigger | Platform & Plugin Behavior |
 |-------|---------|----------------------------|
 | **1. Create** | `Volume.create(...)` | CubeMaster invokes Controller `Create` to provision backend storage and persists the record in `t_cube_volume`. |
-| **2. First attach** | First sandbox on a node mounts the Volume | Cubelet calls Node `Attach(refCount=0)` to mount the backend on the host, then bind-mounts it into the sandbox's virtiofs share. |
+| **2. First attach** | First sandbox on a node mounts or hot-attaches the Volume | Cubelet calls Node `Attach(refCount=0)` to mount the backend on the host, then exposes it into the MicroVM via virtiofs bind-mount (or `HotplugVirtioFs` when hot-attached). |
 | **3. Reuse** | Additional sandboxes on the same node mount it | Cubelet calls Node `Attach(refCount>0)` and reuses the existing host mount without remounting. |
 | **4. Sandbox teardown** | Other sandboxes still use the Volume | Cubelet removes that sandbox's bind mount and decrements the count; the shared backend mount stays active. |
 | **5. Last detach** | Last sandbox on the node is destroyed | Cubelet calls Node `Detach(refCount=0)` to tear down the host mount; **backend data is preserved**. |
@@ -246,11 +248,14 @@ CubeAPI exposes E2B-compatible `/volumes` REST endpoints, but the official `e2b`
 **Install the SDK:**
 
 ```bash
-# Python SDK (basic Volumes ≥ 0.6.0; private_data dynamic volumes ≥ 0.8.0)
-pip install 'cubesandbox>=0.8.0'
+# Python SDK (basic Volumes ≥ 0.6.0; private_data dynamic volumes ≥ 0.8.0; runtime attach & direct read ≥ 0.9.0)
+pip install 'cubesandbox>=0.9.0'
 
 # Go SDK
 go get github.com/tencentcloud/CubeSandbox/sdk/go
+
+# Node.js / TypeScript SDK
+npm install @cubesandbox/sdk
 ```
 
 **Set environment variables:**
@@ -274,9 +279,10 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | Create volume | `POST /volumes` | `Volume.create(...)` | `client.CreateVolume` | `Volume.create(...)` |
 | Create with `private_data` (≥ 0.8.0) | `POST /v2/volumes` | `Volume.create_with_private_data(...)` | `client.CreateVolumeWithPrivateData` | `Volume.createWithPrivateData(...)` |
 | Get single volume (incl. `token`) | `GET /volumes/{volumeID}` | `Volume.get_info(...)` / `Volume.connect(...)` | `client.GetVolume` | `Volume.getInfo(...)` / `Volume.connect(...)` |
-| Read volume content directly (presigned URL) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 | Delete volume (409 if mounted) | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
-| Mount into sandbox (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
+| Mount on sandbox create (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
+| Attach to running sandbox (≥ 0.9.0) | `POST /sandboxes/{sandboxID}/volumes` | `sandbox.attach_volume(...)` | `sandbox.AttachVolume(...)` | `sandbox.attachVolume(...)` |
+| Read volume content directly (≥ 0.9.0) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 
 > `Volume.list()` never includes `token`; tokens issued by plugins are only returned on create and single-volume get.
 
@@ -376,7 +382,7 @@ func main() {
 #### Node.js SDK
 
 ```ts
-import { Sandbox, Volume, VolumeMount } from "cubesandbox";
+import { Sandbox, Volume, VolumeMount } from "@cubesandbox/sdk";
 
 // 1. Create a Volume
 const vol = await Volume.create({ name: "my-data", driver: "s3" });
@@ -453,7 +459,7 @@ Volume.destroy(vol.volume_id)
 > - Dynamic S3 volumes require the target bucket to already exist (never auto-created) and the prefix to be empty.
 > - See [`examples/volume/s3/README.md#dynamic-buckets-and-credential-references`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md) for complete setup details.
 
-### Attaching a Volume to a Running Sandbox
+### 4.5 Attaching a Volume to a Running Sandbox (Cube ≥ 0.9.0)
 
 An existing Volume can be mounted into a running sandbox without restarting it.
 
@@ -470,7 +476,7 @@ Node: `await sandbox.attachVolume(vol, "/data")`.
 - Repeating the same Volume, path, and access mode succeeds as a no-op; re-attaching the same Volume at a different path or access mode returns HTTP 409.
 - **No detach:** The Volume stays attached until the sandbox is destroyed, so deleting it returns HTTP 409 while the sandbox exists. Attach only Volumes needed for the rest of the sandbox's lifetime.
 
-### 4.5 Direct Volume Content Read & Authorization
+### 4.6 Direct Volume Content Read & Authorization (Cube ≥ 0.9.0)
 
 For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python SDK can read volume contents without starting a sandbox (`vol.read_file`, `vol.list`, `vol.get_info`, `vol.exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
 
@@ -480,7 +486,7 @@ For plugins that implement the `Presign` hook (such as the bundled `s3` plugin),
 - With CubeAPI **callback authentication** (`AUTH_CALLBACK_URL`), CubeAPI forwards the caller's credential (`Authorization: Bearer` or `X-API-Key`), `X-Request-Method: POST`, and `X-Request-Path: /volumes/{volumeID}/content-url` before CubeMaster signs any URL (percent-encoded `volumeID`s are rejected with HTTP 400). Your callback can enforce **per-caller, per-volume** access control on `POST /volumes/{id}/content-url`, `GET /volumes/{id}`, and `DELETE /volumes/{id}`.
 - Keep callback boundaries in mind: the callback sees headers only (no JSON body), so it cannot restrict sub-paths inside a volume, cannot inspect `volumeMounts` in `POST /sandboxes` or `private_data` in `POST /v2/volumes`, and cannot filter `GET /volumes` per tenant. Also, once a presigned URL is issued, it remains valid for 15 minutes and cannot be revoked early by the callback. See [Authentication — Per-Resource Authorization](./authentication.md#per-resource-authorization-volumes) for an example callback and multi-tenant isolation guidance.
 
-### 4.6 Snapshots, Rollback, Clone & Cross-Node Restore
+### 4.7 Snapshots, Rollback, Clone & Cross-Node Restore
 
 Volumes follow **external-reference** semantics — snapshots record the Volume ID, container mount path, and read-only flag, but **do not copy Volume data**:
 
@@ -488,19 +494,23 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 - **Filesystem-only snapshots**: record no mounts; re-declare `volumeMounts` on the create request if you want Volumes attached.
 - **Rollback**: restores VM memory and rootfs state while keeping the existing Volume attachment; Volume contents remain at their current state and are not rewound. If a Volume was attached after the snapshot was taken, rollback is rejected with `409 snapshot_rollback_volume_mounts_changed`.
 - **Clone**: clones share the same Volume; writes through a read-write mount are visible to the source sandbox and other clones.
-- **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend jfs` with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
+- **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend cubestor` or `--backend jfs`, with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
 
-### 4.7 Common Errors & Troubleshooting
+### 4.8 Common Errors & Troubleshooting
 
 #### Common SDK Errors
 
 | Scenario | SDK Exception / HTTP Status | Cause & Resolution |
 |----------|-----------------------------|--------------------|
-| Volume not found | `VolumeNotFoundError` (404) | Invalid or already deleted `volume_id` passed to `get_info` / `connect` |
+| Volume not found | `VolumeNotFoundError` (404) | Invalid or already deleted `volume_id` passed to `get_info` / `connect` / `attach_volume` |
 | Unknown driver | `ApiError` (400 / `130400`) | `driver` is not registered in CubeMaster's `volume_plugins` or CubeMaster was not restarted |
 | Volume still in use | `ApiError` / `VolumeInUseError` (409 / `130409`) | One or more sandboxes still mount the Volume; destroy them before deleting |
 | Invalid volume name | `ValueError` | Name must match `^[a-zA-Z0-9_-]+$` and be ≤ 128 characters |
 | Mount mismatch on snapshot restore | `ApiError` (400 / `130400`) | `volumeMounts` sent on FromSnap differ from the snapshot's recorded mounts |
+| Runtime attach conflict or invalid state | `ApiError` (409) | Sandbox is paused, or the same Volume is re-attached at a different path or access mode |
+| Rollback after runtime volume attach | `ApiError` (409 / `snapshot_rollback_volume_mounts_changed`) | Sandbox volume mounts changed after the snapshot was taken |
+| Driver does not support direct content read | `VolumeException` (501 / 500) | Builtin drivers and RPC plugins without `Presign` return `501`; binary plugins without `--op presign` return `500` |
+| Direct content read rate-limited | `VolumeException` (429) | CubeMaster caps concurrent `Presign` calls at 32; retry shortly |
 
 #### Common Deployment & Runtime Issues
 
