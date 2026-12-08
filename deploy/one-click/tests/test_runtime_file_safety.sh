@@ -283,13 +283,32 @@ test_quickcheck_probes_are_race_tolerant() {
   assert_not_contains "${path}" 'test -S "/data/cubelet/cubelet.sock"'
 }
 
-# The targets only Wants= the net unit, so quickcheck is what turns a failed
+# The targets only Wants= the egress units, so quickcheck is what turns a failed
 # start into a failed install.
 test_quickcheck_checks_egress_net_unit() {
   local path="${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh"
 
   assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress-net.service"
+  assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress.service"
+  assert_contains "${path}" 'check_container_ready "${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"'
+  assert_contains "${path}" 'check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"'
   assert_contains "${path}" "check_unit_active cube-sandbox-cubelet.service"
+}
+
+# StartLimitIntervalSec must exceed Burst * (prepare timeout + RestartSec) so
+# repeated ExecStartPre failures hit start-limit instead of looping forever.
+test_cube_egress_unit_bounds_restart_loop() {
+  local unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-egress.service"
+  local interval burst restart_sec
+
+  interval="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitIntervalSec"{print $2}' "${unit}")"
+  burst="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitBurst"{print $2}' "${unit}")"
+  restart_sec="$(awk -F= '/^RestartSec=/{gsub(/s$/,"",$2); print $2}' "${unit}")"
+
+  [[ "${interval}" =~ ^[0-9]+$ && "${burst}" =~ ^[0-9]+$ && "${restart_sec}" =~ ^[0-9]+$ ]] \
+    || fail "cube-sandbox-cube-egress.service must set numeric StartLimitIntervalSec/StartLimitBurst in [Unit]"
+  (( burst > 0 && interval > burst * (60 + restart_sec) )) \
+    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare timeout"
 }
 
 # Source quickcheck.sh for its helper functions (its probe sequence is guarded
@@ -1381,6 +1400,7 @@ test_quickcheck_check_socket_retries_then_succeeds
 test_quickcheck_check_http_retries_then_succeeds
 test_quickcheck_check_unit_active_dies_fast_on_failed_unit
 test_quickcheck_checks_egress_net_unit
+test_cube_egress_unit_bounds_restart_loop
 test_cube_proxy_postcheck_defaults_to_http_port_80
 test_cube_proxy_postcheck_follows_http_port
 test_cube_proxy_postcheck_ignores_https_port
