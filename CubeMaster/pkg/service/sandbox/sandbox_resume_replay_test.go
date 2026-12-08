@@ -198,9 +198,16 @@ func TestResumeCapacityRejectionStaysWhenPinned(t *testing.T) {
 
 func TestResumeMetadataRejectionDoesNotMove(t *testing.T) {
 	ctx := context.Background()
+	// The previous test can leave a host cached for "sb". Resume then confirms
+	// that route with Redis EXISTS. The unit-test runners have no Redis, so
+	// the dial opens the route breaker and resume stops before Cubelet reports
+	// the metadata error.
 	t.Cleanup(localcache.ResetRouteBreakerForTest())
+	localcache.DeleteSandboxCache("sb")
+	t.Cleanup(func() { localcache.DeleteSandboxCache("sb") })
 	p := gomonkey.NewPatches()
 	t.Cleanup(p.Reset)
+	p.ApplyFunc(localcache.ProxyRouteGone, func(context.Context, string) bool { return true })
 	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
 		return &pausesnap.Record{
 			SandboxID: "sb", SnapshotID: "snap-x", NodeID: "node-a", NodeIP: "origin-ip",

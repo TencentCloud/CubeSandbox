@@ -445,6 +445,9 @@ func TestDealScfSandboxUsesCache(t *testing.T) {
 // TestSandboxHostIPDropsHostAfterTeardown covers converging within one TTL for
 // a host learned from a List or scan.
 func TestSandboxHostIPDropsHostAfterTeardown(t *testing.T) {
+	// The resume tests can leave the route breaker open. An open breaker
+	// skips the teardown check and keeps serving the cached host.
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
 	withShortSandboxCacheTTL(t)
 	seedCache(t, routeTestSandboxID, "10.0.0.9")
 	awaitCacheExpiry(t)
