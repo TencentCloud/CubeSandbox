@@ -14,6 +14,8 @@ import (
 	"unicode"
 
 	"github.com/containerd/ttrpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1"
@@ -54,6 +56,8 @@ type pluginMountRecord struct {
 
 var (
 	callHotplugVirtioFS         = dialHotplugVirtioFS
+	prepareHotplugPluginVolume  = storage.PrepareHotplugPluginVolume
+	releaseHotplugPluginVolume  = storage.ReleaseHotplugPluginVolume
 	hotplugPluginVolumeAttached = storage.HotplugPluginVolumeAttached
 )
 
@@ -89,7 +93,7 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 		return notStarted(errorcode.ErrorCode_Conflict, err.Error())
 	}
 
-	prepared, err := storage.PrepareHotplugPluginVolume(ctx, req.GetSandboxID(), sb.Namespace, payload.VolumeID, payload.Driver, payload.PrivateData, payload.ContainerPath, payload.ReadOnly)
+	prepared, err := prepareHotplugPluginVolume(ctx, req.GetSandboxID(), sb.Namespace, payload.VolumeID, payload.Driver, payload.PrivateData, payload.ContainerPath, payload.ReadOnly)
 	if err != nil {
 		markHotplugAdmission(rsp, prepared)
 		return fail(errorcode.ErrorCode_CreateStorageFailed, err.Error())
@@ -97,7 +101,7 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 	// The guest agent names its container differently from the CubeBox row.
 	// An empty id selects the sandbox's only container.
 	log.G(ctx).Infof("hotplug volume %s sandboxContainer=%s", payload.VolumeID, ctr.ID)
-	hotplugErr := callHotplugVirtioFS(ctx, req.GetSandboxID(), &shimextv1.HotplugVirtioFsRequest{
+	shimNotStarted, hotplugErr := callHotplugVirtioFS(ctx, req.GetSandboxID(), &shimextv1.HotplugVirtioFsRequest{
 		Tag:         payload.VolumeID,
 		SharedDir:   prepared.BindPath,
 		ContainerId: "",
@@ -105,14 +109,15 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 		ReadOnly:    payload.ReadOnly,
 	})
 	if hotplugErr != nil {
-		if prepared.Added {
-			events, rerr := storage.ReleaseHotplugPluginVolume(ctx, req.GetSandboxID(), payload.VolumeID)
+		// A lost reply or failed device removal does not confirm guest rollback.
+		if shimNotStarted && prepared.Added {
+			events, rerr := releaseHotplugPluginVolume(ctx, req.GetSandboxID(), payload.VolumeID)
 			if rerr != nil {
 				log.G(ctx).Errorf("hotplug rollback %s: %v", payload.VolumeID, rerr)
 			} else {
 				markHotplugAdmission(rsp, storage.HotplugPrepare{RolledBack: true, Events: events})
 			}
-		} else {
+		} else if shimNotStarted {
 			markHotplugAdmission(rsp, storage.HotplugPrepare{NotStarted: true})
 		}
 		code, msg := shimHotplugFailure(hotplugErr)
@@ -685,18 +690,39 @@ func shimHotplugFailure(err error) (errorcode.ErrorCode, string) {
 	}
 }
 
-func dialHotplugVirtioFS(ctx context.Context, sandboxID string, req *shimextv1.HotplugVirtioFsRequest) error {
+func shimHotplugNotStarted(err error) bool {
+	s, ok := status.FromError(err)
+	if !ok || s.Code() != codes.Unknown {
+		return false
+	}
+	// Rust ttrpc wraps the coded error once as Others("code: detail").
+	message, ok := strings.CutPrefix(s.Message(), `Others("`)
+	if !ok || !strings.HasSuffix(message, `")`) {
+		return false
+	}
+	switch capability.CodedErrorCode(strings.TrimSuffix(message, `")`)) {
+	case capability.ErrCodeHotplugInvalidArgument, capability.ErrCodeHotplugNotRunning,
+		capability.ErrCodeHotplugFrozen, capability.ErrCodeHotplugConflict,
+		capability.ErrCodeHotplugUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// The boolean reports whether this call is known not to have touched the VM.
+func dialHotplugVirtioFS(ctx context.Context, sandboxID string, req *shimextv1.HotplugVirtioFsRequest) (bool, error) {
 	sock := filepath.Join("/run/vc/vm", sandboxID, "shim-ext.sock")
 	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("shim hotplug socket: %w", err)
+		return true, fmt.Errorf("shim hotplug socket: %w", err)
 	}
 	client := ttrpc.NewClient(conn)
 	defer client.Close()
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if _, err := shimextv1.NewShimExtServiceClient(client).HotplugVirtioFs(callCtx, req); err != nil {
-		return fmt.Errorf("hotplug virtiofs: %w", err)
+		return shimHotplugNotStarted(err), fmt.Errorf("hotplug virtiofs: %w", err)
 	}
-	return nil
+	return false, nil
 }
