@@ -164,8 +164,7 @@ sandbox — **no CubeProxy involved**.
   `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
   then answer **403**. Enable it at install time:
   - one-click: `CUBE_API_ALLOW_GET_HOST_PORT=true` in `.env`;
-  - Helm: `controlPlane.api.allowGetHostPort: true`;
-  - Tencent Cloud Terraform: `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`.
+  - Helm: `controlPlane.api.allowGetHostPort: true`.
 
 > **Not a security boundary.** The switch only controls whether the API
 > returns the `nodeIP:hostPort` address. It does not close the host port:

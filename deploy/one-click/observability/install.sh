@@ -4,7 +4,7 @@
 #
 # CubeSandbox one-click Observability Installer & Orchestrator.
 # Supports CVM (one-click/systemd) installation. Kubernetes observability is
-# installed through deploy/kubernetes/chart; Terraform does not install it.
+# installed through deploy/kubernetes/chart.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
