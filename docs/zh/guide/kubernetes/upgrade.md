@@ -155,14 +155,14 @@ helm test cube -n cube-system --timeout 20m --logs
 
 ### 暂停快照上传策略
 
-默认配置（`uploadPolicy: local`）适用于大多数场景：日常只升级 Big Pod 时原地快速恢复，不会重启存储 Pod；升级独立存储（如 JuiceFS）时，Operator 会先等该存储上的暂停快照上传完成再替换。
+默认配置（`uploadPolicy: local`）适用于大多数场景：日常只升级 Big Pod 时原地快速恢复，不会重启存储 Pod；升级独立存储（JuiceFS / Cubestor）时，Operator 会先等该存储上的暂停快照上传完成再替换。
 
 如果希望在仅升级 Big Pod 时也确保远端快照上传完成（例如便于跨机恢复），可将 `uploadPolicy` 改为 `upload`：
 
 | 升级对象 | `local`（默认） | `upload` |
 | --- | --- | --- |
 | 只升级 Big Pod | 不等待远端上传，原地快速恢复（独立存储 Pod 不重启） | 等待远端暂停快照上传完成后再替换 Big Pod |
-| 升级独立存储（如 JuiceFS） | 等待该存储上的暂停快照上传完成后再替换 | 等待全部远端暂停快照上传完成后再替换 |
+| 升级独立存储（JuiceFS / Cubestor） | 等待该存储上的暂停快照上传完成后再替换 | 等待全部远端暂停快照上传完成后再替换 |
 
 ```yaml
 nodeRollout:
@@ -214,7 +214,7 @@ kubectl rollout status deploy/cube-master -n cube-system
 | 升级内容 | 目标工作负载 | values 镜像键 | 是否重建 Big Pod |
 | --- | --- | --- | --- |
 | `cubelet`（含内嵌网络运行时） | **Big Pod**（`cube-node` StatefulSet） | `images.cubelet` | **是** |
-| `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** / **JuiceFS** | `images.waitNodePrep` | **是** |
+| `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **是** |
 | shim / kernel / guest 工具链产物、沙箱 agent 磁盘 | **Installer**（`cube-node-installer`） | `images.cubeShim`、`images.cubeKernel`、`images.cubeGuest`、`images.cubeAgent` | 否 |
 | node-init / 节点预检逻辑 | **Bootstrap**（`cube-node-bootstrap`） | `images.nodeInit` | 否 |
 | PVM 宿主机换核脚本 | **PVM**（`cube-node-pvm`） | `images.pvmHostBootstrap` | 否（改参数时节点可能 reboot） |
@@ -239,7 +239,7 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 ### 重启单个计算工作负载
 
-如需单独重启某个节点的 Big Pod 或 JuiceFS，直接删除对应 Pod 即可（每次只操作一个节点，等新 Pod 就绪且沙箱恢复后再继续）：
+如需单独重启某个节点的 Big Pod、JuiceFS 或 Cubestor，直接删除对应 Pod 即可（每次只操作一个节点，等新 Pod 就绪且沙箱恢复后再继续）：
 
 ```bash
 kubectl -n cube-system delete pod <pod-name>
@@ -278,7 +278,7 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 ### 下线计算节点
 
 1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
-2. 排空该节点上的存量沙箱。如果启用了 JuiceFS，确认节点本地缓存中没有待上传数据。
+2. 排空该节点上的存量沙箱。如果启用了 JuiceFS 或 Cubestor，确认节点本地缓存中没有待上传数据。
 3. 移除计算标签：`kubectl label nodes <node> cube.tencent.com/cube-node-`。
 4. 确认 Big Pod 消失（TKE 上同时确认 `VpcIPClaim` 已清理），再执行 `cubeopscli node rm <node>`。
 
@@ -312,13 +312,14 @@ helm rollback cube <revision> -n cube-system --wait --timeout 20m
 
 不要使用旧 DaemonSet 的宿主机清理脚本（它会删除运行时数据），也不要跨网络模式使用 `helm rollback` 或 `--atomic`。
 
-### 修改 JuiceFS 开关或存储配置
+### 修改独立存储开关或配置
 
-启用后，镜像和挂载参数变更可按 `nodeRollout` 灰度。如果 Big Pod 也有变更，Operator 会在新挂载就绪后再更新它。
+适用于 `cubeJuiceFS` 与 `cubeCubestor`：
 
-已有 release 开启或关闭 JuiceFS 时，须排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置 `cubeJuiceFS.lifecycleChangeAck: true`。禁用前，清空所有 JuiceFS 后端沙箱（包括已暂停的沙箱），确认节点本地缓存中没有待上传数据。升级完成后移除确认项。
+- **日常滚动**：启用后，修改镜像、挂载参数或 Cubestor 守护进程参数可按 `nodeRollout` 灰度，Operator 会在替换存储 Pod 前自动等待该存储上的暂停快照上传完成。仅当 Big Pod 模板也变更（例如调整 `cubeCubestor.frontend.type` / `port`）时，才会与存储共用一次暂停恢复并联动重建 Big Pod。
+- **开启或关闭**：已有 release 开启或关闭 JuiceFS / Cubestor 时，须先排空计算节点，使用全量 `nodeRollout`（不加筛选条件），并临时设置对应的 `lifecycleChangeAck: true`（`cubeJuiceFS.lifecycleChangeAck` 或 `cubeCubestor.lifecycleChangeAck`）。禁用前，清空对应后端的所有沙箱（包括已暂停的沙箱）并确认无待上传数据；升级完成后移除确认项并再执行一次 `helm upgrade` 清除记录（不重启工作负载）。
 
-**不要在常规滚动升级中更换 JuiceFS 底层存储后端。** 修改对象存储、元数据后端或卷名（`volumeName`）时，Helm 不会自动迁移数据，直接切换会导致存量沙箱、快照和模板无法访问。如需更换，请先排空计算节点并单独完成数据迁移。
+**不要在常规滚动升级中更换底层存储后端。** 修改对象存储、元数据后端或卷名（`volumeName`）时，Helm 不会自动迁移数据，直接切换会导致存量沙箱、快照和模板无法访问。如需更换，请先排空计算节点并单独完成数据迁移。
 
 ### 修改 PVM 内核参数（会触发节点重启）
 

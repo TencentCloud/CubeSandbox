@@ -451,8 +451,8 @@ externalControlPlane:
 | --- | --- | --- |
 | `global.timezone` | `Asia/Shanghai` | 注入 Chart 管理容器的 `TZ` |
 | `storageClass.create` / `name` / `provisioner` | `create=false` | 是否由 chart 创建 StorageClass；默认不创建（PVC 走集群 default SC；TKE 用 `values-tke.yaml`） |
-| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS Redis）共用此 SC；`""` → 集群 default |
-| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS Redis） | `""` | 组件级覆盖；非空优先于顶层 |
+| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS / Cubestor Redis）共用此 SC；`""` → 集群 default |
+| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS & Cubestor Redis） | `""` | 组件级覆盖；非空优先于顶层 |
 | `controlPlane.enabled` | `true` | 内置控制面 |
 | `externalControlPlane.enabled` | `false` | 外部 CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | 控制面调度 |
@@ -474,7 +474,7 @@ externalControlPlane:
 | `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
-| `cubeCubestor.enabled` | `false` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job、`cubestor.conf` ConfigMap 和逐节点 `cube-cubestor` StatefulSet（`storageBackend: cubestor`） |
+| `cubeCubestor.enabled` | `false` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
 | `cubeCubestor.lifecycleChangeAck` | `false` | 启用或关闭 Cubestor 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |
 | `webui.enabled` | `true` | WebUI（要求 `cubeOps.enabled=true`） |

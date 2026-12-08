@@ -155,14 +155,14 @@ If you detect an issue during green-batch verification, the blue batch remains c
 
 ### Pause snapshot upload policy
 
-The default (`uploadPolicy: local`) fits most clusters: Big Pod upgrades resume locally without restarting storage Pods, while upgrading an independent storage workload (such as JuiceFS) waits for its pause snapshots to finish uploading first.
+The default (`uploadPolicy: local`) fits most clusters: Big Pod upgrades resume locally without restarting storage Pods, while upgrading an independent storage workload (JuiceFS or Cubestor) waits for its pause snapshots to finish uploading first.
 
 Set `uploadPolicy: upload` if you also want Big Pod upgrades to wait for remote pause snapshots (for example, to preserve cross-node recovery):
 
 | What is being upgraded? | `local` (default) | `upload` |
 | --- | --- | --- |
 | Big Pod only | Resume locally without waiting for remote uploads (independent storage Pods stay running) | Wait for remote pause snapshots to upload before replacing the Big Pod |
-| Independent storage (e.g., JuiceFS) | Wait for pause snapshots on the storage being replaced to upload | Wait for all remote pause snapshots to upload before replacing storage |
+| Independent storage (JuiceFS / Cubestor) | Wait for pause snapshots on the storage being replaced to upload | Wait for all remote pause snapshots to upload before replacing storage |
 
 ```yaml
 nodeRollout:
@@ -214,7 +214,7 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Component to upgrade | Workload | Values image key | Recreates Big Pod? |
 | --- | --- | --- | --- |
 | `cubelet` (includes embedded network runtime) | **Big Pod** (`cube-node` StatefulSet) | `images.cubelet` | **Yes** |
-| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** | `images.waitNodePrep` | **Yes** |
+| `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **Yes** |
 | shim / kernel / guest artifacts / sandbox agent disk | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest`, `images.cubeAgent` | No |
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
 | PVM host kernel-swap scripts | **PVM** (`cube-node-pvm`) | `images.pvmHostBootstrap` | No (node may reboot on policy changes) |
@@ -239,7 +239,7 @@ The sections below cover infrequent infrastructure changes, recovery procedures,
 
 ### Restarting a compute workload
 
-To restart a node's Big Pod or JuiceFS without rolling out template changes, delete its Pod normally (one node at a time, waiting for the replacement to become Ready and sandboxes to recover before proceeding):
+To restart a node's Big Pod, JuiceFS, or Cubestor workload without rolling out template changes, delete its Pod normally (one node at a time, waiting for the replacement to become Ready and sandboxes to recover before proceeding):
 
 ```bash
 kubectl -n cube-system delete pod <pod-name>
@@ -278,7 +278,7 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 ### Retiring a compute node
 
 1. Isolate the node and stop new sandbox placement: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
-2. Drain existing sandboxes on the node. If JuiceFS is enabled, confirm there are no pending uploads in the node's local cache.
+2. Drain existing sandboxes on the node. If JuiceFS or Cubestor is enabled, confirm there are no pending uploads in the node's local cache.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
 4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
 
@@ -312,13 +312,14 @@ Switching network modes is **not** a rolling upgrade, and **switching `hostNetwo
 
 Do not use the legacy host cleanup script for a mode switch (it deletes runtime data), and do not use cross-mode `helm rollback` or `--atomic`.
 
-### Changing JuiceFS enablement or storage configuration
+### Changing independent storage enablement or configuration
 
-Once enabled, image and mount-option changes follow `nodeRollout`. If the Big Pod also changes, the Operator updates it after the new mount is ready.
+Applies to `cubeJuiceFS` and `cubeCubestor`:
 
-To enable or disable JuiceFS on an existing release, drain compute nodes, use an unfiltered `nodeRollout`, and temporarily set `cubeJuiceFS.lifecycleChangeAck: true`. Before disabling it, remove all JuiceFS-backed sandboxes (including paused ones) and confirm there are no pending uploads in the node caches. Remove the acknowledgement after the upgrade.
+- **Routine rollouts**: Once enabled, changes to images, mount options, or Cubestor daemon settings follow `nodeRollout`; the Operator waits for pause snapshots on that storage backend to finish uploading before replacing the storage Pod. The Big Pod is recreated alongside storage only when its own template also changes (for example, changing `cubeCubestor.frontend.type` or `port`), sharing one pause/resume cycle.
+- **Enabling or disabling**: To enable or disable JuiceFS or Cubestor on an existing release, drain compute nodes first, use an unfiltered `nodeRollout`, and temporarily set `lifecycleChangeAck: true` (`cubeJuiceFS.lifecycleChangeAck` or `cubeCubestor.lifecycleChangeAck`). Before disabling, remove all sandboxes backed by that storage (including paused ones) and confirm there are no pending uploads. Remove the acknowledgement and run `helm upgrade` once more afterward to clear it without restarting workloads.
 
-**Do not switch the JuiceFS storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
+**Do not switch the underlying storage backend during a routine rolling upgrade.** Helm does not migrate data when you change the object storage, metadata backend, or volume name (`volumeName`), so switching directly can make existing sandboxes, snapshots, and templates inaccessible. Drain compute nodes and complete data migration separately before switching.
 
 ### Changing PVM kernel pattern / boot args (will reboot)
 

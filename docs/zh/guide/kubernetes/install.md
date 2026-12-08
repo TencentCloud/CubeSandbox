@@ -171,6 +171,10 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 如需将沙箱生命周期 span 导出到外部 OTLP/gRPC 接收端，请在各组件的 `env` 数组中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
 
+**跨机存储（可选）**
+
+默认使用计算节点本地 XFS（沙箱无法跨节点恢复）。如需跨节点快照与迁移，建议在**首次安装时**即启用 Cubestor 或 JuiceFS（避免装完后再排空计算节点）——见 [8.5 跨机存储配置](#_8-5-跨机存储配置)。
+
 
 ## 5. Helm 安装
 
@@ -369,6 +373,25 @@ CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程�
 ```
 
 被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
+
+### 8.5 跨机存储配置
+
+如需跨节点暂停恢复或迁移沙箱，在 `runtime-values.yaml` 中任选一种跨机存储后端开启即可（默认均为关闭，建议在首次安装时配置）：
+
+```yaml
+# 推荐：Cubestor（本地 XFS 读写层 + 共享层）
+cubeCubestor:
+  enabled: true
+
+# 或：JuiceFS（直接挂载共享文件系统）
+# cubeJuiceFS:
+#   enabled: true
+```
+
+启用后，Chart 会自动部署独立的元数据 Redis、初始化 Job 以及逐节点存储工作负载，默认使用内置 MinIO 作为对象存储（适合快速体验）。
+
+- **替换外部元数据 / 对象存储、验证与生产调优**：见 [Cubestor 服务配置](../cross-node-snapshot/cubestor.md#k8s-安装部署) 或 [JuiceFS 服务配置](../cross-node-snapshot/juicefs.md#kubernetes-helm-部署)（选型对比见[跨机迁移说明](../cross-node-snapshot/requirements.md)）。
+- **已有集群开启或关闭**：需要排空计算节点并临时设置 `lifecycleChangeAck: true`，见[升级 · 修改独立存储开关或配置](./upgrade.md#修改独立存储开关或配置)。
 
 
 ---
