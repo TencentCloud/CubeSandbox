@@ -11,6 +11,7 @@ import (
 	"errors"
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -963,7 +964,7 @@ func TestBuildExt4StreamingSuccessSkipsPhase1(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	t.Setenv(layerStreamEnv, "false")
+	t.Setenv(tcconfig.EnvLayerStreamExt4, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return true })
 	patches.ApplyFunc(canUseLoopMount, func() bool { return true })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
@@ -1018,7 +1019,7 @@ func TestBuildExt4StreamingWithPostExport(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	t.Setenv(layerStreamEnv, "false")
+	t.Setenv(tcconfig.EnvLayerStreamExt4, "false")
 	patches.ApplyFuncReturn(loopMountExt4Enabled, true)
 	patches.ApplyFuncReturn(canUseLoopMount, true)
 	patches.ApplyFuncReturn(estimateImageSizeFromInspect, int64(1024), nil)
@@ -1078,7 +1079,7 @@ func TestBuildExt4StreamingFailureFallsBackToPhase1(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	t.Setenv(layerStreamEnv, "false")
+	t.Setenv(tcconfig.EnvLayerStreamExt4, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return true })
 	patches.ApplyFunc(canUseLoopMount, func() bool { return true })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
@@ -1136,7 +1137,7 @@ func TestBuildExt4Phase1FailureCleansStoreDir(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	t.Setenv(layerStreamEnv, "false")
+	t.Setenv(tcconfig.EnvLayerStreamExt4, "false")
 	patches.ApplyFunc(loopMountExt4Enabled, func() bool { return false })
 	patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
 		return 1024, nil
@@ -1158,6 +1159,161 @@ func TestBuildExt4Phase1FailureCleansStoreDir(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(storeRoot, "artifact-fail")); !os.IsNotExist(statErr) {
 		t.Fatalf("storeDir should be removed on phase-1 failure, stat err=%v", statErr)
+	}
+}
+
+func withMke2fsReadsTar(t *testing.T, fn func() bool) {
+	t.Helper()
+	orig := mke2fsReadsTar
+	mke2fsReadsTar = fn
+	t.Cleanup(func() { mke2fsReadsTar = orig })
+}
+
+func TestBuildExt4LayerStreamDispatch(t *testing.T) {
+	permErr := errors.Join(ErrPostExportPermanent, errors.New("unknown user"))
+	for _, tc := range []struct {
+		name           string
+		opts           BuildOptions
+		loopEnabled    bool
+		estimateErr    error
+		streamErr      error
+		cancelCtx      bool
+		wantStreamCall bool
+		wantPath       string // "layer-stream", "loop", "phase-1", or "" on error
+		wantErr        error
+	}{
+		{
+			name:           "success_skips_fallbacks",
+			opts:           BuildOptions{ArtifactID: "ls-ok", HeldPaths: []string{"etc/passwd"}},
+			loopEnabled:    true,
+			wantStreamCall: true,
+			wantPath:       "layer-stream",
+		},
+		{
+			name:           "unsupported_falls_back_to_loop",
+			opts:           BuildOptions{ArtifactID: "ls-fb", HeldPaths: []string{"etc/passwd"}},
+			loopEnabled:    true,
+			streamErr:      errLayerStreamUnsupported,
+			wantStreamCall: true,
+			wantPath:       "loop",
+		},
+		{
+			name:           "unexpected_error_falls_back",
+			opts:           BuildOptions{ArtifactID: "ls-unexp", HeldPaths: []string{"etc/passwd"}},
+			streamErr:      errors.New("mke2fs exited 1"),
+			wantStreamCall: true,
+			wantPath:       "phase-1",
+		},
+		{
+			name: "post_export_without_held_paths_skips",
+			opts: BuildOptions{
+				ArtifactID:       "ls-noheld",
+				PostRootfsExport: func(context.Context, string) error { return nil },
+			},
+			wantPath: "phase-1",
+		},
+		{
+			name:        "estimate_error_falls_back",
+			opts:        BuildOptions{ArtifactID: "ls-noest"},
+			estimateErr: errors.New("missing compressed size"),
+			wantPath:    "phase-1",
+		},
+		{
+			name:           "permanent_error_aborts",
+			opts:           BuildOptions{ArtifactID: "ls-perm", HeldPaths: []string{"etc/passwd"}},
+			loopEnabled:    true,
+			streamErr:      permErr,
+			wantStreamCall: true,
+			wantErr:        ErrPostExportPermanent,
+		},
+		{
+			name:           "context_canceled_aborts",
+			opts:           BuildOptions{ArtifactID: "ls-cancel", HeldPaths: []string{"etc/passwd"}},
+			loopEnabled:    true,
+			streamErr:      context.Canceled,
+			cancelCtx:      true,
+			wantStreamCall: true,
+			wantErr:        context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workRoot, storeRoot := t.TempDir(), t.TempDir()
+			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_DIR", workRoot)
+			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", storeRoot)
+			t.Setenv(tcconfig.EnvLayerStreamExt4, "")
+			withMke2fsReadsTar(t, func() bool { return true })
+
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(loopMountExt4Enabled, func() bool { return tc.loopEnabled })
+			patches.ApplyFunc(canUseLoopMount, func() bool { return tc.loopEnabled })
+			patches.ApplyFunc(isLocalFastFS, func(string) bool { return true })
+			patches.ApplyFunc(checkDiskSpace, func(context.Context, string, int64) error { return nil })
+			patches.ApplyFunc(estimateImageSizeFromInspect, func(context.Context, *PreparedSource) (int64, error) {
+				if tc.estimateErr != nil {
+					return 0, tc.estimateErr
+				}
+				return 1024, nil
+			})
+			var streamCalled bool
+			var gotPath string
+			patches.ApplyFunc(createExt4FromLayers, func(_ context.Context, _ *PreparedSource, workDir, ext4Path string, _ int64, _, _ []string, _ func(context.Context, string) error) error {
+				streamCalled = true
+				_ = os.MkdirAll(workDir, 0o755)
+				_ = os.MkdirAll(filepath.Dir(ext4Path), 0o755)
+				_ = os.WriteFile(ext4Path, []byte("layer-stream"), 0o644)
+				if tc.streamErr != nil {
+					return tc.streamErr
+				}
+				gotPath = "layer-stream"
+				return nil
+			})
+			patches.ApplyFunc(createExt4ImageStreaming, func(_ context.Context, _ *PreparedSource, _, ext4Path string, _ int64, _ func(context.Context, string) error) error {
+				if _, err := os.Stat(ext4Path); !os.IsNotExist(err) {
+					t.Fatalf("partial layer-stream tmp ext4 not cleaned before fallback: %v", err)
+				}
+				gotPath = "loop"
+				return os.WriteFile(ext4Path, []byte("loop"), 0o644)
+			})
+			patches.ApplyFunc(exportImageRootfs, func(_ context.Context, _ *PreparedSource, destRootfsDir string) error {
+				return os.MkdirAll(destRootfsDir, 0o755)
+			})
+			patches.ApplyFunc(createExt4Image, func(_ context.Context, _, ext4Path string) error {
+				gotPath = "phase-1"
+				return os.WriteFile(ext4Path, []byte("phase-1"), 0o644)
+			})
+			patches.ApplyFunc(computeFileSHA256, func(context.Context, string) (string, int64, error) {
+				return "sha-" + gotPath, 12, nil
+			})
+
+			ctx := context.Background()
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			res, err := BuildExt4(ctx, &PreparedSource{LocalRef: "docker.io/library/alpine:3.20", ExportMode: ExportModeNative}, tc.opts)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if gotPath != "" {
+					t.Fatalf("unexpected fallback to %q on error %v", gotPath, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildExt4 failed: %v", err)
+			}
+			if streamCalled != tc.wantStreamCall || gotPath != tc.wantPath || res.SHA256 != "sha-"+tc.wantPath {
+				t.Fatalf("streamCalled=%v gotPath=%q sha=%q; want %v %q", streamCalled, gotPath, res.SHA256, tc.wantStreamCall, tc.wantPath)
+			}
+			if tc.wantPath == "layer-stream" {
+				if _, err := os.Stat(filepath.Join(workRoot, tc.opts.ArtifactID)); !os.IsNotExist(err) {
+					t.Fatalf("workDir should be removed after success, stat err=%v", err)
+				}
+			}
+		})
 	}
 }
 

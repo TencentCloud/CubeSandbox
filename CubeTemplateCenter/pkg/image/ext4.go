@@ -222,9 +222,14 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 	defer releaseMarker()
 
 	// Layer-stream build: no rootfs directory, no mount, no privilege. Falls
-	// through to the paths below on any error that is not permanent.
+	// through to the paths below on any error that is not permanent or
+	// context-driven.
 	if layerStreamEnabled() && source.ExportMode == ExportModeNative && mke2fsReadsTar() {
-		if estimated, err := estimateImageSizeFromInspect(ctx, source); err == nil {
+		if opts.PostRootfsExport != nil && len(opts.HeldPaths) == 0 && len(opts.HeldDirs) == 0 {
+			log.G(ctx).Warnf("skipping layer-stream ext4 build: PostRootfsExport set without HeldPaths/HeldDirs")
+		} else if estimated, err := estimateImageSizeFromInspect(ctx, source); err != nil {
+			log.G(ctx).Warnf("cannot estimate image size for layer-stream ext4 build, falling back: %v", err)
+		} else {
 			if err := checkDiskSpace(ctx, storeDir, estimated); err != nil {
 				return BuildResult{}, err
 			}
@@ -233,27 +238,31 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 					attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
 					attribute.String(telemetry.AttrExportMode, "layer-stream"),
 				))
-			streamErr := createExt4FromLayers(streamCtx, source, workDir, tmpExt4Path, estimated, opts.PostRootfsExport)
+			streamErr := createExt4FromLayers(streamCtx, source, workDir, tmpExt4Path, estimated, opts.HeldPaths, opts.HeldDirs, opts.PostRootfsExport)
 			if streamErr == nil {
 				streamErr = os.Rename(tmpExt4Path, ext4Path) // NOCC:Path Traversal()
 			}
 			if streamErr == nil {
-				shaValue, sizeBytes, err := computeFileSHA256(ctx, ext4Path)
+				result, err := newBuildResult(ctx, ext4Path, opts.SkipSHA256)
 				telemetry.End(streamSpan, err)
 				if err != nil {
 					return BuildResult{}, err
 				}
 				_ = os.RemoveAll(workDir)
 				keepStoreDir = true
-				return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
+				return result, nil
 			}
 			telemetry.End(streamSpan, streamErr)
 			_ = os.RemoveAll(workDir)
 			_ = os.Remove(tmpExt4Path)
-			if errors.Is(streamErr, ErrPostExportPermanent) {
+			if errors.Is(streamErr, ErrPostExportPermanent) || ctx.Err() != nil || errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 				return BuildResult{}, streamErr
 			}
-			log.G(ctx).Warnf("layer-stream ext4 build failed, falling back: %v", streamErr)
+			if errors.Is(streamErr, errLayerStreamUnsupported) {
+				log.G(ctx).Warnf("layer-stream ext4 build unsupported, falling back: %v", streamErr)
+			} else {
+				log.G(ctx).Errorf("layer-stream ext4 build failed unexpectedly, falling back: %v", streamErr)
+			}
 		}
 	}
 

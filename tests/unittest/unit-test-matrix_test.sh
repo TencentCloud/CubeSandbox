@@ -55,6 +55,7 @@ echo "ok matrix components match --all"
 assert_jq "CubeMaster race variant" 'any(.[]; (.component == "CubeMaster") and (.display_name == "CubeMaster Race (amd64)") and (.make_target == "test-race") and (.run_mode == "cubemaster_builder") and (.requires_builder == true))'
 assert_jq "CubeMaster docker variant" 'any(.[]; (.component == "CubeMaster") and (.display_name == "CubeMaster Docker (arm64)") and (.make_target == "test-docker") and (.run_mode == "cubemaster_host") and (.requires_builder == false))'
 assert_jq "CubeTemplateCenter docker variant" 'any(.[]; (.component == "CubeTemplateCenter") and (.display_name == "CubeTemplateCenter Docker (amd64)") and (.make_target == "test-docker") and (.run_mode == "cubetemplatecenter_host") and (.requires_builder == false))'
+assert_jq "CubeTemplateCenter layerstream variant" 'any(.[]; (.component == "CubeTemplateCenter") and (.display_name == "CubeTemplateCenter LayerStream (amd64)") and (.make_target == "test-layerstream") and (.run_mode == "cubetemplatecenter_host") and (.requires_builder == false))'
 assert_jq "Cubelet admission race variant" 'any(.[]; (.component == "cubelet") and (.display_name == "Cubelet Admission Race (amd64)") and (.make_target == "cubelet-admission-race-test") and (.run_mode == "root_make") and (.requires_builder == true))'
 assert_jq "Cubelet mount variant" 'any(.[]; (.component == "cubelet") and (.display_name == "Cubelet Mount (amd64)") and (.make_target == "cubelet-mount-test") and (.run_mode == "root_make") and (.requires_builder == true))'
 assert_jq "kernelcmdline is host-only" 'any(.[]; (.component == "kernelcmdline") and (.make_target == "kernelcmdline-test") and (.requires_builder == false))'
@@ -74,6 +75,9 @@ while IFS= read -r target; do
 			! grep -Eq '^test-docker:' "${ROOT}/CubeTemplateCenter/Makefile"; then
 			fail "missing make target ${target}"
 		fi
+		;;
+	test-layerstream)
+		grep -Eq '^test-layerstream:' "${ROOT}/CubeTemplateCenter/Makefile" || fail "missing make target ${target}"
 		;;
 	*)
 		fail "missing make target ${target}"

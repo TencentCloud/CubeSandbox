@@ -1,4 +1,4 @@
-.PHONY: build test test-docker test-integration clean proto fmt lint
+.PHONY: build test test-docker test-layerstream test-integration clean proto fmt lint
 
 GOPATH ?= $(shell go env GOPATH)
 BUILD_FLAGS := -trimpath
@@ -38,6 +38,29 @@ test-docker:
 	@docker info >/dev/null 2>&1 || { echo "error: docker daemon is not reachable"; exit 1; }
 	CI=true CUBEMASTER_REQUIRE_DOCKER_TESTS=1 CGO_ENABLED=0 go test -v -count=1 \
 		-gcflags=all=-l -timeout=20m ./pkg/reconcile
+
+# Exercises mke2fs -d - (e2fsprogs >= 1.47.1 + libarchive) inside an
+# unprivileged ubuntu:26.04 container so CI does not silently skip the
+# layer-stream ext4 integration tests on older builder/host e2fsprogs.
+LAYERSTREAM_BASE_IMAGE ?= ubuntu:26.04
+LAYERSTREAM_TEST_IMAGE ?= cube-templatecenter-layerstream-test:ubuntu26.04
+test-layerstream:
+	@command -v docker >/dev/null 2>&1 || { echo "error: docker is not installed"; exit 1; }
+	@docker info >/dev/null 2>&1 || { echo "error: docker daemon is not reachable"; exit 1; }
+	@tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	CGO_ENABLED=0 go test -c -gcflags=all=-l -o "$$tmpdir/image.test" ./pkg/image && \
+	chmod 0755 "$$tmpdir/image.test" && \
+	printf '%s\n' \
+		'FROM $(LAYERSTREAM_BASE_IMAGE)' \
+		'RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends e2fsprogs libarchive13t64 && rm -rf /var/lib/apt/lists/*' \
+		| docker build -t "$(LAYERSTREAM_TEST_IMAGE)" - && \
+	docker run --rm \
+		--cap-drop=ALL --security-opt no-new-privileges --user 65534:65534 \
+		-e CI=true -e CUBE_REQUIRE_LAYER_STREAM_TESTS=1 -e TMPDIR=/tmp \
+		-v "$$tmpdir/image.test:/image.test:ro" \
+		"$(LAYERSTREAM_TEST_IMAGE)" \
+		/image.test -test.v -test.count=1 -test.run '^TestLayerStreamMke2fs'
 
 # Full local integration run; CI uses the narrower test-docker lane.
 test-integration:
