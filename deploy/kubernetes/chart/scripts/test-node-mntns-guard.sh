@@ -109,11 +109,12 @@ assert_big_pod_mntns "$TMP_DIR/podnet.yaml" pod-network "$DEFAULT_PATHS"
 render "$TMP_DIR/hostnet.yaml" --set cubeNode.hostNetwork=true
 assert_big_pod_mntns "$TMP_DIR/hostnet.yaml" host-network "$DEFAULT_PATHS"
 
-render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
+render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false
 assert_big_pod_mntns "$TMP_DIR/s3lvol.yaml" s3lvol "$DEFAULT_PATHS"
 
 render "$TMP_DIR/custom-paths.yaml" \
   --set hostPaths.dataCubelet=/mnt/ssd/cubelet \
+  --set cubeCubestor.enabled=false \
   --set hostPaths.dataCubeShared=/mnt/ssd/cube-shared
 assert_big_pod_mntns "$TMP_DIR/custom-paths.yaml" custom-paths \
   "/mnt/ssd/cubelet:/mnt/ssd/cube-shared:/data/shared:/data/cube-shim:/tmp/cube"

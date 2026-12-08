@@ -400,6 +400,26 @@ quickcheck_main() {
     wait_until "s3lvol data-plane layout mismatch (rcow_recovery.sh --verify-only failed)" \
       s3lvol_recovery_verify_ok
   fi
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]]; then
+    local cubestor_share="${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}"
+    local cubestor_ctl="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
+    echo "[quickcheck] check cube-sandbox-cubestor.service"
+    check_unit_active cube-sandbox-cubestor.service
+    cubestor_share_mounted() {
+      findmnt -rn -T "${cubestor_share}" -o FSTYPE 2>/dev/null | grep -qx 'fuse.juicefs'
+    }
+    wait_until "Cubestor share is not a JuiceFS mount: ${cubestor_share}" cubestor_share_mounted
+    if [[ "${cubestor_ctl}" == /* ]]; then
+      check_socket "${cubestor_ctl}"
+    fi
+    if command -v docker >/dev/null 2>&1; then
+      check_container_ready "${CUBE_CUBESTOR_CUBESTORD_CONTAINER_NAME:-cube-sandbox-cubestord}"
+      check_container_ready "${CUBE_CUBESTOR_JFS_CONTAINER_NAME:-cube-sandbox-cubestor-jfs}"
+      if docker container inspect cube-sandbox-cubestor-redis >/dev/null 2>&1; then
+        check_container_ready cube-sandbox-cubestor-redis
+      fi
+    fi
+  fi
   if [[ "${ROLE}" != "compute" ]]; then
     if [[ "${SKIP_LOCAL_MYSQL}" -eq 1 ]]; then
       if [[ -n "${EXTERNAL_POSTGRES_HOST}" ]]; then

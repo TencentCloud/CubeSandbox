@@ -19,15 +19,12 @@ set +a
 [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]] || die "set ONE_CLICK_ENABLE_CUBESTOR=1 in ${ENV_FILE}"
 command -v docker >/dev/null 2>&1 || die "docker is not installed"
 
-if [[ -z "${CUBE_CUBESTOR_META_URL:-}" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
-  CUBE_CUBESTOR_META_URL="redis://${CUBE_SANDBOX_NODE_IP}:6381/0"
-  log "using metadata URL derived from CUBE_SANDBOX_NODE_IP"
-fi
-if [[ -z "${CUBE_CUBESTOR_BUCKET:-}" && "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == "1" \
-    && -n "${CUBE_S3_ENDPOINT:-}" ]]; then
-  CUBE_CUBESTOR_BUCKET="${CUBE_S3_ENDPOINT%/}/cubestor"
-  log "using bucket derived from bundled MinIO endpoint"
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common/cubestor_env.sh
+source "${SCRIPT_DIR}/../common/cubestor_env.sh"
+role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+cubestor_derive_meta_defaults "${role}"
+cubestor_derive_bucket_default "${role}"
 
 start_local_redis_if_configured() {
   local meta_url="$1"
@@ -84,8 +81,7 @@ bucket="${CUBE_CUBESTOR_BUCKET:-}"
 access_key="${CUBE_CUBESTOR_ACCESS_KEY:-${CUBE_S3_ACCESS_KEY_ID:-}}"
 secret_key="${CUBE_CUBESTOR_SECRET_KEY:-${CUBE_S3_SECRET_ACCESS_KEY:-}}"
 : "${CUBE_CUBESTOR_META_URL:?set CUBE_CUBESTOR_META_URL in ${ENV_FILE}}"
-if [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" \
-   && "${CUBE_CUBESTOR_META_URL}" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@ ]]; then
+if cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}" && [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
   die "do not set both CUBE_CUBESTOR_META_PASSWORD and a password in CUBE_CUBESTOR_META_URL"
 fi
 [[ -n "${bucket}" ]] || die "set CUBE_CUBESTOR_BUCKET in ${ENV_FILE}"
@@ -99,6 +95,20 @@ if [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
   export META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD}"
   meta_env_args+=(--env META_PASSWORD)
 fi
+if docker image inspect "${image}" >/dev/null 2>&1; then
+  log "using local JuiceFS image ${image}"
+else
+  log "pulling JuiceFS image ${image}"
+  docker pull "${image}" >/dev/null || die "pull failed for ${image}"
+fi
+juicefs_status() {
+  docker run --rm "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
+    status "${CUBE_CUBESTOR_META_URL}" >/dev/null 2>&1
+}
+if juicefs_status; then
+  log "Cubestor JuiceFS volume ${name} already exists"
+  exit 0
+fi
 log "initializing Cubestor JuiceFS volume ${name} when absent"
 ACCESS_KEY="${access_key}" SECRET_KEY="${secret_key}" \
 docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
@@ -109,6 +119,5 @@ docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
   --block-size "${CUBE_CUBESTOR_BLOCK_SIZE:-1M}" \
   --compress "${CUBE_CUBESTOR_COMPRESS:-lz4}" \
   "${CUBE_CUBESTOR_META_URL}" "${name}"
-docker run --rm "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
-  status "${CUBE_CUBESTOR_META_URL}" >/dev/null
+juicefs_status || die "Cubestor JuiceFS volume ${name} did not become ready"
 log "Cubestor JuiceFS volume is ready"

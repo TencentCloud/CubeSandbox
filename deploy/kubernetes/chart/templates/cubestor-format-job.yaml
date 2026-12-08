@@ -1,4 +1,4 @@
-{{- if eq (include "cube.cubestorEnabled" .) "true" }}
+{{- if eq (include "cube.cubestorControlEnabled" .) "true" }}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) }}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) }}
 {{- $formatSpec := dict

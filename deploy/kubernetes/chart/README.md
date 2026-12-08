@@ -7,7 +7,8 @@ Current compute-plane shape (per compute node):
 - **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node. Pod networking is the default; `pause-resume` also supports host networking. Existing DaemonSet releases must drain before migrating.
 - **`cube-node-installer`**: per-node StatefulSet that stages shim / kernel / guest into the host toolbox tree.
 - **`cube-node-bootstrap`**: per-node StatefulSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
-- **`cube-juicefs`, `cube-cubestor`, and `node-otelcol`**: optional per-node StatefulSets. `component-otelcol` stays a DaemonSet.
+- **`cube-cubestor`**: per-node StatefulSet (enabled by default).
+- **`cube-juicefs` and `node-otelcol`**: optional per-node StatefulSets. `component-otelcol` stays a DaemonSet.
 - **`cube-node-pvm`**: per-node StatefulSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
 
 Control-plane vs compute scheduling uses `placement.controlPlane` and `placement.compute`. PVM host install uses `placement.pvm`. MySQL schema migration is embedded in CubeMaster. Control-plane and runtime components use separate images.
@@ -307,6 +308,8 @@ To use an existing S3-compatible store, set `minio.enabled=false` and
 | Existing Secret | `minio.enabled: false` plus `volumeS3.existingSecret: <secret with key volume-s3.conf>` |
 | Dynamic S3 `cred_ref` files | `volumeS3.credentialsExistingSecret: <secret with <cred_ref>.conf keys>` (mounted read-only at `/etc/cube/s3-credentials` on CubeMaster and Cubelet) |
 | No S3 backend | `minio.enabled: false` and leave `volumeS3.endpoint` empty |
+
+> When `minio.enabled: false`, also configure `cubeCubestor.storage.bucket` (with credentials) or set `cubeCubestor.enabled: false`.
 
 The Python SDK reads volume content (`Volume.read_file`, `list`, `get_info`)
 straight from the store with URLs the plugin presigns for its endpoint. Chart

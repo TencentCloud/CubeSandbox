@@ -1,7 +1,5 @@
 #!/bin/sh
-# Guard: Cubestor is off by default; enabling it renders the format Job,
-# dedicated Redis, shared cubestor.conf ConfigMap, per-node StatefulSet
-# workload template (storageBackend=cubestor), and Cubelet configuration env.
+# Cubestor is on by default, and off when cubeNode or cubeCubestor is disabled.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -27,16 +25,51 @@ expect_fail() {
 }
 
 helm template cs-default "$CHART_DIR" $COMMON_SETS > "$TMP_DIR/default.yaml"
-if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/default.yaml"; then
-  echo "default render must not include Cubestor resources" >&2
+grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/default.yaml" \
+  || { echo "default render must include Cubestor resources" >&2; exit 1; }
+grep -q 'cubestor-enabled: "true"' "$TMP_DIR/default.yaml" \
+  || { echo "default render must record cubestor-enabled=true" >&2; exit 1; }
+
+helm template cs-off "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=false > "$TMP_DIR/off.yaml"
+if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/off.yaml"; then
+  echo "cubeCubestor.enabled=false must not include Cubestor resources" >&2
   exit 1
 fi
-if grep -q 'name: CUBE_CUBESTOR_ENABLED' "$TMP_DIR/default.yaml"; then
-  echo "default render must not enable Cubelet Cubestor" >&2
+if grep -q 'name: CUBE_CUBESTOR_ENABLED' "$TMP_DIR/off.yaml"; then
+  echo "cubeCubestor.enabled=false must not enable Cubelet Cubestor" >&2
   exit 1
 fi
-grep -q 'cubestor-enabled: "false"' "$TMP_DIR/default.yaml" \
-  || { echo "default render must record cubestor-enabled=false in template ConfigMap" >&2; exit 1; }
+grep -q 'cubestor-enabled: "false"' "$TMP_DIR/off.yaml" \
+  || { echo "disabled render must record cubestor-enabled=false" >&2; exit 1; }
+
+helm template cs-control-only "$CHART_DIR" $COMMON_SETS \
+  --set cubeNode.enabled=false > "$TMP_DIR/control-only.yaml"
+grep -q 'app.kubernetes.io/component: cube-cubestor-redis' "$TMP_DIR/control-only.yaml" \
+  || { echo "control-plane-only must deploy the Cubestor metadata Redis" >&2; exit 1; }
+grep -q 'app.kubernetes.io/component: cube-cubestor-format' "$TMP_DIR/control-only.yaml" \
+  || { echo "control-plane-only must format the shared Cubestor volume" >&2; exit 1; }
+if grep -q 'template-cube-cubestor.yaml: |' "$TMP_DIR/control-only.yaml"; then
+  echo "control-plane-only must not deploy per-node cubestord" >&2
+  exit 1
+fi
+
+COMPUTE_ONLY="--set controlPlane.enabled=false --set externalControlPlane.enabled=true --set externalControlPlane.masterEndpoint=http://external:8089 --set externalControlPlane.opsEndpoint=http://external:3010"
+helm template cs-compute-only "$CHART_DIR" $COMMON_SETS \
+  $COMPUTE_ONLY > "$TMP_DIR/compute-only.yaml"
+if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/compute-only.yaml"; then
+  echo "compute-only without an external bucket must skip Cubestor" >&2
+  exit 1
+fi
+helm template cs-compute-bucket "$CHART_DIR" $COMMON_SETS \
+  $COMPUTE_ONLY \
+  --set cubeCubestor.storage.bucket=https://s3.example.com/cubestor \
+  --set cubeCubestor.storage.accessKey=ak \
+  --set cubeCubestor.storage.secretKey=sk \
+  --set cubeCubestor.metadata.url=redis://redis.example:6379/0 \
+  --set cubeCubestor.metadata.password=secret > "$TMP_DIR/compute-bucket.yaml"
+grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/compute-bucket.yaml" \
+  || { echo "compute-only with an external bucket must render Cubestor" >&2; exit 1; }
 
 helm template cs-on "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true > "$TMP_DIR/on.yaml"
@@ -394,7 +427,7 @@ grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/on.yaml" \
   || { echo "enabled Cubestor must publish ALWAYS_HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
 grep -q 'value: "4420"' "$TMP_DIR/on.yaml" \
   || { echo "default Cubestor frontend port must be checked on the Pod network" >&2; exit 1; }
-if grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/default.yaml"; then
+if grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/off.yaml"; then
   echo "Cubestor-off render must not add ALWAYS_HOST_PORT_RESERVED_PORTS" >&2
   exit 1
 fi

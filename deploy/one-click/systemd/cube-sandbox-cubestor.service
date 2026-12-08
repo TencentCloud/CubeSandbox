@@ -1,6 +1,6 @@
 [Unit]
 Description=Cube Sandbox Cubestor shared data plane (cubestord + JuiceFS)
-After=network-online.target docker.service
+After=network-online.target docker.service cube-sandbox-minio.service
 Wants=network-online.target
 Requires=docker.service
 Before=cube-sandbox-cubelet.service

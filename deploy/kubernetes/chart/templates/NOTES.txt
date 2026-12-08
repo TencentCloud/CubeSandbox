@@ -104,6 +104,8 @@ Status:
 {{- end }}
 {{- if eq (include "cube.cubestorEnabled" .) "true" }}
   Cubestor: on (per-node StatefulSet cube-cubestor, frontend={{ (.Values.cubeCubestor.frontend.type) | default "nvme" }}:{{ include "cube.cubestorFrontendPort" . }})
+{{- else if eq (include "cube.cubestorControlEnabled" .) "true" }}
+  Cubestor: metadata Redis and volume format run on this control plane. Compute nodes outside the cluster use that Redis and bucket; this release has no per-node cubestord because cubeNode is off.
 {{- end }}
 {{- if .Values.cubeS3lvol.enabled }}
 

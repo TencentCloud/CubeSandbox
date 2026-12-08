@@ -8,6 +8,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
 # shellcheck source=./scripts/common/cubestor_quota.sh
 source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"
+# shellcheck source=./scripts/common/cubestor_env.sh
+source "${SCRIPT_DIR}/scripts/common/cubestor_env.sh"
 
 # Install mode and upgrade-related flags (M3-1/M3-2/M3-3).
 #   --mode=install   full reinstall (existing config is reset)
@@ -262,9 +264,15 @@ log "install mode: ${INSTALL_MODE}"
 MERGED_ENV=""
 ENV_DIFF_FILE=""
 UPGRADE_BACKUP_DIR=""
+CUBESTOR_OLD_KEY_PRESENT=0
+CUBESTOR_LEGACY_KEPT_OFF=0
+CUBESTOR_START_RC=0
 if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   RUNTIME_ENV_OLD="${INSTALL_PREFIX}/.one-click.env"
   ensure_file "${RUNTIME_ENV_OLD}"
+  if grep -Eq '^[[:blank:]]*(export[[:blank:]]+)?ONE_CLICK_ENABLE_CUBESTOR=' "${RUNTIME_ENV_OLD}"; then
+    CUBESTOR_OLD_KEY_PRESENT=1
+  fi
   reject_shared_idle_settings "${RUNTIME_ENV_OLD}"
 
   preflight_upgrade \
@@ -308,6 +316,14 @@ fi
 # above preserves the old runtime values for keys whose .env value equals the
 # env.example default, which would otherwise ignore an explicit flip back.
 apply_one_click_toggles
+# An upgrade that never stored the switch stays off. An explicit 0 in this run
+# is the operator's choice, not the v0.8 migration hint.
+if [[ "${INSTALL_MODE}" == "upgrade" && "${CUBESTOR_OLD_KEY_PRESENT}" == "0" \
+      && "${ONE_CLICK_ENABLE_CUBESTOR:-0}" != "1" \
+      && "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" != "0" \
+      && "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" != "0" ]]; then
+  CUBESTOR_LEGACY_KEPT_OFF=1
+fi
 apply_one_click_observability_intent
 # A copied env.example (or the merge output) must not undo
 # `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
@@ -1193,6 +1209,11 @@ check_cubestor_quota_preflight() {
   then restart cube-sandbox-cubestor.service. Set CUBE_CUBESTOR_LOCAL_QUOTA=0 to silence this warning."
 }
 
+check_cubestor_preflight() {
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]] || return 0
+  cubestor_check_kernel_and_ports "${CUBE_CUBESTOR_FRONTEND:-nvme}"
+}
+
 check_cgroup_cpu_preflight() {
   local cgroot="/sys/fs/cgroup"
   local fstype
@@ -1846,20 +1867,36 @@ start_systemd_target() {
     systemctl reset-failed cube-sandbox-jfs.service >/dev/null 2>&1 || true
   fi
 
-  # Cubestor is initialized and mounted explicitly with scripts/cubestor.
-  # Turning the installer switch off must remove stale boot enablement.
-  # When Cubestor was already active or enabled before an upgrade, restart it
-  # explicitly before starting the role target so cubestord comes up with the
-  # upgraded image and regenerated cubestor.conf before Cubelet starts (NVMe
-  # reconnects live sandboxes automatically; NBD requires draining first).
+  # Start Cubestor before the role target when it is enabled.
   if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" != "1" ]]; then
     systemctl disable --now cube-sandbox-cubestor.service >/dev/null 2>&1 || true
     systemctl reset-failed cube-sandbox-cubestor.service >/dev/null 2>&1 || true
-  elif [[ "${CUBESTOR_WAS_ACTIVE:-0}" == "1" || "${CUBESTOR_WAS_ENABLED:-0}" == "1" ]] \
-       || systemctl is-enabled --quiet cube-sandbox-cubestor.service 2>/dev/null; then
-    log "upgrading Cubestor data plane (cube-sandbox-cubestor.service, frontend=${CUBE_CUBESTOR_FRONTEND:-nvme})"
-    systemctl enable cube-sandbox-cubestor.service >/dev/null 2>&1 || true
-    systemctl restart cube-sandbox-cubestor.service
+  else
+    cubestor_bringup_ok=1
+    if [[ "${DEPLOY_ROLE}" != "compute" ]]; then
+      if [[ "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == "1" ]]; then
+        log "starting bundled MinIO before Cubestor initialization"
+        systemctl start cube-sandbox-minio.service || cubestor_bringup_ok=0
+        if [[ "${cubestor_bringup_ok}" == "1" ]]; then
+          bash "${INSTALL_PREFIX}/scripts/systemd/minio-postcheck.sh" || cubestor_bringup_ok=0
+        fi
+      fi
+      if [[ "${cubestor_bringup_ok}" == "1" ]]; then
+        log "initializing Cubestor JuiceFS volume (control node)"
+        bash "${INSTALL_PREFIX}/scripts/cubestor/init.sh" || cubestor_bringup_ok=0
+      fi
+    fi
+    if [[ "${cubestor_bringup_ok}" == "1" ]]; then
+      log "starting Cubestor data plane (cube-sandbox-cubestor.service, frontend=${CUBE_CUBESTOR_FRONTEND:-nvme})"
+      systemctl enable cube-sandbox-cubestor.service >/dev/null 2>&1 || true
+      systemctl restart cube-sandbox-cubestor.service || cubestor_bringup_ok=0
+    fi
+    if [[ "${cubestor_bringup_ok}" != "1" ]]; then
+      CUBESTOR_START_RC=1
+      log "WARNING: Cubestor did not start. The rest of this node is still starting."
+      log "  journalctl -u cube-sandbox-cubestor.service -n 100 --no-pager"
+      log "  sudo ${INSTALL_PREFIX}/scripts/cubestor/enable.sh"
+    fi
   fi
 
   # CubeTemplateCenter is part of the default control-plane stack (CubeMaster
@@ -1957,7 +1994,6 @@ check_bpf_fs_preflight
 check_glibc_preflight
 check_compute_control_plane_preflight
 warn_compute_s3_missing
-check_cubestor_quota_preflight
 
 CUBE_SANDBOX_NODE_IP="$(detect_node_ip)"
 export CUBE_SANDBOX_NODE_IP
@@ -2133,12 +2169,14 @@ if [[ "${ONE_CLICK_ENABLE_JFS}" == "1" && "${DEPLOY_ROLE}" != "compute" && -z "$
   die "CUBE_JFS_BUCKET is required when JuiceFS is enabled"
 fi
 # Cubestor uses an independent JuiceFS volume only as its shared layer.
-ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-0}"
+ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-1}"
 case "${ONE_CLICK_ENABLE_CUBESTOR}" in
   0|1) ;;
   *) die "ONE_CLICK_ENABLE_CUBESTOR must be 0 or 1 (got: '${ONE_CLICK_ENABLE_CUBESTOR}')" ;;
 esac
 CUBE_CUBESTOR_META_URL="${CUBE_CUBESTOR_META_URL:-}"
+# Empty stays empty. The built-in Redis password is filled only when this
+# installer derives redis://<this-node-or-control-plane>:6381/0.
 CUBE_CUBESTOR_META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD:-}"
 CUBE_CUBESTOR_VOLUME_NAME="${CUBE_CUBESTOR_VOLUME_NAME:-cubestor}"
 CUBE_CUBESTOR_STORAGE="${CUBE_CUBESTOR_STORAGE:-s3}"
@@ -2216,28 +2254,20 @@ CUBE_CUBESTOR_SYNC_TIMEOUT_MS="${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-300000}"
 CUBE_CUBESTOR_CONFIG_PATH="${CUBE_CUBESTOR_CONFIG_PATH:-${INSTALL_PREFIX}/Cubelet/config/cubestor.conf}"
 CUBE_CUBESTOR_BLOCK_SIZE="${CUBE_CUBESTOR_BLOCK_SIZE:-1M}"
 CUBE_CUBESTOR_COMPRESS="${CUBE_CUBESTOR_COMPRESS:-lz4}"
-if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
-  if [[ "${DEPLOY_ROLE}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
-    CUBE_CUBESTOR_META_URL="redis://${ONE_CLICK_CONTROL_PLANE_IP}:6381/0"
-  elif [[ "${DEPLOY_ROLE}" != "compute" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
-    CUBE_CUBESTOR_META_URL="redis://${CUBE_SANDBOX_NODE_IP}:6381/0"
-  fi
-fi
-if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_BUCKET}" \
-      && "${DEPLOY_ROLE}" != "compute" && "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == "1" \
-      && -n "${CUBE_S3_ENDPOINT:-}" ]]; then
-  CUBE_CUBESTOR_BUCKET="${CUBE_S3_ENDPOINT%/}/cubestor"
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
+  cubestor_derive_meta_defaults "${DEPLOY_ROLE}"
+  cubestor_derive_bucket_default "${DEPLOY_ROLE}"
 fi
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
   die "CUBE_CUBESTOR_META_URL is required when Cubestor is enabled"
 fi
-if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -n "${CUBE_CUBESTOR_META_PASSWORD}" \
-      && "${CUBE_CUBESTOR_META_URL}" =~ ^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@ ]]; then
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]] && cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}" \
+    && [[ -n "${CUBE_CUBESTOR_META_PASSWORD}" ]]; then
   die "do not set both CUBE_CUBESTOR_META_PASSWORD and a password in CUBE_CUBESTOR_META_URL"
 fi
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && "${DEPLOY_ROLE}" != "compute" \
       && -z "${CUBE_CUBESTOR_BUCKET}" ]]; then
-  die "CUBE_CUBESTOR_BUCKET is required when Cubestor is enabled"
+  die "CUBE_CUBESTOR_BUCKET is required when Cubestor is enabled. Set CUBE_CUBESTOR_BUCKET (and its access key) for external object storage, turn bundled MinIO back on (CUBE_SANDBOX_MINIO_ENABLED=1), or set ONE_CLICK_ENABLE_CUBESTOR=0."
 fi
 RCOW_WAL_MB="${RCOW_WAL_MB:-32768}"
 RCOW_JOURNAL_MB="${RCOW_JOURNAL_MB:-1024}"
@@ -2285,6 +2315,8 @@ case "${RCOW_LISTEN_PORT}" in
     die "invalid RCOW_LISTEN_PORT: ${RCOW_LISTEN_PORT}"
     ;;
 esac
+check_cubestor_quota_preflight
+check_cubestor_preflight
 
 # The preflight below only needs a config file to exist. Replacing one that a
 # live target was started from, before the hot swap, makes the new process
@@ -2966,6 +2998,11 @@ elif [[ -n "${obs_installer}" ]]; then
 fi
 
 log "install complete (role=${DEPLOY_ROLE})"
+if [[ "${CUBESTOR_LEGACY_KEPT_OFF}" == "1" ]]; then
+  log "Cubestor stayed off: this node was upgraded from a release that never set ONE_CLICK_ENABLE_CUBESTOR (v0.8)."
+  log "Turn it on with one command, on the control node first and then on each compute node:"
+  log "  sudo ${INSTALL_PREFIX}/scripts/cubestor/enable.sh"
+fi
 print_path_hint
 # Re-print the missing-S3 warning last so an unconfigured compute node ends on
 # the remediation path (no-op for control role and for compute nodes with S3).
@@ -2976,8 +3013,15 @@ warn_compute_s3_missing
 # if the target was rolled back it is running the previous build, and the caller
 # has to be able to tell. Exiting non-zero is the only channel for that -- the
 # unit, the layout and the sandbox are all healthy, so nothing else would say so.
+if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
+  log "WARNING: Cubestor is not running. The node is installed; rerun:"
+  log "  sudo ${INSTALL_PREFIX}/scripts/cubestor/enable.sh"
+fi
 if [[ "${S3LVOL_UPGRADE_RC}" -ne 0 ]]; then
   log "WARNING: the CubeS3lvol upgrade did not complete (rc=${S3LVOL_UPGRADE_RC})"
   log "         the previous build is still running; everything else is installed"
   exit "${S3LVOL_UPGRADE_RC}"
+fi
+if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
+  exit 1
 fi

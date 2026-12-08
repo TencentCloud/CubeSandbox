@@ -60,8 +60,8 @@ check_cubestor_existing_release() {
   if [[ "${live}" == "${desired}" ]]; then
     return 0
   fi
-  [[ "${CUBE_ROLLOUT_ALL_NODES:-false}" == true ]] || fail 'enabling or disabling Cubestor requires a full nodeRollout'
-  [[ "${CUBE_CUBESTOR_LIFECYCLE_CHANGE_ACK:-false}" == true ]] || fail 'enabling or disabling Cubestor requires draining every compute node and setting cubeCubestor.lifecycleChangeAck: true'
+  [[ "${CUBE_ROLLOUT_ALL_NODES:-false}" == true ]] || fail 'enabling or disabling Cubestor requires a full nodeRollout (nodeRollout.enabled=true and no node filters)'
+  [[ "${CUBE_CUBESTOR_LIFECYCLE_CHANGE_ACK:-false}" == true ]] || fail 'enabling or disabling Cubestor requires draining every compute node. To turn Cubestor on, set cubeCubestor.lifecycleChangeAck: true; to keep it off, set cubeCubestor.enabled: false.'
 }
 
 check_legacy_workloads() {

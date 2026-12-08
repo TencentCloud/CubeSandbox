@@ -103,7 +103,7 @@
             - name: CUBE_JFS_CACHE_DIR
               value: {{ .Values.cubeJuiceFS.cacheDir | quote }}
             {{- end }}
-            {{- if .Values.cubeCubestor.enabled }}
+            {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
             - name: CUBE_CUBESTOR_ENABLED
               value: "1"
             - name: CUBE_CUBESTOR_CONFIG_PATH
@@ -207,7 +207,7 @@
             - name: s3lvol-rpc
               mountPath: /var/run/s3lvol
           {{- end }}
-          {{- if .Values.cubeCubestor.enabled }}
+          {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
             - name: cubestor-conf
               mountPath: /etc/cubestor
               readOnly: true
@@ -549,7 +549,7 @@
             secretName: {{ include "cube.s3lvolSecretName" . }}
             defaultMode: 0400
       {{- end }}
-      {{- if .Values.cubeCubestor.enabled }}
+      {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-conf
           configMap:
             name: {{ include "cube.cubestorConfigMapName" . }}

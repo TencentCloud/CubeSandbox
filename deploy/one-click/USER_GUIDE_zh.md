@@ -45,6 +45,7 @@ sudo ./install.sh
 
 - 把 systemd unit 安装到 `/etc/systemd/system/`
 - 按控制节点角色执行 `enable --now`
+- 默认启用 Cubestor（初始化共享卷并启动 `cube-sandbox-cubestor.service`）
 - 运行一轮 quickcheck（默认开启）
 
 控制节点安装成功后，默认可访问：

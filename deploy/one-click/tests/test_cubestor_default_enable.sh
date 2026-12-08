@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# A fresh install turns Cubestor on. An upgrade that never stored the key leaves it off.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=../lib/common.sh
+source "${ONE_CLICK_DIR}/lib/common.sh"
+# shellcheck source=../scripts/common/cubestor_env.sh
+source "${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+assert_contains() { grep -Fq -- "$2" "$1" || fail "expected $1 to contain: $2"; }
+assert_eq() { [[ "$1" == "$2" ]] || fail "expected '$2', got '$1'"; }
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+new="${TMP_DIR}/new.example"
+old="${TMP_DIR}/old.env"
+out="${TMP_DIR}/out.env"
+diff="${TMP_DIR}/diff.txt"
+printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${new}"
+printf 'CUBE_SANDBOX_MYSQL_PORT=3306\n' > "${old}"
+merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+grep -qx 'ONE_CLICK_ENABLE_CUBESTOR=0' "${out}" || fail "v0.8 upgrade must keep Cubestor off"
+
+enable="${ONE_CLICK_DIR}/scripts/cubestor/enable.sh"
+install="${ONE_CLICK_DIR}/install.sh"
+helper="${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh"
+assert_contains "${enable}" 'ONE_CLICK_DEPLOY_ROLE'
+assert_contains "${enable}" 'bash "${SCRIPT_DIR}/init.sh"'
+assert_contains "${enable}" '[[ "${role}" != "compute" ]]'
+assert_contains "${enable}" 'bash "${SCRIPT_DIR}/mount.sh"'
+assert_contains "${enable}" 'minio-postcheck.sh'
+assert_contains "${enable}" 'cubestor_env.sh'
+assert_contains "${helper}" 'collides with CubeS3lvol'
+assert_contains "${install}" 'initializing Cubestor JuiceFS volume (control node)'
+assert_contains "${install}" 'DEPLOY_ROLE}" != "compute"'
+assert_contains "${install}" 'minio-postcheck.sh'
+assert_contains "${install}" 'CUBESTOR_START_RC'
+assert_contains "${install}" 'ONE_CLICK_TOGGLE_ENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]'
+assert_contains "${install}" 'ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]'
+
+reset_meta() {
+  unset CUBE_CUBESTOR_META_URL CUBE_CUBESTOR_META_PASSWORD CUBE_CUBESTOR_BUCKET \
+    ONE_CLICK_CONTROL_PLANE_IP ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR CUBE_SANDBOX_NODE_IP \
+    CUBE_SANDBOX_MINIO_ENABLED CUBE_S3_ENDPOINT || true
+  CUBE_CUBESTOR_META_URL=""
+  CUBE_CUBESTOR_META_PASSWORD=""
+  CUBE_CUBESTOR_BUCKET=""
+}
+
+reset_meta
+ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR="10.1.2.3:8089"
+cubestor_derive_meta_defaults compute
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.1.2.3:6381/0"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+
+reset_meta
+CUBE_SANDBOX_NODE_IP="10.0.0.8"
+cubestor_derive_meta_defaults control
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.0.0.8:6381/0"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+
+reset_meta
+CUBE_CUBESTOR_META_URL="redis://:s3cret@redis.example:6379/0"
+cubestor_derive_meta_defaults control
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://:s3cret@redis.example:6379/0"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" ""
+cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}" || fail "embedded password was not detected"
+
+reset_meta
+CUBE_CUBESTOR_META_URL="redis://redis.example:6379/0"
+cubestor_derive_meta_defaults control
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" ""
+if cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}"; then
+  fail "passwordless URL was treated as having a password"
+fi
+
+die() { printf '%s\n' "$*" >&2; exit 7; }
+cubestor_kernel_module_ready() { return 0; }
+ONE_CLICK_ENABLE_S3LVOL=1
+CUBE_CUBESTOR_NVME_PORT=4420
+RCOW_LISTEN_PORT=4420
+set +e
+( cubestor_check_kernel_and_ports nvme >/dev/null ) 2>"${TMP_DIR}/port.err"
+port_rc=$?
+set -e
+[[ "${port_rc}" -eq 7 ]] || fail "port collision must fail (rc=${port_rc})"
+grep -q 'collides with CubeS3lvol' "${TMP_DIR}/port.err" || fail "port collision error is missing"
+
+# Explicit 0 is operator intent, so the v0.8 hint must not be selected.
+dotenv="${TMP_DIR}/explicit-off.env"
+printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${dotenv}"
+reset_toggle_vars() { unset ONE_CLICK_ENABLE_CUBESTOR || true; }
+reset_toggle_vars
+snapshot_one_click_toggles "${dotenv}"
+ONE_CLICK_ENABLE_CUBESTOR=0
+legacy=0
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" != "1" \
+      && "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" != "0" \
+      && "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" != "0" ]]; then
+  legacy=1
+fi
+[[ "${legacy}" == "0" ]] || fail "explicit ONE_CLICK_ENABLE_CUBESTOR=0 must not look like a v0.8 upgrade"
+[[ "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" == "0" ]] \
+  || fail "dotenv 0 must be recorded as explicit intent"
+
+bin="${TMP_DIR}/bin"
+mkdir -p "${bin}" "${TMP_DIR}/prefix/scripts/systemd" "${TMP_DIR}/tree/scripts/cubestor" "${TMP_DIR}/tree/scripts/common" "${TMP_DIR}/tree/scripts/systemd"
+cat > "${bin}/modinfo" <<'EOF'
+#!/bin/sh
+echo "/lib/modules/test.ko"
+EOF
+cat > "${bin}/findmnt" <<'EOF'
+#!/bin/sh
+echo xfs
+EOF
+cat > "${bin}/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${SYSTEMCTL_LOG}"
+exit 0
+EOF
+cat > "${TMP_DIR}/prefix/scripts/systemd/minio-postcheck.sh" <<'EOF'
+#!/bin/sh
+printf 'postcheck\n' >> "${ACTION_LOG}"
+EOF
+cat > "${TMP_DIR}/tree/scripts/cubestor/init.sh" <<'EOF'
+#!/bin/sh
+printf 'init\n' >> "${ACTION_LOG}"
+EOF
+cat > "${TMP_DIR}/tree/scripts/cubestor/mount.sh" <<'EOF'
+#!/bin/sh
+printf 'mount\n' >> "${ACTION_LOG}"
+EOF
+sed '/id -u/s/.*/true/' "${enable}" > "${TMP_DIR}/tree/scripts/cubestor/enable.sh"
+chmod 0755 "${bin}/modinfo" "${bin}/findmnt" "${bin}/systemctl" \
+  "${TMP_DIR}/prefix/scripts/systemd/minio-postcheck.sh" \
+  "${TMP_DIR}/tree/scripts/cubestor/init.sh" \
+  "${TMP_DIR}/tree/scripts/cubestor/mount.sh" \
+  "${TMP_DIR}/tree/scripts/cubestor/enable.sh"
+ln -s "${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh" "${TMP_DIR}/tree/scripts/common/cubestor_env.sh"
+ln -s "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "${TMP_DIR}/tree/scripts/common/cubestor_quota.sh"
+# The copied enable.sh resolves postcheck from CUBE_INSTALL_PREFIX, not this tree.
+ln -s "${TMP_DIR}/prefix/scripts/systemd/minio-postcheck.sh" "${TMP_DIR}/tree/scripts/systemd/minio-postcheck.sh"
+
+run_enable() {
+  local env_body="$1"
+  ACTION_LOG="${TMP_DIR}/actions"
+  SYSTEMCTL_LOG="${TMP_DIR}/systemctl.log"
+  : > "${ACTION_LOG}"
+  : > "${SYSTEMCTL_LOG}"
+  printf '%s\n' "${env_body}" > "${TMP_DIR}/prefix/.one-click.env"
+  chmod 600 "${TMP_DIR}/prefix/.one-click.env"
+  PATH="${bin}:${PATH}" \
+    CUBE_INSTALL_PREFIX="${TMP_DIR}/prefix" \
+    ACTION_LOG="${ACTION_LOG}" \
+    SYSTEMCTL_LOG="${SYSTEMCTL_LOG}" \
+    bash "${TMP_DIR}/tree/scripts/cubestor/enable.sh"
+}
+
+run_enable $'ONE_CLICK_DEPLOY_ROLE=control\nCUBE_SANDBOX_NODE_IP=10.0.0.8\nCUBE_SANDBOX_MINIO_ENABLED=1\nCUBE_S3_ENDPOINT=http://10.0.0.8:9000\n'
+grep -qx postcheck "${ACTION_LOG}" || fail "control enable must create the MinIO bucket"
+grep -qx init "${ACTION_LOG}" || fail "control enable must initialize the volume"
+grep -qx mount "${ACTION_LOG}" || fail "control enable must mount"
+grep -q 'start cube-sandbox-minio.service' "${SYSTEMCTL_LOG}" || fail "control enable must start MinIO"
+# shellcheck disable=SC1090
+source "${TMP_DIR}/prefix/.one-click.env"
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.0.0.8:6381/0"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+assert_eq "${ONE_CLICK_ENABLE_CUBESTOR}" "1"
+
+run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=10.9.8.7:8089\nCUBE_SANDBOX_MINIO_ENABLED=0\n'
+if grep -q postcheck "${ACTION_LOG}" || grep -q init "${ACTION_LOG}"; then
+  fail "compute enable must not initialize MinIO or the volume"
+fi
+grep -qx mount "${ACTION_LOG}" || fail "compute enable must mount"
+# shellcheck disable=SC1090
+source "${TMP_DIR}/prefix/.one-click.env"
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.9.8.7:6381/0"
+
+run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nexport CUBE_CUBESTOR_META_URL="redis://:s3cret@redis.example:6379/0"\nCUBE_CUBESTOR_BUCKET="my bucket#1"\n'
+unset CUBE_CUBESTOR_META_PASSWORD || true
+# shellcheck disable=SC1090
+source "${TMP_DIR}/prefix/.one-click.env"
+assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://:s3cret@redis.example:6379/0"
+assert_eq "${CUBE_CUBESTOR_BUCKET}" "my bucket#1"
+if [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
+  fail "external metadata URL must not receive the built-in Redis password"
+fi
+
+echo "test_cubestor_default_enable: ok"

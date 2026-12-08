@@ -1259,6 +1259,13 @@ test_cubestor_release_and_runtime_wiring() {
   # match a line, not compare the whole output.
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"'
   assert_contains "${env_example}" 'CUBE_CUBESTOR_MOUNT_OPTS=--writeback=false'
+  assert_contains "${env_example}" 'ONE_CLICK_ENABLE_CUBESTOR=1'
+  assert_contains "${install_sh}" 'ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-1}"'
+  assert_contains "${install_sh}" 'check_cubestor_preflight'
+  assert_contains "${install_sh}" 'bash "${INSTALL_PREFIX}/scripts/cubestor/init.sh"'
+  assert_contains "${install_sh}" 'scripts/cubestor/enable.sh'
+  assert_file "${ONE_CLICK_DIR}/scripts/cubestor/enable.sh"
+  assert_contains "${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh" 'check_unit_active cube-sandbox-cubestor.service'
   assert_contains "${mount_sh}" 'Cubestor requires JuiceFS writeback disabled'
   # Upgrade merge migrates host-binary cubestord defaults to container defaults,
   # updates old official TCR tags, drops CUBE_CUBESTOR_CUBESTORD_PATH, and keeps

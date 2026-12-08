@@ -793,4 +793,39 @@ test_crlf_inputs_do_not_leak_carriage_returns
 test_cidr_preflight_skip_conflict_param
 test_active_tuning_key_overrides_stale_runtime_value
 
+# A missing key stays off when the new template default is on.
+test_v08_missing_cubestor_key_stays_off() {
+  local new="${TMP_DIR}/cs-new.example" old="${TMP_DIR}/cs-old.env"
+  local out="${TMP_DIR}/cs-out.env" diff="${TMP_DIR}/cs-diff.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\nCUBE_SANDBOX_MYSQL_PORT=3306\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3307\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 0
+  assert_value "${out}" CUBE_SANDBOX_MYSQL_PORT 3307
+}
+
+test_stored_cubestor_off_does_not_adopt_new_default() {
+  local new="${TMP_DIR}/cs-new2.example" old="${TMP_DIR}/cs-old2.env" base="${TMP_DIR}/cs-base2.env"
+  local out="${TMP_DIR}/cs-out2.env" diff="${TMP_DIR}/cs-diff2.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${new}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${base}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=0\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "${base}" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 0
+  assert_not_contains "${diff}" "ONE_CLICK_ENABLE_CUBESTOR: 0 -> 1"
+}
+
+test_stored_cubestor_on_stays_on() {
+  local new="${TMP_DIR}/cs-new3.example" old="${TMP_DIR}/cs-old3.env"
+  local out="${TMP_DIR}/cs-out3.env" diff="${TMP_DIR}/cs-diff3.txt"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${new}"
+  printf 'ONE_CLICK_ENABLE_CUBESTOR=1\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" ONE_CLICK_ENABLE_CUBESTOR 1
+}
+
+test_v08_missing_cubestor_key_stays_off
+test_stored_cubestor_off_does_not_adopt_new_default
+test_stored_cubestor_on_stays_on
+
 echo "env merge tests OK"

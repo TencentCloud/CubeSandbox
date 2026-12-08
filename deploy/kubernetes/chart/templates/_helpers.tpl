@@ -1567,8 +1567,15 @@ generated-secret
 {{- toJson $spec | sha256sum -}}
 {{- end -}}
 
+{{- define "cube.cubestorControlEnabled" -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- if and .Values.controlPlane.enabled $cs.enabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- define "cube.cubestorEnabled" -}}
-{{- if ((.Values.cubeCubestor).enabled) -}}true{{- else -}}false{{- end -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- $storage := $cs.storage | default dict -}}
+{{- if and .Values.cubeNode.enabled $cs.enabled (or .Values.controlPlane.enabled (ne ($storage.bucket | default "") "")) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
 {{- define "cube.cubestorName" -}}
@@ -1754,7 +1761,7 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
 {{- $spec := dict
-  "enabled" ((.Values.cubeCubestor).enabled)
+  "enabled" (eq (include "cube.cubestorEnabled" .) "true")
   "cubestordImage" .Values.images.cubestord
   "juicefsImage" .Values.images.juicefs
   "volumeName" .Values.cubeCubestor.volumeName

@@ -1,4 +1,4 @@
-{{- if and (eq (include "cube.cubestorEnabled" .) "true") (eq ((((.Values.cubeCubestor).metadata).url) | default "") "") }}
+{{- if and (eq (include "cube.cubestorControlEnabled" .) "true") (eq ((((.Values.cubeCubestor).metadata).url) | default "") "") }}
 {{- $meta := .Values.cubeCubestor.metadata }}
 {{- $redis := $meta.redis }}
 {{- $persistence := $redis.persistence }}

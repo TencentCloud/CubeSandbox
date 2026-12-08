@@ -32,6 +32,7 @@ helm template ha-defaults-no-scratch "$CHART_DIR" "${COMMON_SETS[@]}" \
   > "$TMP_DIR/no-scratch.yaml"
 helm template ha-defaults-no-cp "$CHART_DIR" "${COMMON_SETS[@]}" \
   --set controlPlane.enabled=false \
+  --set cubeCubestor.enabled=false \
   --set externalControlPlane.enabled=true \
   --set-string externalControlPlane.masterEndpoint=http://10.0.0.1:8089 \
   --set-string externalControlPlane.opsEndpoint=http://10.0.0.1:3010 \

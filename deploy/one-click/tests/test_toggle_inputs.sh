@@ -304,6 +304,8 @@ EOF
   [[ "${CUBE_LOGS_ES_ENDPOINT}" == "https://external-es.example:9200" ]] || fail "ES endpoint changed"
   [[ "${CUBE_LOGS_ES_INDEX}" == "existing-logs" && "${CUBE_LOGS_ES_USER}" == "existing-user" && "${CUBE_LOGS_ES_PASSWORD}" == "existing-password" ]] || fail "ES index or credentials changed"
   [[ -z "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[CUBE_LOGS_BACKEND]+x}" ]] || fail "copied Loki default counted as explicit"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "0" ]] || fail "v0.8 runtime without ONE_CLICK_ENABLE_CUBESTOR must stay off (got '${ONE_CLICK_ENABLE_CUBESTOR}')"
+  [[ -z "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]+x}" ]] || fail "copied Cubestor default counted as explicit"
 
   reset_toggle_vars
   CUBE_SANDBOX_MINIO_ENABLED=1
@@ -542,6 +544,31 @@ test_copied_template_keeps_allow_get_host_port() {
   reset_toggle_vars
 }
 
+test_cubestor_process_env_turns_legacy_off_on() {
+  local dotenv="${TMP_DIR}/cubestor-process.env"
+  echo "CUBE_SANDBOX_MYSQL_PORT=3307" > "${dotenv}"
+  reset_toggle_vars
+  ONE_CLICK_ENABLE_CUBESTOR=1
+  MERGED_STOR=0
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]] \
+    || fail "process-env ONE_CLICK_ENABLE_CUBESTOR=1 must beat a merged 0"
+  unset MERGED_STOR
+  reset_toggle_vars
+}
+
+test_cubestor_dotenv_off_beats_merged_on() {
+  local dotenv="${TMP_DIR}/cubestor-off.env"
+  echo "ONE_CLICK_ENABLE_CUBESTOR=0" > "${dotenv}"
+  reset_toggle_vars
+  MERGED_STOR=1
+  run_toggle_roundtrip "${dotenv}"
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "0" ]] \
+    || fail "non-default .env ONE_CLICK_ENABLE_CUBESTOR=0 must turn a merged 1 off"
+  unset MERGED_STOR
+  reset_toggle_vars
+}
+
 test_proxy_image_override() (
   local dotenv="${TMP_DIR}/proxy.env"
   reset_toggle_vars
@@ -551,6 +578,8 @@ test_proxy_image_override() (
 )
 
 test_proxy_image_override
+test_cubestor_process_env_turns_legacy_off_on
+test_cubestor_dotenv_off_beats_merged_on
 test_toggle_keys_registry
 test_allow_get_host_port_can_be_turned_off_on_upgrade
 test_copied_template_keeps_allow_get_host_port

@@ -115,6 +115,12 @@ redis:
 # minio:
 #   persistence:
 #     hostPath: /data/minio
+# Without a StorageClass, give Cubestor's Redis a hostPath too:
+# cubeCubestor:
+#   metadata:
+#     redis:
+#       persistence:
+#         hostPath: /data/cubestor-redis
 
 # Optional: cubevs/sandbox CIDR (Chart default is 172.16.0.0/18).
 # Override when it collides with your VPC; keep tproxyOnIP as the CIDR gateway.
@@ -157,12 +163,9 @@ redis:
 #     bucket: https://bucket.example.com/cube-jfs
 #     existingSecret: cube-jfs-object     # keys: access-key, secret-key
 
-# Optional: Cubestor layered cross-node CoW backend (local XFS overlay +
-# dedicated JuiceFS shared tier), managed as per-node StatefulSets by
-# cube-node-operator. Uses a dedicated Redis StatefulSet/PVC and the cubestor
-# bucket in chart-managed MinIO by default.
+# On by default. Set enabled: false to skip it. Without MinIO, set storage.bucket.
 # cubeCubestor:
-#   enabled: true
+#   enabled: false
 #
 # External services:
 # cubeCubestor:

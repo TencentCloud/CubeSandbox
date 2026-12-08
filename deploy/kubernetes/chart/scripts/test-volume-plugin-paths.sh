@@ -22,7 +22,7 @@ if printf '%s\n' "$defaults" | grep -Eq 'volume-s3-credentials|CUBE_COS_PASSWD_F
   exit 1
 fi
 
-configured=$(render --set hostPaths.dataCubelet=/srv/cubelet \
+configured=$(render --set cubeCubestor.enabled=false --set hostPaths.dataCubelet=/srv/cubelet \
   --set volumeCos.enabled=true --set volumeCos.existingSecret=cos-conf \
   --set volumeS3.credentialsExistingSecret=volume-refs)
 for path in state/volume-s3/passwd run/volume-s3 state/volume-cos/.passwd-cosfs run/volume-cos; do
@@ -30,13 +30,13 @@ for path in state/volume-s3/passwd run/volume-s3 state/volume-cos/.passwd-cosfs 
 done
 assert_secret "$configured"
 
-external=$(render --set minio.enabled=false --set controlPlane.artifactStore.s3Backed=false \
+external=$(render --set minio.enabled=false --set cubeCubestor.enabled=false --set controlPlane.artifactStore.s3Backed=false \
   --set volumeS3.existingSecret=s3-conf \
   --set volumeS3.credentialsExistingSecret=volume-refs)
 printf '%s\n' "$external" | grep -Fq 'name: CUBE_S3_PASSWD_DIR'
 assert_secret "$external"
 
-if output=$(render --set minio.enabled=false --set controlPlane.artifactStore.s3Backed=false \
+if output=$(render --set minio.enabled=false --set cubeCubestor.enabled=false --set controlPlane.artifactStore.s3Backed=false \
   --set volumeS3.credentialsExistingSecret=volume-refs 2>&1); then
   printf '%s\n' 'expected credentialsExistingSecret without an S3 backend to fail' >&2
   exit 1

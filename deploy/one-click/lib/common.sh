@@ -600,7 +600,7 @@ load_env_file() {
 # process environment counts as explicit operator intent and is re-applied
 # after the merge (snapshot_one_click_toggles / apply_one_click_toggles).
 #
-# MinIO, the logs backend, and observability retain the merge's
+# MinIO, the logs backend, observability, and Cubestor retain the merge's
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
@@ -625,7 +625,7 @@ ONE_CLICK_TOGGLE_KEYS=(
 #   ONE_CLICK_TOGGLE_ENV_SNAPSHOT     key -> value from the process environment
 #   ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT  key -> value from the bundle .env
 # Most toggles accept presence as intent, including their default value.
-# MinIO, the logs backend, and observability only accept non-default dotenv values as intent.
+# MinIO, the logs backend, observability, and Cubestor only accept non-default dotenv values as intent.
 snapshot_one_click_toggles() {
   local env_file="$1"
   local key value default_value
@@ -654,7 +654,7 @@ snapshot_one_click_toggles() {
     if [[ -f "${env_file}" ]] && grep -q "^${key}=" "${env_file}"; then
       value="$(read_env_key "${env_file}" "${key}")"
       case "${key}" in
-        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY)
+        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR)
           default_value="$(read_env_key "${template}" "${key}")"
           [[ "${value}" == "${default_value}" ]] && continue
           ;;
@@ -2550,6 +2550,11 @@ LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
     r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
 )
 
+# Missing or stored-off values stay off across upgrade.
+UPGRADE_KEEP_OFF_UNLESS_SET = {
+    "ONE_CLICK_ENABLE_CUBESTOR": "0",
+}
+
 
 def normalize_legacy_value(key, val, tmpl_val):
     if key == "CUBE_PROXY_CERT_DIR" and val in LEGACY_CUBE_PROXY_CERT_DIR_DEFAULTS:
@@ -2601,14 +2606,22 @@ for line in template:
     # cased here: their this-run intent is captured and re-applied around this
     # merge by snapshot_one_click_toggles / apply_one_click_toggles in
     # install.sh, and persisted via upsert_env_kv afterwards.)
-    if key in new_overrides and new_overrides[key] != new_defaults.get(key):
+    keep_off = UPGRADE_KEEP_OFF_UNLESS_SET.get(key)
+    explicit_override = key in new_overrides and new_overrides[key] != new_defaults.get(key)
+    if explicit_override:
         chosen = new_overrides[key]
         explicit.append(key)
     elif key in old_values:
         ov, migrated = normalize_legacy_value(key, old_values[key], tmpl_val)
         if migrated:
             migrated_legacy.append((key, old_values[key], ov))
-        if (has_baseline and key in old_baseline_vals
+        bare = ov.strip().strip('"').strip("'")
+        # A stored off value stays off.
+        if keep_off is not None and bare == keep_off:
+            chosen = keep_off
+            if keep_off != tmpl_val:
+                preserved.append((key, keep_off))
+        elif (has_baseline and key in old_baseline_vals
                 and ov == old_baseline_vals[key] and ov != tmpl_val):
             chosen = tmpl_val
             updated_default.append((key, ov, tmpl_val))
@@ -2616,6 +2629,10 @@ for line in template:
             chosen = ov
             if ov != tmpl_val:
                 preserved.append((key, ov))
+    elif keep_off is not None:
+        # A key the old runtime never had stays off.
+        chosen = keep_off
+        added.append((key, keep_off))
     else:
         added.append((key, tmpl_val))
     out_lines.append("%s=%s" % (key, chosen))

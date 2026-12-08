@@ -34,9 +34,15 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/check.sh dep
 
 ## one-click 安装部署
 
-默认 one-click 不会启用 Cubestor 存储方案，需要手动开启。
+全新安装默认已开启 Cubestor，安装完成后即可直接进行[节点检查与验证](#节点检查与验证)并使用 `--backend cubestor`（如需关闭，在安装前于 `.env` 设置 `ONE_CLICK_ENABLE_CUBESTOR=0`）。
 
-**应先在控制节点完成配置，然后再操作计算节点。**
+从 v0.8 升级默认保持关闭；如需开启，先在控制节点、再在每台计算节点执行：
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
+> 全新安装和 `enable.sh` 均会自动完成初始化与挂载；仅在需要手工分步操作或切换外部元数据/对象存储时参考下方步骤（先控制节点，再计算节点）。
 
 可以在安装前编辑 one-click 包中的 `.env`，也可以在安装完成后修改全局配置文件：
 
@@ -170,18 +176,16 @@ CUBE_CUBESTOR_SECRET_KEY="<COS-SecretKey>"
 
 请按 [Kubernetes Helm 安装](/zh/guide/kubernetes/install) 准备集群与 `runtime-values.yaml`。
 
-### 启用 Cubestor
+### 默认配置与开关
 
-在 `runtime-values.yaml` 中开启 `cubeCubestor` 后，按[Helm 安装](/zh/guide/kubernetes/install#_5-helm-安装)执行部署：
+新部署默认已开启 Cubestor，会自动创建专用元数据 Redis、格式化 Job 和各计算节点上的 `cube-cubestor`。如需关闭，在 `runtime-values.yaml` 中设置：
 
 ```yaml
 cubeCubestor:
-  enabled: true
+  enabled: false
 ```
 
-启用后 Chart 会自动部署独立的元数据 Redis、首次格式化 Job 以及每个计算节点上的 `cube-cubestor`（组件分层见 [Kubernetes 架构说明](/zh/guide/kubernetes/architecture)）。
-
-> 若集群已安装且之前未启用 Cubestor，开启或关闭时须先排空计算节点并临时设置 `cubeCubestor.lifecycleChangeAck: true`，完整步骤见 [Kubernetes 升级 · 修改独立存储开关或配置](/zh/guide/kubernetes/upgrade#修改独立存储开关或配置)。
+> 若从原本关闭 Cubestor 的旧集群升级，保持关闭请显式设置 `cubeCubestor.enabled: false`；如需开启，见[Kubernetes 升级 · 修改独立存储开关或配置](/zh/guide/kubernetes/upgrade#修改独立存储开关或配置)。
 
 ### 验证部署
 
@@ -361,16 +365,13 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 
 ### 新增节点
 
-1. 按正常流程安装并加入新的 Cube 计算节点；
-2. 在新节点的 `.one-click.env` 中写入 `ONE_CLICK_ENABLE_CUBESTOR=1`
-3. 如果修改了元数据/后端存储等配置，需要同步集群一致的 `CUBE_CUBESTOR_*` 参数；
-4. 在新节点执行：
+新安装的计算节点默认会自动开启并挂载 Cubestor。如果集群使用了外部元数据或对象存储，在运行 `install-compute.sh` 前将相同的 `CUBE_CUBESTOR_*` 配置写入新节点的 `.env` 即可。
+
+若该节点安装时关闭了 Cubestor，执行一次开启脚本即可（**不要再次执行 `init.sh`**）：
 
 ```bash
-sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
-
-> 新增节点只需执行 `mount.sh`，**不要再次执行 `init.sh`**。
 
 ### 升级 Cubestor
 

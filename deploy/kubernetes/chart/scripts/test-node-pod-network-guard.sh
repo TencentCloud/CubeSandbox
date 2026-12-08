@@ -51,7 +51,7 @@ render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=12
 render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
-render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true
+render "$TMP_DIR/s3lvol.yaml" --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
   --set bootstrap.nodeInit.checkHostPorts=false
@@ -184,7 +184,7 @@ if base.get("CHECK_HOST_PORTS") != "true":
     raise SystemExit(f"CHECK_HOST_PORTS must default to true, got {base.get('CHECK_HOST_PORTS')!r}")
 if base.get("CUBE_NODE_HOST_NETWORK") != "false":
     raise SystemExit("the default render must tell node-init it is on the Pod network")
-if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966":
+if base.get("HOST_PORT_RESERVED_PORTS") != "9998 9999 9966 4420":
     raise SystemExit(f"unexpected default port set: {base.get('HOST_PORT_RESERVED_PORTS')!r}")
 if base.get("PREP_GENERATION") != "2":
     raise SystemExit(f"prepGeneration must be pinned at 2 so already-ready nodes re-run node-init, got {base.get('PREP_GENERATION')!r}")
@@ -194,7 +194,7 @@ if podnet.get("CHECK_HOST_PORTS") != "false":
     raise SystemExit("bootstrap.nodeInit.checkHostPorts=false must reach node-init")
 PY
 
-render "$TMP_DIR/s3lvol-pods.yaml" --set cubeS3lvol.enabled=true --set-string cubeS3lvol.listenPort=5520
+render "$TMP_DIR/s3lvol-pods.yaml" --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false --set-string cubeS3lvol.listenPort=5520
 extract_bootstrap "$TMP_DIR/s3lvol-pods.yaml" > "$TMP_DIR/s3lvol-bootstrap.yaml"
 grep -q 'HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" || fail "expected the port env"
 if ! grep -A1 'name: HOST_PORT_RESERVED_PORTS' "$TMP_DIR/s3lvol-bootstrap.yaml" | grep -q '"9998 9999 9966 5520"'; then

@@ -1377,9 +1377,11 @@ cubeJuiceFS:
 # dedicated JuiceFS shared tier). Managed as a per-node StatefulSet by
 # cube-node-operator with storageBackend=cubestor so rollouts share one
 # pause-resume cycle with cube-node and wait for pending snapshot uploads
-# before replacing storage Pods. Off by default.
+# before replacing storage Pods. On by default. cubeNode.enabled=false still
+# deploys the metadata Redis and format Job for hybrid compute nodes; only the
+# per-node cubestord StatefulSet is skipped.
 cubeCubestor:
-  enabled: false
+  enabled: true
   # Acknowledge enabling/disabling Cubestor after draining all compute nodes.
   # Does not validate or migrate changes to the backing storage or volume identity.
   lifecycleChangeAck: false

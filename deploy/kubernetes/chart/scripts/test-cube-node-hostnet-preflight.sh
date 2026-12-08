@@ -123,7 +123,7 @@ assert_cubestor '' true false false pass
 assert_cubestor 'template:false' false false false pass
 assert_cubestor 'template:true' true false false pass
 assert_cubestor 'template:false' true true false 'requires a full nodeRollout'
-assert_cubestor 'template:false' true false true 'requires draining every compute node'
+assert_cubestor 'template:false' true false true 'cubeCubestor.lifecycleChangeAck: true'
 assert_cubestor 'template:false' true true true pass
 assert_cubestor 'template:true' false true true pass
 

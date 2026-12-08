@@ -474,7 +474,7 @@ externalControlPlane:
 | `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
-| `cubeCubestor.enabled` | `false` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
+| `cubeCubestor.enabled` | `true` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
 | `cubeCubestor.lifecycleChangeAck` | `false` | 启用或关闭 Cubestor 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |
 | `webui.enabled` | `true` | WebUI（要求 `cubeOps.enabled=true`） |

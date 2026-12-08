@@ -640,15 +640,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if eq (include "cube.cubestorEnabled" .) "true" }}
+{{- $cubestorNode := eq (include "cube.cubestorEnabled" .) "true" }}
+{{- $cubestorControl := eq (include "cube.cubestorControlEnabled" .) "true" }}
+{{- if or $cubestorNode $cubestorControl }}
 {{- $cs := .Values.cubeCubestor }}
 {{- $meta := default dict $cs.metadata }}
 {{- $storage := default dict $cs.storage }}
 {{- $fe := default dict $cs.frontend }}
 {{- $dm := default dict $cs.daemon }}
-{{- if not .Values.cubeNode.enabled }}
-{{- fail "cubeCubestor.enabled=true requires cubeNode.enabled=true" }}
-{{- end }}
 {{- if not .Values.images.cubestord.repository }}
 {{- fail "cubeCubestor.enabled=true requires images.cubestord.repository" }}
 {{- end }}
@@ -736,7 +735,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if eq (include "cube.s3lvolEnabled" .) "true" }}
 {{- $s3lvolPort := (((.Values.cubeS3lvol).listenPort) | default 4420) | int }}
 {{- if eq $fePort $s3lvolPort }}
-{{- fail (printf "cubeCubestor.frontend.port (%d) collides with cubeS3lvol.listenPort (%d); set a distinct port" $fePort $s3lvolPort) }}
+{{- fail (printf "cubeCubestor.frontend.port (%d) collides with cubeS3lvol.listenPort (%d). Set cubeCubestor.frontend.port to a different port, or set cubeS3lvol.enabled=false (deprecated) or cubeCubestor.enabled=false." $fePort $s3lvolPort) }}
 {{- end }}
 {{- end }}
 {{- $verifyPolicy := ($dm.verifyPolicy) | default "abort" }}
@@ -808,6 +807,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@" (($meta.url) | default "") }}
 {{- fail "cubeCubestor.metadata.url must not embed a password; put it in metadata.existingSecret/passwordKey or metadata.password" }}
 {{- end }}
+{{- if and $cubestorNode (not $cubestorControl) (eq (($meta.url) | default "") "") }}
+{{- fail "compute-only Cubestor requires cubeCubestor.metadata.url pointing at the control-plane Redis. The metadata Redis and format Job run with the control plane." }}
+{{- end }}
 {{- if eq (($meta.url) | default "") "" }}
 {{- if ne (($meta.existingSecret) | default "") "" }}
 {{- fail "cubeCubestor.metadata.existingSecret is only supported with an external metadata.url; the chart-managed dedicated Cubestor Redis uses its chart-created Secret" }}
@@ -847,7 +849,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if eq (($storage.bucket) | default "") "" }}
 {{- if ne (include "cube.minioBuiltinEnabled" .) "true" }}
-{{- fail "cubeCubestor.storage.bucket is required when chart-managed MinIO is disabled" }}
+{{- fail "cubeCubestor.storage.bucket is required when chart-managed MinIO is disabled. Set cubeCubestor.storage.bucket plus storage.existingSecret or accessKey/secretKey, or set cubeCubestor.enabled=false." }}
 {{- end }}
 {{- else if eq (($storage.existingSecret) | default "") "" }}
 {{- if or (eq (($storage.accessKey) | default "") "") (eq (($storage.secretKey) | default "") "") }}
