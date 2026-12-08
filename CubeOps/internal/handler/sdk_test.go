@@ -1056,6 +1056,27 @@ func TestSDK_CMRetCodePausing_MapsToHTTP503(t *testing.T) {
 	}
 }
 
+func TestSDK_ResumeRollbackPending_MapsToHTTP503(t *testing.T) {
+	pending := func(_ context.Context, _ interface{}) (json.RawMessage, error) {
+		return nil, &cubemaster.CMError{RetCode: 130600, RetMsg: "resume rollback pending"}
+	}
+	for _, endpoint := range []struct{ method, path string }{
+		{"DELETE", "/api/v1/sdk/sandboxes/sb-1"},
+		{"POST", "/api/v1/sdk/sandboxes/sb-1/resume"},
+	} {
+		t.Run(endpoint.method+endpoint.path, func(t *testing.T) {
+			cm := &fakeCM{deleteSandbox: pending, updateSandbox: pending}
+			w := httptestRecorder(t, newSDKRouter(t, cm), endpoint.method, endpoint.path)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "2" {
+				t.Fatalf("status=%d Retry-After=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "resume rollback pending") {
+				t.Fatalf("error message lost: %s", w.Body.String())
+			}
+		})
+	}
+}
+
 // TestSDK_CMRetCodeResumeFailed_MapsToHTTP503 verifies that ret_code 130589
 // (resume failed) maps to 503 + Retry-After=5, NOT 502. See R11.
 func TestSDK_CMRetCodeResumeFailed_MapsToHTTP503(t *testing.T) {

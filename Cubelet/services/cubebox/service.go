@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -224,12 +226,18 @@ func init() {
 				},
 			}
 
+			s.rollbacks, err = newResumeRollbackCoordinator(ic.Context, s, rollbackJournalDir(s))
+			if err != nil {
+				return nil, fmt.Errorf("recover resume rollback tasks: %w", err)
+			}
+
 			// Publish the cubebox manager as the authoritative source of
 			// allocated-resource metrics so the cubelet heartbeat loop can
 			// pick it up without taking a hard dependency on this package.
 			resourcesource.Set(cb)
 			restarts.bind(s)
 			restarts.Recover()
+			go s.rollbacks.Run()
 			restarts.startStatusReporter()
 			restarts.startStabilizer()
 			s.startIdleObserver(ic.Context)
@@ -266,6 +274,7 @@ type service struct {
 	cubebox.UnimplementedCubeboxMgrServer
 	numaNodeIndex         uint32
 	sandboxLifecycleLocks *utils.ResourceLocks
+	rollbacks             *rollback.Coordinator
 	restarts              *restartMgr
 	idle                  *idleObserver
 
@@ -415,14 +424,48 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		telemetry.EndWithCode(span, int(rsp.GetRet().GetRetCode()))
 	}()
 
-	// Stamped before any early failure so a failed restore is still attributed to the resume path.
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
+	resumeID, idErr := resolveResumeSandboxID(req)
+	if idErr != nil {
+		if status, ok := ret.FromError(idErr); ok {
+			rsp.Ret.RetCode = status.Code()
+			rsp.Ret.RetMsg = status.Message()
+		} else {
+			log.G(ctx).Errorf("resolve resume sandbox id: %v", idErr)
+			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+			rsp.Ret.RetMsg = "invalid resume sandbox id"
+		}
+		return rsp, nil
+	}
+	if resumeID != "" {
+		// createid must allocate under the same canonical ID as the journal.
+		req.Annotations[constants.MasterAnnotationDesiredSandboxID] = resumeID
+		// Stamp resume attributes before the rollback gate or any other early failure.
 		span.SetAttributes(
 			attribute.String(telemetry.AttrAction, "resume"),
 			attribute.String(telemetry.AttrSnapshotID,
 				strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])),
 		)
+		if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
+			return rsp, nil
+		}
+		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
+			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, resumeID)))
+		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, resumeID)
+		lockSpan.End()
+		if lockErr != nil {
+			if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
+				return rsp, nil
+			}
+			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry Resume after 2 seconds"
+			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+			return rsp, nil
+		}
+		defer unlock()
+		if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
+			return rsp, nil
+		}
 	}
+
 	if b := strings.TrimSpace(req.GetBackend()); b != "" {
 		if req.Annotations == nil {
 			req.Annotations = map[string]string{}
@@ -452,19 +495,6 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 	pauseEnvdHash := takePauseEnvdInitHash(req)
-	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
-			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, sid)))
-		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, sid)
-		lockSpan.End()
-		if lockErr != nil {
-			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry Resume after 2 seconds"
-			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
-			return rsp, nil
-		}
-		defer unlock()
-	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
@@ -595,6 +625,24 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	s.cubeboxMgr.armPausedTombstone(ctx, req, createInfo)
 	ctx = workflow.WithCreateContext(ctx, createInfo)
+	var createErr error
+	// Services without a coordinator retain the original workflow failover.
+	// Production initialization requires a coordinator before serving requests.
+	if constants.IsCubeRuntime(ctx) && resumeID != "" && createInfo.Failover && s.rollbacks != nil {
+		createInfo.RollbackTask, createErr = s.prepareResumeRollback(ctx, resumeID, req.RequestID)
+		if createErr != nil {
+			log.G(ctx).Errorf("prepare resume rollback %s: %v", resumeID, createErr)
+			if status, ok := ret.FromError(createErr); ok && (status.Code() == errorcode.ErrorCode_PreConditionFailed || status.Code() == errorcode.ErrorCode_InvalidParamFormat) {
+				rsp.Ret.RetCode = status.Code()
+				rsp.Ret.RetMsg = status.Message()
+			} else {
+				rsp.Ret.RetCode = errorcode.ErrorCode_CreateStorageFailed
+				rsp.Ret.RetMsg = "failed to persist resume rollback state"
+			}
+			return rsp, nil
+		}
+		defer s.activateUnfinishedResume(ctx, createInfo.RollbackTask)
+	}
 	armedID := ""
 	if s.restarts != nil && restartpolicy.KeepsRequest(req.GetRestartPolicy()) && !createInfo.IsCreateSnapshot() {
 		id := ""
@@ -614,9 +662,9 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			armedID = id
 		}
 	}
-	var createErr error
 	if constants.IsCubeRuntime(ctx) {
 		createErr = s.engine.Create(ctx, createInfo)
+		createErr = s.finishResumeCreate(ctx, createInfo, createErr)
 	} else {
 		if createInfo.SandboxID == "" {
 			createInfo.SandboxID = utils.GenerateID()
@@ -643,8 +691,11 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	if strings.Contains(rsp.Ret.RetMsg, "because File name too long") {
 		rsp.Ret.RetCode = errorcode.ErrorCode_SquashfsMountFailed
 	}
-	// Restores the PAUSED tombstone if failover did not.
-	if !ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.PausedTombstone != nil {
+	// Fallback restore when create failed without running failover (for example
+	// on PreConditionFailed after local.Create removed the PAUSED row). Both
+	// this path and failover's Destroy check PausedTombstoneGuard so neither can
+	// overwrite a row owned by a newer attempt.
+	if createInfo.RollbackTask == nil && !ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, createInfo.PausedTombstone,
 			createInfo.PausedTombstoneGuard); err != nil {
 			log.G(ctx).Warnf("restore paused tombstone after failed resume: %v", err)
@@ -960,11 +1011,27 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
 	ctx = log.WithLogger(ctx, stepLog)
 
-	if getErr == nil && constants.IsCubeRuntime(ctx) {
+	if (getErr == nil && constants.IsCubeRuntime(ctx)) || s.resumeRollbackPending(req.SandboxID) {
+		if getErr == nil && !sandboxDeletable(sb, req.GetFilter()) {
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = "unmatched filter"
+			return rsp, nil
+		}
+		if s.resumeRollbackPending(req.SandboxID) {
+			// Join the shared cleanup without holding its lifecycle lock. This
+			// also bypasses the slow retry interval for an explicit DELETE.
+			if err := s.joinResumeRollback(ctx, req.SandboxID); err != nil {
+				s.setResumeRollbackPending(rsp.Ret, req.SandboxID)
+				return rsp, nil
+			}
+		}
 		// Serialize Destroy with Pause/Resume. CoW Pause already exited the shim;
 		// Destroy never wakes a paused sandbox (no resume-before-delete).
 		lockDeadline, ok := deleteLifecycleLockDeadline(ctx, time.Now())
 		if !ok {
+			if s.rejectIfResumeRollbackPending(rsp.Ret, req.SandboxID) {
+				return rsp, nil
+			}
 			rsp.Ret.RetMsg = "cannot start delete: insufficient time remains for the Cubelet RPC response; retry DELETE after 5 seconds"
 			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 			return rsp, nil
@@ -973,12 +1040,18 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		defer lockCancel()
 		unlock, lockErr := s.sandboxLifecycleLocks.LockContext(lockCtx, req.SandboxID)
 		if lockErr != nil {
+			if s.rejectIfResumeRollbackPending(rsp.Ret, req.SandboxID) {
+				return rsp, nil
+			}
 			rsp.Ret.RetMsg = "sandbox lifecycle operation is in progress; retry DELETE after 2 seconds"
 			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 			return rsp, nil
 		}
 		defer unlock()
 
+		if s.rejectIfResumeRollbackPending(rsp.Ret, req.SandboxID) {
+			return rsp, nil
+		}
 		sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
 		ctx = log.WithLogger(ctx, stepLog)
 	}
@@ -1190,17 +1263,29 @@ func (s *service) List(ctx context.Context, req *cubebox.ListCubeSandboxRequest)
 	res = &cubebox.ListCubeSandboxResponse{}
 
 	if req.GetId() != "" {
-		return &cubebox.ListCubeSandboxResponse{Items: s.filterGRPCContainer(nil, req)}, nil
+		items, err := s.filterGRPCContainer(nil, req)
+		return &cubebox.ListCubeSandboxResponse{Items: items}, err
 	}
 
 	cubeboxInStore := s.cubeboxMgr.cubeboxManger.List()
+	visible := cubeboxInStore[:0]
+	for _, cb := range cubeboxInStore {
+		if s.resumeCleanupPending(cb.ID) {
+			continue
+		}
+		visible = append(visible, cb)
+	}
+	cubeboxInStore = visible
 	if len(cubeboxInStore) > maxListCubebox {
-
 		sort.Slice(cubeboxInStore, func(i, j int) bool {
-			if cubeboxInStore[i].Status.IsTerminated() {
-				return false
+			left, right := cubeboxInStore[i], cubeboxInStore[j]
+			if left.Status.IsTerminated() != right.Status.IsTerminated() {
+				return !left.Status.IsTerminated()
 			}
-			return cubeboxInStore[i].CreatedAt > cubeboxInStore[j].CreatedAt
+			if left.CreatedAt != right.CreatedAt {
+				return left.CreatedAt > right.CreatedAt
+			}
+			return left.ID < right.ID
 		})
 		cubeboxInStore = cubeboxInStore[:maxListCubebox]
 	}
@@ -1209,9 +1294,9 @@ func (s *service) List(ctx context.Context, req *cubebox.ListCubeSandboxRequest)
 		cbs = append(cbs, toGRPCCubeBox(cb, req.GetOption()))
 	}
 
-	cbs = s.filterGRPCContainer(cbs, req)
+	cbs, err := s.filterGRPCContainer(cbs, req)
 
-	return &cubebox.ListCubeSandboxResponse{Items: cbs}, nil
+	return &cubebox.ListCubeSandboxResponse{Items: cbs}, err
 }
 
 func toGRPCContainer(c *cubeboxstore.Container) *cubebox.Container {
@@ -1268,20 +1353,30 @@ func deepCopyStringMap(m map[string]string) map[string]string {
 	return n
 }
 
-func (s *service) filterGRPCContainer(sbs []*cubebox.CubeSandbox, req *cubebox.ListCubeSandboxRequest) []*cubebox.CubeSandbox {
+func (s *service) filterGRPCContainer(sbs []*cubebox.CubeSandbox, req *cubebox.ListCubeSandboxRequest) ([]*cubebox.CubeSandbox, error) {
 	if req == nil {
-		return sbs
+		return sbs, nil
 	}
 
 	if req.GetId() != "" {
+		// An exact lookup must distinguish cleanup from absence, even after
+		// the partial row is gone, so Master cannot resume on another node.
+		if err := s.resumeCleanupListError(req.GetId()); err != nil {
+			return nil, err
+		}
 		sb, err := s.cubeboxMgr.cubeboxManger.Get(context.Background(), req.GetId())
 		if err != nil {
-			return nil
+			return nil, nil
 		}
-		return []*cubebox.CubeSandbox{toGRPCCubeBox(sb, req.GetOption())}
+		for _, id := range []string{req.GetId(), sb.ID, sb.SandboxID} {
+			if err := s.resumeCleanupListError(id); err != nil {
+				return nil, err
+			}
+		}
+		return []*cubebox.CubeSandbox{toGRPCCubeBox(sb, req.GetOption())}, nil
 	}
 
-	return applyCubeSandboxFilter(sbs, req.GetFilter())
+	return applyCubeSandboxFilter(sbs, req.GetFilter()), nil
 }
 
 func applyCubeSandboxFilter(sbs []*cubebox.CubeSandbox, filter *cubebox.CubeSandboxFilter) []*cubebox.CubeSandbox {
@@ -1419,7 +1514,9 @@ func (s *service) destroyDeadContainers() {
 	ctx := CubeLog.WithRequestTrace(context.Background(), rt)
 	ctx = log.WithLogger(ctx, log.NewWrapperLogEntry(log.AuditLogger.WithContext(ctx)))
 	for range s.cleaner.heartbeat.C() {
-		dc := s.cubeboxMgr.cubeboxManger.List()
+		dc := slices.DeleteFunc(s.cubeboxMgr.cubeboxManger.List(), func(sb *cubeboxstore.CubeBox) bool {
+			return s.resumeRollbackPending(sb.ID)
+		})
 		if len(dc) == 0 {
 			continue
 		}

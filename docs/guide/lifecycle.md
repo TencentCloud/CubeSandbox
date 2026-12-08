@@ -144,6 +144,8 @@ sandbox.kill()
 - **Irreversible**: Even with `on_timeout="pause"`, `kill()` immediately terminates the sandbox and discards its snapshot.
 - **Deleting a `paused` sandbox does not wake the VM**: The control plane removes the snapshot and metadata directly without emitting a `resumed` event or consuming node resume capacity. It returns `204 No Content` synchronously once cleanup finishes, or `503 Service Unavailable` + `Retry-After: 2` if another lifecycle operation holds the lock (the client must retry).
 
+If a previous resume failed and is still cleaning up, retrying Resume returns HTTP 503 with `Retry-After: 2`. `DELETE` waits for cleanup and continues deleting the sandbox if cleanup finishes within the request budget; otherwise, it returns HTTP 503 with `Retry-After: 2`. Cleanup continues in the background. After a 503 response, wait at least `Retry-After` seconds and retry the request.
+
 ### 4. Timeouts, auto-pause, and auto-resume
 
 Ideal for bursty AI Agent workloads ("run code → wait for LLM/user → run code again"): let the platform automatically destroy or pause/wake idle sandboxes to cut compute costs:
