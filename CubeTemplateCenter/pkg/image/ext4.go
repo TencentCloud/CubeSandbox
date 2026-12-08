@@ -245,7 +245,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 					_ = os.Remove(tmpExt4Path)
 					return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 				}
-				shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
+				result, err := newBuildResult(ext4Path, opts.SkipSHA256)
 				if err != nil {
 					telemetry.End(streamSpan, err)
 					return BuildResult{}, err
@@ -253,7 +253,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 				telemetry.End(streamSpan, nil)
 				_ = os.RemoveAll(workDir)
 				keepStoreDir = true
-				return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
+				return result, nil
 			}
 		}
 	}
@@ -343,12 +343,27 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 		_ = os.Remove(tmpExt4Path)
 		return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 	}
-	shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
+	result, err := newBuildResult(ext4Path, opts.SkipSHA256)
 	if err != nil {
 		telemetry.End(ext4Span, err)
 		return BuildResult{}, err
 	}
 	telemetry.End(ext4Span, nil)
 	keepStoreDir = true
+	return result, nil
+}
+
+func newBuildResult(ext4Path string, skipSHA256 bool) (BuildResult, error) {
+	if skipSHA256 {
+		fi, err := os.Stat(ext4Path)
+		if err != nil {
+			return BuildResult{}, err
+		}
+		return BuildResult{Ext4Path: ext4Path, SizeBytes: fi.Size()}, nil
+	}
+	shaValue, sizeBytes, err := computeFileSHA256(ext4Path)
+	if err != nil {
+		return BuildResult{}, err
+	}
 	return BuildResult{Ext4Path: ext4Path, SHA256: shaValue, SizeBytes: sizeBytes}, nil
 }
