@@ -305,6 +305,12 @@ cubeCubestor:
 
 > 升级 `images.cubestord` 或调整 `cubeCubestor.*` 守护进程参数时，可通过 `nodeRollout` 按节点灰度滚动；Operator 会在替换 `cube-cubestor` 前自动等待该节点上 Cubestor 暂停快照上传完成。详见 [Kubernetes 升级说明](/zh/guide/kubernetes/upgrade)。
 
+生产部署还需要注意：
+
+- **文件描述符上限**。`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`，Chart 不能在 PodSpec 里单独提高它。高密度节点请把 containerd/kubelet 的默认 nofile 设为不少于 `524288`，否则大量沙箱同时打开 overlay 时会返回 `EMFILE`。
+- **元数据密码**。修改 `cubeCubestor.metadata.password` 会立刻滚动专用 Redis。请在维护窗口操作，并先排空计算节点；否则正在把暂停快照上传到共享层的 `cube-cubestor` 会因旧密码被拒绝而卡住本次 `pause-resume`。
+- **前端选择**。生产环境保持默认 `frontend.type: nvme`。`nvme-tcp` 能在 `cubestord` 重启后自动重连；`nbd` 没有这层恢复，进程退出后本机已挂载的块设备会断开。
+
 ### Kubernetes 常见排障
 
 - **首次安装格式化 Job 失败**：凭据或对象存储地址填错时，格式化 Job 重试耗尽后失败，`cube-cubestor` Pod 会停在 `Init` 阶段等待 `wait-volume-format`。修正配置后删除失败的 Job 并重新执行 `helm upgrade`：

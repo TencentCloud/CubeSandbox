@@ -1658,7 +1658,11 @@ generated-secret
 {{- end -}}
 
 {{- define "cube.cubestorConfigMapName" -}}
-{{- printf "%s-config" (include "cube.cubestorName" .) | trunc 63 | trimSuffix "-" -}}
+{{- /* Hash the rendered config into the name. A stable name would be updated
+in place by Helm before cube-node-operator finishes pause-resume, so cubestorcli
+would dial the new frontend while cubestord was still listening on the old one. */ -}}
+{{- $base := include "cube.cubestorName" . | trunc 52 | trimSuffix "-" -}}
+{{- printf "%s-%s" $base (include "cube.cubestorConfBody" . | sha256sum | trunc 8) -}}
 {{- end -}}
 
 {{- define "cube.cubestorFrontendPort" -}}
@@ -1791,6 +1795,23 @@ deploy/kubernetes/images/scripts/node-prep-lib.sh. */}}
 {{- $ports = append $ports (include "cube.cubestorFrontendPort" .) -}}
 {{- end -}}
 {{- join " " $ports -}}
+{{- end -}}
+
+{{/* Ports that bind the host network even when cube-node itself uses the Pod
+network. cube-cubestor is hostNetwork, so its frontend port must be checked on
+every compute node, not only when cubeNode.hostNetwork=true. */}}
+{{- define "cube.alwaysHostPortReserved" -}}
+{{- if eq (include "cube.cubestorEnabled" .) "true" -}}
+{{- include "cube.cubestorFrontendPort" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.alwaysHostPortEnv" -}}
+{{- $ports := include "cube.alwaysHostPortReserved" . -}}
+{{- if $ports }}
+- name: ALWAYS_HOST_PORT_RESERVED_PORTS
+  value: {{ $ports | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "cube.s3lvolSocketPath" -}}

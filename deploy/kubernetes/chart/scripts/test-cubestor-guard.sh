@@ -73,8 +73,12 @@ printf '%s\n' "$cubestor_template" | grep -q 'juicefs umount "' \
   || { echo "cube-cubestor juicefs preStop must unmount shareDir" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'path: /dev/fuse' \
   || { echo "cube-cubestor must expose /dev/fuse" >&2; exit 1; }
-printf '%s\n' "$cubestor_template" | grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/usr/local/bin/juicefs"\]' \
+printf '%s\n' "$cubestor_template" | grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/bin/sh", "-ec"\]' \
   || { echo "cube-cubestor must run JuiceFS under its host mount lock" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'fusermount -uz' \
+  || { echo "cube-cubestor juicefs start must clear a stale FUSE mount" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'livenessProbe:' \
+  || { echo "cubestord must have a livenessProbe that notices a dead share mount" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q '.cubestord.lock' \
   || { echo "cube-cubestor must run cubestord under its host lock" >&2; exit 1; }
 if printf '%s\n' "$cubestor_template" | grep -q 'memory: 2Gi'; then
@@ -269,12 +273,13 @@ expect_fail cs-redis-persistence-ambiguous "mutually exclusive" \
   --set-string cubeCubestor.metadata.redis.persistence.hostPath=/data/cs-redis \
   --set-string cubeCubestor.metadata.redis.persistence.existingClaim=cs-redis
 
-# Default JuiceFS and Cubestor containers do not set a 2Gi memory limit.
-if awk '/template-cube-juicefs\.yaml:/,/^  template-/' "$TMP_DIR/both.yaml" | grep -q 'limits:'; then
-  echo "cube-juicefs default resources must not set a hard memory limit" >&2
-  exit 1
-fi
-if awk '/template-cube-cubestor\.yaml:/,/^  template-/' "$TMP_DIR/both.yaml" | awk '/containers:/,0' | grep -q 'limits:'; then
+# Restoring the JuiceFS 2Gi limit must stay the default so an upgrade that does
+# not enable Cubestor does not change the cube-juicefs Pod template.
+juice_body=$(sed -n '/^  template-cube-juicefs.yaml: |/,/^  template-cube-cubestor.yaml: |/p' "$TMP_DIR/both.yaml")
+printf '%s\n' "$juice_body" | grep -q 'memory: 2Gi' \
+  || { echo "cube-juicefs default resources must keep the 2Gi memory limit" >&2; exit 1; }
+cubestor_body=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/both.yaml")
+if printf '%s\n' "$cubestor_body" | awk '/containers:/,0' | grep -q 'limits:'; then
   echo "cube-cubestor default juicefs/cubestord containers must not set a hard memory limit" >&2
   exit 1
 fi
@@ -352,8 +357,29 @@ grep -q 'value: "nvme://127.0.0.1:4420"' "$TMP_DIR/on.yaml" \
   || { echo "cube-node must include default CUBE_CUBESTOR_FRONTEND_ENDPOINT" >&2; exit 1; }
 grep -q 'value: "nvme://127.0.0.1:4425"' "$TMP_DIR/port.yaml" \
   || { echo "changing cubeCubestor.frontend.port must update cube-node CUBE_CUBESTOR_FRONTEND_ENDPOINT" >&2; exit 1; }
+conf_name() {
+  awk '/kind: ConfigMap/{c=1} c && /app.kubernetes.io\/component: cube-cubestor$/{f=1} f && /^  name: /{print $2; exit}' "$1"
+}
+name_on=$(conf_name "$TMP_DIR/on.yaml")
+name_port=$(conf_name "$TMP_DIR/port.yaml")
+[ -n "$name_on" ] && [ "$name_on" != "$name_port" ] \
+  || { echo "frontend port change must mint a new Cubestor ConfigMap (got $name_on / $name_port)" >&2; exit 1; }
+grep -q "name: $name_on" "$TMP_DIR/on.yaml" \
+  || { echo "cube-cubestor must mount its hashed ConfigMap" >&2; exit 1; }
+grep -q 'helm.sh/resource-policy: keep' "$TMP_DIR/on.yaml" \
+  || { echo "hashed Cubestor ConfigMap must be kept so the previous Pod can finish pause" >&2; exit 1; }
 grep -q 'value: "9998 9999 9966 4425"' "$TMP_DIR/port.yaml" \
   || { echo "cubeCubestor.frontend.port must be added to HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
+grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/on.yaml" \
+  || { echo "enabled Cubestor must publish ALWAYS_HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
+grep -q 'value: "4420"' "$TMP_DIR/on.yaml" \
+  || { echo "default Cubestor frontend port must be checked on the Pod network" >&2; exit 1; }
+if grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/default.yaml"; then
+  echo "Cubestor-off render must not add ALWAYS_HOST_PORT_RESERVED_PORTS" >&2
+  exit 1
+fi
+grep -q 'always_host_ports' "$TMP_DIR/on.yaml" \
+  || { echo "bootstrap must invalidate node-prep when always-on host ports change" >&2; exit 1; }
 
 # helm test node-runtime-test verifies Cubestor mount and control socket when enabled.
 grep -q '/data/cubelet/storage/cubestor/share' "$TMP_DIR/on.yaml" \

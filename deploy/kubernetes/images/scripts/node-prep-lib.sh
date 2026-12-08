@@ -161,6 +161,11 @@ node_prep_compute_fingerprint() {
     printf 'host_network=true\n'
   fi
   printf 'host_ports=%s\n' "${HOST_PORT_RESERVED_PORTS:-}"
+  # Recorded only when set, so sentinels written before this field existed keep
+  # matching while Cubestor (and any other always-on host listener) stays off.
+  if [ -n "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ]; then
+    printf 'always_host_ports=%s\n' "$ALWAYS_HOST_PORT_RESERVED_PORTS"
+  fi
 }
 
 node_prep_kernel_ready() {
@@ -242,6 +247,7 @@ node_prep_host_sentinel_is_ready() {
   pvm="$(sed -n 's/^pvm_enabled=//p' "$ready")"
   ninit="$(sed -n 's/^node_init_enabled=//p' "$ready")"
   host_network="$(sed -n 's/^host_network=//p' "$ready")"
+  always_ports="$(sed -n 's/^always_host_ports=//p' "$ready")"
 
   [ "$version" = "1" ] || return 1
   case "$mode" in full|noop) ;; *) return 1 ;; esac
@@ -250,6 +256,9 @@ node_prep_host_sentinel_is_ready() {
   case "$pvm" in 0|1) ;; *) return 1 ;; esac
   case "$ninit" in 0|1) ;; *) return 1 ;; esac
   [ "${host_network:-false}" = "${CUBE_NODE_HOST_NETWORK:-false}" ] || return 1
+  # Missing line and an empty env are the same: Cubestor (or another always-on
+  # host listener) is not part of this prep generation.
+  [ "$always_ports" = "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ] || return 1
 
   if [ "$pvm" = "1" ]; then
     pvm_ready="$(pvm_host_ready_path)"

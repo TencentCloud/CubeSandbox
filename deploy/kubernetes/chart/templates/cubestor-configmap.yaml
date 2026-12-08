@@ -6,6 +6,9 @@ metadata:
   labels:
     {{- include "cube.labels" . | nindent 4 }}
     app.kubernetes.io/component: cube-cubestor
+  annotations:
+    # Superseded hashes stay mounted by Pods until the operator replaces them.
+    helm.sh/resource-policy: keep
 data:
   cubestor.conf: |
     {{- include "cube.cubestorConfBody" . | nindent 4 }}

@@ -1370,6 +1370,8 @@ cubeJuiceFS:
     requests:
       cpu: "100m"
       memory: "256Mi"
+    limits:
+      memory: "2Gi"
 
 # Optional Cubestor layered cross-node CoW backend (local XFS overlay +
 # dedicated JuiceFS shared tier). Managed as a per-node StatefulSet by

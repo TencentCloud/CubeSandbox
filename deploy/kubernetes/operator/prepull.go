@@ -91,9 +91,39 @@ func prepullFromRelease(pod *core.Pod, revision int) bool {
 	return pod.Annotations[prepullRevision] == strconv.Itoa(revision)
 }
 
-func (c *controller) prepull(ctx context.Context, current, desired *apps.StatefulSet, pod *core.Pod, timeout int64, revision int) (bool, error) {
+func storagePullTargets(live nodeSets, desired []*apps.StatefulSet) []pullTarget {
+	var targets []pullTarget
+	for _, target := range desired {
+		current := &core.PodSpec{}
+		if set := live[target.Labels[componentLabel]]; set != nil && !scaledDown(set) {
+			current = &set.Spec.Template.Spec
+		}
+		targets = append(targets, changedImages(current, &target.Spec.Template.Spec)...)
+	}
+	return targets
+}
+
+func mergePullTargets(groups ...[]pullTarget) []pullTarget {
+	positions := make(map[string]int)
+	var targets []pullTarget
+	for _, group := range groups {
+		for _, target := range group {
+			if index, ok := positions[target.image]; ok {
+				if target.policy == core.PullAlways {
+					targets[index].policy = core.PullAlways
+				}
+				continue
+			}
+			positions[target.image] = len(targets)
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}
+
+func (c *controller) prepull(ctx context.Context, current, desired *apps.StatefulSet, pod *core.Pod, timeout int64, revision int, extra []pullTarget) (bool, error) {
 	spec := &desired.Spec.Template.Spec
-	targets := changedImages(&current.Spec.Template.Spec, spec)
+	targets := mergePullTargets(changedImages(&current.Spec.Template.Spec, spec), extra)
 	if pod != nil {
 		if !ownsPrepull(current, pod) {
 			return false, fmt.Errorf("Pod %s is not owned by StatefulSet %s", pod.Name, current.Name)

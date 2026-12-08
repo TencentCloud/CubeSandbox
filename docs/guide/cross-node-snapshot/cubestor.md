@@ -295,6 +295,12 @@ cubeCubestor:
 
 > Rolling `images.cubestord` or `cubeCubestor.*` daemon settings follows `nodeRollout` (including canary node filters); the Operator automatically waits for pending Cubestor pause snapshot uploads before replacing `cube-cubestor` Pods. See [Kubernetes upgrade](/guide/kubernetes/upgrade).
 
+Production notes:
+
+- **Open-file limit.** `cubestord` and the JuiceFS client in the same Pod inherit the container runtime's `RLIMIT_NOFILE`; a Pod spec cannot raise it. On dense nodes set the containerd/kubelet default nofile to at least `524288`, or a full node fails new overlay opens with `EMFILE`.
+- **Metadata password.** Changing `cubeCubestor.metadata.password` rolls the dedicated Redis immediately. Do it in a maintenance window after draining compute nodes. A `cube-cubestor` Pod that is still uploading a pause snapshot will otherwise fail authentication and stall the `pause-resume` rollout.
+- **Frontend.** Keep the default `frontend.type: nvme` in production. `nvme-tcp` reconnects after `cubestord` restarts; `nbd` does not, so every live block device on the node drops when the process exits.
+
 ### Kubernetes troubleshooting
 
 - **Format Job fails on initial install**: fix metadata/object-store credentials, delete the failed Job, and re-run `helm upgrade`:

@@ -16,13 +16,15 @@ import (
 type fakeStrategy struct {
 	prepareReady, finalizeDone   bool
 	prepared, finalized, aborted []string
+	stopping                     [][]string
 	failPrepare                  string
 	prepareDetail                string
 }
 
 func (*fakeStrategy) Name() string { return "test-strategy" }
 
-func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet, _ []string) (bool, string, error) {
+func (s *fakeStrategy) Prepare(_ context.Context, node *core.Node, set *apps.StatefulSet, backends []string) (bool, string, error) {
+	s.stopping = append(s.stopping, append([]string{}, backends...))
 	if !s.prepareReady && set.Annotations[upgradePhaseKey] == "" {
 		return false, "pausing", nil
 	}

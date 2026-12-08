@@ -40,6 +40,7 @@
             - name: CUBE_NODE_HOST_NETWORK
               value: "true"
             {{- end }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}

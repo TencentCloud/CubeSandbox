@@ -391,7 +391,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if (needsSlot && !canStart) || (!wasStable && !firstBoot && lastReady != desiredHash) {
 			continue
 		}
-		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision)
+		prepared, err := c.prepull(ctx, current, desired, pull, options.PrepullTimeoutSeconds, options.ReleaseRevision, storagePullTargets(live, desiredStorage))
 		if err != nil {
 			log.Printf("pre-pull for %s: %v", node.Name, err)
 		}

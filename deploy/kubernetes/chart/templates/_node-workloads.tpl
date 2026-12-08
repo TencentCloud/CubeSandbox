@@ -160,7 +160,8 @@
               old_generation="$(sed -n 's/^prep_generation=//p' "$ready")"
               old_node_init="$(sed -n 's/^node_init_enabled=//p' "$ready")"
               old_host_network="$(sed -n 's/^host_network=//p' "$ready")"
-              if [ "$old_generation" != "$PREP_GENERATION" ] || [ "$old_node_init" != "$NODE_INIT_ENABLED" ] || [ "${old_host_network:-false}" != "$CUBE_NODE_HOST_NETWORK" ]; then
+              old_always="$(sed -n 's/^always_host_ports=//p' "$ready")"
+              if [ "$old_generation" != "$PREP_GENERATION" ] || [ "$old_node_init" != "$NODE_INIT_ENABLED" ] || [ "${old_host_network:-false}" != "$CUBE_NODE_HOST_NETWORK" ] || [ "$old_always" != "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ]; then
                 invalidate_node_prep_ready
               fi
           env:
@@ -172,6 +173,7 @@
               value: {{ ternary "1" "0" .Values.bootstrap.nodeInit.enabled | quote }}
             - name: CUBE_NODE_HOST_NETWORK
               value: {{ .Values.cubeNode.hostNetwork | quote }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}
@@ -265,6 +267,7 @@
               value: {{ .Values.cubeNode.hostNetwork | quote }}
             - name: HOST_PORT_RESERVED_PORTS
               value: {{ include "cube.hostPortReserved" . | quote }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
             - name: CHECK_CUBECOW_DEPS
               value: {{ .Values.bootstrap.nodeInit.checkCubecowDeps | quote }}
             - name: CUBE_PVM_ENABLE
@@ -309,6 +312,7 @@
               value: {{ .Values.cubeNode.hostNetwork | quote }}
             - name: HOST_PORT_RESERVED_PORTS
               value: {{ include "cube.hostPortReserved" . | quote }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
             - name: DESIRED_KERNEL_PATTERN
               value: {{ .Values.bootstrap.pvmHostKernel.desiredKernelPattern | quote }}
             - name: KERNEL_BOOT_ARGS
@@ -460,6 +464,7 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}
@@ -605,6 +610,7 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}
@@ -718,23 +724,27 @@
         - name: juicefs
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.juicefs "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.juicefs.pullPolicy }}
-          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.cubestor-juicefs.lock" .Values.hostPaths.dataCubelet | quote }}, "/usr/local/bin/juicefs"]
+          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.cubestor-juicefs.lock" .Values.hostPaths.dataCubelet | quote }}, "/bin/sh", "-ec"]
           securityContext:
             privileged: {{ .Values.security.privileged }}
             capabilities:
               add: ["SYS_ADMIN"]
           args:
-            - mount
-            - --no-usage-report
-            - --cache-dir
-            - {{ $cs.cacheDir | quote }}
-            - --cache-size
-            - {{ $cs.cacheSizeMB | quote }}
-            {{- range $cs.mountOptions }}
-            - {{ . | quote }}
-            {{- end }}
-            - {{ include "cube.cubestorMetadataURL" . | quote }}
-            - {{ $cs.shareDir | quote }}
+            - |
+              share={{ $cs.shareDir | quote }}
+              fstype="$(findmnt -rnU -M "$share" -o FSTYPE 2>/dev/null || true)"
+              if [ "$fstype" = "fuse.juicefs" ] || { [ -n "$fstype" ] && ! stat "$share" >/dev/null 2>&1; }; then
+                fusermount -uz "$share" 2>/dev/null || umount -l "$share" 2>/dev/null || true
+              fi
+              exec /usr/local/bin/juicefs mount \
+                --no-usage-report \
+                --cache-dir {{ $cs.cacheDir | quote }} \
+                --cache-size {{ $cs.cacheSizeMB | quote }} \
+                {{- range $cs.mountOptions }}
+                {{ . | quote }} \
+                {{- end }}
+                {{ include "cube.cubestorMetadataURL" . | quote }} \
+                "$share"
           env:
             {{- include "cube.shutdownEnv" . | nindent 12 }}
             - name: META_PASSWORD
@@ -839,6 +849,15 @@
                 - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
             periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
             failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $cs.shareDir | quote }} >/dev/null
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 6
           volumeMounts:
             {{- include "cube.shutdownTokenMount" . | nindent 12 }}
             - name: data-cubelet
