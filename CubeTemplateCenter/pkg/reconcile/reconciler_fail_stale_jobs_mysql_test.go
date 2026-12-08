@@ -58,7 +58,7 @@ func TestFailStaleJobsMySQL(t *testing.T) {
 		{"pull-young", templatecenter.JobStatusRunning, templatecenter.JobPhasePulling, 15 * time.Minute, ""},
 		{"build-stale", templatecenter.JobStatusRunning, templatecenter.JobPhaseBuildingExt4, 75 * time.Minute, "BUILDING_EXT4"},
 		{"build-young", templatecenter.JobStatusRunning, templatecenter.JobPhaseBuildingExt4, 45 * time.Minute, ""},
-		{"built-old", "BUILT", "", 3 * time.Hour, ""},
+		{"built-old", templatecenter.JobStatusBuilt, "", 3 * time.Hour, ""},
 		{"failed-old", templatecenter.JobStatusFailed, "", 3 * time.Hour, ""},
 	}
 	for _, tc := range cases {
@@ -92,7 +92,7 @@ func TestFailStaleJobsMySQL(t *testing.T) {
 			t.Fatalf("job %s disappeared", tc.jobID)
 		}
 		if tc.wantErrSub == "" {
-			if row.Progress != 33 || row.ErrorMessage != "seeded" {
+			if row.Status != tc.status || row.Progress != 33 || row.ErrorMessage != "seeded" {
 				t.Errorf("job %s was written by the sweep: status=%q progress=%d error=%q",
 					tc.jobID, row.Status, row.Progress, row.ErrorMessage)
 			}
@@ -138,8 +138,8 @@ func TestFailStaleJobsGuardedWriteMySQL(t *testing.T) {
 			jobID:      "job-converged",
 			status:     templatecenter.JobStatusPending,
 			age:        20 * time.Minute,
-			mutateSQL:  "UPDATE " + constants.TemplateImageJobTableName + " SET status = 'BUILT' WHERE job_id = ?",
-			wantStatus: "BUILT",
+			mutateSQL:  "UPDATE " + constants.TemplateImageJobTableName + " SET status = '" + templatecenter.JobStatusBuilt + "' WHERE job_id = ?",
+			wantStatus: templatecenter.JobStatusBuilt,
 		},
 		{
 			// updated_at predicate: a progress report refreshed liveness while
