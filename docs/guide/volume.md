@@ -9,7 +9,7 @@ CubeSandbox's Volume system is compatible with the E2B Volume protocol and uses 
 > - Basic Volume features (create, list, get, delete, mount, per-sandbox read-only mount, multi-sandbox sharing): require **Cube platform ≥ 0.6.0** (CubeAPI, CubeMaster, and Cubelet must all be upgraded) and **`cubesandbox` Python SDK ≥ 0.6.0**.
 > - Dynamic per-volume bindings via `private_data` (`POST /v2/volumes`): require **CubeAPI, every serving CubeMaster, and Cubelet ≥ 0.8.0**, a plugin supporting the contract, and **Python / Go / Node SDK ≥ 0.8.0**. This endpoint never falls back to `POST /volumes`.
 > - Runtime Volume attach (`POST /sandboxes/{id}/volumes`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, Cubelet, CubeShim, and `cube-agent` with `HotplugVirtioFs` support), plus **Python / Go / Node SDK ≥ 0.9.0**.
-> - Direct Volume content read (`POST /volumes/{id}/content-url`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, and a plugin implementing the `Presign` hook such as the bundled `s3` plugin), plus **Python SDK ≥ 0.9.0**.
+> - Direct Volume content read (`POST /volumes/{id}/content-url`): requires **Cube platform ≥ 0.9.0** (CubeAPI, CubeMaster, and a plugin implementing the `Presign` hook such as the bundled `s3` plugin), plus **Python / Go / Node SDK ≥ 0.9.0**.
 
 ---
 
@@ -282,7 +282,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | Delete volume (409 if mounted) | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | Mount on sandbox create (rw / ro) | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 | Attach to running sandbox (≥ 0.9.0) | `POST /sandboxes/{sandboxID}/volumes` | `sandbox.attach_volume(...)` | `sandbox.AttachVolume(...)` | `sandbox.attachVolume(...)` |
-| Read volume content directly (≥ 0.9.0) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
+| Read volume content directly (≥ 0.9.0) | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | `vol.ReadFile*` / `vol.List` / `vol.GetInfo` / `vol.Exists` | `vol.readFile(...)` / `vol.list(...)` / `vol.getInfo(...)` / `vol.exists(...)` |
 
 > `Volume.list()` never includes `token`; tokens issued by plugins are only returned on create and single-volume get.
 
@@ -478,7 +478,7 @@ Node: `await sandbox.attachVolume(vol, "/data")`.
 
 ### 4.6 Direct Volume Content Read & Authorization (Cube ≥ 0.9.0)
 
-For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python SDK can read volume contents without starting a sandbox (`vol.read_file`, `vol.list`, `vol.get_info`, `vol.exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
+For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python, Go, and Node.js SDKs can read volume contents without starting a sandbox (`read_file` / `ReadFile*` / `readFile`, `list` / `List`, `get_info` / `GetInfo` / `getInfo`, `exists` / `Exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
 
 **Authorization model:**
 

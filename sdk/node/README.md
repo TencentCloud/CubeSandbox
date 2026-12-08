@@ -489,7 +489,7 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `Sandbox.listSnapshots(options?)` | `GET /snapshots` — list snapshots (paginated) |
 | `Sandbox.deleteSnapshot(idOrName, options?)` | `DELETE /templates/:id?snapshot_only=true` — delete a snapshot by ID or name, returns `boolean` |
 
-### `Volume` — static methods
+### `Volume` — static & instance methods
 
 | Method | Description |
 |---|---|
@@ -499,6 +499,12 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `Volume.getInfo(volumeId, options?)` | `GET /volumes/:id` — get one volume, includes `token` |
 | `Volume.connect(volumeId, options?)` | e2b-compatible connect (wraps `getInfo`) |
 | `Volume.destroy(volumeId, options?)` | `DELETE /volumes/:id` — `true`, or `false` when already gone |
+| `vol.readFile(path, options?)` | Read a file directly from the object store (`format`: `text` / `bytes` / `stream`) |
+| `vol.list(path, options?)` | List directory entries (`depth` 1–3, default 1) |
+| `vol.getInfo(path, options?)` | Get file or directory metadata (`VolumeEntryStat`, with `defaulted` field set) |
+| `vol.exists(path, options?)` | `true` if path exists (`false` on 404) |
+
+Direct volume content reads use `POST /volumes/:id/content-url` and send presigned URLs straight to the object store (read-only; `writeFile`, `makeDir`, `updateMetadata`, and `remove` throw an error).
 
 ### `Sandbox` — instance methods
 

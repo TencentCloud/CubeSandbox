@@ -9,13 +9,23 @@
  * lifecycles; mount them at creation via `Sandbox.create({ volumeMounts })`.
  */
 
+import { posix } from "node:path";
+
+import { fetch, type Response } from "undici";
+
 import { Config, type ConfigOptions, resolveConfig } from "./config.js";
 import {
   ApiError,
   AuthenticationError,
+  AuthenticationException,
+  ContentVolumeNotFoundError,
+  CubeSandboxError,
+  VolumeException,
   VolumeInUseError,
   VolumeNotFoundError,
+  VolumePathNotFoundException,
 } from "./exceptions.js";
+import { createIdleTimeout, type IdleTimeout } from "./stream.js";
 import { controlFetch } from "./transport.js";
 
 /**
@@ -193,14 +203,266 @@ export function serializeVolumeMounts(mounts: VolumeMountsArg): Record<string, u
   return serialized;
 }
 
-async function checkVolumeResponse(resp: {
-  ok: boolean;
+/** Type of an entry inside a volume (e2b ``VolumeFileType``). */
+export enum VolumeFileType {
+  DIRECTORY = "directory",
+  FILE = "file",
+  SYMLINK = "symlink",
+  UNKNOWN = "unknown",
+}
+
+/**
+ * A file or directory inside a volume (e2b ``VolumeEntryStat``).
+ *
+ * The object store has no POSIX mode, owner or access time for a key; s3fs
+ * keeps them as ``x-amz-meta-*`` headers on keys written through a sandbox
+ * mount, and a listing returns none of them. ``defaulted`` names the fields
+ * that hold a default instead of a stored value: mode 0640 for a file and 0750
+ * for a directory, uid and gid 0, atime and ctime equal to mtime, and the Unix
+ * epoch as the mtime of a directory that exists only as a key prefix.
+ */
+export interface VolumeEntryStat {
+  name: string;
+  type: VolumeFileType;
+  path: string;
+  size: number;
+  mode: number;
+  uid: number;
+  gid: number;
+  atime: Date;
+  mtime: Date;
+  ctime: Date;
+  target?: string;
+  defaulted: ReadonlySet<string>;
+}
+
+/** Common options for volume content reads. */
+export interface VolumeContentOptions {
+  /** Per-request timeout in milliseconds (overrides ``config.requestTimeoutMs``). */
+  requestTimeoutMs?: number;
+}
+
+/** Options for {@link Volume.list}. */
+export interface VolumeListOptions extends VolumeContentOptions {
+  /** Directory recursion depth (1–3, default 1). */
+  depth?: number;
+}
+
+/** Options for {@link Volume.readFile}. */
+export interface VolumeReadFileOptions extends VolumeContentOptions {
+  /** Output format: ``"text"`` (default), ``"bytes"``, or ``"stream"``. */
+  format?: "text" | "bytes" | "stream";
+  /** Idle read timeout in milliseconds for streamed downloads (default 60000). */
+  streamIdleTimeoutMs?: number;
+}
+
+/** e2b's idle read timeout for streamed downloads; it resets on every chunk. */
+const STREAM_IDLE_TIMEOUT_MS = 60_000;
+const MAX_LIST_DEPTH = 3;
+const MAX_LIST_KEYS = 10_000;
+/**
+ * Stops a store that keeps returning empty truncated pages; the s3 plugin
+ * lists 1000 keys per page, so MAX_LIST_KEYS needs 10.
+ */
+const MAX_LIST_PAGES = 20;
+const EPOCH = new Date(0);
+const UTF8_DECODER = new TextDecoder("utf-8");
+
+const XML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+function unescapeXml(value: string): string {
+  return value.replace(
+    /&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (named) {
+        return XML_ENTITIES[named];
+      }
+      const cp = hex ? parseInt(hex, 16) : parseInt(dec!, 10);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff
+        ? String.fromCodePoint(cp)
+        : match;
+    },
+  );
+}
+
+function xmlTagText(xml: string, localName: string): string | undefined {
+  const re = new RegExp(
+    `<(?:[\\w.-]+:)?${localName}(?:\\s[^<>]*)?>([^<]*)<\\/(?:[\\w.-]+:)?${localName}>`,
+  );
+  const match = re.exec(xml);
+  return match ? unescapeXml(match[1]) : undefined;
+}
+
+interface S3ListObject {
+  key: string;
+  size: number;
+  modified: Date | null;
+}
+
+interface S3ListPage {
+  contents: S3ListObject[];
+  prefixes: string[];
+  nextToken: string | null;
+}
+
+function parseS3List(rawXml: string): S3ListPage {
+  const cleaned = rawXml.replace(/<!--[\s\S]*?-->/g, "");
+  if (!/<(?:[\w.-]+:)?ListBucketResult\b/.test(cleaned)) {
+    throw new VolumeException("invalid object store listing response");
+  }
+  const contents: S3ListObject[] = [];
+  const contentsRe = /<(?:[\w.-]+:)?Contents(?:\s[^<>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?Contents>/g;
+  let match: RegExpExecArray | null;
+  while ((match = contentsRe.exec(cleaned)) !== null) {
+    const block = match[1];
+    const key = xmlTagText(block, "Key") ?? "";
+    const sizeText = xmlTagText(block, "Size");
+    const size = sizeText ? Number.parseInt(sizeText, 10) || 0 : 0;
+    const modText = xmlTagText(block, "LastModified");
+    let modified: Date | null = null;
+    if (modText) {
+      const parsed = new Date(modText.trim());
+      if (!Number.isNaN(parsed.getTime())) {
+        modified = parsed;
+      }
+    }
+    contents.push({ key, size, modified });
+  }
+
+  const prefixes: string[] = [];
+  const cpRe = /<(?:[\w.-]+:)?CommonPrefixes(?:\s[^<>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?CommonPrefixes>/g;
+  while ((match = cpRe.exec(cleaned)) !== null) {
+    const prefix = xmlTagText(match[1], "Prefix");
+    if (prefix !== undefined) {
+      prefixes.push(prefix);
+    }
+  }
+
+  const truncated = (xmlTagText(cleaned, "IsTruncated") ?? "").trim() === "true";
+  const token = xmlTagText(cleaned, "NextContinuationToken") ?? null;
+  return { contents, prefixes, nextToken: truncated && token ? token : null };
+}
+
+function parseStoreErrorMessage(rawXml: string, status: number): string {
+  const msg = xmlTagText(rawXml, "Message")?.trim();
+  return msg || `HTTP ${status}`;
+}
+
+function stripSlashes(p: string): string {
+  return p.replace(/^\/+|\/+$/g, "");
+}
+
+function safeHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return "";
+  }
+}
+
+function parseStrictInt(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) {
+    return undefined;
+  }
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function parseUnixTime(raw: string): Date | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const secs = Number(trimmed);
+  if (!Number.isFinite(secs)) {
+    return undefined;
+  }
+  const d = new Date(secs * 1000);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
+function buildEntry(
+  entryPath: string,
+  kind: VolumeFileType,
+  size: number,
+  modified: Date | null,
+  meta: Record<string, string>,
+): VolumeEntryStat {
+  const defaulted = new Set<string>();
+
+  const parseField = <T>(name: string, parse: (v: string) => T | undefined, fallback: T): T => {
+    const raw = meta[name];
+    if (raw !== undefined) {
+      const parsed = parse(raw);
+      if (parsed !== undefined) {
+        return parsed;
+      }
+    }
+    defaulted.add(name);
+    return fallback;
+  };
+
+  const mtime = parseField("mtime", parseUnixTime, modified ?? EPOCH);
+  if (modified !== null) {
+    defaulted.delete("mtime");
+  }
+  const defaultMode = kind === VolumeFileType.DIRECTORY ? 0o750 : 0o640;
+  return {
+    name: posix.basename(entryPath) || "/",
+    type: kind,
+    path: entryPath,
+    size,
+    mode: parseField("mode", (v) => {
+      const n = parseStrictInt(v);
+      return n === undefined ? undefined : n & 0o7777;
+    }, defaultMode),
+    uid: parseField("uid", parseStrictInt, 0),
+    gid: parseField("gid", parseStrictInt, 0),
+    atime: parseField("atime", parseUnixTime, mtime),
+    mtime,
+    ctime: parseField("ctime", parseUnixTime, mtime),
+    defaulted,
+  };
+}
+
+function headEntry(entryPath: string, kind: VolumeFileType, resp: Response): VolumeEntryStat {
+  const meta: Record<string, string> = {};
+  for (const [k, v] of resp.headers.entries()) {
+    const lower = k.toLowerCase();
+    if (lower.startsWith("x-amz-meta-")) {
+      meta[lower.slice("x-amz-meta-".length)] = v;
+    }
+  }
+  const rawMod = resp.headers.get("last-modified");
+  let modified: Date | null = null;
+  if (rawMod) {
+    const d = new Date(rawMod);
+    if (!Number.isNaN(d.getTime())) {
+      modified = d;
+    }
+  }
+  const size =
+    kind === VolumeFileType.FILE
+      ? Number.parseInt(resp.headers.get("content-length") ?? "0", 10) || 0
+      : 0;
+  return buildEntry(entryPath, kind, size, modified, meta);
+}
+
+function readOnlyError(method: string): never {
+  throw new Error(`Volume.${method} is not supported yet: volume content is read-only`);
+}
+
+async function readControlErrorMessage(resp: {
   status: number;
   text: () => Promise<string>;
-}): Promise<void> {
-  if (resp.ok) {
-    return;
-  }
+}): Promise<string> {
   let msg = "";
   try {
     const raw = (await resp.text()).trim();
@@ -216,9 +478,18 @@ async function checkVolumeResponse(resp: {
   } catch {
     msg = "";
   }
-  if (!msg) {
-    msg = `HTTP ${resp.status}`;
+  return msg || `HTTP ${resp.status}`;
+}
+
+async function checkVolumeResponse(resp: {
+  ok: boolean;
+  status: number;
+  text: () => Promise<string>;
+}): Promise<void> {
+  if (resp.ok) {
+    return;
   }
+  const msg = await readControlErrorMessage(resp);
   const code = resp.status;
   if (code === 401 || code === 403) {
     throw new AuthenticationError(msg, code);
@@ -235,16 +506,36 @@ async function checkVolumeResponse(resp: {
   throw new ApiError(msg, code);
 }
 
+interface ContentUrlsResponse {
+  urls?: Record<string, string>;
+  prefix?: string;
+  expiresAt?: number;
+}
+
 /**
- * Class-level helper for CubeSandbox persistent-volume management.
+ * CubeSandbox persistent volume.
  *
- * e2b-compatible: methods mirror the e2b SDK. ``create`` and ``connect``
- * return a live {@link Volume} instance; ``list`` and ``getInfo`` return
- * plain {@link VolumeInfo} descriptors.
+ * e2b-compatible: static methods manage volumes ({@link Volume.create},
+ * {@link Volume.list}, {@link Volume.getInfo}, {@link Volume.connect},
+ * {@link Volume.destroy}); instance methods read volume content directly from
+ * the object store ({@link readFile}, {@link list}, {@link getInfo},
+ * {@link exists}).
  */
 export class Volume extends VolumeInfo {
-  private constructor(info: VolumeInfo) {
-    super(info.volumeId, info.name, info.token);
+  private readonly _config: Config;
+
+  constructor(
+    volumeId: string,
+    name: string,
+    token = "",
+    config?: Config | ConfigOptions,
+  ) {
+    super(volumeId, name, token);
+    this._config = resolveConfig(config);
+  }
+
+  private static fromInfo(info: VolumeInfo, cfg: Config): Volume {
+    return new Volume(info.volumeId, info.name, info.token, cfg);
   }
 
   /** Masks the token, same as {@link VolumeInfo.toString}. */
@@ -333,7 +624,7 @@ export class Volume extends VolumeInfo {
       body: JSON.stringify(payload),
     });
     await checkVolumeResponse(resp);
-    return new Volume(VolumeInfo.fromDict((await resp.json()) as Record<string, any>));
+    return Volume.fromInfo(VolumeInfo.fromDict((await resp.json()) as Record<string, any>), cfg);
   }
 
   /**
@@ -370,7 +661,8 @@ export class Volume extends VolumeInfo {
     volumeId: string,
     options: { config?: Config | ConfigOptions } = {},
   ): Promise<Volume> {
-    return new Volume(await Volume.getInfo(volumeId, options));
+    const cfg = resolveConfig(options.config);
+    return Volume.fromInfo(await Volume.getInfo(volumeId, { config: cfg }), cfg);
   }
 
   /**
@@ -395,5 +687,378 @@ export class Volume extends VolumeInfo {
     }
     await checkVolumeResponse(resp);
     return true;
+  }
+
+  // ── Volume content (read-only, direct from the object store) ──────────
+
+  private async sign(
+    op: "read" | "stat" | "list",
+    path: string,
+    options: { recursive?: boolean; continuation?: string; requestTimeoutMs?: number } = {},
+  ): Promise<ContentUrlsResponse> {
+    const id = validateVolumeId(this.volumeId);
+    const body: Record<string, unknown> = { op, path };
+    if (options.recursive) {
+      body.recursive = true;
+    }
+    if (options.continuation) {
+      body.continuation = options.continuation;
+    }
+    const timeoutMs = options.requestTimeoutMs ?? this._config.requestTimeoutMs;
+    const resp = await controlFetch(this._config, `${this._config.apiUrl}/volumes/${id}/content-url`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (resp.ok) {
+      return (await resp.json()) as ContentUrlsResponse;
+    }
+    const msg = await readControlErrorMessage(resp);
+    const code = resp.status;
+    if (code === 404) {
+      throw new ContentVolumeNotFoundError(`Volume ${this.volumeId} not found`, code);
+    }
+    if (code === 401 || code === 403) {
+      throw new AuthenticationException(msg, code);
+    }
+    throw new VolumeException(msg, code);
+  }
+
+  private async fetchStore(
+    method: "GET" | "HEAD",
+    url: string,
+    path: string,
+    options: { missingOk?: boolean; signal?: AbortSignal; requestTimeoutMs?: number } = {},
+  ): Promise<Response | null> {
+    if (!url) {
+      throw new VolumeException("control plane returned no presigned URL");
+    }
+    const host = safeHost(url);
+    const signal =
+      options.signal ?? AbortSignal.timeout(options.requestTimeoutMs ?? this._config.requestTimeoutMs);
+    let resp: Response;
+    try {
+      // Never use controlFetch here: CubeAPI's Authorization header must not
+      // be forwarded to the object store.
+      resp = await fetch(url, { method, signal });
+    } catch (err) {
+      // Transport errors may include the signed URL; keep only the host.
+      const name = err instanceof Error ? err.name : "Error";
+      throw new VolumeException(`cannot reach the object store at ${host}: ${name}`);
+    }
+    if (resp.ok) {
+      return resp;
+    }
+    const code = resp.status;
+    let msg = `HTTP ${code}`;
+    if (method !== "HEAD") {
+      try {
+        msg = parseStoreErrorMessage(await resp.text(), code);
+      } catch {
+        msg = `HTTP ${code}`;
+      }
+    } else {
+      await resp.body?.cancel().catch(() => undefined);
+    }
+    if (code === 404) {
+      if (options.missingOk) {
+        return null;
+      }
+      throw new VolumePathNotFoundException(`Path ${path} not found`, code);
+    }
+    if (code === 401 || code === 403) {
+      throw new AuthenticationException(`object store rejected the request: ${msg}`, code);
+    }
+    throw new VolumeException(`object store error: ${msg}`, code);
+  }
+
+  private async fetchStoreBytes(
+    url: string,
+    path: string,
+    requestTimeoutMs?: number,
+  ): Promise<Uint8Array> {
+    const resp = (await this.fetchStore("GET", url, path, { requestTimeoutMs }))!;
+    try {
+      return new Uint8Array(await resp.arrayBuffer());
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "Error";
+      throw new VolumeException(
+        `reading ${path} from the object store at ${safeHost(url)} failed: ${name}`,
+      );
+    }
+  }
+
+  /** List a directory in the volume; ``depth`` (1–3, default 1) recurses into subdirectories. */
+  async list(path: string, options: VolumeListOptions = {}): Promise<VolumeEntryStat[]> {
+    if (typeof path !== "string") {
+      throw new TypeError("path must be a string");
+    }
+    const depth = options.depth ?? 1;
+    if (!Number.isInteger(depth) || depth < 1 || depth > MAX_LIST_DEPTH) {
+      throw new VolumeException(`depth must be between 1 and ${MAX_LIST_DEPTH}`, 400);
+    }
+    const trimmed = stripSlashes(path);
+    const base = trimmed ? `/${trimmed}` : "";
+    const entries = new Map<string, VolumeEntryStat>();
+
+    const addImplicitDir = (parts: string[]): void => {
+      const p = `${base}/${parts.join("/")}`;
+      if (!entries.has(p)) {
+        entries.set(p, buildEntry(p, VolumeFileType.DIRECTORY, 0, null, {}));
+      }
+    };
+
+    let scanned = 0;
+    let continuation: string | undefined;
+    let completed = false;
+    for (let pageNum = 0; pageNum < MAX_LIST_PAGES; pageNum++) {
+      const signed = await this.sign("list", path, {
+        recursive: depth > 1,
+        continuation,
+        requestTimeoutMs: options.requestTimeoutMs,
+      });
+      const listUrl = signed.urls?.list ?? "";
+      const body = UTF8_DECODER.decode(
+        await this.fetchStoreBytes(listUrl, path, options.requestTimeoutMs),
+      );
+      const page = parseS3List(body);
+      const prefix = signed.prefix ?? "";
+      scanned += page.contents.length + page.prefixes.length;
+      if (scanned > MAX_LIST_KEYS) {
+        throw new VolumeException(
+          `${path} has more than ${MAX_LIST_KEYS} keys; list a subdirectory or a lower depth`,
+          400,
+        );
+      }
+
+      for (const { key, size, modified } of page.contents) {
+        if (!key.startsWith(prefix) || key.length === prefix.length) {
+          continue;
+        }
+        const rel = key.slice(prefix.length);
+        const parts = rel.replace(/\/+$/, "").split("/");
+        const limit = Math.min(parts.length, depth + 1);
+        for (let i = 1; i < limit; i++) {
+          addImplicitDir(parts.slice(0, i));
+        }
+        if (parts.length <= depth) {
+          const p = `${base}/${parts.join("/")}`;
+          const isDir = rel.endsWith("/");
+          entries.set(
+            p,
+            buildEntry(
+              p,
+              isDir ? VolumeFileType.DIRECTORY : VolumeFileType.FILE,
+              isDir ? 0 : size,
+              modified,
+              {},
+            ),
+          );
+        }
+      }
+      for (const common of page.prefixes) {
+        if (!common.startsWith(prefix)) {
+          continue;
+        }
+        const rel = stripSlashes(common.slice(prefix.length));
+        if (rel) {
+          addImplicitDir(rel.split("/"));
+        }
+      }
+
+      if (page.nextToken && page.nextToken === continuation) {
+        throw new VolumeException("object store repeated a listing continuation token");
+      }
+      continuation = page.nextToken ?? undefined;
+      if (!continuation) {
+        completed = true;
+        break;
+      }
+    }
+    if (!completed) {
+      throw new VolumeException(`${path} needs more than ${MAX_LIST_PAGES} listing pages`, 400);
+    }
+
+    if (entries.size === 0 && base) {
+      const info = await this.getInfo(path, { requestTimeoutMs: options.requestTimeoutMs });
+      if (info.type !== VolumeFileType.DIRECTORY) {
+        throw new VolumeException(`Path ${path} is not a directory`, 400);
+      }
+    }
+    return Array.from(entries.values()).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+
+  /** Return metadata for a file or directory inside the volume. */
+  async getInfo(path: string, options: VolumeContentOptions = {}): Promise<VolumeEntryStat> {
+    const signed = await this.sign("stat", path, { requestTimeoutMs: options.requestTimeoutMs });
+    const urls = signed.urls ?? {};
+    const entryPath = `/${stripSlashes(path)}`;
+
+    for (const [name, kind] of [
+      ["file", VolumeFileType.FILE],
+      ["dir", VolumeFileType.DIRECTORY],
+    ] as const) {
+      const url = urls[name];
+      if (!url) {
+        continue;
+      }
+      const resp = await this.fetchStore("HEAD", url, path, {
+        missingOk: true,
+        requestTimeoutMs: options.requestTimeoutMs,
+      });
+      if (resp !== null) {
+        const entry = headEntry(entryPath, kind, resp);
+        await resp.body?.cancel().catch(() => undefined);
+        return entry;
+      }
+    }
+
+    if (urls.list) {
+      const body = UTF8_DECODER.decode(
+        await this.fetchStoreBytes(urls.list, path, options.requestTimeoutMs),
+      );
+      const page = parseS3List(body);
+      if (page.contents.length === 0 && page.prefixes.length === 0) {
+        throw new VolumePathNotFoundException(`Path ${path} not found`, 404);
+      }
+    }
+    return buildEntry(entryPath, VolumeFileType.DIRECTORY, 0, null, {});
+  }
+
+  /** Whether ``path`` exists in the volume (``false`` on any 404, matching e2b). */
+  async exists(path: string, options: VolumeContentOptions = {}): Promise<boolean> {
+    try {
+      await this.getInfo(path, options);
+      return true;
+    } catch (err) {
+      if (err instanceof VolumePathNotFoundException) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Read a file from the volume as ``"text"`` (default), ``"bytes"``, or a
+   * lazily-opened ``"stream"`` of ``Uint8Array`` chunks.
+   */
+  async readFile(
+    path: string,
+    options?: VolumeReadFileOptions & { format?: "text" },
+  ): Promise<string>;
+  async readFile(
+    path: string,
+    options: VolumeReadFileOptions & { format: "bytes" },
+  ): Promise<Uint8Array>;
+  async readFile(
+    path: string,
+    options: VolumeReadFileOptions & { format: "stream" },
+  ): Promise<ReadableStream<Uint8Array>>;
+  async readFile(
+    path: string,
+    options: VolumeReadFileOptions = {},
+  ): Promise<string | Uint8Array | ReadableStream<Uint8Array>> {
+    const format = options.format ?? "text";
+    if (format !== "text" && format !== "bytes" && format !== "stream") {
+      throw new RangeError(`format must be 'text', 'bytes' or 'stream', got ${JSON.stringify(format)}`);
+    }
+
+    if (format === "stream") {
+      // As in e2b / Python, the presign + GET requests start when reading begins.
+      const idleMs =
+        options.streamIdleTimeoutMs ?? options.requestTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let idle: IdleTimeout | undefined;
+      let host = "";
+      const cleanup = (): void => {
+        idle?.clear();
+        idle = undefined;
+      };
+      return new ReadableStream<Uint8Array>(
+        {
+          pull: async (controller) => {
+            try {
+              if (!reader) {
+                const signed = await this.sign("read", path, {
+                  requestTimeoutMs: options.requestTimeoutMs,
+                });
+                const url = signed.urls?.file ?? "";
+                host = safeHost(url);
+                idle = createIdleTimeout(idleMs);
+                const resp = (await this.fetchStore("GET", url, path, { signal: idle.signal }))!;
+                if (!resp.body) {
+                  cleanup();
+                  controller.close();
+                  return;
+                }
+                reader = (resp.body as unknown as ReadableStream<Uint8Array>).getReader();
+              }
+              const { done, value } = await reader.read();
+              if (done) {
+                cleanup();
+                controller.close();
+                return;
+              }
+              idle?.reset();
+              controller.enqueue(value);
+            } catch (err) {
+              cleanup();
+              await reader?.cancel().catch(() => undefined);
+              if (err instanceof CubeSandboxError) {
+                controller.error(err);
+                return;
+              }
+              const name = err instanceof Error ? err.name : "Error";
+              controller.error(
+                new VolumeException(
+                  `reading ${path} from the object store at ${host} failed: ${name}`,
+                ),
+              );
+            }
+          },
+          cancel: async () => {
+            cleanup();
+            await reader?.cancel().catch(() => undefined);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    }
+
+    const signed = await this.sign("read", path, { requestTimeoutMs: options.requestTimeoutMs });
+    const bytes = await this.fetchStoreBytes(
+      signed.urls?.file ?? "",
+      path,
+      options.requestTimeoutMs,
+    );
+    return format === "bytes" ? bytes : UTF8_DECODER.decode(bytes);
+  }
+
+  /** Not supported yet: volume content is read-only. */
+  async writeFile(
+    _path: string,
+    _data: string | Uint8Array,
+    _options?: Record<string, unknown>,
+  ): Promise<VolumeEntryStat> {
+    readOnlyError("writeFile");
+  }
+
+  /** Not supported yet: volume content is read-only. */
+  async makeDir(_path: string, _options?: Record<string, unknown>): Promise<VolumeEntryStat> {
+    readOnlyError("makeDir");
+  }
+
+  /** Not supported yet: volume content is read-only. */
+  async updateMetadata(
+    _path: string,
+    _options?: Record<string, unknown>,
+  ): Promise<VolumeEntryStat> {
+    readOnlyError("updateMetadata");
+  }
+
+  /** Not supported yet: volume content is read-only. */
+  async remove(_path: string, _options?: Record<string, unknown>): Promise<void> {
+    readOnlyError("remove");
   }
 }
