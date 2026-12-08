@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard
+from generate_dashboards import CHART, LEVELS, ROOT, SOURCE, components_dashboard, dashboard, network_dashboard, traces_dashboard
 
 
 def iter_panels(panels):
@@ -157,11 +157,25 @@ class DashboardTests(unittest.TestCase):
             if not name.startswith("cubesandbox-logs"):
                 self.assertTrue(any(u.startswith("/d/cubesandbox-logs") for u in urls), name)
 
+    def test_traces_dashboard(self):
+        doc = json.loads((SOURCE / "cubesandbox-traces.json").read_text())
+        self.assertEqual(doc, traces_dashboard())
+        self.assertEqual((SOURCE / "cubesandbox-traces.json").read_bytes(), (CHART / "cubesandbox-traces.json").read_bytes())
+        self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "tempo", "cluster", "service", "sandbox_id"])
+        for panel in doc["panels"]:
+            for target in panel.get("targets", []):
+                if panel["datasource"]["type"] == "tempo":
+                    self.assertEqual(target["queryType"], "traceql")
+                else:
+                    self.assertIn("traces_span_metrics_", target["expr"])
+                    self.assertIn("or on() (label_replace(0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{", target["expr"])
+        self.assertTrue(any(p["datasource"]["type"] == "tempo" for p in doc["panels"] if p["type"] == "table"))
+
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",
                          "deploy/one-click/observability/grafana/install.sh", "deploy/kubernetes/chart/templates/observability.yaml"):
             content = (ROOT / filename).read_text()
-            for level in (*LEVELS, "components", "network"):
+            for level in (*LEVELS, "components", "network", "traces"):
                 self.assertIn("cubesandbox-" + level, content, filename)
         self.assertFalse((SOURCE / "cubesandbox-host-sandbox.json").exists())
 

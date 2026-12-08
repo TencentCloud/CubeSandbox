@@ -139,6 +139,7 @@ test_component_build_inputs_exist() {
     prometheus/install.sh \
     loki/install.sh \
     elasticsearch/install.sh \
+    tempo/install.sh \
     grafana/install.sh; do
     require_file "${ROOT_DIR}/deploy/one-click/observability/${observability_file}" \
       "observability deployment file"
@@ -152,6 +153,7 @@ test_component_build_inputs_exist() {
     grafana/dashboards/cubesandbox-sandbox.json \
     grafana/dashboards/cubesandbox-components.json \
     grafana/dashboards/cubesandbox-network.json \
+    grafana/dashboards/cubesandbox-traces.json \
     grafana/dashboards/cubesandbox-logs.json \
     grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
     require_file "${ROOT_DIR}/CubeObservability/${observability_file}" \

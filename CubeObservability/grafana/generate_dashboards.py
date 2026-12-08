@@ -323,6 +323,50 @@ def components_dashboard():
                               ["cubesandbox", "metrics", "components"], links, templating, panels)
 
 
+TEMPO_DS = {"type": "tempo", "uid": "${tempo}"}
+SPAN_CALLS = "traces_span_metrics_calls_total"
+SPAN_DURATION = "traces_span_metrics_duration_milliseconds_bucket"
+
+
+def traces_dashboard():
+    scope = 'cluster=~"${cluster:regex}",service_name=~"${service:regex}"'
+    heartbeat = '0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{job="cubesandbox-resource",cluster=~"${cluster:regex}"}))'
+
+    def zero(expr, label):
+        return f'({expr}) or on() (label_replace({heartbeat}, "{label}", "none", "", ""))'
+
+    templating = [variables("cluster")[0],
+                  {"name": "tempo", "label": "Tempo", "type": "datasource", "query": "tempo", "refresh": 1,
+                   "current": {}, "options": [], "hide": 0, "multi": False, "includeAll": False, "skipUrlSync": False},
+                  variable("cluster", "Cluster", 'label_values(cubesandbox_node_sandbox_count{job="cubesandbox-resource"}, cluster)'),
+                  variable("service", "Service", f'label_values({SPAN_CALLS}{{cluster=~"${{cluster:regex}}"}}, service_name)', True),
+                  {"name": "sandbox_id", "label": "Sandbox ID", "type": "textbox", "query": "", "hide": 0,
+                   "current": {"text": "", "value": ""}, "options": [], "skipUrlSync": False}]
+    panels, add = panel_builder()
+    add("About", kind="text", height=4,
+        description="### Traces\nSpan rates and durations come from the Collector's span metrics in Prometheus; "
+                    "trace lists query Tempo. While node metrics are reporting, a service with no spans is drawn as 0. "
+                    "Enable with CUBE_TRACES_ENABLED=1 (one-click) or observability.traces.enabled=true (Helm). "
+                    "Enter a sandbox ID to list its traces.")
+    add("Spans per second by service", [(zero(f"sum by (service_name) (rate({SPAN_CALLS}{{{scope}}}[$__rate_interval]))", "service_name"), "{{service_name}}")], "ops")
+    add("Error spans per second by service", [(zero(f'sum by (service_name) (rate({SPAN_CALLS}{{{scope},status_code="STATUS_CODE_ERROR"}}[$__rate_interval]))', "service_name"), "{{service_name}}")], "ops")
+    # Windows without new spans yield NaN; >= 0 drops them so the 0 fallback applies.
+    add("P95 server span duration", [(zero(f'histogram_quantile(0.95, sum by (le, service_name, span_name) (rate({SPAN_DURATION}{{{scope},span_kind="SPAN_KIND_SERVER"}}[$__rate_interval]))) >= 0', "service_name"), "{{service_name}} {{span_name}}")], "ms", full=True)
+    cluster_match = 'resource.cubesandbox.cluster.id = "${cluster}"'
+    for title, query in (("Recent traces", '{ %s && resource.service.name =~ "${service:pipe}" }' % cluster_match),
+                         ("Traces for sandbox ID", '{ %s && span.cube.sandbox_id = "${sandbox_id}" }' % cluster_match)):
+        panel = add(title, [("", "")], kind="table", height=10)
+        panel["datasource"] = TEMPO_DS
+        panel["targets"] = [{"refId": "A", "datasource": TEMPO_DS, "queryType": "traceql", "query": query,
+                             "limit": 20, "tableType": "traces"}]
+    links = [{"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False},
+             {"title": "Logs", "type": "link", "url": "/d/cubesandbox-logs", "includeVars": False, "keepTime": True, "targetBlank": False}]
+    return {"id": None, "uid": "cubesandbox-traces", "title": "CubeSandbox · Traces",
+            "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
+            "tags": ["cubesandbox", "traces"], "refresh": "30s", "time": {"from": "now-1h", "to": "now"},
+            "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": templating}, "panels": panels}
+
+
 COMPONENT_LOG_ROW = "Component logs"
 COMPONENT_LOG_PANELS = ("Component log volume", "Component error-like log volume", "Component log query")
 
@@ -409,6 +453,7 @@ def main():
     documents = {f"cubesandbox-{level}.json": dashboard(level) for level in LEVELS}
     documents["cubesandbox-components.json"] = components_dashboard()
     documents["cubesandbox-network.json"] = network_dashboard()
+    documents["cubesandbox-traces.json"] = traces_dashboard()
     for filename, document in documents.items():
         content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
         for directory in (SOURCE, CHART):

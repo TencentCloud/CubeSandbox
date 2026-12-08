@@ -50,8 +50,9 @@ flowchart LR
 | **沙箱标准日志** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver 实时 tail | 从路径自动解析 `sandbox_id` 和 `stdout`/`stderr`；沙箱销毁会删除本地目录，因此需在存活期间持续上报 |
 | **组件指标** | CubeMaster、CubeTemplateCenter 的 `/metrics`（开启 CubeProxy 指标时还包括 CubeProxy：one-click 下 `CUBE_PROXY_METRICS_ENABLE=1`；Helm 下 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082`） | one-click：节点 Collector 在 `control` 节点（`ONE_CLICK_DEPLOY_ROLE=control`）抓取控制面目标，`compute` 节点自动跳过；Helm：控制面 `component-otelcol` DaemonSet（`observability.metrics.components.targets`），只抓本节点上的 Pod | 默认开启；抓取任务 `cubesandbox-components`，带 `component`、`node`、`cluster` 标签，与沙箱指标走同一个指标出口 |
 | **组件日志** | one-click：`/data/log/<组件>/*.log`；Helm：`/var/log/pods` 下允许列表内的容器，以及节点上已有的 Cubelet、CubeProxy 日志文件 | one-click：节点 Collector；Helm：`component-otelcol`（控制面节点）与 `node-otelcol`（计算节点上的 Cubelet） | 默认关闭；从文件末尾开始采集，不回放历史日志。Helm 下 CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 业务日志仅写 Pod 本地文件，因此只采集其容器 stdout（启动日志）以及 CubeProxy、Cubelet 日志文件。开启前请确认组件日志不含明文密钥 |
+| **组件链路追踪** | CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet、CubeShim 的沙箱生命周期 span（开启 guest 追踪时还包括沙箱内的 `cube-agent`） | OTLP/gRPC `otlp` receiver：one-click 节点 Collector 监听 `127.0.0.1:4317`；Helm 由 `component-otelcol` Service 和节点 IP 上的 `node-otelcol` 接收 | 默认关闭；导出到内置 Tempo 或外部 OTLP/gRPC 接收端，并汇总为 Prometheus 中的 span 指标。span 名称与查询属性见[分布式链路追踪](./tracing.md) |
 
-组件可观测不会修改组件自身的配置或 Pod 定义，开关只影响 Collector。
+组件指标与组件日志不会修改组件自身的配置或 Pod 定义，开关只影响 Collector。链路追踪是例外：进程在启动时决定是否导出 span，所以开关追踪会把 Collector 地址写入组件环境，并重启一次 CubeAPI、CubeMaster、CubeTemplateCenter 和 Cubelet（Helm 会滚动这些 Pod），组件代码不变。
 
 每个计算节点上的 OTel Collector 通过独立管道分别上报指标和日志，并将文件读取游标与 OTLP 发送队列持久化到本机磁盘（systemd 为 `/var/lib/cube-sandbox/otelcol/storage`，Helm 为 `/var/lib/cube-sandbox/otelcol-k8s`），进程重启或后端短暂抖动时可续传。
 
@@ -84,10 +85,11 @@ flowchart LR
 | 组件 | 内置锁定版本 | 外部自建兼容基线 | 默认端口 | 角色说明 |
 | --- | --- | --- | --- | --- |
 | **OTel Collector Contrib** | `0.162.0` | 建议 `0.162.x`（升级后需执行 `otelcol validate`） | `127.0.0.1:13133` | 节点采集器（健康检查端口） |
-| **Prometheus** | one-click `3.13.4`；Helm `v3.2.1` | `3.x`（需启用 `--web.enable-otlp-receiver` 与 `--web.enable-remote-write-receiver`） | `9092` | 指标后端（注意 `9090` 被 `cube-proxy` 占用） |
+| **Prometheus** | `3.13.4` | `3.7+`（需启用 OTLP receiver、Remote Write，以及 `--enable-feature=created-timestamp-zero-ingestion`，这样 span 指标的第一次采样也会被计入） | `9092` | 指标后端（注意 `9090` 被 `cube-proxy` 占用） |
 | **Loki**（默认日志后端） | `3.7.9` | `3.x`（需启用原生 OTLP `/otlp` 与 structured metadata） | `3100` | 默认日志后端，Grafana 使用 LogQL 查询 |
 | **Elasticsearch**（可选日志后端） | `8.17.3` | `8.x` | `9200` | 可选日志后端，使用 `raw` mapping 和 Bulk API |
-| **Grafana OSS** | `10.4.18` | `>= 10.4`（兼容 dashboard schema `39`） | `3001` | 指标与日志可视化看板 |
+| **Tempo**（链路追踪，可选） | `2.10.10` | `2.x`（支持 OTLP/gRPC 接收与 TraceQL 检索） | OTLP/gRPC `4417`（one-click）或 `4317`（Helm）；查询 `3200` | 追踪后端，仅在开启追踪且未配置外部接收端时部署 |
+| **Grafana OSS** | `10.4.18` | `>= 10.4`（兼容 dashboard schema `39`） | `3001` | 指标、日志与链路追踪可视化看板 |
 
 #### 日志后端二选一：Loki 还是 Elasticsearch？
 
@@ -113,12 +115,13 @@ flowchart LR
 | --- | --- | --- |
 | 计算节点 → 后端节点 | `9092` | Collector 上报指标到 Prometheus |
 | 计算节点 → 后端节点 | `3100`（Loki）或 `9200`（Elasticsearch） | Collector 上报日志到所选日志后端 |
+| 计算节点 → 后端节点 | `4417` | Collector 上报链路追踪到内置 Tempo（one-click，开启追踪时） |
 | 管理员 → 后端节点 | `3001` | 访问 Grafana Web 界面 |
-| 节点本机回环（`127.0.0.1`） | `9998`、`13133` | Collector 抓取本机 Cubelet 指标、本地健康检查 |
+| 节点本机回环（`127.0.0.1`） | `9998`、`13133`、`4317`、`3200` | Collector 抓取本机 Cubelet 指标、本地健康检查、组件导出 span（one-click）、Grafana 查询 Tempo |
 | Collector → 同节点组件 | `8089`、`8090`、`18082` | 组件指标：CubeMaster、CubeTemplateCenter，以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
 
 ::: warning 安全提醒
-内置部署的 Prometheus、Loki 和 Elasticsearch **不自带服务端鉴权**。请在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`，**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
+内置部署的 Prometheus、Loki、Elasticsearch 和 Tempo **不自带服务端鉴权**。请在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`、`4417`，**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
 :::
 
 ### 安装前自检（已有 Cubelet 节点）
@@ -278,6 +281,7 @@ kubectl get secret -n cube-system \
 - **切换为 Elasticsearch**：将 `--set observability.logs.backend=loki` 改为 `--set observability.logs.backend=elasticsearch`。
 - **组件指标（默认开启）**：控制面 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取本节点上 `observability.metrics.components.targets` 中配置的组件 `/metrics`（默认包含 CubeMaster、CubeTemplateCenter；若 `cubeProxy.metrics.enabled=true` 且 `cubeProxy.metrics.listen` 为非回环地址如 `0.0.0.0:18082` 或 `:18082` 时自动加入 CubeProxy），与沙箱指标一起导出。可用 `--set observability.metrics.components.enabled=false` 关闭。
 - **开启组件日志采集（可选）**：追加 `--set observability.logs.components.enabled=true`。控制面节点由 `component-otelcol`（统一按 `placement.controlPlane` 调度，已移除旧版 `observability.logs.components.{nodeSelector,affinity,tolerations}` 配置项）采集 `/var/log/pods` 中控制面容器（`cube-master`、`cube-api`、`cube-ops`、`cube-templatecenter`、`cube-proxy`）及 CubeProxy 日志文件；计算节点由 `node-otelcol` 采集 `cubelet` 容器及 Cubelet 日志文件，均从文件末尾开始。**Helm 限制说明**：CubeMaster、CubeTemplateCenter、CubeAPI、CubeOps 的业务日志均仅写入 Pod 本地文件而不输出到 stdout，因此 `/var/log/pods` 仅包含它们的启动输出；完整请求与模板构建业务日志当前仅在 one-click 部署下直接采集（Helm 控制面业务日志文件采集将作为后续项跟进）。开启前请确认组件日志不含明文密钥。
+- **开启链路追踪（可选）**：追加 `--set observability.traces.enabled=true`。CubeAPI、CubeMaster、CubeTemplateCenter 导出到 `component-otelcol` Service，Cubelet 与 CubeShim 导出到节点 IP 上的 `node-otelcol`。未设置 `observability.traces.otlpEndpoint` 时，追踪写入集群内 Tempo。追加 `--set observability.traces.guest.enabled=true` 可对之后新建的沙箱拉取 `cube-agent` span。组件 `env` 中已设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 时，该组件继续直接导出到原地址。
 - 所有内置监控 Pod 均配置了 readiness/liveness probe 用于健康检查和自动重启（不包含 Alertmanager 告警规则）。
 
 #### 常用 Helm Values 速查
@@ -296,6 +300,9 @@ kubectl get secret -n cube-system \
 | `observability.metrics.components.enabled` | `true` | 通过 `component-otelcol` DaemonSet（`placement.controlPlane`）抓取组件 `/metrics` |
 | `observability.metrics.components.targets` | `master`、`templatecenter` | `component-otelcol` 抓取的控制面 `{component, portName}` Pod 目标列表（开启非回环 `cubeProxy.metrics` 时自动追加 CubeProxy） |
 | `observability.logs.components.enabled` | `false` | 采集组件日志（控制面由 `component-otelcol`、计算节点 Cubelet 由 `node-otelcol` 采集；Helm 下 CubeMaster/TC/API/Ops 业务日志仍为 Pod 本地文件） |
+| `observability.traces.enabled` | `false` | 通过 Collector 导出组件链路追踪（会滚动 CubeAPI、CubeMaster、CubeTemplateCenter 与 cube-node Pod） |
+| `observability.traces.guest.enabled` | `false` | 同时拉取沙箱内 `cube-agent` 的 span，需先开启 `observability.traces.enabled` |
+| `observability.traces.otlpEndpoint` | `""` | 外部 OTLP/gRPC 追踪接收端；为空时使用集群内 Tempo |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | 外部后端鉴权与租户 Header 所在 Secret |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | 配置内置组件的 PVC（`storageClassName`、`existingClaim`、`size`） |
 | `observability.backend.grafana.existingSecret` | `""` | 外部管理的 Grafana 管理员 Secret（`admin-user` / `admin-password`） |
@@ -444,13 +451,13 @@ curl -fsS -G http://127.0.0.1:9092/api/v1/query --data-urlencode 'query=up{job="
 
 ```bash
 kubectl -n cube-system rollout status statefulset -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=node-otelcol
-# 开启 observability.metrics.components 或 logs.components 时存在
+# 开启 observability.metrics.components、logs.components 或 traces 时存在
 kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ```
 
 ### 内置 Grafana 看板
 
-浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **5 张指标看板 + 1 张日志看板**：
+浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **5 张指标看板 + 1 张日志看板**，开启追踪时另有链路追踪看板：
 
 | 看板文件 | 用途 | 核心维度 |
 | --- | --- | --- |
@@ -460,6 +467,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 | `cubesandbox-components.json` | 组件抓取状态、Go 组件进程指标（CPU、内存、goroutine、文件描述符、运行时长）与 CubeProxy 请求/并发/延迟指标，并可跳转到组件日志 | `cluster` → `node` → `component` |
 | `cubesandbox-network.json` | CubeVS 流量、丢包、会话和 SNAT 端口占用 | `cluster` → `node` → `sandbox_ip` / `snat_ip` |
 | `cubesandbox-logs.json`（Loki）或 `cubesandbox-logs-elasticsearch.json`（ES） | 沙箱 stdout/stderr 日志趋势与检索，含 **Component logs** 分组 | 统一 UID `cubesandbox-logs` |
+| `cubesandbox-traces.json` | 基于 span 指标按服务展示 span 速率、错误速率与服务端 span 的 P95 耗时；从 Tempo 查询最近的 trace 和指定沙箱 ID 的 trace | `cluster` → `service`，`sandbox_id` 文本框 |
 
 ::: tip 看板口径说明
 - 指标看板覆盖 Cubelet 导出的全部 24 个指标族，下拉按 `cluster → node → sandbox_id → container_id` 逐级联动。
@@ -549,8 +557,12 @@ one-click 用户可直接在 `deploy/one-click/env.example` 的 `Observability` 
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | 仅 systemd：首次读取位置，可选 `beginning` 或 `end` |
 | **组件** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | 在 `control` 节点（`ONE_CLICK_DEPLOY_ROLE=control`）抓取本机已安装控制面组件的 `/metrics`，`compute` 节点自动跳过（`1`/`0`，兼容 `true`/`false`） |
 | | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | 上报 `/data/log/<组件>/*.log` 的新增日志（`1`/`0`，兼容 `true`/`false`） |
+| **链路追踪** | `CUBE_TRACES_ENABLED` | `0` | 通过本机 Collector 导出组件链路追踪（`1`/`0`，兼容 `true`/`false`）；切换时会重启一次组件 |
+| | `CUBE_TRACES_GUEST_ENABLED` | `0` | 对之后新建的沙箱同时拉取 `cube-agent` span，需先开启 `CUBE_TRACES_ENABLED=1` |
+| | `CUBE_TRACES_OTLP_ENDPOINT` | 自动推导 | 外部 OTLP/gRPC 接收端；为空时使用内置 Tempo（`http://<控制面IP>:4417`） |
 | **存储与容量** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | 内置 Prometheus 数据保留时长与空间上限 |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | 内置 Loki 日志保留时长 |
+| | `CUBE_TEMPO_RETENTION_PERIOD` | `15d` | 内置 Tempo 追踪保留时长 |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | 内置 Elasticsearch JVM 堆大小（建议不超过可用内存 50%） |
 | | `CUBE_GRAFANA_ADMIN_PASSWORD` | 必填（≥16位） | 内置 Grafana 管理员密码 |
 

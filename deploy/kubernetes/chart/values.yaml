@@ -1651,13 +1651,25 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  traces:
+    # Export sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter,
+    # Cubelet, and CubeShim through the Collectors. Toggling it rolls those Pods.
+    # A component env that already sets OTEL_EXPORTER_OTLP_ENDPOINT or
+    # OTEL_EXPORTER_OTLP_TRACES_ENDPOINT keeps exporting there directly.
+    enabled: false
+    guest:
+      # Also pull cube-agent spans from sandboxes started afterwards.
+      enabled: false
+    # External OTLP/gRPC receiver (e.g. http://10.0.0.10:4317). When empty and
+    # observability.backend.enabled=true, defaults to the in-cluster Tempo.
+    otlpEndpoint: ""
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
     # pushing to existing external backends.
     enabled: true
     prometheus:
-      image: "prom/prometheus:v3.2.1"
+      image: "prom/prometheus:v3.13.4"
       pullPolicy: IfNotPresent
       port: 9092
       retention: "15d"
@@ -1673,6 +1685,20 @@ observability:
       pullPolicy: IfNotPresent
       port: 3100
       retention: "15d"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        size: 20Gi
+        accessModes:
+          - ReadWriteOnce
+    # Deployed only when observability.traces.enabled=true and
+    # observability.traces.otlpEndpoint is empty.
+    tempo:
+      image: "grafana/tempo:2.10.10"
+      pullPolicy: IfNotPresent
+      port: 3200
+      retention: "360h"
       persistence:
         enabled: true
         existingClaim: ""

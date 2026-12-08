@@ -29,6 +29,8 @@ if grep -Fq 'component-otelcol' "$TMP_DIR/no-components.yaml"; then
   exit 1
 fi
 grep -Fq 'path: /-/ready' "$TMP_DIR/default.yaml"
+grep -Fq 'prom/prometheus:v3.13.4' "$TMP_DIR/default.yaml"
+grep -Fq 'created-timestamp-zero-ingestion' "$TMP_DIR/default.yaml"
 grep -Fq 'path: /-/healthy' "$TMP_DIR/default.yaml"
 grep -Fq 'path: /api/health' "$TMP_DIR/default.yaml"
 grep -Fq 'path: /ready' "$TMP_DIR/default.yaml"
@@ -252,9 +254,73 @@ if [ -z "$hash_a" ] || [ "$hash_a" = "$hash_b" ]; then
 fi
 echo "OK component-otelcol checksum/config tracks Collector config inputs"
 
+render_components() {
+  helm template obs "$CHART_DIR" -n cube-system \
+    --set-string mysql.password=render-only \
+    --set-string mysql.rootPassword=render-only \
+    --set-string redis.password=render-only \
+    --set observability.enabled=true "$@"
+}
+render_components > "$TMP_DIR/traces-off.yaml"
+if grep -Eq 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT|CUBE_GUEST_TRACE|otlp/traces|name: obs-cube-tempo' "$TMP_DIR/traces-off.yaml"; then
+  echo "tracing must stay off by default" >&2
+  exit 1
+fi
+render_components --set observability.traces.enabled=true > "$TMP_DIR/traces-on.yaml"
+[ "$(grep -c 'value: "http://obs-cube-component-otelcol:4317"' "$TMP_DIR/traces-on.yaml")" -eq 3 ] || {
+  echo "CubeAPI, CubeMaster, and CubeTemplateCenter must export traces to component-otelcol" >&2
+  exit 1
+}
+grep -Fq 'value: "http://$(CUBE_TRACES_HOST_IP):4317"' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'endpoint: "${env:CUBE_HOST_IP}:4317"' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'endpoint: "http://obs-cube-tempo:4317"' "$TMP_DIR/traces-on.yaml"
+grep -A4 'otlp/traces:' "$TMP_DIR/traces-on.yaml" | grep -Fq 'insecure: true'
+grep -Fq 'name: obs-cube-tempo' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'url: "http://obs-cube-tempo:3200"' "$TMP_DIR/traces-on.yaml"
+grep -Fq 'cubesandbox-traces.json: |-' "$TMP_DIR/traces-on.yaml"
+if grep -Fq 'CUBE_GUEST_TRACE' "$TMP_DIR/traces-on.yaml"; then
+  echo "guest tracing must be a separate opt-in" >&2
+  exit 1
+fi
+render_components --set observability.traces.enabled=true --set observability.traces.guest.enabled=true \
+  --set 'controlPlane.api.env[0].name=OTEL_EXPORTER_OTLP_ENDPOINT' \
+  --set 'controlPlane.api.env[0].value=http://direct.example:4317' > "$TMP_DIR/traces-guest.yaml"
+grep -Fq 'name: CUBE_GUEST_TRACE' "$TMP_DIR/traces-guest.yaml"
+[ "$(grep -c 'value: "http://obs-cube-component-otelcol:4317"' "$TMP_DIR/traces-guest.yaml")" -eq 2 ] || {
+  echo "a component env that sets an OTLP endpoint must keep its direct export" >&2
+  exit 1
+}
+render --set observability.traces.enabled=true --set observability.backend.enabled=false \
+  --set observability.metrics.otlpEndpoint=http://prom.example/api/v1/otlp \
+  --set observability.logs.otlpEndpoint=http://loki.example/otlp \
+  --set observability.traces.otlpEndpoint=http://tempo.example:4317 > "$TMP_DIR/traces-external.yaml"
+grep -Fq 'endpoint: "http://tempo.example:4317"' "$TMP_DIR/traces-external.yaml"
+if grep -Fq 'name: obs-cube-tempo' "$TMP_DIR/traces-external.yaml"; then
+  echo "an external trace receiver must not deploy the bundled Tempo" >&2
+  exit 1
+fi
+if render --set observability.traces.enabled=true --set observability.backend.enabled=false \
+  --set observability.metrics.otlpEndpoint=http://prom.example/api/v1/otlp \
+  --set observability.logs.otlpEndpoint=http://loki.example/otlp \
+  > "$TMP_DIR/traces-no-endpoint.yaml" 2> "$TMP_DIR/traces-no-endpoint.err"; then
+  echo "traces without a backend or endpoint must fail" >&2
+  exit 1
+fi
+grep -Fq 'requires observability.traces.otlpEndpoint' "$TMP_DIR/traces-no-endpoint.err"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  for key in otelcol.yaml config-node-otelcol.yaml; do
+    awk -v key="  $key: |" '$0 == key {flag=1; next} flag && /^(  [^ ]|---)/ {flag=0} flag {sub(/^    /, ""); print}' \
+      "$TMP_DIR/traces-on.yaml" > "$TMP_DIR/traces-otel.yaml"
+    [ -s "$TMP_DIR/traces-otel.yaml" ] || { echo "could not locate rendered $key" >&2; exit 1; }
+    POD_IP=127.0.0.1 CUBE_HOST_IP=127.0.0.1 CUBE_NODE_NAME=node-1 \
+      otelcol-contrib validate --config="file:$TMP_DIR/traces-otel.yaml"
+  done
+fi
+echo "OK traces are opt-in, export through the Collectors, and bundle Tempo only without an external receiver"
+
 # Grafana reads dashboards from the chart copy; CubeObservability owns the source.
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$CHART_DIR")")")"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-logs cubesandbox-logs-elasticsearch; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-traces cubesandbox-logs cubesandbox-logs-elasticsearch; do
   src="$REPO_ROOT/CubeObservability/grafana/dashboards/$dashboard.json"
   chart="$CHART_DIR/files/cube-observability/grafana/dashboards/$dashboard.json"
   if ! cmp -s "$src" "$chart"; then

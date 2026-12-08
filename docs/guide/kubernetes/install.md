@@ -166,7 +166,7 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 
 **Tracing (optional)**
 
-To export sandbox-lifecycle spans to an external OTLP/gRPC receiver, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the per-component `env` arrays — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
+To export sandbox-lifecycle spans, set `observability.traces.enabled=true` with the observability stack — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
 
 
 ## 5. Helm install
@@ -319,52 +319,37 @@ Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is no
 
 ### 8.4 Tracing configuration
 
-Tracing is off by default, and the chart never installs a receiver. To export
-sandbox-lifecycle spans, configure it **before install** by adding
-`OTEL_EXPORTER_OTLP_ENDPOINT` to the existing per-component `env` arrays in
-`runtime-values.yaml`.
-
-The receiver is an externally supplied OTLP/**gRPC** receiver — an OpenTelemetry
-Collector or a Tempo OTLP/gRPC receiver. The value is
-`http://<receiver-host>:<OTLP-gRPC-port>` for plaintext, where `receiver-host`
-and `OTLP-gRPC-port` are the receiver's actual IP or DNS name and gRPC listener
-port. Use the receiver's OTLP/gRPC address, not a Grafana/Tempo query URL. For
-example:
+Tracing is off by default and is part of the observability stack. Enable it
+with the observability switch:
 
 ```yaml
-controlPlane:
-  api:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  master:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-  templateCenter:
-    env:
-      - name: OTEL_EXPORTER_OTLP_ENDPOINT
-        value: http://10.0.0.5:4317
-cubeNode:
-  env:
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: http://10.0.0.5:4317
+observability:
+  enabled: true
+  traces:
+    enabled: true
+    # Optional: also pull cube-agent spans from sandboxes started afterwards.
+    guest:
+      enabled: true
+    # Optional: external OTLP/gRPC receiver; empty uses the in-cluster Tempo.
+    otlpEndpoint: ""
 ```
 
-These are ordinary Helm values, so the overlay is merged by the same
-`helm upgrade --install` command as section 5 and works for both a fresh install
-and an upgrade. A component's `env` array **replaces** the chart default, so keep
-any entries the chart already sets for that component rather than replacing the
-whole list.
+The chart sets `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` on CubeAPI, CubeMaster, and
+CubeTemplateCenter (the `component-otelcol` Service) and on the cube-node Pod
+(`node-otelcol` on the node IP, which Cubelet and the CubeShim it launches
+inherit), so the same `helm upgrade --install` rolls those Pods once. The
+Collectors add the cluster and node resource attributes, export to Tempo (or
+`observability.traces.otlpEndpoint`), and write span metrics to Prometheus for
+the `cubesandbox-traces` Grafana dashboard. Set `observability.traces.enabled=false`
+and re-apply to turn tracing off.
 
-To disable tracing again, set the endpoint to an explicit empty string
-(`value: ""`) for each component and re-apply with the same
-`helm upgrade --install` command — an empty value turns the exporter off.
-
-`cubeNode.env` reaches Cubelet **and** the CubeShim it launches. Helm applies the
-updated env to the compute Pods — no extra manual rollout is needed — so the
-CubeMaster/Cubelet request spans for existing sandboxes work once the Pods pick
-up the change.
+To export straight to your own OTLP/**gRPC** receiver instead, add
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) with
+`http://<receiver-host>:<OTLP-gRPC-port>` to that component's `env` array
+(`controlPlane.api.env`, `controlPlane.master.env`,
+`controlPlane.templateCenter.env`, `cubeNode.env`). The chart then leaves that
+component's endpoint alone. A component's `env` array **replaces** the chart
+default, so keep any entries the chart already sets for that component.
 
 The CubeShim is a separate process started by Cubelet's embedded
 containerd shim manager: an already-running shim keeps its previous setting, and
@@ -384,7 +369,6 @@ TraceQL, e.g.
 
 For the traced workflows, the span attributes to search on, and how to read stage
 durations, see [Distributed Tracing](../tracing.md).
-
 
 ---
 

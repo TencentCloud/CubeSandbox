@@ -186,6 +186,9 @@ spec:
             - name: CUBEMASTER_MIGRATION_SKIP_FINGERPRINT_CHECK
               value: "true"
             {{- end }}
+            {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" (concat $serviceEnv $globalEnv) "collector" "component")) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with $serviceEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

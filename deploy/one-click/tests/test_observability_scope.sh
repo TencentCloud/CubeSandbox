@@ -250,3 +250,51 @@ if grep -Fq 'cubesandbox-components' "${compute_out}"; then
   fail "compute node must not scrape control-plane component targets even when all unit files exist"
 fi
 echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"
+
+if grep -Fq 'otlp/traces' "${default_out}"; then
+  fail "traces must be opt-in"
+fi
+render_components "${TMP_DIR}/traces.yaml" CUBE_TRACES_ENABLED=1 \
+  CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 || fail "traces render failed"
+grep -Fq 'endpoint: 127.0.0.1:4317' "${TMP_DIR}/traces.yaml" || fail "traces receiver must listen on loopback"
+grep -Fq 'endpoint: "http://10.0.0.5:4417"' "${TMP_DIR}/traces.yaml" || fail "traces exporter endpoint missing"
+grep -Fq 'insecure: true' "${TMP_DIR}/traces.yaml" || fail "an http:// traces endpoint must disable TLS"
+grep -Fq 'exporters: [otlp/traces, spanmetrics]' "${TMP_DIR}/traces.yaml" || fail "span metrics must feed the metrics exporter"
+if render_components "${TMP_DIR}/traces-missing.yaml" CUBE_TRACES_ENABLED=1; then
+  fail "traces without an endpoint must be rejected"
+fi
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_TRACES_ENABLED=1 CUBE_TRACES_OTLP_ENDPOINT=http://10.0.0.5:4417 \
+  CUBE_OTEL_CONFIG_OUTPUT="${TMP_DIR}/traces-only.yaml" \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "traces-only render failed"
+grep -Fq 'exporters: [otlp/traces]' "${TMP_DIR}/traces-only.yaml" || fail "traces-only pipeline must omit spanmetrics"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces.yaml" >/dev/null || fail "traces Collector config is invalid"
+  otelcol-contrib validate --config="file:${TMP_DIR}/traces-only.yaml" >/dev/null || fail "traces-only Collector config is invalid"
+fi
+
+traces_all="${TMP_DIR}/traces-all"
+mkdir -p "${traces_all}"
+(
+  cd "${traces_all}"
+  env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+    ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+    CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+    CUBE_GRAFANA_ADMIN_PASSWORD='this-is-a-test-password-12345' \
+    CUBE_GRAFANA_CONFIG_OUTPUT_DIR="${traces_all}/grafana" \
+    CUBE_TRACES_ENABLED=1 CUBE_TEMPO_RETENTION_PERIOD=2d \
+    bash "${OBS_INSTALLER}" render all >"${TMP_DIR}/traces-all.out" 2>&1
+) || fail "render all with traces failed"
+grep -Fq 'endpoint: "http://127.0.0.1:4417"' "${traces_all}/cubesandbox-otelcol.yaml" || \
+  fail "all-in-one traces must default to the bundled Tempo"
+grep -Fq 'block_retention: 48h' "${traces_all}/cubesandbox-tempo.yaml" || fail "Tempo retention must convert days to hours"
+grep -Fq 'endpoint: 0.0.0.0:4417' "${traces_all}/cubesandbox-tempo.yaml" || fail "Tempo OTLP receiver missing"
+grep -Fq 'type: tempo' "${traces_all}/grafana/provisioning/datasources/cubesandbox.yaml" || fail "Tempo datasource missing"
+[[ -s "${traces_all}/grafana/dashboards/cubesandbox-traces.json" ]] || fail "traces dashboard missing"
+if grep -Fq 'type: tempo' "${grafana_output}/provisioning/datasources/cubesandbox.yaml" ||
+   [[ -e "${grafana_output}/dashboards/cubesandbox-traces.json" ]]; then
+  fail "Grafana must not provision Tempo or the traces dashboard with traces off"
+fi
+echo "OK traces are opt-in, bundle Tempo, and provision the traces dashboard"

@@ -205,25 +205,22 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 ### OpenTelemetry 链路追踪（可选）
 
-链路追踪默认关闭。请在**安装前**在 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT`，然后（重新）执行 `install.sh` 生效——全新安装与升级同样适用。
-
-也可设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。两者同时设置时，traces 专用地址优先；两个值都为空时才关闭追踪。
-
-接收端是外部自备的 OTLP/**gRPC** 接收器——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端。明文场景下取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，其中 `receiver-host` 与 `OTLP-gRPC-port` 是接收端实际的 IP 或 DNS 名以及 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。例如：
+链路追踪默认关闭。在 `install.sh` 同级 `.env` 中随内置可观测栈一起开启，然后（重新）执行 `install.sh`：
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+ONE_CLICK_ENABLE_OBSERVABILITY=1
+CUBE_TRACES_ENABLED=1
+# 可选：对之后新建的沙箱同时拉取 cube-agent span
+CUBE_TRACES_GUEST_ENABLED=1
 ```
+
+安装器会把 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317`（本机节点 Collector）写入 `.one-click.env`（各单元通过 `EnvironmentFile` 加载），并重启 CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet。Collector 把 span 转发到首节点上的内置 Tempo（`:4417`），并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。设置 `CUBE_TRACES_OTLP_ENDPOINT` 可改为发送到外部 OTLP/gRPC 接收端。将 `CUBE_TRACES_ENABLED=0` 后重跑 `install.sh` 即可关闭。
 
 Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
 
-安装器会把 endpoint 持久化到 `.one-click.env`，各单元通过 `EnvironmentFile` 加载；重新执行安装后，CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet 会读到新值，因此已有沙箱的请求 span 也会导出。
+CubeShim 是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
 
-CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
-
-由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行 `install.sh` 即可——请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
-
-one-click 不会安装任何接收端。
+若要不经 Collector、直接导出到自备的 OTLP/**gRPC** 接收端，可将 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`（traces 专用地址优先）设为 `http://<receiver-host>:<OTLP-gRPC-port>`。安装器不会覆盖这样设置的地址；停止时将两者都置空并重跑 `install.sh`。请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
 
 要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
 

@@ -720,6 +720,44 @@ resolve_one_click_logs_backend_selection() {
   esac
 }
 
+# Component trace export address when tracing is on. Only this exact value is
+# treated as installer-managed; any other OTEL_EXPORTER_OTLP_* value is the
+# operator's direct export and is kept.
+ONE_CLICK_TRACES_COLLECTOR_ENDPOINT="http://127.0.0.1:4317"
+
+# Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
+# components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
+# Tracing needs the local Collector, so it stays off without observability or
+# on a backend-only host.
+resolve_one_click_trace_env() {
+  local enabled=0 guest=0
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) enabled=1 ;;
+    0|false) ;;
+    *) die "CUBE_TRACES_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_ENABLED}')" ;;
+  esac
+  case "${CUBE_TRACES_GUEST_ENABLED:-0}" in
+    1|true) guest=1 ;;
+    0|false) ;;
+    *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
+  esac
+  if [[ "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ||
+        "${ONE_CLICK_OBSERVABILITY_ROLE:-auto}" == "backend" ]]; then
+    enabled=0
+  fi
+  if [[ "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" == "${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}" ]]; then
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=""
+  fi
+  CUBE_GUEST_TRACE=""
+  if [[ "${enabled}" == "1" ]]; then
+    if [[ -z "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
+    fi
+    [[ "${guest}" == "1" ]] && CUBE_GUEST_TRACE=1
+  fi
+  return 0
+}
+
 # Observability settings may be commented out in env.example and therefore look
 # like custom runtime keys to the three-way upgrade merge. Snapshot values named
 # by this run so endpoint/password rotation and explicit KEY= clearing win over
@@ -747,6 +785,12 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_LOGS_FILE_START_AT
   CUBE_LOGS_COMPONENTS_ENABLED
   CUBE_METRICS_COMPONENTS_ENABLED
+  CUBE_TRACES_ENABLED
+  CUBE_TRACES_GUEST_ENABLED
+  CUBE_TRACES_OTLP_ENDPOINT
+  CUBE_TEMPO_RETENTION_PERIOD
+  CUBE_TEMPO_DATA_DIR
+  CUBE_GRAFANA_TEMPO_URL
   CUBE_PROMETHEUS_LISTEN_ADDRESS
   CUBE_PROMETHEUS_RETENTION_TIME
   CUBE_PROMETHEUS_RETENTION_SIZE

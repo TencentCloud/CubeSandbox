@@ -100,6 +100,10 @@ jobs:
           helm template observability-metrics-only "${chart}" "${common[@]}" \
             --set observability.logs.enabled=false \
             -s templates/observability.yaml >/dev/null
+          helm template observability-traces "${chart}" "${common[@]}" \
+            --set observability.traces.enabled=true \
+            --set observability.traces.guest.enabled=true \
+            -s templates/observability.yaml >/dev/null
           auth_render="$(mktemp)"
           trap 'rm -f "${auth_render}"' EXIT
           helm template observability-auth "${chart}" "${common[@]}" \
@@ -137,7 +141,7 @@ jobs:
           for dashboard in deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/*.json; do
             python3 -m json.tool "${dashboard}" >/dev/null
           done
-          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-network.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
+          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-network.json cubesandbox-traces.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
             cmp \
               "CubeObservability/grafana/dashboards/${dashboard}" \
               "deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/${dashboard}"
@@ -169,6 +173,9 @@ jobs:
             --set observability.logs.otlpEndpoint=http://loki.example/otlp \
             --set observability.metrics.auth.existingSecret=ci-auth \
             --set observability.logs.auth.existingSecret=ci-auth > "${tmp}/external-rendered.yaml"
+          helm template validate-traces deploy/kubernetes/chart "${common[@]}" \
+            --set observability.traces.enabled=true \
+            --set observability.traces.guest.enabled=true > "${tmp}/traces-rendered.yaml"
           python3 -m venv "${tmp}/venv"
           "${tmp}/venv/bin/python" -m pip install PyYAML
           "${tmp}/venv/bin/python" - "${tmp}" <<'PY'
@@ -178,7 +185,7 @@ jobs:
           import yaml
 
           root = Path(sys.argv[1])
-          for scenario in ("loki", "elasticsearch", "external"):
+          for scenario in ("loki", "elasticsearch", "external", "traces"):
               manifests = (root / f"{scenario}-rendered.yaml").read_text()
               config_maps = [doc.get("data", {}) for doc in yaml.safe_load_all(manifests)
                              if doc and doc["kind"] == "ConfigMap"]
@@ -194,6 +201,7 @@ jobs:
             docker run --rm \
               -e CUBE_NODE_NAME=ci-node \
               -e POD_IP=127.0.0.1 \
+              -e CUBE_HOST_IP=127.0.0.1 \
               -e CUBE_METRICS_AUTHORIZATION="Bearer ci-metrics-token" \
               -e CUBE_LOGS_AUTHORIZATION="Bearer ci-logs-token" \
               -v "${tmp}:/work:ro" \

@@ -42,18 +42,29 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，并使用调用方�
 
 ## 启用追踪
 
-追踪默认关闭。把各组件各自的 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向外部自备的 OTLP/**gRPC** 接收端——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端——取值为 `http://<receiver-host>:<OTLP-gRPC-port>`。
+追踪默认关闭。和指标、日志一样，作为内置可观测栈的一部分开启：
 
-也可以设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`；同时设置时 traces 专用地址优先。仅当两个值都为空时关闭追踪。
+| 开关 | one-click | Helm | 默认 |
+|---|---|---|---|
+| 可观测 | `ONE_CLICK_ENABLE_OBSERVABILITY` | `observability.enabled` | 关闭 |
+| 链路追踪 | `CUBE_TRACES_ENABLED` | `observability.traces.enabled` | 关闭 |
+| Guest span | `CUBE_TRACES_GUEST_ENABLED` | `observability.traces.guest.enabled` | 关闭 |
+| 外部接收端 | `CUBE_TRACES_OTLP_ENDPOINT` | `observability.traces.otlpEndpoint` | 为空：内置 Tempo |
+
+安装器会让各组件导出到本机 OTel Collector：one-click 为 `127.0.0.1:4317`；Helm 下控制面组件导出到 `component-otelcol` Service，Cubelet 与 CubeShim 导出到节点 IP 上的 `node-otelcol`。Collector 补充 `cubesandbox.cluster.id`、`host.name` 资源属性，导出到 Tempo 或外部 OTLP/gRPC 接收端，并把 span 指标写入 Prometheus，供 Grafana 的 `cubesandbox-traces` 看板使用。进程只在启动时读取导出地址，因此开关追踪会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter 和 Cubelet。安装步骤见[可观测部署](./observability.md)。
+
+### 不经 Collector 直接导出
+
+组件仍可通过设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（或优先级更高的 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`）为 `http://<receiver-host>:<OTLP-gRPC-port>`，直接导出到 OTLP/**gRPC** 接收端。这样设置的地址不会被上述开关覆盖；直接导出的 span 不会进入内置看板。
 
 启用追踪后，本次集成使用 SDK 默认的基于父级、始终采样的策略：根请求和本地启动的生命周期 Trace 以 100% 采样，已采样的父级会跨服务继续采样。本 PR 尚不支持配置采样率，请据此规划 Collector 和后端容量。试点中的一次沙箱创建产生了 52 个 Span；按相似流程估算，1,000 次创建约产生 52,000 个 Span，尚未计入暂停、恢复、快照和模板流量。实际数量取决于流程与部署。当前若需降低流量，可关闭相关组件的追踪；调整采样策略需要另行实现并完成跨服务验证。
 
-接收端和查询后端需要单独部署。各组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
+各组件以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此不要设置共享的 `OTEL_SERVICE_NAME`。
 
-配置走环境变量，随安装方式而异：
+按安装方式：
 
-- **裸金属 / one-click**：安装或升级前，在 `install.sh` 同级 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT=http://<receiver-host>:<OTLP-gRPC-port>`（关闭时置空 `OTEL_EXPORTER_OTLP_ENDPOINT=` 并重跑安装脚本），详见 [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)。
-- **Kubernetes**：加到各组件的 `env` 数组中，参见 [Helm 安装 · 链路追踪配置](./kubernetes/install.md)中的「8.4 链路追踪配置」。
+- **裸金属 / one-click**：在 `install.sh` 同级 `.env` 中设置上述开关后重跑安装脚本，详见 [one-click README · OpenTelemetry tracing](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#opentelemetry-tracing-optional)。
+- **Kubernetes**：设置 `observability.traces.*` values，参见 [Helm 安装 · 链路追踪配置](./kubernetes/install.md)中的「8.4 链路追踪配置」。
 
 Cubelet 为每个沙箱启动一个全新的 CubeShim 进程；该进程在启动时继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置。
 
@@ -61,7 +72,7 @@ Cubelet 在 `task.Start` 前注册 containerd 的 `task.Wait`。任务启动后�
 
 ### cube-agent Guest 追踪
 
-Guest RPC 追踪默认关闭。要启用，请在 CubeShim 继承的工作节点服务环境中设置 `CUBE_GUEST_TRACE=1`，并配置 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。
+Guest RPC 追踪默认关闭。开启链路追踪的同时设置 `CUBE_TRACES_GUEST_ENABLED=1`（one-click）或 `observability.traces.guest.enabled=true`（Helm）即可，安装器会在 CubeShim 从 Cubelet 继承的环境中设置 `CUBE_GUEST_TRACE=1`。若采用直接导出，请在配置 OTLP 地址的同一环境中自行设置 `CUBE_GUEST_TRACE=1`。
 
 CubeShim 通过现有 ttrpc 连接拉取 span，再通过宿主机的 OTLP/gRPC 连接上报。默认每 15 秒轮询一次。在同一工作节点环境中设置 `CUBE_GUEST_TRACE_POLL_INTERVAL_SECS` 可调整间隔，取值为 5 到 300 的整数，单位为秒。无效值回退到 15 秒。没有待拉取的 Guest span 或业务客户端正忙时，CubeShim 跳过本轮请求。Guest 最多缓存 256 条，每批最多返回 32 条。沙箱初始化、容器创建和启动这三种 RPC 在收到已采样的 Shim 父上下文时生成 `cube-agent` span。Span 仅包含追踪标识、操作名称、时间和由 Shim 附加的沙箱 ID。
 

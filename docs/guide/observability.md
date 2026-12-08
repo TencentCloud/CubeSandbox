@@ -50,8 +50,9 @@ flowchart LR
 | **Sandbox stdio logs** | `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` | `filelog` receiver continuous tail | Parses `sandbox_id` and `stdout`/`stderr` from path; continuous export is required because sandbox removal deletes local log files |
 | **Component metrics** | `/metrics` of CubeMaster, CubeTemplateCenter, and CubeProxy (when enabled: one-click `CUBE_PROXY_METRICS_ENABLE=1`; Helm `cubeProxy.metrics.enabled=true` with a non-loopback `cubeProxy.metrics.listen` such as `0.0.0.0:18082` or `:18082`) | one-click: node Collector on `control` nodes (`ONE_CLICK_DEPLOY_ROLE=control`, skipped on `compute` nodes); Helm: control-plane `component-otelcol` DaemonSet (`observability.metrics.components.targets`) for Pods on its own node | On by default; scrape job `cubesandbox-components` with `component`, `node`, `cluster` labels; exported through the same metrics endpoint as sandbox metrics |
 | **Component logs** | one-click: `/data/log/<component>/*.log`; Helm: allowlisted containers under `/var/log/pods` plus Cubelet and CubeProxy log files on the node | one-click: node Collector; Helm: `component-otelcol` (control-plane nodes) and `node-otelcol` (Cubelet on compute nodes) | Off by default; tails from file end without replaying history. In Helm, CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business logs to Pod-local files only, so only their container stdout (startup logs) is collected alongside CubeProxy and Cubelet log files. Check that component logs carry no plaintext secrets before enabling |
+| **Component traces** | Sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter, Cubelet, and CubeShim (plus `cube-agent` inside sandboxes when guest tracing is on) | OTLP/gRPC `otlp` receiver: one-click node Collector on `127.0.0.1:4317`; Helm `component-otelcol` Service and `node-otelcol` on the node IP | Off by default; exported to Tempo (bundled) or an external OTLP/gRPC receiver, and summarized into span metrics in Prometheus. See [Distributed Tracing](./tracing.md) for span names and query attributes |
 
-Component observability never changes a component's own configuration or Pod spec; turning it on or off only touches the Collector.
+Component metrics and logs never change a component's own configuration or Pod spec; turning them on or off only touches the Collector. Traces are the exception: a process decides at startup whether to export spans, so toggling traces writes the Collector address into the component environment and restarts CubeAPI, CubeMaster, CubeTemplateCenter, and Cubelet once (Helm rolls those Pods). Component code is not changed.
 
 Each node's OTel Collector exports metrics and logs through independent pipelines and persists file offsets and OTLP sending queues to local disk (`/var/lib/cube-sandbox/otelcol/storage` for systemd; `/var/lib/cube-sandbox/otelcol-k8s` for Helm), surviving restarts and transient backend outages.
 
@@ -84,10 +85,11 @@ The installers pin validated component versions for reproducible deployments. If
 | Component | Bundled Pinned Version | External Compatibility Baseline | Default Port | Role |
 | --- | --- | --- | --- | --- |
 | **OTel Collector Contrib** | `0.162.0` | Prefer `0.162.x` (rerun `otelcol validate` after any upgrade) | `127.0.0.1:13133` | Per-node collector (health endpoint) |
-| **Prometheus** | one-click `3.13.4`; Helm `v3.2.1` | `3.x` (with `--web.enable-otlp-receiver` and `--web.enable-remote-write-receiver`) | `9092` | Metrics backend (`9090` is reserved by `cube-proxy`) |
+| **Prometheus** | `3.13.4` | `3.7+` (OTLP receiver, Remote Write, and `--enable-feature=created-timestamp-zero-ingestion` so the first span-metric sample is counted) | `9092` | Metrics backend (`9090` is reserved by `cube-proxy`) |
 | **Loki** (default log backend) | `3.7.9` | `3.x` (with native OTLP `/otlp` and structured metadata enabled) | `3100` | Default log backend, queried via LogQL |
 | **Elasticsearch** (optional log backend) | `8.17.3` | `8.x` | `9200` | Optional log backend using `raw` mapping and Bulk API |
-| **Grafana OSS** | `10.4.18` | `>= 10.4` (supporting dashboard schema `39`) | `3001` | Metrics and logs UI |
+| **Tempo** (traces, optional) | `2.10.10` | `2.x` (OTLP/gRPC receiver and TraceQL search) | OTLP/gRPC `4417` (one-click) or `4317` (Helm); query `3200` | Trace backend, deployed only when traces are on without an external receiver |
+| **Grafana OSS** | `10.4.18` | `>= 10.4` (supporting dashboard schema `39`) | `3001` | Metrics, logs, and traces UI |
 
 #### Choosing a Log Backend: Loki vs. Elasticsearch
 
@@ -113,12 +115,13 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | --- | --- | --- |
 | Compute nodes → Backend node | `9092` | Collector metrics ingestion to Prometheus |
 | Compute nodes → Backend node | `3100` (Loki) or `9200` (Elasticsearch) | Collector logs ingestion to selected log backend |
+| Compute nodes → Backend node | `4417` | Collector traces ingestion to bundled Tempo (one-click, when traces are on) |
 | Administrators → Backend node | `3001` | Grafana Web UI |
-| Node loopback (`127.0.0.1`) | `9998`, `13133` | Collector scraping local Cubelet metrics; local health check |
+| Node loopback (`127.0.0.1`) | `9998`, `13133`, `4317`, `3200` | Collector scraping local Cubelet metrics; local health check; component span export (one-click); Grafana querying Tempo |
 | Collector → components on the same node | `8089`, `8090`, `18082` | Component metrics: CubeMaster, CubeTemplateCenter, and CubeProxy when its metrics are enabled (one-click: `127.0.0.1` on control nodes; Helm: `component-otelcol` to the Pod IP) |
 
 ::: warning Security Notice
-Bundled Prometheus, Loki, and Elasticsearch **do not enable server-side authentication**. Restrict `9092`, `3100`, and `9200` to private compute-node networks in your firewall or security group, and **never expose them directly to the public Internet**. For cross-network or public access, place an authentication proxy in front or use a managed backend.
+Bundled Prometheus, Loki, Elasticsearch, and Tempo **do not enable server-side authentication**. Restrict `9092`, `3100`, `9200`, and `4417` to private compute-node networks in your firewall or security group, and **never expose them directly to the public Internet**. For cross-network or public access, place an authentication proxy in front or use a managed backend.
 :::
 
 ### Preflight Check (Existing Cubelet Nodes)
@@ -278,6 +281,7 @@ kubectl get secret -n cube-system \
 - **Use Elasticsearch instead of Loki:** change `--set observability.logs.backend=loki` to `--set observability.logs.backend=elasticsearch`.
 - **Component metrics (on by default):** the control-plane `component-otelcol` DaemonSet (`placement.controlPlane`) scrapes the Pod targets in `observability.metrics.components.targets` (default: CubeMaster and CubeTemplateCenter) on its own node, plus CubeProxy when `cubeProxy.metrics.enabled=true` and `cubeProxy.metrics.listen` is non-loopback (e.g. `0.0.0.0:18082` or `:18082`), and exports them with the sandbox metrics. Turn it off with `--set observability.metrics.components.enabled=false`.
 - **Collect component logs (optional):** add `--set observability.logs.components.enabled=true`. `component-otelcol` (scheduled via `placement.controlPlane`; the legacy `observability.logs.components.{nodeSelector,affinity,tolerations}` keys were removed) tails control-plane containers (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cube-proxy`) under `/var/log/pods` plus CubeProxy log files on control-plane nodes; `node-otelcol` tails the `cubelet` container and Cubelet log files on compute nodes, all starting from file end. **Helm limitation:** CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write their business logs to Pod-local files rather than stdout, so their `/var/log/pods` streams contain startup output only; full request/template-build business logs are currently collected on one-click only (Helm control-plane file log collection is tracked as a follow-up). Verify component logs do not contain plaintext secrets before enabling.
+- **Collect traces (optional):** add `--set observability.traces.enabled=true`. CubeAPI, CubeMaster, and CubeTemplateCenter export to the `component-otelcol` Service; Cubelet and CubeShim export to `node-otelcol` on the node IP. Traces go to an in-cluster Tempo unless `observability.traces.otlpEndpoint` is set. Add `--set observability.traces.guest.enabled=true` to pull `cube-agent` spans from sandboxes started afterwards. A component `env` that already sets `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` keeps exporting there directly.
 - All bundled monitoring Pods include readiness and liveness probes (no Alertmanager rules are installed).
 
 #### Common Helm Values
@@ -296,6 +300,9 @@ kubectl get secret -n cube-system \
 | `observability.metrics.components.enabled` | `true` | Scrape component `/metrics` through the `component-otelcol` DaemonSet (`placement.controlPlane`) |
 | `observability.metrics.components.targets` | `master`, `templatecenter` | List of `{component, portName}` control-plane Pod targets scraped by `component-otelcol` (CubeProxy is added automatically when `cubeProxy.metrics.enabled=true` on a non-loopback address) |
 | `observability.logs.components.enabled` | `false` | Collect component logs (`component-otelcol` on control-plane nodes and `node-otelcol` for Cubelet on compute nodes; CubeMaster/TC/API/Ops business logs remain Pod-local in Helm) |
+| `observability.traces.enabled` | `false` | Export component traces through the Collectors (rolls the CubeAPI, CubeMaster, CubeTemplateCenter, and cube-node Pods) |
+| `observability.traces.guest.enabled` | `false` | Also pull `cube-agent` spans from sandboxes; requires `observability.traces.enabled=true` |
+| `observability.traces.otlpEndpoint` | `""` | External OTLP/gRPC trace receiver; empty uses the in-cluster Tempo |
 | `observability.metrics.auth.existingSecret` / `observability.logs.auth.existingSecret` | `""` | Secret holding external backend Authorization and tenant headers |
 | `observability.backend.<component>.persistence.*` | `enabled: true` | PVC settings (`storageClassName`, `existingClaim`, `size`) for bundled backends |
 | `observability.backend.grafana.existingSecret` | `""` | Externally managed Grafana admin Secret (`admin-user` / `admin-password`) |
@@ -445,13 +452,13 @@ curl -fsS -G http://127.0.0.1:9092/api/v1/query --data-urlencode 'query=up{job="
 
 ```bash
 kubectl -n cube-system rollout status statefulset -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=node-otelcol
-# Present when observability.metrics.components or logs.components is enabled
+# Present when observability.metrics.components, logs.components, or traces is enabled
 kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 ```
 
 ### Pre-Provisioned Grafana Dashboards
 
-Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service / port-forward). Bundled Grafana automatically loads **five metrics dashboards and one logs dashboard**:
+Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service / port-forward). Bundled Grafana automatically loads **five metrics dashboards and one logs dashboard**, plus the traces dashboard when traces are on:
 
 | Dashboard File | Purpose | Primary Scope |
 | --- | --- | --- |
@@ -461,6 +468,7 @@ Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service /
 | `cubesandbox-components.json` | Component scrape status, Go process metrics (CPU, memory, goroutines, file descriptors, uptime), and CubeProxy request/in-flight/latency metrics; links to the component logs | `cluster` → `node` → `component` |
 | `cubesandbox-network.json` | CubeVS traffic, drops, sessions, and SNAT port occupancy | `cluster` → `node` → `sandbox_ip` / `snat_ip` |
 | `cubesandbox-logs.json` (Loki) or `cubesandbox-logs-elasticsearch.json` (ES) | Sandbox stdout/stderr volume & log explorer, plus a **Component logs** row | Unified UID `cubesandbox-logs` |
+| `cubesandbox-traces.json` | Span rate, error rate, and P95 server-span duration per service from span metrics; recent traces and traces for a sandbox ID from Tempo | `cluster` → `service`, `sandbox_id` text box |
 
 ::: tip Reading the Dashboards
 - Metrics selectors cascade from `cluster → node → sandbox_id → container_id` and cover all 24 exported metric families.
@@ -550,8 +558,12 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | | `CUBE_LOGS_FILE_START_AT` | `beginning` | systemd only: initial file read position (`beginning` or `end`) |
 | **Components** | `CUBE_METRICS_COMPONENTS_ENABLED` | `1` | Scrape `/metrics` of control-plane components on `control` nodes (`ONE_CLICK_DEPLOY_ROLE=control`; skipped on `compute` nodes; `1`/`0`, also accepts `true`/`false`) |
 | | `CUBE_LOGS_COMPONENTS_ENABLED` | `0` | Ship new lines of `/data/log/<component>/*.log` (`1`/`0`; also accepts `true`/`false`) |
+| **Traces** | `CUBE_TRACES_ENABLED` | `0` | Export component traces through the local Collector (`1`/`0`; also accepts `true`/`false`); toggling it restarts the components once |
+| | `CUBE_TRACES_GUEST_ENABLED` | `0` | Also pull `cube-agent` spans from sandboxes started afterwards; requires `CUBE_TRACES_ENABLED=1` |
+| | `CUBE_TRACES_OTLP_ENDPOINT` | auto-derived | External OTLP/gRPC receiver; empty uses the bundled Tempo (`http://<control-ip>:4417`) |
 | **Storage & sizing** | `CUBE_PROMETHEUS_RETENTION_TIME` / `CUBE_PROMETHEUS_RETENTION_SIZE` | `15d` / `40GB` | Bundled Prometheus retention duration and size cap |
 | | `CUBE_LOKI_RETENTION_PERIOD` | `15d` | Bundled Loki retention duration |
+| | `CUBE_TEMPO_RETENTION_PERIOD` | `15d` | Bundled Tempo retention duration |
 | | `CUBE_ES_HEAP_SIZE` | `1g` | Bundled Elasticsearch JVM heap size (keep below 50% of available RAM) |
 | | `CUBE_GRAFANA_ADMIN_PASSWORD` | required (16+ chars) | Bundled Grafana admin password |
 
