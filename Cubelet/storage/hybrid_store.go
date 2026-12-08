@@ -485,8 +485,8 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 	return newCowVolumeWithSize(destination, kind, 0, "", size), nil
 }
 
-func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
+func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	volume, err := s.create(ctx, name, sizeBytes, cowKindVolume)
 	if err != nil {
 		return nil, err

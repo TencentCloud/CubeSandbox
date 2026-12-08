@@ -174,6 +174,7 @@ func (noopPool) InitBaseFile(context.Context) error               { return nil }
 type fakeCowCreateDefaultCall struct {
 	sandboxID  string
 	volumeName string
+	gen        uint32
 	sizeBytes  uint64
 }
 
@@ -247,22 +248,85 @@ type fakeCowVolumeManager struct {
 
 func (m *fakeCowVolumeManager) Name() string { return "xfscow" }
 
-func (m *fakeCowVolumeManager) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
+func TestEvacuationDefaultMediumVolumeSurvivesSourceReclaim(t *testing.T) {
+	for _, backend := range []string{cow.BackendJFS, cow.BackendS3} {
+		t.Run(backend, func(t *testing.T) {
+			testEvacuationDefaultMediumReclaim(t, backend)
+		})
+	}
+}
+
+func testEvacuationDefaultMediumReclaim(t *testing.T, backend string) {
+	t.Helper()
+	const sandboxID, volumeName = "sandbox", "data"
+	const sourceName, targetName = "sb-sandbox-data", "sb-sandbox-data-gen23"
+	const sourcePath, targetPath = "/dev/mapper/" + sourceName, "/dev/mapper/" + targetName
+
+	engine := &fakeCowEngine{createVolumePath: sourcePath}
+	config := &Config{StorageBackend: "cubecow"}
+	source, target := &local{config: config}, &local{config: config}
+	var store cow.Store
+	if backend == cow.BackendJFS {
+		store = &XfsCow{engine: engine}
+		source.jfsCowManager, target.jfsCowManager = store, store
+	} else {
+		store = &S3Cow{engine: engine}
+		source.s3CowManager, target.s3CowManager = store, store
+	}
+	var formatted []string
+	stubInitDefaultMediumDevice(t, func(path string) error {
+		formatted = append(formatted, path)
+		return nil
+	})
+
+	sourceOpts := &workflow.CreateContext{ReqInfo: &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{constants.MasterAnnotationStorageBackend: backend},
+	}}
+	sourceInfo := &StorageInfo{SandboxID: sandboxID, Backend: backend, Volumes: make(map[string]*BackendFileInfo)}
+	require.NoError(t, source.dealDefaultMedium(t.Context(), sourceOpts, sandboxID, volumeName, "32Mi", sourceInfo))
+	require.Equal(t, sourceName, sourceInfo.Volumes[volumeName].VolumeName)
+	require.Zero(t, sourceInfo.Volumes[volumeName].Gen)
+
+	engine.createVolumePath = targetPath
+	targetOpts := &workflow.CreateContext{ReqInfo: &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			constants.MasterAnnotationStorageBackend:   backend,
+			constants.MasterAnnotationRootfsGeneration: "23",
+		},
+	}}
+	targetInfo := &StorageInfo{SandboxID: sandboxID, Backend: backend, Volumes: make(map[string]*BackendFileInfo)}
+	require.NoError(t, target.dealDefaultMedium(t.Context(), targetOpts, sandboxID, volumeName, "32Mi", targetInfo))
+	targetVolume := targetInfo.Volumes[volumeName]
+	require.Equal(t, targetName, targetVolume.VolumeName)
+	require.Zero(t, targetVolume.Gen)
+	require.Equal(t, []string{sourcePath, targetPath}, formatted)
+	require.Len(t, engine.volumeInfos, 2)
+
+	require.NoError(t, source.destroyDefaultMediumVolumes(t.Context(), sourceInfo, nil))
+	require.Equal(t, []string{sourceName}, engine.deletedVolumes)
+	require.NotContains(t, engine.volumeInfos, sourceName)
+	require.Contains(t, engine.volumeInfos, targetName)
+	path, err := store.ResolveDevPath(t.Context(), targetVolume.VolumeName, targetVolume.Kind)
+	require.NoError(t, err)
+	require.Equal(t, targetPath, path)
+}
+
+func (m *fakeCowVolumeManager) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
 	_ = ctx
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.createDefaultCalls = append(m.createDefaultCalls, fakeCowCreateDefaultCall{sandboxID: sandboxID, volumeName: volumeName, sizeBytes: sizeBytes})
+	m.createDefaultCalls = append(m.createDefaultCalls, fakeCowCreateDefaultCall{sandboxID: sandboxID, volumeName: volumeName, gen: gen, sizeBytes: sizeBytes})
 	if m.createDefaultErr != nil {
 		return nil, m.createDefaultErr
 	}
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	path := fmt.Sprintf("/dev/mapper/%s", name)
 	if m.resolvePaths != nil {
 		if v, ok := m.resolvePaths[name]; ok {
 			path = v
 		}
 	}
-	return &cowVolume{VolumeName: name, Kind: cowKindVolume, Gen: 0, FilePath: path}, nil
+	return &cowVolume{VolumeName: name, Kind: cowKindVolume, FilePath: path}, nil
 }
 
 func (m *fakeCowVolumeManager) CreateSandboxRootfsFromTemplate(ctx context.Context, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64) (*cowVolume, error) {

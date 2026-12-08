@@ -264,7 +264,10 @@ cubeopscli node recover <node>                         # node is back and health
 2. Preview the plan with `evacuate --dry-run`, then run it with
    `--confirm-host-down`. Rebuilding while the old host may still write the same
    disks corrupts them. Evacuation is idempotent; a sandbox already recorded on
-   another node is skipped.
+   another node is skipped. If an item fails with
+   `route reconciliation required`, the rebuilt sandbox is already running on the
+   target node while its network route is still being retried in the background;
+   wait briefly and re-run `evacuate`.
 3. Evacuation covers only sandboxes with a non-`Never` restart policy on jfs or
    s3. Never, local-disk and paused sandboxes are skipped and can be destroyed
    with `destroy-sandboxes` (all leftovers, or the listed `--sandbox` IDs).
@@ -284,7 +287,8 @@ cubeopscli node recover <node>                         # node is back and health
 - Templates, full snapshots, and fs-only snapshots all cold-boot rootfs-only on
   healthy peers: the target starts a fresh VM on the rootfs (running
   `e2fsck -y` on full snapshots and templates), never restores guest memory, and
-  works across heterogeneous nodes.
+  works across heterogeneous nodes. Sandboxes created directly without a
+  template or snapshot cold-boot on a fresh empty disk.
 - Full snapshots created before rootfs-capture provenance existed carry an empty
   capture; JFS refuses them for cross-node cold boot, while S3 accepts them
   because its snapshots are point-in-time.

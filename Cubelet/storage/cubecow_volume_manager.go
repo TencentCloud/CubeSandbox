@@ -95,12 +95,8 @@ var _ cow.Store = (*XfsCow)(nil)
 
 var initDefaultMediumDevice = initExt4BlockDevice
 
-func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
-}
-
-func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -110,6 +106,7 @@ func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeB
 			return nil, err
 		}
 	}
+	// Gen is rollback lineage, so only the name carries gen.
 	return newCowVolume(name, cowKindVolume, 0, devPath), nil
 }
 

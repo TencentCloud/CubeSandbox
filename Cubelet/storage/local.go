@@ -1796,7 +1796,8 @@ func (l *local) dealDefaultMedium(ctx context.Context, opts *workflow.CreateCont
 		if err != nil {
 			return err
 		}
-		volume, err := store.CreateDefaultMediumVolume(ctx, sandboxID, name, uint64(sizes.backendAllocSize.Value()))
+		gen := rootfsGenerationFromAnnotations(opts.ReqInfo.GetAnnotations())
+		volume, err := store.CreateDefaultMediumVolume(ctx, sandboxID, name, gen, uint64(sizes.backendAllocSize.Value()))
 		if err != nil {
 			log.G(ctx).Errorf("allocate storage fail:%v", err)
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "allocate storage fail:%v", err)

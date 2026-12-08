@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -252,6 +253,74 @@ func TestCubestorResolveDevPathConcurrentConnectsOnce(t *testing.T) {
 	}
 	if attaches != 1 {
 		t.Fatalf("attach calls=%d, want 1; calls=%v", attaches, *calls)
+	}
+}
+
+func TestCubestorDefaultMediumVolumeNamesByGeneration(t *testing.T) {
+	store, calls := newFakeCubestorStore(t)
+	formats := 0
+	stubInitDefaultMediumDevice(t, func(string) error {
+		formats++
+		return nil
+	})
+
+	for _, tc := range []struct {
+		gen  uint32
+		name string
+	}{
+		{gen: 0, name: "sb-sandbox-data"},
+		{gen: 23, name: "sb-sandbox-data-gen23"},
+	} {
+		volume, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", tc.gen, 8192)
+		if err != nil {
+			t.Fatalf("create default-medium volume for generation %d: %v", tc.gen, err)
+		}
+		if volume.VolumeName != tc.name || volume.Gen != 0 {
+			t.Fatalf("volume = %+v, want name %q and gen 0", volume, tc.name)
+		}
+		if !slices.Contains(*calls, "create --size 8192 --name "+tc.name) {
+			t.Fatalf("cubestor CLI did not create %q: %v", tc.name, *calls)
+		}
+	}
+
+	_, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 23, 8192)
+	if !errors.Is(err, ErrCowObjectAlreadyExists) {
+		t.Fatalf("duplicate create error = %v, want ErrCowObjectAlreadyExists", err)
+	}
+	if formats != 2 {
+		t.Fatalf("formatted %d devices, want one format per new volume", formats)
+	}
+}
+
+func TestCubestorDefaultMediumReclaimLeavesGenerationVolume(t *testing.T) {
+	store, _ := newFakeCubestorStore(t)
+	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+
+	source, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 0, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 23, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.VolumeName != "sb-sandbox-data" || target.VolumeName != "sb-sandbox-data-gen23" || target.Gen != 0 {
+		t.Fatalf("source=%+v target=%+v", source, target)
+	}
+	for _, dir := range []string{store.localDir, store.sharedDir} {
+		if err := os.Remove(filepath.Join(dir, source.VolumeName)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 23, 8192); !errors.Is(err, ErrCowObjectAlreadyExists) {
+		t.Fatalf("target after source reclaim = %v, want ErrCowObjectAlreadyExists", err)
+	}
+	rebuilt, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 0, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.VolumeName != source.VolumeName {
+		t.Fatalf("rebuilt source name = %s", rebuilt.VolumeName)
 	}
 }
 
