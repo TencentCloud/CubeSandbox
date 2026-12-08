@@ -108,7 +108,7 @@ When co-locating:
 
 1. Apply two independent labels on the same node: `cube-control=true` and `cube-node=true` (do not overwrite with a single key)
 2. Layer `values-single-node.yaml` so both control and compute tolerate both role taints
-3. Add `allow-pvm-bootstrap=true` when PVM is needed
+3. When PVM is needed, apply `allow-pvm-bootstrap=true` together with `cube-node=true`
 
 When scaling pure compute nodes, only apply `cube-node` + the `compute` taint — **do not** apply `cube-control`. Steps: [Helm Install · Single-node](./install.md#42-single-node-trial-one-machine-is-both-control-and-compute).
 
@@ -309,6 +309,20 @@ Default `bootstrap.nodeInit.dataCubelet.loopback.size` is `25G`; on first run bo
 - **Image already created**: changing values again **does not** auto-expand. In production, prefer disabling loopback and using a pre-mounted large XFS disk; if you must rebuild loopback, delete the old img in a maintenance window (this clears data at that path).
 
 Config examples: [Helm Install · Compute node data disk](./install.md#_8-2-compute-node-data-disk-configuration).
+
+### Why did adding `allow-pvm-bootstrap=true` to a running compute node not install PVM?
+
+This prevents a misapplied label from rebooting an active compute node. On an already-running compute node, adding the label alone does not trigger kernel installation or a reboot:
+
+- **If added by mistake**, simply remove the label — the node and running sandboxes are unaffected (and `helm upgrade` / `helm test` will resume normally):
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **If a brand-new node was labeled in two steps**: if you labeled a newly added node with `cube-node=true` first and `allow-pvm-bootstrap=true` afterwards (before running sandboxes), remove `cube-node`, wait for compute workloads on that node to retire, and then apply both labels together in one command.
+
+- **If you need to convert the node to PVM**: In-place conversion is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both `cube-node=true` and `allow-pvm-bootstrap=true` to run PVM bootstrap.
 
 ### How do I disable PVM on a node?
 

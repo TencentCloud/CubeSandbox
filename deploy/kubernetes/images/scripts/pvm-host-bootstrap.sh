@@ -439,6 +439,17 @@ if [ "$running_pvm" -eq 1 ]; then
   log "maintenance taint verified on ${NODE_NAME}; proceeding with PVM kernel upgrade (${current_kernel} -> ${TARGET_KERNEL_RELEASE})"
 fi
 
+# First-time install on a node that already runs cube-node is unsupported
+# (sandbox templates use different guest kernels and bootstrap would reboot
+# the active node). startupGate off has no pod-list RBAC; the operator gate
+# covers that case.
+if [ "$running_pvm" -eq 0 ] && startup_gate_active; then
+  startup_gate_require_kubectl
+  if startup_gate_has_cube_node_pod; then
+    fail "refusing to install PVM kernel and reboot existing non-PVM compute node ${NODE_NAME} (cube-node pod present): in-place conversion is unsupported; remove cube.tencent.com/allow-pvm-bootstrap if applied by mistake, or migrate sandboxes, retire the node, reinstall the OS, and rejoin with both cube-node=true and allow-pvm-bootstrap=true"
+  fi
+fi
+
 ensure_startup_gate_taint
 drain_startup_gate_dependents
 invalidate_pvm_gate_sentinels

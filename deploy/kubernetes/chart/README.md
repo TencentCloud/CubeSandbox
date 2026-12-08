@@ -157,10 +157,12 @@ kubectl label node <compute-node>   cube.tencent.com/cube-node=true   --overwrit
 
 kubectl taint node <compute-node>   cube.tencent.com/compute=true:NoSchedule   --overwrite
 
-# Only on nodes that should install the PVM host kernel:
-kubectl label node <pvm-compute-node>   cube.tencent.com/allow-pvm-bootstrap=true   --overwrite
-# The Helm preflight Hook writes pvm-not-ready=true:NoSchedule on
-# fingerprint-unready pvm nodes. For intentional kernel/bootArgs mutate,
+# Nodes that should install the PVM host kernel (apply both labels together):
+kubectl label node <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
+# For intentional PVM host kernel/bootArgs upgrades,
 # see https://cubesandbox.com/guide/kubernetes/upgrade (value=maintenance).
 ```
 

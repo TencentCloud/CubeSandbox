@@ -39,8 +39,21 @@ case "$*" in
   *"taint node "*)
     printf 'NoSchedule=true ' > "$TAINT_STATE_FILE"
     ;;
-  *"get pods"*) ;;
-  *"delete pod"*) ;;
+  *"get pods"*)
+    if [ "${TEST_KUBECTL_PODS_FAIL:-0}" = 1 ]; then
+      echo "simulated kubectl get pods error" >&2
+      exit 1
+    fi
+    if [ -n "${TEST_EXTRA_PODS:-}" ] && [ ! -f "${TAINT_STATE_FILE}.gone" ]; then
+      printf '%b' "$TEST_EXTRA_PODS"
+    fi
+    if [ -n "${TEST_CUBE_NODE_POD:-}" ] && [ ! -f "${TAINT_STATE_FILE}.gone" ]; then
+      printf '%s\tcube-node\n' "$TEST_CUBE_NODE_POD"
+    fi
+    ;;
+  *"delete pod"*)
+    : > "${TAINT_STATE_FILE}.gone"
+    ;;
 esac
 EOF
 cat > "$TMP_DIR/bin/dpkg-deb" <<'EOF'
@@ -128,6 +141,7 @@ reset_state() {
   : > "$TMP_DIR/kubectl.log"
   : > "$TMP_DIR/curl.log"
   printf '%s' "${TEST_INITIAL_TAINT:-}" > "$TMP_DIR/taint.state"
+  rm -f "$TMP_DIR/taint.state.gone"
 }
 
 run_bootstrap() {
@@ -440,5 +454,56 @@ if [ -e "$TMP_DIR/host/state/reboot-count-${OC9_RELEASE}" ]; then
   exit 1
 fi
 unset TEST_SEED_REBOOT_COUNT
+
+# 13. First install on a node that already runs cube-node is refused regardless
+#     of taint (including maintenance), before drain, install, bootloader, or reboot.
+for taint in '' 'NoSchedule=true ' 'NoSchedule=maintenance '; do
+  TEST_UNAME="$STOCK_RELEASE" \
+  TEST_INITIAL_TAINT="$taint" \
+  TEST_CUBE_NODE_POD=cube-node-0 \
+  REBOOT_ENABLED=true \
+  REBOOT_MAX_COUNT=1 \
+    run_bootstrap && {
+    echo "existing cube-node unexpectedly installed PVM (taint=${taint})" >&2
+    exit 1
+  }
+  grep -q 'in-place conversion is unsupported' "$TMP_DIR/output.log"
+  if grep -Eq 'rpm -ivh|dnf install|grubby|delete pod' "$TMP_DIR/bootstrap.log" "$TMP_DIR/kubectl.log"; then
+    echo "existing cube-node reached install, bootloader, or drain" >&2
+    exit 1
+  fi
+done
+unset TEST_CUBE_NODE_POD
+
+# 14. kubectl get pods failure must fail closed before drain, install, or reboot.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+TEST_KUBECTL_PODS_FAIL=1 \
+REBOOT_ENABLED=true \
+REBOOT_MAX_COUNT=1 \
+  run_bootstrap && {
+  echo "kubectl get pods failure unexpectedly proceeded to install PVM" >&2
+  exit 1
+}
+grep -q 'failed to list Cube dependent pods' "$TMP_DIR/output.log"
+if grep -Eq 'rpm -ivh|dnf install|grubby|delete pod' "$TMP_DIR/bootstrap.log" "$TMP_DIR/kubectl.log"; then
+  echo "kubectl get pods failure reached install, bootloader, or drain" >&2
+  exit 1
+fi
+unset TEST_KUBECTL_PODS_FAIL
+
+# 15. Non-cube-node components (such as cube-node-prepull) do not trigger the
+#     existing compute node block on a fresh PVM node.
+TEST_UNAME="$STOCK_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=true ' \
+TEST_EXTRA_PODS='cube-node-prepull-abc\tcube-node-prepull\n' \
+REBOOT_ENABLED=false \
+REBOOT_MAX_COUNT=0 \
+  run_bootstrap && {
+  echo "fresh PVM node with prepull pod unexpectedly skipped required reboot" >&2
+  exit 1
+}
+grep -q 'rpm -ivh --oldpackage --replacepkgs' "$TMP_DIR/bootstrap.log"
+unset TEST_EXTRA_PODS
 
 echo "PVM host bootstrap tests passed"

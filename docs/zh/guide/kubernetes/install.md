@@ -72,12 +72,17 @@ helm version --short # ≥ v3.10
 # 控制面节点
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# 计算节点（跑沙箱）
+# 裸金属计算节点（保持宿主机内核）
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# 若计算节点不是裸金属服务器，则还需要打这个 label ，即可自动安装 PVM
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM 计算节点（同时打全两个标签，自动安装 PVM）
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+请在加入新 PVM 节点时同时打上这两个标签。已运行的普通计算节点不支持直接补打标签切为 PVM（模板所用内核不同），如需切换请先迁移走节点上的沙箱并按[升级指南 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后再以这两个标签重新加入集群。
 
 打角色污点（避免无关负载落到这些节点上）：
 

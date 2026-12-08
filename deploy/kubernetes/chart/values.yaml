@@ -1367,8 +1367,10 @@ bootstrap:
     enabled: true
     # Controls whether nodes already running a PVM host kernel (matching
     # desiredKernelPattern) are upgraded to the packaged release:
-    # - IfAbsent (default): install and reboot only on non-PVM hosts. Existing
-    #   PVM hosts stay on their current kernel (zero unexpected reboots).
+    # - IfAbsent (default): install and reboot only on newly added PVM hosts
+    #   (in-place PVM conversion on running non-PVM compute nodes is blocked by
+    #   the operator and preflight). Existing PVM hosts stay on their current
+    #   kernel (zero unexpected reboots).
     # - Always: upgrade existing PVM hosts when uname -r differs from the
     #   packaged release. Requires startupGate.enabled=true and the node-level
     #   maintenance taint (cube.tencent.com/pvm-not-ready=maintenance:NoSchedule);

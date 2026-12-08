@@ -140,7 +140,7 @@ spec:
             - name: TEMPLATE_NAME
               value: {{ include "cube.nodeTemplateName" . | quote }}
             - name: ROLLOUT_SELECTION
-              value: {{ dict "compute" .Values.placement.compute.nodeSelector "pvm" .Values.placement.pvm.nodeSelector "rollout" (include "cube.nodeRollout" . | fromJson) | toJson | quote }}
+              value: {{ dict "compute" .Values.placement.compute.nodeSelector "pvm" .Values.placement.pvm.nodeSelector "rollout" (include "cube.nodeRollout" . | fromJson) "pvmKernelPattern" .Values.bootstrap.pvmHostKernel.desiredKernelPattern | toJson | quote }}
           volumeMounts:
             - name: targets
               mountPath: /work

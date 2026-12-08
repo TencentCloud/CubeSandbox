@@ -184,7 +184,13 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 			}
 			set := live[workload.Name]
 			state := "pending"
-			if set != nil {
+			if blocksInPlacePVM(workload.Name, live[cubeNodeComponent], &node, options.PVMKernelPattern) {
+				if target {
+					state = "blocked(in-place-pvm-unsupported)"
+				} else {
+					state = "skipped(in-place-pvm-unsupported)"
+				}
+			} else if set != nil {
 				pod := pods[set.Name+"-0"]
 				currentPod := pod != nil && metav1.IsControlledBy(pod, set) && pod.DeletionTimestamp == nil && set.Status.UpdateRevision != "" && pod.Labels[revisionLabel] == set.Status.UpdateRevision
 				healthy := stable(set) && currentPod && podReady(pod)
@@ -204,7 +210,7 @@ func (c *controller) rolloutStatus(ctx context.Context, progress map[string]stri
 					}
 				}
 			}
-			if state != "ready" && state != "skipped(ready)" && mustWait {
+			if state != "ready" && !strings.HasPrefix(state, "skipped(") && mustWait {
 				allReady = false
 			}
 			line += " " + workload.Name + "=" + state
