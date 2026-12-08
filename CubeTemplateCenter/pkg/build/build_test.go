@@ -4,15 +4,29 @@
 package build
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/cube_egress_ca"
 )
 
 // Regression coverage for the P1 bug where READY-artifact reuse only ever
@@ -139,4 +153,109 @@ func TestArtifactPresignedURLDisabledWhenS3Off(t *testing.T) {
 	if got := artifactPresignedURL(context.Background(), false, s3, "rfs-1", logger); got != "" {
 		t.Fatalf("expected empty URL when S3 is disabled, got %q", got)
 	}
+}
+
+// TestPostExportHeldPathsCoversHookTargets runs the real post-export hook steps
+// (user resolution, envd injection, CubeEgress CA baking) and verifies every
+// touched file is declared in postExportHeldPaths(), and that envdPayload stays
+// reusable across a fallback re-injection before ReleaseData().
+func TestPostExportHeldPathsCoversHookTargets(t *testing.T) {
+	paths, dirs := postExportHeldPaths()
+	pathSet, dirSet := make(map[string]bool, len(paths)), make(map[string]bool, len(dirs))
+	for _, p := range paths {
+		pathSet[p] = true
+	}
+	for _, d := range dirs {
+		dirSet[d] = true
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	envdBytes := append([]byte{0x7f, 'E', 'L', 'F'}, bytes.Repeat([]byte{'x'}, 32)...)
+	payload, err := templatecenter.NewEnvdInjectionPayloadFromBytes(envdBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer payload.ReleaseData()
+
+	assertAllFilesHeld := func(root string) {
+		t.Helper()
+		if err := filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, err := filepath.Rel(root, full)
+			if err == nil && !pathSet[filepath.ToSlash(rel)] {
+				t.Errorf("hook wrote %q not declared in postExportHeldPaths()", rel)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Case 1: full rootfs with bundle files and anchor dirs present.
+	rootfs := t.TempDir()
+	mustWrite := func(rel string, data []byte) {
+		full := filepath.Join(rootfs, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("etc/passwd", []byte("sandbox:x:1000:1000::/home/sandbox:/bin/sh\n"))
+	for _, rel := range cube_egress_ca.BundleFiles() {
+		mustWrite(rel, []byte("# existing bundle\n"))
+	}
+	for _, rel := range cube_egress_ca.AnchorDirs() {
+		if err := os.MkdirAll(filepath.Join(rootfs, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !dirSet[rel] {
+			t.Errorf("postExportHeldPaths missing anchor dir %q", rel)
+		}
+	}
+	req := &types.CreateTemplateFromImageReq{
+		ContainerOverrides: &types.ContainerOverrides{
+			SecurityContext: &types.ContainerSecurityContext{RunAsUsername: "sandbox"},
+		},
+	}
+	if resolved, err := templatecenter.ResolveTemplateUserFromRootfs(rootfs, req); err != nil || resolved == nil || resolved.UID != 1000 {
+		t.Fatalf("ResolveTemplateUserFromRootfs = (%+v, %v), want uid 1000", resolved, err)
+	}
+	if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := cube_egress_ca.Bake(rootfs, caPEM); err != nil || !res.Baked {
+		t.Fatalf("Bake = (%+v, %v), want Baked=true", res, err)
+	}
+	assertAllFilesHeld(rootfs)
+
+	// Case 2: distroless rootfs (seedBundlePath) + fallback envd re-injection.
+	emptyRootfs := t.TempDir()
+	if res, err := cube_egress_ca.Bake(emptyRootfs, caPEM); err != nil || !res.Seeded {
+		t.Fatalf("Bake(empty) = (%+v, %v), want Seeded=true", res, err)
+	}
+	if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(context.Background(), emptyRootfs, payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(emptyRootfs, constants.CubeEnvdInImagePath)); err != nil || !bytes.Equal(got, envdBytes) {
+		t.Fatalf("fallback envd mismatch: len=%d err=%v", len(got), err)
+	}
+	assertAllFilesHeld(emptyRootfs)
 }

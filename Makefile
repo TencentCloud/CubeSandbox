@@ -527,6 +527,12 @@ cubetemplatecenter-test: builder-image
 cubetemplatecenter-docker-test:
 	$(MAKE) -C CubeTemplateCenter test-docker
 
+# Exercises mke2fs -d - (e2fsprogs >= 1.47.1 + libarchive) inside an
+# unprivileged ubuntu:26.04 container, matching CI's CubeTemplateCenter LayerStream lane.
+.PHONY: cubetemplatecenter-layerstream-test
+cubetemplatecenter-layerstream-test:
+	$(MAKE) -C CubeTemplateCenter test-layerstream
+
 # cubecow-sdk (CGO) and cubevs's generated BPF code are build prerequisites
 # for several Cubelet packages.
 .PHONY: cubelet-test

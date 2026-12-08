@@ -39,7 +39,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
-    && update-ca-certificates
+    && update-ca-certificates \
+    && mke2fs -V && skopeo --version && umoci --version
 
 # Layout matches the one-click install prefix:
 #   /usr/local/services/cubetoolbox/CubeTemplateCenter/{bin,conf.yaml}

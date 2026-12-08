@@ -157,6 +157,18 @@ not updated in lockstep would otherwise silently write artifacts to the wrong
 directory, surfacing much later as download 404s. New deployments should use
 only the `CUBE_TEMPLATE_CENTER_*` names.
 
+### 5.4 Layer-stream ext4 build
+
+For native-export builds, TC defaults to building the ext4 image in userspace by
+streaming the flattened OCI layers directly into `mke2fs -t ext4 -d -`
+(requiring `e2fsprogs >= 1.47.1` built with `libarchive`; no rootfs directory,
+loop device, or privileges). Set
+`CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to disable this path.
+When `mke2fs` is older or an image uses features `mke2fs -d -` cannot preserve
+(non-`security.capability` xattrs, non-regular held hook targets or non-directory
+ancestors, unresolvable cross-layer hard links, or scan-budget overflow), TC
+falls back automatically to the loop-mount or rootfs-directory build.
+
 ## 6. Security
 
 ### 6.1 Callback authentication

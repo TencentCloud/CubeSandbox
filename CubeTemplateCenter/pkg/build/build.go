@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -356,7 +357,13 @@ func runBuildLocked(
 	var caBakeResult cube_egress_ca.Result
 	var resolvedUser *templatecenter.ResolvedTemplateUser
 	willUpload := s3CfgEnabled && s3Client != nil
-	opts := image.BuildOptions{ArtifactID: artifactID, SkipSHA256: willUpload}
+	heldPaths, heldDirs := postExportHeldPaths()
+	opts := image.BuildOptions{
+		ArtifactID: artifactID,
+		SkipSHA256: willUpload,
+		HeldPaths:  heldPaths,
+		HeldDirs:   heldDirs,
+	}
 	opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
 		// Resolve --user against the image's own /etc/passwd before anything
 		// is baked in. Requests without a user skip this entirely.
@@ -871,4 +878,22 @@ func artifactDataExists(artifact *models.RootfsArtifact, statS3 func() (bool, er
 		return fmt.Sprintf("ext4 file %s missing: %v", artifact.Ext4Path, err), false
 	}
 	return fmt.Sprintf("ext4: %s, %d bytes", artifact.Ext4Path, artifact.Ext4SizeBytes), true
+}
+
+// postExportHeldPaths returns the rootfs-relative files and directories read
+// or mutated by PostRootfsExport (user resolution, envd injection, and
+// CubeEgress CA baking). Kept next to the hook so BuildOptions.HeldPaths stays
+// in lockstep with what the hook touches.
+func postExportHeldPaths() (paths, dirs []string) {
+	paths = []string{
+		"etc/passwd",
+		"etc/group",
+		strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"),
+	}
+	paths = append(paths, cube_egress_ca.BundleFiles()...)
+	dirs = cube_egress_ca.AnchorDirs()
+	for _, d := range dirs {
+		paths = append(paths, path.Join(d, cube_egress_ca.AnchorFileName))
+	}
+	return paths, dirs
 }
