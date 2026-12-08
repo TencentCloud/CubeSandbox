@@ -1139,23 +1139,15 @@ func bindSnapshotCreateReplicaLocal(ctx context.Context, snapshotID string, reqI
 	return nil
 }
 
-// bindAppSnapshotTemplateReplica selects a node to host a new sandbox
-// restored from an AppSnapshot template. Only the logical id annotation is
-// carried on the request (set upstream by applyTemplateAnnotationsAndLabels);
-// cubelet resolves memory_vol/memory_kind/rootfs_vol from its local catalog
-// keyed by CubeAnnotationAppSnapshotTemplateID. v5: the legacy physical
-// memory_vol/memory_kind annotation keys no longer exist as constants.
-//
-// A shared jfs template has one replica, the node that built it. Any node
-// can create from it, so the replica only supplies component versions and
-// the scheduler may place the sandbox on a node without a local copy.
+// bindAppSnapshotTemplateReplica verifies a template has a ready replica and
+// marks shared-remote templates as non-local. Per-node / per-variant component
+// versions are injected after scheduling selects the target host.
 func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq, shared bool) error {
 	preferredNodeID := preferredDistributionNodeID(reqInOut)
 	if shared {
 		preferredNodeID = ""
 	}
-	replica, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID)
-	if err != nil {
+	if _, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID); err != nil {
 		return fmt.Errorf("template %s has no bindable ready replica: %w", templateID, err)
 	}
 	if reqInOut.Annotations == nil {
@@ -1164,7 +1156,6 @@ func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqI
 	if shared {
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
 	}
-	injectReplicaComponentVersionAnnotations(reqInOut.Annotations, replica)
 	return nil
 }
 

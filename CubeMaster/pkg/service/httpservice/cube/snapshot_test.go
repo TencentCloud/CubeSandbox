@@ -1330,7 +1330,7 @@ func TestBindAppSnapshotTemplateReplicaSharedTemplateIgnoresReplicaNode(t *testi
 	assert.NoError(t, bindAppSnapshotTemplateReplica(context.Background(), "tpl-1", req, true))
 	assert.Equal(t, []string{""}, preferred)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, "v1", req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
+	assert.Empty(t, req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
 
 	assert.True(t, sharedJFSTemplate(&types.CreateCubeSandboxReq{Backend: "jfs"}, templatecenter.TemplateKindTemplate))
 	assert.False(t, sharedJFSTemplate(&types.CreateCubeSandboxReq{Backend: "jfs"}, templatecenter.TemplateKindSnapshot))

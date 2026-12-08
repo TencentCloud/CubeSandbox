@@ -182,6 +182,60 @@ func TestJFSRedoReplicaRowsBecomeUnavailableBeforeDelete(t *testing.T) {
 	require.Zero(t, count)
 }
 
+func TestResolveReadyTemplateReplicaComponents(t *testing.T) {
+	dbName := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
+	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.TemplateReplica{}))
+	oldDB := store.db
+	store.db = db
+	t.Cleanup(func() { store.db = oldDB })
+
+	rows := []models.TemplateReplica{
+		// Heterogeneous XFS template: master (PVM) sorts before compute (BM).
+		{TemplateID: "tpl-xfs", NodeID: "node-a-pvm", Status: ReplicaStatusReady, KernelVersion: "vmlinux-pvm", ShimVersion: "shim-pvm"},
+		{TemplateID: "tpl-xfs", NodeID: "node-b-bm", Status: ReplicaStatusReady, KernelVersion: "vmlinux-bm", GuestImageVersion: "img-bm", AgentVersion: "agent-bm", ShimVersion: "shim-bm"},
+		{TemplateID: "tpl-xfs", NodeID: "node-c-dirty", Status: ReplicaStatusReady, CleanupRequired: true, KernelVersion: "vmlinux-stale"},
+		// Heterogeneous JFS v1 template: PVM variant vs BM variant.
+		{TemplateID: "tpl-jfs", NodeID: "node-a-pvm", TemplateVariantID: "var-pvm", Status: ReplicaStatusReady, KernelVersion: "vmlinux-pvm"},
+		{TemplateID: "tpl-jfs", NodeID: "node-b-bm", TemplateVariantID: "var-bm", Status: ReplicaStatusReady, KernelVersion: "vmlinux-bm", ShimVersion: "shim-bm"},
+		// Legacy JFS template: single shared builder replica.
+		{TemplateID: "tpl-legacy-jfs", NodeID: "builder", Status: ReplicaStatusReady, KernelVersion: "vmlinux-legacy"},
+	}
+	for i := range rows {
+		require.NoError(t, db.Table(constants.TemplateReplicaTableName).Create(&rows[i]).Error)
+	}
+
+	ctx := context.Background()
+
+	// XFS picks the target node's own replica, never the lexicographically-first PVM master.
+	got, ok, err := resolveReadyTemplateReplicaComponents(ctx, "tpl-xfs", "node-b-bm", "", false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "vmlinux-bm", got.Kernel)
+	require.Equal(t, "img-bm", got.GuestImage)
+	require.Equal(t, "agent-bm", got.Agent)
+	require.Equal(t, "shim-bm", got.Shim)
+
+	// XFS does not fall back to another node's replica when target has no schedulable row.
+	_, ok, err = resolveReadyTemplateReplicaComponents(ctx, "tpl-xfs", "node-c-dirty", "", false)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// JFS v1 picks the matched variant even when scheduled onto a non-builder node.
+	got, ok, err = resolveReadyTemplateReplicaComponents(ctx, "tpl-jfs", "node-bm-peer", "var-bm", false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "vmlinux-bm", got.Kernel)
+	require.Equal(t, "shim-bm", got.Shim)
+
+	// Legacy JFS falls back to the shared builder replica when allowAnyReady is true.
+	got, ok, err = resolveReadyTemplateReplicaComponents(ctx, "tpl-legacy-jfs", "node-peer", "", true)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "vmlinux-legacy", got.Kernel)
+}
+
 func TestPrepareJFSRedoRejectsTemplateInUseBeforeCleanup(t *testing.T) {
 	oldCheck := redoTemplateInUse
 	redoTemplateInUse = func(_ context.Context, templateID, instanceType string) (bool, error) {
