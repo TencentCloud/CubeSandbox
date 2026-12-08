@@ -26,6 +26,7 @@ func TestWakeRequiresExplicitAccessProof(t *testing.T) {
 		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "other", false},
 		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "t", true},
 		{map[string]string{"AllowPublicTraffic": "true"}, "", true},
+		{map[string]string{"HostID": "node-1"}, "", true},
 	} {
 		if canWakeWithToken(tc.route, tc.token) != tc.want {
 			t.Fatal("unexpected access decision")

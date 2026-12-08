@@ -618,3 +618,19 @@ func Delete(ctx context.Context, snapshotID string) error {
 	}
 	return nil
 }
+
+// DeleteForLostNode removes any pause binding, including an interrupted RESUMING row,
+// when the node owning the sandbox is confirmed lost.
+func DeleteForLostNode(ctx context.Context, snapshotID string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return errors.New("snapshotID is required")
+	}
+	return client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
+		Where("snapshot_id = ?", snapshotID).
+		Delete(&models.PauseSnapshotRecord{}).Error
+}

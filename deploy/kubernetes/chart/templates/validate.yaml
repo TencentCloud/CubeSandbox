@@ -18,7 +18,7 @@ changes. A zero replica count does not prove that terminating pods have exited. 
 {{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.api.env" .Values.controlPlane.api.env "cubeNode.env" .Values.cubeNode.env }}
 {{- range $entries }}
 {{- if hasPrefix "CUBE_IDLE_" .name }}
-{{- fail (printf "%s must not override %s; configure lifecycle.* instead" $source .name) }}
+{{- fail (printf "%s must not override %s" $source .name) }}
 {{- end }}
 {{- end }}
 {{- end }}

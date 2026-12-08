@@ -942,9 +942,6 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	}
 
 	if getErr == nil {
-		if s.idle != nil {
-			s.idle.Disarm(sb)
-		}
 		// Marker-before-destroy for storage CDP hooks. Pause keep-tombstone
 		// clears it after wipe so the PAUSED row is not treated as user-deleted.
 		if sb.UserMarkDeletedTime == nil {
@@ -960,6 +957,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 				rsp.Ret.RetMsg = destroyErr.Error()
 				rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 			} else {
+				if s.idle != nil {
+					s.idle.Disarm(sb)
+				}
 				rsp.Ret.RetMsg = "success"
 				rsp.Ret.RetCode = errorcode.ErrorCode_Success
 			}
@@ -1008,6 +1008,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			rsp.Ret.RetMsg = delErr.Error()
 			return rsp, nil
 		}
+		if s.idle != nil && sb != nil {
+			s.idle.Disarm(sb)
+		}
 		s.cubeboxMgr.advancePausedTombstoneEpochIfTracked(req.SandboxID)
 		if tombstoneSnapID != "" {
 			s.detachPausedTombstoneMemoryAsync(ctx, tombstoneBackend, tombstoneSnapID, req.SandboxID)
@@ -1020,6 +1023,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	err, _ := ret.FromError(s.engine.Destroy(ctx, destroyInfo))
 	rsp.Ret.RetMsg = err.Message()
 	rsp.Ret.RetCode = err.Code()
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && s.idle != nil && sb != nil {
+		s.idle.Disarm(sb)
+	}
 	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && isPauseKeepTombstone(req) {
 		// Storage CDP required UserMarkDeletedTime during Destroy; clear it now so
 		// the PAUSED CubeBox tombstone is not treated as user-deleted by GC/List.

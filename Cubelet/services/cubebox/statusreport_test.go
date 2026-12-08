@@ -424,13 +424,15 @@ func TestIdleLate409DoesNotOverwriteNewerSync(t *testing.T) {
 }
 
 func TestIdleTransferToRestartedPreservesPolicyAndDisarmsOld(t *testing.T) {
-	now := uint64(time.Second)
+	second := uint64(time.Second)
+	now := 50 * second
+	lastNS := 20 * second
 	r := &idleObserver{
 		ctx:         context.Background(),
 		node:        "n",
 		minInterval: 5 * time.Millisecond,
 		now:         func() uint64 { return now },
-		read:        func(string) (uint32, uint64, error) { return 11, 0, nil },
+		read:        func(string) (uint32, uint64, error) { return 11, lastNS, nil },
 	}
 	oldSB := newCubeboxWithStatusForTest("sb-restart", cubeboxstore.Status{StartedAt: 1})
 	newSB := newCubeboxWithStatusForTest("sb-restart", cubeboxstore.Status{StartedAt: 2})
@@ -442,9 +444,14 @@ func TestIdleTransferToRestartedPreservesPolicyAndDisarmsOld(t *testing.T) {
 	if !r.Arm(oldSB, "pol-live", 45, 7) {
 		t.Fatal("Arm(oldSB) failed")
 	}
+	// Simulate 30s elapsed before restart (old base was 10s, now is 50s).
+	oldTm := r.timerFor(oldSB, false)
+	oldTm.mu.Lock()
+	oldTm.baseMonoNS = 10 * second
+	oldTm.mu.Unlock()
+
 	r.TransferToRestarted(oldSB, newSB)
 
-	oldTm := r.timerFor(oldSB, false)
 	oldTm.mu.Lock()
 	if !oldTm.disarmed || oldTm.timer != nil {
 		oldTm.mu.Unlock()
@@ -457,9 +464,73 @@ func TestIdleTransferToRestartedPreservesPolicyAndDisarmsOld(t *testing.T) {
 		t.Fatal("new CubeBox has no idle timer after restart")
 	}
 	newTm.mu.Lock()
-	if newTm.disarmed || newTm.policyID != "pol-live" || newTm.timeoutSeconds != 45 || newTm.ifindex != 11 || newTm.timer == nil {
+	if newTm.disarmed || newTm.policyID != "pol-live" || newTm.timeoutSeconds != 45 || newTm.ifindex != 11 || newTm.baseMonoNS != 0 || newTm.timer == nil {
 		newTm.mu.Unlock()
 		t.Fatalf("unexpected restarted timer: %+v", newTm)
 	}
 	newTm.mu.Unlock()
+}
+
+func TestIdleDisarmBeforeBootstrapBlocksLateArmRecovered(t *testing.T) {
+	now := uint64(100 * time.Second)
+	r := &idleObserver{
+		ctx:         context.Background(),
+		node:        "n",
+		minInterval: 5 * time.Millisecond,
+		now:         func() uint64 { return now },
+		read:        func(string) (uint32, uint64, error) { return 9, 90 * uint64(time.Second), nil },
+	}
+	sb := newCubeboxWithStatusForTest("sb-disarm-early", cubeboxstore.Status{StartedAt: 1})
+	// Disarm before any timer is installed (e.g. Destroy races in-flight bootstrap).
+	r.Disarm(sb)
+	if r.ArmRecovered(sb, "p1", 30, 9, 90*uint64(time.Second)) {
+		t.Fatal("ArmRecovered must not arm a sandbox disarmed before bootstrap returned")
+	}
+	if r.ArmIfUnarmed(sb, "p1", 30, 9) {
+		t.Fatal("ArmIfUnarmed must not arm a sandbox disarmed before sync returned")
+	}
+}
+
+func TestIdleOnFireTreatsFutureLastNSAsActive(t *testing.T) {
+	second := uint64(time.Second)
+	now := 50 * second
+	lastNS := 50*second + 500 // packet arrived between r.read and r.now
+	m := &fakeIdleMaster{repCh: make(chan statusclient.IdleCandidate, 1)}
+	r := &idleObserver{
+		ctx:         context.Background(),
+		node:        "n",
+		master:      m,
+		minInterval: 5 * time.Millisecond,
+		now:         func() uint64 { return now },
+		read:        func(string) (uint32, uint64, error) { return 7, lastNS, nil },
+	}
+	sb := newCubeboxWithStatusForTest("sb-future", cubeboxstore.Status{StartedAt: 1})
+	t.Cleanup(func() { r.Disarm(sb) })
+	if !r.Arm(sb, "p1", 10, 7) {
+		t.Fatal("Arm failed")
+	}
+	tm := r.timerFor(sb, false)
+	tm.mu.Lock()
+	tm.failCount = 2
+	gen := tm.gen
+	if tm.timer != nil {
+		tm.timer.Stop()
+		tm.timer = nil
+	}
+	tm.mu.Unlock()
+
+	r.onFire(sb, tm, gen)
+
+	tm.mu.Lock()
+	gotFails := tm.failCount
+	hasTimer := tm.timer != nil
+	tm.mu.Unlock()
+	if gotFails != 0 || !hasTimer {
+		t.Fatalf("future lastNS should reset failCount and reschedule active window: fails=%d hasTimer=%t", gotFails, hasTimer)
+	}
+	select {
+	case c := <-m.repCh:
+		t.Fatalf("future lastNS must not report idle candidate: %+v", c)
+	default:
+	}
 }

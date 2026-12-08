@@ -1139,7 +1139,8 @@ func rejectUserCubeMasterAnnotation(key string) bool {
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
-		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt:
+		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
+		resumeRequestIDLabel:
 		return true
 	default:
 		return false

@@ -71,17 +71,12 @@ proxy = workload('Deployment', 'cube-proxy')
 # the per-node StatefulSets at runtime; no compute DaemonSet is rendered.
 node, = [d for d in docs if '\nkind: ConfigMap\n' in d and '\n  template-cube-node.yaml: |\n' in d
          and '\n        app.kubernetes.io/component: cube-node\n' in d]
-assert 'CUBE_IDLE_NODE_TOKENS' not in master and 'CUBE_IDLE_PROXY_TOKEN' not in master
-assert 'CUBE_IDLE_PROXY_TOKEN' not in proxy and 'proxy-token' not in proxy
 assert value(proxy, 'CUBE_IDLE_MASTER_ADDR') == 'wiring-cube-master.default.svc.cluster.local:8089'
 assert value(proxy, 'CUBE_PROXY_REGISTRY_ENABLE') == '1'
 assert value(proxy, 'CUBE_PROXY_ADMIN_URL') == 'http://$(POD_IP):8082'
 for pod in (master, proxy):
     assert has_ref(pod, 'CUBE_PROXY_ADMIN_TOKEN', 'cube-admin-token', 'wiring-cube-secret')
 assert 'CUBE_IDLE_' not in workload('Deployment', 'api')
-assert 'proxy-token' not in node and 'node-tokens' not in node
-assert 'CUBE_IDLE_OBSERVATION_READY' not in node
-assert 'CUBE_IDLE_NODE_TOKEN' not in node and 'idle-node-token' not in node
 for retired in ('cube-lifecycle-manager', 'CUBE_LIFECYCLE_MODE', 'CUBE_SIDECAR_LISTEN_ADDR', 'CUBE_PROXY_RESUME_URL'):
     assert not any(retired in doc for doc in docs), retired
 PY

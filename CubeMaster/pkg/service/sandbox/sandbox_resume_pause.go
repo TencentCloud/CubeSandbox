@@ -1230,7 +1230,7 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 		AllowPublicTraffic: true,
 	}
 	if access, wake := ctx.Value(wakeAccessKey{}).(map[string]string); wake {
-		proxy.AllowPublicTraffic = access["AllowPublicTraffic"] == "true"
+		proxy.AllowPublicTraffic = access["AllowPublicTraffic"] != "false"
 		proxy.TrafficAccessToken = access["TrafficAccessToken"]
 		proxy.MaskRequestHost = access["MaskRequestHost"]
 		if access["CreatedAt"] != "" {
@@ -1319,14 +1319,6 @@ func validatePauseResumeVolumes(volumeIDs []string) error {
 		}
 	}
 	return nil
-}
-
-// lookupPauseSnapshotID returns the Master-recorded pause snap id if any.
-func lookupPauseSnapshotID(ctx context.Context, sandboxID string) string {
-	if rec, err := pausesnap.GetBySandbox(ctx, sandboxID); err == nil && rec != nil {
-		return rec.SnapshotID
-	}
-	return ""
 }
 
 // pauseBindingHost returns the node a pause binding points at.

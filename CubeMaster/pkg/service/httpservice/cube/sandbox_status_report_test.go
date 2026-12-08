@@ -116,6 +116,52 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 	require.Equal(t, 3, calls, "retry cannot dispatch another delete without the route")
 }
 
+func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
+	r := miniredis.RunT(t)
+	pool := wrapredis.GetRedisConnPoolWrap("idle-pause-test", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	pausesnap.Init(webhooktest.SnapshotDB(t))
+	t.Cleanup(func() { pausesnap.Init(nil) })
+
+	sandbox.SetTimeoutProvider(autoResumeIdlePolicy{})
+	t.Cleanup(func() { sandbox.SetTimeoutProvider(nil) })
+
+	route := rediskey.SandboxProxy("sb-pause")
+	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "SandboxIP", "192.0.2.11")
+	r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
+
+	pauseCalls := 0
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return pool })
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+		if req.GetAnnotations()[constants.CubeAnnotationsUpdateAction] == "pause" {
+			pauseCalls++
+			return &cubebox.UpdateCubeSandboxResponse{
+				RequestID: req.RequestID,
+				Ret:       &nodecode.Ret{RetCode: nodecode.ErrorCode_Success},
+			}, nil
+		}
+		return &cubebox.UpdateCubeSandboxResponse{Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
+	})
+	patches.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
+
+	// Exited sandbox with on_timeout=pause is deferred without calling pause.
+	code, _ := sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
+		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true,
+	})
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.Zero(t, pauseCalls)
+
+	// Running sandbox with on_timeout=pause dispatches pause and completes.
+	code, _ = sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
+		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy",
+	})
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, 1, pauseCalls)
+}
+
 func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
 	e := gin.New()
 	RegisterInternalSandboxStatusRoutes(e.Group(""))

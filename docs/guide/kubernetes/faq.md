@@ -147,7 +147,7 @@ kubectl uncordon <node>
 
 ### Why did a sandbox stay running past its idle deadline?
 
-`endAt` is a projection, not evidence of inactivity. Cubelet needs the current policy, the current sandbox binding and verified inbound traffic observation before it can report an idle candidate. CubeMaster rechecks the candidate before authorizing an action. If any evidence is missing, leave automatic reclamation off and use explicit pause or delete. See [Sandbox lifecycle](../lifecycle.md).
+`endAt` is a projection, not a hard deadline. Inbound TCP traffic to mapped sandbox ports continuously renews the idle timer, so active sandboxes stay running past `endAt`. If `timeout` was omitted and `default_timeout_insec <= 0`, or `timeout=-1` (`NEVER_TIMEOUT`) was set, the sandbox never times out. See [Sandbox lifecycle](../lifecycle.md).
 
 ### cube-master cannot connect to MySQL
 

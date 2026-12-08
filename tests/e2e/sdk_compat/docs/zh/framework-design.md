@@ -177,7 +177,7 @@ kernel 和 Code Interpreter 等数据面链路也应正常。测试应直接执�
 
 运行中实例的空闲时间由所属节点依据业务入站活动判断，CubeMaster 复核候选后执行暂停或删除。测试只轮询 CubeAPI 状态，不向来宾发送保活请求。对于 `auto_resume=true`，通过 CubeProxy 发送已授权业务请求，并验证恢复后的数据面。
 
-主动暂停的实例在 `on_timeout=pause` 时应保持暂停，在有限 `on_timeout=kill` 到期后则应被删除。
+主动暂停的实例无论 `on_timeout` 是 `pause` 还是 `kill`，在暂停期间都保持 `paused` 状态，不会被自动删除。
 
 ## 8. 清理、保留与资源归属
 

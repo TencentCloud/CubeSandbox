@@ -147,7 +147,7 @@ kubectl uncordon <node>
 
 ### 为什么沙箱超过预计空闲期限仍在运行？
 
-`endAt` 是预计值，不是空闲证据。Cubelet 需要拿到当前策略和沙箱绑定，并且业务入站观测已经验证，才能上报空闲候选。CubeMaster 复核后才授权执行。证据不全时保持自动回收关闭，可使用显式暂停或删除。详见[沙箱生命周期](../lifecycle.md)。
+`endAt` 只是预计时刻，不是硬性截止时间。转发到沙箱映射端口的入站 TCP 流量会持续续期空闲计时，活跃沙箱可以一直运行到 `endAt` 之后。若未传 `timeout` 且集群 `default_timeout_insec <= 0`，或设置了 `timeout=-1`（`NEVER_TIMEOUT`），沙箱永不超时。详见[沙箱生命周期](../lifecycle.md)。
 
 ### cube-master 报连不上 MySQL
 

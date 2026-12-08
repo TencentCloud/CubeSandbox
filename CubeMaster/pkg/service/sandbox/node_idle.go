@@ -177,7 +177,20 @@ func wakeAccess(ctx context.Context, id string, route map[string]string) (map[st
 type wakeAccessKey struct{}
 
 func canWakeWithToken(route map[string]string, token string) bool {
-	return route["AllowPublicTraffic"] == "true" || (route["AllowPublicTraffic"] == "false" && token != "" && subtle.ConstantTimeCompare([]byte(route["TrafficAccessToken"]), []byte(token)) == 1)
+	if len(route) == 0 {
+		return false
+	}
+	switch route["AllowPublicTraffic"] {
+	case "true":
+		return true
+	case "false":
+		return token != "" && subtle.ConstantTimeCompare([]byte(route["TrafficAccessToken"]), []byte(token)) == 1
+	case "":
+		// Legacy routes written before AllowPublicTraffic existed are public.
+		return route["TrafficAccessToken"] == ""
+	default:
+		return false
+	}
 }
 
 // hasWakeableRedisRecord checks whether Redis holds either a route entry or a
@@ -292,12 +305,6 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 		rsp := resumeFromPauseSnapshot(ctx, req, rec.NodeIP)
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			log.G(ctx).Warnf("idle wake resume failed sandbox=%s snap=%s code=%d msg=%s", id, rec.SnapshotID, rsp.Ret.RetCode, rsp.Ret.RetMsg)
-			return nil
-		}
-		after, err := localcache.ReadPublishedRoute(id)
-		if err != nil || after["HostID"] == "" || !hasDialFields(after) || !canWakeWithToken(after, token) {
-			log.G(ctx).Warnf("idle wake post-resume route check failed sandbox=%s host=%q dialable=%t err=%v",
-				id, after["HostID"], hasDialFields(after), err)
 			return nil
 		}
 		status = http.StatusOK

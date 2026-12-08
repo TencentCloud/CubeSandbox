@@ -29,7 +29,7 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
 	if err != nil || pause == nil || strings.TrimSpace(pause.SnapshotID) == "" {
 		return
 	}
-	if err := pausesnap.Delete(ctx, pause.SnapshotID); err != nil {
+	if err := pausesnap.DeleteForLostNode(ctx, pause.SnapshotID); err != nil {
 		log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)
 	}
 }

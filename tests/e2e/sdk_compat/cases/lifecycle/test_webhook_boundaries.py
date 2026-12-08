@@ -140,7 +140,7 @@ def test_actual_destroy_boundaries(request, sdk_backend, webhook_master, mode):
         session.close()
 
 
-@pytest.mark.parametrize("operation", ["HGET", "HSET", "XADD"])
+@pytest.mark.parametrize("operation", ["HGET", "HSET"])
 def test_business_redis_timeout_fault_preserves_response_event(request, sdk_backend, webhook_master, operation):
     if sdk_backend != "cubesandbox" or not os.environ.get("WEBHOOK_TEST_BUSINESS_PROXY_DIR"):
         pytest.skip("dedicated business Redis fault proxy required")
@@ -166,9 +166,7 @@ def test_business_redis_timeout_fault_preserves_response_event(request, sdk_back
     before = {event["id"] for _, event in master.observed(sandbox)}
     sequence = time.time_ns()
     fault = {"id": sequence, "op": operation, "when": "before", "error": True,
-             "key": key if operation in {"HGET", "HSET"} else "cube:v1:shared:sandbox:lifecycle:events"}
-    if operation in {"HGET", "HSET"}:
-        fault["field"] = sandbox.sandbox_id
+             "key": key, "field": sandbox.sandbox_id}
     temporary = control.with_suffix(".tmp")
     temporary.write_text(json.dumps(fault))
     temporary.replace(control)

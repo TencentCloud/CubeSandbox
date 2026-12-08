@@ -1409,11 +1409,11 @@ test_node_lifecycle_credentials() (
     declare -f load_idle_role_env | sed '1s/load_idle_role_env/read_test_role/'
     printf 'load_idle_role_env() { read_test_role "$1" %q; }\n' "${dir}"
   } > "${TMP_DIR}/pid-launch/common/validation.sh"
-  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN && ! ${CUBE_IDLE_NODE_TOKENS+x} && ! ${CUBE_IDLE_PROXY_TOKEN+x} ]]'
+  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN ]]'
   wait "$(<"${RUNTIME_DIR}/cubemaster.pid")" || fail 'pidfile Master role is incomplete'
-  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a && ! ${CUBE_IDLE_NODE_TOKEN+x} && ! ${CUBE_IDLE_NODE_TOKENS+x} && ! ${CUBE_IDLE_PROXY_TOKEN+x} && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
   wait "$(<"${RUNTIME_DIR}/cubelet.pid")" || fail 'pidfile Cubelet role leaked credentials or lost node ID'
-  start_with_pidfile cube-api '[[ ! ${CUBE_IDLE_PROXY_TOKEN+x} && ! ${CUBE_IDLE_NODE_TOKENS+x} && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  start_with_pidfile cube-api '[[ ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
   wait "$(<"${RUNTIME_DIR}/cube-api.pid")" || fail 'pidfile API inherited lifecycle credentials'
   output=$( (set -x; load_idle_role_env cubemaster "${dir}") 2>&1)
   [[ "${output}" != *"${admin}"* ]] || fail 'printed secret in shell trace'

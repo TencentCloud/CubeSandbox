@@ -424,13 +424,8 @@ forever.
 LangGraph checkpoints the graph state; Cube snapshots the sandbox. The two pair naturally for
 long-running, resumable agents:
 
-> `pause()` does **not** cancel the sandbox's idle timeout: with the default `on_timeout="kill"`,
-> a paused sandbox is still destroyed once it idles past `timeout`. The runnable demo below is safe
-> because `Sandbox.connect()` follows `pause()` immediately and the sandbox is created with
-> `timeout=1800` — but a genuinely pause-now / resume-later workflow needs
-> `Sandbox.create(..., timeout=NEVER_TIMEOUT)` (from `cubesandbox import NEVER_TIMEOUT`), an omitted
-> `timeout` (when your server has no positive default), or a long `timeout`. See
-> [Lifecycle](../lifecycle.md).
+> A paused sandbox does not time out while paused (even with `on_timeout="kill"`), so you can
+> safely pause and resume later via `Sandbox.connect()`. See [Lifecycle](../lifecycle.md).
 
 > `MemorySaver` below keeps checkpoints in **process memory** — fine for a demo, but they are
 > gone when the process restarts. For cross-process resume, use a durable checkpointer such as

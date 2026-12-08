@@ -711,21 +711,21 @@ impl SandboxService {
         sandbox_id: &str,
         timeout: Option<i32>,
     ) -> AppResult<Sandbox> {
-        let mut d = self.fetch_sandbox_detail(sandbox_id).await?;
+        let (detail_opt, needs_resume) = match self.fetch_sandbox_detail(sandbox_id).await {
+            Ok(detail) => {
+                let paused = detail.status == SandboxStatus::Paused;
+                (Some(detail), paused)
+            }
+            // Interrupted RESUMING returns 503 on detail; route through Update(resume) to reconcile.
+            Err(AppError::ServiceUnavailable { message, .. })
+                if message.to_ascii_lowercase().contains("resume") =>
+            {
+                (None, true)
+            }
+            Err(e) => return Err(e),
+        };
 
-        // A sandbox whose guest/container has exited (or failed) cannot serve
-        // envd traffic. Returning connection info for it told clients the
-        // sandbox was usable while CubeProxy was already timing out against the
-        // dead backend, leaving callers stuck retrying a zombie.
-        //
-        // A sandbox mid-pause cannot land here: Cubelet stamps PausingAt before
-        // its pause flow can exit the shim and State() prefers PausingAt over
-        // FinishedAt (Cubelet/services/cubebox/pause_cow.go), so pause and
-        // failed-pause windows surface as `Pausing`/`Paused`/`Unknown`, which
-        // still take the connect paths below.
-        if d.status == SandboxStatus::Paused {
-            // A concurrent resume may win the race. In either case Master
-            // enforces the minimum under its lifecycle lock, not from end_at.
+        let d = if needs_resume {
             let mut req = self.build_update_request(sandbox_id, "resume", timeout);
             req.minimum_remaining = timeout.is_some();
             match self.cubemaster.update_sandbox(&req).await {
@@ -738,23 +738,18 @@ impl SandboxService {
                 Err(CubeMasterError::Api { ret_code, ret_msg })
                     if ret_code == RET_CODE_TASK_STATE_INVALID =>
                 {
-                    // 130490 also covers a transient lifecycle-lock conflict
-                    // on Cubelet, where the sandbox is still paused. Only the
-                    // live state tells the two apart.
-                    d = self.fetch_sandbox_detail(sandbox_id).await?;
-                    if d.status != SandboxStatus::Running {
+                    let live = self.fetch_sandbox_detail(sandbox_id).await?;
+                    if live.status != SandboxStatus::Running {
                         return Err(AppError::ServiceUnavailable {
                             message: format!(
                                 "sandbox {} is still {} after a concurrent lifecycle operation; retry connect after 2 seconds ({})",
                                 sandbox_id,
-                                sandbox_status_label(&d.status),
+                                sandbox_status_label(&live.status),
                                 ret_msg
                             ),
                             retry_after: 2,
                         });
                     }
-                    // The winning resume did not carry our timeout, but it may
-                    // have set a longer deadline of its own; never shorten it.
                     if let Some(seconds) = timeout {
                         self.apply_timeout(sandbox_id, seconds, true).await?;
                     }
@@ -762,15 +757,19 @@ impl SandboxService {
                 Err(e) => return Err(map_update_cubemaster_err(e, sandbox_id)),
             }
 
-            d = self.fetch_sandbox_detail(sandbox_id).await?;
-        } else if matches!(
-            d.status,
-            SandboxStatus::Running | SandboxStatus::Unknown | SandboxStatus::Pausing
-        ) {
-            if let Some(seconds) = timeout {
-                self.apply_timeout(sandbox_id, seconds, true).await?;
+            self.fetch_sandbox_detail(sandbox_id).await?
+        } else {
+            let detail = detail_opt.expect("non-resume branch always has detail");
+            if matches!(
+                detail.status,
+                SandboxStatus::Running | SandboxStatus::Unknown | SandboxStatus::Pausing
+            ) {
+                if let Some(seconds) = timeout {
+                    self.apply_timeout(sandbox_id, seconds, true).await?;
+                }
             }
-        }
+            detail
+        };
 
         if matches!(&d.status, SandboxStatus::Stopped | SandboxStatus::Error) {
             return Err(AppError::Conflict(format!(
@@ -1560,6 +1559,16 @@ fn map_update_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
         CubeMasterError::Api { ret_code, .. } if ret_code == RET_CODE_NOT_FOUND => {
             AppError::NotFound(format!("sandbox {} not found", sandbox_id))
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: if ret_msg.trim().is_empty() {
+                    format!("sandbox {} is temporarily unavailable; retry later", sandbox_id)
+                } else {
+                    ret_msg
+                },
+                retry_after: 2,
+            }
         }
         CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_CONFLICT => {
             let detail = if ret_msg.trim().is_empty() {
@@ -3471,10 +3480,17 @@ mod tests {
 
     #[tokio::test]
     async fn pending_resume_blocks_detail_and_connect_without_timeout() {
-        let service = spawn_fake_cubemaster(Router::new().route(
-            "/cube/sandbox/info",
-            get(|| async { ret_envelope(130503, "sandbox resume is pending") }),
-        ))
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { ret_envelope(130503, "sandbox resume is pending") }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|| async { ret_envelope(130503, "sandbox lifecycle lock busy") }),
+                ),
+        )
         .await;
         let detail = service.get_sandbox("sb-resuming").await.unwrap_err();
         let connect = service
@@ -3486,6 +3502,72 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["retry-after"], "2");
         }
+    }
+
+    #[tokio::test]
+    async fn connect_reconciles_interrupted_resuming_sandbox() {
+        use axum::routing::post;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let update_calls = Arc::new(AtomicUsize::new(0));
+        let info_counter = info_calls.clone();
+        let update_counter = update_calls.clone();
+
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(move || {
+                        let info_counter = info_counter.clone();
+                        async move {
+                            if info_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                                return ret_envelope(
+                                    130503,
+                                    "sandbox resume has not been confirmed; retry later",
+                                );
+                            }
+                            Json(json!({
+                                "RequestID": "req-info-2",
+                                "ret": { "ret_code": 200, "ret_msg": "Success" },
+                                "data": [{
+                                    "sandbox_id": "sb-reconcile",
+                                    "template_id": "tpl-1",
+                                    "host_id": "node-1",
+                                    "status": 1,
+                                    "containers": [{
+                                        "container_id": "sb-reconcile",
+                                        "status": 1
+                                    }],
+                                    "annotations": {}
+                                }]
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(move |Json(body): Json<Value>| {
+                        let update_counter = update_counter.clone();
+                        async move {
+                            assert_eq!(body["action"], "resume");
+                            assert_eq!(body["sandbox_id"], "sb-reconcile");
+                            update_counter.fetch_add(1, Ordering::SeqCst);
+                            ret_envelope(200, "Success")
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let sb = service
+            .connect_sandbox("sb-reconcile", Some(60))
+            .await
+            .expect("connect should reconcile interrupted RESUMING via Update(resume)");
+        assert_eq!(sb.sandbox_id, "sb-reconcile");
+        assert_eq!(update_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(info_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

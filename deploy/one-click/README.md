@@ -882,10 +882,9 @@ for the otherwise-private VPC.
 The default deployment mode (matching `env.example` / `variables.tf`) uses **public pre-built images** (`TENCENTCLOUD_USE_TCR=false`) with no image build on the jumpserver; cubemaster defaults to **single replica** with **no CFS** (`TENCENTCLOUD_USE_CFS=false`, Pod-local storage). Set `TENCENTCLOUD_USE_CFS=true` and raise `TENCENTCLOUD_CUBEMASTER_REPLICAS` to create a CFS share for multi-replica cubemaster at `/data/CubeMaster/storage`.
 
 `cube-proxy` runs a **single replica** by default
-(`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`). Auto-pause/auto-resume only works
-correctly with one replica, because each sidecar sweeper only sees traffic
-hitting its own pod. To scale beyond 1 replica the front-end LB must hash on
-SandboxID (session affinity); otherwise auto-pause/auto-resume will misfire.
+(`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`) and can be scaled horizontally without
+session affinity — idle detection runs on compute nodes and cold-route wakes
+are coordinated by CubeMaster.
 
 ### Pre-deployment setup (summary)
 

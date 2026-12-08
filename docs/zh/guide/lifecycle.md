@@ -41,17 +41,17 @@ Go：`cubesandbox.NeverTimeout`；Python：`from cubesandbox import NEVER_TIMEOU
    create()       ┌────▼────┐   timeout & on_timeout=pause   ┌─────────┐
   ───────────────►│ running │ ──────────────────────────────►│ paused  │
                   │         │◄──────── connect() 或          │         │
-                  └──┬────┬─┘     auto_resume 触发的请求      └──┬────┬─┘
-                     │    │                                     │    │
-                     │    │ timeout & on_timeout=kill           │    │ timeout & on_timeout=kill
-                     │    └────────────────┐                    │    └──────────────┐
-                     │                     ▼                    │                   ▼
-                     │               ┌────────────┐◄────────────┘
-                     │               │ terminated │
-                     │               └──────▲─────┘
-                     │                      │
-                     │ kill()               │ kill()
-                     └──────────────────────┘
+                  └──┬────┬─┘     auto_resume 触发的请求      └────┬────┘
+                     │    │                                       │
+                     │    │ timeout & on_timeout=kill             │
+                     │    └────────────────┐                      │
+                     │                     ▼                      │
+                     │               ┌────────────┐               │
+                     │               │ terminated │               │
+                     │               └──────▲─────┘               │
+                     │                      │                     │
+                     │ kill()               │              kill() │
+                     └──────────────────────┴─────────────────────┘
 ```
 
 ### 异常与退出原因（`errorReason`）
@@ -187,7 +187,7 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 |---|---|
 | 不传 / `None` | 保持当前超时 |
 | `NEVER_TIMEOUT`（`-1`） | 连接后永不超时 |
-| `N > 0` | 确保至少剩余 N 秒；运行中或暂停中的沙箱保留更长的现有 deadline，否则在连接后重新开 N 秒窗口 |
+| `N > 0` | 从当前时刻起重新开始 `max(当前超时, N)` 秒窗口（不会缩短已有超时；重复调用 `connect(timeout=...)` 会续期） |
 | `0` 或 `N < -1` | 拒绝请求并返回 HTTP 400 |
 
 连接或恢复暂停中的沙箱时，如果该沙箱上另一个生命周期操作尚未完成、沙箱还没有运行，CubeAPI 返回 HTTP 503 和 `Retry-After: 2`；请至少等待该时间后重试。如果并发请求已经把沙箱恢复，connect 会成功并返回连接信息，`POST /sandboxes/<id>/resume` 则返回 409（已在运行）。connect 返回 409 也可能是沙箱容器已经退出：这种状态不可恢复，重试不会成功，详见[状态模型](#状态模型)。

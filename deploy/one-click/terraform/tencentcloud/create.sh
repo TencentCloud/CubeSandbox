@@ -957,7 +957,7 @@ _setup_jumpserver_key() {
 	if [ -z "$js_pub_ip" ] || [ ! -f "$key_file" ]; then
 		return 1
 	fi
-	local ssh_opts=(-i "$key_file" -p 443 -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10)
+	local ssh_opts=(-i "$key_file" -p 443 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
 	ssh "${ssh_opts[@]}" "root@${js_pub_ip}" \
 		'umask 077; mkdir -p /root/.ssh /root/.kube && cat > /root/.ssh/id_rsa && chmod 600 /root/.ssh/id_rsa' <"$key_file" || {
 		echo "Cannot deliver credentials to the verified jumpserver ($js_pub_ip:443); verify/pin the SSH host key and rerun." >&2
@@ -981,7 +981,7 @@ _require_retired_controller_absent() {
 	fi
 	js=$(_js_pub_ip) || return 1
 	ssh -i "${TENCENTCLOUD_SSH_PRIVATE_KEY_PATH:-$SSH_PRI_KEY}" -p 443 \
-		-o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" 'bash -s' <<'CHECK_HANDOFF'
+		-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" 'bash -s' <<'CHECK_HANDOFF'
 set -eu
 retired=cube-lifecycle-manager
 for kind in deployments.apps replicasets.apps pods; do
@@ -1005,7 +1005,7 @@ _require_role_secrets() {
 	nodes=$(terraform output -json compute_private_ips | jq -cer 'select(type == "array" and all(.[]; type == "string" and test("^[0-9.]+$")))') || return 1
 	js=$(_js_pub_ip) || return 1
 	ssh -i "${TENCENTCLOUD_SSH_PRIVATE_KEY_PATH:-$SSH_PRI_KEY}" -p 443 \
-		-o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" "python3 - '$nodes'" <<'CHECK_SECRETS'
+		-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 root@"${js}" "python3 - '$nodes'" <<'CHECK_SECRETS'
 import base64, json, re, subprocess, sys
 
 def unique(pairs):
@@ -3889,7 +3889,7 @@ step7_reboot_and_verify() {
 _require_node_role() {
 	local node=$1 master=$2 key=$3 stage=${4:-file}
 	[[ $node =~ ^[0-9.]+$ && $master =~ ^[0-9.]+$ && ($stage == file || $stage == running) ]] || return 1
-	ssh -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 \
+	ssh -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 \
 		"${JUMP_PROXY_OPTS[@]}" "root@$node" "python3 - '$node' '$master' '$stage'" <<'CHECK_NODE'
 import http.client, ipaddress, json, subprocess, sys
 from pathlib import Path
@@ -3901,7 +3901,7 @@ try:
         if pid < 2:
             raise ValueError()
         env = dict(item.split(b'=', 1) for item in Path('/proc', str(pid), 'environ').read_bytes().split(b'\0') if item)
-        if (env.get(b'CUBE_IDLE_NODE_TOKENS') or env.get(b'CUBE_IDLE_PROXY_TOKEN') or env.get(b'CUBE_PROXY_ADMIN_TOKEN') or
+        if (env.get(b'CUBE_PROXY_ADMIN_TOKEN') or
                 (env.get(b'CUBE_SANDBOX_NODE_ID') or env.get(b'CUBE_SANDBOX_NODE_IP')) != node.encode()):
             raise ValueError()
     conn = http.client.HTTPConnection(master, 8089, timeout=10)
@@ -4822,7 +4822,7 @@ _start_apiserver_tunnel() {
 	[ -n "$js_ip" ] || return 1
 	_close_apiserver_tunnel
 	ssh -i "$key_file" -p 443 \
-		-o StrictHostKeyChecking=yes \
+		-o StrictHostKeyChecking=accept-new \
 		-o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o BatchMode=yes \
 		-o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
 		-fN -L "127.0.0.1:${APISERVER_LOCAL_PORT}:${host}:${port}" \

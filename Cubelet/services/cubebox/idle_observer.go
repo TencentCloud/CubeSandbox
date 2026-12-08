@@ -318,13 +318,14 @@ func (r *idleObserver) disarmIfGen(t *idleTimer, gen uint64) {
 	t.mu.Unlock()
 }
 
-// TransferToRestarted disarms old and carries its idle policy onto next.
+// TransferToRestarted disarms old and carries its idle policy and baseline onto next.
 func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 	if r == nil || next == nil {
 		return
 	}
 	var policyID string
 	var timeoutSeconds int64
+	var prevBaseNS uint64
 	hasPolicy := false
 	if old != nil {
 		if t := r.timerFor(old, false); t != nil {
@@ -332,6 +333,7 @@ func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 			if !t.disarmed && t.policyID != "" {
 				policyID = t.policyID
 				timeoutSeconds = t.timeoutSeconds
+				prevBaseNS = t.baseMonoNS
 				hasPolicy = true
 			}
 			t.disarmed = true
@@ -344,8 +346,9 @@ func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 		}
 	}
 	if hasPolicy {
-		if idx, _, err := r.read(next.ID); err == nil && idx != 0 {
-			r.Arm(next, policyID, timeoutSeconds, idx)
+		if idx, lastNS, err := r.read(next.ID); err == nil && idx != 0 {
+			baseline := max(prevBaseNS, lastNS)
+			r.arm(next, policyID, timeoutSeconds, idx, false, baseline > 0, baseline)
 			return
 		}
 	}
@@ -356,15 +359,12 @@ func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 	}
 }
 
-// Disarm stops the sandbox's idle timer and fences any in-flight callback.
+// Disarm stops the sandbox's idle timer and fences any in-flight or late callback.
 func (r *idleObserver) Disarm(cb *cubeboxstore.CubeBox) {
 	if r == nil || cb == nil {
 		return
 	}
-	t := r.timerFor(cb, false)
-	if t == nil {
-		return
-	}
+	t := r.timerFor(cb, true)
 	t.mu.Lock()
 	t.disarmed = true
 	t.gen++
@@ -459,8 +459,8 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 	if len(pending) == 0 {
 		return
 	}
-	const maxContentionRetries = 10
-	contendedRetries := make(map[string]int)
+	const maxBootstrapRetries = 10
+	itemRetries := make(map[string]int)
 	backoff := 2 * time.Second
 	type activitySample struct {
 		idx    uint32
@@ -469,6 +469,7 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 	for len(pending) > 0 && ctx.Err() == nil {
 		ids := make([]string, 0, len(pending))
 		samples := make(map[string]activitySample, len(pending))
+		anyRetry := false
 		for id, cb := range pending {
 			if !idleObservableState(cb) {
 				delete(pending, id)
@@ -476,16 +477,18 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 			}
 			idx, lastNS, err := r.read(id)
 			if err != nil || idx == 0 {
+				itemRetries[id]++
+				if itemRetries[id] < maxBootstrapRetries {
+					anyRetry = true
+					continue
+				}
+				log.G(ctx).Warnf("idle bootstrap giving up on unreadable activity sandbox=%s after %d retries: %v", id, itemRetries[id], err)
 				delete(pending, id)
 				continue
 			}
 			samples[id] = activitySample{idx: idx, lastNS: lastNS}
 			ids = append(ids, id)
 		}
-		if len(ids) == 0 {
-			return
-		}
-		anyRetry := false
 		for start := 0; start < len(ids) && ctx.Err() == nil; start += idleBootstrapBatchSize {
 			batch := ids[start:min(start+idleBootstrapBatchSize, len(ids))]
 			policies, retryIDs, err := r.master.IdlePolicies(ctx, r.node, batch)
@@ -506,12 +509,12 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 			}
 			for _, id := range batch {
 				if retrySet[id] {
-					contendedRetries[id]++
-					if contendedRetries[id] < maxContentionRetries {
+					itemRetries[id]++
+					if itemRetries[id] < maxBootstrapRetries {
 						anyRetry = true
 						continue
 					}
-					log.G(ctx).Warnf("idle bootstrap giving up on contended sandbox %s after %d retries", id, contendedRetries[id])
+					log.G(ctx).Warnf("idle bootstrap giving up on contended sandbox %s after %d retries", id, itemRetries[id])
 				}
 				cb := pending[id]
 				p, ok := byID[id]
@@ -532,6 +535,10 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 			backoff = min(backoff*2, 30*time.Second)
 		}
 	}
+}
+
+func (r *idleObserver) recheckDelay() time.Duration {
+	return 10*time.Second + r.jitterDuration(5*time.Second)
 }
 
 func (r *idleObserver) reschedule(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, delay time.Duration, resetFail bool) {
@@ -600,13 +607,13 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 
 	idx, lastNS, err := r.read(cb.ID)
 	now := r.now()
-	if err != nil || idx == 0 || now == 0 || lastNS > now || baseMonoNS > now {
+	if err != nil || idx == 0 || now == 0 || baseMonoNS > now {
 		r.rescheduleFailure(cb, t, gen, false)
 		return
 	}
 
-	// mvm_meta.last_active_ns is updated locklessly at most once per second, so
-	// the idle boundary naturally has ~1s slack.
+	// mvm_meta.last_active_ns is updated locklessly at most once per second (~1s slack).
+	// A packet arriving between r.read and r.now yields lastNS > now -> elapsed = 0.
 	base := max(baseMonoNS, lastNS)
 	var elapsed uint64
 	if base < now {
@@ -629,9 +636,7 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 	}
 	res, err := r.master.ReportIdle(ctx, candidate)
 	if err == nil {
-		// Pause/Destroy normally disarmed the timer. If still armed with the
-		// same generation, schedule a conservative recheck.
-		r.reschedule(cb, t, gen, 10*time.Second+r.jitterDuration(5*time.Second), true)
+		r.reschedule(cb, t, gen, r.recheckDelay(), true)
 		return
 	}
 	if res.StatusCode == http.StatusConflict &&

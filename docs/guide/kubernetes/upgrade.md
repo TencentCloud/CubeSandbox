@@ -18,7 +18,7 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
 
-The chart checks for these resources by release instance and component labels in the target namespace. It does not delete them or check other releases or namespaces. Use `helm upgrade --dry-run=server` with your release, chart and namespace to run the live check; `helm template` cannot do this. Rollback requires the reverse handoff and matching control-plane, node, proxy, chart and configuration versions; `helm rollback` alone is not enough. Follow [Sandbox lifecycle](../lifecycle.md) before the steps below.
+The chart checks for these resources by release instance and component labels in the target namespace. It does not delete them or check other releases or namespaces. Use `helm upgrade --dry-run=server` with your release, chart and namespace to run the live check; `helm template` cannot do this. Upgrade `cube-master` before `cube-api`; when upgrading directly from `v0.8.0` (before route dial-field stripping on pause), manually `resume` or `connect` pre-existing paused sandboxes if you rely on traffic wake. Rollback requires the reverse handoff and matching control-plane, node, proxy, chart and configuration versions; `helm rollback` alone is not enough. Follow [Sandbox lifecycle](../lifecycle.md) before the steps below.
 
 ---
 

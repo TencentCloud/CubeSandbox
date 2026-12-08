@@ -1,6 +1,6 @@
 # CubeSandbox Kubernetes/TKE Helm Chart
 
-This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources. Before installing, [provision the lifecycle credentials](#lifecycle-prerequisites) for Master, Proxy and each compute node. The chart references these credentials; it does not generate them.
+This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources. See [Lifecycle prerequisites](#lifecycle-prerequisites) before upgrading from releases with `cube-lifecycle-manager`.
 
 Current compute-plane shape (per compute node):
 

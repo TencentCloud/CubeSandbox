@@ -72,6 +72,15 @@ func TestResumeDispatchCAS(t *testing.T) {
 	require.NoError(t, FinishResume(ctx, "s", "snap", marker))
 	_, err = GetBySandbox(ctx, "s")
 	require.ErrorIs(t, err, ErrNotFound)
+
+	// DeleteForLostNode removes an interrupted RESUMING row while generic Delete still guards it.
+	seedPauseBinding(t, db, "s-lost", "snap-lost", StatusReady, "127.0.0.1")
+	_, err = BeginResume(ctx, "s-lost", "snap-lost", "target", "127.0.0.2", "r3")
+	require.NoError(t, err)
+	require.Error(t, Delete(ctx, "snap-lost"))
+	require.NoError(t, DeleteForLostNode(ctx, "snap-lost"))
+	_, err = GetBySandbox(ctx, "s-lost")
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestGenerateSnapshotIDFormat(t *testing.T) {

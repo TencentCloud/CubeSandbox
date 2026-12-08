@@ -34,7 +34,7 @@ load_idle_role_env() {
   file="${dir}/${role}.env"
   [[ ! -L "${dir}" && -d "${dir}" && $(stat -c '%u:%a' "${dir}") == 0:700 ]] || die "${dir} must be a root-owned 0700 directory"
   [[ ! -L "${file}" && -f "${file}" && $(stat -c '%u:%a' "${file}") =~ ^0:(400|600)$ ]] || die "${file} must be a root-owned 0400 or 0600 file"
-  unset CUBE_IDLE_NODE_TOKENS CUBE_IDLE_NODE_TOKEN CUBE_IDLE_NODE_TOKEN_FILE CUBE_IDLE_PROXY_TOKEN CUBE_IDLE_MASTER_ADDR CUBE_PROXY_ADMIN_TOKEN CUBE_ADMIN_TOKEN
+  unset CUBE_IDLE_MASTER_ADDR CUBE_PROXY_ADMIN_TOKEN CUBE_ADMIN_TOKEN
   local -A seen=()
   while IFS= read -r line || [[ -n "${line}" ]]; do
     case "${line}" in ''|'#'*) continue ;; esac
@@ -54,8 +54,7 @@ load_idle_role_env() {
       ;;
     cube-proxy)
       [[ ${CUBE_PROXY_ADMIN_TOKEN:-} =~ ^[A-Za-z0-9_-]{32,256}$ ]] || die "invalid token in ${file}"
-      [[ ${CUBE_IDLE_MASTER_ADDR:-} =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$ ]] || die "CUBE_IDLE_MASTER_ADDR must be a fixed host:port"
-      validate_host_port "${CUBE_IDLE_MASTER_ADDR}" CUBE_IDLE_MASTER_ADDR
+      validate_host_port "${CUBE_IDLE_MASTER_ADDR:-}" CUBE_IDLE_MASTER_ADDR
       ;;
     *) die "unsupported lifecycle role" ;;
   esac

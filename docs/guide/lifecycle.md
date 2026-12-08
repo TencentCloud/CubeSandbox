@@ -41,17 +41,17 @@ Go: `cubesandbox.NeverTimeout`; Python: `from cubesandbox import NEVER_TIMEOUT`.
    create()       ┌────▼────┐   timeout & on_timeout=pause   ┌─────────┐
   ───────────────►│ running │ ──────────────────────────────►│ paused  │
                   │         │◄──────── connect() or          │         │
-                  └──┬────┬─┘    auto_resume-triggered req   └──┬────┬─┘
-                     │    │                                     │    │
-                     │    │ timeout & on_timeout=kill           │    │ timeout & on_timeout=kill
-                     │    └────────────────┐                    │    └──────────────┐
-                     │                     ▼                    │                   ▼
-                     │               ┌────────────┐◄────────────┘
-                     │               │ terminated │
-                     │               └──────▲─────┘
-                     │                      │
-                     │ kill()               │ kill()
-                     └──────────────────────┘
+                  └──┬────┬─┘    auto_resume-triggered req   └────┬────┘
+                     │    │                                       │
+                     │    │ timeout & on_timeout=kill             │
+                     │    └────────────────┐                      │
+                     │                     ▼                      │
+                     │               ┌────────────┐               │
+                     │               │ terminated │               │
+                     │               └──────▲─────┘               │
+                     │                      │                     │
+                     │ kill()               │              kill() │
+                     └──────────────────────┴─────────────────────┘
 ```
 
 ### Error and exit reasons (`errorReason`)
@@ -187,7 +187,7 @@ Aligned with E2B semantics, `on_timeout="kill"` applies only while a sandbox is 
 |---|---|
 | omitted / `None` | keep the current timeout |
 | `NEVER_TIMEOUT` (`-1`) | never time out after connecting |
-| `N > 0` | ensure at least N seconds remain; a running or paused sandbox keeps a longer existing deadline, otherwise the timeout starts a new N-second window after connecting |
+| `N > 0` | start a new window of `max(current, N)` seconds from now (never shortens an existing timeout; calling `connect(timeout=...)` repeatedly renews the window) |
 | `0` or `N < -1` | reject the request with HTTP 400 |
 
 When connecting or resuming a paused sandbox while another lifecycle operation on it is still settling, CubeAPI returns HTTP 503 with `Retry-After: 2` if the sandbox is not running yet; wait at least that long and retry. If a concurrent request has already resumed it, connect succeeds and returns the connection info, while `POST /sandboxes/<id>/resume` returns 409 (already running). A connect 409 can also mean the sandbox's container has already exited: that state is permanent, so retrying will not help — see [State Model](#state-model).
