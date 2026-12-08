@@ -11,7 +11,6 @@ from typing import Any, Callable, TypeVar
 from adapters.api_adapter import ApiClient
 from framework.config import SdkE2EConfig
 from framework.models import first_present
-from framework.platform_lifecycle import probe_platform_lifecycle
 from framework.reporting import JsonlReporter
 
 T = TypeVar("T")
@@ -92,16 +91,6 @@ def run_preflight(
                 errors.append(f"failed to read template metadata: {exc}")
     finally:
         api.close()
-
-    if config.platform_lifecycle_enabled:
-        ready, reason, probe_details = probe_platform_lifecycle(config)
-        details["platform_lifecycle_probe"] = {
-            "ready": ready,
-            "reason": reason,
-            **probe_details,
-        }
-        if not ready:
-            details["platform_lifecycle_warning"] = reason
 
     if errors:
         reporter.record("preflight_failed", errors=errors, **details)

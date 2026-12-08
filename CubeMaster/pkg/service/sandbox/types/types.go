@@ -97,10 +97,7 @@ type CreateCubeSandboxReq struct {
 	RuntimeHandler string `json:"runtime_handler,omitempty"`
 	Namespace      string `json:"namespace,omitempty"`
 
-	// AutoPause asks CubeMaster (via the lifecycle subsystem) to publish this
-	// sandbox to the auto-pause registry: once the proxy reports it has been
-	// idle for `Timeout` seconds the sidecar will pause it. Default false
-	// preserves the historical "never pause" behavior.
+	// AutoPause selects pause instead of kill when the node confirms idle expiry.
 	AutoPause bool `json:"auto_pause,omitempty"`
 
 	// AutoResume signals that an incoming request hitting a paused sandbox
@@ -962,6 +959,8 @@ type UpdateRequest struct {
 	// window from now. Values below -1 are rejected. Immediate expiry is
 	// set_timeout(0) only. See docs/guide/lifecycle.md — Timeout semantics (canonical).
 	Timeout *int `json:"timeout,omitempty"`
+	// Only Connect requests a minimum window; a direct Resume can replace it.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
 	// Backend is the CoW store (xfs｜s3) forwarded to Cubelet as
 	// cube.master.storage.backend. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
@@ -1017,6 +1016,8 @@ type SetTimeoutRequest struct {
 	SandboxID    string `json:"sandboxID"`
 	InstanceType string `json:"instanceType"`
 	Timeout      int32  `json:"timeout"`
+	// MinimumRemaining is the internal Connect contract, not set_timeout.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
 }
 
 // SetTimeoutRes is the master-side response for /cube/sandbox/timeout.

@@ -456,3 +456,67 @@ func TestBuildPauseSandboxSpecKeepsContainerLivenessProbe(t *testing.T) {
 	assert.Equal(t, int32(30), saved.GetInitialDelaySecond())
 	assert.Equal(t, int32(3), saved.GetFailureThreshold())
 }
+
+func TestPauseRestoreBindingPreservesAndStripsIdleAnnotations(t *testing.T) {
+	t.Parallel()
+
+	// 1. Incoming Resume idle annotations replace stale pre-pause values packed in sandbox_spec.json.
+	incoming := &cubebox.RunCubeSandboxRequest{
+		RequestID: "req-resume-1",
+		Annotations: map[string]string{
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
+			idlePolicyKey:         "pol-new",
+			idleTimeoutSecondsKey: "8",
+		},
+	}
+	b := pauseRestoreBindingFrom(incoming, "snap-1", "xfs")
+	packed := &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			idlePolicyKey:         "pol-old",
+			idleTimeoutSecondsKey: "-1",
+		},
+	}
+	b.applyTo(packed)
+	assert.Equal(t, "pol-new", packed.Annotations[idlePolicyKey])
+	assert.Equal(t, "8", packed.Annotations[idleTimeoutSecondsKey])
+
+	// 2. When Resume omits idle annotations (e.g. rolling upgrade), stale packed values are removed.
+	incomingNoIdle := &cubebox.RunCubeSandboxRequest{
+		RequestID: "req-resume-2",
+		Annotations: map[string]string{
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
+		},
+	}
+	b2 := pauseRestoreBindingFrom(incomingNoIdle, "snap-1", "xfs")
+	packed2 := &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			idlePolicyKey:         "pol-old",
+			idleTimeoutSecondsKey: "-1",
+		},
+	}
+	b2.applyTo(packed2)
+	_, hasPol := packed2.Annotations[idlePolicyKey]
+	_, hasTimeout := packed2.Annotations[idleTimeoutSecondsKey]
+	assert.False(t, hasPol, "stale packed policy_id must be stripped when absent from Resume")
+	assert.False(t, hasTimeout, "stale packed timeout_seconds must be stripped when absent from Resume")
+}
+
+func TestBuildPauseSandboxSpecStripsIdleAnnotations(t *testing.T) {
+	sb := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			ID:        "sb-idle",
+			SandboxID: "sb-idle",
+			Annotations: map[string]string{
+				"kept":                "v",
+				idlePolicyKey:         "pol-old",
+				idleTimeoutSecondsKey: "-1",
+				idleNodeKey:           "node-old",
+			},
+		},
+	}
+	got := buildPauseSandboxSpec(sb, "req-pause")
+	assert.Equal(t, "v", got.Annotations["kept"])
+	assert.NotContains(t, got.Annotations, idlePolicyKey)
+	assert.NotContains(t, got.Annotations, idleTimeoutSecondsKey)
+	assert.NotContains(t, got.Annotations, idleNodeKey)
+}

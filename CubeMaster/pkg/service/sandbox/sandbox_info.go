@@ -141,6 +141,13 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 	if req.SandboxID != "" {
 		cubeletReq.Id = &req.SandboxID
 		rec = lookupPauseBindingWith(ctx, req.SandboxID, deps.getPauseBinding)
+		if rec != nil && rec.Status == pausesnap.StatusResuming {
+			// Neither the source tombstone nor a target VM proves that Resume
+			// committed its route and policy. Do not advertise a connection yet.
+			setError(errorcode.ErrorCode_MasterUnavailable, rsp)
+			rsp.Ret.RetMsg = "sandbox resume has not been confirmed; retry later"
+			return "", "", rec, false
+		}
 	}
 
 	var (

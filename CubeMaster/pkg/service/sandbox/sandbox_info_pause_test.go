@@ -300,6 +300,20 @@ func TestApplyPauseBindingToInfoDoesNotRequireProxyMap(t *testing.T) {
 	require.Equal(t, "node-a", rsp.Data[0].HostID)
 }
 
+func TestInfoResumeClaimIsRetryableBeforeHostLookup(t *testing.T) {
+	deps := sandboxInfoLookupDeps{
+		getPauseBinding: func(context.Context, string) (*pausesnap.Record, error) {
+			return &pausesnap.Record{SandboxID: "sb", SnapshotID: "snap-original", Status: pausesnap.StatusResuming, LastError: "private dispatch identity"}, nil
+		},
+	}
+	rsp := &types.GetCubeSandboxRes{Ret: &types.Ret{}}
+	ep, _, _, ok := checkValidAndGetReqWithDeps(t.Context(), &types.GetCubeSandboxReq{SandboxID: "sb"}, &cubebox.ListCubeSandboxRequest{}, rsp, deps)
+	require.False(t, ok)
+	require.Empty(t, ep)
+	require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), rsp.Ret.RetCode)
+	require.NotContains(t, rsp.Ret.RetMsg, "private")
+}
+
 func TestCheckValidAndGetReqFallsBackToPauseBinding(t *testing.T) {
 	const sandboxID = "sb-locate"
 	deps := sandboxInfoLookupDeps{

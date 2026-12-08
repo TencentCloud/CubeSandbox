@@ -13,24 +13,15 @@ from adapters import (
     create_adapter_with_capacity_retry,
     list_sandboxes,
 )
+from adapters.api_adapter import ApiClient
 from adapters.base import SandboxAdapter
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
+from framework.models import state_from_raw
 
 PAUSED_STATES = frozenset({"paused"})
 RUNNING_STATES = frozenset({"running"})
-TERMINAL_STATES = frozenset({"terminated", "killed", "killing", "stopped"})
-DEFAULT_IDLE_TIMEOUT = 30
 IDLE_WAIT_MARGIN = 20
-PLATFORM_LIFECYCLE_SKIP_REASON = (
-    "platform lifecycle coordinator did not act within the configured window; "
-    "ensure cube-lifecycle-manager is running, cube-proxy heartbeats are healthy, "
-    "and CUBE_PROXY_NODE_IP can reach the proxy admin port "
-    "(see docs/guide/lifecycle.md)"
-)
-
-
-from framework.models import state_from_raw
 
 
 def wait_until(
@@ -55,20 +46,17 @@ def wait_until_state(
     timeout: float = 90,
     interval: float = 1,
 ) -> str:
-    observed = "unknown"
-
-    def _matches() -> bool:
-        nonlocal observed
+    observed = "not polled"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         observed = fetch_state(adapter)
-        return observed in states
-
-    wait_until(
-        _matches,
-        timeout=timeout,
-        interval=interval,
-        description=f"state in {sorted(states)} (last={observed!r})",
+        if observed in states:
+            return observed
+        time.sleep(interval)
+    raise AssertionError(
+        f"sandbox {adapter.sandbox_id} did not reach {sorted(states)} "
+        f"within {timeout}s (last={observed!r})"
     )
-    return observed
 
 
 def wait_until_paused(adapter: SandboxAdapter, *, timeout: float = 90) -> str:
@@ -125,36 +113,23 @@ def idle_past_timeout(idle_timeout: int, *, margin: int = IDLE_WAIT_MARGIN) -> N
 def wait_for_platform_pause(
     adapter: SandboxAdapter,
     config: SdkE2EConfig,
-) -> bool:
-    deadline = time.monotonic() + _platform_wait_timeout(config)
-    interval = 1.0
-    while time.monotonic() < deadline:
-        if fetch_state(adapter) in PAUSED_STATES:
-            return True
-        time.sleep(interval)
-        interval = min(interval * 2, 8.0)
-    return False
+) -> None:
+    wait_until_paused(adapter, timeout=_platform_wait_timeout(config))
 
 
-def wait_for_platform_destroy(
-    adapter: SandboxAdapter,
-    sandbox_id: str,
-    backend: str,
-    config: SdkE2EConfig,
-) -> tuple[bool, dict[str, Any]]:
-    details: dict[str, Any] = {}
-    deadline = time.monotonic() + _platform_wait_timeout(config)
-    interval = 1.0
-    while time.monotonic() < deadline:
-        details["state"] = fetch_state(adapter)
-        details["listed"] = sandbox_listed(sandbox_id, backend, config)
-        if details["state"].startswith("unreachable") or details["state"] in TERMINAL_STATES:
-            return True, details
-        if details["listed"] is False:
-            return True, details
-        time.sleep(interval)
-        interval = min(interval * 2, 8.0)
-    return False, details
+def wait_for_platform_destroy(sandbox_id: str, backend: str, config: SdkE2EConfig) -> None:
+    # A failed transport or a paused sandbox missing from a running-only list
+    # is not evidence of deletion. Require both the per-ID 404 and list removal.
+    api = ApiClient(config)
+    try:
+        wait_until(
+            lambda: api.get_sandbox(sandbox_id) == {}
+            and sandbox_listed(sandbox_id, backend, config) is False,
+            timeout=_platform_wait_timeout(config),
+            description=f"sandbox {sandbox_id} deleted and absent from list",
+        )
+    finally:
+        api.close()
 
 
 def sandbox_listed(sandbox_id: str, backend: str, config: SdkE2EConfig) -> bool | None:

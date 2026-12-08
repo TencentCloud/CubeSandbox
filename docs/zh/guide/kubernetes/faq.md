@@ -145,9 +145,9 @@ kubectl uncordon <node>
 
 ## 控制面 / 数据库
 
-### CLM 故障切换后沙箱为什么会多一次 pause/resume
+### 为什么沙箱超过预计空闲期限仍在运行？
 
-这是预期行为，且只发生一次，不是循环。新 leader 接管时（副本故障，或滚动升级中的 leader 切换）会重新核对每个沙箱的状态，记录不一致时按安全的一侧记为 `paused`。这只是记录层面的修正，不会向 VM 发 pause，下次请求会照常 auto-resume。代价是最多一次额外的 auto-resume；反过来，把实际已停止的沙箱记成 `running`，会让流量打到已停机的 VM。
+`endAt` 只是预计时刻，不是硬性截止时间。转发到沙箱映射端口的入站 TCP 流量会持续续期空闲计时，活跃沙箱可以一直运行到 `endAt` 之后。若未传 `timeout` 且集群 `default_timeout_insec <= 0`，或设置了 `timeout=-1`（`NEVER_TIMEOUT`），沙箱永不超时。详见[沙箱生命周期](../lifecycle.md)。
 
 ### cube-master 报连不上 MySQL
 

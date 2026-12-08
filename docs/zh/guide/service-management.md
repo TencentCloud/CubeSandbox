@@ -11,7 +11,7 @@
 - 完整下线 / 重启整机栈的姿势
 
 ::: tip 适用范围
-本页对应**新版（systemd 托管）的一键安装包**。如果你的机器上还能看到 `up-with-deps.sh` / `down-with-deps.sh` 这类脚本作为日常入口，那是 pre-systemd 老版本，重新执行最新一键安装包即可平滑升级（安装器内置了对老部署的接管逻辑）。
+本页对应 **systemd 托管的一键安装包**。从含旧生命周期服务的集群升级前，请按[生命周期交接要求](./lifecycle.md)排空已受理操作、阻止旧服务自动拉起，并准备各角色的独立凭据。只重新执行安装器并不能安全完成交接。
 :::
 
 ## TL;DR 一分钟备忘
@@ -71,7 +71,6 @@ Target 通过 `Wants=` 列出自己要拉起的 service；service 通过 `PartOf
 | `cube-sandbox-cube-templatecenter.service` | 宿主机进程 | `8090` | control | mysql, redis, minio, cubemaster |
 | `cube-sandbox-cubelet.service` | 宿主机进程 | `9999`（gRPC）、HTTP 诊断接口 | control / compute | 内置 network runtime + `/data/cubelet`（XFS） |
 | `cube-sandbox-ops-agent.service` | 宿主机进程 | `8890`（0.0.0.0） | control / compute | cubelet（`After`） |
-| `cube-sandbox-cube-lifecycle-manager.service` | Docker 容器 | —（worker，经 Redis 发现） | control | docker, redis |
 | `cube-sandbox-cube-proxy.service` | Docker 容器 | `443`（TLS）/ `80` / `9090`（gRPC） | control | docker, redis |
 | `cube-sandbox-coredns.service` | Docker 容器 | `127.0.0.54:53` 或 `169.254.254.53:53` | control | docker |
 | `cube-sandbox-dns.service` | oneshot（无常驻进程） | — | control | coredns（`BindsTo`）|
@@ -88,7 +87,6 @@ docker.service
    ├─ mysql.service ──┐
    ├─ redis.service ──┼─ cubemaster.service ─ cube-api.service ─ webui.service
    │                  ├─ cube-proxy.service
-   │                  ├─ cube-lifecycle-manager.service
    ├─ minio.service ──┼─ cubeops.service
    │                  └─ cube-templatecenter.service
    └─ coredns.service ─ dns.service（oneshot，BindsTo coredns）
@@ -541,7 +539,7 @@ sudo ss -lntp 'sport = :3000'
 | `mysql` / `redis` / `minio` | ✅ | — |
 | `cubemaster` | ✅ | — |
 | `cube-api` | ✅ | — |
-| `cubeops` / `cube-templatecenter` / `cube-lifecycle-manager` | ✅ | — |
+| `cubeops` / `cube-templatecenter` | ✅ | — |
 | `webui` | ✅ | — |
 | `cube-proxy` / `coredns` / `dns` | ✅ | — |
 | `cubelet` | ✅ | ✅ |

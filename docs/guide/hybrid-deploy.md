@@ -2,8 +2,10 @@
 
 This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **control plane** runs in Kubernetes via the official Helm Chart, while the **data plane (compute nodes)** runs directly on physical machines, bare-metal servers, or standard VMs (using native KVM or PVM) and registers to the Kubernetes control plane.
 
+**Lifecycle upgrades:** When upgrading from a release with a separate lifecycle service, use the [lifecycle handoff and rollback procedure](./lifecycle.md), not the routine rolling update below.
+
 ::: tip Why Choose Hybrid Deployment?
-- **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
+- **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
 - **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
 :::
 
@@ -19,8 +21,8 @@ Before exposing your cluster to untrusted networks, read [Network Hardening](./n
 
 | Layer | Deployment Runtime | Components | Responsibilities |
 | --- | --- | --- | --- |
-| **Control Plane & Entrypoints** | Kubernetes (Helm Chart, `cubeNode.enabled=false`) | `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, `cube-webui`, `cubemastercli`; optional built-in observability (`prometheus`, `loki`/`elasticsearch`, `grafana`, `component-otelcol`) | Scheduling, template build & distribution, E2B API, node management, sandbox traffic proxying, auto-pause/resume, WebUI console, optional centralized monitoring & dashboards |
-| **Stateful Dependencies** | K8s built-in StatefulSets or external managed services | MySQL / PostgreSQL, Redis, S3 / COS / MinIO | Metadata persistence, routing & lifecycle state, Volumes / template artifacts / component warehouse |
+| **Control Plane & Entrypoints** | Kubernetes (Helm Chart, `cubeNode.enabled=false`) | `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, `cubemastercli`; optional built-in observability (`prometheus`, `loki`/`elasticsearch`, `grafana`, `component-otelcol`) | Scheduling, template build & distribution, E2B API, node management, sandbox traffic proxying, auto-pause/resume, WebUI console, optional centralized monitoring & dashboards |
+| **Stateful Dependencies** | K8s built-in StatefulSets or external managed services | MySQL / PostgreSQL, Redis, S3 / COS / MinIO | Metadata persistence, routes & timeout policies, Volumes / template artifacts / component warehouse |
 | **Data Plane (Compute Nodes)** | Physical machines / bare metal / VMs (`install-compute.sh` + systemd) | `Cubelet` (with embedded network runtime / CubeVS), `CubeShim`, `CubeEgress`, `ops-agent`; optional `cube-sandbox-otelcol` | MicroVM sandbox runtime, node status reporting, transparent L7 egress proxy & policy enforcement, dynamic quota sync, optional sandbox metrics & log collection |
 
 ## 2. Prerequisites
@@ -407,7 +409,7 @@ spec:
 ::: details Optional: Ship K8s control-plane container logs to an external observability platform
 If you already run an external Prometheus + Loki / Elasticsearch + Grafana stack and only need sandbox telemetry from compute nodes, **leave `observability.enabled: false` in Helm** and jump directly to Step 3.2 (to import the 4 pre-built Grafana dashboards into an existing Grafana instance, run `./observability/install.sh dashboards` as described in [Sandbox Observability Deployment](./observability.md)).
 
-If you also want to forward Kubernetes control-plane container logs (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cube-proxy`, `cube-lifecycle-manager`) into your external backend, append the snippet below (note: when `observability.backend.enabled: false`, chart validation requires setting `observability.metrics.otlpEndpoint` or `remoteWriteUrl` as well):
+If you also want to forward Kubernetes control-plane container logs (`cube-master`, `cube-api`, `cube-ops`, `cube-templatecenter`, `cube-proxy`) into your external backend, append the snippet below (note: when `observability.backend.enabled: false`, chart validation requires setting `observability.metrics.otlpEndpoint` or `remoteWriteUrl` as well):
 
 ```yaml
 observability:
@@ -685,7 +687,7 @@ kubectl -n cube-system get statefulsets -l app.kubernetes.io/instance=cube,cube.
 ```
 
 Expected:
-- `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, `cube-webui`, `cube-cubemastercli` (plus built-in MySQL / Redis and optional Prometheus / Loki or ES / Grafana / `component-otelcol` if enabled) are all `Running` and `Ready`.
+- `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, `cube-cubemastercli` (plus built-in MySQL / Redis and optional Prometheus / Loki or ES / Grafana / `component-otelcol` if enabled) are all `Running` and `Ready`.
 - The compute StatefulSet query returns no resources.
 
 2. **Verify Service endpoints**:
@@ -880,8 +882,8 @@ When deploying in an air-gapped environment (no public internet access) or when 
 
 | Image / Config Category | Helm Values to Override | Details |
 | --- | --- | --- |
-| **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-lifecycle-manager`, `cube-webui`, and `cubemastercli` |
-| **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.lifecycleManager`, `images.webui`, `images.cubemastercli` |
+| **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, and `cubemastercli` |
+| **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.webui`, `images.cubemastercli` |
 | **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
 | **Registry pull credentials** | `imagePullSecrets` | Top-level key (not under `global`). References the `docker-registry` Secret created in `cube-system`, e.g. `imagePullSecrets: [{ name: regcred }]` |
 | **Private / self-signed CA** (optional) | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` or `existingConfigMap` | Enable when `cube-templatecenter` pulls OCI images from a private registry backed by an internal or self-signed CA |
@@ -903,7 +905,7 @@ images:
     repository: "registry.internal.example.com/cube-sandbox/alpine-k8s"
     tag: "1.28.15"
   # If your private path is not /cube-sandbox/, also override repository for:
-  # master / templateCenter / api / ops / proxy / lifecycleManager / webui / cubemastercli
+  # master / templateCenter / api / ops / proxy / webui / cubemastercli
 
 helmTest:
   image:

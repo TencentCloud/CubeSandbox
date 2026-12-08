@@ -298,7 +298,7 @@ For detailed metrics on startup latency and resource overhead, see the [Core Ope
 
 Cube Sandbox requires an **x86_64 Linux** environment with **KVM** support.
 
-The guide walks you through everything in **four steps** — provisioning a server, installing Cube Sandbox, creating a sandbox template, and running your first agent code. No source build needed, up and running in minutes.
+The quick start covers provisioning a server, installing Cube Sandbox, creating a template and running your first agent code. Sandboxes never time out by default unless a positive `timeout` is set or `default_timeout_insec` is configured.
 
 <p align="center">
   <b>Choose your deployment path:</b>

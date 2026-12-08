@@ -283,6 +283,29 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     return host_ip, host_port, decode_optional_cache_value(mask_request_host)
 end
 
+-- Only call after Redis confirmed absence, or after checking the retained
+-- access fields on a stripped route. Master independently verifies access.
+local function wake_or_not_found(ins_id, container_port, after_wake)
+    if not after_wake and #ins_id == 32 and ins_id:match("^%x+$") then
+        local body = '{"sandbox_id":"' .. ins_id .. '"}'
+        local res = ngx.location.capture("/_master_wake", {
+            method = ngx.HTTP_POST,
+            body = body,
+        })
+        if res and res.status == 200 then
+            return _M.resolve_backend(ins_id, container_port, true)
+        end
+        if res and res.status == 403 then
+            return utils:respond_forbidden()
+        end
+        if not res or res.status ~= 502 then
+            ngx.header["Retry-After"] = "2"
+            return utils:respond_unavailable()
+        end
+    end
+    return utils:respond_sandbox_not_found(ins_id)
+end
+
 --[[
     Resolve the upstream backend for a sandbox + container port.
 
@@ -296,20 +319,26 @@ end
 
     On unrecoverable error this function calls ngx.exit() and does not return.
 --]]
-function _M.resolve_backend(ins_id, container_port)
+function _M.resolve_backend(ins_id, container_port, after_wake)
     local caller_host_ip = get_caller_host_ip()
     local cache = ngx.shared.local_cache
     local timeout = get_cache_timeout()
 
-    local host_ip, host_port, mask_request_host =
-        read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
-    if host_ip then
-        return host_ip, host_port, mask_request_host
+    local host_ip, host_port, mask_request_host
+    if not after_wake then
+        host_ip, host_port, mask_request_host =
+            read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
+        if host_ip then
+            return host_ip, host_port, mask_request_host
+        end
     end
 
     local metadata, err = load_sandbox_proxy_metadata(ins_id)
     if err then
         ngx.log(ngx.ERR, "LEVEL_ERROR||", err)
+        if after_wake then
+            return utils:respond_unavailable()
+        end
         host_ip, host_port, mask_request_host =
             read_cached_backend(cache, ins_id, container_port, caller_host_ip, true)
         if host_ip then
@@ -324,7 +353,7 @@ function _M.resolve_backend(ins_id, container_port)
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no Redis route",
                 ngx.var.http_x_cube_request_id, ins_id))
-        utils:respond_sandbox_not_found(ins_id)
+        return wake_or_not_found(ins_id, container_port, after_wake)
     end
 
     -- Fill path: mirror every metadata key (including every port's host-port
@@ -382,7 +411,7 @@ function _M.resolve_backend(ins_id, container_port)
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no dial fields",
                 ngx.var.http_x_cube_request_id, ins_id))
-        utils:respond_sandbox_not_found(ins_id)
+        return wake_or_not_found(ins_id, container_port, after_wake)
     end
 
     local resolved_host_ip = resolve_node_ip(cache, target_host_id, target_host_ip)

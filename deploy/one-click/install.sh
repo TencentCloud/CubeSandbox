@@ -44,7 +44,11 @@ esac
 
 require_root
 
+# A cutover acknowledgement must be supplied to this invocation, never
+# inherited from a persisted configuration during a future upgrade.
+readonly cutover_drain_ack="${ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED:-0}"
 ENV_FILE="${ONE_CLICK_ENV_FILE:-${SCRIPT_DIR}/.env}"
+reject_shared_idle_settings "${ENV_FILE}"
 # Snapshot this-run toggle intent (ONE_CLICK_TOGGLE_KEYS) before any file is
 # sourced: the upgrade merge later loads the old .one-click.env, which would
 # otherwise clobber both `VAR=x ./install.sh` and toggle keys carried in .env.
@@ -242,6 +246,7 @@ EOF
 }
 
 INSTALL_PREFIX="${CUBE_SANDBOX_INSTALL_ROOT}"
+require_executor_drain_ack "${INSTALL_PREFIX}" "${cutover_drain_ack}"
 
 # Resolve install vs upgrade mode and, for upgrades, run preflight + backup and
 # build the config-preserving merged env BEFORE any destructive change. The
@@ -260,6 +265,7 @@ UPGRADE_BACKUP_DIR=""
 if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   RUNTIME_ENV_OLD="${INSTALL_PREFIX}/.one-click.env"
   ensure_file "${RUNTIME_ENV_OLD}"
+  reject_shared_idle_settings "${RUNTIME_ENV_OLD}"
 
   preflight_upgrade \
     "${INSTALL_PREFIX}" \
@@ -310,6 +316,15 @@ apply_one_click_rcow_log_intent
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
 
+# This env is loaded by every service and its upgrade baseline may be backed up.
+# Lifecycle credentials belong only in the root-provisioned, per-role files.
+for idle_key in "${!CUBE_IDLE_@}" CUBE_PROXY_ADMIN_TOKEN; do
+  [[ ! ${!idle_key+x} ]] || die "put ${idle_key} in the appropriate /etc/cubesandbox/lifecycle role file, not the shared installer environment"
+done
+if [[ "${DEPLOY_ROLE}" == control && -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
+  die "set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image (see README)"
+fi
+
 # Check the effective values before stopping services or replacing files.
 validate_s3_addressing_styles
 
@@ -326,7 +341,7 @@ fi
 if [[ "${CUBE_EXTERNAL_REDIS_DB:-0}" != "0" ]]; then
   log "WARNING: using non-zero Redis DB ${CUBE_EXTERNAL_REDIS_DB}; set the same"
   log "CUBE_EXTERNAL_REDIS_DB in .env on every node that runs the control-plane"
-  log "stack (Master/Ops/Proxy/LCM), or those nodes stay on DB 0."
+  log "stack (Master/Ops/Proxy), or those nodes stay on DB 0."
 fi
 
 # Validate Redis DB before any destructive install phase (stop/rm). A typo
@@ -589,7 +604,7 @@ generate_cubemaster_config_ports() {
     "${cfg}"
 
   # Single operator knob CUBE_EXTERNAL_REDIS_DB → Master conf db_no (same value
-  # TC/Ops/Proxy/LCM derive). Default 0 matches the conf template. Validated
+  # TC/Ops/Proxy derive). Default 0 matches the conf template. Validated
   # early via one_click_redis_db before the destructive install phase.
   local redis_db
   redis_db="$(one_click_patch_conf_redis_db "${cfg}")"
@@ -1788,6 +1803,12 @@ install_systemd_units() {
   ensure_file "${install_units_script}"
   remove_obsolete_network_agent_unit
   remove_obsolete_templatecenter_unit
+  local unit=cube-sandbox-cube-lifecycle-manager.service
+  if [[ -e "/etc/systemd/system/${unit}" || -L "/etc/systemd/system/${unit}" ]]; then
+    systemctl disable "${unit}"
+    rm -f "/etc/systemd/system/${unit}"
+  fi
+  rm -f "/etc/systemd/system/cube-sandbox-control.target.wants/${unit}"
   "${install_units_script}"
 }
 
@@ -1797,6 +1818,8 @@ start_systemd_target() {
   systemctl disable --now \
     cube-sandbox-control.target \
     cube-sandbox-compute.target >/dev/null 2>&1 || true
+
+  check_retired_executor_absent
 
   # CubeS3lvol is NOT listed in the static Wants= of either target: its
   # unit is always shipped, but enabling is gated on
@@ -1939,6 +1962,8 @@ check_cubestor_quota_preflight
 CUBE_SANDBOX_NODE_IP="$(detect_node_ip)"
 export CUBE_SANDBOX_NODE_IP
 log "using node IP: ${CUBE_SANDBOX_NODE_IP}"
+ensure_local_idle_credentials "${DEPLOY_ROLE}"
+validate_idle_host_credentials "${DEPLOY_ROLE}"
 
 # fs blob backend: fill a node-reachable CubeOps URL and a durable signing key.
 # Default backend remains s3; this only runs when the operator opts in.
@@ -1996,6 +2021,7 @@ export CUBE_SANDBOX_CUBE_ROUTER_ENABLE
 
 install_required_dependencies
 check_install_preflight
+check_retired_executor_absent
 warn_default_external_credentials
 check_external_deps_preflight
 if needs_docker_for_install; then
@@ -2021,6 +2047,7 @@ if [[ ! -d "${PKG_ROOT}" ]]; then
 	fi
 fi
 ensure_dir "${PKG_ROOT}"
+[[ ! -e "${PKG_ROOT}/systemd/cube-sandbox-cube-lifecycle-manager.service" ]] || die "release package contains a retired executor; install matching components together"
 validate_cubelet_cow_startup_deps "${PKG_ROOT}/Cubelet/config/config.toml"
 CUBE_EGRESS_ADMIN_PORT="${CUBE_EGRESS_ADMIN_PORT:-9091}"
 case "${CUBE_EGRESS_ADMIN_PORT}" in
@@ -2056,8 +2083,7 @@ CUBE_JFS_STORAGE="${CUBE_JFS_STORAGE:-s3}"
 CUBE_JFS_BUCKET="${CUBE_JFS_BUCKET:-}"
 CUBE_JFS_ACCESS_KEY="${CUBE_JFS_ACCESS_KEY:-}"
 CUBE_JFS_SECRET_KEY="${CUBE_JFS_SECRET_KEY:-}"
-# JuiceFS client image. Resolution priority mirrors up-cube-proxy.sh /
-# up-cube-lifecycle-manager.sh:
+# JuiceFS client image resolution:
 #   1. CUBE_JFS_IMAGE (explicit operator override)
 #   2. MIRROR=cn  -> cube-sandbox-cn.tencentcloudcr.com
 #   3. default    -> cube-sandbox-int.tencentcloudcr.com
@@ -2564,6 +2590,12 @@ elif [[ -f "${SCRIPT_DIR}/release-manifest.json" ]]; then
   log "installed release-manifest.json to ${INSTALL_PREFIX}/release-manifest.json"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "ONE_CLICK_DEPLOY_ROLE" "${DEPLOY_ROLE}"
+if [[ -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NODE_ID" "${CUBE_SANDBOX_NODE_ID}"
+fi
+if [[ "${DEPLOY_ROLE}" == control ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_ENDPOINT" "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}"

@@ -456,17 +456,19 @@ func (s *service) updateWithPauseCow(
 	// Probes would see a frozen guest as dead and restart it mid-pause.
 	// A failed pause resumes them; a successful pause leaves them stopped
 	// until Resume creates the sandbox again.
-	if s.restarts != nil && s.restarts.Suspend(req.SandboxID) {
-		defer func() {
-			if !ret.IsSuccessCode(rsp.Ret.RetCode) {
-				s.restarts.Resume(req.SandboxID)
-			}
-		}()
+	suspended := false
+	if s.restarts != nil {
+		suspended = s.restarts.Suspend(req.SandboxID)
 	}
+	defer func() {
+		if suspended && !ret.IsSuccessCode(rsp.Ret.RetCode) {
+			s.restarts.Resume(req.SandboxID)
+		}
+	}()
 
 	// Cheap exec preflight before layout / memory clone / preStop. Open exec
-	// sessions make PauseToSnapshot fail with the same busy wording; CLM
-	// retries about every 5s and must not redo JuiceFS clone work each cycle.
+	// sessions make PauseToSnapshot fail with the same busy wording. Avoid
+	// redoing JuiceFS clone work on each retry while a session is still open.
 	// Skip the preflight when the shim declares it does not route the action.
 	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
 		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
@@ -689,6 +691,9 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskPauseFailed
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
+	}
+	if s.idle != nil {
+		s.idle.Disarm(sb)
 	}
 	stageTimings.VMMPauseWriteSyncMS = durationMS(time.Since(vmmPauseStarted))
 	// Disk after memory freeze: live rootfs volume is still present until

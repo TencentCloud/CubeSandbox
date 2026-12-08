@@ -219,6 +219,24 @@ func readRouteHash(key string) (map[string]string, error) {
 	return fields, nil
 }
 
+// ReadPublishedRoute bypasses the process cache; lifecycle decisions must
+// observe revoked routes even when this replica missed an invalidation.
+func ReadPublishedRoute(sandboxID string) (map[string]string, error) {
+	if r := wrapredis.GetRedis(); r == nil || r.RedisConnPool == nil {
+		return nil, errors.New("route store unavailable")
+	}
+	return readRouteHash(rediskey.SandboxProxy(sandboxID))
+}
+
+// PublishedNodeIP resolves only the current NodeID endpoint; no historical IP fallback.
+func PublishedNodeIP(nodeID string) (string, error) {
+	r := wrapredis.GetRedis()
+	if r == nil || r.RedisConnPool == nil || nodeID == "" {
+		return "", errors.New("node endpoint unavailable")
+	}
+	return redis.String(r.Do("HGET", rediskey.NodeEndpoint(), nodeID))
+}
+
 func sandboxRouteKeys(sandboxID string) []string {
 	return []string{rediskey.SandboxProxy(sandboxID)}
 }

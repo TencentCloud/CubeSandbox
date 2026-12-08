@@ -341,6 +341,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 				sandBox.Labels = map[string]string{}
 			}
 			sandBox.Labels[constants.MasterAnnotationPauseSnapshotID] = pauseID
+			if reqID := strings.TrimSpace(realReq.GetRequestID()); reqID != "" {
+				sandBox.Labels["cube.master.resume.request_id"] = reqID
+			}
 		}
 	}
 

@@ -1,6 +1,6 @@
 # CubeSandbox Kubernetes/TKE Helm Chart
 
-This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources.
+This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources. See [Lifecycle prerequisites](#lifecycle-prerequisites) before upgrading from releases with `cube-lifecycle-manager`.
 
 Current compute-plane shape (per compute node):
 
@@ -76,7 +76,6 @@ See the [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) gu
 | `cube-ops` | Ops/admin backend (JWT) + WebUI SDK proxy to CubeMaster. |
 | `cubemastercli` | Operational CLI for exec-based ops. |
 | `cube-proxy` | Data-plane proxy (control-plane placement when enabled). |
-| `cube-lifecycle-manager` | Sandbox auto-pause / auto-resume; discovered via Service DNS and Redis. |
 | `cube-egress` / `cube-egress-net` | Transparent outbound proxy + host TPROXY helper (Big Pod sidecars). |
 | `cube-webui` | WebUI static assets and OpenResty. |
 | `cube-observability` | Grafana OSS image plus CubeSandbox dashboards; build with `deploy/kubernetes/images/build-cube-images.sh cube-observability` and set `observability.backend.grafana.image`. |
@@ -526,22 +525,13 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 
 The default TLS mode is `selfSigned`, matching the one-click mkcert-style test experience. Production environments should provide a real TLS certificate for CubeProxy. External clients reach `cubeProxy.domain` / `*.domain` through the chart Ingress (SSL passthrough; TLS still terminates in CubeProxy). The image reuses `CubeProxy/Dockerfile`; the chart does not override nginx with a Kubernetes-only configuration.
 
-`cube-proxy` depends on chart-managed `cube-lifecycle-manager` for sandbox auto-pause / auto-resume. The chart wires nginx `$cube_sidecar_addr` to the lifecycle-manager Service, opens the proxy admin listener for in-cluster discovery, and registers each proxy replica in Redis. Do not deploy a separate cube-proxy-sidecar.
+### Lifecycle prerequisites
 
-The lifecycle manager runs two warm replicas by default. Both replicas consume
-lifecycle events and serve resume callbacks, while a Redis lease elects the
-single replica allowed to run idle sweep/kill and stale-proxy pruning. The
-lease uses single-key Redis transactions and requires no Kubernetes RBAC.
-Production deployments should pair this with Sentinel, external native Redis
-Cluster (`redis.clusterNodes`, DB 0), or managed HA Redis. See the
-[Cluster configuration and migration guide](../../../docs/guide/redis-cluster.md);
-the chart's built-in single-replica Redis remains a shared failure point.
-Because Redis replication is asynchronous, a Redis failover does not provide
-strict fencing for an already in-flight leader operation. The new leader
-catches up the event stream, waits one CubeProxy HTTP timeout to drain in-flight
-writes, then catches up again before running singleton work. Per-sandbox state
-locks (SET NX with TTL) and local lease deadlines provide the fencing boundary
-for singleton actions.
+CubeProxy sends cold-route wake requests to CubeMaster over the internal network (`CUBE_IDLE_MASTER_ADDR`), and Cubelet reports idle candidates over the same internal network like `/internal/v1/sandbox-status:batch`. Use matching API, Master, Proxy and Cubelet images and a trusted internal Master `host:port` without a scheme. Protect the endpoint and its transport from untrusted workloads. `cubeProxy.adminToken` is used by Master to invalidate Proxy route caches; by default the chart generates and persists it.
+
+**Upgrading from an earlier release:** stop new lifecycle actions, drain accepted work, and reconcile sandbox policies and bindings. Suspend any automation that would recreate the old executor. Remove its Deployment with foreground propagation and wait until its ReplicaSets and Pods are gone. Scaling to zero alone is not sufficient. For example, inspect `kubectl -n cube-system get deploy,rs,pods -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=lifecycle-manager` (substitute your release and namespace). A live Helm upgrade checks for all three kinds and refuses to proceed while any match; it does not delete them. The Helm user needs permission to list these resources in the release namespace. Offline `helm template` cannot inspect a cluster; use `helm upgrade --dry-run=server` for a live preflight. Do not roll back to an image that starts another executor.
+
+Node-local idle detection tracks mapped TCP ingress on each compute node (same-node and cross-node Proxy requests, direct mapped ports, and hairpin traffic). Same-node requests to unmapped ports can still be forwarded but do not renew the timer; probes to mapped ports do renew it. No special Proxy packet mark is required.
 
 ### Production TLS Secret
 
@@ -695,7 +685,7 @@ Without an Ingress / cloud LB, set `cubeProxy.service.type` / `controlPlane.api.
 
 CubeProxy uses Redis routing metadata to reach the compute owner at its Big Pod IP and allocated port. The chart patches the nginx listeners to `cubeProxy.ports.*.containerPort` (default `80` / `443`).
 
-CubeProxy admin is at Pod IP:`adminPort` (default `8082`) for CLM; helm test uses the Service admin port. Probes send the admin token header.
+CubeMaster sends route-cache invalidations to the registered Pod IP:`adminPort` (default `8082`); helm test uses the Service admin port. Probes send the admin token header.
 
 CubeProxy reads sandbox routing metadata from Redis in nginx Lua. Because nginx
 does not automatically inherit Kubernetes DNS resolution for Lua cosocket
@@ -704,9 +694,7 @@ connections, the chart renders an nginx `resolver` into
 discovers resolver addresses from the Pod `/etc/resolv.conf`, which resolves the
 chart-managed `cube-redis.<namespace>.svc.cluster.local` Service name and
 third-party Redis DNS names. Override only when the cluster requires explicit
-DNS servers. Keep `cubeProxy.resolver.valid` well below
-`lifecycleManager.heartbeatTTL` (defaults `5s` / `15s`) so a redis restart
-does not look like a dead proxy.
+DNS servers. The default `cubeProxy.resolver.valid: 5s` lets the proxy discover a changed Redis address after a restart.
 
 ```yaml
 cubeProxy:

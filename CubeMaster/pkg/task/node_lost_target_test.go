@@ -95,6 +95,34 @@ func TestDestroyNodeLostSkipsEvacuatedSandbox(t *testing.T) {
 	assert.Zero(t, *proxyDeletes, "the live route must not be deleted")
 }
 
+func TestDestroyNodeLostSkipsCleanupWhenResumingOnLiveTarget(t *testing.T) {
+	const id = "sb-resuming-live-target"
+	localcache.ResetRouteBreakerForTest()()
+	t.Cleanup(localcache.ResetRouteBreakerForTest())
+
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	inlineDestroyLock(patches)
+	// Route still points to the lost origin node, so taskEvacuatedToLiveNode returns false.
+	patches.ApplyFunc(taskEvacuatedToLiveNode, func(context.Context, string, string, string) (bool, bool) {
+		return false, true
+	})
+	patches.ApplyFunc(releaseNodeLostPauseBinding, func(context.Context, string, string, string) bool {
+		return true
+	})
+	proxyDeletes, destroys := countDestroySideEffects(patches)
+	hookCalls := 0
+	patches.ApplyFunc(runAfterDestroyTaskSuccessHook, func(context.Context, string) error {
+		hookCalls++
+		return nil
+	})
+
+	require.NoError(t, (&DestroySandboxTaskHandler{}).HandleTask(context.Background(), destroyJob(id, true)))
+	assert.Zero(t, *destroys, "must not call Destroy when RESUMING target is live")
+	assert.Zero(t, *proxyDeletes, "must not delete Redis route when RESUMING target is live")
+	assert.Zero(t, hookCalls, "must not delete lifecycle policy/spec when RESUMING target is live")
+}
+
 // TestDestroyTaskFollowsMovedRouteInsideLock covers the ordinary async delete:
 // the route moved after the task was queued, so the destroy must follow the
 // authoritative node.

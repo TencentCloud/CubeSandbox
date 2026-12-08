@@ -557,6 +557,14 @@ func evacuateToTarget(
 		Value: "evacuate",
 		TTL:   sandboxlock.LifecycleTTL,
 	}, func(ctx context.Context) error {
+		binding, err := pausesnap.GetBySandbox(ctx, sandboxID)
+		if err != nil && !errors.Is(err, pausesnap.ErrNotFound) {
+			return fmt.Errorf("reload pause binding: %w", err)
+		}
+		if isPausedRecord(binding) || (binding != nil && binding.Status == pausesnap.StatusResuming) {
+			out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "pause_binding_active"}
+			return nil
+		}
 		current, err := sandboxspec.Get(ctx, sandboxID)
 		if err != nil {
 			return fmt.Errorf("reload spec: %w", err)

@@ -213,7 +213,14 @@ test_uninstall_preserves_container_images() {
 }
 
 test_unit_dependency_order() {
-  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-proxy.service" "After=docker.service network-online.target cube-sandbox-redis.service cube-sandbox-dns.service cube-sandbox-cube-lifecycle-manager.service"
+  assert_not_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-control.target" "cube-sandbox-cube-lifecycle-manager.service"
+  assert_not_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-proxy.service" "cube-sandbox-cube-lifecycle-manager.service"
+  [[ ! -e "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-lifecycle-manager.service" ]] || fail 'retired executor unit is still packaged'
+  # Route invalidation requires registration and the admin credential.
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh" 'CUBE_PROXY_REGISTRY_ENABLE=0'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubemaster-start.sh" 'load_idle_role_env cubemaster'
+  assert_contains "${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template" 'CUBE_PROXY_ADMIN_TOKEN:'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/systemd/cube-api-start.sh" 'load_idle_role_env'
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubemaster.service" "After=network-online.target cube-sandbox-mysql.service cube-sandbox-redis.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-api.service" "After=network-online.target cube-sandbox-cubemaster.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-webui.service" "After=docker.service network-online.target cube-sandbox-cubemaster.service cube-sandbox-cubeops.service"
@@ -999,12 +1006,10 @@ test_external_redis_sentinel_wiring() {
   local up_deps="${ONE_CLICK_DIR}/scripts/one-click/up-with-deps.sh"
   local up_support="${ONE_CLICK_DIR}/scripts/one-click/up-support.sh"
   local up_proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
-  local up_lcm="${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh"
   local quickcheck="${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
   local global_conf="${ONE_CLICK_DIR}/cubeproxy/global.conf.template"
   local proxy_compose="${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template"
-  local lcm_compose="${ONE_CLICK_DIR}/cube-lifecycle-manager/docker-compose.yaml.template"
   local postcheck="${ONE_CLICK_DIR}/scripts/systemd/redis-postcheck.sh"
 
   assert_contains "${env_example}" "CUBE_EXTERNAL_REDIS_MASTER_NAME"
@@ -1124,9 +1129,7 @@ test_external_redis_sentinel_wiring() {
   assert_contains "${up_support}" "do not run compose down"
   assert_not_contains "${up_support}" "down --remove-orphans"
   assert_contains "${up_deps}" "CUBE_PROXY_REDIS_MASTER_NAME"
-  assert_contains "${up_deps}" "CUBE_LCM_REDIS_MASTER_NAME"
   assert_contains "${up_deps}" "CUBE_PROXY_REDIS_SENTINEL_NODES"
-  assert_contains "${up_lcm}" "CUBE_LCM_REDIS_MASTER_NAME"
   assert_contains "${up_proxy}" "CUBE_PROXY_REDIS_MASTER_NAME"
   assert_contains "${up_proxy}" "__CUBE_PROXY_REDIS_MASTER_NAME__"
   assert_contains "${up_proxy}" "__CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES__"
@@ -1161,8 +1164,6 @@ test_external_redis_sentinel_wiring() {
   assert_contains "${global_conf}" "redis_sentinel_nodes"
   assert_contains "${proxy_compose}" "CUBE_PROXY_REGISTRY_REDIS_MASTER_NAME"
   assert_contains "${proxy_compose}" "CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES"
-  assert_contains "${lcm_compose}" "CUBE_LCM_REDIS_MASTER_NAME"
-  assert_contains "${lcm_compose}" "CUBE_LCM_REDIS_SENTINEL_NODES"
 }
 
 test_webui_postcheck_skips_when_disabled() {
@@ -1184,18 +1185,16 @@ SH
 
 test_cube_runtime_images_prefer_local_cache() {
   local proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
-  local lcm="${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh"
   local egress="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh"
   local path
 
-  for path in "${proxy}" "${lcm}" "${egress}"; do
+  for path in "${proxy}" "${egress}"; do
     assert_contains "${path}" 'if docker_image_exists "${'
     assert_contains "${path}" 'log "using local image ${'
     assert_contains "${path}" 'log "local image not found; pulling ${'
   done
 
   assert_not_contains "${proxy}" 'log "pulling ${CUBE_PROXY_IMAGE}"'
-  assert_not_contains "${lcm}" 'log "pulling ${CUBE_LCM_IMAGE}"'
   assert_not_contains "${egress}" 'log "pulling image ${CUBE_EGRESS_IMAGE}"'
 }
 
@@ -1359,6 +1358,110 @@ EOF
   assert_contains "${bundle}" 'copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${PACKAGE_ROOT}/scripts/common"'
 }
 
+test_retired_executor_guard() (
+  local prefix="${TMP_DIR}/old-install"
+  local old_unit="cube-sandbox-cube-lifecycle-manager.service"
+  require_executor_drain_ack "${prefix}" 0
+  mkdir -p "${prefix}/cube-lifecycle-manager"
+  if (require_executor_drain_ack "${prefix}" 0) 2>/dev/null; then fail 'overwrote old executor without drain acknowledgement'; fi
+  require_executor_drain_ack "${prefix}" 1
+  docker() { [[ ${docker_rc:-0} == 0 ]] || return 1; printf '%s\n' "${mock_containers:-}"; }
+  systemctl() {
+    [[ ${systemctl_rc:-0} == 0 ]] || return 1
+    case "$1" in
+      list-units)
+        printf '%s\n' "${mock_units:-sshd.service loaded active running}"
+        ;;
+      list-unit-files)
+        # Emulate systemd 255: filtered pattern queries exit 1 on 0 matches.
+        local arg
+        for arg in "$@"; do
+          case "${arg}" in
+            --state=*|*.service) return 1 ;;
+          esac
+        done
+        printf '%s\n' "${mock_unit_files:-sshd.service enabled enabled}"
+        ;;
+      *) return 1 ;;
+    esac
+  }
+  pgrep() { return "${proc_rc:-1}"; }
+  # Fresh install: unit absent from both list-units and list-unit-files.
+  check_retired_executor_absent
+  # Disabled upgrade: unit present in list-unit-files as disabled and inactive.
+  mock_units="${old_unit} loaded inactive dead" mock_unit_files="${old_unit} disabled enabled" check_retired_executor_absent
+  if (proc_rc=0 check_retired_executor_absent) 2>/dev/null; then fail 'allowed unmanaged executor process'; fi
+  if (proc_rc=2 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unknown process state'; fi
+  if (mock_containers='custom private/image:v1 cube-lifecycle-manager' check_retired_executor_absent) 2>/dev/null; then fail 'allowed renamed compose executor'; fi
+  if (mock_containers='custom registry/cube-lifecycle-manager:v1 ' check_retired_executor_absent) 2>/dev/null; then fail 'allowed retired image'; fi
+  if (mock_containers='cube-lifecycle-manager ' check_retired_executor_absent) 2>/dev/null; then fail 'allowed unmanaged executor'; fi
+  if (mock_units="${old_unit} loaded activating auto-restart" check_retired_executor_absent) 2>/dev/null; then fail 'allowed restarting executor'; fi
+  if (mock_unit_files="${old_unit} enabled enabled" check_retired_executor_absent) 2>/dev/null; then fail 'allowed enabled executor unit'; fi
+  if (mock_unit_files="${old_unit} enabled-runtime enabled" check_retired_executor_absent) 2>/dev/null; then fail 'allowed runtime-enabled executor unit'; fi
+  if (systemctl_rc=1 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unavailable systemd'; fi
+  if (docker_rc=1 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unknown container state'; fi
+)
+
+test_node_lifecycle_credentials() (
+  local dir="${TMP_DIR}/idle" admin output
+  admin=$(printf 'c%.0s' {1..64})
+  mkdir -m 0700 "${dir}"
+  umask 077
+  # Emulate a root-owned temp directory on unprivileged CI only; permissions
+  # are real in both cases. No files under the system credentials path change.
+  if (( EUID != 0 )); then
+    stat() { command stat "$@" | sed "s/^${EUID}:/0:/"; }
+  fi
+  if (load_idle_role_env cubemaster "${dir}") 2>/dev/null; then fail 'accepted missing master secret'; fi
+  # Compute-only hosts do not need lifecycle secret files.
+  validate_idle_host_credentials compute "${dir}"
+  printf 'CUBE_PROXY_ADMIN_TOKEN=%s\n' "${admin}" > "${dir}/cubemaster.env"
+  printf 'CUBE_IDLE_MASTER_ADDR=127.0.0.1:8089\nCUBE_PROXY_ADMIN_TOKEN=%s\n' "${admin}" > "${dir}/cube-proxy.env"
+  validate_idle_host_credentials control "${dir}"
+  # Exercise the clean env -i boundary used by the old pidfile entry points.
+  # Only redirect the credential directory; use the actual parser in the child.
+  local ONE_CLICK_RUNTIME_SCRIPT_DIR="${TMP_DIR}/pid-launch/one-click"
+  mkdir -p "${ONE_CLICK_RUNTIME_SCRIPT_DIR}" "${TMP_DIR}/pid-launch/common"
+  {
+    printf 'source %q\n' "${ONE_CLICK_DIR}/scripts/common/validation.sh"
+    if (( EUID != 0 )); then declare -f stat; fi
+    declare -f load_idle_role_env | sed '1s/load_idle_role_env/read_test_role/'
+    printf 'load_idle_role_env() { read_test_role "$1" %q; }\n' "${dir}"
+  } > "${TMP_DIR}/pid-launch/common/validation.sh"
+  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN ]]'
+  wait "$(<"${RUNTIME_DIR}/cubemaster.pid")" || fail 'pidfile Master role is incomplete'
+  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  wait "$(<"${RUNTIME_DIR}/cubelet.pid")" || fail 'pidfile Cubelet role leaked credentials or lost node ID'
+  start_with_pidfile cube-api '[[ ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  wait "$(<"${RUNTIME_DIR}/cube-api.pid")" || fail 'pidfile API inherited lifecycle credentials'
+  output=$( (set -x; load_idle_role_env cubemaster "${dir}") 2>&1)
+  [[ "${output}" != *"${admin}"* ]] || fail 'printed secret in shell trace'
+  if output=$(reject_shared_idle_settings "${dir}/cubemaster.env" 2>&1); then fail 'accepted shared env credentials'; fi
+  [[ "${output}" != *"${admin}"* ]] || fail 'printed shared credential'
+  load_idle_role_env cubemaster "${dir}"
+  [[ "${CUBE_PROXY_ADMIN_TOKEN}" == "${admin}" ]]
+  load_idle_role_env cube-proxy "${dir}"
+  [[ "${CUBE_IDLE_MASTER_ADDR}" == 127.0.0.1:8089 && "${CUBE_PROXY_ADMIN_TOKEN}" == "${admin}" ]]
+  printf 'CUBE_PROXY_ADMIN_TOKEN=short\n' > "${dir}/cubemaster.env"
+  if output=$(load_idle_role_env cubemaster "${dir}" 2>&1); then fail 'accepted short admin token'; fi
+  [[ "${output}" != *"short"* ]] || fail 'printed secret on error'
+  chmod 0644 "${dir}/cube-proxy.env"
+  if (load_idle_role_env cube-proxy "${dir}") 2>/dev/null; then fail 'accepted world-readable credential'; fi
+
+  # Single-host control install auto-generates valid isolated credentials when none exist.
+  local autodir="${TMP_DIR}/idle-auto"
+  ensure_local_idle_credentials control "${autodir}"
+  validate_idle_host_credentials control "${autodir}"
+  [[ ! -e "${autodir}/cubelet.env" ]] || fail 'ensure_local_idle_credentials must not create cubelet.env'
+  # Existing files must not be overwritten on rerun.
+  local before_master
+  before_master=$(<"${autodir}/cubemaster.env")
+  ensure_local_idle_credentials control "${autodir}"
+  [[ "$(<"${autodir}/cubemaster.env")" == "${before_master}" ]] || fail 'ensure_local_idle_credentials overwrote existing credentials'
+)
+
+test_retired_executor_guard
+test_node_lifecycle_credentials
 test_render_template_replaces_empty_directory
 test_render_template_rejects_non_empty_directory
 test_unit_prepare_hooks_are_wired

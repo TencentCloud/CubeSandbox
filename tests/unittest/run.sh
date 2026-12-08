@@ -107,7 +107,6 @@ WITH_TESTS=(
 	# builder (eBPF load + bpffs mount need the privilege).
 	"cubevs|Go|0|make cubevs-test"
 	"cubecow|Go+CGO|0|make cubecow-test-native"
-	"cube-lifecycle-manager|Go|0|make builder-run BUILDER_CMD='cd /workspace/cube-lifecycle-manager && go mod download && go test ./...'"
 	"cube-api|Rust|0|make cube-api-test"
 	"shim|Rust|0|make shim-test"
 	"agent|Rust|1|make builder-run BUILDER_CMD='cd /workspace/agent && make test'"

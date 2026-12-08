@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	dbmodels "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -292,6 +293,12 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 		RuntimeHandler:    req.RuntimeHandler,
 		Namespace:         req.Namespace,
 		CubeNetworkConfig: mapCubeNetworkConfig(req.CubeNetworkConfig),
+	}
+	if !IsEvacuationReplay(ctx) {
+		// Pre-generate the idle policy ID so Cubelet arms its per-sandbox timer
+		// immediately on Create and Master persists the exact same ID in Redis.
+		out.Annotations[idleAnnoPolicyID] = uuid.NewString()
+		out.Annotations[idleAnnoTimeoutSeconds] = strconv.Itoa(timeoutSeconds)
 	}
 	if b, ok, err := constants.OptionalSnapshotBackend(req.Backend); err == nil && ok {
 		out.Backend = b
@@ -1123,12 +1130,17 @@ func setCreateTimeEnvVarsAnnotation(out map[string]string, envVars map[string]st
 // lets a client pin cube.master.pause.snapshot.id on a running sandbox
 // and make CleanupTemplate no-op for another tenant's pause catalog.
 func rejectUserCubeMasterAnnotation(key string) bool {
-	switch strings.TrimSpace(key) {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, idleAnnoPrefix) {
+		return true
+	}
+	switch trimmed {
 	case constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
-		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt:
+		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
+		resumeRequestIDLabel:
 		return true
 	default:
 		return false

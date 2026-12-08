@@ -604,6 +604,7 @@ load_env_file() {
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
+  CUBE_SANDBOX_CUBE_PROXY_IMAGE
   ONE_CLICK_ENABLE_S3LVOL
   ONE_CLICK_ENABLE_JFS
   ONE_CLICK_ENABLE_CUBESTOR
@@ -1759,7 +1760,7 @@ derive_one_click_redis_db_from_legacy() {
   fi
 
   local selected="" key value
-  local legacy_keys=(REDIS_DB CUBE_PROXY_REGISTRY_REDIS_DB CUBE_LCM_REDIS_DB)
+  local legacy_keys=(REDIS_DB CUBE_PROXY_REGISTRY_REDIS_DB)
   for key in "${legacy_keys[@]}"; do
     [[ -f "${env_file}" ]] || continue
     grep -q "^${key}=" "${env_file}" || continue
@@ -1954,7 +1955,7 @@ one_click_patch_conf_redis_endpoint() {
 }
 
 # persist_one_click_redis_runtime_env writes Redis keys for systemd
-# EnvironmentFile consumers (cubeops, cubemaster, cube-proxy, LCM).
+# EnvironmentFile consumers (cubeops, cubemaster, cube-proxy).
 # --mode=install often starts from an empty .one-click.env; without
 # CUBE_SANDBOX_REDIS_PASSWORD, local Redis still requirepass-es
 # (up-support.sh defaults to ceuhvu123) while cubeops AUTH-skips and
@@ -1966,13 +1967,17 @@ one_click_patch_conf_redis_endpoint() {
 # sandbox password.
 #
 # Logical DB: operators set only CUBE_EXTERNAL_REDIS_DB. Install/start
-# scripts derive Master/TC db_no, Ops REDIS_DB, Proxy registry DB, and LCM
-# DB from it. Stale per-component DB keys are stripped so old packages
+# scripts derive Master/TC db_no, Ops REDIS_DB and the Proxy registry DB
+# from it. Stale per-component DB keys are stripped so old packages
 # cannot leave Master/Ops/TC on different databases.
 persist_one_click_redis_runtime_env() {
   local env_file="$1"
   [[ -n "${env_file}" ]] || die "persist_one_click_redis_runtime_env: env file path required"
 
+  # Strip retired settings even when the upgrade merger preserved unknown
+  # keys; .one-click.env is shared by all services. Keep old backups intact.
+  sed -i -E '/^[[:blank:]]*(export[[:blank:]]+)?(CUBE_LCM_[A-Za-z0-9_]+|CUBE_SANDBOX_CUBE_LCM_IMAGE|CUBE_LIFECYCLE_MODE|CUBE_ADMIN_TOKEN|CUBE_PROXY_ADMIN_TOKEN|CUBE_SIDECAR_NGX_ADDR|CUBE_PROXY_RESUME_URL|ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED)=/d' "${env_file}"
+  unset "${!CUBE_LCM_@}" CUBE_ADMIN_TOKEN CUBE_PROXY_ADMIN_TOKEN CUBE_SANDBOX_CUBE_LCM_IMAGE CUBE_LIFECYCLE_MODE CUBE_SIDECAR_NGX_ADDR CUBE_PROXY_RESUME_URL ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED
   local redis_db
   redis_db="$(one_click_redis_db)"
   upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_DB" "${redis_db}"
@@ -1984,8 +1989,7 @@ persist_one_click_redis_runtime_env() {
   _remove_env_keys "${env_file}" \
     REDIS_URL \
     REDIS_DB \
-    CUBE_PROXY_REGISTRY_REDIS_DB \
-    CUBE_LCM_REDIS_DB
+    CUBE_PROXY_REGISTRY_REDIS_DB
 
   if [[ -n "${CUBE_EXTERNAL_REDIS_CLUSTER_NODES:-}" ]]; then
     [[ -z "${CUBE_EXTERNAL_REDIS_HOST:-}" && -z "${CUBE_EXTERNAL_REDIS_MASTER_NAME:-}" && -z "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES:-}" ]] || die "Redis Cluster cannot use a standalone host or Sentinel"
@@ -2000,9 +2004,7 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_MASTER_NAME CUBE_PROXY_REDIS_SENTINEL_NODES CUBE_PROXY_REDIS_SENTINEL_PASSWORD \
       CUBE_PROXY_REGISTRY_REDIS_HOST CUBE_PROXY_REGISTRY_REDIS_PORT CUBE_PROXY_REGISTRY_REDIS_PASSWORD \
       CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_MASTER_NAME \
-      CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD \
-      CUBE_LCM_REDIS_ADDR CUBE_LCM_REDIS_HOST CUBE_LCM_REDIS_PORT CUBE_LCM_REDIS_PASSWORD \
-      CUBE_LCM_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_MASTER_NAME CUBE_LCM_REDIS_SENTINEL_NODES CUBE_LCM_REDIS_SENTINEL_PASSWORD; do
+      CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES CUBE_PROXY_REGISTRY_REDIS_SENTINEL_PASSWORD; do
       _remove_env_keys "${env_file}" "${stale_key}"
       unset "${stale_key}"
     done
@@ -2011,8 +2013,8 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_MASTER_NAME CUBE_PROXY_REDIS_SENTINEL_NODES CUBE_PROXY_REDIS_SENTINEL_PASSWORD
     return
   fi
-  _remove_env_keys "${env_file}" CUBE_EXTERNAL_REDIS_CLUSTER_NODES CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_CLUSTER_NODES
-  unset CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES CUBE_LCM_REDIS_CLUSTER_NODES
+  _remove_env_keys "${env_file}" CUBE_EXTERNAL_REDIS_CLUSTER_NODES CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES
+  unset CUBE_PROXY_REDIS_CLUSTER_NODES CUBE_PROXY_REGISTRY_REDIS_CLUSTER_NODES
   if [[ -n "${CUBE_EXTERNAL_REDIS_MASTER_NAME:-}" ]]; then
     upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_MASTER_NAME" "${CUBE_EXTERNAL_REDIS_MASTER_NAME}"
     upsert_env_kv "${env_file}" "CUBE_EXTERNAL_REDIS_SENTINEL_NODES" "${CUBE_EXTERNAL_REDIS_SENTINEL_NODES:-}"
@@ -2043,7 +2045,7 @@ persist_one_click_redis_runtime_env() {
       CUBE_PROXY_REDIS_SENTINEL_PASSWORD
   else
     # Back to bundled local Redis: drop every external Redis marker so
-    # up-support / proxy / LCM do not keep skipping the local container or
+    # up-support / proxy do not keep skipping the local container or
     # wiring Sentinel from a previous install. Persist the password the
     # local container actually uses (operator override or ceuhvu123).
     # Keep CUBE_EXTERNAL_REDIS_DB — it is the shared logical-DB knob even

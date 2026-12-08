@@ -854,10 +854,9 @@ pub struct CreateSandboxRequest {
     )]
     pub cube_network_config: Option<CubeNetworkConfig>,
 
-    /// Auto-pause: when true, CubeMaster publishes this sandbox to the
-    /// auto-pause registry consumed by CubeProxy-sidecar; once the proxy
-    /// reports it idle for `timeout` seconds the sidecar pauses it.
-    /// Field name matches CubeMaster's `auto_pause` JSON tag.
+    /// When the node observes that the idle timeout has elapsed, it reports
+    /// a candidate to CubeMaster. If the current policy enables auto-pause,
+    /// CubeMaster authorizes a pause rather than deletion.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub auto_pause: bool,
 
@@ -1751,6 +1750,9 @@ pub struct SandboxUpdateRequest {
     /// timeout; -1 disables expiry; positive values start a new window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
+    /// Connect requests a minimum window; a direct resume may shorten it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimum_remaining: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1827,6 +1829,8 @@ pub struct SandboxTimeoutRequest {
     pub instance_type: String,
     /// New TTL in seconds from now.
     pub timeout: i32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimum_remaining: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3267,6 +3271,7 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "pause".to_string(),
             timeout: None,
+            minimum_remaining: false,
         };
         let call = client.update_sandbox(&update_request);
         let _ = tokio::time::timeout(
@@ -3322,6 +3327,7 @@ mod tests {
             instance_type: "cubebox".to_string(),
             action: "resume".to_string(),
             timeout: None,
+            minimum_remaining: false,
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(5),

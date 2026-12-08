@@ -3,8 +3,7 @@
 //
 
 // Package sandboxlock serializes Master sandbox lifecycle RPCs that must not
-// overlap on one sandboxID: pause / resume (including CLM auto-pause /
-// auto-resume, which call Master Update) and delete.
+// overlap on one sandboxID: pause, resume, delete, and idle policy mutations.
 //
 // Contract: callers MUST hold the lock until the operation reaches a terminal
 // Master outcome (success or recorded failure). Do not return from the
@@ -81,8 +80,7 @@ type Options struct {
 }
 
 // WithLock waits for the per-sandbox op lock, runs fn, then token-safe unlock.
-// Covered callers: pause, resume, delete (auto-pause / auto-resume go through
-// Master Update and therefore share this lock).
+// Policy writes, Connect, and sandbox lifecycle operations share this lock.
 func WithLock(ctx context.Context, sandboxID string, opts Options, fn func(context.Context) error) error {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {

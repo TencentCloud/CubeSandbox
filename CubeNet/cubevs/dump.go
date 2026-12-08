@@ -42,6 +42,7 @@ type MVMMetadataDump struct {
 	ID             string `json:"id"`
 	DNSPolicyFlags uint8  `json:"dns_policy_flags"`
 	DNSLearning    bool   `json:"dns_learning_enabled"`
+	LastActiveNS   uint64 `json:"last_active_ns"`
 }
 
 type RemotePortMappingDump struct {
@@ -328,6 +329,7 @@ func dumpIfindexToMVMMetadata(opts DumpOptions, _ uint64) (any, error) {
 			ID:             bytesToString(meta.UUID[:]),
 			DNSPolicyFlags: meta.DNSPolicyFlags,
 			DNSLearning:    dnsPolicyLearningEnabled(meta.DNSPolicyFlags),
+			LastActiveNS:   meta.LastActiveNS,
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), MapNameIfindexToMVMMetadata)

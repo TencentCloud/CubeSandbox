@@ -17,7 +17,7 @@ REDIS_CONTAINER="${CUBE_SANDBOX_REDIS_CONTAINER:-cube-sandbox-redis}"
 MINIO_CONTAINER="${CUBE_SANDBOX_MINIO_CONTAINER:-cube-sandbox-minio}"
 MYSQL_IMAGE="${CUBE_SANDBOX_MYSQL_IMAGE:-cube-sandbox-image.tencentcloudcr.com/opensource/mysql:8.0}"
 REDIS_IMAGE="${CUBE_SANDBOX_REDIS_IMAGE:-cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine}"
-# Image resolution priority mirrors up-cube-proxy.sh / up-cube-lifecycle-manager.sh:
+# Image resolution priority:
 #   1. CUBE_SANDBOX_MINIO_IMAGE (explicit operator override)
 #   2. MIRROR=cn → cube-sandbox-cn.tencentcloudcr.com (China-region registry)
 #   3. default   → cube-sandbox-int.tencentcloudcr.com (overseas/international)

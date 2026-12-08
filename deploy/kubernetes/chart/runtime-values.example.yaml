@@ -2,7 +2,8 @@
 #
 # Generic Kubernetes (cluster default StorageClass, ClusterIP + Ingress):
 #   cp deploy/kubernetes/chart/runtime-values.example.yaml runtime-values.yaml
-#   # edit passwords / advertiseIP / domain
+#   # Prepare the lifecycle Secret and host token files (README: Lifecycle prerequisites).
+#   # Edit passwords / advertiseIP / domain and pin compatible component images.
 #   helm upgrade --install cube ./deploy/kubernetes/chart \
 #     -n cube-system --create-namespace \
 #     -f runtime-values.yaml

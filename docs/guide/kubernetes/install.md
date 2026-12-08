@@ -20,6 +20,8 @@ Complete a Helm install of CubeSandbox on an existing Kubernetes cluster.
 
 ## 1. Prerequisites
 
+See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades and rollback.
+
 | Item | Requirement |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -371,8 +373,7 @@ depend on a new shim process being created.
 
 Each service exports under its own name
 (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps and the lifecycle manager do not
-emit spans.
+**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
 
 To inspect a trace, look it up in your backend by trace ID or with
 TraceQL, e.g.

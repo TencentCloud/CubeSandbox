@@ -10,7 +10,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Pinned so the conf checksum stays stable across renders.
-COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test --set-string lifecycleManager.adminToken=test-admin-token-16ch"
+COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test --set-string cubeProxy.adminToken=test-admin-token-16ch"
 PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); }
