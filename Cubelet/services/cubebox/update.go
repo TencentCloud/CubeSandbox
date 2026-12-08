@@ -34,6 +34,14 @@ import (
 )
 
 func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
+	// Destroy owns its lifecycle lock and deadline; never nest that lock inside Update.
+	if req.GetAnnotations()[constants.MasterAnnotationsUpdateAction] == cubebox.UpdateActionIdleDestroy {
+		res, err := s.destroy(ctx, &cubebox.DestroyCubeSandboxRequest{RequestID: req.RequestID, SandboxID: req.SandboxID, Annotations: req.Annotations}, true)
+		if res == nil {
+			return nil, err
+		}
+		return &cubebox.UpdateCubeSandboxResponse{RequestID: res.RequestID, Ret: res.Ret, ExtInfo: res.ExtInfo}, err
+	}
 	rsp := &cubebox.UpdateCubeSandboxResponse{
 		RequestID: req.RequestID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
@@ -41,7 +49,7 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	ctx = telemetry.ExtractGRPC(ctx)
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
 	var pauseRoot trace.Span
-	if action == constants.UpdateActionPause {
+	if action == constants.UpdateActionPause || action == cubebox.UpdateActionIdlePause {
 		ctx, pauseRoot = telemetry.Start(ctx, telemetry.SpanPause,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(
@@ -98,7 +106,22 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		_, pauseLockSpan = telemetry.StartIfTraced(ctx, telemetry.SpanPauseLock,
 			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
 	}
-	unlock := s.sandboxLifecycleLocks.Lock(req.SandboxID)
+	var unlock func()
+	if action == cubebox.UpdateActionIdlePause {
+		var err error
+		unlock, err = s.sandboxLifecycleLocks.LockContext(ctx, req.SandboxID)
+		if err != nil {
+			if pauseLockSpan != nil {
+				pauseLockSpan.End()
+			}
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+			rsp.ExtInfo = map[string][]byte{cubebox.ExtIdleActionNotStarted: []byte("1")}
+			return rsp, nil
+		}
+	} else {
+		unlock = s.sandboxLifecycleLocks.Lock(req.SandboxID)
+	}
 	if pauseLockSpan != nil {
 		pauseLockSpan.End()
 	}
@@ -157,7 +180,15 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
-	case constants.UpdateActionPause:
+	case constants.UpdateActionPause, cubebox.UpdateActionIdlePause:
+		if action == cubebox.UpdateActionIdlePause {
+			if err := s.idle.checkIdleAction(sb, req.Annotations, false); err != nil {
+				rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+				rsp.Ret.RetMsg = err.Error()
+				rsp.ExtInfo = map[string][]byte{cubebox.ExtIdleActionNotStarted: []byte("1")}
+				return rsp, nil
+			}
+		}
 		// Pause is CubeCow-only: Master-allocated snap-* + PauseToSnapshot + shim exit.
 		if !storage.IsCowBackend() {
 			rsp.Ret.RetMsg = "pause requires cubecow storage backend; legacy pausevm is removed"
