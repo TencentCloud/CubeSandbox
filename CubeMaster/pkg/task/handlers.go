@@ -337,6 +337,9 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
 					"create failover node %s is missing from cache for sandbox %s", hostIP, req.GetSandboxID())
 			}
+			if !handled && !nodeOK {
+				return ret.Err(errorcode.ErrorCode_MasterRateLimitedError, "destroy worker is unavailable; cleanup is not confirmed")
+			}
 			if !handled && nodeOK {
 				rsp, err := cubelet.Destroy(ctx, callEp, req)
 				defer func() {
@@ -362,6 +365,9 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		}
 
 		if t.InsType() == cubebox.InstanceType_cubebox.String() {
+			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
+				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "after-destroy cleanup failed: %s", err.Error())
+			}
 			err := localcache.DeleteSandboxProxyMap(ctx, req.GetSandboxID())
 			if err != nil {
 
@@ -375,9 +381,6 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				log.G(ctx).Errorf("destroy: purge CubeProxy cache of sandbox %s: %v", req.GetSandboxID(), err)
 			}
 			localcache.TombstoneSandboxCache(req.GetSandboxID())
-			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
-				log.G(ctx).Warnf("release snapshot runtime refs after destroy failed: %v", err)
-			}
 		}
 		return nil
 	})

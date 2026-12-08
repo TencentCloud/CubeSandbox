@@ -23,6 +23,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -62,7 +63,11 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		return
 	}
 	// Resolve before config-dependent work so invalid / ambiguous IDs fail fast.
-	if ret := normalizeSandboxIDInReq(ctx, &req.SandboxID); ret != nil {
+	if sandboxid.IsFullID(req.SandboxID) {
+		// Destroy also repairs persisted state after the live routing entry has
+		// disappeared. Resolve the exact ID's route below, not via a live scan.
+		req.SandboxID = strings.ToLower(req.SandboxID)
+	} else if ret := normalizeSandboxIDInReq(ctx, &req.SandboxID); ret != nil {
 		rsp.Ret = ret
 		return
 	}
@@ -130,7 +135,17 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 
 	switch req.InstanceType {
 	case cubebox.InstanceType_cubebox.String():
-		if !dealScfSandbox(ctx, req, t) {
+		found, routeErr := dealScfSandbox(ctx, req, t)
+		if routeErr != nil {
+			if status, ok := ret.FromError(routeErr); !req.Sync && ok {
+				rsp.Ret.RetCode = int(status.Code())
+				rsp.Ret.RetMsg = status.Message()
+			} else {
+				setSyncDestroyFailure(rsp, routeErr)
+			}
+			return
+		}
+		if !found {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "no such sandbox"
 			return
@@ -179,16 +194,24 @@ func isDeleteAutoResumeBusinessCode(code errorcode.ErrorCode) bool {
 	}
 }
 
-func dealScfSandbox(ctx context.Context, req *types.DeleteCubeSandboxReq, t *task.Task) bool {
+func dealScfSandbox(ctx context.Context, req *types.DeleteCubeSandboxReq, t *task.Task) (bool, error) {
 	host, proxyMap, ok := sandboxRoute(ctx, req.SandboxID)
 	if !ok {
 		// Paused sandboxes keep proxy normally; fall back to pausesnap node.
 		if rec, err := pausesnap.GetBySandbox(ctx, req.SandboxID); err == nil && rec != nil && rec.NodeIP != "" {
 			t.NodeID = rec.NodeID
 			t.CallEp = cubelet.GetCubeletAddr(rec.NodeIP)
-			return true
+			return true, nil
 		}
-		return false
+		_, err := sandboxspec.GetHostIP(ctx, req.SandboxID)
+		if errors.Is(err, sandboxspec.ErrSandboxSpecNotFound) {
+			return false, nil
+		}
+		if err != nil && !errors.Is(err, sandboxspec.ErrSandboxSpecNoDestroyRoute) {
+			return false, err
+		}
+		// A create-time host cannot authorize destruction after a cross-node resume.
+		return false, ret.Err(errorcode.ErrorCode_CubeletUnHealthy, "sandbox route is unavailable; reconcile the owning worker before retrying destroy")
 	}
 	t.NodeID = host.ID
 	if proxyMap != nil && proxyMap.CreatedAt != "" {
@@ -206,7 +229,7 @@ func dealScfSandbox(ctx context.Context, req *types.DeleteCubeSandboxReq, t *tas
 	}
 
 	t.CallEp = cubelet.GetCubeletAddr(host.IP)
-	return true
+	return true, nil
 }
 
 func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.DestroyCubeSandboxRequest) error {
@@ -240,6 +263,9 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 			log.G(ctx).Errorf("delete paused sandbox fail:%+v", err)
 			return err
 		}
+		if !handled && !nodeOK {
+			return ret.Err(errorcode.ErrorCode_CubeletUnHealthy, "destroy worker is unavailable; cleanup is not confirmed")
+		}
 		if !handled && nodeOK {
 			rsp, err := cubelet.Destroy(ctx, callEp, req)
 			defer func() {
@@ -262,6 +288,11 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 			volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
 		}
 
+		// Keep the durable route until metadata cleanup succeeds, so an error
+		// can be retried without losing the only route to the owning worker.
+		if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "after-destroy cleanup failed: %s", err.Error())
+		}
 		err = localcache.DeleteSandboxProxyMap(ctx, sandboxID)
 		if err != nil {
 			log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
@@ -269,9 +300,6 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 		}
 		purgeDeletedSandboxRoute(ctx, sandboxID, authHostIP)
 		localcache.TombstoneSandboxCache(sandboxID)
-		if err := runAfterDestroySandboxSuccessHook(ctx, sandboxID); err != nil {
-			log.G(ctx).Warnf("afterDestroySandboxSuccess hook failed: %v", err)
-		}
 
 		return nil
 	})

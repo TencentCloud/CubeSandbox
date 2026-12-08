@@ -435,7 +435,8 @@ func TestDealScfSandboxUsesCache(t *testing.T) {
 	reads := countProxyReads(t, &basetypes.SandboxProxyMap{HostIP: "10.0.0.9", SandboxID: routeTestSandboxID})
 
 	tk := &task.Task{}
-	ok := dealScfSandbox(context.Background(), &types.DeleteCubeSandboxReq{RequestID: "r", SandboxID: routeTestSandboxID}, tk)
+	ok, err := dealScfSandbox(context.Background(), &types.DeleteCubeSandboxReq{RequestID: "r", SandboxID: routeTestSandboxID}, tk)
+	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, cubelet.GetCubeletAddr("10.0.0.1"), tk.CallEp)
 	assert.Equal(t, "node-a", tk.NodeID, "the destroy task must carry the node ID")
