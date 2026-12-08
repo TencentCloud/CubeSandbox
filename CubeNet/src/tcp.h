@@ -7,16 +7,6 @@
 #include "cubevs.h"
 #include "session.h"
 
-/* What TCP flags are set from RST/SYN/FIN/ACK. */
-enum tcp_bit_set {
-	TCP_SYN_SET,
-	TCP_SYNACK_SET,
-	TCP_FIN_SET,
-	TCP_ACK_SET,
-	TCP_RST_SET,
-	TCP_NONE_SET,
-};
-
 #define TCP_CONNTRACK_SYN_SENT2	TCP_CONNTRACK_LISTEN
 
 #define sNO TCP_CONNTRACK_NONE
@@ -65,151 +55,45 @@ enum tcp_bit_set {
  * Packets marked as INVALID (sIV):
  *	if we regard them as truly invalid packets
  */
-static const u8 tcp_conntracks[2][6][TCP_CONNTRACK_MAX] = {
-	{
-/* ORIGINAL */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*syn*/	   { sSS, sSS, sIG, sIG, sIG, sIG, sIG, sSS, sSS, sS2 },
-/*
- *	sNO -> sSS	Initialize a new connection
- *	sSS -> sSS	Retransmitted SYN
- *	sS2 -> sS2	Late retransmitted SYN
- *	sSR -> sIG
- *	sES -> sIG	Error: SYNs in window outside the SYN_SENT state
- *			are errors. Receiver will reply with RST
- *			and close the connection.
- *			Or we are not in sync and hold a dead connection.
- *	sFW -> sIG
- *	sCW -> sIG
- *	sLA -> sIG
- *	sTW -> sSS	Reopened connection (RFC 1122).
- *	sCL -> sSS
+/* Each row has ten four-bit states, so it fits in a single immediate.
+ * Select rows with branches rather than an indexed array or dense switch:
+ * clang must not turn the selection back into a .rodata lookup table.
  */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*synack*/ { sIV, sIV, sSR, sIV, sIV, sIV, sIV, sIV, sIV, sSR },
-/*
- *	sNO -> sIV	Too late and no reason to do anything
- *	sSS -> sIV	Client can't send SYN and then SYN/ACK
- *	sS2 -> sSR	SYN/ACK sent to SYN2 in simultaneous open
- *	sSR -> sSR	Late retransmitted SYN/ACK in simultaneous open
- *	sES -> sIV	Invalid SYN/ACK packets sent by the client
- *	sFW -> sIV
- *	sCW -> sIV
- *	sLA -> sIV
- *	sTW -> sIV
- *	sCL -> sIV
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*fin*/    { sIV, sIV, sFW, sFW, sLA, sLA, sLA, sTW, sCL, sIV },
-/*
- *	sNO -> sIV	Too late and no reason to do anything...
- *	sSS -> sIV	Client migth not send FIN in this state:
- *			we enforce waiting for a SYN/ACK reply first.
- *	sS2 -> sIV
- *	sSR -> sFW	Close started.
- *	sES -> sFW
- *	sFW -> sLA	FIN seen in both directions, waiting for
- *			the last ACK.
- *			Migth be a retransmitted FIN as well...
- *	sCW -> sLA
- *	sLA -> sLA	Retransmitted FIN. Remain in the same state.
- *	sTW -> sTW
- *	sCL -> sCL
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*ack*/	   { sES, sIV, sES, sES, sCW, sCW, sTW, sTW, sCL, sIV },
-/*
- *	sNO -> sES	Assumed.
- *	sSS -> sIV	ACK is invalid: we haven't seen a SYN/ACK yet.
- *	sS2 -> sIV
- *	sSR -> sES	Established state is reached.
- *	sES -> sES	:-)
- *	sFW -> sCW	Normal close request answered by ACK.
- *	sCW -> sCW
- *	sLA -> sTW	Last ACK detected (RFC5961 challenged)
- *	sTW -> sTW	Retransmitted last ACK. Remain in the same state.
- *	sCL -> sCL
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*rst*/    { sIV, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL },
-/*none*/   { sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV }
-	},
-	{
-/* REPLY */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*syn*/	   { sIV, sS2, sIV, sIV, sIV, sIV, sIV, sSS, sIV, sS2 },
-/*
- *	sNO -> sIV	Never reached.
- *	sSS -> sS2	Simultaneous open
- *	sS2 -> sS2	Retransmitted simultaneous SYN
- *	sSR -> sIV	Invalid SYN packets sent by the server
- *	sES -> sIV
- *	sFW -> sIV
- *	sCW -> sIV
- *	sLA -> sIV
- *	sTW -> sSS	Reopened connection, but server may have switched role
- *	sCL -> sIV
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*synack*/ { sIV, sSR, sIG, sIG, sIG, sIG, sIG, sIG, sIG, sSR },
-/*
- *	sSS -> sSR	Standard open.
- *	sS2 -> sSR	Simultaneous open
- *	sSR -> sIG	Retransmitted SYN/ACK, ignore it.
- *	sES -> sIG	Late retransmitted SYN/ACK?
- *	sFW -> sIG	Might be SYN/ACK answering ignored SYN
- *	sCW -> sIG
- *	sLA -> sIG
- *	sTW -> sIG
- *	sCL -> sIG
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*fin*/    { sIV, sIV, sFW, sFW, sLA, sLA, sLA, sTW, sCL, sIV },
-/*
- *	sSS -> sIV	Server might not send FIN in this state.
- *	sS2 -> sIV
- *	sSR -> sFW	Close started.
- *	sES -> sFW
- *	sFW -> sLA	FIN seen in both directions.
- *	sCW -> sLA
- *	sLA -> sLA	Retransmitted FIN.
- *	sTW -> sTW
- *	sCL -> sCL
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*ack*/	   { sIV, sIG, sSR, sES, sCW, sCW, sTW, sTW, sCL, sIG },
-/*
- *	sSS -> sIG	Might be a half-open connection.
- *	sS2 -> sIG
- *	sSR -> sSR	Might answer late resent SYN.
- *	sES -> sES	:-)
- *	sFW -> sCW	Normal close request answered by ACK.
- *	sCW -> sCW
- *	sLA -> sTW	Last ACK detected (RFC5961 challenged)
- *	sTW -> sTW	Retransmitted last ACK.
- *	sCL -> sCL
- */
-/* 	     sNO, sSS, sSR, sES, sFW, sCW, sLA, sTW, sCL, sS2	*/
-/*rst*/    { sIV, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL },
-/*none*/   { sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV, sIV }
-	}
-};
+_Static_assert(TCP_CONNTRACK_MAX == 10 &&
+	       TCP_CONNTRACK_SYN_SENT2 == 9 &&
+	       TCP_CONNTRACK_IGNORE <= 0xf,
+	       "TCP conntrack rows must fit in a 64-bit word");
 
-/* Force inlining: with a single call site inside update_session clang would
- * usually inline anyway, but if it ever emits a real BPF subprog the verifier
- * must track the returned index through the subprog boundary — extra burden
- * on the already-fragile 3D tcp_conntracks[dir][index][old_state] access.
- * Inlining lets clang constant-propagate index when the flag inputs are
- * compile-time constants (as in the tcp_state test macro and the production
- * do_tcp_nat literal-dir call), collapsing one array dimension.
- */
-static __always_inline unsigned int get_conntrack_index(bool syn, bool ack, bool fin, bool rst)
+#define TCP_CT_ROW(s0, s1, s2, s3, s4, s5, s6, s7, s8, s9) ( \
+	((__u64)(s0) << 0)  | ((__u64)(s1) << 4)  | ((__u64)(s2) << 8)  | \
+	((__u64)(s3) << 12) | ((__u64)(s4) << 16) | ((__u64)(s5) << 20) | \
+	((__u64)(s6) << 24) | ((__u64)(s7) << 28) | ((__u64)(s8) << 32) | \
+	((__u64)(s9) << 36))
+
+static __always_inline __u64 get_conntrack_row(enum ip_conntrack_dir dir,
+					     bool syn, bool ack, bool fin, bool rst)
 {
-	if (rst) return TCP_RST_SET;
-	else if (syn) return (ack ? TCP_SYNACK_SET : TCP_SYN_SET);
-	else if (fin) return TCP_FIN_SET;
-	else if (ack) return TCP_ACK_SET;
-	else return TCP_NONE_SET;
+	/* Preserve flag precedence: RST, SYN (with or without ACK), FIN, ACK. */
+	if (rst)
+		return TCP_CT_ROW(sIV, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL, sCL);
+	if (syn) {
+		if (dir == IP_CT_DIR_ORIGINAL)
+			return ack ? TCP_CT_ROW(sIV, sIV, sSR, sIV, sIV, sIV, sIV, sIV, sIV, sSR)
+				   : TCP_CT_ROW(sSS, sSS, sIG, sIG, sIG, sIG, sIG, sSS, sSS, sS2);
+		return ack ? TCP_CT_ROW(sIV, sSR, sIG, sIG, sIG, sIG, sIG, sIG, sIG, sSR)
+			   : TCP_CT_ROW(sIV, sS2, sIV, sIV, sIV, sIV, sIV, sSS, sIV, sS2);
+	}
+	if (fin)
+		return TCP_CT_ROW(sIV, sIV, sFW, sFW, sLA, sLA, sLA, sTW, sCL, sIV);
+	if (ack) {
+		if (dir == IP_CT_DIR_ORIGINAL)
+			return TCP_CT_ROW(sES, sIV, sES, sES, sCW, sCW, sTW, sTW, sCL, sIV);
+		return TCP_CT_ROW(sIV, sIG, sSR, sES, sCW, sCW, sTW, sTW, sCL, sIG);
+	}
+	/* No relevant flags: all transitions are invalid. Zero is a sentinel,
+	 * not a packed row of TCP_CONNTRACK_NONE transitions.
+	 */
+	return 0;
 }
 
 static __always_inline long snat_tcp(struct __sk_buff *skb,
@@ -269,14 +153,8 @@ static __always_inline long snat_tcp(struct __sk_buff *skb,
 static __always_inline void update_session(enum ip_conntrack_dir dir, struct nat_session *sess,
 					   __u64 now_ns, bool syn, bool ack, bool fin, bool rst)
 {
-	/* __u8 (not enum): keeps old_state in a single unsigned register. With a
-	 * signed enum, older clang (14) narrows the value with `&= 255` masks that
-	 * split it into a bounds-checked copy and a separate index copy, so the
-	 * verifier sees the tcp_conntracks index register as unbounded (umax=255)
-	 * and rejects the .rodata read. A plain __u8 keeps check and index unified.
-	 */
 	__u8 old_state, new_state;
-	unsigned int index;
+	__u64 row;
 
 	session_lazy_refresh(sess, now_ns);
 
@@ -286,19 +164,16 @@ static __always_inline void update_session(enum ip_conntrack_dir dir, struct nat
 		return;
 	}
 
-	index = get_conntrack_index(syn, ack, fin, rst);
-	if (index > TCP_NONE_SET) {
-		/* see enum tcp_bit_set */
-		return;
-	}
-
 	old_state = sess->state;
 	if (old_state > TCP_CONNTRACK_SYN_SENT2) {
-		/* prevent out of bounds access below */
+		/* Bound the shift below and reject invalid stored states. */
 		return;
 	}
 
-	new_state = tcp_conntracks[dir][index][old_state];
+	row = get_conntrack_row(dir, syn, ack, fin, rst);
+	if (!row)
+		return;
+	new_state = (row >> (old_state << 2)) & 0xf;
 	if (new_state > TCP_CONNTRACK_SYN_SENT2) {
 		/* TCP_CONNTRACK_SYN_SENT2 = TCP_CONNTRACK_LISTEN = 9
 		 * If we reach here, the state should be either
@@ -309,7 +184,7 @@ static __always_inline void update_session(enum ip_conntrack_dir dir, struct nat
 		return;
 	}
 
-	if (index == TCP_FIN_SET) {
+	if (!rst && !syn && fin) {
 		/* A retransmitted FIN from the side that initiated close must not be
 		 * mistaken for the peer's FIN. The generic conntrack table cannot
 		 * distinguish direction once it reaches FIN_WAIT/CLOSE_WAIT, so use

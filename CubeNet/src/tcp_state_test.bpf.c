@@ -27,21 +27,6 @@ struct tcp_update_case {
 	struct tcp_update_step steps[2];
 };
 
-#define APPLY_TCP_STEP(DIR, SESS, NOW, STEP) do { \
-	if ((STEP).rst) \
-		update_session((DIR), (SESS), (NOW), false, false, false, true); \
-	else if ((STEP).syn && (STEP).ack) \
-		update_session((DIR), (SESS), (NOW), true, true, false, false); \
-	else if ((STEP).syn) \
-		update_session((DIR), (SESS), (NOW), true, false, false, false); \
-	else if ((STEP).fin) \
-		update_session((DIR), (SESS), (NOW), false, false, true, false); \
-	else if ((STEP).ack) \
-		update_session((DIR), (SESS), (NOW), false, true, false, false); \
-	else \
-		update_session((DIR), (SESS), (NOW), false, false, false, false); \
-} while (0)
-
 SEC("tc")
 int test_update_session(struct __sk_buff *skb)
 {
@@ -51,7 +36,7 @@ int test_update_session(struct __sk_buff *skb)
 
 	if (bpf_skb_load_bytes(skb, 0, &tc, sizeof(tc)))
 		return TC_ACT_SHOT;
-	if (tc.state > TCP_CONNTRACK_SYN_SENT2 || tc.step_count > 2)
+	if (tc.step_count > 2)
 		return TC_ACT_SHOT;
 
 	sess.access_time = tc.access_time;
@@ -61,14 +46,14 @@ int test_update_session(struct __sk_buff *skb)
 #pragma unroll
 	for (i = 0; i < 2; i++) {
 		if (i < tc.step_count) {
-			if (tc.steps[i].dir == IP_CT_DIR_ORIGINAL)
-				APPLY_TCP_STEP(IP_CT_DIR_ORIGINAL, &sess, tc.now_ns + i,
-					       tc.steps[i]);
-			else if (tc.steps[i].dir == IP_CT_DIR_REPLY)
-				APPLY_TCP_STEP(IP_CT_DIR_REPLY, &sess, tc.now_ns + i,
-					       tc.steps[i]);
-			else
+			/* Keep direction and flags dynamic to exercise the same row
+			 * selection as the production datapath.
+			 */
+			if (tc.steps[i].dir > IP_CT_DIR_REPLY)
 				return TC_ACT_SHOT;
+			update_session(tc.steps[i].dir, &sess, tc.now_ns + i,
+				       tc.steps[i].syn, tc.steps[i].ack,
+				       tc.steps[i].fin, tc.steps[i].rst);
 		}
 	}
 
