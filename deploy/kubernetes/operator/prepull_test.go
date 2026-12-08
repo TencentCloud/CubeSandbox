@@ -21,7 +21,7 @@ func TestPrepullBeforeReplacingHealthyPod(t *testing.T) {
 	const newImage = "cubelet:new"
 	const manifest = `{"metadata":{"annotations":{"tke.cloud.tencent.com/vpc-ip-claim-delete-policy":"Never"},"labels":{"app.kubernetes.io/instance":"cube","app.kubernetes.io/component":"cube-node"}},"spec":{"hostPID":true,"serviceAccountName":"runtime","imagePullSecrets":[{"name":"registry"}],"initContainers":[{"name":"cube-net-init","image":"cubelet:unchanged"}],"containers":[{"name":"cubelet","image":"cubelet:unchanged"},{"name":"ops-agent","image":"SIDECAR_IMAGE"}]}}`
 	config := &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "config", UID: "template"}, Data: map[string]string{
-		"settings.json":     `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
+		"settings.json":           `{"workloads":[{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`,
 		"template-cube-node.yaml": strings.ReplaceAll(manifest, "SIDECAR_IMAGE", oldImage),
 	}}
 	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"compute": "true"}}}
@@ -169,5 +169,75 @@ func TestChangedImages(t *testing.T) {
 	long := strings.Repeat("worker-", 8)
 	if name := prepullName(long); len(name) > 63 || name == prepullName(long+"b") {
 		t.Fatalf("invalid long prepull name %q", name)
+	}
+}
+
+func TestPrepullIncludesChangedStorageImage(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	config.Data["settings.json"] = `{"workloads":[{"name":"cube-juicefs","namePrefix":"cube-juicefs","nodeSelector":{"compute":"true"},"storageBackend":"jfs"},{"name":"cube-cubestor","namePrefix":"cube-cubestor","nodeSelector":{"compute":"true"},"storageBackend":"cubestor"},{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"releaseRevision":1,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`
+	config.Data["template-cube-juicefs.yaml"] = `{"spec":{"containers":[{"name":"juicefs","image":"juicefs:old"}]}}`
+	config.Data["template-cube-cubestor.yaml"] = `{"spec":{"containers":[{"name":"cubestord","image":"cubestord:old"}]}}`
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	pods := client.CoreV1().Pods(config.Namespace)
+	strategy := &fakeStrategy{prepareReady: true, finalizeDone: true}
+	reconcile := func() {
+		t.Helper()
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		if err := ctrl.reconcileNodes(ctx, currentConfig, options, template); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markReady := func(name string) {
+		t.Helper()
+		set, err := sets.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Status = apps.StatefulSetStatus{ObservedGeneration: set.Generation, CurrentRevision: "ready", UpdateRevision: "ready", ReadyReplicas: 1, UpdatedReplicas: 1}
+		if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeKey, _ := nodeIdentity(node.Name)
+	juiceName := "cube-juicefs-" + nodeKey
+	cubestorName := "cube-cubestor-" + nodeKey
+	cubeName := "cube-node-" + nodeKey
+	for _, name := range []string{juiceName, cubestorName, cubeName} {
+		reconcile()
+		markReady(name)
+	}
+	for range 3 {
+		reconcile()
+	}
+	config.Data["template-cube-cubestor.yaml"] = `{"spec":{"containers":[{"name":"cubestord","image":"cubestord:new"}]}}`
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	pull, err := pods.Get(ctx, prepullName(cubeName), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var images []string
+	for _, container := range pull.Spec.Containers {
+		images = append(images, container.Image)
+	}
+	if !slices.Contains(images, "cubestord:new") || slices.Contains(images, "juicefs:old") {
+		t.Fatalf("prepull images = %v; want cubestord:new and not the unchanged juicefs image", images)
+	}
+	set, err := sets.Get(ctx, cubestorName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set.Spec.Template.Spec.Containers[0].Image != "cubestord:old" {
+		t.Fatal("storage Pod must not be replaced before its image is pre-pulled")
 	}
 }

@@ -119,6 +119,13 @@ images:
     tag: v0.8.0
     pullPolicy: IfNotPresent
 
+  # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
+  # the per-node Cubestor StatefulSet.
+  cubestord:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord
+    tag: v0.8.0
+    pullPolicy: IfNotPresent
+
   # JuiceFS client image used by the format Job and per-node mount StatefulSet.
   juicefs:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs
@@ -908,6 +915,10 @@ cubeNode:
           if [[ "${CUBE_JFS_ENABLED:-0}" == "1" ]]; then
             test "$(findmnt -rnU -M "${CUBE_JFS_MOUNT_PATH}" -o FSTYPE 2>/dev/null)" = "fuse.juicefs"
           fi
+          if [[ "${CUBE_CUBESTOR_ENABLED:-0}" == "1" ]]; then
+            test "$(findmnt -rnU -o FSTYPE -M "${CUBE_CUBESTOR_SHARE_DIR}" 2>/dev/null)" = "fuse.juicefs"
+            test -S "${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
+          fi
       initialDelaySeconds: 10
       periodSeconds: 10
       failureThreshold: 6
@@ -1361,6 +1372,137 @@ cubeJuiceFS:
       memory: "256Mi"
     limits:
       memory: "2Gi"
+
+# Optional Cubestor layered cross-node CoW backend (local XFS overlay +
+# dedicated JuiceFS shared tier). Managed as a per-node StatefulSet by
+# cube-node-operator with storageBackend=cubestor so rollouts share one
+# pause-resume cycle with cube-node and wait for pending snapshot uploads
+# before replacing storage Pods. Off by default.
+cubeCubestor:
+  enabled: false
+  # Acknowledge enabling/disabling Cubestor after draining all compute nodes.
+  # Does not validate or migrate changes to the backing storage or volume identity.
+  lifecycleChangeAck: false
+  volumeName: cubestor
+  localDir: /data/cubelet/storage/cubestor/local
+  shareDir: /data/cubelet/storage/cubestor/share
+  cacheDir: /data/cubelet/cubestor-jfs-cache
+  cacheSizeMB: 102400
+  # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
+  # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
+  # /, /run, or /var/run.
+  runDir: /run/cubestor
+  # Optional host log directory for cubestord.log. Empty (default) logs to stderr
+  # so kubectl logs and container runtime log rotation work out of the box.
+  logDir: ""
+  # Optional XFS project quota cap on localDir (e.g. "1024G", "200G", or "0" to disable).
+  # Requires localDir's XFS filesystem to be mounted with prjquota; best-effort if absent.
+  localQuota: "1024G"
+  localQuotaProjectID: 4242
+  # Extra time after shutdown drain wait for cubestord to exit and JuiceFS to unmount.
+  terminationGracePeriodSeconds: 45
+  # Cubestor requires JuiceFS writeback disabled (--writeback=false) so shared-image
+  # fsync waits for object storage before Cubelet marks packages ready.
+  mountOptions:
+    - --writeback=false
+    - --prefetch
+    - "16"
+    - --max-fuse-io
+    - 1M
+    - --cache-large-write
+  frontend:
+    # Local block frontend: "nvme" (default, recommended; supports automatic
+    # nvme-tcp reconnect across cubestord restarts) or "nbd".
+    type: nvme
+    # Loopback TCP port bound by cubestord on host netns. Empty defaults to
+    # 4420 (nvme) or 10809 (nbd). Override if 4420 collides with cubeS3lvol.
+    port: ""
+    ioQueues: 4
+    # Kernel module parameters for NBD mode (applied on first modprobe nbd).
+    nbdsMax: 1000
+    nbdMaxPart: 15
+  daemon:
+    threads: 16
+    logLevel: info
+    verifyCrc: false
+    verifyPolicy: abort
+    # Optional backend tuning written to cubestor.conf [backend].
+    # reclaimLowMB / reclaimHighMB are bare MiB integers (default 10 GiB / 100 GiB).
+    reclaim: ""
+    reclaimLowMB: 10240
+    reclaimHighMB: 102400
+    reclaimInterval: 60
+    sharedFallbackLow: ""
+    sharedFallbackHigh: ""
+    sharedCache: ""
+    sharedCacheMaxIo: ""
+    # Optional [cli] sync throttling (e.g. syncBandwidth: "200M").
+    syncIops: ""
+    syncBandwidth: ""
+    # Cubelet cubestorcli timeouts (milliseconds).
+    commandTimeoutMs: 30000
+    syncTimeoutMs: 300000
+  metadata:
+    # Empty deploys a dedicated Redis StatefulSet for Cubestor's JuiceFS volume.
+    # It never shares Cube's application Redis or cubeJuiceFS's Redis.
+    url: ""
+    database: 0
+    existingSecret: ""
+    secretName: ""
+    passwordKey: meta-password
+    # Bump when rotating an operator-managed existingSecret so cube-node-operator
+    # rolls cube-cubestor Pods with pause-resume.
+    secretRevision: ""
+    # Empty generates a password on first install and keeps it on upgrades.
+    password: ""
+    redis:
+      image:
+        repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/redis
+        tag: "7-alpine"
+        pullPolicy: IfNotPresent
+      port: 6379
+      persistence:
+        enabled: true
+        existingClaim: ""
+        hostPath: ""
+        size: 10Gi
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+      resources: {}
+  storage:
+    type: s3
+    # Empty uses http://<chart-minio>:9000/cubestor. External object storage
+    # must use a full JuiceFS bucket URL and credentials below.
+    bucket: ""
+    existingSecret: ""
+    secretName: ""
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
+    accessKey: ""
+    secretKey: ""
+  probes:
+    startup:
+      periodSeconds: 5
+      failureThreshold: 60
+    readiness:
+      periodSeconds: 10
+      failureThreshold: 3
+  resources:
+    juicefs:
+      requests:
+        cpu: "100m"
+        memory: "256Mi"
+    cubestord:
+      requests:
+        cpu: "200m"
+        memory: "512Mi"
+    prepare:
+      requests:
+        cpu: "50m"
+        memory: "64Mi"
+      limits:
+        memory: "256Mi"
 
 bootstrap:
   pvmHostKernel:

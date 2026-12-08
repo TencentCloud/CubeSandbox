@@ -1,0 +1,390 @@
+#!/bin/sh
+# Guard: Cubestor is off by default; enabling it renders the format Job,
+# dedicated Redis, shared cubestor.conf ConfigMap, per-node StatefulSet
+# workload template (storageBackend=cubestor), and Cubelet configuration env.
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+CHART_DIR="$(dirname "$SCRIPT_DIR")"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test"
+
+expect_fail() {
+  name="$1"
+  needle="$2"
+  shift 2
+  if helm template "$name" "$CHART_DIR" $COMMON_SETS "$@" >/dev/null 2>"$TMP_DIR/$name.err"; then
+    echo "expected fail: $name" >&2
+    exit 1
+  fi
+  grep -qi "$needle" "$TMP_DIR/$name.err" || {
+    echo "unexpected error for $name (wanted /$needle/):" >&2
+    cat "$TMP_DIR/$name.err" >&2
+    exit 1
+  }
+}
+
+helm template cs-default "$CHART_DIR" $COMMON_SETS > "$TMP_DIR/default.yaml"
+if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/default.yaml"; then
+  echo "default render must not include Cubestor resources" >&2
+  exit 1
+fi
+if grep -q 'name: CUBE_CUBESTOR_ENABLED' "$TMP_DIR/default.yaml"; then
+  echo "default render must not enable Cubelet Cubestor" >&2
+  exit 1
+fi
+grep -q 'cubestor-enabled: "false"' "$TMP_DIR/default.yaml" \
+  || { echo "default render must record cubestor-enabled=false in template ConfigMap" >&2; exit 1; }
+
+helm template cs-on "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true > "$TMP_DIR/on.yaml"
+
+grep -q 'app.kubernetes.io/component: cube-cubestor-format' "$TMP_DIR/on.yaml" \
+  || { echo "enabled render must include the format Job" >&2; exit 1; }
+grep -q 'app.kubernetes.io/component: cube-cubestor-redis' "$TMP_DIR/on.yaml" \
+  || { echo "enabled render must include a dedicated Cubestor Redis" >&2; exit 1; }
+grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/on.yaml" \
+  || { echo "enabled render must include Cubestor resources" >&2; exit 1; }
+grep -q 'cubestor-enabled: "true"' "$TMP_DIR/on.yaml" \
+  || { echo "enabled render must record cubestor-enabled=true" >&2; exit 1; }
+grep -q 'template-cube-cubestor.yaml: |' "$TMP_DIR/on.yaml" \
+  || { echo "enabled render must include template-cube-cubestor.yaml" >&2; exit 1; }
+
+cubestor_template=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/on.yaml")
+printf '%s\n' "$cubestor_template" | grep -q 'hostNetwork: true' \
+  || { echo "cube-cubestor must use hostNetwork: true for loopback nvme-tcp/nbd" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'dnsPolicy: ClusterFirstWithHostNet' \
+  || { echo "cube-cubestor must set dnsPolicy: ClusterFirstWithHostNet" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'hostPID: true' \
+  || { echo "cube-cubestor must set hostPID: true" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'terminationGracePeriodSeconds: 655$' \
+  || { echo "cube-cubestor terminationGracePeriodSeconds must cover shutdown drain + 45s" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'name: prepare-cubestor' \
+  || { echo "cube-cubestor must run prepare-cubestor initContainer" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'mountPropagation: Bidirectional' \
+  || { echo "cube-cubestor juicefs container must propagate through data-cubelet" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'mountPropagation: HostToContainer' \
+  || { echo "cube-cubestor cubestord container must use HostToContainer mountPropagation" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q -- '--writeback=false' \
+  || { echo "cube-cubestor juicefs container must keep --writeback=false" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'juicefs umount "' \
+  || { echo "cube-cubestor juicefs preStop must unmount shareDir" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'path: /dev/fuse' \
+  || { echo "cube-cubestor must expose /dev/fuse" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/bin/sh", "-ec"\]' \
+  || { echo "cube-cubestor must run JuiceFS under its host mount lock" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'fusermount -uz' \
+  || { echo "cube-cubestor juicefs start must clear a stale FUSE mount" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'livenessProbe:' \
+  || { echo "cubestord must have a livenessProbe that notices a dead share mount" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q '.cubestord.lock' \
+  || { echo "cube-cubestor must run cubestord under its host lock" >&2; exit 1; }
+if printf '%s\n' "$cubestor_template" | grep -q 'memory: 2Gi'; then
+  echo "cube-cubestor juicefs container must not hardcode a 2Gi memory limit" >&2
+  exit 1
+fi
+
+# Operator settings.json must register cube-cubestor with storageBackend=cubestor before cube-node.
+sed -n '/^  settings.json: |/{n;p;}' "$TMP_DIR/on.yaml" | jq -e '
+  (.workloads[] | select(.name == "cube-cubestor") | .storageBackend == "cubestor") and
+  ((.workloads | map(.name) | index("cube-cubestor")) < (.workloads | map(.name) | index("cube-node")))
+' >/dev/null
+
+# Cubelet receives Cubestor env, config mount, runDir mount, and host-netns wrapper flag under Pod network.
+node_template=$(sed -n '/^  template-cube-node.yaml: |/,$p' "$TMP_DIR/on.yaml")
+printf '%s\n' "$node_template" | grep -q 'name: CUBE_CUBESTOR_ENABLED' \
+  || { echo "enabled render must set CUBE_CUBESTOR_ENABLED on cubelet" >&2; exit 1; }
+printf '%s\n' "$node_template" | grep -A1 'name: CUBE_CUBESTOR_CLI_HOST_NETNS' | grep -q 'value: "1"' \
+  || { echo "Pod-network cube-node must enable CUBE_CUBESTOR_CLI_HOST_NETNS=1" >&2; exit 1; }
+printf '%s\n' "$node_template" | grep -q 'mountPath: /etc/cubestor' \
+  || { echo "cubelet must mount cubestor.conf ConfigMap" >&2; exit 1; }
+printf '%s\n' "$node_template" | grep -q 'mountPath: /run/cubestor' \
+  || { echo "cubelet must mount Cubestor runDir" >&2; exit 1; }
+
+# Under hostNetwork=true, CUBE_CUBESTOR_CLI_HOST_NETNS should be "0".
+helm template cs-hostnet "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeNode.hostNetwork=true > "$TMP_DIR/hostnet.yaml"
+sed -n '/^  template-cube-node.yaml: |/,$p' "$TMP_DIR/hostnet.yaml" \
+  | grep -A1 'name: CUBE_CUBESTOR_CLI_HOST_NETNS' | grep -q 'value: "0"' \
+  || { echo "hostNetwork cube-node must set CUBE_CUBESTOR_CLI_HOST_NETNS=0" >&2; exit 1; }
+
+# Generated cubestor.conf checks.
+grep -q 'type = nvme' "$TMP_DIR/on.yaml" \
+  || { echo "default cubestor.conf must select nvme frontend" >&2; exit 1; }
+grep -q 'listen = 127.0.0.1:4420' "$TMP_DIR/on.yaml" \
+  || { echo "default cubestor.conf must listen on 127.0.0.1:4420" >&2; exit 1; }
+grep -q 'control-socket = /run/cubestor/cubestord.ctl' "$TMP_DIR/on.yaml" \
+  || { echo "default cubestor.conf must set control-socket" >&2; exit 1; }
+grep -q 'redis://cs-on-cube-cubestor-redis.default.svc.cluster.local:6379/0' "$TMP_DIR/on.yaml" \
+  || { echo "default metadata URL must use dedicated Cubestor Redis" >&2; exit 1; }
+grep -q 'http://cs-on-cube-minio.default.svc.cluster.local:9000/cubestor' "$TMP_DIR/on.yaml" \
+  || { echo "default bucket must use chart MinIO cubestor bucket" >&2; exit 1; }
+grep -q 'juicefs format --no-update' "$TMP_DIR/on.yaml" \
+  || { echo "format Job must initialize JuiceFS idempotently" >&2; exit 1; }
+grep -q -- '--block-size 1M' "$TMP_DIR/on.yaml" \
+  || { echo "format Job must pin 1M block size" >&2; exit 1; }
+grep -q -- '--compress lz4' "$TMP_DIR/on.yaml" \
+  || { echo "format Job must pin lz4 compression" >&2; exit 1; }
+
+# NBD mode defaults port to 10809 and omits io-queues.
+helm template cs-nbd "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=nbd > "$TMP_DIR/nbd.yaml"
+grep -q 'type = nbd' "$TMP_DIR/nbd.yaml" \
+  || { echo "nbd mode must write type = nbd" >&2; exit 1; }
+grep -q 'listen = 127.0.0.1:10809' "$TMP_DIR/nbd.yaml" \
+  || { echo "nbd mode must default to port 10809" >&2; exit 1; }
+if grep -q 'io-queues =' "$TMP_DIR/nbd.yaml"; then
+  echo "nbd mode must not write io-queues to cubestor.conf" >&2
+  exit 1
+fi
+
+# External metadata and object storage.
+helm template cs-external "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.metadata.url=redis://redis.example:6379/0 \
+  --set-string cubeCubestor.metadata.existingSecret=cs-meta \
+  --set-string cubeCubestor.storage.bucket=https://bucket.example/cubestor \
+  --set-string cubeCubestor.storage.existingSecret=cs-object \
+  > "$TMP_DIR/external.yaml"
+grep -q 'name: cs-meta' "$TMP_DIR/external.yaml" \
+  || { echo "external metadata Secret must be referenced" >&2; exit 1; }
+grep -q 'name: cs-object' "$TMP_DIR/external.yaml" \
+  || { echo "external object Secret must be referenced" >&2; exit 1; }
+if grep -q 'app.kubernetes.io/component: cube-cubestor-redis' "$TMP_DIR/external.yaml"; then
+  echo "external metadata URL must skip dedicated Cubestor Redis" >&2
+  exit 1
+fi
+
+# secretRevision changes the config hash.
+helm template cs-external "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.metadata.url=redis://redis.example:6379/0 \
+  --set-string cubeCubestor.metadata.existingSecret=cs-meta \
+  --set-string cubeCubestor.metadata.secretRevision=rotation-2 \
+  --set-string cubeCubestor.storage.bucket=https://bucket.example/cubestor \
+  --set-string cubeCubestor.storage.existingSecret=cs-object \
+  > "$TMP_DIR/external-revision.yaml"
+base_hash="$(awk '/cube.tencent.com\/cubestor-config-hash:/ {print $2; exit}' "$TMP_DIR/external.yaml")"
+revision_hash="$(awk '/cube.tencent.com\/cubestor-config-hash:/ {print $2; exit}' "$TMP_DIR/external-revision.yaml")"
+if [ -z "$base_hash" ] || [ "$base_hash" = "$revision_hash" ]; then
+  echo "metadata.secretRevision must change the Cubestor lifecycle hash" >&2
+  exit 1
+fi
+
+# CN and mirror image rewrites.
+helm template cs-mirror "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string global.imageRegistry=mirror.example.com > "$TMP_DIR/mirror.yaml"
+grep -q 'mirror.example.com/cube-sandbox/cubestord:' "$TMP_DIR/mirror.yaml" \
+  || { echo "global.imageRegistry must rewrite cubestord image" >&2; exit 1; }
+grep -q 'mirror.example.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/mirror.yaml" \
+  || { echo "global.imageRegistry must rewrite juicefs image" >&2; exit 1; }
+
+helm template cs-cn "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  -f "$CHART_DIR/values-cn.yaml" > "$TMP_DIR/cn.yaml"
+grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:' "$TMP_DIR/cn.yaml" \
+  || { echo "values-cn must rewrite cubestord image to CN" >&2; exit 1; }
+grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis:7-alpine' "$TMP_DIR/cn.yaml" \
+  || { echo "values-cn must rewrite Cubestor metadata Redis to CN" >&2; exit 1; }
+
+# TKE values pin Cubestor Redis persistence StorageClass.
+helm template cs-tke "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  -f "$CHART_DIR/values-tke.yaml" \
+  --set-string 'cubeProxy.service.annotations.service\.cloud\.tencent\.com/security-groups=' \
+  > "$TMP_DIR/tke.yaml"
+grep -q 'storageClassName: "cube-cbs-wffc"' "$TMP_DIR/tke.yaml" \
+  || { echo "values-tke must pin Cubestor Redis persistence to cube-cbs-wffc" >&2; exit 1; }
+
+# Format Job name changes when immutable Pod spec changes.
+helm template cs-on "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string images.juicefs.pullPolicy=Always > "$TMP_DIR/changed-pod.yaml"
+base_job="$(sed -n '/^kind: Job$/{n; /metadata:/!b; n; s/^  name: //p; q;}' "$TMP_DIR/on.yaml")"
+changed_job="$(sed -n '/^kind: Job$/{n; /metadata:/!b; n; s/^  name: //p; q;}' "$TMP_DIR/changed-pod.yaml")"
+if [ -z "$base_job" ] || [ -z "$changed_job" ] || [ "$base_job" = "$changed_job" ]; then
+  echo "format Job name must change when immutable Pod spec changes" >&2
+  exit 1
+fi
+
+# Both cubeJuiceFS and cubeCubestor can be enabled side by side with defaults.
+helm template cs-both "$CHART_DIR" $COMMON_SETS \
+  --set cubeJuiceFS.enabled=true \
+  --set cubeCubestor.enabled=true > "$TMP_DIR/both.yaml"
+sed -n '/^  settings.json: |/{n;p;}' "$TMP_DIR/both.yaml" | jq -e '
+  [.workloads[] | select(.storageBackend != null) | {name, storageBackend}] ==
+  [{"name": "cube-juicefs", "storageBackend": "jfs"}, {"name": "cube-cubestor", "storageBackend": "cubestor"}]
+' >/dev/null
+
+# Negative validations.
+expect_fail cs-writeback-flag "writeback disabled" \
+  --set cubeCubestor.enabled=true \
+  --set 'cubeCubestor.mountOptions={--writeback}'
+expect_fail cs-writeback-true "writeback disabled" \
+  --set cubeCubestor.enabled=true \
+  --set 'cubeCubestor.mountOptions={--writeback=true}'
+expect_fail cs-bad-path "absolute child of hostPaths.dataCubelet" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.localDir=/mnt/cubestor/local
+expect_fail cs-overlap "must not overlap" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.cacheDir=/data/cubelet/storage/cubestor/share/cache
+expect_fail cs-jfs-overlap "must not overlap cubeJuiceFS" \
+  --set cubeJuiceFS.enabled=true \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.shareDir=/data/cubelet/storage/jfs
+expect_fail cs-jfs-meta-overlap "must not share the same JuiceFS metadata URL" \
+  --set cubeJuiceFS.enabled=true \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeJuiceFS.metadata.url=redis://redis.example:6379/0 \
+  --set-string cubeCubestor.metadata.url=redis://redis.example:6379/0
+expect_fail cs-bad-rundir "dedicated clean absolute path" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.runDir=/run
+expect_fail cs-bad-frontend "must be nvme or nbd" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=iscsi
+expect_fail cs-s3lvol-port "collides with cubeS3lvol.listenPort" \
+  --set cubeCubestor.enabled=true \
+  --set cubeS3lvol.enabled=true
+expect_fail cs-no-minio "storage.bucket is required" \
+  --set cubeCubestor.enabled=true \
+  --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false
+expect_fail cs-external-no-creds "requires storage.existingSecret" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.storage.bucket=https://bucket.example/cubestor
+expect_fail cs-db-out-of-range "must be an integer in 0..15" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.metadata.database=16
+expect_fail cs-managed-existing-secret "only supported with an external metadata.url" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.metadata.existingSecret=cs-meta
+expect_fail cs-url-password "must not embed a password" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.metadata.url=redis://:secret@redis.example:6379/0
+expect_fail cs-redis-persistence-ambiguous "mutually exclusive" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.metadata.redis.persistence.hostPath=/data/cs-redis \
+  --set-string cubeCubestor.metadata.redis.persistence.existingClaim=cs-redis
+
+# Restoring the JuiceFS 2Gi limit must stay the default so an upgrade that does
+# not enable Cubestor does not change the cube-juicefs Pod template.
+juice_body=$(sed -n '/^  template-cube-juicefs.yaml: |/,/^  template-cube-cubestor.yaml: |/p' "$TMP_DIR/both.yaml")
+printf '%s\n' "$juice_body" | grep -q 'memory: 2Gi' \
+  || { echo "cube-juicefs default resources must keep the 2Gi memory limit" >&2; exit 1; }
+cubestor_body=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/both.yaml")
+if printf '%s\n' "$cubestor_body" | awk '/containers:/,0' | grep -q 'limits:'; then
+  echo "cube-cubestor default juicefs/cubestord containers must not set a hard memory limit" >&2
+  exit 1
+fi
+
+# Zero integer overrides (sharedFallbackLow=0, reclaim=0) must be emitted rather than swallowed by default "".
+helm template cs-zero "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.reclaim=0 \
+  --set cubeCubestor.daemon.sharedFallbackLow=0 \
+  --set cubeCubestor.daemon.reclaimLowMB=1024 \
+  --set cubeCubestor.daemon.reclaimHighMB=2048 > "$TMP_DIR/zero.yaml"
+grep -q 'reclaim = 0' "$TMP_DIR/zero.yaml" \
+  || { echo "reclaim=0 must be rendered in cubestor.conf" >&2; exit 1; }
+grep -q 'shared-fallback-low = 0' "$TMP_DIR/zero.yaml" \
+  || { echo "sharedFallbackLow=0 must be rendered in cubestor.conf" >&2; exit 1; }
+
+# Reclaim / shared-fallback watermark validation matches cubestord invariants.
+expect_fail cs-reclaim-below-default-fallback "at least twice effective sharedFallbackLow" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.reclaimLowMB=1024 \
+  --set cubeCubestor.daemon.reclaimHighMB=2048
+expect_fail cs-reclaim-below-fallback-high "must be greater than effective sharedFallbackHigh" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.sharedFallbackLow=512 \
+  --set cubeCubestor.daemon.sharedFallbackHigh=1536 \
+  --set cubeCubestor.daemon.reclaimLowMB=1536 \
+  --set cubeCubestor.daemon.reclaimHighMB=3072
+expect_fail cs-reclaim-inverted "must be greater than reclaimLowMB" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.reclaimLowMB=10240 \
+  --set cubeCubestor.daemon.reclaimHighMB=10240
+expect_fail cs-fallback-high-without-low "must be > 0 when sharedFallbackHigh is set" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.sharedFallbackLow=0 \
+  --set cubeCubestor.daemon.sharedFallbackHigh=1024
+expect_fail cs-non-numeric-fallback "must be a non-negative integer" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.sharedFallbackLow=abc
+expect_fail cs-non-numeric-reclaim-low "must be a non-negative integer" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.reclaimLowMB=abc
+expect_fail cs-reclaim-out-of-range "must be <= 2" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.reclaim=3
+
+# Default cubestord logs to stderr (no log-file); explicit logDir enables file logging.
+if grep -q 'log-file =' "$TMP_DIR/on.yaml"; then
+  echo "default cubestor.conf must omit log-file so cubestord logs to stderr" >&2
+  exit 1
+fi
+helm template cs-logdir "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.logDir=/data/log/cubestor > "$TMP_DIR/logdir.yaml"
+grep -q 'log-file = /data/log/cubestor/cubestord.log' "$TMP_DIR/logdir.yaml" \
+  || { echo "explicit cubeCubestor.logDir must emit log-file" >&2; exit 1; }
+grep -q 'name: cubestor-log' "$TMP_DIR/logdir.yaml" \
+  || { echo "explicit cubeCubestor.logDir must mount cubestor-log volume" >&2; exit 1; }
+
+# Custom host runDir still mounts /run/cubestor inside containers so cubestord/cubestorcli/Cubelet match.
+helm template cs-rundir "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.runDir=/var/run/custom-cubestor > "$TMP_DIR/rundir.yaml"
+grep -q 'path: /var/run/custom-cubestor' "$TMP_DIR/rundir.yaml" \
+  || { echo "custom cubeCubestor.runDir must set hostPath" >&2; exit 1; }
+grep -q 'control-socket = /run/cubestor/cubestord.ctl' "$TMP_DIR/rundir.yaml" \
+  || { echo "cubestor.conf control-socket must stay at container /run/cubestor/cubestord.ctl" >&2; exit 1; }
+grep -q 'mountPath: /run/cubestor' "$TMP_DIR/rundir.yaml" \
+  || { echo "cubestor-run volume must mount at container /run/cubestor" >&2; exit 1; }
+
+# Changing frontend.port or frontend.type updates cube-node pod template so Cubelet reconnects cleanly.
+helm template cs-port "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.port=4425 > "$TMP_DIR/port.yaml"
+grep -q 'value: "nvme://127.0.0.1:4420"' "$TMP_DIR/on.yaml" \
+  || { echo "cube-node must include default CUBE_CUBESTOR_FRONTEND_ENDPOINT" >&2; exit 1; }
+grep -q 'value: "nvme://127.0.0.1:4425"' "$TMP_DIR/port.yaml" \
+  || { echo "changing cubeCubestor.frontend.port must update cube-node CUBE_CUBESTOR_FRONTEND_ENDPOINT" >&2; exit 1; }
+conf_name() {
+  awk '/kind: ConfigMap/{c=1} c && /app.kubernetes.io\/component: cube-cubestor$/{f=1} f && /^  name: /{print $2; exit}' "$1"
+}
+name_on=$(conf_name "$TMP_DIR/on.yaml")
+name_port=$(conf_name "$TMP_DIR/port.yaml")
+[ -n "$name_on" ] && [ "$name_on" != "$name_port" ] \
+  || { echo "frontend port change must mint a new Cubestor ConfigMap (got $name_on / $name_port)" >&2; exit 1; }
+grep -q "name: $name_on" "$TMP_DIR/on.yaml" \
+  || { echo "cube-cubestor must mount its hashed ConfigMap" >&2; exit 1; }
+grep -q 'helm.sh/resource-policy: keep' "$TMP_DIR/on.yaml" \
+  || { echo "hashed Cubestor ConfigMap must be kept so the previous Pod can finish pause" >&2; exit 1; }
+grep -q 'value: "9998 9999 9966 4425"' "$TMP_DIR/port.yaml" \
+  || { echo "cubeCubestor.frontend.port must be added to HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
+grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/on.yaml" \
+  || { echo "enabled Cubestor must publish ALWAYS_HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
+grep -q 'value: "4420"' "$TMP_DIR/on.yaml" \
+  || { echo "default Cubestor frontend port must be checked on the Pod network" >&2; exit 1; }
+if grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/default.yaml"; then
+  echo "Cubestor-off render must not add ALWAYS_HOST_PORT_RESERVED_PORTS" >&2
+  exit 1
+fi
+grep -q 'always_host_ports' "$TMP_DIR/on.yaml" \
+  || { echo "bootstrap must invalidate node-prep when always-on host ports change" >&2; exit 1; }
+
+# helm test node-runtime-test verifies Cubestor mount and control socket when enabled.
+grep -q '/data/cubelet/storage/cubestor/share' "$TMP_DIR/on.yaml" \
+  || { echo "node-runtime-test must reference Cubestor shareDir" >&2; exit 1; }
+awk '/name: cs-on-cube-node-runtime-test/,/^---$/' "$TMP_DIR/on.yaml" | grep -q 'test -S "/run/cubestor/cubestord.ctl"' \
+  || { echo "node-runtime-test must check Cubestor control socket" >&2; exit 1; }
+
+echo "cubestor chart guard passed"

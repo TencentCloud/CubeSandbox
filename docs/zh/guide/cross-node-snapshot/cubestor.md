@@ -168,15 +168,111 @@ CUBE_CUBESTOR_SECRET_KEY="<COS-SecretKey>"
 
 ## K8s 安装部署
 
-TODO
+请按 [Kubernetes Helm 安装](/zh/guide/kubernetes/install) 准备集群与 `runtime-values.yaml`。
+
+### 启用 Cubestor
+
+在 `runtime-values.yaml` 中开启 `cubeCubestor` 后，按[Helm 安装](/zh/guide/kubernetes/install#_5-helm-安装)执行部署：
+
+```yaml
+cubeCubestor:
+  enabled: true
+```
+
+启用后 Chart 会自动部署独立的元数据 Redis、首次格式化 Job 以及每个计算节点上的 `cube-cubestor`（组件分层见 [Kubernetes 架构说明](/zh/guide/kubernetes/architecture)）。
+
+> 若集群已安装且之前未启用 Cubestor，开启或关闭时须先排空计算节点并临时设置 `cubeCubestor.lifecycleChangeAck: true`，完整步骤见 [Kubernetes 升级 · 修改独立存储开关或配置](/zh/guide/kubernetes/upgrade#修改独立存储开关或配置)。
+
+### 验证部署
+
+1. 确认格式化 Job、元数据 Redis 以及逐节点 `cube-cubestor` / `cube-node` 均已就绪：
+
+```bash
+kubectl get job,statefulset,pod -n cube-system \
+  -l 'app.kubernetes.io/component in (cube-cubestor-format,cube-cubestor-redis,cube-cubestor,cube-node)'
+```
+
+2. 确认共享层已挂载且 `cubelet` 能连通 `cubestord`：
+
+```bash
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && cubestorcli -c /etc/cubestor/cubestor.conf devices'
+```
+
+`findmnt` 应显示 `fuse.juicefs`。随后通过 `cubemastercli` 创建模板时指定 `--backend cubestor` 即可使用：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- sh -lc '
+  cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl create-from-image \
+    --image cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+    --writable-layer-size 1G \
+    --expose-port 49999 \
+    --expose-port 49983 \
+    --probe 49999 \
+    --backend cubestor
+'
+```
+
+### 更换元数据引擎与对象存储（Kubernetes）
+
+默认使用内置的专用 Redis（`cube-cubestor-redis`）与内置 MinIO 的 `cubestor` 桶，适合体验。生产环境建议替换为外部高可用服务（两者可独立替换）。
+
+#### 使用外部对象存储
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-object \
+  --from-literal=access-key='<access-key>' \
+  --from-literal=secret-key='<secret-key>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  storage:
+    type: s3
+    bucket: https://<bucket>-<appid>.cos.<region>.myqcloud.com/cubestor
+    existingSecret: cube-cubestor-object
+```
+
+#### 使用外部元数据引擎
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-meta \
+  --from-literal=meta-password='<meta-password>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  metadata:
+    url: redis://redis.example.com:6379/0 # 设置 url 后自动跳过内置 Redis
+    existingSecret: cube-cubestor-meta
+    secretRevision: initial               # 轮换 Secret 后更新此值以滚动 cube-cubestor
+```
+
+> 若同时启用 `cubeJuiceFS` 与 `cubeCubestor`，两者的 `metadata.url`（或 Redis DB 编号）以及宿主机目录须保持独立，不可共用同一个 JuiceFS 卷。
+
+### 生产注意事项与排障
+
+- **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
+- **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
+- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。若同时启用 `cubeS3lvol`，须将 `cubeCubestor.frontend.port` 改为与 `4420` 不同的端口。
+- **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
+- **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
+  ```bash
+  kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
+  ```
+- **`prepare-cubestor` 预检失败**：确认计算节点具备 `nvme-tcp`（或 `nbd`）内核模块，且 `hostPaths.dataCubelet`（默认 `/data/cubelet`）为 XFS 文件系统。
+
+更多可选调优项（回收水位、同步限速、日志目录等）见 Chart `values.yaml` 中的 `cubeCubestor` 注释。
 
 ## 配置说明
 
-cubestor 的所有配置位于 `/usr/local/services/cubetoolbox/.one-click.env`，修改之后重启 cubestor 和 cubelet 服务即可生效
+以下概念（目录分工、回收水位、限速与前端选择）同时适用于 one-click 与 Kubernetes 部署：
 
-```bash
-sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
-```
+- **one-click 部署**：在 `/usr/local/services/cubetoolbox/.one-click.env` 中修改 `CUBE_CUBESTOR_*`，执行 `sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet` 生效。
+- **Kubernetes 部署**：在 Helm `runtime-values.yaml` 的 `cubeCubestor.*` 下配置对应字段，执行 `helm upgrade` 滚动生效。
 
 `CUBE_CUBESTOR_*` 配置参数众多，但大部分参数无需修改，只需关注以下几个关键配置
 

@@ -166,15 +166,111 @@ Then run `init.sh` (control node only) and `mount.sh` (all nodes) following [Ini
 
 ## Kubernetes deployment
 
-TODO
+Follow [Kubernetes Helm install](/guide/kubernetes/install) to prepare your cluster and `runtime-values.yaml`.
+
+### Enabling Cubestor
+
+Enable `cubeCubestor` in `runtime-values.yaml` and run the install command in [Helm install](/guide/kubernetes/install#_5-helm-install):
+
+```yaml
+cubeCubestor:
+  enabled: true
+```
+
+When enabled, the chart deploys a dedicated metadata Redis, a one-time format Job, and a `cube-cubestor` workload on each compute node (see [Kubernetes architecture](/guide/kubernetes/architecture)).
+
+> To enable or disable Cubestor on an **existing** release, drain compute nodes first and temporarily set `cubeCubestor.lifecycleChangeAck: true` — see [Kubernetes upgrade · Changing independent storage enablement or configuration](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
+
+### Verifying the deployment
+
+1. Confirm the format Job, metadata Redis, and per-node `cube-cubestor` / `cube-node` workloads are ready:
+
+```bash
+kubectl get job,statefulset,pod -n cube-system \
+  -l 'app.kubernetes.io/component in (cube-cubestor-format,cube-cubestor-redis,cube-cubestor,cube-node)'
+```
+
+2. Verify the JuiceFS shared mount and `cubestord` connectivity from `cube-node`:
+
+```bash
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && cubestorcli -c /etc/cubestor/cubestor.conf devices'
+```
+
+`findmnt` must report `fuse.juicefs`. Then create a template with `--backend cubestor`:
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- sh -lc '
+  cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl create-from-image \
+    --image cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+    --writable-layer-size 1G \
+    --expose-port 49999 \
+    --expose-port 49983 \
+    --probe 49999 \
+    --backend cubestor
+'
+```
+
+### Replacing the metadata engine / object store (Kubernetes)
+
+By default the chart creates a dedicated `cube-cubestor-redis` StatefulSet and uses the `cubestor` bucket in chart-managed MinIO (suitable for evaluation). In production, switch either or both to external highly available services.
+
+#### External object store
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-object \
+  --from-literal=access-key='<access-key>' \
+  --from-literal=secret-key='<secret-key>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  storage:
+    type: s3
+    bucket: https://<bucket>-<appid>.cos.<region>.myqcloud.com/cubestor
+    existingSecret: cube-cubestor-object
+```
+
+#### External metadata engine
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-meta \
+  --from-literal=meta-password='<meta-password>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  metadata:
+    url: redis://redis.example.com:6379/0 # setting url skips the built-in Redis
+    existingSecret: cube-cubestor-meta
+    secretRevision: initial               # bump after rotating the Secret to roll cube-cubestor
+```
+
+> If `cubeJuiceFS` and `cubeCubestor` are both enabled, keep their `metadata.url` (or Redis DB index) and host paths separate; they must not share the same JuiceFS volume.
+
+### Production notes & troubleshooting
+
+- **Local disk quota**: `cubeCubestor.localQuota` defaults to `"1024G"` and requires `/data/cubelet` to be mounted with XFS `prjquota` (skipped with a warning if absent; set `"0"` to disable).
+- **Open-file limit**: `cubestord` and the JuiceFS client in the same Pod inherit the container runtime's `RLIMIT_NOFILE`. On dense nodes set the containerd/kubelet default nofile to at least `524288`, or opening many overlays will fail with `EMFILE`.
+- **Frontend & port**: Keep the default `cubeCubestor.frontend.type: nvme` in production (`nvme-tcp` reconnects after restarts; `nbd` does not). If `cubeS3lvol` is also enabled, set `cubeCubestor.frontend.port` to a port other than `4420`.
+- **Built-in Redis password**: Changing `cubeCubestor.metadata.password` rolls the dedicated Redis immediately; do it in a maintenance window after draining compute nodes.
+- **Format Job fails on initial install**: Fix metadata or object-store credentials, delete the failed Job, and re-run `helm upgrade`:
+  ```bash
+  kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
+  ```
+- **`prepare-cubestor` fails on kernel module or XFS check**: Ensure compute nodes have the `nvme-tcp` (or `nbd`) kernel module and `hostPaths.dataCubelet` (default `/data/cubelet`) is backed by XFS.
+
+For additional tuning options (reclaim watermarks, sync throttling, log directory), see the `cubeCubestor` section in the chart's `values.yaml`.
 
 ## Configuration
 
-All Cubestor settings live in `/usr/local/services/cubetoolbox/.one-click.env`; restart the `cubestor` and `cubelet` services to apply changes:
+The concepts below (directory layout, reclaim watermarks, sync throttling, and frontend choice) apply to both one-click and Kubernetes deployments:
 
-```bash
-sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
-```
+- **one-click**: edit `CUBE_CUBESTOR_*` in `/usr/local/services/cubetoolbox/.one-click.env` and run `sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet`.
+- **Kubernetes**: set the matching keys under `cubeCubestor.*` in `runtime-values.yaml` and apply with `helm upgrade`.
 
 There are many `CUBE_CUBESTOR_*` parameters, but most of them need no change. Focus on the following key settings.
 

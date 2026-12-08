@@ -185,12 +185,12 @@ settings.
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` use `placement.compute` (**without** `allow-pvm-bootstrap`). `cube-node-pvm` uses `placement.pvm` (includes `allow-pvm-bootstrap`), so non-PVM nodes do not pull the large `cube-pvm-host-bootstrap` image.
 
 The operator creates one StatefulSet per enabled workload per compute node. `nodeRollout`
-controls all of them in order: PVM, bootstrap, installer, JuiceFS, Big Pod, and node Collector.
-JuiceFS runs separately from the Big Pod, but they share one pause/resume cycle. Before replacing storage, the Operator waits for its pause snapshots to upload. See the [upload policy](./upgrade.md#pause-snapshot-upload-policy). The node Collector uses versioned
-configuration; `component-otelcol` remains a DaemonSet. A JuiceFS format Job initializes the shared
-volume, and the mount is propagated through `/data/cubelet`. By default, a
-dedicated Redis StatefulSet stores JuiceFS metadata separately from Cube's
-application Redis; setting an external `cubeJuiceFS.metadata.url` skips it.
+controls all of them in order: PVM, bootstrap, installer, JuiceFS, Cubestor, Big Pod, and node Collector.
+JuiceFS and Cubestor run separately from the Big Pod with their own `storageBackend` (`jfs` / `cubestor`), and each shares one pause/resume cycle with the Big Pod. Before replacing storage, the Operator waits for its pause snapshots to upload. See the [upload policy](./upgrade.md#pause-snapshot-upload-policy). The node Collector uses versioned
+configuration; `component-otelcol` remains a DaemonSet. Dedicated format Jobs initialize each shared
+volume, and mounts are propagated through `/data/cubelet`. By default, each uses its own
+dedicated Redis StatefulSet separate from Cube's
+application Redis; setting an external `metadata.url` skips it.
 Stateless control
 plane (master/api/ops/webui/proxy/cubemastercli) uses native
 Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
@@ -467,8 +467,8 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | --- | --- | --- |
 | `global.timezone` | `Asia/Shanghai` | Injects `TZ` into Chart-managed containers |
 | `storageClass.create` / `name` / `provisioner` | `create=false` | Whether the chart creates a StorageClass; default is no (PVCs use cluster default SC; TKE uses `values-tke.yaml`) |
-| `persistence.storageClassName` | `""` | Shared SC for stateful PVCs, including optional JuiceFS Redis; `""` → cluster default |
-| component `persistence.storageClassName` (master/mysql/redis/minio/JuiceFS Redis) | `""` | Per-component override; non-empty wins over top-level |
+| `persistence.storageClassName` | `""` | Shared SC for stateful PVCs, including optional JuiceFS / Cubestor Redis; `""` → cluster default |
+| component `persistence.storageClassName` (master/mysql/redis/minio/JuiceFS & Cubestor Redis) | `""` | Per-component override; non-empty wins over top-level |
 | `controlPlane.enabled` | `true` | Built-in control plane |
 | `externalControlPlane.enabled` | `false` | External CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | Control-plane scheduling |
@@ -490,6 +490,8 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `cubeS3lvol.enabled` | `false` | (Deprecated) Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
 | `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |
+| `cubeCubestor.enabled` | `false` | Cubestor layered cross-node CoW backend; adds a dedicated metadata Redis, format Job, and per-node `cube-cubestor` StatefulSet |
+| `cubeCubestor.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables Cubestor |
 | `cubeOps.enabled` | `true` | CubeOps (JWT ops API; WebUI upstream) |
 | `webui.enabled` | `true` | WebUI (requires `cubeOps.enabled=true`) |
 

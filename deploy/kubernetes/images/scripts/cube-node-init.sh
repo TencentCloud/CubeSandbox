@@ -280,20 +280,27 @@ Set CUBE_SANDBOX_NETWORK_CIDR to a non-overlapping private CIDR or set CUBE_SAND
   log "CIDR check passed: ${CUBE_SANDBOX_NETWORK_CIDR}"
 }
 
-# Fail when a host port cube-node will bind is already held by another process.
-# HOST_PORT_RESERVED_PORTS comes from the chart env, so it follows the enabled
-# components.
+# Fail when a host port this release will bind is already held by another process.
+# HOST_PORT_RESERVED_PORTS is checked only under cubeNode.hostNetwork (those
+# listeners live in the cube-node netns). ALWAYS_HOST_PORT_RESERVED_PORTS is
+# checked in both modes: cube-cubestor is hostNetwork even when cube-node is not.
 check_host_ports() {
   [ "$CHECK_HOST_PORTS" = "true" ] || return 0
-  [ "$CUBE_NODE_HOST_NETWORK" = "true" ] || return 0
-
-  conflicts="$(host_port_conflicts "$(host_path /proc)")"
-  if [ -n "${conflicts}" ]; then
-    fail "host port conflict: cube-node binds these ports on the host (cubeNode.hostNetwork=true) but something else already holds them
-${conflicts}
-Resolve the port conflict or switch to Pod networking after draining the node."
+  ports="$HOST_PORT_RESERVED_PORTS"
+  reason="cube-node binds these ports on the host (cubeNode.hostNetwork=true)"
+  if [ "$CUBE_NODE_HOST_NETWORK" != "true" ]; then
+    [ -n "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ] || return 0
+    ports="$ALWAYS_HOST_PORT_RESERVED_PORTS"
+    reason="Cubestor binds these ports on the host even when cube-node uses the Pod network"
   fi
-  log "host port check passed: ${HOST_PORT_RESERVED_PORTS}"
+
+  conflicts="$(HOST_PORT_RESERVED_PORTS="$ports" host_port_conflicts "$(host_path /proc)")"
+  if [ -n "${conflicts}" ]; then
+    fail "host port conflict: ${reason} but something else already holds them
+${conflicts}
+Resolve the port conflict or choose another cubeCubestor.frontend.port."
+  fi
+  log "host port check passed: ${ports}"
 }
 
 check_cubecow_deps() {

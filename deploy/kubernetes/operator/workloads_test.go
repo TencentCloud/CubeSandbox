@@ -821,3 +821,78 @@ func TestPVMInPlaceBlock(t *testing.T) {
 		t.Fatal("already-PVM node did not recreate deleted cube-node-pvm")
 	}
 }
+
+func TestCubestorRollLeavesJuiceFS(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	config.Data["settings.json"] = `{"workloads":[{"name":"cube-juicefs","namePrefix":"cube-juicefs","nodeSelector":{"compute":"true"},"storageBackend":"jfs"},{"name":"cube-cubestor","namePrefix":"cube-cubestor","nodeSelector":{"compute":"true"},"storageBackend":"cubestor"},{"name":"cube-node","namePrefix":"cube-node","nodeSelector":{"compute":"true"}}],"serviceName":"headless","computeNodeSelector":{"compute":"true"},"maxUnavailable":1,"prepullTimeoutSeconds":300,"opsEndpoint":"http://ops","masterEndpoint":"http://master","upgradeStrategy":{"type":"pause-resume","pauseResume":{"drainTimeoutSeconds":600,"pauseConcurrency":8,"resumeConcurrency":8}}}`
+	config.Data["template-cube-juicefs.yaml"] = `{"metadata":{"annotations":{"generation":"1"}},"spec":{"containers":[{"name":"juicefs","image":"juicefs:old","imagePullPolicy":"Never"}]}}`
+	config.Data["template-cube-cubestor.yaml"] = `{"metadata":{"annotations":{"generation":"1"}},"spec":{"containers":[{"name":"cubestord","image":"cubestord:old","imagePullPolicy":"Never"}]}}`
+	config.Data["template-cube-node.yaml"] = `{"spec":{"hostPID":true,"containers":[{"name":"cubelet","image":"cubelet:old","imagePullPolicy":"Never"}]}}`
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	strategy := &fakeStrategy{prepareReady: true, finalizeDone: true, prepareDetail: "resuming"}
+	reconcile := func() {
+		t.Helper()
+		currentConfig, options, template, err := ctrl.loadConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options.strategy = strategy
+		options.UpgradeStrategy.Type = strategy.Name()
+		if err := ctrl.reconcileNodes(ctx, currentConfig, options, template); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeKey, _ := nodeIdentity(node.Name)
+	names := map[string]string{"cube-juicefs": "cube-juicefs-" + nodeKey, "cube-cubestor": "cube-cubestor-" + nodeKey, "cube-node": "cube-node-" + nodeKey}
+	markReady := func(component string) {
+		t.Helper()
+		set, err := sets.Get(ctx, names[component], metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Status = apps.StatefulSetStatus{ObservedGeneration: set.Generation, CurrentRevision: "ready", UpdateRevision: "ready", ReadyReplicas: 1, UpdatedReplicas: 1}
+		if _, err := sets.UpdateStatus(ctx, set, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup := func(component string) *apps.StatefulSet {
+		t.Helper()
+		set, err := sets.Get(ctx, names[component], metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set
+	}
+	for _, component := range []string{"cube-juicefs", "cube-cubestor", "cube-node"} {
+		reconcile()
+		markReady(component)
+	}
+	for range 3 {
+		reconcile()
+	}
+	juiceHash := lookup("cube-juicefs").Annotations[hashKey]
+	cubeHash := lookup("cube-node").Annotations[hashKey]
+	config.Data["template-cube-cubestor.yaml"] = `{"metadata":{"annotations":{"generation":"2"}},"spec":{"containers":[{"name":"cubestord","image":"cubestord:old","imagePullPolicy":"Never"}]}}`
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if len(strategy.stopping) != 1 || !slices.Equal(strategy.stopping[0], []string{"cubestor"}) {
+		t.Fatalf("pause must wait only for the cubestor backend, got %#v", strategy.stopping)
+	}
+	if lookup("cube-node").Annotations[upgradePhaseKey] != applyingPhase || lookup("cube-juicefs").Annotations[hashKey] != juiceHash || lookup("cube-node").Annotations[hashKey] != cubeHash {
+		t.Fatal("a cubestor-only change must pause once and leave juicefs and cube-node templates in place")
+	}
+	reconcile()
+	markReady("cube-cubestor")
+	reconcile()
+	if lookup("cube-juicefs").Annotations[hashKey] != juiceHash || lookup("cube-node").Annotations[hashKey] != cubeHash {
+		t.Fatal("applying the cubestor template must not roll juicefs or cube-node")
+	}
+	if lookup("cube-cubestor").Annotations[hashKey] == "" || lookup("cube-node").Annotations[upgradePhaseKey] != finalizingPhase {
+		t.Fatal("cube-node must wait to resume until the new cubestor pod is ready")
+	}
+}

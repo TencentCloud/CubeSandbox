@@ -42,9 +42,16 @@ minio:
     repository: cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/minio
     tag: "RELEASE.2025-09-07T16-13-09Z"
 
-# The dedicated JuiceFS metadata Redis renders with cube.image (no registry
-# rewrite), so it needs its own override to pull from the CN mirror.
+# The dedicated JuiceFS / Cubestor metadata Redis renders with cube.image
+# (no registry rewrite), so each needs its own override to pull from the CN mirror.
 cubeJuiceFS:
+  metadata:
+    redis:
+      image:
+        repository: cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis
+        tag: "7-alpine"
+
+cubeCubestor:
   metadata:
     redis:
       image:

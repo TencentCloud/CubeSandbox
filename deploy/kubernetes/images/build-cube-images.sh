@@ -114,6 +114,7 @@ ALL_IMAGES=(
   cube-egress
   cube-egress-net
   cube-s3lvol
+  cubestord
   cube-webui
   cube-observability
   cubelet
@@ -146,6 +147,7 @@ SOURCE_IMAGES=(
   cube-egress
   cube-egress-net
   cube-s3lvol
+  cubestord
   cube-webui
 )
 
@@ -507,6 +509,9 @@ ensure_source_tree() {
   SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress web deploy/one-click/webui"
   if should_build cube-s3lvol; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeS3lvol deploy/kubernetes/images/scripts deploy/kubernetes/images/cube-s3lvol"
+  fi
+  if should_build cubestord; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubestor deploy/one-click/cubestord deploy/one-click/scripts/common/cubestor_quota.sh"
   fi
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
@@ -965,6 +970,19 @@ build_cube_s3lvol_image() {
   record_built cube-s3lvol
 }
 
+# Same as .github/workflows/release-docker-images.yml for component "cubestord":
+# context=., file=deploy/one-click/cubestord/Dockerfile, CUBE_BUILDER_IMAGE.
+build_cubestord_image() {
+  local dockerfile="${REPO_ROOT}/deploy/one-click/cubestord/Dockerfile"
+  [[ -f "${dockerfile}" ]] \
+    || fail "missing deploy/one-click/cubestord/Dockerfile"
+  [[ -d "${REPO_ROOT}/Cubestor" ]] || fail "missing Cubestor tree in ${REPO_ROOT}"
+  build_image cubestord "${REPO_ROOT}" "${dockerfile}" \
+    --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
+    --build-arg "CUBE_VERSION=${IMAGE_TAG}"
+  record_built cubestord
+}
+
 copy_cube_egress_net_context() {
   local ctx="$1"
   local init_script="${REPO_ROOT}/CubeEgress/scripts/cube-egress-iptables-init.sh"
@@ -1312,6 +1330,11 @@ run_selected_builds() {
   if should_build cube-s3lvol; then
     ensure_source_tree
     build_cube_s3lvol_image
+  fi
+
+  if should_build cubestord; then
+    ensure_source_tree
+    build_cubestord_image
   fi
 
   if should_build cube-webui; then

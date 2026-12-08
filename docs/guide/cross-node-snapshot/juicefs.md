@@ -173,7 +173,7 @@ After the first `helm upgrade` succeeds, set `lifecycleChangeAck` back to `false
 
 > The second upgrade only clears the one-time acknowledgement from the Helm release; it does not restart Cube Node, JuiceFS, or the Redis. You can keep `false` afterwards or remove the line from `runtime-values.yaml` — `lifecycleChangeAck` is not a day-to-day JuiceFS setting.
 
-For later changes to the JuiceFS image, storage endpoints, or mount options, see the [Kubernetes upgrade guide](/guide/kubernetes/upgrade#changing-juicefs-enablement-or-storage-configuration).
+For later changes to the JuiceFS image, storage endpoints, or mount options, see the [Kubernetes upgrade guide](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
 
 ### Verify the Kubernetes deployment
 

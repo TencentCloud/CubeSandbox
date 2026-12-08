@@ -6,6 +6,11 @@
 **
 !Cubestor
 !Cubestor/**
+!deploy
+!deploy/one-click
+!deploy/one-click/scripts
+!deploy/one-click/scripts/common
+!deploy/one-click/scripts/common/cubestor_quota.sh
 Cubestor/target
 Cubestor/target/**
 Cubestor/.git

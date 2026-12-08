@@ -180,7 +180,7 @@ cubeJuiceFS:
 `runtime-values.yaml` 删除该行。`lifecycleChangeAck` 不是 JuiceFS 日常配置。
 
 以后修改 JuiceFS 镜像、存储地址或挂载参数时的维护步骤，见
-[Kubernetes 升级说明](/zh/guide/kubernetes/upgrade#修改-juicefs-开关或存储配置)。
+[Kubernetes 升级说明](/zh/guide/kubernetes/upgrade#修改独立存储开关或配置)。
 
 
 ### 验证 Kubernetes 部署

@@ -66,6 +66,12 @@ cubeJuiceFS:
       persistence:
         storageClassName: cube-cbs-wffc
 
+cubeCubestor:
+  metadata:
+    redis:
+      persistence:
+        storageClassName: cube-cbs-wffc
+
 minio:
   persistence:
     storageClassName: cube-cbs-wffc

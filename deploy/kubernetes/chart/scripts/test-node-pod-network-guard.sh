@@ -334,6 +334,7 @@ run_check() {
     CHECK_HOST_PORTS="$1"
     CUBE_NODE_HOST_NETWORK="$2"
     CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK="$3"
+    ALWAYS_HOST_PORT_RESERVED_PORTS="${4:-}"
     check_host_ports
   )
 }
@@ -358,6 +359,7 @@ assert_check_runs true true 0
 assert_check_runs true true 1
 assert_check_skipped false true 0
 assert_check_skipped true false 0
+assert_check_runs true false 0 4420
 
 # Query host CIDRs in the host network namespace.
 cidr_fn="$(sed -n '/^cidr_ip()/,/^}/p' "$REPO_ROOT/deploy/kubernetes/images/scripts/cube-node-init.sh")"

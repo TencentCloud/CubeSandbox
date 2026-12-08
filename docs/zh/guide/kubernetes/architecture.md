@@ -174,9 +174,9 @@ CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 
 `cube-node` / `cube-node-installer` / `cube-node-bootstrap` 用 `placement.compute`（**不含** `allow-pvm-bootstrap`）。`cube-node-pvm` 用 `placement.pvm`（含 `allow-pvm-bootstrap`），因此非 PVM 节点不会拉取 `cube-pvm-host-bootstrap` 大镜像。
 
-Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Big Pod 和 node Collector 的更新顺序。JuiceFS 独立于 Big Pod，但两者共用一次暂停恢复；替换存储前，Operator 会等待对应暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 由格式化 Job 初始化共享卷，挂载通过
-`/data/cubelet` 传播。默认由独立 Redis StatefulSet 保存 JuiceFS 元数据
-（不复用 Cube 业务 Redis）；设置外部 `cubeJuiceFS.metadata.url` 时不创建它。
+Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制 PVM、bootstrap、installer、JuiceFS、Cubestor、Big Pod 和 node Collector 的更新顺序。JuiceFS 与 Cubestor 均独立于 Big Pod，各自声明 `storageBackend`（`jfs` / `cubestor`）并与 Big Pod 共用一次暂停恢复；替换存储前，Operator 会等待对应存储上的暂停快照上传完成。详见[上传策略](./upgrade.md#暂停快照上传策略)。node Collector 使用版本化配置，`component-otelcol` 仍是 DaemonSet。JuiceFS 与 Cubestor 分别由各自的格式化 Job 初始化共享卷，挂载通过
+`/data/cubelet` 传播。默认各自部署独立 Redis StatefulSet 保存元数据
+（不复用 Cube 业务 Redis）；设置外部 `metadata.url` 时不创建对应内置 Redis。
 无状态控制面（master/api/ops/webui/proxy/cubemastercli）
 为原生 Deployment；MySQL/Redis/MinIO 继续使用原生 StatefulSet。
 
@@ -451,8 +451,8 @@ externalControlPlane:
 | --- | --- | --- |
 | `global.timezone` | `Asia/Shanghai` | 注入 Chart 管理容器的 `TZ` |
 | `storageClass.create` / `name` / `provisioner` | `create=false` | 是否由 chart 创建 StorageClass；默认不创建（PVC 走集群 default SC；TKE 用 `values-tke.yaml`） |
-| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS Redis）共用此 SC；`""` → 集群 default |
-| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS Redis） | `""` | 组件级覆盖；非空优先于顶层 |
+| `persistence.storageClassName` | `""` | 有状态 PVC（含可选 JuiceFS / Cubestor Redis）共用此 SC；`""` → 集群 default |
+| 组件级 `persistence.storageClassName`（master/mysql/redis/minio/JuiceFS & Cubestor Redis） | `""` | 组件级覆盖；非空优先于顶层 |
 | `controlPlane.enabled` | `true` | 内置控制面 |
 | `externalControlPlane.enabled` | `false` | 外部 CubeMaster |
 | `placement.controlPlane.nodeSelector` | `cube-control=true` | 控制面调度 |
@@ -474,6 +474,8 @@ externalControlPlane:
 | `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
+| `cubeCubestor.enabled` | `false` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
+| `cubeCubestor.lifecycleChangeAck` | `false` | 启用或关闭 Cubestor 前先排空计算节点，再为该次升级临时设置 |
 | `cubeOps.enabled` | `true` | CubeOps（JWT 运维 API；WebUI 上游） |
 | `webui.enabled` | `true` | WebUI（要求 `cubeOps.enabled=true`） |
 

@@ -214,6 +214,14 @@ if f"{CN}/cube-sandbox/juicefs:ce-v1.4.2" not in jfs_cn:
     raise SystemExit("values-cn must rewrite JuiceFS to TCR cn")
 print("ok: JuiceFS client image is served from the official Cube TCR hosts")
 
+cs = render("--set", "cubeCubestor.enabled=true")
+if f"{INT}/cube-sandbox/cubestord:{tag}" not in cs:
+    raise SystemExit("default render must pull cubestord from TCR int")
+cs_cn = render("-f", cn_file, "--set", "cubeCubestor.enabled=true")
+if f"{CN}/cube-sandbox/cubestord:{tag}" not in cs_cn:
+    raise SystemExit("values-cn must rewrite cubestord to TCR cn")
+print("ok: cubestord image is served from the official Cube TCR hosts")
+
 print("ok: cube.cubeImage rewrites only official Cube TCR hosts")
 PY
 
