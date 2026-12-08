@@ -35,7 +35,31 @@ grep -Fq 'path: /ready' "$TMP_DIR/default.yaml"
 grep -Fq 'app.kubernetes.io/component: grafana-admin' "$TMP_DIR/default.yaml"
 grep -Fq 'key: "admin-password"' "$TMP_DIR/default.yaml"
 grep -Fq 'checksum/grafana-admin-secret:' "$TMP_DIR/default.yaml"
-echo "OK default probes, generated Grafana secret, and component-log opt-in"
+grep -Fq 'job_name: cubesandbox-resource' "$TMP_DIR/default.yaml"
+grep -Fq 'job_name: cubesandbox-network' "$TMP_DIR/default.yaml"
+grep -Fq 'metrics_path: /v1/metrics/network' "$TMP_DIR/default.yaml"
+echo "OK default probes, generated Grafana secret, component-log opt-in, and network-metrics scrape"
+
+job_cadence() {
+  awk -v job="$2" '
+    $0 ~ "job_name: " { in_job = ($NF == job) }
+    in_job && $1 == "scrape_interval:" { interval = $2 }
+    in_job && $1 == "scrape_timeout:" { print interval, $2; exit }
+  ' "$1"
+}
+[ "$(job_cadence "$TMP_DIR/default.yaml" cubesandbox-resource)" = '"15s" "10s"' ] || {
+  echo "resource job must keep observability.otelCollector.scrapeInterval" >&2; exit 1; }
+[ "$(job_cadence "$TMP_DIR/default.yaml" cubesandbox-network)" = '"30s" "10s"' ] || {
+  echo "network job must use its fixed 30s/10s cadence" >&2; exit 1; }
+render --set-string observability.otelCollector.scrapeInterval=1m > "$TMP_DIR/resource-cadence.yaml"
+[ "$(job_cadence "$TMP_DIR/resource-cadence.yaml" cubesandbox-resource)" = '"1m" "10s"' ] || {
+  echo "scrapeInterval must reach the resource job" >&2; exit 1; }
+[ "$(job_cadence "$TMP_DIR/resource-cadence.yaml" cubesandbox-network)" = '"30s" "10s"' ] || {
+  echo "scrapeInterval must not alter the network job" >&2; exit 1; }
+render --set-string observability.otelCollector.cubeletMetricsTarget=10.0.0.5:9998 > "$TMP_DIR/static-target.yaml"
+[ "$(grep -Fc 'targets: ["10.0.0.5:9998"]' "$TMP_DIR/static-target.yaml")" -eq 2 ] || {
+  echo "static cubeletMetricsTarget must apply to both resource and network jobs" >&2; exit 1; }
+echo "OK network job keeps a fixed cadence and shares Cubelet targets"
 
 if render --set-string observability.backend.grafana.adminPassword=short \
   > "$TMP_DIR/short-grafana-password.yaml" 2> "$TMP_DIR/short-grafana-password.err"; then
@@ -108,7 +132,8 @@ for f in node-cm node-ds component-cm component-ds; do
   [ -s "$TMP_DIR/$f.yaml" ] || { echo "could not locate rendered $f document" >&2; exit 1; }
 done
 grep -Fq 'endpoint: 127.0.0.1:13133' "$TMP_DIR/node-cm.yaml"
-grep -Fq 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml"
+[ "$(grep -Fc 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml")" -eq 2 ] || {
+  echo "both resource and network jobs must discover the same-node Cubelet Pod" >&2; exit 1; }
 grep -Fq 'label: "app.kubernetes.io/instance=obs,app.kubernetes.io/component=cube-node"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'field: "spec.nodeName=${env:CUBE_NODE_NAME}"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
@@ -229,7 +254,7 @@ echo "OK component-otelcol checksum/config tracks Collector config inputs"
 
 # Grafana reads dashboards from the chart copy; CubeObservability owns the source.
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$CHART_DIR")")")"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-logs cubesandbox-logs-elasticsearch; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-logs cubesandbox-logs-elasticsearch; do
   src="$REPO_ROOT/CubeObservability/grafana/dashboards/$dashboard.json"
   chart="$CHART_DIR/files/cube-observability/grafana/dashboards/$dashboard.json"
   if ! cmp -s "$src" "$chart"; then

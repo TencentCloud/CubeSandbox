@@ -201,18 +201,19 @@
       prometheus/cubelet_resource_metrics:
         config:
           scrape_configs:
-            - job_name: cubesandbox-resource
-              scrape_interval: {{ $obs.otelCollector.scrapeInterval | default "15s" | quote }}
+{{- range $job := list (dict "name" "cubesandbox-resource" "path" "/v1/metrics/resource" "interval" ($obs.otelCollector.scrapeInterval | default "15s")) (dict "name" "cubesandbox-network" "path" "/v1/metrics/network" "interval" "30s") }}
+            - job_name: {{ $job.name }}
+              scrape_interval: {{ $job.interval | quote }}
               scrape_timeout: "10s"
-              metrics_path: /v1/metrics/resource
+              metrics_path: {{ $job.path }}
 {{- if $discoverCubelet }}
               kubernetes_sd_configs:
                 - role: pod
                   namespaces:
-                    names: [{{ .Release.Namespace | quote }}]
+                    names: [{{ $.Release.Namespace | quote }}]
                   selectors:
                     - role: pod
-                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component=cube-node" .Release.Name | quote }}
+                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component=cube-node" $.Release.Name | quote }}
                       field: "spec.nodeName=${env:CUBE_NODE_NAME}"
               relabel_configs:
                 - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
@@ -228,6 +229,7 @@
                   labels:
                     cluster: {{ $obs.clusterId | default "cubesandbox" | quote }}
                     node: "${env:CUBE_NODE_NAME}"
+{{- end }}
 {{- end }}
 {{- if $logsEnabled }}
       filelog/sandbox_stdio:
