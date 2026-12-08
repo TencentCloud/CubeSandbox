@@ -71,6 +71,23 @@ printf '%s\n' "$cubestor_template" | grep -q -- '--writeback=false' \
   || { echo "cube-cubestor juicefs container must keep --writeback=false" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'juicefs umount "' \
   || { echo "cube-cubestor juicefs preStop must unmount shareDir" >&2; exit 1; }
+cubestord_readiness=$(printf '%s\n' "$cubestor_template" | awk '
+  /- name: cubestord$/ {container=1}
+  container && /^[[:space:]]+readinessProbe:$/ {probe=1}
+  probe {print}
+  probe && /^[[:space:]]+livenessProbe:$/ {exit}
+')
+printf '%s\n' "$cubestord_readiness" | grep -q 'stat "/data/cubelet/storage/cubestor/share"' \
+  || { echo "cubestord readinessProbe must stat the share mount" >&2; exit 1; }
+cubestor_prestop=$(printf '%s\n' "$cubestor_template" | awk '
+  /preStop:/ {stop=1}
+  stop {print}
+  stop && /WARNING: failed to unmount Cubestor JuiceFS/ {exit}
+')
+printf '%s\n' "$cubestor_prestop" | grep -q 'WARNING: cubestord did not exit before unmounting Cubestor JuiceFS' \
+  || { echo "cube-cubestor preStop must warn when cubestord is still running" >&2; exit 1; }
+printf '%s\n' "$cubestor_prestop" | grep -q 'WARNING: failed to unmount Cubestor JuiceFS' \
+  || { echo "cube-cubestor preStop must warn when unmount fails" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'path: /dev/fuse' \
   || { echo "cube-cubestor must expose /dev/fuse" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/bin/sh", "-ec"\]' \
@@ -368,6 +385,9 @@ grep -q "name: $name_on" "$TMP_DIR/on.yaml" \
   || { echo "cube-cubestor must mount its hashed ConfigMap" >&2; exit 1; }
 grep -q 'helm.sh/resource-policy: keep' "$TMP_DIR/on.yaml" \
   || { echo "hashed Cubestor ConfigMap must be kept so the previous Pod can finish pause" >&2; exit 1; }
+awk 'BEGIN{RS="\n---\n"} /kind: ConfigMap/ && /app.kubernetes.io\/component: cube-cubestor\n/ && /cubestor.conf:/ {print; found=1} END{exit !found}' "$TMP_DIR/on.yaml" \
+  | grep -q 'cube.tencent.com/cubestor-config: "true"' \
+  || { echo "hashed Cubestor ConfigMap must be labeled for operator GC" >&2; exit 1; }
 grep -q 'value: "9998 9999 9966 4425"' "$TMP_DIR/port.yaml" \
   || { echo "cubeCubestor.frontend.port must be added to HOST_PORT_RESERVED_PORTS" >&2; exit 1; }
 grep -q 'name: ALWAYS_HOST_PORT_RESERVED_PORTS' "$TMP_DIR/on.yaml" \

@@ -460,7 +460,7 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 			return err
 		}
 	}
-	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items))
+	return errors.Join(reconcileErr, c.gcCollectorConfigs(ctx, config, existing.Items), c.gcCubestorConfigs(ctx, config, options, existing.Items))
 }
 
 func (c *controller) applyNodeUpgrade(ctx context.Context, current, desired *apps.StatefulSet, live nodeSets, storage []*apps.StatefulSet) error {

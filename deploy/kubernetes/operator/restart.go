@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -48,12 +49,17 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 	}
 	target := anchor
 	var stopping []string
+	addStopping := func(backend string) {
+		if backend != "" && !slices.Contains(stopping, backend) {
+			stopping = append(stopping, backend)
+		}
+	}
 	if operation.Target != anchor.Name+"-0" {
 		target = nil
 		for _, set := range live {
 			if backend := storageBackend(set); backend != "" && operation.Target == set.Name+"-0" {
 				target = set
-				stopping = []string{backend}
+				addStopping(backend)
 				break
 			}
 		}
@@ -61,6 +67,21 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 			return fmt.Errorf("restart target %s is not managed on node %s", operation.Target, node.Name)
 		}
 	}
+	for _, set := range live {
+		backend := storageBackend(set)
+		if backend == "" || scaledDown(set) || set.Name == target.Name {
+			continue
+		}
+		storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) || (err == nil && storagePod.DeletionTimestamp != nil) {
+			addStopping(backend)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	slices.Sort(stopping)
 	pod, err := pods.Get(ctx, operation.Target, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		pod = nil
@@ -86,18 +107,20 @@ func (c *controller) reconcileRestart(ctx context.Context, options settings, nod
 	if !replacementReady(pod, operation.UID) || !metav1.IsControlledBy(pod, target) {
 		return nil
 	}
-	if target == anchor {
-		for _, set := range live {
-			if storageBackend(set) == "" || scaledDown(set) {
-				continue
-			}
-			storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
-			if err != nil && !apierrors.IsNotFound(err) {
-				return err
-			}
-			if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, set) {
-				return nil
-			}
+	for _, set := range live {
+		backend := storageBackend(set)
+		if backend == "" || scaledDown(set) || set.Name == target.Name {
+			continue
+		}
+		if target != anchor && !slices.Contains(stopping, backend) {
+			continue
+		}
+		storagePod, err := pods.Get(ctx, set.Name+"-0", metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err != nil || !replacementReady(storagePod, "") || !metav1.IsControlledBy(storagePod, set) {
+			return nil
 		}
 	}
 	done, _, err := options.strategy.Finalize(ctx, node, anchor)
