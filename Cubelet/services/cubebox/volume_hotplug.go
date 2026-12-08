@@ -133,6 +133,56 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 	return rsp, nil
 }
 
+// attachVolumeStatus reports whether the volume is attached to the sandbox without mutating state.
+func (s *service) attachVolumeStatus(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, sb *cubeboxstore.CubeBox, rsp *cubebox.UpdateCubeSandboxResponse) (*cubebox.UpdateCubeSandboxResponse, error) {
+	payload, err := parseHotplugVolumePayload(req.GetAnnotations())
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	attached, err := storage.HotplugPluginVolumeAttached(ctx, req.GetSandboxID(), payload.VolumeID)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	if !attached && volumeBindingRecorded(sb, payload.VolumeID) {
+		attached = true
+	}
+	status := cubebox.VolumeAttachStatusAbsent
+	if attached {
+		status = cubebox.VolumeAttachStatusAttached
+	}
+	if rsp.ExtInfo == nil {
+		rsp.ExtInfo = map[string][]byte{}
+	}
+	rsp.ExtInfo[cubebox.ExtVolumeAttachStatus] = []byte(status)
+	return rsp, nil
+}
+
+// volumeBindingRecorded checks the in-memory sandbox spec for the volume binding.
+func volumeBindingRecorded(sb *cubeboxstore.CubeBox, volumeID string) bool {
+	if sb == nil {
+		return false
+	}
+	for _, v := range sb.Volumes {
+		if v != nil && v.GetName() == volumeID {
+			return true
+		}
+	}
+	ctr, err := singleHotplugContainer(sb)
+	if err != nil || ctr.Config == nil {
+		return false
+	}
+	for _, m := range ctr.Config.GetVolumeMounts() {
+		if m != nil && m.GetName() == volumeID {
+			return true
+		}
+	}
+	return false
+}
+
 func parseHotplugVolumePayload(annotations map[string]string) (hotplugVolumePayload, error) {
 	var payload hotplugVolumePayload
 	raw := ""

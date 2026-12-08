@@ -495,6 +495,21 @@ func ReleaseHotplugPluginVolume(ctx context.Context, sandboxID, volumeID string)
 	return events, nil
 }
 
+// HotplugPluginVolumeAttached reports whether sandbox storage info records the volume.
+func HotplugPluginVolumeAttached(ctx context.Context, sandboxID, volumeID string) (bool, error) {
+	if localStorage == nil || localStorage.db == nil {
+		return false, fmt.Errorf("storage is not ready")
+	}
+	info, err := localStorage.readBackendFileInfoRaw(ctx, sandboxID)
+	if err != nil {
+		if errors.Is(err, utils.ErrorKeyNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return info.PluginVolumeBackendInfos[volumeID] != nil, nil
+}
+
 func releaseHotplugBackend(ctx context.Context, info *StorageInfo, volumeID string) ([]workflow.VolumeRefEvent, error) {
 	pbi := info.PluginVolumeBackendInfos[volumeID]
 	if pbi == nil {

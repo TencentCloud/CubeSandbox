@@ -391,14 +391,15 @@ const (
 )
 
 const (
-	UpdateActionAddDevice    = "addDevice"
-	UpdateActionRemoveDevice = "removeDevice"
-	UpdateActionPause        = "pause"
-	UpdateActionResume       = "resume"
-	UpdateActionNetwork      = "network"
-	UpdateActionAttachVolume = "attach-volume"
-	PreStopTypePause         = "pause"
-	PreStopTypeDestroy       = "destroy"
+	UpdateActionAddDevice          = "addDevice"
+	UpdateActionRemoveDevice       = "removeDevice"
+	UpdateActionPause              = "pause"
+	UpdateActionResume             = "resume"
+	UpdateActionNetwork            = "network"
+	UpdateActionAttachVolume       = "attach-volume"
+	UpdateActionAttachVolumeStatus = "attach-volume-status"
+	PreStopTypePause               = "pause"
+	PreStopTypeDestroy             = "destroy"
 )
 
 type contextKey string

@@ -138,6 +138,8 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
 	case constants.UpdateActionAttachVolume:
 		return s.attachVolume(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolumeStatus:
+		return s.attachVolumeStatus(ctx, req, sb, rsp)
 	case constants.UpdateActionResume:
 		// Resume is Master Create(same sandboxID from pause snap), not Update(resume).
 		rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"

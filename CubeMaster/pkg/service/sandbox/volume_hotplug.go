@@ -22,12 +22,21 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"gorm.io/gorm"
 )
 
-const updateActionAttachVolume = "attach-volume"
+const (
+	updateActionAttachVolume       = "attach-volume"
+	updateActionAttachVolumeStatus = "attach-volume-status"
+
+	// attachVolumeRPCTimeout allows slow node storage attach and hotplug to complete.
+	attachVolumeRPCTimeout = 120 * time.Second
+	// attachProbeRPCTimeout bounds the status probe after an unknown attach outcome.
+	attachProbeRPCTimeout = 30 * time.Second
+)
 
 type masterHotplugPayload struct {
 	VolumeID      string `json:"volumeID"`
@@ -71,7 +80,7 @@ func AttachVolume(ctx context.Context, req *types.AttachVolumeRequest) (rsp *typ
 
 	lockErr := sandboxlock.WithLock(ctx, req.SandboxID, sandboxlock.Options{
 		Value:    updateActionAttachVolume,
-		TTL:      sandboxlock.LifecycleTTL,
+		TTL:      sandboxlock.AttachTTL,
 		FailFast: true,
 	}, func(ctx context.Context) error {
 		ctx = context.WithoutCancel(ctx)
@@ -79,7 +88,8 @@ func AttachVolume(ctx context.Context, req *types.AttachVolumeRequest) (rsp *typ
 			rsp.Ret = ret
 			return nil
 		}
-		hostID, hostIP, source := resolveSandboxHost(ctx, req.SandboxID)
+		// Read the shared route so a stale local cache after resume is not used.
+		hostID, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
@@ -184,19 +194,35 @@ func attachVolumeOnNode(ctx context.Context, req *types.AttachVolumeRequest, hos
 		}
 		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()}
 	}
-	cubeRsp, err := cubelet.Update(ctx, cubelet.GetCubeletAddr(hostIP), &cubeboxv1.UpdateCubeSandboxRequest{
+	cubeRsp, err := cubelet.UpdateWithTimeout(ctx, cubelet.GetCubeletAddr(hostIP), &cubeboxv1.UpdateCubeSandboxRequest{
 		RequestID: req.RequestID,
 		SandboxID: req.SandboxID,
 		Annotations: map[string]string{
 			constants.CubeAnnotationsUpdateAction:    updateActionAttachVolume,
 			cubeboxv1.AnnotationRuntimeVolumeHotplug: string(payload),
 		},
-	})
+	}, attachVolumeRPCTimeout)
 	if err != nil || cubeRsp.GetRet() == nil {
-		// The node may have mounted the volume. Leave this reservation so a
-		// concurrent delete cannot drop it. A retry starts its own reservation
-		// and does not clear this one. If TakeCreateReports already ran and
-		// the reply was lost, the retry also does not send referenced=1 again.
+		// Probe the node's final state so a lost reply does not leak the reservation.
+		attached, known := probeAttachStatus(ctx, req, hostIP, record.Driver, record.PrivateData)
+		if known {
+			var events map[string][]byte
+			if attached {
+				events, err = volumeRefEvent(req.VolumeID)
+				if err != nil {
+					return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()}
+				}
+			}
+			if ret := release(events, false); ret != nil {
+				return ret
+			}
+			if attached {
+				return persistHotplugVolume(ctx, spec, req, record.Driver, record.PrivateData, hostID, hostIP)
+			}
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed), RetMsg: "node did not attach the volume"}
+		}
+		log.G(ctx).Errorf("attach volume: outcome unknown and status probe failed; reservation left in place: sandbox=%s volume=%s err=%v",
+			req.SandboxID, req.VolumeID, err)
 		msg := "cubelet attach volume response is nil"
 		if err != nil {
 			msg = err.Error()
@@ -220,7 +246,12 @@ func attachVolumeOnNode(ctx context.Context, req *types.AttachVolumeRequest, hos
 	if !success {
 		return &types.Ret{RetCode: int(cubeRsp.GetRet().GetRetCode()), RetMsg: cubeRsp.GetRet().GetRetMsg()}
 	}
-	if err := mergeHotplugVolume(spec, req.VolumeID, req.ContainerPath, record.Driver, record.PrivateData, req.ReadOnly); err != nil {
+	return persistHotplugVolume(ctx, spec, req, record.Driver, record.PrivateData, hostID, hostIP)
+}
+
+// persistHotplugVolume writes the attached mount to the cold-start spec without private_data.
+func persistHotplugVolume(ctx context.Context, spec *types.CreateCubeSandboxReq, req *types.AttachVolumeRequest, driver, privateData, hostID, hostIP string) *types.Ret {
+	if err := mergeHotplugVolume(spec, req.VolumeID, req.ContainerPath, driver, privateData, req.ReadOnly); err != nil {
 		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()}
 	}
 	if err := sandboxspec.Put(ctx, req.SandboxID, spec, sandboxspec.PutOptions{HostID: hostID, HostIP: hostIP}); err != nil {
@@ -231,6 +262,48 @@ func attachVolumeOnNode(ctx context.Context, req *types.AttachVolumeRequest, hos
 		}
 	}
 	return &types.Ret{RetCode: int(errorcode.ErrorCode_Success), RetMsg: errorcode.ErrorCode_Success.String()}
+}
+
+// probeAttachStatus queries whether the node attached the volume (known=false on probe failure).
+func probeAttachStatus(ctx context.Context, req *types.AttachVolumeRequest, hostIP, driver, privateData string) (attached, known bool) {
+	payload, err := json.Marshal(masterHotplugPayload{
+		VolumeID:      req.VolumeID,
+		ContainerPath: req.ContainerPath,
+		ReadOnly:      req.ReadOnly,
+		Driver:        driver,
+		PrivateData:   privateData,
+	})
+	if err != nil {
+		return false, false
+	}
+	rsp, err := cubelet.UpdateWithTimeout(ctx, cubelet.GetCubeletAddr(hostIP), &cubeboxv1.UpdateCubeSandboxRequest{
+		RequestID: req.RequestID,
+		SandboxID: req.SandboxID,
+		Annotations: map[string]string{
+			constants.CubeAnnotationsUpdateAction:    updateActionAttachVolumeStatus,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug: string(payload),
+		},
+	}, attachProbeRPCTimeout)
+	if err != nil || rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
+		return false, false
+	}
+	switch string(rsp.GetExtInfo()[cubeboxv1.ExtVolumeAttachStatus]) {
+	case cubeboxv1.VolumeAttachStatusAttached:
+		return true, true
+	case cubeboxv1.VolumeAttachStatusAbsent:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// volumeRefEvent builds the referenced=1 event missed when an attach reply is lost.
+func volumeRefEvent(volumeID string) (map[string][]byte, error) {
+	raw, err := json.Marshal([]refcount.Event{{VolumeID: volumeID, Referenced: 1}})
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{refcount.ExtInfoKey: raw}, nil
 }
 
 func validateMasterHotplug(volumeID, containerPath string) error {
@@ -303,19 +376,16 @@ func hotplugSpecComplete(req *types.CreateCubeSandboxReq, volumeID, containerPat
 	if err := masterPluginAnnotationConflict(req, volumeID, containerPath, driver, privateData, readOnly); err != nil {
 		return false, err
 	}
-	return masterPluginAnnotationsComplete(req, volumeID, containerPath, driver, privateData, readOnly)
+	// plugin-volume-sources is not persisted, so Volume + VolumeMount is complete.
+	return true, nil
 }
 
 func mergeHotplugVolume(req *types.CreateCubeSandboxReq, volumeID, containerPath, driver, privateData string, readOnly bool) error {
-	complete, err := hotplugSpecComplete(req, volumeID, containerPath, driver, privateData, readOnly)
-	if err != nil || complete {
+	if _, err := hotplugSpecComplete(req, volumeID, containerPath, driver, privateData, readOnly); err != nil {
 		return err
 	}
 	if !masterVolumeDeclared(req, volumeID) {
 		req.Volumes = append(req.Volumes, &types.Volume{Name: volumeID, VolumeSource: &types.VolumeSource{}})
-	}
-	if err := appendPluginVolumeSourceAnnotation(req, volumeID, driver, privateData); err != nil {
-		return err
 	}
 	entry := pluginVolumeMountEntry{Name: volumeID, ContainerPath: containerPath, Readonly: readOnly}
 	if err := appendPluginVolumeMountAnnotation(req, entry); err != nil {
@@ -367,30 +437,6 @@ func masterPluginAnnotationConflict(req *types.CreateCubeSandboxReq, volumeID, c
 		}
 	}
 	return nil
-}
-
-func masterPluginAnnotationsComplete(req *types.CreateCubeSandboxReq, volumeID, containerPath, driver, privateData string, readOnly bool) (bool, error) {
-	sources, err := decodeMasterSources(req)
-	if err != nil {
-		return false, err
-	}
-	mounts, err := decodeMasterMounts(req)
-	if err != nil {
-		return false, err
-	}
-	sourceOK := false
-	for _, source := range sources {
-		if source.Name == volumeID && source.Driver == driver && source.PrivateData == privateData {
-			sourceOK = true
-		}
-	}
-	mountOK := false
-	for _, mount := range mounts {
-		if mount.Name == volumeID && filepath.Clean(mount.ContainerPath) == containerPath && mount.Readonly == readOnly {
-			mountOK = true
-		}
-	}
-	return sourceOK && mountOK, nil
 }
 
 type masterPluginSource struct {

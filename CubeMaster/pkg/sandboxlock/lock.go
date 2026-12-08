@@ -42,6 +42,8 @@ const (
 	// PauseTTL covers Cubelet Update(pause): PauseToSnapshot + in-process
 	// keep_tombstone Destroy under pauseCubeletRPCTimeout (120s), plus Master Complete.
 	PauseTTL = 180 * time.Second
+	// AttachTTL bounds a volume attach RPC and any fallback status reconciliation.
+	AttachTTL = 210 * time.Second
 	// ResumeTTL is an alias of LifecycleTTL for resume callers.
 	ResumeTTL = LifecycleTTL
 	// DeleteTTL is an alias of LifecycleTTL for delete callers.
