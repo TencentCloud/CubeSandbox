@@ -965,19 +965,24 @@ impl SandBox {
         // Add externally passed pmem
         vc.add_pmems(&self.conf.pmem);
 
-        // Check if extra kernel parameters conflict with existing ones
+        // Fill derived guest cmdline params before conflict checking.
         if !self.conf.extra_kernel_params.is_empty() {
-            let conflicts = vc.check_cmdline_conflicts(&self.conf.extra_kernel_params);
+            let extra_kernel_params = super::kernel_cmdline::fill_damon_monitor_region(
+                &self.conf.extra_kernel_params,
+                self.conf.vm_res.memory << 20, // MiB -> bytes
+            )
+            .map_err(|e| format!("invalid kernel cmdline append: {e}"))?;
+
+            let conflicts = vc.check_cmdline_conflicts(&extra_kernel_params);
             if !conflicts.is_empty() {
                 return Err(format!(
                     "kernel parameter conflicts detected, cannot create container: {}",
                     conflicts.join("; ")
                 ));
             }
-        }
-
-        for param in self.conf.extra_kernel_params.iter() {
-            vc.add_cmdline(param.clone());
+            for param in extra_kernel_params {
+                vc.add_cmdline(param);
+            }
         }
 
         Ok(vc)
@@ -2994,6 +2999,88 @@ mod tests {
             "missing expected cmdlines: {:?}",
             set_expect
         );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_derives_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec!["damon_reclaim.enabled=Y".to_string()];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let (want_start, want_end) =
+            crate::sandbox::kernel_cmdline::damon_monitor_region(4096u64 << 20).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!((want_start, want_end), (4096, 5368709120));
+
+        assert!(vm_config
+            .cmdlines
+            .contains(&"damon_reclaim.enabled=Y".to_string()));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_start={want_start}")));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_end={want_end}")));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_preserves_explicit_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=1048576".to_string(),
+            "damon_reclaim.monitor_region_end=2097152".to_string(),
+        ];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let start_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_start="))
+            .collect();
+        let end_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_end="))
+            .collect();
+        assert_eq!(
+            start_entries,
+            vec!["damon_reclaim.monitor_region_start=1048576"]
+        );
+        assert_eq!(
+            end_entries,
+            vec!["damon_reclaim.monitor_region_end=2097152"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_rejects_partial_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=4096".to_string(),
+        ];
+
+        let err = sb.prepare_resource().await.unwrap_err();
+        assert!(err.contains("must be set together"), "{err}");
     }
 
     #[tokio::test]

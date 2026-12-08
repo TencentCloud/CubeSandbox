@@ -65,7 +65,7 @@ The same field on `POST /templates` is `user`. The template build stays privileg
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
-If you need to customize guest kernel parameters or behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -73,6 +73,8 @@ cubemastercli tpl create-from-image \
   --writable-layer-size 1G \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
+
+For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Guest Memory Reclaim](../memory-reclaim.md).
 
 :::
 

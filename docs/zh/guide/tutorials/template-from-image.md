@@ -65,7 +65,7 @@ cubemastercli tpl create-from-image \
 
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
 
-如果需要在模板中自定义 guest 内核参数或调整内核行为，可通过 `--kernel-cmdline-append` 追加（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
+如果需要在模板中调优 guest 内存回收行为，可通过 `--kernel-cmdline-append` 追加内核参数（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -73,6 +73,8 @@ cubemastercli tpl create-from-image \
   --writable-layer-size 1G \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
+
+关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [Guest 内存回收配置](../memory-reclaim.md)。
 
 :::
 
