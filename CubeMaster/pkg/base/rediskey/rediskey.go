@@ -37,6 +37,9 @@ func join(segs ...string) string { return strings.Join(segs, ":") }
 
 // ---- standard key builders ----
 
+// NodeEndpoint maps stable node identity to its current IP.
+func NodeEndpoint() string { return join(Prefix, Version, ScopeShared, "node", "endpoint") }
+
 // NodeMetric is the per-node resource metric Hash key.
 func NodeMetric(nodeID string) string {
 	return join(Prefix, Version, ScopeMaster, "node", "metric", nodeID)
@@ -67,18 +70,8 @@ func SandboxLifecycleMeta() string {
 	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "meta")
 }
 
-// SandboxLifecycleEvents is the append-only create/delete event stream.
-func SandboxLifecycleEvents() string {
-	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "events")
-}
-
-// SandboxLifecycleState is the per-sandbox pause/resume coordination key.
-func SandboxLifecycleState(sandboxID string) string {
-	return join(Prefix, Version, ScopeShared, "sandbox", "lifecycle", "state", sandboxID)
-}
-
 // CubeProxyRegistry is the Hash of live CubeProxy replica endpoints
-// (proxy_id → JSON {admin_url,...}). Written by CubeProxy; read by CLM/Master.
+// (proxy_id → JSON {admin_url,...}). Written by CubeProxy; read by CubeMaster.
 func CubeProxyRegistry() string {
 	return join(Prefix, Version, ScopeShared, "cube_proxy", "registry")
 }
@@ -89,10 +82,37 @@ func CubeProxyHeartbeat() string {
 	return join(Prefix, Version, ScopeShared, "cube_proxy", "heartbeat")
 }
 
+// Route owner indexes name a node by its node ID (the route's HostID) or by
+// the HostIP written in the route. Every address is indexed under both.
+const (
+	RouteOwnerNodeID = "id"
+	RouteOwnerNodeIP = "ip"
+)
+
+// SandboxRouteOwnerHostPort records which sandbox currently owns hostPort on a
+// node. nodeKind is RouteOwnerNodeID or RouteOwnerNodeIP and node the node ID
+// or HostIP. Value: "{sandboxID}|{containerPort}".
+// Format: cube:v1:master:sandbox:route-owner:hostport:{id|ip}:{node}:{hostPort}
+func SandboxRouteOwnerHostPort(nodeKind, node, hostPort string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "hostport", nodeKind, node, hostPort)
+}
+
+// SandboxRouteOwnerVMIP records which sandbox currently owns sandboxIP on a
+// node, named as in SandboxRouteOwnerHostPort. Value: "{sandboxID}".
+// Format: cube:v1:master:sandbox:route-owner:vmip:{id|ip}:{node}:{sandboxIP}
+func SandboxRouteOwnerVMIP(nodeKind, node, sandboxIP string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route-owner", "vmip", nodeKind, node, sandboxIP)
+}
+
 // LockSandbox is the Master op lock for pause / resume / delete on one sandbox.
 // Format: cube:v1:master:lock:sandbox:{sandboxID}
 func LockSandbox(sandboxID string) string {
 	return join(Prefix, Version, ScopeMaster, "lock", "sandbox", sandboxID)
+}
+
+// SandboxRouteEvents is the Master-private stream of route invalidation hints.
+func SandboxRouteEvents() string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "route", "events")
 }
 
 // ---- legacy key builders (read fallback / delete cleanup only) ----

@@ -89,20 +89,22 @@ Supplying the required container images is the most important part of offline pr
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | MySQL | `cube-sandbox-image.tencentcloudcr.com/opensource/mysql:8.0` | `CUBE_SANDBOX_MYSQL_IMAGE` | Skip if using external MySQL / PostgreSQL |
-| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | Skip if using external Redis |
+| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | Skip if using external Redis and not using Cubestor's built-in Redis |
 | MinIO | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/minio:<release>` | `CUBE_SANDBOX_MINIO_IMAGE` | Enabled by default; skip if bundled MinIO is disabled |
 | CoreDNS | `cube-sandbox-image.tencentcloudcr.com/opensource/coredns/coredns:1.14.2` | `CUBE_PROXY_COREDNS_IMAGE` | Required |
 | WebUI (OpenResty) | `cube-sandbox-image.tencentcloudcr.com/opensource/openresty:1.21.4.1-6-alpine-fat` | `WEB_UI_IMAGE` | Required |
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | Required |
-| cube-lifecycle-manager | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager:<tag>` | `CUBE_SANDBOX_CUBE_LCM_IMAGE` | Required |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | Required |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Required by default (skip if Cubestor and JFS are both off); `MIRROR=cn` selects `-cn` |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Required by default (skip if Cubestor is off); `MIRROR=cn` selects `-cn` |
 
 **2. Compute node (`./install-compute.sh`):**
 
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** (transparent egress proxy runs on every compute node) |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | `CUBE_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1`; `MIRROR=cn` selects the `-cn` host |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Required by default (skip if Cubestor and JFS are both off); `MIRROR=cn` selects `-cn` |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Required by default (skip if Cubestor is off); `MIRROR=cn` selects `-cn` |
 
 > **Resolve exact `<tag>` / `<release>` values:** extract the release bundle and run the following command from the bundle root:
 >
@@ -110,7 +112,7 @@ Supplying the required container images is the most important part of offline pr
 > grep -rhE '_IMAGE.*_DEFAULT="' scripts/
 > ```
 >
-> This prints the exact default `-int` and `-cn` references for `cube-proxy`, `cube-lifecycle-manager`, `cube-egress`, `minio`, and `juicefs`.
+> This prints the exact default `-int` and `-cn` references for `cube-proxy`, `cube-egress`, `minio`, `juicefs`, and `cubestord`.
 
 #### Approach B (`docker save` / `docker load`) Example
 
@@ -120,9 +122,9 @@ docker pull <image-ref-1>
 docker pull <image-ref-2>
 # ...
 
-# 2. Pack per node role (compute nodes only need cube-egress, keeping transfers small)
+# 2. Pack per node role (compute nodes need cube-egress, juicefs, and cubestord by default; omit the last two if Cubestor is disabled)
 docker save -o cube-images-control.tar <image-1> <image-2> ...
-docker save -o cube-images-compute.tar <cube-egress-image>
+docker save -o cube-images-compute.tar <cube-egress-image> <juicefs-image> <cubestord-image>
 
 # 3. Transfer to the target node and load into local Docker
 docker load -i cube-images-control.tar
@@ -185,11 +187,9 @@ cp env.example .env
 
 2. **Configure `.env` for your offline environment:**
 
-Adjust the node IP, external MySQL/Redis settings (if used), PVM toggle, and image references as needed.
+Adjust the node IP, external MySQL/Redis settings (if used) and PVM toggle. Provision the [one-click lifecycle credentials](./quickstart.md#prerequisites) on the target hosts, not in the image archive or shared `.env`.
 
-- **If you pre-loaded default images via `docker load`**:
-  - Loaded `-int` images: no image override needed.
-  - Loaded `-cn` images: uncomment and set `MIRROR=cn` in `.env`.
+- **If you pre-loaded images via `docker load`**: explicitly set `CUBE_SANDBOX_CUBE_PROXY_IMAGE` to the matching release's local image reference. Other default `-int` images do not need an override; set `MIRROR=cn` if you loaded the corresponding `-cn` images.
 - **If you use an internal registry**: set the override variables in `.env` (example):
 
 ```bash
@@ -206,7 +206,6 @@ CUBE_SANDBOX_MINIO_IMAGE=harbor.internal/cube/minio:<release>
 CUBE_PROXY_COREDNS_IMAGE=harbor.internal/cube/coredns:1.14.2
 WEB_UI_IMAGE=harbor.internal/cube/openresty:1.21.4.1-6-alpine-fat
 CUBE_SANDBOX_CUBE_PROXY_IMAGE=harbor.internal/cube/cube-proxy:<tag>
-CUBE_SANDBOX_CUBE_LCM_IMAGE=harbor.internal/cube/cube-lifecycle-manager:<tag>
 CUBE_SANDBOX_CUBE_EGRESS_IMAGE=harbor.internal/cube/cube-egress:<tag>
 ```
 
@@ -221,7 +220,7 @@ Match the rest of your workflow to your host type (replacing only the online ins
 - **Bare metal / KVM-enabled hosts**: follow [Bare-Metal Deployment](./bare-metal-deploy.md).
 
 ::: tip Expected log output during offline installs
-When the upstream registry is unreachable, `cube-proxy`, `cube-lifecycle-manager`, and `cube-egress` each log `WARN: pull failed but local image exists; using cached copy` and proceed with the cached local image, while the other containers reuse theirs silently. **This is expected behavior, not an error.** Only `pull failed ... and no local copy is cached` indicates a missing or mismatched image — recheck [1.4](#prepare-container-images).
+When the upstream registry is unreachable, `cube-proxy` and `cube-egress` each log `WARN: pull failed but local image exists; using cached copy` and proceed with the cached local image, while the other containers reuse theirs silently. **This is expected behavior, not an error.** Only `pull failed ... and no local copy is cached` indicates a missing or mismatched image — recheck [1.4](#prepare-container-images).
 :::
 
 ### 2.3 (Optional) Add Offline Compute Nodes {#deploy-compute-node}

@@ -14,6 +14,7 @@ import json
 import struct
 import threading
 import time
+import warnings
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -202,6 +203,20 @@ class TestCreate:
             Sandbox.create(config=make_config())
         body = m.call_args.kwargs["json"]
         assert "distributionScope" not in body
+
+    def test_create_sends_cpu_and_memory(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, status=201)) as m:
+            Sandbox.create(cpu_count=4000, memory_mb=2048, config=make_config())
+        body = m.call_args.kwargs["json"]
+        assert body["cpu"] == 4000
+        assert body["memory"] == 2048
+
+    def test_create_omits_cpu_and_memory_when_none(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, status=201)) as m:
+            Sandbox.create(config=make_config())
+        body = m.call_args.kwargs["json"]
+        assert "cpu" not in body
+        assert "memory" not in body
 
     def test_create_template_not_found(self):
         with patch("requests.Session.post",
@@ -1464,6 +1479,38 @@ class TestSetTimeout:
                           return_value=mock_response({"message": "not found"}, status=404)):
             with pytest.raises(SandboxNotFoundError):
                 sb.set_timeout(120)
+
+
+# ── POST /sandboxes/:id/volumes ───────────────────────────────────────────────
+
+class TestAttachVolume:
+    def test_attach_volume_sends_id_path_and_read_only(self):
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", return_value=mock_response(status=204)) as m:
+            sb.attach_volume("vol-1", "/data/vol", read_only=True)
+        assert m.call_args.args[0] == f"{sb._config.api_url}/sandboxes/{SANDBOX_ID}/volumes"
+        assert m.call_args.kwargs["json"] == {
+            "volumeID": "vol-1",
+            "path": "/data/vol",
+            "readOnly": True,
+        }
+
+    def test_attach_volume_rejects_root(self):
+        sb = make_sandbox()
+        with pytest.raises(ValueError):
+            sb.attach_volume("vol-1", "/")
+
+    def test_attach_volume_missing_volume_is_not_a_missing_sandbox(self):
+        from cubesandbox import VolumeNotFoundError
+
+        sb = make_sandbox()
+        with patch.object(
+            sb._session,
+            "post",
+            return_value=mock_response({"message": "plugin volume not found"}, status=404),
+        ):
+            with pytest.raises(VolumeNotFoundError):
+                sb.attach_volume("vol-missing", "/data/vol")
 
 
 # ── properties / get_host ─────────────────────────────────────────────────────
@@ -3359,6 +3406,8 @@ class TestTemplateAPI:
                 probe_path="/health",
                 cpu_count=2000,
                 memory_mb=2048,
+                max_cpu_count=8000,
+                max_memory_mb=4096,
                 envs={"A": "1"},
                 allow_internet_access=True,
                 config=config,
@@ -3375,6 +3424,8 @@ class TestTemplateAPI:
                 "probePath": "/health",
                 "cpu": 2000,
                 "memory": 2048,
+                "maxCpu": 8000,
+                "maxMemory": 4096,
                 "env": ["A=1"],
                 "allowInternetAccess": True,
             },
@@ -3445,6 +3496,29 @@ class TestTemplateAPI:
             Template.build(image="python:3.11-slim", config=make_config())
         assert "backend" not in post.call_args.kwargs["json"]
         assert "user" not in post.call_args.kwargs["json"]
+
+    def test_build_warns_when_backend_is_s3(self):
+        body = {
+            "jobID": "job-004",
+            "templateID": "tpl-backend-warn",
+            "status": "accepted",
+        }
+        with patch("requests.Session.post", return_value=mock_response(body)) as post:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", DeprecationWarning)
+                Template.build(image="python:3.11-slim", backend=" S3 ", config=make_config())
+        assert post.call_args.kwargs["json"]["backend"] == " S3 "
+        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert len(deprecations) == 1
+        assert "backend='s3'" in str(deprecations[0].message)
+        assert "v1.0.0" in str(deprecations[0].message)
+        assert "backend='jfs'" in str(deprecations[0].message)
+
+        with patch("requests.Session.post", return_value=mock_response(body)):
+            with warnings.catch_warnings(record=True) as caught_jfs:
+                warnings.simplefilter("always", DeprecationWarning)
+                Template.build(image="python:3.11-slim", backend="jfs", config=make_config())
+        assert not [w for w in caught_jfs if issubclass(w.category, DeprecationWarning)]
 
     def test_build_rejects_allow_out_domain_without_deny_all(self):
         with pytest.raises(ApiError, match="must disable public outbound traffic or include '0.0.0.0/0' in deny_out") as exc:
@@ -3810,3 +3884,27 @@ class TestControlPlaneTimeout:
         assert seen == {999.0}, (
             f"request_timeout above floors should pass through; saw {seen}"
         )
+
+
+class TestRootfsResize:
+    """Tests for rootfs_size parameter forwarding on Sandbox.create."""
+
+    def test_create_forwards_rootfs_size_and_omits_when_none(self):
+        cfg = make_config()
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)) as mock_post:
+            Sandbox.create(template="tpl-test", rootfs_size=" 20Gi ", config=cfg)
+            payload = mock_post.call_args.kwargs["json"]
+            assert payload["rootfsSize"] == "20Gi"
+
+            Sandbox.create(template="tpl-test", config=cfg)
+            payload_omitted = mock_post.call_args.kwargs["json"]
+            assert "rootfsSize" not in payload_omitted
+
+    def test_blank_or_non_string_rootfs_size_raises_value_error(self):
+        cfg = make_config()
+        for bad in ("", "   "):
+            with pytest.raises(ValueError, match="must not be empty"):
+                Sandbox.create(template="tpl-test", rootfs_size=bad, config=cfg)
+        with pytest.raises(ValueError, match="must be a string"):
+            Sandbox.create(template="tpl-test", rootfs_size=20, config=cfg)  # type: ignore[arg-type]
+

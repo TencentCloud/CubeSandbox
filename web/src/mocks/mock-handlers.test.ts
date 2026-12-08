@@ -298,3 +298,61 @@ test('unknown node is 404', async () => {
   });
   assert.equal(res.status, 404);
 });
+
+const nodePath = (nodeID: string, suffix: string) =>
+  `/opsapi/v1/nodes/${nodeID}${suffix ? `/${suffix}` : ''}`;
+
+const nodeRequest = (method: string, nodeID: string, suffix: string, body?: unknown) =>
+  api(method, nodePath(nodeID, suffix), body);
+
+const call = (method: string, nodeID: string, suffix: string, body?: unknown) =>
+  handlerFor(
+    method,
+    `/opsapi/v1/nodes/:nodeID${suffix ? `/${suffix}` : ''}`,
+  )({
+    params: { nodeID },
+    request: nodeRequest(method, nodeID, suffix, body),
+  });
+
+const nodeLabels = async (nodeID: string) => {
+  const res = await call('GET', nodeID, '');
+  return ((await res.json()) as { labels?: Record<string, string> }).labels ?? {};
+};
+
+test('mark-down and recover mirror the two-state label', async () => {
+  resetMockState();
+  const down = await call('POST', 'cube-edge-01', 'down');
+  assert.equal(down.status, 200);
+  assert.deepEqual(await down.json(), { node_id: 'cube-edge-01', state: 'down' });
+  assert.equal((await nodeLabels('cube-edge-01'))['cube.ops/disposition'], 'down');
+
+  const recovered = await call('POST', 'cube-edge-01', 'recovery');
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(await recovered.json(), { node_id: 'cube-edge-01', state: 'healthy' });
+  assert.equal((await nodeLabels('cube-edge-01'))['cube.ops/disposition'], undefined);
+});
+
+test('evacuation previews without confirmation and destroy returns counts', async () => {
+  resetMockState();
+  const preview = await call('POST', 'cube-edge-01', 'evacuations', { dry_run: true });
+  assert.equal(preview.status, 200);
+  const plan = (await preview.json()) as {
+    dry_run: boolean;
+    items: { state: string }[];
+    planned: number;
+    skipped: number;
+  };
+  assert.equal(plan.dry_run, true);
+  assert.equal(plan.items[0]?.state, 'planned');
+  assert.equal(plan.planned, 1);
+  assert.equal(plan.skipped, 0);
+
+  const wrongConfirm = await call('POST', 'cube-edge-01', 'evacuations', {
+    confirm_node_id: 'cube-edge-02',
+  });
+  assert.equal(wrongConfirm.status, 409);
+
+  const destroyed = await call('POST', 'cube-edge-01', 'sandboxes/destroy', { sandbox_ids: [] });
+  assert.equal(destroyed.status, 200);
+  assert.equal(((await destroyed.json()) as { succeeded: number }).succeeded, 1);
+});

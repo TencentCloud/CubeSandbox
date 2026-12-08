@@ -61,7 +61,9 @@ func withFakeHostDirMounts(t *testing.T, mounts []*fakeHostDirMount, unmountErr 
 func newHostDirCleanupStorage(t *testing.T) *local {
 	t.Helper()
 	oldHostDirBasePath := hostDirBasePath
-	hostDirBasePath = t.TempDir()
+	resolved, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	hostDirBasePath = resolved
 	t.Cleanup(func() { hostDirBasePath = oldHostDirBasePath })
 	return &local{}
 }
@@ -133,4 +135,135 @@ func TestCleanupHostDirVolumesUnmountsRealBindAndKeepsSource(t *testing.T) {
 	require.NoError(t, s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo("bind-sb")))
 	require.NoDirExists(t, filepath.Join(hostDirBasePath, "bind-sb"))
 	require.FileExists(t, filepath.Join(source, "data"))
+}
+
+func TestCleanupHostDirVolumesRefusesNonDirectoryEntry(t *testing.T) {
+	s := newHostDirCleanupStorage(t)
+	sandboxDir := filepath.Join(hostDirBasePath, "file-sb")
+	userFile := filepath.Join(sandboxDir, "rw", "hostdir-0", "user-data.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(userFile), 0o755))
+	require.NoError(t, os.WriteFile(userFile, []byte("precious"), 0o644))
+
+	err := s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo("file-sb"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "unexpected non-directory entry")
+	require.FileExists(t, userFile)
+	require.DirExists(t, sandboxDir)
+}
+
+func TestCleanupHostDirVolumesRefusesSymlinkInsideStagingTree(t *testing.T) {
+	s := newHostDirCleanupStorage(t)
+	secret := t.TempDir()
+	secretFile := filepath.Join(secret, "keep.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("keep"), 0o644))
+
+	sandboxDir := filepath.Join(hostDirBasePath, "link-sb")
+	link := filepath.Join(sandboxDir, "rw", "escaped")
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+	require.NoError(t, os.Symlink(secret, link))
+
+	err := s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo("link-sb"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "unexpected non-directory entry")
+	require.FileExists(t, secretFile)
+	_, statErr := os.Lstat(link)
+	require.NoError(t, statErr)
+}
+
+func TestCleanupHostDirVolumesRefusesWhenMountRemainsAfterDetach(t *testing.T) {
+	s := newHostDirCleanupStorage(t)
+	sandboxDir := filepath.Join(hostDirBasePath, "remain-sb")
+	target := filepath.Join(sandboxDir, "rw", "hostdir-0")
+	child := filepath.Join(target, "nested")
+	require.NoError(t, os.MkdirAll(child, 0o755))
+
+	oldList, oldUnmount := listHostDirMounts, unmountHostDir
+	t.Cleanup(func() { listHostDirMounts, unmountHostDir = oldList, oldUnmount })
+	listHostDirMounts = func(filter mountinfo.FilterFunc) ([]*mountinfo.Info, error) {
+		info := &mountinfo.Info{Mountpoint: target}
+		if skip, _ := filter(info); skip {
+			return nil, nil
+		}
+		return []*mountinfo.Info{info}, nil
+	}
+	unmountHostDir = func(path string, flags int) error {
+		require.Equal(t, unix.MNT_DETACH, flags)
+		require.Equal(t, target, path)
+		return unix.EINVAL
+	}
+
+	err := s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo("remain-sb"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "mounts remain")
+	require.DirExists(t, child)
+}
+
+func TestCleanupHostDirVolumesRefusesNonDirectorySandboxLeaf(t *testing.T) {
+	s := newHostDirCleanupStorage(t)
+	sandboxFile := filepath.Join(hostDirBasePath, "file-leaf-sb")
+	require.NoError(t, os.WriteFile(sandboxFile, []byte("keep"), 0o644))
+
+	err := s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo("file-leaf-sb"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "refusing to remove non-directory")
+	require.FileExists(t, sandboxFile)
+}
+
+func TestCleanupHostDirVolumesRejectsUnsafeSandboxID(t *testing.T) {
+	s := newHostDirCleanupStorage(t)
+	sibling := filepath.Join(hostDirBasePath, "sibling-sb")
+	require.NoError(t, os.MkdirAll(sibling, 0o755))
+
+	for _, id := range []string{".", "..", "a/b"} {
+		err := s.cleanupHostDirVolumes(context.Background(), hostDirCleanupInfo(id))
+		require.Error(t, err, id)
+		require.ErrorContains(t, err, "invalid id")
+	}
+	require.DirExists(t, hostDirBasePath)
+	require.DirExists(t, sibling)
+}
+
+func TestCleanupHostDirVolumesUnmountsStackedBindsAndIsIdempotent(t *testing.T) {
+	requireRoot(t)
+	s := newHostDirCleanupStorage(t)
+	source := t.TempDir()
+	srcFile := filepath.Join(source, "data")
+	require.NoError(t, os.WriteFile(srcFile, []byte("keep"), 0o644))
+	target := filepath.Join(hostDirBasePath, "stack-sb", "rw", "hostdir-0")
+	require.NoError(t, os.MkdirAll(target, 0o755))
+	require.NoError(t, unix.Mount(source, target, "", unix.MS_BIND, ""))
+	require.NoError(t, unix.Mount(source, target, "", unix.MS_BIND, ""))
+	t.Cleanup(func() {
+		_ = unix.Unmount(target, unix.MNT_DETACH)
+		_ = unix.Unmount(target, unix.MNT_DETACH)
+	})
+
+	info := hostDirCleanupInfo("stack-sb")
+	require.NoError(t, s.cleanupHostDirVolumes(context.Background(), info))
+	require.NoDirExists(t, filepath.Join(hostDirBasePath, "stack-sb"))
+	require.FileExists(t, srcFile)
+	require.NoError(t, s.cleanupHostDirVolumes(context.Background(), info))
+}
+
+// TestRemoveEmptyHostDirTreePreservesFilesBehindActiveMount verifies that
+// removeEmptyHostDirTree aborts on the first non-directory entry and leaves
+// files behind a live bind mount intact. Empty-directory-only mounts are
+// prevented upstream by detachHostDirMounts and ensureNoHostDirMounts.
+func TestRemoveEmptyHostDirTreePreservesFilesBehindActiveMount(t *testing.T) {
+	requireRoot(t)
+	source := t.TempDir()
+	srcFile := filepath.Join(source, "keep.txt")
+	require.NoError(t, os.WriteFile(srcFile, []byte("keep"), 0o644))
+
+	sandboxDir := filepath.Join(t.TempDir(), "sb-active")
+	bindDest := filepath.Join(sandboxDir, "rw", "vol")
+	require.NoError(t, os.MkdirAll(bindDest, 0o755))
+	require.NoError(t, unix.Mount(source, bindDest, "", unix.MS_BIND, ""))
+	t.Cleanup(func() { _ = unix.Unmount(bindDest, unix.MNT_DETACH) })
+
+	err := removeEmptyHostDirTree(sandboxDir)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "unexpected non-directory entry")
+	require.FileExists(t, srcFile)
+	require.DirExists(t, bindDest)
 }

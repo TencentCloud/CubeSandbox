@@ -7,8 +7,15 @@
     "versions": "Component Versions",
     "localTemplates": "Local Templates",
     "localTemplatesDesc": "Template replicas cached on this node. Click to view template details.",
-    "sandboxes": "Running Sandboxes",
-    "sandboxesDesc": "Sandbox instances currently scheduled on this node."
+    "sandboxes": "Node Sandboxes",
+    "sandboxesDesc": "Sandbox instances currently scheduled on this node.",
+    "total": "Total",
+    "states": {
+      "running": "Running",
+      "paused": "Paused",
+      "pausing": "Pausing",
+      "unknown": "Unknown"
+    }
   },
   "fields": {
     "cpu": "CPU",
@@ -92,6 +99,34 @@
     "confirm": "Confirm",
     "invalidInteger": "{{field}} must be a non-negative integer.",
     "invalidMem": "Invalid memory quota: expect a number (decimals allowed) with a Ki/Mi/Gi/Ti suffix, e.g. 262144Mi."
+  },
+  "disposition": {
+    "title": "Node Disposition",
+    "state": {
+      "down": "Down",
+      "unhealthy": "Unreachable"
+    },
+    "recover": "Recover node",
+    "recoverHint": "Recovery only clears the down label. It deletes nothing; re-enable scheduling separately once the node is back in service.",
+    "confirm": "Confirm",
+    "cancel": "Cancel",
+    "destroy": "Destroy all sandboxes",
+    "markDown": "Mark down",
+    "unhealthyHint": "This node stopped reporting. If the host is gone, mark it down so its sandboxes are handled from the control plane.",
+    "plan": "Evacuation plan",
+    "evacuate": "Evacuate sandboxes",
+    "evacuateConfirmHint": "Confirm host is powered off. Type {{nodeID}} to evacuate:",
+    "confirmEvacuate": "Confirm evacuation",
+    "recovered": "Node recovered.",
+    "markedDown": "Node marked as down.",
+    "destroyed": "Sandbox destruction submitted.",
+    "evacuated": "Evacuation started.",
+    "planEmpty": "No sandboxes are affected.",
+    "planSandbox": "Sandbox",
+    "planSource": "Source",
+    "planResult": "Result",
+    "planReason": "Reason",
+    "planTarget": "Target"
   },
   "labels": {
     "add": "Add label",

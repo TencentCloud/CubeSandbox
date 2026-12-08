@@ -23,7 +23,8 @@ use rustjail::process::Process;
 use slog::Logger;
 use std::collections::HashMap;
 use std::fs;
-use std::{thread, time};
+use std::future::Future;
+use std::time;
 use tokio::sync::broadcast::{channel, Sender as BroadcastSender};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
@@ -48,6 +49,7 @@ pub struct Sandbox {
     pub shared_ipcns: Namespace,
     pub sandbox_pidns: Option<Namespace>,
     pub storages: HashMap<String, u32>,
+    pub virtiofs_mount_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub running: bool,
     pub no_pivot_root: bool,
     pub sender: Option<tokio::sync::oneshot::Sender<i32>>,
@@ -78,6 +80,7 @@ impl Sandbox {
             shared_ipcns: Namespace::new(&logger),
             sandbox_pidns: None,
             storages: HashMap::new(),
+            virtiofs_mount_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             running: false,
             no_pivot_root: fs_type.eq(TYPE_ROOTFS),
             sender: None,
@@ -108,6 +111,25 @@ impl Sandbox {
                 *count += 1;
                 false
             }
+        }
+    }
+
+    // Register a sandbox storage path against `cid` at most once so
+    // idempotent retries or multiple bind paths in the same container do not
+    // inflate `storages` refcounts, while `do_remove_container` unmounts the
+    // guest share once the last referencing container is removed.
+    pub fn record_container_storage(&mut self, cid: &str, path: &str) {
+        let already_recorded = self
+            .container_mounts
+            .get(cid)
+            .map(|mounts| mounts.iter().any(|m| m == path))
+            .unwrap_or(false);
+        if !already_recorded {
+            self.set_sandbox_storage(path);
+            self.container_mounts
+                .entry(cid.to_string())
+                .or_default()
+                .push(path.to_string());
         }
     }
 
@@ -254,44 +276,37 @@ impl Sandbox {
     }*/
 
     #[instrument]
-    pub fn online_cpu_memory(&self, req: &OnlineCPUMemRequest) -> Result<()> {
-        if req.nb_cpus > 0 {
-            // online cpus
-            online_cpus(&self.logger, req.nb_cpus as i32)?;
-        }
-
+    pub fn apply_online_cpu_memory_to_containers(&self, req: &OnlineCPUMemRequest) -> Result<()> {
         if !req.cpu_only {
-            // online memory
-            online_memory(&self.logger)?;
+            if let Some(new_limit) = read_memtotal_bytes().and_then(envd_cgroup_memory_limit_bytes)
+            {
+                for ctr in self.containers.values() {
+                    refresh_container_envd_memory_cgroups(&self.logger, ctr, new_limit);
+                }
+            }
         }
 
-        if req.nb_cpus == 0 {
+        if req.nb_cpus == 0 && req.target_cpus == 0 {
             return Ok(());
         }
 
         let guest_cpuset = rustjail_cgroups::fs::get_guest_cpuset()?;
 
         for (_, ctr) in self.containers.iter() {
-            let cpu = ctr
+            let container_cpuset = ctr
                 .config
                 .spec
                 .as_ref()
-                .unwrap()
-                .linux
-                .as_ref()
-                .unwrap()
-                .resources
-                .as_ref()
-                .unwrap()
-                .cpu
-                .as_ref();
-            let container_cpust = if let Some(c) = cpu { &c.cpus } else { "" };
+                .and_then(|s| s.linux.as_ref())
+                .and_then(|l| l.resources.as_ref())
+                .and_then(|r| r.cpu.as_ref())
+                .map(|c| c.cpus.as_str())
+                .unwrap_or("");
 
-            info!(self.logger, "updating {}", ctr.id.as_str());
-            ctr.cgroup_manager
-                .as_ref()
-                .unwrap()
-                .update_cpuset_path(guest_cpuset.as_str(), container_cpust)?;
+            if let Some(cg) = ctr.cgroup_manager.as_ref() {
+                info!(self.logger, "updating {}", ctr.id.as_str());
+                cg.update_cpuset_path(guest_cpuset.as_str(), container_cpuset)?;
+            }
         }
 
         Ok(())
@@ -375,37 +390,403 @@ fn online_resources(logger: &Logger, path: &str, pattern: &str, num: i32) -> Res
 const ONLINE_CPUMEM_WATI_MILLIS: u64 = 50;
 const ONLINE_CPUMEM_MAX_RETRIES: u32 = 100;
 
-#[instrument]
-fn online_cpus(logger: &Logger, num: i32) -> Result<i32> {
-    let mut onlined_count: i32 = 0;
+// Fallback quiet-pass thresholds when target_memory_bytes is unavailable
+// (legacy shim or unreadable sysfs block_size_bytes):
+// - After observing at least one block onlined or MemTotal growth, two
+//   consecutive quiet passes confirm ACPI DIMM delivery has settled.
+// - Before observing any change, wait 10 quiet passes (~500 ms) so delayed
+//   ACPI memory-add workqueues do not cause an early exit while still
+//   bounding latency when the kernel auto-onlined blocks before the RPC.
+const MEMORY_SETTLE_QUIET_PASSES_AFTER_CHANGE: u32 = 2;
+const MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE: u32 = 10;
 
-    for i in 0..ONLINE_CPUMEM_MAX_RETRIES {
-        let r = online_resources(
-            logger,
-            SYSFS_CPU_ONLINE_PATH,
-            r"cpu[0-9]+",
-            num - onlined_count,
-        );
-
-        onlined_count += r?;
-        if onlined_count == num {
-            info!(logger, "online {} CPU(s) after {} retries", num, i);
-            return Ok(num);
+fn parse_cpu_list_count(cpu_list: &str) -> Option<u32> {
+    let trimmed = cpu_list.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0u32;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
         }
-        thread::sleep(time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS));
+        if let Some((start, end)) = part.split_once('-') {
+            let start = start.trim().parse::<u32>().ok()?;
+            let end = end.trim().parse::<u32>().ok()?;
+            if end < start {
+                return None;
+            }
+            let span = end.checked_sub(start)?.checked_add(1)?;
+            total = total.checked_add(span)?;
+        } else {
+            let _ = part.parse::<u32>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    Some(total)
+}
+
+fn read_online_cpu_count_from(sysfs_cpu_dir: &str) -> Option<u32> {
+    let raw = fs::read_to_string(format!("{}/online", sysfs_cpu_dir)).ok()?;
+    parse_cpu_list_count(&raw)
+}
+
+fn read_online_cpu_count() -> Option<u32> {
+    read_online_cpu_count_from(SYSFS_CPU_ONLINE_PATH)
+}
+
+#[instrument]
+pub async fn online_cpu_memory_resources(logger: &Logger, req: &OnlineCPUMemRequest) -> Result<()> {
+    if req.nb_cpus > 0 || req.target_cpus > 0 {
+        online_cpus(logger, req.nb_cpus as i32, req.target_cpus).await?;
     }
 
+    if !req.cpu_only {
+        let target_memory_bytes = req.target_memory_mb.saturating_mul(1024 * 1024);
+        online_memory(logger, target_memory_bytes).await?;
+    }
+
+    Ok(())
+}
+
+async fn online_cpus_to_target<FOnline, FCount, FSleep, Fut>(
+    target_cpus: u32,
+    fallback_delta: i32,
+    mut online_once: FOnline,
+    mut count_online: FCount,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<u32>
+where
+    FOnline: FnMut(i32) -> Result<i32>,
+    FCount: FnMut() -> Option<u32>,
+    FSleep: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for i in 0..max_retries {
+        let current = count_online();
+        if let Some(cur) = current.filter(|&cur| cur >= target_cpus) {
+            return Ok(cur);
+        }
+        let missing = current
+            .map(|cur| target_cpus.saturating_sub(cur).max(1) as i32)
+            .unwrap_or_else(|| fallback_delta.max(1));
+        let _ = online_once(missing)?;
+        if let Some(cur) = count_online().filter(|&cur| cur >= target_cpus) {
+            return Ok(cur);
+        }
+        if i + 1 < max_retries {
+            sleep_once().await;
+        }
+    }
+    Err(anyhow!(
+        "failed to online CPUs to target {} after {} retries (online: {:?})",
+        target_cpus,
+        max_retries,
+        count_online()
+    ))
+}
+
+async fn online_cpus_delta<FOnline, FSleep, Fut>(
+    nb_cpus: i32,
+    mut online_once: FOnline,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<u32>
+where
+    FOnline: FnMut(i32) -> Result<i32>,
+    FSleep: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if nb_cpus <= 0 {
+        return Ok(0);
+    }
+    let mut onlined_count = 0i32;
+    for i in 0..max_retries {
+        onlined_count += online_once(nb_cpus - onlined_count)?;
+        if onlined_count >= nb_cpus {
+            return Ok(onlined_count as u32);
+        }
+        if i + 1 < max_retries {
+            sleep_once().await;
+        }
+    }
     Err(anyhow!(
         "failed to online {} CPU(s) after {} retries",
-        num,
-        ONLINE_CPUMEM_MAX_RETRIES
+        nb_cpus,
+        max_retries
     ))
 }
 
 #[instrument]
-fn online_memory(logger: &Logger) -> Result<()> {
-    online_resources(logger, SYSFS_MEMORY_ONLINE_PATH, r"memory[0-9]+", -1)?;
+async fn online_cpus(logger: &Logger, num: i32, target_cpus: u32) -> Result<u32> {
+    let interval = time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS);
+    let online_once =
+        |missing| online_resources(logger, SYSFS_CPU_ONLINE_PATH, r"cpu[0-9]+", missing);
+    let result = if target_cpus > 0 {
+        online_cpus_to_target(
+            target_cpus,
+            num,
+            online_once,
+            read_online_cpu_count,
+            || tokio::time::sleep(interval),
+            ONLINE_CPUMEM_MAX_RETRIES,
+        )
+        .await?
+    } else {
+        online_cpus_delta(
+            num,
+            online_once,
+            || tokio::time::sleep(interval),
+            ONLINE_CPUMEM_MAX_RETRIES,
+        )
+        .await?
+    };
+    info!(
+        logger,
+        "online CPUs completed (requested delta={}, target={}, online={})",
+        num,
+        target_cpus,
+        result
+    );
+    Ok(result)
+}
+
+fn read_online_memory_bytes_from(sysfs_mem_dir: &str) -> Option<u64> {
+    let block_size_raw = fs::read_to_string(format!("{}/block_size_bytes", sysfs_mem_dir)).ok()?;
+    let block_size_str = block_size_raw.trim();
+    let block_size_hex = block_size_str
+        .strip_prefix("0x")
+        .or_else(|| block_size_str.strip_prefix("0X"))
+        .unwrap_or(block_size_str);
+    let block_size = u64::from_str_radix(block_size_hex, 16).ok()?;
+    if block_size == 0 {
+        return None;
+    }
+
+    let mut online_blocks = 0u64;
+    for entry in fs::read_dir(sysfs_mem_dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix("memory") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let online_path = entry.path().join(SYSFS_ONLINE_FILE);
+        if let Ok(state) = fs::read_to_string(online_path) {
+            if state.trim() == "1" {
+                online_blocks += 1;
+            }
+        }
+    }
+    online_blocks.checked_mul(block_size)
+}
+
+fn read_online_memory_bytes() -> Option<u64> {
+    read_online_memory_bytes_from(SYSFS_MEMORY_ONLINE_PATH)
+}
+
+fn read_memtotal_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_memtotal_bytes)
+}
+
+async fn online_memory_to_target<FOnline, FOnlineBytes, FSleep, Fut>(
+    target_memory_bytes: u64,
+    mut online_once: FOnline,
+    mut read_online_bytes: FOnlineBytes,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<()>
+where
+    FOnline: FnMut() -> Result<i32>,
+    FOnlineBytes: FnMut() -> Option<u64>,
+    FSleep: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for i in 0..max_retries {
+        if read_online_bytes().is_some_and(|b| b >= target_memory_bytes) {
+            return Ok(());
+        }
+        let _ = online_once()?;
+        if read_online_bytes().is_some_and(|b| b >= target_memory_bytes) {
+            return Ok(());
+        }
+        if i + 1 < max_retries {
+            sleep_once().await;
+        }
+    }
+    Err(anyhow!(
+        "failed to online memory to target {} bytes after {} retries (online: {:?})",
+        target_memory_bytes,
+        max_retries,
+        read_online_bytes()
+    ))
+}
+
+async fn online_memory_legacy_settle<FOnline, FMem, FSleep, Fut>(
+    mut online_once: FOnline,
+    mut read_memtotal: FMem,
+    mut sleep_once: FSleep,
+    max_retries: u32,
+) -> Result<bool>
+where
+    FOnline: FnMut() -> Result<i32>,
+    FMem: FnMut() -> Option<u64>,
+    FSleep: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut prev_total = read_memtotal();
+    let mut ever_observed_change = false;
+    let mut stable_passes = 0u32;
+    for i in 0..max_retries {
+        let onlined = online_once()?;
+        let cur_total = read_memtotal();
+        let grew = matches!((prev_total, cur_total), (Some(prev), Some(cur)) if cur > prev);
+        prev_total = cur_total;
+        if onlined > 0 || grew {
+            ever_observed_change = true;
+            stable_passes = 0;
+        } else {
+            stable_passes += 1;
+            let required_quiet = if ever_observed_change {
+                MEMORY_SETTLE_QUIET_PASSES_AFTER_CHANGE
+            } else {
+                MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE
+            };
+            if stable_passes >= required_quiet {
+                return Ok(true);
+            }
+        }
+        if i + 1 < max_retries {
+            sleep_once().await;
+        }
+    }
+    Ok(false)
+}
+
+#[instrument]
+async fn online_memory(logger: &Logger, target_memory_bytes: u64) -> Result<()> {
+    let interval = time::Duration::from_millis(ONLINE_CPUMEM_WATI_MILLIS);
+    let online_once =
+        || online_resources(logger, SYSFS_MEMORY_ONLINE_PATH, r"memory[0-9]+", i32::MAX);
+
+    if target_memory_bytes > 0 && read_online_memory_bytes().is_some() {
+        return online_memory_to_target(
+            target_memory_bytes,
+            online_once,
+            read_online_memory_bytes,
+            || tokio::time::sleep(interval),
+            ONLINE_CPUMEM_MAX_RETRIES,
+        )
+        .await;
+    }
+
+    let settled = online_memory_legacy_settle(
+        online_once,
+        read_memtotal_bytes,
+        || tokio::time::sleep(interval),
+        ONLINE_CPUMEM_MAX_RETRIES,
+    )
+    .await?;
+    if !settled {
+        warn!(
+            logger,
+            "online_memory did not settle after {} retries (target_bytes={}, online_bytes={:?})",
+            ONLINE_CPUMEM_MAX_RETRIES,
+            target_memory_bytes,
+            read_online_memory_bytes()
+        );
+    }
     Ok(())
+}
+
+// Compatibility shim for upstream Go E2B envd (e.g. v0.5.x, or newer releases
+// launched with `-isnotfc`, which disables upstream envd's own memlimit
+// watcher). Those daemons write `memory.max`/`memory.high` once at template
+// boot using `total - min(total / 8, 128 MiB)` under `user` and `ptys`.
+// CubeSandbox's own `cube-envd` refreshes its child cgroups independently when
+// `MemTotal` changes; once all images migrate to `cube-envd`, this helper can
+// be removed.
+const ENVD_MEMORY_RESERVE_CAP_BYTES: u64 = 128 * 1024 * 1024;
+const ENVD_MEMORY_CHILD_CGROUPS: &[&str] = &["user", "ptys"];
+const ENVD_MEMORY_LIMIT_FILES: &[&str] = &["memory.max", "memory.high"];
+
+fn parse_memtotal_bytes(meminfo: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+}
+
+fn envd_cgroup_memory_limit_bytes(total_bytes: u64) -> Option<u64> {
+    let reserve = (total_bytes / 8).min(ENVD_MEMORY_RESERVE_CAP_BYTES);
+    total_bytes.checked_sub(reserve).filter(|&v| v > 0)
+}
+
+fn raise_envd_cgroup_memory_limits_in_dir(
+    logger: &Logger,
+    ctr_cg_dir: &std::path::Path,
+    new_limit: u64,
+) {
+    let new_limit_str = new_limit.to_string();
+    for child in ENVD_MEMORY_CHILD_CGROUPS {
+        let child_dir = ctr_cg_dir.join(child);
+        if !child_dir.is_dir() {
+            continue;
+        }
+        for file_name in ENVD_MEMORY_LIMIT_FILES {
+            let file_path = child_dir.join(file_name);
+            let current = match fs::read_to_string(&file_path) {
+                Ok(content) => content,
+                Err(_) => continue,
+            };
+            let current_limit = match current.trim().parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if current_limit < new_limit {
+                if let Err(err) = fs::write(&file_path, &new_limit_str) {
+                    warn!(
+                        logger,
+                        "failed to raise envd cgroup limit {}: {}",
+                        file_path.display(),
+                        err
+                    );
+                } else {
+                    info!(
+                        logger,
+                        "raised envd cgroup limit {}: {} -> {}",
+                        file_path.display(),
+                        current_limit,
+                        new_limit
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn refresh_container_envd_memory_cgroups(logger: &Logger, ctr: &LinuxContainer, new_limit: u64) {
+    let cg = match ctr.cgroup_manager.as_ref() {
+        Some(cg) => cg,
+        None => return,
+    };
+    let cg_path = match cg.get_cg_path("memory") {
+        Some(path) => path,
+        None => return,
+    };
+    raise_envd_cgroup_memory_limits_in_dir(logger, std::path::Path::new(&cg_path), new_limit);
 }
 
 #[cfg(test)]
@@ -619,6 +1000,25 @@ mod tests {
             s.unset_sandbox_storage(storage_path).is_err(),
             "Expects false as the reference counter should no exist."
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn record_container_storage_is_idempotent_per_container() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let mut s = Sandbox::new(&logger).unwrap();
+        let path = "/run/virtiofs/vol1";
+
+        s.record_container_storage("c1", path);
+        s.record_container_storage("c1", path);
+        assert_eq!(s.storages.get(path), Some(&1));
+        assert_eq!(s.container_mounts.get("c1").unwrap().len(), 1);
+
+        s.record_container_storage("c2", path);
+        assert_eq!(s.storages.get(path), Some(&2));
+
+        assert!(!s.unset_sandbox_storage(path).unwrap());
+        assert!(s.unset_sandbox_storage(path).unwrap());
     }
 
     fn create_dummy_opts() -> CreateOpts {
@@ -1035,5 +1435,334 @@ mod tests {
                 assert_eq!(test_result_val, result_val, "{}", msg);
             }
         }
+    }
+
+    #[test]
+    fn test_envd_cgroup_memory_limit_calculation() {
+        let meminfo = "MemTotal:        2097152 kB\nMemFree:         1024000 kB\n";
+        let total = parse_memtotal_bytes(meminfo).unwrap();
+        assert_eq!(total, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            envd_cgroup_memory_limit_bytes(total),
+            Some(2 * 1024 * 1024 * 1024 - 128 * 1024 * 1024)
+        );
+
+        let small = 512 * 1024 * 1024;
+        assert_eq!(
+            envd_cgroup_memory_limit_bytes(small),
+            Some(small - small / 8)
+        );
+        assert_eq!(parse_memtotal_bytes("MemFree: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn test_raise_envd_cgroup_memory_limits_in_dir() {
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let dir = tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let ptys_dir = dir.path().join("ptys");
+        fs::create_dir(&user_dir).unwrap();
+        fs::create_dir(&ptys_dir).unwrap();
+
+        fs::write(user_dir.join("memory.max"), "900000000\n").unwrap();
+        fs::write(user_dir.join("memory.high"), "900000000\n").unwrap();
+        fs::write(ptys_dir.join("memory.max"), "max\n").unwrap();
+        fs::write(ptys_dir.join("memory.high"), "3000000000\n").unwrap();
+
+        let target = 1_900_000_000u64;
+        raise_envd_cgroup_memory_limits_in_dir(&logger, dir.path(), target);
+
+        assert_eq!(
+            fs::read_to_string(user_dir.join("memory.max")).unwrap(),
+            target.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(user_dir.join("memory.high")).unwrap(),
+            target.to_string()
+        );
+        // "max" and already-larger limits are preserved untouched.
+        assert_eq!(
+            fs::read_to_string(ptys_dir.join("memory.max")).unwrap(),
+            "max\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ptys_dir.join("memory.high")).unwrap(),
+            "3000000000\n"
+        );
+    }
+
+    #[test]
+    fn test_parse_cpu_list_count() {
+        assert_eq!(parse_cpu_list_count("0\n"), Some(1));
+        assert_eq!(parse_cpu_list_count("0-3\n"), Some(4));
+        assert_eq!(parse_cpu_list_count("0-1,3,5-6"), Some(5));
+        assert_eq!(parse_cpu_list_count("0,2,4"), Some(3));
+        assert_eq!(parse_cpu_list_count(""), None);
+        assert_eq!(parse_cpu_list_count("   "), None);
+        assert_eq!(parse_cpu_list_count("3-1"), None);
+        assert_eq!(parse_cpu_list_count("0,,2"), None);
+        assert_eq!(parse_cpu_list_count("abc"), None);
+    }
+
+    #[test]
+    fn test_read_online_memory_bytes_from() {
+        let dir = tempdir().unwrap();
+        let block_size = 128 * 1024 * 1024u64; // 0x8000000
+        fs::write(dir.path().join("block_size_bytes"), "8000000\n").unwrap();
+        for idx in 0..8 {
+            let block = dir.path().join(format!("memory{}", idx));
+            fs::create_dir(&block).unwrap();
+            fs::write(block.join("online"), "1\n").unwrap();
+        }
+        // Offline block should not be counted.
+        let offline = dir.path().join("memory8");
+        fs::create_dir(&offline).unwrap();
+        fs::write(offline.join("online"), "0\n").unwrap();
+        // Non-numeric memory* entries should be ignored.
+        let ignored = dir.path().join("memory_probe");
+        fs::create_dir(&ignored).unwrap();
+        fs::write(ignored.join("online"), "1\n").unwrap();
+
+        assert_eq!(
+            read_online_memory_bytes_from(dir.path().to_str().unwrap()),
+            Some(8 * block_size)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_online_cpus_handles_guest_auto_online_and_delayed_acpi() {
+        // Case 1: guest/udev already auto-onlined all added vCPUs before RPC arrived.
+        let mut writes = 0u32;
+        let sleeps = std::cell::Cell::new(0u32);
+        let res = online_cpus_to_target(
+            4,
+            2,
+            |_| {
+                writes += 1;
+                Ok(0)
+            },
+            || Some(4),
+            || {
+                sleeps.set(sleeps.get() + 1);
+                async {}
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, 4);
+        assert_eq!(writes, 0);
+        assert_eq!(sleeps.get(), 0);
+
+        // Case 2: guest auto-onlined 1 of 2 added vCPUs (online=3), agent onlines the 4th.
+        let online = std::cell::Cell::new(3u32);
+        let mut requested_missing = Vec::new();
+        let sleeps2 = std::cell::Cell::new(0u32);
+        let res2 = online_cpus_to_target(
+            4,
+            2,
+            |missing| {
+                requested_missing.push(missing);
+                online.set(4);
+                Ok(1)
+            },
+            || Some(online.get()),
+            || {
+                sleeps2.set(sleeps2.get() + 1);
+                async {}
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2, 4);
+        assert_eq!(requested_missing, vec![1]);
+        assert_eq!(sleeps2.get(), 0);
+
+        // Case 3: ACPI hotplug arrives after 3 retries.
+        let pass = std::cell::Cell::new(0u32);
+        let online3 = std::cell::Cell::new(2u32);
+        let sleeps3 = std::cell::Cell::new(0u32);
+        let res3 = online_cpus_to_target(
+            4,
+            2,
+            |_| {
+                let p = pass.get();
+                pass.set(p + 1);
+                if p == 2 {
+                    online3.set(4);
+                    Ok(2)
+                } else {
+                    Ok(0)
+                }
+            },
+            || Some(online3.get()),
+            || {
+                sleeps3.set(sleeps3.get() + 1);
+                async {}
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res3, 4);
+        assert_eq!(sleeps3.get(), 2);
+
+        // Case 4: timeout when target vCPU count is never reached.
+        let sleeps4 = std::cell::Cell::new(0u32);
+        assert!(online_cpus_to_target(
+            4,
+            2,
+            |_| Ok(0),
+            || Some(2),
+            || {
+                sleeps4.set(sleeps4.get() + 1);
+                async {}
+            },
+            3,
+        )
+        .await
+        .is_err());
+        assert_eq!(sleeps4.get(), 2);
+
+        // Case 5: legacy shim fallback counts incremental writes.
+        let sleeps5 = std::cell::Cell::new(0u32);
+        let res5 = online_cpus_delta(
+            2,
+            |_| Ok(1),
+            || {
+                sleeps5.set(sleeps5.get() + 1);
+                async {}
+            },
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res5, 2);
+        assert_eq!(sleeps5.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_online_memory_target_driven_and_legacy_fallback() {
+        let gib = 1024 * 1024 * 1024u64;
+
+        // Case 1 (target-driven): kernel already auto-onlined all DIMMs before RPC -> 0 sleeps.
+        let mut writes = 0u32;
+        let sleeps = std::cell::Cell::new(0u32);
+        online_memory_to_target(
+            2 * gib,
+            || {
+                writes += 1;
+                Ok(0)
+            },
+            || Some(2 * gib),
+            || {
+                sleeps.set(sleeps.get() + 1);
+                async {}
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes, 0);
+        assert_eq!(sleeps.get(), 0);
+
+        // Case 2 (target-driven): ACPI DIMM delayed 5 passes (> 50ms) -> must NOT exit early.
+        let step = std::cell::Cell::new(0usize);
+        let online_bytes = std::cell::Cell::new(gib);
+        let sleeps2 = std::cell::Cell::new(0u32);
+        online_memory_to_target(
+            2 * gib,
+            || {
+                let p = step.get();
+                step.set(p + 1);
+                if p == 4 {
+                    online_bytes.set(gib + 512 * 1024 * 1024);
+                    Ok(4)
+                } else if p == 6 {
+                    online_bytes.set(2 * gib);
+                    Ok(4)
+                } else {
+                    Ok(0)
+                }
+            },
+            || Some(online_bytes.get()),
+            || {
+                sleeps2.set(sleeps2.get() + 1);
+                async {}
+            },
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(step.get(), 7);
+        assert_eq!(sleeps2.get(), 6);
+
+        // Case 3 (target-driven): target never reached returns Err so create fails explicitly.
+        let sleeps3 = std::cell::Cell::new(0u32);
+        assert!(online_memory_to_target(
+            2 * gib,
+            || Ok(0),
+            || Some(gib),
+            || {
+                sleeps3.set(sleeps3.get() + 1);
+                async {}
+            },
+            4,
+        )
+        .await
+        .is_err());
+        assert_eq!(sleeps3.get(), 3);
+
+        // Case 4 (legacy fallback, target == 0): delayed ACPI at pass 4 is still caught,
+        // then settles after 2 quiet passes post-change.
+        let step4 = std::cell::Cell::new(0usize);
+        let onlined_seq = [0, 0, 0, 0, 2, 0, 0, 0];
+        let mem_seq = [
+            gib,
+            gib,
+            gib,
+            gib,
+            gib,
+            gib + 256,
+            2 * gib,
+            2 * gib,
+            2 * gib,
+        ];
+        let sleeps4 = std::cell::Cell::new(0u32);
+        assert!(online_memory_legacy_settle(
+            || {
+                let idx = step4.get();
+                let v = onlined_seq[idx.min(onlined_seq.len() - 1)];
+                step4.set(idx + 1);
+                Ok(v)
+            },
+            || Some(mem_seq[step4.get().min(mem_seq.len() - 1)]),
+            || {
+                sleeps4.set(sleeps4.get() + 1);
+                async {}
+            },
+            20,
+        )
+        .await
+        .unwrap());
+        assert_eq!(step4.get(), 8);
+        assert_eq!(sleeps4.get(), 7);
+
+        // Case 5 (legacy fallback, target == 0): no change ever observed waits
+        // MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE passes rather than exiting after 1 sleep.
+        let sleeps5 = std::cell::Cell::new(0u32);
+        assert!(online_memory_legacy_settle(
+            || Ok(0),
+            || Some(2 * gib),
+            || {
+                sleeps5.set(sleeps5.get() + 1);
+                async {}
+            },
+            20,
+        )
+        .await
+        .unwrap());
+        assert_eq!(sleeps5.get(), MEMORY_SETTLE_QUIET_PASSES_BEFORE_CHANGE - 1);
     }
 }

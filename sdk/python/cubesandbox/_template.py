@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict
+import warnings
 
 import requests
 
@@ -230,6 +231,8 @@ class Template:
         probe_path: str | None = None,
         cpu_count: int | None = None,
         memory_mb: int | None = None,
+        max_cpu_count: int | None = None,
+        max_memory_mb: int | None = None,
         envs: Dict[str, str] | None = None,
         allow_internet_access: bool | None = None,
         network_type: str | None = None,
@@ -268,8 +271,15 @@ class Template:
             exposed_ports: Container ports to expose.
             probe_port: HTTP probe port.
             probe_path: HTTP probe path.
-            cpu_count: CPU in millicores. Sent as CubeAPI ``cpu``.
+            cpu_count: CPU in **millicores** (NOT vCPU count — e.g. ``2000`` =
+                2 vCPUs). Sent as CubeAPI ``cpu``.
             memory_mb: Memory limit in MiB for the sandbox.
+            max_cpu_count: Maximum hotplug vCPU ceiling in **millicores** (NOT
+                vCPU count — e.g. ``8000`` = 8 vCPUs; whole vCPUs, x86_64 only).
+                Sent as CubeAPI ``maxCpu``.
+            max_memory_mb: Maximum hotplug memory ceiling in MiB (delta above
+                ``memory_mb`` must be a multiple of 128 MiB, x86_64 only). Sent as
+                CubeAPI ``maxMemory``.
             envs: Environment variables baked into the template.
             allow_internet_access: Whether sandboxes from this template may access internet.
             network_type: Network mode for the generated template, e.g. ``"tap"``.
@@ -279,10 +289,12 @@ class Template:
             command: Override container ENTRYPOINT.
             args: Override container CMD args.
             dns: Container DNS nameservers.
-            allow_out: Allowed outbound CIDRs for CubeVS egress policy.
+            allow_out: Allowed outbound targets for CubeVS egress policy: IPv4
+                addresses/CIDRs, domains, or port-scoped entries such as
+                ``"203.0.113.10:993:tcp"`` / ``"example.com:icmp"``.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
-            backend: CoW backend for this template ("xfs" | "s3"). Omitted keeps xfs.
+            backend: CoW backend for this template (``"xfs"`` | ``"jfs"`` | ``"s3"``; ``"s3"`` is deprecated and scheduled for removal in v1.0.0, use ``"jfs"``). Omitted keeps ``xfs``.
             user: Container user for the template build and later sandboxes.
                 ``uid``, ``uid:gid``, ``username``, or ``username:gid``. The group
                 must be numeric. Omitted keeps the default root user.
@@ -327,6 +339,10 @@ class Template:
             payload["cpu"] = cpu_count
         if memory_mb is not None:
             payload["memory"] = memory_mb
+        if max_cpu_count is not None:
+            payload["maxCpu"] = max_cpu_count
+        if max_memory_mb is not None:
+            payload["maxMemory"] = max_memory_mb
         if envs is not None:
             payload["env"] = [f"{key}={value}" for key, value in envs.items()]
         if allow_internet_access is not None:
@@ -352,6 +368,12 @@ class Template:
         if enable_ivshmem is not None:
             payload["enableIvshmem"] = enable_ivshmem
         if backend is not None:
+            if isinstance(backend, str) and backend.strip().lower() == "s3":
+                warnings.warn(
+                    "backend='s3' (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend='jfs'.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
             payload["backend"] = backend
         if user is not None:
             payload["user"] = user

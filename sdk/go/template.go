@@ -7,10 +7,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
+)
+
+var (
+	s3DeprecatedWarnOnce sync.Once
+	s3DeprecatedLogf     = log.Printf
 )
 
 type TemplateBuildJob struct {
@@ -66,15 +73,20 @@ type TemplateBuildStatus struct {
 }
 
 type BuildTemplateOptions struct {
-	Image               string
-	Name                string
-	InstanceType        string
-	WritableLayerSize   string
-	ExposedPorts        []uint16
-	ProbePort           *uint16
-	ProbePath           string
-	CPU                 *uint32
-	Memory              *uint32
+	Image             string
+	Name              string
+	InstanceType      string
+	WritableLayerSize string
+	ExposedPorts      []uint16
+	ProbePort         *uint16
+	ProbePath         string
+	CPU               *uint32
+	Memory            *uint32
+	// MaxCPU is the maximum hotplug vCPU ceiling in millicores (NOT vCPU count
+	// — e.g. 8000 = 8 vCPUs; positive multiple of 1000, x86_64 only).
+	MaxCPU *uint32
+	// MaxMemory is the maximum hotplug memory ceiling in MiB (128 MiB delta alignment, x86_64 only).
+	MaxMemory           *uint32
 	Env                 map[string]string
 	AllowInternetAccess *bool
 	NetworkType         string
@@ -86,7 +98,8 @@ type BuildTemplateOptions struct {
 	DNS                 []string
 	AllowOut            []string
 	DenyOut             []string
-	Backend             string
+	// Backend selects the CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+	Backend string
 	// User is the container user for the template build and later sandboxes:
 	// uid, uid:gid, username, or username:gid. The group must be numeric.
 	User string
@@ -212,6 +225,12 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 	if opts.Memory != nil {
 		payload["memory"] = *opts.Memory
 	}
+	if opts.MaxCPU != nil {
+		payload["maxCpu"] = *opts.MaxCPU
+	}
+	if opts.MaxMemory != nil {
+		payload["maxMemory"] = *opts.MaxMemory
+	}
 	if env := templateEnvList(opts.Env); len(env) > 0 {
 		payload["env"] = env
 	}
@@ -246,6 +265,15 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 		payload["denyOut"] = append([]string(nil), opts.DenyOut...)
 	}
 	if backend := strings.TrimSpace(opts.Backend); backend != "" {
+		if strings.EqualFold(backend, "s3") {
+			s3DeprecatedWarnOnce.Do(func() {
+				s3DeprecatedLogf(
+					"cubesandbox: WARNING: backend=%q (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend=%q",
+					backend,
+					"jfs",
+				)
+			})
+		}
 		payload["backend"] = backend
 	}
 	if user := strings.TrimSpace(opts.User); user != "" {

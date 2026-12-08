@@ -19,5 +19,5 @@
 #   git tag guest-image-v1.0.0 && git push origin guest-image-v1.0.0
 kernel_bm_amd64: kernel-release-261012-1
 kernel_bm_arm64: kernel-release-261012-1
-kernel_pvm: kernel-release-261012-1
+kernel_pvm: kernel-release-20261208-1
 guest_image: guest-image-260820-1

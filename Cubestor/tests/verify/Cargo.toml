@@ -1,0 +1,16 @@
+[package]
+name = "cubestor-verify"
+version = "0.9.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Chengguang Xu <charliecgxu@tencent.com>"]
+publish = false
+description = "Regression, fault, performance, and soak verification for Cubestor"
+
+[[bin]]
+name = "cubestor-verify"
+path = "src/main.rs"
+
+[dependencies]
+cubestor = { path = "../.." }
+libc = "0.2"

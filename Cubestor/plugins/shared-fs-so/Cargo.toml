@@ -1,0 +1,15 @@
+[package]
+name = "cubestor-shared-fs-so"
+version = "0.9.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Reference shared-fs C ABI plugin for cubestor"
+
+[lib]
+name = "cubestor_shared_fs_so"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"

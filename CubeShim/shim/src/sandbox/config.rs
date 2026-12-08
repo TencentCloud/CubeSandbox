@@ -18,6 +18,8 @@ use crate::sandbox::pmem::{Pmem, ANNO_PMEM};
 pub const ANNO_VM_RES: &str = "cube.vmmres";
 pub const ANNO_VMM_FS: &str = "cube.fs";
 pub const ANNO_VIRTIOFS: &str = "cube.virtiofs";
+/// Per-volume devices. Older shims ignore this key and keep using ANNO_VIRTIOFS.
+pub const ANNO_VIRTIOFS_VOLUMES: &str = "cube.virtiofs.volumes";
 pub const ANNO_CUBE_VIPS: &str = "cube.net.vips";
 pub const ANNO_SNAPSHOT_DISABLE: &str = "cube.snapshot.disable";
 pub const ANNO_SNAPSHOT_NOTIFY: &str = "cube.snapshot.healthcheck";
@@ -229,10 +231,16 @@ impl Config {
             ));
         }
 
-        let mut virtiofs = Vec::new();
-        if let Some(anno) = anno.get(ANNO_VIRTIOFS) {
-            virtiofs = Utils::anno_to_obj::<Vec<VirtioFs>>(anno)?;
-        }
+        // New Cubelet sends cube.virtiofs.volumes. An older Cubelet sends
+        // virtio_ro/virtio_rw; those channels are expanded into one device per
+        // directory. This shim does not create virtio_rw.
+        let virtiofs = super::virtiofs_tag::load_virtiofs_devices(
+            anno.get(ANNO_VIRTIOFS_VOLUMES).map(String::as_str),
+            anno.get(ANNO_VIRTIOFS).map(String::as_str),
+            anno.get(crate::container::rootfs::ANNOTATION_K_ROOTFS_INFO)
+                .map(String::as_str),
+            anno.get("cube.propagation.exec.mounts").map(String::as_str),
+        )?;
         let extra_kernel_params = if let Some(params) = anno.get(ANNO_VM_KERNEL_CMDLINE_APPEND) {
             let params_vec = Utils::anno_to_obj::<Vec<String>>(params)?;
             params_vec
@@ -290,21 +298,108 @@ pub struct VmResource {
     pub preserve_memory: u64,
     #[serde(default)]
     pub snap_memory: u64,
+    #[serde(default)]
+    pub max_cpu: u32,
+    #[serde(default)]
+    pub max_memory: u64,
+    #[serde(default)]
+    pub snap_cpu: u32,
+}
+
+impl VmResource {
+    pub fn effective_snap_cpu(&self) -> u32 {
+        if self.snap_cpu > 0 {
+            self.snap_cpu
+        } else {
+            self.cpu
+        }
+    }
+
+    pub fn effective_snap_memory(&self) -> u64 {
+        if self.snap_memory > 0 {
+            self.snap_memory
+        } else {
+            self.memory
+        }
+    }
+
+    pub fn effective_max_cpu(&self) -> u32 {
+        if self.max_cpu > 0 {
+            self.max_cpu
+        } else {
+            self.cpu.max(self.effective_snap_cpu())
+        }
+    }
+
+    pub fn effective_max_memory(&self) -> u64 {
+        if self.max_memory > 0 {
+            self.max_memory
+        } else {
+            self.memory.max(self.effective_snap_memory())
+        }
+    }
+
+    pub fn needs_resize(&self) -> bool {
+        self.cpu > self.effective_snap_cpu() || self.memory > self.effective_snap_memory()
+    }
+
+    pub fn has_hotplug_limits(&self) -> bool {
+        self.effective_max_cpu() > self.effective_snap_cpu()
+            || self.effective_max_memory() > self.effective_snap_memory()
+    }
+
+    /// Rejects dynamic CPU/memory hotplug limits or post-restore resize on
+    /// non-x86_64 hosts, where Cloud Hypervisor direct-kernel boot does not
+    /// support ACPI CPU/memory hotplug.
+    pub fn validate_arch_support(&self, arch: &str) -> CResult<()> {
+        if arch == "x86_64" || (!self.needs_resize() && !self.has_hotplug_limits()) {
+            return Ok(());
+        }
+        Err(format!(
+            "dynamic VM CPU/memory hotplug resize is only supported on x86_64/amd64 hosts (current arch: {})",
+            arch
+        )
+        .into())
+    }
+
+    pub fn validate_host_arch(&self) -> CResult<()> {
+        self.validate_arch_support(std::env::consts::ARCH)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Fs {
     pub backendfs_config: Option<BackendFsConfig>,
+    #[serde(default)]
     pub rate_limiter_config: Option<RateLimiterConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct VirtioFsMount {
+    pub container_path: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct VirtioFs {
     pub id: String,
-    #[serde(default)]
+    /// Legacy channel mount (`virtio_ro` / `virtio_rw`). Empty for a per-volume
+    /// device, which is mounted by tag under `/run/virtiofs/<id>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub propagation_mount_name: String,
+    /// Set by the shim after a hot-add. Cubelet does not send it. Empty means
+    /// mount by tag.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pci_bdf: String,
     pub backendfs_config: Option<BackendFsConfig>,
+    /// Present only when filesystem QoS is set. Absent means no limiter.
+    #[serde(default)]
     pub rate_limiter_config: Option<RateLimiterConfig>,
+    /// Container paths this device is mounted at. Empty when the guest memory
+    /// already has the mount and the shim only reconnects the host backend.
+    #[serde(default)]
+    pub mounts: Vec<VirtioFsMount>,
 }
 
 #[cfg(test)]
@@ -551,5 +646,81 @@ mod tests {
                 .unwrap()
                 .use_passfd_io
         );
+    }
+
+    #[test]
+    fn test_vm_resource_resize_helpers() {
+        let base = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            snap_memory: 1024,
+            ..Default::default()
+        };
+        assert_eq!(base.effective_snap_cpu(), 2);
+        assert_eq!(base.effective_max_cpu(), 2);
+        assert_eq!(base.effective_max_memory(), 1024);
+        assert!(!base.needs_resize());
+
+        let resized = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            snap_cpu: 2,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert_eq!(resized.effective_snap_cpu(), 2);
+        assert_eq!(resized.effective_snap_memory(), 1024);
+        assert_eq!(resized.effective_max_cpu(), 8);
+        assert_eq!(resized.effective_max_memory(), 4096);
+        assert!(resized.needs_resize());
+        assert!(resized.has_hotplug_limits());
+
+        // Explicit max_cpu/max_memory values are preserved verbatim (not silently raised).
+        let explicit = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            max_cpu: 2,
+            max_memory: 1024,
+            ..Default::default()
+        };
+        assert_eq!(explicit.effective_max_cpu(), 2);
+        assert_eq!(explicit.effective_max_memory(), 1024);
+    }
+
+    #[test]
+    fn test_vm_resource_validate_arch_support() {
+        let cold_base = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            ..Default::default()
+        };
+        assert!(!cold_base.needs_resize());
+        assert!(!cold_base.has_hotplug_limits());
+        assert!(cold_base.validate_arch_support("aarch64").is_ok());
+
+        let with_max = super::VmResource {
+            cpu: 2,
+            memory: 1024,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert!(with_max.validate_arch_support("x86_64").is_ok());
+        assert!(with_max.validate_arch_support("aarch64").is_err());
+
+        let with_resize = super::VmResource {
+            cpu: 4,
+            memory: 2048,
+            snap_cpu: 2,
+            snap_memory: 1024,
+            max_cpu: 8,
+            max_memory: 4096,
+            ..Default::default()
+        };
+        assert!(with_resize.validate_arch_support("x86_64").is_ok());
+        assert!(with_resize.validate_arch_support("aarch64").is_err());
     }
 }

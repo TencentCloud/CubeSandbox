@@ -213,7 +213,14 @@ test_uninstall_preserves_container_images() {
 }
 
 test_unit_dependency_order() {
-  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-proxy.service" "After=docker.service network-online.target cube-sandbox-redis.service cube-sandbox-dns.service cube-sandbox-cube-lifecycle-manager.service"
+  assert_not_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-control.target" "cube-sandbox-cube-lifecycle-manager.service"
+  assert_not_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-proxy.service" "cube-sandbox-cube-lifecycle-manager.service"
+  [[ ! -e "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-lifecycle-manager.service" ]] || fail 'retired executor unit is still packaged'
+  # Route invalidation requires registration and the admin credential.
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh" 'CUBE_PROXY_REGISTRY_ENABLE=0'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubemaster-start.sh" 'load_idle_role_env cubemaster'
+  assert_contains "${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template" 'CUBE_PROXY_ADMIN_TOKEN:'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/systemd/cube-api-start.sh" 'load_idle_role_env'
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubemaster.service" "After=network-online.target cube-sandbox-mysql.service cube-sandbox-redis.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-api.service" "After=network-online.target cube-sandbox-cubemaster.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-webui.service" "After=docker.service network-online.target cube-sandbox-cubemaster.service cube-sandbox-cubeops.service"
@@ -283,13 +290,32 @@ test_quickcheck_probes_are_race_tolerant() {
   assert_not_contains "${path}" 'test -S "/data/cubelet/cubelet.sock"'
 }
 
-# The targets only Wants= the net unit, so quickcheck is what turns a failed
+# The targets only Wants= the egress units, so quickcheck is what turns a failed
 # start into a failed install.
 test_quickcheck_checks_egress_net_unit() {
   local path="${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh"
 
   assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress-net.service"
+  assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress.service"
+  assert_contains "${path}" 'check_container_ready "${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"'
+  assert_contains "${path}" 'check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"'
   assert_contains "${path}" "check_unit_active cube-sandbox-cubelet.service"
+}
+
+# StartLimitIntervalSec must exceed Burst * (prepare timeout + RestartSec) so
+# repeated ExecStartPre failures hit start-limit instead of looping forever.
+test_cube_egress_unit_bounds_restart_loop() {
+  local unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-egress.service"
+  local interval burst restart_sec
+
+  interval="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitIntervalSec"{print $2}' "${unit}")"
+  burst="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitBurst"{print $2}' "${unit}")"
+  restart_sec="$(awk -F= '/^RestartSec=/{gsub(/s$/,"",$2); print $2}' "${unit}")"
+
+  [[ "${interval}" =~ ^[0-9]+$ && "${burst}" =~ ^[0-9]+$ && "${restart_sec}" =~ ^[0-9]+$ ]] \
+    || fail "cube-sandbox-cube-egress.service must set numeric StartLimitIntervalSec/StartLimitBurst in [Unit]"
+  (( burst > 0 && interval > burst * (60 + restart_sec) )) \
+    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare timeout"
 }
 
 # Source quickcheck.sh for its helper functions (its probe sequence is guarded
@@ -980,12 +1006,10 @@ test_external_redis_sentinel_wiring() {
   local up_deps="${ONE_CLICK_DIR}/scripts/one-click/up-with-deps.sh"
   local up_support="${ONE_CLICK_DIR}/scripts/one-click/up-support.sh"
   local up_proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
-  local up_lcm="${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh"
   local quickcheck="${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
   local global_conf="${ONE_CLICK_DIR}/cubeproxy/global.conf.template"
   local proxy_compose="${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template"
-  local lcm_compose="${ONE_CLICK_DIR}/cube-lifecycle-manager/docker-compose.yaml.template"
   local postcheck="${ONE_CLICK_DIR}/scripts/systemd/redis-postcheck.sh"
 
   assert_contains "${env_example}" "CUBE_EXTERNAL_REDIS_MASTER_NAME"
@@ -1105,9 +1129,7 @@ test_external_redis_sentinel_wiring() {
   assert_contains "${up_support}" "do not run compose down"
   assert_not_contains "${up_support}" "down --remove-orphans"
   assert_contains "${up_deps}" "CUBE_PROXY_REDIS_MASTER_NAME"
-  assert_contains "${up_deps}" "CUBE_LCM_REDIS_MASTER_NAME"
   assert_contains "${up_deps}" "CUBE_PROXY_REDIS_SENTINEL_NODES"
-  assert_contains "${up_lcm}" "CUBE_LCM_REDIS_MASTER_NAME"
   assert_contains "${up_proxy}" "CUBE_PROXY_REDIS_MASTER_NAME"
   assert_contains "${up_proxy}" "__CUBE_PROXY_REDIS_MASTER_NAME__"
   assert_contains "${up_proxy}" "__CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES__"
@@ -1142,8 +1164,6 @@ test_external_redis_sentinel_wiring() {
   assert_contains "${global_conf}" "redis_sentinel_nodes"
   assert_contains "${proxy_compose}" "CUBE_PROXY_REGISTRY_REDIS_MASTER_NAME"
   assert_contains "${proxy_compose}" "CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES"
-  assert_contains "${lcm_compose}" "CUBE_LCM_REDIS_MASTER_NAME"
-  assert_contains "${lcm_compose}" "CUBE_LCM_REDIS_SENTINEL_NODES"
 }
 
 test_webui_postcheck_skips_when_disabled() {
@@ -1165,18 +1185,16 @@ SH
 
 test_cube_runtime_images_prefer_local_cache() {
   local proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
-  local lcm="${ONE_CLICK_DIR}/scripts/one-click/up-cube-lifecycle-manager.sh"
   local egress="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh"
   local path
 
-  for path in "${proxy}" "${lcm}" "${egress}"; do
+  for path in "${proxy}" "${egress}"; do
     assert_contains "${path}" 'if docker_image_exists "${'
     assert_contains "${path}" 'log "using local image ${'
     assert_contains "${path}" 'log "local image not found; pulling ${'
   done
 
   assert_not_contains "${proxy}" 'log "pulling ${CUBE_PROXY_IMAGE}"'
-  assert_not_contains "${lcm}" 'log "pulling ${CUBE_LCM_IMAGE}"'
   assert_not_contains "${egress}" 'log "pulling image ${CUBE_EGRESS_IMAGE}"'
 }
 
@@ -1199,6 +1217,258 @@ test_mask_external_dep_services_remove_then_mask() {
   assert_contains "${path}" "systemctl daemon-reload"
 }
 
+test_cubestor_release_and_runtime_wiring() {
+  local builder="${ONE_CLICK_DIR}/build-release-bundle-builder.sh"
+  local bundle="${ONE_CLICK_DIR}/build-release-bundle.sh"
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  local cubelet_config="${ONE_CLICK_DIR}/scripts/common/cubelet_config.sh"
+  local cubelet_start="${ONE_CLICK_DIR}/scripts/systemd/cubelet-start.sh"
+  local mount_sh="${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh"
+  local release_images_wf="${ONE_CLICK_DIR}/../../.github/workflows/release-docker-images.yml"
+
+  # Only cubestorcli is built and packaged as a host binary; cubestord runs as
+  # a Docker container image built and published via release-docker-images.yml.
+  assert_contains "${builder}" 'track_cubestor'
+  assert_contains "${builder}" '/workspace/Cubestor/target/release/cubestorcli'
+  assert_not_contains "${builder}" '/workspace/Cubestor/target/release/cubestord'
+  assert_contains "${bundle}" '"${PACKAGE_ROOT}/cubestor/bin/cubestorcli"'
+  assert_not_contains "${bundle}" '"${PACKAGE_ROOT}/cubestor/bin/cubestord"'
+  assert_contains "${bundle}" '"${PACKAGE_ROOT}/scripts/cubestor"'
+  assert_contains "${install_sh}" 'install -m 0755 "${cubestor_payload}/bin/cubestorcli" /usr/local/bin/cubestorcli'
+  assert_not_contains "${install_sh}" 'install -m 0755 "${cubestor_payload}/bin/cubestord" /usr/local/bin/cubestord'
+  assert_file "${ONE_CLICK_DIR}/cubestord/Dockerfile"
+  assert_file "${ONE_CLICK_DIR}/cubestord/Dockerfile.dockerignore"
+  assert_contains "${release_images_wf}" '"dockerfile": "deploy/one-click/cubestord/Dockerfile"'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_not_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_PATH='
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${install_sh}" 'systemctl restart cube-sandbox-cubestor.service'
+  assert_contains "${mount_sh}" 'CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${mount_sh}" 'CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_contains "${mount_sh}" 'if docker image inspect "${CUBESTORD_IMAGE}" >/dev/null 2>&1; then'
+  # The documented workflow flips ONE_CLICK_ENABLE_CUBESTOR=1 *after* install, so
+  # cubestorcli must be staged whenever the payload exists, not only when the
+  # installer-time toggle is already on.
+  assert_contains "${install_sh}" 'if [[ -d "${cubestor_payload}" ]]; then'
+  assert_contains "${install_sh}" 'ONE_CLICK_ENABLE_CUBESTOR=1 but the release bundle has no cubestor payload'
+  # The share dir is bind-mounted onto itself, so findmnt -T returns the
+  # underlying XFS mount plus the JuiceFS entries: the readiness probe must
+  # match a line, not compare the whole output.
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_MOUNT_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MOUNT_OPTS=--writeback=false'
+  assert_contains "${env_example}" 'ONE_CLICK_ENABLE_CUBESTOR=1'
+  assert_contains "${install_sh}" 'ONE_CLICK_ENABLE_CUBESTOR="${ONE_CLICK_ENABLE_CUBESTOR:-1}"'
+  assert_contains "${install_sh}" 'check_cubestor_preflight'
+  assert_contains "${install_sh}" 'bash "${INSTALL_PREFIX}/scripts/cubestor/init.sh"'
+  assert_contains "${install_sh}" 'scripts/cubestor/enable.sh'
+  assert_file "${ONE_CLICK_DIR}/scripts/cubestor/enable.sh"
+  assert_contains "${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh" 'check_unit_active cube-sandbox-cubestor.service'
+  assert_contains "${mount_sh}" 'Cubestor requires JuiceFS writeback disabled'
+  # Upgrade merge migrates host-binary cubestord defaults to container defaults,
+  # updates old official TCR tags, drops CUBE_CUBESTOR_CUBESTORD_PATH, and keeps
+  # custom operator images intact.
+  local old_env="${TMP_DIR}/cubestor-old.env"
+  local merged_env="${TMP_DIR}/cubestor-merged.env"
+  local merged_diff="${TMP_DIR}/cubestor-merged.diff"
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
+CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
+CUBE_CUBESTOR_CUBESTORD_IMAGE=
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom'
+  local cubestor_unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cubestor.service"
+  assert_contains "${cubestor_unit}" 'grep -qx "fuse.juicefs"'
+  assert_not_contains "${cubestor_unit}" 'test "$(findmnt'
+  # Systemd expands single-dollar ${var} in ExecStartPost before bash sees it;
+  # shell-local variables must be escaped as $${var} or readiness loops forever.
+  assert_contains "${cubestor_unit}" '$${ctl}'
+  assert_contains "${cubestor_unit}" '$${ready}'
+  assert_not_contains "${cubestor_unit}" '"${ctl}"'
+  assert_not_contains "${cubestor_unit}" '"${ready}"'
+  assert_contains "${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh" '/usr/local/bin/cubestorcli'
+  assert_contains "${env_example}" 'CUBE_JFS_MOUNT_PATH=/data/cubelet/storage/jfs'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_LOCAL_DIR=/data/cubelet/storage/cubestor/local'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_SHARE_DIR=/data/cubelet/storage/cubestor/share'
+  # An upgrade replaces config.toml, so Cubelet's own start path must re-apply
+  # cow.cubestor from .one-click.env; otherwise a working Cubestor backend silently
+  # comes back disabled ("cubestor storage is not configured").
+  assert_contains "${cubelet_config}" 'write_cubelet_cubestor_config()'
+  assert_contains "${cubelet_start}" 'write_cubelet_cubestor_config'
+  assert_contains "${cubelet_start}" '${ONE_CLICK_ENABLE_CUBESTOR:-0}'
+  # The MinIO unit must create the artifact bucket: no blobstore call site
+  # enables create_bucket, so a missing bucket only surfaces after an ext4 build.
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 's3_bucket.py'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3_BUCKET'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3LVOL_BUCKET'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_OPS_S3_BUCKET'
+  # The local layer is capped with an XFS project quota (default 1024G). Keep the
+  # env default, the apply call on every service start, and the failure checks
+  # wired together: dropping any one of them silently removes the cap.
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_LOCAL_QUOTA=1024G'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_LOCAL_QUOTA="${CUBE_CUBESTOR_LOCAL_QUOTA:-1024G}"'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA"'
+  assert_contains "${install_sh}" 'source "${SCRIPT_DIR}/scripts/common/cubestor_quota.sh"'
+  assert_contains "${install_sh}" 'check_cubestor_quota_preflight'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'cubestor_quota_apply "${LOCAL_DIR}"'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'cubestor_quota_describe'
+  # Both `check.sh dep` and end-to-end `check.sh` treat local XFS prjquota as
+  # advisory: emit a mild warning without remediation steps or aborting.
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'dep_warn'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'mounted without XFS prjquota'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'prjquota_enable_steps'
+  assert_not_contains "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" 'die "CUBE_CUBESTOR_LOCAL_QUOTA='
+  # prjquota cannot be turned on by remounting, so the helper must probe the
+  # quota state instead of assuming success, and the documented fstab hint must
+  # name prjquota explicitly.
+  assert_contains "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "state -p"
+  assert_contains "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "prjquota"
+  # Descriptor limit: systemd does not expand ${VAR} in unit files, so the unit
+  # must leave the hard limit at the kernel ceiling and the entrypoint raises
+  # only the soft limit from the env. Dropping either half silently caps the knob.
+  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubestor.service" 'LimitNOFILE=524288:infinity'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'apply_nofile_limit'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MAX_OPEN_FILES'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES"'
+  # Reclaim defaults to level 2 (level 1 only drops orphans, so a busy node grows
+  # until the disk fills) with the documented 10G/100G free-space watermarks.
+  # These are one-click env defaults only: cubestor-mount.sh writes them into
+  # cubestor.conf on each start, so cubestord's own default (level 1) stays
+  # untouched for hand-run deployments.
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM=2'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_LOW=10G'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_HIGH=100G'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"'
+  # The env -> cubestor.conf bridge is what makes those values effective.
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'for key in reclaim reclaim-low reclaim-high'
+  # Cubelet bounds metadata calls tightly and `sync` separately: sharing one
+  # value either aborts healthy publishes or hides a wedged cubestord.
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_SYNC_TIMEOUT_MS="${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-300000}"'
+  assert_contains "${cubelet_start}" 'CUBE_CUBESTOR_SYNC_TIMEOUT_MS'
+  assert_contains "${cubelet_config}" 'sync_timeout_ms'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'sync_timeout_ms = 300000'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'command_timeout_ms = 30000'
+  # The helper ships with scripts/common, which the bundle already copies; a
+  # dedicated copy step would drift from that single source.
+  assert_contains "${bundle}" 'copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${PACKAGE_ROOT}/scripts/common"'
+}
+
+test_retired_executor_guard() (
+  local prefix="${TMP_DIR}/old-install"
+  local old_unit="cube-sandbox-cube-lifecycle-manager.service"
+  require_executor_drain_ack "${prefix}" 0
+  mkdir -p "${prefix}/cube-lifecycle-manager"
+  if (require_executor_drain_ack "${prefix}" 0) 2>/dev/null; then fail 'overwrote old executor without drain acknowledgement'; fi
+  require_executor_drain_ack "${prefix}" 1
+  docker() { [[ ${docker_rc:-0} == 0 ]] || return 1; printf '%s\n' "${mock_containers:-}"; }
+  systemctl() {
+    [[ ${systemctl_rc:-0} == 0 ]] || return 1
+    case "$1" in
+      list-units)
+        printf '%s\n' "${mock_units:-sshd.service loaded active running}"
+        ;;
+      list-unit-files)
+        # Emulate systemd 255: filtered pattern queries exit 1 on 0 matches.
+        local arg
+        for arg in "$@"; do
+          case "${arg}" in
+            --state=*|*.service) return 1 ;;
+          esac
+        done
+        printf '%s\n' "${mock_unit_files:-sshd.service enabled enabled}"
+        ;;
+      *) return 1 ;;
+    esac
+  }
+  pgrep() { return "${proc_rc:-1}"; }
+  # Fresh install: unit absent from both list-units and list-unit-files.
+  check_retired_executor_absent
+  # Disabled upgrade: unit present in list-unit-files as disabled and inactive.
+  mock_units="${old_unit} loaded inactive dead" mock_unit_files="${old_unit} disabled enabled" check_retired_executor_absent
+  if (proc_rc=0 check_retired_executor_absent) 2>/dev/null; then fail 'allowed unmanaged executor process'; fi
+  if (proc_rc=2 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unknown process state'; fi
+  if (mock_containers='custom private/image:v1 cube-lifecycle-manager' check_retired_executor_absent) 2>/dev/null; then fail 'allowed renamed compose executor'; fi
+  if (mock_containers='custom registry/cube-lifecycle-manager:v1 ' check_retired_executor_absent) 2>/dev/null; then fail 'allowed retired image'; fi
+  if (mock_containers='cube-lifecycle-manager ' check_retired_executor_absent) 2>/dev/null; then fail 'allowed unmanaged executor'; fi
+  if (mock_units="${old_unit} loaded activating auto-restart" check_retired_executor_absent) 2>/dev/null; then fail 'allowed restarting executor'; fi
+  if (mock_unit_files="${old_unit} enabled enabled" check_retired_executor_absent) 2>/dev/null; then fail 'allowed enabled executor unit'; fi
+  if (mock_unit_files="${old_unit} enabled-runtime enabled" check_retired_executor_absent) 2>/dev/null; then fail 'allowed runtime-enabled executor unit'; fi
+  if (systemctl_rc=1 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unavailable systemd'; fi
+  if (docker_rc=1 check_retired_executor_absent) 2>/dev/null; then fail 'accepted unknown container state'; fi
+)
+
+test_node_lifecycle_credentials() (
+  local dir="${TMP_DIR}/idle" admin output
+  admin=$(printf 'c%.0s' {1..64})
+  mkdir -m 0700 "${dir}"
+  umask 077
+  # Emulate a root-owned temp directory on unprivileged CI only; permissions
+  # are real in both cases. No files under the system credentials path change.
+  if (( EUID != 0 )); then
+    stat() { command stat "$@" | sed "s/^${EUID}:/0:/"; }
+  fi
+  if (load_idle_role_env cubemaster "${dir}") 2>/dev/null; then fail 'accepted missing master secret'; fi
+  # Compute-only hosts do not need lifecycle secret files.
+  validate_idle_host_credentials compute "${dir}"
+  printf 'CUBE_PROXY_ADMIN_TOKEN=%s\n' "${admin}" > "${dir}/cubemaster.env"
+  printf 'CUBE_IDLE_MASTER_ADDR=127.0.0.1:8089\nCUBE_PROXY_ADMIN_TOKEN=%s\n' "${admin}" > "${dir}/cube-proxy.env"
+  validate_idle_host_credentials control "${dir}"
+  # Exercise the clean env -i boundary used by the old pidfile entry points.
+  # Only redirect the credential directory; use the actual parser in the child.
+  local ONE_CLICK_RUNTIME_SCRIPT_DIR="${TMP_DIR}/pid-launch/one-click"
+  mkdir -p "${ONE_CLICK_RUNTIME_SCRIPT_DIR}" "${TMP_DIR}/pid-launch/common"
+  {
+    printf 'source %q\n' "${ONE_CLICK_DIR}/scripts/common/validation.sh"
+    if (( EUID != 0 )); then declare -f stat; fi
+    declare -f load_idle_role_env | sed '1s/load_idle_role_env/read_test_role/'
+    printf 'load_idle_role_env() { read_test_role "$1" %q; }\n' "${dir}"
+  } > "${TMP_DIR}/pid-launch/common/validation.sh"
+  start_with_pidfile cubemaster '[[ -n $CUBE_PROXY_ADMIN_TOKEN ]]'
+  wait "$(<"${RUNTIME_DIR}/cubemaster.pid")" || fail 'pidfile Master role is incomplete'
+  CUBE_SANDBOX_NODE_ID=node-a start_with_pidfile cubelet '[[ $CUBE_SANDBOX_NODE_ID == node-a && ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  wait "$(<"${RUNTIME_DIR}/cubelet.pid")" || fail 'pidfile Cubelet role leaked credentials or lost node ID'
+  start_with_pidfile cube-api '[[ ! ${CUBE_PROXY_ADMIN_TOKEN+x} ]]'
+  wait "$(<"${RUNTIME_DIR}/cube-api.pid")" || fail 'pidfile API inherited lifecycle credentials'
+  output=$( (set -x; load_idle_role_env cubemaster "${dir}") 2>&1)
+  [[ "${output}" != *"${admin}"* ]] || fail 'printed secret in shell trace'
+  if output=$(reject_shared_idle_settings "${dir}/cubemaster.env" 2>&1); then fail 'accepted shared env credentials'; fi
+  [[ "${output}" != *"${admin}"* ]] || fail 'printed shared credential'
+  load_idle_role_env cubemaster "${dir}"
+  [[ "${CUBE_PROXY_ADMIN_TOKEN}" == "${admin}" ]]
+  load_idle_role_env cube-proxy "${dir}"
+  [[ "${CUBE_IDLE_MASTER_ADDR}" == 127.0.0.1:8089 && "${CUBE_PROXY_ADMIN_TOKEN}" == "${admin}" ]]
+  printf 'CUBE_PROXY_ADMIN_TOKEN=short\n' > "${dir}/cubemaster.env"
+  if output=$(load_idle_role_env cubemaster "${dir}" 2>&1); then fail 'accepted short admin token'; fi
+  [[ "${output}" != *"short"* ]] || fail 'printed secret on error'
+  chmod 0644 "${dir}/cube-proxy.env"
+  if (load_idle_role_env cube-proxy "${dir}") 2>/dev/null; then fail 'accepted world-readable credential'; fi
+
+  # Single-host control install auto-generates valid isolated credentials when none exist.
+  local autodir="${TMP_DIR}/idle-auto"
+  ensure_local_idle_credentials control "${autodir}"
+  validate_idle_host_credentials control "${autodir}"
+  [[ ! -e "${autodir}/cubelet.env" ]] || fail 'ensure_local_idle_credentials must not create cubelet.env'
+  # Existing files must not be overwritten on rerun.
+  local before_master
+  before_master=$(<"${autodir}/cubemaster.env")
+  ensure_local_idle_credentials control "${autodir}"
+  [[ "$(<"${autodir}/cubemaster.env")" == "${before_master}" ]] || fail 'ensure_local_idle_credentials overwrote existing credentials'
+)
+
+test_retired_executor_guard
+test_node_lifecycle_credentials
 test_render_template_replaces_empty_directory
 test_render_template_rejects_non_empty_directory
 test_unit_prepare_hooks_are_wired
@@ -1240,6 +1510,7 @@ test_quickcheck_check_socket_retries_then_succeeds
 test_quickcheck_check_http_retries_then_succeeds
 test_quickcheck_check_unit_active_dies_fast_on_failed_unit
 test_quickcheck_checks_egress_net_unit
+test_cube_egress_unit_bounds_restart_loop
 test_cube_proxy_postcheck_defaults_to_http_port_80
 test_cube_proxy_postcheck_follows_http_port
 test_cube_proxy_postcheck_ignores_https_port
@@ -1252,5 +1523,6 @@ test_webui_postcheck_skips_when_disabled
 test_cube_runtime_images_prefer_local_cache
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
+test_cubestor_release_and_runtime_wiring
 
 echo "runtime file safety tests OK"

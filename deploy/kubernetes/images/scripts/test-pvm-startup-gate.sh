@@ -35,12 +35,16 @@ case "$*" in
     ;;
   *"get pods "*"--field-selector"*)
     printf 'cube-node-pvm\tcube-node-pvm\n'
-    [ -f "$TEST_STATE/evicted-master" ] || printf 'cube-master\tmaster\n'
+    if [ ! -f "$TEST_STATE/terminated-master" ]; then
+      printf 'cube-master\tmaster\n'
+      if [ -f "$TEST_STATE/deleting-master" ]; then
+        : > "$TEST_STATE/terminated-master"
+      fi
+    fi
     ;;
-  "create --raw "*)
-    cat >/dev/null
-    [ "${FAIL_EVICT:-0}" = "1" ] && exit 1
-    : > "$TEST_STATE/evicted-master"
+  "-n test-ns delete pod cube-master --wait=false --ignore-not-found")
+    [ "${FAIL_DELETE:-0}" = "1" ] && exit 1
+    : > "$TEST_STATE/deleting-master"
     ;;
 esac
 EOF
@@ -56,7 +60,7 @@ export CUBE_RELEASE=test-release
 export STARTUP_GATE_ENABLED=true
 export STARTUP_GATE_TAINT_KEY=cube.tencent.com/pvm-not-ready
 export STARTUP_GATE_TAINT_EFFECT=NoSchedule
-export STARTUP_GATE_DRAIN_TIMEOUT_SECONDS=2
+export STARTUP_GATE_DRAIN_TIMEOUT_SECONDS=10
 export STATE_DIR="$TMP_DIR/sentinel"
 export HOST_ROOT=
 export PVM_ENABLED=1
@@ -77,7 +81,8 @@ if (clear_startup_gate_taint) 2>/dev/null; then
   exit 1
 fi
 drain_startup_gate_dependents
-grep -q 'create --raw /api/v1/namespaces/test-ns/pods/cube-master/eviction' "$TEST_LOG"
+[ "$(grep -F -- '-n test-ns delete pod ' "$TEST_LOG")" = '-n test-ns delete pod cube-master --wait=false --ignore-not-found' ]
+[ -f "$TEST_STATE/terminated-master" ]
 grep -q -- '--field-selector spec.nodeName=test-node' "$TEST_LOG"
 grep -q 'app.kubernetes.io/instance=test-release' "$TEST_LOG"
 # Drain must list name+component in one call (no per-pod get).
@@ -107,7 +112,7 @@ if startup_gate_has_taint; then
   exit 1
 fi
 
-rm -f "$TEST_STATE/tainted" "$TEST_STATE/evicted-master"
+rm -f "$TEST_STATE/tainted" "$TEST_STATE/deleting-master" "$TEST_STATE/terminated-master"
 : > "$TEST_LOG"
 if (
   export FAIL_TAINT=1
@@ -117,21 +122,20 @@ if (
   echo "ensure failure unexpectedly succeeded" >&2
   exit 1
 fi
-if grep -q 'create --raw' "$TEST_LOG"; then
+if grep -qF 'delete pod ' "$TEST_LOG"; then
   echo "drain ran after ensure failure" >&2
   exit 1
 fi
 
 : > "$TEST_STATE/tainted"
-rm -f "$TEST_STATE/evicted-master"
 if (
-  export FAIL_EVICT=1
+  export FAIL_DELETE=1
   drain_startup_gate_dependents
-) 2>/dev/null; then
-  echo "PDB/eviction rejection unexpectedly succeeded" >&2
+) 2>"$TMP_DIR/delete-error"; then
+  echo "Pod deletion rejection unexpectedly succeeded" >&2
   exit 1
 fi
-[ ! -f "$TEST_STATE/evicted-master" ]
+grep -qFx 'FAIL: failed to delete dependent pod/cube-master' "$TMP_DIR/delete-error"
 
 rm -f "$TEST_STATE/tainted" "$(pvm_host_ready_path)"
 STARTUP_GATE_RECONCILE_ONCE=true \
@@ -149,6 +153,16 @@ ensure_startup_gate_taint
 STARTUP_GATE_RECONCILE_ONCE=true \
   sh "$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-startup-gate-reconcile.sh"
 [ ! -f "$TEST_STATE/tainted" ]
+
+bootstrap_host="$TMP_DIR/bootstrap-host"
+bootstrap_state="$bootstrap_host$STATE_DIR"
+mkdir -p "$bootstrap_state"
+printf '1\n' > "$bootstrap_state/reboot-count"
+printf '1\n' > "$bootstrap_state/boot-args-reboot-count"
+HOST_ROOT="$bootstrap_host" REBOOT_COORDINATED=false \
+  sh "$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-host-bootstrap.sh"
+[ ! -f "$bootstrap_state/reboot-count" ]
+[ ! -f "$bootstrap_state/boot-args-reboot-count" ]
 
 # --- preflight Job script (cluster-level checks) ---
 PREFLIGHT_SCRIPT="$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-startup-gate-preflight.sh"
@@ -274,7 +288,8 @@ export PATH="$TMP_DIR/preflight/bin:$PATH"
 export TEST_LOG="$TMP_DIR/preflight/kubectl.log"
 export TEST_STATE="$TMP_DIR/preflight/state"
 export POD_NAMESPACE=test-ns
-export NODE_SELECTOR=cube.tencent.com/pvm=true
+export PREFLIGHT_TARGET_FILE="$TMP_DIR/preflight/target-nodes.txt"
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
 export TAINT_KEY=cube.tencent.com/pvm-not-ready
 export TAINT_EFFECT=NoSchedule
 export PREFLIGHT_TIMEOUT_SECONDS=5
@@ -285,7 +300,7 @@ export CHECK_IMAGE_PULL_POLICY=IfNotPresent
 export PREFLIGHT_SERVICE_ACCOUNT=test-pvm-preflight
 export IMAGE_PULL_SECRET_NAMES=
 export STATE_DIR=/var/lib/cube-node-bootstrap
-export DESIRED_KERNEL_PATTERN=pvm.host
+export DESIRED_KERNEL_PATTERN='cubesandbox\.\(oc9\|pvm\.host\)'
 export KERNEL_BOOT_ARGS="nopti pti=off"
 export CHECK_POD_PHASE=Succeeded
 
@@ -296,6 +311,11 @@ sh "$PREFLIGHT_SCRIPT"
 grep -q 'create -f -' "$TEST_LOG"
 grep -q 'wait ' "$TEST_LOG"
 grep -q 'value: "true"' "$TEST_STATE/last-pod.yaml"
+grep -Fq "value: 'cubesandbox\\.\\(oc9\\|pvm\\.host\\)'" "$TEST_STATE/last-pod.yaml"
+if grep -Eq 'value: ".*\\[.()|]' "$TEST_STATE/last-pod.yaml"; then
+  echo "check pod rendered a backslash escape in a YAML double-quoted scalar" >&2
+  exit 1
+fi
 if grep -q 'hostPID:' "$TEST_STATE/last-pod.yaml"; then
   echo "check pod unexpectedly set hostPID" >&2
   exit 1
@@ -346,13 +366,15 @@ printf 'maintenance ' > "$TEST_STATE/values"
 IS_UPGRADE=true sh "$PREFLIGHT_SCRIPT"
 
 # No matching nodes is a successful no-op.
-: > "$TEST_STATE/nodes"
+: > "$PREFLIGHT_TARGET_FILE"
 : > "$TEST_LOG"
 if ! sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/no-nodes.log"; then
   echo "empty node list unexpectedly failed" >&2
   exit 1
 fi
-grep -q 'no nodes match placement.pvm' "$TEST_STATE/no-nodes.log"
+grep -q 'no rollout targets' "$TEST_STATE/no-nodes.log"
+[ ! -s "$TEST_LOG" ]
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
 
 # Stale check pods are cleaned before proceeding.
 : > "$TEST_LOG"
@@ -368,5 +390,54 @@ IMAGE_PULL_SECRET_NAMES=regcred,othercred sh "$PREFLIGHT_SCRIPT"
 grep -q 'imagePullSecrets:' "$TEST_STATE/last-pod.yaml"
 grep -q 'name: regcred' "$TEST_STATE/last-pod.yaml"
 grep -q 'name: othercred' "$TEST_STATE/last-pod.yaml"
+
+# Existing non-PVM compute nodes fail fast without tainting, even with maintenance taint.
+export PREFLIGHT_EXISTING_NON_PVM_FILE="$TMP_DIR/preflight/existing-non-pvm-nodes.txt"
+printf '%s\n' node/node-a > "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+if sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/refuse.log"; then
+  echo "existing non-PVM node unexpectedly passed preflight" >&2
+  exit 1
+fi
+grep -q 'in-place conversion is unsupported' "$TEST_STATE/refuse.log"
+if grep -q 'taint node ' "$TEST_LOG"; then
+  echo "existing non-PVM node was auto-tainted" >&2
+  exit 1
+fi
+
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+printf 'NoSchedule ' > "$TEST_STATE/effects"
+printf 'NoSchedule ' > "$TEST_STATE/effects-node-a"
+printf 'maintenance ' > "$TEST_STATE/values"
+printf 'maintenance ' > "$TEST_STATE/values-node-a"
+if sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/refuse-maint.log"; then
+  echo "existing non-PVM node with maintenance taint unexpectedly passed preflight" >&2
+  exit 1
+fi
+grep -q 'in-place conversion is unsupported' "$TEST_STATE/refuse-maint.log"
+
+# A dotted node name must not match a different node via regex (node.a vs nodeXa).
+printf '%s\n' node/node.a > "$PREFLIGHT_TARGET_FILE"
+printf '%s\n' node/nodeXa > "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+if ! sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/dotted.log"; then
+  echo "dotted node name was treated as an existing non-PVM regex match" >&2
+  exit 1
+fi
+if grep -q 'in-place conversion is unsupported' "$TEST_STATE/dotted.log"; then
+  echo "dotted node name matched nodeXa via regex" >&2
+  exit 1
+fi
+printf '%s\n' node/node-a > "$PREFLIGHT_TARGET_FILE"
+rm -f "$PREFLIGHT_EXISTING_NON_PVM_FILE"
+
+# Missing existing-non-pvm file during upgrade logs a release-alignment warning.
+: > "$TEST_LOG"
+rm -f "$TEST_STATE"/*
+IS_UPGRADE=true sh "$PREFLIGHT_SCRIPT" >/dev/null 2>"$TEST_STATE/missing-file.log"
+grep -q 'WARNING:.*not found' "$TEST_STATE/missing-file.log"
 
 echo "PVM startup-gate tests passed"

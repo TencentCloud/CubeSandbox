@@ -20,6 +20,7 @@
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
 - 有 **root 权限**
 - 可访问互联网（用于下载发布包、拉取 Docker 镜像）
+- **一键安装的生命周期配置：** 选择与发布包匹配的 CubeProxy 镜像，在控制主机的 `/etc/cubesandbox/lifecycle` 下准备仅 root 可读的 `cubemaster.env` 和 `cube-proxy.env`（全新单机安装未预置时安装器会自动生成）。路由缓存管理凭据仅由 Proxy 和 Master 持有。格式与权限见相应版本的[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md)。
 
 ::: warning ARM64（aarch64）主机
 本快速开始通过 **PVM** 在普通云服务器上启用 KVM，而 PVM 宿主机内核**仅支持 x86_64**（发布附件为 `*.x86_64.rpm` / `*_amd64.deb`）。PVM **不支持** ARM64。
@@ -75,18 +76,20 @@ PVM 宿主机内核包发布在专属的 `kernel-release-*` Release 上，请到
 
 1. 打开 [CubeSandbox Releases 页面](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases)，在过滤框输入 `kernel-release`，打开最新的一个
 2. 按你的 Linux 发行版下载**内核主包**：
-   - RPM 系：`kernel-*opencloudos9.cubesandbox.pvm.host*.x86_64.rpm`
+   - RPM 系：`kernel-*`、`kernel-core-*`、`kernel-modules-*`、`kernel-devel-*`、`kernel-headers-*` 五个包（均为 `*.cubesandbox.oc9.x86_64.rpm`）
    - DEB 系：`linux-image-*opencloudos9.cubesandbox.pvm.host*_amd64.deb`
 
-<small>`kernel-headers-*`、`-dbg` 等为可选包，无需下载。</small>
+<small>其余调试与工具包（如 `-debuginfo`、`-dbg`、`perf` 等）无需下载。</small>
 
 #### RPM 系（OpenCloudOS、RHEL、CentOS、TencentOS、Fedora）
 
 安装下载好的内核包：
 
 ```bash
-# 若宿主机已有更高版本内核，--oldpackage 跳过版本号比较
-rpm -ivh --oldpackage kernel-*.rpm
+# 保留旧内核以便回退，仅替换 kernel-headers；
+# 若宿主机已有更高版本内核，--oldpackage 跳过版本号检查。
+rpm -ivh --oldpackage kernel-[0-9]*.rpm kernel-core-*.rpm kernel-modules-*.rpm kernel-devel-*.rpm
+rpm -Uvh --oldpackage kernel-headers-*.rpm
 ```
 
 设置 PVM 内核为默认启动项：
@@ -145,7 +148,8 @@ reboot
 ```bash
 # 确认内核版本
 uname -r
-# 期望输出包含：opencloudos9.cubesandbox.pvm.host
+# 期望输出包含：cubesandbox
+# （RPM 例如 6.6.117-45.16.cubesandbox.oc9.x86_64；DEB 为 *-opencloudos9.cubesandbox.pvm.host*）
 
 # 加载 PVM KVM 模块
 modprobe kvm_pvm

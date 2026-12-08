@@ -51,7 +51,6 @@ make all
 | `make agent-ext4` / `make cube-agent-ext4` | Independent `cube-agent.ext4` |
 | `make pmem-assets` | `cube-init` + `agent-ext4` |
 | `make cubetemplatecenter` | Template center (Go) |
-| `make cube-proxy-sidecar` | Proxy sidecar (**dev only**; not in `all`) |
 | `make cubecow-smoke` | CubeCoW smoke CLI |
 
 ```bash

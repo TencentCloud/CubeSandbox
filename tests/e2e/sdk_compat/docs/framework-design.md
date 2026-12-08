@@ -61,13 +61,12 @@ after the lifecycle create-parameter alignment from
 verified in the target environment.
 
 Use `smoke`, `p0`, `p1`, `p2`, `p3`, and `slow` to describe execution priority.
-Use `requires_cubeproxy` only for cases that require CubeProxy/lifecycle-manager
-coordination.
+Use `requires_cubeproxy` for routing tests. Mark slow idle timeout and wake
+cases with `platform_lifecycle`; once enabled, a missed transition fails the test.
 
 ## Preflight and reporting
 
-Preflight validates CubeAPI health and template readiness. Platform lifecycle
-preflight can also probe the CubeProxy admin heartbeat.
+Preflight validates CubeAPI health and template readiness.
 
 `TraceCollector` records timestamp, operation, sanitized input/output,
 duration, and success. Secrets are redacted, large values are truncated, and

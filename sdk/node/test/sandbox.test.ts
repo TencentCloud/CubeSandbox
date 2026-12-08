@@ -12,6 +12,7 @@ import {
   AuthenticationError,
   SandboxNotFoundError,
   TemplateNotFoundError,
+  VolumeNotFoundError,
 } from "../src/exceptions.js";
 import { NEVER_TIMEOUT, Sandbox } from "../src/index.js";
 import { stubCubeEnv } from "./_env.js";
@@ -134,7 +135,57 @@ describe("Sandbox.create", () => {
     const body = JSON.parse(requests[0].body.toString());
     expect(body.templateID).toBe("tpl-foo");
     expect(body.timeout).toBe(600);
+    expect(body.cpu).toBeUndefined();
+    expect(body.memory).toBeUndefined();
+    expect(body.rootfsSize).toBeUndefined();
     sb.close();
+  });
+
+  it("sends cpu and memory when cpuCount and memoryMb are provided", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb = await Sandbox.create({
+      template: "tpl-foo",
+      cpuCount: 4000,
+      memoryMb: 2048,
+      config: makeConfig(),
+    });
+    const body = JSON.parse(requests[0].body.toString());
+    expect(body.cpu).toBe(4000);
+    expect(body.memory).toBe(2048);
+    sb.close();
+  });
+
+  it("forwards trimmed rootfsSize when provided and omits it when undefined", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb1 = await Sandbox.create({
+      template: "tpl-foo",
+      rootfsSize: " 20Gi ",
+      config: makeConfig(),
+    });
+    expect(JSON.parse(requests[0].body.toString()).rootfsSize).toBe("20Gi");
+    sb1.close();
+
+    requests = [];
+    const sb2 = await Sandbox.create({ template: "tpl-foo", config: makeConfig() });
+    expect("rootfsSize" in JSON.parse(requests[0].body.toString())).toBe(false);
+    sb2.close();
+  });
+
+  it("rejects blank or non-string rootfsSize before sending a request", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    for (const bad of ["", "   "]) {
+      await expect(
+        Sandbox.create({ template: "tpl-foo", rootfsSize: bad, config: makeConfig() }),
+      ).rejects.toThrow(/must not be empty/);
+    }
+    await expect(
+      Sandbox.create({
+        template: "tpl-foo",
+        rootfsSize: 20 as unknown as string,
+        config: makeConfig(),
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(requests).toHaveLength(0);
   });
 
   it("omits timeout when not explicitly provided", async () => {
@@ -618,6 +669,40 @@ describe("Sandbox instance operations", () => {
     await sb.resume(0);
     expect(JSON.parse(requests[0].body.toString())).toEqual({ timeout: 0 });
     sb.close();
+  });
+
+  describe("Sandbox.attachVolume", () => {
+    it("posts the volume id, path, and readOnly flag", async () => {
+      const sb = await createSandbox();
+      setHandler((req) => {
+        expect(req.method).toBe("POST");
+        expect(req.pathname).toBe(`/sandboxes/${SANDBOX_ID}/volumes`);
+        expect(JSON.parse(req.body.toString())).toEqual({
+          volumeID: "vol-1",
+          path: "/data/vol",
+          readOnly: true,
+        });
+        return { status: 204 };
+      });
+
+      await sb.attachVolume("vol-1", "/data/vol", true);
+      expect(requests).toHaveLength(1);
+      sb.close();
+    });
+
+    it("rejects the root path before sending a request", async () => {
+      const sb = await createSandbox();
+      await expect(sb.attachVolume("vol-1", "/")).rejects.toThrow();
+      expect(requests).toHaveLength(0);
+      sb.close();
+    });
+
+    it("maps a missing volume to VolumeNotFoundError", async () => {
+      const sb = await createSandbox();
+      setHandler(() => ({ status: 404, json: { message: "plugin volume not found" } }));
+      await expect(sb.attachVolume("vol-1", "/data/vol")).rejects.toBeInstanceOf(VolumeNotFoundError);
+      sb.close();
+    });
   });
 
   describe("Sandbox.setTimeout", () => {

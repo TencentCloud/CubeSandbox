@@ -14,8 +14,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 )
 
-// diskFilter rejects nodes whose storage, system or data disk usage exceeds
-// the threshold.
+// diskFilter rejects nodes whose storage or data disk usage exceeds the
+// threshold. Those are the filesystems Cubelet writes sandbox state to. The
+// system disk ("/") never excludes a node: on a single-disk host
+// the data disk is "/" anyway, and on a split host "/" filling up with
+// unrelated files does not stop Cube from creating sandboxes.
 type diskFilter struct {
 }
 
@@ -45,13 +48,6 @@ func (l *diskFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 				"CalleeCluster": n.ClusterLabel,
 			}).Fatalf("%v select:%v, StorageDiskUsagePer:%v, DiskUsageMaxPercent:%v",
 				l.ID(), n.ID(), n.StorageDiskUsagePer, sconf.DiskUsageMaxPercent)
-			continue
-		}
-		if n.SysDiskUsagePer >= sconf.DiskUsageMaxPercent {
-			log.G(selCtx.Ctx).WithFields(map[string]any{
-				"CalleeCluster": n.ClusterLabel,
-			}).Fatalf("%v select:%v, SysDiskUsagePer:%v, DiskUsageMaxPercent:%v",
-				l.ID(), n.ID(), n.SysDiskUsagePer, sconf.DiskUsageMaxPercent)
 			continue
 		}
 		if n.DataDiskUsagePer >= sconf.DiskUsageMaxPercent {

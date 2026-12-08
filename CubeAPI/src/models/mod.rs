@@ -55,6 +55,12 @@ pub enum SandboxState {
 pub struct SandboxNetworkConfig {
     #[serde(rename = "allowPublicTraffic", skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(
         rename = "allowOut",
         alias = "allow_out",
@@ -396,11 +402,9 @@ impl EgressRulesInput {
 /// Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
 /// see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 ///
-/// `on_timeout` decides what happens when the sandbox idle timer fires; the
-/// historical default is "kill" (delete the sandbox) which matches today's
-/// behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-/// it tells the proxy/sidecar to wake a paused sandbox up automatically when
-/// activity arrives, instead of returning an error.
+/// `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+/// the default) or "pause". With "pause", enabling `auto_resume` allows an
+/// authorized incoming request to wake the sandbox.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLifecycleConfig {
     /// "kill" (default) | "pause".
@@ -535,7 +539,7 @@ pub struct NewSandbox {
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
 
-    /// CoW backend (xfs | s3). Omitted = inherit from the template, else xfs.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -565,6 +569,27 @@ pub struct NewSandbox {
         skip_serializing_if = "Option::is_none"
     )]
     pub liveness_probe: Option<LivenessProbe>,
+
+    /// Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu: Option<u32>,
+
+    /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory: Option<u32>,
+
+    /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
+    /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
+    /// and at most 1Pi.
+    #[serde(
+        rename = "rootfsSize",
+        alias = "rootfs_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rootfs_size: Option<String>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.
@@ -876,7 +901,7 @@ pub struct ListedSandbox {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -935,7 +960,7 @@ pub struct SandboxDetail {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -1011,9 +1036,9 @@ pub struct ResumedSandbox {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
     /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-    /// and a positive value ensures at least that much remaining lifetime. For an
-    /// already-running sandbox, a shorter positive window is ignored; use
-    /// POST /sandboxes/{id}/timeout to shorten it.
+    /// and a positive value ensures at least that much remaining idle time without
+    /// shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+    /// to shorten it.
     /// Zero and values below -1 are invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
@@ -1027,7 +1052,7 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | s3). Empty means xfs.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1053,10 +1078,10 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | s3).
+    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// S3 sync status (pending|running|ready|failed). Empty for xfs.
+    /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
     #[serde(rename = "remoteStatus", skip_serializing_if = "Option::is_none")]
     pub remote_status: Option<String>,
     /// Snapshot artifact mode. Always one of full | fs-only.
@@ -1077,7 +1102,7 @@ pub struct ListSnapshotsQuery {
     pub next_token: Option<String>,
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
-    /// Filter by CoW backend (xfs | s3).
+    /// Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     pub backend: Option<String>,
 }
 
@@ -1096,10 +1121,10 @@ pub struct SnapshotListItem {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | s3).
+    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// S3 sync status (pending|running|ready|failed). Empty for xfs.
+    /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
     #[serde(rename = "remoteStatus", skip_serializing_if = "Option::is_none")]
     pub remote_status: Option<String>,
     /// Snapshot artifact mode. Always one of full | fs-only.
@@ -1111,7 +1136,7 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog.
+    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -1177,6 +1202,15 @@ pub struct SandboxLogs {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLogsV2Response {
     pub logs: Vec<SandboxLogEntry>,
+    /// Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+    /// Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
+    #[serde(rename = "nextCursorSeq", skip_serializing_if = "Option::is_none")]
+    pub next_cursor_seq: Option<i64>,
+    /// True when more matching entries exist beyond the returned page.
+    #[serde(rename = "hasMore", default)]
+    pub has_more: bool,
 }
 
 /// Query params for v1 sandbox logs.
@@ -1191,14 +1225,23 @@ pub struct SandboxLogsQuery {
 /// Query params for v2 sandbox logs.
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-#[allow(dead_code)]
 pub struct SandboxLogsV2Query {
+    /// Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond.
     pub cursor: Option<i64>,
+    /// Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped.
+    #[serde(rename = "cursorSeq")]
+    pub cursor_seq: Option<i64>,
+    /// Max entries per page (default 1000, max 2000).
     #[serde(default = "default_log_limit")]
     pub limit: i32,
+    /// tail returns the newest entries; mutually exclusive with cursor and cursorSeq.
+    pub tail: Option<bool>,
+    /// Accepted and ignored; kept so existing clients and generated types keep working.
+    #[allow(dead_code)]
     pub direction: Option<String>,
 }
 
+/// Public v2 default; do not "align" it with the internal 200 without a breaking-change note.
 fn default_log_limit() -> i32 {
     1000
 }
@@ -1232,6 +1275,12 @@ fn default_log_limit() -> i32 {
 pub struct UpdateSandboxNetworkRequest {
     #[serde(rename = "allowInternetAccess", alias = "allow_internet_access")]
     pub allow_internet_access: Option<bool>,
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", alias = "allow_out", default)]
     pub allow_out: Option<Vec<String>>,
     #[serde(rename = "denyOut", alias = "deny_out", default)]
@@ -1278,6 +1327,46 @@ impl UpdateSandboxNetworkRequest {
 pub struct SetTimeoutRequest {
     #[validate(custom(function = "validate_timeout_value"))]
     pub timeout: i32,
+}
+
+/// Request body for POST /sandboxes/{id}/volumes.
+///
+/// Mounts one existing plugin volume into a running sandbox. The same volume
+/// at the same path and read-only flag is success; a different path or flag
+/// is rejected by CubeMaster.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AttachVolumeRequest {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    /// Absolute container path below `/`.
+    pub path: String,
+    #[serde(rename = "readOnly", default)]
+    pub read_only: bool,
+}
+
+/// Rejects a volume id or mount path CubeMaster would refuse, so the public
+/// API returns 400 before the node call.
+pub fn validate_attach_volume(req: &AttachVolumeRequest) -> Result<(), String> {
+    let volume_id = req.volume_id.trim();
+    if volume_id.is_empty()
+        || volume_id.len() > 128
+        || volume_id == "."
+        || volume_id == ".."
+        || volume_id.contains('/')
+        || volume_id.contains('\0')
+        || volume_id.chars().any(char::is_whitespace)
+    {
+        return Err("invalid volume id".to_string());
+    }
+    let path = req.path.trim();
+    if !path.starts_with('/')
+        || path == "/"
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err("container path must be an absolute path below /".to_string());
+    }
+    Ok(())
 }
 
 /// Validates the timeout value for SetTimeoutRequest.
@@ -2178,6 +2267,14 @@ pub struct CreateTemplateRequest {
     /// Memory in MiB, e.g. 2000.
     #[serde(default)]
     pub memory: Option<u32>,
+    /// Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+    #[serde(rename = "maxCpu", alias = "max_cpu", default)]
+    #[schema(minimum = 1000)]
+    pub max_cpu: Option<u32>,
+    /// Maximum hotplug memory ceiling in MiB, e.g. 8192.
+    #[serde(rename = "maxMemory", alias = "max_memory", default)]
+    #[schema(minimum = 1)]
+    pub max_memory: Option<u32>,
     /// Environment variables as "KEY=VALUE" strings.
     #[serde(default)]
     pub env: Option<Vec<String>>,
@@ -2208,7 +2305,12 @@ pub struct CreateTemplateRequest {
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
-    /// Allowed outbound CIDRs for CubeVS egress policy.
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
+    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
+    /// domain limited to one port and protocol (`host:port:tcp`,
+    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+    /// `denyOut`).
     #[serde(rename = "allowOut", default)]
     pub allow_out: Option<Vec<String>>,
     /// Denied outbound CIDRs for CubeVS egress policy.
@@ -2225,7 +2327,11 @@ pub struct CreateTemplateRequest {
     /// Omitted or null defaults to true on CubeMaster.
     #[serde(rename = "with_cube_ca", default)]
     pub with_cube_ca: Option<bool>,
-    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+    /// Configure application CA environment defaults when CA baking is enabled.
+    /// False keeps CA baking without automatic runtime environment variables.
+    #[serde(rename = "with_cube_ca_env", default)]
+    pub with_cube_ca_env: Option<bool>,
+    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]
     pub backend: Option<String>,
@@ -2664,6 +2770,36 @@ pub struct VolumeDetails {
     pub in_flight_creates: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleting: Option<bool>,
+}
+
+/// Request body of POST /volumes/{volumeID}/content-url.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentRequest {
+    /// `read`, `stat` or `list`.
+    pub op: String,
+    /// Path inside the volume; `/` is the volume root.
+    pub path: String,
+    /// List every key under the path instead of one level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+    /// Continuation token from the previous ListObjectsV2 page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+/// Presigned object-store URLs for one volume path. The client sends them to
+/// the object store itself; volume bytes never pass through Cube.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentUrls {
+    /// `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+    /// marker) and `list` (ListObjectsV2), depending on `op`.
+    pub urls: HashMap<String, String>,
+    /// Key prefix a `list` URL lists under.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// Unix seconds after which the URLs are rejected.
+    #[serde(rename = "expiresAt", alias = "expires_at")]
+    pub expires_at: i64,
 }
 
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.

@@ -22,6 +22,7 @@ const (
 
 var ErrCowObjectMissing = errors.New("cubecow object missing")
 var ErrCowObjectAlreadyExists = errors.New("cubecow object already exists")
+var ErrMemorySnapshotTooSmall = errors.New("cloned memory snapshot smaller than requested")
 
 type CowObjectMissingError struct {
 	VolumeName string
@@ -48,6 +49,43 @@ func (e *CowObjectMissingError) Unwrap() error {
 
 func (e *CowObjectMissingError) Is(target error) bool {
 	return target == ErrCowObjectMissing
+}
+
+// CowObjectAlreadyExistsError carries the colliding object's kind structurally
+// so callers (such as stale resume rootfs reclaim) never need to parse error text.
+type CowObjectAlreadyExistsError struct {
+	VolumeName string
+	Kind       string
+	Origin     string
+	Cause      error
+}
+
+func (e *CowObjectAlreadyExistsError) Error() string {
+	if e == nil {
+		return ErrCowObjectAlreadyExists.Error()
+	}
+	base := fmt.Sprintf("%s: name=%s", ErrCowObjectAlreadyExists, e.VolumeName)
+	if e.Kind != "" {
+		base += fmt.Sprintf(" kind=%s", e.Kind)
+	}
+	if e.Origin != "" {
+		base += fmt.Sprintf(" origin=%s", e.Origin)
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", base, e.Cause)
+	}
+	return base
+}
+
+func (e *CowObjectAlreadyExistsError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func (e *CowObjectAlreadyExistsError) Is(target error) bool {
+	return target == ErrCowObjectAlreadyExists
 }
 
 // cowVolumeManager is the in-package Store handle used by local storage.
@@ -94,12 +132,8 @@ var _ cow.Store = (*XfsCow)(nil)
 
 var initDefaultMediumDevice = initExt4BlockDevice
 
-func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
-}
-
-func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -109,6 +143,7 @@ func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeB
 			return nil, err
 		}
 	}
+	// Gen is rollback lineage, so only the name carries gen.
 	return newCowVolume(name, cowKindVolume, 0, devPath), nil
 }
 
@@ -147,13 +182,30 @@ func (m *XfsCow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRo
 		return nil, fmt.Errorf("snapshot rootfs volume is required")
 	}
 	snapshotName := SandboxRootfsName(sandboxID, gen)
+	sourceSize := m.objectSizeBytes(snapshotRootfsVol, desiredSizeBytes)
+	if sourceSize > 0 && sourceSize < desiredSizeBytes {
+		return m.deriveResizedVolumeFromSource(ctx, snapshotRootfsVol, snapshotName, gen, desiredSizeBytes)
+	}
 	devPath, err := m.createOrResolveSnapshotPathFromSource(ctx, snapshotRootfsVol, snapshotName)
 	if err != nil {
 		return nil, err
 	}
-	resized, err := m.resizeSnapshotIfTooSmall(snapshotName, desiredSizeBytes)
-	if err != nil {
-		return nil, err
+	// When sourceSize already satisfies desiredSizeBytes, skip the redundant
+	// GetVolumeInfo stat on the freshly cloned snapshot on the non-resize hot path.
+	var resized bool
+	if desiredSizeBytes > 0 && sourceSize == 0 {
+		resized, err = m.resizeSnapshotIfTooSmall(snapshotName, desiredSizeBytes)
+		if err != nil {
+			if isCowSemantic(err, cubecow.SemInvalidArgument) {
+				// Real cubecow reflink engines reject ResizeVolume on snapshots;
+				// recreate as a writable volume when source size wasn't known beforehand.
+				if delErr := m.DeleteByKind(ctx, snapshotName, cowKindSnapshot); delErr != nil {
+					return nil, errors.Join(err, delErr)
+				}
+				return m.deriveResizedVolumeFromSource(ctx, snapshotRootfsVol, snapshotName, gen, desiredSizeBytes)
+			}
+			return nil, err
+		}
 	}
 	if resized {
 		devPath, err = m.ResolveDevPath(ctx, snapshotName, cowKindSnapshot)
@@ -161,7 +213,57 @@ func (m *XfsCow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRo
 			return nil, err
 		}
 	}
-	return newCowVolume(snapshotName, cowKindSnapshot, gen, devPath), nil
+	vol := newCowVolume(snapshotName, cowKindSnapshot, gen, devPath)
+	vol.Resized = resized
+	return vol, nil
+}
+
+func (m *XfsCow) objectSizeBytes(sourceName string, desiredSizeBytes uint64) uint64 {
+	if desiredSizeBytes == 0 {
+		return 0
+	}
+	info, err := m.engine.GetObjectInfo(sourceName)
+	if err != nil || info == nil {
+		return 0
+	}
+	return info.SizeBytes
+}
+
+func (m *XfsCow) deriveResizedVolumeFromSource(ctx context.Context, sourceName, volumeName string, gen uint32, desiredSizeBytes uint64) (*cowVolume, error) {
+	created := true
+	if _, err := m.engine.CreateVolumeFromSnapshot(sourceName, volumeName); err != nil {
+		if !isCowSemantic(err, cubecow.SemAlreadyExists) {
+			return nil, err
+		}
+		created = false
+	}
+	if created {
+		if _, _, err := m.engine.ResizeVolume(volumeName, desiredSizeBytes); err != nil {
+			cleanupErr := m.DeleteByKind(ctx, volumeName, cowKindVolume)
+			return nil, errors.Join(err, cleanupErr)
+		}
+		devPath, err := m.ResolveDevPath(ctx, volumeName, cowKindVolume)
+		if err != nil {
+			cleanupErr := m.DeleteByKind(ctx, volumeName, cowKindVolume)
+			return nil, errors.Join(err, cleanupErr)
+		}
+		vol := newCowVolume(volumeName, cowKindVolume, gen, devPath)
+		vol.Resized = true
+		return vol, nil
+	}
+	// Retry idempotency: reuse the existing volume derived by an earlier attempt
+	// (e.g. create retry after an image-pull timeout or evacuation replay),
+	// ensuring it is at least desiredSizeBytes without deleting it on failure.
+	if err := m.ensureVolumeSizeAtLeast(ctx, volumeName, desiredSizeBytes); err != nil {
+		return nil, err
+	}
+	devPath, err := m.ResolveDevPath(ctx, volumeName, cowKindVolume)
+	if err != nil {
+		return nil, err
+	}
+	vol := newCowVolume(volumeName, cowKindVolume, gen, devPath)
+	vol.Resized = true
+	return vol, nil
 }
 
 func (m *XfsCow) resizeSnapshotIfTooSmall(snapshotName string, desiredSizeBytes uint64) (bool, error) {
@@ -231,7 +333,7 @@ func (m *XfsCow) CommitTemplateMemory(ctx context.Context, sourceName, templateI
 	devPath, err := m.engine.CreateSnapshotFromVolume(sourceName, snapshotName, true)
 	if err != nil {
 		if isCowSemantic(err, cubecow.SemAlreadyExists) {
-			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, snapshotName, cowKindSnapshot)
+			return nil, &CowObjectAlreadyExistsError{VolumeName: snapshotName, Kind: cowKindSnapshot, Cause: err}
 		}
 		return nil, err
 	}
@@ -254,7 +356,7 @@ func (m *XfsCow) CommitTemplateMemory(ctx context.Context, sourceName, templateI
 		devPath = info.DevicePath
 	}
 	if actual < sizeBytes {
-		sizeErr := fmt.Errorf("cloned memory snapshot %s size %d is smaller than requested %d", snapshotName, actual, sizeBytes)
+		sizeErr := fmt.Errorf("%w: %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, snapshotName, actual, sizeBytes)
 		if cleanupErr := m.DeleteByKind(ctx, snapshotName, cowKindSnapshot); cleanupErr != nil {
 			return nil, fmt.Errorf("%w (cleanup failed: %v)", sizeErr, cleanupErr)
 		}
@@ -322,7 +424,7 @@ func (m *XfsCow) createTemplateVolumePath(name string, sizeBytes uint64) (string
 	devPath, err := m.engine.CreateVolume(name, sizeBytes)
 	if err != nil {
 		if isCowSemantic(err, cubecow.SemAlreadyExists) {
-			return "", fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, cowKindVolume)
+			return "", &CowObjectAlreadyExistsError{VolumeName: name, Kind: cowKindVolume, Cause: err}
 		}
 		return "", err
 	}
@@ -333,7 +435,7 @@ func (m *XfsCow) createTemplateSnapshotPath(sourceName, snapshotName string) (st
 	devPath, err := m.engine.CreateSnapshotFromVolume(sourceName, snapshotName, false)
 	if err != nil {
 		if isCowSemantic(err, cubecow.SemAlreadyExists) {
-			return "", fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, snapshotName, cowKindSnapshot)
+			return "", &CowObjectAlreadyExistsError{VolumeName: snapshotName, Kind: cowKindSnapshot, Cause: err}
 		}
 		return "", err
 	}
@@ -402,7 +504,7 @@ func (m *XfsCow) ensureSnapshotOrigin(sourceName, snapshotName string) error {
 		return fmt.Errorf("verify existing snapshot %s origin from %s: %w", snapshotName, sourceName, err)
 	}
 	if result == nil {
-		return fmt.Errorf("%w: name=%s kind=%s origin=%s", ErrCowObjectAlreadyExists, snapshotName, cowKindSnapshot, sourceName)
+		return &CowObjectAlreadyExistsError{VolumeName: snapshotName, Kind: cowKindSnapshot, Origin: sourceName}
 	}
 	for _, snapshot := range result.Snapshots {
 		if snapshot.Name != snapshotName {
@@ -413,7 +515,7 @@ func (m *XfsCow) ensureSnapshotOrigin(sourceName, snapshotName string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: name=%s kind=%s origin=%s", ErrCowObjectAlreadyExists, snapshotName, cowKindSnapshot, sourceName)
+	return &CowObjectAlreadyExistsError{VolumeName: snapshotName, Kind: cowKindSnapshot, Origin: sourceName}
 }
 
 func (m *XfsCow) DeleteByKind(ctx context.Context, name, kind string) error {

@@ -395,12 +395,8 @@ python langgraph_agent_demo.py "Load sales.csv, compute total revenue per month.
 
 LangGraph 对图状态做 checkpoint，Cube 对沙箱做快照，二者天然互补，适合长时间、可恢复的 Agent：
 
-> `pause()` **不会**取消沙箱的空闲超时：默认 `on_timeout="kill"` 下，暂停的沙箱一旦空闲超过
-> `timeout` 仍会被销毁。下方可运行 demo 是安全的，因为 `Sandbox.connect()` 紧跟在 `pause()` 之后，
-> 且沙箱以 `timeout=1800` 创建——但真正的「暂停后稍后再恢复」工作流需要
-> `Sandbox.create(..., timeout=NEVER_TIMEOUT)`（`from cubesandbox import NEVER_TIMEOUT`）、省略
-> `timeout`（当你的服务端没有正数默认值时）或设一个足够长的 `timeout`。详见
-> [生命周期](../lifecycle.md)。
+> 沙箱在 `paused` 状态下不会因空闲超时被自动销毁（即使 `on_timeout="kill"`），可以安全地暂停并稍后通过
+> `Sandbox.connect()` 恢复。详见[生命周期](../lifecycle.md)。
 
 > 下面的 `MemorySaver` 把 checkpoint 存在**进程内存**里——适合 demo，但进程重启后即丢失。
 > 如需跨进程恢复，请改用持久化 checkpointer，例如 `langgraph-checkpoint-sqlite` /

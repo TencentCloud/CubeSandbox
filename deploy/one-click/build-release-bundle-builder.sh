@@ -84,7 +84,8 @@ rm -f \
   "${PREBUILT_DIR}/cube-agent" \
   "${PREBUILT_DIR}/cube-init" \
   "${PREBUILT_DIR}/containerd-shim-cube-rs" \
-  "${PREBUILT_DIR}/cube-runtime"
+  "${PREBUILT_DIR}/cube-runtime" \
+  "${PREBUILT_DIR}/cubestorcli"
 
 # Component builds are split into independent tracks that run concurrently.
 # Cross-step dependencies that must be serialized:
@@ -410,6 +411,14 @@ track_shim() {
   install -m 0755 /workspace/CubeShim/target/release/cube-runtime "${PREBUILT_DIR}/cube-runtime"
 }
 
+track_cubestor() {
+  # Cubestor host CLI. cubestord runs as a pre-published Docker image, so only
+  # cubestorcli is compiled and packaged into the one-click release bundle.
+  cd /workspace/Cubestor
+  cargo build --release --locked --bin cubestorcli
+  install -m 0755 /workspace/Cubestor/target/release/cubestorcli "${PREBUILT_DIR}/cubestorcli"
+}
+
 track_s3lvol() {
   # CubeS3lvol: NVMe/TCP target over S3/COS, statically linked against
   # SPDK/DPDK/AWS CRT. setup_dep.sh reuses /opt/s3lvol-* from the builder when
@@ -459,6 +468,7 @@ echo "[one-click] building one-click components in parallel tracks" >&2
 queue_track s3lvol     track_s3lvol
 queue_track cube-api   track_cube_api
 queue_track shim       track_shim
+queue_track cubestor   track_cubestor
 queue_track agent      track_agent
 queue_track cube-init  track_cube_init
 queue_track cubelet    track_cubelet
@@ -498,7 +508,8 @@ for artifact in \
   cube-agent \
   cube-init \
   containerd-shim-cube-rs \
-  cube-runtime
+  cube-runtime \
+  cubestorcli
 do
   ensure_file "${PREBUILT_DIR}/${artifact}"
 done
@@ -525,4 +536,5 @@ ONE_CLICK_CUBESHIM_BIN="${PREBUILT_DIR}/containerd-shim-cube-rs" \
 ONE_CLICK_CUBE_RUNTIME_BIN="${PREBUILT_DIR}/cube-runtime" \
 ONE_CLICK_VOLUME_S3_BIN="${PREBUILT_DIR}/cube-volume-s3" \
 ONE_CLICK_S3LVOL_DIR="${PREBUILT_DIR}/s3lvol" \
+ONE_CLICK_CUBESTORCLI_BIN="${PREBUILT_DIR}/cubestorcli" \
   "${SCRIPT_DIR}/build-release-bundle.sh" "$@"

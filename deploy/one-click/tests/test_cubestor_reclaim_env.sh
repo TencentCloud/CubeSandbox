@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Tencent. All rights reserved.
+#
+# Verifies that the reclaim knobs live in one-click's env rather than in the
+# cubestord defaults.
+#
+# cubestor-mount.sh regenerates cubestor.conf from .one-click.env on every
+# service start, so CUBE_CUBESTOR_RECLAIM* reach cubestord without touching its
+# code. This test drives write_cubestor_conf in isolation and asserts:
+#   - unset env emits no reclaim keys (cubestord's own default applies),
+#   - set env is written verbatim into the [backend] section,
+#   - the keys stay inside [backend] and do not leak into [cli].
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+MOUNT_SH="${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+log() { :; }
+die() { echo "die: $*" >&2; exit 1; }
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+# write_cubestor_conf converts reclaim watermarks with cubestor_quota_parse_mib,
+# which lives in the shared quota helper mount.sh sources at startup.
+# shellcheck source=../scripts/common/cubestor_quota.sh
+source "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh"
+
+conf_src="$(sed -n '/^write_cubestor_conf() {/,/^}/p' "${MOUNT_SH}")"
+[[ -n "${conf_src}" ]] || fail "write_cubestor_conf not found in ${MOUNT_SH}"
+eval "${conf_src}"
+
+# Variables mount.sh derives before it calls write_cubestor_conf.
+setup() {
+  export CUBE_CUBESTOR_LOCAL_DIR="${TMP_DIR}/local"
+  export CUBE_CUBESTOR_SHARE_DIR="${TMP_DIR}/share"
+  export CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
+  CUBESTOR_CONF="${TMP_DIR}/cubestor.conf"
+  LOCAL_DIR="${CUBE_CUBESTOR_LOCAL_DIR}"
+  MOUNT_PATH="${CUBE_CUBESTOR_SHARE_DIR}"
+  CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET}"
+  # Top-level constant in mount.sh; the generated conf's log-file line reads it.
+  CUBESTOR_LOG_FILE=/data/log/cubestor/cubestord.log
+  FRONTEND_TYPE=nvme
+  NVME_PORT=4420
+  NVME_IO_QUEUES=4
+  unset CUBE_CUBESTOR_RECLAIM CUBE_CUBESTOR_RECLAIM_LOW CUBE_CUBESTOR_RECLAIM_HIGH \
+    CUBE_CUBESTOR_RECLAIM_INTERVAL CUBE_CUBESTOR_SYNC_IOPS CUBE_CUBESTOR_SYNC_BANDWIDTH
+  write_cubestor_conf >/dev/null
+}
+
+backend_section() {
+  sed -n '/^\[backend\]/,/^\[/p' "${CUBESTOR_CONF}"
+}
+
+echo "== unset env leaves cubestord's own defaults in charge"
+setup
+backend_section | grep -q '^reclaim' \
+  && fail "reclaim keys must not be emitted when the env is unset"
+grep -q '^local-dir' "${CUBESTOR_CONF}" || fail "[backend] local-dir missing"
+
+echo "== size suffixes are converted to the MiB cubestord reads"
+setup
+export CUBE_CUBESTOR_RECLAIM=2
+export CUBE_CUBESTOR_RECLAIM_LOW=10G
+export CUBE_CUBESTOR_RECLAIM_HIGH=100G
+export CUBE_CUBESTOR_RECLAIM_INTERVAL=60
+write_cubestor_conf >/dev/null
+backend_section > "${TMP_DIR}/backend.txt"
+grep -qx 'reclaim = 2' "${TMP_DIR}/backend.txt" || fail "reclaim not written"
+grep -qx 'reclaim-low = 10240' "${TMP_DIR}/backend.txt" || fail "10G should become 10240 MiB"
+grep -qx 'reclaim-high = 102400' "${TMP_DIR}/backend.txt" || fail "100G should become 102400 MiB"
+grep -qx 'reclaim-interval = 60' "${TMP_DIR}/backend.txt" || fail "reclaim-interval not written"
+
+echo "== bare MiB is still accepted"
+setup
+export CUBE_CUBESTOR_RECLAIM_LOW=2048
+write_cubestor_conf >/dev/null
+grep -qx 'reclaim-low = 2048' "${CUBESTOR_CONF}" || fail "bare MiB should pass through"
+
+echo "== zero stays zero"
+setup
+export CUBE_CUBESTOR_RECLAIM_LOW=0
+write_cubestor_conf >/dev/null
+grep -qx 'reclaim-low = 0' "${CUBESTOR_CONF}" || fail "0 should pass through"
+
+echo "== an invalid watermark is rejected"
+setup
+export CUBE_CUBESTOR_RECLAIM_LOW=notasize
+if ( write_cubestor_conf ) >"${TMP_DIR}/bad.out" 2>&1; then
+  fail "invalid reclaim-low must be rejected"
+fi
+grep -q 'not a size' "${TMP_DIR}/bad.out" || fail "rejection should explain the expected form"
+grep -q 'notasize' "${TMP_DIR}/bad.out" || fail "rejection should keep the bad value"
+
+echo "== reclaim keys stay inside [backend]"
+# They must land before [cli]; otherwise cubestord would parse them under the
+# CLI section and silently ignore them.
+awk '
+  /^\[backend\]/ { be = NR }
+  /^\[cli\]/     { cli = NR }
+  /^reclaim/     { seen = NR }
+  END {
+    if (!seen) exit 0
+    if (cli && seen > cli) exit 1
+    if (be && seen < be) exit 1
+  }
+' "${CUBESTOR_CONF}" || fail "reclaim keys leaked outside [backend]"
+
+echo "== [cli] section still emitted separately"
+setup
+export CUBE_CUBESTOR_SYNC_IOPS=5000
+write_cubestor_conf >/dev/null
+grep -qx 'sync-iops = 5000' "${CUBESTOR_CONF}" || fail "[cli] sync-iops missing"
+grep -q '^\[cli\]' "${CUBESTOR_CONF}" || fail "[cli] section missing"
+
+echo "== regenerated file is what cubestord reads"
+setup
+export CUBE_CUBESTOR_RECLAIM=2
+write_cubestor_conf >/dev/null
+[[ -f "${CUBESTOR_CONF}" ]] || fail "cubestor.conf not written"
+grep -q 'Shared by cubestord and cubestorcli' "${CUBESTOR_CONF}" \
+  || fail "generated header missing"
+
+echo
+echo "cubestor reclaim env wiring tests: OK"

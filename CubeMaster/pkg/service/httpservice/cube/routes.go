@@ -28,6 +28,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(SandboxAction+"/:sandbox_id/fork", handleForkSandboxFromSandboxAction)
 	g.POST(SandboxUpdateAction, handleUpdateAction)
 	g.POST(SandboxNetworkAction, handleSandboxNetworkAction)
+	g.POST(SandboxVolumeAttachAction, handleSandboxVolumeAttachAction)
 	g.POST(SandboxTimeoutAction, handleSandboxTimeoutAction)
 	g.POST(SandboxRefreshAction, handleSandboxRefreshAction)
 	g.POST(SandboxExecAction, handleExecAction)
@@ -144,6 +145,7 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	g.POST(VolumeAction, handleCreateVolume)
 	g.GET(VolumeAction+"/:volume_id", handleGetVolume)
 	g.DELETE(VolumeAction+"/:volume_id", handleDeleteVolume)
+	g.POST(VolumeAction+"/:volume_id/content-url", handleVolumeContentURL)
 }
 
 // RegisterTemplateRoutes registers ONLY the template-related routes onto g.

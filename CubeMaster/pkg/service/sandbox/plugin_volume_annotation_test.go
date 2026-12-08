@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func TestPluginVolumeWireVolume_hasNoDefaultEmptyDir(t *testing.T) {
@@ -92,4 +93,45 @@ func TestAppendPluginVolumeSourceAnnotationReplacesStaleEntry(t *testing.T) {
 		"name": "vol-a", "driver": "s3", "private_data": "fresh",
 	}, entries[0])
 	assert.Equal(t, "vol-b", entries[1]["name"])
+}
+
+func TestSafePrintCreateCubeSandboxReqRedactsPrivateData(t *testing.T) {
+	t.Parallel()
+
+	req := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			AnnotationPluginVolumeSources:          `[{"name":"vol-a","driver":"s3","private_data":"secret-pd"}]`,
+			cubebox.AnnotationRuntimeVolumeHotplug: `{"volumeID":"vol-a","containerPath":"/data/vol","driver":"s3","privateData":"secret-hp"}`,
+		},
+	}
+
+	got := SafePrintCreateCubeSandboxReq(req)
+	assert.NotContains(t, got, "secret-pd")
+	assert.NotContains(t, got, "secret-hp")
+	assert.NotContains(t, got, "private_data")
+	assert.NotContains(t, got, "privateData")
+	assert.Contains(t, got, `\"driver\":\"s3\"`)
+	assert.Contains(t, req.Annotations[AnnotationPluginVolumeSources], "secret-pd")
+}
+
+func TestSafePrintDeleteCubeSandboxReqRedactsPrivateData(t *testing.T) {
+	t.Parallel()
+
+	req := &types.DeleteCubeSandboxReq{
+		RequestID: "req-del-1",
+		SandboxID: "sb-1",
+		Annotations: map[string]string{
+			AnnotationPluginVolumeSources:          `[{"name":"vol-a","driver":"s3","private_data":"secret-pd"}]`,
+			cubebox.AnnotationRuntimeVolumeHotplug: `{"volumeID":"vol-a","driver":"s3","privateData":"secret-hp"}`,
+		},
+	}
+
+	got := SafePrintDeleteCubeSandboxReq(req)
+	assert.NotContains(t, got, "secret-pd")
+	assert.NotContains(t, got, "secret-hp")
+	assert.NotContains(t, got, "private_data")
+	assert.NotContains(t, got, "privateData")
+	assert.Contains(t, got, `\"driver\":\"s3\"`)
+	assert.Contains(t, req.Annotations[AnnotationPluginVolumeSources], "secret-pd")
+	assert.Equal(t, "null", SafePrintDeleteCubeSandboxReq(nil))
 }

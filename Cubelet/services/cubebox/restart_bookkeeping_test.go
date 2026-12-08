@@ -19,6 +19,31 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func TestHotplugUpdatesTheRestartRequest(t *testing.T) {
+	mgr := newRestartMgr(nil)
+	original := &cubebox.RunCubeSandboxRequest{
+		RestartPolicy: "OnFailure",
+		Volumes:       []*cubebox.Volume{{Name: "boot"}},
+	}
+	mgr.Start("sb-1", original)
+	mgr.noteHotplug("sb-1", &cubebox.RunCubeSandboxRequest{
+		RestartPolicy: "OnFailure",
+		Volumes:       []*cubebox.Volume{{Name: "boot"}, {Name: "hot"}},
+	})
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	got := mgr.runs["sb-1"].req
+	if len(got.GetVolumes()) != 2 || got.GetVolumes()[1].GetName() != "hot" {
+		t.Fatalf("restart request volumes = %+v", got.GetVolumes())
+	}
+	if got.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID] != "sb-1" {
+		t.Fatalf("desired sandbox id missing: %+v", got.GetAnnotations())
+	}
+	if len(original.GetVolumes()) != 1 {
+		t.Fatalf("create request was mutated")
+	}
+}
+
 func TestRestartRequestTraceIsOnTheContext(t *testing.T) {
 	req := &cubebox.RunCubeSandboxRequest{RequestID: "req-1"}
 	rt := restartRequestTrace(req, "sb-1", "workflow", "Destroy")

@@ -231,6 +231,12 @@ const (
 	// can know this, so Cubelet takes it as fact and refuses a restore it
 	// cannot satisfy instead of failing later on an unexplained catalog miss.
 	MasterAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
+	// MasterAnnotationRootfsGeneration selects the on-disk rootfs generation
+	// for a cross-node rebuild.
+	MasterAnnotationRootfsGeneration = "cube.master.rootfs.gen"
+	// MasterAnnotationRestoreRootfsOnly asks a full-snapshot or template restore
+	// to cold-boot from the rootfs artifact alone (no guest memory).
+	MasterAnnotationRestoreRootfsOnly = "cube.master.restore.rootfs_only"
 	// MasterAnnotationDesiredSandboxID asks createid to use this sandbox ID
 	// instead of generating a new one (Resume-from-pause / same-ID recreate).
 	MasterAnnotationDesiredSandboxID = "cube.master.desired.sandbox.id"
@@ -245,11 +251,15 @@ const (
 	// on Master).
 	AnnotationPauseDeleteTombstone = "cube.pause.delete_tombstone"
 
+	// AppSnapshotVersionV2 selects the catalog-aware CoW snapshot format.
+	AppSnapshotVersionV2 = "v2"
+
 	MasterAnnotationAppSnapshotVersion      = "cube.master.appsnapshot.version"
 	MasterAnnotationRootfsArtifactID        = "cube.master.rootfs.artifact.id"
 	MasterAnnotationRootfsArtifactJobID     = "cube.master.rootfs.artifact.job_id"
 	MasterAnnotationRootfsArtifactURL       = "cube.master.rootfs.artifact.url"
 	MasterAnnotationRootfsArtifactToken     = "cube.master.rootfs.artifact.token"
+	MasterAnnotationRootfsArtifactDirectURL = "cube.master.rootfs.artifact.direct_url"
 	MasterAnnotationRootfsArtifactSHA256    = "cube.master.rootfs.artifact.sha256"
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
@@ -262,6 +272,13 @@ const (
 	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself
 	// (required by Android init).
 	MasterAnnotationCgroupMode = "cube.master.cgroup_mode"
+
+	// VM hotplug capacity and snapshot boot-spec annotations for dynamic
+	// sandbox CPU/memory resize after snapshot restore.
+	MasterAnnotationVMMaxCPU           = "cube.master.vm.max_cpu"
+	MasterAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
+	MasterAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
+	MasterAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
 )
 
 // GuestAffectingMasterAnnotations lists the cube.master.* request-level
@@ -310,18 +327,25 @@ const (
 	AnnotationPmemContainerPrefix      = "pmem-cntr"
 	AnnotationPmemLangPrefix           = "pmem-lang"
 	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
-	AnnotationAppSnapshotCreate        = "cube.appsnapshot.create"
-	AnnotationAppSnapshotRestore       = "cube.appsnapshot.restore"
-	AnnotationAppSnapshotContainerID   = "cube.appsnapshot.container.id"
-	AnnotationSnapshotDisable          = "cube.snapshot.disable"
-	AnnotationAppSnapshotFinished      = "cube.appsnapshot.finished"
+	// AnnotationPmemOSImageID matches CubeShim's HYP_OS_IMAGE_ID for the built-in guest OS PMEM device.
+	AnnotationPmemOSImageID          = "pmem-cube-os-image"
+	AnnotationAppSnapshotCreate      = "cube.appsnapshot.create"
+	AnnotationAppSnapshotRestore     = "cube.appsnapshot.restore"
+	AnnotationAppSnapshotContainerID = "cube.appsnapshot.container.id"
+	AnnotationSnapshotDisable        = "cube.snapshot.disable"
+	AnnotationAppSnapshotFinished    = "cube.appsnapshot.finished"
 
 	DefaultSnapshotDir = "/usr/local/services/cubetoolbox/cube-snapshot"
 
 	AnnotationContaineRootfsPropagation = "cube.container.rootfs.propagation"
 
 	AnnotationVMKernelCmdlineAppend = "cube.vm.kernel.cmdline.append"
-	AnnotationVirtiofs              = "cube.virtiofs"
+	// AnnotationVirtiofs is the legacy virtio_ro/virtio_rw device list.
+	// Older shims mount volumes through this list and the propagation annotations.
+	AnnotationVirtiofs = "cube.virtiofs"
+	// AnnotationVirtiofsVolumes is one device per volume. Current shims open_tree
+	// these into the container. Older shims ignore the key.
+	AnnotationVirtiofsVolumes = "cube.virtiofs.volumes"
 
 	AnnotationPropagationMounts          = "cube.propagation.mounts"
 	AnnotationPropagationContainerMounts = "cube.propagation.container.mounts"
@@ -370,13 +394,15 @@ const (
 )
 
 const (
-	UpdateActionAddDevice    = "addDevice"
-	UpdateActionRemoveDevice = "removeDevice"
-	UpdateActionPause        = "pause"
-	UpdateActionResume       = "resume"
-	UpdateActionNetwork      = "network"
-	PreStopTypePause         = "pause"
-	PreStopTypeDestroy       = "destroy"
+	UpdateActionAddDevice          = "addDevice"
+	UpdateActionRemoveDevice       = "removeDevice"
+	UpdateActionPause              = "pause"
+	UpdateActionResume             = "resume"
+	UpdateActionNetwork            = "network"
+	UpdateActionAttachVolume       = "attach-volume"
+	UpdateActionAttachVolumeStatus = "attach-volume-status"
+	PreStopTypePause               = "pause"
+	PreStopTypeDestroy             = "destroy"
 )
 
 type contextKey string

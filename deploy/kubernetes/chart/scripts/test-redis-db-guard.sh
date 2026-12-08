@@ -1,8 +1,7 @@
 #!/bin/sh
 # Guard: top-level redis.db is rendered into CubeMaster conf, CubeTemplateCenter
-# conf and Proxy / LCM / CubeOps env so control-plane components share one
-# logical Redis DB. Non-zero nested cubeProxy.redis.db / lifecycleManager.redis.db
-# fail render (zero is tolerated for helm upgrade leftover defaults).
+# conf and Proxy / CubeOps env so control-plane components share one logical
+# Redis DB. Non-zero nested cubeProxy.redis.db fails render (zero is tolerated).
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -53,13 +52,12 @@ assert_all_redis_db_env() {
   ' "$file"
 }
 
-# Default redis.db is 0 for Master / TC / Proxy / LCM / Ops.
+# Default redis.db is 0 for Master / TC / Proxy / Ops.
 helm template redis-db-default "$CHART_DIR" $COMMON_SETS \
   --set controlPlane.enabled=true \
   --set placement.controlPlane.nodeSelector.role=control \
   --set placement.compute.nodeSelector.role=compute \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeOps.enabled=true \
   > "$TMP_DIR/default.yaml"
 
@@ -76,7 +74,6 @@ db_no_zero_count="$(grep -Ec '^[[:space:]]*db_no: 0[[:space:]]*$' "$TMP_DIR/defa
 }
 assert_all_redis_db_env "$TMP_DIR/default.yaml" 0 REDIS_DB
 assert_all_redis_db_env "$TMP_DIR/default.yaml" 0 CUBE_PROXY_REGISTRY_REDIS_DB
-assert_all_redis_db_env "$TMP_DIR/default.yaml" 0 CUBE_LCM_REDIS_DB
 # Proxy + Ops both emit REDIS_DB.
 redis_db_count="$(grep -c 'name: REDIS_DB' "$TMP_DIR/default.yaml" || true)"
 [ "$redis_db_count" -ge 2 ] || {
@@ -84,14 +81,13 @@ redis_db_count="$(grep -c 'name: REDIS_DB' "$TMP_DIR/default.yaml" || true)"
   exit 1
 }
 
-# redis.db=3 overrides Master / TC / Proxy / LCM / Ops together.
+# redis.db=3 overrides Master / TC / Proxy / Ops together.
 helm template redis-db-override "$CHART_DIR" $COMMON_SETS \
   --set redis.db=3 \
   --set controlPlane.enabled=true \
   --set placement.controlPlane.nodeSelector.role=control \
   --set placement.compute.nodeSelector.role=compute \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeOps.enabled=true \
   > "$TMP_DIR/override.yaml"
 
@@ -112,26 +108,17 @@ if grep -Eq '^[[:space:]]*db_no: 0[[:space:]]*$' "$TMP_DIR/override.yaml"; then
 fi
 assert_all_redis_db_env "$TMP_DIR/override.yaml" 3 REDIS_DB
 assert_all_redis_db_env "$TMP_DIR/override.yaml" 3 CUBE_PROXY_REGISTRY_REDIS_DB
-assert_all_redis_db_env "$TMP_DIR/override.yaml" 3 CUBE_LCM_REDIS_DB
 
 # Non-zero nested keys must fail render (not silently ignored).
 expect_fail proxy-redis-db-removed "$TMP_DIR/proxy-db.err" \
   'cubeProxy.redis.db was removed' \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeProxy.redis.db=9
-
-expect_fail lcm-redis-db-removed "$TMP_DIR/lcm-db.err" \
-  'lifecycleManager.redis.db was removed' \
-  --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
-  --set lifecycleManager.redis.db=9
 
 # Guards must run even when CubeOps is disabled.
 expect_fail proxy-redis-db-no-ops "$TMP_DIR/proxy-db-noops.err" \
   'cubeProxy.redis.db was removed' \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeOps.enabled=false \
   --set webui.enabled=false \
   --set cubeNode.enabled=false \
@@ -140,12 +127,10 @@ expect_fail proxy-redis-db-no-ops "$TMP_DIR/proxy-db-noops.err" \
 # Leftover nested db:0 from a prior chart default must not block helm upgrade.
 helm template redis-db-upgrade-leftover "$CHART_DIR" $COMMON_SETS \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeOps.enabled=false \
   --set webui.enabled=false \
   --set cubeNode.enabled=false \
   --set cubeProxy.redis.db=0 \
-  --set lifecycleManager.redis.db=0 \
   > "$TMP_DIR/upgrade-leftover.yaml"
 
 grep -Eq '^[[:space:]]*db_no: 0[[:space:]]*$' "$TMP_DIR/upgrade-leftover.yaml" || {
@@ -157,9 +142,7 @@ grep -Eq '^[[:space:]]*db_no: 0[[:space:]]*$' "$TMP_DIR/upgrade-leftover.yaml" |
 helm template redis-db-leftover-override "$CHART_DIR" $COMMON_SETS \
   --set redis.db=3 \
   --set cubeProxy.enabled=true \
-  --set lifecycleManager.enabled=true \
   --set cubeProxy.redis.db=0 \
-  --set lifecycleManager.redis.db=0 \
   > "$TMP_DIR/leftover-override.yaml"
 
 grep -Eq '^[[:space:]]*db_no: 3[[:space:]]*$' "$TMP_DIR/leftover-override.yaml" || {
@@ -168,7 +151,6 @@ grep -Eq '^[[:space:]]*db_no: 3[[:space:]]*$' "$TMP_DIR/leftover-override.yaml" 
 }
 assert_all_redis_db_env "$TMP_DIR/leftover-override.yaml" 3 REDIS_DB
 assert_all_redis_db_env "$TMP_DIR/leftover-override.yaml" 3 CUBE_PROXY_REGISTRY_REDIS_DB
-assert_all_redis_db_env "$TMP_DIR/leftover-override.yaml" 3 CUBE_LCM_REDIS_DB
 
 # Invalid redis.db values must fail at render time.
 expect_fail redis-db-non-integer "$TMP_DIR/db-foo.err" \
@@ -183,4 +165,4 @@ expect_fail redis-db-out-of-range "$TMP_DIR/db-16.err" \
   'redis.db must be an integer' \
   --set redis.db=16
 
-echo "ok: redis.db wires Master/TC/Proxy/LCM/Ops; non-zero nested db fails even without Ops"
+echo "ok: redis.db wires Master/TC/Proxy/Ops; non-zero nested db fails even without Ops"

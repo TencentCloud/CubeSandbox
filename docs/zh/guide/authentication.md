@@ -15,7 +15,9 @@ export AUTH_CALLBACK_URL=https://your-auth-service/verify
 ./cube-api
 ```
 
-未设置 `AUTH_CALLBACK_URL` 时（默认），所有请求无需凭证即可通过。
+未设置 `AUTH_CALLBACK_URL` 和 `CUBE_API_KEY` 时（默认），所有请求无需凭证即可通过。
+
+如果只需要轻量级的单密钥校验而不需要外部回调服务，也可以只设置 `CUBE_API_KEY`——Cube API Server 会在本地将提取到的凭证（`Authorization: Bearer` 或 `X-API-Key`）与该密钥比对。两者同时设置时，回调模式（`AUTH_CALLBACK_URL`）优先。单密钥模式无法区分不同调用方，也不能做按资源归属的细粒度隔离。
 
 ## 工作原理
 
@@ -116,6 +118,51 @@ async def verify(request: Request):
 
     return Response(status_code=401)
 ```
+
+## 按资源 ID 鉴权（以 Volume 为例）
+
+由于 Cube API Server 会同时转发调用方凭证与 `X-Request-Path`，即使 Cube 的 Volume 等资源目前尚未内置 owner（归属者）字段，回调服务仍可基于外部归属表实现**调用方 × 资源 ID** 的访问控制。
+
+对于单卷接口，`X-Request-Path` 中会明确包含目标 `volumeID`：
+
+| 接口 | `X-Request-Method` | `X-Request-Path` | 说明 |
+|---|---|---|---|
+| 直读卷内容（签发预签名 URL） | `POST` | `/volumes/{volumeID}/content-url` | 业务上是只读操作，但 HTTP 方法为 `POST` |
+| 查询单个卷 | `GET` | `/volumes/{volumeID}` | 返回卷信息与插件 `token` |
+| 删除单个卷 | `DELETE` | `/volumes/{volumeID}` | 破坏性操作 |
+
+Cube API Server 会直接拒绝带百分号编码的 `volumeID` 路径段（例如 `/volumes/%76ol-1/content-url` 返回 `400 Bad Request`），确保回调看到的原始 `X-Request-Path` 与转发给 CubeMaster 的 `volumeID` 完全一致。
+
+```python
+import re
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+
+VOLUME_CONTENT_RE = re.compile(r"^/volumes/([a-zA-Z0-9_-]+)/content-url$")
+ALLOWED_VOLUMES = {
+    "tenant-a-key": {"vol-a1", "vol-a2"},
+    "tenant-b-key": {"vol-b1"},
+}
+
+# 在 /verify 回调中提取 key、path、method 之后：
+m = VOLUME_CONTENT_RE.fullmatch(path)
+if method == "POST" and m:
+    volume_id = m.group(1)
+    if volume_id in ALLOWED_VOLUMES.get(key, set()):
+        return {}                      # 200 → 允许签发该卷的预签名 URL
+    return Response(status_code=403)   # 拒绝访问其他租户的卷
+```
+
+::: warning 回调鉴权的边界（仅透传 Header，不透传请求体）
+Cube API Server 只向回调转发 Header（`Authorization` / `X-API-Key`、`X-Request-Path`、`X-Request-Method`），**不会转发请求体，也不能按租户过滤响应列表**：
+
+- **`POST /volumes/{volumeID}/content-url`：** 回调可以看到 `volumeID`，但看不到 JSON 请求体中的 `op` 和 `path`，因此只能做到**卷级**鉴权，不能限制卷内子路径。签出的预签名 URL 仅覆盖单个对象 key 或单个列举前缀、有效期 15 分钟，但签出后在过期前无法由回调提前吊销。另外，若只读凭证策略只放行 `GET`/`HEAD`，需显式为授权卷放行 `POST /volumes/{volumeID}/content-url`。
+- **`POST /sandboxes` 与 `POST /v2/sandboxes`：** `volumeMounts` 位于 JSON 请求体中，回调**看不到**本次创建沙箱要挂载哪个卷。
+- **`POST /volumes` 与 `POST /v2/volumes`：** `name` 和 `private_data`（如 `bucket`、`cred_ref`）位于请求体中，回调不可见。
+- **`GET /volumes`：** 返回集群内所有卷；回调只能整体放行或拒绝，无法按租户过滤结果。
+
+如需在共享部署内实现完整的多租户隔离，应由业务侧网关/控制面代理并校验 `POST /sandboxes`、`POST /volumes`、`POST /v2/volumes` 与 `GET /volumes`（或禁止终端用户凭证直接调用这些接口），同时保持 CubeMaster 仅对 CubeAPI 内网可达。
+:::
 
 ## 错误响应
 

@@ -65,7 +65,7 @@ Reverse proxy and request routing component built on **OpenResty** (nginx + Lua)
 - **Host-based**: parses `<port>-<sandbox_id>.<domain>` from the `Host` header.
 - **Path-based**: parses `/sandbox/<sandbox_id>/<port>/...` from the URL path (useful when wildcard DNS and TLS are inconvenient — see the [HTTPS & Domain guide](../guide/https-and-domain.md)).
 
-It is paired with the standalone **cube-lifecycle-manager** service (written in **Go**) that watches lifecycle events, transparently pauses idle sandboxes, and resumes paused ones on incoming requests. cube-lifecycle-manager discovers every live CubeProxy replica in real time through a Redis-backed registration table, so CubeProxy can scale to multiple replicas without any static wiring.
+CubeProxy forwards requests on the published route. If an authorized request has no dialable route, it can ask CubeMaster to wake the sandbox; CubeMaster checks the paused snapshot and `auto_resume` policy. Idle detection is separate: Cubelet tracks mapped inbound TCP traffic on the node and reports expired candidates to CubeMaster, which decides whether to pause or delete. See [Sandbox lifecycle](../guide/lifecycle.md).
 
 ### Cubelet
 
@@ -193,7 +193,7 @@ Security is enforced at multiple levels:
 - [CubeVS Network Model](./network.md) — deep dive into CubeVS, traffic flows, session tracking, and the policy engine.
 - [Sandbox Lifecycle](../guide/lifecycle.md) — state model, auto-pause, and auto-resume.
 - [Snapshot, Rollback & Clone](../guide/snapshot-rollback-clone.md) — CubeCoW-powered advanced APIs.
-- [Cross-Node Migration](../guide/cross-node-snapshot/requirements.md) — Pause / Resume / FromSnap on another node with JuiceFS or CubeS3lvol.
+- [Cross-Node Migration](../guide/cross-node-snapshot/requirements.md) — Pause / Resume / FromSnap on another node with JuiceFS.
 - [Egress Proxy (Filtering & Secrets)](../guide/security-proxy.md) — CubeEgress domain filtering and credential injection.
 - [Performance Benchmark](../guide/performance-benchmark.md) — cold-start, snapshot, and density numbers.
 - [Templates Overview](../guide/templates.md) — the three-step template lifecycle.

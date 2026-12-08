@@ -76,15 +76,29 @@ startup_gate_list_dependents() {
 }
 
 startup_gate_count_drain_targets() {
+  dependents="$(startup_gate_list_dependents)" \
+    || fail "failed to list Cube dependent pods on ${NODE_NAME}"
   remaining=0
   while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
     [ -n "${pod_name:-}" ] || continue
     [ "$component" = "cube-node-pvm" ] && continue
     remaining=$((remaining + 1))
   done <<EOF
-$(startup_gate_list_dependents)
+${dependents}
 EOF
   printf '%s' "$remaining"
+}
+
+startup_gate_has_cube_node_pod() {
+  dependents="$(startup_gate_list_dependents)" \
+    || fail "failed to list Cube dependent pods on ${NODE_NAME}"
+  while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
+    [ -n "${pod_name:-}" ] || continue
+    [ "$component" = "cube-node" ] && return 0
+  done <<EOF
+${dependents}
+EOF
+  return 1
 }
 
 drain_startup_gate_dependents() {
@@ -92,26 +106,21 @@ drain_startup_gate_dependents() {
   startup_gate_require_kubectl
   [ -n "${CUBE_RELEASE:-}" ] || fail "CUBE_RELEASE is required to drain Cube dependents"
 
+  dependents="$(startup_gate_list_dependents)" \
+    || fail "failed to list Cube dependent pods on ${NODE_NAME}"
   while IFS="$(printf '\t')" read -r pod_name component || [ -n "${pod_name:-}" ]; do
     [ -n "${pod_name:-}" ] || continue
     [ "$component" = "cube-node-pvm" ] && continue
-    log "evicting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
-    cat <<EOF | kubectl create --raw \
-      "/api/v1/namespaces/${NAMESPACE}/pods/${pod_name}/eviction" -f - >/dev/null \
-      || fail "failed to evict dependent pod/${pod_name}; check PodDisruptionBudget"
-{
-  "apiVersion": "policy/v1",
-  "kind": "Eviction",
-  "metadata": {"name": "${pod_name}", "namespace": "${NAMESPACE}"}
-}
-EOF
+    log "deleting startup-gate dependent pod/${pod_name} (component=${component:-unknown})"
+    kubectl -n "$NAMESPACE" delete pod "$pod_name" --wait=false --ignore-not-found >/dev/null \
+      || fail "failed to delete dependent pod/${pod_name}"
   done <<EOF
-$(startup_gate_list_dependents)
+${dependents}
 EOF
 
   deadline=$(( $(date +%s) + STARTUP_GATE_DRAIN_TIMEOUT_SECONDS ))
   while true; do
-    remaining="$(startup_gate_count_drain_targets)"
+    remaining="$(startup_gate_count_drain_targets)" || exit 1
     [ "$remaining" -eq 0 ] && return 0
     [ "$(date +%s)" -lt "$deadline" ] \
       || fail "timed out waiting for ${remaining} Cube dependent pod(s) to terminate"

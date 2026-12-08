@@ -20,7 +20,7 @@ from ._config import (
     Config,
     _auth_headers,
 )
-from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError
+from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError, VolumeNotFoundError
 from ._filesystem import Filesystem
 from ._models import (
     Execution,
@@ -38,7 +38,7 @@ from ._policy import (
 from ._pty import Pty
 from ._stream import _parse_line
 from ._transport import build_client
-from ._volume import VolumeMountsArg, _serialize_volume_mounts
+from ._volume import VolumeMountsArg, _resolve_volume_id, _serialize_volume_mounts, _validate_mount_path
 
 JUPYTER_PORT = 49999
 
@@ -101,7 +101,12 @@ def _check_response(resp: requests.Response) -> None:
     if code in (401, 403):
         raise AuthenticationError(msg, code)
     if code == 404:
-        raise (TemplateNotFoundError if "template" in msg.lower() else SandboxNotFoundError)(msg, code)
+        lower = msg.lower()
+        if "template" in lower:
+            raise TemplateNotFoundError(msg, code)
+        if "volume not found" in lower:
+            raise VolumeNotFoundError(msg, code)
+        raise SandboxNotFoundError(msg, code)
     raise ApiError(msg, code)
 
 
@@ -137,6 +142,18 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
     if "auto_resume" in lifecycle:
         out["autoResume"] = bool(lifecycle["auto_resume"])
     return out
+
+
+def _normalize_rootfs_size(rootfs_size: str | None) -> str | None:
+    """Validate and trim an optional rootfs size Kubernetes quantity string."""
+    if rootfs_size is None:
+        return None
+    if not isinstance(rootfs_size, str):
+        raise ValueError(f"rootfs_size must be a string, got {type(rootfs_size).__name__}")
+    trimmed = rootfs_size.strip()
+    if not trimmed:
+        raise ValueError("rootfs_size must not be empty")
+    return trimmed
 
 
 class Sandbox:
@@ -208,9 +225,20 @@ class Sandbox:
         in-sandbox callers (same-node sandbox callers are served by CubeVS
         hairpin; requires nodes running the hairpin-capable CubeVS).
 
+        The deployment must enable host-port endpoint lookup
+        (``CUBE_API_ALLOW_GET_HOST_PORT=true``); it is off by default.
+
+        The endpoint changes on every pause/resume and after a node restart,
+        so query it right before use and do not cache it. Dialing it directly
+        bypasses CubeProxy's routing and traffic-token checks; authenticate at
+        the application layer.
+
         Raises:
-            SandboxNotFoundError: If the sandbox does not exist or the port
-                is not exposed.
+            AuthenticationError: HTTP 403 when the deployment has host-port
+                endpoint lookup disabled (or 401/403 from authentication).
+            SandboxNotFoundError: If the sandbox does not exist, the port is
+                not exposed, or the sandbox has no endpoint right now (it is
+                paused, or its address was reassigned).
             ApiError: On unexpected backend error.
         """
         resp = self._session.get(
@@ -282,6 +310,9 @@ class Sandbox:
         lifecycle: Dict[str, Any] | None = None,
         volume_mounts: VolumeMountsArg | None = None,
         mcp: Dict[str, Any] | None = None,
+        cpu_count: int | None = None,
+        memory_mb: int | None = None,
+        rootfs_size: str | None = None,
         config: Config | None = None,
         **kwargs: Any,
     ) -> "Sandbox":
@@ -304,6 +335,10 @@ class Sandbox:
                 making outbound traffic to the public internet.
             network: Egress network policy. Accepts keys:
                 - ``allow_out`` / ``deny_out``: lists of CIDRs or hostnames (L3/L4).
+                  ``allow_out`` entries may also be limited to one port and protocol:
+                  ``"<ip|domain>:<port>:tcp"``, ``"<ip|domain>:<port>:udp"`` or
+                  ``"<ip|domain>:icmp"`` (a CubeSandbox extension). Domains,
+                  port-scoped ones included, require deny-all.
                 - ``mask_request_host``: Host authority forwarded to user services;
                   ``${PORT}`` expands to the requested sandbox port.
                 - ``rules``: list of :class:`~cubesandbox.Rule` dataclasses (or
@@ -352,6 +387,17 @@ class Sandbox:
                 the sandbox after creation; use :meth:`get_mcp_url` and
                 :meth:`get_mcp_token` to connect. The template must ship the
                 ``mcp-gateway`` binary.
+            cpu_count: Optional requested CPU in **millicores** (NOT vCPU
+                count — e.g. ``4000`` = 4 vCPUs; must be a positive multiple of
+                ``1000`` within template ``[cpu, maxCpu]``, x86_64 only). Sent as
+                CubeAPI ``cpu``.
+            memory_mb: Optional requested memory in MiB (within template
+                ``[memory, maxMemory]`` in 128 MiB steps, x86_64 only). Sent as
+                CubeAPI ``memory``.
+            rootfs_size: Optional target rootfs size as a Kubernetes quantity
+                string in 512 MiB steps, up to 1 PiB (e.g. ``"2560Mi"``,
+                ``"20Gi"``). Scale-up only against the template or snapshot
+                baseline; shrinking is rejected. Sent as CubeAPI ``rootfsSize``.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -409,6 +455,13 @@ class Sandbox:
             payload["volumeMounts"] = _serialize_volume_mounts(volume_mounts)
         if mcp is not None:
             payload["mcp"] = mcp
+        if cpu_count is not None:
+            payload["cpu"] = cpu_count
+        if memory_mb is not None:
+            payload["memory"] = memory_mb
+        normalized_rootfs_size = _normalize_rootfs_size(rootfs_size)
+        if normalized_rootfs_size is not None:
+            payload["rootfsSize"] = normalized_rootfs_size
         s = requests.Session()
         for tpl in templates:
             resp = s.post(
@@ -699,6 +752,37 @@ class Sandbox:
         )
         _check_response(resp)
 
+    def attach_volume(self, volume, path: str, *, read_only: bool = False) -> None:
+        """POST /sandboxes/:sandboxID/volumes - Mount a volume into this sandbox.
+
+        The volume must already exist. The same volume, path, and read-only
+        flag can be sent again and succeeds. A different path or flag for a
+        volume that is already mounted is rejected.
+
+        Args:
+            volume: A :class:`~cubesandbox.Volume`, :class:`~cubesandbox.VolumeInfo`,
+                or volume id string.
+            path: Absolute path inside the sandbox, below ``/``.
+            read_only: Mount the volume read-only. Defaults to ``False``.
+
+        Raises:
+            ValueError: If ``volume`` or ``path`` is not usable.
+            SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
+            VolumeNotFoundError: If the volume does not exist (HTTP 404).
+            ApiError: If the sandbox is paused, not running, the shim cannot
+                hot-plug, or the volume is already mounted differently (HTTP 409).
+        """
+        volume_id = _resolve_volume_id(volume)
+        mount_path = _validate_mount_path(path)
+        if mount_path == "/":
+            raise ValueError("volume mount path must be below '/'")
+        resp = self._session.post(
+            f"{self._config.api_url}/sandboxes/{self.sandbox_id}/volumes",
+            json={"volumeID": volume_id, "path": mount_path, "readOnly": read_only},
+            timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+        )
+        _check_response(resp)
+
     def set_timeout(self, timeout: int) -> None:
         """POST /sandboxes/:sandboxID/timeout - Set sandbox idle timeout.
 
@@ -797,7 +881,7 @@ class Sandbox:
         """Report whether the sandbox is currently running (matches E2B's API).
 
         Checks the control-plane state first so a paused sandbox is answered
-        without a data-plane probe (which would trigger CLM auto-resume). The
+        without a data-plane probe (which could wake it). The
         envd /health probe runs only for running/unknown states.
         """
         try:

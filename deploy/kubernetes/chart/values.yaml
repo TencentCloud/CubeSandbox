@@ -5,6 +5,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 global:
+  platform: kubernetes
   timezone: Asia/Shanghai
   # Cluster DNS domain used to build in-cluster Service FQDNs (mysql, redis,
   # minio, cube-master, cube-api). Override when the cluster is configured with
@@ -16,64 +17,68 @@ global:
   imageRegistry: ""
 
 images:
-  # Bootstrap DaemonSet init: installs/configures PVM host kernel and may reboot the host.
+  cubeNodeOperator:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
+    tag: v0.9.0-rc1
+    pullPolicy: IfNotPresent
+  # PVM host workload init: installs/configures the PVM kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
-  # Bootstrap DaemonSet init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
+  # Node bootstrap init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
   nodeInit:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-init
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   # Big Pod wait-node-prep initContainer + bootstrap write-ready/hold.
   waitNodePrep:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-wait-node-prep
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   # Big Pod per-component runtime images.
   cubelet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubelet
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   # Node-local ops-agent: applies CubeOps-desired config to dynamicconf.
   opsAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops-agent
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeShim:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-shim
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeKernel:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-kernel
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeGuest:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-guest
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-agent
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   master:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-master
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   api:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-api
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   # Standalone template build service. Built from
@@ -81,53 +86,55 @@ images:
   # because it is the process that pulls images and makes the ext4.
   templateCenter:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-templatecenter
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   ops:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubemastercli:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubemastercli
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   proxy:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy
-    tag: v0.8.0
-    pullPolicy: IfNotPresent
-
-  lifecycleManager:
-    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-lifecycle-manager
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeEgress:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeEgressNet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress-net
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   cubeS3lvol:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-s3lvol
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
-  # JuiceFS client image used by the format Job and per-node mount DaemonSet.
+  # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
+  # the per-node Cubestor StatefulSet.
+  cubestord:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord
+    tag: v0.9.0-rc1
+    pullPolicy: IfNotPresent
+
+  # JuiceFS client image used by the format Job and per-node mount StatefulSet.
   juicefs:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs
-    tag: ce-v1.4.1
+    tag: ce-v1.4.2
     pullPolicy: IfNotPresent
 
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
-    tag: v0.8.0
+    tag: v0.9.0-rc1
     pullPolicy: IfNotPresent
 
   # Used by the post-install Job that merges *.cubeProxy.domain into cluster CoreDNS.
@@ -215,8 +222,7 @@ placement:
         value: "true"
         effect: NoSchedule
 
-  # PVM host-kernel DaemonSet only. Nodes without this label skip PVM install
-  # and do not pull the PVM bootstrap image (mixed-cluster safe).
+  # PVM host-kernel workload only; unlabeled nodes skip PVM install.
   pvm:
     nodeSelector:
       cube.tencent.com/cube-node: "true"
@@ -241,7 +247,7 @@ controlPlane:
   enabled: true
   namespaceScoped: true
   # Native Deployment rolling strategy for stateless control-plane workloads
-  # (api, webui, proxy, lifecycle-manager, cubemastercli, cube-ops). Do not
+  # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
   deploymentStrategy:
     type: RollingUpdate
@@ -255,18 +261,15 @@ controlPlane:
     # multiple replicas can run concurrently without coordination. Increase
     # for higher API throughput and availability. Also feeds CubeMaster's
     # cluster-wide concurrency estimate.
-    replicas: 1
+    replicas: 2
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
-    # Default PVC is ReadWriteOnce: RollingUpdate with maxSurge would start a
-    # second Pod before the old one releases the volume and hang on multi-attach.
-    # Recreate deletes the old Pod first so the PVC can remount cleanly.
-    #
-    # If using shared storage (ReadWriteMany) or S3-only artifact storage
-    # (persistence.enabled=false), you can switch to RollingUpdate.
-    deploymentStrategy:
-      type: Recreate
+    # Empty picks automatically: inherits controlPlane.deploymentStrategy
+    # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
+    # Recreate when mounting an RWO PVC so a surge Pod never hangs on
+    # multi-attach. Set type explicitly to override.
+    deploymentStrategy: {}
     command: []
     args: []
     env: []
@@ -281,14 +284,13 @@ controlPlane:
       type: ClusterIP
       port: 8089
     persistence:
-      # Master persists artifact metadata in DB, but may cache ext4 files
-      # locally for faster distribution to nodes. If using S3-only storage
-      # (TC uploads to S3, Master fetches from S3), set enabled=false.
+      # Local disk cache for template artifacts. Disabled by default when
+      # controlPlane.artifactStore.s3Backed=true (S3/MinIO is the durable store
+      # and each Pod uses emptyDir scratch).
       #
-      # For multi-replica Master with shared storage, use ReadWriteMany
-      # access mode (requires a storage class that supports RWX, e.g., CBS
-      # with multi-attach or a shared filesystem like CFS).
-      enabled: true
+      # Enable only when keeping artifacts on a PVC or hostPath (requires
+      # ReadWriteMany for multi-replica Master, or replicas=1 for RWO).
+      enabled: false
       hostPath: ""
       existingClaim: ""
       # Empty falls back to persistence.storageClassName, then the cluster's
@@ -339,12 +341,21 @@ controlPlane:
   #
   # Requirements when s3Backed=true:
   #   - CUBE_S3_* must reach BOTH the master and TC pods (via global.env,
-  #     volumeS3.*, or the chart's builtin minio), and
+  #     volumeS3.*, or the chart's builtin minio),
+  #   - compute nodes should reach the same endpoint: Cubelet downloads from
+  #     the presigned URL first and falls back to the CubeMaster URL when it
+  #     cannot (set CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true in
+  #     global.env to always use CubeMaster), and
   #   - with master.replicas>1 or templateCenter.replicas>1, set
   #     master.persistence.enabled=false (S3 is durable; the RWO PVC cannot
   #     attach on several nodes anyway) unless the claim is ReadWriteMany.
   artifactStore:
-    s3Backed: false
+    s3Backed: true
+    # Safety gate for existing releases upgrading from local/non-S3 artifact
+    # storage (master.persistence.enabled=true or no CUBE_S3_ENDPOINT) to
+    # s3Backed=true / persistence.enabled=false. Set true for the migration
+    # upgrade after confirming S3/MinIO readiness and template migration.
+    storageMigrationAck: false
     # Optional CUBE_S3_ADDRESSING_STYLE for Master and TC when s3Backed=true.
     # auto, path, or virtual overrides the legacy path-style setting; empty
     # preserves it. global.env or service env can override it.
@@ -373,14 +384,10 @@ controlPlane:
   # are wired automatically on both sides -- no manual conf editing, and no
   # way to end up with a CubeMaster that has nowhere to forward builds.
   templateCenter:
-    # Replica count. Recommended >1 setup is artifactStore.s3Backed=true,
-    # where replicas coordinate duplicate builds of one spec through DB
-    # session locks and every replica reads/writes the shared S3 bucket.
-    # Without S3, values > 1 are allowed but DEGRADED (the install notes print
-    # a warning): the artifact store is node-local, so replicas cannot read
-    # each other's ext4 or take over each other's builds, and duplicate builds
-    # of one spec run in parallel. See the artifactStore comment above.
-    replicas: 1
+    # Replica count. Default s3Backed=true allows replicas > 1, coordinating
+    # duplicate builds through DB session locks while sharing the S3 bucket.
+    # Without S3, values > 1 are degraded (node-local artifact store).
+    replicas: 2
     # Bypass the migration content preflight. Rarely needed: an applied version
     # that is absent from this image's migrations tree is only reported, so a
     # database ahead of the binary no longer blocks startup. Enable this only to
@@ -403,13 +410,26 @@ controlPlane:
       # default. Point this at another claim only if that claim is mounted by the
       # CubeMaster replica serving downloads as well.
       existingClaim: ""
+    # Per-Pod generic ephemeral volume (PVC created with each Pod and deleted
+    # automatically when the Pod terminates) for template build scratch
+    # (rootfs unpack and ext4 creation). Keeps large builds off the node's root
+    # disk while allowing multiple replicas and RollingUpdate without RWO
+    # multi-attach conflicts. Set enabled=false to fall back to emptyDir.
+    scratch:
+      enabled: true
+      size: 50Gi
+      # Empty falls back to persistence.storageClassName, then the cluster
+      # default StorageClass.
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
     # S3/MinIO artifact storage. When the global CUBE_S3_* environment variables
-    # are set (typically via .Values.global.env or the s3lvol section), TC
+    # are set (typically via .Values.global.env, volumeS3, or built-in MinIO), TC
     # uploads built ext4 artifacts to S3 and reports a presigned URL; Cubelet
     # downloads directly from S3 instead of through CubeMaster's local HTTP
     # endpoint.
     #
-    # TC shares the same S3 configuration as Cubelet / s3lvol / volume plugins,
+    # TC shares the same S3 configuration as Cubelet and volume plugins,
     # so S3 is configured once for the whole deployment. No templateCenter-
     # specific S3 settings are needed here.
     service:
@@ -452,12 +472,19 @@ controlPlane:
 
   api:
     enabled: true
-    replicas: 1
+    replicas: 2
     command: []
     args: []
     env: []
     bind: "0.0.0.0:3000"
     sandboxDomain: "cube.app"
+    # Let GET /sandboxes/{id}/exposed-ports/{port} (SDK get_exposed_port_endpoint)
+    # return a sandbox's nodeIP:hostPort, which sandbox-to-sandbox access over
+    # host-port mapping needs. Off by default: the API answers 403. This only
+    # hides the address and is NOT a security boundary; the host port stays
+    # reachable on the node for anyone who can reach the node IP, without
+    # CubeProxy's checks. Renders CUBE_API_ALLOW_GET_HOST_PORT.
+    allowGetHostPort: false
     service:
       type: ClusterIP
       port: 3000
@@ -519,7 +546,7 @@ webui:
   # Dashboard nginx. Proxies /opsapi and WebUI SDK paths to CubeOps.
   # CubeAPI is a separate Service for external E2B SDK clients.
   enabled: true
-  replicas: 1
+  replicas: 2
   podAnnotations: {}
   service:
     type: ClusterIP
@@ -537,7 +564,7 @@ cubeOps:
   enabled: true
   # CubeOps is stateless once blobs are in S3, so replicas may be > 1.
   # Chart MinIO is still a single StatefulSet; warehouse HA needs external S3/COS.
-  replicas: 1
+  replicas: 2
   deploymentStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -626,63 +653,6 @@ cubeOps:
       failureThreshold: 6
   resources: {}
 
-lifecycleManager:
-  # Standalone sandbox auto-pause / auto-resume coordinator. Replaces the
-  # obsolete in-process cube-proxy-sidecar. Enabled by default when CubeProxy
-  # is enabled; CubeProxy points $cube_sidecar_addr at this Service and
-  # registers itself in Redis for CLM discovery.
-  enabled: true
-  # Two replicas run active-standby when leader election is enabled. The
-  # preferred anti-affinity in the Deployment spreads them across nodes when
-  # the cluster has enough eligible control-plane nodes.
-  replicas: 2
-  leaderElection:
-    enabled: true
-    leaseTTL: 10s
-    renewInterval: 3s
-    retryInterval: 1s
-  podAnnotations: {}
-  listenAddr: "0.0.0.0:8083"
-  service:
-    port: 8083
-    annotations: {}
-  redis:
-    # Empty host uses redis.host or chart-managed cube-redis.
-    host: ""
-    port: ""
-  defaultIdleTimeout: 5m
-  heartbeatTTL: 15s
-  discoveryRefresh: 3s
-  lastActivePoll: 5s
-  idleSweepInterval: 5s
-  bootstrapWarmup: 30s
-  stateLockTTL: 60s
-  eventBusEnabled: true
-  # Shared with CubeProxy admin endpoints (X-Cube-Admin-Token). Empty means
-  # the chart auto-generates and persists one in the release Secret. Changing
-  # it on `helm upgrade` rolls master, proxy and lifecycle-manager in the same
-  # upgrade (checksum/admin-token Pod annotation); the three still roll in
-  # sequence, so let the rollout finish before relying on resume. Editing the
-  # Secret outside Helm instead requires restarting those three workloads
-  # yourself.
-  adminToken: ""
-  probes:
-    readiness:
-      enabled: true
-      path: /readyz
-      port: 8083
-      initialDelaySeconds: 5
-      periodSeconds: 5
-      failureThreshold: 3
-    liveness:
-      enabled: true
-      path: /healthz
-      port: 8083
-      initialDelaySeconds: 10
-      periodSeconds: 10
-      failureThreshold: 6
-  resources: {}
-
 diagnostics:
   # One-click ships cube-diag scripts. In Kubernetes the chart exposes an
   # equivalent kubectl-based diagnostic script through a ConfigMap so operators
@@ -757,7 +727,7 @@ redis:
   host: ""
   port: 6379
   # Redis Sentinel (external). Non-empty masterName enables Sentinel for
-  # CubeMaster / CubeProxy / cube-lifecycle-manager; requires sentinelNodes.
+  # CubeMaster / CubeProxy; requires sentinelNodes.
   # masterName and sentinelNodes must be set together (validated at render time).
   # Native Cluster seed endpoints (comma-separated host:port). Mutually
   # exclusive with host/Sentinel; requires db: 0. Cluster is externally managed.
@@ -769,7 +739,7 @@ redis:
   # AUTH against Sentinel instances only. Leave empty when Sentinel has no requirepass
   # (master password still uses redis.password).
   sentinelPassword: ""
-  # Logical Redis DB (0-15 on standalone/Sentinel masters). Master / Proxy / LCM / Ops share this.
+  # Logical Redis DB (0-15 on standalone/Sentinel masters). Master / Proxy / Ops share this.
   # Use a distinct db per Cube cluster when sharing one Redis instance.
   db: 0
   # SECURITY: Override before any non-throwaway deployment. templates/validate.yaml
@@ -815,14 +785,36 @@ minio:
       - ReadWriteOnce
   resources: {}
 
-# Node-local ops-agent DaemonSet: applies CubeOps-desired quota config to the
-# cubelet dynamicconf on every compute node. Shares the compute placement of
-# the cubelet DaemonSet and follows cubeNode.hostNetwork so CubeOps reaches it
-# on the same address the cubelet registers.
+# Node-local quota agent runs in the Big Pod.
 opsAgent:
   port: 8890
   resources: {}
   extraEnv: []
+
+nodeRollout:
+  enabled: true
+  nodes: []
+  nodeSelector: {}
+  excludeNodes: []
+  maxUnavailable: 1
+  prepullTimeoutSeconds: 300
+  rolloutTimeoutSeconds: 900
+  deleteOnUnlabel: true
+  upgradeStrategy:
+    type: pause-resume
+    pauseResume:
+      drainTimeoutSeconds: 600
+      pauseConcurrency: 8
+      resumeConcurrency: 8
+      # local: wait only before replacing a storage workload; upload: wait before any rollout.
+      uploadPolicy: local
+      # Upload wait budget, independent of drainTimeoutSeconds.
+      uploadTimeoutSeconds: 600
+  operator:
+    replicas: 2
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
   # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
@@ -832,35 +824,16 @@ cubeNode:
   podAnnotations:
     # kubectl exec/logs without -c should enter the node-local Cubelet runtime.
     kubectl.kubernetes.io/default-container: cubelet
-  # Native apps/v1 DaemonSet. Image/tag/resource changes recreate the Pod; on the
-  # Pod network that interrupts existing sandboxes on that node (see hostNetwork).
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
-  # Give cubelet time to exit cleanly on Pod delete. preStop only signals the
-  # cubelet pidfile; containerd-shim-cube-rs / microVMs are left alone.
+  # Cubelet shutdown time, excluding sandbox drain time.
   terminationGracePeriodSeconds: 30
 
-  # Run cube-node on the host network (dnsPolicy becomes ClusterFirstWithHostNet):
-  # the Pod netns is the host's, so sandbox taps stay across Pod recreation —
-  # on the Pod network a recreate destroys the netns and breaks every sandbox's
-  # networking on that node. Trade-offs: NetworkPolicy cannot govern sandbox
-  # traffic, and cubelet / CubeS3lvol / cube-egress bind on the host (cubelet
-  # is unauthenticated — firewall it like kubelet). Set false only when
-  # NetworkPolicy must apply. On the Pod network CubeOps cannot push quota to
-  # ops-agent (pushes target the node IP); quota then converges via the 300s
-  # pull reconcile instead.
-  hostNetwork: true
-  # One-time acknowledgement read by the cube-node-hostnet preflight Hook
-  # (pre-install/pre-upgrade/pre-rollback): changing hostNetwork on an existing
-  # release recreates every Big Pod, so the Hook blocks until this is set.
-  # Remove it after that upgrade.
+  # Host networking requires pause-resume. Mode changes require a cold switch.
+  hostNetwork: false
+  # Acknowledge migration only after draining and removing the legacy DaemonSets.
   hostNetworkChangeAck: false
 
   # Stable NodeID = Kubernetes node name (CUBE_SANDBOX_NODE_ID).
-  # Endpoint = status.podIP (CUBE_SANDBOX_ENDPOINT_IP) — the node IP on the host
-  # network.
+  # The sandbox endpoint uses the Pod IP.
   nodeIDSource: specNodeName
 
   # Default to the PVM profile so a labelled compute node can be initialized by
@@ -870,8 +843,7 @@ cubeNode:
     enabled: true
 
   network:
-    # Auto-detect the primary NIC in the Pod's netns (the host's with
-    # hostNetwork) and patch Cubelet eth_name.
+    # Auto-detect the primary Pod interface.
     autoDetectEthName: true
     # Leave empty to keep auto-detection. Set to pin Cubelet eth_name.
     ethName: ""
@@ -941,7 +913,11 @@ cubeNode:
           ss -lntp 2>/dev/null | grep -q ':9999' || exit 1
           test -S /data/cubelet/cubelet.sock
           if [[ "${CUBE_JFS_ENABLED:-0}" == "1" ]]; then
-            test "$(findmnt -rn -M "${CUBE_JFS_MOUNT_PATH}" -o FSTYPE 2>/dev/null)" = "fuse.juicefs"
+            test "$(findmnt -rnU -M "${CUBE_JFS_MOUNT_PATH}" -o FSTYPE 2>/dev/null)" = "fuse.juicefs"
+          fi
+          if [[ "${CUBE_CUBESTOR_ENABLED:-0}" == "1" ]]; then
+            test "$(findmnt -rnU -o FSTYPE -M "${CUBE_CUBESTOR_SHARE_DIR}" 2>/dev/null)" = "fuse.juicefs"
+            test -S "${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
           fi
       initialDelaySeconds: 10
       periodSeconds: 10
@@ -954,16 +930,12 @@ cubeNode:
       periodSeconds: 20
       failureThreshold: 6
 
-# Artifact install DaemonSet (shim/kernel/guest). Always deployed with
+# Artifact installer workload (shim/kernel/guest). Always deployed with
 # cube-node (no enable switch). May RollingUpdate and grow containers; does NOT
 # hold PodIP/dataplane.
 cubeNodeInstaller:
   podAnnotations: {}
   # Recreate is fine: adding install containers must not touch the Big Pod.
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 15
   resources:
     requests:
@@ -972,8 +944,8 @@ cubeNodeInstaller:
     limits:
       memory: "512Mi"
 
-# Node prep DaemonSet (wait-pvm-host + node-init + write node-prep-ready).
-# Low churn; bumping nodeInit recreates this DS only. hostPID=true and wide
+# Node prep workload (wait-pvm-host + node-init + write node-prep-ready).
+# Bumping nodeInit rolls only the bootstrap workload. hostPID=true and wide
 # host mounts — do NOT merge into cube-node-installer. PVM host install lives
 # on cube-node-pvm (placement.pvm).
 cubeNodeBootstrap:
@@ -991,10 +963,6 @@ cubeNodeBootstrap:
       memory: "32Mi"
     limits:
       memory: "64Mi"
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 30
   resources:
     requests:
@@ -1003,15 +971,9 @@ cubeNodeBootstrap:
     limits:
       memory: "256Mi"
 
-# PVM host-kernel DaemonSet (native apps/v1; only on placement.pvm).
-# Bumping pvmHostBootstrap recreates this DS only — not bootstrap or Big Pod.
-# Do not set rollingUpdateType (validate rejects it).
+# PVM host-kernel workload (only on placement.pvm).
 cubeNodePvm:
   podAnnotations: {}
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 1
   terminationGracePeriodSeconds: 30
   resources:
     requests:
@@ -1034,7 +996,7 @@ cubeProxy:
   # For production, point external DNS at the Ingress entrypoint.
   domain: cube.app
   podAnnotations: {}
-  replicas: 1
+  replicas: 2
   # Optional hint for external clients / docs (not used for in-cluster DNS).
   advertiseIP: ""
   # When true, Helm patches cluster CoreDNS so *.cubeProxy.domain rewrites to
@@ -1082,9 +1044,12 @@ cubeProxy:
     # Overrides must be an FQDN or IP literal (nginx resolver has no search domains).
     host: ""
     port: ""
+  # Route cache lifetime in seconds (random in [min, max]). A hit does not
+  # renew it, so a route change is picked up within max even if CubeMaster's
+  # purge failed. Smaller values mean more Redis reads per active sandbox.
   timeout:
-    min: 500
-    max: 700
+    min: 55
+    max: 65
   tls:
     # CubeProxy nginx.conf expects these file names inside the container:
     #   /usr/local/openresty/nginx/certs/cube.app+3.pem
@@ -1140,16 +1105,19 @@ cubeProxy:
     cert: ""
     key: ""
   # Admin HTTP server (stock nginx.conf listens on 127.0.0.1:8082). The chart
-  # rewrites this so cube-lifecycle-manager can reach /admin/* from other Pods.
+  # rewrites this so Master can invalidate route caches through /admin/*.
   adminListen: "0.0.0.0"
   adminPort: 8082
+  # Empty: generate once and persist in the release Secret. Separate from the
+  # proxy wake token. An explicit change on upgrade rolls Master and Proxy.
+  adminToken: ""
   # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
   metrics:
     enabled: false
     # Listener bind address. Default loopback is Pod-local; set a Prometheus-
     # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
     listen: "127.0.0.1:18082"
-  # Redis registry so cube-lifecycle-manager can discover each proxy replica.
+  # Redis registry for Master route-cache invalidations.
   registry:
     enabled: true
     heartbeatIntervalMs: 5000
@@ -1158,7 +1126,6 @@ cubeProxy:
     # configured by DNS name (the default Kubernetes Service DNS name).
     # Empty addresses auto-discovers nameservers from the Pod /etc/resolv.conf.
     addresses: []
-    # Keep well below lifecycleManager.heartbeatTTL (15s) so heartbeats recover after redis IP changes.
     valid: 5s
     timeout: 5s
     ipv6: false
@@ -1261,6 +1228,12 @@ cubeEgress:
     limits:
       memory: "128Mi"
 
+# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
+# cubeS3lvol (backend=s3) is deprecated. For cross-node snapshots and
+# pause/resume, use the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
+# S3 Volume plugins (volumeS3) and S3-backed template artifacts
+# (controlPlane.artifactStore.s3Backed) are unaffected.
+#
 # Optional CubeS3lvol NVMe/TCP target sidecar (S3-backed cross-node snapshots)
 # in the cube-node Big Pod. Off by default, same as one-click. Enabling it
 # recreates the Big Pod and adds ~2 CPU
@@ -1328,9 +1301,8 @@ cubeS3lvol:
 # filesystem on every Cube compute node. Off by default.
 cubeJuiceFS:
   enabled: false
-  # One-upgrade acknowledgement for enabling/disabling JuiceFS or changing
-  # where/how it stores data (metadata URL, bucket, volume name, mount path,
-  # or mount options). Drain every compute node first, then remove it.
+  # Acknowledge enabling/disabling JuiceFS after draining all compute nodes.
+  # Does not validate or migrate changes to the backing storage or filesystem identity.
   lifecycleChangeAck: false
   volumeName: cube
   mountPath: /data/cubelet/storage/jfs
@@ -1338,7 +1310,8 @@ cubeJuiceFS:
   root: "."
   cacheDir: /data/cubelet/jfs-cache
   cacheSizeMB: 102400
-  terminationGracePeriodSeconds: 120
+  # Extra time to unmount after the shutdown drain wait.
+  terminationGracePeriodSeconds: 30
   mountOptions:
     - --writeback
     - --prefetch
@@ -1356,7 +1329,7 @@ cubeJuiceFS:
     secretName: ""
     passwordKey: meta-password
     # Bump when rotating an operator-managed existingSecret so the lifecycle
-    # preflight requires a drain and the OnDelete mount Pods can be restarted.
+    # operator rolls the mount Pods with pause-resume.
     secretRevision: ""
     # Empty generates a password on first install and keeps it on upgrades.
     password: ""
@@ -1400,10 +1373,166 @@ cubeJuiceFS:
     limits:
       memory: "2Gi"
 
+# Optional Cubestor layered cross-node CoW backend (local XFS overlay +
+# dedicated JuiceFS shared tier). Managed as a per-node StatefulSet by
+# cube-node-operator with storageBackend=cubestor so rollouts share one
+# pause-resume cycle with cube-node and wait for pending snapshot uploads
+# before replacing storage Pods. On by default. cubeNode.enabled=false still
+# deploys the metadata Redis and format Job for hybrid compute nodes; only the
+# per-node cubestord StatefulSet is skipped.
+cubeCubestor:
+  enabled: true
+  # Acknowledge enabling/disabling Cubestor after draining all compute nodes.
+  # Does not validate or migrate changes to the backing storage or volume identity.
+  lifecycleChangeAck: false
+  volumeName: cubestor
+  # Empty derives under hostPaths.dataCubelet (/storage/cubestor/{local,share}
+  # and /cubestor-jfs-cache). Explicit overrides must stay under dataCubelet.
+  localDir: ""
+  shareDir: ""
+  cacheDir: ""
+  cacheSizeMB: 102400
+  # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
+  # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
+  # /, /run, or /var/run.
+  runDir: /run/cubestor
+  # Optional host log directory for cubestord.log. Empty (default) logs to stderr
+  # so kubectl logs and container runtime log rotation work out of the box.
+  logDir: ""
+  # Optional XFS project quota cap on localDir (e.g. "1024G", "200G", or "0" to disable).
+  # Requires localDir's XFS filesystem to be mounted with prjquota; best-effort if absent.
+  localQuota: "1024G"
+  localQuotaProjectID: 4242
+  # Extra time after shutdown drain wait for cubestord to exit and JuiceFS to unmount.
+  terminationGracePeriodSeconds: 45
+  # Cubestor requires JuiceFS writeback disabled (--writeback=false) so shared-image
+  # fsync waits for object storage before Cubelet marks packages ready.
+  mountOptions:
+    - --writeback=false
+    - --prefetch
+    - "16"
+    - --max-fuse-io
+    - 1M
+    - --cache-large-write
+  frontend:
+    # Local block frontend: "nvme" (default, recommended; supports automatic
+    # nvme-tcp reconnect across cubestord restarts) or "nbd".
+    type: nvme
+    # Loopback TCP port bound by cubestord on host netns. Empty defaults to
+    # 4420 (nvme) or 10809 (nbd). Override if 4420 collides with cubeS3lvol.
+    port: ""
+    ioQueues: 4
+    # Kernel module parameters for NBD mode (applied on first modprobe nbd).
+    nbdsMax: 1000
+    nbdMaxPart: 15
+  daemon:
+    threads: 16
+    logLevel: info
+    verifyCrc: false
+    verifyPolicy: abort
+    # Optional backend tuning written to cubestor.conf [backend].
+    # reclaimLowMB / reclaimHighMB are bare MiB integers (default 10 GiB / 100 GiB).
+    reclaim: ""
+    reclaimLowMB: 10240
+    reclaimHighMB: 102400
+    reclaimInterval: 60
+    sharedFallbackLow: ""
+    sharedFallbackHigh: ""
+    sharedCache: ""
+    sharedCacheMaxIo: ""
+    # Optional [cli] sync throttling (e.g. syncBandwidth: "200M").
+    syncIops: ""
+    syncBandwidth: ""
+    # Cubelet cubestorcli timeouts (milliseconds).
+    commandTimeoutMs: 30000
+    syncTimeoutMs: 300000
+  metadata:
+    # Empty deploys a dedicated Redis StatefulSet for Cubestor's JuiceFS volume.
+    # It never shares Cube's application Redis or cubeJuiceFS's Redis.
+    url: ""
+    database: 0
+    existingSecret: ""
+    secretName: ""
+    passwordKey: meta-password
+    # Bump when rotating an operator-managed existingSecret so cube-node-operator
+    # rolls cube-cubestor Pods with pause-resume.
+    secretRevision: ""
+    # Empty generates a password on first install and keeps it on upgrades.
+    password: ""
+    redis:
+      image:
+        repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/redis
+        tag: "7-alpine"
+        pullPolicy: IfNotPresent
+      port: 6379
+      # Optional companion Service for exposing the built-in metadata Redis
+      # (e.g. NodePort or LoadBalancer for hybrid compute nodes outside K8s).
+      service:
+        type: ""
+        nodePort: ""
+        annotations: {}
+      persistence:
+        enabled: true
+        existingClaim: ""
+        hostPath: ""
+        size: 10Gi
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+      resources: {}
+  storage:
+    type: s3
+    # Empty uses http://<chart-minio>:9000/cubestor. External object storage
+    # must use a full JuiceFS bucket URL and credentials below.
+    bucket: ""
+    existingSecret: ""
+    secretName: ""
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
+    accessKey: ""
+    secretKey: ""
+  probes:
+    startup:
+      periodSeconds: 5
+      failureThreshold: 60
+    readiness:
+      periodSeconds: 10
+      failureThreshold: 3
+  resources:
+    juicefs:
+      requests:
+        cpu: "100m"
+        memory: "256Mi"
+    cubestord:
+      requests:
+        cpu: "200m"
+        memory: "512Mi"
+    prepare:
+      requests:
+        cpu: "50m"
+        memory: "64Mi"
+      limits:
+        memory: "256Mi"
+
 bootstrap:
   pvmHostKernel:
     enabled: true
-    desiredKernelPattern: pvm.host
+    # Controls whether nodes already running a PVM host kernel (matching
+    # desiredKernelPattern) are upgraded to the packaged release:
+    # - IfAbsent (default): install and reboot only on newly added PVM hosts
+    #   (in-place PVM conversion on running non-PVM compute nodes is blocked by
+    #   the operator and preflight). Existing PVM hosts stay on their current
+    #   kernel (zero unexpected reboots).
+    # - Always: upgrade existing PVM hosts when uname -r differs from the
+    #   packaged release. Requires startupGate.enabled=true and the node-level
+    #   maintenance taint (cube.tencent.com/pvm-not-ready=maintenance:NoSchedule);
+    #   combine with nodeRollout.nodes / nodeRollout.nodeSelector for controlled
+    #   canary/batch rollouts.
+    upgradePolicy: IfAbsent
+    # Basic regular expression matching both the RPM build
+    # (e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64) and the DEB build
+    # (e.g. 6.6.117-opencloudos9.cubesandbox.pvm.host-g<sha>).
+    desiredKernelPattern: 'cubesandbox\.\(oc9\|pvm\.host\)'
     # KPTI (Kernel Page-Table Isolation) is disabled here because kvm_pvm on the
     # CubeSandbox host kernel does not currently support KPTI and boot fails
     # when it is on. This is a deliberate performance/compatibility choice for
@@ -1419,9 +1548,21 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
+      # at the matching meta, modules, devel, and headers RPMs. In download
+      # mode an empty companion URL is derived from rpmUrl, which must name a
+      # kernel-core RPM. A legacy monolithic kernel URL is not accepted.
       rpmPath: /artifacts/kernel-pvm-host.rpm
+      metaRpmPath: /artifacts/kernel-pvm-host-meta.rpm
+      modulesRpmPath: /artifacts/kernel-pvm-host-modules.rpm
+      develRpmPath: /artifacts/kernel-pvm-host-devel.rpm
+      headersRpmPath: /artifacts/kernel-pvm-host-headers.rpm
       debPath: /artifacts/linux-image-pvm-host.deb
       rpmUrl: ""
+      metaRpmUrl: ""
+      modulesRpmUrl: ""
+      develRpmUrl: ""
+      headersRpmUrl: ""
       debUrl: ""
       sha256: ""
     reboot:
@@ -1441,10 +1582,7 @@ bootstrap:
       priorityClassName: ""
       priorityClassCreate: true
       priorityValue: 1000000
-      # requirePreflight=true installs the pre-install/pre-upgrade Hook that
-      # verifies PVM fingerprint/CNI before the compute DaemonSets roll. With
-      # no matching placement.pvm nodes the Hook logs and exits successfully;
-      # nodes that join later are gated by the PVM DaemonSet.
+      # Verify PVM and CNI readiness before rolling compute workloads.
       requirePreflight: true
       preflightTimeoutSeconds: 900
       drainTimeoutSeconds: 300
@@ -1464,9 +1602,7 @@ bootstrap:
     checkBPFFS: true
     checkGlibc: true
     checkCIDR: true
-    # Fail when a reserved host port is already held. Runs under
-    # cubeNode.hostNetwork=true; the reserved-port set is part of the
-    # node-prep fingerprint, so changing it re-runs the check.
+    # Legacy node-init option. StatefulSet Big Pods do not bind host ports.
     checkHostPorts: true
     checkCubecowDeps: true
     dataCubelet:
@@ -1477,8 +1613,6 @@ bootstrap:
         size: 25G
 
 security:
-  # cube-node network mode is controlled by cubeNode.hostNetwork (default true =
-  # host network; false = Pod network).
   hostPID: true
   privileged: true
 
@@ -1546,6 +1680,8 @@ volumeCos:
 # Operator-supplied endpoint/existingSecret is mutually exclusive with
 # minio.enabled=true. Leave empty to let the chart fill from MinIO.
 volumeS3:
+  # Existing Secret with <cred_ref>.conf files for dynamic volumes.
+  credentialsExistingSecret: ""
   # Use an existing Secret that contains key "volume-s3.conf". When set,
   # the chart does not create a Secret. Requires minio.enabled=false.
   existingSecret: ""
@@ -1555,6 +1691,10 @@ volumeS3:
   # Written into volume-s3.conf. Leave empty when minio.enabled=true (filled
   # from chart MinIO). Set only with minio.enabled=false for an external store.
   endpoint: ""
+  # Endpoint the SDK reads volume content from (CONTENT_ENDPOINT). The SDK
+  # connects to it directly, so set it when endpoint, or chart MinIO, is not
+  # reachable from SDK clients. Empty means endpoint. Works with chart MinIO.
+  contentEndpoint: ""
   accessKeyId: ""
   secretAccessKey: ""
   bucket: ""
@@ -1590,7 +1730,8 @@ observability:
     image: "otel/opentelemetry-collector-contrib:0.162.0"
     pullPolicy: IfNotPresent
     scrapeInterval: "15s"
-    cubeletMetricsTarget: "127.0.0.1:9998"
+    # Empty discovers the ready Cubelet Pod on the collector's node.
+    cubeletMetricsTarget: ""
     # Per-node persistent state for filelog offsets, queued OTLP data, and the
     # Remote Write WAL. Keep this outside the sandbox log directory.
     stateHostPath: "/var/lib/cube-sandbox/otelcol-k8s"
@@ -1615,11 +1756,27 @@ observability:
       existingSecret: ""
       authorizationKey: metrics-authorization
       tenantIdKey: ""
+    # Scrape /metrics of control-plane components through the control-plane
+    # component Collector (placement.controlPlane). Each target selects Pods
+    # labeled app.kubernetes.io/component=<component> on their named container
+    # port; the scraped series carry component="cube-<component>" (Grafana and
+    # PromQL use that value). CubeProxy is added automatically when cubeProxy.metrics.enabled=true
+    # with a non-loopback cubeProxy.metrics.listen (e.g. 0.0.0.0:18082 or :18082).
+    components:
+      enabled: true
+      targets:
+        - component: master
+          portName: cubemaster
+        - component: templatecenter
+          portName: templatecenter
   logs:
     # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
     enabled: true
-    # Optional CRI logs for the allowlisted CubeSandbox containers. The separate
-    # Collector runs on Linux nodes and only reads the selected container paths.
+    # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
+    # plus the Cubelet and CubeProxy log files already on the node
+    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # run in node-otelcol on compute nodes.
     components:
       enabled: false
       hostPath: /var/log/pods
@@ -1630,30 +1787,6 @@ observability:
         - cube-templatecenter
         - cubelet
         - cube-proxy
-        - cube-lifecycle-manager
-      nodeSelector:
-        kubernetes.io/os: linux
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: cube.tencent.com/cube-control
-                    operator: In
-                    values: ["true"]
-              - matchExpressions:
-                  - key: cube.tencent.com/cube-node
-                    operator: In
-                    values: ["true"]
-      tolerations:
-        - key: cube.tencent.com/control
-          operator: Equal
-          value: "true"
-          effect: NoSchedule
-        - key: cube.tencent.com/compute
-          operator: Equal
-          value: "true"
-          effect: NoSchedule
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).

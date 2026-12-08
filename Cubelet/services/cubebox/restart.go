@@ -176,8 +176,10 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	// Failover stays off. A failed cold start must not start engine.failover:
 	// that Destroy runs beside the restart loop, and the loop is the only
 	// owner of the next destroy and create. Normal Create still sets Failover.
+	restartReq := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	stripRestartVMSnapshotAnnotations(restartReq)
 	createInfo := &workflow.CreateContext{
-		ReqInfo:               proto.Clone(req).(*cubebox.RunCubeSandboxRequest),
+		ReqInfo:               restartReq,
 		Failover:              false,
 		IsRestart:             true,
 		SavedContainerIDs:     ids,
@@ -211,8 +213,24 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		return rsp, restartCreateFailed, nil
 	}
 	s.noteRestartSuccess(sandboxID)
+	if s.idle != nil {
+		if restarted, getErr := s.cubeboxMgr.cubeboxManger.Get(createCtx, sandboxID); getErr == nil && restarted != nil {
+			s.idle.TransferToRestarted(old, restarted)
+		}
+	}
 	log.G(ctx).Infof("restarted sandbox %s", sandboxID)
 	return rsp, restartOK, nil
+}
+
+// stripRestartVMSnapshotAnnotations clears template snapshot boot-spec overrides
+// before a cold-boot Restart so the restarted VM is treated as booted directly
+// at its current CPU/memory spec.
+func stripRestartVMSnapshotAnnotations(req *cubebox.RunCubeSandboxRequest) {
+	if req == nil || len(req.Annotations) == 0 {
+		return
+	}
+	delete(req.Annotations, constants.MasterAnnotationVMSnapshotCPU)
+	delete(req.Annotations, constants.MasterAnnotationVMSnapshotMemoryMB)
 }
 
 // isConcurrencyRejection reports whether the workflow engine rejected the call due to concurrency limits.

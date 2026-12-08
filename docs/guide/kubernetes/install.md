@@ -20,6 +20,8 @@ Complete a Helm install of CubeSandbox on an existing Kubernetes cluster.
 
 ## 1. Prerequisites
 
+See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades and rollback.
+
 | Item | Requirement |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -72,12 +74,17 @@ Run the following commands to label the relevant nodes:
 # Control-plane nodes
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# Compute nodes (run sandboxes)
+# Bare-metal compute nodes (stock host kernel)
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# If the compute node is not a bare-metal server, you also need to apply this label, and PVM will be installed automatically
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM compute nodes (apply both labels together to install PVM automatically)
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+Apply both labels together when adding a new PVM node. Running non-PVM compute nodes cannot be switched to PVM in place because sandbox templates use different kernels—migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both labels.
 
 Set role taints (to keep unrelated workloads off these nodes):
 
@@ -157,15 +164,18 @@ For production deployments, or to adjust related configuration, see [8.2 Compute
 
 **Compute node networking**
 
-::: warning Decide before you deploy
-The default **host network** keeps sandbox devices in the host netns across `cube-node` Pod recreation; drain remains the supported path until cubelet-restart survival is live-validated. On the Pod network (`cubeNode.hostNetwork: false`) the Pod **must not be recreated** while sandboxes run — all sandbox networking on that node breaks, with no self-healing. Details and trade-offs (including NetworkPolicy): [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
+::: warning Fixed Pod IPs require CNI support
+The operator deploys one `cube-node` StatefulSet per compute node. **Pod networking (`cubeNode.hostNetwork: false`) is the default and recommended mode**; host networking is also available with `pause-resume`. See [8.3 cube-node networking and Pod recreation](#_8-3-cube-node-networking-and-pod-recreation).
 
-The host-network default is new and not yet validated against every CNI / admission configuration. A `hostNetwork` Pod bypasses CNI IPAM and is not selectable by NetworkPolicy; on an eBPF CNI (e.g. Cilium) the CNI's own eBPF programs may conflict with the cubevs hooks on the host interface, and a cluster enforcing the `restricted` Pod Security Admission standard rejects `hostNetwork` Pods. **Validate the default in a test cluster first** before relying on it in production; if your cluster cannot allow `hostNetwork`, set `cubeNode.hostNetwork: false` (see [8.3](#_8-3-cube-node-networking-and-pod-recreation)).
 :::
 
 **Tracing (optional)**
 
 To export sandbox-lifecycle spans to an external OTLP/gRPC receiver, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the per-component `env` arrays — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
+
+**Cross-node storage**
+
+Cubestor is enabled by default (create templates with `--backend cubestor` for cross-node snapshots and pause/resume). To turn it off, switch to JuiceFS, or use external object storage, see [8.5 Cross-node storage configuration](#_8-5-cross-node-storage-configuration).
 
 
 ## 5. Helm install
@@ -306,49 +316,15 @@ bootstrap:
 
 ### 8.3 cube-node networking and Pod recreation
 
-::: tip In one sentence
-`cube-node` runs on the **host network** by default, so recreating the Big Pod no longer changes the network namespace sandbox networking lives in. Drain remains the supported compute-plane path until cubelet-restart survival is live-validated — see [Upgrade](./upgrade.md). On the Pod network (`cubeNode.hostNetwork: false`) it **must not be recreated**, because recreation breaks network connectivity for **all sandboxes on the node (inbound and outbound) with no self-healing**.
-:::
+**For new deployments, we recommend keeping the default Pod network (`cubeNode.hostNetwork: false`):**
 
-#### Why the network mode decides this
+- **Avoids CNI conflicts**: `hostNetwork: true` is known to conflict with CNIs such as Cilium and Calico, which can break connectivity or render CubeEgress egress policies ineffective. Pod networking provides a cleaner, isolated network model.
+- **No interference with host services**: Under host networking, `cubevs` traffic interception and host port usage can disrupt other services running directly on the node. Pod networking avoids this interference.
+- **Modest performance overhead**: With small-packet workloads over overlay CNIs such as Flannel, Pod networking increases host CPU usage by roughly 10% compared to `hostNetwork`, which is acceptable for most workloads.
 
-Sandbox network devices (TAP devices) and the cubevs hooks live in the network namespace of the `cube-node` Pod, so the Pod's network mode decides what a recreation does to them:
+If you choose `cubeNode.hostNetwork: true` to use the node IP, verify up front that it does not conflict with your CNI (e.g. Cilium or Calico) or other host-level services, and confirm host ports and sandbox CIDRs do not overlap. Switching `hostNetwork` mode on an existing release requires draining and **rebooting the compute node machines**; see [Upgrade · Switching the Big Pod network mode](./upgrade.md#switching-the-big-pod-network-mode).
 
-| Item | Description |
-| --- | --- |
-| Trigger | Anything that recreates the Pod: DaemonSet template change, image bump, manual `kubectl delete pod`, … |
-| Host network (default) | The netns is the host's and does not change across recreation, so devices stay. Survival through a cubelet restart is not live-validated — drain until it is (see [Upgrade](./upgrade.md)) |
-| Pod network (`hostNetwork: false`) | The Pod netns is destroyed: **all sandboxes on the node** lose network connectivity — **both inbound and outbound** — with **no self-healing**. The only recovery is to destroy and recreate the affected sandboxes |
-
-Compute-plane upgrades are affected for the same reason; see [Upgrade](./upgrade.md).
-
-#### Default: host network
-
-`cubeNode.hostNetwork` defaults to `true`; a fresh install needs nothing. What to check when you keep it:
-
-| Item | Description |
-| --- | --- |
-| DNS | `dnsPolicy` becomes `ClusterFirstWithHostNet` automatically, so in-cluster DNS keeps resolving |
-| Port conflicts | cubelet (9998 / 9999 / 9966) and CubeS3lvol (when enabled) bind on the host; `cube-node-init` fails fast if another process holds one (`bootstrap.nodeInit.checkHostPorts`). CubeEgress ports are not in this check — verify them yourself if it is enabled. Cubelet ports are unauthenticated — firewall them like kubelet's 10250 |
-| NetworkPolicy | Cannot govern sandbox traffic; see below |
-| Monitoring / firewalls | Re-point anything keyed on the Pod IP / Pod CIDR at the node IP instead |
-| CNI / admission | A `hostNetwork` Pod bypasses CNI IPAM and is not selectable by NetworkPolicy; an eBPF CNI (e.g. Cilium) may conflict with the cubevs hooks on the host interface; `restricted` Pod Security Admission rejects `hostNetwork` Pods. This default is new — validate it in a test cluster first, or set `cubeNode.hostNetwork: false` |
-
-#### Opting into the Pod network
-
-Set `cubeNode.hostNetwork: false` when Kubernetes NetworkPolicy (e.g. "can sandboxes access this Service") must govern sandbox traffic. Everything else about the Pod network is a caveat:
-
-- a `cube-node` Pod recreation breaks networking for every sandbox on the node;
-- the guest MTU has to fit the CNI overhead — `cubeNode.network.mtu: auto` lowers it to the detected interface.
-
-Changing the value on an existing release recreates every Big Pod, so a pre-upgrade Hook gates it: see [Upgrade · changing the network mode](./upgrade.md#changing-the-network-mode).
-
-::: info Further work: PR #1189 (not merged; for reference only)
-For NetworkPolicy over sandbox traffic to in-cluster Services / Pods *while* staying on the host network, and for a fully in-place `cube-node` replacement, see [PR #1189](https://github.com/TencentCloud/CubeSandbox/pull/1189):
-
-- Only traffic destined for the cluster CIDRs is forwarded through a node-local **EgressProxy Pod** and SNAT'd to the Proxy Pod IP, so it is governed by your own NetworkPolicies; all other traffic keeps the normal route.
-:::
-
+Both network modes use `pause-resume` for rolling upgrades. A fixed Pod IP is not required, and clients must reconnect after the sandbox resumes. The TKE profile requests fixed IPs only in Pod network mode and requires shared-ENI VPC-CNI with fixed Pod IP support.
 
 ### 8.4 Tracing configuration
 
@@ -406,8 +382,7 @@ depend on a new shim process being created.
 
 Each service exports under its own name
 (`cube-api`, `cubemaster`, `cubetemplatecenter`, `cubelet`, `cube-shim`), so do
-**not** set a shared `OTEL_SERVICE_NAME`. CubeOps and the lifecycle manager do not
-emit spans.
+**not** set a shared `OTEL_SERVICE_NAME`. CubeOps does not emit spans.
 
 To inspect a trace, look it up in your backend by trace ID or with
 TraceQL, e.g.
@@ -418,6 +393,25 @@ TraceQL, e.g.
 
 For the traced workflows, the span attributes to search on, and how to read stage
 durations, see [Distributed Tracing](../tracing.md).
+
+### 8.5 Cross-node storage configuration
+
+**Cubestor** is enabled by default (local XFS writable layer plus a shared tier), deploying a dedicated metadata Redis, a one-time format Job, and per-node storage workloads backed by the built-in MinIO (suitable for evaluation; if you disable built-in MinIO, configure an external bucket and credentials for Cubestor).
+
+If you only need node-local XFS, disable Cubestor, or switch to JuiceFS instead:
+
+```yaml
+# Disable Cubestor (node-local XFS only)
+cubeCubestor:
+  enabled: false
+
+# Or use JuiceFS (shared FUSE filesystem) instead
+# cubeJuiceFS:
+#   enabled: true
+```
+
+- **External metadata / object store, verification, and production notes**: see [Cubestor Service](../cross-node-snapshot/cubestor.md#kubernetes-deployment) or [JuiceFS Service](../cross-node-snapshot/juicefs.md#kubernetes-helm-deployment) (see [Migration Overview](../cross-node-snapshot/requirements.md) for backend selection).
+- **Enabling or disabling on an existing release**: requires draining compute nodes and setting `lifecycleChangeAck: true` — see [Upgrade · Changing independent storage enablement or configuration](./upgrade.md#changing-independent-storage-enablement-or-configuration).
 
 
 ---

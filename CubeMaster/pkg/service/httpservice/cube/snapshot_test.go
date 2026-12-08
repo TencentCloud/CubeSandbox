@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -287,6 +288,14 @@ func TestSnapshotErrorCodeClassifiesStableIdentifiers(t *testing.T) {
 			// like an identifier must not turn a 404 into a 400.
 			err:  fmt.Errorf("%w: snapshot %s", templatecenter.ErrSnapshotNotFound, snapshotmode.ErrSnapshotModeInvalid),
 			want: int(errorcode.ErrorCode_NotFound),
+		},
+		{
+			err:  fmt.Errorf("%w: %v", sandboxlock.ErrLockNotAcquired, context.DeadlineExceeded),
+			want: int(errorcode.ErrorCode_Conflict),
+		},
+		{
+			err:  sandboxlock.ErrRedisUnavailable,
+			want: int(errorcode.ErrorCode_MasterUnavailable),
 		},
 	}
 	for _, tc := range cases {
@@ -1321,7 +1330,7 @@ func TestBindAppSnapshotTemplateReplicaSharedTemplateIgnoresReplicaNode(t *testi
 	assert.NoError(t, bindAppSnapshotTemplateReplica(context.Background(), "tpl-1", req, true))
 	assert.Equal(t, []string{""}, preferred)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, "v1", req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
+	assert.Empty(t, req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
 
 	assert.True(t, sharedJFSTemplate(&types.CreateCubeSandboxReq{Backend: "jfs"}, templatecenter.TemplateKindTemplate))
 	assert.False(t, sharedJFSTemplate(&types.CreateCubeSandboxReq{Backend: "jfs"}, templatecenter.TemplateKindSnapshot))
@@ -1499,4 +1508,168 @@ func TestCapabilitiesResponseKeepsTheFlatEnvelope(t *testing.T) {
 	assert.NotContains(t, body, `"filesystem_only_snapshot"`,
 		"a feature switch is not part of the contract; the build supports both modes")
 	assert.Contains(t, body, `"requestID":"req-1"`)
+}
+
+func TestBindSnapshotCreateReplicaEvaluatesEffectiveResizedResourcesForCrossNodePlacement(t *testing.T) {
+	stubSnapshotReadyForNewUse(t)
+	origSource := getSnapshotRestoreSourceFn
+	origDecide := decideRestorePlacementFn
+	t.Cleanup(func() {
+		getSnapshotRestoreSourceFn = origSource
+		decideRestorePlacementFn = origDecide
+	})
+
+	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
+		return &templatecenter.RestoreSource{
+			SnapshotID:          snapshotID,
+			Backend:             constants.SnapshotBackendS3,
+			RemoteStatus:        constants.RemoteStatusReady,
+			OriginNodeID:        "node-small-origin",
+			OriginNodeIP:        "10.0.0.1",
+			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
+			InstanceType:        "cubebox",
+			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
+		}, nil
+	}
+
+	// Simulate cross-node capacity evaluation: origin has only 2C / 2Gi free,
+	// while peer node-large has 8C / 8Gi free.
+	type capNode struct {
+		id         string
+		ip         string
+		freeCPUMil int64
+		freeMemMiB int64
+	}
+	originNode := capNode{id: "node-small-origin", ip: "10.0.0.1", freeCPUMil: 2000, freeMemMiB: 2048}
+	peerNode := capNode{id: "node-large-peer", ip: "10.0.0.2", freeCPUMil: 8000, freeMemMiB: 8192}
+
+	var observedCPU, observedMem int64
+	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
+		require.NotNil(t, in.ReqRes, "placement must receive effective ReqRes")
+		observedCPU = in.ReqRes.Cpu.MilliValue()
+		observedMem = in.ReqRes.Mem.Value() / (1024 * 1024)
+		if observedCPU <= originNode.freeCPUMil && observedMem <= originNode.freeMemMiB {
+			return &restoreplace.Placement{NodeID: originNode.id, NodeIP: originNode.ip, CrossNode: false}, nil
+		}
+		if observedCPU <= peerNode.freeCPUMil && observedMem <= peerNode.freeMemMiB {
+			return &restoreplace.Placement{NodeID: peerNode.id, NodeIP: peerNode.ip, CrossNode: true}, nil
+		}
+		return nil, errors.New("no node with sufficient capacity")
+	}
+
+	templateReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Annotations: map[string]string{
+			constants.CubeAnnotationVMMaxCPU:      "8",
+			constants.CubeAnnotationVMMaxMemoryMB: "4096",
+		},
+		Containers: []*types.Container{{
+			Name:      "main",
+			Resources: &types.Resource{Cpu: "2000m", Mem: "1024Mi"},
+		}},
+	}
+
+	// SDK sends empty Containers and top-level Resources override (4C / 4096Mi).
+	resizedReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Resources:    &types.Resource{Cpu: "4000m", Mem: "4096Mi"},
+	}
+	_, err := bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", resizedReq, templateReq, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4000), observedCPU, "placement must evaluate overridden CPU, not 0")
+	assert.Equal(t, int64(4096), observedMem, "placement must evaluate overridden memory, not 0")
+	assert.Equal(t, []string{peerNode.id}, resizedReq.DistributionScope,
+		"origin lacks 4C/4Gi capacity so cross-node placement must pick peer node")
+	assert.Equal(t, "true", resizedReq.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
+
+	// Without override, placement must still evaluate template boot resources (2C / 1024Mi), not 0/0.
+	baselineReq := &types.CreateCubeSandboxReq{InstanceType: "cubebox"}
+	_, err = bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", baselineReq, templateReq, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2000), observedCPU)
+	assert.Equal(t, int64(1024), observedMem)
+	assert.Equal(t, []string{originNode.id}, baselineReq.DistributionScope)
+
+	// Invalid override (exceeds max_cpu) must fail before invoking placement.
+	called := false
+	decideRestorePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		called = true
+		return nil, errors.New("must not be called")
+	}
+	invalidReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Resources:    &types.Resource{Cpu: "16000m"},
+	}
+	_, err = bindSnapshotCreateReplicaForCreate(context.Background(), "snap-resize", invalidReq, templateReq, false)
+	require.Error(t, err)
+	assert.False(t, called, "invalid resource override must be rejected before placement")
+}
+
+func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
+	stubSnapshotReadyForNewUse(t)
+	origSource := getSnapshotRestoreSourceFn
+	origDecide := decideRestorePlacementFn
+	t.Cleanup(func() {
+		getSnapshotRestoreSourceFn = origSource
+		decideRestorePlacementFn = origDecide
+	})
+
+	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
+		return &templatecenter.RestoreSource{
+			SnapshotID:                snapshotID,
+			Backend:                   constants.SnapshotBackendXFS,
+			Mode:                      snapshotmode.FsOnly,
+			OriginNodeID:              "node-origin",
+			OriginNodeIP:              "10.0.0.1",
+			InstanceType:              "cubebox",
+			RootfsSizeBytesAtSnapshot: 2 << 30,
+		}, nil
+	}
+
+	placementCalled := false
+	decideRestorePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		placementCalled = true
+		return &restoreplace.Placement{NodeID: "node-origin", NodeIP: "10.0.0.1"}, nil
+	}
+
+	templateReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Volumes: []*types.Volume{{
+			Name: "tmp",
+			VolumeSource: &types.VolumeSource{
+				EmptyDir: &types.EmptyDirVolumeSource{Medium: 0, SizeLimit: "2Gi"},
+			},
+		}},
+		Containers: []*types.Container{{
+			Name:      "main",
+			Resources: &types.Resource{Cpu: "2000m", Mem: "1024Mi"},
+		}},
+	}
+
+	// Scale-up on an fs-only snapshot must be rejected before placement.
+	scaleUpReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		RootfsSize:   "4Gi",
+	}
+	_, _, err := bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", scaleUpReq, templateReq, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "filesystem-only snapshot")
+	assert.False(t, placementCalled, "fs-only rootfs scale-up must fail before placement")
+
+	// Idempotent baseline rootfsSize on an fs-only snapshot is allowed.
+	equalReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		RootfsSize:   "2Gi",
+	}
+	_, plan, err := bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", equalReq, templateReq, false)
+	require.NoError(t, err)
+	assert.False(t, plan.NeedsResize())
+
+	// Omitting rootfsSize on an fs-only snapshot is allowed.
+	defaultReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+	}
+	_, plan, err = bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", defaultReq, templateReq, false)
+	require.NoError(t, err)
+	assert.False(t, plan.NeedsResize())
 }

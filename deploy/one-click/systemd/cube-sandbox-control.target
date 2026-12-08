@@ -7,7 +7,6 @@ Wants=cube-sandbox-cubemaster.service cube-sandbox-cube-api.service cube-sandbox
 Wants=cube-sandbox-cube-templatecenter.service
 Wants=cube-sandbox-cubelet.service
 Wants=cube-sandbox-ops-agent.service
-Wants=cube-sandbox-cube-lifecycle-manager.service
 Wants=cube-sandbox-cube-proxy.service cube-sandbox-coredns.service
 Wants=cube-sandbox-dns.service cube-sandbox-webui.service
 Wants=cube-sandbox-cube-egress-net.service cube-sandbox-cube-egress.service

@@ -14,7 +14,7 @@ const legacyAllowOutValueSize = uint32(4)
 
 // skipUnsupportedL7Subnet reports whether a legacy allow entry is an L7 rule
 // keyed by a subnet (prefixlen<32). v3 cannot express subnet+port in a single
-// LPM key (its /48 key matches exact (ip, port) pairs), and new L7 rules now
+// LPM key (its port rows are exact (ip, port[, proto]) keys), and new L7 rules now
 // reject subnet hosts outright (classifyL7Target). Carrying such a legacy rule
 // forward would silently narrow it to the network address, so it is dropped
 // here with a warning instead; the operator should recreate it as /32 host or
@@ -43,7 +43,9 @@ type allowOutV3Entry struct {
 
 // buildV3Entries expands one legacy (ip CIDR, flags, ports, expires) into
 // the new allow_out_v3 entries:
-//   - L7 flag set: one exact (ip, port)/48 entry per (port, scheme);
+//   - L7 flag set: one exact (ip, port)/48 entry per (port, scheme), the
+//     legacy L7 row form (see l7_rows.go); the sandbox's first converge
+//     replaces it with the (ip, port, TCP)/56 row;
 //     a default port set (port_count == 0) expands to {80/http, 443/https}.
 //   - otherwise:     one ip-only (or subnet) /32 entry, scheme = NONE.
 //

@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/containers"
@@ -180,12 +181,11 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	if flowOpts.IsCreateSnapshot() {
 		annotations[constants.AnnotationAppSnapshotCreate] = "true"
-
-		virtiofsAnnotations, err := generateEmptyVirtiofsDevices(ctx)
+		legacy, err := emptyLegacyVirtiofsAnnotations(ctx)
 		if err != nil {
-			return nil, err
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
-		specOpts = append(specOpts, oci.WithAnnotations(virtiofsAnnotations))
+		specOpts = append(specOpts, oci.WithAnnotations(legacy))
 
 	} else if templateID, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.WantsSnapshotRestore() {
 
@@ -200,10 +200,14 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			if err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
+			backend := pauseResumeCatalogBackend(flowOpts)
+			if backend == cow.BackendCubestor || storage.IsSharedSnapshotPath(paths.Base) {
+				if err := storage.VerifyShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
+					return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
+				}
+			} else if err := storage.EnsureShimSpecDirLink(paths.Base, paths.ResDir); err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_AppSnapshotNotExist, err.Error())
 			}
-			backend := pauseResumeCatalogBackend(flowOpts)
 			if flowOpts.IsPauseResume() {
 				// Same-node S3: clone package metadata onto s3-meta-<sandbox>
 				// under the sandbox home so CleanupTemplate can drop the pause
@@ -304,11 +308,10 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			flowOpts.SnapshotWritableLayer = layer
 		}
 
-		// Pause / FromSnap: guest virtiofs + container binds are already live
-		// in restored memory. Stamp pause.snapshot.id on the sandbox OCI spec
-		// so shim skips replaying virtio-fs storages to the agent (same signal
-		// Pause uses). Do not emit PropagationExecMounts. Still emit
-		// AnnotationVirtiofs so the hypervisor reconnects host paths.
+		// Pause / FromSnap: guest virtiofs and container binds are already live.
+		// Stamp pause.snapshot.id so an older shim skips replaying virtio-fs
+		// storages. Do not emit exec mounts. Still emit the legacy channel
+		// devices so the hypervisor reconnects the host paths.
 		if flowOpts.IsGuestMountRestore() {
 			pauseID := strings.TrimSpace(realReq.GetAnnotations()[constants.MasterAnnotationPauseSnapshotID])
 			if pauseID == "" {
@@ -317,27 +320,22 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			if pauseID != "" {
 				annotations[constants.MasterAnnotationPauseSnapshotID] = pauseID
 			}
-		}
-
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			if !flowOpts.IsGuestMountRestore() {
-				opts, err := generateRestoreVirtiofsOpt(ctx, flowOpts, sandbox.FirstContainer().Config)
-				if err != nil {
-					return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-				}
-				specOpts = append(specOpts, opts...)
-			}
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, true)
+		} else if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
+			opts, err := legacyContainerVirtiofsOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
 			if err != nil {
 				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 			}
 			specOpts = append(specOpts, opts...)
-
 		}
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, true)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
+		}
+		specOpts = append(specOpts, opts...)
+
 	} else if flowOpts.IsColdBootFromSnapshot() {
-		// Filesystem-only snapshot: boot a fresh guest from the snapshot
-		// rootfs with locally resolved guest artifacts.
+		// Filesystem-only or rootfs-only snapshot: boot a fresh guest from the
+		// snapshot rootfs with locally resolved guest artifacts.
 		templateID, _ := flowOpts.GetSnapshotTemplateID()
 		paths, err := e.resolveSnapshotPaths(templateID, snapshotRestoreRawPath(ctx, flowOpts), flowOpts.ReqInfo)
 		if err != nil {
@@ -358,15 +356,12 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			return nil, ret.Err(errorcode.ErrorCode_PreConditionFailed, err.Error())
 		}
 		flowOpts.SnapshotWritableLayer = layer
-
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, false)
-			if err != nil {
-				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-			}
-			specOpts = append(specOpts, opts...)
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, false)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
+		specOpts = append(specOpts, opts...)
+
 	} else {
 
 		// Restart bypasses the branches above, so re-apply the guest artifact
@@ -377,14 +372,19 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		}
 
 		annotations[constants.AnnotationSnapshotDisable] = "true"
-		sandbox := cubeboxstore.GetCubeBox(ctx)
-		if sandbox != nil && sandbox.FirstContainer() != nil {
-			opts, err := generateSandboxVirtiofsOpt(ctx, flowOpts, false)
-			if err != nil {
-				return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-			}
-			specOpts = append(specOpts, opts...)
+		opts, err := legacySandboxVirtiofsOpts(ctx, flowOpts, false)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 		}
+		specOpts = append(specOpts, opts...)
+	}
+
+	if sandbox := cubeboxstore.GetCubeBox(ctx); sandbox != nil && sandbox.FirstContainer() != nil {
+		opts, err := virtiofsSpecOpts(ctx, flowOpts, sandbox.FirstContainer().Config)
+		if err != nil {
+			return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
+		}
+		specOpts = append(specOpts, opts...)
 	}
 
 	if log.IsDebug() {
@@ -422,11 +422,9 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 	if flowOpts != nil {
 		if flowOpts.IsCreateSnapshot() {
 			specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
-
 				constants.AnnotationPropagationContainerMounts: virtiofs.GenPropagationContainerDirs(),
 			}))
 		} else if templateID, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.WantsSnapshotRestore() {
-
 			snapshotContainerID := templateID
 			if innerIndex, ok := ctx.Value(constants.KCubeIndexContext).(string); ok {
 				snapshotContainerID += "_" + innerIndex
@@ -434,10 +432,8 @@ func (e *cubeboxInstancePlugin) CreateContainer(ctx context.Context, cubeBox *cu
 			specOpts = append(specOpts, oci.WithAnnotations(map[string]string{
 				constants.AnnotationAppSnapshotContainerID: snapshotContainerID,
 			}))
-			// Pause / FromSnap keep existing container mounts; only create-from-
-			// template needs propagation exec.mount annotations for do_exec_mount.
 			if !flowOpts.IsGuestMountRestore() {
-				opts, err := generateRestoreVirtiofsOpt(ctx, flowOpts, c.Config)
+				opts, err := legacyContainerVirtiofsOpts(ctx, flowOpts, c.Config)
 				if err != nil {
 					return nil, ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
 				}
@@ -593,7 +589,7 @@ func (e *cubeboxInstancePlugin) resolveSnapshotRuntimeArtifacts(
 	}
 	if imagePath == "" {
 		for _, p := range cfg.Pmem {
-			if strings.HasPrefix(p.ID, constants.AnnotationPmemCubeBoxImageIDPrefix) && strings.TrimSpace(p.File) != "" {
+			if strings.TrimSpace(p.ID) == constants.AnnotationPmemOSImageID && strings.TrimSpace(p.File) != "" {
 				imagePath = strings.TrimSpace(p.File)
 				break
 			}
@@ -673,6 +669,12 @@ func snapshotRestoreRawPath(ctx context.Context, flowOpts *workflow.CreateContex
 }
 
 func pauseResumeCatalogBackend(flowOpts *workflow.CreateContext) string {
+	return restoreStorageBackend(flowOpts)
+}
+
+// restoreStorageBackend is the backend the restore artifacts live on. An
+// unset request means the toolbox default, which is xfs.
+func restoreStorageBackend(flowOpts *workflow.CreateContext) string {
 	if flowOpts == nil || flowOpts.ReqInfo == nil {
 		return cow.BackendXFS
 	}
@@ -750,7 +752,7 @@ func mountRestoreMetadata(ctx context.Context, flowOpts *workflow.CreateContext,
 
 func pauseCatalogMetaDir(ctx context.Context, snapID, preferred string) string {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS} {
+	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendS3, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue
@@ -818,7 +820,17 @@ func normalizeSnapshotRestorePath(path string) string {
 }
 
 func inferSnapshotResDirFromRequest(req *cubebox.RunCubeSandboxRequest) (string, error) {
-	if req == nil || len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
+	if req == nil {
+		return "", fmt.Errorf("local snapshot not exist")
+	}
+	if ann := req.GetAnnotations(); ann != nil {
+		snapCPU, errCPU := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotCPU]))
+		snapMem, errMem := strconv.Atoi(strings.TrimSpace(ann[constants.MasterAnnotationVMSnapshotMemoryMB]))
+		if errCPU == nil && errMem == nil && snapCPU > 0 && snapMem > 0 {
+			return fmt.Sprintf("%dC%dM", snapCPU, snapMem), nil
+		}
+	}
+	if len(req.Containers) == 0 || req.Containers[0].GetResources() == nil {
 		return "", fmt.Errorf("local snapshot not exist")
 	}
 
@@ -866,6 +878,9 @@ type snapshotMetadata struct {
 	// captured rootfs was written to. Packages produced before this field
 	// existed only carry AppSnapshotContainerID.
 	RootfsWritableLayer string `json:"rootfs_writable_layer,omitempty"`
+	// RootfsCapture is how the committed rootfs was produced; empty means
+	// unknown and is never read as quiesced.
+	RootfsCapture string `json:"rootfs_capture,omitempty"`
 }
 
 func snapshotRestoreContainerID(templateID, snapshotSpecPath string) string {

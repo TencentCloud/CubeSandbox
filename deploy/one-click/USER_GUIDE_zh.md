@@ -25,12 +25,13 @@
 
 ## 2. 控制节点安装
 
-在目标机上解压发布包后执行：
+安装前先按[生命周期安装前提](README_zh.md#生命周期安装前提控制和计算节点)在控制主机安全预置 `cubemaster.env` 与 `cube-proxy.env` 角色文件（纯计算节点无需配置），不要把令牌写入共享 `.env`。升级旧集群还需先停写、排空并移除旧执行方。解压发布包后，在运行安装器之前为控制节点设置与本版本匹配的 Proxy 镜像：
 
 ```bash
 tar -xzf cube-sandbox-one-click-<version>.tar.gz
 cd cube-sandbox-one-click-<version>
 cp env.example .env
+# 在 .env 中填写 CUBE_SANDBOX_CUBE_PROXY_IMAGE，并按前述步骤预置凭据。
 sudo ./install.sh
 ```
 
@@ -44,6 +45,7 @@ sudo ./install.sh
 
 - 把 systemd unit 安装到 `/etc/systemd/system/`
 - 按控制节点角色执行 `enable --now`
+- 默认启用 Cubestor（初始化共享卷并启动 `cube-sandbox-cubestor.service`）
 - 运行一轮 quickcheck（默认开启）
 
 控制节点安装成功后，默认可访问：
@@ -69,11 +71,11 @@ ONE_CLICK_DEPLOY_ROLE=compute
 ONE_CLICK_CONTROL_PLANE_IP=10.0.0.11
 ```
 
-可选但强烈建议：若要使用 S3 Volume，把控制节点回填的 `CUBE_S3_*` 拷到计算节点 `.env`：
+可选但强烈建议：若要使用 S3 Volume 或内置 Cubestor，把控制节点生成的 `CUBE_S3_*` 与 `CUBE_CUBESTOR_META_PASSWORD` 拷到计算节点 `.env`：
 
 ```bash
 # 在控制节点执行，把输出拷贝到计算节点 .env
-grep '^CUBE_S3_' /usr/local/services/cubetoolbox/.one-click.env
+grep -E '^(CUBE_S3_|CUBE_CUBESTOR_META_PASSWORD=)' /usr/local/services/cubetoolbox/.one-click.env
 ```
 
 计算节点不部署 MinIO。缺失时仅打印黄色警告并继续安装，S3 卷插件在配置前不可用。
@@ -371,6 +373,7 @@ sudo journalctl -u cube-sandbox-redis.service -n 200 --no-pager
 
 ```bash
 cp env.example .env
+# 在 .env 中填写 CUBE_SANDBOX_CUBE_PROXY_IMAGE，并按前述步骤预置凭据。
 sudo ./install.sh
 sudo ./smoke.sh
 sudo ./down.sh

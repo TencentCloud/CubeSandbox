@@ -162,7 +162,118 @@ vol = Volume.connect(vol.volume_id)   # -> live Volume instance
 Volume.destroy(vol.volume_id)         # kill all mounting sandboxes first (see Notes)
 ```
 
-### 4. Cross-sandbox data sharing
+### 4. Read volume content without a sandbox
+
+```python
+vol = Volume.connect("my-data")
+print(vol.read_file("/note.txt"))                  # str; "bytes" or "stream" also accepted
+for entry in vol.list("/", depth=2):               # depth 1-3
+    print(entry.path, entry.type, entry.size, entry.defaulted)
+info = vol.get_info("/note.txt")
+vol.exists("/missing")                             # False
+```
+
+The instance methods follow e2b's `Volume`: `read_file(path, format)`,
+`list(path, depth)`, `get_info(path)`, `exists(path)`. `Volume.list()` and
+`Volume.get_info(volume_id)` on the class keep their meaning. This release is
+read-only: `write_file`, `make_dir`, `update_metadata` and `remove` raise
+`NotImplementedError`.
+
+> **Upgrading:** on an instance, `vol.list(path)` and `vol.get_info(path)` now
+> read volume content, as in e2b. Code that called `vol.list()` or
+> `vol.get_info(volume_id)` on an instance to manage volumes must call
+> `Volume.list()` / `Volume.get_info(volume_id)` on the class instead.
+>
+> Only this SDK reads content: the official e2b SDK calls `/volumecontent`,
+> which Cube does not serve.
+
+Each call asks CubeAPI for presigned object-store URLs
+(`POST /volumes/{id}/content-url`, behind the normal API authentication), then
+the SDK sends those URLs to the object store itself. File bytes never pass
+through CubeAPI or CubeMaster, so:
+
+- The SDK host must reach the store endpoint the plugin signs for
+  (`CONTENT_ENDPOINT`, else `ENDPOINT` in `volume-s3.conf`). If it cannot, the
+  call fails; there is no fallback through Cube.
+- Only drivers whose plugin implements the presign hook (binary or rpc)
+  work: today the `s3` binary plugin, including volumes with their own bucket
+  and `cred_ref`. A builtin driver, or an rpc plugin without `Presign`,
+  returns HTTP 501; a binary plugin without the hook fails with HTTP 500 and
+  the plugin's error (for example `unknown op: presign`). To read another store, put an S3-compatible gateway
+  in front of it.
+- A URL is valid for 15 minutes and covers one key, or one listing prefix.
+  The store checks it when the request starts, so a long download completes.
+  A `stream` read that receives no data for 60 seconds fails; an explicit
+  `request_timeout` replaces that limit.
+
+**Metadata.** An object store has no mode, owner or access time. s3fs keeps
+them as `x-amz-meta-*` on keys written through a sandbox mount; `get_info`
+returns those, and a listing returns none of them. `VolumeEntryStat.defaulted`
+names every field that holds a default instead of a stored value:
+
+| Field | Default | When it is defaulted |
+|---|---|---|
+| `mode` | `0o640` file, `0o750` directory | always in `list`; in `get_info` when the key has no `x-amz-meta-mode` |
+| `uid`, `gid` | `0` | as `mode` |
+| `atime`, `ctime` | equal to `mtime` | as `mode` |
+| `mtime` | the epoch | only for a directory that exists as a key prefix with no directory object |
+
+`size` and `type` are always real; `mtime` is otherwise the object's
+`x-amz-meta-mtime` or its last-modified time.
+
+**Errors.**
+
+| Condition | Exception |
+|---|---|
+| Volume does not exist | `VolumePathNotFoundException`, also a `VolumeNotFoundError` |
+| Path does not exist | `VolumePathNotFoundException` |
+| Invalid path or `depth`, `list` on a file, more than 10000 keys or 20 listing pages | `VolumeException` (`status_code` 400) |
+| Driver cannot presign | `VolumeException` (`status_code` 501 for builtin drivers and rpc plugins without `Presign`, 500 for a binary plugin without the hook) |
+| Rate limit or CubeMaster's concurrent signing limit reached | `VolumeException` (`status_code` 429) |
+| API key rejected, or the store rejects the URL (expired, clock skew) | `AuthenticationException` |
+| Store unreachable or another store error | `VolumeException` |
+
+**Authorization.** Cube volumes do not have a built-in owner field yet:
+
+- **No auth or single shared `CUBE_API_KEY`:** anyone allowed to call the
+  volume API of this deployment can read any volume's content, the same as
+  mounting it into a sandbox.
+- **Callback auth (`AUTH_CALLBACK_URL`):** CubeAPI forwards the caller's
+  credential (`Authorization: Bearer` or `X-API-Key`),
+  `X-Request-Method: POST`, and
+  `X-Request-Path: /volumes/{volumeID}/content-url` to your auth callback
+  before CubeMaster signs any URL. Percent-encoded `volumeID` segments are
+  rejected with HTTP 400, so the path seen by the callback always matches the
+  `volumeID` forwarded to CubeMaster. Your callback can therefore enforce
+  **per-caller, per-volume** access control on `POST /volumes/{id}/content-url`
+  as well as `GET`/`DELETE /volumes/{id}` (see
+  [Authentication](../../../docs/guide/authentication.md#per-resource-authorization-volumes)).
+
+Boundaries to keep in mind when using callback auth:
+
+- **URL scope and lifetime:** each presigned URL grants read-only
+  (`GET`/`HEAD`) access to a single object key or a single listing prefix
+  within that volume (never the whole bucket) for 15 minutes
+  (`Cache-Control: no-store`). Once issued, it cannot be revoked early by the
+  callback until it expires.
+- **Volume-level only:** CubeAPI forwards headers only, not the JSON body
+  (`op`, `path`), so the callback cannot restrict sub-paths inside a volume.
+- **`POST` method:** even though content reads are read-only, the endpoint uses
+  `POST`. A callback that restricts read-only keys to `GET`/`HEAD` must
+  explicitly allow `POST /volumes/{volumeID}/content-url`, and split rate
+  limits count it against `RATE_LIMIT_WRITE_PER_SEC`.
+- **Other endpoints in a shared multi-tenant cluster:** because the callback
+  never inspects request bodies or filters list responses, it cannot see
+  `volumeMounts` in `POST /sandboxes` / `POST /v2/sandboxes`, cannot see
+  `name` / `private_data` in `POST /volumes` / `POST /v2/volumes`, and cannot
+  scope `GET /volumes` per tenant. For end-to-end multi-tenant isolation on one
+  deployment, gate or proxy those endpoints in your own control plane (or keep
+  end-user credentials off them); otherwise keep tenants in separate
+  deployments.
+- **Network isolation:** CubeMaster (`POST /cube/volume/{id}/content-url`) has
+  no authentication and must only be reachable from CubeAPI.
+
+### 5. Cross-sandbox data sharing
 
 Multiple sandboxes can mount the same volume concurrently. Data is visible
 to all mounters in real time.

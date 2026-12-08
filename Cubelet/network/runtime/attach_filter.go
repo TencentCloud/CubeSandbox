@@ -109,7 +109,7 @@ func (s *NetworkController) recoveredFilterIfindexes() []int {
 	seen := make(map[int]struct{})
 	ifindexes := make([]int, 0)
 	for _, entry := range s.tapPool.Entries() {
-		if entry == nil || entry.TapIfIndex <= 0 {
+		if entry == nil || entry.TapIfIndex <= 0 || s.filterAttached(entry.TapIfIndex) {
 			continue
 		}
 		if _, ok := seen[entry.TapIfIndex]; ok {

@@ -1,0 +1,10227 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `cubestorcli` — create, clone, sync, inspect, and attach/detach `cubestor` volumes.
+//!
+//! 100% CLI and output compatible with the original C `cubestorcli`, supporting
+//! both `cubenbd` and `nbdkit` servers seamlessly.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use cubestor::backend::overlay::format::{
+    alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
+    bitmap_bytes, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
+    chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
+    crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
+    cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, header_load,
+    local_header_update, local_header_written, map_bytes, new_volume_uuid, parse_size, patch_u32,
+    patch_u64, set_global_flag, set_name, store_crc32c, unix_time, valid_block_size,
+    valid_export_name as valid_name, volume_image_len, CubestorInfo as CubestorHeader,
+    CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL,
+    CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
+    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC,
+    CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
+};
+use cubestor::backend::overlay::shared::{
+    read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
+};
+use cubestor::frontend::nbd::protocol::{
+    read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_C_FIXED_NEWSTYLE,
+    NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY, NBD_FLAG_SEND_FLUSH,
+    NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT, NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_GO, NBD_REP_ACK,
+    NBD_REP_INFO, NBD_REP_MAGIC, NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
+};
+use cubestor::io_util::{
+    fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, load_alloc_bitmap, load_delta, load_map_at,
+    lock_file_ex, lock_file_try, lock_file_try_shared, next_file_extent, open_path, pread_full,
+    punch_hole_or_zero, pwrite_full, read_header, store_map_at, FileExtentKind,
+};
+use cubestor::ratelimit::DirectionLimit;
+
+// Linux block ioctl BLKROSET (_IO(0x12, 93)).
+const BLKROSET: libc::c_ulong = 0x125d;
+const NBD_BIND_DIR: &str = cubestor::frontend::nbd::BIND_DIR;
+
+const OP_COPY_FILE_RANGE: usize = 0;
+const OP_READ_WRITE: usize = 1;
+const OP_FSYNC: usize = 2;
+const OP_FLOCK: usize = 3;
+const OP_N: usize = 6;
+
+const OP_NAMES: [&str; OP_N] = [
+    "copy_file_range",
+    "read/write",
+    "fsync",
+    "flock",
+    "rename",
+    "page-copy",
+];
+
+static DEBUG_ON: AtomicBool = AtomicBool::new(false);
+static QUIET_ON: AtomicBool = AtomicBool::new(false);
+
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        if !QUIET_ON.load(Ordering::Relaxed) {
+            println!($($arg)*);
+        }
+    }};
+}
+
+enum StoredBackend {
+    Overlay {
+        local: String,
+        shared: String,
+        plugin: String,
+        plugin_config: String,
+        grpc: String,
+    },
+    Local {
+        dir: String,
+    },
+}
+
+#[derive(Clone)]
+enum ConfiguredFrontend {
+    Nbd,
+    Nvme { listen: String },
+}
+
+struct ToolConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
+    config_path: String,
+    backend: StoredBackend,
+    socket: String,
+    control: String,
+    frontend: ConfiguredFrontend,
+    sync_iops: u64,
+    sync_bandwidth: u64,
+    reclaim: cubestor::backend::overlay::reclaim::ReclaimSettings,
+    fallback_low_bytes: u64,
+    fallback_high_bytes: u64,
+    follow_enabled: bool,
+}
+
+static TOOL_CONFIG: OnceLock<ToolConfig> = OnceLock::new();
+static CLI_FRONTEND: OnceLock<String> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontendKind {
+    Nbd,
+    Nvme,
+}
+
+fn parse_frontend_kind(value: &str) -> FrontendKind {
+    match value {
+        "nbd" => FrontendKind::Nbd,
+        "nvme" => FrontendKind::Nvme,
+        other => die(format!("unknown frontend '{other}'")),
+    }
+}
+
+fn resolve_frontend() -> FrontendKind {
+    if let Some(value) = CLI_FRONTEND.get() {
+        return parse_frontend_kind(value);
+    }
+    if let Some(cfg) = tool_config() {
+        return match &cfg.frontend {
+            ConfiguredFrontend::Nbd => FrontendKind::Nbd,
+            ConfiguredFrontend::Nvme { .. } => FrontendKind::Nvme,
+        };
+    }
+    match env::var("CUBESTOR_FRONTEND") {
+        Ok(value) if !value.is_empty() => parse_frontend_kind(&value),
+        _ => FrontendKind::Nvme,
+    }
+}
+
+fn include_nbd_kernel_devices(listen: Option<&str>) -> bool {
+    listen.is_some() || resolve_frontend() != FrontendKind::Nvme || default_socket().is_some()
+}
+
+fn default_nvme_listen() -> Option<String> {
+    if let Some(cfg) = tool_config() {
+        if let ConfiguredFrontend::Nvme { listen } = &cfg.frontend {
+            if !listen.is_empty() {
+                return Some(listen.clone());
+            }
+        }
+    }
+    match (env::var("nvme_addr"), env::var("nvme_port")) {
+        (Ok(addr), Ok(port)) if !addr.is_empty() && !port.is_empty() => {
+            Some(format!("{addr}:{port}"))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirFamily {
+    Image,
+    Local,
+}
+
+fn tool_config() -> Option<&'static ToolConfig> {
+    TOOL_CONFIG.get()
+}
+
+fn require_backend(expected: &str) {
+    let Some(cfg) = tool_config() else {
+        return;
+    };
+    let actual = match cfg.backend {
+        StoredBackend::Overlay { .. } => "overlay",
+        StoredBackend::Local { .. } => "local",
+    };
+    if actual != expected {
+        die(format!(
+            "--config selects {actual} backend; use {actual} commands"
+        ));
+    }
+}
+
+fn pick<'a>(given: Option<&'a str>, fallback: Option<&'static str>) -> Option<&'a str> {
+    match given {
+        Some(v) => Some(v),
+        None => fallback,
+    }
+}
+
+fn default_local() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay { local, .. } => Some(local.as_str()),
+        StoredBackend::Local { .. } => None,
+    }
+}
+
+fn default_shared() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay { shared, .. } if !shared.is_empty() => Some(shared.as_str()),
+        _ => None,
+    }
+}
+
+fn configured_shared_plugin() -> Option<(&'static str, &'static str)> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay {
+            plugin,
+            plugin_config,
+            ..
+        } if !plugin.is_empty() => Some((plugin.as_str(), plugin_config.as_str())),
+        _ => None,
+    }
+}
+
+fn configured_shared_grpc() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay { grpc, .. } if !grpc.is_empty() => Some(grpc.as_str()),
+        _ => None,
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.filter(|text| !text.is_empty())
+}
+
+enum SharedEnd {
+    Directory(String),
+    Store(Arc<dyn SharedStore>, String),
+}
+
+fn shared_label(shared: &SharedEnd) -> &str {
+    match shared {
+        SharedEnd::Directory(dir) => dir,
+        SharedEnd::Store(_, label) => label,
+    }
+}
+
+fn open_configured_store() -> SharedEnd {
+    if let Some((path, config)) = configured_shared_plugin() {
+        let store = cubestor::plugins::shared_plugin::load_shared_plugin(Path::new(path), config)
+            .unwrap_or_else(|error| die(format!("load shared plugin: {}", error.message)));
+        return SharedEnd::Store(store, config.to_string());
+    }
+    if let Some(endpoint) = configured_shared_grpc() {
+        let store =
+            cubestor::plugins::shared_grpc::connect_shared_grpc(endpoint).unwrap_or_else(|error| {
+                die(format!("connect shared grpc {endpoint}: {}", error.message))
+            });
+        return SharedEnd::Store(store, endpoint.to_string());
+    }
+    die("shared store is not configured");
+}
+
+fn resolve_shared(explicit: Option<&str>) -> Option<SharedEnd> {
+    if let Some(dir) = nonempty(explicit).or_else(|| nonempty(default_shared())) {
+        return Some(SharedEnd::Directory(dir.to_string()));
+    }
+    if configured_shared_plugin().is_some() || configured_shared_grpc().is_some() {
+        return Some(open_configured_store());
+    }
+    None
+}
+
+fn shared_same_as_local(local: &str, shared: &SharedEnd) -> bool {
+    let label = shared_label(shared);
+    Path::new(label).is_dir() && same_directory(local, label)
+}
+
+fn store_error(prefix: &str, error: cubestor::Error) -> String {
+    if error.errno == libc::EEXIST {
+        format!("{prefix} already exists")
+    } else if error.errno == libc::ENOENT {
+        format!("{prefix}: not found")
+    } else {
+        format!("{prefix}: {}", error.message)
+    }
+}
+
+fn default_local_backend_dir() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Local { dir } => Some(dir.as_str()),
+        StoredBackend::Overlay { .. } => None,
+    }
+}
+
+fn default_data_dir() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay { local, .. } => Some(local.as_str()),
+        StoredBackend::Local { dir } => Some(dir.as_str()),
+    }
+}
+
+fn default_plugin() -> Option<&'static str> {
+    match &tool_config()?.backend {
+        StoredBackend::Overlay { .. } => Some("cubestor"),
+        StoredBackend::Local { .. } => Some("local"),
+    }
+}
+
+fn nbd_config_endpoint(nbd: &cubestor::config::NbdConfig) -> String {
+    nbd.listen.to_string()
+}
+
+fn control_config_endpoint(control: &Option<cubestor::control::ListenAddr>, _data: &str) -> String {
+    match control {
+        Some(addr) => addr.to_string_lossy(),
+        None => String::new(),
+    }
+}
+
+fn default_socket() -> Option<&'static str> {
+    let socket = tool_config()?.socket.as_str();
+    if socket.is_empty() || socket == "-" {
+        None
+    } else {
+        Some(socket)
+    }
+}
+
+fn default_control() -> Option<&'static str> {
+    let control = tool_config()?.control.as_str();
+    if control.is_empty() || control == "-" {
+        None
+    } else {
+        Some(control)
+    }
+}
+
+fn default_create_dir(family: DirFamily) -> Option<&'static str> {
+    match (family, &tool_config()?.backend) {
+        (DirFamily::Local, StoredBackend::Local { dir }) => Some(dir.as_str()),
+        (DirFamily::Image, StoredBackend::Overlay { shared, .. }) => Some(shared.as_str()),
+        (DirFamily::Local, StoredBackend::Overlay { .. }) => None,
+        (DirFamily::Image, StoredBackend::Local { .. }) => None,
+    }
+}
+
+fn default_named_dir(name: &str, family: DirFamily) -> Option<&'static str> {
+    let cfg = tool_config()?;
+    match (family, &cfg.backend) {
+        (DirFamily::Local, StoredBackend::Local { dir }) => Some(dir.as_str()),
+        (DirFamily::Image, StoredBackend::Overlay { local, shared, .. }) => {
+            let local_path = path_join_str(local, name);
+            if Path::new(&local_path).exists() {
+                Some(local.as_str())
+            } else {
+                Some(shared.as_str())
+            }
+        }
+        (DirFamily::Local, StoredBackend::Overlay { .. }) => None,
+        (DirFamily::Image, StoredBackend::Local { .. }) => None,
+    }
+}
+
+static DEBUG_T0: AtomicU64 = AtomicU64::new(0);
+static OP_NS: [AtomicU64; OP_N] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static OP_CALLS: [AtomicU32; OP_N] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+#[inline]
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `&mut ts` is a valid `libc::timespec` pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == -1 {
+        0
+    } else {
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+    }
+}
+
+/// How long a detach waits for one controller to finish tearing down.
+///
+/// Writing `1` to `delete_controller` is typically fast once the target
+/// responds (25-50ms end to end), so this bound only exists so a wedged target
+/// cannot hang the CLI forever -- it is not a pacing knob.
+/// Keeping it at the NBD path's 5s leaves a ~100x margin.
+const NVME_DISCONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+
+#[inline]
+fn debug_start() -> u64 {
+    if DEBUG_ON.load(Ordering::Relaxed) {
+        mono_ns()
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn account(op: usize, start: u64) {
+    if start != 0 && DEBUG_ON.load(Ordering::Relaxed) {
+        let elapsed = mono_ns().saturating_sub(start);
+        OP_NS[op].fetch_add(elapsed, Ordering::Relaxed);
+        OP_CALLS[op].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn debug_report() {
+    if !DEBUG_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    eprintln!("cubestorcli: timing");
+    for i in 0..OP_N {
+        let calls = OP_CALLS[i].load(Ordering::Relaxed);
+        if calls == 0 {
+            continue;
+        }
+        let ns = OP_NS[i].load(Ordering::Relaxed);
+        eprintln!(
+            "  {:<16} {:8} {:10.3} ms",
+            OP_NAMES[i],
+            calls,
+            ns as f64 / 1e6
+        );
+    }
+    let total_ns = mono_ns().saturating_sub(DEBUG_T0.load(Ordering::Relaxed));
+    eprintln!(
+        "  {:<16}          {:10.3} ms",
+        "total",
+        total_ns as f64 / 1e6
+    );
+}
+
+fn die(msg: impl AsRef<str>) -> ! {
+    debug_report();
+    eprintln!("cubestorcli: {}", msg.as_ref());
+    process::exit(1);
+}
+
+fn die_io(ctx: impl AsRef<str>, err: io::Error) -> ! {
+    let msg = if let Some(raw) = err.raw_os_error() {
+        // SAFETY: `cubestorcli` is single-threaded when reporting fatal errors and `strerror` returns a NUL-terminated string.
+        let cstr = unsafe { CStr::from_ptr(libc::strerror(raw)) };
+        format!("{}: {}", ctx.as_ref(), cstr.to_string_lossy())
+    } else {
+        format!("{}: {err}", ctx.as_ref())
+    };
+    die(msg)
+}
+
+fn need<'a>(args: &'a [String], i: &mut usize) -> &'a str {
+    if *i + 1 >= args.len() {
+        die(format!("option '{}' needs a value", args[*i]));
+    }
+    *i += 1;
+    &args[*i]
+}
+
+fn parse_priority(raw: &str) -> u32 {
+    match raw.parse::<u32>() {
+        Ok(value) => value,
+        Err(_) => die("priority must be an integer from 0 to 4294967295"),
+    }
+}
+
+fn parse_volume_type(raw: &str) -> u32 {
+    match raw.to_ascii_lowercase().as_str() {
+        "temporary" => 0,
+        "snapshot" => 1,
+        "checkpoint" => 2,
+        "template" => 3,
+        _ => die("--type must be temporary, snapshot, checkpoint, or template"),
+    }
+}
+
+fn resolve_volume_priority(priority: Option<u32>, volume_type: Option<&str>) -> u32 {
+    if priority.is_some() && volume_type.is_some() {
+        die("--priority and --type are mutually exclusive");
+    }
+    if let Some(priority) = priority {
+        return priority;
+    }
+    volume_type.map(parse_volume_type).unwrap_or(0)
+}
+
+fn parse_reclaim_level(raw: &str) -> u8 {
+    match raw.parse::<u8>() {
+        Ok(level) if level <= 2 => level,
+        _ => die("reclaim --level must be 0, 1, or 2"),
+    }
+}
+
+fn parse_nonzero_mib(flag: &str, raw: &str) -> u64 {
+    let mb = match raw.parse::<u64>() {
+        Ok(value) if value > 0 => value,
+        _ => die(format!("{flag} must be a positive integer number of MiB")),
+    };
+    mb.checked_mul(1024 * 1024)
+        .unwrap_or_else(|| die(format!("{flag} is too large")))
+}
+
+fn parse_block_size(raw: &str) -> u32 {
+    match parse_size(raw) {
+        Ok(v) if v <= u32::MAX as u64 && valid_block_size(v as u32) => v as u32,
+        _ => die(format!(
+            "block size must be a power of two from {CUBESTOR_MIN_BLOCK_SIZE} to {CUBESTOR_MAX_BLOCK_SIZE}"
+        )),
+    }
+}
+
+fn parse_journal_size(raw: &str) -> u64 {
+    match parse_size(raw) {
+        Ok(v) if v <= u32::MAX as u64 && v % 4096 == 0 => v,
+        _ => die("journal size must be a multiple of 4096 and fit in 4 bytes"),
+    }
+}
+
+fn parse_follow(raw: &str) -> bool {
+    match raw {
+        "true" => true,
+        "false" => false,
+        _ => die("--follow must be true or false"),
+    }
+}
+
+fn check_valid_name(name: &str) {
+    if !valid_name(name) {
+        die("invalid file name");
+    }
+}
+
+fn path_join_str(dir: &str, name: &str) -> String {
+    format!("{dir}/{name}")
+}
+
+fn load_info(fd: RawFd, path: &str) -> CubestorHeader {
+    match read_header(fd) {
+        Ok(h) => h,
+        Err(e) => die(format!("{path}: {}", e.message)),
+    }
+}
+
+fn load_info_sink(shared: &dyn SharedSink, path: &str) -> CubestorHeader {
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    shared
+        .read_exact(0, &mut raw)
+        .unwrap_or_else(|error| die_io(format!("read header {path}"), error));
+    let mut info =
+        header_load(&raw).unwrap_or_else(|error| die(format!("{path}: {}", error.message)));
+    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+    if shared
+        .read_exact(info.local_header_begin, &mut local)
+        .is_ok()
+        && local_header_written(&local)
+    {
+        apply_local_header(&mut info, &local)
+            .unwrap_or_else(|error| die(format!("{path}: {}", error.message)));
+    }
+    info
+}
+
+fn load_map_sink(shared: &dyn SharedSink, info: &CubestorHeader, path: &str) -> Vec<u32> {
+    let total = info.nentries as usize;
+    let mut map = Vec::with_capacity(total * info.chunk_count.max(1) as usize);
+    let mut buf = [0u8; 65536];
+    for chunk in 0..info.chunk_count.max(1) {
+        let base = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        let mut done = 0usize;
+        while done < total {
+            let n = (total - done).min(buf.len() / 4);
+            let bytes = n * 4;
+            let off = base + (done as u64) * 4;
+            let old_len = map.len();
+            map.resize(old_len + n, 0);
+            shared
+                .read_exact(off, &mut buf[..bytes])
+                .unwrap_or_else(|error| die_io(format!("read map {path}"), error));
+            decode_u32s(&buf[..bytes], &mut map[old_len..old_len + n]);
+            done += n;
+        }
+    }
+    map
+}
+
+fn write_headers(
+    fd: RawFd,
+    info: &CubestorHeader,
+    path: &str,
+    write_local: bool,
+) -> Result<(), String> {
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    info.store(&mut raw);
+    pwrite_full(fd, &raw, 0).map_err(|e| format!("write header {path}: {e}"))?;
+    if write_local {
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local);
+        pwrite_full(fd, &local, info.local_header_begin)
+            .map_err(|e| format!("write local header {path}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn load_map_or_die(fd: RawFd, info: &CubestorHeader, path: &str) -> Vec<u32> {
+    let mut map = Vec::new();
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        match load_map_at(fd, info.nentries, info.block_size, meta) {
+            Ok(m) => map.extend(m),
+            Err(e) => die_io(format!("read map {path}"), e),
+        }
+    }
+    map
+}
+
+fn store_map_or_die(fd: RawFd, info: &CubestorHeader, map: &[u32], path: &str) {
+    let n = info.nentries as usize;
+    for chunk in 0..info.chunk_count.max(1) as usize {
+        let start = chunk * n;
+        let end = start + n;
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        );
+        store_map_at(fd, &map[start..end], info.block_size, meta)
+            .unwrap_or_else(|e| die_io(format!("write map {path}"), e));
+    }
+}
+
+fn load_delta_or_die(fd: RawFd, info: &CubestorHeader, path: &str) -> Vec<u8> {
+    let mut delta = Vec::new();
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        match load_delta(
+            fd,
+            chunk_delta_bitmap_begin(meta, info.nentries, info.block_size),
+            info.nentries,
+        ) {
+            Ok(bits) => delta.extend(bits),
+            Err(e) => die_io(format!("read delta {path}"), e),
+        }
+    }
+    delta
+}
+
+fn load_alloc_or_die(fd: RawFd, info: &CubestorHeader, path: &str) -> Vec<u8> {
+    let mut alloc = Vec::new();
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        match load_alloc_bitmap(
+            fd,
+            chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+            info.nentries,
+        ) {
+            Ok(bits) => alloc.extend(bits),
+            Err(e) => die_io(format!("read allocation bitmap {path}"), e),
+        }
+    }
+    alloc
+}
+
+fn fsync_fd_timed(fd: RawFd, path: &str) {
+    let t = debug_start();
+    if let Err(e) = fdatasync_fd(fd) {
+        die_io(format!("fdatasync {path}"), e);
+    }
+    account(OP_FSYNC, t);
+}
+
+fn fsync_dir_timed(dir: &str) {
+    let t = debug_start();
+    if let Err(e) = fsync_dir(Path::new(dir)) {
+        die_io(format!("fsync {dir}"), e);
+    }
+    account(OP_FSYNC, t);
+}
+
+fn acquire_reclaim_lock_blocking(local_dir: &str) -> OwnedFd {
+    let path = path_join_str(local_dir, ".reclaim.lock");
+    let fd = open_path(
+        Path::new(&path),
+        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        0o600,
+    )
+    .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    // Sync takes a shared flock so concurrent syncs run in parallel while
+    // reclaim (which takes an exclusive flock) stays mutually excluded.
+    loop {
+        match lock_file_try_shared(fd.as_raw_fd()) {
+            Ok(true) => break,
+            Ok(false) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => die_io(format!("flock {path}"), e),
+        }
+    }
+    if matches!(fstat_fd(fd.as_raw_fd()), Ok(st) if st.st_size == 0) {
+        let _ = pwrite_full(fd.as_raw_fd(), b"role=sync\n", 0);
+    }
+    fd
+}
+
+fn lock_nb_or_die(fd: RawFd, path: &str) {
+    let t = debug_start();
+    match lock_file_try(fd) {
+        Ok(true) => account(OP_FLOCK, t),
+        Ok(false) => die(format!("{path} is in use")),
+        Err(e) => die_io(format!("flock {path}"), e),
+    }
+}
+
+// ============================================================================
+// create
+// ============================================================================
+
+fn endpoints_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn binding_claims_volume(
+    binding: &ClientBinding,
+    name: &str,
+    dirs: &[&str],
+    owner: Option<&str>,
+) -> bool {
+    if binding.name != name {
+        return false;
+    }
+    if !binding.local_dir.is_empty()
+        && dirs
+            .iter()
+            .any(|dir| !dir.is_empty() && same_directory(&binding.local_dir, dir))
+    {
+        return true;
+    }
+    match owner {
+        Some(socket) => endpoints_match(&binding.socket, socket),
+        None => true,
+    }
+}
+
+fn nvme_export_mapped(name: &str, listen: Option<&str>) -> bool {
+    let Ok(controllers) = fs::read_dir("/sys/class/nvme") else {
+        return false;
+    };
+    for controller in controllers.flatten() {
+        let dir = controller.path();
+        let Some(ctrl_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_nvme_namespace(ctrl_name) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("subsysnqn")) else {
+            continue;
+        };
+        let Some(export) = cubestor::frontend::nvme::export_from_nqn(raw.trim()) else {
+            continue;
+        };
+        if export != name {
+            continue;
+        }
+        if let Some(listen) = listen {
+            let Ok(address) = fs::read_to_string(dir.join("address")) else {
+                continue;
+            };
+            if !nvme_address_matches(address.trim(), listen) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn export_name_mapped(name: &str, dirs: &[&str]) -> bool {
+    if nvme_export_mapped(name, default_nvme_listen().as_deref()) {
+        return true;
+    }
+    let owner = default_socket();
+    for (nbd, _sectors) in list_active_nbd_disks() {
+        let Some(binding) = device_client_info(&nbd) else {
+            continue;
+        };
+        if binding_claims_volume(&binding, name, dirs, owner) {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_replace_block(dir: &str, name: &str) -> Result<(), String> {
+    let path = path_join_str(dir, name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("stat {path}: {e}")),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{path} is not a regular file"));
+        }
+        Ok(_) => {}
+    }
+    if export_name_mapped(name, &[dir]) {
+        Err(format!("{path} is mapped to a device"))
+    } else {
+        Ok(())
+    }
+}
+
+fn replace_unmapped_local(dir: &str, name: &str) -> Result<(), String> {
+    local_replace_block(dir, name)?;
+    let path = path_join_str(dir, name);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(());
+    }
+    let fd = open_path(
+        Path::new(&path),
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|e| format!("open {path}: {e}"))?;
+    match lock_file_try(fd.as_raw_fd()) {
+        Ok(true) => {}
+        Ok(false) => return Err(format!("{path} is in use")),
+        Err(e) => return Err(format!("flock {path}: {e}")),
+    }
+    fs::remove_file(&path).map_err(|e| format!("unlink {path}: {e}"))?;
+    drop(fd);
+    fsync_dir(Path::new(dir)).map_err(|e| format!("fsync {dir}: {e}"))?;
+    Ok(())
+}
+
+fn same_directory(a: &str, b: &str) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a == b,
+    }
+}
+
+/// Create one image with a single directory entry. The file stays an invalid
+/// header until the final `pwrite`, so a directory scan skips it. A hole
+/// stands in for the zero map and delta bitmap.
+fn open_directory_volume(
+    dir: &str,
+    name: &str,
+    flags: i32,
+    mode: u32,
+) -> Result<OwnedFd, io::Error> {
+    let store = DirectoryShared::open(Path::new(dir))
+        .map_err(|error| io::Error::other(format!("open {dir}: {}", error.message)))?;
+    store
+        .open_file(name, flags, mode)
+        .map(|volume| volume.into_fd())
+}
+
+fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
+    open_directory_volume(dir, name, flags, 0)
+        .unwrap_or_else(|error| die_io(format!("open {dir}/{name}"), error))
+}
+
+fn create_sparse_image(
+    dir: &str,
+    name: &str,
+    info: &CubestorHeader,
+    write_local: bool,
+) -> Result<OwnedFd, String> {
+    let dest = path_join_str(dir, name);
+    let fd = match open_directory_volume(
+        dir,
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o644,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            return Err(format!("{dest} already exists"));
+        }
+        Err(e) => return Err(format!("create {dest}: {e}")),
+    };
+    if let Err(e) = lock_file_ex(fd.as_raw_fd()) {
+        drop(fd);
+        let _ = fs::remove_file(&dest);
+        return Err(format!("flock {dest}: {e}"));
+    }
+    let remove = || {
+        let _ = fs::remove_file(&dest);
+    };
+    let end = volume_image_len(
+        info.chunk_meta_offset,
+        info.chunk_meta_bytes,
+        info.chunk_blocks,
+        info.block_size,
+        info.chunk_count,
+    );
+    // SAFETY: `fd` is a valid open writable image descriptor.
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), end as libc::off_t) } < 0 {
+        let err = io::Error::last_os_error();
+        drop(fd);
+        remove();
+        return Err(format!("ftruncate {dest}: {err}"));
+    }
+    if info.data_verify() {
+        if let Err(e) = write_crc_table_zeros(fd.as_raw_fd(), info) {
+            drop(fd);
+            remove();
+            return Err(format!("write CRC table {dest}: {e}"));
+        }
+    }
+    if let Err(e) = write_headers(fd.as_raw_fd(), info, &dest, write_local) {
+        drop(fd);
+        remove();
+        return Err(e);
+    }
+    if let Err(e) = fdatasync_fd(fd.as_raw_fd()) {
+        drop(fd);
+        remove();
+        return Err(format!("fdatasync {dest}: {e}"));
+    }
+    if let Err(e) = fsync_dir(Path::new(dir)) {
+        drop(fd);
+        remove();
+        let _ = fsync_dir(Path::new(dir));
+        return Err(format!("fsync {dir}: {e}"));
+    }
+    Ok(fd)
+}
+
+fn zero_crc_table(info: &CubestorHeader) -> Vec<u8> {
+    let mut raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
+    let crc = crc32c_zero_page(info.block_size);
+    for word in raw.chunks_exact_mut(4) {
+        store_crc32c(word, crc);
+    }
+    raw
+}
+
+fn write_crc_table_zeros(fd: RawFd, info: &CubestorHeader) -> Result<(), String> {
+    let raw = zero_crc_table(info);
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        pwrite_full(
+            fd,
+            &raw,
+            chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_volume_crc_table_zeros(
+    volume: &dyn SharedVolume,
+    info: &CubestorHeader,
+) -> Result<(), String> {
+    let raw = zero_crc_table(info);
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        volume_write(
+            volume,
+            chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+            &raw,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn cmd_create(args: &[String]) {
+    let mut size_arg: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut priority_arg: Option<u32> = None;
+    let mut type_arg: Option<&str> = None;
+    let mut block_size = CUBESTOR_BLOCK_SIZE;
+    let mut journal_size = 0u64;
+    let mut verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--size" => size_arg = Some(need(args, &mut i)),
+            "--dir" | "--shared-dir" => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
+            "--type" => type_arg = Some(need(args, &mut i)),
+            "--block-size" => block_size = parse_block_size(need(args, &mut i)),
+            "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
+            "--verify" => verify = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let priority = resolve_volume_priority(priority_arg, type_arg);
+    let local_dir = pick(local_dir, default_local());
+    let shared = match nonempty(dir).or_else(|| nonempty(default_create_dir(DirFamily::Image))) {
+        Some(path) => SharedEnd::Directory(path.to_string()),
+        None if configured_shared_plugin().is_some() || configured_shared_grpc().is_some() => {
+            open_configured_store()
+        }
+        None => die("create needs --size, --dir, and --name"),
+    };
+    let (Some(size_arg), Some(name)) = (size_arg, name) else {
+        die("create needs --size, --dir, and --name");
+    };
+    check_valid_name(name);
+    let shared_name = shared_label(&shared).to_string();
+
+    let virtual_size = match parse_size(size_arg) {
+        Ok(v) if v > 0 && v % (block_size as u64) == 0 => v,
+        _ => die(format!("size must be a positive multiple of {block_size}")),
+    };
+
+    if let Some(local) = local_dir {
+        if shared_same_as_local(local, &shared) {
+            die("local-dir and shared-dir must be different directories");
+        }
+    }
+
+    let mut info = match CubestorHeader::with_journal_verify(
+        virtual_size,
+        name,
+        "",
+        block_size,
+        journal_size,
+        verify,
+    ) {
+        Ok(h) => h,
+        Err(e) => die(format!("size: {}", e.message)),
+    };
+    info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    // A newly created shared image has no published priority yet. The local
+    // image carries the requested value until sync publishes it.
+    info.priority = 0;
+    info.block_count = info.nentries;
+    info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+    let Some(local) = local_dir else {
+        die("create needs --local-dir");
+    };
+    if let Err(e) = local_replace_block(local, name) {
+        die(e);
+    }
+    let _shared_guard = match &shared {
+        SharedEnd::Directory(dir) => {
+            CreatedShared::Fd(match create_sparse_image(dir, name, &info, false) {
+                Ok(fd) => fd,
+                Err(error) => die(error),
+            })
+        }
+        SharedEnd::Store(store, label) => {
+            CreatedShared::Volume(match create_store_image(store, label, name, &info) {
+                Ok(volume) => volume,
+                Err(error) => die(error),
+            })
+        }
+    };
+    let mut local_info = info.clone();
+    local_info.priority = priority;
+    local_info.global_flags |= CUBESTOR_G_F_FULL;
+    local_info.alloc_loaded_pages = 0;
+    local_info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+    local_info.last_meta_write_time = unix_time();
+    let _local_guard = match replace_unmapped_local(local, name)
+        .and_then(|_| create_sparse_image(local, name, &local_info, true))
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            drop(_shared_guard);
+            match &shared {
+                SharedEnd::Directory(dir) => {
+                    let shared_path = path_join_str(dir, name);
+                    let _ = fs::remove_file(&shared_path);
+                    let _ = fsync_dir(Path::new(dir));
+                }
+                SharedEnd::Store(store, _) => {
+                    let _ = store.remove_volume(name);
+                    let _ = store.sync_namespace();
+                }
+            }
+            die(e);
+        }
+    };
+    if journal_size != 0 {
+        eprintln!(
+            "warning: journal recording is not implemented; --journal-size {journal_size} reserves space and sets the journal flag"
+        );
+    }
+    say!(
+        "created {shared_name}/{name} and {local}/{name} virtual_size {virtual_size} block_size {block_size} journal_size {journal_size} name {}",
+        info.name_str()
+    );
+}
+
+#[allow(dead_code)]
+enum CreatedShared {
+    Fd(OwnedFd),
+    Volume(Box<dyn SharedVolume>),
+}
+
+fn write_volume_headers(
+    volume: &dyn SharedVolume,
+    info: &CubestorHeader,
+    path: &str,
+    write_local: bool,
+) -> Result<(), String> {
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    info.store(&mut raw);
+    volume
+        .write_at(0, &raw)
+        .map_err(|error| format!("write header {path}: {error}"))?;
+    if write_local {
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local);
+        volume
+            .write_at(info.local_header_begin, &local)
+            .map_err(|error| format!("write local header {path}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn create_store_image(
+    store: &Arc<dyn SharedStore>,
+    label: &str,
+    name: &str,
+    info: &CubestorHeader,
+) -> Result<Box<dyn SharedVolume>, String> {
+    let end = volume_image_len(
+        info.chunk_meta_offset,
+        info.chunk_meta_bytes,
+        info.chunk_blocks,
+        info.block_size,
+        info.chunk_count,
+    );
+    let dest = format!("{label}/{name}");
+    let volume = store
+        .create_volume(name, end)
+        .map_err(|error| store_error(&format!("create {dest}"), error))?;
+    let fail = |volume: Box<dyn SharedVolume>, message: String| {
+        drop(volume);
+        let _ = store.remove_volume(name);
+        let _ = store.sync_namespace();
+        message
+    };
+    if let Err(error) = volume.lock_exclusive(false) {
+        return Err(fail(volume, format!("flock {dest}: {error}")));
+    }
+    if info.data_verify() {
+        if let Err(error) = write_volume_crc_table_zeros(volume.as_ref(), info) {
+            return Err(fail(volume, format!("write CRC table {dest}: {error}")));
+        }
+    }
+    if let Err(error) = write_volume_headers(volume.as_ref(), info, &dest, false) {
+        return Err(fail(volume, error));
+    }
+    if let Err(error) = volume.sync_data() {
+        return Err(fail(volume, format!("fdatasync {dest}: {error}")));
+    }
+    if let Err(error) = store.sync_namespace() {
+        return Err(fail(volume, format!("fsync {label}: {}", error.message)));
+    }
+    Ok(volume)
+}
+
+fn resize_overlay_image(
+    local_dir: &str,
+    shared: &SharedEnd,
+    name: &str,
+    new_size: u64,
+) -> Result<(), String> {
+    let local_path = Path::new(local_dir).join(name);
+    let local_fd = open_path(&local_path, libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .map_err(|e| format!("open local {name}: {e}"))?;
+    if !lock_file_try(local_fd.as_raw_fd()).map_err(|e| format!("flock local {name}: {e}"))? {
+        return Err(format!("{name} is in use"));
+    }
+    let local_info = read_header(local_fd.as_raw_fd()).map_err(|e| e.message)?;
+    let next = local_info.grown_to(new_size).map_err(|e| e.message)?;
+    let shared_volume: Box<dyn SharedVolume> = match shared {
+        SharedEnd::Directory(dir) => {
+            let store = DirectoryShared::open(Path::new(dir)).map_err(|e| e.message)?;
+            store
+                .open_volume(name, true)
+                .map_err(|e| format!("open shared {name}: {e}"))?
+        }
+        SharedEnd::Store(store, _) => store
+            .open_volume(name, true)
+            .map_err(|e| format!("open shared {name}: {e}"))?,
+    };
+    let shared_info = read_volume_header(shared_volume.as_ref()).map_err(|e| e.message)?;
+    shared_volume
+        .lock_exclusive(false)
+        .map_err(|e| format!("flock shared {name}: {e}"))?;
+    if shared_info.virtual_size != local_info.virtual_size
+        || shared_info.block_size != local_info.block_size
+        || shared_info.chunk_blocks != local_info.chunk_blocks
+        || shared_info.chunk_count != local_info.chunk_count
+        || shared_info.chunk_meta_offset != local_info.chunk_meta_offset
+        || shared_info.chunk_meta_bytes != local_info.chunk_meta_bytes
+    {
+        return Err(format!("{name}: local and shared layouts differ"));
+    }
+    let end = volume_image_len(
+        next.chunk_meta_offset,
+        next.chunk_meta_bytes,
+        next.chunk_blocks,
+        next.block_size,
+        next.chunk_count,
+    );
+    shared_volume
+        .set_size(end)
+        .map_err(|e| format!("resize shared {name}: {e}"))?;
+    if next.data_verify() && next.chunk_count > shared_info.chunk_count {
+        let raw = zero_crc_table(&next);
+        for chunk in shared_info.chunk_count..next.chunk_count {
+            let meta = chunk_meta_begin(
+                next.chunk_meta_offset,
+                next.chunk_meta_bytes,
+                next.chunk_blocks,
+                next.block_size,
+                chunk,
+            );
+            volume_write(
+                shared_volume.as_ref(),
+                chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
+                &raw,
+            )
+            .map_err(|e| format!("write shared CRC table {name}: {e}"))?;
+        }
+    }
+    // Patch the two grown fields. Rewriting the page would drop header bytes
+    // this version does not define.
+    let mut shared_raw = [0u8; CUBESTOR_HEADER_SIZE];
+    volume_read(shared_volume.as_ref(), 0, &mut shared_raw)
+        .map_err(|e| format!("read shared {name}: {e}"))?;
+    patch_u64(
+        &mut shared_raw,
+        cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
+        new_size,
+    );
+    patch_u32(
+        &mut shared_raw,
+        cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
+        next.chunk_count,
+    );
+    volume_write(shared_volume.as_ref(), 0, &shared_raw)
+        .map_err(|e| format!("write shared {name}: {e}"))?;
+    shared_volume
+        .sync_data()
+        .map_err(|e| format!("sync shared {name}: {e}"))?;
+
+    ftruncate_fd(local_fd.as_raw_fd(), end).map_err(|e| format!("resize local {name}: {e}"))?;
+    if next.data_verify() && next.chunk_count > local_info.chunk_count {
+        let raw = zero_crc_table(&next);
+        for chunk in local_info.chunk_count..next.chunk_count {
+            let meta = chunk_meta_begin(
+                next.chunk_meta_offset,
+                next.chunk_meta_bytes,
+                next.chunk_blocks,
+                next.block_size,
+                chunk,
+            );
+            pwrite_full(
+                local_fd.as_raw_fd(),
+                &raw,
+                chunk_crc_begin(meta, next.chunk_blocks, next.block_size),
+            )
+            .map_err(|e| format!("write local CRC table {name}: {e}"))?;
+        }
+    }
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    pread_full(local_fd.as_raw_fd(), &mut raw, 0)
+        .map_err(|e| format!("read local header {name}: {e}"))?;
+    patch_u64(
+        &mut raw,
+        cubestor::backend::overlay::format::CUBESTOR_OFF_VIRTUAL_SIZE,
+        new_size,
+    );
+    patch_u32(
+        &mut raw,
+        cubestor::backend::overlay::format::CUBESTOR_OFF_CHUNK_COUNT,
+        next.chunk_count,
+    );
+    pwrite_full(local_fd.as_raw_fd(), &raw, 0)
+        .map_err(|e| format!("write local header {name}: {e}"))?;
+    fdatasync_fd(local_fd.as_raw_fd()).map_err(|e| format!("sync local {name}: {e}"))?;
+    Ok(())
+}
+
+fn cmd_resize(args: &[String]) {
+    let mut local_dir = None;
+    let mut shared_dir = None;
+    let mut name = None;
+    let mut size = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-dir" => local_dir = Some(need_flag(args, &mut i)),
+            "--shared-dir" | "--dir" => shared_dir = Some(need_flag(args, &mut i)),
+            "--name" => name = Some(need_flag(args, &mut i)),
+            "--size" => size = Some(need_flag(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let local_dir =
+        pick(local_dir, default_local()).unwrap_or_else(|| die("resize needs --local-dir"));
+    let (Some(name), Some(size)) = (name, size) else {
+        die("resize needs --name and --size");
+    };
+    let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
+    let shared = resolve_shared(shared_dir);
+    let Some(shared) = shared else {
+        die("resize needs a configured shared store or --shared-dir");
+    };
+    resize_overlay_image(local_dir, &shared, name, bytes).unwrap_or_else(|e| die(e));
+}
+
+fn copy_volume_span(
+    src: &dyn SharedVolume,
+    dst: &dyn SharedVolume,
+    offset: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let mut done = 0u64;
+    while done < len {
+        let n = ((len - done) as usize).min(buf.len());
+        src.read_at(offset + done, &mut buf[..n])
+            .map_err(|error| format!("read shared at {}: {error}", offset + done))?;
+        dst.write_at(offset + done, &buf[..n])
+            .map_err(|error| format!("write shared at {}: {error}", offset + done))?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+fn volume_blocks_to_copy(info: &CubestorHeader, map: &[u32], bitmap: &[u8]) -> Vec<u32> {
+    let mut needed = vec![0u8; (info.block_count as usize).div_ceil(8)];
+    for &ent in map {
+        if !is_block(ent) {
+            continue;
+        }
+        let blk = block_index(ent);
+        if blk >= 1 && blk <= info.block_count {
+            let bit = (blk - 1) as usize;
+            needed[bit / 8] |= 1u8 << (bit % 8);
+        }
+    }
+    let mut blocks = Vec::new();
+    for blk in 1..=info.block_count {
+        let bit = (blk - 1) as usize;
+        let referenced = bit / 8 < needed.len() && (needed[bit / 8] & (1u8 << (bit % 8))) != 0;
+        if referenced || alloc_test(bitmap, blk) {
+            blocks.push(blk);
+        }
+    }
+    blocks
+}
+
+fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> Result<(), String> {
+    let len = src
+        .get_size()
+        .map_err(|error| format!("stat shared source: {error}"))?;
+    let info = read_volume_header(src).map_err(|error| error.message)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let prefix = info.chunk_meta_offset.min(len);
+    copy_volume_span(src, dst, 0, prefix, &mut buf)?;
+    let bitmap_len = bitmap_bytes(info.nentries) as usize;
+    let map = load_map_sink(&VolSink(src), &info, "shared");
+    let block_bytes = info.block_size as u64;
+    let mut bitmap = vec![0u8; bitmap_len];
+    for chunk in 0..info.chunk_count.max(1) as usize {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        );
+        let chunk_end = (meta + info.chunk_meta_bytes).min(len);
+        if chunk_end > meta {
+            copy_volume_span(src, dst, meta, chunk_end - meta, &mut buf)?;
+        }
+        if bitmap_len > 0 {
+            src.read_at(
+                chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+                &mut bitmap,
+            )
+            .map_err(|error| format!("read shared allocation bitmap: {error}"))?;
+        }
+        let start = chunk * info.nentries as usize;
+        let end = start + info.nentries as usize;
+        let data_base = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        );
+        let blocks = volume_blocks_to_copy(&info, &map[start..end], &bitmap);
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let first_blk = blocks[idx];
+            let mut last_blk = first_blk;
+            while idx + 1 < blocks.len() && blocks[idx + 1] == last_blk + 1 {
+                idx += 1;
+                last_blk = blocks[idx];
+            }
+            let off = data_base + (u64::from(first_blk) - 1) * block_bytes;
+            if off >= len {
+                break;
+            }
+            let run_bytes = u64::from(last_blk - first_blk + 1) * block_bytes;
+            copy_volume_span(src, dst, off, run_bytes.min(len - off), &mut buf)?;
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn copy_store_volume(
+    store: &Arc<dyn SharedStore>,
+    src_name: &str,
+    dst_name: &str,
+) -> Result<(), String> {
+    match store.clone_volume(src_name, dst_name) {
+        Ok(()) => return Ok(()),
+        Err(error) if matches!(error.errno, libc::ENOTSUP | libc::ENOSYS) => {}
+        Err(error) => {
+            return Err(store_error(
+                &format!("clone shared {src_name} -> {dst_name}"),
+                error,
+            ));
+        }
+    }
+    let src = store
+        .open_volume(src_name, false)
+        .map_err(|error| store_error(&format!("open shared {src_name}"), error))?;
+    let len = src
+        .get_size()
+        .map_err(|error| format!("stat shared {src_name}: {error}"))?;
+    let dst = store
+        .create_volume(dst_name, len)
+        .map_err(|error| store_error(&format!("create shared {dst_name}"), error))?;
+    if let Err(error) = copy_volume_image(src.as_ref(), dst.as_ref()) {
+        drop(dst);
+        let _ = store.remove_volume(dst_name);
+        let _ = store.sync_namespace();
+        return Err(error);
+    }
+    if let Err(error) = dst.sync_data() {
+        drop(dst);
+        let _ = store.remove_volume(dst_name);
+        let _ = store.sync_namespace();
+        return Err(format!("fdatasync shared {dst_name}: {error}"));
+    }
+    store
+        .sync_namespace()
+        .map_err(|error| format!("fsync shared: {}", error.message))?;
+    Ok(())
+}
+
+struct StagedShared {
+    dir: PathBuf,
+}
+
+impl Drop for StagedShared {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn copy_volume_to_fd(
+    volume: &dyn SharedVolume,
+    fd: RawFd,
+    offset: u64,
+    len: u64,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut done = 0u64;
+    while done < len {
+        let n = ((len - done) as usize).min(buf.len());
+        volume.read_at(offset + done, &mut buf[..n])?;
+        pwrite_full(fd, &buf[..n], offset + done)?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+fn stage_shared_volume(store: &dyn SharedStore, name: &str, metadata_only: bool) -> StagedShared {
+    let volume = store
+        .open_volume(name, false)
+        .unwrap_or_else(|error| die(store_error(&format!("open shared {name}"), error)));
+    let len = volume
+        .get_size()
+        .unwrap_or_else(|error| die_io(format!("stat shared {name}"), error));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("cubestor-shared-{}-{name}-{stamp}", process::id()));
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| die_io(format!("create {}", dir.display()), error));
+    let path = dir.join(name);
+    let fd = open_path(
+        &path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o644,
+    )
+    .unwrap_or_else(|error| die_io(format!("create {}", path.display()), error));
+    // SAFETY: `fd` is a valid open writable descriptor created above.
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } < 0 {
+        die_io(
+            format!("ftruncate {}", path.display()),
+            io::Error::last_os_error(),
+        );
+    }
+    let copy_prefix = |info: &CubestorHeader| {
+        let prefix = info.chunk_meta_offset.min(len);
+        copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, prefix)
+            .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
+        if metadata_only {
+            return;
+        }
+        let map = load_map_sink(&VolSink(volume.as_ref()), info, &format!("shared {name}"));
+        let block_bytes = info.block_size as u64;
+        let bitmap_len = bitmap_bytes(info.nentries) as usize;
+        for chunk in 0..info.chunk_count.max(1) as usize {
+            let meta = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                chunk as u32,
+            );
+            let chunk_end = (meta + info.chunk_meta_bytes).min(len);
+            if chunk_end > meta {
+                copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), meta, chunk_end - meta)
+                    .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
+            }
+            let mut bitmap = vec![0u8; bitmap_len];
+            volume
+                .read_at(
+                    chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+                    &mut bitmap,
+                )
+                .unwrap_or_else(|error| {
+                    die_io(format!("read shared allocation bitmap {name}"), error)
+                });
+            let start = chunk * info.nentries as usize;
+            let end = start + info.nentries as usize;
+            for blk in volume_blocks_to_copy(info, &map[start..end], &bitmap) {
+                let off = chunk_data_begin(
+                    info.chunk_meta_offset,
+                    info.chunk_meta_bytes,
+                    info.chunk_blocks,
+                    info.block_size,
+                    chunk as u32,
+                ) + (u64::from(blk) - 1) * block_bytes;
+                if off >= len {
+                    break;
+                }
+                copy_volume_to_fd(
+                    volume.as_ref(),
+                    fd.as_raw_fd(),
+                    off,
+                    block_bytes.min(len - off),
+                )
+                .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
+            }
+        }
+    };
+    match read_volume_header(volume.as_ref()) {
+        Ok(info) => copy_prefix(&info),
+        Err(_) => {
+            let n = len.min(64 * 1024 * 1024);
+            copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, n)
+                .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
+        }
+    }
+    fsync_fd_timed(fd.as_raw_fd(), &path.display().to_string());
+    StagedShared { dir }
+}
+
+fn publish_staged_volume(store: &dyn SharedStore, name: &str, staged: &Path) {
+    let volume = store
+        .open_volume(name, true)
+        .unwrap_or_else(|error| die(store_error(&format!("open shared {name}"), error)));
+    let len = fs::metadata(staged)
+        .unwrap_or_else(|error| die_io(format!("stat {}", staged.display()), error))
+        .len();
+    volume
+        .set_size(len)
+        .unwrap_or_else(|error| die_io(format!("truncate shared {name}"), error));
+    let fd = open_path(staged, libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|error| die_io(format!("open {}", staged.display()), error));
+    copy_fd_extents_to_volume(fd.as_raw_fd(), volume.as_ref(), 4096, len, name);
+    volume
+        .sync_data()
+        .unwrap_or_else(|error| die_io(format!("fdatasync shared {name}"), error));
+    copy_fd_extents_to_volume(fd.as_raw_fd(), volume.as_ref(), 0, 4096.min(len), name);
+    volume
+        .sync_data()
+        .unwrap_or_else(|error| die_io(format!("fdatasync shared {name}"), error));
+    store
+        .sync_namespace()
+        .unwrap_or_else(|error| die(format!("fsync shared: {}", error.message)));
+}
+
+fn copy_fd_extents_to_volume(
+    fd: RawFd,
+    volume: &dyn SharedVolume,
+    start: u64,
+    end: u64,
+    name: &str,
+) {
+    if start >= end {
+        return;
+    }
+    let mut pos = start;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while pos < end {
+        let extent = match next_file_extent(fd, pos, end) {
+            Ok(None) => break,
+            Ok(Some(extent)) => extent,
+            Err(error) if extent_seek_unsupported(&error) => (FileExtentKind::Data, end - pos),
+            Err(error) => die_io(format!("seek staged {name}"), error),
+        };
+        match extent {
+            (FileExtentKind::Hole, n) => {
+                volume
+                    .zero_range(pos, n)
+                    .unwrap_or_else(|error| die_io(format!("zero shared {name}"), error));
+                pos += n;
+            }
+            (FileExtentKind::Data, n) => {
+                let mut left = n;
+                while left > 0 {
+                    let chunk = (left as usize).min(buf.len());
+                    pread_full(fd, &mut buf[..chunk], pos)
+                        .unwrap_or_else(|error| die_io(format!("read staged {name}"), error));
+                    volume
+                        .write_at(pos, &buf[..chunk])
+                        .unwrap_or_else(|error| die_io(format!("write shared {name}"), error));
+                    pos += chunk as u64;
+                    left -= chunk as u64;
+                }
+            }
+        }
+    }
+}
+
+fn copy_fd_extents_to_new_volume(
+    fd: RawFd,
+    volume: &dyn SharedVolume,
+    len: u64,
+    name: &str,
+) -> Result<(), String> {
+    let mut pos = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while pos < len {
+        let extent = match next_file_extent(fd, pos, len) {
+            Ok(None) => break,
+            Ok(Some(extent)) => extent,
+            Err(error) if extent_seek_unsupported(&error) => (FileExtentKind::Data, len - pos),
+            Err(error) => return Err(format!("seek staged {name}: {error}")),
+        };
+        match extent {
+            (FileExtentKind::Hole, n) => {
+                // A newly created, truncated volume already reads as zero.
+                pos += n;
+            }
+            (FileExtentKind::Data, n) => {
+                let mut left = n;
+                while left > 0 {
+                    let chunk = (left as usize).min(buf.len());
+                    pread_full(fd, &mut buf[..chunk], pos)
+                        .map_err(|error| format!("read staged {name}: {error}"))?;
+                    volume
+                        .write_at(pos, &buf[..chunk])
+                        .map_err(|error| format!("write shared {name}: {error}"))?;
+                    pos += chunk as u64;
+                    left -= chunk as u64;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum ImportSource {
+    Raw { fd: OwnedFd, size: u64 },
+    Cubestor { image: Box<ExportImage> },
+}
+
+fn peek_cubestor_magic(fd: RawFd) -> bool {
+    let mut magic = [0u8; 8];
+    pread_full(fd, &mut magic, CUBESTOR_OFF_MAGIC as u64).is_ok() && magic == *CUBESTOR_MAGIC
+}
+
+fn open_import_source(path: &str) -> ImportSource {
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let st = fstat_fd(fd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {path}"), e));
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{path} is not a regular file"));
+    }
+    if !peek_cubestor_magic(fd.as_raw_fd()) {
+        return ImportSource::Raw {
+            fd,
+            size: st.st_size as u64,
+        };
+    }
+    let info = load_info(fd.as_raw_fd(), path);
+    if (info.global_flags & CUBESTOR_G_F_FULL) == 0 {
+        die(format!(
+            "{path}: Cubestor volume is incomplete (FULL unset); export the volume or import a complete image"
+        ));
+    }
+    if info.virtual_size == 0 {
+        die(format!("{path}: Cubestor volume virtual size is 0"));
+    }
+    let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+    ImportSource::Cubestor {
+        image: Box::new(ExportImage {
+            fd,
+            info,
+            map,
+            path: path.to_string(),
+        }),
+    }
+}
+
+fn import_source_virtual_size(source: &ImportSource) -> u64 {
+    match source {
+        ImportSource::Raw { size, .. } => *size,
+        ImportSource::Cubestor { image } => image.info.virtual_size,
+    }
+}
+
+fn import_source_default_block_size(source: &ImportSource) -> u32 {
+    match source {
+        ImportSource::Raw { .. } => CUBESTOR_BLOCK_SIZE,
+        ImportSource::Cubestor { image } => image.info.block_size,
+    }
+}
+
+fn read_import_source_page(
+    source: &ImportSource,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    match source {
+        ImportSource::Raw { fd, .. } => {
+            pread_full(fd.as_raw_fd(), buf, offset).map_err(|e| format!("read source: {e}"))
+        }
+        ImportSource::Cubestor { image } => {
+            read_cubestor_virtual_range(image, offset, buf);
+            Ok(())
+        }
+    }
+}
+
+fn read_cubestor_virtual_range(image: &ExportImage, offset: u64, buf: &mut [u8]) {
+    let bs = image.info.block_size as u64;
+    let empty_delta: &[u8] = &[];
+    let mut page_buf = vec![0u8; image.info.block_size as usize];
+    let mut done = 0usize;
+    while done < buf.len() {
+        let virt = offset + done as u64;
+        if virt >= image.info.virtual_size {
+            buf[done..].fill(0);
+            break;
+        }
+        let page = (virt / bs) as usize;
+        let page_off = (virt % bs) as usize;
+        read_export_page(page, image, empty_delta, None, None, false, &mut page_buf);
+        let n = ((buf.len() - done) as u64).min(bs - page_off as u64) as usize;
+        buf[done..done + n].copy_from_slice(&page_buf[page_off..page_off + n]);
+        done += n;
+    }
+}
+
+fn write_imported_store_image(
+    store: &dyn SharedStore,
+    label: &str,
+    name: &str,
+    info: &CubestorHeader,
+    source: &ImportSource,
+) -> Result<(u32, Box<dyn SharedVolume>), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or(0);
+    let staged_dir =
+        std::env::temp_dir().join(format!("cubestor-import-{}-{name}-{stamp}", process::id()));
+    fs::create_dir_all(&staged_dir)
+        .map_err(|error| format!("create {}: {error}", staged_dir.display()))?;
+    let staged = staged_dir.join(name);
+    let result = (|| {
+        let (blocks, staged_fd) = write_imported_image(
+            staged_dir.to_str().ok_or_else(|| {
+                format!(
+                    "temporary import path is not valid UTF-8: {}",
+                    staged_dir.display()
+                )
+            })?,
+            name,
+            info,
+            source,
+            false,
+        )?;
+        let end = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+        let volume = store
+            .create_volume(name, end)
+            .map_err(|error| store_error(&format!("create shared {label}/{name}"), error))?;
+        if let Err(error) =
+            copy_fd_extents_to_new_volume(staged_fd.as_raw_fd(), volume.as_ref(), end, name)
+        {
+            drop(volume);
+            let _ = store.remove_volume(name);
+            let _ = store.sync_namespace();
+            return Err(error);
+        }
+        if let Err(error) = volume.sync_data() {
+            drop(volume);
+            let _ = store.remove_volume(name);
+            let _ = store.sync_namespace();
+            return Err(format!("fdatasync shared {label}/{name}: {error}"));
+        }
+        store
+            .sync_namespace()
+            .map_err(|error| format!("fsync shared: {}", error.message))?;
+        Ok((blocks, volume))
+    })();
+    let _ = fs::remove_dir_all(&staged_dir);
+    let _ = staged;
+    result
+}
+
+fn populate_cubestor_image<R>(
+    fd: RawFd,
+    dest: &str,
+    info: &CubestorHeader,
+    write_local: bool,
+    mut read_page: R,
+) -> Result<u32, String>
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), String>,
+{
+    let end = volume_image_len(
+        info.chunk_meta_offset,
+        info.chunk_meta_bytes,
+        info.chunk_blocks,
+        info.block_size,
+        info.chunk_count,
+    );
+    // SAFETY: `fd` is a valid open writable image descriptor passed by caller.
+    if unsafe { libc::ftruncate(fd, end as libc::off_t) } < 0 {
+        return Err(format!("ftruncate {dest}: {}", io::Error::last_os_error()));
+    }
+
+    let pages = (info.virtual_size / u64::from(info.block_size)) as usize;
+    let per_chunk = info.nentries as usize;
+    let mut map = vec![0u32; per_chunk * info.chunk_count.max(1) as usize];
+    let bitmap_len = bitmap_bytes(info.nentries) as usize;
+    let mut alloc = vec![0u8; bitmap_len * info.chunk_count.max(1) as usize];
+    let mut page_buf = vec![0u8; info.block_size as usize];
+    let zero_crc = crc32c_zero_page(info.block_size);
+    let mut crcs = info
+        .data_verify()
+        .then(|| vec![zero_crc; per_chunk * info.chunk_count.max(1) as usize]);
+    let mut filled = 0u32;
+    for page in 0..pages {
+        let src_off = (page as u64) * (info.block_size as u64);
+        read_page(src_off, &mut page_buf)?;
+        if page_buf.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let chunk = page / per_chunk;
+        let local_page = page % per_chunk;
+        let chunk_start = chunk * per_chunk;
+        if let Some(crcs) = crcs.as_mut() {
+            crcs[chunk_start + local_page] = crc32c(&page_buf);
+        }
+        let next = map[chunk_start..chunk_start + local_page]
+            .iter()
+            .filter(|&&entry| is_block(entry))
+            .count() as u32
+            + 1;
+        let blk = next;
+        map[chunk_start + local_page] = blk;
+        filled += 1;
+        alloc_set(
+            &mut alloc[chunk * bitmap_len..(chunk + 1) * bitmap_len],
+            blk,
+        );
+        let data_off = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        ) + ((blk - 1) as u64) * (info.block_size as u64);
+        pwrite_full(fd, &page_buf, data_off).map_err(|e| format!("write {dest}: {e}"))?;
+    }
+    for chunk in 0..info.chunk_count.max(1) as usize {
+        let start = chunk * per_chunk;
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        );
+        store_map_at(fd, &map[start..start + per_chunk], info.block_size, meta)
+            .map_err(|e| format!("write map {dest}: {e}"))?;
+        pwrite_full(
+            fd,
+            &alloc[chunk * bitmap_len..(chunk + 1) * bitmap_len],
+            chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+        )
+        .map_err(|e| format!("write allocation bitmap {dest}: {e}"))?;
+        if let Some(crcs) = crcs.as_ref() {
+            let mut raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
+            for (dst, &crc) in raw.chunks_exact_mut(4).zip(&crcs[start..start + per_chunk]) {
+                store_crc32c(dst, crc);
+            }
+            pwrite_full(
+                fd,
+                &raw,
+                chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+            )
+            .map_err(|e| format!("write CRC table {dest}: {e}"))?;
+        }
+    }
+    fdatasync_fd(fd).map_err(|e| format!("fdatasync {dest}: {e}"))?;
+    // The bitmap just written is complete. A local header must record that,
+    // otherwise later checks treat every block as outside an empty prefix.
+    let mut stored = info.clone();
+    if write_local {
+        stored.alloc_loaded_pages = (alloc_page_count(info.nentries, info.block_size) as u32)
+            .saturating_mul(info.chunk_count.max(1));
+    }
+    write_headers(fd, &stored, dest, write_local)?;
+    fdatasync_fd(fd).map_err(|e| format!("fdatasync {dest}: {e}"))?;
+    Ok(filled)
+}
+
+fn write_imported_image(
+    dir: &str,
+    name: &str,
+    info: &CubestorHeader,
+    source: &ImportSource,
+    write_local: bool,
+) -> Result<(u32, OwnedFd), String> {
+    let dest = path_join_str(dir, name);
+    let fd = match open_directory_volume(
+        dir,
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o644,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            return Err(format!("{dest} already exists"));
+        }
+        Err(e) => return Err(format!("create {dest}: {e}")),
+    };
+    if let Err(e) = lock_file_ex(fd.as_raw_fd()) {
+        let _ = fs::remove_file(&dest);
+        return Err(format!("flock {dest}: {e}"));
+    }
+    let fail = |msg: String| -> Result<(u32, OwnedFd), String> {
+        let _ = fs::remove_file(&dest);
+        let _ = fsync_dir(Path::new(dir));
+        Err(msg)
+    };
+    let filled =
+        match populate_cubestor_image(fd.as_raw_fd(), &dest, info, write_local, |offset, buf| {
+            read_import_source_page(source, offset, buf)
+        }) {
+            Ok(filled) => filled,
+            Err(e) => return fail(e),
+        };
+    if let Err(e) = fsync_dir(Path::new(dir)) {
+        let _ = fs::remove_file(&dest);
+        let _ = fsync_dir(Path::new(dir));
+        return Err(format!("fsync {dir}: {e}"));
+    }
+    Ok((filled, fd))
+}
+
+fn cmd_import(args: &[String], overlay: bool) {
+    let mut file: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut priority_arg: Option<u32> = None;
+    let mut type_arg: Option<&str> = None;
+    let mut block_size_arg: Option<u32> = None;
+    let mut journal_size = 0u64;
+    let mut verify = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => file = Some(need(args, &mut i)),
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--shared-dir" if overlay => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
+            "--type" => type_arg = Some(need(args, &mut i)),
+            "--block-size" => block_size_arg = Some(parse_block_size(need(args, &mut i))),
+            "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
+            "--verify" => verify = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let priority = resolve_volume_priority(priority_arg, type_arg);
+    if !overlay && local_dir.is_some() {
+        die("local import does not use --local-dir");
+    }
+    if overlay {
+        local_dir = pick(local_dir, default_local());
+    }
+    let shared = if overlay {
+        match nonempty(dir).or_else(|| nonempty(default_create_dir(DirFamily::Image))) {
+            Some(path) => SharedEnd::Directory(path.to_string()),
+            None if configured_shared_plugin().is_some() || configured_shared_grpc().is_some() => {
+                open_configured_store()
+            }
+            None => die("import needs --file, --dir, and --name"),
+        }
+    } else {
+        match pick(dir, default_create_dir(DirFamily::Local)) {
+            Some(path) => SharedEnd::Directory(path.to_string()),
+            None => die("import needs --file, --dir, and --name"),
+        }
+    };
+    let (Some(file), Some(name)) = (file, name) else {
+        die("import needs --file, --dir, and --name");
+    };
+    if overlay && local_dir.is_none() {
+        die("import needs --local-dir");
+    }
+    check_valid_name(name);
+    if let Some(local) = local_dir {
+        if shared_same_as_local(local, &shared) {
+            die("local-dir and shared-dir must be different directories");
+        }
+    }
+    let shared_name = shared_label(&shared).to_string();
+
+    let source = open_import_source(file);
+    let block_size = block_size_arg.unwrap_or_else(|| import_source_default_block_size(&source));
+    let virtual_size = import_source_virtual_size(&source);
+    if virtual_size == 0 || virtual_size % (block_size as u64) != 0 {
+        die(format!(
+            "virtual size must be a positive multiple of {block_size}"
+        ));
+    }
+    if !overlay && journal_size != 0 {
+        die("local import does not use --journal-size");
+    }
+    let mut info = match CubestorHeader::with_journal_verify(
+        virtual_size,
+        name,
+        "",
+        block_size,
+        journal_size,
+        verify,
+    ) {
+        Ok(h) => h,
+        Err(e) => die(format!("size: {}", e.message)),
+    };
+    info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    // Import publishes a complete image immediately, so its shared copy must
+    // carry the priority that a later prepare should recover.
+    info.priority = priority;
+    info.block_count = info.nentries;
+    info.global_flags |= CUBESTOR_G_F_FULL;
+    info.sync_state = CUBESTOR_SYNC_SYNCED;
+    let imported_at = unix_time();
+    info.last_sync_time = imported_at;
+    info.last_meta_write_time = imported_at;
+
+    let (blocks, _shared_guard) = match &shared {
+        SharedEnd::Directory(dir) => {
+            match write_imported_image(dir, name, &info, &source, !overlay) {
+                Ok((imported, fd)) => (imported, CreatedShared::Fd(fd)),
+                Err(e) => die(e),
+            }
+        }
+        SharedEnd::Store(store, label) => {
+            match write_imported_store_image(store.as_ref(), label, name, &info, &source) {
+                Ok((imported, volume)) => (imported, CreatedShared::Volume(volume)),
+                Err(e) => die(e),
+            }
+        }
+    };
+    if let Some(local) = local_dir {
+        let _local_guard = match write_imported_image(local, name, &info, &source, true) {
+            Ok(result) => result.1,
+            Err(e) => {
+                drop(_shared_guard);
+                match &shared {
+                    SharedEnd::Directory(dir) => {
+                        let shared_path = path_join_str(dir, name);
+                        let _ = fs::remove_file(&shared_path);
+                        let _ = fsync_dir(Path::new(dir));
+                    }
+                    SharedEnd::Store(store, _) => {
+                        let _ = store.remove_volume(name);
+                        let _ = store.sync_namespace();
+                    }
+                }
+                die(e);
+            }
+        };
+        say!(
+            "imported {file} -> {shared_name}/{name} and {local}/{name} bytes {virtual_size} blocks {blocks}"
+        );
+    } else {
+        say!("imported {file} -> {shared_name}/{name} bytes {virtual_size} blocks {blocks}");
+    }
+}
+
+// ============================================================================
+// clone
+// ============================================================================
+
+fn copy_range_timed(in_fd: RawFd, out_fd: RawFd, start: u64, len: u64) -> Result<(), String> {
+    let mut in_off: libc::off_t = start as libc::off_t;
+    let mut out_off: libc::off_t = start as libc::off_t;
+    let mut left = len;
+    let mut fallback = false;
+    let mut buf: Vec<u8> = Vec::new();
+
+    // Use Linux's MAX_RW_COUNT (~2 GiB - 4 KiB) so FUSE/JuiceFS filesystems
+    // complete a multi-gigabyte clone in 1-2 copy_file_range round trips
+    // instead of dozens of 16 MiB chunks.
+    const COPY_FILE_RANGE_CHUNK: u64 = 0x7fff_f000;
+
+    while left > 0 {
+        let chunk = left.min(COPY_FILE_RANGE_CHUNK) as usize;
+        let n: usize;
+        if !fallback {
+            let t = debug_start();
+            // SAFETY: `in_off` and `out_off` point to valid local `off_t` values; kernel validates fds.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_copy_file_range,
+                    in_fd,
+                    &mut in_off as *mut libc::off_t,
+                    out_fd,
+                    &mut out_off as *mut libc::off_t,
+                    chunk,
+                    0u32,
+                )
+            };
+            account(OP_COPY_FILE_RANGE, t);
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                        eprintln!("cubestorcli: copy_file_range: {}, using read/write", err);
+                        fallback = true;
+                        buf = vec![0u8; 1024 * 1024];
+                        continue;
+                    }
+                    _ => return Err(format!("copy_file_range: {err}")),
+                }
+            }
+            if rc == 0 {
+                return Err("short copy".to_string());
+            }
+            n = rc as usize;
+        } else {
+            let nread = chunk.min(buf.len());
+            let t = debug_start();
+            pread_full(in_fd, &mut buf[..nread], in_off as u64)
+                .map_err(|e| format!("read source: {e}"))?;
+            pwrite_full(out_fd, &buf[..nread], out_off as u64)
+                .map_err(|e| format!("write destination: {e}"))?;
+            in_off += nread as libc::off_t;
+            out_off += nread as libc::off_t;
+            n = nread;
+            account(OP_READ_WRITE, t);
+        }
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+struct CloneSide {
+    dir: String,
+    src_path: String,
+    dst_path: String,
+    src_fd: OwnedFd,
+    src_size: u64,
+    name: String,
+    base_name: String,
+    uuid: [u8; CUBESTOR_ID_HASH_LEN],
+    base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
+    priority: u32,
+    is_local: bool,
+    follow: bool,
+    /// The local source was already `SYNCED` and its shared file is `FULL`.
+    /// Only the cloned local image uses this. An unsynced source stays
+    /// non-delta so its next sync republishes the whole local image.
+    delta: bool,
+    dst_fd: Option<OwnedFd>,
+}
+
+impl CloneSide {
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.dst_path);
+        let _ = fsync_dir(Path::new(&self.dir));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        dir: &str,
+        src_name: &str,
+        dst_name: &str,
+        src_fd: OwnedFd,
+        src_size: u64,
+        name: &str,
+        base_name: &str,
+        uuid: [u8; CUBESTOR_ID_HASH_LEN],
+        base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
+        priority: u32,
+        is_local: bool,
+        follow: bool,
+        delta: bool,
+        cleanup_other: Option<&mut CloneSide>,
+    ) -> Self {
+        let fail_with = |cleanup: Option<&mut CloneSide>, msg: String| -> ! {
+            if let Some(c) = cleanup {
+                c.cleanup();
+            }
+            die(msg)
+        };
+
+        let src_path = path_join_str(dir, src_name);
+        let dst_path = path_join_str(dir, dst_name);
+
+        let dst_fd = match open_path(
+            Path::new(&dst_path),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o644,
+        ) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let msg = if e.raw_os_error() == Some(libc::EEXIST) {
+                    format!("{dst_path} already exists")
+                } else {
+                    format!("create {dst_path}: {e}")
+                };
+                fail_with(cleanup_other, msg);
+            }
+        };
+        // Only local images participate in flock coordination with cubestord,
+        // sync, and reclaim. Taking LOCK_EX on a newly O_CREAT|O_EXCL shared
+        // file adds a remote distributed flock round trip on FUSE backends
+        // without protecting against any reader or reclaim worker.
+        if is_local {
+            if let Err(e) = lock_file_ex(dst_fd.as_raw_fd()) {
+                drop(dst_fd);
+                let _ = fs::remove_file(&dst_path);
+                let _ = fsync_dir(Path::new(dir));
+                fail_with(cleanup_other, format!("flock {dst_path}: {e}"));
+            }
+        }
+
+        Self {
+            dir: dir.to_string(),
+            src_path,
+            dst_path,
+            src_fd,
+            src_size,
+            name: name.to_string(),
+            base_name: base_name.to_string(),
+            uuid,
+            base_uuid,
+            priority,
+            is_local,
+            follow,
+            delta,
+            dst_fd: Some(dst_fd),
+        }
+    }
+
+    /// Copy the source byte for byte. A shared clone stops there. A local clone
+    /// then rewrites only its local header and clears the copied delta bitmap.
+    /// The bitmap starts empty so follow still tracks the parent; `DELTA` is
+    /// set only when that parent was already a synced baseline.
+    fn copy_in_place(&self) -> Result<(), String> {
+        let src_fd = self.src_fd.as_raw_fd();
+        let copy_size = if self.is_local {
+            fdatasync_fd(src_fd).map_err(|e| format!("fdatasync {}: {e}", self.src_path))?;
+            let st = fstat_fd(src_fd).map_err(|e| format!("fstat {}: {e}", self.src_path))?;
+            st.st_size.max(0) as u64
+        } else {
+            self.src_size
+        };
+
+        let dst_fd = self
+            .dst_fd
+            .as_ref()
+            .ok_or_else(|| format!("clone destination {} is closed", self.dst_path))?;
+        // SAFETY: `dst_fd` is a valid open writable destination descriptor.
+        if copy_size < CUBESTOR_HEADER_SIZE as u64
+            && unsafe { libc::ftruncate(dst_fd.as_raw_fd(), CUBESTOR_HEADER_SIZE as libc::off_t) }
+                < 0
+        {
+            return Err(format!(
+                "ftruncate {}: {}",
+                self.dst_path,
+                io::Error::last_os_error()
+            ));
+        }
+        if copy_size > 0 {
+            copy_range_timed(src_fd, dst_fd.as_raw_fd(), 0, copy_size)?;
+        }
+        if !self.is_local {
+            return Ok(());
+        }
+
+        let mut info =
+            read_header(src_fd).map_err(|e| format!("{}: {}", self.src_path, e.message))?;
+
+        set_name(&mut info.name, &self.name);
+        set_name(&mut info.base_name, &self.base_name);
+        info.uuid = self.uuid;
+        info.base_uuid = self.base_uuid;
+        info.priority = self.priority;
+        info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+        let mut local_flags = 0;
+        if self.follow {
+            local_flags |= CUBESTOR_L_F_FOLLOW;
+        }
+        if self.delta {
+            local_flags |= CUBESTOR_L_F_DELTA;
+        }
+        info.local_flags = local_flags;
+        info.local_header_present = true;
+        let cloned_at = unix_time();
+        info.last_dev_write_time = 0;
+        info.last_copyup_time = 0;
+        info.local_clone_time = cloned_at;
+        info.last_meta_write_time = cloned_at;
+
+        let bmap_len = bitmap_bytes(info.nentries);
+        let clear_delta = vec![0u8; bmap_len as usize];
+        for chunk in 0..info.chunk_count.max(1) {
+            let meta = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                chunk,
+            );
+            pwrite_full(
+                dst_fd.as_raw_fd(),
+                &clear_delta,
+                chunk_delta_bitmap_begin(meta, info.nentries, info.block_size),
+            )
+            .map_err(|e| format!("clear delta bitmap {}: {e}", self.dst_path))?;
+        }
+        // The copy already holds the source global header, including fields
+        // this version does not define. Only priority changes on the local clone.
+        let mut global = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(dst_fd.as_raw_fd(), &mut global, 0)
+            .map_err(|e| format!("read global header {}: {e}", self.dst_path))?;
+        patch_u32(&mut global, CUBESTOR_OFF_PRIORITY, self.priority);
+        pwrite_full(dst_fd.as_raw_fd(), &global, 0)
+            .map_err(|e| format!("write global header {}: {e}", self.dst_path))?;
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(dst_fd.as_raw_fd(), &mut local, info.local_header_begin)
+            .map_err(|e| format!("read local header {}: {e}", self.dst_path))?;
+        local_header_update(&mut local, &info);
+        pwrite_full(dst_fd.as_raw_fd(), &local, info.local_header_begin)
+            .map_err(|e| format!("write local header {}: {e}", self.dst_path))?;
+        Ok(())
+    }
+}
+
+fn clone_through_store(
+    local_dir: &str,
+    store: &Arc<dyn SharedStore>,
+    label: &str,
+    src_name: &str,
+    dst_name: &str,
+    priority: u32,
+    follow: bool,
+) {
+    if shared_same_as_local(
+        local_dir,
+        &SharedEnd::Store(Arc::clone(store), label.to_string()),
+    ) {
+        die("local and shared directories are the same");
+    }
+    let src = store
+        .open_volume(src_name, false)
+        .unwrap_or_else(|error| die(store_error(&format!("open {label}/{src_name}"), error)));
+    let src_info = read_volume_header(src.as_ref())
+        .unwrap_or_else(|error| die(format!("{label}/{src_name}: {}", error.message)));
+    drop(src);
+
+    let local_src = path_join_str(local_dir, src_name);
+    let local_src_exists = match fs::metadata(&local_src) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => die_io(format!("stat {local_src}"), error),
+    };
+    if !local_src_exists {
+        let local_dst = path_join_str(local_dir, dst_name);
+        match fs::symlink_metadata(&local_dst) {
+            Ok(_) => die(format!("{local_dst} already exists")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => die_io(format!("stat {local_dst}"), error),
+        }
+        if let Err(error) = copy_store_volume(store, src_name, dst_name) {
+            die(format!("clone failed: {error}"));
+        }
+        say!("cloned {label}/{src_name} -> {label}/{dst_name}");
+        return;
+    }
+
+    let parent_fd = open_path(Path::new(&local_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|error| die_io(format!("open {local_src}"), error));
+    let local_st = fstat_fd(parent_fd.as_raw_fd())
+        .unwrap_or_else(|error| die_io(format!("fstat {local_src}"), error));
+    if (local_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{local_src} is not a regular file"));
+    }
+    let local_size = local_st.st_size.max(0) as u64;
+    match lock_file_try_shared(parent_fd.as_raw_fd()) {
+        Ok(_) => {}
+        Err(error) => die_io(format!("flock {local_src}"), error),
+    }
+    let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let delta = parent.sync_state == CUBESTOR_SYNC_SYNCED
+        && (src_info.global_flags & CUBESTOR_G_F_FULL) != 0;
+    let uuid = new_volume_uuid().unwrap_or_else(|error| die_io("uuid", error));
+    let local = CloneSide::prepare(
+        local_dir,
+        src_name,
+        dst_name,
+        parent_fd,
+        local_size,
+        dst_name,
+        parent.name_str(),
+        uuid,
+        parent.uuid,
+        priority,
+        true,
+        follow,
+        delta,
+        None,
+    );
+    let (lres, sres) = thread::scope(|s| {
+        let lh = s.spawn(|| local.copy_in_place());
+        let sh = s.spawn(|| copy_store_volume(store, src_name, dst_name));
+        (lh.join(), sh.join())
+    });
+    let failed = match (&lres, &sres) {
+        (Ok(Ok(_)), Ok(Ok(_))) => None,
+        (Ok(Err(e)), _) => Some(e.clone()),
+        (_, Ok(Err(e))) => Some(e.clone()),
+        _ => Some("clone thread panicked".to_string()),
+    };
+    if let Some(error) = failed {
+        local.cleanup();
+        if matches!(sres, Ok(Ok(_))) {
+            let _ = store.remove_volume(dst_name);
+            let _ = store.sync_namespace();
+        }
+        die(format!("clone failed: {error}"));
+    }
+    say!("cloned {} -> {}", local.src_path, local.dst_path);
+    say!("cloned {label}/{src_name} -> {label}/{dst_name}");
+}
+
+fn cmd_clone(args: &[String]) {
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut src_name: Option<&str> = None;
+    let mut dst_name: Option<&str> = None;
+    let mut priority_arg: Option<u32> = None;
+    let mut type_arg: Option<&str> = None;
+    let mut follow = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" | "--dir" => shared_dir = Some(need(args, &mut i)),
+            "--src" => src_name = Some(need(args, &mut i)),
+            "--dst" => dst_name = Some(need(args, &mut i)),
+            "--priority" => priority_arg = Some(parse_priority(need(args, &mut i))),
+            "--type" => type_arg = Some(need(args, &mut i)),
+            "--follow" => follow = parse_follow(need(args, &mut i)),
+            s if !s.starts_with('-') => {
+                if src_name.is_none() {
+                    src_name = Some(s);
+                } else if dst_name.is_none() {
+                    dst_name = Some(s);
+                } else {
+                    die("too many file names for clone");
+                }
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let priority = resolve_volume_priority(priority_arg, type_arg);
+    let local_dir = pick(local_dir, default_local());
+    let shared = match resolve_shared(shared_dir) {
+        Some(shared) => shared,
+        None => die("clone needs --local-dir, --shared-dir, and two file names (SRC DST)"),
+    };
+    let (Some(local_dir), Some(src_name), Some(dst_name)) = (local_dir, src_name, dst_name) else {
+        die("clone needs --local-dir, --shared-dir, and two file names (SRC DST)");
+    };
+
+    check_valid_name(src_name);
+    check_valid_name(dst_name);
+    if src_name == dst_name {
+        die("clone source and destination must be different names");
+    }
+    if let SharedEnd::Store(store, label) = &shared {
+        clone_through_store(
+            local_dir, store, label, src_name, dst_name, priority, follow,
+        );
+        return;
+    }
+    let shared_dir = match &shared {
+        SharedEnd::Directory(dir) => dir.as_str(),
+        SharedEnd::Store(_, _) => unreachable!("store clone returned above"),
+    };
+
+    let lmeta = fs::metadata(local_dir).unwrap_or_else(|e| die_io(format!("stat {local_dir}"), e));
+    let smeta =
+        fs::metadata(shared_dir).unwrap_or_else(|e| die_io(format!("stat {shared_dir}"), e));
+    if lmeta.dev() == smeta.dev() && lmeta.ino() == smeta.ino() {
+        die("local and shared directories are the same");
+    }
+
+    let shared_src = path_join_str(shared_dir, src_name);
+    let sfd = open_path(Path::new(&shared_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {shared_src}"), e));
+    let shared_st =
+        fstat_fd(sfd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {shared_src}"), e));
+    if (shared_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{shared_src} is not a regular file"));
+    }
+    let shared_size = shared_st.st_size.max(0) as u64;
+    let src_info = load_info(sfd.as_raw_fd(), &shared_src);
+
+    let local_src = path_join_str(local_dir, src_name);
+    let uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    let base_uuid = [0u8; CUBESTOR_ID_HASH_LEN];
+    let parent_fd = match open_path(Path::new(&local_src), libc::O_RDONLY | libc::O_CLOEXEC, 0) {
+        Ok(fd) => Some(fd),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => die_io(format!("open {local_src}"), e),
+    };
+
+    // A volume may exist only in shared-dir when this node has not materialized
+    // it yet. In that case clone the shared baseline and let prepare/attach
+    // create the destination local file on the node that will run it.
+    let Some(parent_fd) = parent_fd else {
+        let local_dst = path_join_str(local_dir, dst_name);
+        match fs::symlink_metadata(&local_dst) {
+            Ok(_) => die(format!("{local_dst} already exists")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => die_io(format!("stat {local_dst}"), e),
+        }
+
+        let shared = CloneSide::prepare(
+            shared_dir,
+            src_name,
+            dst_name,
+            sfd,
+            shared_size,
+            dst_name,
+            src_info.name_str(),
+            uuid,
+            base_uuid,
+            priority,
+            false,
+            follow,
+            false,
+            None,
+        );
+        if let Err(e) = shared.copy_in_place() {
+            shared.cleanup();
+            die(format!("clone failed: {e}"));
+        }
+        say!("cloned {} -> {}", shared.src_path, shared.dst_path);
+        return;
+    };
+
+    let local_st =
+        fstat_fd(parent_fd.as_raw_fd()).unwrap_or_else(|e| die_io(format!("fstat {local_src}"), e));
+    if (local_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{local_src} is not a regular file"));
+    }
+    let local_size = local_st.st_size.max(0) as u64;
+    // A shared lock keeps reclaim from taking its exclusive lock while this
+    // clone reads the parent. If an exclusive holder already exists (for
+    // example a daemon session), that holder itself blocks reclaim, so keep
+    // using this same open file description rather than reopening by name.
+    match lock_file_try_shared(parent_fd.as_raw_fd()) {
+        Ok(_) => {}
+        Err(e) => die_io(format!("flock {local_src}"), e),
+    }
+    let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    let base_uuid = parent.uuid;
+    let base_name = parent.name_str().to_string();
+    // `SYNCED` is written only after shared data, map, and allocation bits are
+    // durable. A synced local is therefore a stable baseline and the child can
+    // publish later writes only. An unsynced local, including one whose sync is
+    // still publishing into an already-FULL shared file, is not that baseline:
+    // the two copied files together hold the full image, and the child's own
+    // sync must publish it instead of trusting the copied delta bitmap.
+    let delta = parent.sync_state == CUBESTOR_SYNC_SYNCED
+        && (src_info.global_flags & CUBESTOR_G_F_FULL) != 0;
+
+    let mut local = CloneSide::prepare(
+        local_dir, src_name, dst_name, parent_fd, local_size, dst_name, &base_name, uuid,
+        base_uuid, priority, true, follow, delta, None,
+    );
+    let shared = CloneSide::prepare(
+        shared_dir,
+        src_name,
+        dst_name,
+        sfd,
+        shared_size,
+        dst_name,
+        src_info.name_str(),
+        uuid,
+        base_uuid,
+        priority,
+        false,
+        follow,
+        false,
+        Some(&mut local),
+    );
+
+    let (lres, sres) = thread::scope(|s| {
+        let lh = s.spawn(|| local.copy_in_place());
+        let sh = s.spawn(|| shared.copy_in_place());
+        (lh.join(), sh.join())
+    });
+
+    let failed = match (&lres, &sres) {
+        (Ok(Ok(_)), Ok(Ok(_))) => None,
+        (Ok(Err(e)), _) => Some(e.clone()),
+        (_, Ok(Err(e))) => Some(e.clone()),
+        _ => Some("clone thread panicked".to_string()),
+    };
+    if let Some(err) = failed {
+        local.cleanup();
+        shared.cleanup();
+        die(format!("clone failed: {err}"));
+    }
+    say!("cloned {} -> {}", local.src_path, local.dst_path);
+    say!("cloned {} -> {}", shared.src_path, shared.dst_path);
+}
+
+// ============================================================================
+// sync
+// ============================================================================
+
+fn crash_at(point: &str) {
+    if env::var("CUBESTOR_CRASH_AT").ok().as_deref() == Some(point) {
+        process::exit(99);
+    }
+}
+
+fn read_block_or_die(
+    fd: RawFd,
+    info: &CubestorHeader,
+    page: u64,
+    ent: u32,
+    buf: &mut [u8],
+    path: &str,
+) {
+    let blk = block_index(ent);
+    if blk == 0 || blk > info.block_count {
+        die(format!("{path}: block {blk} is outside the file"));
+    }
+    let chunk = page / u64::from(info.chunk_blocks);
+    let data = chunk_data_begin(
+        info.chunk_meta_offset,
+        info.chunk_meta_bytes,
+        info.chunk_blocks,
+        info.block_size,
+        chunk as u32,
+    );
+    let off = data + ((blk - 1) as u64) * (info.block_size as u64);
+    if let Err(e) = pread_full(fd, buf, off) {
+        die_io(format!("read {path}"), e);
+    }
+}
+
+fn check_sync_metadata(
+    local_info: &CubestorHeader,
+    shared_info: &CubestorHeader,
+    local_path: &str,
+    shared_path: &str,
+) {
+    let checks = [
+        ("version", local_info.version == shared_info.version),
+        (
+            "block_size",
+            local_info.block_size == shared_info.block_size,
+        ),
+        (
+            "virtual_size",
+            local_info.virtual_size == shared_info.virtual_size,
+        ),
+        (
+            "data_begin",
+            local_info.data_begin == shared_info.data_begin,
+        ),
+        (
+            "local_header_begin",
+            local_info.local_header_begin == shared_info.local_header_begin,
+        ),
+        (
+            "bitmap_begin",
+            local_info.bitmap_begin == shared_info.bitmap_begin,
+        ),
+        (
+            "alloc_bitmap_begin",
+            local_info.alloc_bitmap_begin == shared_info.alloc_bitmap_begin,
+        ),
+        (
+            "block_count",
+            local_info.block_count == shared_info.block_count,
+        ),
+        (
+            "journal_enabled",
+            (local_info.global_flags & CUBESTOR_G_F_JOURNAL)
+                == (shared_info.global_flags & CUBESTOR_G_F_JOURNAL),
+        ),
+        (
+            "header_size",
+            local_info.header_size == shared_info.header_size,
+        ),
+        (
+            "compat_features",
+            local_info.compat_features == shared_info.compat_features,
+        ),
+        (
+            "incompat_features",
+            local_info.incompat_features == shared_info.incompat_features,
+        ),
+        ("entry_count", local_info.nentries == shared_info.nentries),
+        (
+            "chunk_blocks",
+            local_info.chunk_blocks == shared_info.chunk_blocks,
+        ),
+        (
+            "chunk_count",
+            local_info.chunk_count == shared_info.chunk_count,
+        ),
+        (
+            "chunk_meta_offset",
+            local_info.chunk_meta_offset == shared_info.chunk_meta_offset,
+        ),
+        (
+            "chunk_meta_bytes",
+            local_info.chunk_meta_bytes == shared_info.chunk_meta_bytes,
+        ),
+    ];
+    for (field, matches) in checks {
+        if !matches {
+            die(format!(
+                "{local_path} and {shared_path} metadata field {field} differs"
+            ));
+        }
+    }
+}
+
+trait SharedSink {
+    fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn write_exact(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    fn file_len(&self) -> io::Result<u64>;
+    fn datasync(&self) -> io::Result<()>;
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()>;
+    fn try_lock(&self) -> io::Result<bool>;
+}
+
+struct FdSink(RawFd);
+
+impl SharedSink for FdSink {
+    fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        pread_full(self.0, buf, offset)
+    }
+    fn write_exact(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        pwrite_full(self.0, buf, offset)
+    }
+    fn file_len(&self) -> io::Result<u64> {
+        Ok(fstat_fd(self.0)?.st_size as u64)
+    }
+    fn datasync(&self) -> io::Result<()> {
+        fdatasync_fd(self.0)
+    }
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        punch_hole_or_zero(self.0, offset, len)
+    }
+    fn try_lock(&self) -> io::Result<bool> {
+        lock_file_try(self.0)
+    }
+}
+
+struct VolSink<'a>(&'a dyn SharedVolume);
+
+impl SharedSink for VolSink<'_> {
+    fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn write_exact(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn file_len(&self) -> io::Result<u64> {
+        self.0.get_size()
+    }
+    fn datasync(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.0.zero_range(offset, len)
+    }
+    fn try_lock(&self) -> io::Result<bool> {
+        self.0.lock_exclusive(true)
+    }
+}
+
+fn check_sync_file_length(
+    local_fd: RawFd,
+    shared: &dyn SharedSink,
+    local_path: &str,
+    shared_path: &str,
+) {
+    let local_stat =
+        fstat_fd(local_fd).unwrap_or_else(|e| die_io(format!("fstat {local_path}"), e));
+    let shared_len = shared
+        .file_len()
+        .unwrap_or_else(|e| die_io(format!("fstat {shared_path}"), e));
+    if local_stat.st_size as u64 != shared_len {
+        die(format!(
+            "{local_path} and {shared_path} lengths differ: local {} shared {shared_len}",
+            local_stat.st_size
+        ));
+    }
+}
+
+fn delta_bit(bitmap: &[u8], page: usize, nentries: u32) -> bool {
+    let n = nentries as usize;
+    if n == 0 {
+        return false;
+    }
+    let stride = bitmap_bytes(nentries) as usize;
+    let chunk = page / n;
+    let local = page % n;
+    let byte = chunk * stride + local / 8;
+    byte < bitmap.len() && (bitmap[byte] & (1u8 << (local % 8))) != 0
+}
+
+/// Split one run of map pages into per-chunk entry ranges.
+///
+/// A map page holds `entries_per_page` entries and can cover more than one
+/// chunk when a chunk is smaller than that page. The file offset of each
+/// piece is in that chunk's own map.
+fn map_run_slices(
+    start_page: usize,
+    run_pages: usize,
+    entries_per_page: usize,
+    nentries: usize,
+    map_len: usize,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if entries_per_page == 0 || nentries == 0 || run_pages == 0 {
+        return out;
+    }
+    let end_entry = start_page
+        .saturating_add(run_pages)
+        .saturating_mul(entries_per_page)
+        .min(map_len);
+    let mut entry = start_page.saturating_mul(entries_per_page).min(map_len);
+    while entry < end_entry {
+        let next_chunk = (entry / nentries + 1) * nentries;
+        let last = end_entry.min(next_chunk);
+        if last <= entry {
+            break;
+        }
+        out.push((entry, last));
+        entry = last;
+    }
+    out
+}
+
+fn merge_alloc_bitmap_prefix(
+    local_fd: RawFd,
+    shared_sink: &dyn SharedSink,
+    offset: u64,
+    len: u64,
+    local_path: &str,
+    shared_path: &str,
+) {
+    const CHUNK: usize = 1024 * 1024;
+    let mut local = vec![0u8; CHUNK];
+    let mut shared = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(CHUNK as u64) as usize;
+        let off = offset + done;
+        pread_full(local_fd, &mut local[..n], off)
+            .unwrap_or_else(|e| die_io(format!("read allocation bitmap {local_path}"), e));
+        shared_sink
+            .read_exact(off, &mut shared[..n])
+            .unwrap_or_else(|e| die_io(format!("read allocation bitmap {shared_path}"), e));
+        let mut changed = false;
+        for i in 0..n {
+            let merged = shared[i] | local[i];
+            changed |= merged != shared[i];
+            shared[i] = merged;
+        }
+        if changed {
+            shared_sink
+                .write_exact(off, &shared[..n])
+                .unwrap_or_else(|e| die_io(format!("write allocation bitmap {shared_path}"), e));
+        }
+        done += n as u64;
+    }
+}
+
+const SYNC_IO_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const SYNC_MAX_BRIDGE_BYTES: usize = 256 * 1024;
+
+/// Partition a sorted, deduplicated slice of dirty block indices into
+/// `(start_blk, count)` runs capped at `max_run` blocks per I/O.
+///
+/// Gaps up to `max_gap` blocks between dirty blocks may be bridged into one
+/// sequential I/O only when `can_bridge(blk)` confirms every intervening block
+/// in `local_fd` holds the exact baseline bytes already stored in `shared_fd`.
+fn coalesce_u32_runs_bridged<F>(
+    sorted_unique: &[u32],
+    max_run: usize,
+    max_gap: usize,
+    can_bridge: F,
+) -> Vec<(u32, usize)>
+where
+    F: Fn(u32) -> bool,
+{
+    let max_run = max_run.max(1);
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < sorted_unique.len() {
+        let start = sorted_unique[i];
+        let mut end = start;
+        let mut j = i + 1;
+        while j < sorted_unique.len() {
+            let next = sorted_unique[j];
+            let gap = next.saturating_sub(end + 1) as usize;
+            let span = (next - start) as usize + 1;
+            if span > max_run || gap > max_gap {
+                break;
+            }
+            let mut ok = true;
+            for b in (end + 1)..next {
+                if !can_bridge(b) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            end = next;
+            j += 1;
+        }
+        runs.push((start, (end - start) as usize + 1));
+        i = j;
+    }
+    runs
+}
+
+fn extent_seek_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+fn copy_file_range_bytes(
+    local_fd: RawFd,
+    shared: &dyn SharedSink,
+    local_path: &str,
+    shared_path: &str,
+    mut off: u64,
+    mut len: u64,
+    buf: &mut [u8],
+) {
+    while len > 0 {
+        let n = (len as usize).min(buf.len());
+        if n == 0 {
+            die(format!("{local_path}: copy buffer is empty"));
+        }
+        if let Err(e) = pread_full(local_fd, &mut buf[..n], off) {
+            die_io(format!("read {local_path}"), e);
+        }
+        if let Err(e) = shared.write_exact(off, &buf[..n]) {
+            die_io(format!("write {shared_path}"), e);
+        }
+        off += n as u64;
+        len -= n as u64;
+    }
+}
+
+/// Publish one coalesced local run. A hole in a dirty block is punched on
+/// shared so a write-zero is not uploaded as a zero payload. Holes in bridged
+/// blocks are still copied: those blocks are unchanged baseline, and a sparse
+/// local gap must not delete shared data. The shared map keeps the block number.
+struct PublishCtx<'a> {
+    local_fd: RawFd,
+    shared_fd: &'a dyn SharedSink,
+    local_path: &'a str,
+    shared_path: &'a str,
+    block_bytes: u64,
+    dirty_blocks: &'a [u32],
+}
+
+fn publish_local_run(ctx: &PublishCtx<'_>, off: u64, len: usize, start_blk: u32, buf: &mut [u8]) {
+    let end = off + len as u64;
+    let mut pos = off;
+    while pos < end {
+        match next_file_extent(ctx.local_fd, pos, end) {
+            Ok(None) => break,
+            Ok(Some((FileExtentKind::Hole, n))) => {
+                if n == 0 {
+                    die(format!("{}: hole extent did not advance", ctx.local_path));
+                }
+                publish_hole_range(ctx, off, start_blk, pos, pos + n, buf);
+                pos += n;
+            }
+            Ok(Some((FileExtentKind::Data, n))) => {
+                if n == 0 {
+                    die(format!("{}: data extent did not advance", ctx.local_path));
+                }
+                copy_file_range_bytes(
+                    ctx.local_fd,
+                    ctx.shared_fd,
+                    ctx.local_path,
+                    ctx.shared_path,
+                    pos,
+                    n,
+                    buf,
+                );
+                pos += n;
+            }
+            Err(e) if extent_seek_unsupported(&e) => {
+                copy_file_range_bytes(
+                    ctx.local_fd,
+                    ctx.shared_fd,
+                    ctx.local_path,
+                    ctx.shared_path,
+                    pos,
+                    end - pos,
+                    buf,
+                );
+                break;
+            }
+            Err(e) => die_io(format!("seek {}", ctx.local_path), e),
+        }
+    }
+}
+
+fn publish_hole_range(
+    ctx: &PublishCtx<'_>,
+    run_off: u64,
+    start_blk: u32,
+    hole_off: u64,
+    hole_end: u64,
+    buf: &mut [u8],
+) {
+    if ctx.block_bytes == 0 || hole_off < run_off {
+        die(format!(
+            "{}: hole range is outside the copy run",
+            ctx.local_path
+        ));
+    }
+    let first = start_blk + ((hole_off - run_off) / ctx.block_bytes) as u32;
+    let last = start_blk + ((hole_end - run_off - 1) / ctx.block_bytes) as u32;
+    let mut blk = first;
+    let mut pos = hole_off;
+    while blk <= last {
+        let dirty = ctx.dirty_blocks.binary_search(&blk).is_ok();
+        let mut end_blk = blk;
+        while end_blk < last && ctx.dirty_blocks.binary_search(&(end_blk + 1)).is_ok() == dirty {
+            end_blk += 1;
+        }
+        let end_pos = if end_blk == last {
+            hole_end
+        } else {
+            run_off + u64::from(end_blk - start_blk + 1) * ctx.block_bytes
+        };
+        if dirty {
+            if let Err(e) = ctx.shared_fd.discard(pos, end_pos - pos) {
+                die_io(format!("discard {}", ctx.shared_path), e);
+            }
+        } else {
+            copy_file_range_bytes(
+                ctx.local_fd,
+                ctx.shared_fd,
+                ctx.local_path,
+                ctx.shared_path,
+                pos,
+                end_pos - pos,
+                buf,
+            );
+        }
+        if end_blk == last {
+            break;
+        }
+        pos = end_pos;
+        blk = end_blk + 1;
+    }
+}
+
+/// Partition a sorted, deduplicated slice of map page indices into runs
+/// bridging gaps up to `max_gap` pages and capped at `max_run` pages per I/O.
+/// Bridging gaps in `shared_map` is exact because the entire map is in memory
+/// and intermediate unchanged pages carry the exact bytes already on disk.
+fn coalesce_usize_runs(
+    sorted_unique: &[usize],
+    max_run: usize,
+    max_gap: usize,
+) -> Vec<(usize, usize)> {
+    let max_run = max_run.max(1);
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < sorted_unique.len() {
+        let start = sorted_unique[i];
+        let mut end = start;
+        let mut j = i + 1;
+        while j < sorted_unique.len() {
+            let next = sorted_unique[j];
+            let gap = next.saturating_sub(end + 1);
+            let span = next - start + 1;
+            if gap <= max_gap && span <= max_run {
+                end = next;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        runs.push((start, end - start + 1));
+        i = j;
+    }
+    runs
+}
+
+fn sync_one(local_dir: &str, shared_dir: &str, name: &str, limiter: &DirectionLimit) {
+    check_valid_name(name);
+    let local_path = path_join_str(local_dir, name);
+    let shared_path = path_join_str(shared_dir, name);
+
+    let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+    let shared_fd = open_directory_volume_or_die(shared_dir, name, libc::O_RDWR | libc::O_CLOEXEC);
+    let shared_io = FdSink(shared_fd.as_raw_fd());
+    sync_images(
+        local_dir,
+        &local_fd,
+        &local_path,
+        &shared_path,
+        limiter,
+        &shared_io,
+        &mut || fsync_dir_timed(shared_dir),
+    );
+}
+
+fn sync_one_store(
+    local_dir: &str,
+    store: &Arc<dyn SharedStore>,
+    label: &str,
+    name: &str,
+    limiter: &DirectionLimit,
+) {
+    check_valid_name(name);
+    let local_path = path_join_str(local_dir, name);
+    let shared_path = format!("{label}/{name}");
+    let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+    let volume = store
+        .open_volume(name, true)
+        .unwrap_or_else(|error| die(store_error(&format!("open {shared_path}"), error)));
+    let shared_io = VolSink(volume.as_ref());
+    sync_images(
+        local_dir,
+        &local_fd,
+        &local_path,
+        &shared_path,
+        limiter,
+        &shared_io,
+        &mut || {
+            store
+                .sync_namespace()
+                .unwrap_or_else(|error| die(format!("sync namespace {label}: {}", error.message)));
+        },
+    );
+}
+
+fn sync_images(
+    local_dir: &str,
+    local_fd: &OwnedFd,
+    local_path: &str,
+    shared_path: &str,
+    limiter: &DirectionLimit,
+    shared_io: &dyn SharedSink,
+    finish_shared: &mut dyn FnMut(),
+) {
+    // cmd_sync holds the reclaim lock, so reclaim cannot be validating or
+    // unlinking either file here. Offline, take the local lock too. A busy
+    // local lock means a live daemon session is the holder; that session
+    // itself excludes reclaim, and live sync is an established workflow.
+    let local_locked = match lock_file_try(local_fd.as_raw_fd()) {
+        Ok(locked) => locked,
+        Err(e) => die_io(format!("flock {local_path}"), e),
+    };
+    if local_locked {
+        match shared_io.try_lock() {
+            Ok(true) => {}
+            Ok(false) => die(format!("{shared_path} is in use")),
+            Err(error) => die_io(format!("flock {shared_path}"), error),
+        }
+    }
+    let local_info = load_info(local_fd.as_raw_fd(), local_path);
+    let shared_info = load_info_sink(shared_io, shared_path);
+
+    if local_info.virtual_size != shared_info.virtual_size {
+        die(format!(
+            "{local_path} and {shared_path} virtual sizes differ"
+        ));
+    }
+    check_sync_metadata(&local_info, &shared_info, local_path, shared_path);
+    check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
+    if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
+        if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
+            die(format!("{local_path} is already synced"));
+        }
+        die(format!(
+            "{local_path} sync state {} is not unpublished",
+            local_info.sync_state
+        ));
+    }
+
+    // Persist local data and metadata before any byte is published to shared.
+    fsync_fd_timed(local_fd.as_raw_fd(), local_path);
+
+    let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, local_path);
+    let mut shared_map = load_map_sink(shared_io, &shared_info, shared_path);
+    let mut dirty_map_pages = std::collections::BTreeSet::new();
+    let block_bytes = local_info.block_size as usize;
+    let entries_per_page = block_bytes / 4;
+    // A local cloned from a FULL shared baseline already holds that baseline.
+    // Its delta bitmap was cleared at clone time, so only later changes need
+    // to be published.
+    let delta = (local_info.local_flags & CUBESTOR_L_F_DELTA) != 0;
+    let delta_bitmap = if delta {
+        load_delta_or_die(local_fd.as_raw_fd(), &local_info, local_path)
+    } else {
+        Vec::new()
+    };
+
+    let mut dirty_blocks: Vec<(usize, u32)> = Vec::new();
+    let mut dirty_crc_pages: Vec<usize> = Vec::new();
+    // Bitvec of physical blocks (1-based) where local_fd is guaranteed to hold
+    // the exact unchanged baseline bytes already stored in shared_fd. Used to
+    // bridge small gaps between dirty blocks into large sequential writes.
+    let mut bridgeable = vec![
+        0u8;
+        (local_info.block_count as usize).div_ceil(8)
+            * local_info.chunk_count.max(1) as usize
+    ];
+    for page in 0..(shared_info.virtual_size / u64::from(shared_info.block_size)) as usize {
+        let chunk = page / local_info.nentries as usize;
+        let ent = local_map[page];
+        let unchanged_delta = delta && !delta_bit(&delta_bitmap, page, local_info.nentries);
+        if unchanged_delta || is_cached(ent) {
+            if is_block(ent) {
+                let blk = block_index(ent);
+                if blk >= 1 && blk <= local_info.block_count && shared_map[page] == blk {
+                    let bit = chunk * (local_info.block_count as usize).div_ceil(8)
+                        + (blk - 1) as usize / 8;
+                    bridgeable[bit] |= 1u8 << ((blk - 1) % 8);
+                }
+            }
+            continue;
+        }
+        if ent == CUBESTOR_ABSENT {
+            continue;
+        }
+        if ent == CUBESTOR_ZERO {
+            if shared_info.data_verify() {
+                dirty_crc_pages.push(page);
+            }
+            if shared_map[page] != CUBESTOR_ZERO {
+                shared_map[page] = CUBESTOR_ZERO;
+                dirty_map_pages.insert(page / entries_per_page);
+            }
+            continue;
+        }
+        if !is_block(ent) {
+            die(format!("{local_path}: invalid map entry {ent}"));
+        }
+        let blk = block_index(ent);
+        if blk == 0 || blk > local_info.block_count {
+            die(format!("{local_path}: block {blk} is out of range"));
+        }
+        dirty_blocks.push((chunk, blk));
+        if shared_info.data_verify() {
+            dirty_crc_pages.push(page);
+        }
+        if shared_map[page] != blk {
+            shared_map[page] = blk;
+            dirty_map_pages.insert(page / entries_per_page);
+        }
+    }
+
+    // Copy dirty data blocks in physical block order, coalescing contiguous
+    // runs (and bridging small verified-identical gaps up to SYNC_MAX_BRIDGE_BYTES)
+    // up to SYNC_IO_CHUNK_BYTES (4 MiB). Writing in logical page order or with
+    // unbridged 4 KiB writes shatters shared object-store filesystems (such as
+    // JuiceFS) into tiny 4-16 KiB slices and triggers compaction storms.
+    if !dirty_blocks.is_empty() {
+        dirty_blocks.sort_unstable();
+        dirty_blocks.dedup();
+        let max_run_blocks = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
+        let max_gap_blocks = (SYNC_MAX_BRIDGE_BYTES / block_bytes).max(1);
+        let mut runs = Vec::new();
+        for chunk in 0..local_info.chunk_count.max(1) as usize {
+            let blocks: Vec<u32> = dirty_blocks
+                .iter()
+                .filter_map(|&(c, b)| (c == chunk).then_some(b))
+                .collect();
+            let base = chunk * (local_info.block_count as usize).div_ceil(8);
+            let chunk_runs =
+                coalesce_u32_runs_bridged(&blocks, max_run_blocks, max_gap_blocks, |b| {
+                    let bit = base + (b - 1) as usize / 8;
+                    bit < bridgeable.len() && (bridgeable[bit] & (1u8 << ((b - 1) % 8))) != 0
+                });
+            runs.extend(
+                chunk_runs
+                    .into_iter()
+                    .map(|(start, len)| (chunk, start, len)),
+            );
+        }
+        let max_len = runs.iter().map(|&(_, _, len)| len).max().unwrap_or(1) * block_bytes;
+        let mut io_buf = vec![0u8; max_len];
+        for (chunk, start_blk, run_blocks) in runs {
+            let byte_len = run_blocks * block_bytes;
+            // One coalesced copy is one operation. Bandwidth still counts bytes.
+            limiter
+                .reserve(1, byte_len as u64)
+                .unwrap_or_else(|err| die(err.message));
+            let data = chunk_data_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk as u32,
+            );
+            let off = data + ((start_blk - 1) as u64) * (block_bytes as u64);
+            let chunk_dirty_blocks: Vec<u32> = dirty_blocks
+                .iter()
+                .filter_map(|&(c, b)| (c == chunk).then_some(b))
+                .collect();
+            let ctx = PublishCtx {
+                local_fd: local_fd.as_raw_fd(),
+                shared_fd: shared_io,
+                local_path,
+                shared_path,
+                block_bytes: block_bytes as u64,
+                dirty_blocks: &chunk_dirty_blocks,
+            };
+            publish_local_run(&ctx, off, byte_len, start_blk, &mut io_buf);
+        }
+    }
+
+    if shared_info.data_verify() && !dirty_crc_pages.is_empty() {
+        let zero_crc = crc32c_zero_page(shared_info.block_size);
+        let mut page_buf = vec![0u8; block_bytes];
+        let mut raw_crc = [0u8; 4];
+        for page in dirty_crc_pages {
+            let ent = local_map[page];
+            let crc = if ent == CUBESTOR_ZERO {
+                zero_crc
+            } else {
+                let chunk = page / local_info.nentries as usize;
+                let blk = block_index(ent);
+                let off = chunk_data_begin(
+                    local_info.chunk_meta_offset,
+                    local_info.chunk_meta_bytes,
+                    local_info.chunk_blocks,
+                    local_info.block_size,
+                    chunk as u32,
+                ) + u64::from(blk - 1) * u64::from(local_info.block_size);
+                pread_full(local_fd.as_raw_fd(), &mut page_buf, off)
+                    .unwrap_or_else(|e| die_io(format!("read {local_path}"), e));
+                crc32c(&page_buf)
+            };
+            store_crc32c(&mut raw_crc, crc);
+            let chunk = page / shared_info.nentries as usize;
+            let local_page = page % shared_info.nentries as usize;
+            let meta = chunk_meta_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk as u32,
+            );
+            let off = chunk_crc_begin(meta, shared_info.chunk_blocks, shared_info.block_size)
+                + (local_page as u64) * 4;
+            shared_io
+                .write_exact(off, &raw_crc)
+                .unwrap_or_else(|e| die_io(format!("write CRC {shared_path}"), e));
+        }
+    }
+
+    // Publish allocation bits before the map. A concurrent clone can then
+    // observe either the old map/old allocation state or the new map/new
+    // allocation state, never a map entry referencing an unallocated block.
+    // v1 local images only own the loaded prefix; the rest stays on shared.
+    let pages = alloc_page_count(local_info.nentries, local_info.block_size);
+    let chunk_count = shared_info.chunk_count.max(1) as usize;
+    let loaded = local_info.alloc_loaded_pages as usize;
+    if loaded > pages.saturating_mul(chunk_count) {
+        die(format!(
+            "{local_path}: loaded allocation page count exceeds the bitmap"
+        ));
+    }
+    for chunk in 0..chunk_count {
+        let chunk_loaded =
+            cubestor::backend::overlay::format::alloc_prefix_pages(loaded, chunk, pages);
+        if chunk_loaded == 0 {
+            continue;
+        }
+        let len = ((chunk_loaded as u64) * (local_info.block_size as u64))
+            .min(bitmap_bytes(local_info.nentries));
+        let meta = chunk_meta_begin(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            chunk as u32,
+        );
+        merge_alloc_bitmap_prefix(
+            local_fd.as_raw_fd(),
+            shared_io,
+            chunk_alloc_bitmap_begin(meta, shared_info.nentries, shared_info.block_size),
+            len,
+            local_path,
+            shared_path,
+        );
+    }
+    if !dirty_map_pages.is_empty() {
+        let sorted_pages: Vec<usize> = dirty_map_pages.into_iter().collect();
+        let max_run_pages = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
+        // Bridge gaps up to 256 KiB (64 x 4 KiB pages) inside the in-memory
+        // shared_map so scattered dirty map entries flush as a single large
+        // sequential write instead of many 4 KiB slices.
+        let max_gap_pages = (256 * 1024 / block_bytes).max(1);
+        let runs = coalesce_usize_runs(&sorted_pages, max_run_pages, max_gap_pages);
+        let max_len = runs.iter().map(|&(_, len)| len).max().unwrap_or(1) * block_bytes;
+        let mut buf = vec![0u8; max_len];
+        for (start_page, run_pages) in runs {
+            for (first_entry, last_entry) in map_run_slices(
+                start_page,
+                run_pages,
+                entries_per_page,
+                shared_info.nentries as usize,
+                shared_map.len(),
+            ) {
+                let byte_len = (last_entry - first_entry) * 4;
+                encode_u32s(&mut buf[..byte_len], &shared_map[first_entry..last_entry]);
+                let chunk = (first_entry / shared_info.nentries as usize) as u32;
+                let local_entry = first_entry % shared_info.nentries as usize;
+                let meta = chunk_meta_begin(
+                    shared_info.chunk_meta_offset,
+                    shared_info.chunk_meta_bytes,
+                    shared_info.chunk_blocks,
+                    shared_info.block_size,
+                    chunk,
+                );
+                let off = chunk_map_begin(meta) + (local_entry as u64) * 4;
+                if let Err(e) = shared_io.write_exact(off, &buf[..byte_len]) {
+                    die_io(format!("write map {shared_path}"), e);
+                }
+            }
+        }
+    }
+    let published_at = unix_time();
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    if let Err(e) = shared_io.read_exact(0, &mut raw) {
+        die_io(format!("read header {shared_path}"), e);
+    }
+    set_global_flag(&mut raw, CUBESTOR_G_F_FULL, true);
+    patch_u64(&mut raw, CUBESTOR_OFF_LAST_SYNC_TIME, published_at);
+    patch_u32(&mut raw, CUBESTOR_OFF_PRIORITY, local_info.priority);
+    if let Err(e) = shared_io.write_exact(0, &raw) {
+        die_io(format!("write header {shared_path}"), e);
+    }
+    if let Err(e) = shared_io.datasync() {
+        die_io(format!("fdatasync {shared_path}"), e);
+    }
+    let mut synced_local = local_info.clone();
+    synced_local.sync_state = CUBESTOR_SYNC_SYNCED;
+    synced_local.local_flags &= !CUBESTOR_L_F_FALLBACK;
+    synced_local.last_meta_write_time = published_at;
+    let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+    if let Err(e) = pread_full(
+        local_fd.as_raw_fd(),
+        &mut local_raw,
+        synced_local.local_header_begin,
+    ) {
+        die_io(format!("read local header {local_path}"), e);
+    }
+    local_header_update(&mut local_raw, &synced_local);
+    if let Err(e) = pwrite_full(
+        local_fd.as_raw_fd(),
+        &local_raw,
+        synced_local.local_header_begin,
+    ) {
+        die_io(format!("write local header {local_path}"), e);
+    }
+    fsync_fd_timed(local_fd.as_raw_fd(), local_path);
+    // Clone leaves both files and their directory entries unsynced. Shared is
+    // durable before the local image is marked synced, so a failed publish can
+    // be retried. Directory fsync comes last.
+    finish_shared();
+    fsync_dir_timed(local_dir);
+
+    say!(
+        "synced {local_path} -> {shared_path} name {} blocks {}",
+        local_info.name_str(),
+        local_info.block_count
+    );
+}
+
+fn parse_sync_iops(value: &str) -> u64 {
+    if value.starts_with('-') || value.starts_with('+') {
+        die("sync --iops must be >= 0");
+    }
+    let n: u64 = value
+        .parse()
+        .unwrap_or_else(|_| die(format!("invalid sync --iops '{value}'")));
+    if n > u64::MAX / 1_000_000_000 {
+        die("sync --iops is too large");
+    }
+    n
+}
+
+fn cmd_sync(args: &[String]) {
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut names: Vec<&str> = Vec::new();
+    let mut iops: Option<u64> = None;
+    let mut bandwidth: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--name" => names.push(need(args, &mut i)),
+            "--iops" => iops = Some(parse_sync_iops(need(args, &mut i))),
+            "--bandwidth" => {
+                let value = need(args, &mut i);
+                bandwidth = Some(parse_size(value).unwrap_or_else(|err| die(err.message)));
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let local_dir = pick(local_dir, default_local());
+    let shared = match resolve_shared(shared_dir) {
+        Some(shared) => shared,
+        None => die("sync needs --local-dir, --shared-dir, and --name"),
+    };
+    let Some(local_dir) = local_dir else {
+        die("sync needs --local-dir, --shared-dir, and --name");
+    };
+    if names.is_empty() {
+        die("sync needs --local-dir, --shared-dir, and --name");
+    }
+    let iops = iops
+        .or_else(|| tool_config().map(|cfg| cfg.sync_iops))
+        .unwrap_or(0);
+    let bandwidth = bandwidth
+        .or_else(|| tool_config().map(|cfg| cfg.sync_bandwidth))
+        .unwrap_or(0);
+    let limiter = DirectionLimit::new(iops, bandwidth);
+    let _reclaim_guard = acquire_reclaim_lock_blocking(local_dir);
+    for name in names {
+        match &shared {
+            SharedEnd::Directory(dir) => sync_one(local_dir, dir, name, &limiter),
+            SharedEnd::Store(store, label) => {
+                sync_one_store(local_dir, store, label, name, &limiter)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// info
+// ============================================================================
+
+fn delta_count(fd: RawFd, info: &CubestorHeader) -> u32 {
+    load_delta_or_die(fd, info, "image")
+        .into_iter()
+        .map(u8::count_ones)
+        .sum()
+}
+
+struct InfoArgs<'a> {
+    dir: Option<&'a str>,
+    name: Option<&'a str>,
+    size_only: bool,
+}
+
+fn parse_info_args(args: &[String]) -> InfoArgs<'_> {
+    let mut dir = None;
+    let mut name = None;
+    let mut size_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--size" => size_only = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    InfoArgs {
+        dir,
+        name,
+        size_only,
+    }
+}
+
+fn image_virtual_size(path: &str, fd: &OwnedFd) -> u64 {
+    load_info(fd.as_raw_fd(), path).virtual_size
+}
+
+fn print_open_image(path: &str, fd: &OwnedFd) {
+    let info = load_info(fd.as_raw_fd(), path);
+    let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+    let delta_blocks = delta_count(fd.as_raw_fd(), &info);
+    let (mut absent, mut zero, mut data, mut cached) = (0u32, 0u32, 0u32, 0u32);
+    for &ent in &map {
+        if ent == CUBESTOR_ABSENT {
+            absent += 1;
+        } else if ent == CUBESTOR_ZERO {
+            zero += 1;
+        } else if is_cached(ent) {
+            cached += 1;
+        } else if is_block(ent) {
+            data += 1;
+        }
+    }
+
+    println!("file {path}");
+    for (key, value) in cubestor::backend::overlay::stored_info_lines(&info) {
+        println!("{key} {value}");
+    }
+    println!("map_absent {absent}");
+    println!("map_zero {zero}");
+    println!("map_data {data}");
+    println!("map_cached {cached}");
+    println!("delta_blocks {delta_blocks}");
+    if let Ok(meta) = fs::metadata(path) {
+        println!("file_size {}", meta.len());
+    }
+}
+
+fn open_image(path: &str) -> Option<OwnedFd> {
+    match open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0) {
+        Ok(fd) => Some(fd),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => die_io(format!("open {path}"), e),
+    }
+}
+
+fn print_image_file(path: &str) {
+    let fd = open_image(path).unwrap_or_else(|| die(format!("open {path}: not found")));
+    print_open_image(path, &fd);
+}
+
+fn print_info_layer(label: &str, path: &str, fd: Option<OwnedFd>) {
+    println!("layer {label}");
+    match fd {
+        Some(fd) => {
+            println!("state present");
+            print_open_image(path, &fd);
+        }
+        None => println!("state absent"),
+    }
+}
+
+fn cmd_info_one(args: &[String], family: DirFamily) {
+    let parsed = parse_info_args(args);
+    let dir = pick(
+        parsed.dir,
+        parsed.name.and_then(|n| default_named_dir(n, family)),
+    );
+    let (Some(dir), Some(name)) = (dir, parsed.name) else {
+        die("info needs --dir and --name");
+    };
+    check_valid_name(name);
+    let path = path_join_str(dir, name);
+    if parsed.size_only {
+        let fd = open_image(&path).unwrap_or_else(|| die(format!("open {path}: not found")));
+        println!("{}", image_virtual_size(&path, &fd));
+        return;
+    }
+    print_image_file(&path);
+}
+
+fn cmd_info_overlay(name: &str, local_dir: &str, shared_dir: &str, size_only: bool) {
+    check_valid_name(name);
+    let local_path = path_join_str(local_dir, name);
+    let shared_path = path_join_str(shared_dir, name);
+    if size_only {
+        // Prefer the local overlay header so size-only lookups (e.g. right
+        // after clone) do not pay for a remote open+pread on shared-dir.
+        if let Some(local) = open_image(&local_path) {
+            println!("{}", image_virtual_size(&local_path, &local));
+            return;
+        }
+        if let Some(shared) = open_image(&shared_path) {
+            println!("{}", image_virtual_size(&shared_path, &shared));
+            return;
+        }
+        die(format!("info: {name} not found"));
+    }
+    let local = open_image(&local_path);
+    let shared = open_image(&shared_path);
+    if local.is_none() && shared.is_none() {
+        die(format!("info: {name} not found"));
+    }
+    print_info_layer("local", &local_path, local);
+    print_info_layer("shared", &shared_path, shared);
+}
+
+fn dispatch_info(args: &[String]) {
+    let parsed = parse_info_args(args);
+    if parsed.dir.is_some() || configured_backend() != Some("overlay") {
+        let family = if configured_backend() == Some("local") {
+            DirFamily::Local
+        } else {
+            DirFamily::Image
+        };
+        cmd_info_one(args, family);
+        return;
+    }
+    let Some(name) = parsed.name else {
+        die("info needs --name");
+    };
+    let Some(local_dir) = default_local() else {
+        die("info needs --dir and --name");
+    };
+    match resolve_shared(None) {
+        Some(SharedEnd::Directory(shared_dir)) => {
+            cmd_info_overlay(name, local_dir, &shared_dir, parsed.size_only)
+        }
+        Some(SharedEnd::Store(store, label)) => {
+            cmd_info_store(name, local_dir, store.as_ref(), &label, parsed.size_only)
+        }
+        None => die("info needs --dir and --name"),
+    }
+}
+
+fn cmd_info_store(
+    name: &str,
+    local_dir: &str,
+    store: &dyn SharedStore,
+    label: &str,
+    size_only: bool,
+) {
+    check_valid_name(name);
+    let local_path = path_join_str(local_dir, name);
+    let shared_path = format!("{label}/{name}");
+    if size_only {
+        if let Some(local) = open_image(&local_path) {
+            println!("{}", image_virtual_size(&local_path, &local));
+            return;
+        }
+    }
+    let local = open_image(&local_path);
+    let shared = match store.open_volume(name, false) {
+        Ok(volume) => Some(volume),
+        Err(error) if error.errno == libc::ENOENT => None,
+        Err(error) => die(store_error(&format!("open {shared_path}"), error)),
+    };
+    if local.is_none() && shared.is_none() {
+        die(format!("info: {name} not found"));
+    }
+    if size_only {
+        let local_size = local.as_ref().map(|fd| image_virtual_size(&local_path, fd));
+        let shared_size = shared.as_ref().map(|volume| {
+            read_volume_header(volume.as_ref())
+                .unwrap_or_else(|error| die(format!("{shared_path}: {}", error.message)))
+                .virtual_size
+        });
+        let size = match (local_size, shared_size) {
+            (Some(local_size), Some(shared_size)) if local_size != shared_size => {
+                die(format!("info: {name} local and shared virtual_size differ"))
+            }
+            (Some(size), _) | (None, Some(size)) => size,
+            (None, None) => unreachable!("missing image already rejected"),
+        };
+        println!("{size}");
+        return;
+    }
+    print_info_layer("local", &local_path, local);
+    println!("layer shared");
+    match shared {
+        Some(volume) => {
+            println!("state present");
+            print_volume_image(&shared_path, volume.as_ref());
+        }
+        None => println!("state absent"),
+    }
+}
+
+fn print_volume_image(path: &str, volume: &dyn SharedVolume) {
+    let sink = VolSink(volume);
+    let info = load_info_sink(&sink, path);
+    let map = load_map_sink(&sink, &info, path);
+    let delta_blocks = delta_count_sink(&sink, &info);
+    let (mut absent, mut zero, mut data, mut cached) = (0u32, 0u32, 0u32, 0u32);
+    for &ent in &map {
+        if ent == CUBESTOR_ABSENT {
+            absent += 1;
+        } else if ent == CUBESTOR_ZERO {
+            zero += 1;
+        } else if is_cached(ent) {
+            cached += 1;
+        } else if is_block(ent) {
+            data += 1;
+        }
+    }
+    println!("file {path}");
+    for (key, value) in cubestor::backend::overlay::stored_info_lines(&info) {
+        println!("{key} {value}");
+    }
+    println!("map_absent {absent}");
+    println!("map_zero {zero}");
+    println!("map_data {data}");
+    println!("map_cached {cached}");
+    println!("delta_blocks {delta_blocks}");
+    if let Ok(len) = volume.get_size() {
+        println!("file_size {len}");
+    }
+}
+
+fn delta_count_sink(shared: &dyn SharedSink, info: &CubestorHeader) -> u32 {
+    let bytes = bitmap_bytes(info.nentries);
+    let mut buf = [0u8; 65536];
+    let mut count = 0u32;
+    for chunk_index in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk_index,
+        );
+        let mut done = 0u64;
+        while done < bytes {
+            let read_len = ((bytes - done) as usize).min(buf.len());
+            if shared
+                .read_exact(
+                    chunk_delta_bitmap_begin(meta, info.nentries, info.block_size) + done,
+                    &mut buf[..read_len],
+                )
+                .is_err()
+            {
+                return 0;
+            }
+            let max_bits = (read_len * 8).min((info.nentries as u64 * 8 - done * 8) as usize);
+            for bit in 0..max_bits {
+                if (buf[bit / 8] & (1u8 << (bit % 8))) != 0 {
+                    count += 1;
+                }
+            }
+            done += read_len as u64;
+        }
+    }
+    count
+}
+
+// ============================================================================
+// mark-shared
+// ============================================================================
+
+/// Set `CUBESTOR_FROM_SHARED` on every data block of one image.
+///
+/// The flag turns a mapped block into a clean cache copy: reads still come from
+/// the local file, but `sync` skips it because the shared layer already owns the
+/// baseline. `ABSENT` and `ZERO` entries are not blocks and keep their meaning.
+fn mark_shared_one(path: &str) -> (u32, u32) {
+    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    lock_nb_or_die(fd.as_raw_fd(), path);
+
+    let info = load_info(fd.as_raw_fd(), path);
+    // Rejects out-of-range blocks, duplicate mappings, and blocks whose
+    // allocation bit is clear inside the loaded prefix, before any entry
+    // is rewritten.
+    reject_bad_map(fd.as_raw_fd(), &info, path, None);
+    let mut map = load_map_or_die(fd.as_raw_fd(), &info, path);
+
+    let mut marked = 0u32;
+    let mut already = 0u32;
+    for ent in map.iter_mut() {
+        if *ent == CUBESTOR_ABSENT || *ent == CUBESTOR_ZERO {
+            continue;
+        }
+        if (*ent & CUBESTOR_FROM_SHARED) != 0 {
+            already += 1;
+        } else {
+            *ent |= CUBESTOR_FROM_SHARED;
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        say!("unchanged {path} blocks 0 cached {already}");
+        return (0, already);
+    }
+
+    store_map_or_die(fd.as_raw_fd(), &info, &map, path);
+    if info.local_header_present {
+        let mut timed = info;
+        timed.last_meta_write_time = unix_time();
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        if let Err(e) = pread_full(fd.as_raw_fd(), &mut local, timed.local_header_begin) {
+            die_io(format!("read local header {path}"), e);
+        }
+        local_header_update(&mut local, &timed);
+        if let Err(e) = pwrite_full(fd.as_raw_fd(), &local, timed.local_header_begin) {
+            die_io(format!("write local header {path}"), e);
+        }
+    }
+    fsync_fd_timed(fd.as_raw_fd(), path);
+    say!("marked {path} blocks {marked} cached {already}");
+    (marked, already)
+}
+
+fn cmd_mark_shared(args: &[String], family: DirFamily) {
+    let mut file: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut names: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" => file = Some(need(args, &mut i)),
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--name" => names.push(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    if let Some(file) = file {
+        if dir.is_some() || !names.is_empty() {
+            die("mark-shared takes either --file or --dir with --name");
+        }
+        if file.is_empty() {
+            die("mark-shared needs --file or --dir with --name");
+        }
+        mark_shared_one(file);
+        return;
+    }
+
+    if names.is_empty() {
+        die("mark-shared needs --file or --dir with --name");
+    }
+    for &name in &names {
+        check_valid_name(name);
+    }
+    let dir = match dir {
+        Some(dir) => dir.to_string(),
+        None => match default_named_dir(names[0], family) {
+            Some(dir) => dir.to_string(),
+            None => die("mark-shared needs --file or --dir with --name"),
+        },
+    };
+    for name in names {
+        let path = path_join_str(&dir, name);
+        mark_shared_one(&path);
+    }
+}
+
+// ============================================================================
+// delete / diff / check
+// ============================================================================
+
+/// `Ok(true)` when the file was removed, `Ok(false)` when it was already absent.
+fn delete_volume_file(dir: &str, name: &str) -> Result<bool, String> {
+    let path = path_join_str(dir, name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat {path}: {e}")),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{path} is not a regular file"));
+        }
+        Ok(_) => {}
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("unlink {path}: {e}")),
+    }
+}
+
+fn cmd_reclaim(args: &[String]) {
+    if configured_backend() == Some("local") {
+        die("reclaim is only supported by the overlay backend");
+    }
+    let mut level: Option<u8> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut low_override: Option<u64> = None;
+    let mut high_override: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--level" => level = Some(parse_reclaim_level(need(args, &mut i))),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--reclaim-low" => {
+                low_override = Some(parse_nonzero_mib("--reclaim-low", need(args, &mut i)))
+            }
+            "--reclaim-high" => {
+                high_override = Some(parse_nonzero_mib("--reclaim-high", need(args, &mut i)))
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let level = level.unwrap_or(2);
+    let local_dir = pick(local_dir, default_local());
+    let shared_from_flag = shared_dir;
+    let shared_dir = pick(shared_dir, default_shared());
+    let Some(local_dir) = local_dir else {
+        die("reclaim needs --local-dir");
+    };
+    let cfg = tool_config();
+    let mut settings = cfg.map(|config| config.reclaim.clone()).unwrap_or_default();
+    settings.level = level;
+    if low_override.is_some() {
+        settings.low_bytes = low_override;
+    }
+    if high_override.is_some() {
+        settings.high_bytes = high_override;
+    }
+    let (fallback_low, fallback_high) = match cfg {
+        Some(config) if matches!(config.backend, StoredBackend::Overlay { .. }) => {
+            (config.fallback_low_bytes, config.fallback_high_bytes)
+        }
+        _ => (0, 0),
+    };
+    let total = cubestor::backend::overlay::reclaim::filesystem_total_bytes(Path::new(local_dir))
+        .unwrap_or_else(|e| die_io(format!("statvfs {local_dir}"), e));
+    let effective = settings
+        .resolve(total, fallback_low, fallback_high)
+        .unwrap_or_else(|e| die(e));
+    let plugin = if shared_from_flag.is_none() {
+        configured_shared_plugin()
+    } else {
+        None
+    };
+    let grpc = if shared_from_flag.is_none() && plugin.is_none() {
+        configured_shared_grpc()
+    } else {
+        None
+    };
+    if plugin.is_none() && grpc.is_none() && shared_dir.is_none() {
+        die("reclaim needs --shared-dir, shared-plugin-so, or shared-plugin-grpc");
+    }
+    if let Some(shared_dir) = shared_dir {
+        if plugin.is_none() && same_directory(local_dir, shared_dir) {
+            die("local-dir and shared-dir must be different directories");
+        }
+    }
+    let loaded_plugin = plugin.map(|(plugin, plugin_config)| {
+        cubestor::plugins::shared_plugin::load_shared_plugin(Path::new(plugin), plugin_config)
+            .unwrap_or_else(|error| die(format!("load shared plugin: {}", error.message)))
+    });
+    let loaded_grpc = grpc.map(|endpoint| {
+        cubestor::plugins::shared_grpc::connect_shared_grpc(endpoint)
+            .unwrap_or_else(|error| die(format!("connect shared grpc: {}", error.message)))
+    });
+    let shared_store = loaded_plugin
+        .as_ref()
+        .map(|store| store.as_ref())
+        .or_else(|| loaded_grpc.as_ref().map(|store| store.as_ref()));
+    let stop = AtomicBool::new(false);
+    let shared_dir = shared_dir.unwrap_or("plugin");
+    let plugin_reclaim = shared_store.is_some();
+    let mapped = |name: &str| {
+        if plugin_reclaim {
+            export_name_mapped(name, &[local_dir])
+        } else {
+            export_name_mapped(name, &[local_dir, shared_dir])
+        }
+    };
+    let request = cubestor::backend::overlay::reclaim::ReclaimRequest {
+        local_dir: Path::new(local_dir),
+        shared_dir: Path::new(shared_dir),
+        shared_store,
+        level,
+        dry_run: level == 0,
+        low_bytes: effective.low_bytes,
+        high_bytes: effective.high_bytes,
+        role: cubestor::backend::overlay::reclaim::ReclaimRole::Cli,
+        stop: &stop,
+        mapped: &mapped,
+    };
+    if let Err(error) = cubestor::backend::overlay::reclaim::run_reclaim(&request, &mut |line| {
+        if !QUIET_ON.load(Ordering::Relaxed) || line.starts_with("reclaim summary") {
+            println!("{line}");
+        }
+    }) {
+        match error {
+            cubestor::backend::overlay::reclaim::ReclaimError::Busy(_) => {
+                die(format!("{local_dir}: {error}"))
+            }
+            other => die(other.to_string()),
+        }
+    }
+}
+
+fn lock_volume_file_for_delete(dir: &str, name: &str) -> Result<Option<OwnedFd>, String> {
+    let path = path_join_str(dir, name);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat {path}: {e}")),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{path} is not a regular file"));
+        }
+        Ok(_) => {}
+    }
+    let fd = open_path(
+        Path::new(&path),
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|e| format!("open {path}: {e}"))?;
+    match lock_file_try(fd.as_raw_fd()) {
+        Ok(true) => Ok(Some(fd)),
+        Ok(false) => Err(format!("{path} is in use")),
+        Err(e) => Err(format!("flock {path}: {e}")),
+    }
+}
+
+fn delete_through_store(
+    store: &Arc<dyn SharedStore>,
+    label: &str,
+    local_dir: Option<&str>,
+    names: &[&str],
+) {
+    if let Some(local) = local_dir {
+        if shared_same_as_local(
+            local,
+            &SharedEnd::Store(Arc::clone(store), label.to_string()),
+        ) {
+            die("local-dir and shared-dir must be different directories");
+        }
+    }
+    let mapped_dirs = local_dir.into_iter().collect::<Vec<_>>();
+    for &name in names {
+        if export_name_mapped(name, &mapped_dirs) {
+            die(format!("{name} is mapped to a device"));
+        }
+        let shared_path = format!("{label}/{name}");
+        // Match the directory path: lock local first, and do not take a remote
+        // exclusive lock on the shared volume when a local directory is set.
+        let _local_guard = match local_dir {
+            Some(local) => {
+                lock_volume_file_for_delete(local, name).unwrap_or_else(|error| die(error))
+            }
+            None => None,
+        };
+        let shared_guard = if local_dir.is_none() {
+            match store.open_volume(name, true) {
+                Ok(volume) => {
+                    match volume.lock_exclusive(true) {
+                        Ok(true) => {}
+                        Ok(false) => die(format!("{shared_path} is in use")),
+                        Err(error) => die_io(format!("flock {shared_path}"), error),
+                    }
+                    Some(volume)
+                }
+                Err(error) if error.errno == libc::ENOENT => None,
+                Err(error) => die(store_error(&format!("open {shared_path}"), error)),
+            }
+        } else {
+            None
+        };
+        let shared_gone = if local_dir.is_some() || shared_guard.is_some() {
+            store
+                .remove_volume(name)
+                .unwrap_or_else(|error| die(store_error(&format!("unlink {shared_path}"), error)))
+        } else {
+            false
+        };
+        drop(shared_guard);
+        if shared_gone {
+            store
+                .sync_namespace()
+                .unwrap_or_else(|error| die(format!("sync namespace {label}: {}", error.message)));
+        }
+        let local_gone = match local_dir {
+            Some(local) => delete_volume_file(local, name).unwrap_or_else(|error| die(error)),
+            None => false,
+        };
+        if local_gone {
+            fsync_dir_timed(local_dir.unwrap());
+        }
+        if !shared_gone && !local_gone {
+            match local_dir {
+                Some(local) => die(format!("{shared_path} and {local}/{name} do not exist")),
+                None => die(format!("{shared_path} does not exist")),
+            }
+        }
+        if shared_gone {
+            say!("deleted {shared_path}");
+        }
+        if local_gone {
+            say!("deleted {}/{name}", local_dir.unwrap());
+        }
+    }
+}
+
+fn cmd_delete(args: &[String]) {
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut names: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--name" => names.push(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    if names.is_empty() {
+        die("delete needs --dir and --name");
+    }
+    let shared = match resolve_shared(dir) {
+        Some(shared) => shared,
+        None => die("delete needs --dir and --name"),
+    };
+    let local_dir = pick(local_dir, default_local());
+    for &n in &names {
+        check_valid_name(n);
+    }
+    if let SharedEnd::Store(store, label) = &shared {
+        delete_through_store(store, label, local_dir, &names);
+        return;
+    }
+    let dir = match &shared {
+        SharedEnd::Directory(dir) => dir.as_str(),
+        SharedEnd::Store(_, _) => unreachable!("store delete returned above"),
+    };
+    if let Some(local) = local_dir {
+        if same_directory(local, dir) {
+            die("local-dir and shared-dir must be different directories");
+        }
+    }
+
+    let mut mapped_dirs = vec![dir];
+    if let Some(local) = local_dir {
+        mapped_dirs.push(local);
+    }
+    for &n in &names {
+        if export_name_mapped(n, &mapped_dirs) {
+            die(format!("{n} is mapped to a device"));
+        }
+        // Lock the local image before deleting either side in overlay mode so a
+        // busy local volume fails before its shared baseline is removed.
+        // Overlay daemons, sync, and reclaim only flock local files, so skip
+        // the remote flock on shared-dir when local-dir is configured; in
+        // single-directory mode keep locking `dir`.
+        let _local_guard = match local_dir {
+            Some(local) => lock_volume_file_for_delete(local, n).unwrap_or_else(|e| die(e)),
+            None => None,
+        };
+        let _shared_guard = if local_dir.is_none() {
+            lock_volume_file_for_delete(dir, n).unwrap_or_else(|e| die(e))
+        } else {
+            None
+        };
+        let shared_gone = delete_volume_file(dir, n).unwrap_or_else(|e| die(e));
+        if shared_gone {
+            fsync_dir_timed(dir);
+        }
+        let local_gone = match local_dir {
+            Some(local) => delete_volume_file(local, n).unwrap_or_else(|e| die(e)),
+            None => false,
+        };
+        if local_gone {
+            fsync_dir_timed(local_dir.unwrap());
+        }
+        if !shared_gone && !local_gone {
+            match local_dir {
+                Some(local) => die(format!("{dir}/{n} and {local}/{n} do not exist")),
+                None => die(format!("{dir}/{n} does not exist")),
+            }
+        }
+        if shared_gone {
+            say!("deleted {dir}/{n}");
+        }
+        if local_gone {
+            say!("deleted {}/{n}", local_dir.unwrap());
+        }
+    }
+}
+
+struct DiffSpan {
+    offset: u64,
+    length: u64,
+    kind: Option<&'static str>,
+}
+
+fn push_diff_span(spans: &mut Vec<DiffSpan>, offset: u64, length: u64, kind: Option<&'static str>) {
+    if length == 0 {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.kind == kind && last.offset + last.length == offset {
+            last.length += length;
+            return;
+        }
+    }
+    spans.push(DiffSpan {
+        offset,
+        length,
+        kind,
+    });
+}
+
+fn diff_bytes(
+    spans: &mut Vec<DiffSpan>,
+    base: u64,
+    left: &[u8],
+    right: &[u8],
+    kind: Option<&'static str>,
+) {
+    let n = left.len().min(right.len());
+    let mut i = 0;
+    while i < n {
+        if left[i] == right[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && left[i] != right[i] {
+            i += 1;
+        }
+        push_diff_span(spans, base + start as u64, (i - start) as u64, kind);
+    }
+}
+
+fn finish_diff(label: &str, spans: &[DiffSpan]) {
+    if spans.is_empty() {
+        println!("same {label}");
+        return;
+    }
+    println!("differ {label}");
+    const SHOWN: usize = 32;
+    for span in spans.iter().take(SHOWN) {
+        match span.kind {
+            Some(kind) => println!("offset {} length {} {kind}", span.offset, span.length),
+            None => println!("offset {} length {}", span.offset, span.length),
+        }
+    }
+    if spans.len() > SHOWN {
+        println!("truncated {}", spans.len() - SHOWN);
+    }
+    println!("different {}", spans.len());
+    debug_report();
+    process::exit(1);
+}
+
+enum DiffSide {
+    Raw {
+        path: String,
+        fd: OwnedFd,
+        size: u64,
+    },
+    Image {
+        path: String,
+        fd: OwnedFd,
+        info: Box<CubestorHeader>,
+        map: Vec<u32>,
+    },
+}
+
+fn diff_side_size(side: &DiffSide) -> u64 {
+    match side {
+        DiffSide::Raw { size, .. } => *size,
+        DiffSide::Image { info, .. } => info.virtual_size,
+    }
+}
+
+fn diff_side_path(side: &DiffSide) -> &str {
+    match side {
+        DiffSide::Raw { path, .. } | DiffSide::Image { path, .. } => path,
+    }
+}
+
+fn read_diff_side(side: &DiffSide, offset: u64, buf: &mut [u8]) {
+    buf.fill(0);
+    match side {
+        DiffSide::Raw { fd, size, path } => {
+            if offset >= *size || buf.is_empty() {
+                return;
+            }
+            let n = ((*size - offset) as usize).min(buf.len());
+            if let Err(e) = pread_full(fd.as_raw_fd(), &mut buf[..n], offset) {
+                die_io(format!("read {path}"), e);
+            }
+        }
+        DiffSide::Image {
+            fd,
+            info,
+            map,
+            path,
+            ..
+        } => {
+            let bs = info.block_size as u64;
+            let mut done = 0usize;
+            let mut block = vec![0u8; info.block_size as usize];
+            while done < buf.len() {
+                let at = offset + done as u64;
+                if at >= info.virtual_size {
+                    break;
+                }
+                let page = (at / bs) as usize;
+                let page_off = (at % bs) as usize;
+                let take = (buf.len() - done)
+                    .min(info.block_size as usize - page_off)
+                    .min((info.virtual_size - at) as usize);
+                if page < map.len() && is_block(map[page]) {
+                    read_block_or_die(
+                        fd.as_raw_fd(),
+                        info,
+                        page as u64,
+                        map[page],
+                        &mut block,
+                        path,
+                    );
+                    buf[done..done + take].copy_from_slice(&block[page_off..page_off + take]);
+                }
+                done += take;
+            }
+        }
+    }
+}
+
+fn open_diff_side(path: &str) -> DiffSide {
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let meta = fs::metadata(path).unwrap_or_else(|e| die_io(format!("stat {path}"), e));
+    if !meta.is_file() {
+        die(format!("{path} is not a regular file"));
+    }
+    match read_header(fd.as_raw_fd()) {
+        Ok(info) => {
+            let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+            DiffSide::Image {
+                path: path.to_string(),
+                fd,
+                info: Box::new(info),
+                map,
+            }
+        }
+        Err(_) => DiffSide::Raw {
+            path: path.to_string(),
+            fd,
+            size: meta.len(),
+        },
+    }
+}
+
+fn resolve_diff_path(token: &str) -> String {
+    let given = Path::new(token);
+    if given.exists() {
+        return token.to_string();
+    }
+    if token.contains('/') {
+        die(format!("diff: {token} not found"));
+    }
+    check_valid_name(token);
+    let mut hits = Vec::new();
+    for dir in [
+        default_local_backend_dir(),
+        default_local(),
+        default_shared(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = path_join_str(dir, token);
+        if Path::new(&path).exists() {
+            hits.push(path);
+        }
+    }
+    match hits.len() {
+        1 => hits.remove(0),
+        0 => die(format!("diff: {token} not found")),
+        _ => die(format!(
+            "diff: {token} matches more than one file; pass a path"
+        )),
+    }
+}
+
+fn compare_diff_sides(label: &str, left: &DiffSide, right: &DiffSide) {
+    let left_size = diff_side_size(left);
+    let right_size = diff_side_size(right);
+    let overlap = left_size.min(right_size);
+    let mut spans = Vec::new();
+    let mut offset = 0u64;
+    let mut left_buf = vec![0u8; 65536];
+    let mut right_buf = vec![0u8; 65536];
+    while offset < overlap {
+        let n = ((overlap - offset) as usize).min(left_buf.len());
+        read_diff_side(left, offset, &mut left_buf[..n]);
+        read_diff_side(right, offset, &mut right_buf[..n]);
+        if left_buf[..n] != right_buf[..n] {
+            diff_bytes(&mut spans, offset, &left_buf[..n], &right_buf[..n], None);
+        }
+        offset += n as u64;
+    }
+    if left_size != right_size {
+        push_diff_span(&mut spans, overlap, left_size.abs_diff(right_size), None);
+    }
+    finish_diff(label, &spans);
+}
+
+fn diff_two_files(left: &str, right: &str) {
+    let left_path = resolve_diff_path(left);
+    let right_path = resolve_diff_path(right);
+    let left_side = open_diff_side(&left_path);
+    let right_side = open_diff_side(&right_path);
+    compare_diff_sides(
+        &format!(
+            "{} {}",
+            diff_side_path(&left_side),
+            diff_side_path(&right_side)
+        ),
+        &left_side,
+        &right_side,
+    );
+}
+
+fn diff_overlay_layer(name: &str, local_dir: &str, shared_dir: &str) {
+    check_valid_name(name);
+    let local_path = path_join_str(local_dir, name);
+    let shared_path = path_join_str(shared_dir, name);
+    let local_fd = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {local_path}"), e));
+    let shared_fd =
+        open_directory_volume_or_die(shared_dir, name, libc::O_RDONLY | libc::O_CLOEXEC);
+    let local_info = load_info(local_fd.as_raw_fd(), &local_path);
+    let shared_info = load_info(shared_fd.as_raw_fd(), &shared_path);
+    let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, &local_path);
+    let shared_map = load_map_or_die(shared_fd.as_raw_fd(), &shared_info, &shared_path);
+    let shared_side = DiffSide::Image {
+        path: shared_path,
+        fd: shared_fd,
+        info: Box::new(shared_info.clone()),
+        map: shared_map,
+    };
+
+    let overlap = local_info.virtual_size.min(shared_info.virtual_size);
+    let block = local_info.block_size as u64;
+    let mut spans = Vec::new();
+    let mut local_block = vec![0u8; local_info.block_size as usize];
+    let mut shared_bytes = vec![0u8; local_info.block_size as usize];
+    for page in 0..(local_info.virtual_size / u64::from(local_info.block_size)) {
+        let off = page * block;
+        if off >= overlap {
+            break;
+        }
+        let ent = local_map[page as usize];
+        if ent == CUBESTOR_ABSENT {
+            continue;
+        }
+        let len = block.min(overlap - off) as usize;
+        let kind = if ent == CUBESTOR_ZERO {
+            "local-zero"
+        } else if is_block(ent) {
+            read_block_or_die(
+                local_fd.as_raw_fd(),
+                &local_info,
+                page,
+                ent,
+                &mut local_block,
+                &local_path,
+            );
+            if is_cached(ent) {
+                "cache"
+            } else {
+                "local-data"
+            }
+        } else {
+            die(format!("{local_path}: invalid map entry {ent}"));
+        };
+        let local_bytes = if ent == CUBESTOR_ZERO {
+            local_block[..len].fill(0);
+            &local_block[..len]
+        } else {
+            &local_block[..len]
+        };
+        read_diff_side(&shared_side, off, &mut shared_bytes[..len]);
+        diff_bytes(
+            &mut spans,
+            off,
+            local_bytes,
+            &shared_bytes[..len],
+            Some(kind),
+        );
+    }
+    if local_info.virtual_size != shared_info.virtual_size {
+        push_diff_span(
+            &mut spans,
+            overlap,
+            local_info.virtual_size.abs_diff(shared_info.virtual_size),
+            None,
+        );
+    }
+    finish_diff(name, &spans);
+}
+
+fn cmd_diff(args: &[String]) {
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut layer: Option<&str> = None;
+    let mut files: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--layer" | "--name" => {
+                if layer.is_some() {
+                    die("diff --layer takes one name");
+                }
+                layer = Some(need(args, &mut i));
+            }
+            s if !s.starts_with('-') => files.push(s),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    if let Some(name) = layer {
+        if !files.is_empty() {
+            die("diff --layer takes one name and no file arguments");
+        }
+        require_backend("overlay");
+        let local_dir = pick(local_dir, default_local());
+        let Some(local_dir) = local_dir else {
+            die("diff --layer needs --local-dir, --shared-dir, and one name");
+        };
+        match resolve_shared(shared_dir) {
+            Some(SharedEnd::Directory(shared_dir)) => {
+                diff_overlay_layer(name, local_dir, &shared_dir)
+            }
+            Some(SharedEnd::Store(store, _)) => {
+                let staged = stage_shared_volume(store.as_ref(), name, false);
+                let shared_dir = staged
+                    .dir
+                    .to_str()
+                    .unwrap_or_else(|| die("temporary path is not utf-8"));
+                diff_overlay_layer(name, local_dir, shared_dir);
+            }
+            None => die("diff --layer needs --local-dir, --shared-dir, and one name"),
+        }
+        return;
+    }
+    if local_dir.is_some() || shared_dir.is_some() {
+        die("diff compares two files; use --layer NAME to compare local and shared");
+    }
+    if files.len() != 2 {
+        die("diff needs two files, or --layer NAME");
+    }
+    diff_two_files(files[0], files[1]);
+}
+
+fn reject_bad_map(fd: RawFd, info: &CubestorHeader, path: &str, shared_alloc: Option<&[u8]>) {
+    let map = load_map_or_die(fd, info, path);
+    let alloc = load_alloc_or_die(fd, info, path);
+    let bitmap_len = bitmap_bytes(info.nentries) as usize;
+    let per_chunk = info.nentries as usize;
+    for chunk in 0..info.chunk_count.max(1) as usize {
+        let mut seen = vec![false; info.block_count as usize + 1];
+        let map_start = chunk * per_chunk;
+        let alloc_start = chunk * bitmap_len;
+        let shared_bits = shared_alloc.map(|bits| {
+            let start = chunk * bitmap_len;
+            &bits[start..start + bitmap_len]
+        });
+        for ent in &map[map_start..map_start + per_chunk] {
+            let ent = *ent;
+            if ent == CUBESTOR_ABSENT || ent == CUBESTOR_ZERO {
+                continue;
+            }
+            if !is_block(ent) {
+                die(format!("{path}: invalid map entry {ent}"));
+            }
+            let blk = block_index(ent);
+            if blk == 0 || blk > info.block_count || seen[blk as usize] {
+                die(format!("{path}: block {blk} is out of range"));
+            }
+            let alloc_pages = alloc_page_count(info.nentries, info.block_size);
+            let loaded_here = cubestor::backend::overlay::format::alloc_prefix_pages(
+                info.alloc_loaded_pages as usize,
+                chunk,
+                alloc_pages,
+            );
+            let outside = info.local_header_present
+                && alloc_page_for_block(blk, info.block_size) >= loaded_here;
+            if outside {
+                match shared_bits {
+                Some(bits) if alloc_test(bits, blk) => {}
+                Some(_) => die(format!(
+                    "{path}: block {blk} is outside the loaded allocation prefix and missing from the shared allocation bitmap"
+                )),
+                None => die(format!(
+                    "{path}: block {blk} is outside the loaded allocation prefix"
+                )),
+            }
+            } else if !alloc_test(&alloc[alloc_start..alloc_start + bitmap_len], blk) {
+                die(format!(
+                    "{path}: block {blk} is missing from the allocation bitmap"
+                ));
+            }
+            seen[blk as usize] = true;
+        }
+    }
+}
+
+fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix: bool) -> ! {
+    if fix && export_name_mapped(name, &[local_dir]) {
+        die(format!("{name} is mapped; detach it before check --fix"));
+    }
+    let staged = stage_shared_volume(store, name, false);
+    let shared = staged.dir.join(name);
+    let local = PathBuf::from(path_join_str(local_dir, name));
+    let result = cubestor::check::check(
+        cubestor::check::Target::Overlay {
+            local: &local,
+            shared: &shared,
+        },
+        fix,
+    )
+    .unwrap_or_else(|error| die(error.message));
+    if fix {
+        publish_staged_volume(store, name, &shared);
+    }
+    print!("{}", result.render());
+    let code = result.status_code();
+    if code != 0 {
+        debug_report();
+        process::exit(code);
+    }
+    process::exit(0);
+}
+
+fn cmd_check(args: &[String]) {
+    let mut fix = false;
+    let mut file: Option<&str> = None;
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut name: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fix" => fix = true,
+            "--file" => file = Some(need(args, &mut i)),
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    if file.is_some()
+        && (dir.is_some() || local_dir.is_some() || shared_dir.is_some() || name.is_some())
+    {
+        die("check --file reads one image and does not take --dir, --local-dir, --shared-dir, or --name");
+    }
+    if let Some(name) = name {
+        check_valid_name(name);
+    }
+
+    enum Selected {
+        Image {
+            path: PathBuf,
+            role: cubestor::check::Role,
+        },
+        Overlay {
+            local: PathBuf,
+            shared: PathBuf,
+        },
+    }
+    let selected = if let Some(file) = file {
+        Selected::Image {
+            path: PathBuf::from(file),
+            role: detect_image_role(file),
+        }
+    } else if local_dir.is_some() || shared_dir.is_some() {
+        let local_dir = pick(local_dir, default_local());
+        let Some(local_dir) = local_dir else {
+            die("check needs --local-dir, --shared-dir, and --name");
+        };
+        let Some(name) = name else {
+            die("check needs --local-dir, --shared-dir, and --name");
+        };
+        match resolve_shared(shared_dir) {
+            Some(SharedEnd::Directory(shared_dir)) => Selected::Overlay {
+                local: PathBuf::from(path_join_str(local_dir, name)),
+                shared: PathBuf::from(path_join_str(&shared_dir, name)),
+            },
+            Some(SharedEnd::Store(store, _)) => {
+                check_overlay_store(local_dir, store.as_ref(), name, fix)
+            }
+            None => die("check needs --local-dir, --shared-dir, and --name"),
+        }
+    } else if let Some(dir) = dir {
+        let Some(name) = name else {
+            die("check needs --name");
+        };
+        let path = path_join_str(dir, name);
+        Selected::Image {
+            path: PathBuf::from(&path),
+            role: detect_image_role(&path),
+        }
+    } else if let Some(name) = name {
+        match configured_backend() {
+            Some("local") => {
+                let Some(dir) = default_local_backend_dir() else {
+                    die("check needs --dir and --name");
+                };
+                let path = path_join_str(dir, name);
+                Selected::Image {
+                    path: PathBuf::from(&path),
+                    role: detect_image_role(&path),
+                }
+            }
+            _ => {
+                let Some(local_dir) = default_local() else {
+                    die("check needs --local-dir, --shared-dir, and --name");
+                };
+                match resolve_shared(None) {
+                    Some(SharedEnd::Directory(shared_dir)) => Selected::Overlay {
+                        local: PathBuf::from(path_join_str(local_dir, name)),
+                        shared: PathBuf::from(path_join_str(&shared_dir, name)),
+                    },
+                    Some(SharedEnd::Store(store, _)) => {
+                        check_overlay_store(local_dir, store.as_ref(), name, fix)
+                    }
+                    None => die("check needs --local-dir, --shared-dir, and --name"),
+                }
+            }
+        }
+    } else {
+        die("check needs --local-dir, --shared-dir, and --name");
+    };
+    if fix {
+        if let Some(name) = name {
+            let dirs = match &selected {
+                Selected::Image { path, .. } => path
+                    .parent()
+                    .and_then(|dir| dir.to_str())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                Selected::Overlay { local, shared } => [local.as_path(), shared.as_path()]
+                    .into_iter()
+                    .filter_map(|path| path.parent().and_then(|dir| dir.to_str()))
+                    .collect::<Vec<_>>(),
+            };
+            if export_name_mapped(name, &dirs) {
+                die(format!("{name} is mapped; detach it before check --fix"));
+            }
+        }
+    }
+    let result = match &selected {
+        Selected::Image { path, role } => {
+            cubestor::check::check(cubestor::check::Target::Image { path, role: *role }, fix)
+        }
+        Selected::Overlay { local, shared } => {
+            cubestor::check::check(cubestor::check::Target::Overlay { local, shared }, fix)
+        }
+    }
+    .unwrap_or_else(|err| die(err.message));
+    print!("{}", result.render());
+    let code = result.status_code();
+    if code != 0 {
+        debug_report();
+        process::exit(code);
+    }
+}
+
+fn detect_image_role(path: &str) -> cubestor::check::Role {
+    let Ok(fd) = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
+        return cubestor::check::Role::File;
+    };
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    if pread_full(fd.as_raw_fd(), &mut raw, 0).is_err() {
+        return cubestor::check::Role::File;
+    }
+    let Ok(info) = header_load(&raw) else {
+        return cubestor::check::Role::File;
+    };
+    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+    if pread_full(fd.as_raw_fd(), &mut local, info.local_header_begin).is_ok()
+        && local_header_written(&local)
+    {
+        cubestor::check::Role::File
+    } else {
+        cubestor::check::Role::Shared
+    }
+}
+
+// ============================================================================
+// NBD client helpers (list, export, flush, attach)
+// ============================================================================
+
+enum IoStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for IoStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            IoStream::Unix(stream) => stream.read(buf),
+            IoStream::Tcp(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for IoStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            IoStream::Unix(stream) => stream.write(buf),
+            IoStream::Tcp(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            IoStream::Unix(stream) => stream.flush(),
+            IoStream::Tcp(stream) => stream.flush(),
+        }
+    }
+}
+
+impl AsRawFd for IoStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            IoStream::Unix(stream) => stream.as_raw_fd(),
+            IoStream::Tcp(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+fn connect_endpoint(addr: &str) -> IoStream {
+    match cubestor::control::parse_endpoint(addr) {
+        Ok(cubestor::control::ListenAddr::Tcp(sa)) => {
+            let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(5))
+                .unwrap_or_else(|e| die_io(format!("connect {addr}"), e));
+            let _ = stream.set_nodelay(true);
+            IoStream::Tcp(stream)
+        }
+        Ok(cubestor::control::ListenAddr::Unix(path)) => {
+            let stream = UnixStream::connect(&path)
+                .unwrap_or_else(|e| die_io(format!("connect {}", path.display()), e));
+            IoStream::Unix(stream)
+        }
+        Err(err) => die(err),
+    }
+}
+
+fn recv_exact<R: Read>(r: &mut R, buf: &mut [u8]) {
+    match read_msg_or_eof(r, buf) {
+        Ok(true) => {}
+        Ok(false) => die("short read from NBD server"),
+        Err(e) => die_io("read from NBD server", e),
+    }
+}
+
+fn send_exact<W: Write>(w: &mut W, buf: &[u8]) {
+    if let Err(e) = write_all_intr(w, buf) {
+        die_io("write to NBD server", e);
+    }
+}
+
+fn nbd_begin_newstyle(sock: &mut IoStream) {
+    let mut hdr = [0u8; 18];
+    recv_exact(sock, &mut hdr);
+    let magic = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+    let ver = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+    if magic != NBD_MAGIC || ver != NBD_NEW_VERSION {
+        die("server is not a newstyle NBD server");
+    }
+    let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+    send_exact(sock, &cflags.to_be_bytes());
+}
+
+fn nbd_send_opt(sock: &mut IoStream, option: u32, payload: &[u8]) {
+    let mut opt = [0u8; 16];
+    opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+    opt[8..12].copy_from_slice(&option.to_be_bytes());
+    opt[12..16].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    send_exact(sock, &opt);
+    if !payload.is_empty() {
+        send_exact(sock, payload);
+    }
+}
+
+fn nbd_recv_opt_reply(sock: &mut IoStream, expected_opt: u32) -> (u32, Vec<u8>) {
+    let mut oh = [0u8; 20];
+    recv_exact(sock, &mut oh);
+    let magic = u64::from_be_bytes(oh[0..8].try_into().unwrap());
+    let got = u32::from_be_bytes(oh[8..12].try_into().unwrap());
+    let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+    let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+    if magic != NBD_REP_MAGIC {
+        die("bad NBD option reply");
+    }
+    if got != expected_opt {
+        die("unexpected NBD option reply");
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        recv_exact(sock, &mut body);
+    }
+    (reply, body)
+}
+
+fn nbd_handshake_go(sock: &mut IoStream, export: &str) -> (u64, u16, u32) {
+    nbd_begin_newstyle(sock);
+    let nbytes = export.as_bytes();
+    if nbytes.len() > 255 {
+        die("export name is too long");
+    }
+    let mut req = Vec::with_capacity(4 + nbytes.len() + 6);
+    req.extend_from_slice(&(nbytes.len() as u32).to_be_bytes());
+    req.extend_from_slice(nbytes);
+    req.extend_from_slice(&2u16.to_be_bytes());
+    req.extend_from_slice(&NBD_INFO_EXPORT.to_be_bytes());
+    req.extend_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
+    nbd_send_opt(sock, NBD_OPT_GO, &req);
+
+    let mut size = 0u64;
+    let mut eflags = 0u16;
+    let mut blocksize = 512u32;
+
+    loop {
+        let (reply, body) = nbd_recv_opt_reply(sock, NBD_OPT_GO);
+        if reply == NBD_REP_ACK {
+            break;
+        }
+        if (reply & 0x8000_0000) != 0 {
+            die(format!("server rejected export '{export}' ({reply:#x})"));
+        }
+        if reply == NBD_REP_INFO && body.len() >= 2 {
+            let info = u16::from_be_bytes([body[0], body[1]]);
+            if info == NBD_INFO_EXPORT && body.len() >= 12 {
+                size = u64::from_be_bytes(body[2..10].try_into().unwrap());
+                eflags = u16::from_be_bytes([body[10], body[11]]);
+            } else if info == NBD_INFO_BLOCK_SIZE && body.len() >= 14 {
+                let minimum = u32::from_be_bytes(body[2..6].try_into().unwrap());
+                if matches!(minimum, 512 | 1024 | 2048 | 4096) {
+                    blocksize = minimum;
+                }
+            }
+        }
+    }
+
+    if size == 0 || size % (blocksize as u64) != 0 {
+        die(format!(
+            "export size {size} is not usable with block size {blocksize}"
+        ));
+    }
+    (size, eflags, blocksize)
+}
+
+// ============================================================================
+// export
+// ============================================================================
+
+fn nbd_send_cmd(sock: &mut IoStream, cmd: u16, handle: u64, offset: u64, count: u32) {
+    let mut req = [0u8; 28];
+    req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+    req[4..6].copy_from_slice(&0u16.to_be_bytes());
+    req[6..8].copy_from_slice(&cmd.to_be_bytes());
+    req[8..16].copy_from_slice(&handle.to_be_bytes());
+    req[16..24].copy_from_slice(&offset.to_be_bytes());
+    req[24..28].copy_from_slice(&count.to_be_bytes());
+    send_exact(sock, &req);
+}
+
+struct UnlinkOnDrop(Option<PathBuf>);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+struct ExportImage {
+    fd: OwnedFd,
+    info: CubestorHeader,
+    map: Vec<u32>,
+    path: String,
+}
+
+fn open_export_image(path: &str) -> ExportImage {
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    let info = load_info(fd.as_raw_fd(), path);
+    let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+    ExportImage {
+        fd,
+        info,
+        map,
+        path: path.to_string(),
+    }
+}
+
+fn open_follow_parent(dir: &str, child: &ExportImage, follow_enabled: bool) -> Option<ExportImage> {
+    if !follow_enabled || (child.info.local_flags & CUBESTOR_L_F_FOLLOW) == 0 {
+        return None;
+    }
+    let base_name = child.info.base_name_str();
+    if base_name.is_empty() || base_name == child.info.name_str() || !valid_name(base_name) {
+        return None;
+    }
+    let path = path_join_str(dir, base_name);
+    let fd = match open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(_) => return None,
+    };
+    let st = match fstat_fd(fd.as_raw_fd()) {
+        Ok(st) => st,
+        Err(_) => return None,
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink == 0 {
+        return None;
+    }
+    let info = match read_header(fd.as_raw_fd()) {
+        Ok(info) => info,
+        Err(_) => return None,
+    };
+    if info.name_str() != base_name
+        || info.virtual_size < child.info.virtual_size
+        || info.chunk_blocks != child.info.chunk_blocks
+        || info.chunk_meta_offset != child.info.chunk_meta_offset
+        || info.chunk_meta_bytes != child.info.chunk_meta_bytes
+        || info.chunk_count < child.info.chunk_count
+        || info.nentries != child.info.nentries
+        || info.block_size != child.info.block_size
+        || info.uuid != child.info.base_uuid
+    {
+        return None;
+    }
+    let mut map = Vec::new();
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        match load_map_at(fd.as_raw_fd(), info.nentries, info.block_size, meta) {
+            Ok(entries) => map.extend(entries),
+            Err(_) => return None,
+        }
+    }
+    Some(ExportImage {
+        fd,
+        info,
+        map,
+        path,
+    })
+}
+
+fn read_mapped_page(image: &ExportImage, page: usize, ent: u32, buf: &mut [u8]) {
+    read_block_or_die(
+        image.fd.as_raw_fd(),
+        &image.info,
+        page as u64,
+        ent,
+        buf,
+        &image.path,
+    );
+}
+
+fn read_export_page(
+    page: usize,
+    local: &ExportImage,
+    delta: &[u8],
+    shared: Option<&ExportImage>,
+    parent: Option<&ExportImage>,
+    follow_enabled: bool,
+    buf: &mut [u8],
+) {
+    buf.fill(0);
+    let ent = local.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
+    if ent == CUBESTOR_ZERO {
+        return;
+    }
+    if is_block(ent) {
+        let blk = block_index(ent);
+        if blk == 0 || blk > local.info.block_count {
+            die(format!("{}: block {blk} is outside the file", local.path));
+        }
+        let follow = follow_enabled
+            && (local.info.local_flags & CUBESTOR_L_F_FOLLOW) != 0
+            && !delta_bit(delta, page, local.info.nentries);
+        if follow {
+            if let Some(parent) = parent {
+                if let Some(parent_ent) = parent.map.get(page).copied() {
+                    if is_block(parent_ent) && block_index(parent_ent) == blk {
+                        read_mapped_page(parent, page, parent_ent, buf);
+                        return;
+                    }
+                }
+            }
+        }
+        read_mapped_page(local, page, ent, buf);
+        return;
+    }
+    if ent != CUBESTOR_ABSENT {
+        die(format!("{}: invalid map entry {ent}", local.path));
+    }
+    if (local.info.global_flags & CUBESTOR_G_F_FULL) != 0 {
+        return;
+    }
+    let Some(shared) = shared else {
+        return;
+    };
+    let sent = shared.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
+    if !is_block(sent) {
+        return;
+    }
+    let blk = block_index(sent);
+    if blk == 0 || blk > shared.info.block_count {
+        die(format!("{}: block {blk} is outside the file", shared.path));
+    }
+    read_mapped_page(shared, page, sent, buf);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Raw,
+    Cubestor,
+}
+
+fn parse_export_format(raw: &str) -> ExportFormat {
+    match raw {
+        "raw" => ExportFormat::Raw,
+        "cubestor" => ExportFormat::Cubestor,
+        other => die(format!(
+            "export --format must be raw or cubestor, not '{other}'"
+        )),
+    }
+}
+
+fn write_exported_raw(
+    local: &ExportImage,
+    shared: Option<&ExportImage>,
+    parent: Option<&ExportImage>,
+    delta: &[u8],
+    follow_enabled: bool,
+    dest: &str,
+) -> u64 {
+    let size = local.info.virtual_size;
+    let out_fd = match open_path(
+        Path::new(dest),
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o666,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => die(format!("{dest} already exists")),
+        Err(e) => die_io(format!("open {dest}"), e),
+    };
+    let mut unlink_guard = UnlinkOnDrop(Some(PathBuf::from(dest)));
+    // SAFETY: `out_fd` is a valid open writable destination descriptor.
+    if unsafe { libc::ftruncate(out_fd.as_raw_fd(), size as libc::off_t) } < 0 {
+        die_io(format!("ftruncate {dest}"), io::Error::last_os_error());
+    }
+    let bs = local.info.block_size as usize;
+    let mut page_buf = vec![0u8; bs];
+    let mut written = 0u64;
+    let pages = (local.info.virtual_size / u64::from(local.info.block_size)) as usize;
+    for page in 0..pages {
+        read_export_page(
+            page,
+            local,
+            delta,
+            shared,
+            parent,
+            follow_enabled,
+            &mut page_buf,
+        );
+        if page_buf.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let at = (page as u64) * (bs as u64);
+        if let Err(e) = pwrite_full(out_fd.as_raw_fd(), &page_buf, at) {
+            die_io(format!("write {dest}"), e);
+        }
+        written += bs as u64;
+    }
+    fsync_fd_timed(out_fd.as_raw_fd(), dest);
+    drop(out_fd);
+    unlink_guard.0 = None;
+    written
+}
+
+fn write_exported_cubestor(
+    local: &ExportImage,
+    shared: Option<&ExportImage>,
+    parent: Option<&ExportImage>,
+    delta: &[u8],
+    follow_enabled: bool,
+    name: &str,
+    dest: &str,
+) -> u32 {
+    let mut info = match CubestorHeader::with_journal_verify(
+        local.info.virtual_size,
+        name,
+        "",
+        local.info.block_size,
+        0,
+        local.info.data_verify(),
+    ) {
+        Ok(h) => h,
+        Err(e) => die(format!("size: {}", e.message)),
+    };
+    info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    info.priority = 0;
+    info.block_count = info.nentries;
+    info.global_flags |= CUBESTOR_G_F_FULL;
+    info.sync_state = CUBESTOR_SYNC_SYNCED;
+    let now = unix_time();
+    info.last_sync_time = now;
+    info.last_meta_write_time = now;
+
+    let out_fd = match open_path(
+        Path::new(dest),
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o666,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => die(format!("{dest} already exists")),
+        Err(e) => die_io(format!("open {dest}"), e),
+    };
+    let mut unlink_guard = UnlinkOnDrop(Some(PathBuf::from(dest)));
+    if let Err(e) = lock_file_ex(out_fd.as_raw_fd()) {
+        die(format!("flock {dest}: {e}"));
+    }
+    let blocks = populate_cubestor_image(out_fd.as_raw_fd(), dest, &info, true, |offset, buf| {
+        let bs = info.block_size as u64;
+        if offset % bs != 0 || buf.len() as u64 != bs {
+            return Err(format!("export page size mismatch at offset {offset}"));
+        }
+        let page = (offset / bs) as usize;
+        read_export_page(page, local, delta, shared, parent, follow_enabled, buf);
+        Ok(())
+    })
+    .unwrap_or_else(|e| die(e));
+    if let Some(parent) = Path::new(dest).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fsync_dir(parent);
+        }
+    }
+    drop(out_fd);
+    unlink_guard.0 = None;
+    blocks
+}
+
+struct ExportSources<'a> {
+    local: &'a ExportImage,
+    shared: Option<&'a ExportImage>,
+    parent: Option<&'a ExportImage>,
+    delta: &'a [u8],
+    follow_enabled: bool,
+}
+
+fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest: &str) {
+    let size = src.local.info.virtual_size;
+    match format {
+        ExportFormat::Raw => {
+            let written = write_exported_raw(
+                src.local,
+                src.shared,
+                src.parent,
+                src.delta,
+                src.follow_enabled,
+                dest,
+            );
+            say!("exported {name} -> {dest} size {size} data {written}");
+        }
+        ExportFormat::Cubestor => {
+            let blocks = write_exported_cubestor(
+                src.local,
+                src.shared,
+                src.parent,
+                src.delta,
+                src.follow_enabled,
+                name,
+                dest,
+            );
+            say!("exported {name} -> {dest} size {size} blocks {blocks}");
+        }
+    }
+}
+
+fn cmd_export(args: &[String], overlay: bool) {
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut dest: Option<&str> = None;
+    let mut follow: Option<bool> = None;
+    let mut format = ExportFormat::Raw;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--follow" => follow = Some(parse_follow(need(args, &mut i))),
+            "--format" => format = parse_export_format(need(args, &mut i)),
+            "--listen" => die("export reads image files and does not use --listen"),
+            s if !s.starts_with('-') => {
+                if name.is_none() {
+                    name = Some(s);
+                } else if dest.is_none() {
+                    dest = Some(s);
+                } else {
+                    die("too many arguments for export");
+                }
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let follow_enabled =
+        follow.unwrap_or_else(|| tool_config().map(|cfg| cfg.follow_enabled).unwrap_or(true));
+    let (Some(name), Some(dest)) = (name, dest) else {
+        die("export needs a volume name and a destination file");
+    };
+    check_valid_name(name);
+
+    if overlay {
+        if dir.is_some() && shared_dir.is_some() {
+            die("export takes either --dir or --shared-dir");
+        }
+        let local_dir =
+            pick(local_dir, default_local()).unwrap_or_else(|| die("export needs --local-dir"));
+        let mut staged_shared = None;
+        let shared_dir = match resolve_shared(shared_dir.or(dir)) {
+            Some(SharedEnd::Directory(path)) => path,
+            Some(SharedEnd::Store(store, _)) => {
+                let held = stage_shared_volume(store.as_ref(), name, false);
+                let path = held
+                    .dir
+                    .to_str()
+                    .unwrap_or_else(|| die("temporary path is not utf-8"))
+                    .to_string();
+                staged_shared = Some(held);
+                path
+            }
+            None => die("export needs --shared-dir"),
+        };
+        let _keep_staged = staged_shared;
+        if same_directory(local_dir, &shared_dir) {
+            die("local-dir and shared-dir must be different directories");
+        }
+        let local_path = path_join_str(local_dir, name);
+        let shared_path = path_join_str(&shared_dir, name);
+        let local = open_export_image(&local_path);
+        let shared = open_export_image(&shared_path);
+        if local.info.virtual_size != shared.info.virtual_size
+            || local.info.block_size != shared.info.block_size
+            || local.info.nentries != shared.info.nentries
+        {
+            die(format!("{local_path} and {shared_path} metadata differs"));
+        }
+        let delta = load_delta_or_die(local.fd.as_raw_fd(), &local.info, &local_path);
+        let parent = open_follow_parent(local_dir, &local, follow_enabled);
+        finish_export(
+            format,
+            &ExportSources {
+                local: &local,
+                shared: Some(&shared),
+                parent: parent.as_ref(),
+                delta: &delta,
+                follow_enabled,
+            },
+            name,
+            dest,
+        );
+    } else {
+        if local_dir.is_some() || shared_dir.is_some() {
+            die("local export does not use --local-dir or --shared-dir");
+        }
+        let dir =
+            pick(dir, default_local_backend_dir()).unwrap_or_else(|| die("export needs --dir"));
+        let path = path_join_str(dir, name);
+        let local = open_export_image(&path);
+        let delta = load_delta_or_die(local.fd.as_raw_fd(), &local.info, &path);
+        let parent = open_follow_parent(dir, &local, follow_enabled);
+        finish_export(
+            format,
+            &ExportSources {
+                local: &local,
+                shared: None,
+                parent: parent.as_ref(),
+                delta: &delta,
+                follow_enabled,
+            },
+            name,
+            dest,
+        );
+    }
+}
+
+// ============================================================================
+// Kernel /dev/nbdN + /proc helpers (flush, attach, detach, devices)
+// ============================================================================
+
+fn normalize_device_path(dev: &str) -> String {
+    let out = if dev.starts_with("/dev/") {
+        dev.to_string()
+    } else if dev.starts_with("nbd") {
+        format!("/dev/{dev}")
+    } else {
+        die("device must be /dev/nbdN");
+    };
+    if !out[5..].starts_with("nbd") {
+        die("device must be /dev/nbdN");
+    }
+    out
+}
+
+fn normalize_block_device(dev: &str) -> String {
+    let name = dev.strip_prefix("/dev/").unwrap_or(dev);
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok {
+        die("device must be a block device under /dev");
+    }
+    format!("/dev/{name}")
+}
+
+fn device_base(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_nbd_disk_bytes(name: &[u8]) -> bool {
+    name.len() > 3 && &name[..3] == b"nbd" && name[3..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn read_small_sysfs_u64(path: &str) -> Option<u64> {
+    let cpath = CString::new(path).ok()?;
+    // SAFETY: `cpath` is a valid NUL-terminated path string.
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    // SAFETY: `fd >= 0` is open and `buf` is a valid 32-byte mutable buffer.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    // SAFETY: Closing the descriptor opened above exactly once.
+    unsafe { libc::close(fd) };
+    if n <= 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..n as usize]).ok()?.trim();
+    s.parse::<u64>().ok()
+}
+
+fn nbd_size_sectors(nbd_name: &str) -> i64 {
+    let path = format!("/sys/block/{nbd_name}/size");
+    match read_small_sysfs_u64(&path) {
+        Some(v) => v as i64,
+        None => -1,
+    }
+}
+
+/// Active NBD devices as `(name, 512-byte sectors)`.
+///
+/// `/proc/partitions` lists only devices the kernel has given a size, so an
+/// idle `nbd0..nbd9999` range is one read. Sector counts still come from
+/// sysfs, and only for those names. A missing partitions file falls back to
+/// reading every node's `size`.
+fn list_active_nbd_disks() -> Vec<(String, u64)> {
+    if let Some(names) = nbd_names_from_partitions() {
+        let mut found = Vec::with_capacity(names.len());
+        for name in names {
+            let sectors = nbd_size_sectors(&name);
+            if sectors > 0 {
+                found.push((name, sectors as u64));
+            }
+        }
+        return found;
+    }
+    list_active_nbd_from_sysfs()
+}
+
+fn nbd_names_from_partitions() -> Option<Vec<String>> {
+    let content = fs::read_to_string("/proc/partitions").ok()?;
+    let mut names = Vec::new();
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        if cols.next().is_none() || cols.next().is_none() {
+            continue;
+        }
+        let Some(blocks) = cols.next() else {
+            continue;
+        };
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        if !is_nbd_disk_bytes(name.as_bytes()) {
+            continue;
+        }
+        let Ok(blocks) = blocks.parse::<u64>() else {
+            continue;
+        };
+        if blocks == 0 {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    Some(names)
+}
+
+fn list_active_nbd_from_sysfs() -> Vec<(String, u64)> {
+    let cdir = CString::new("/sys/block").unwrap();
+    // SAFETY: `cdir` is a valid NUL-terminated path string.
+    let dirp = unsafe { libc::opendir(cdir.as_ptr()) };
+    if dirp.is_null() {
+        die_io("opendir /sys/block", io::Error::last_os_error());
+    }
+    // SAFETY: `dirp` is non-null and kept open until `closedir` below.
+    let dfd = unsafe { libc::dirfd(dirp) };
+    let mut active = Vec::new();
+    let mut rel_buf = [0u8; 64];
+
+    loop {
+        // SAFETY: `dirp` is exclusively owned by this function until `closedir`.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `ent` is non-null and `d_name` is NUL-terminated per POSIX.
+        let d_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = d_name.to_bytes();
+        if !is_nbd_disk_bytes(bytes) || bytes.len() + 6 > rel_buf.len() {
+            continue;
+        }
+        rel_buf[..bytes.len()].copy_from_slice(bytes);
+        rel_buf[bytes.len()..bytes.len() + 6].copy_from_slice(b"/size\0");
+        // SAFETY: `dfd` is a valid directory fd and `rel_buf` holds a NUL-terminated relative path.
+        let fd = unsafe {
+            libc::openat(
+                dfd,
+                rel_buf.as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            continue;
+        }
+        let mut sbuf = [0u8; 32];
+        // SAFETY: `fd >= 0` is open and `sbuf` is a valid 32-byte mutable buffer.
+        let n = unsafe { libc::read(fd, sbuf.as_mut_ptr() as *mut libc::c_void, sbuf.len()) };
+        // SAFETY: Closing `fd` opened above exactly once.
+        unsafe { libc::close(fd) };
+        if n <= 0 {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(&sbuf[..n as usize]) {
+            if let Ok(sectors) = s.trim().parse::<u64>() {
+                if sectors > 0 {
+                    active.push((String::from_utf8_lossy(bytes).into_owned(), sectors));
+                }
+            }
+        }
+    }
+    // SAFETY: `dirp` is non-null and closed exactly once here.
+    unsafe { libc::closedir(dirp) };
+    active
+}
+
+fn set_nbd_nomerges(nbd_name: &str) {
+    let path = format!("/sys/block/{nbd_name}/queue/nomerges");
+    fs::write(&path, "0\n").unwrap_or_else(|err| die_io(format!("write {path}"), err));
+}
+
+fn flush_device_try(path: &str, light: bool) -> Result<(), io::Error> {
+    let flags = if light {
+        libc::O_RDWR | libc::O_CLOEXEC
+    } else {
+        libc::O_RDONLY | libc::O_CLOEXEC
+    };
+    let fd = open_path(Path::new(path), flags, 0)?;
+    if light {
+        // Write back the block device's dirty pages and wait for those writes.
+        // This does not issue a cache flush, so it stops at the device's
+        // page cache rather than forcing stable storage.
+        let mode = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+            | libc::SYNC_FILE_RANGE_WRITE
+            | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // SAFETY: `fd` is a valid open block device descriptor.
+        if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    // SAFETY: `fd` is a valid open block device descriptor.
+    } else if unsafe { libc::fsync(fd.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cmd_flush(args: &[String]) {
+    let mut listen: Option<&str> = None;
+    let mut device: Option<&str> = None;
+    let mut export = "";
+    let mut light = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = Some(need(args, &mut i)),
+            "--device" => device = Some(need(args, &mut i)),
+            "--name" => export = need(args, &mut i),
+            "--light" => light = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    if light && device.is_none() {
+        die("--light requires --device");
+    }
+    if device.is_none() {
+        listen = pick(listen, default_socket());
+    }
+    if device.is_some() && listen.is_some() {
+        die("flush takes either --device or --listen");
+    }
+    if device.is_none() && listen.is_none() {
+        die("flush needs --device or --listen");
+    }
+
+    if let Some(dev) = device {
+        let path = normalize_block_device(dev);
+        flush_device_try(&path, light).unwrap_or_else(|e| die_io(format!("flush {path}"), e));
+        say!("flushed {path}");
+        return;
+    }
+
+    let mut sock = connect_endpoint(listen.unwrap());
+    let (_size, eflags, _bs) = nbd_handshake_go(&mut sock, export);
+    if (eflags & NBD_FLAG_SEND_FLUSH) == 0 {
+        die("server does not support flush");
+    }
+    nbd_send_cmd(&mut sock, NBD_CMD_FLUSH, 1, 0, 0);
+    let mut rep = [0u8; 16];
+    recv_exact(&mut sock, &mut rep);
+    let magic = u32::from_be_bytes(rep[0..4].try_into().unwrap());
+    let err = u32::from_be_bytes(rep[4..8].try_into().unwrap());
+    let handle = u64::from_be_bytes(rep[8..16].try_into().unwrap());
+    if magic != NBD_SIMPLE_REPLY_MAGIC || handle != 1 {
+        die("bad flush reply");
+    }
+    if err != 0 {
+        die(format!("flush failed with NBD error {err}"));
+    }
+    nbd_send_cmd(&mut sock, NBD_CMD_DISC, 1, 0, 0);
+    if !export.is_empty() {
+        say!("flushed {export}");
+    } else {
+        say!("flushed");
+    }
+}
+
+fn nbd_index(name: &str) -> u32 {
+    name.strip_prefix("nbd")
+        .and_then(|rest| rest.parse().ok())
+        .unwrap_or_else(|| die(format!("device must be /dev/nbdN, not '{name}'")))
+}
+
+fn escape_field(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('|', "\\|")
+}
+
+fn encode_binding(binding: &ClientBinding) -> String {
+    format!(
+        "2|{}|{}|{}|{}|{}\n",
+        escape_field(&binding.socket),
+        escape_field(&binding.name),
+        escape_field(&binding.plugin),
+        escape_field(&binding.local_dir),
+        binding.pid
+    )
+}
+
+fn split_fields(text: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            current.push(chars.next()?);
+        } else if ch == '|' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    Some(fields)
+}
+
+fn parse_binding(text: &str) -> Option<ClientBinding> {
+    let fields = split_fields(text.trim_end_matches(['\n', '\r']))?;
+    let pid = match (fields.first().map(String::as_str), fields.len()) {
+        (Some("1"), 5) => 0,
+        (Some("2"), 6) => fields[5].parse().ok()?,
+        _ => return None,
+    };
+    Some(ClientBinding {
+        socket: fields[1].clone(),
+        name: fields[2].clone(),
+        plugin: fields[3].clone(),
+        local_dir: fields[4].clone(),
+        pid,
+    })
+}
+
+fn binding_path(nbd_name: &str) -> String {
+    format!("{NBD_BIND_DIR}/{nbd_name}")
+}
+
+fn write_binding(nbd_name: &str, binding: &ClientBinding) {
+    fs::create_dir_all(NBD_BIND_DIR)
+        .unwrap_or_else(|err| die_io(format!("create {NBD_BIND_DIR}"), err));
+    let path = binding_path(nbd_name);
+    fs::write(&path, encode_binding(binding))
+        .unwrap_or_else(|err| die_io(format!("write {path}"), err));
+}
+
+fn remove_binding(nbd_name: &str) {
+    let path = binding_path(nbd_name);
+    if let Err(err) = fs::remove_file(&path) {
+        if err.kind() != io::ErrorKind::NotFound {
+            die_io(format!("remove {path}"), err);
+        }
+    }
+}
+
+fn attach_binding(socket: &str, name: &str) -> ClientBinding {
+    let mut plugin = String::new();
+    let mut local_dir = String::new();
+    let mut pid = 0u32;
+    // The daemon that owns this listen address is the source of the backend
+    // name. A CLI config for a different daemon must not label the device.
+    if let Some((server_pid, argv)) = find_server_endpoint(socket) {
+        pid = u32::try_from(server_pid).unwrap_or(0);
+        let (server_plugin, _, _, server_dir) = parse_server_argv(&argv);
+        if !server_plugin.is_empty() {
+            plugin = server_plugin;
+        }
+        if !server_dir.is_empty() {
+            local_dir = server_dir;
+        }
+    }
+    if plugin.is_empty() {
+        plugin = default_plugin().unwrap_or("cubestor").to_string();
+    }
+    if local_dir.is_empty() {
+        local_dir = daemon_volume_dirs(socket)
+            .map(|(local, _)| local)
+            .or_else(|| default_data_dir().map(str::to_string))
+            .unwrap_or_default();
+    }
+    ClientBinding {
+        socket: socket.to_string(),
+        name: name.to_string(),
+        plugin,
+        local_dir,
+        pid,
+    }
+}
+
+const NBD_ATTR_INDEX: u16 = 1;
+const NBD_ATTR_SIZE_BYTES: u16 = 2;
+const NBD_ATTR_BLOCK_SIZE_BYTES: u16 = 3;
+const NBD_ATTR_TIMEOUT: u16 = 4;
+const NBD_ATTR_SERVER_FLAGS: u16 = 5;
+// 6 is NBD_ATTR_CLIENT_FLAGS. Sockets is the next attribute.
+const NBD_ATTR_SOCKETS: u16 = 7;
+const NBD_SOCK_ITEM: u16 = 1;
+const NBD_SOCK_FD: u16 = 1;
+const NBD_CMD_CONNECT: u8 = 1;
+const NBD_CMD_DISCONNECT: u8 = 2;
+const CTRL_CMD_GETFAMILY: u8 = 3;
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+const GENL_ID_CTRL: u16 = 0x10;
+const NLA_F_NESTED: u16 = 1 << 15;
+
+#[repr(C)]
+struct SockaddrNl {
+    family: u16,
+    pad: u16,
+    pid: u32,
+    groups: u32,
+}
+
+fn nla_put(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
+    let len = 4 + data.len();
+    buf.extend_from_slice(&(len as u16).to_ne_bytes());
+    buf.extend_from_slice(&kind.to_ne_bytes());
+    buf.extend_from_slice(data);
+    let pad = (4 - (data.len() % 4)) % 4;
+    buf.resize(buf.len() + pad, 0);
+}
+
+fn nla_u32(buf: &mut Vec<u8>, kind: u16, value: u32) {
+    nla_put(buf, kind, &value.to_ne_bytes());
+}
+
+fn nla_u64(buf: &mut Vec<u8>, kind: u16, value: u64) {
+    nla_put(buf, kind, &value.to_ne_bytes());
+}
+
+fn nla_str(buf: &mut Vec<u8>, kind: u16, value: &str) {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    nla_put(buf, kind, &bytes);
+}
+
+fn nla_nest(buf: &mut Vec<u8>, kind: u16, body: impl FnOnce(&mut Vec<u8>)) {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_ne_bytes());
+    buf.extend_from_slice(&(kind | NLA_F_NESTED).to_ne_bytes());
+    body(buf);
+    let len = (buf.len() - start) as u16;
+    buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
+}
+
+fn nlmsg(kind: u16, flags: u16, seq: u32, port: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(&flags.to_ne_bytes());
+    out.extend_from_slice(&seq.to_ne_bytes());
+    out.extend_from_slice(&port.to_ne_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn genl_payload(cmd: u8, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut payload = vec![cmd, 1, 0, 0];
+    body(&mut payload);
+    payload
+}
+
+fn netlink_socket() -> (OwnedFd, u32) {
+    // SAFETY: `socket` takes only integer domain/type/protocol arguments.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_GENERIC,
+        )
+    };
+    if fd < 0 {
+        die_io("open nbd netlink", io::Error::last_os_error());
+    }
+    let mut addr = SockaddrNl {
+        family: libc::AF_NETLINK as u16,
+        pad: 0,
+        pid: 0,
+        groups: 0,
+    };
+    let mut len = std::mem::size_of::<SockaddrNl>() as libc::socklen_t;
+    // SAFETY: `SockaddrNl` is `#[repr(C)]` matching `struct sockaddr_nl` with matching `len`.
+    if unsafe { libc::bind(fd, &addr as *const SockaddrNl as *const libc::sockaddr, len) } < 0
+        || unsafe {
+            libc::getsockname(
+                fd,
+                &mut addr as *mut SockaddrNl as *mut libc::sockaddr,
+                &mut len,
+            )
+        } < 0
+    {
+        let err = io::Error::last_os_error();
+        // SAFETY: Closing `fd` on bind/getsockname failure.
+        unsafe { libc::close(fd) };
+        die_io("bind nbd netlink", err);
+    }
+    let timeout = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
+    // SAFETY: `&timeout` points to a valid `libc::timeval` with matching `socklen_t`.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    // SAFETY: `fd >= 0` is a freshly created netlink socket exclusively owned here.
+    (unsafe { OwnedFd::from_raw_fd(fd) }, addr.pid)
+}
+
+fn netlink_send(fd: RawFd, message: &[u8]) -> io::Result<()> {
+    let addr = SockaddrNl {
+        family: libc::AF_NETLINK as u16,
+        pad: 0,
+        pid: 0,
+        groups: 0,
+    };
+    // SAFETY: `message` is a valid byte slice and `&addr` matches `struct sockaddr_nl`.
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            message.as_ptr() as *const libc::c_void,
+            message.len(),
+            0,
+            &addr as *const SockaddrNl as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrNl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn nla_u32_at(buf: &[u8], kind: u16) -> Option<u32> {
+    let mut rest = buf;
+    while rest.len() >= 4 {
+        let len = u16::from_ne_bytes(rest[0..2].try_into().unwrap()) as usize;
+        let typ = u16::from_ne_bytes(rest[2..4].try_into().unwrap()) & !NLA_F_NESTED;
+        if len < 4 || len > rest.len() {
+            return None;
+        }
+        if typ == kind {
+            let payload = len - 4;
+            if payload >= 4 {
+                return Some(u32::from_ne_bytes(rest[4..8].try_into().unwrap()));
+            }
+            if payload >= 2 {
+                return Some(u16::from_ne_bytes(rest[4..6].try_into().unwrap()) as u32);
+            }
+        }
+        let aligned = (len + 3) & !3;
+        if aligned > rest.len() {
+            return None;
+        }
+        rest = &rest[aligned..];
+    }
+    None
+}
+
+fn read_netlink(fd: RawFd, want_index: bool) -> io::Result<u32> {
+    let mut buf = vec![0u8; 8192];
+    let mut index = None;
+    let mut acked = false;
+    while !acked || (want_index && index.is_none()) {
+        // SAFETY: `buf` is a valid mutable 8192-byte buffer; `fd` is an open netlink socket.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "nbd netlink closed",
+            ));
+        }
+        let mut offset = 0usize;
+        let bytes = &buf[..n as usize];
+        while offset + 16 <= bytes.len() {
+            let len = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            if len < 16 || offset + len > bytes.len() {
+                break;
+            }
+            let kind = u16::from_ne_bytes(bytes[offset + 4..offset + 6].try_into().unwrap());
+            let payload = &bytes[offset + 16..offset + len];
+            if kind == libc::NLMSG_ERROR as u16 {
+                if payload.len() < 4 {
+                    return Err(io::Error::other("short nbd netlink error"));
+                }
+                let err = i32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                if err != 0 {
+                    return Err(io::Error::from_raw_os_error(-err));
+                }
+                acked = true;
+            } else if kind != libc::NLMSG_DONE as u16 && payload.len() >= 4 {
+                if let Some(value) = nla_u32_at(&payload[4..], NBD_ATTR_INDEX)
+                    .or_else(|| nla_u32_at(&payload[4..], CTRL_ATTR_FAMILY_ID))
+                {
+                    index = Some(value);
+                }
+            }
+            offset += (len + 3) & !3;
+        }
+    }
+    if want_index {
+        index.ok_or_else(|| io::Error::other("nbd netlink reply had no index"))
+    } else {
+        Ok(0)
+    }
+}
+
+fn nbd_family_id(fd: RawFd, port: u32) -> io::Result<u16> {
+    let payload = genl_payload(CTRL_CMD_GETFAMILY, |buf| {
+        nla_str(buf, CTRL_ATTR_FAMILY_NAME, "nbd");
+    });
+    let message = nlmsg(
+        GENL_ID_CTRL,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+        1,
+        port,
+        &payload,
+    );
+    netlink_send(fd, &message)?;
+    Ok(read_netlink(fd, true)? as u16)
+}
+
+fn nbd_netlink_connect(
+    index: Option<u32>,
+    size: u64,
+    blocksize: u32,
+    flags: u64,
+    timeout: Option<u64>,
+    sock_fd: RawFd,
+) -> u32 {
+    let (fd, port) = netlink_socket();
+    let family = nbd_family_id(fd.as_raw_fd(), port)
+        .unwrap_or_else(|err| die_io("nbd netlink is unavailable; load the nbd module", err));
+    let payload = genl_payload(NBD_CMD_CONNECT, |buf| {
+        if let Some(index) = index {
+            nla_u32(buf, NBD_ATTR_INDEX, index);
+        }
+        nla_u64(buf, NBD_ATTR_SIZE_BYTES, size);
+        nla_u64(buf, NBD_ATTR_BLOCK_SIZE_BYTES, blocksize as u64);
+        if let Some(timeout) = timeout.filter(|sec| *sec > 0) {
+            nla_u64(buf, NBD_ATTR_TIMEOUT, timeout);
+        }
+        nla_u64(buf, NBD_ATTR_SERVER_FLAGS, flags);
+        nla_nest(buf, NBD_ATTR_SOCKETS, |buf| {
+            nla_nest(buf, NBD_SOCK_ITEM, |buf| {
+                nla_u32(buf, NBD_SOCK_FD, sock_fd as u32);
+            });
+        });
+    });
+    let message = nlmsg(
+        family,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+        2,
+        port,
+        &payload,
+    );
+    netlink_send(fd.as_raw_fd(), &message).unwrap_or_else(|err| die_io("send nbd connect", err));
+    read_netlink(fd.as_raw_fd(), true).unwrap_or_else(|err| die_io("nbd connect", err))
+}
+
+fn nbd_netlink_disconnect(index: u32) -> io::Result<()> {
+    let (fd, port) = netlink_socket();
+    let family = nbd_family_id(fd.as_raw_fd(), port)?;
+    let payload = genl_payload(NBD_CMD_DISCONNECT, |buf| {
+        nla_u32(buf, NBD_ATTR_INDEX, index);
+    });
+    let message = nlmsg(
+        family,
+        (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+        2,
+        port,
+        &payload,
+    );
+    netlink_send(fd.as_raw_fd(), &message)?;
+    read_netlink(fd.as_raw_fd(), false).map(|_| ())
+}
+
+/// Ask the kernel to pull the block map and allocation bitmap into the page
+/// cache. `POSIX_FADV_WILLNEED` returns without waiting for the read.
+fn advise_willneed(fd: RawFd, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Advisory page-cache hint taking only integer fd/offset/len arguments.
+    let _ = unsafe {
+        libc::posix_fadvise(
+            fd,
+            offset as libc::off_t,
+            len as libc::off_t,
+            libc::POSIX_FADV_WILLNEED,
+        )
+    };
+}
+
+fn advise_map_and_alloc(fd: RawFd, info: &CubestorHeader) {
+    for chunk in 0..info.chunk_count.max(1) {
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk,
+        );
+        advise_willneed(fd, meta, map_bytes(info.nentries));
+        advise_willneed(
+            fd,
+            chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+            bitmap_bytes(info.nentries),
+        );
+    }
+}
+
+fn materialize_local(local_dir: &str, shared_dir: &str, name: &str) {
+    check_valid_name(name);
+    if same_directory(local_dir, shared_dir) {
+        die("local-dir and shared-dir must be different directories");
+    }
+    let shared_path = path_join_str(shared_dir, name);
+    let local_path = path_join_str(local_dir, name);
+
+    // Fast path: when a valid local overlay is already present, verify shared
+    // exists via metadata only, without opening or reading the shared header on
+    // remote FUSE storage. Only the slow paths below need the shared image.
+    let existing_local = match open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => die_io(format!("open {local_path}"), e),
+        Ok(local_fd) => {
+            let local_stat = fstat_fd(local_fd.as_raw_fd())
+                .unwrap_or_else(|e| die_io(format!("fstat {local_path}"), e));
+            if (local_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                die(format!("{local_path} is not a regular file"));
+            }
+            let mut stamp = [0u8; CUBESTOR_OFF_MAGIC + 8];
+            let unpublished = pread_full(local_fd.as_raw_fd(), &mut stamp, 0).is_err()
+                || &stamp[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8] != CUBESTOR_MAGIC;
+            if !unpublished {
+                let local_info = load_info(local_fd.as_raw_fd(), &local_path);
+                if local_info.local_header_present && local_info.name_str() == name {
+                    let shared_meta = fs::metadata(&shared_path)
+                        .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
+                    if local_stat.st_dev == shared_meta.dev()
+                        && local_stat.st_ino == shared_meta.ino()
+                    {
+                        die(format!("{local_path} and {shared_path} are the same file"));
+                    }
+                    // The local map and allocation bitmap are what the daemon
+                    // reads next. Shared still supplies cold pages and any
+                    // allocation pages the local has not loaded; the shared map
+                    // and bitmap are only needed again by a later sync, which
+                    // reopens the shared image anyway.
+                    advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
+                    return;
+                }
+            }
+            Some((local_fd, local_stat))
+        }
+    };
+
+    let shared_fd = open_path(Path::new(&shared_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {shared_path}"), e));
+    let shared_info = load_info(shared_fd.as_raw_fd(), &shared_path);
+    let shared_stat = fstat_fd(shared_fd.as_raw_fd())
+        .unwrap_or_else(|e| die_io(format!("fstat {shared_path}"), e));
+
+    let needs_replace = match existing_local {
+        None => false,
+        Some((local_fd, local_stat)) => {
+            if local_stat.st_dev == shared_stat.st_dev && local_stat.st_ino == shared_stat.st_ino {
+                die(format!("{local_path} and {shared_path} are the same file"));
+            }
+            if export_name_mapped(name, &[local_dir]) {
+                die(format!("{local_path} is mapped to a device"));
+            }
+            match lock_file_try(local_fd.as_raw_fd()) {
+                Ok(true) => {}
+                Ok(false) => die(format!("{local_path} is in use")),
+                Err(e) => die_io(format!("flock {local_path}"), e),
+            }
+            drop(local_fd);
+            true
+        }
+    };
+    if needs_replace {
+        fs::remove_file(&local_path).unwrap_or_else(|e| die_io(format!("unlink {local_path}"), e));
+        fsync_dir(Path::new(local_dir)).unwrap_or_else(|e| die_io(format!("fsync {local_dir}"), e));
+    }
+
+    let local_fd = match open_path(
+        Path::new(&local_path),
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+        0o644,
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+            let fd = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap_or_else(|err| die_io(format!("open {local_path}"), err));
+            let info = load_info(fd.as_raw_fd(), &local_path);
+            if info.local_header_present && info.name_str() == name {
+                advise_map_and_alloc(fd.as_raw_fd(), &info);
+                advise_map_and_alloc(shared_fd.as_raw_fd(), &shared_info);
+                return;
+            }
+            die(format!("{local_path} already exists"));
+        }
+        Err(e) => die_io(format!("create {local_path}"), e),
+    };
+    if let Err(e) = lock_file_ex(local_fd.as_raw_fd()) {
+        die_io(format!("flock {local_path}"), e);
+    }
+    let abandon = |msg: String| -> ! {
+        let _ = fs::remove_file(&local_path);
+        let _ = fsync_dir(Path::new(local_dir));
+        die(msg);
+    };
+    let end = volume_image_len(
+        shared_info.chunk_meta_offset,
+        shared_info.chunk_meta_bytes,
+        shared_info.chunk_blocks,
+        shared_info.block_size,
+        shared_info.chunk_count,
+    );
+    // SAFETY: `local_fd` is a valid open writable local image descriptor.
+    if unsafe { libc::ftruncate(local_fd.as_raw_fd(), end as libc::off_t) } < 0 {
+        abandon(format!(
+            "ftruncate {local_path}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // Allocation pages and the delta bitmap stay holes. alloc_loaded_pages
+    // starts at 0; the daemon fills a prefix from shared the first time it
+    // needs one of those pages. Skip the 64 KiB alignment hole on standard
+    // images (`header_size == 4096, journal_size == 0`) so cross-filesystem
+    // prepare does not copy 56 KiB of zeros from shared storage; only copy
+    // extended header tails, global metadata, or reserved journal/extra ranges.
+    let mut copied_prefix = false;
+    let hdr_tail_from = CUBESTOR_HEADER_SIZE as u64;
+    let hdr_tail_end = u64::from(shared_info.header_size).min(shared_info.local_header_begin);
+    if hdr_tail_end > hdr_tail_from {
+        if let Err(e) = copy_range_timed(
+            shared_fd.as_raw_fd(),
+            local_fd.as_raw_fd(),
+            hdr_tail_from,
+            hdr_tail_end - hdr_tail_from,
+        ) {
+            abandon(e);
+        }
+        copied_prefix = true;
+    }
+    if shared_info.global_meta_bytes > 0 {
+        if let Err(e) = copy_range_timed(
+            shared_fd.as_raw_fd(),
+            local_fd.as_raw_fd(),
+            shared_info.global_meta_offset,
+            shared_info.global_meta_bytes,
+        ) {
+            abandon(e);
+        }
+        copied_prefix = true;
+    }
+    let prefix_from = shared_info
+        .local_header_begin
+        .saturating_add(CUBESTOR_HEADER_SIZE as u64);
+    let align = data_alignment(shared_info.block_size);
+    let standard_meta_end = (prefix_from + shared_info.journal_size).div_ceil(align) * align;
+    let copy_until = if shared_info.chunk_meta_offset > standard_meta_end {
+        shared_info.chunk_meta_offset
+    } else {
+        prefix_from.saturating_add(shared_info.journal_size)
+    };
+    if copy_until > prefix_from {
+        if let Err(e) = copy_range_timed(
+            shared_fd.as_raw_fd(),
+            local_fd.as_raw_fd(),
+            prefix_from,
+            copy_until - prefix_from,
+        ) {
+            abandon(e);
+        }
+        copied_prefix = true;
+    }
+    if shared_info.data_verify() {
+        for chunk in 0..shared_info.chunk_count.max(1) {
+            let meta = chunk_meta_begin(
+                shared_info.chunk_meta_offset,
+                shared_info.chunk_meta_bytes,
+                shared_info.chunk_blocks,
+                shared_info.block_size,
+                chunk,
+            );
+            let crc_begin = chunk_crc_begin(meta, shared_info.chunk_blocks, shared_info.block_size);
+            if let Err(e) = copy_range_timed(
+                shared_fd.as_raw_fd(),
+                local_fd.as_raw_fd(),
+                crc_begin,
+                crc_bytes(shared_info.chunk_blocks),
+            ) {
+                abandon(e);
+            }
+        }
+        copied_prefix = true;
+    }
+    if copied_prefix {
+        if let Err(e) = fdatasync_fd(local_fd.as_raw_fd()) {
+            abandon(format!("fdatasync {local_path}: {e}"));
+        }
+    }
+    // Tests stop here to prove a crash cannot publish the header first.
+    crash_at("prepare-before-header");
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    if let Err(e) = pread_full(shared_fd.as_raw_fd(), &mut raw, 0) {
+        abandon(format!("read header {shared_path}: {e}"));
+    }
+    // Keep every byte this version does not define. A prepared local is not a
+    // published baseline, and it has not itself been synced.
+    set_global_flag(&mut raw, CUBESTOR_G_F_FULL, false);
+    patch_u64(&mut raw, CUBESTOR_OFF_LAST_SYNC_TIME, 0);
+    let mut local_info = shared_info.clone();
+    set_name(&mut local_info.name, name);
+    local_info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    local_info.base_uuid = [0u8; CUBESTOR_ID_HASH_LEN];
+    local_info.base_name = [0u8; cubestor::backend::overlay::format::CUBESTOR_UUID_SIZE];
+    local_info.alloc_loaded_pages = 0;
+    local_info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+    local_info.global_flags &= !CUBESTOR_G_F_FULL;
+    local_info.local_flags = if (local_info.local_flags & CUBESTOR_L_F_FOLLOW) != 0 {
+        CUBESTOR_L_F_FOLLOW
+    } else {
+        0
+    };
+    // A FULL shared file is already a complete baseline. The new local has no
+    // private data yet, so sync publishes only pages written after prepare.
+    if (shared_info.global_flags & CUBESTOR_G_F_FULL) != 0 {
+        local_info.local_flags |= CUBESTOR_L_F_DELTA;
+    }
+    local_info.local_header_present = true;
+    local_info.last_sync_time = 0;
+    local_info.last_meta_write_time = unix_time();
+    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+    local_info.store_local(&mut local);
+    // Write local header before publishing CUBESTOR_MAGIC at offset 0 so an
+    // interrupted prepare never exposes a magic-stamped file missing local metadata.
+    if let Err(e) = pwrite_full(local_fd.as_raw_fd(), &local, local_info.local_header_begin) {
+        abandon(format!("write local header {local_path}: {e}"));
+    }
+    if let Err(e) = pwrite_full(local_fd.as_raw_fd(), &raw, 0) {
+        abandon(format!("write header {local_path}: {e}"));
+    }
+    if let Err(e) = fdatasync_fd(local_fd.as_raw_fd()) {
+        abandon(format!("fdatasync {local_path}: {e}"));
+    }
+    drop(local_fd);
+    fsync_dir(Path::new(local_dir)).unwrap_or_else(|e| die_io(format!("fsync {local_dir}"), e));
+    // A new local leaves both regions as holes. The bytes the daemon will
+    // read are the shared block map and allocation bitmap. The two files
+    // share this layout, so the local header's offsets name the shared ranges.
+    advise_map_and_alloc(shared_fd.as_raw_fd(), &local_info);
+    say!("prepared {local_path} blocks {}", local_info.block_count);
+}
+
+fn advise_ready_local(local_dir: &str, name: &str) -> bool {
+    let local_path = path_join_str(local_dir, name);
+    let local_fd = match open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => die_io(format!("open {local_path}"), error),
+        Ok(fd) => fd,
+    };
+    let local_stat = fstat_fd(local_fd.as_raw_fd())
+        .unwrap_or_else(|error| die_io(format!("fstat {local_path}"), error));
+    if (local_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        die(format!("{local_path} is not a regular file"));
+    }
+    let mut stamp = [0u8; CUBESTOR_OFF_MAGIC + 8];
+    let unpublished = pread_full(local_fd.as_raw_fd(), &mut stamp, 0).is_err()
+        || &stamp[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8] != CUBESTOR_MAGIC;
+    if unpublished {
+        return false;
+    }
+    let local_info = load_info(local_fd.as_raw_fd(), &local_path);
+    if !(local_info.local_header_present && local_info.name_str() == name) {
+        return false;
+    }
+    advise_map_and_alloc(local_fd.as_raw_fd(), &local_info);
+    true
+}
+
+fn prepare_store_export(local_dir: &str, store: &dyn SharedStore, label: &str, name: &str) {
+    if advise_ready_local(local_dir, name) {
+        match store.open_volume(name, false) {
+            Ok(_) => {}
+            Err(error) if error.errno == libc::ENOENT => {
+                die(format!("open {label}/{name}: not found"));
+            }
+            Err(error) => die(store_error(&format!("open {label}/{name}"), error)),
+        }
+        return;
+    }
+    let staged = stage_shared_volume(store, name, true);
+    let shared_dir = staged
+        .dir
+        .to_str()
+        .unwrap_or_else(|| die("temporary path is not utf-8"));
+    materialize_local(local_dir, shared_dir, name);
+}
+
+fn cmd_prepare(args: &[String]) {
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut names: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            "--name" => names.push(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let local_dir = pick(local_dir, default_local());
+    let Some(local_dir) = local_dir else {
+        die("prepare needs --local-dir, --shared-dir, and --name");
+    };
+    if names.is_empty() {
+        die("prepare needs --local-dir, --shared-dir, and --name");
+    }
+    match resolve_shared(shared_dir) {
+        Some(SharedEnd::Directory(shared_dir)) => {
+            for name in names {
+                materialize_local(local_dir, &shared_dir, name);
+            }
+        }
+        Some(SharedEnd::Store(store, label)) => {
+            for name in names {
+                prepare_store_export(local_dir, store.as_ref(), &label, name);
+            }
+        }
+        None => die("prepare needs --local-dir, --shared-dir, and --name"),
+    }
+}
+
+fn cmd_local_prepare(_args: &[String]) {}
+
+fn resolve_attach_volume_dirs<F>(
+    socket: &str,
+    cfg_socket: Option<&str>,
+    cfg_dirs: Option<(&str, &str)>,
+    fallback: F,
+) -> Option<(String, String)>
+where
+    F: FnOnce(&str) -> Option<(String, String)>,
+{
+    if let Some((local, shared)) = cfg_dirs {
+        if !local.is_empty()
+            && !shared.is_empty()
+            && (cfg_socket.is_none() || cfg_socket == Some(socket))
+        {
+            return Some((local.to_string(), shared.to_string()));
+        }
+    }
+    fallback(socket).filter(|(local, shared)| !local.is_empty() && !shared.is_empty())
+}
+
+fn find_server_volume_dirs(socket: &str) -> Option<(String, String)> {
+    let (_pid, argv) = find_server_endpoint(socket)?;
+    let (cfg, _) = cubestor::config::load(&argv).ok()?;
+    match cfg.backend {
+        cubestor::config::BackendConfig::Overlay {
+            local_dir,
+            shared_dir,
+            ..
+        } => {
+            if local_dir.as_os_str().is_empty() || shared_dir.as_os_str().is_empty() {
+                return None;
+            }
+            Some((
+                local_dir.to_string_lossy().into_owned(),
+                shared_dir.to_string_lossy().into_owned(),
+            ))
+        }
+        cubestor::config::BackendConfig::Local { .. } => None,
+    }
+}
+
+fn daemon_volume_dirs(socket: &str) -> Option<(String, String)> {
+    let cfg_dirs = default_local().zip(default_shared());
+    resolve_attach_volume_dirs(socket, default_socket(), cfg_dirs, find_server_volume_dirs)
+}
+
+struct NvmeNamespace {
+    controller: String,
+    device: String,
+    name: String,
+    nqn: String,
+    size: u64,
+    blocksize: u64,
+    readonly: bool,
+}
+
+fn read_sysfs_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn is_nvme_namespace(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("nvme") else {
+        return false;
+    };
+    let Some((controller, ns)) = rest.split_once('n') else {
+        return false;
+    };
+    !controller.is_empty()
+        && controller.bytes().all(|b| b.is_ascii_digit())
+        && !ns.is_empty()
+        && ns.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelDevice {
+    Nbd,
+    Nvme,
+}
+
+fn kernel_device_kind(dev: &str) -> Option<KernelDevice> {
+    let name = device_base(dev);
+    if is_nbd_disk_bytes(name.as_bytes()) {
+        Some(KernelDevice::Nbd)
+    } else if is_nvme_namespace(name) {
+        Some(KernelDevice::Nvme)
+    } else {
+        None
+    }
+}
+
+fn nvme_device_matches(device: &str, ns: &NvmeNamespace) -> bool {
+    device_base(device) == device_base(&ns.device)
+}
+
+fn nvme_address_matches(address: &str, listen: &str) -> bool {
+    let Some((host, port)) = listen
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .or_else(|| listen.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let mut host_ok = false;
+    let mut port_ok = false;
+    for part in address.split(',') {
+        if let Some(value) = part.strip_prefix("traddr=") {
+            host_ok = value == host;
+        } else if let Some(value) = part.strip_prefix("trsvcid=") {
+            port_ok = value == port;
+        }
+    }
+    host_ok && port_ok
+}
+
+fn cubestor_nvme_namespaces() -> Vec<NvmeNamespace> {
+    cubestor_nvme_namespaces_for(default_nvme_listen().as_deref())
+}
+
+fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
+    let mut found = Vec::new();
+    let Ok(controllers) = fs::read_dir("/sys/class/nvme") else {
+        return found;
+    };
+    for controller in controllers.flatten() {
+        let dir = controller.path();
+        let Some(ctrl_name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_nvme_namespace(ctrl_name) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("subsysnqn")) else {
+            continue;
+        };
+        let nqn = raw.trim();
+        let Some(export) = cubestor::frontend::nvme::export_from_nqn(nqn) else {
+            continue;
+        };
+        if let Some(listen) = listen {
+            let Ok(address) = fs::read_to_string(dir.join("address")) else {
+                continue;
+            };
+            if !nvme_address_matches(address.trim(), listen) {
+                continue;
+            }
+        }
+        let Ok(children) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let devname = child.file_name();
+            let Some(devname) = devname.to_str() else {
+                continue;
+            };
+            if !is_nvme_namespace(devname) {
+                continue;
+            }
+            let block = Path::new("/sys/class/block").join(devname);
+            let sectors = read_sysfs_u64(&block.join("size")).unwrap_or(0);
+            let blocksize = read_sysfs_u64(&block.join("queue/logical_block_size")).unwrap_or(512);
+            let readonly = read_sysfs_u64(&block.join("ro")).unwrap_or(0) != 0;
+            found.push(NvmeNamespace {
+                controller: ctrl_name.to_string(),
+                device: format!("/dev/{devname}"),
+                name: export.to_string(),
+                nqn: nqn.to_string(),
+                size: sectors.saturating_mul(512),
+                blocksize,
+                readonly,
+            });
+        }
+    }
+    found.sort_by(|left, right| left.device.cmp(&right.device));
+    found.dedup_by(|left, right| left.device == right.device);
+    found
+}
+
+const NVME_FABRICS_DEV: &str = "/dev/nvme-fabrics";
+
+struct NvmeConnectOpts<'a> {
+    traddr: &'a str,
+    trsvcid: u16,
+    nqn: &'a str,
+    hostnqn: Option<&'a str>,
+    hostid: Option<&'a str>,
+    reconnect_delay: Option<u32>,
+    ctrl_loss_tmo: Option<i32>,
+    keep_alive_tmo: Option<u32>,
+    nr_io_queues: Option<u32>,
+}
+
+fn format_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> String {
+    let mut s = format!(
+        "transport=tcp,traddr={},trsvcid={},nqn={}",
+        opts.traddr, opts.trsvcid, opts.nqn
+    );
+    if let Some(hostnqn) = opts.hostnqn {
+        s.push_str(",hostnqn=");
+        s.push_str(hostnqn);
+    }
+    if let Some(hostid) = opts.hostid {
+        s.push_str(",hostid=");
+        s.push_str(hostid);
+    }
+    if let Some(delay) = opts.reconnect_delay {
+        s.push_str(&format!(",reconnect_delay={delay}"));
+    }
+    if let Some(tmo) = opts.ctrl_loss_tmo {
+        s.push_str(&format!(",ctrl_loss_tmo={tmo}"));
+    }
+    if let Some(kato) = opts.keep_alive_tmo {
+        s.push_str(&format!(",keep_alive_tmo={kato}"));
+    }
+    if let Some(queues) = opts.nr_io_queues {
+        s.push_str(&format!(",nr_io_queues={queues}"));
+    }
+    s
+}
+
+fn parse_nvme_fabrics_instance(reply: &str) -> Option<u32> {
+    for part in reply.trim().split(',') {
+        if let Some(val) = part.trim().strip_prefix("instance=") {
+            return val.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn read_nvme_host_file(path: &str) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val = raw.trim();
+    if val.is_empty() || val.contains(',') || val.contains('\n') || val.contains('\0') {
+        return None;
+    }
+    Some(val.to_string())
+}
+
+fn parse_nvme_u32_opt(flag: &str, raw: &str, min: u32) -> u32 {
+    match raw.parse::<u32>() {
+        Ok(v) if v >= min => v,
+        _ => die(format!("invalid {flag} value '{raw}'")),
+    }
+}
+
+fn parse_nvme_ctrl_loss_tmo(raw: &str) -> i32 {
+    match raw.parse::<i32>() {
+        Ok(v) if v >= -1 => v,
+        _ => die(format!("invalid --ctrl-loss-tmo value '{raw}'")),
+    }
+}
+
+fn nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Option<u32> {
+    let payload = format_nvme_fabrics_connect(opts);
+    let fd = match open_path(
+        Path::new(NVME_FABRICS_DEV),
+        libc::O_RDWR | libc::O_CLOEXEC,
+        0,
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            die(format!(
+                "open {NVME_FABRICS_DEV}: not found (is the nvme_tcp / nvme_fabrics kernel module loaded?)"
+            ));
+        }
+        Err(err) => die_io(format!("open {NVME_FABRICS_DEV}"), err),
+    };
+    let bytes = payload.as_bytes();
+    loop {
+        // SAFETY: `fd` is an open `/dev/nvme-fabrics` fd and `bytes` is a valid slice.
+        let rc = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            die_io(format!("nvme connect {}", opts.nqn), err);
+        }
+        if rc as usize != bytes.len() {
+            die(format!(
+                "nvme connect {}: short write to {NVME_FABRICS_DEV} ({rc}/{})",
+                opts.nqn,
+                bytes.len()
+            ));
+        }
+        break;
+    }
+    let mut reply = [0u8; 256];
+    let n = loop {
+        // SAFETY: `fd` is open and `reply` is a valid 256-byte mutable buffer.
+        let rc = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                reply.as_mut_ptr().cast::<libc::c_void>(),
+                reply.len(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        break rc as usize;
+    };
+    let text = String::from_utf8_lossy(&reply[..n]);
+    parse_nvme_fabrics_instance(&text)
+}
+
+fn nvme_delete_controller(controller: &str) {
+    let path = Path::new("/sys/class/nvme")
+        .join(controller)
+        .join("delete_controller");
+    let fd = match open_path(&path, libc::O_WRONLY | libc::O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => die_io(format!("open {}", path.display()), err),
+    };
+    let one = b"1";
+    loop {
+        // SAFETY: `fd` is an open sysfs fd and `one` is a valid 1-byte slice.
+        let rc = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                one.as_ptr().cast::<libc::c_void>(),
+                one.len(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::NotFound {
+                return;
+            }
+            die_io(format!("write {}", path.display()), err);
+        }
+        break;
+    }
+}
+
+/// Read the namespace that just appeared under one controller.
+///
+/// `/dev/nvme-fabrics` returns `instance=<N>` before `nvme<N>n1` is linked in
+/// sysfs. Require `sectors > 0` (every valid Cubestor export is non-empty) and,
+/// while `require_dev_node` is set, wait for `devtmpfs` to expose `/dev/<devname>`
+/// so callers never see a transient `size=0` or `ENOENT`.
+fn namespace_on_controller(
+    ctrl_name: &str,
+    nqn: &str,
+    require_dev_node: bool,
+) -> Option<NvmeNamespace> {
+    let dir = Path::new("/sys/class/nvme").join(ctrl_name);
+    let raw = fs::read_to_string(dir.join("subsysnqn")).ok()?;
+    if raw.trim() != nqn {
+        return None;
+    }
+    let export = cubestor::frontend::nvme::export_from_nqn(nqn)?;
+    let children = fs::read_dir(&dir).ok()?;
+    for child in children.flatten() {
+        let devname = child.file_name();
+        let Some(devname) = devname.to_str() else {
+            continue;
+        };
+        if !is_nvme_namespace(devname) {
+            continue;
+        };
+        let block = Path::new("/sys/class/block").join(devname);
+        let sectors = read_sysfs_u64(&block.join("size")).unwrap_or(0);
+        if sectors == 0 {
+            continue;
+        }
+        let device = format!("/dev/{devname}");
+        if require_dev_node && !Path::new(&device).exists() {
+            continue;
+        }
+        let blocksize = read_sysfs_u64(&block.join("queue/logical_block_size")).unwrap_or(512);
+        let readonly = read_sysfs_u64(&block.join("ro")).unwrap_or(0) != 0;
+        return Some(NvmeNamespace {
+            controller: ctrl_name.to_string(),
+            device,
+            name: export.to_string(),
+            nqn: nqn.to_string(),
+            size: sectors.saturating_mul(512),
+            blocksize,
+            readonly,
+        });
+    }
+    None
+}
+
+/// Fast O(1) lookup of a single NVMe namespace device (`/dev/nvmeXnY`) via its
+/// direct controller `/sys/class/nvme/nvmeX` before falling back to a full scan.
+fn nvme_namespace_by_device(device: &str, listen: Option<&str>) -> Option<NvmeNamespace> {
+    let devname = device_base(device);
+    let rest = devname.strip_prefix("nvme")?;
+    let (ctrl_idx, _) = rest.split_once('n')?;
+    if ctrl_idx.is_empty() || !ctrl_idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ctrl_name = format!("nvme{ctrl_idx}");
+    let dir = Path::new("/sys/class/nvme").join(&ctrl_name);
+    if !dir.join(devname).exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(dir.join("subsysnqn")).ok()?;
+    let nqn = raw.trim();
+    let export = cubestor::frontend::nvme::export_from_nqn(nqn)?;
+    if let Some(listen) = listen {
+        let address = fs::read_to_string(dir.join("address")).ok()?;
+        if !nvme_address_matches(address.trim(), listen) {
+            return None;
+        }
+    }
+    let block = Path::new("/sys/class/block").join(devname);
+    let sectors = read_sysfs_u64(&block.join("size")).unwrap_or(0);
+    let blocksize = read_sysfs_u64(&block.join("queue/logical_block_size")).unwrap_or(512);
+    let readonly = read_sysfs_u64(&block.join("ro")).unwrap_or(0) != 0;
+    Some(NvmeNamespace {
+        controller: ctrl_name,
+        device: format!("/dev/{devname}"),
+        name: export.to_string(),
+        nqn: nqn.to_string(),
+        size: sectors.saturating_mul(512),
+        blocksize,
+        readonly,
+    })
+}
+
+fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNamespace {
+    let ctrl = instance.map(|n| format!("nvme{n}"));
+    let started = mono_ns();
+    let dev_node_grace = started + 500_000_000;
+    let deadline = started + 5_000_000_000;
+    loop {
+        let now = mono_ns();
+        let require_dev = now < dev_node_grace;
+        let found = if let Some(ctrl) = &ctrl {
+            namespace_on_controller(ctrl, nqn, require_dev)
+        } else {
+            cubestor_nvme_namespaces_for(Some(listen))
+                .into_iter()
+                .find(|ns| {
+                    ns.nqn == nqn && ns.size > 0 && (!require_dev || Path::new(&ns.device).exists())
+                })
+        };
+        if let Some(ns) = found {
+            return ns;
+        }
+        if now >= deadline {
+            die(format!("nvme namespace for {nqn} did not appear"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Reports whether the specific NVMe controller is still present for `nqn`.
+///
+/// The kernel names NVMe controllers/namespaces from a global counter that is
+/// recycled as soon as a controller is removed. Checking both controller name
+/// and `subsysnqn` prevents a concurrent attach reusing `nvme<N>` for another
+/// export from making a detach hang until timeout.
+fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
+    let path = Path::new("/sys/class/nvme")
+        .join(controller)
+        .join("subsysnqn");
+    match fs::read_to_string(&path) {
+        Ok(raw) => raw.trim() == nqn,
+        Err(_) => false,
+    }
+}
+
+/// Waits until `controller` for `nqn` is gone.
+///
+/// Teardown order is namespace (gendisk) first, controller last, so the
+/// controller disappearing implies both are gone. Poll tightly at 1ms first so
+/// fast teardowns do not pay a 20ms tail sleep.
+fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
+    let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
+    let mut polls = 0u32;
+    while nvme_controller_present(controller, nqn) {
+        if mono_ns() >= deadline {
+            die(format!("{device} ({nqn}) did not disconnect"));
+        }
+        let step_ms = if polls < 20 { 1 } else { 5 };
+        polls = polls.saturating_add(1);
+        thread::sleep(Duration::from_millis(step_ms));
+    }
+}
+fn set_block_readonly(path: &str) {
+    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|err| die_io(format!("open {path}"), err));
+    let ro: libc::c_int = 1;
+    // SAFETY: `BLKROSET` expects a pointer to `libc::c_int` and `fd` is an open block device.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), BLKROSET, &ro) } == -1 {
+        die_io("BLKROSET", io::Error::last_os_error());
+    }
+}
+
+fn fence_volume(dir: Option<&str>, name: &str) {
+    let Some(dir) = (match dir {
+        Some(dir) => Some(dir),
+        None => default_data_dir(),
+    }) else {
+        return;
+    };
+    let path = path_join_str(dir, name);
+    let Ok(fd) = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
+        return;
+    };
+    if let Err(err) = lock_file_ex(fd.as_raw_fd()) {
+        die_io(format!("detach {name}"), err);
+    }
+}
+
+fn nvme_listen_addr(given: Option<&str>) -> String {
+    let owned = match given {
+        Some(value) => value.to_string(),
+        None => default_nvme_listen().unwrap_or_else(|| die("attach needs --listen")),
+    };
+    match cubestor::control::parse_endpoint(&owned) {
+        Ok(cubestor::control::ListenAddr::Tcp(addr)) => addr.to_string(),
+        Ok(cubestor::control::ListenAddr::Unix(_)) => die(format!(
+            "nvme listen '{owned}' must be a tcp loopback address"
+        )),
+        Err(err) => die(err),
+    }
+}
+
+fn cmd_nvme_attach(args: &[String]) {
+    let mut listen = None;
+    let mut name = None;
+    let mut readonly = false;
+    let mut reconnect_delay = None;
+    let mut ctrl_loss_tmo = None;
+    let mut keep_alive_tmo = None;
+    let mut io_queues = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = Some(need(args, &mut i)),
+            "--name" => name = Some(need(args, &mut i)),
+            "--readonly" => readonly = true,
+            "--reconnect-delay" => reconnect_delay = Some(need(args, &mut i)),
+            "--ctrl-loss-tmo" => ctrl_loss_tmo = Some(need(args, &mut i)),
+            "--keep-alive-tmo" => keep_alive_tmo = Some(need(args, &mut i)),
+            "--io-queues" | "--nr-io-queues" => io_queues = Some(need(args, &mut i)),
+            "--unix" | "--device" | "--timeout" | "--blocksize" => {
+                die(format!("{} is an nbd attach option", args[i]))
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name.filter(|value| !value.is_empty()) else {
+        die("attach needs --name");
+    };
+    let listen = nvme_listen_addr(listen);
+    if let Some(local) = default_local() {
+        match resolve_shared(None) {
+            Some(SharedEnd::Directory(shared)) => materialize_local(local, &shared, name),
+            Some(SharedEnd::Store(store, label)) => {
+                prepare_store_export(local, store.as_ref(), &label, name);
+            }
+            None => {}
+        }
+    }
+    let nqn = cubestor::frontend::nvme::nqn_for_export(name)
+        .unwrap_or_else(|| die(format!("export name '{name}' cannot be an nvme nqn")));
+    let endpoint = cubestor::control::parse_endpoint(&listen).unwrap_or_else(|err| die(err));
+    let cubestor::control::ListenAddr::Tcp(addr) = endpoint else {
+        die(format!(
+            "nvme listen '{listen}' must be a tcp loopback address"
+        ));
+    };
+    let ip = addr.ip().to_string();
+    let hostnqn = read_nvme_host_file("/etc/nvme/hostnqn");
+    let hostid = read_nvme_host_file("/etc/nvme/hostid");
+    let opts = NvmeConnectOpts {
+        traddr: &ip,
+        trsvcid: addr.port(),
+        nqn: &nqn,
+        hostnqn: hostnqn.as_deref(),
+        hostid: hostid.as_deref(),
+        reconnect_delay: reconnect_delay.map(|v| parse_nvme_u32_opt("--reconnect-delay", v, 1)),
+        ctrl_loss_tmo: ctrl_loss_tmo.map(parse_nvme_ctrl_loss_tmo),
+        keep_alive_tmo: keep_alive_tmo.map(|v| parse_nvme_u32_opt("--keep-alive-tmo", v, 0)),
+        nr_io_queues: io_queues.map(|v| parse_nvme_u32_opt("--io-queues", v, 1)),
+    };
+    let instance = nvme_fabrics_connect(&opts);
+    let ns = wait_nvme_namespace(&nqn, &listen, instance);
+    if readonly {
+        set_block_readonly(&ns.device);
+    }
+    println!("name {name}");
+    println!("device {}", ns.device);
+    println!("size {}", ns.size);
+    println!("blocksize {}", ns.blocksize);
+    println!("pid -");
+    println!(
+        "readonly {}",
+        if readonly || ns.readonly { "yes" } else { "no" }
+    );
+}
+
+fn cmd_nvme_devices(args: &[String]) {
+    if !args.is_empty() {
+        die("devices takes no options");
+    }
+    let plugin = default_plugin().unwrap_or("cubestor");
+    for ns in cubestor_nvme_namespaces() {
+        println!(
+            "{} size {} plugin {plugin} name {}",
+            device_base(&ns.device),
+            ns.size,
+            ns.name
+        );
+    }
+}
+
+fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
+    let mut seen = std::collections::HashSet::with_capacity(selected.len());
+    let mut unique: Vec<&NvmeNamespace> = Vec::with_capacity(selected.len());
+    for &ns in selected {
+        if seen.insert(ns.controller.as_str()) {
+            nvme_delete_controller(&ns.controller);
+            unique.push(ns);
+        }
+    }
+    for ns in unique {
+        wait_nvme_gone(&ns.controller, &ns.nqn, &ns.device);
+        fence_volume(local_dir, &ns.name);
+        say!("detached {}", ns.device);
+    }
+}
+
+fn cmd_attach(args: &[String]) {
+    let mut listen: Option<&str> = None;
+    let mut device: Option<&str> = None;
+    let mut export = "";
+    let mut timeout_arg: Option<&str> = None;
+    let mut block_arg: Option<&str> = None;
+    let mut readonly = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = Some(need(args, &mut i)),
+            "--device" => device = Some(need(args, &mut i)),
+            "--name" => export = need(args, &mut i),
+            "--timeout" => timeout_arg = Some(need(args, &mut i)),
+            "--blocksize" => block_arg = Some(need(args, &mut i)),
+            "--readonly" => readonly = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let listen = pick(listen, default_socket());
+    let Some(listen) = listen else {
+        die("attach needs --listen");
+    };
+
+    if !export.is_empty() {
+        if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
+            materialize_local(&local_dir, &shared_dir, export);
+        } else if default_socket().is_none_or(|s| s == listen) {
+            if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
+                (default_local(), resolve_shared(None))
+            {
+                prepare_store_export(local_dir, store.as_ref(), &label, export);
+            }
+        }
+    }
+
+    let mut sock = connect_endpoint(listen);
+    let (size, eflags, mut blocksize) = nbd_handshake_go(&mut sock, export);
+    if let Some(barg) = block_arg {
+        let b = match parse_size(barg) {
+            Ok(v) if matches!(v, 512 | 1024 | 2048 | 4096) => v as u32,
+            _ => die("blocksize must be 512, 1024, 2048, or 4096"),
+        };
+        blocksize = b;
+        if size % (blocksize as u64) != 0 {
+            die("export size is not a multiple of the block size");
+        }
+    }
+
+    let requested = device.map(|dev| nbd_index(device_base(&normalize_device_path(dev))));
+    let mut flags = (eflags as u64) | (NBD_FLAG_HAS_FLAGS as u64);
+    if readonly {
+        flags |= NBD_FLAG_READ_ONLY as u64;
+    }
+    let timeout = timeout_arg.and_then(|value| value.parse::<u64>().ok());
+    let index = nbd_netlink_connect(requested, size, blocksize, flags, timeout, sock.as_raw_fd());
+    drop(sock);
+    let nbd_name = format!("nbd{index}");
+    let path = format!("/dev/{nbd_name}");
+
+    let started = mono_ns();
+    let deadline = started + 5_000_000_000;
+    loop {
+        if nbd_size_sectors(&nbd_name) > 0 {
+            set_nbd_nomerges(&nbd_name);
+            break;
+        }
+        if mono_ns() >= deadline {
+            let _ = nbd_netlink_disconnect(index);
+            remove_binding(&nbd_name);
+            die(format!("{path} did not become ready"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let binding = attach_binding(listen, export);
+    write_binding(&nbd_name, &binding);
+    if readonly {
+        let fd = open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+            .unwrap_or_else(|err| die_io(format!("open {path}"), err));
+        let ro: libc::c_int = 1;
+        // SAFETY: `BLKROSET` expects a pointer to `libc::c_int` and `fd` is an open block device.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), BLKROSET, &ro) } == -1 {
+            die_io("BLKROSET", io::Error::last_os_error());
+        }
+    }
+
+    println!("name {}", if !export.is_empty() { export } else { "-" });
+    println!("device {path}");
+    println!("size {size}");
+    println!("blocksize {blocksize}");
+    println!("pid -");
+    println!(
+        "readonly {}",
+        if (flags & (NBD_FLAG_READ_ONLY as u64)) != 0 {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+}
+
+// ============================================================================
+// Process & socket inspection (supports both `cubenbd` and `nbdkit`)
+// ============================================================================
+
+fn read_cmdline(pid: i32) -> Option<Vec<String>> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in raw.split(|&b| b == 0) {
+        if !part.is_empty() {
+            out.push(String::from_utf8_lossy(part).into_owned());
+        } else if out.is_empty() {
+            return None;
+        }
+    }
+    // Note: an empty "" argument (e.g. `--name ""`) produces an empty slice in middle!
+    // Re-parse preserving interior empty args while dropping only the trailing NUL:
+    let trimmed = raw.strip_suffix(&[0]).unwrap_or(&raw);
+    let args: Vec<String> = trimmed
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if args.is_empty() {
+        None
+    } else {
+        Some(args)
+    }
+}
+
+fn path_base_str(p: &str) -> &str {
+    let b = p.rsplit('/').next().unwrap_or(p);
+    if b.is_empty() {
+        p
+    } else {
+        b
+    }
+}
+
+/// Loads `(socket, plugin, data_dir)` from a cubestor config file.
+/// Reuses the already-loaded `TOOL_CONFIG` when `path` matches, avoiding disk I/O.
+#[cfg(test)]
+fn config_info(path: &str) -> Option<(String, String, String)> {
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(cfg) = tool_config() {
+        if cfg.config_path == path {
+            let socket = if cfg.socket == "-" {
+                String::new()
+            } else {
+                cfg.socket.clone()
+            };
+            let (plugin, data_dir) = match &cfg.backend {
+                StoredBackend::Overlay { local, .. } => ("cubestor".to_string(), local.clone()),
+                StoredBackend::Local { dir } => ("local".to_string(), dir.clone()),
+            };
+            return Some((socket, plugin, data_dir));
+        }
+    }
+    let argv = vec![
+        "cubestorcli".to_string(),
+        "--config".to_string(),
+        path.to_string(),
+    ];
+    let (cfg, _) = cubestor::config::load(&argv).ok()?;
+    let socket = match cfg.frontend {
+        cubestor::config::FrontendConfig::Nbd(nbd) => nbd_config_endpoint(&nbd),
+        cubestor::config::FrontendConfig::Nvme(_) => String::new(),
+    };
+    let (plugin, data_dir) = match cfg.backend {
+        cubestor::config::BackendConfig::Overlay { local_dir, .. } => (
+            "cubestor".to_string(),
+            local_dir.to_string_lossy().into_owned(),
+        ),
+        cubestor::config::BackendConfig::Local { dir, .. } => {
+            ("local".to_string(), dir.to_string_lossy().into_owned())
+        }
+    };
+    Some((socket, plugin, data_dir))
+}
+
+struct ClientBinding {
+    socket: String,
+    name: String,
+    plugin: String,
+    local_dir: String,
+    pid: u32,
+}
+
+#[cfg(test)]
+fn parse_client_cmdline(argv: &[String]) -> ClientBinding {
+    let mut socket = String::new();
+    let mut name = String::new();
+    let mut config_path = String::new();
+    if argv.is_empty() {
+        return ClientBinding {
+            socket,
+            name,
+            plugin: String::new(),
+            local_dir: String::new(),
+            pid: 0,
+        };
+    }
+    let cmd = path_base_str(&argv[0]);
+    if cmd == "cubestorcli" {
+        let mut i = 1;
+        while i < argv.len() {
+            if (argv[i] == "-c" || argv[i] == "--config") && i + 1 < argv.len() {
+                i += 1;
+                config_path = argv[i].clone();
+            } else if let Some(v) = argv[i].strip_prefix("--config=") {
+                config_path = v.to_string();
+            } else if argv[i] == "--unix" && i + 1 < argv.len() {
+                i += 1;
+                socket = argv[i].clone();
+            } else if let Some(v) = argv[i].strip_prefix("--unix=") {
+                socket = v.to_string();
+            } else if argv[i] == "--listen" && i + 1 < argv.len() {
+                i += 1;
+                if socket.is_empty() {
+                    socket = argv[i].clone();
+                }
+            } else if let Some(v) = argv[i].strip_prefix("--listen=") {
+                if socket.is_empty() {
+                    socket = v.to_string();
+                }
+            } else if argv[i] == "--name" && i + 1 < argv.len() {
+                i += 1;
+                name = argv[i].clone();
+            } else if let Some(v) = argv[i].strip_prefix("--name=") {
+                name = v.to_string();
+            }
+            i += 1;
+        }
+    } else if cmd == "nbd-client" {
+        let mut i = 1;
+        while i < argv.len() {
+            if (argv[i] == "-unix" || argv[i] == "--unix") && i + 1 < argv.len() {
+                i += 1;
+                socket = argv[i].clone();
+            } else if (argv[i] == "-name" || argv[i] == "--name" || argv[i] == "-N")
+                && i + 1 < argv.len()
+            {
+                i += 1;
+                name = argv[i].clone();
+            }
+            i += 1;
+        }
+    }
+    let mut plugin = String::new();
+    let mut local_dir = String::new();
+    if !config_path.is_empty() {
+        if let Some((cfg_sock, cfg_plugin, cfg_dir)) = config_info(&config_path) {
+            if socket.is_empty() {
+                socket = cfg_sock;
+            }
+            plugin = cfg_plugin;
+            local_dir = cfg_dir;
+        }
+    }
+    if (plugin.is_empty() || local_dir.is_empty())
+        && !socket.is_empty()
+        && default_socket() == Some(socket.as_str())
+    {
+        if plugin.is_empty() {
+            if let Some(p) = default_plugin() {
+                plugin = p.to_string();
+            }
+        }
+        if local_dir.is_empty() {
+            if let Some(d) = default_data_dir() {
+                local_dir = d.to_string();
+            }
+        }
+    }
+    ClientBinding {
+        socket,
+        name,
+        plugin,
+        local_dir,
+        pid: 0,
+    }
+}
+
+fn collect_unix_inodes(want_path: &str) -> Vec<u64> {
+    let Ok(content) = fs::read_to_string("/proc/net/unix") else {
+        return Vec::new();
+    };
+    let want_canon = fs::canonicalize(want_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut inos = Vec::new();
+    for line in content.lines().skip(1) {
+        // Num RefCount Protocol Flags Type St Inode Path
+        let mut cols = line.split_whitespace();
+        let _num = cols.next();
+        let _refc = cols.next();
+        let _proto = cols.next();
+        let _flags = cols.next();
+        let _type = cols.next();
+        let _st = cols.next();
+        let Some(ino_s) = cols.next() else {
+            continue;
+        };
+        let Some(path_s) = cols.next() else {
+            continue;
+        };
+        if path_s == want_path || want_canon.as_deref() == Some(path_s) {
+            if let Ok(ino) = ino_s.parse::<u64>() {
+                inos.push(ino);
+            }
+        }
+    }
+    inos
+}
+
+fn process_has_socket(pid: i32, inos: &[u64]) -> bool {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let Ok(link) = fs::read_link(ent.path()) else {
+            continue;
+        };
+        let s = link.to_string_lossy();
+        if let Some(inner) = s.strip_prefix("socket:[").and_then(|x| x.strip_suffix(']')) {
+            if let Ok(ino) = inner.parse::<u64>() {
+                if inos.contains(&ino) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn read_comm(pid: i32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/comm")).ok()?;
+    let comm = String::from_utf8_lossy(&raw);
+    let comm = comm.trim();
+    if comm.is_empty() {
+        None
+    } else {
+        Some(comm.to_string())
+    }
+}
+
+fn is_server_comm(comm: &str) -> bool {
+    matches!(comm, "cubestord" | "cubenbd" | "nbdkit")
+}
+
+fn is_server_argv(argv: &[String]) -> bool {
+    !argv.is_empty() && is_server_comm(path_base_str(&argv[0]))
+}
+
+/// `true` when some other process holds the instance record's exclusive lock.
+///
+/// `cubestord` keeps that lock for its lifetime. Acquiring it means the record
+/// is stale; `EWOULDBLOCK` means the daemon that wrote it is still alive.
+fn instance_record_live(path: &Path) -> bool {
+    let Ok(fd) = open_path(path, libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
+        return false;
+    };
+    matches!(lock_file_try(fd.as_raw_fd()), Ok(false))
+}
+
+fn recorded_endpoint_matches(recorded: &str, want: &str) -> bool {
+    if endpoints_match(recorded, want) {
+        return true;
+    }
+    match (
+        cubestor::control::parse_endpoint(recorded),
+        cubestor::control::parse_endpoint(want),
+    ) {
+        (
+            Ok(cubestor::control::ListenAddr::Tcp(left)),
+            Ok(cubestor::control::ListenAddr::Tcp(right)),
+        ) => left == right,
+        _ => false,
+    }
+}
+
+fn collect_tcp_inodes(addr: SocketAddr) -> Vec<u64> {
+    let (path, local) = match addr {
+        SocketAddr::V4(v4) => (
+            "/proc/net/tcp",
+            format!(
+                "{:08X}:{:04X}",
+                u32::from_ne_bytes(v4.ip().octets()),
+                v4.port()
+            ),
+        ),
+        SocketAddr::V6(v6) => {
+            let mut hex = String::new();
+            for chunk in v6.ip().octets().chunks(4) {
+                let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                hex.push_str(&format!("{word:08X}"));
+            }
+            ("/proc/net/tcp6", format!("{hex}:{:04X}", v6.port()))
+        }
+    };
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut inos = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _sl = cols.next();
+        let Some(found) = cols.next() else {
+            continue;
+        };
+        let _remote = cols.next();
+        let state = cols.next();
+        if !found.eq_ignore_ascii_case(&local) || state != Some("0A") {
+            continue;
+        }
+        // tx, rx, tr, uid, timeout, inode
+        let Some(ino_s) = cols.nth(5) else {
+            continue;
+        };
+        if let Ok(ino) = ino_s.parse::<u64>() {
+            inos.push(ino);
+        }
+    }
+    inos
+}
+
+const INSTANCE_DIR: &str = "/run/cubestor/instances";
+
+/// Resolve a `cubestord` listen address from the instance record it writes at
+/// startup. The filename is the daemon pid, the body is the bound address, and
+/// the daemon holds an exclusive `flock` on the record for its lifetime — so
+/// matching endpoint + live flock + `cubestord` cmdline identifies the owner
+/// without parsing `/proc/net/tcp` or walking `/proc/<pid>/fd`.
+fn find_registered_server(endpoint: &str) -> Option<(i32, Vec<String>)> {
+    let entries = fs::read_dir(INSTANCE_DIR).ok()?;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = text.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        let recorded = body.trim();
+        if recorded.is_empty() || !recorded_endpoint_matches(recorded, endpoint) {
+            continue;
+        }
+        if !instance_record_live(&ent.path()) {
+            continue;
+        }
+        let Some(argv) = read_cmdline(pid) else {
+            continue;
+        };
+        if path_base_str(&argv[0]) != "cubestord" {
+            continue;
+        }
+        return Some((pid, argv));
+    }
+    None
+}
+
+fn find_server_by_inodes(inos: &[u64]) -> Option<(i32, Vec<String>)> {
+    if inos.is_empty() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return None;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = s.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // One short read per process. Only a daemon's fd table is walked.
+        let Some(comm) = read_comm(pid) else {
+            continue;
+        };
+        if !is_server_comm(&comm) || !process_has_socket(pid, inos) {
+            continue;
+        }
+        if let Some(argv) = read_cmdline(pid) {
+            if is_server_argv(&argv) {
+                return Some((pid, argv));
+            }
+        }
+    }
+    None
+}
+
+/// Finds the daemon listening on a Unix path or a loopback TCP address.
+fn find_server_endpoint(endpoint: &str) -> Option<(i32, Vec<String>)> {
+    if let Some(found) = find_registered_server(endpoint) {
+        return Some(found);
+    }
+    if let Ok(cubestor::control::ListenAddr::Tcp(addr)) =
+        cubestor::control::parse_endpoint(endpoint)
+    {
+        if let Some(found) = find_server_by_inodes(&collect_tcp_inodes(addr)) {
+            return Some(found);
+        }
+    }
+    find_server_by_inodes(&collect_unix_inodes(endpoint))
+}
+
+fn plugin_short_name(raw: &str) -> String {
+    let base = path_base_str(raw);
+    if let Some(mid) = base
+        .strip_prefix("nbdkit-")
+        .and_then(|s| s.strip_suffix("-plugin.so"))
+    {
+        if !mid.is_empty() {
+            return mid.to_string();
+        }
+    }
+    base.to_string()
+}
+
+fn nbdkit_long_takes_arg(name: &str) -> bool {
+    matches!(
+        name,
+        "debug"
+            | "export"
+            | "export-name"
+            | "exportname"
+            | "filter"
+            | "group"
+            | "ip-addr"
+            | "ipaddr"
+            | "local-dir"
+            | "log"
+            | "mask-handshake"
+            | "name"
+            | "pid-file"
+            | "pidfile"
+            | "port"
+            | "run"
+            | "selinux-label"
+            | "shared-dir"
+            | "threads"
+            | "timeout"
+            | "time-out"
+            | "tls"
+            | "tls-certificates"
+            | "tls-priority"
+            | "tls-psk"
+            | "unix"
+            | "user"
+            | "backend"
+            | "frontend"
+            | "socket"
+            | "config"
+            | "dir"
+            | "file"
+    )
+}
+
+fn short_takes_arg(ch: char) -> bool {
+    matches!(ch, 'D' | 'e' | 'g' | 'i' | 'p' | 'P' | 't' | 'u' | 'U')
+}
+
+/// Parses server argv (`cubestord`, `cubenbd`, or `nbdkit`) into `(plugin, file, server_export, local_dir)`.
+fn parse_server_argv(argv: &[String]) -> (String, String, String, String) {
+    let mut plugin = String::new();
+    let mut file = String::new();
+    let mut export = String::new();
+    let mut local_dir = String::new();
+
+    if argv.is_empty() {
+        return (plugin, file, export, local_dir);
+    }
+    let base = path_base_str(&argv[0]);
+    if base == "cubestord" {
+        if let Ok((cfg, _)) = cubestor::config::load(argv) {
+            match cfg.backend {
+                cubestor::config::BackendConfig::Overlay { local_dir: ld, .. } => {
+                    return (
+                        "cubestor".to_string(),
+                        String::new(),
+                        String::new(),
+                        ld.to_string_lossy().into_owned(),
+                    );
+                }
+                cubestor::config::BackendConfig::Local { dir, .. } => {
+                    return (
+                        "local".to_string(),
+                        String::new(),
+                        String::new(),
+                        dir.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+        }
+    }
+    let is_cubestor = base == "cubestord" || base == "cubenbd";
+    if is_cubestor {
+        plugin = "cubestor".to_string();
+    }
+
+    let mut seen_plugin = is_cubestor;
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--" {
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--") {
+            let (name, val_opt) = match rest.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => {
+                    if nbdkit_long_takes_arg(rest) && i + 1 < argv.len() {
+                        i += 1;
+                        (rest, Some(argv[i].clone()))
+                    } else {
+                        (rest, None)
+                    }
+                }
+            };
+            if let Some(val) = val_opt {
+                if matches!(name, "export" | "export-name" | "exportname") {
+                    export = val.clone();
+                } else if name == "local-dir" {
+                    local_dir = val.clone();
+                } else if name == "backend" {
+                    plugin = if val == "local" {
+                        "local".to_string()
+                    } else {
+                        "cubestor".to_string()
+                    };
+                } else if name == "dir" && local_dir.is_empty() {
+                    plugin = "local".to_string();
+                } else if name == "file" && local_dir.is_empty() {
+                    plugin = "file".to_string();
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut idx = 0;
+            while idx < chars.len() {
+                let c = chars[idx];
+                if short_takes_arg(c) {
+                    let val = if idx + 1 < chars.len() {
+                        Some(chars[idx + 1..].iter().collect::<String>())
+                    } else if i + 1 < argv.len() {
+                        i += 1;
+                        Some(argv[i].clone())
+                    } else {
+                        None
+                    };
+                    if c == 'e' {
+                        if let Some(v) = val {
+                            export = v;
+                        }
+                    }
+                    break;
+                }
+                idx += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(v) = a.strip_prefix("local-dir=") {
+            local_dir = v.to_string();
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("backend=") {
+            plugin = if v == "local" {
+                "local".to_string()
+            } else {
+                "cubestor".to_string()
+            };
+            i += 1;
+            continue;
+        }
+        if a.starts_with("dir=") && local_dir.is_empty() {
+            plugin = "local".to_string();
+        } else if a.starts_with("file=") && local_dir.is_empty() {
+            plugin = "file".to_string();
+        }
+        if !seen_plugin && !a.contains('=') {
+            plugin = plugin_short_name(a);
+            seen_plugin = true;
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("file=") {
+            file = v.to_string();
+        } else if !a.contains('=') && file.is_empty() && !is_plugin_like(a) {
+            file = a.clone();
+        }
+        i += 1;
+    }
+
+    (plugin, file, export, local_dir)
+}
+
+fn is_plugin_like(s: &str) -> bool {
+    let b = path_base_str(s);
+    b == "cubestor" || (b.starts_with("nbdkit-") && b.ends_with("-plugin.so"))
+}
+
+fn device_client_info(nbd_name: &str) -> Option<ClientBinding> {
+    let text = fs::read_to_string(binding_path(nbd_name)).ok()?;
+    parse_binding(&text)
+}
+
+fn device_client(nbd_name: &str) -> Option<(String, String)> {
+    let b = device_client_info(nbd_name)?;
+    if !b.socket.is_empty() && !b.name.is_empty() {
+        Some((b.socket, b.name))
+    } else {
+        None
+    }
+}
+
+fn describe_device(nbd_name: &str) -> (String, String) {
+    let Some(b) = device_client_info(nbd_name) else {
+        return (String::new(), String::new());
+    };
+
+    let mut plugin = b.plugin;
+    let mut file = String::new();
+    let mut server_export = String::new();
+    if (plugin.is_empty() || b.name.is_empty()) && !b.socket.is_empty() {
+        if let Some((_spid, sargv)) = find_server_endpoint(&b.socket) {
+            let (p, f, e, _ld) = parse_server_argv(&sargv);
+            if plugin.is_empty() {
+                plugin = p;
+            }
+            file = f;
+            server_export = e;
+        }
+    }
+
+    let name = if !b.name.is_empty() {
+        b.name
+    } else if !server_export.is_empty() {
+        server_export
+    } else {
+        file
+    };
+    (plugin, name)
+}
+
+fn cmd_devices(args: &[String]) {
+    if !args.is_empty() {
+        die("devices takes no options");
+    }
+    let owner = default_socket();
+    for (nbd_name, sectors) in list_active_nbd_disks() {
+        if let Some(owner) = owner {
+            let Some(binding) = device_client_info(&nbd_name) else {
+                continue;
+            };
+            if !endpoints_match(&binding.socket, owner) {
+                continue;
+            }
+        }
+        let (plugin, name) = describe_device(&nbd_name);
+        println!(
+            "{nbd_name} size {} plugin {} name {}",
+            sectors * 512,
+            if plugin.is_empty() { "-" } else { &plugin },
+            if name.is_empty() { "-" } else { &name },
+        );
+    }
+}
+
+// ============================================================================
+// detach + detach_fence
+// ============================================================================
+
+#[derive(Default)]
+struct DetachHints<'a> {
+    local_dir: Option<&'a str>,
+    unix: Option<&'a str>,
+    export: Option<&'a str>,
+    light: bool,
+}
+
+fn find_server_local_dir(socket: &str) -> String {
+    let Some((_spid, sargv)) = find_server_endpoint(socket) else {
+        return String::new();
+    };
+    let (_p, _f, _e, local_dir) = parse_server_argv(&sargv);
+    local_dir
+}
+
+fn resolve_detach_local_dir<F>(
+    socket: &str,
+    hint_local_dir: Option<&str>,
+    worker_local_dir: Option<&str>,
+    fallback: F,
+) -> String
+where
+    F: FnOnce(&str) -> String,
+{
+    if let Some(dir) = hint_local_dir.filter(|d| !d.is_empty()) {
+        return dir.to_string();
+    }
+    if let Some(dir) = default_data_dir().filter(|d| !d.is_empty()) {
+        if default_socket().is_none() || default_socket() == Some(socket) {
+            return dir.to_string();
+        }
+    }
+    if let Some(dir) = worker_local_dir.filter(|d| !d.is_empty()) {
+        return dir.to_string();
+    }
+    fallback(socket)
+}
+
+struct DetachFence {
+    fd: Option<OwnedFd>,
+    socket: String,
+    name: String,
+    local_dir: String,
+}
+
+impl DetachFence {
+    fn open(device_path: &str, hints: &DetachHints<'_>) -> Self {
+        let mut empty = Self {
+            fd: None,
+            socket: String::new(),
+            name: String::new(),
+            local_dir: String::new(),
+        };
+        let nbd = device_base(device_path);
+        let (socket, name, worker_local_dir) = match (hints.unix, hints.export) {
+            (Some(sock), Some(exp)) => (sock.to_string(), exp.to_string(), None),
+            _ => {
+                let binding = device_client_info(nbd);
+                let sock = hints
+                    .unix
+                    .map(str::to_string)
+                    .or_else(|| binding.as_ref().map(|b| b.socket.clone()))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| default_socket().map(str::to_string))
+                    .unwrap_or_default();
+                let exp = hints
+                    .export
+                    .map(str::to_string)
+                    .or_else(|| binding.as_ref().map(|b| b.name.clone()))
+                    .unwrap_or_default();
+                let wdir = binding.and_then(|b| {
+                    if b.local_dir.is_empty() {
+                        None
+                    } else {
+                        Some(b.local_dir)
+                    }
+                });
+                (sock, exp, wdir)
+            }
+        };
+        if socket.is_empty() || name.is_empty() {
+            return empty;
+        }
+        let local_dir = resolve_detach_local_dir(
+            &socket,
+            hints.local_dir,
+            worker_local_dir.as_deref(),
+            find_server_local_dir,
+        );
+        if local_dir.is_empty() {
+            return empty;
+        }
+        let obj = path_join_str(&local_dir, &name);
+        let Ok(fd) = open_path(Path::new(&obj), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
+            return empty;
+        };
+        // SAFETY: `libc::stat` is a plain C struct initialized by `fstat` below.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a valid open descriptor and `&mut st` is valid for writes.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
+            return empty;
+        }
+        empty.fd = Some(fd);
+        empty.socket = socket;
+        empty.name = name;
+        empty.local_dir = local_dir;
+        empty
+    }
+}
+
+fn wait_device_free(nbd_name: &str, timeout_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while waited <= timeout_ms {
+        if nbd_size_sectors(nbd_name) <= 0 {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+        waited += 10;
+    }
+    nbd_size_sectors(nbd_name) <= 0
+}
+
+fn export_attached_elsewhere(want_socket: &str, want_name: &str) -> bool {
+    for (nbd_name, _sectors) in list_active_nbd_disks() {
+        if let Some((sock, name)) = device_client(&nbd_name) {
+            if sock == want_socket && name == want_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detach_path(path: &str, hints: &DetachHints<'_>) {
+    let nbd = device_base(path);
+    let fence = DetachFence::open(path, hints);
+
+    if fence.fd.is_some() {
+        if let Some((sock, name)) = device_client(nbd) {
+            if sock != fence.socket || name != fence.name {
+                die(format!(
+                    "device {path} no longer exports the expected socket and name"
+                ));
+            }
+        }
+    }
+
+    let mut flush_err: Option<io::Error> = None;
+    if nbd_size_sectors(nbd) > 0 {
+        if let Err(e) = flush_device_try(path, hints.light) {
+            flush_err = Some(e);
+        }
+    }
+
+    match nbd_netlink_disconnect(nbd_index(nbd)) {
+        Ok(()) => {}
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENODEV)) => {}
+        Err(err) => die_io(format!("detach {path}"), err),
+    }
+    if !wait_device_free(nbd, 30000) {
+        die_io(
+            format!("detach {path}"),
+            io::Error::from_raw_os_error(libc::EBUSY),
+        );
+    }
+    remove_binding(nbd);
+
+    let mut fence_err: Option<io::Error> = None;
+    if let Some(ref ffd) = fence.fd {
+        if !export_attached_elsewhere(&fence.socket, &fence.name) {
+            if let Err(e) = lock_file_ex(ffd.as_raw_fd()) {
+                fence_err = Some(e);
+            }
+        }
+    }
+    drop(fence);
+
+    if let Some(e) = fence_err {
+        die_io(format!("detach {path}"), e);
+    }
+    if let Some(e) = flush_err {
+        die_io(format!("detach {path}"), e);
+    }
+    say!("detached {path}");
+}
+
+fn cmd_detach(args: &[String]) {
+    let mut devices: Vec<&str> = Vec::new();
+    let mut name: Option<&str> = None;
+    let mut all = false;
+    let mut local_dir: Option<&str> = None;
+    let mut unix: Option<&str> = None;
+    let mut export: Option<&str> = None;
+    let mut light = false;
+
+    if args.len() == 1 && !args[0].starts_with('-') {
+        let a = args[0].as_str();
+        if a.starts_with("/dev/") || kernel_device_kind(a).is_some() {
+            devices.push(a);
+        } else {
+            name = Some(a);
+        }
+    } else {
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--all" => all = true,
+                "--device" => devices.push(need(args, &mut i)),
+                "--name" => name = Some(need(args, &mut i)),
+                "--local-dir" => local_dir = Some(need(args, &mut i)),
+                "--listen" => unix = Some(need(args, &mut i)),
+                "--export" => export = Some(need(args, &mut i)),
+                "--light" => light = true,
+                other => die(format!("unknown option '{other}'")),
+            }
+            i += 1;
+        }
+    }
+
+    let modes = (all as u8) + ((!devices.is_empty()) as u8) + (name.is_some() as u8);
+    if modes != 1 {
+        die("detach needs exactly one of --all, --device, or --name");
+    }
+    if export.is_some() && (all || name.is_some() || devices.len() != 1) {
+        die("--export can only be used with a single --device");
+    }
+
+    let hints = DetachHints {
+        local_dir,
+        unix,
+        export,
+        light,
+    };
+
+    if all {
+        if unix.is_none() {
+            let namespaces = cubestor_nvme_namespaces();
+            let selected: Vec<&NvmeNamespace> = namespaces.iter().collect();
+            disconnect_nvme_namespaces(&selected, local_dir);
+        }
+        if include_nbd_kernel_devices(unix) {
+            let owner = match hints.unix {
+                Some(unix) => Some(unix),
+                None => default_socket(),
+            };
+            for (nbd_name, _sectors) in list_active_nbd_disks() {
+                if let Some(owner) = owner {
+                    let Some(binding) = device_client_info(&nbd_name) else {
+                        continue;
+                    };
+                    if !endpoints_match(&binding.socket, owner) {
+                        continue;
+                    }
+                }
+                detach_path(&format!("/dev/{nbd_name}"), &hints);
+            }
+        }
+        return;
+    }
+
+    if !devices.is_empty() {
+        let mut nbd_devs = Vec::new();
+        let mut nvme_devs = Vec::new();
+        for dev in devices {
+            match kernel_device_kind(dev) {
+                Some(KernelDevice::Nbd) => nbd_devs.push(dev),
+                Some(KernelDevice::Nvme) => nvme_devs.push(dev),
+                None => die(format!(
+                    "detach device must be /dev/nbdN or /dev/nvmeXnY, not '{dev}'"
+                )),
+            }
+        }
+        if unix.is_some() && !nvme_devs.is_empty() {
+            die("--listen is an nbd detach option");
+        }
+        if export.is_some() && !nvme_devs.is_empty() {
+            die("--export is an nbd detach option");
+        }
+        if !nvme_devs.is_empty() {
+            let listen = default_nvme_listen();
+            let mut direct: Vec<NvmeNamespace> = Vec::with_capacity(nvme_devs.len());
+            let mut need_full_scan = false;
+            for dev in &nvme_devs {
+                match nvme_namespace_by_device(dev, listen.as_deref()) {
+                    Some(ns) => direct.push(ns),
+                    None => {
+                        need_full_scan = true;
+                        break;
+                    }
+                }
+            }
+            if !need_full_scan {
+                let selected: Vec<&NvmeNamespace> = direct.iter().collect();
+                disconnect_nvme_namespaces(&selected, local_dir);
+            } else {
+                let namespaces = cubestor_nvme_namespaces();
+                let selected: Vec<&NvmeNamespace> = namespaces
+                    .iter()
+                    .filter(|ns| {
+                        nvme_devs
+                            .iter()
+                            .any(|device| nvme_device_matches(device, ns))
+                    })
+                    .collect();
+                if selected.is_empty() {
+                    die("no attached nvme device matched");
+                }
+                disconnect_nvme_namespaces(&selected, local_dir);
+            }
+        }
+        for dev in nbd_devs {
+            detach_path(&normalize_device_path(dev), &hints);
+        }
+        return;
+    }
+
+    let want = name.unwrap();
+    let mut paths = Vec::new();
+    if include_nbd_kernel_devices(unix) {
+        let owner = match hints.unix {
+            Some(unix) => Some(unix),
+            None => default_socket(),
+        };
+        for (nbd_name, _sectors) in list_active_nbd_disks() {
+            let (dev_sock, exp_name) = match device_client_info(&nbd_name) {
+                Some(b) if !b.name.is_empty() => (b.socket, b.name),
+                _ => {
+                    let (_plugin, exp) = describe_device(&nbd_name);
+                    (String::new(), exp)
+                }
+            };
+            if exp_name == want && owner.is_none_or(|owner| endpoints_match(&dev_sock, owner)) {
+                paths.push(format!("/dev/{nbd_name}"));
+            }
+        }
+    }
+    let namespaces = cubestor_nvme_namespaces();
+    let selected: Vec<&NvmeNamespace> = if unix.is_none() {
+        namespaces.iter().filter(|ns| ns.name == want).collect()
+    } else {
+        Vec::new()
+    };
+    if paths.is_empty() && selected.is_empty() {
+        die(format!("no attached device for export '{want}'"));
+    }
+    disconnect_nvme_namespaces(&selected, local_dir);
+    for p in paths {
+        detach_path(&p, &hints);
+    }
+}
+
+fn usage() {
+    eprint!("{}", overview_text());
+}
+
+fn overview_text() -> &'static str {
+    "\
+Usage: cubestorcli [global] COMMAND
+       cubestorcli COMMAND --help
+
+Global: --debug  --quiet  --config FILE  --version
+
+  cubestorcli --config FILE create
+  cubestorcli --config FILE resize
+  cubestorcli --config FILE import
+  cubestorcli --config FILE clone
+  cubestorcli --config FILE sync
+  cubestorcli --config FILE delete
+  cubestorcli --config FILE reclaim
+  cubestorcli --config FILE mark-shared
+  cubestorcli --config FILE prepare
+  cubestorcli --config FILE info
+  cubestorcli --config FILE diff
+  cubestorcli --config FILE check
+  cubestorcli --config FILE list
+  cubestorcli --config FILE attach
+  cubestorcli --config FILE detach
+  cubestorcli --config FILE devices
+  cubestorcli --config FILE flush
+  cubestorcli --config FILE stats
+  cubestorcli --config FILE export
+"
+}
+
+fn help_requested(argv: &[String]) -> bool {
+    argv.first().is_some_and(|arg| arg == "help")
+        || argv.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+fn version_requested(argv: &[String]) -> bool {
+    argv.len() == 1 && matches!(argv[0].as_str(), "-V" | "--version" | "version")
+}
+
+fn version_text() -> String {
+    format!("cubestorcli {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn help_text(argv: &[String]) -> &'static str {
+    let mut words = Vec::new();
+    for arg in argv.iter().map(|arg| arg.as_str()) {
+        if matches!(arg, "help" | "--help" | "-h") {
+            continue;
+        }
+        if arg.starts_with('-') {
+            break;
+        }
+        words.push(arg);
+    }
+    match words.as_slice() {
+        [] | ["overlay"] | ["local"] => overview_text(),
+        ["create"] | ["overlay", "create"] | ["local", "create"] => CREATE_HELP,
+        ["resize"] | ["overlay", "resize"] | ["local", "resize"] => RESIZE_HELP,
+        ["import"] | ["overlay", "import"] | ["local", "import"] => IMPORT_HELP,
+        ["clone"] | ["overlay", "clone"] | ["local", "clone"] => CLONE_HELP,
+        ["sync"] | ["overlay", "sync"] | ["local", "sync"] => SYNC_HELP,
+        ["delete"] | ["overlay", "delete"] | ["local", "delete"] => DELETE_HELP,
+        ["reclaim"] | ["overlay", "reclaim"] => RECLAIM_HELP,
+        ["mark-shared"] | ["overlay", "mark-shared"] | ["local", "mark-shared"] => MARK_SHARED_HELP,
+        ["prepare"] | ["overlay", "prepare"] | ["local", "prepare"] => PREPARE_HELP,
+        ["info"] | ["overlay", "info"] | ["local", "info"] => INFO_HELP,
+        ["diff"] | ["overlay", "diff"] | ["local", "diff"] => DIFF_HELP,
+        ["check"] | ["overlay", "check"] | ["local", "check"] => CHECK_HELP,
+        ["list"] | ["overlay", "list"] | ["local", "list"] => LIST_HELP,
+        ["list", "volume"] | ["overlay", "list", "volume"] | ["local", "list", "volume"] => {
+            LIST_VOLUME_HELP
+        }
+        ["attach"] => ATTACH_HELP,
+        ["detach"] => DETACH_HELP,
+        ["devices"] => DEVICES_HELP,
+        ["flush"] => FLUSH_HELP,
+        ["stats"] => STATS_HELP,
+        ["export"] | ["overlay", "export"] | ["local", "export"] => NBD_EXPORT_HELP,
+        [name, ..] => die(format!("unknown command '{name}'")),
+    }
+}
+
+const CREATE_HELP: &str = "\
+Usage: cubestorcli create --size SIZE --name NAME
+
+Create a volume. With an overlay config this writes a shared image and a local image.
+With a local config this writes one image in --dir.
+
+  --size SIZE           Volume size. Accepts K/M/G/T.
+  --name NAME           Volume name.
+  --dir DIR             Shared directory, or the local-backend directory.
+  --local-dir DIR       Overlay local directory.
+  --priority N          Priority stored in the image. Default 0.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
+                        template (3). Cannot be combined with --priority.
+  --block-size BYTES    Power of two, at least 512. Default 4096.
+  --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
+  --verify              Store per-page CRC32C checksums (overlay and local).
+";
+
+const RESIZE_HELP: &str = "\
+Usage: cubestorcli resize --name NAME --size SIZE [--dir DIR]
+
+Grow a volume. Shrinking is not supported. Existing chunk geometry and data
+positions remain unchanged; growth beyond the current capacity appends chunks.
+";
+
+const IMPORT_HELP: &str = "\
+Usage: cubestorcli import --file FILE --name NAME
+
+Import a raw file or a complete Cubestor volume as a new volume. Cubestor
+sources are detected by magic and must have the FULL flag set. Overlay import
+also creates the local image.
+
+  --file FILE           Source raw file or Cubestor volume.
+  --name NAME           Volume name.
+  --dir DIR             Shared directory, or the local-backend directory.
+  --local-dir DIR       Overlay local directory.
+  --priority N          Priority stored in the image. Default 0.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
+                        template (3). Cannot be combined with --priority.
+  --block-size BYTES    Power of two, at least 512. Default 4096 for raw
+                        sources, or the Cubestor source block size.
+  --journal-size BYTES  Overlay only. Reserves space and sets the journal flag.
+  --verify              Store per-page CRC32C checksums (overlay and local).
+";
+
+const CLONE_HELP: &str = "\
+Usage: cubestorcli clone SRC DST
+
+Clone a volume. Overlay clones local and shared. Local clones one image.
+Names may be flags or the two trailing arguments.
+
+  SRC DST               Source and destination names.
+  --src SRC             Source name.
+  --dst DST             Destination name.
+  --dir DIR             Local-backend directory.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+  --priority N          Priority stored in the clone. Default 0.
+  --type TYPE           temporary (0), snapshot (1), checkpoint (2), or
+                        template (3). Cannot be combined with --priority.
+  --follow true|false   Let the clone read unmodified pages from its parent.
+";
+
+const RECLAIM_HELP: &str = "Usage: cubestorcli reclaim [--level 0|1|2]
+
+Reclaim overlay local images. Level 0 is a dry run and lists candidates from
+levels 1 and 2 without deleting. Level 1 deletes local images whose shared
+namesake is absent. Level 2 first deletes those orphans, then deletes synced
+local images until the high free-space watermark is reached. Local-backend
+volumes cannot be reclaimed.
+
+  --level N             0, 1, or 2. Default 2.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+  --reclaim-low MIB     Start level-2 reclaim below this much free space.
+  --reclaim-high MIB    Stop level-2 reclaim at this much free space.
+";
+
+const SYNC_HELP: &str = "\
+Usage: cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]
+
+Publish overlay local changes into the shared image. Repeat --name for more
+than one volume. A local volume has no second layer; the command accepts the
+rate flags and does not copy data.
+
+  --name NAME           Volume name. May be repeated.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+  --dir DIR             Local-backend directory.
+  --iops N              Copy operations per second. Each coalesced range counts
+                        as one operation. 0, the default, is unlimited.
+                        [cli] sync-iops is the config value. This flag wins.
+  --bandwidth RATE      Bytes per second. Accepts K/M/G/T. 0 is unlimited.
+                        [cli] sync-bandwidth is the config value. This flag wins.
+";
+
+const DELETE_HELP: &str = "\
+Usage: cubestorcli delete --name NAME
+
+Delete a volume. Overlay removes the local and shared files. Repeat --name
+to delete more than one volume.
+
+  --name NAME           Volume name. May be repeated.
+  --dir DIR             Shared directory, or the local-backend directory.
+  --local-dir DIR       Overlay local directory.
+";
+
+const MARK_SHARED_HELP: &str = "\
+Usage: cubestorcli mark-shared {--name NAME | --file FILE}
+
+Turn published local blocks into clean cache copies.
+
+  --name NAME           Volume name. May be repeated with --dir.
+  --dir DIR             Directory that holds the image.
+  --file FILE           One image path.
+";
+
+const PREPARE_HELP: &str = "\
+Usage: cubestorcli prepare --name NAME
+
+Materialize an overlay local image from shared. A local backend accepts the
+command and does nothing.
+
+  --name NAME           Volume name. May be repeated.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+";
+
+const INFO_HELP: &str = "\
+Usage: cubestorcli info --name NAME [--size]
+
+Print image headers and block-map counts. Overlay prints local and shared.
+--dir selects one file. --size prints only the virtual size.
+
+  --name NAME           Volume name.
+  --dir DIR             One image directory.
+  --size                Print one virtual_size and nothing else.
+";
+
+const DIFF_HELP: &str = "\
+Usage: cubestorcli diff LEFT RIGHT
+       cubestorcli diff --name NAME
+
+Compare two files, or one overlay volume's local and shared images.
+Exit 0 means the same logical data. Exit 1 means they differ.
+
+  LEFT RIGHT            Two paths or volume names.
+  --name NAME           Compare this overlay volume. --layer is the same flag.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+";
+
+const CHECK_HELP: &str = "\
+Usage: cubestorcli check [--fix] {--name NAME | --file FILE}
+
+Check image metadata. Exit 0 is clean or fully repaired, 1 is a report, and
+2 is unrecoverable. --fix rewrites only repairable damage and refuses a
+volume that is mapped or locked.
+
+  --name NAME           Volume selected by the config or by the directory flags.
+  --file FILE           One image path.
+  --dir DIR             One image directory.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+  --fix                 Repair what can be repaired.
+";
+
+const LIST_HELP: &str = "\
+Usage: cubestorcli list COMMAND
+
+  volume                List volume names in the configured directories.
+
+cubestorcli list COMMAND --help prints that command's options.
+";
+
+const LIST_VOLUME_HELP: &str = "\
+Usage: cubestorcli list volume
+
+List volume names in the configured directories. A local backend lists its
+directory. Overlay combines local and shared, and the local size wins when
+both contain the same name. Directories come from --config. This command
+does not talk to the daemon.
+
+  --dir DIR             List one directory.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+";
+
+const ATTACH_HELP: &str = "\
+Usage: cubestorcli attach --name NAME
+
+Connect a volume through the frontend selected by --config or --frontend.
+
+NBD:
+  --name NAME           Export name.
+  --listen ADDR:PORT    Daemon TCP address. Default is the NBD listen address in --config.
+  --device PATH         /dev/nbdN. Omitted picks a free device.
+  --timeout SEC         Kernel timeout.
+  --blocksize BYTES     Kernel logical block size.
+  --readonly            Attach read-only.
+
+NVMe:
+  --name NAME           Namespace name.
+  --listen ADDR:PORT    Discovery address. Default comes from the config.
+  --readonly            Connect read-only.
+  --reconnect-delay SEC
+  --ctrl-loss-tmo SEC
+  --keep-alive-tmo SEC
+  --io-queues N         --nr-io-queues is the same flag.
+";
+
+const DETACH_HELP: &str = "\
+Usage: cubestorcli detach {--all | --device PATH | --name NAME} [--light]
+
+Disconnect a kernel device and wait until the daemon releases it.
+A device path selects the handler: /dev/nbdN uses NBD, /dev/nvmeXnY uses
+NVMe. --name and --all cover both unless --listen pins an NBD daemon.
+NBD fsyncs the device before disconnect. --light writes dirty
+pages back with sync_file_range and does not call fsync. NVMe disconnect
+does not fsync; --light is accepted and changes nothing.
+
+  --all                 Detach matching NBD devices and cubestor NVMe namespaces.
+  --device PATH         One NBD or NVMe device. May be repeated.
+  --name NAME           Export or namespace name.
+  --local-dir DIR       Hint used while finding the daemon.
+  --listen ADDR:PORT    NBD daemon address. Default is the listen address in --config.
+  --export NAME         NBD only, with one --device.
+  --light               Do not fsync the device before disconnect.
+";
+
+const DEVICES_HELP: &str = "\
+Usage: cubestorcli devices
+
+List cubestor kernel devices. NBD lines are devices bound to the daemon
+socket from --config. NVMe lines are connected cubestor namespaces.
+When the configured frontend is NVMe and there is no NBD socket, only
+NVMe is listed. The command takes no options.
+";
+
+const FLUSH_HELP: &str = "\
+Usage: cubestorcli flush --device PATH [--light]
+
+Flush a kernel block device. The frontend comes from --config or --frontend.
+Without --device, NBD flushes one export through the listen address in --config.
+
+  --device PATH         Block device.
+  --light               NBD only. Do not flush the backend.
+  --listen ADDR:PORT    NBD TCP address, with --name. Default is the listen address in --config.
+  --name NAME           NBD export name for a socket flush.
+";
+
+const STATS_HELP: &str = "\
+Usage: cubestorcli stats {--unix PATH | --listen ADDR:PORT} [options]
+
+Read live counters from the daemon control socket. Without --unix or
+--listen, the address is the control socket from --config. One run prints
+cumulative tables. An interval prints that table once, then one rate table
+per sample. Counters stay at zero unless cubestord was started with metrics.
+
+  --unix PATH, -U PATH  Control socket.
+  --listen ADDR:PORT    Control TCP address.
+  --export NAME         One volume.
+  --interval SEC        Sample period. --watch is the same flag.
+  --count N             Stop after N tables. Greater than 1 needs --interval.
+  --source NAME         all, frontend, backend, or nbd. Default all.
+  --timestamp           Print the local time on a one-shot table too.
+";
+
+const NBD_EXPORT_HELP: &str = "\
+Usage: cubestorcli export NAME DEST
+
+Copy a volume by reading the image files. The command does not use NBD or
+NVMe. Overlay reads local, then shared, then a follow parent.
+
+  NAME                  Volume name. --name NAME is the same.
+  DEST                  Destination file. It must not already exist.
+  --format raw|cubestor Destination format. Default raw. raw keeps zero pages
+                        as holes; cubestor writes a complete standalone volume.
+  --name NAME           Volume name.
+  --dir DIR             Shared directory, or the local-backend directory.
+  --local-dir DIR       Overlay local directory.
+  --shared-dir DIR      Overlay shared directory.
+  --follow true|false   Read unmodified follow pages from the parent.
+                        Default is the config value, or true.
+";
+
+fn local_usage() {
+    usage();
+}
+
+fn cmd_local(args: &[String]) {
+    require_backend("local");
+    if args.is_empty() {
+        local_usage();
+        process::exit(1);
+    }
+    match args[0].as_str() {
+        "create" => cmd_local_create(&args[1..]),
+        "resize" => cmd_local_resize(&args[1..]),
+        "import" => cmd_import(&args[1..], false),
+        "clone" => cmd_local_clone(&args[1..]),
+        "sync" => cmd_local_sync(&args[1..]),
+        "prepare" => cmd_local_prepare(&args[1..]),
+        "info" => cmd_info_one(&args[1..], DirFamily::Local),
+        "check" => cmd_check(&args[1..]),
+        "mark-shared" => cmd_mark_shared(&args[1..], DirFamily::Local),
+        "delete" => cmd_local_delete(&args[1..]),
+        "export" => cmd_export(&args[1..], false),
+        "list" => dispatch_list(&args[1..]),
+        "reclaim" => die("reclaim is only supported by the overlay backend"),
+        other => die(format!("unknown local command '{other}'")),
+    }
+}
+
+fn need_flag<'a>(args: &'a [String], i: &mut usize) -> &'a str {
+    need(args, i)
+}
+
+fn cmd_local_create(args: &[String]) {
+    let mut dir = None;
+    let mut name = None;
+    let mut size = None;
+    let mut priority_arg: Option<u32> = None;
+    let mut type_arg: Option<&str> = None;
+    let mut block_size = CUBESTOR_BLOCK_SIZE;
+    let mut verify = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need_flag(args, &mut i)),
+            "--name" => name = Some(need_flag(args, &mut i)),
+            "--size" => size = Some(need_flag(args, &mut i)),
+            "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
+            "--type" => type_arg = Some(need_flag(args, &mut i)),
+            "--block-size" => block_size = parse_block_size(need_flag(args, &mut i)),
+            "--verify" => verify = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let priority = resolve_volume_priority(priority_arg, type_arg);
+    let dir = pick(dir, default_create_dir(DirFamily::Local));
+    let (Some(dir), Some(name), Some(size)) = (dir, name, size) else {
+        die("local create needs --dir, --name, and --size");
+    };
+    let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
+    cubestor::backend::local::create_with_verify(
+        Path::new(dir),
+        name,
+        bytes,
+        priority,
+        block_size,
+        verify,
+    )
+    .unwrap_or_else(|e| die(e.message));
+}
+
+fn cmd_local_resize(args: &[String]) {
+    let mut dir = None;
+    let mut name = None;
+    let mut size = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need_flag(args, &mut i)),
+            "--name" => name = Some(need_flag(args, &mut i)),
+            "--size" => size = Some(need_flag(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let dir = pick(dir, default_local_backend_dir());
+    let (Some(dir), Some(name), Some(size)) = (dir, name, size) else {
+        die("local resize needs --dir, --name, and --size");
+    };
+    let bytes = parse_size(size).unwrap_or_else(|e| die(e.message));
+    cubestor::backend::local::resize(Path::new(dir), name, bytes)
+        .unwrap_or_else(|e| die(e.message));
+}
+
+fn cmd_local_clone(args: &[String]) {
+    let mut dir = None;
+    let mut src = None;
+    let mut dst = None;
+    let mut priority_arg: Option<u32> = None;
+    let mut type_arg: Option<&str> = None;
+    let mut follow = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need_flag(args, &mut i)),
+            "--priority" => priority_arg = Some(parse_priority(need_flag(args, &mut i))),
+            "--type" => type_arg = Some(need_flag(args, &mut i)),
+            "--follow" => follow = parse_follow(need_flag(args, &mut i)),
+            s if !s.starts_with('-') => {
+                if src.is_none() {
+                    src = Some(s);
+                } else if dst.is_none() {
+                    dst = Some(s);
+                } else {
+                    die("too many file names for clone");
+                }
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let priority = resolve_volume_priority(priority_arg, type_arg);
+    let dir = pick(dir, default_local_backend_dir());
+    let (Some(dir), Some(src), Some(dst)) = (dir, src, dst) else {
+        die("local clone needs --dir SRC DST");
+    };
+    cubestor::backend::local::clone(Path::new(dir), src, dst, priority, follow)
+        .unwrap_or_else(|e| die(e.message));
+}
+
+fn cmd_local_sync(args: &[String]) {
+    let mut dir = None;
+    let mut name = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need_flag(args, &mut i)),
+            "--name" => name = Some(need_flag(args, &mut i)),
+            // Local images have no second layer to publish. Accept the overlay
+            // rate flags so one command line works for either backend.
+            "--iops" => {
+                let _ = parse_sync_iops(need_flag(args, &mut i));
+            }
+            "--bandwidth" => {
+                let _ = need_flag(args, &mut i);
+            }
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let dir = pick(
+        dir,
+        name.and_then(|n| default_named_dir(n, DirFamily::Local)),
+    );
+    let (Some(dir), Some(name)) = (dir, name) else {
+        die("local sync needs --dir and --name");
+    };
+    check_valid_name(name);
+    let path = path_join_str(dir, name);
+    let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+    drop(fd);
+    say!("synced {name}");
+}
+
+fn cmd_local_delete(args: &[String]) {
+    let mut dir = None;
+    let mut name = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need_flag(args, &mut i)),
+            "--name" => name = Some(need_flag(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let dir = pick(
+        dir,
+        name.and_then(|n| default_named_dir(n, DirFamily::Local)),
+    );
+    let (Some(dir), Some(name)) = (dir, name) else {
+        die("local delete needs --dir and --name");
+    };
+    cubestor::backend::local::delete(Path::new(dir), name).unwrap_or_else(|e| die(e.message));
+}
+
+fn dispatch_list(args: &[String]) {
+    let args = match args.first().map(String::as_str) {
+        Some("volume") => &args[1..],
+        Some(name) => die(format!("unknown list command '{name}'")),
+        None => die("list needs a subcommand; see `cubestorcli list --help`"),
+    };
+    cmd_volume_list(args);
+}
+
+fn cmd_volume_list(args: &[String]) {
+    let mut dir: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" => shared_dir = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    if dir.is_some() && (local_dir.is_some() || shared_dir.is_some()) {
+        die("list --dir reads one directory");
+    }
+    if let Some(dir) = dir {
+        print_volume_list(&[dir.to_string()]);
+        return;
+    }
+    match configured_backend() {
+        Some("local") => {
+            let Some(dir) = default_local_backend_dir() else {
+                die("list needs --dir");
+            };
+            print_volume_list(&[dir.to_string()]);
+        }
+        Some("overlay") => {
+            let local_dir = pick(local_dir, default_local());
+            let Some(local_dir) = local_dir else {
+                die("list needs --local-dir and --shared-dir");
+            };
+            match resolve_shared(shared_dir) {
+                Some(SharedEnd::Directory(shared_dir)) => {
+                    print_volume_list(&[shared_dir, local_dir.to_string()]);
+                }
+                Some(SharedEnd::Store(store, _)) => {
+                    print_store_list(store.as_ref(), local_dir);
+                }
+                None => die("list needs --local-dir and --shared-dir"),
+            }
+        }
+        _ => {
+            if local_dir.is_some() || shared_dir.is_some() {
+                let mut dirs = Vec::new();
+                if let Some(dir) = shared_dir {
+                    dirs.push(dir.to_string());
+                }
+                if let Some(dir) = local_dir {
+                    dirs.push(dir.to_string());
+                }
+                print_volume_list(&dirs);
+            } else {
+                die("list needs --dir");
+            }
+        }
+    }
+}
+
+fn print_store_list(store: &dyn SharedStore, local_dir: &str) {
+    let mut rows = BTreeMap::<String, u64>::new();
+    let names = store
+        .list_volumes()
+        .unwrap_or_else(|error| die(format!("list shared: {}", error.message)));
+    for name in names {
+        let size = match store.open_volume(&name, false) {
+            Ok(volume) => read_volume_header(volume.as_ref())
+                .map(|info| info.virtual_size)
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        rows.insert(name, size);
+    }
+    let listed = cubestor::backend::local::list(Path::new(local_dir))
+        .unwrap_or_else(|error| die(error.message));
+    for (name, size) in listed {
+        rows.insert(name, size);
+    }
+    for (name, size) in rows {
+        println!("{name} size {size}");
+    }
+}
+
+fn print_volume_list(dirs: &[String]) {
+    let mut rows = BTreeMap::<String, u64>::new();
+    for dir in dirs {
+        let listed =
+            cubestor::backend::local::list(Path::new(dir)).unwrap_or_else(|err| die(err.message));
+        for (name, size) in listed {
+            rows.insert(name, size);
+        }
+    }
+    for (name, size) in rows {
+        println!("{name} size {size}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatsSource {
+    All,
+    Frontend,
+    Backend,
+    Nbd,
+}
+
+fn cmd_stats(args: &[String]) {
+    let mut unix = None;
+    let mut listen = None;
+    let mut export = None;
+    let mut interval = None;
+    let mut count = None;
+    let mut source = StatsSource::All;
+    let mut timestamp = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--unix" | "-U" => unix = Some(need(args, &mut i)),
+            "--listen" => listen = Some(need(args, &mut i)),
+            "--export" => export = Some(need(args, &mut i)),
+            "--watch" | "--interval" => {
+                if interval.is_some() {
+                    die("stats interval was given twice");
+                }
+                interval = Some(need(args, &mut i));
+            }
+            "--count" => count = Some(need(args, &mut i)),
+            "--source" => source = parse_stats_source(need(args, &mut i)),
+            "--timestamp" => timestamp = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    if unix.is_some() && listen.is_some() {
+        die("--unix and --listen are mutually exclusive");
+    }
+    let unix = pick(unix.or(listen), default_control())
+        .unwrap_or_else(|| die("stats needs --unix or --listen"));
+    let interval = match interval {
+        None => None,
+        Some(raw) => {
+            let secs: f64 = raw
+                .parse()
+                .unwrap_or_else(|_| die("stats interval must be a positive number of seconds"));
+            if !secs.is_finite() || secs <= 0.0 {
+                die("stats interval must be a positive number of seconds");
+            }
+            Some(secs)
+        }
+    };
+    let count = match count {
+        None => None,
+        Some(raw) => {
+            let n: u64 = raw
+                .parse()
+                .unwrap_or_else(|_| die("stats count must be a positive integer"));
+            if n == 0 {
+                die("stats count must be a positive integer");
+            }
+            if n > 1 && interval.is_none() {
+                die("stats --count greater than 1 needs --interval");
+            }
+            Some(n)
+        }
+    };
+    let mut previous: Option<(Sample, std::time::Instant)> = None;
+    let mut reports = 0u64;
+    loop {
+        let text = fetch_stats(unix, export);
+        let sample = parse_sample(&text);
+        let (prev, elapsed) = match &previous {
+            None => (None, 0.0),
+            Some((prev, at)) => (Some(prev), at.elapsed().as_secs_f64().max(0.001)),
+        };
+        let stamp = if timestamp || interval.is_some() {
+            Some(local_hms())
+        } else {
+            None
+        };
+        print!(
+            "{}",
+            render_stats(&sample, prev, elapsed, source, stamp.as_deref())
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        reports += 1;
+        if count == Some(reports) || interval.is_none() {
+            return;
+        }
+        previous = Some((sample, std::time::Instant::now()));
+        thread::sleep(Duration::from_secs_f64(interval.unwrap()));
+    }
+}
+
+fn parse_stats_source(raw: &str) -> StatsSource {
+    match raw {
+        "all" => StatsSource::All,
+        "frontend" => StatsSource::Frontend,
+        "backend" => StatsSource::Backend,
+        "nbd" => StatsSource::Nbd,
+        other => die(format!(
+            "stats --source must be all, frontend, backend, or nbd, not '{other}'"
+        )),
+    }
+}
+
+struct Sample {
+    scopes: Vec<(String, BTreeMap<String, u64>)>,
+}
+
+fn fetch_stats(unix: &str, export: Option<&str>) -> String {
+    let mut sock = connect_endpoint(unix);
+    let line = match export {
+        Some(name) => format!("STATS {name}\n"),
+        None => "STATS\n".to_string(),
+    };
+    sock.write_all(line.as_bytes())
+        .unwrap_or_else(|e| die_io(format!("write {unix}"), e));
+    let mut text = String::new();
+    sock.read_to_string(&mut text)
+        .unwrap_or_else(|e| die_io(format!("read {unix}"), e));
+    if let Some(rest) = text.strip_prefix("error ") {
+        die(rest.trim());
+    }
+    if !text.starts_with("ok\n") {
+        die(format!("{unix}: not a cubestor control socket"));
+    }
+    text
+}
+
+fn parse_sample(text: &str) -> Sample {
+    let mut scopes = Vec::new();
+    let mut current: Option<(String, BTreeMap<String, u64>)> = None;
+    for line in text.lines() {
+        if line == "ok" || line == "end" || line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("scope ") {
+            if let Some(done) = current.take() {
+                scopes.push(done);
+            }
+            current = Some((name.to_string(), BTreeMap::new()));
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(n) = value.parse::<u64>() else {
+            continue;
+        };
+        if let Some((_, map)) = current.as_mut() {
+            map.insert(key.to_string(), n);
+        }
+    }
+    if let Some(done) = current {
+        scopes.push(done);
+    }
+    Sample { scopes }
+}
+
+fn render_stats(
+    sample: &Sample,
+    prev: Option<&Sample>,
+    elapsed: f64,
+    source: StatsSource,
+    timestamp: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    for prefix in stats_prefixes(source) {
+        let rows = stats_rows(sample, prev, prefix);
+        if rows.is_empty() {
+            continue;
+        }
+        if let Some(stamp) = timestamp {
+            out.push_str(stamp);
+            out.push_str("  ");
+        }
+        out.push_str(prefix);
+        if prev.is_some() {
+            out.push_str(&format!("  interval {elapsed:.3}s\n"));
+        } else {
+            out.push_str("  cumulative\n");
+        }
+        if prev.is_some() {
+            out.push_str(
+                "NAME                  r/s        w/s     rKiB/s     wKiB/s     err    <1ms\n",
+            );
+        } else {
+            out.push_str(
+                "NAME                r_ops      w_ops       rKiB       wKiB     err    <1ms\n",
+            );
+        }
+        for row in rows {
+            out.push_str(&format_stats_row(&row, prev.is_some(), elapsed));
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn stats_prefixes(source: StatsSource) -> &'static [&'static str] {
+    match source {
+        StatsSource::All => &["frontend", "backend", "nbd"],
+        StatsSource::Frontend => &["frontend"],
+        StatsSource::Backend => &["backend"],
+        StatsSource::Nbd => &["nbd"],
+    }
+}
+
+struct StatsRow {
+    name: String,
+    read_ops: u64,
+    write_ops: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    errors: u64,
+    fast: u64,
+    latency: u64,
+}
+
+fn stats_rows(sample: &Sample, prev: Option<&Sample>, prefix: &str) -> Vec<StatsRow> {
+    let mut rows = Vec::new();
+    for (name, values) in &sample.scopes {
+        if !values.contains_key(&format!("{prefix}.read.ops"))
+            && !values.contains_key(&format!("{prefix}.write.ops"))
+        {
+            continue;
+        }
+        let old = prev.and_then(|sample| {
+            sample
+                .scopes
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, map)| map)
+        });
+        let show = |key: &str| {
+            let now = values.get(key).copied().unwrap_or(0);
+            match old {
+                Some(map) => now.saturating_sub(map.get(key).copied().unwrap_or(0)),
+                None => now,
+            }
+        };
+        let fast =
+            show(&format!("{prefix}.latency.lt_100us")) + show(&format!("{prefix}.latency.lt_1ms"));
+        let latency = fast
+            + show(&format!("{prefix}.latency.lt_10ms"))
+            + show(&format!("{prefix}.latency.lt_100ms"))
+            + show(&format!("{prefix}.latency.ge_100ms"));
+        rows.push(StatsRow {
+            name: name.strip_prefix("export ").unwrap_or(name).to_string(),
+            read_ops: show(&format!("{prefix}.read.ops")),
+            write_ops: show(&format!("{prefix}.write.ops")),
+            read_bytes: show(&format!("{prefix}.read.bytes")),
+            write_bytes: show(&format!("{prefix}.write.bytes")),
+            errors: show(&format!("{prefix}.errors")),
+            fast,
+            latency,
+        });
+    }
+    rows
+}
+
+fn format_stats_row(row: &StatsRow, rate: bool, elapsed: f64) -> String {
+    let lat = if row.latency == 0 {
+        "      -".to_string()
+    } else {
+        format!("{:6.1}%", row.fast as f64 * 100.0 / row.latency as f64)
+    };
+    if rate {
+        let secs = elapsed.max(0.001);
+        format!(
+            "{:<16} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>7} {:>7}",
+            row.name,
+            row.read_ops as f64 / secs,
+            row.write_ops as f64 / secs,
+            kib(row.read_bytes) / secs,
+            kib(row.write_bytes) / secs,
+            row.errors,
+            lat
+        )
+    } else {
+        format!(
+            "{:<16} {:>10} {:>10} {:>10.1} {:>10.1} {:>7} {:>7}",
+            row.name,
+            row.read_ops,
+            row.write_ops,
+            kib(row.read_bytes),
+            kib(row.write_bytes),
+            row.errors,
+            lat
+        )
+    }
+}
+
+fn kib(bytes: u64) -> f64 {
+    bytes as f64 / 1024.0
+}
+
+fn local_hms() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    // SAFETY: `libc::tm` is a plain C struct initialized by thread-safe `localtime_r` below.
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    // SAFETY: `&now` and `&mut tm` are valid pointers.
+    unsafe {
+        libc::localtime_r(&now, &mut tm);
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+fn configured_backend() -> Option<&'static str> {
+    match tool_config().map(|cfg| &cfg.backend) {
+        Some(StoredBackend::Overlay { .. }) => Some("overlay"),
+        Some(StoredBackend::Local { .. }) => Some("local"),
+        None => None,
+    }
+}
+
+/// Top-level volume commands follow `[backend] type`. Without a config file
+/// they stay on the overlay path. `overlay` and `local` prefixes are unchanged.
+fn dispatch_volume(cmd: &str, args: &[String]) {
+    if configured_backend() == Some("local") {
+        match cmd {
+            "create" => cmd_local_create(args),
+            "resize" => cmd_local_resize(args),
+            "import" => cmd_import(args, false),
+            "clone" => cmd_local_clone(args),
+            "sync" => cmd_local_sync(args),
+            "delete" => cmd_local_delete(args),
+            "mark-shared" => cmd_mark_shared(args, DirFamily::Local),
+            other => die(format!("unknown command '{other}'")),
+        }
+        return;
+    }
+    require_backend("overlay");
+    dispatch(cmd, args);
+}
+
+fn cmd_devices_unified(args: &[String]) {
+    if !args.is_empty() {
+        die("devices takes no options");
+    }
+    if include_nbd_kernel_devices(None) {
+        cmd_devices(&[]);
+    }
+    cmd_nvme_devices(&[]);
+}
+
+fn dispatch_unified(cmd: &str, args: &[String]) {
+    match cmd {
+        "attach" => match resolve_frontend() {
+            FrontendKind::Nbd => cmd_attach(args),
+            FrontendKind::Nvme => cmd_nvme_attach(args),
+        },
+        "detach" => cmd_detach(args),
+        "devices" => cmd_devices_unified(args),
+        "flush" => {
+            let protocol = args.iter().any(|arg| arg == "--listen");
+            if protocol && resolve_frontend() == FrontendKind::Nvme {
+                die("nvme flush uses --device; socket flush is only available with the nbd frontend");
+            }
+            cmd_flush(args);
+        }
+        "stats" => cmd_stats(args),
+        other => die(format!("unknown command '{other}'")),
+    }
+}
+
+fn dispatch(cmd: &str, args: &[String]) {
+    match cmd {
+        "create" => cmd_create(args),
+        "resize" => cmd_resize(args),
+        "import" => cmd_import(args, true),
+        "clone" => cmd_clone(args),
+        "sync" => cmd_sync(args),
+        "info" => dispatch_info(args),
+        "mark-shared" => cmd_mark_shared(args, DirFamily::Image),
+        "delete" => cmd_delete(args),
+        "reclaim" => cmd_reclaim(args),
+        "diff" => cmd_diff(args),
+        "check" => cmd_check(args),
+        "prepare" => cmd_prepare(args),
+        "list" => dispatch_list(args),
+        "export" => cmd_export(args, true),
+        other => die(format!("unknown command '{other}'")),
+    }
+}
+
+fn dispatch_prepare(args: &[String]) {
+    if configured_backend() == Some("local") {
+        cmd_local_prepare(args);
+    } else {
+        cmd_prepare(args);
+    }
+}
+
+fn main() {
+    // SAFETY: Ignoring SIGPIPE prevents abrupt process termination on broken pipes/sockets.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let mut filtered = Vec::new();
+    let mut config_path: Option<String> = None;
+    let mut frontend_arg: Option<String> = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--debug" {
+            DEBUG_ON.store(true, Ordering::Relaxed);
+        } else if arg == "--quiet" {
+            QUIET_ON.store(true, Ordering::Relaxed);
+        } else if arg == "--frontend" {
+            let value = match args.next() {
+                Some(value) if !value.is_empty() => value,
+                _ => die("--frontend requires nbd or nvme"),
+            };
+            if frontend_arg.is_some() {
+                die("--frontend was given twice");
+            }
+            frontend_arg = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--frontend=") {
+            if value.is_empty() {
+                die("--frontend requires nbd or nvme");
+            }
+            if frontend_arg.is_some() {
+                die("--frontend was given twice");
+            }
+            frontend_arg = Some(value.to_string());
+        } else if arg == "--config" || arg == "-c" {
+            let path = match args.next() {
+                Some(path) if !path.is_empty() => path,
+                _ => die("--config requires a path"),
+            };
+            config_path = Some(path);
+        } else if let Some(v) = arg.strip_prefix("--config=") {
+            if v.is_empty() {
+                die("--config requires a path");
+            }
+            config_path = Some(v.to_string());
+        } else {
+            filtered.push(arg);
+        }
+    }
+
+    if let Some(path) = config_path {
+        let argv = vec![
+            "cubestorcli".to_string(),
+            "--config".to_string(),
+            path.clone(),
+        ];
+        let (cfg, _) = cubestor::config::load(&argv).unwrap_or_else(|e| die(e));
+        let (socket, frontend) = match cfg.frontend {
+            cubestor::config::FrontendConfig::Nbd(nbd) => {
+                (nbd_config_endpoint(&nbd), ConfiguredFrontend::Nbd)
+            }
+            cubestor::config::FrontendConfig::Nvme(nvme) => (
+                String::new(),
+                ConfiguredFrontend::Nvme {
+                    listen: nvme.listen,
+                },
+            ),
+        };
+        let (backend, reclaim, fallback_low_bytes, fallback_high_bytes, follow_enabled) =
+            match cfg.backend {
+                cubestor::config::BackendConfig::Overlay {
+                    local_dir,
+                    shared_dir,
+                    shared_plugin_so,
+                    shared_plugin_so_config,
+                    shared_plugin_grpc,
+                    fallback_low_bytes,
+                    fallback_high_bytes,
+                    reclaim,
+                    follow_enabled,
+                    ..
+                } => (
+                    StoredBackend::Overlay {
+                        local: local_dir.to_string_lossy().into_owned(),
+                        shared: shared_dir.to_string_lossy().into_owned(),
+                        plugin: shared_plugin_so
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        plugin_config: shared_plugin_so_config.clone(),
+                        grpc: shared_plugin_grpc.clone(),
+                    },
+                    reclaim,
+                    fallback_low_bytes,
+                    fallback_high_bytes,
+                    follow_enabled,
+                ),
+                cubestor::config::BackendConfig::Local {
+                    dir,
+                    follow_enabled,
+                    ..
+                } => (
+                    StoredBackend::Local {
+                        dir: dir.to_string_lossy().into_owned(),
+                    },
+                    cubestor::backend::overlay::reclaim::ReclaimSettings::disabled(),
+                    0,
+                    0,
+                    follow_enabled,
+                ),
+            };
+        let control = control_config_endpoint(&cfg.common.control_socket, &socket);
+        let _ = TOOL_CONFIG.set(ToolConfig {
+            config_path: path,
+            backend,
+            socket,
+            control,
+            frontend,
+            sync_iops: cfg.sync_iops,
+            sync_bandwidth: cfg.sync_bandwidth,
+            reclaim,
+            fallback_low_bytes,
+            fallback_high_bytes,
+            follow_enabled,
+        });
+    }
+
+    if let Some(value) = frontend_arg {
+        let _ = CLI_FRONTEND.set(value);
+    }
+
+    if DEBUG_ON.load(Ordering::Relaxed) {
+        DEBUG_T0.store(mono_ns(), Ordering::Relaxed);
+    }
+
+    if filtered.is_empty() {
+        usage();
+        process::exit(1);
+    }
+    if help_requested(&filtered) {
+        eprint!("{}", help_text(&filtered));
+        process::exit(0);
+    }
+    if version_requested(&filtered) {
+        println!("{}", version_text());
+        process::exit(0);
+    }
+    cubestor::frontend::nbd::cleanup_stale_bindings(default_socket());
+
+    let cmd = filtered[0].as_str();
+    let sub_args = &filtered[1..];
+    match cmd {
+        "overlay" => {
+            if sub_args.is_empty() {
+                usage();
+                process::exit(1);
+            }
+            require_backend("overlay");
+            dispatch(&sub_args[0], &sub_args[1..]);
+        }
+        "local" => cmd_local(sub_args),
+        "create" | "import" | "clone" | "sync" | "delete" | "mark-shared" | "resize" => {
+            dispatch_volume(cmd, sub_args);
+        }
+        "reclaim" => cmd_reclaim(sub_args),
+        "info" => dispatch_info(sub_args),
+        "diff" => dispatch(cmd, sub_args),
+        "check" => cmd_check(sub_args),
+        "prepare" => dispatch_prepare(sub_args),
+        "list" => dispatch_list(sub_args),
+        "export" => {
+            if configured_backend() == Some("local") {
+                cmd_export(sub_args, false);
+            } else {
+                cmd_export(sub_args, true);
+            }
+        }
+        "attach" | "detach" | "flush" | "devices" | "stats" => dispatch_unified(cmd, sub_args),
+        other => die(format!("unknown command '{other}'")),
+    }
+
+    debug_report();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn write_temp_conf(tag: &str, body: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("cubestorcli-test-{}-{tag}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("cubestor.conf");
+        fs::write(&path, body).expect("write temp config");
+        path
+    }
+
+    #[test]
+    fn map_run_slices_split_a_page_that_covers_several_chunks() {
+        let slices = map_run_slices(0, 1, 1024, 256, 1024);
+        assert_eq!(slices, vec![(0, 256), (256, 512), (512, 768), (768, 1024)]);
+        let later = map_run_slices(4, 1, 256, 256, 2048);
+        assert_eq!(later, vec![(1024, 1280)]);
+        assert!(map_run_slices(0, 0, 1024, 256, 1024).is_empty());
+    }
+
+    #[test]
+    fn delta_bit_uses_the_padded_per_chunk_stride() {
+        let nentries = 12u32;
+        let stride = bitmap_bytes(nentries) as usize;
+        assert_eq!(stride, 2);
+        let mut bitmap = vec![0u8; stride * 2];
+        bitmap[stride] = 1;
+        assert!(!delta_bit(&bitmap, 0, nentries));
+        assert!(delta_bit(&bitmap, nentries as usize, nentries));
+        assert!(!delta_bit(&bitmap, 8, nentries));
+    }
+
+    #[test]
+    fn nbd_binding_round_trips_special_characters() {
+        let binding = ClientBinding {
+            socket: "unix|/tmp/sock".to_string(),
+            name: "vol".to_string(),
+            plugin: "cubestor".to_string(),
+            local_dir: "C:\\data\\|local".to_string(),
+            pid: 42,
+        };
+        let parsed = parse_binding(&encode_binding(&binding)).unwrap();
+        assert_eq!(parsed.socket, binding.socket);
+        assert_eq!(parsed.name, binding.name);
+        assert_eq!(parsed.plugin, binding.plugin);
+        assert_eq!(parsed.local_dir, binding.local_dir);
+        assert_eq!(parsed.pid, 42);
+        let old = parse_binding("1|sock|vol|cubestor|/data\n").unwrap();
+        assert_eq!(old.pid, 0);
+    }
+
+    #[test]
+    fn recorded_listen_accepts_the_tcp_prefix() {
+        assert!(recorded_endpoint_matches(
+            "127.0.0.1:10809",
+            "127.0.0.1:10809"
+        ));
+        assert!(recorded_endpoint_matches(
+            "127.0.0.1:10809",
+            "tcp:127.0.0.1:10809"
+        ));
+        assert!(!recorded_endpoint_matches(
+            "127.0.0.1:10809",
+            "127.0.0.1:10810"
+        ));
+    }
+
+    #[test]
+    fn instance_record_is_live_only_while_its_lock_is_held() {
+        let dir =
+            std::env::temp_dir().join(format!("cubestor-instance-{}-lock", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("record");
+        fs::write(&path, "127.0.0.1:1\n").unwrap();
+        assert!(!instance_record_live(&path));
+        let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        lock_file_ex(fd.as_raw_fd()).unwrap();
+        assert!(instance_record_live(&path));
+        drop(fd);
+        assert!(!instance_record_live(&path));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_daemon_does_not_claim_the_same_volume_name() {
+        let ours = ClientBinding {
+            socket: "/run/a.sock".to_string(),
+            name: "vol".to_string(),
+            plugin: "cubestor".to_string(),
+            local_dir: "/data/a".to_string(),
+            pid: 1,
+        };
+        let theirs = ClientBinding {
+            socket: "/run/b.sock".to_string(),
+            name: "vol".to_string(),
+            plugin: "cubestor".to_string(),
+            local_dir: "/data/b".to_string(),
+            pid: 2,
+        };
+        assert!(binding_claims_volume(
+            &ours,
+            "vol",
+            &["/data/shared"],
+            Some("/run/a.sock")
+        ));
+        assert!(!binding_claims_volume(
+            &theirs,
+            "vol",
+            &["/data/shared"],
+            Some("/run/a.sock")
+        ));
+        assert!(binding_claims_volume(
+            &theirs,
+            "vol",
+            &["/data/b"],
+            Some("/run/a.sock")
+        ));
+        assert!(nvme_address_matches(
+            "traddr=127.0.0.1,trsvcid=4421",
+            "127.0.0.1:4421"
+        ));
+        assert!(!nvme_address_matches(
+            "traddr=127.0.0.1,trsvcid=4420",
+            "127.0.0.1:4421"
+        ));
+    }
+
+    #[test]
+    fn parse_client_cmdline_resolves_socket_from_config() {
+        let conf = write_temp_conf(
+            "overlay",
+            "[frontend]\ntype = nbd\nlisten = 127.0.0.1:10809\n\n\
+             [backend]\ntype = overlay\nlocal-dir = /tmp/test-local\nshared-dir = /tmp/test-shared\n",
+        );
+        let conf_str = conf.to_string_lossy().into_owned();
+
+        let argv_short = vec![
+            "/usr/local/bin/cubestorcli".to_string(),
+            "-c".to_string(),
+            conf_str.clone(),
+            "nbd".to_string(),
+            "attach".to_string(),
+            "--name".to_string(),
+            "vol-1".to_string(),
+        ];
+        let b1 = parse_client_cmdline(&argv_short);
+        assert_eq!(b1.socket, "127.0.0.1:10809");
+        assert_eq!(b1.name, "vol-1");
+        assert_eq!(b1.plugin, "cubestor");
+        assert_eq!(b1.local_dir, "/tmp/test-local");
+
+        let argv_long = vec![
+            "cubestorcli".to_string(),
+            format!("--config={conf_str}"),
+            "attach".to_string(),
+            "--name=vol-2".to_string(),
+        ];
+        let b2 = parse_client_cmdline(&argv_long);
+        assert_eq!(b2.socket, "127.0.0.1:10809");
+        assert_eq!(b2.name, "vol-2");
+
+        // Explicit --listen takes precedence over the address in -c.
+        let argv_override = vec![
+            "cubestorcli".to_string(),
+            "-c".to_string(),
+            conf_str.clone(),
+            "attach".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10909".to_string(),
+            "--name".to_string(),
+            "vol-3".to_string(),
+        ];
+        let b3 = parse_client_cmdline(&argv_override);
+        assert_eq!(b3.socket, "127.0.0.1:10909");
+        assert_eq!(b3.name, "vol-3");
+
+        let (cfg_sock, plugin, data_dir) = config_info(&conf_str).expect("config_info");
+        assert_eq!(cfg_sock, "127.0.0.1:10809");
+        assert_eq!(plugin, "cubestor");
+        assert_eq!(data_dir, "/tmp/test-local");
+
+        let _ = fs::remove_dir_all(conf.parent().unwrap());
+    }
+
+    #[test]
+    fn resolve_detach_local_dir_skips_proc_scan_when_known() {
+        let calls = AtomicUsize::new(0);
+        let dir = resolve_detach_local_dir(
+            "/run/cubestor.sock",
+            Some("/data/hint-local"),
+            Some("/data/worker-local"),
+            |_| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                "/data/fallback".to_string()
+            },
+        );
+        assert_eq!(dir, "/data/hint-local");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+        let dir2 = resolve_detach_local_dir(
+            "/run/cubestor.sock",
+            None,
+            Some("/data/worker-local"),
+            |_| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                "/data/fallback".to_string()
+            },
+        );
+        assert_eq!(dir2, "/data/worker-local");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+        let dir3 = resolve_detach_local_dir("/run/cubestor.sock", None, None, |_| {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            "/data/fallback".to_string()
+        });
+        assert_eq!(dir3, "/data/fallback");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolve_attach_volume_dirs_skips_proc_scan_when_config_matches() {
+        let calls = AtomicUsize::new(0);
+        let dirs = resolve_attach_volume_dirs(
+            "/run/cubestor.sock",
+            Some("/run/cubestor.sock"),
+            Some(("/data/local", "/data/shared")),
+            |_| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Some(("/fb/local".to_string(), "/fb/shared".to_string()))
+            },
+        );
+        assert_eq!(
+            dirs,
+            Some(("/data/local".to_string(), "/data/shared".to_string()))
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Different socket falls back to server discovery.
+        let dirs2 = resolve_attach_volume_dirs(
+            "/run/other.sock",
+            Some("/run/cubestor.sock"),
+            Some(("/data/local", "/data/shared")),
+            |_| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Some(("/fb/local".to_string(), "/fb/shared".to_string()))
+            },
+        );
+        assert_eq!(
+            dirs2,
+            Some(("/fb/local".to_string(), "/fb/shared".to_string()))
+        );
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Plugin/gRPC overlay has an empty shared_dir; never return ("", ...) or (local, "").
+        let dirs3 = resolve_attach_volume_dirs("/run/other.sock", None, None, |_| {
+            Some(("/fb/local".to_string(), String::new()))
+        });
+        assert_eq!(dirs3, None);
+    }
+
+    #[test]
+    fn coalesce_u32_runs_merges_contiguous_and_caps_run_len() {
+        assert!(coalesce_u32_runs_bridged(&[], 4, 0, |_| false).is_empty());
+        assert_eq!(
+            coalesce_u32_runs_bridged(&[1, 2, 3, 4, 5, 10, 11, 20], 3, 0, |_| false),
+            vec![(1, 3), (4, 2), (10, 2), (20, 1)]
+        );
+        assert_eq!(
+            coalesce_u32_runs_bridged(&[5, 6, 7, 8], 1024, 0, |_| false),
+            vec![(5, 4)]
+        );
+        // Bridges gaps only when every intervening block is bridgeable and <= max_gap.
+        assert_eq!(
+            coalesce_u32_runs_bridged(&[1, 3, 5, 8], 16, 2, |b| b != 4),
+            vec![(1, 3), (5, 4)]
+        );
+    }
+
+    #[test]
+    fn coalesce_usize_runs_merges_contiguous_map_pages() {
+        assert!(coalesce_usize_runs(&[], 4, 0).is_empty());
+        assert_eq!(
+            coalesce_usize_runs(&[0, 1, 2, 3, 7, 8, 9, 10, 11], 4, 0),
+            vec![(0, 4), (7, 4), (11, 1)]
+        );
+        // With gap bridging <= 2 pages and max_run = 8, [0, 2, 5] bridges into one run (0..=5).
+        assert_eq!(
+            coalesce_usize_runs(&[0, 2, 5, 20], 8, 2),
+            vec![(0, 6), (20, 1)]
+        );
+    }
+
+    #[test]
+    fn stats_table_prints_cumulative_and_interval_columns() {
+        let text = "\
+ok
+scope global
+nbd.read.ops 10
+nbd.read.bytes 4096
+nbd.write.ops 2
+nbd.write.bytes 8192
+nbd.errors 1
+nbd.latency.lt_100us 8
+nbd.latency.lt_1ms 2
+nbd.latency.lt_10ms 2
+nbd.latency.lt_100ms 0
+nbd.latency.ge_100ms 0
+scope export vol
+frontend.read.ops 4
+frontend.read.bytes 16384
+frontend.write.ops 0
+frontend.write.bytes 0
+frontend.errors 0
+frontend.latency.lt_100us 4
+frontend.latency.lt_1ms 0
+frontend.latency.lt_10ms 0
+frontend.latency.lt_100ms 0
+frontend.latency.ge_100ms 0
+end
+";
+        let sample = parse_sample(text);
+        let table = render_stats(&sample, None, 0.0, StatsSource::All, None);
+        assert!(table.contains("frontend  cumulative"));
+        assert!(table.contains("NAME                r_ops"));
+        assert!(table.contains("vol"));
+        assert!(table.contains("16.0"));
+        assert!(table.contains("100.0%"));
+        assert!(table.contains("nbd  cumulative"));
+        assert!(!table.contains("backend  cumulative"));
+
+        let mut later = text.replace("frontend.read.ops 4", "frontend.read.ops 8");
+        later = later.replace("frontend.read.bytes 16384", "frontend.read.bytes 32768");
+        let next = parse_sample(&later);
+        let interval = render_stats(
+            &next,
+            Some(&sample),
+            2.0,
+            StatsSource::Frontend,
+            Some("21:08:02"),
+        );
+        assert!(interval.contains("21:08:02  frontend  interval 2.000s"));
+        assert!(interval.contains("r/s"));
+        assert!(interval.contains("2.0"));
+        assert!(interval.contains("8.0"));
+        assert!(!interval.contains("nbd"));
+    }
+
+    #[test]
+    fn volume_types_map_to_priority_values() {
+        assert_eq!(parse_volume_type("temporary"), 0);
+        assert_eq!(parse_volume_type("snapshot"), 1);
+        assert_eq!(parse_volume_type("checkpoint"), 2);
+        assert_eq!(parse_volume_type("template"), 3);
+        assert_eq!(resolve_volume_priority(None, None), 0);
+        assert_eq!(resolve_volume_priority(Some(9), None), 9);
+        assert_eq!(resolve_volume_priority(None, Some("template")), 3);
+    }
+
+    #[test]
+    fn command_help_is_detailed_and_the_overview_is_not() {
+        let overview = overview_text();
+        assert!(overview.contains("cubestorcli --config FILE create"));
+        assert!(overview.contains("cubestorcli --config FILE attach"));
+        assert!(overview.contains("cubestorcli --config FILE stats"));
+        assert!(overview.contains("COMMAND --help"));
+        assert!(!overview.contains("--iops"));
+        assert!(!overview.contains("--interval"));
+
+        let sync = help_text(&["sync".to_string(), "--help".to_string()]);
+        assert!(sync.contains("--iops"));
+        assert!(sync.contains("sync-iops"));
+        assert!(sync.contains("--bandwidth"));
+
+        let nested = help_text(&[
+            "overlay".to_string(),
+            "sync".to_string(),
+            "--name".to_string(),
+            "vol".to_string(),
+            "--help".to_string(),
+        ]);
+        assert!(nested.contains("--iops"));
+
+        assert!(overview.contains("--quiet"));
+
+        let info = help_text(&["info".to_string(), "--help".to_string()]);
+        assert!(info.contains("--size"));
+
+        let create = help_text(&["create".to_string(), "--help".to_string()]);
+        assert!(create.contains("--type TYPE"));
+        assert!(create.contains("mutually exclusive") || create.contains("Cannot be combined"));
+        let detach = help_text(&["detach".to_string(), "--help".to_string()]);
+        assert!(detach.contains("--light"));
+        assert!(detach.contains("does not call fsync"));
+        assert!(detach.contains("/dev/nvmeXnY"));
+
+        assert_eq!(kernel_device_kind("/dev/nbd0"), Some(KernelDevice::Nbd));
+        assert_eq!(kernel_device_kind("nbd12"), Some(KernelDevice::Nbd));
+        assert_eq!(kernel_device_kind("/dev/nvme0n1"), Some(KernelDevice::Nvme));
+        assert_eq!(kernel_device_kind("nvme1n2"), Some(KernelDevice::Nvme));
+        assert_eq!(kernel_device_kind("/dev/sda"), None);
+        assert_eq!(kernel_device_kind("nvme0"), None);
+
+        let reclaim = help_text(&["reclaim".to_string(), "--help".to_string()]);
+        assert!(reclaim.contains("--level 0|1|2") || reclaim.contains("--level N"));
+        assert!(reclaim.contains("dry run"));
+
+        let stats = help_text(&["--help".to_string(), "stats".to_string()]);
+        assert!(stats.contains("--interval"));
+        assert!(stats.contains("--source"));
+
+        let list = help_text(&["list".to_string(), "-h".to_string()]);
+        assert!(list.contains("list COMMAND"));
+        assert!(list.contains("volume"));
+        assert!(!list.contains("--local-dir"));
+        let volume = help_text(&["list".to_string(), "volume".to_string(), "-h".to_string()]);
+        assert!(volume.contains("list volume"));
+        assert!(volume.contains("--local-dir"));
+        assert!(overview_text().contains("cubestorcli --config FILE export"));
+        assert!(overview_text().contains("cubestorcli --config FILE list\n"));
+        assert!(!overview_text().contains("nbd list"));
+        assert!(!overview_text().contains("--listen ADDR"));
+        assert!(!overview_text().contains("--frontend"));
+        assert!(!overview_text().contains("following [backend]"));
+        assert!(!overview_text().contains("following [frontend]"));
+    }
+
+    #[test]
+    fn nvme_fabrics_connect_format_and_reply_parsing() {
+        let minimal = format_nvme_fabrics_connect(&NvmeConnectOpts {
+            traddr: "127.0.0.1",
+            trsvcid: 4420,
+            nqn: "nqn.2026-11.io.cubestor:disk",
+            hostnqn: None,
+            hostid: None,
+            reconnect_delay: None,
+            ctrl_loss_tmo: None,
+            keep_alive_tmo: None,
+            nr_io_queues: None,
+        });
+        assert_eq!(
+            minimal,
+            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk"
+        );
+
+        let full = format_nvme_fabrics_connect(&NvmeConnectOpts {
+            traddr: "::1",
+            trsvcid: 14420,
+            nqn: "nqn.2026-11.io.cubestor:vol1",
+            hostnqn: Some("nqn.2014-08.org.nvmexpress:uuid:1111"),
+            hostid: Some("2222"),
+            reconnect_delay: Some(2),
+            ctrl_loss_tmo: Some(-1),
+            keep_alive_tmo: Some(15),
+            nr_io_queues: Some(4),
+        });
+        assert_eq!(
+            full,
+            "transport=tcp,traddr=::1,trsvcid=14420,nqn=nqn.2026-11.io.cubestor:vol1,\
+             hostnqn=nqn.2014-08.org.nvmexpress:uuid:1111,hostid=2222,\
+             reconnect_delay=2,ctrl_loss_tmo=-1,keep_alive_tmo=15,nr_io_queues=4"
+        );
+
+        assert_eq!(
+            parse_nvme_fabrics_instance("instance=3,cntlid=1\n"),
+            Some(3)
+        );
+        assert_eq!(parse_nvme_fabrics_instance("instance=0\n"), Some(0));
+        assert_eq!(parse_nvme_fabrics_instance("cntlid=1\n"), None);
+    }
+
+    #[test]
+    fn version_flag_and_subcommand_report_package_version() {
+        assert!(version_requested(&["-V".to_string()]));
+        assert!(version_requested(&["--version".to_string()]));
+        assert!(version_requested(&["version".to_string()]));
+        assert!(!version_requested(&[
+            "version".to_string(),
+            "extra".to_string()
+        ]));
+        assert!(!version_requested(&["info".to_string()]));
+        assert_eq!(
+            version_text(),
+            format!("cubestorcli {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}

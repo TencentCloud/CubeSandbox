@@ -72,17 +72,28 @@ func normalizeSnapshotKind(kind string) string {
 
 func backendDirName(backend string) string {
 	normalized, err := cow.NormalizeBackend(backend)
-	if err == nil && normalized == cow.BackendS3 {
-		return cow.BackendS3
+	if err == nil {
+		switch normalized {
+		case cow.BackendS3:
+			return cow.BackendS3
+		case cow.BackendCubestor:
+			return cow.BackendCubestor
+		}
 	}
 	return cow.BackendXFS
 }
 
 // BackendStorageRoot is <work>/xfs or <work>/s3, and [JFSStorageRoot] on the
 // JuiceFS mount for jfs.
+//
+// Cubestor captures package metadata on the local data disk, then publishes an atomic
+// shared copy. Catalog lookup prefers local packages and falls back to shared.
 func BackendStorageRoot(backend string) string {
 	if isJFSBackend(backend) {
 		return JFSStorageRoot()
+	}
+	if isCubestorBackend(backend) {
+		return CubestorLocalStorageRoot()
 	}
 	return filepath.Join(CubeletStorageWorkPath(), backendDirName(backend))
 }
@@ -97,6 +108,10 @@ func SnapshotHome(backend, kind, snapshotID string) string {
 	snapshotID = strings.TrimSpace(snapshotID)
 	if snapshotID == "" {
 		return ""
+	}
+	// Template builds already publish synchronously; retain their shared layout.
+	if isCubestorBackend(backend) && strings.HasPrefix(snapshotID, "tpl-") {
+		return filepath.Join(CubestorSharedRoot(), normalizeSnapshotKind(kind), snapshotID)
 	}
 	return filepath.Join(SnapshotKindRoot(backend, kind), snapshotID)
 }
@@ -174,47 +189,109 @@ func IsS3Backend(backend string) bool {
 	return isS3CatalogBackend(backend)
 }
 
+// IsCubestorBackend reports whether backend names the Cubestor CoW backend.
+func IsCubestorBackend(backend string) bool {
+	return isCubestorBackend(backend)
+}
+
 func catalogKindRoots(backend string) []string {
-	return []string{
+	roots := []string{
 		SnapshotKindRoot(backend, SnapshotKindNormal),
 		SnapshotKindRoot(backend, SnapshotKindPause),
 	}
+	if isCubestorBackend(backend) {
+		roots = append(roots, filepath.Join(CubestorSharedRoot(), SnapshotKindNormal), filepath.Join(CubestorSharedRoot(), SnapshotKindPause))
+	}
+	return roots
 }
 
 // EnsureShimSpecDirLink exposes <home>/<specDir> for the installed shim, which
 // always loads {base}/{cpu}C{mem}M/metadata.json. Package files stay under
 // metadata/; the link is relative so the home can be renamed.
 func EnsureShimSpecDirLink(home, specDir string) error {
+	ok, err := inspectShimSpecDirLink(home, specDir)
+	if err != nil || ok {
+		return err
+	}
+	return os.Symlink(SnapshotMetadataDir, filepath.Join(strings.TrimSpace(home), strings.TrimSpace(specDir)))
+}
+
+// VerifyShimSpecDirLink validates that <home>/<specDir> is already exposed for
+// the shim without modifying <home>. Cubestor shared snapshot directories are
+// published with the link already in place; read/restore paths must never write
+// into them because doing so races concurrent cleanup on another node.
+func VerifyShimSpecDirLink(home, specDir string) error {
+	ok, err := inspectShimSpecDirLink(home, specDir)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("shim spec path %s does not exist", filepath.Join(strings.TrimSpace(home), strings.TrimSpace(specDir)))
+	}
+	return nil
+}
+
+func inspectShimSpecDirLink(home, specDir string) (bool, error) {
 	home = strings.TrimSpace(home)
 	specDir = strings.TrimSpace(specDir)
 	if home == "" || specDir == "" || specDir == SnapshotMetadataDir {
-		return nil
+		return true, nil
 	}
 	if strings.ContainsAny(specDir, `/\`) || strings.Contains(specDir, "..") {
-		return fmt.Errorf("invalid shim spec dir %q", specDir)
+		return false, fmt.Errorf("invalid shim spec dir %q", specDir)
 	}
 	meta := filepath.Join(home, SnapshotMetadataDir)
 	if _, err := os.Stat(meta); err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	link := filepath.Join(home, specDir)
 	if info, err := os.Lstat(link); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := os.Readlink(link)
 			if err == nil && (target == SnapshotMetadataDir || filepath.Clean(target) == meta) {
-				return nil
+				return true, nil
 			}
 		} else if info.IsDir() {
 			if _, err := os.Stat(filepath.Join(link, "metadata.json")); err == nil {
-				return nil
+				return true, nil
 			}
 		}
-		return fmt.Errorf("shim spec path %s already exists", link)
+		return false, fmt.Errorf("shim spec path %s already exists", link)
 	} else if !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
-	return os.Symlink(SnapshotMetadataDir, link)
+	return false, nil
+}
+
+// IsSharedSnapshotPath reports whether path lies inside the Cubestor cross-node
+// shared snapshot metadata root. Read/recovery/restore paths must not create or
+// repair files inside the shared directory.
+func IsSharedSnapshotPath(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	return isPathWithinRoot(clean, CubestorSharedRoot())
+}
+
+func isPathWithinRoot(path, root string) bool {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// isStrictSubpathOf reports whether path lies strictly beneath root (never
+// equal to root).
+func isStrictSubpathOf(path, root string) bool {
+	return isPathWithinRoot(path, root) && filepath.Clean(path) != filepath.Clean(strings.TrimSpace(root))
 }

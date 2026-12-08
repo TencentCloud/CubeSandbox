@@ -98,7 +98,14 @@
       "show": "展开高级选项",
       "hide": "收起高级选项"
     },
-    "useS3Backend": "S3 存储后端",
+    "backend": "存储后端",
+    "backendHint": "单机场景选择 xfs；跨节点快照与暂停/恢复请选择 jfs（JuiceFS，预览版）。",
+    "backendS3DeprecatedWarning": "CubeS3lvol（s3）已自 v0.9.0 起即将废弃并计划在 v1.0.0 移除，跨节点场景请改选 jfs（JuiceFS），单机场景选择 xfs。",
+    "backendOptions": {
+      "xfs": "xfs — 默认（单机）",
+      "jfs": "jfs — JuiceFS（预览版，跨节点推荐）",
+      "s3": "s3 — CubeS3lvol（即将废弃）"
+    },
     "networkType": "网络模式",
     "networkTypeHint": "例如 tap，留空使用集群默认值。",
     "nodes": "分发节点",
@@ -117,7 +124,8 @@
     "registry": "私有镜像仓库",
     "registryUsername": "仓库用户名",
     "registryPassword": "仓库密码",
-    "withCubeCa": "将 CubeEgress CA 写入 rootfs"
+    "withCubeCa": "将 CubeEgress CA 写入 rootfs",
+    "withCubeCaEnv": "为 Node、Python、curl 和 Cargo 设置运行时 CA 环境变量"
   },
   "delete": {
     "button": "删除模板",

@@ -15,13 +15,12 @@
 #   tar xzf assets/package/sandbox-package.tar.gz -C assets/package/
 #   assets/package/sandbox-package/terraform/tencentcloud/build_images.sh
 #
-# It builds seven images straight from the package contents:
+# It builds six images straight from the package contents:
 #   cube-api                <- CubeAPI/Dockerfile          (prebuilt CubeAPI/bin/cube-api)
 #   cube-ops                <- CubeOps/Dockerfile          (prebuilt CubeOps/bin/cubeops)
 #   cubemaster              <- CubeMaster/Dockerfile       (prebuilt CubeMaster/bin/cubemaster)
 #   cube-templatecenter     <- CubeTemplateCenter/Dockerfile (prebuilt CubeTemplateCenter/bin/templatecenter)
 #   cubeproxy               <- cubeproxy/build-context/Dockerfile
-#   cube-lifecycle-manager  <- cube-lifecycle-manager/build-context/Dockerfile
 #   cube-webui              <- webui/Dockerfile.package    (prebuilt webui/dist)
 #
 # Selecting images:
@@ -41,7 +40,6 @@
 #   CUBE_OPS_IMAGE=...
 #   CUBE_MASTER_IMAGE=...      default to ${REGISTRY}/${NAMESPACE}/<name>:${TAG},
 #   CUBE_PROXY_IMAGE=...       matching terraform/tencentcloud (var.image_tag) so
-#   CUBE_LCM_IMAGE=...
 #   CUBE_WEBUI_IMAGE=...       freshly built images work with the TKE deployment.
 #   WEB_UI_UPSTREAM=...        CubeAPI upstream baked into the webui image
 #                              (default http://host.docker.internal:3000)
@@ -72,14 +70,13 @@ NAMESPACE="${NAMESPACE:-cube-sandbox}"
 # One shared, externally overridable tag for all component images. Keep in
 # sync with terraform/tencentcloud (var.image_tag) so the default TKE deployment
 # consumes exactly what this script builds.
-TAG="${TAG:-v0.8.0}"
+TAG="${TAG:-v0.9.0-rc1}"
 
 CUBE_API_IMAGE="${CUBE_API_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-api:${TAG}}"
 CUBE_OPS_IMAGE="${CUBE_OPS_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-ops:${TAG}}"
 CUBE_MASTER_IMAGE="${CUBE_MASTER_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-master:${TAG}}"
 CUBE_TEMPLATECENTER_IMAGE="${CUBE_TEMPLATECENTER_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-templatecenter:${TAG}}"
 CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-proxy:${TAG}}"
-CUBE_LCM_IMAGE="${CUBE_LCM_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-lifecycle-manager:${TAG}}"
 CUBE_WEBUI_IMAGE="${CUBE_WEBUI_IMAGE:-${REGISTRY}/${NAMESPACE}/cube-webui:${TAG}}"
 
 WEB_UI_UPSTREAM="${WEB_UI_UPSTREAM:-http://host.docker.internal:3000}"
@@ -254,12 +251,6 @@ build_cube_proxy() {
 		"${PKG_ROOT}/cubeproxy/build-context"
 }
 
-build_cube_lifecycle_manager() {
-	docker_build "${CUBE_LCM_IMAGE}" \
-		"${PKG_ROOT}/cube-lifecycle-manager/build-context/Dockerfile" \
-		"${PKG_ROOT}/cube-lifecycle-manager/build-context"
-}
-
 build_cube_webui() {
 	docker_build "${CUBE_WEBUI_IMAGE}" \
 		"${PKG_ROOT}/webui/Dockerfile.package" "${PKG_ROOT}/webui" \
@@ -273,20 +264,19 @@ main() {
 		case "${arg}" in
 		-h | --help) usage 0 ;;
 		--push) PUSH=1 ;;
-		all) targets+=(cube-api cube-ops cube-master cube-templatecenter cube-proxy cube-lifecycle-manager cube-webui) ;;
+		all) targets+=(cube-api cube-ops cube-master cube-templatecenter cube-proxy cube-webui) ;;
 		cube-api | cubeapi) targets+=(cube-api) ;;
 		cube-ops | cubeops | ops) targets+=(cube-ops) ;;
 		cube-master | cubemaster | master) targets+=(cube-master) ;;
 		cube-templatecenter | cubetemplatecenter | templatecenter | tc) targets+=(cube-templatecenter) ;;
 		cube-proxy | cubeproxy | proxy) targets+=(cube-proxy) ;;
-		cube-lifecycle-manager | lifecycle-manager | lcm) targets+=(cube-lifecycle-manager) ;;
 		webui | cube-webui) targets+=(cube-webui) ;;
 		*) die "unknown argument: ${arg} (run with --help)" ;;
 		esac
 	done
 
 	if [[ "${#targets[@]}" -eq 0 ]]; then
-		targets=(cube-api cube-ops cube-master cube-templatecenter cube-proxy cube-lifecycle-manager cube-webui)
+		targets=(cube-api cube-ops cube-master cube-templatecenter cube-proxy cube-webui)
 	fi
 
 	command -v docker >/dev/null 2>&1 || die "docker is required but was not found in PATH"
@@ -300,7 +290,6 @@ main() {
 		cube-master) build_cube_master ;;
 		cube-templatecenter) build_cube_templatecenter ;;
 		cube-proxy) build_cube_proxy ;;
-		cube-lifecycle-manager) build_cube_lifecycle_manager ;;
 		cube-webui) build_cube_webui ;;
 		esac
 	done

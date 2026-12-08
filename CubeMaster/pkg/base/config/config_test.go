@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -116,6 +117,74 @@ func TestConfigRedactionProcessHelper(t *testing.T) {
 	require.Equal(t, "proxy-secret-sentinel", conf.CubeProxyConf.AdminToken)
 }
 
+func TestSandboxCacheTTLPreHandle(t *testing.T) {
+	tests := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{name: "unset defaults to one minute", in: 0, want: time.Minute},
+		{name: "explicit sixty seconds", in: 60 * time.Second, want: 60 * time.Second},
+		{name: "negative disables", in: -1 * time.Second, want: -1 * time.Second},
+		{name: "sub-second clamps to one second", in: time.Millisecond, want: time.Second},
+		{name: "exactly one second stays", in: time.Second, want: time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Common: &CommonConf{SandboxCacheTTL: tt.in}}
+			assert.NoError(t, preComHandleConf(cfg))
+			assert.Equal(t, tt.want, cfg.Common.SandboxCacheTTL)
+		})
+	}
+}
+
+func TestSandboxCacheTTLYAML(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want time.Duration
+	}{
+		{name: "sixty seconds", yaml: "common: {sandbox_cache_ttl: 60s}", want: 60 * time.Second},
+		{name: "negative disables", yaml: "common: {sandbox_cache_ttl: -1s}", want: -1 * time.Second},
+		{name: "one millisecond", yaml: "common: {sandbox_cache_ttl: 1ms}", want: time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c Config
+			require.NoError(t, yaml.Unmarshal([]byte(tt.yaml), &c))
+			require.NotNil(t, c.Common)
+			assert.Equal(t, tt.want, c.Common.SandboxCacheTTL)
+		})
+	}
+}
+
+func TestSandboxCacheTTLHotReload(t *testing.T) {
+	oldCfg := cfg
+	oldListeners := listeners
+	t.Cleanup(func() {
+		cfg = oldCfg
+		listeners = oldListeners
+	})
+
+	base := func(ttl time.Duration) *Config {
+		return &Config{
+			Common: &CommonConf{SandboxCacheTTL: ttl},
+			Log:    &log.Conf{},
+		}
+	}
+
+	(&listener{}).OnEvent(base(5 * time.Second))
+	assert.Equal(t, 5*time.Second, GetConfig().Common.SandboxCacheTTL)
+
+	// A zero value on reload re-applies the default.
+	(&listener{}).OnEvent(base(0))
+	assert.Equal(t, time.Minute, GetConfig().Common.SandboxCacheTTL)
+
+	// A sub-second value on reload is clamped.
+	(&listener{}).OnEvent(base(time.Millisecond))
+	assert.Equal(t, time.Second, GetConfig().Common.SandboxCacheTTL)
+}
+
 func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	// Unset (or non-positive) distribution_workers falls back to the built-in
 	// default of 4, matching the historical hardcoded defaultDistributionWorkers.
@@ -131,6 +200,58 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	cfg = &Config{Common: &CommonConf{DistributionWorkers: 16}}
 	assert.NoError(t, preComHandleConf(cfg))
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
+}
+
+func TestPreComHandleConfMaxProcs(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 0, cfg.Common.MaxProcs)
+
+	cfg = &Config{Common: &CommonConf{MaxProcs: 32}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 32, cfg.Common.MaxProcs)
+
+	_, err := preHandle(&Config{Common: &CommonConf{MaxProcs: -1}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max_procs")
+}
+
+func TestApplyMaxProcsOnlyLowers(t *testing.T) {
+	orig := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(orig) })
+
+	runtime.GOMAXPROCS(16)
+	prev, now := (&Config{Common: &CommonConf{MaxProcs: 32}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 16, now)
+
+	prev, now = (&Config{Common: &CommonConf{MaxProcs: 4}}).ApplyMaxProcs()
+	assert.Equal(t, 16, prev)
+	assert.Equal(t, 4, now)
+
+	prev, now = (&Config{Common: &CommonConf{}}).ApplyMaxProcs()
+	assert.Equal(t, 4, prev)
+	assert.Equal(t, 4, now)
+}
+
+func TestListenerOnEventAppliesMaxProcs(t *testing.T) {
+	origCfg, origWidth := cfg, runtime.GOMAXPROCS(0)
+	t.Cleanup(func() {
+		cfg = origCfg
+		runtime.GOMAXPROCS(origWidth)
+	})
+
+	runtime.GOMAXPROCS(16)
+	withLog := func(n int) *Config {
+		return &Config{Common: &CommonConf{MaxProcs: n}, Log: &log.Conf{}}
+	}
+
+	cfg = withLog(0)
+	(&listener{}).OnEvent(withLog(8))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
+
+	(&listener{}).OnEvent(withLog(0))
+	assert.Equal(t, 8, runtime.GOMAXPROCS(0))
 }
 
 func TestNestedLogSettingsUseSnakeCaseOnRoundTrip(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
@@ -70,13 +71,18 @@ func TestAppPublisherRealAsyncDelete(t *testing.T) {
 	p.ApplyFunc(config.GetConfig, func() *config.Config { return cfg })
 	p.ApplyFunc(sandbox.ResolveSandboxID, func(_ context.Context, id string) (string, error) { return id, nil })
 	p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache { return &localcache.SandboxCache{HostIP: "127.0.0.1"} })
+	p.ApplyFunc(localcache.LoadSandboxCacheSnapshot, func(string) (*localcache.SandboxCache, localcache.SandboxCacheSnapshot) {
+		return &localcache.SandboxCache{HostIP: "127.0.0.1"}, localcache.SandboxCacheSnapshot{}
+	})
+	p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
 	p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return &node.Node{}, true })
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(string) string { return "127.0.0.1:1" })
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return nil, nil })
 	p.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
-	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
+	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+	p.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) { return false, nil })
 	var cleanupCalls, nodeCalls atomic.Int32
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error {
 		if cleanupCalls.Add(1) == 1 {
@@ -84,6 +90,7 @@ func TestAppPublisherRealAsyncDelete(t *testing.T) {
 		}
 		return nil
 	})
+	p.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
 	entered, release := make(chan int32, 2), make(chan struct{})
 	p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 		entered <- nodeCalls.Add(1)

@@ -39,6 +39,8 @@ pub struct VmRes {
     pub cpu: u32,
     pub cpu_max: u32,
     pub memory: u64,
+    #[serde(default)]
+    pub memory_max: u64,
     pub disks: Vec<Disk>,
     pub pmems: Vec<Pmem>,
 }
@@ -78,11 +80,16 @@ impl SnapshotInfo {
     }
 
     pub fn new(cpu: u32, memory: u64) -> Self {
+        Self::new_with_limits(cpu, cpu, memory, memory)
+    }
+
+    pub fn new_with_limits(cpu: u32, cpu_max: u32, memory: u64, memory_max: u64) -> Self {
         SnapshotInfo {
             vm_res: VmRes {
                 cpu,
-                cpu_max: cpu,
+                cpu_max: if cpu_max > 0 { cpu_max } else { cpu },
                 memory,
+                memory_max: if memory_max > 0 { memory_max } else { memory },
                 disks: Vec::<Disk>::new(),
                 pmems: Vec::<Pmem>::new(),
             },
@@ -160,6 +167,18 @@ impl SnapshotInfo {
     }
 
     pub fn eq(&self, o: &Self) -> CResult<()> {
+        self.compare_with(o, None).map(|_| ())
+    }
+
+    /// Compares snapshot metadata against a restore request.
+    /// Any ext4 disk explicitly flagged in `resizable_disks` is permitted to
+    /// grow (`o.size >= self.size`), returning the indices that strictly grew;
+    /// shrinking and size mismatches on any other disk are rejected.
+    pub fn eq_for_restore(&self, o: &Self, resizable_disks: &[bool]) -> CResult<Vec<usize>> {
+        self.compare_with(o, Some(resizable_disks))
+    }
+
+    fn compare_with(&self, o: &Self, resizable_disks: Option<&[bool]>) -> CResult<Vec<usize>> {
         if self.ch_version != o.ch_version {
             return Err(format!(
                 "ch version not eq:{} {}",
@@ -192,9 +211,7 @@ impl SnapshotInfo {
             }
         }
 
-        self.vm_res.eq(&o.vm_res)?;
-
-        Ok(())
+        self.vm_res.compare_with(&o.vm_res, resizable_disks)
     }
 }
 
@@ -265,6 +282,93 @@ mod tests {
         let err = a.eq(&b).unwrap_err();
         assert!(err.contains("image version not eq"), "unexpected: {err}");
     }
+
+    #[test]
+    fn eq_memory_max_checks_and_preserves_legacy_compat() {
+        let mut a = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        let mut b = SnapshotInfo::new_with_limits(2, 8, 1024, 4096);
+        a.eq(&b).expect("matching limits should pass");
+
+        b.vm_res.memory_max = 8192;
+        let err = a.eq(&b).unwrap_err();
+        assert!(err.contains("mem max size not eq"), "unexpected: {err}");
+
+        // Legacy metadata with memory_max=0 defaults to its own memory (1024):
+        // matches a non-hotplug request (1024) and rejects a mismatched ceiling (4096).
+        a.vm_res.memory_max = 0;
+        b.vm_res.memory_max = 1024;
+        a.eq(&b)
+            .expect("legacy metadata without memory_max should match memory");
+
+        b.vm_res.memory_max = 4096;
+        let err = a.eq(&b).unwrap_err();
+        assert!(err.contains("mem max size not eq"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn eq_for_restore_allows_resizable_disk_growth_and_rejects_shrink() {
+        let mut a = base_info();
+        let mut b = base_info();
+        a.vm_res.disks = vec![
+            Disk {
+                fs_type: "ext4".to_string(),
+                size: 2 << 30,
+            },
+            Disk {
+                fs_type: "ext4".to_string(),
+                size: 1 << 30,
+            },
+        ];
+        b.vm_res.disks = vec![
+            Disk {
+                fs_type: "ext4".to_string(),
+                size: 4 << 30,
+            },
+            Disk {
+                fs_type: "ext4".to_string(),
+                size: 1 << 30,
+            },
+        ];
+
+        // Strict eq still rejects disk growth
+        assert!(a.eq(&b).is_err());
+
+        // Explicit resizable flag on disk 0 allows growth and returns index 0
+        let resized = a
+            .eq_for_restore(&b, &[true, false])
+            .expect("explicitly flagged rootfs disk growth should pass");
+        assert_eq!(resized, vec![0]);
+
+        // Unflagged masks (empty or all-false) keep strict equality and reject disk 0 growth
+        let err = a.eq_for_restore(&b, &[]).unwrap_err();
+        assert!(err.contains("disk size not eq"), "unexpected: {err}");
+        let err = a.eq_for_restore(&b, &[false, false]).unwrap_err();
+        assert!(err.contains("disk size not eq"), "unexpected: {err}");
+
+        // Equal size returns empty resized list
+        b.vm_res.disks[0].size = 2 << 30;
+        let resized = a
+            .eq_for_restore(&b, &[false, false])
+            .expect("equal disk size should pass");
+        assert!(resized.is_empty());
+
+        // Shrink is always rejected even when disk is marked resizable
+        b.vm_res.disks[0].size = 1 << 30;
+        let err = a.eq_for_restore(&b, &[true, false]).unwrap_err();
+        assert!(err.contains("shrink"), "unexpected: {err}");
+
+        // Growth on unflagged disk 1 is rejected
+        b.vm_res.disks[0].size = 2 << 30;
+        b.vm_res.disks[1].size = 2 << 30;
+        let err = a.eq_for_restore(&b, &[true, false]).unwrap_err();
+        assert!(err.contains("disk size not eq"), "unexpected: {err}");
+
+        // Explicit resizable flag on non-zero disk 1 allows growth without guessing index 0
+        let resized = a
+            .eq_for_restore(&b, &[false, true])
+            .expect("explicitly flagged non-zero disk growth should pass");
+        assert_eq!(resized, vec![1]);
+    }
 }
 
 impl Disk {
@@ -280,10 +384,26 @@ impl Disk {
         }
         Ok(())
     }
+
+    fn eq_resizable(&self, o: &Self) -> CResult<bool> {
+        if self.fs_type != o.fs_type {
+            return Err(format!(
+                "disk fs type not eq, {} {}",
+                &self.fs_type, &o.fs_type
+            ));
+        }
+        if o.size < self.size {
+            return Err(format!(
+                "disk size shrink not supported, snapshot {} > request {}",
+                self.size, o.size
+            ));
+        }
+        Ok(o.size > self.size)
+    }
 }
 
 impl VmRes {
-    fn eq(&self, o: &Self) -> CResult<()> {
+    fn compare_with(&self, o: &Self, resizable_disks: Option<&[bool]>) -> CResult<Vec<usize>> {
         if self.cpu != o.cpu {
             return Err(format!("cpu not eq: {} {}", self.cpu, o.cpu));
         }
@@ -296,6 +416,23 @@ impl VmRes {
             return Err(format!("mem size not eq: {} {}", self.memory, o.memory));
         }
 
+        let self_mem_max = if self.memory_max > 0 {
+            self.memory_max
+        } else {
+            self.memory
+        };
+        let o_mem_max = if o.memory_max > 0 {
+            o.memory_max
+        } else {
+            o.memory
+        };
+        if self_mem_max != o_mem_max {
+            return Err(format!(
+                "mem max size not eq: {} {}",
+                self_mem_max, o_mem_max
+            ));
+        }
+
         if self.disks.len() != o.disks.len() {
             return Err(format!(
                 "disks len not eq: {} {}",
@@ -304,10 +441,18 @@ impl VmRes {
             ));
         }
 
-        let mut oiter = o.disks.iter();
-        for d in self.disks.iter() {
-            let disk = oiter.next().unwrap();
-            d.eq(disk)?;
+        let mut resized_disks = Vec::new();
+        for (idx, (d, disk)) in self.disks.iter().zip(o.disks.iter()).enumerate() {
+            let can_grow = resizable_disks
+                .and_then(|flags| flags.get(idx).copied())
+                .unwrap_or(false);
+            if can_grow && d.fs_type == "ext4" {
+                if d.eq_resizable(disk)? {
+                    resized_disks.push(idx);
+                }
+            } else {
+                d.eq(disk)?;
+            }
         }
 
         if self.pmems.len() != o.pmems.len() {
@@ -330,6 +475,6 @@ impl VmRes {
                 ));
             }
         }
-        Ok(())
+        Ok(resized_disks)
     }
 }

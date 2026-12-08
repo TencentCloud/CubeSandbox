@@ -3,9 +3,7 @@
 # Source from pvm-host-bootstrap / wait-pvm-host / cube-node-init /
 # write-node-prep-ready / wait-node-prep.
 #
-# Fingerprint fields for node-prep-ready (version=1):
-#   version, mode (full|noop), kernel, boot_args (space-separated required tokens),
-#   prep_generation, pvm_enabled, node_init_enabled, host_ports (reserved-port set)
+# The node-prep fingerprint records host networking only when enabled.
 #
 # Fingerprint fields for pvm-host-ready (version=1):
 #   version, kernel, boot_args, desired_pattern
@@ -159,7 +157,15 @@ node_prep_compute_fingerprint() {
   printf 'prep_generation=%s\n' "$PREP_GENERATION"
   printf 'pvm_enabled=%s\n' "$pvm"
   printf 'node_init_enabled=%s\n' "$ninit"
+  if [ "${CUBE_NODE_HOST_NETWORK:-false}" = true ]; then
+    printf 'host_network=true\n'
+  fi
   printf 'host_ports=%s\n' "${HOST_PORT_RESERVED_PORTS:-}"
+  # Recorded only when set, so sentinels written before this field existed keep
+  # matching while Cubestor (and any other always-on host listener) stays off.
+  if [ -n "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ]; then
+    printf 'always_host_ports=%s\n' "$ALWAYS_HOST_PORT_RESERVED_PORTS"
+  fi
 }
 
 node_prep_kernel_ready() {
@@ -228,8 +234,6 @@ node_prep_fingerprint_matches_file() {
   return 0
 }
 
-# Big Pod validation deliberately derives all mutable policy from the hostPath
-# sentinel. This keeps Helm values out of the frozen cube-node Pod template.
 node_prep_host_sentinel_is_ready() {
   ready="$(node_prep_ready_path)"
   [ -f "$ready" ] || return 1
@@ -242,6 +246,8 @@ node_prep_host_sentinel_is_ready() {
   prep_generation="$(sed -n 's/^prep_generation=//p' "$ready")"
   pvm="$(sed -n 's/^pvm_enabled=//p' "$ready")"
   ninit="$(sed -n 's/^node_init_enabled=//p' "$ready")"
+  host_network="$(sed -n 's/^host_network=//p' "$ready")"
+  always_ports="$(sed -n 's/^always_host_ports=//p' "$ready")"
 
   [ "$version" = "1" ] || return 1
   case "$mode" in full|noop) ;; *) return 1 ;; esac
@@ -249,6 +255,10 @@ node_prep_host_sentinel_is_ready() {
   [ -n "$prep_generation" ] || return 1
   case "$pvm" in 0|1) ;; *) return 1 ;; esac
   case "$ninit" in 0|1) ;; *) return 1 ;; esac
+  [ "${host_network:-false}" = "${CUBE_NODE_HOST_NETWORK:-false}" ] || return 1
+  # Missing line and an empty env are the same: Cubestor (or another always-on
+  # host listener) is not part of this prep generation.
+  [ "$always_ports" = "${ALWAYS_HOST_PORT_RESERVED_PORTS:-}" ] || return 1
 
   if [ "$pvm" = "1" ]; then
     pvm_ready="$(pvm_host_ready_path)"
@@ -332,7 +342,7 @@ HOST_PORT_RESERVED_PORTS="${HOST_PORT_RESERVED_PORTS:-9998 9999 9966}"
 # Holders that are not conflicts: our own components, including a Big Pod that
 # is still exiting. Matched against /proc/<pid>/exe basename first (thread
 # rename does not change exe), then comm.
-HOST_PORT_ALLOWED_COMMS="${HOST_PORT_ALLOWED_COMMS:-cubelet cube-s3lvol s3lvol_tgt}"
+HOST_PORT_ALLOWED_COMMS="${HOST_PORT_ALLOWED_COMMS:-cubelet cube-s3lvol s3lvol_tgt cubestord}"
 
 # host_listen_ports <proc-net-dir>
 #   Print "<port> <inode>" for every LISTENing TCP socket in that netns view.

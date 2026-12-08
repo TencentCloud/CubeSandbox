@@ -48,6 +48,25 @@ func TestReportSendsBody(t *testing.T) {
 	}
 }
 
+func TestIdlePostRefusesRedirect(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if r.URL.Path != "/internal/v1/idle/candidates" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected redirected request or authorization header")
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	c := &Client{base: srv.URL, http: srv.Client()}
+	if _, err := c.ReportIdle(context.Background(), IdleCandidate{}); err == nil {
+		t.Fatal("unexpected acceptance of redirect")
+	}
+	if n != 1 {
+		t.Fatalf("got %d HTTP requests", n)
+	}
+}
+
 func TestReportEmptyIsNoop(t *testing.T) {
 	c := &Client{base: "http://127.0.0.1:1", http: &http.Client{Timeout: time.Second}}
 	if err := c.Report(context.Background(), "host", nil); err != nil {

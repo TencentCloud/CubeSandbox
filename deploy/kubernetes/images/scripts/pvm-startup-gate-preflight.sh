@@ -8,7 +8,6 @@
 set -eu
 
 : "${POD_NAMESPACE:?POD_NAMESPACE is required}"
-: "${NODE_SELECTOR:?NODE_SELECTOR is required}"
 : "${TAINT_KEY:?TAINT_KEY is required}"
 : "${TAINT_EFFECT:?TAINT_EFFECT is required}"
 : "${PREFLIGHT_TIMEOUT_SECONDS:?PREFLIGHT_TIMEOUT_SECONDS is required}"
@@ -23,6 +22,18 @@ set -eu
 KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-}"
 IMAGE_PULL_SECRET_NAMES="${IMAGE_PULL_SECRET_NAMES:-}"
 PREFLIGHT_NODE_CONCURRENCY="${PREFLIGHT_NODE_CONCURRENCY:-8}"
+nodes="$(cat "${PREFLIGHT_TARGET_FILE:-/work/target-nodes.txt}")"
+EXISTING_NON_PVM_FILE="${PREFLIGHT_EXISTING_NON_PVM_FILE:-/work/existing-non-pvm-nodes.txt}"
+existing_non_pvm=""
+if [ -f "$EXISTING_NON_PVM_FILE" ]; then
+  existing_non_pvm="$(cat "$EXISTING_NON_PVM_FILE" 2>/dev/null || true)"
+elif [ "$IS_UPGRADE" = "true" ]; then
+  printf 'PVM preflight: WARNING: %s not found; ensure cubeNodeOperator and pvmHostBootstrap images are from the same release\n' "$EXISTING_NON_PVM_FILE" >&2
+fi
+if [ -z "$nodes" ]; then
+  printf 'PVM preflight: no rollout targets\n' >&2
+  exit 0
+fi
 
 fail() {
   printf 'PVM preflight: %s\n' "$*" >&2
@@ -62,12 +73,6 @@ tolerates_gate() {
   '
 }
 
-nodes="$(kubectl get nodes -l "$NODE_SELECTOR" -o name)"
-if [ -z "$nodes" ]; then
-  printf 'PVM preflight: no nodes match placement.pvm (%s); nothing to gate\n' "$NODE_SELECTOR" >&2
-  exit 0
-fi
-
 render_image_pull_secrets() {
   [ -n "$IMAGE_PULL_SECRET_NAMES" ] || return 0
   printf '  imagePullSecrets:\n'
@@ -90,10 +95,17 @@ check_pod_name_for() {
   printf 'pvm-check-%s-%s-%s' "$safe" "$suffix" "$RELEASE_NAME" | cut -c1-63
 }
 
+yaml_single_quote() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
 create_check_pod() {
   pod_name=$1
   node_name=$2
   require_fingerprint=$3
+  state_dir_yaml="$(yaml_single_quote "$STATE_DIR")"
+  desired_kernel_pattern_yaml="$(yaml_single_quote "$DESIRED_KERNEL_PATTERN")"
+  kernel_boot_args_yaml="$(yaml_single_quote "$KERNEL_BOOT_ARGS")"
 
   {
     cat <<EOF
@@ -128,13 +140,13 @@ EOF
         - name: HOST_ROOT
           value: /host
         - name: STATE_DIR
-          value: "${STATE_DIR}"
+          value: '${state_dir_yaml}'
         - name: PVM_ENABLED
           value: "1"
         - name: DESIRED_KERNEL_PATTERN
-          value: "${DESIRED_KERNEL_PATTERN}"
+          value: '${desired_kernel_pattern_yaml}'
         - name: KERNEL_BOOT_ARGS
-          value: "${KERNEL_BOOT_ARGS}"
+          value: '${kernel_boot_args_yaml}'
       volumeMounts:
         - name: host-root
           mountPath: /host
@@ -211,11 +223,30 @@ probe_cni_under_gate() {
   printf 'PVM preflight: %s CNI/apiserver path is ready under the gate taint\n' "$node_name"
 }
 
+node_is_existing_non_pvm() {
+  node_name=$1
+  printf '%s\n' "$existing_non_pvm" | grep -Fqx "node/${node_name}" && return 0
+  printf '%s\n' "$existing_non_pvm" | grep -Fqx "${node_name}" && return 0
+  return 1
+}
+
+# An existing non-PVM compute node already runs cube-node on a non-PVM kernel.
+# In-place conversion is unsupported; fail fast without stamping any gate taint.
+check_existing_non_pvm_node() {
+  node_name=$1
+  fail "refusing to enable PVM on existing non-PVM compute node ${node_name}: in-place conversion is unsupported; remove cube.tencent.com/allow-pvm-bootstrap if labeled by mistake, or migrate sandboxes, retire the node, reinstall the OS, and rejoin with both cube-node=true and allow-pvm-bootstrap=true"
+}
+
 # Per-node preflight (safe to run in parallel across nodes).
 check_one_node() {
   node_ref=$1
   node="${node_ref#node/}"
   effects="$(node_taint_effects "$node_ref")"
+
+  if node_is_existing_non_pvm "$node"; then
+    check_existing_non_pvm_node "$node"
+    return 0
+  fi
 
   case " ${effects} " in
     *" ${TAINT_EFFECT} "*)

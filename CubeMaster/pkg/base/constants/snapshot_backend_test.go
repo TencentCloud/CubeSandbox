@@ -21,6 +21,9 @@ func TestNormalizeSnapshotBackend(t *testing.T) {
 		{in: "S3", want: SnapshotBackendS3},
 		{in: "jfs", want: SnapshotBackendJFS},
 		{in: "JuiceFS", want: SnapshotBackendJFS},
+		{in: "cubestor", want: SnapshotBackendCubestor},
+		{in: "Cubestor", want: SnapshotBackendCubestor},
+		{in: "hybrid", wantErr: true},
 		{in: "nfs", wantErr: true},
 	}
 	for _, tc := range cases {
@@ -81,11 +84,16 @@ func TestSnapshotRemoteStatus(t *testing.T) {
 	if got := SnapshotRemoteStatus(SnapshotBackendXFS); got != "" {
 		t.Fatalf("xfs remote_status=%q, want empty", got)
 	}
+	// Cubestor publishes its local overlay into the shared image in the
+	// background, so the row must start pending for the poller to pick it up.
+	if got := SnapshotRemoteStatus(SnapshotBackendCubestor); got != RemoteStatusPending {
+		t.Fatalf("cubestor remote_status=%q, want %q", got, RemoteStatusPending)
+	}
 }
 
 func TestIsRemoteTrackedBackend(t *testing.T) {
 	t.Parallel()
-	for _, b := range []string{"s3", "jfs", "juicefs"} {
+	for _, b := range []string{"s3", "jfs", "juicefs", "cubestor"} {
 		if !IsRemoteTrackedBackend(b) {
 			t.Fatalf("%q must be remote tracked", b)
 		}

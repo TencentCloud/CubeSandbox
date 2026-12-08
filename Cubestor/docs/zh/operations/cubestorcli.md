@@ -1,0 +1,256 @@
+# cubestorcli
+
+卷的生命周期与设备挂载 — 不经过守护进程。
+
+使用 `cubestorcli --help` 查看全部命令，使用 `cubestorcli <命令> --help` 查看具体参数。全局选项可以放在命令前或命令后。
+
+```
+Global: --debug  --quiet  --config FILE
+```
+
+`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD 还是 NVMe。`--frontend nbd|nvme` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD 还是 NVMe；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd` 或 `nvme`。
+
+`--debug` 在命令结束时把耗时打到标准错误。`--quiet` 隐藏 create、import、clone、prepare、sync、delete、mark-shared、export、flush、detach 的成功提示，reclaim 只保留最后的 summary。`resize` 成功时本来就没有提示。错误仍走标准错误。`info`、`list`、`devices`、`stats`、`check`、`diff` 和 `attach` 的结果照常输出。
+
+`overlay <命令>` 和 `local <命令>` 前缀可用于强制选择后端，并会和配置中的 `type` 互相检查。例如：
+
+```bash
+cubestorcli --config cubestord.conf overlay create --size 10G --name base
+cubestorcli --config cubestord.conf local list volume
+```
+
+`reclaim` 只有 overlay 支持。`cubestorcli help`、`cubestorcli <命令> --help` 和 `cubestorcli list volume --help` 可分别查看总览、命令和列表子命令的帮助。
+
+卷命令在没有配置、也没有前缀时按 overlay 解析，因此仍然要自己给出目录。
+
+## 1. 卷命令
+
+这些命令直接读写镜像文件，不连接守护进程。
+
+### create
+
+`cubestorcli create --size SIZE --name NAME`
+
+按配置创建卷。overlay 同时写 shared 和 local。local 后端只在 `--dir` 写一份。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--size` | 必填 | 支持 K/M/G/T，1024 进位。必须是块大小的整数倍 |
+| `--name` | 必填 | 不能是 `.`、`..` 或带 `/` |
+| `--dir` / `--shared-dir` | 配置里的 shared 或 local 后端目录 | 共享目录（overlay），或 local 后端目录（`local` 仅用 `--dir`） |
+| `--local-dir` | 配置里的 local | 仅 overlay |
+| `--priority` | 0 | 写进镜像，回收时越大越晚淘汰 |
+| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template`，对应 priority 0 到 3。不能和 `--priority` 一起用 |
+| `--block-size` | 4096 | 2 的幂，至少 512，至多 1 MiB |
+| `--journal-size` | 0 | 仅 overlay。预留 journal 空间并置上 journal flag；journal 本身未实现 |
+| `--verify` | false | 预留每段 CRC32C 校验表并置上 `DATA_VERIFY` |
+
+已存在的同名文件不会被覆盖。
+
+### import
+
+`cubestorcli import --file FILE --name NAME`
+
+把裸文件或完整的 Cubestor 卷导入成新的 v1 卷。源若是 Cubestor 卷，按魔数识别，且必须带 FULL。overlay 同时创建 local。其余参数与 create 相同。虚拟大小必须对齐块大小；裸文件默认块大小 4096，Cubestor 源默认沿用源卷块大小。
+
+### clone
+
+`cubestorcli clone SRC DST`
+
+整文件复制后，只在本地目标文件上更新 `priority` 和 local header 里的身份（`name`、`uuid`、`base_*`、`--follow`）。overlay 同时复制 local 和 shared；shared 目标文件保持原样复制，其头部的 `priority` 留待后续 `sync` 更新。
+
+如果本机还没有源卷的本地层（卷只存在于 shared），`clone` 只复制共享基线，不创建本地目标文件；此时 `--follow` 不生效，目标基线沿用源基线的 `priority`，本地层在后续 `prepare` / `attach` 时再生成。
+
+| 参数 | 作用 |
+| --- | --- |
+| `SRC DST`（overlay 也支持 `--src` / `--dst`） | 源和目标名字 |
+| `--follow true\|false` | 未改写的页是否读不可变父卷（默认 `false`） |
+| `--priority` / `--type` | 与 create 相同，默认 priority 0 |
+| `--dir` `--local-dir` `--shared-dir` | 覆盖配置目录 |
+
+源和目标不能同名。目标已存在则失败。local 和 shared 不能是同一目录。
+
+### resize
+
+`cubestorcli resize --name NAME --size SIZE`
+
+只把卷变大。新大小必须是块大小的整数倍。缩小、大小不变、未对齐，以及卷正被打开，都会失败。
+
+overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、分段布局和虚拟大小一致。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
+
+已有 chunk 的块容量和数据位置不变。新的虚拟范围超过当前容量时，追加稀疏的新 chunk。header 只更新 `virtual_size` 和 `chunk_count`。布局见 [卷格式](../design/volume-format.md)。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--name` | 卷名 |
+| `--size` | 新的虚拟大小，支持 K/M/G/T |
+| `--dir` / `--shared-dir` | overlay 的 shared 目录，或配置里的 shared store |
+| `--local-dir` | overlay 的 local 目录 |
+
+### sync
+
+`cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
+
+overlay 把 local 的改动发布到 shared。`--name` 可以重复。local 后端接受限速参数但不复制。
+
+`--iops` 和 `--bandwidth` 覆盖 `[cli] sync-iops` 和 `sync-bandwidth`。0 不限制。一次合并后的范围算 1 个 I/O。
+
+已经发布过的 local 不能再次 sync，需要先 clone。
+
+### delete
+
+`cubestorcli delete --name NAME`
+
+overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映射的卷应先 detach。
+
+### reclaim
+
+`cubestorcli reclaim [--level 0|1|2]`
+
+只对 overlay。默认 level 2。level 0 只列出候选。level 2 还要 `--reclaim-low` / `--reclaim-high`，省略时按 [回收与回退](../design/reclaim-and-fallback.md) 从文件系统大小计算。
+
+### mark-shared
+
+`cubestorcli mark-shared {--name NAME | --file FILE}`
+
+给已经映射的数据块置上“来自共享”。之后的读仍读本地文件，但下一次发布会跳过这些块。`--name` 可以重复。
+
+### prepare
+
+`cubestorcli prepare --name NAME`
+
+overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。local 后端没有第二份文件，直接成功。
+
+### info
+
+`cubestorcli info --name NAME [--size]`
+
+打印 header 字段和 map 计数。overlay 同时打印 local 和 shared。`--dir` 只看这一个目录里的文件。`--size` 只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。完整 `info` 会扫描每个 chunk 的 map。多 TiB 卷用 `--size`，不要扫整张表。
+
+### diff
+
+`cubestorcli diff LEFT RIGHT` 或 `cubestorcli diff --name NAME`
+
+比较逻辑内容。退出码 0 表示相同，1 表示不同。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
+
+| 参数 | 作用 |
+| --- | --- |
+| `LEFT RIGHT` | 要比较的两个路径或卷名 |
+| `--name NAME` / `--layer NAME` | 比较同名 overlay 的 local 与 shared |
+| `--local-dir DIR` | 覆盖 overlay local 目录 |
+| `--shared-dir DIR` | 覆盖 overlay shared 目录 |
+
+### check
+
+`cubestorcli check [--fix] {--name NAME | --file FILE}`
+
+检查元数据。退出码 0 表示干净或已经修完，1 表示有报告，2 表示无法修复。`--fix` 只修补能安全修补的 header 和位图，拒绝仍被映射或锁住的卷。修补是按字段写回，不会把整页 header 清零。
+
+### list volume
+
+`cubestorcli list volume`
+
+扫描目录并输出 `name size N`，不连接守护进程。overlay 会合并 local 和 shared，同名时优先使用 local 的大小；local 后端扫描单个 `--dir`。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--dir DIR` | 扫描单个目录 |
+| `--local-dir DIR` | 覆盖 overlay local 目录 |
+| `--shared-dir DIR` | 覆盖 overlay shared 目录 |
+
+`list` 后面必须有子命令。`list exports` 现在不存在。
+
+## 2. 设备命令
+
+前端来自 `--config` 或 `--frontend`。
+
+### attach
+
+`cubestorcli attach --name NAME`
+
+NBD：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--listen` | 配置里的 NBD 地址 | 守护进程 TCP |
+| `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
+| `--timeout` | 内核默认 | 内核超时秒数 |
+| `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
+| `--readonly` | 可写 | 只读挂载 |
+
+NVMe：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--listen` | 配置里的 NVMe 地址 | discovery / I/O 的 TCP |
+| `--readonly` | 可写 | 连接后把块设备设为只读 |
+| `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
+| `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
+| `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
+| `--io-queues` | 内核默认 | 写入 `nr_io_queues`。`--nr-io-queues` 相同 |
+
+NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。
+
+overlay 上如果配置了两个目录，attach 会先做一次 prepare。
+
+### detach
+
+`cubestorcli detach {--all | --device PATH | --name NAME}`
+
+三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，一次可以混着写。不依赖 `--frontend`。`--name` 和 `--all` 同时处理两边；加上 `--listen` 就只处理那个 NBD 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
+
+NBD 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
+
+`--listen` 默认取配置里的 NBD 地址，不能和 NVMe 设备一起用。`--export` 仅 NBD，并且配一个 `--device`。NVMe 通过 sysfs `delete_controller` 断开对应控制器。
+
+### devices
+
+`cubestorcli devices`
+
+没有参数。同时列出这个守护进程绑定的 `/dev/nbdN`，以及已经连上的 cubestor NVMe namespace。配置成 NVMe 且没有 NBD 地址时，只列 NVMe，避免把机器上无关的 NBD 设备都打出来。
+
+### flush
+
+`cubestorcli flush --device PATH [--light]`
+
+对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。`--light` 只对 NBD 有意义，不把 flush 发到后端。
+
+不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
+
+### export
+
+`cubestorcli export NAME DEST`
+
+直接读镜像文件写出。不连接 NBD 或 NVMe，也不读 `/dev` 设备。
+
+overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `NAME DEST` | 必填 | 卷名和目标文件。目标不能已存在 |
+| `--format raw\|cubestor` | `raw` | `raw` 写裸文件，全零页留成空洞；`cubestor` 写成完整的独立卷 |
+| `--name` | | 和位置参数里的卷名相同 |
+| `--dir` | 配置里的 shared 或 local 后端目录 | overlay 的 shared，或 local 后端目录 |
+| `--local-dir` | 配置里的 local | 仅 overlay |
+| `--shared-dir` | 配置里的 shared | 仅 overlay。和 `--dir` 二选一 |
+| `--follow true\|false` | 配置里的 follow，否则 true | 未改写的页是否读父卷 |
+
+local 后端用 `local export`，或者配置成 local 之后直接 `export`。它不接受 `--local-dir` 和 `--shared-dir`。
+
+### stats
+
+`cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
+
+读控制通道，不是数据面。省略地址时用配置里的 `control-socket`。没开 `metrics` 时计数是 0。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--unix` / `-U` | 配置里的控制套接字 | 控制套接字路径 |
+| `--listen` | 同上 | 控制通道的 TCP |
+| `--export` | 全部卷 | 只留一个名字 |
+| `--interval` / `--watch` | 只打一次累计表 | 秒。先累计，再按间隔打速率 |
+| `--count` | 不限 | 打完 N 张表停止。大于 1 必须有 interval |
+| `--source` | `all` | `all`、`frontend`、`backend`、`nbd` |
+| `--timestamp` | 间隔模式自带时间 | 单次表也打本地时间 |
+
+`--unix` 和 `--listen` 不能同时给。

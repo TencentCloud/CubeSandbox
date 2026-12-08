@@ -11003,6 +11003,8 @@ pub struct OnlineCPUMemRequest {
     pub wait: bool,
     pub nb_cpus: u32,
     pub cpu_only: bool,
+    pub target_cpus: u32,
+    pub target_memory_mb: u64,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -11065,6 +11067,36 @@ impl OnlineCPUMemRequest {
     pub fn set_cpu_only(&mut self, v: bool) {
         self.cpu_only = v;
     }
+
+    // uint32 target_cpus = 4;
+
+
+    pub fn get_target_cpus(&self) -> u32 {
+        self.target_cpus
+    }
+    pub fn clear_target_cpus(&mut self) {
+        self.target_cpus = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_target_cpus(&mut self, v: u32) {
+        self.target_cpus = v;
+    }
+
+    // uint64 target_memory_mb = 5;
+
+
+    pub fn get_target_memory_mb(&self) -> u64 {
+        self.target_memory_mb
+    }
+    pub fn clear_target_memory_mb(&mut self) {
+        self.target_memory_mb = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_target_memory_mb(&mut self, v: u64) {
+        self.target_memory_mb = v;
+    }
 }
 
 impl ::protobuf::Message for OnlineCPUMemRequest {
@@ -11097,6 +11129,20 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
                     let tmp = is.read_bool()?;
                     self.cpu_only = tmp;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.target_cpus = tmp;
+                },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.target_memory_mb = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -11118,6 +11164,12 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
         if self.cpu_only != false {
             my_size += 2;
         }
+        if self.target_cpus != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.target_cpus, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.target_memory_mb != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.target_memory_mb, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -11132,6 +11184,12 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
         }
         if self.cpu_only != false {
             os.write_bool(3, self.cpu_only)?;
+        }
+        if self.target_cpus != 0 {
+            os.write_uint32(4, self.target_cpus)?;
+        }
+        if self.target_memory_mb != 0 {
+            os.write_uint64(5, self.target_memory_mb)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -11186,6 +11244,16 @@ impl ::protobuf::Message for OnlineCPUMemRequest {
                 |m: &OnlineCPUMemRequest| { &m.cpu_only },
                 |m: &mut OnlineCPUMemRequest| { &mut m.cpu_only },
             ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "target_cpus",
+                |m: &OnlineCPUMemRequest| { &m.target_cpus },
+                |m: &mut OnlineCPUMemRequest| { &mut m.target_cpus },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "target_memory_mb",
+                |m: &OnlineCPUMemRequest| { &m.target_memory_mb },
+                |m: &mut OnlineCPUMemRequest| { &mut m.target_memory_mb },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<OnlineCPUMemRequest>(
                 "OnlineCPUMemRequest",
                 fields,
@@ -11205,6 +11273,8 @@ impl ::protobuf::Clear for OnlineCPUMemRequest {
         self.wait = false;
         self.nb_cpus = 0;
         self.cpu_only = false;
+        self.target_cpus = 0;
+        self.target_memory_mb = 0;
         self.unknown_fields.clear();
     }
 }
@@ -11216,6 +11286,330 @@ impl ::std::fmt::Debug for OnlineCPUMemRequest {
 }
 
 impl ::protobuf::reflect::ProtobufValue for OnlineCPUMemRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct MountVirtioFsRequest {
+    // message fields
+    pub container_id: ::std::string::String,
+    pub tag: ::std::string::String,
+    pub mount_point: ::std::string::String,
+    pub read_only: bool,
+    pub pci_addr: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a MountVirtioFsRequest {
+    fn default() -> &'a MountVirtioFsRequest {
+        <MountVirtioFsRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl MountVirtioFsRequest {
+    pub fn new() -> MountVirtioFsRequest {
+        ::std::default::Default::default()
+    }
+
+    // string container_id = 1;
+
+
+    pub fn get_container_id(&self) -> &str {
+        &self.container_id
+    }
+    pub fn clear_container_id(&mut self) {
+        self.container_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_container_id(&mut self, v: ::std::string::String) {
+        self.container_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_container_id(&mut self) -> &mut ::std::string::String {
+        &mut self.container_id
+    }
+
+    // Take field
+    pub fn take_container_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.container_id, ::std::string::String::new())
+    }
+
+    // string tag = 2;
+
+
+    pub fn get_tag(&self) -> &str {
+        &self.tag
+    }
+    pub fn clear_tag(&mut self) {
+        self.tag.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_tag(&mut self, v: ::std::string::String) {
+        self.tag = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_tag(&mut self) -> &mut ::std::string::String {
+        &mut self.tag
+    }
+
+    // Take field
+    pub fn take_tag(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.tag, ::std::string::String::new())
+    }
+
+    // string mount_point = 3;
+
+
+    pub fn get_mount_point(&self) -> &str {
+        &self.mount_point
+    }
+    pub fn clear_mount_point(&mut self) {
+        self.mount_point.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_mount_point(&mut self, v: ::std::string::String) {
+        self.mount_point = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_mount_point(&mut self) -> &mut ::std::string::String {
+        &mut self.mount_point
+    }
+
+    // Take field
+    pub fn take_mount_point(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.mount_point, ::std::string::String::new())
+    }
+
+    // bool read_only = 4;
+
+
+    pub fn get_read_only(&self) -> bool {
+        self.read_only
+    }
+    pub fn clear_read_only(&mut self) {
+        self.read_only = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_read_only(&mut self, v: bool) {
+        self.read_only = v;
+    }
+
+    // string pci_addr = 5;
+
+
+    pub fn get_pci_addr(&self) -> &str {
+        &self.pci_addr
+    }
+    pub fn clear_pci_addr(&mut self) {
+        self.pci_addr.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_pci_addr(&mut self, v: ::std::string::String) {
+        self.pci_addr = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_pci_addr(&mut self) -> &mut ::std::string::String {
+        &mut self.pci_addr
+    }
+
+    // Take field
+    pub fn take_pci_addr(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.pci_addr, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for MountVirtioFsRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.container_id)?;
+                },
+                2 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.tag)?;
+                },
+                3 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.mount_point)?;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.read_only = tmp;
+                },
+                5 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.pci_addr)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.container_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.container_id);
+        }
+        if !self.tag.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.tag);
+        }
+        if !self.mount_point.is_empty() {
+            my_size += ::protobuf::rt::string_size(3, &self.mount_point);
+        }
+        if self.read_only != false {
+            my_size += 2;
+        }
+        if !self.pci_addr.is_empty() {
+            my_size += ::protobuf::rt::string_size(5, &self.pci_addr);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.container_id.is_empty() {
+            os.write_string(1, &self.container_id)?;
+        }
+        if !self.tag.is_empty() {
+            os.write_string(2, &self.tag)?;
+        }
+        if !self.mount_point.is_empty() {
+            os.write_string(3, &self.mount_point)?;
+        }
+        if self.read_only != false {
+            os.write_bool(4, self.read_only)?;
+        }
+        if !self.pci_addr.is_empty() {
+            os.write_string(5, &self.pci_addr)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> MountVirtioFsRequest {
+        MountVirtioFsRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "container_id",
+                |m: &MountVirtioFsRequest| { &m.container_id },
+                |m: &mut MountVirtioFsRequest| { &mut m.container_id },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "tag",
+                |m: &MountVirtioFsRequest| { &m.tag },
+                |m: &mut MountVirtioFsRequest| { &mut m.tag },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "mount_point",
+                |m: &MountVirtioFsRequest| { &m.mount_point },
+                |m: &mut MountVirtioFsRequest| { &mut m.mount_point },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "read_only",
+                |m: &MountVirtioFsRequest| { &m.read_only },
+                |m: &mut MountVirtioFsRequest| { &mut m.read_only },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "pci_addr",
+                |m: &MountVirtioFsRequest| { &m.pci_addr },
+                |m: &mut MountVirtioFsRequest| { &mut m.pci_addr },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<MountVirtioFsRequest>(
+                "MountVirtioFsRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static MountVirtioFsRequest {
+        static instance: ::protobuf::rt::LazyV2<MountVirtioFsRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(MountVirtioFsRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for MountVirtioFsRequest {
+    fn clear(&mut self) {
+        self.container_id.clear();
+        self.tag.clear();
+        self.mount_point.clear();
+        self.read_only = false;
+        self.pci_addr.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for MountVirtioFsRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for MountVirtioFsRequest {
     fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
         ::protobuf::reflect::ReflectValueRef::Message(self)
     }
@@ -11899,6 +12293,7 @@ pub struct GuestDetailsResponse {
     pub agent_details: ::protobuf::SingularPtrField<AgentDetails>,
     pub support_mem_hotplug_probe: bool,
     pub support_filesystem_freeze: bool,
+    pub support_rootfs_resize: bool,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -11994,6 +12389,21 @@ impl GuestDetailsResponse {
     pub fn set_support_filesystem_freeze(&mut self, v: bool) {
         self.support_filesystem_freeze = v;
     }
+
+    // bool support_rootfs_resize = 5;
+
+
+    pub fn get_support_rootfs_resize(&self) -> bool {
+        self.support_rootfs_resize
+    }
+    pub fn clear_support_rootfs_resize(&mut self) {
+        self.support_rootfs_resize = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_support_rootfs_resize(&mut self, v: bool) {
+        self.support_rootfs_resize = v;
+    }
 }
 
 impl ::protobuf::Message for GuestDetailsResponse {
@@ -12034,6 +12444,13 @@ impl ::protobuf::Message for GuestDetailsResponse {
                     let tmp = is.read_bool()?;
                     self.support_filesystem_freeze = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.support_rootfs_resize = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -12059,6 +12476,9 @@ impl ::protobuf::Message for GuestDetailsResponse {
         if self.support_filesystem_freeze != false {
             my_size += 2;
         }
+        if self.support_rootfs_resize != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -12078,6 +12498,9 @@ impl ::protobuf::Message for GuestDetailsResponse {
         }
         if self.support_filesystem_freeze != false {
             os.write_bool(4, self.support_filesystem_freeze)?;
+        }
+        if self.support_rootfs_resize != false {
+            os.write_bool(5, self.support_rootfs_resize)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -12137,6 +12560,11 @@ impl ::protobuf::Message for GuestDetailsResponse {
                 |m: &GuestDetailsResponse| { &m.support_filesystem_freeze },
                 |m: &mut GuestDetailsResponse| { &mut m.support_filesystem_freeze },
             ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "support_rootfs_resize",
+                |m: &GuestDetailsResponse| { &m.support_rootfs_resize },
+                |m: &mut GuestDetailsResponse| { &mut m.support_rootfs_resize },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<GuestDetailsResponse>(
                 "GuestDetailsResponse",
                 fields,
@@ -12157,6 +12585,7 @@ impl ::protobuf::Clear for GuestDetailsResponse {
         self.agent_details.clear();
         self.support_mem_hotplug_probe = false;
         self.support_filesystem_freeze = false;
+        self.support_rootfs_resize = false;
         self.unknown_fields.clear();
     }
 }
@@ -12650,6 +13079,465 @@ impl ::std::fmt::Debug for ThawRootfsRequest {
 }
 
 impl ::protobuf::reflect::ProtobufValue for ThawRootfsRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct ResizeRootfsRequest {
+    // message fields
+    pub mount_point: ::std::string::String,
+    pub expected_device_size_bytes: u64,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a ResizeRootfsRequest {
+    fn default() -> &'a ResizeRootfsRequest {
+        <ResizeRootfsRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ResizeRootfsRequest {
+    pub fn new() -> ResizeRootfsRequest {
+        ::std::default::Default::default()
+    }
+
+    // string mount_point = 1;
+
+
+    pub fn get_mount_point(&self) -> &str {
+        &self.mount_point
+    }
+    pub fn clear_mount_point(&mut self) {
+        self.mount_point.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_mount_point(&mut self, v: ::std::string::String) {
+        self.mount_point = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_mount_point(&mut self) -> &mut ::std::string::String {
+        &mut self.mount_point
+    }
+
+    // Take field
+    pub fn take_mount_point(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.mount_point, ::std::string::String::new())
+    }
+
+    // uint64 expected_device_size_bytes = 2;
+
+
+    pub fn get_expected_device_size_bytes(&self) -> u64 {
+        self.expected_device_size_bytes
+    }
+    pub fn clear_expected_device_size_bytes(&mut self) {
+        self.expected_device_size_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_expected_device_size_bytes(&mut self, v: u64) {
+        self.expected_device_size_bytes = v;
+    }
+}
+
+impl ::protobuf::Message for ResizeRootfsRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.mount_point)?;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.expected_device_size_bytes = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.mount_point.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.mount_point);
+        }
+        if self.expected_device_size_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.expected_device_size_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.mount_point.is_empty() {
+            os.write_string(1, &self.mount_point)?;
+        }
+        if self.expected_device_size_bytes != 0 {
+            os.write_uint64(2, self.expected_device_size_bytes)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> ResizeRootfsRequest {
+        ResizeRootfsRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "mount_point",
+                |m: &ResizeRootfsRequest| { &m.mount_point },
+                |m: &mut ResizeRootfsRequest| { &mut m.mount_point },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "expected_device_size_bytes",
+                |m: &ResizeRootfsRequest| { &m.expected_device_size_bytes },
+                |m: &mut ResizeRootfsRequest| { &mut m.expected_device_size_bytes },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<ResizeRootfsRequest>(
+                "ResizeRootfsRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static ResizeRootfsRequest {
+        static instance: ::protobuf::rt::LazyV2<ResizeRootfsRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(ResizeRootfsRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for ResizeRootfsRequest {
+    fn clear(&mut self) {
+        self.mount_point.clear();
+        self.expected_device_size_bytes = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for ResizeRootfsRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ResizeRootfsRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct ResizeRootfsResponse {
+    // message fields
+    pub device_size_bytes: u64,
+    pub filesystem_size_bytes: u64,
+    pub block_size_bytes: u64,
+    pub block_count: u64,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a ResizeRootfsResponse {
+    fn default() -> &'a ResizeRootfsResponse {
+        <ResizeRootfsResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ResizeRootfsResponse {
+    pub fn new() -> ResizeRootfsResponse {
+        ::std::default::Default::default()
+    }
+
+    // uint64 device_size_bytes = 1;
+
+
+    pub fn get_device_size_bytes(&self) -> u64 {
+        self.device_size_bytes
+    }
+    pub fn clear_device_size_bytes(&mut self) {
+        self.device_size_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_device_size_bytes(&mut self, v: u64) {
+        self.device_size_bytes = v;
+    }
+
+    // uint64 filesystem_size_bytes = 2;
+
+
+    pub fn get_filesystem_size_bytes(&self) -> u64 {
+        self.filesystem_size_bytes
+    }
+    pub fn clear_filesystem_size_bytes(&mut self) {
+        self.filesystem_size_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_filesystem_size_bytes(&mut self, v: u64) {
+        self.filesystem_size_bytes = v;
+    }
+
+    // uint64 block_size_bytes = 3;
+
+
+    pub fn get_block_size_bytes(&self) -> u64 {
+        self.block_size_bytes
+    }
+    pub fn clear_block_size_bytes(&mut self) {
+        self.block_size_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_block_size_bytes(&mut self, v: u64) {
+        self.block_size_bytes = v;
+    }
+
+    // uint64 block_count = 4;
+
+
+    pub fn get_block_count(&self) -> u64 {
+        self.block_count
+    }
+    pub fn clear_block_count(&mut self) {
+        self.block_count = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_block_count(&mut self, v: u64) {
+        self.block_count = v;
+    }
+}
+
+impl ::protobuf::Message for ResizeRootfsResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.device_size_bytes = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.filesystem_size_bytes = tmp;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.block_size_bytes = tmp;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.block_count = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.device_size_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.device_size_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.filesystem_size_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.filesystem_size_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.block_size_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.block_size_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.block_count != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.block_count, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.device_size_bytes != 0 {
+            os.write_uint64(1, self.device_size_bytes)?;
+        }
+        if self.filesystem_size_bytes != 0 {
+            os.write_uint64(2, self.filesystem_size_bytes)?;
+        }
+        if self.block_size_bytes != 0 {
+            os.write_uint64(3, self.block_size_bytes)?;
+        }
+        if self.block_count != 0 {
+            os.write_uint64(4, self.block_count)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> ResizeRootfsResponse {
+        ResizeRootfsResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "device_size_bytes",
+                |m: &ResizeRootfsResponse| { &m.device_size_bytes },
+                |m: &mut ResizeRootfsResponse| { &mut m.device_size_bytes },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "filesystem_size_bytes",
+                |m: &ResizeRootfsResponse| { &m.filesystem_size_bytes },
+                |m: &mut ResizeRootfsResponse| { &mut m.filesystem_size_bytes },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "block_size_bytes",
+                |m: &ResizeRootfsResponse| { &m.block_size_bytes },
+                |m: &mut ResizeRootfsResponse| { &mut m.block_size_bytes },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "block_count",
+                |m: &ResizeRootfsResponse| { &m.block_count },
+                |m: &mut ResizeRootfsResponse| { &mut m.block_count },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<ResizeRootfsResponse>(
+                "ResizeRootfsResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static ResizeRootfsResponse {
+        static instance: ::protobuf::rt::LazyV2<ResizeRootfsResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(ResizeRootfsResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for ResizeRootfsResponse {
+    fn clear(&mut self) {
+        self.device_size_bytes = 0;
+        self.filesystem_size_bytes = 0;
+        self.block_size_bytes = 0;
+        self.block_count = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for ResizeRootfsResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ResizeRootfsResponse {
     fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
         ::protobuf::reflect::ReflectValueRef::Message(self)
     }
@@ -16707,72 +17595,87 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     dataB\0:\0\"G\n\x12SetIPTablesRequest\x12\x19\n\x07is_ipv6\x18\x01\x20\
     \x01(\x08R\x06isIpv6B\0\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04dataB\
     \0:\0\"-\n\x13SetIPTablesResponse\x12\x14\n\x04data\x18\x01\x20\x01(\x0c\
-    R\x04dataB\0:\0\"e\n\x13OnlineCPUMemRequest\x12\x14\n\x04wait\x18\x01\
-    \x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\x02\x20\x01(\rR\x06nb\
-    CpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08R\x07cpuOnlyB\0:\0\"0\
-    \n\x16ReseedRandomDevRequest\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04\
-    dataB\0:\0\"\xd4\x01\n\x0cAgentDetails\x12\x1a\n\x07version\x18\x01\x20\
-    \x01(\tR\x07versionB\0\x12!\n\x0binit_daemon\x18\x02\x20\x01(\x08R\ninit\
-    DaemonB\0\x12)\n\x0fdevice_handlers\x18\x03\x20\x03(\tR\x0edeviceHandler\
-    sB\0\x12+\n\x10storage_handlers\x18\x04\x20\x03(\tR\x0fstorageHandlersB\
-    \0\x12+\n\x10supports_seccomp\x18\x05\x20\x01(\x08R\x0fsupportsSeccompB\
-    \0:\0\"m\n\x13GuestDetailsRequest\x12&\n\x0emem_block_size\x18\x01\x20\
-    \x01(\x08R\x0cmemBlockSizeB\0\x12,\n\x11mem_hotplug_probe\x18\x02\x20\
-    \x01(\x08R\x0fmemHotplugProbeB\0:\0\"\x81\x02\n\x14GuestDetailsResponse\
-    \x121\n\x14mem_block_size_bytes\x18\x01\x20\x01(\x04R\x11memBlockSizeByt\
-    esB\0\x129\n\ragent_details\x18\x02\x20\x01(\x0b2\x12.grpc.AgentDetailsR\
-    \x0cagentDetailsB\0\x12;\n\x19support_mem_hotplug_probe\x18\x03\x20\x01(\
-    \x08R\x16supportMemHotplugProbeB\0\x12<\n\x19support_filesystem_freeze\
-    \x18\x04\x20\x01(\x08R\x17supportFilesystemFreezeB\0:\0\":\n\x13FreezeRo\
-    otfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\
-    \"2\n\x14FreezeRootfsResponse\x12\x18\n\x06device\x18\x01\x20\x01(\x04R\
-    \x06deviceB\0:\0\"8\n\x11ThawRootfsRequest\x12!\n\x0bmount_point\x18\x01\
-    \x20\x01(\tR\nmountPointB\0:\0\"P\n\x18MemHotplugByProbeRequest\x122\n\
-    \x13memHotplugProbeAddr\x18\x01\x20\x03(\x04R\x13memHotplugProbeAddrB\0:\
-    \0\"E\n\x17SetGuestDateTimeRequest\x12\x12\n\x03Sec\x18\x01\x20\x01(\x03\
-    R\x03SecB\0\x12\x14\n\x04Usec\x18\x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\
-    \x07FSGroup\x12\x1b\n\x08group_id\x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\
-    \n\x13group_change_policy\x18\x03\x20\x01(\x0e2\x1a.types.FSGroupChangeP\
-    olicyR\x11groupChangePolicyB\0:\0\"\xb3\x02\n\x07Storage\x12\x18\n\x06dr\
-    iver\x18\x01\x20\x01(\tR\x06driverB\0\x12'\n\x0edriver_options\x18\x02\
-    \x20\x03(\tR\rdriverOptionsB\0\x12\x18\n\x06source\x18\x03\x20\x01(\tR\
-    \x06sourceB\0\x12\x18\n\x06fstype\x18\x04\x20\x01(\tR\x06fstypeB\0\x12\
-    \x1a\n\x07options\x18\x05\x20\x03(\tR\x07optionsB\0\x12!\n\x0bmount_poin\
-    t\x18\x06\x20\x01(\tR\nmountPointB\0\x12*\n\x08fs_group\x18\x07\x20\x01(\
-    \x0b2\r.grpc.FSGroupR\x07fsGroupB\0\x12!\n\x0bneed_format\x18\x08\x20\
-    \x01(\x08R\nneedFormatB\0\x12!\n\x0bneed_resize\x18\t\x20\x01(\x08R\nnee\
-    dResizeB\0:\0\"\x92\x01\n\x06Device\x12\x10\n\x02id\x18\x01\x20\x01(\tR\
-    \x02idB\0\x12\x14\n\x04type\x18\x02\x20\x01(\tR\x04typeB\0\x12\x19\n\x07\
-    vm_path\x18\x03\x20\x01(\tR\x06vmPathB\0\x12'\n\x0econtainer_path\x18\
-    \x04\x20\x01(\tR\rcontainerPathB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\
-    \tR\x07optionsB\0:\0\"`\n\nStringUser\x12\x12\n\x03uid\x18\x01\x20\x01(\
-    \tR\x03uidB\0\x12\x12\n\x03gid\x18\x02\x20\x01(\tR\x03gidB\0\x12(\n\x0ea\
-    dditionalGids\x18\x03\x20\x03(\tR\x0eadditionalGidsB\0:\0\"\xdc\x01\n\
-    \x0fCopyFileRequest\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\x12\
-    \x1d\n\tfile_size\x18\x02\x20\x01(\x03R\x08fileSizeB\0\x12\x1d\n\tfile_m\
-    ode\x18\x03\x20\x01(\rR\x08fileModeB\0\x12\x1b\n\x08dir_mode\x18\x04\x20\
-    \x01(\rR\x07dirModeB\0\x12\x12\n\x03uid\x18\x05\x20\x01(\x05R\x03uidB\0\
-    \x12\x12\n\x03gid\x18\x06\x20\x01(\x05R\x03gidB\0\x12\x18\n\x06offset\
-    \x18\x07\x20\x01(\x03R\x06offsetB\0\x12\x14\n\x04data\x18\x08\x20\x01(\
-    \x0cR\x04dataB\0:\0\"\x16\n\x12GetOOMEventRequest:\0\"1\n\x08OOMEvent\
-    \x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0:\0\".\n\
-    \x0eAddSwapRequest\x12\x1a\n\x07PCIPath\x18\x01\x20\x03(\rR\x07PCIPathB\
-    \0:\0\"\x15\n\x11GetMetricsRequest:\0\"'\n\x07Metrics\x12\x1a\n\x07metri\
-    cs\x18\x01\x20\x01(\tR\x07metricsB\0:\0\"D\n\x12VolumeStatsRequest\x12,\
-    \n\x11volume_guest_path\x18\x01\x20\x01(\tR\x0fvolumeGuestPathB\0:\0\"[\
-    \n\x13ResizeVolumeRequest\x12,\n\x11volume_guest_path\x18\x01\x20\x01(\t\
-    R\x0fvolumeGuestPathB\0\x12\x14\n\x04size\x18\x02\x20\x01(\x04R\x04sizeB\
-    \0:\0\"@\n\nCustomFile\x12\x14\n\x04path\x18\x01\x20\x01(\tR\x04pathB\0\
-    \x12\x1a\n\x07content\x18\x02\x20\x01(\tR\x07contentB\0:\0\"\xe6\x01\n\
-    \x0eGuestTraceSpan\x12\x1b\n\x08trace_id\x18\x01\x20\x01(\x0cR\x07traceI\
-    dB\0\x12\x19\n\x07span_id\x18\x02\x20\x01(\x0cR\x06spanIdB\0\x12&\n\x0ep\
-    arent_span_id\x18\x03\x20\x01(\x0cR\x0cparentSpanIdB\0\x12\x1e\n\toperat\
-    ion\x18\x04\x20\x01(\tR\toperationB\0\x12*\n\x10start_unix_nanos\x18\x05\
-    \x20\x01(\x04R\x0estartUnixNanosB\0\x12&\n\x0eend_unix_nanos\x18\x06\x20\
-    \x01(\x04R\x0cendUnixNanosB\0:\0\"A\n\x0fGuestTraceBatch\x12,\n\x05spans\
-    \x18\x01\x20\x03(\x0b2\x14.grpc.GuestTraceSpanR\x05spansB\0:\0*3\n\tStar\
-    tMode\x12\t\n\x05START\x10\0\x12\x0c\n\x08SNAPSHOT\x10\x01\x12\x0b\n\x07\
-    RESTORE\x10\x02\x1a\0B\0b\x06proto3\
+    R\x04dataB\0:\0\"\xb4\x01\n\x13OnlineCPUMemRequest\x12\x14\n\x04wait\x18\
+    \x01\x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\x02\x20\x01(\rR\
+    \x06nbCpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08R\x07cpuOnlyB\0\
+    \x12!\n\x0btarget_cpus\x18\x04\x20\x01(\rR\ntargetCpusB\0\x12*\n\x10targ\
+    et_memory_mb\x18\x05\x20\x01(\x04R\x0etargetMemoryMbB\0:\0\"\xb0\x01\n\
+    \x14MountVirtioFsRequest\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bc\
+    ontainerIdB\0\x12\x12\n\x03tag\x18\x02\x20\x01(\tR\x03tagB\0\x12!\n\x0bm\
+    ount_point\x18\x03\x20\x01(\tR\nmountPointB\0\x12\x1d\n\tread_only\x18\
+    \x04\x20\x01(\x08R\x08readOnlyB\0\x12\x1b\n\x08pci_addr\x18\x05\x20\x01(\
+    \tR\x07pciAddrB\0:\0\"0\n\x16ReseedRandomDevRequest\x12\x14\n\x04data\
+    \x18\x02\x20\x01(\x0cR\x04dataB\0:\0\"\xd4\x01\n\x0cAgentDetails\x12\x1a\
+    \n\x07version\x18\x01\x20\x01(\tR\x07versionB\0\x12!\n\x0binit_daemon\
+    \x18\x02\x20\x01(\x08R\ninitDaemonB\0\x12)\n\x0fdevice_handlers\x18\x03\
+    \x20\x03(\tR\x0edeviceHandlersB\0\x12+\n\x10storage_handlers\x18\x04\x20\
+    \x03(\tR\x0fstorageHandlersB\0\x12+\n\x10supports_seccomp\x18\x05\x20\
+    \x01(\x08R\x0fsupportsSeccompB\0:\0\"m\n\x13GuestDetailsRequest\x12&\n\
+    \x0emem_block_size\x18\x01\x20\x01(\x08R\x0cmemBlockSizeB\0\x12,\n\x11me\
+    m_hotplug_probe\x18\x02\x20\x01(\x08R\x0fmemHotplugProbeB\0:\0\"\xb7\x02\
+    \n\x14GuestDetailsResponse\x121\n\x14mem_block_size_bytes\x18\x01\x20\
+    \x01(\x04R\x11memBlockSizeBytesB\0\x129\n\ragent_details\x18\x02\x20\x01\
+    (\x0b2\x12.grpc.AgentDetailsR\x0cagentDetailsB\0\x12;\n\x19support_mem_h\
+    otplug_probe\x18\x03\x20\x01(\x08R\x16supportMemHotplugProbeB\0\x12<\n\
+    \x19support_filesystem_freeze\x18\x04\x20\x01(\x08R\x17supportFilesystem\
+    FreezeB\0\x124\n\x15support_rootfs_resize\x18\x05\x20\x01(\x08R\x13suppo\
+    rtRootfsResizeB\0:\0\":\n\x13FreezeRootfsRequest\x12!\n\x0bmount_point\
+    \x18\x01\x20\x01(\tR\nmountPointB\0:\0\"2\n\x14FreezeRootfsResponse\x12\
+    \x18\n\x06device\x18\x01\x20\x01(\x04R\x06deviceB\0:\0\"8\n\x11ThawRootf\
+    sRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\"y\
+    \n\x13ResizeRootfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmou\
+    ntPointB\0\x12=\n\x1aexpected_device_size_bytes\x18\x02\x20\x01(\x04R\
+    \x17expectedDeviceSizeBytesB\0:\0\"\xcb\x01\n\x14ResizeRootfsResponse\
+    \x12,\n\x11device_size_bytes\x18\x01\x20\x01(\x04R\x0fdeviceSizeBytesB\0\
+    \x124\n\x15filesystem_size_bytes\x18\x02\x20\x01(\x04R\x13filesystemSize\
+    BytesB\0\x12*\n\x10block_size_bytes\x18\x03\x20\x01(\x04R\x0eblockSizeBy\
+    tesB\0\x12!\n\x0bblock_count\x18\x04\x20\x01(\x04R\nblockCountB\0:\0\"P\
+    \n\x18MemHotplugByProbeRequest\x122\n\x13memHotplugProbeAddr\x18\x01\x20\
+    \x03(\x04R\x13memHotplugProbeAddrB\0:\0\"E\n\x17SetGuestDateTimeRequest\
+    \x12\x12\n\x03Sec\x18\x01\x20\x01(\x03R\x03SecB\0\x12\x14\n\x04Usec\x18\
+    \x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\x07FSGroup\x12\x1b\n\x08group_id\
+    \x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\n\x13group_change_policy\x18\x03\
+    \x20\x01(\x0e2\x1a.types.FSGroupChangePolicyR\x11groupChangePolicyB\0:\0\
+    \"\xb3\x02\n\x07Storage\x12\x18\n\x06driver\x18\x01\x20\x01(\tR\x06drive\
+    rB\0\x12'\n\x0edriver_options\x18\x02\x20\x03(\tR\rdriverOptionsB\0\x12\
+    \x18\n\x06source\x18\x03\x20\x01(\tR\x06sourceB\0\x12\x18\n\x06fstype\
+    \x18\x04\x20\x01(\tR\x06fstypeB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\
+    \tR\x07optionsB\0\x12!\n\x0bmount_point\x18\x06\x20\x01(\tR\nmountPointB\
+    \0\x12*\n\x08fs_group\x18\x07\x20\x01(\x0b2\r.grpc.FSGroupR\x07fsGroupB\
+    \0\x12!\n\x0bneed_format\x18\x08\x20\x01(\x08R\nneedFormatB\0\x12!\n\x0b\
+    need_resize\x18\t\x20\x01(\x08R\nneedResizeB\0:\0\"\x92\x01\n\x06Device\
+    \x12\x10\n\x02id\x18\x01\x20\x01(\tR\x02idB\0\x12\x14\n\x04type\x18\x02\
+    \x20\x01(\tR\x04typeB\0\x12\x19\n\x07vm_path\x18\x03\x20\x01(\tR\x06vmPa\
+    thB\0\x12'\n\x0econtainer_path\x18\x04\x20\x01(\tR\rcontainerPathB\0\x12\
+    \x1a\n\x07options\x18\x05\x20\x03(\tR\x07optionsB\0:\0\"`\n\nStringUser\
+    \x12\x12\n\x03uid\x18\x01\x20\x01(\tR\x03uidB\0\x12\x12\n\x03gid\x18\x02\
+    \x20\x01(\tR\x03gidB\0\x12(\n\x0eadditionalGids\x18\x03\x20\x03(\tR\x0ea\
+    dditionalGidsB\0:\0\"\xdc\x01\n\x0fCopyFileRequest\x12\x14\n\x04path\x18\
+    \x01\x20\x01(\tR\x04pathB\0\x12\x1d\n\tfile_size\x18\x02\x20\x01(\x03R\
+    \x08fileSizeB\0\x12\x1d\n\tfile_mode\x18\x03\x20\x01(\rR\x08fileModeB\0\
+    \x12\x1b\n\x08dir_mode\x18\x04\x20\x01(\rR\x07dirModeB\0\x12\x12\n\x03ui\
+    d\x18\x05\x20\x01(\x05R\x03uidB\0\x12\x12\n\x03gid\x18\x06\x20\x01(\x05R\
+    \x03gidB\0\x12\x18\n\x06offset\x18\x07\x20\x01(\x03R\x06offsetB\0\x12\
+    \x14\n\x04data\x18\x08\x20\x01(\x0cR\x04dataB\0:\0\"\x16\n\x12GetOOMEven\
+    tRequest:\0\"1\n\x08OOMEvent\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\
+    \x0bcontainerIdB\0:\0\".\n\x0eAddSwapRequest\x12\x1a\n\x07PCIPath\x18\
+    \x01\x20\x03(\rR\x07PCIPathB\0:\0\"\x15\n\x11GetMetricsRequest:\0\"'\n\
+    \x07Metrics\x12\x1a\n\x07metrics\x18\x01\x20\x01(\tR\x07metricsB\0:\0\"D\
+    \n\x12VolumeStatsRequest\x12,\n\x11volume_guest_path\x18\x01\x20\x01(\tR\
+    \x0fvolumeGuestPathB\0:\0\"[\n\x13ResizeVolumeRequest\x12,\n\x11volume_g\
+    uest_path\x18\x01\x20\x01(\tR\x0fvolumeGuestPathB\0\x12\x14\n\x04size\
+    \x18\x02\x20\x01(\x04R\x04sizeB\0:\0\"@\n\nCustomFile\x12\x14\n\x04path\
+    \x18\x01\x20\x01(\tR\x04pathB\0\x12\x1a\n\x07content\x18\x02\x20\x01(\tR\
+    \x07contentB\0:\0\"\xe6\x01\n\x0eGuestTraceSpan\x12\x1b\n\x08trace_id\
+    \x18\x01\x20\x01(\x0cR\x07traceIdB\0\x12\x19\n\x07span_id\x18\x02\x20\
+    \x01(\x0cR\x06spanIdB\0\x12&\n\x0eparent_span_id\x18\x03\x20\x01(\x0cR\
+    \x0cparentSpanIdB\0\x12\x1e\n\toperation\x18\x04\x20\x01(\tR\toperationB\
+    \0\x12*\n\x10start_unix_nanos\x18\x05\x20\x01(\x04R\x0estartUnixNanosB\0\
+    \x12&\n\x0eend_unix_nanos\x18\x06\x20\x01(\x04R\x0cendUnixNanosB\0:\0\"A\
+    \n\x0fGuestTraceBatch\x12,\n\x05spans\x18\x01\x20\x03(\x0b2\x14.grpc.Gue\
+    stTraceSpanR\x05spansB\0:\0*3\n\tStartMode\x12\t\n\x05START\x10\0\x12\
+    \x0c\n\x08SNAPSHOT\x10\x01\x12\x0b\n\x07RESTORE\x10\x02\x1a\0B\0b\x06pro\
+    to3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

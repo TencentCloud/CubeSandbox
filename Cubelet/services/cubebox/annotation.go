@@ -84,6 +84,9 @@ func genContainerAnnotationReq(ctx context.Context, c *cubebox.ContainerConfig, 
 	}
 	anno[constants.SandboxID] = ci.SandboxID
 
+	// Drop the sandbox-wide cmdline annotation here so WithCubeFsAnnotation stays
+	// the single assembly point; it is never written per container.
+	delete(anno, constants.AnnotationVMKernelCmdlineAppend)
 	return oci.WithAnnotations(anno)
 }
 
@@ -141,6 +144,7 @@ func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 					FSQuota:          v.FSQuota,
 					RateLimiter:      limit,
 					VolumeSourceName: v.Name,
+					NeedResize:       v.NeedResize,
 				})
 			}
 		}

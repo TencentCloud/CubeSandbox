@@ -1,0 +1,52 @@
+// Copyright (c) 2024 Tencent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package runtime
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestNeedsDNSResolutionPortScopedTargets(t *testing.T) {
+	cases := []struct {
+		allowOut []string
+		want     bool
+	}{
+		{[]string{"imap.example.com:993:tcp"}, true},
+		{[]string{"*.example.com:icmp"}, true},
+		{[]string{"203.0.113.10:993:tcp"}, false},
+		{[]string{"203.0.113.10:icmp"}, false},
+	}
+	for _, tc := range cases {
+		if got := needsDNSResolution(&CubeNetworkConfig{AllowOut: tc.allowOut}); got != tc.want {
+			t.Errorf("needsDNSResolution(%v)=%v, want %v", tc.allowOut, got, tc.want)
+		}
+	}
+}
+
+func TestResolverAllowOutTargets(t *testing.T) {
+	got := ResolverAllowOutTargets([]string{"169.254.0.53/32", "8.8.8.8", "10.0.0.0/24", "2001:db8::1"})
+	want := []string{
+		"169.254.0.53:53:udp", "169.254.0.53:53:tcp",
+		"8.8.8.8:53:udp", "8.8.8.8:53:tcp",
+		"10.0.0.0/24",
+		"2001:db8::1",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ResolverAllowOutTargets=%v, want %v", got, want)
+	}
+}
+
+// TestWithDNSResolverAllowOutIsIdempotent: folding the resolver twice (an
+// update replaying a config that already carries it) adds nothing.
+func TestWithDNSResolverAllowOutIsIdempotent(t *testing.T) {
+	cfg := &CubeNetworkConfig{AllowOut: []string{"api.example.com"}}
+	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
+	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
+	want := []string{"api.example.com", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
+	if !slices.Equal(cfg.AllowOut, want) {
+		t.Fatalf("AllowOut=%v, want %v", cfg.AllowOut, want)
+	}
+}

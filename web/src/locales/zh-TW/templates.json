@@ -98,7 +98,14 @@
       "show": "展開高階選項",
       "hide": "收起高階選項"
     },
-    "useS3Backend": "S3 儲存後端",
+    "backend": "儲存後端",
+    "backendHint": "單機場景選擇 xfs；跨節點快照與暫停/恢復請選擇 jfs（JuiceFS，預覽版）。",
+    "backendS3DeprecatedWarning": "CubeS3lvol（s3）已自 v0.9.0 起即將廢棄並計畫在 v1.0.0 移除，跨節點場景請改選 jfs（JuiceFS），單機場景選擇 xfs。",
+    "backendOptions": {
+      "xfs": "xfs — 預設（單機）",
+      "jfs": "jfs — JuiceFS（預覽版，跨節點推薦）",
+      "s3": "s3 — CubeS3lvol（即將廢棄）"
+    },
     "networkType": "網路模式",
     "networkTypeHint": "例如 tap，留空使用叢集預設值。",
     "nodes": "分發節點",
@@ -117,7 +124,8 @@
     "registry": "私有映像倉庫",
     "registryUsername": "倉庫使用者名",
     "registryPassword": "倉庫密碼",
-    "withCubeCa": "將 CubeEgress CA 寫入 rootfs"
+    "withCubeCa": "將 CubeEgress CA 寫入 rootfs",
+    "withCubeCaEnv": "為 Node、Python、curl 和 Cargo 設定執行期 CA 環境變數"
   },
   "delete": {
     "button": "刪除範本",

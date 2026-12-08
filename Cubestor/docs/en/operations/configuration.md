@@ -1,0 +1,109 @@
+# Configuration
+
+The example is `config/cubestord.conf.example`.
+
+```bash
+cubestord --config /etc/cubestor/cubestord.conf
+cubestorcli --config /etc/cubestor/cubestord.conf list volume
+```
+
+Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept `1/0`, `true/false`, `yes/no`, and `on/off`.
+
+## `[common]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `threads` | 4 × online CPUs, clamped to 16–256 | Worker threads; must be at least 1 |
+| `conn-batch` | 8 | Maximum events handled per epoll wakeup |
+| `readonly` | `false` | Export every volume read-only |
+| `pidfile` | unset | File held with a non-blocking exclusive lock |
+| `log-level` | `info` | `error`, `warn`, `info`, or `debug` |
+| `log-file` | unset | Append logs to this file |
+| `stats-file` | unset | Prometheus text output |
+| `metrics` | `false` | Collect per-request counters and latency |
+| `multi-instance` | `false` | Allow more than one daemon instance |
+| `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
+| `control-socket` | unset | Path or loopback `ADDR:PORT` for stats (CLI flag: `--control`) |
+
+`control-socket` must be set explicitly; it is not inferred from the data listener.
+
+## `[frontend]`
+
+Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `type` | `nvme` | `nvme` or `nbd` |
+| `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD | Loopback TCP listener |
+| `io-queues` | 4 for NVMe | Maximum NVMe I/O queues; NVMe only |
+| `vol-read-iops` | 0 | Per-volume read IOPS limit |
+| `vol-read-bandwidth` | 0 | Per-volume read bytes/second limit |
+| `vol-write-iops` | 0 | Per-volume write IOPS limit |
+| `vol-write-bandwidth` | 0 | Per-volume write bytes/second limit |
+
+Zero disables a limit.
+
+## `[backend]`
+
+### `type = overlay`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `local-dir` | required | Local writable layer |
+| `shared-dir` | one of the shared adapters required | Built-in shared directory |
+| `shared-plugin-so` | unset | In-process C ABI shared-store `.so` |
+| `shared-plugin-so-config` | empty | Text passed unchanged to `.so` `init` |
+| `shared-plugin-grpc` | unset | gRPC shared-store endpoint |
+| `follow` | `true` | Read unchanged pages from a local parent |
+| `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
+| `shared-cache-max-io` | `256K` | Maximum read length eligible for cache fill; 0 means unlimited |
+| `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
+| `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
+| `reclaim` | 2 | Reclaim level 0, 1, or 2 |
+| `reclaim-low` | capacity-derived | Level-2 reclaim low watermark |
+| `reclaim-high` | twice low | Level-2 reclaim high watermark |
+| `reclaim-interval` | 60 seconds | Daemon reclaim interval |
+| `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
+| `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
+
+`shared-dir`, `shared-plugin-so`, and `shared-plugin-grpc` are mutually exclusive. Set `shared-fallback-low` to 0 and omit `shared-fallback-high`, or set both to 0, to disable fallback. A positive high with low 0 is rejected. A `.so` or gRPC store that does not support fallback needs that disabled setting; leaving the 2048/4096 defaults makes startup fail.
+
+### `type = local`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dir` | required | Image directory |
+| `follow` | `true` | Read unchanged pages from a parent in the same directory |
+| `local-*` limits | 0 | Process-wide limits for all images in `dir` |
+
+Shared, fallback, cache, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
+
+## `[cli]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `sync-iops` | 0 | `cubestorcli sync` copy operations per second |
+| `sync-bandwidth` | 0 | `cubestorcli sync` bytes per second |
+
+Command-line `--iops` and `--bandwidth` take precedence; zero means unlimited. A coalesced copy range counts as one operation.
+
+Example overlay configuration:
+
+```ini
+[common]
+threads = 16
+pidfile = /run/cubestord.pid
+log-level = info
+metrics = false
+control-socket = /run/cubestord.ctl
+
+[frontend]
+type = nvme
+listen = 127.0.0.1:4420
+
+[backend]
+type = overlay
+local-dir = /var/lib/cubestor/local
+shared-dir = /var/lib/cubestor/shared
+follow = true
+```

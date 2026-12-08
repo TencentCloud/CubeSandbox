@@ -170,13 +170,77 @@ func TestCreateOmitsOptionalFieldsAndRequiresTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create returned error: %v", err)
 	}
-	for _, key := range []string{"allow_internet_access", "allowInternetAccess"} {
+	for _, key := range []string{"allow_internet_access", "allowInternetAccess", "cpu", "memory", "rootfsSize"} {
 		if _, ok := got[key]; ok {
-			t.Fatalf("%s should be omitted when true: %#v", key, got)
+			t.Fatalf("%s should be omitted when unset: %#v", key, got)
 		}
 	}
 	if _, ok := got["network"]; ok {
 		t.Fatalf("network should be omitted when empty: %#v", got)
+	}
+}
+
+func TestCreateForwardsCPUAndMemory(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, sandboxJSON(testSandboxID, "tpl-resize"))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
+	_, err := client.Create(context.Background(), CreateOptions{
+		TemplateID: "tpl-resize",
+		CPU:        Uint32Ptr(4000),
+		Memory:     Uint32Ptr(2048),
+	})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	assertNumber(t, got, "cpu", 4000)
+	assertNumber(t, got, "memory", 2048)
+}
+
+func TestCreateForwardsRootfsSizeAndRejectsBlank(t *testing.T) {
+	var got map[string]any
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		got = nil
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, sandboxJSON(testSandboxID, "tpl-resize"))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
+	_, err := client.Create(context.Background(), CreateOptions{
+		TemplateID: "tpl-resize",
+		RootfsSize: " 20Gi ",
+	})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if got["rootfsSize"] != "20Gi" {
+		t.Fatalf("rootfsSize = %#v, want %q", got["rootfsSize"], "20Gi")
+	}
+
+	_, err = client.Create(context.Background(), CreateOptions{
+		TemplateID: "tpl-resize",
+		RootfsSize: "   ",
+	})
+	if err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("whitespace rootfsSize err = %v, want error containing 'must not be empty'", err)
+	}
+	if requests != 1 {
+		t.Fatalf("blank rootfsSize should fail before sending request, got %d requests", requests)
 	}
 }
 
@@ -1964,6 +2028,8 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 	probePort := uint16(8080)
 	cpu := uint32(2000)
 	memory := uint32(2048)
+	maxCPU := uint32(8000)
+	maxMemory := uint32(4096)
 	allowInternet := true
 	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
 	_, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
@@ -1974,6 +2040,8 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 		ProbePath:           "/health",
 		CPU:                 &cpu,
 		Memory:              &memory,
+		MaxCPU:              &maxCPU,
+		MaxMemory:           &maxMemory,
 		Env:                 map[string]string{"A": "1"},
 		AllowInternetAccess: &allowInternet,
 		NetworkType:         "tap",
@@ -2003,6 +2071,8 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 	assertNumber(t, got, "probePort", 8080)
 	assertNumber(t, got, "cpu", 2000)
 	assertNumber(t, got, "memory", 2048)
+	assertNumber(t, got, "maxCpu", 8000)
+	assertNumber(t, got, "maxMemory", 4096)
 	assertStringSlice(t, got["nodes"], []string{"node-a", "10.0.0.12"})
 	assertStringSlice(t, got["command"], []string{"/bin/sh", "-c"})
 	assertStringSlice(t, got["args"], []string{"sleep infinity"})
@@ -2046,6 +2116,52 @@ func TestBuildTemplateOmitsBackendWhenBlank(t *testing.T) {
 	}
 	if _, ok := got["user"]; ok {
 		t.Fatalf("empty user must be omitted, got %#v", got["user"])
+	}
+}
+
+func TestBuildTemplateWarnsOnceForDeprecatedS3Backend(t *testing.T) {
+	prevLogf := s3DeprecatedLogf
+	s3DeprecatedWarnOnce = sync.Once{}
+	var warnings []string
+	s3DeprecatedLogf = func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() {
+		s3DeprecatedWarnOnce = sync.Once{}
+		s3DeprecatedLogf = prevLogf
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"jobID":"job-1","templateID":"tpl-1","status":"accepted"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
+	if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
+		Image:   "python:3.11-slim",
+		Backend: "jfs",
+	}); err != nil {
+		t.Fatalf("BuildTemplate jfs returned error: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("jfs backend must not emit s3 deprecation warning, got %v", warnings)
+	}
+
+	for _, backend := range []string{" S3 ", "s3"} {
+		if _, err := client.BuildTemplate(context.Background(), BuildTemplateOptions{
+			Image:   "python:3.11-slim",
+			Backend: backend,
+		}); err != nil {
+			t.Fatalf("BuildTemplate %q returned error: %v", backend, err)
+		}
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly 1 deprecation warning across repeated s3 builds, got %d (%v)", len(warnings), warnings)
+	}
+	if !strings.Contains(warnings[0], "deprecated") || !strings.Contains(warnings[0], "v1.0.0") || !strings.Contains(warnings[0], "jfs") {
+		t.Fatalf("unexpected warning message: %q", warnings[0])
 	}
 }
 
@@ -2271,6 +2387,45 @@ func TestSetTimeoutWireValues(t *testing.T) {
 			}
 			assertNumber(t, got, "timeout", float64(tt.want))
 		})
+	}
+}
+
+func TestAttachVolumeWire(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method=%s, want POST", r.Method)
+		}
+		expectedPath := "/sandboxes/" + testSandboxID + "/volumes"
+		if r.URL.Path != expectedPath {
+			t.Errorf("path=%s, want %s", r.URL.Path, expectedPath)
+		}
+		json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL})
+	sb := &Sandbox{client: client, SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "vol-1", "/data/vol", true); err != nil {
+		t.Fatalf("AttachVolume: %v", err)
+	}
+	if got["volumeID"] != "vol-1" || got["path"] != "/data/vol" || got["readOnly"] != true {
+		t.Fatalf("body=%v", got)
+	}
+}
+
+func TestAttachVolumeRejectsBadVolumeID(t *testing.T) {
+	sb := &Sandbox{client: NewClient(Config{APIURL: "http://127.0.0.1"}), SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "..", "/data/vol", false); err == nil {
+		t.Fatal("AttachVolume(..) should return an error")
+	}
+}
+
+func TestAttachVolumeRejectsRoot(t *testing.T) {
+	sb := &Sandbox{client: NewClient(Config{APIURL: "http://127.0.0.1"}), SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "vol-1", "/", false); err == nil {
+		t.Fatal("AttachVolume(/) should return an error")
 	}
 }
 

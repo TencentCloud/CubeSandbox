@@ -13,6 +13,7 @@ import {
   CubeSandboxError,
   SandboxNotFoundError,
   TemplateNotFoundError,
+  VolumeNotFoundError,
 } from "./exceptions.js";
 import { Filesystem } from "./filesystem.js";
 import { Execution, SnapshotInfo } from "./models.js";
@@ -25,7 +26,12 @@ import {
 import { Pty } from "./pty.js";
 import { createIdleTimeout, parseNdjsonStream, type RunCodeCallbacks } from "./stream.js";
 import { buildDataDispatcher, controlFetch, dataScheme } from "./transport.js";
-import { serializeVolumeMounts, type VolumeMountsArg } from "./volume.js";
+import {
+  resolveVolumeId,
+  serializeVolumeMounts,
+  validateMountPath,
+  type VolumeMountsArg,
+} from "./volume.js";
 
 export const JUPYTER_PORT = 49999;
 /** Port the in-sandbox ``mcp-gateway`` listens on (E2B-compatible). */
@@ -60,6 +66,12 @@ function shellQuote(value: string): string {
 
 /** Egress network policy passed to {@link Sandbox.create}. */
 export interface NetworkOptions {
+  /**
+   * Allowed outbound targets: IPv4 addresses/CIDRs, domains, or entries limited
+   * to one port and protocol (`"<ip|domain>:<port>:tcp"`, `":udp"`,
+   * `"<ip|domain>:icmp"`; a CubeSandbox extension). Domains, port-scoped ones
+   * included, require deny-all.
+   */
   allowOut?: string[];
   denyOut?: string[];
   allowPublicTraffic?: boolean;
@@ -119,6 +131,20 @@ export interface CreateOptions {
    * Connect with {@link Sandbox.getMcpUrl} and {@link Sandbox.getMcpToken}.
    */
   mcp?: McpServer;
+  /**
+   * Optional requested CPU in **millicores** (NOT vCPU count — e.g. `4000` = 4 vCPUs;
+   * must be a whole vCPU multiple of `1000` within template `[cpu, maxCpu]`, x86_64 only).
+   */
+  cpuCount?: number;
+  /** Optional requested memory in MiB (within template `[memory, maxMemory]`, 128 MiB step, x86_64 only). */
+  memoryMb?: number;
+  /**
+   * Optional target rootfs size as a Kubernetes quantity string in 512 MiB
+   * steps, up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against the
+   * template or snapshot baseline; shrinking is rejected. Sent as CubeAPI
+   * `rootfsSize`.
+   */
+  rootfsSize?: string;
   config?: Config | ConfigOptions;
   /** Extra fields forwarded verbatim into the create request body. */
   extra?: Record<string, unknown>;
@@ -203,6 +229,20 @@ function serializeLifecycle(lifecycle: LifecycleOptions): Record<string, unknown
   return out;
 }
 
+function normalizeRootfsSize(rootfsSize: unknown): string | undefined {
+  if (rootfsSize === undefined) {
+    return undefined;
+  }
+  if (typeof rootfsSize !== "string") {
+    throw new TypeError(`rootfsSize must be a string, got ${typeof rootfsSize}`);
+  }
+  const trimmed = rootfsSize.trim();
+  if (!trimmed) {
+    throw new Error("rootfsSize must not be empty");
+  }
+  return trimmed;
+}
+
 async function errorMessageFromResponse(resp: {
   status: number;
   text: () => Promise<string>;
@@ -246,8 +286,12 @@ async function checkControlResponse(resp: {
     throw new AuthenticationError(msg, code);
   }
   if (code === 404) {
-    if (msg.toLowerCase().includes("template")) {
+    const lower = msg.toLowerCase();
+    if (lower.includes("template")) {
       throw new TemplateNotFoundError(msg, code);
+    }
+    if (lower.includes("volume not found")) {
+      throw new VolumeNotFoundError(msg, code);
     }
     throw new SandboxNotFoundError(msg, code);
   }
@@ -498,6 +542,16 @@ export class Sandbox {
     if (options.mcp !== undefined) {
       payload.mcp = options.mcp;
     }
+    if (options.cpuCount !== undefined) {
+      payload.cpu = options.cpuCount;
+    }
+    if (options.memoryMb !== undefined) {
+      payload.memory = options.memoryMb;
+    }
+    const normalizedRootfsSize = normalizeRootfsSize(options.rootfsSize);
+    if (normalizedRootfsSize !== undefined) {
+      payload.rootfsSize = normalizedRootfsSize;
+    }
     let resp: Response | undefined;
     for (const tpl of templates) {
       const attempt = await controlFetch(cfg, `${cfg.apiUrl}/sandboxes`, {
@@ -736,7 +790,7 @@ export class Sandbox {
   /**
    * Report whether the sandbox is currently running (matches E2B's API).
    * Checks control-plane state first so a paused sandbox is answered without
-   * a data-plane probe (which would trigger CLM auto-resume). The envd /health
+   * a data-plane probe (which could wake it). The envd /health
    * probe runs only for running/unknown states.
    */
   async isRunning(options: { requestTimeoutMs?: number } = {}): Promise<boolean> {
@@ -783,7 +837,14 @@ export class Sandbox {
    * GET /sandboxes/:id/exposed-ports/:port — return the hostIP:hostPort
    * endpoint of a template-declared exposed port. The endpoint works
    * identically for off-node, host-side, and in-sandbox callers (same-node
-   * sandbox callers are served by CubeVS hairpin).
+   * sandbox callers are served by CubeVS hairpin). The deployment must enable
+   * host-port endpoint lookup (CUBE_API_ALLOW_GET_HOST_PORT=true); it is off by
+   * default and the call then throws AuthenticationError (HTTP 403).
+   * Rejects with a not-found error while the sandbox has no endpoint (paused,
+   * or its address was reassigned). The endpoint changes on every
+   * pause/resume and after a node restart, so do not cache it. Dialing it
+   * directly bypasses CubeProxy's routing and traffic-token checks;
+   * authenticate at the application layer.
    */
   async getExposedPortEndpoint(port: number): Promise<string> {
     const resp = await controlFetch(
@@ -836,6 +897,37 @@ export class Sandbox {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    await checkControlResponse(resp);
+  }
+
+  /**
+   * POST /sandboxes/:id/volumes — mount an existing volume into this sandbox.
+   *
+   * `volume` is a Volume, VolumeInfo, or volume id. `path` is an absolute
+   * container path below `/`. The same volume, path, and readOnly flag can
+   * be sent again. A different path or flag is rejected.
+   */
+  async attachVolume(
+    volume: Parameters<typeof resolveVolumeId>[0],
+    path: string,
+    readOnly = false,
+  ): Promise<void> {
+    const volumeID = resolveVolumeId(volume);
+    const mountPath = validateMountPath(path);
+    if (mountPath === "/") {
+      throw new Error("volume mount path must be below '/'");
+    }
+    // Match CubeAPI's 120s pause/resume budget, plus the same headroom Python uses.
+    const resp = await controlFetch(
+      this.config,
+      `${this.config.apiUrl}/sandboxes/${this.sandboxId}/volumes`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ volumeID, path: mountPath, readOnly }),
+        signal: AbortSignal.timeout(160_000),
+      },
+    );
     await checkControlResponse(resp);
   }
 

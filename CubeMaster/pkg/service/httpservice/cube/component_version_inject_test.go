@@ -38,13 +38,14 @@ func TestLocalTemplateShimPinOverridesCaller(t *testing.T) {
 	require.Equal(t, "operator-shim", requested.Annotations[key])
 }
 
-// Exercise the actual kind dispatch, template merge and replica injection.
+// Exercise the actual kind dispatch, template merge and pre-scheduling replica
+// binding. Template replica versions are injected post-scheduling by sandbox.
 func TestMasterShimBindingCreateFlow(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, pin, replica, want string
 	}{
 		{"template_operator", templatecenter.TemplateKindTemplate, "operator-shim", "replica-shim", "operator-shim"},
-		{"template_replica", templatecenter.TemplateKindTemplate, "", "replica-shim", "replica-shim"},
+		{"template_replica_deferred", templatecenter.TemplateKindTemplate, "", "replica-shim", ""},
 		{"snapshot_replica", templatecenter.TemplateKindSnapshot, "saved-shim", "replica-shim", "replica-shim"},
 		{"snapshot_unbound", templatecenter.TemplateKindSnapshot, "saved-shim", "", ""},
 	} {

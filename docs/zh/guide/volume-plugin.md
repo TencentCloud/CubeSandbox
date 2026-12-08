@@ -18,10 +18,10 @@
 
 | 角色 | 调用方 | Hook | 核心职责 |
 |------|--------|------|----------|
-| **Controller** | CubeMaster | `Create` / `Destroy` | 在存储后端创建或删除卷资源，可选签发 `token` 并返回持久化私有状态 `private_data` |
+| **Controller** | CubeMaster | `Create` / `Destroy` / `Presign`（可选） | 在存储后端创建或删除卷资源，可选签发 `token`、返回持久化私有状态 `private_data`，以及为 SDK 直读签发对象存储预签名 URL |
 | **Node** | Cubelet | `Attach` / `Detach` | 在计算节点宿主机挂载或卸载后端存储，产出位于 `volumeBaseDir` 内的 `hostPath` |
 
-同一套 Hook 协议既可以用 **binary**（子进程可执行文件）实现，也可以用 **rpc**（gRPC 长驻服务）实现；四个 Hook 可以做在同一个程序里，也可以按角色拆分为两个程序。
+同一套 Hook 协议既可以用 **binary**（子进程可执行文件）实现，也可以用 **rpc**（gRPC 长驻服务）实现；四个核心 Hook（加可选的 `Presign`）可以做在同一个程序里，也可以按角色拆分为两个程序。
 
 #### 管理面流程（Controller）
 
@@ -38,14 +38,17 @@ flowchart LR
     subgraph PluginC["Volume Plugin · Controller"]
         CH1["Create"]
         CH2["Destroy"]
+        CH3["Presign (可选)"]
     end
 
     BE[("存储后端")]
 
     CM -->|"POST /volumes · /v2/volumes"| CH1
     CM -->|"DELETE /volumes/:id"| CH2
+    CM -->|"POST /volumes/:id/content-url"| CH3
     CH1 --> BE
     CH2 --> BE
+    CH3 -.->|"本地 SigV4 签名，不访问后端"| SDK1
 
     style PluginC fill:#fff3e0,stroke:#e65100,stroke-width:2px
     style Cube fill:#e3f2fd,stroke:#1565c0,stroke-width:1px
@@ -58,9 +61,9 @@ flowchart LR
     subgraph Cube2["Cube 平台"]
         CM2["CubeMaster"]
         CL["Cubelet"]
-        VF["virtiofs<br/>per-sandbox bind-mount"]
+        VF["virtiofs<br/>bind-mount / HotplugVirtioFs"]
         SB["MicroVM"]
-        CM2 -->|"plugin-volume-mounts /<br/>plugin-volume-sources"| CL
+        CM2 -->|"plugin-volume-mounts /<br/>plugin-volume-sources /<br/>attach-volume"| CL
         CL --> VF --> SB
     end
 
@@ -71,7 +74,7 @@ flowchart LR
 
     HP["hostPath<br/>(Cubelet mntns)"]
 
-    CL -->|"沙箱创建"| NH1
+    CL -->|"沙箱创建 / 运行中热插"| NH1
     CL -->|"沙箱销毁 / 回滚"| NH2
     NH1 --> HP
     NH2 --> HP
@@ -83,12 +86,12 @@ flowchart LR
 
 ### 1.2 数据面挂载链与 Mount Namespace
 
-理解“插件返回的 `hostPath` 如何进入 MicroVM”是写好 Node Hook 的关键。Cubelet 内部执行链如下（源码见 `Cubelet/storage/pluginvolume.go`）：
+理解“插件返回的 `hostPath` 如何进入 MicroVM”是写好 Node Hook 的关键。Cubelet 内部执行链如下（源码见 `Cubelet/storage/pluginvolume.go` 与 `Cubelet/services/cubebox/volume_hotplug.go`）：
 
-1. **元数据注入**：沙箱创建时，CubeAPI 将请求中的 `volumeMounts` 透传给 CubeMaster；CubeMaster 查 `t_cube_volume` 补齐 `driver` 与 `private_data`，以 `plugin-volume-mounts` 和 `plugin-volume-sources` 注解随创建请求下发给目标 Cubelet。
+1. **元数据注入**：沙箱创建时，CubeAPI 将请求中的 `volumeMounts` 透传给 CubeMaster；CubeMaster 查 `t_cube_volume` 补齐 `driver` 与 `private_data`，以 `plugin-volume-mounts` 和 `plugin-volume-sources` 注解随创建请求下发给目标 Cubelet。运行中热插（`POST /sandboxes/{id}/volumes`，要求 Cube ≥ 0.9.0）时，CubeMaster 通过 `attach-volume` 更新请求将 `driver`、`private_data`、目标挂载路径和只读标志下发给 Cubelet，并同步持久化到沙箱冷启动 spec 中。
 2. **驱动路由与串行化**：Cubelet 的 `volume.Manager` 按 `driver` 名路由到对应插件，并使用按 `volumeID` 粒度的互斥锁（`volMu`）串行化同一卷的并发 `Attach` / `Detach`，避免两个并发请求同时看到 `refCount == 0` 造成重复挂载或挂载/卸载交错。
-3. **路径安全校验**：插件返回 `hostPath` 后，Cubelet 通过 `validateHostPathUnderBase` 强制校验 `hostPath` 必须是绝对路径且严格位于 `volume_plugin_base_dir`（默认 `/data/cube-shared/volume`）的子路径内；若越界，Cubelet 立即调用 `Detach` 回滚并让沙箱创建失败。
-4. **Per-Sandbox Bind Mount → virtiofs**：Cubelet 将共享的 `hostPath` 以 `MS_BIND | MS_REC` 绑定挂载到当前沙箱专属的 virtiofs 共享目录 `/data/cubelet/hostdir/<sandboxID>/<rw|ro>/<volumeName>`。如果本次沙箱声明了 `readOnly: true`，Cubelet 再执行一次 `MS_BIND | MS_REMOUNT | MS_RDONLY` 只读重挂——因此**插件本身不需要关心单沙箱的只读标志**。
+3. **路径安全校验**：插件返回 `hostPath` 后，Cubelet 通过 `validateHostPathUnderBase` 强制校验 `hostPath` 必须是绝对路径且严格位于 `volume_plugin_base_dir`（默认 `/data/cube-shared/volume`）的子路径内；若越界，Cubelet 立即调用 `Detach` 回滚并让沙箱创建或热插失败。
+4. **Per-Sandbox Bind Mount → virtiofs**：Cubelet 将共享的 `hostPath` 以 `MS_BIND | MS_REC` 绑定挂载到当前沙箱专属的 virtiofs 共享目录 `/data/cubelet/hostdir/<sandboxID>/<rw|ro>/<volumeName>`。如果本次沙箱声明了 `readOnly: true`，Cubelet 再执行一次 `MS_BIND | MS_REMOUNT | MS_RDONLY` 只读重挂——因此**插件本身不需要关心单沙箱的只读标志**。对于运行中热插，Cubelet 随后通过 CubeShim 的扩展 ttrpc 接口 `ShimExtService.HotplugVirtioFs` 将该共享目录热添加到运行中的 MicroVM 并挂载到目标容器的 mount namespace（参见 [`CubeShim/docs/shimapi/hotplug-virtiofs.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/CubeShim/docs/shimapi/hotplug-virtiofs.md)）。
 5. **销毁清理**：沙箱销毁时，Cubelet 先调用插件 `Detach`（由 `refCount == 0` 决定是否卸载共享后端），再执行 `umount(MNT_DETACH)` 清理该沙箱专属的 bind-mount。
 
 #### Mount Namespace 机制
@@ -106,7 +109,7 @@ Cubelet 启动时通过 `unshare(CLONE_NEWNS)` 运行在**独立的 mount namesp
 - **节点本地 RefCount（Cubelet 维护）**：Cubelet 持久化维护 `(namespace, volumeID)` 在本节点上的沙箱引用计数（`refcount.Store`）：
   - `Attach` 前先 `Acquire`，并将 **Attach 之前的计数**作为 `refCount` 传给插件：`0` 表示本节点上没有挂载，需要建立后端挂载：可能是本节点首次挂载，也可能是已有沙箱挂载之后主机重启过、挂载已丢失；`> 0` 表示已有挂载，直接返回既有 `hostPath`。若插件返回失败，Cubelet 自动回滚本地计数。
   - `Detach` 前先 `Release`，并将 **Detach 之后的计数**作为 `refCount` 传给插件：`0` 表示本节点最后一个沙箱退出，可以卸载共享后端（**不得删除持久数据**）；`> 0` 则 no-op。若插件返回失败，Cubelet 自动回滚本地计数。
-- **集群级 RefCount（CubeMaster 维护）**：只有当某节点本地计数发生 **`0 → 1`** 或 **`1 → 0`** 跳变时，Cubelet 才在沙箱创建/销毁响应的 `ext_info["cube-volume-refcount-events"]` 中上报事件（`referenced=1` 或 `referenced=0`；创建失败回滚不触发上报）。CubeMaster 将其累加到 `t_cube_volume.refcount`（最小钳位为 0）。当 `refcount ≠ 0` 时，管理面拒绝 `DELETE /volumes/:id` 并返回 **409**。
+- **集群级 RefCount（CubeMaster 维护）**：只有当某节点本地计数发生 **`0 → 1`** 或 **`1 → 0`** 跳变时，Cubelet 才在沙箱创建、运行中热插或销毁响应的 `ext_info["cube-volume-refcount-events"]` 中上报事件（`referenced=1` 或 `referenced=0`；失败回滚不触发上报）。CubeMaster 将其累加到 `t_cube_volume.refcount`（最小钳位为 0）。当 `refcount ≠ 0` 时，管理面拒绝 `DELETE /volumes/:id` 并返回 **409**。
 
 ```mermaid
 flowchart TD
@@ -195,7 +198,7 @@ sequenceDiagram
 | 输入 | `name` | string | 展示名 |
 | 输入 | `private_data` | string | 可选的不透明调用方输入，由 CubeMaster 原样转发（最长 **1024** UTF-8 字节）。binary：`--private-data`，为空时不传 |
 | 输出 | `token` | string | 可选鉴权令牌，返回给 SDK |
-| 输出 | `private_data` | string | 插件私有状态（最长 **1024** 字节），写入 `t_cube_volume` 并转发给 **Attach** 与 **Destroy**；不返回给 Volume API/SDK 客户端。可为空 |
+| 输出 | `private_data` | string | 插件私有状态（最长 **1024** 字节），写入 `t_cube_volume` 并转发给 **Attach**、**Destroy** 与 **Presign**；不返回给 Volume API/SDK 客户端。可为空 |
 | 输出 | `error` | string | 成功时为 `""`（仅 binary stdout JSON） |
 | 输出 | `error_kind` | string | binary Create 失败时可选的封闭集合错误分类；成功时**必须省略** |
 
@@ -255,7 +258,7 @@ sequenceDiagram
 
 | 方向 | 字段 | 类型 | 说明 |
 |------|------|------|------|
-| 输入 | `sandboxID` | string | 正在创建的沙箱 ID |
+| 输入 | `sandboxID` | string | 正在创建或热插卷的沙箱 ID |
 | 输入 | `namespace` | string | containerd namespace |
 | 输入 | `volumeID` | string | 卷 ID（与 `volumeMounts[].name` 一致） |
 | 输入 | `refCount` | int64 | **本节点挂载前**的沙箱数；`0` 表示需要挂载（本节点首次挂载，或主机重启后挂载已丢失） |
@@ -298,11 +301,36 @@ sequenceDiagram
 {"error":""}
 ```
 
+#### Presign（可选，Cube ≥ 0.9.0）
+
+SDK 读取卷内容（`Volume.read_file`、`list`、`get_info`、`exists`）时，CubeMaster 调用 Presign。插件返回对象存储的预签名 URL，由 SDK 直接请求对象存储，文件内容不经过 Cube。binary 插件以 `--op presign` 实现，rpc 插件以 `VolumeControllerService.Presign` 实现，字段相同（`--content-op` 对应 `op`，`expires_at` 对应 `expires_at_unix`；错误以 gRPC status 返回）。未实现 `Presign` 的 rpc 服务和 builtin 驱动返回 HTTP 501；没有该 op 的 binary 插件返回 HTTP 500 并带上插件自己的错误信息，因此遇到未知的 `--op` 请按普通错误回复。CubeMaster 同时最多执行 32 个 Presign，超出时返回 429。Presign 不得访问对象存储：SigV4 签名在本地完成。
+
+| 方向 | 字段 | 类型 | 说明 |
+|------|------|------|------|
+| 输入 | `--volume-id` | string | 要读取的卷 |
+| 输入 | `--private-data` | string | Create 返回并持久化的状态；为空时不传 |
+| 输入 | `--content-op` | string | `read`、`stat` 或 `list` |
+| 输入 | `--path` | string | 卷内相对路径，CubeMaster 已校验（无开头 `/`，无 `.`、`..` 或空段）；卷根不传。卷根不会调用 `read` |
+| 输入 | `--recursive` | bool | 仅 `list`：不带分隔符列出 |
+| 输入 | `--continuation` | string | 仅 `list`：上一页的 `NextContinuationToken` |
+| 输出 | `urls` | map[string]string | `read`：`file`（对象 GET）。`stat`：`file`（对象 HEAD）、`dir`（`<key>/` 的 HEAD）、`list`（`<key>/` 的 ListObjectsV2，`max-keys=1`）；卷根只有 `dir`（卷前缀的 HEAD）。`list`：`list`（ListObjectsV2） |
+| 输出 | `prefix` | string | 仅 `list`：list URL 所列的 key 前缀 |
+| 输出 | `expires_at` | int64 | Unix 秒；已过期的回复会被 CubeMaster 拒绝 |
+| 输出 | `error` | string | 成功时为 `""` |
+
+bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` 决定，访问范围也由插件负责：返回的 URL 不得访问卷以外的 key。CubeMaster 只检查该操作需要的 URL 是否齐全、是否已过期，不检查其 host 和 key。
+
+```bash
+/opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
+
+{"urls":{"file":"https://s3.example.com/bucket/volumes/my-vol/data/a.csv?X-Amz-Signature=..."},"expires_at":1767000000,"error":""}
+```
+
 ### 1.6 `private_data` 契约
 
 - 旧接口 `POST /volumes` 保持 `name` / `driver` 定义不变；新接口 `POST /v2/volumes` 接受可选 `private_data` 并原样转发给 CubeMaster `POST /cube/volume`。
 - **内容约束**：调用方输入 **A** 与插件 Create 返回状态 **B** 均须为有效 UTF-8、长度 ≤ **1024 字节**（按字节而非字符计算）、不含 NUL 字节且仅含 BMP 字符（≤ U+FFFF）。CubeMaster 将其视为不透明字符串，不解析 JSON、不 trim 空白；校验失败时返回 HTTP 400（`ret_code = 130400`）。
-- **状态流转**：Create 接收 **A** 并可返回规范化后的状态 **B**；CubeMaster **只持久化 B** 并转发给 Attach 与 Destroy。若插件返回空字符串，就存空值，**不会回退到 A**。
+- **状态流转**：Create 接收 **A** 并可返回规范化后的状态 **B**；CubeMaster **只持久化 B** 并转发给 Attach、Destroy 与 Presign。若插件返回空字符串，就存空值，**不会回退到 A**。
 - **创建回滚**：若 Create 成功但 B 校验或 DB 更新失败，CubeMaster 会尽力调用 `Destroy(volumeID, B)` 清理后端资源（回滚失败只记录 `volume_id`、`driver`、`phase` 与固定错误类别，不记录原始状态）。
 - **安全红线**：`private_data` 明文存储在数据库并经注解/CLI 参数透传，**只允许放桶名、前缀、地域或凭证引用（如 `cred_ref`），严禁放明文密钥**。插件不得将 `private_data` 打印到日志或拼进错误信息。
 
@@ -312,7 +340,7 @@ sequenceDiagram
 
 | Service | 调用方 | RPC 方法 |
 |---------|--------|----------|
-| `VolumeControllerService` | CubeMaster | `Create`、`Destroy` |
+| `VolumeControllerService` | CubeMaster | `Create`、`Destroy`、`Presign`（可选） |
 | `VolumePluginService` | Cubelet | `Attach`、`Detach` |
 
 | 文件 | 说明 |
@@ -659,7 +687,7 @@ Volume.destroy(vol.volume_id)
 
 如果插件需要维持后端连接池、内存缓存或避免高频 fork 开销，可以将协议切换为 `type: rpc`：
 
-1. 导入 `github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1`，分别实现 `VolumeControllerServiceServer`（`Create` / `Destroy`）和 `VolumePluginServiceServer`（`Attach` / `Detach`）。
+1. 导入 `github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1`，分别实现 `VolumeControllerServiceServer`（`Create` / `Destroy` / 可选 `Presign`）和 `VolumePluginServiceServer`（`Attach` / `Detach`）。
 2. 监听 Unix socket（如 `/run/my-plugin.sock`）或 TCP 端口，并在 CubeMaster / Cubelet 中配置 `type: rpc` 与 `socket_path`。
 3. Node 侧需确保挂载进入 Cubelet 的 mount namespace。
 
@@ -732,7 +760,7 @@ Volume 需要 **CubeMaster 与 Cubelet 双侧**均升级到支持 Volume 插件�
 | 项目 | 说明 |
 |------|------|
 | 删除保护 | `t_cube_volume.refcount ≠ 0` 时拒绝 `DELETE /volumes`（409），不会自动 Detach 运行中的沙箱 |
-| 跨节点 RefCount 一致性 | 节点 `0→1` / `1→0` 事件随沙箱创建/销毁**响应**回传；若节点崩溃或响应丢失，计数可能出现漂移 |
+| 跨节点 RefCount 一致性 | 节点 `0→1` / `1→0` 事件随沙箱创建、运行中热插与销毁**响应**回传；若节点崩溃或响应丢失，计数可能出现漂移 |
 | FUSE POSIX 语义 | 硬链接、原子 rename、文件锁等语义取决于具体后端与 FUSE 客户端实现 |
 
 ---
@@ -743,7 +771,7 @@ Volume 需要 **CubeMaster 与 Cubelet 双侧**均升级到支持 Volume 插件�
 
 | 插件 | 路径与文档 | 学习要点 |
 |------|------------|----------|
-| **S3 (`s3`)** | [`examples/volume/s3/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md) | 生产级 Go binary 插件：内置 S3 客户端、动态 `private_data`、凭证引用、`error_kind`、文件锁 |
+| **S3 (`s3`)** | [`examples/volume/s3/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md) | 生产级 Go binary 插件：内置 S3 客户端、动态 `private_data`、凭证引用、`Presign` 预签名直读、`error_kind`、文件锁 |
 | **NFS (`nfs`)** | [`examples/volume/nfs/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.zh.md) | 静态 Go binary 插件：预建目录认领绑定、超时上下文控制、注销保留数据 |
 | **JuiceFS (`juicefs`)** | [`examples/volume/juicefs/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md) | Shell binary 插件：控制面常驻挂载 + 数据面 `--subdir` 隔离、带超时文件锁 |
 | **腾讯云 COS (`cos` / `cos-rpc`)** | [`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md) | 同时包含 Shell binary（`cos/binary/`）与 Go gRPC（`cos/rpc/`）两套完整实现 |
@@ -758,10 +786,13 @@ Volume 需要 **CubeMaster 与 Cubelet 双侧**均升级到支持 Volume 插件�
 | Node binary 驱动 | `Cubelet/plugins/volume/binary/driver.go` | Node Hook → CLI / JSON 映射 |
 | Node rpc 驱动 | `Cubelet/plugins/volume/rpc/driver.go` | Node Hook → gRPC 客户端 |
 | Node 挂载与 virtiofs | `Cubelet/storage/pluginvolume.go` | `hostPath` 校验、bind-mount + 只读重挂、上报 RefCount 事件 |
-| Controller 插件接口 | `CubeMaster/pkg/volume/plugin/plugin.go` | `ControllerPlugin` 接口与注册 |
-| Controller binary 驱动 | `CubeMaster/pkg/volume/plugin/binary/driver.go` | Controller Hook → CLI / JSON / `error_kind` 解析 |
-| Controller rpc 驱动 | `CubeMaster/pkg/volume/plugin/rpc/driver.go` | Controller Hook → gRPC 客户端 |
+| Node 运行中热插 | `Cubelet/services/cubebox/volume_hotplug.go` | 运行中热插卷流程与 `ShimExtService.HotplugVirtioFs` 调用 |
+| Controller 插件接口 | `CubeMaster/pkg/volume/plugin/plugin.go` | `ControllerPlugin` / `ContentSigner` 接口与注册 |
+| Controller binary 驱动 | `CubeMaster/pkg/volume/plugin/binary/driver.go` | Controller Hook → CLI / JSON / `error_kind` / `Presign` 解析 |
+| Controller rpc 驱动 | `CubeMaster/pkg/volume/plugin/rpc/driver.go` | Controller Hook → gRPC 客户端（含 `Presign`） |
 | Volume HTTP Handler | `CubeMaster/pkg/service/httpservice/cube/volume.go` | 卷 CRUD、`private_data` 校验与回滚 |
+| 卷内容预签名 Handler | `CubeMaster/pkg/service/httpservice/cube/volume_content.go` | `POST /cube/volume/{id}/content-url` 校验、并发限流与 `Presign` 调用 |
+| 管理面运行中热插 | `CubeMaster/pkg/service/sandbox/volume_hotplug.go` | `AttachVolume` 校验、下发与冷启动 spec 持久化 |
 | 跨节点 RefCount | `CubeMaster/pkg/volume/refcount/refcount.go` | 解析 `ext_info` 事件并更新 `t_cube_volume.refcount` |
 | Volume DB 模型 | `CubeMaster/pkg/base/db/models/volume.go` | `VolumeRecord` 表结构 |
 | gRPC 协议定义 | `pkgs/proto/services/volumeplugin/v1/volumeplugin.proto` | RPC 插件 protobuf 定义 |

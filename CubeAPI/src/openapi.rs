@@ -12,17 +12,18 @@ use utoipa::{
 use crate::{
     handlers,
     models::{
-        ApiError, BlockIoQosConfig, ConnectSandbox, ConnectSandboxV2, CreateSnapshotRequest,
-        CreateTemplateRequest, ForkError, ForkRequest, ForkResult, NetworkQosConfig, NewSandbox,
-        NewSandboxV2, NewVolume, NewVolumeV2, QosConfig, RebuildTemplateRequest, RefreshRequest,
-        ResumedSandbox, RollbackRequest, RollbackResponse, Sandbox, SandboxDetail, SandboxLogEntry,
-        SandboxLogs, SandboxLogsV2Response, SandboxState, SandboxVolumeMount,
-        SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo, SnapshotListItem,
-        TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
+        ApiError, AttachVolumeRequest, BlockIoQosConfig, ConnectSandbox, ConnectSandboxV2,
+        CreateSnapshotRequest, CreateTemplateRequest, ForkError, ForkRequest, ForkResult,
+        NetworkQosConfig, NewSandbox, NewSandboxV2, NewVolume, NewVolumeV2, QosConfig,
+        RebuildTemplateRequest, RefreshRequest, ResumedSandbox, RollbackRequest, RollbackResponse,
+        Sandbox, SandboxDetail, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxState,
+        SandboxVolumeMount, SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo,
+        SnapshotListItem, TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
         TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeDetails,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
+        VolumeContentUrls, VolumeDetails,
     },
 };
 
@@ -86,6 +87,7 @@ impl Modify for SecurityAddon {
         handlers::sandboxes::connect_sandbox_v2,
         handlers::sandboxes::get_sandbox_logs,
         handlers::sandboxes::get_sandbox_logs_v2,
+        handlers::sandboxes::attach_sandbox_volume,
         handlers::sandboxes::set_sandbox_timeout,
         handlers::sandboxes::update_sandbox_network,
         handlers::sandboxes::refresh_sandbox,
@@ -97,6 +99,7 @@ impl Modify for SecurityAddon {
         handlers::volumes::create_volume,
         handlers::volumes::create_volume_v2,
         handlers::volumes::get_volume,
+        handlers::volumes::volume_content_url,
         handlers::volumes::delete_volume
     ),
     components(schemas(
@@ -136,6 +139,7 @@ impl Modify for SecurityAddon {
         ConnectSandbox,
         ConnectSandboxV2,
         ResumedSandbox,
+        AttachVolumeRequest,
         SetTimeoutRequest,
         UpdateSandboxNetworkRequest,
         RefreshRequest,
@@ -154,6 +158,8 @@ impl Modify for SecurityAddon {
         NewVolumeV2,
         Volume,
         VolumeAndToken,
+        VolumeContentRequest,
+        VolumeContentUrls,
         VolumeDetails
     )),
     modifiers(&SecurityAddon),
@@ -177,13 +183,35 @@ pub fn export_to_file(path: impl AsRef<Path>) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, yaml)?;
+    fs::write(
+        path,
+        format!(
+            "# Copyright (c) 2026 Tencent Inc.\n# SPDX-License-Identifier: Apache-2.0\n#\n\n{yaml}"
+        ),
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_ca_option_matches_checked_in_contract() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+        let pointer = "/components/schemas/CreateTemplateRequest/properties/with_cube_ca_env";
+        let option = generated
+            .pointer(pointer)
+            .expect("runtime CA option schema");
+        assert_eq!(option["type"], serde_json::json!(["boolean", "null"]));
+        assert_eq!(checked_in.pointer(pointer), Some(option));
+        let removed = "/components/schemas/CreateTemplateRequest/properties/cube_ca_env_vars";
+        assert!(generated.pointer(removed).is_none());
+        assert!(checked_in.pointer(removed).is_none());
+    }
 
     #[test]
     fn network_rules_schema_documents_native_and_e2b_shapes() {
@@ -204,5 +232,21 @@ mod tests {
         assert!(one_of.iter().any(|schema| {
             schema["type"] == "object" && schema["additionalProperties"]["type"] == "array"
         }));
+    }
+
+    #[test]
+    fn sandbox_logs_v2_documents_legacy_and_composite_cursor_params() {
+        let document = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let params = document["paths"]["/v2/sandboxes/{sandboxID}/logs"]["get"]["parameters"]
+            .as_array()
+            .expect("v2 logs should document its query parameters");
+        let names: Vec<&str> = params.iter().filter_map(|p| p["name"].as_str()).collect();
+
+        for expected in ["cursor", "cursorSeq", "limit", "tail", "direction"] {
+            assert!(
+                names.contains(&expected),
+                "missing `{expected}` in {names:?}"
+            );
+        }
     }
 }

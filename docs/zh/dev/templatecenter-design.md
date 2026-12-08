@@ -52,7 +52,7 @@ TC 不初始化 worker（cubelet）grpc 连接池，因此任何可能发起 cub
 
 ### 3.2 `from-image` 构建 job
 
-`from-image` job 由 CubeMaster 创建 / 复用并持久化，TC 负责真正执行构建。job 会携带进度字段（`phase`、`progress`、pull bytes / layers、distribution counters），便于 CLI 和 UI 轮询展示。
+`from-image` job 由 CubeMaster 创建 / 复用并持久化，TC 负责真正执行构建。job 会携带进度字段（`phase`、`progress`、pull bytes / layers、`build_step`、distribution counters），便于 CLI 和 UI 轮询展示。
 
 构建链路大致分为：
 
@@ -135,6 +135,17 @@ CubeMaster 上对外暴露的 `/cube/template*` 路由：
 | GET / HEAD `/cube/template/artifact/download` | 反代到 TC | 文件服务 / S3 重定向 |
 | GET `/cube/rootfs-artifact?...` 等元数据接口 | CubeMaster（本地） | 返回的是 master 维护的 artifact 行与模板元数据 |
 
+当 artifact 存储后端为 `s3` 且 artifact 位于其中时，分发还会在
+`cube.master.rootfs.artifact.direct_url` 中给 Cubelet 一个对象存储预签名 URL，
+原有的 CubeMaster URL 与 token 保持不变。Cubelet 先用直连 URL 下载，不携带 Cube
+token；任何失败都会回退一次到 CubeMaster URL，并在那里续传已下载的部分；两条路径都由
+sha256 校验把关。在 CubeMaster 上设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true`
+可让所有下载都走 CubeMaster。
+
+直连 URL 使用 CubeMaster 的 `CUBE_S3_*` 地址签名，因此 Cubelet 需要能访问该地址。
+访问不到时，下载会在连接超时（5 秒）或响应头超时（10 秒）后回退到 CubeMaster，而不是失败；响应体连续 30 秒没有数据时同样回退。
+运维说明见 one-click README 以及多节点、混合部署指南。
+
 `RegisterTemplateRoutes`（TC 进程）只注册**无缓存纯 DB 路由**与**artifact 下载 / 内部 API**子集。两份清单由合同测试钉住，保证“模板写路由不漂移到 TC”。
 
 ## 5. 配置
@@ -177,7 +188,7 @@ TC 的 `/tc/api/v1/*` 端点不带认证，必须保持在集群内部 / VPC 内
 
 ### 7.1 进度快照
 
-实时进度会写 Redis；持久化终态快照通过状态回调落库。
+实时 pull 进度与 `BUILDING_EXT4` 期间的 build-step 进度共用共享 Redis 实时快照（任务处于 `RUNNING` 时叠加返回，长构建期间周期续期 TTL，并在上报 `BUILT` 前清除以避免后续阶段残留）；持久化的阶段与终态快照通过状态回调落库。
 
 ### 7.2 停滞构建检测
 

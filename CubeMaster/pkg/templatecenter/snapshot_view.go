@@ -22,18 +22,21 @@ var (
 )
 
 type SnapshotInfo struct {
-	SnapshotID                string                             `json:"snapshot_id,omitempty"`
-	InstanceType              string                             `json:"instance_type,omitempty"`
-	Version                   string                             `json:"version,omitempty"`
-	Status                    string                             `json:"status,omitempty"`
-	DisplayName               string                             `json:"display_name,omitempty"`
-	OriginSandboxID           string                             `json:"origin_sandbox_id,omitempty"`
-	OriginNodeID              string                             `json:"origin_node_id,omitempty"`
-	OriginNodeIP              string                             `json:"origin_node_ip,omitempty"`
-	OriginHostFactsJSON       string                             `json:"origin_host_facts_json,omitempty"`
-	StorageBackend            string                             `json:"storage_backend,omitempty"`
-	Backend                   string                             `json:"backend,omitempty"`
-	Mode                      string                             `json:"mode,omitempty"`
+	SnapshotID          string `json:"snapshot_id,omitempty"`
+	InstanceType        string `json:"instance_type,omitempty"`
+	Version             string `json:"version,omitempty"`
+	Status              string `json:"status,omitempty"`
+	DisplayName         string `json:"display_name,omitempty"`
+	OriginSandboxID     string `json:"origin_sandbox_id,omitempty"`
+	OriginNodeID        string `json:"origin_node_id,omitempty"`
+	OriginNodeIP        string `json:"origin_node_ip,omitempty"`
+	OriginHostFactsJSON string `json:"origin_host_facts_json,omitempty"`
+	StorageBackend      string `json:"storage_backend,omitempty"`
+	Backend             string `json:"backend,omitempty"`
+	Mode                string `json:"mode,omitempty"`
+	// RootfsCapture is how the committed rootfs was produced. Empty means the
+	// snapshot predates the field, so its capture is unknown.
+	RootfsCapture             string                             `json:"rootfs_capture,omitempty"`
 	RemoteStatus              string                             `json:"remote_status,omitempty"`
 	RootfsSizeBytesAtSnapshot uint64                             `json:"rootfs_size_bytes_at_snapshot,omitempty"`
 	LastError                 string                             `json:"last_error,omitempty"`

@@ -62,9 +62,10 @@ clears it.
 ### 3.2 Build job states
 
 `t_cube_template_image_job.status`: PENDING → RUNNING → BUILT | FAILED.
-Phase (`phase`) tracks the pipeline step (PULLING / BUILDING / UPLOADING /
-DISTRIBUTING). BUILT is terminal for the build itself; the resume pipeline
-(§3.5) then registers the artifact and distributes it.
+Phase (`phase`) tracks the pipeline step (`PULLING` / `UNPACKING` /
+`BUILDING_EXT4` / `DISTRIBUTING` / `CREATING_TEMPLATE` / `READY`). BUILT is
+terminal for the build itself; the resume pipeline (§3.5) then registers the
+artifact and distributes it.
 
 ### 3.3 Error mapping
 
@@ -107,6 +108,22 @@ Public `/cube/template*` routes on CubeMaster:
 | GET/POST `/cube/template/compat` | proxied to TC | uncached DB read/write |
 | GET/HEAD `/cube/template/artifact/download` | proxied to TC | file serving / S3 redirect |
 | GET `/cube/template/artifact/...` (rootfs, CA) | CubeMaster (local) | cubelet pulls from the shared disk via master |
+
+When the artifact store backend is `s3` and the artifact lives in it,
+distribution also hands Cubelet a presigned object-store URL in
+`cube.master.rootfs.artifact.direct_url`, next to the unchanged CubeMaster URL
+and token. Cubelet tries the direct URL first, without the Cube token, and falls
+back once to the CubeMaster URL on any failure, resuming a partial file there;
+the sha256 check gates both. Set
+`CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` on CubeMaster to keep every
+download on the CubeMaster route.
+
+The direct URL is signed with CubeMaster's `CUBE_S3_*` endpoint, so Cubelet
+must be able to reach that endpoint. If it cannot, the download falls back to
+CubeMaster after the 5-second connect timeout or the 10-second
+response-header timeout instead of failing. A body that stops arriving for 30
+seconds falls back the same way. Operator-facing notes are in the one-click
+README and the multi-node and hybrid deployment guides.
 
 `RegisterTemplateRoutes` (the TC process) registers only the uncached pure-DB
 and file-serving subset. The two lists are pinned by contract tests
@@ -170,8 +187,11 @@ loopback by default).
 
 ### 7.1 Progress snapshots
 
-Live pull progress goes to Redis; the durable terminal snapshot is flushed
-through the status callback.
+Live pull progress and `BUILDING_EXT4` build-step progress share the Redis live
+snapshot (overlayed onto job queries while `RUNNING`, TTL-refreshed during long
+builds, and cleared before `BUILT` so post-build phases do not show stale step
+data). Durable phase and terminal snapshots are persisted through the status
+callback.
 
 ### 7.2 Stale build detection
 

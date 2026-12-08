@@ -74,6 +74,102 @@ func masterBase() string {
 	return strings.TrimRight(addr, "/")
 }
 
+// IdlePolicy is the node-local timeout window for a sandbox. Cubelet only
+// observes idleness and does not interpret Master's on_timeout action.
+type IdlePolicy struct {
+	SandboxID      string `json:"sandbox_id"`
+	PolicyID       string `json:"policy_id"`
+	TimeoutSeconds *int64 `json:"timeout_seconds"`
+}
+
+type IdleCandidate struct {
+	SandboxID string `json:"sandbox_id"`
+	NodeID    string `json:"node_id"`
+	PolicyID  string `json:"policy_id"`
+	Exited    bool   `json:"exited,omitempty"`
+}
+
+// IdleReportResult describes Master's response to ReportIdle. On 409 Conflict,
+// Policy may carry the latest committed revision so Cubelet can re-arm its
+// timer without an extra round trip.
+type IdleReportResult struct {
+	StatusCode int
+	Policy     *IdlePolicy
+}
+
+func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Duration, input any, bodyLimit int64) (int, []byte, error) {
+	body, err := json.Marshal(input)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if timeout > 0 {
+		client.Timeout = timeout
+	}
+	rsp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(rsp.Body, 4096))
+		_ = rsp.Body.Close()
+	}()
+	if bodyLimit <= 0 {
+		return rsp.StatusCode, nil, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(rsp.Body, bodyLimit+1))
+	if err != nil || int64(len(b)) > bodyLimit {
+		return rsp.StatusCode, nil, errors.New("could not read bounded idle response")
+	}
+	return rsp.StatusCode, b, nil
+}
+
+func (c *Client) IdlePolicies(ctx context.Context, node string, ids []string) ([]IdlePolicy, []string, error) {
+	status, b, err := c.doIdlePost(ctx, "/internal/v1/idle/policies", 15*time.Second, struct {
+		NodeID string   `json:"node_id"`
+		IDs    []string `json:"sandbox_ids"`
+	}{node, ids}, 1<<20)
+	if err != nil {
+		return nil, nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, nil, fmt.Errorf("idle endpoint /internal/v1/idle/policies: http %d", status)
+	}
+	var rsp struct {
+		Policies []IdlePolicy `json:"policies"`
+		RetryIDs []string     `json:"retry_ids"`
+	}
+	if err := json.Unmarshal(b, &rsp); err != nil {
+		return nil, nil, err
+	}
+	return rsp.Policies, rsp.RetryIDs, nil
+}
+
+func (c *Client) ReportIdle(ctx context.Context, candidate IdleCandidate) (IdleReportResult, error) {
+	// Reporting can synchronously wait for Master to complete a CoW pause.
+	status, b, err := c.doIdlePost(ctx, "/internal/v1/idle/candidates", 150*time.Second, candidate, 4096)
+	res := IdleReportResult{StatusCode: status}
+	if err != nil {
+		return res, err
+	}
+	if status >= 200 && status < 300 {
+		return res, nil
+	}
+	if status == http.StatusConflict && len(b) > 0 {
+		var p IdlePolicy
+		if json.Unmarshal(b, &p) == nil && p.PolicyID != "" && p.TimeoutSeconds != nil {
+			res.Policy = &p
+		}
+	}
+	return res, fmt.Errorf("idle endpoint /internal/v1/idle/candidates: http %d", status)
+}
+
 // Report posts items. An empty batch is a no-op.
 func (c *Client) Report(ctx context.Context, hostID string, items []Item) error {
 	if c == nil {

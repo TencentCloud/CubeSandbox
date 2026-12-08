@@ -1,0 +1,702 @@
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Author: Chengguang Xu <charliecgxu@tencent.com>
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Admin and I/O command execution on top of a `Session`.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::Duration;
+
+thread_local! {
+    static RESPONSE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+use super::controller::{Controller, Target, DISCOVERY_NQN};
+use super::wire::{self, SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
+use crate::core::{Error, IoFlags, Session};
+
+const DNR: u16 = 0x4000;
+const SUCCESS: u16 = 0;
+const INVALID_OPCODE: u16 = 0x1 | DNR;
+const INVALID_FIELD: u16 = 0x2 | DNR;
+const DATA_XFER: u16 = 0x4 | DNR;
+const INTERNAL: u16 = 0x6 | DNR;
+const CMD_SEQ: u16 = 0xC | DNR;
+const INVALID_NS: u16 = 0xB | DNR;
+const SGL_LEN: u16 = 0xF | DNR;
+const LBA_RANGE: u16 = 0x80 | DNR;
+const INVALID_LOG: u16 = 0x109 | DNR;
+const FEATURE_FIXED: u16 = 0x10D | DNR;
+const READ_ONLY: u16 = 0x182 | DNR;
+const NS_NO_CAP: u16 = 0x115 | DNR;
+const LBA: u64 = 512;
+
+pub struct Pending {
+    pub cid: u16,
+    pub offset: u64,
+    pub len: u32,
+    pub fua: bool,
+    pub filled: u32,
+    pub buf: Vec<u8>,
+}
+
+pub enum IoJob {
+    Read {
+        cid: u16,
+        offset: u64,
+        len: u32,
+    },
+    Write(Pending),
+    Flush {
+        cid: u16,
+    },
+    Zero {
+        cid: u16,
+        offset: u64,
+        len: u32,
+        fua: bool,
+    },
+}
+
+pub enum Step {
+    Response {
+        cid: u16,
+        dw0: u32,
+        dw1: u32,
+        status: u16,
+        data: Vec<u8>,
+    },
+    R2t {
+        cid: u16,
+        ttag: u16,
+        offset: u32,
+        length: u32,
+    },
+    /// The command is complete but waiting for tokens. No completion is sent.
+    Wait { wait: Duration, job: IoJob },
+    /// Async Event Request stays outstanding.
+    Idle,
+}
+
+pub enum ExecError {
+    Fatal(&'static str),
+}
+
+pub fn on_capsule(
+    target: &Target,
+    controller: &Arc<Controller>,
+    qid: u16,
+    sqe: &[u8; 64],
+    data: &[u8],
+    pendings: &mut [Option<Pending>],
+) -> Result<Step, ExecError> {
+    let cid = u16_at(sqe, 2);
+    if sqe[0] == 0x7f {
+        return Ok(fabrics(controller, cid, sqe));
+    }
+    if qid == 0 {
+        if !controller.ready() {
+            return Ok(status(cid, CMD_SEQ));
+        }
+        admin(target, controller, cid, sqe, data)
+    } else {
+        if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ExecError::Fatal("controller closed"));
+        }
+        if !controller.ready() {
+            return Ok(status(cid, CMD_SEQ));
+        }
+        io_cmd(controller, cid, sqe, data, pendings)
+    }
+}
+
+pub fn on_h2c(
+    controller: &Controller,
+    ttag: u16,
+    offset: u32,
+    last: bool,
+    data: &[u8],
+    pendings: &mut [Option<Pending>],
+) -> Result<Step, ExecError> {
+    if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ExecError::Fatal("controller closed"));
+    }
+    let slot = ttag as usize;
+    let Some(pending) = pendings.get_mut(slot).and_then(|slot| slot.as_mut()) else {
+        return Err(ExecError::Fatal("H2C for unknown tag"));
+    };
+    let end = offset as usize + data.len();
+    if end > pending.buf.len() {
+        return Err(ExecError::Fatal("H2C out of range"));
+    }
+    pending.buf[offset as usize..end].copy_from_slice(data);
+    if offset == pending.filled {
+        pending.filled = pending.filled.saturating_add(data.len() as u32);
+    }
+    if !last {
+        return Ok(Step::Idle);
+    }
+    if pending.filled != pending.len {
+        let cid = pending.cid;
+        pendings[slot] = None;
+        return Ok(status(cid, DATA_XFER));
+    }
+    let done = pendings[slot].take().expect("pending still present");
+    Ok(finish_write(controller, done))
+}
+
+fn fabrics(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    match sqe[4] {
+        0x00 | 0x04 => property(controller, cid, sqe),
+        _ => status(cid, INVALID_OPCODE),
+    }
+}
+
+fn property(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    if sqe.len() < 64 {
+        return status(cid, INVALID_FIELD);
+    }
+    let offset = u32_at(sqe, 44);
+    if sqe[4] == 0x04 {
+        match controller.property_get(offset) {
+            Some(value) => Step::Response {
+                cid,
+                dw0: value as u32,
+                dw1: (value >> 32) as u32,
+                status: SUCCESS,
+                data: Vec::new(),
+            },
+            None => status(cid, INVALID_FIELD),
+        }
+    } else if offset == 0x14 {
+        controller.property_set_cc(u32_at(sqe, 48));
+        status(cid, SUCCESS)
+    } else {
+        status(cid, INVALID_FIELD)
+    }
+}
+
+fn admin(
+    target: &Target,
+    controller: &Controller,
+    cid: u16,
+    sqe: &[u8; 64],
+    data: &[u8],
+) -> Result<Step, ExecError> {
+    let _ = data;
+    match sqe[0] {
+        0x02 => Ok(get_log(target, controller, cid, sqe)),
+        0x06 => Ok(identify(controller, cid, sqe)),
+        0x09 => Ok(set_features(controller, cid, sqe)),
+        0x0a => Ok(get_features(controller, cid, sqe)),
+        0x0c => Ok(Step::Idle),
+        0x18 => Ok(status(cid, SUCCESS)),
+        _ => Ok(status(cid, INVALID_OPCODE)),
+    }
+}
+
+fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    let cns = (u32_at(sqe, 40) & 0xff) as u8;
+    let nsid = u32_at(sqe, 4);
+    let want = sgl_len(sqe).max(1) as usize;
+    if want > wire::MAX_TRANSFER {
+        return status(cid, INVALID_FIELD);
+    }
+    let page = match cns {
+        0x01 => id_controller(controller),
+        0x00 if nsid == 1 && !controller.discovery => id_namespace(controller),
+        0x00 if nsid > 0 && nsid <= 1 => vec![0; 4096],
+        0x02 if !controller.discovery => {
+            let mut list = vec![0; 4096];
+            if nsid < 1 {
+                list[..4].copy_from_slice(&1u32.to_le_bytes());
+            }
+            list
+        }
+        0x03 if nsid == 1 && !controller.discovery => ns_descriptor(&controller.export),
+        _ => return status(cid, INVALID_FIELD),
+    };
+    data_status(cid, SUCCESS, fit(page, want))
+}
+
+fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    let lid = (u32_at(sqe, 40) & 0xff) as u8;
+    let numdl = u32_at(sqe, 40) >> 16;
+    let numdu = u32_at(sqe, 44) & 0xffff;
+    let nbytes = ((u64::from(numdu) << 16 | u64::from(numdl)) + 1) * 4;
+    let offset = u64::from(u32_at(sqe, 48)) | (u64::from(u32_at(sqe, 52)) << 32);
+    let want = if sgl_len(sqe) > 0 {
+        sgl_len(sqe) as usize
+    } else {
+        nbytes as usize
+    };
+    if want > wire::MAX_TRANSFER {
+        return status(cid, INVALID_FIELD);
+    }
+    let page = match lid {
+        0x70 if controller.discovery => discovery_log(target),
+        0x01..=0x04 => vec![0; 4096],
+        _ => return status(cid, INVALID_LOG),
+    };
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let slice = if start >= page.len() {
+        Vec::new()
+    } else {
+        page[start..].to_vec()
+    };
+    data_status(cid, SUCCESS, fit(slice, want))
+}
+
+fn set_features(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    let fid = (u32_at(sqe, 40) & 0xff) as u8;
+    let value = u32_at(sqe, 44);
+    match fid {
+        0x07 if !controller.discovery => {
+            let granted = controller.set_queues(value & 0xffff);
+            status_dw(cid, granted | (granted << 16))
+        }
+        0x0f => {
+            controller.set_kato(value);
+            status(cid, SUCCESS)
+        }
+        0x0b | 0x06 | 0x81 => status(cid, SUCCESS),
+        _ => status(cid, FEATURE_FIXED),
+    }
+}
+
+fn get_features(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
+    let fid = (u32_at(sqe, 40) & 0xff) as u8;
+    match fid {
+        0x07 if !controller.discovery => {
+            let n = controller.queue_count_zero_based();
+            status_dw(cid, n | (n << 16))
+        }
+        0x0f => status_dw(cid, controller.kato()),
+        0x06 if !controller.discovery => status_dw(cid, 1),
+        0x0b => status_dw(cid, 0),
+        _ => status(cid, INVALID_FIELD),
+    }
+}
+
+fn io_cmd(
+    controller: &Controller,
+    cid: u16,
+    sqe: &[u8; 64],
+    data: &[u8],
+    pendings: &mut [Option<Pending>],
+) -> Result<Step, ExecError> {
+    let nsid = u32_at(sqe, 4);
+    match sqe[0] {
+        0x00 => {
+            if nsid != 1 && nsid != 0xffff_ffff {
+                return Ok(status(cid, INVALID_NS));
+            }
+            Ok(map_io(cid, controller.session().flush(), || IoJob::Flush {
+                cid,
+            }))
+        }
+        0x01 | 0x02 | 0x08 => {
+            if nsid != 1 {
+                return Ok(status(cid, INVALID_NS));
+            }
+            match sqe[0] {
+                0x01 => write_cmd(controller, cid, sqe, data, pendings),
+                0x02 => read_cmd(controller, cid, sqe),
+                _ => write_zeroes(controller, cid, sqe),
+            }
+        }
+        _ => Ok(status(cid, INVALID_OPCODE)),
+    }
+}
+
+fn read_cmd(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Step, ExecError> {
+    let (offset, len) = match xfer(controller, sqe) {
+        Ok(v) => v,
+        Err(status) => return Ok(status_code(cid, status)),
+    };
+    if sgl_len(sqe) != len {
+        return Ok(status(cid, SGL_LEN));
+    }
+    Ok(read_at(controller, cid, offset, len))
+}
+
+fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
+    let mut buf = take_response_buf(len as usize);
+    match controller
+        .session()
+        .pread(&mut buf, offset, IoFlags::default())
+    {
+        Ok(()) => data_status(cid, SUCCESS, buf),
+        Err(err) => {
+            recycle_response_buf(buf);
+            match err.throttle_wait() {
+                Some(wait) => Step::Wait {
+                    wait,
+                    job: IoJob::Read { cid, offset, len },
+                },
+                None => status(cid, nvme_status(&err)),
+            }
+        }
+    }
+}
+
+fn take_response_buf(len: usize) -> Vec<u8> {
+    let mut buf = RESPONSE_BUF.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    buf.clear();
+    buf.resize(len, 0);
+    buf
+}
+
+/// Return a response buffer to the worker thread after its bytes have been sent.
+pub(super) fn recycle_response_buf(buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    RESPONSE_BUF.with(|slot| {
+        let mut cached = slot.borrow_mut();
+        if buf.capacity() >= cached.capacity() {
+            *cached = buf;
+        }
+    });
+}
+
+fn write_cmd(
+    controller: &Controller,
+    cid: u16,
+    sqe: &[u8; 64],
+    data: &[u8],
+    pendings: &mut [Option<Pending>],
+) -> Result<Step, ExecError> {
+    if !controller.writable {
+        return Ok(status(cid, READ_ONLY));
+    }
+    let (offset, len) = match xfer(controller, sqe) {
+        Ok(v) => v,
+        Err(code) => return Ok(status_code(cid, code)),
+    };
+    if sgl_len(sqe) != len {
+        return Ok(status(cid, SGL_LEN));
+    }
+    let fua = u32_at(sqe, 48) & (1 << 30) != 0;
+    match sgl_type(sqe) {
+        SGL_IN_CAPSULE | SGL_DATA_OFFSET => {
+            if data.len() != len as usize {
+                return Ok(status(cid, SGL_LEN));
+            }
+            Ok(finish_write(
+                controller,
+                Pending {
+                    cid,
+                    offset,
+                    len,
+                    fua,
+                    filled: len,
+                    buf: data.to_vec(),
+                },
+            ))
+        }
+        SGL_TRANSPORT => {
+            if !data.is_empty() || len > wire::MAX_TRANSFER as u32 {
+                return Ok(status(cid, INVALID_FIELD));
+            }
+            let Some(ttag) = pendings.iter().position(|slot| slot.is_none()) else {
+                return Ok(status(cid, INTERNAL));
+            };
+            pendings[ttag] = Some(Pending {
+                cid,
+                offset,
+                len,
+                fua,
+                filled: 0,
+                buf: vec![0u8; len as usize],
+            });
+            Ok(Step::R2t {
+                cid,
+                ttag: ttag as u16,
+                offset: 0,
+                length: len,
+            })
+        }
+        _ => Ok(status(cid, INVALID_FIELD)),
+    }
+}
+
+fn write_zeroes(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Step, ExecError> {
+    if !controller.writable {
+        return Ok(status(cid, READ_ONLY));
+    }
+    let (offset, len) = match xfer(controller, sqe) {
+        Ok(v) => v,
+        Err(code) => return Ok(status_code(cid, code)),
+    };
+    let fua = u32_at(sqe, 48) & (1 << 30) != 0;
+    Ok(run_zero(controller, cid, offset, len, fua))
+}
+
+fn run_zero(controller: &Controller, cid: u16, offset: u64, len: u32, fua: bool) -> Step {
+    let mut flags = IoFlags::default();
+    if fua {
+        flags.insert(IoFlags::FUA);
+    }
+    map_io(
+        cid,
+        controller.session().write_zeroes(offset, len, flags),
+        || IoJob::Zero {
+            cid,
+            offset,
+            len,
+            fua,
+        },
+    )
+}
+
+fn finish_write(controller: &Controller, pending: Pending) -> Step {
+    let mut flags = IoFlags::default();
+    if pending.fua {
+        flags.insert(IoFlags::FUA);
+    }
+    let cid = pending.cid;
+    let result = controller
+        .session()
+        .pwrite(&pending.buf, pending.offset, flags);
+    map_io(cid, result, || IoJob::Write(pending))
+}
+
+pub fn run_job(controller: &Controller, job: IoJob) -> Step {
+    match job {
+        IoJob::Read { cid, offset, len } => read_at(controller, cid, offset, len),
+        IoJob::Write(pending) => finish_write(controller, pending),
+        IoJob::Flush { cid } => map_io(cid, controller.session().flush(), || IoJob::Flush { cid }),
+        IoJob::Zero {
+            cid,
+            offset,
+            len,
+            fua,
+        } => run_zero(controller, cid, offset, len, fua),
+    }
+}
+
+fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
+    let slba = u64::from(u32_at(sqe, 40)) | (u64::from(u32_at(sqe, 44)) << 32);
+    let nlb = (u32_at(sqe, 48) & 0xffff) + 1;
+    let len = nlb << 9;
+    if len == 0 || len > wire::MAX_TRANSFER as u32 {
+        return Err(INVALID_FIELD);
+    }
+    if slba
+        .checked_add(u64::from(nlb))
+        .is_none_or(|end| end > controller.blocks)
+    {
+        return Err(LBA_RANGE);
+    }
+    let Some(offset) = slba.checked_mul(LBA) else {
+        return Err(LBA_RANGE);
+    };
+    Ok((offset, len))
+}
+
+fn id_controller(controller: &Controller) -> Vec<u8> {
+    let mut id = vec![0u8; 4096];
+    ascii_pad(
+        &mut id[4..24],
+        if controller.discovery {
+            "cubestor-disc"
+        } else {
+            "cubestor"
+        },
+    );
+    ascii_pad(&mut id[24..64], "Cubestor Volume");
+    ascii_pad(&mut id[64..72], "1.0");
+    id[78..80].copy_from_slice(&controller.cntlid.to_le_bytes());
+    id[80..84].copy_from_slice(&0x0001_0300u32.to_le_bytes());
+    id[111] = if controller.discovery { 2 } else { 1 };
+    id[320..322].copy_from_slice(&100u16.to_le_bytes());
+    id[512] = 0x66;
+    id[513] = 0x44;
+    id[514..516].copy_from_slice(&128u16.to_le_bytes());
+    if controller.discovery {
+        nul(&mut id[768..1024], DISCOVERY_NQN);
+    } else {
+        id[516..520].copy_from_slice(&1u32.to_le_bytes());
+        id[520..522].copy_from_slice(&(1u16 << 3).to_le_bytes());
+        id[525] = 1;
+        id[77] = 5;
+        id[536..540].copy_from_slice(&1u32.to_le_bytes());
+        let ioccsz: u32 = (64 + 16 * 1024) / 16;
+        id[1792..1796].copy_from_slice(&ioccsz.to_le_bytes());
+        id[1796..1800].copy_from_slice(&1u32.to_le_bytes());
+        nul(&mut id[768..1024], &controller.nqn);
+    }
+    id
+}
+
+fn id_namespace(controller: &Controller) -> Vec<u8> {
+    let mut id = vec![0u8; 4096];
+    id[0..8].copy_from_slice(&controller.blocks.to_le_bytes());
+    id[8..16].copy_from_slice(&controller.blocks.to_le_bytes());
+    id[16..24].copy_from_slice(&controller.blocks.to_le_bytes());
+    id[33] = 0x01;
+    if !controller.writable {
+        id[99] = 1;
+    }
+    let bytes = controller.blocks.saturating_mul(LBA);
+    id[48..56].copy_from_slice(&bytes.to_le_bytes());
+    id[130] = 9;
+    id
+}
+
+fn ns_descriptor(export: &str) -> Vec<u8> {
+    let mut desc = vec![0; 4096];
+    desc[0] = 3;
+    desc[1] = 16;
+    desc[4..20].copy_from_slice(&export_uuid(export));
+    desc
+}
+
+fn discovery_log(target: &Target) -> Vec<u8> {
+    let exports: Vec<String> = target
+        .exports()
+        .into_iter()
+        .filter(|name| super::controller::nqn_for_export(name).is_some())
+        .collect();
+    let mut log = vec![0u8; 1024 * (1 + exports.len())];
+    log[0..8].copy_from_slice(&1u64.to_le_bytes());
+    log[8..16].copy_from_slice(&(exports.len() as u64).to_le_bytes());
+    for (index, name) in exports.iter().enumerate() {
+        let entry = 1024 + index * 1024;
+        log[entry] = 3;
+        log[entry + 1] = 1;
+        log[entry + 2] = 2;
+        log[entry + 6..entry + 8].copy_from_slice(&0xffffu16.to_le_bytes());
+        log[entry + 8..entry + 10].copy_from_slice(&32u16.to_le_bytes());
+        ascii_pad(&mut log[entry + 32..entry + 64], &target.trsvcid);
+        let nqn = super::controller::nqn_for_export(name).expect("filtered");
+        nul(&mut log[entry + 256..entry + 512], &nqn);
+        ascii_pad(&mut log[entry + 512..entry + 768], &target.traddr);
+    }
+    log
+}
+
+fn export_uuid(name: &str) -> [u8; 16] {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in name.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut uuid = [0u8; 16];
+    uuid[..8].copy_from_slice(&hash.to_be_bytes());
+    uuid[8] = 0x80;
+    let tail = (name.len() as u32).to_be_bytes();
+    uuid[12..16].copy_from_slice(&tail);
+    uuid
+}
+
+impl Controller {
+    fn session(&self) -> &dyn Session {
+        self.session
+            .as_deref()
+            .expect("io command on a controller with a namespace")
+    }
+}
+
+fn map_io(cid: u16, result: Result<(), Error>, job: impl FnOnce() -> IoJob) -> Step {
+    match result {
+        Ok(()) => status(cid, SUCCESS),
+        Err(err) => match err.throttle_wait() {
+            Some(wait) => Step::Wait { wait, job: job() },
+            None => status(cid, nvme_status(&err)),
+        },
+    }
+}
+
+fn nvme_status(err: &Error) -> u16 {
+    match err.errno {
+        libc::EROFS | libc::EPERM | libc::EACCES => READ_ONLY,
+        libc::ENOSPC | libc::EDQUOT => NS_NO_CAP,
+        libc::EINVAL | libc::EOVERFLOW => INVALID_FIELD,
+        libc::ENOTSUP => INVALID_OPCODE,
+        _ => INTERNAL,
+    }
+}
+
+fn status(cid: u16, status: u16) -> Step {
+    status_code(cid, status)
+}
+
+fn status_code(cid: u16, status: u16) -> Step {
+    Step::Response {
+        cid,
+        dw0: 0,
+        dw1: 0,
+        status,
+        data: Vec::new(),
+    }
+}
+
+fn status_dw(cid: u16, dw0: u32) -> Step {
+    Step::Response {
+        cid,
+        dw0,
+        dw1: 0,
+        status: SUCCESS,
+        data: Vec::new(),
+    }
+}
+
+fn data_status(cid: u16, status: u16, data: Vec<u8>) -> Step {
+    Step::Response {
+        cid,
+        dw0: 0,
+        dw1: 0,
+        status,
+        data,
+    }
+}
+
+fn fit(mut buf: Vec<u8>, want: usize) -> Vec<u8> {
+    if buf.len() == want {
+        return buf;
+    }
+    buf.resize(want, 0);
+    buf
+}
+
+fn sgl_len(sqe: &[u8]) -> u32 {
+    u32_at(sqe, 32)
+}
+
+fn sgl_type(sqe: &[u8]) -> u8 {
+    sqe[39]
+}
+
+fn u16_at(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn u32_at(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn ascii_pad(dst: &mut [u8], src: &str) {
+    dst.fill(b' ');
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+}
+
+fn nul(dst: &mut [u8], src: &str) {
+    dst.fill(0);
+    let n = src.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+}

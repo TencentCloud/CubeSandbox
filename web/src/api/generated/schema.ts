@@ -214,6 +214,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sandboxes/{sandboxID}/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["attach_sandbox_volume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sandboxes/{sandboxID}/timeout": {
         parameters: {
             query?: never;
@@ -506,6 +522,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/volumes/{volumeID}/content-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Presign object-store URLs for reading one volume path.
+         * @description The client sends the returned URLs to the object store itself.
+         */
+        post: operations["volume_content_url"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -610,7 +646,7 @@ export interface components {
              * @description Lifetime from READY in seconds; omitted or zero means no expiration.
              */
             ttlSeconds?: number | null;
-            /** @description CoW backend (xfs | s3). Empty means xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs. */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
             keepMemory?: boolean | null;
@@ -626,12 +662,19 @@ export interface components {
             alias?: string | null;
             /** @description Allow internet (public) access. */
             allowInternetAccess?: boolean | null;
-            /** @description Allowed outbound CIDRs for CubeVS egress policy. */
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             /** @description Override container CMD args. */
             args?: string[] | null;
             /**
-             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "s3").
+             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
              *     Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
              */
             backend?: string | null;
@@ -698,6 +741,11 @@ export interface components {
              *     Omitted or null defaults to true on CubeMaster.
              */
             with_cube_ca?: boolean | null;
+            /**
+             * @description Configure application CA environment defaults when CA baking is enabled.
+             *     False keeps CA baking without automatic runtime environment variables.
+             */
+            with_cube_ca_env?: boolean | null;
             /** @description Writable layer size for the rootfs, e.g. "1G". */
             writableLayerSize?: string | null;
         };
@@ -941,7 +989,7 @@ export interface components {
              */
             autoPause?: boolean | null;
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
-            /** @description CoW backend (xfs | s3). Omitted = inherit from the template, else xfs. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
@@ -1172,7 +1220,7 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/rollback. */
         RollbackRequest: {
-            /** @description CoW backend (xfs | s3). Empty means Cubelet uses the snapshot catalog. */
+            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog. */
             backend?: string | null;
             snapshotID: string;
         };
@@ -1292,10 +1340,30 @@ export interface components {
         };
         /** @description v2 log response. */
         SandboxLogsV2Response: {
+            /** @description True when more matching entries exist beyond the returned page. */
+            hasMore?: boolean;
             logs: components["schemas"]["SandboxLogEntry"][];
+            /**
+             * Format: int64
+             * @description Last entry's ms timestamp; pass back as `cursor` with `nextCursorSeq`.
+             */
+            nextCursor?: number | null;
+            /**
+             * Format: int64
+             * @description Last entry's index within its millisecond; pass back as `cursorSeq`. 0 is valid.
+             */
+            nextCursorSeq?: number | null;
         };
         /** @description Network configuration for sandbox egress/ingress control. */
         SandboxNetworkConfig: {
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
@@ -1359,6 +1427,19 @@ export interface components {
         SetTemplateAliasRequest: {
             alias?: string | null;
         };
+        /**
+         * @description Request body for POST /sandboxes/{sandboxID}/volumes.
+         *
+         *     `path` is an absolute container path below `/`. `readOnly` defaults to false.
+         */
+        AttachVolumeRequest: {
+            /** @description Existing plugin volume id. */
+            volumeID: string;
+            /** @description Absolute mount path inside the sandbox, below `/`. */
+            path: string;
+            /** @description Mount the volume read-only. Defaults to false. */
+            readOnly?: boolean;
+        };
         /** @description Request body for POST /sandboxes/{id}/timeout */
         SetTimeoutRequest: {
             /** Format: int32 */
@@ -1368,12 +1449,12 @@ export interface components {
         SnapshotInfo: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | s3). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
         };
@@ -1381,7 +1462,7 @@ export interface components {
         SnapshotListItem: {
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | s3). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
@@ -1389,7 +1470,7 @@ export interface components {
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
             originSandboxID?: string | null;
-            /** @description S3 sync status (pending|running|ready|failed). Empty for xfs. */
+            /** @description Shared-backend sync status (pending|running|ready|failed). Empty for xfs. */
             remoteStatus?: string | null;
             snapshotID: string;
             status: string;
@@ -1540,6 +1621,14 @@ export interface components {
          */
         UpdateSandboxNetworkRequest: {
             allowInternetAccess?: boolean | null;
+            /**
+             * @description Allowed outbound targets: IPv4 addresses and CIDRs, domains
+             *     (`api.example.com`, `*.example.com`), or a single IPv4 address or
+             *     domain limited to one port and protocol (`host:port:tcp`,
+             *     `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
+             *     require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
+             *     `denyOut`).
+             */
             allowOut?: string[] | null;
             allowPublicTraffic?: boolean | null;
             denyOut?: string[] | null;
@@ -1567,6 +1656,37 @@ export interface components {
             /** @description Auth token returned by the volume plugin. Empty string when not applicable. */
             token?: string;
             volumeID: string;
+        };
+        /** @description Request body of POST /volumes/{volumeID}/content-url. */
+        VolumeContentRequest: {
+            /** @description Continuation token from the previous ListObjectsV2 page. */
+            continuation?: string | null;
+            /** @description `read`, `stat` or `list`. */
+            op: string;
+            /** @description Path inside the volume; `/` is the volume root. */
+            path: string;
+            /** @description List every key under the path instead of one level. */
+            recursive?: boolean;
+        };
+        /**
+         * @description Presigned object-store URLs for one volume path. The client sends them to
+         *     the object store itself; volume bytes never pass through Cube.
+         */
+        VolumeContentUrls: {
+            /**
+             * Format: int64
+             * @description Unix seconds after which the URLs are rejected.
+             */
+            expiresAt: number;
+            /** @description Key prefix a `list` URL lists under. */
+            prefix?: string;
+            /**
+             * @description `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+             *     marker) and `list` (ListObjectsV2), depending on `op`.
+             */
+            urls: {
+                [key: string]: string;
+            };
         };
         /** @description Single-volume GET response, including admission state when supplied by CubeMaster. */
         VolumeDetails: {
@@ -1787,7 +1907,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable */
+            /** @description Sandbox state conflicts with deletion */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1805,7 +1925,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed */
+            /** @description Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying DELETE */
@@ -1917,6 +2037,15 @@ export interface operations {
             };
             /** @description Invalid container port */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled) */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2255,7 +2384,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Sandbox is already running */
+            /** @description Sandbox is already running, or node capacity is insufficient to resume it */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2403,6 +2532,67 @@ export interface operations {
             };
         };
     };
+    attach_sandbox_volume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sandbox identifier */
+                sandboxID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Volume attached */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid volume id or path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox or volume not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox cannot accept the volume */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unexpected backend error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     set_sandbox_timeout: {
         parameters: {
             query?: never;
@@ -2466,7 +2656,7 @@ export interface operations {
                 nextToken?: string;
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
-                /** @description Filter by CoW backend (xfs | s3). */
+                /** @description Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
                 backend?: string;
             };
             header?: never;
@@ -3230,8 +3420,15 @@ export interface operations {
     get_sandbox_logs_v2: {
         parameters: {
             query?: {
+                /** @description Previous `nextCursor`; without `cursorSeq` it skips every event in that millisecond. */
                 cursor?: number;
+                /** @description Previous `nextCursorSeq`; send with `cursor` so same-ms events are not skipped. */
+                cursorSeq?: number;
+                /** @description Max entries per page (default 1000, max 2000). */
                 limit?: number;
+                /** @description tail returns the newest entries; mutually exclusive with cursor and cursorSeq. */
+                tail?: boolean;
+                /** @description Accepted and ignored; kept so existing clients and generated types keep working. */
                 direction?: string;
             };
             header?: never;
@@ -3250,6 +3447,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SandboxLogsV2Response"];
+                };
+            };
+            /** @description Invalid cursor, cursorSeq or tail combination */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Sandbox not found */
@@ -3453,6 +3659,87 @@ export interface operations {
             };
             /** @description Server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    volume_content_url: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifier of the volume */
+                volumeID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeContentRequest"];
+            };
+        };
+        responses: {
+            /** @description Presigned URLs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeContentUrls"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Authentication error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Volume driver does not support content access */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

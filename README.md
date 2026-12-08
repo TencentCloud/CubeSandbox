@@ -197,8 +197,8 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
     </td>
     <td width="33%">
       <strong>🚀 Production Deployment</strong><br/><br/>
-      Deploy production clusters on Tencent Cloud with one click using Terraform. Also supports deployment on standard Kubernetes clusters (preview).<br/><br/>
-      <a href="./docs/guide/tencentcloud-terraform-deploy.md">Terraform deploy →</a> ·
+      Deploy production clusters with a hybrid architecture (Kubernetes Helm control plane + bare-metal/VM compute nodes, recommended) or on standard Kubernetes clusters via Helm (preview).<br/><br/>
+      <a href="./docs/guide/hybrid-deploy.md">Hybrid deploy →</a> ·
       <a href="./docs/guide/kubernetes/">K8s deploy →</a>
     </td>
     <td width="33%">
@@ -298,7 +298,7 @@ For detailed metrics on startup latency and resource overhead, see the [Core Ope
 
 Cube Sandbox requires an **x86_64 Linux** environment with **KVM** support.
 
-The guide walks you through everything in **four steps** — provisioning a server, installing Cube Sandbox, creating a sandbox template, and running your first agent code. No source build needed, up and running in minutes.
+The quick start covers provisioning a server, installing Cube Sandbox, creating a template and running your first agent code. Sandboxes never time out by default unless a positive `timeout` is set or `default_timeout_insec` is configured.
 
 <p align="center">
   <b>Choose your deployment path:</b>
@@ -454,7 +454,7 @@ We welcome contributions of all kinds—whether it's a bug report, feature sugge
 | **E2B API Compatibility** | Close remaining gaps with the E2B specification for full drop-in compatibility |
 | **Sandbox Fault Recovery** | Automatic detection and recovery of crashed VMs, stuck shim processes, and network partitions with configurable recovery policies |
 | **Scheduling & Operations Enhancements** | Resource-aware placement, affinity rules, live rebalancing, and node drain with sandbox migration |
-| **S3 Performance and Cost Optimization** | Incremental uploads, better cache, and cheaper storage classes so S3 snapshot/volume I/O stays fast at lower cost |
+| **Storage & Cost Optimization** | Better caching, throughput, and storage tiering for JuiceFS shared snapshots, S3 Volumes, and artifact storage |
 | **Filesystem-Only Snapshots** | Snapshot the writable filesystem without a memory dump for cheaper, faster clone/restore when a cold start from disk is enough |
 | **GPU Sandboxes** | Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA inside the isolated VM, with GPU-aware scheduling |
 

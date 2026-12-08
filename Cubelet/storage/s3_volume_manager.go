@@ -40,12 +40,8 @@ func (m *S3Cow) Name() string {
 
 var _ cow.Store = (*S3Cow)(nil)
 
-func (m *S3Cow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
-}
-
-func (m *S3Cow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *S3Cow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -116,7 +112,9 @@ func (m *S3Cow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRoo
 			return nil, err
 		}
 	}
-	return newCowVolume(volumeName, cowKindVolume, gen, devPath), nil
+	vol := newCowVolume(volumeName, cowKindVolume, gen, devPath)
+	vol.Resized = resized
+	return vol, nil
 }
 
 func (m *S3Cow) resizeVolumeIfTooSmall(volumeName string, desiredSizeBytes uint64) (bool, error) {
@@ -199,7 +197,7 @@ func (m *S3Cow) CommitTemplateMemory(ctx context.Context, sourceName, templateID
 	}
 	actual := info.SizeBytes
 	if actual < sizeBytes {
-		sizeErr := fmt.Errorf("cloned memory volume %s size %d is smaller than requested %d", volumeName, actual, sizeBytes)
+		sizeErr := fmt.Errorf("%w: cloned memory volume %s size %d is smaller than requested %d", ErrMemorySnapshotTooSmall, volumeName, actual, sizeBytes)
 		if cleanupErr := m.DeleteByKind(ctx, volumeName, cowKindVolume); cleanupErr != nil {
 			return nil, fmt.Errorf("%w (cleanup failed: %v)", sizeErr, cleanupErr)
 		}

@@ -583,6 +583,98 @@ sed_escape_replacement() {
   printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g' -e 's/[/]/\\\//g'
 }
 
+# normalize_uint <value>
+# Prints <value> without leading zeros ("0300" -> "300"); TOML integers may not have any.
+normalize_uint() {
+  local normalized
+  normalized="$(printf '%s' "$1" | sed 's/^0*//')"
+  printf '%s\n' "${normalized:-0}"
+}
+
+# patch_int_key_in_section <cfg> <section> <key> <int-value>
+#
+# Sets <key> = <value> in one TOML table, replacing a live or commented line or
+# appending the key if absent. Fails unless the table appears exactly once.
+patch_int_key_in_section() {
+  local cfg="$1"
+  local section="$2"
+  local key="$3"
+  local value="$4"
+  local header="[plugins.\"${section}\"]"
+  local tmp
+  local section_count
+  local key_count
+  local counts
+
+  tmp="$(mktemp "${cfg}.XXXXXX")"
+  awk -v header="${header}" -v key="${key}" -v value="${value}" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    function flush() {
+      if (in_section && !written) {
+        print "    " key " = " value
+        written = 1
+      }
+    }
+    {
+      t = trim($0)
+      if (t == header) {
+        in_section = 1
+        written = 0
+        print
+        next
+      }
+      if (in_section && substr(t, 1, 1) == "[") {
+        flush()
+        in_section = 0
+      }
+      if (in_section) {
+        candidate = t
+        sub(/^#[[:space:]]*/, "", candidate)
+        if (candidate ~ ("^" key "[[:space:]]*=")) {
+          if (!written) {
+            print "    " key " = " value
+            written = 1
+          }
+          next
+        }
+      }
+      print
+    }
+    END { flush() }
+  ' "${cfg}" > "${tmp}"
+
+  # Count the target table and its key/value line; keys in other tables are irrelevant.
+  counts="$(awk -v header="${header}" -v key="${key}" -v value="${value}" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    {
+      t = trim($0)
+      if (t == header) {
+        section_count++
+        in_section = 1
+        next
+      }
+      if (in_section && substr(t, 1, 1) == "[") {
+        in_section = 0
+      }
+      if (in_section && t !~ /^#/) {
+        eq = index(t, "=")
+        if (eq > 0 && trim(substr(t, 1, eq - 1)) == key && trim(substr(t, eq + 1)) == value) {
+          key_count++
+        }
+      }
+    }
+    END { printf "%d %d\n", section_count + 0, key_count + 0 }
+  ' "${tmp}")"
+  section_count="${counts%% *}"
+  key_count="${counts##* }"
+  if [[ "${section_count}" -ne 1 || "${key_count}" -ne 1 ]]; then
+    rm -f "${tmp}"
+    fail "cannot set ${key} in ${header}: section_count=${section_count} key_count=${key_count}"
+  fi
+  cat "${tmp}" > "${cfg}"
+  rm -f "${tmp}"
+}
+
 # Opt cubelet into CubeS3lvol: [cow.s3] enable = true (the image default is
 # false -- a socket path alone does not opt in) and socket_path pointing at
 # the sidecar socket. No undo path is needed: stage_component resets
@@ -751,6 +843,153 @@ patch_cow_jfs_opt_in() {
   fi
   mv -f "${tmp}" "${cfg}"
   log "cow.jfs enable=true mount_path=${mount_path} root=${root} cache_dir=${cache_dir}"
+}
+
+install_cubestorcli_wrapper() {
+  local real_bin="$1"
+  local wrapper_path="$2"
+  local host_netns="${3:-0}"
+  local tmp
+
+  [[ -x "${real_bin}" ]] || fail "missing staged cubestorcli binary: ${real_bin}"
+  mkdir -p "$(dirname "${wrapper_path}")"
+  tmp="$(mktemp "${wrapper_path}.XXXXXX")"
+  if [[ "${host_netns}" == "1" ]]; then
+    cat > "${tmp}" <<EOF
+#!/bin/sh
+exec nsenter --target 1 --net -- "${real_bin}" "\$@"
+EOF
+  else
+    cat > "${tmp}" <<EOF
+#!/bin/sh
+exec "${real_bin}" "\$@"
+EOF
+  fi
+  chmod 0755 "${tmp}"
+  mv -f "${tmp}" "${wrapper_path}"
+}
+
+patch_cow_cubestor_opt_in() {
+  local cfg="$1"
+  local config_path="$2"
+  local cli_path="$3"
+  local socket_path="$4"
+  local local_dir="$5"
+  local shared_dir="$6"
+  local cmd_timeout_ms="${7:-}"
+  local sync_timeout_ms="${8:-}"
+  local verify_crc="${9:-}"
+  local header='[plugins."io.cubelet.internal.v1.storage".cow.cubestor]'
+  local tmp
+
+  [[ -n "${config_path}" ]] || fail "CUBE_CUBESTOR_CONFIG_PATH is empty"
+  [[ -n "${cli_path}" ]] || fail "cubestorcli_path is empty"
+  [[ -n "${socket_path}" ]] || fail "CUBE_CUBESTOR_CONTROL_SOCKET is empty"
+  [[ -n "${local_dir}" ]] || fail "CUBE_CUBESTOR_LOCAL_DIR is empty"
+  [[ -n "${shared_dir}" ]] || fail "CUBE_CUBESTOR_SHARE_DIR is empty"
+  if [[ -n "${cmd_timeout_ms}" && ! "${cmd_timeout_ms}" =~ ^[0-9]+$ ]]; then
+    fail "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS must be an integer (got '${cmd_timeout_ms}')"
+  fi
+  if [[ -n "${sync_timeout_ms}" && ! "${sync_timeout_ms}" =~ ^[0-9]+$ ]]; then
+    fail "CUBE_CUBESTOR_SYNC_TIMEOUT_MS must be an integer (got '${sync_timeout_ms}')"
+  fi
+  if [[ -n "${verify_crc}" && "${verify_crc}" != "true" && "${verify_crc}" != "false" ]]; then
+    fail "CUBE_CUBESTOR_VERIFY_CRC must be true or false (got '${verify_crc}')"
+  fi
+
+  tmp="$(mktemp "${cfg}.XXXXXX")"
+  awk \
+    -v header="${header}" \
+    -v config_path="${config_path}" \
+    -v cli_path="${cli_path}" \
+    -v socket_path="${socket_path}" \
+    -v local_dir="${local_dir}" \
+    -v shared_dir="${shared_dir}" \
+    -v cmd_timeout_ms="${cmd_timeout_ms}" \
+    -v sync_timeout_ms="${sync_timeout_ms}" \
+    -v verify_crc="${verify_crc}" '
+    function is_table(line, name,    t) {
+      t = line
+      sub(/^[[:space:]]+/, "", t)
+      return index(t, name) == 1
+    }
+    function flush_cubestor() {
+      if (!in_cs) return
+      if (!found_enable) print "    enable = true"
+      if (!found_config) print "    config_path = \"" config_path "\""
+      if (!found_cli) print "    cubestorcli_path = \"" cli_path "\""
+      if (!found_socket) print "    socket_path = \"" socket_path "\""
+      if (!found_local) print "    local_dir = \"" local_dir "\""
+      if (!found_shared) print "    shared_dir = \"" shared_dir "\""
+      if (cmd_timeout_ms != "" && !found_cmd_timeout) print "    command_timeout_ms = " cmd_timeout_ms
+      if (sync_timeout_ms != "" && !found_sync_timeout) print "    sync_timeout_ms = " sync_timeout_ms
+      if (verify_crc != "" && !found_verify_crc) print "    verify_crc = " verify_crc
+      in_cs = 0
+    }
+    is_table($0, header) {
+      flush_cubestor()
+      in_cs = 1
+      seen_header++
+      found_enable = found_config = found_cli = found_socket = found_local = found_shared = 0
+      found_cmd_timeout = found_sync_timeout = found_verify_crc = 0
+      print
+      next
+    }
+    in_cs && /^[[:space:]]*\[/ {
+      flush_cubestor()
+    }
+    in_cs && /^[[:space:]]*enable[[:space:]]*=/ {
+      print "    enable = true"; found_enable = 1; next
+    }
+    in_cs && /^[[:space:]]*config_path[[:space:]]*=/ {
+      print "    config_path = \"" config_path "\""; found_config = 1; next
+    }
+    in_cs && /^[[:space:]]*cubestorcli_path[[:space:]]*=/ {
+      print "    cubestorcli_path = \"" cli_path "\""; found_cli = 1; next
+    }
+    in_cs && /^[[:space:]]*socket_path[[:space:]]*=/ {
+      print "    socket_path = \"" socket_path "\""; found_socket = 1; next
+    }
+    in_cs && /^[[:space:]]*local_dir[[:space:]]*=/ {
+      print "    local_dir = \"" local_dir "\""; found_local = 1; next
+    }
+    in_cs && /^[[:space:]]*shared_dir[[:space:]]*=/ {
+      print "    shared_dir = \"" shared_dir "\""; found_shared = 1; next
+    }
+    in_cs && cmd_timeout_ms != "" && /^[[:space:]]*command_timeout_ms[[:space:]]*=/ {
+      print "    command_timeout_ms = " cmd_timeout_ms; found_cmd_timeout = 1; next
+    }
+    in_cs && sync_timeout_ms != "" && /^[[:space:]]*sync_timeout_ms[[:space:]]*=/ {
+      print "    sync_timeout_ms = " sync_timeout_ms; found_sync_timeout = 1; next
+    }
+    in_cs && verify_crc != "" && /^[[:space:]]*verify_crc[[:space:]]*=/ {
+      print "    verify_crc = " verify_crc; found_verify_crc = 1; next
+    }
+    { print }
+    END {
+      flush_cubestor()
+      if (seen_header == 0) {
+        print ""
+        print "    " header
+        print "    enable = true"
+        print "    config_path = \"" config_path "\""
+        print "    cubestorcli_path = \"" cli_path "\""
+        print "    socket_path = \"" socket_path "\""
+        print "    local_dir = \"" local_dir "\""
+        print "    shared_dir = \"" shared_dir "\""
+        if (cmd_timeout_ms != "") print "    command_timeout_ms = " cmd_timeout_ms
+        if (sync_timeout_ms != "") print "    sync_timeout_ms = " sync_timeout_ms
+        if (verify_crc != "") print "    verify_crc = " verify_crc
+      }
+    }
+  ' "${cfg}" > "${tmp}"
+
+  if [[ "$(grep -Ec '^[[:space:]]*\[plugins\."io\.cubelet\.internal\.v1\.storage"\.cow\.cubestor\]' "${tmp}" || true)" -ne 1 ]]; then
+    rm -f "${tmp}"
+    fail "expected exactly one live ${header}"
+  fi
+  mv -f "${tmp}" "${cfg}"
+  log "cow.cubestor enable=true config_path=${config_path} cubestorcli_path=${cli_path} socket_path=${socket_path} local_dir=${local_dir} shared_dir=${shared_dir}"
 }
 
 detect_primary_interface() {
@@ -1030,11 +1269,51 @@ kill_pidfile() {
 
 
 
+supervise_cubelet() {
+  local bin="$1" cfg="$2" dyn="$3"
+  local attempt status=0
+
+  if [[ -n "${CUBE_SHUTDOWN_NODE:-}" ]]; then
+    rm -f /run/cube-shutdown/drained
+    exec 8>/run/cube-shutdown/cubelet.lock
+    flock -n 8 || fail "another Cubelet is still running in the Pod"
+  fi
+  log "starting cubelet node_id=${CUBE_SANDBOX_NODE_ID:-} endpoint=${CUBE_SANDBOX_ENDPOINT_IP}"
+  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" 8>&- 9>&- &
+  local cubelet_pid=$!
+  stop_cubelet() {
+    trap '' TERM INT HUP
+    kill -TERM "${cubelet_pid}" 2>/dev/null || true
+    wait "${cubelet_pid}" || status=$?
+    rm -f "${CUBE_PID_DIR}/cubelet.pid"
+    exit "${status}"
+  }
+  trap stop_cubelet TERM INT HUP
+
+  for attempt in $(seq 1 60); do
+    kill -0 "${cubelet_pid}" 2>/dev/null || fail "cubelet exited before listening on 9999"
+    if ss -lntp 2>/dev/null | grep -q ':9999'; then
+      write_pidfile cubelet "${cubelet_pid}"
+      log "cubelet ready pid=${cubelet_pid}"
+      break
+    fi
+    if [[ "${attempt}" -eq 60 ]]; then
+      kill -TERM "${cubelet_pid}" 2>/dev/null || true
+      wait "${cubelet_pid}" || true
+      fail "cubelet did not become ready"
+    fi
+    sleep 1
+  done
+
+  wait "${cubelet_pid}" || status=$?
+  rm -f "${CUBE_PID_DIR}/cubelet.pid"
+  fail "cubelet exited unexpectedly (status ${status})"
+}
+
 run_cubelet() {
   local bin="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"
   local cfg="${TOOLBOX_ROOT}/Cubelet/config/config.toml"
   local dyn="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
-  local i pid launch
 
   # Self-stage (no separate cubelet-install container). CubeVS tools are bundled
   # with the cubelet image so cube-node-installer does not need an extra
@@ -1126,13 +1405,33 @@ run_cubelet() {
       "${CUBE_JFS_ROOT:-.}" \
       "${CUBE_JFS_CACHE_DIR:-/data/cubelet/jfs-cache}"
   fi
+  if [[ "${CUBE_CUBESTOR_ENABLED:-0}" == "1" ]]; then
+    local cubestor_real_bin="${CUBE_CUBESTOR_STAGED_CLI:-${TOOLBOX_ROOT}/cubestor/bin/cubestorcli}"
+    local cubestor_cli_wrapper="${CUBE_CUBESTOR_CLI_WRAPPER:-/usr/local/bin/cubestorcli}"
+    install_cubestorcli_wrapper \
+      "${cubestor_real_bin}" \
+      "${cubestor_cli_wrapper}" \
+      "${CUBE_CUBESTOR_CLI_HOST_NETNS:-0}"
+    patch_cow_cubestor_opt_in \
+      "${cfg}" \
+      "${CUBE_CUBESTOR_CONFIG_PATH:-/etc/cubestor/cubestor.conf}" \
+      "${cubestor_cli_wrapper}" \
+      "${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}" \
+      "${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}" \
+      "${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}" \
+      "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_VERIFY_CRC:-}"
+  fi
   if [[ -n "${CUBE_TAP_INIT_NUM:-}" ]]; then
     [[ "${CUBE_TAP_INIT_NUM}" =~ ^[0-9]+$ ]] || fail "CUBE_TAP_INIT_NUM must be a non-negative integer"
-    sed -i "s/tap_init_num = [0-9]\+/tap_init_num = ${CUBE_TAP_INIT_NUM}/" "${cfg}"
+    patch_int_key_in_section "${cfg}" "io.cubelet.internal.v1.network" "tap_init_num" \
+      "$(normalize_uint "${CUBE_TAP_INIT_NUM}")"
   fi
   if [[ -n "${CUBE_CGROUP_POOL_SIZE:-}" ]]; then
     [[ "${CUBE_CGROUP_POOL_SIZE}" =~ ^[0-9]+$ ]] || fail "CUBE_CGROUP_POOL_SIZE must be a non-negative integer"
-    sed -i "s/pool_size = [0-9]\+/pool_size = ${CUBE_CGROUP_POOL_SIZE}/" "${cfg}"
+    patch_int_key_in_section "${cfg}" "io.cubelet.internal.v1.cgroup" "pool_size" \
+      "$(normalize_uint "${CUBE_CGROUP_POOL_SIZE}")"
   fi
   if [[ -n "${CUBE_WORKFLOW_CONCURRENT:-}" ]]; then
     [[ "${CUBE_WORKFLOW_CONCURRENT}" =~ ^[0-9]+$ ]] || fail "CUBE_WORKFLOW_CONCURRENT must be a non-negative integer"
@@ -1158,33 +1457,10 @@ run_cubelet() {
     log "bound /data/cubelet/state to hostPath (skip state tmpfs)"
   fi
 
-  kill_pidfile cubelet
-
-  log "starting cubelet node_id=${CUBE_SANDBOX_NODE_ID:-} endpoint=${CUBE_SANDBOX_ENDPOINT_IP}"
-  "${bin}" --config "${cfg}" --dynamic-conf-path "${dyn}" &
-  launch=$!
-
-  for i in $(seq 1 60); do
-    pid="$(pidof cubelet 2>/dev/null | awk '{print $1}' || true)"
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep -q ':9999'; then
-      write_pidfile cubelet "${pid}"
-      log "cubelet ready pid=${pid}"
-      break
-    fi
-    if ! kill -0 "${launch}" >/dev/null 2>&1 && [[ -z "${pid}" ]]; then
-      fail "cubelet exited before listening on 9999"
-    fi
-    [[ "${i}" -lt 60 ]] || fail "cubelet did not become ready"
-    sleep 1
-  done
-
-  cleanup() { kill_pidfile cubelet; }
-  trap cleanup TERM INT HUP EXIT
-
-  while kill -0 "$(cat "${CUBE_PID_DIR}/cubelet.pid" 2>/dev/null || echo 0)" >/dev/null 2>&1; do
-    sleep 10
-  done
-  fail "cubelet exited"
+  if [[ -z "${CUBE_SHUTDOWN_NODE:-}" ]]; then
+    kill_pidfile cubelet
+  fi
+  supervise_cubelet "${bin}" "${cfg}" "${dyn}"
 }
 
 main() {
@@ -1200,5 +1476,11 @@ main() {
     *) fail "unknown CUBE_ROLE=${CUBE_ROLE}" ;;
   esac
 }
+
+if [[ -n "${CUBE_SHUTDOWN_NODE:-}" && "${CUBE_COMPONENT:-}" == "cubelet" && "${CUBE_ROLE:-}" == "run" ]]; then
+  mkdir -p /data/cubelet/state
+  exec 9>/data/cubelet/state/cubelet-entrypoint.lock
+  flock -w 30 9 || fail "another Cubelet entrypoint still owns the host state"
+fi
 
 main "$@"

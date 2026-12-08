@@ -321,6 +321,48 @@ inject 的 `secret` 值在写入任何日志路径前都会被剥除。审计日
 仅记录规则名和 inject 已运行的事实；密钥本身从不离开 lua VM。
 :::
 
+## 应用运行时的 CA 信任
+
+新构建的镜像模板在开启 CA 烘焙时，还会默认设置 `NODE_EXTRA_CA_CERTS`、
+`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE` 和 `CARGO_HTTP_CAINFO`。这些变量指向镜像内
+实际包含 CubeEgress 根证书的 PEM bundle。构建器按顺序选择已存在的
+`/etc/ssl/certs/ca-certificates.crt`、
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`、
+`/etc/pki/tls/certs/ca-bundle.crt`；没有可用 bundle 时创建第一个路径。
+已有 bundle 中的证书会保留。新建的 bundle 只包含 CubeEgress 根证书，
+不会收集 anchor 目录中的其他证书。将该 bundle 用作替代信任库的客户端，
+可能拒绝由其他根证书签署的直连 HTTPS 连接；如需这些连接，请在镜像的
+PEM bundle 中包含相应根证书。只要 CA 烘焙仍开启，设置
+`with_cube_ca_env=false` 关闭运行时变量也不会禁用 bundle 创建。
+
+应用入口通过容器环境获取这些默认值，不依赖登录 shell 或 `/etc/profile`。
+对于注入或检测到 envd 的模板，CubeMaster 还会通过 envd 的 `/init` 接口传递
+默认值，让 SDK 命令也能使用；没有 envd 的镜像不会因此新增 envd 依赖。
+镜像显式 ENV 优先于自动默认值，模板 `--env` 又优先于镜像 ENV，显式空值也会
+保留。沙箱创建时的 `envs` 优先于传给 envd 的默认值，SDK 单条命令的环境覆盖
+则优先于这些初始化值。
+
+使用 `cubemastercli template create-from-image --with-cube-ca-env=false ...`
+可保留 CA 烘焙、关闭自动环境变量；CubeAPI `POST /templates` 对应参数为
+`"with_cube_ca_env": false`，Web 控制台提供同一开关。`--with-cube-ca=false`
+（API 参数 `"with_cube_ca": false`）同时关闭 CA 烘焙和自动运行时变量。两个选项
+均默认开启。其他运行时请用模板 `--env` 或创建沙箱时的 `envs` 指向同一 bundle。
+
+注入或检测到的 envd 不会继承容器环境。只有模板快照记录了 envd 版本时，从该模板
+创建沙箱才会通过 `POST /init` 写入这些默认值。构建快照本身不调用 `/init`：envd
+由入口进程在后台拉起，在创建期很短的重试窗口内还没有开始监听。仅有注入标记、
+没有检测到版本时也不调用 `/init`，避免在 envd 实际可用前把沙箱创建打失败。
+容器入口仍然会拿到这些默认值。沙箱 `envs` 中的显式项会覆盖传给 envd 的默认值，
+显式空值也覆盖。没有 envd 的镜像不会因此新增依赖。
+
+已有模板和正在运行的沙箱不会被修改。CubeTemplateCenter 与 CubeMaster 应一起升级：
+构建器记录验证过的 bundle 路径，主控生成模板配置时使用该路径。只要烘焙 CA
+（包括 `with_cube_ca_env=false`），新构建都使用独立的制品指纹，避免复用缺少
+该路径的旧 rootfs 缓存；后续复用和 redo 保留已记录的路径。
+
+证书链及主机名校验保持开启。自定义 TLS 上下文、证书固定、不读取这些变量的客户端
+以及 Java truststore 仍可能需要应用专属配置。
+
 ## 不经过代理的路径
 
 少数情形不走 CubeEgress，需要清楚边界：

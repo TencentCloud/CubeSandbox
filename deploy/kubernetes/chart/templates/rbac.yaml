@@ -1,4 +1,14 @@
+{{- define "cube.pvmServiceAccountName" -}}
+{{- printf "%s-pvm" (include "cube.nodeName" .) -}}
+{{- end -}}
+{{- if and .Values.cubeNode.enabled .Values.bootstrap.pvmHostKernel.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "cube.pvmServiceAccountName" . }}
+{{- end }}
 {{- if and .Values.rbac.create .Values.cubeNode.enabled }}
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -27,33 +37,37 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "cube.nodeServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+  {{- if .Values.bootstrap.pvmHostKernel.enabled }}
+  - kind: ServiceAccount
+    name: {{ include "cube.pvmServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if eq (include "cube.startupGateEnabled" .) "true" }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "cube.nodeServiceAccountName" . }}-pod-drain
+  name: {{ include "cube.pvmServiceAccountName" . }}-pod-drain
   labels:
     {{- include "cube.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
+    verbs: ["get", "list", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "cube.nodeServiceAccountName" . }}-pod-drain
+  name: {{ include "cube.pvmServiceAccountName" . }}-pod-drain
   labels:
     {{- include "cube.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "cube.nodeServiceAccountName" . }}-pod-drain
+  name: {{ include "cube.pvmServiceAccountName" . }}-pod-drain
 subjects:
   - kind: ServiceAccount
-    name: {{ include "cube.nodeServiceAccountName" . }}
+    name: {{ include "cube.pvmServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}
 {{- end }}

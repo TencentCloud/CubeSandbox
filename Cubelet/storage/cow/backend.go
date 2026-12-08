@@ -16,14 +16,19 @@ import (
 // reflink Store, layout and package flow, with files cloned by
 // copy_file_range (a metadata-only clone on JuiceFS) instead of FICLONE.
 // Memory is served by the page cache and the JuiceFS block cache.
+//
+// BackendCubestor layers a node-local writable copy over a shared baseline
+// published asynchronously by cubestord / cubestorcli.
 const (
-	BackendXFS = "xfs"
-	BackendS3  = "s3"
-	BackendJFS = "jfs"
+	BackendXFS      = "xfs"
+	BackendS3       = "s3"
+	BackendJFS      = "jfs"
+	BackendCubestor = "cubestor"
 )
 
-// NormalizeBackend maps request/config aliases onto BackendXFS, BackendS3 or
-// BackendJFS. Empty input defaults to BackendXFS for backward compatibility.
+// NormalizeBackend maps request/config aliases onto BackendXFS, BackendS3,
+// BackendJFS or BackendCubestor. Empty input defaults to BackendXFS for
+// backward compatibility.
 func NormalizeBackend(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", BackendXFS, NameXfsCow, "cow", "cubecow", "reflink":
@@ -32,8 +37,11 @@ func NormalizeBackend(raw string) (string, error) {
 		return BackendS3, nil
 	case BackendJFS, "juicefs":
 		return BackendJFS, nil
+	case BackendCubestor:
+		return BackendCubestor, nil
 	default:
-		return "", fmt.Errorf("unsupported cow backend %q (want %q, %q or %q)", raw, BackendXFS, BackendS3, BackendJFS)
+		return "", fmt.Errorf("unsupported cow backend %q (want %q, %q, %q or %q)",
+			raw, BackendXFS, BackendS3, BackendJFS, BackendCubestor)
 	}
 }
 

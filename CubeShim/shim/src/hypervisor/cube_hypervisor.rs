@@ -11,7 +11,7 @@ use cube_hypervisor::config::RestoreConfig;
 use cube_hypervisor::vm_config::{DeviceConfig, FsConfig};
 use cube_hypervisor::{
     self, config, vmm_config, ApiRequest, ApiResponsePayload, SnapshotConfig, SnapshotType,
-    VmRemoveDeviceData,
+    VmRemoveDeviceData, VmResizeData,
 };
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -197,6 +197,75 @@ impl CubeHypervisor {
         Ok(())
     }
 
+    /// Resize VM vCPUs and/or RAM via Cloud Hypervisor.
+    ///
+    /// Note: Cloud Hypervisor provides 8 ACPI memory hotplug slots
+    /// (`HOTPLUG_COUNT = 8` in `hypervisor/vmm/src/memory_manager.rs`), and
+    /// hotplugged regions persist across VM snapshots. A 9th chained memory
+    /// growth on the same VM-snapshot lineage fails explicitly with
+    /// `NoSlotAvailable`.
+    pub async fn resize_vm(
+        &self,
+        desired_vcpus: Option<u8>,
+        desired_ram: Option<u64>,
+    ) -> CResult<()> {
+        let ch = self.ch.as_ref().unwrap().lock().await;
+        let data = Arc::new(VmResizeData {
+            desired_vcpus,
+            desired_ram,
+            desired_balloon: None,
+        });
+        let _ = ch
+            .send_request(ApiRequest::VmResize(data))
+            .map_err(|e| self.status_err(format_resize_vm_error(&e)))?
+            .map_err(|e| self.status_err(format_resize_vm_error(&e)))?;
+        Ok(())
+    }
+
+    /// Hot-add a virtiofs device to the running VM and return its guest PCI BDF.
+    pub async fn add_fs(&self, config: FsConfig) -> CResult<String> {
+        let vmm = self
+            .ch
+            .as_ref()
+            .ok_or_else(|| self.status_err("hypervisor vmm is None".to_string()))?
+            .clone();
+        let ch = vmm.lock_owned().await;
+        let fs_config = Arc::new(config);
+        // `VmmInstance::send_request` blocks synchronously on an `mpsc::Receiver`
+        // while the VMM thread creates the PCI device. Run it on Tokio's blocking
+        // pool so the shim's 2-worker-thread runtime stays responsive for Task RPCs.
+        let rsp =
+            tokio::task::spawn_blocking(move || ch.send_request(ApiRequest::VmAddFs(fs_config)))
+                .await
+                .map_err(|e| self.status_err(format!("Add fs join failed:{}", e)))?
+                .map_err(|e| self.status_err(format!("Add fs failed:{}", e)))?
+                .map_err(|e| self.status_err(format!("Add fs failed:{}", e)))?;
+        if let ApiResponsePayload::VmAction(Some(payload)) = rsp {
+            let ret = serde_json::from_slice::<PciDeviceInfo>(&payload)
+                .map_err(|e| self.status_err(format!("Decode Add fs response failed:{}", e)))?;
+            return Ok(ret.bdf.to_string());
+        }
+        Ok(String::new())
+    }
+
+    /// Remove a PCI device previously hot-added with `add_fs`. `id` is the
+    /// device id, which for virtiofs is the tag.
+    pub async fn remove_device(&self, id: &str) -> CResult<()> {
+        let vmm = self
+            .ch
+            .as_ref()
+            .ok_or_else(|| self.status_err("hypervisor vmm is None".to_string()))?
+            .clone();
+        let ch = vmm.lock_owned().await;
+        let data = Arc::new(VmRemoveDeviceData { id: id.to_string() });
+        tokio::task::spawn_blocking(move || ch.send_request(ApiRequest::VmRemoveDevice(data)))
+            .await
+            .map_err(|e| self.status_err(format!("Remove device join failed:{}", e)))?
+            .map_err(|e| self.status_err(format!("Remove device failed:{}", e)))?
+            .map_err(|e| self.status_err(format!("Remove device failed:{}", e)))?;
+        Ok(())
+    }
+
     pub async fn set_fs(&self, config: FsConfig) -> CResult<()> {
         infof!(self.log, "update fs allow dir start");
         let ch = self.ch.as_ref().unwrap().lock().await;
@@ -355,5 +424,37 @@ impl CubeHypervisor {
             .map_err(|e| self.status_err(format!("resume vm from snapshot failed:{}", e)))?;
 
         Ok(())
+    }
+}
+
+fn format_resize_vm_error(err: &impl fmt::Display) -> String {
+    let msg = err.to_string();
+    if msg.contains("NoSlotAvailable") {
+        format!(
+            "Resize vm failed: ACPI memory hotplug slot limit (8) exceeded across chained \
+             snapshot resizes; rebuild from a fresh template or fs-only snapshot to reset \
+             slots ({})",
+            msg
+        )
+    } else {
+        format!("Resize vm failed:{}", msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_resize_vm_error;
+
+    #[test]
+    fn format_resize_vm_error_explains_no_slot_available() {
+        let err = format_resize_vm_error(&"Memory manager error: NoSlotAvailable");
+        assert!(err.contains("ACPI memory hotplug slot limit (8) exceeded"));
+        assert!(err.contains("NoSlotAvailable"));
+    }
+
+    #[test]
+    fn format_resize_vm_error_preserves_other_errors() {
+        let err = format_resize_vm_error(&"Memory manager error: InvalidSize");
+        assert_eq!(err, "Resize vm failed:Memory manager error: InvalidSize");
     }
 }

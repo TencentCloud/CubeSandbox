@@ -16,7 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -489,6 +491,11 @@ func TestNewPauseSnapshotConfigCarriesSnapshotType(t *testing.T) {
 		t.Fatalf("roundtrip snapshot_type=%q", got.SnapshotType)
 	}
 
+	sparse := newPauseSnapshotConfig("/data/snap/pause-1", "file:///dev/cubecow/mem1", snapshotTypeSparseFull)
+	if sparse.SnapshotType != snapshotTypeSparseFull {
+		t.Fatalf("sparse snapshot_type=%q", sparse.SnapshotType)
+	}
+
 	empty := newPauseSnapshotConfig("/data/snap/pause-1", "", "")
 	if empty.MemoryVolURL != nil {
 		t.Fatalf("empty mem url should omit pointer, got %v", empty.MemoryVolURL)
@@ -614,4 +621,237 @@ func TestIsPauseSnapshotCatalogKind(t *testing.T) {
 	if isPauseSnapshotCatalogKind("snapshot") || isPauseSnapshotCatalogKind("template") || isPauseSnapshotCatalogKind("") {
 		t.Fatal("non-pause kinds must not keep")
 	}
+}
+
+func TestBuildPauseSnapshotCatalogEntryPreservesComponentVersions(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	metaDir := filepath.Join(home, "metadata")
+	require.NoError(t, os.MkdirAll(metaDir, 0o755))
+
+	sb := newCubeboxWithStatusForTest("sb-pause-versions", cubeboxstore.Status{
+		StartedAt: time.Now().UnixNano(),
+	})
+	sb.LocalRunTemplate = &templatetypes.LocalRunTemplate{
+		Componts: map[string]templatetypes.LocalComponent{
+			templatetypes.CubeComponentCubeShim: {
+				Component: templatetypes.MachineComponent{Version: "v0.8.0"},
+			},
+			templatetypes.CubeComponentCubeKernel: {
+				Component: templatetypes.MachineComponent{Version: "kernel-261116"},
+			},
+			templatetypes.CubeComponentCubeImage: {
+				Component: templatetypes.MachineComponent{Version: "guest-image-260820"},
+			},
+			templatetypes.CubeComponentCubeAgent: {
+				Component: templatetypes.MachineComponent{Version: "v0.8.0"},
+			},
+		},
+	}
+
+	entry := buildPauseSnapshotCatalogEntry(
+		sb,
+		"jfs",
+		"snap-pauseversions0000000000001",
+		"2C2000M",
+		snapshotWorkLayout{Home: home, MetaDir: metaDir},
+		&storage.CowSnapshotObject{Name: "tpl-snap-rootfs", Kind: storage.CowKindSnapshot, SizeBytes: 4096},
+		&storage.CowSnapshotObject{Name: "tpl-snap-mem", Kind: storage.CowKindSnapshot},
+	)
+
+	require.Equal(t, storage.CatalogKindPauseSnapshot, entry.Kind)
+	require.Equal(t, "jfs", entry.Backend)
+	require.Equal(t, map[string]string{
+		templatetypes.CubeComponentCubeShim:   "v0.8.0",
+		templatetypes.CubeComponentCubeKernel: "kernel-261116",
+		templatetypes.CubeComponentCubeImage:  "guest-image-260820",
+		templatetypes.CubeComponentCubeAgent:  "v0.8.0",
+	}, entry.ComponentVersions)
+
+	// Mutating the catalog entry must not mutate sandbox state.
+	entry.ComponentVersions[templatetypes.CubeComponentCubeImage] = "mutated"
+	require.Equal(t, "guest-image-260820", sb.ComponentVersions[templatetypes.CubeComponentCubeImage])
+	entry.ComponentVersions[templatetypes.CubeComponentCubeImage] = "guest-image-260820"
+
+	require.NoError(t, storage.WriteSnapshotCatalogFor("jfs", entry))
+	loaded, err := storage.ReadSnapshotCatalogAt(home)
+	require.NoError(t, err)
+	require.Equal(t, entry.ComponentVersions, loaded.ComponentVersions)
+}
+
+func TestBestEffortDetachSnapshotMemory(t *testing.T) {
+	origGet := getLocalSnapshotForFn
+	origList := listCubeboxesForTest
+	origDeactivate := deactivateSnapshotMemoryForFn
+	t.Cleanup(func() {
+		getLocalSnapshotForFn = origGet
+		listCubeboxesForTest = origList
+		deactivateSnapshotMemoryForFn = origDeactivate
+	})
+
+	svc := &service{}
+	snapID := "snap-detach-00000000000000001"
+	var detached []string
+	deactivateSnapshotMemoryForFn = func(_ context.Context, backend, name, kind string) error {
+		detached = append(detached, backend+":"+name+":"+kind)
+		return nil
+	}
+
+	// 1. Runtime snapshot with no remaining live sandbox detaches memory volume.
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID: id,
+			Kind:       storage.CatalogKindRuntimeSnapshot,
+			MemoryVol:  "tpl-" + id + "-memory",
+			MemoryKind: storage.CowKindSnapshot,
+		}, nil
+	}
+	svc.bestEffortDetachSnapshotMemory(context.Background(), "cubestor", snapID, "sb-destroyed")
+	require.Equal(t, []string{"cubestor:tpl-" + snapID + "-memory:snapshot"}, detached)
+
+	// 2. Another live sandbox still restoring from snapID blocks detach.
+	detached = nil
+	other := newCubeboxWithStatusForTest("sb-still-live", cubeboxstore.Status{StartedAt: time.Now().UnixNano()})
+	other.BindRestoreBase(snapID)
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return []*cubeboxstore.CubeBox{other} }
+	svc.bestEffortDetachSnapshotMemory(context.Background(), "cubestor", snapID, "sb-destroyed")
+	require.Empty(t, detached, "must not detach while another live sandbox uses snapID")
+
+	// 3. Base templates remain attached for reuse.
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID: id,
+			Kind:       storage.CatalogKindTemplate,
+			MemoryVol:  "tpl-" + id + "-memory",
+			MemoryKind: storage.CowKindSnapshot,
+		}, nil
+	}
+	svc.bestEffortDetachSnapshotMemory(context.Background(), "cubestor", "tpl-base-1", "sb-destroyed")
+	require.Empty(t, detached, "base templates must stay attached")
+
+	// 4. Catalog miss on snap-* still falls back to deterministic memory volume name.
+	getLocalSnapshotForFn = func(_ context.Context, _, _ string) (*storage.SnapshotCatalogEntry, error) {
+		return nil, storage.ErrSnapshotCatalogNotFound
+	}
+	svc.bestEffortDetachSnapshotMemory(context.Background(), "cubestor", snapID, "sb-destroyed")
+	require.Equal(t, []string{"cubestor:tpl-" + snapID + "-memory:snapshot"}, detached)
+
+	// 5. Non-cubestor backend is a no-op.
+	detached = nil
+	svc.bestEffortDetachSnapshotMemory(context.Background(), "xfs", snapID, "sb-destroyed")
+	require.Empty(t, detached)
+}
+
+func TestDetachPausedTombstoneMemoryAsyncDetachesAfterCallerCancel(t *testing.T) {
+	origGet := getLocalSnapshotForFn
+	origList := listCubeboxesForTest
+	origDeactivate := deactivateSnapshotMemoryForFn
+	origRemoveLocal := removeCubestorLocalPauseMetadataFn
+	t.Cleanup(func() {
+		getLocalSnapshotForFn = origGet
+		listCubeboxesForTest = origList
+		deactivateSnapshotMemoryForFn = origDeactivate
+		removeCubestorLocalPauseMetadataFn = origRemoveLocal
+	})
+
+	snapID := "snap-async-detach-00000001"
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID: id,
+			Kind:       storage.CatalogKindPauseSnapshot,
+			MemoryVol:  "tpl-" + id + "-memory",
+			MemoryKind: storage.CowKindSnapshot,
+		}, nil
+	}
+
+	release := make(chan struct{})
+	events := make(chan string, 2)
+	done := make(chan struct {
+		ctxErr error
+		target string
+	}, 1)
+	deactivateSnapshotMemoryForFn = func(ctx context.Context, backend, name, kind string) error {
+		<-release
+		events <- "detach"
+		done <- struct {
+			ctxErr error
+			target string
+		}{ctxErr: ctx.Err(), target: backend + ":" + name + ":" + kind}
+		return nil
+	}
+	removed := make(chan struct {
+		ctxErr error
+		snapID string
+	}, 1)
+	removeCubestorLocalPauseMetadataFn = func(ctx context.Context, id string) error {
+		events <- "remove-local"
+		removed <- struct {
+			ctxErr error
+			snapID string
+		}{ctxErr: ctx.Err(), snapID: id}
+		return nil
+	}
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	svc := &service{}
+	svc.detachPausedTombstoneMemoryAsync(callerCtx, "cubestor", snapID, "sb-origin")
+	// Cancel caller RPC context immediately to verify background cleanup survives it.
+	cancel()
+	close(release)
+
+	select {
+	case res := <-done:
+		require.NoError(t, res.ctxErr)
+		require.Equal(t, "cubestor:tpl-"+snapID+"-memory:snapshot", res.target)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async tombstone memory detach")
+	}
+	select {
+	case res := <-removed:
+		require.NoError(t, res.ctxErr)
+		require.Equal(t, snapID, res.snapID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async local pause metadata cleanup")
+	}
+	require.Equal(t, "detach", <-events)
+	require.Equal(t, "remove-local", <-events)
+}
+
+func TestBestEffortRemoveCubestorLocalPauseMetadataGuards(t *testing.T) {
+	origList := listCubeboxesForTest
+	origRemoveLocal := removeCubestorLocalPauseMetadataFn
+	t.Cleanup(func() {
+		listCubeboxesForTest = origList
+		removeCubestorLocalPauseMetadataFn = origRemoveLocal
+	})
+
+	snapID := "snap-local-meta-guard-0001"
+	var removed []string
+	removeCubestorLocalPauseMetadataFn = func(_ context.Context, id string) error {
+		removed = append(removed, id)
+		return nil
+	}
+
+	// Non-cubestor backend skips local cubestor metadata removal.
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	svc := &service{}
+	svc.bestEffortRemoveCubestorLocalPauseMetadata(context.Background(), "xfs", snapID, "sb-origin")
+	require.Empty(t, removed)
+
+	// Another live sandbox referencing snapID blocks local metadata removal.
+	other := newCubeboxWithStatusForTest("sb-other", cubeboxstore.Status{
+		StartedAt: time.Now().UnixNano(),
+	})
+	stampPauseSnapshotID(other, snapID)
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return []*cubeboxstore.CubeBox{other} }
+	svc.bestEffortRemoveCubestorLocalPauseMetadata(context.Background(), "cubestor", snapID, "sb-origin")
+	require.Empty(t, removed)
+
+	// Excluded sandbox itself does not block cleanup.
+	svc.bestEffortRemoveCubestorLocalPauseMetadata(context.Background(), "cubestor", snapID, "sb-other")
+	require.Equal(t, []string{snapID}, removed)
 }

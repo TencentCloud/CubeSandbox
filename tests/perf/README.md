@@ -1,11 +1,10 @@
 # 性能测试
 
-`tests/perf` 包含两组测试：
+`tests/perf` 包含三组测试：
 
 - `cubebench.sh`：通用性能测试，覆盖冷启动、部署密度、快照、回滚、克隆、暂停和恢复，生成 Markdown 报告。
-- `cubebench_jfs_local.py`：在控制节点本机执行 JuiceFS 本地生命周期测试，输出 JSON。
-- `cubebench_jfs_cross_node.py`：在控制节点本机执行 JuiceFS 跨节点测试，输出 JSON。
-- `cubebench_jfs_report.py`：将上述两个 JSON 渲染为第 4.1–4.4 节对应的 Markdown 表格。
+- `cubebench_jfs_local.py` / `cubebench_jfs_cross_node.py` / `cubebench_jfs_report.py`：在控制节点本机执行 JuiceFS 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
+- `cubebench_cubestor_local.py` / `cubebench_cubestor_cross_node.py` / `cubebench_cubestor_report.py`：在控制节点本机执行 Cubestor 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 
 请在仓库根目录执行本文命令。性能测试应在专用测试集群运行，不要与生产负载混用。
 
@@ -177,9 +176,93 @@ python3 tests/perf/cubebench_jfs_local.py --help
 python3 tests/perf/cubebench_jfs_cross_node.py --help
 ```
 
+## Cubestor 生命周期性能测试
+
+### 环境准备
+
+本机和跨节点脚本均直接在 `CUBE_CONTROL_NODE`（以下例子为 `c1`）执行，通过本机 Docker MySQL 容器查询 `remote_status`，通过本机 `cubeopscli` 控制跨节点恢复时的临时节点隔离，不需要 SSH 到计算节点。
+
+Python SDK 安装与环境变量配置与上方 JuiceFS 测试共用同一套方式（可参考 `tests/perf/env.example`）：
+
+```bash
+python3 -m venv /tmp/cube-perf-venv
+source /tmp/cube-perf-venv/bin/activate
+pip install -e ./sdk/python
+
+export CUBE_API_URL=http://<cubeapi-host>:3000
+export CUBE_PROXY_NODE_IP=<cubeproxy-ip>
+export CUBE_CONTROL_NODE=c1
+export CUBE_NODES="c1=<c1-ip>,c2=<c2-ip>,c3=<c3-ip>"
+# 如果集群启用了鉴权，取消下一行注释并填写密钥：
+# export CUBE_API_KEY=<api-key>
+```
+
+### 测试场景
+
+| `--section` | 测试内容 |
+| --- | --- |
+| `template` | 从 `cubestor` 模板在 `origin` 节点启动沙箱（本机默认 1 批 warmup） |
+| `snapshot` | 在 `origin` 节点并发创建快照，并等待 `remote_status=ready` |
+| `fromsnap-local` | 复用一个本机快照在 `origin` 节点启动（本机默认 1 批 warmup） |
+| `pause-local` | 在 `origin` 节点暂停、等待 `remote_status=ready` 后原地恢复 |
+| `fromsnap-cold` | 每个样本在 `origin` 创建新快照、等待 `remote_status=ready` 后在 `target` 冷启动（固定不 warmup） |
+| `pause-cross` | 在 `origin` 暂停、等待 `remote_status=ready` 后仅保留 `target` 可调度并跨节点恢复 |
+| `local` | 本机脚本默认，依次执行 `template`、`snapshot`、`fromsnap-local`、`pause-local` |
+| `all` | 跨节点脚本默认，执行 `fromsnap-cold`；传入 `--allow-node-isolation` 时同时包含 `pause-cross` |
+
+> **说明：** Cubestor 的快照在 `create_snapshot` 返回后由后台异步上传至共享层（`remote_status=inprogress`）。脚本在清理快照前会自动等待发布落定，避免触发 CubeMaster `130409` 删除保护错误。
+
+### 完整命令
+
+先在 `c1` 执行 Cubestor 本机生命周期测试（默认 `--samples 10`、`--concurrency 1 5 10`、`--warmups 0`、`--section-warmups template=1 fromsnap-local=1`、`--round-gap 3`）：
+
+```bash
+python3 tests/perf/cubebench_cubestor_local.py \
+  <tpl-id> \
+  --origin c2 \
+  --frontend nvme \
+  --samples 10 \
+  --concurrency 1 5 10 \
+  --round-gap 3 \
+  --label "$(date +%F), c2 cubestor nvme local" \
+  --out /tmp/cubestor-local-perf.json
+```
+
+再在 `c1` 执行 `c2 → c3` 跨节点测试：
+
+```bash
+python3 tests/perf/cubebench_cubestor_cross_node.py \
+  <tpl-id> \
+  --origin c2 \
+  --target c3 \
+  --frontend nvme \
+  --samples 10 \
+  --concurrency 1 5 10 \
+  --round-gap 3 \
+  --allow-node-isolation \
+  --label "$(date +%F), c2-to-c3 cubestor nvme cross" \
+  --out /tmp/cubestor-cross-perf.json
+```
+
+将本机与跨节点 JSON 渲染为 [CubeSandbox Cubestor 多节点性能基准测试报告](../../docs/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md) 对应的 5 节 Markdown 表格：
+
+```bash
+python3 tests/perf/cubebench_cubestor_report.py \
+  /tmp/cubestor-local-perf.json \
+  /tmp/cubestor-cross-perf.json \
+  --out /tmp/cubestor-perf-tables.md
+```
+
+查看最新参数：
+
+```bash
+python3 tests/perf/cubebench_cubestor_local.py --help
+python3 tests/perf/cubebench_cubestor_cross_node.py --help
+```
+
 ## 结果说明
 
-`cubebench.sh` 生成 Markdown 报告。两个 JuiceFS 生命周期脚本生成 JSON，其中：
+`cubebench.sh` 生成 Markdown 报告。JuiceFS 与 Cubestor 生命周期脚本均生成 JSON，其中：
 
 - `rows` 保存正式样本，`warmups` 保存预热数据；
 - `summary.valid=true` 表示样本数完整，且测试与清理均未报错；
@@ -196,5 +279,5 @@ python3 tests/perf/cubebench_jfs_cross_node.py --help
 离线单元测试不会连接真实集群：
 
 ```bash
-python3 -m unittest discover -s tests/perf -p 'test_jfs_bench.py'
+python3 -m unittest discover -s tests/perf -p 'test_*_bench.py'
 ```

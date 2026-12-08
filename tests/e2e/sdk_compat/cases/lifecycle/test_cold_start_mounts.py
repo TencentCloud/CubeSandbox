@@ -85,9 +85,9 @@ def _mount_entries(sandbox, config, path: str) -> list[str]:
 
 
 def _assert_mounted(
-    sandbox, config, path: str, *, role: str, read_only: bool = False
+    sandbox, config, path: str, *, role: str, source: str, read_only: bool = False
 ) -> None:
-    """Assert one virtiofs mount on ``path`` with the expected read-only mode."""
+    """Assert one virtiofs mount on ``path`` whose source is the volume tag."""
     entries = _mount_entries(sandbox, config, path)
     assert len(entries) == 1, (
         f"{role}: expected exactly one mount on {path} in sandbox "
@@ -100,10 +100,9 @@ def _assert_mounted(
     fields = before.split()
     assert len(fields) >= 6, f"{role}: unexpected mountinfo line: {entries[0]!r}"
     mount_options = set(fields[5].split(","))
-    source = after.split()[1] if len(after.split()) > 1 else ""
-    channel = "virtio_ro" if read_only else "virtio_rw"
-    assert source == channel or source.startswith(f"{channel}/"), (
-        f"{role}: {path} is served by {source!r}, want the {channel} channel"
+    got = after.split()[1] if len(after.split()) > 1 else ""
+    assert got == source, (
+        f"{role}: {path} is served by {got!r}, want virtiofs tag {source!r}"
     )
     assert ("ro" in mount_options) == read_only, (
         f"{role}: {path} mount options {sorted(mount_options)} disagree with "
@@ -182,7 +181,13 @@ def test_restart_keeps_plugin_volume_mount(sdk_backend, sdk_e2e_config):
                 timeout=sdk_e2e_config.default_timeout,
                 command_timeout=sdk_e2e_config.command_timeout,
             )
-            _assert_mounted(sandbox, sdk_e2e_config, _PLUGIN_MOUNT, role="before restart")
+            _assert_mounted(
+                sandbox,
+                sdk_e2e_config,
+                _PLUGIN_MOUNT,
+                role="before restart",
+                source=volume_id,
+            )
             assert_command_ok(
                 sandbox.run_command(
                     f"printf before-restart > {_PLUGIN_MOUNT}/marker",
@@ -192,7 +197,13 @@ def test_restart_keeps_plugin_volume_mount(sdk_backend, sdk_e2e_config):
 
             _cold_restart(sandbox, sdk_e2e_config)
 
-            _assert_mounted(sandbox, sdk_e2e_config, _PLUGIN_MOUNT, role="after restart")
+            _assert_mounted(
+                sandbox,
+                sdk_e2e_config,
+                _PLUGIN_MOUNT,
+                role="after restart",
+                source=volume_id,
+            )
             marker = sandbox.run_command(
                 f"cat {_PLUGIN_MOUNT}/marker",
                 timeout=sdk_e2e_config.command_timeout,
@@ -229,7 +240,13 @@ def test_restart_keeps_host_mount(sdk_backend, sdk_e2e_config):
             timeout=sdk_e2e_config.default_timeout,
             command_timeout=sdk_e2e_config.command_timeout,
         )
-        _assert_mounted(sandbox, sdk_e2e_config, _HOST_MOUNT, role="before restart")
+        _assert_mounted(
+            sandbox,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="before restart",
+            source="hostdir-0",
+        )
         assert_command_ok(
             sandbox.run_command(
                 f"printf before-restart > {_HOST_MOUNT}/marker",
@@ -239,7 +256,13 @@ def test_restart_keeps_host_mount(sdk_backend, sdk_e2e_config):
 
         _cold_restart(sandbox, sdk_e2e_config)
 
-        _assert_mounted(sandbox, sdk_e2e_config, _HOST_MOUNT, role="after restart")
+        _assert_mounted(
+            sandbox,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="after restart",
+            source="hostdir-0",
+        )
         marker = sandbox.run_command(
             f"cat {_HOST_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
         )
@@ -261,32 +284,45 @@ def test_fs_only_create_mounts_plugin_volume(sdk_backend, sdk_sandbox, sdk_e2e_c
     api = _snapshot_api(sdk_e2e_config)
     snapshot_id = None
     child = None
+    errors: list[str] = []
     try:
         status, snapshot = api.create_snapshot(sdk_sandbox.sandbox_id, mode=FS_ONLY)
         assert status in (200, 201), (status, snapshot)
         snapshot_id = snapshot["snapshotID"]
         with managed_volume(sdk_e2e_config) as (volume_id, _volume_api):
-            child = _create_from_snapshot(
-                sdk_backend,
-                sdk_e2e_config,
-                snapshot_id,
-                role="fs_only_mounts_plugin_volume",
-                options={
-                    "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)}
-                },
-            )
-            _assert_mounted(child, sdk_e2e_config, _PLUGIN_MOUNT, role="fs-only child")
-            written = child.run_command(
-                f"printf child-data > {_PLUGIN_MOUNT}/marker && cat {_PLUGIN_MOUNT}/marker",
-                timeout=sdk_e2e_config.command_timeout,
-            )
-            assert_command_ok(written)
-            assert written.stdout.strip() == "child-data", (
-                f"sandbox {child.sandbox_id} cannot write its plugin volume: {written.stdout!r}"
-            )
+            try:
+                child = _create_from_snapshot(
+                    sdk_backend,
+                    sdk_e2e_config,
+                    snapshot_id,
+                    role="fs_only_mounts_plugin_volume",
+                    options={
+                        "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)}
+                    },
+                )
+                _assert_mounted(
+                    child,
+                    sdk_e2e_config,
+                    _PLUGIN_MOUNT,
+                    role="fs-only child",
+                    source=volume_id,
+                )
+                written = child.run_command(
+                    f"printf child-data > {_PLUGIN_MOUNT}/marker && cat {_PLUGIN_MOUNT}/marker",
+                    timeout=sdk_e2e_config.command_timeout,
+                )
+                assert_command_ok(written)
+                assert written.stdout.strip() == "child-data", (
+                    f"sandbox {child.sandbox_id} cannot write its plugin volume: {written.stdout!r}"
+                )
+            finally:
+                if child is not None:
+                    errors.extend(safe_kill(child, sdk_e2e_config))
+                    child = None
     finally:
         api.close()
-        errors = safe_kill(child, sdk_e2e_config) if child is not None else []
+        if child is not None:
+            errors.extend(safe_kill(child, sdk_e2e_config))
         if snapshot_id:
             try:
                 delete_snapshot_after_runtime_release(
@@ -341,7 +377,13 @@ def test_fs_only_create_mounts_host_directory(sdk_backend, sdk_sandbox, sdk_e2e_
             role="fs_only_mounts_host_directory",
             metadata=host_mount_metadata(mount),
         )
-        _assert_mounted(child, sdk_e2e_config, _HOST_MOUNT, role="fs-only child")
+        _assert_mounted(
+            child,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="fs-only child",
+            source="hostdir-0",
+        )
         read_back = child.run_command(
             f"cat {_HOST_MOUNT}/from-source", timeout=sdk_e2e_config.command_timeout
         )
@@ -378,41 +420,54 @@ def test_fs_only_child_restart_keeps_plugin_volume(
     api = _snapshot_api(sdk_e2e_config)
     snapshot_id = None
     child = None
+    errors: list[str] = []
     try:
         status, snapshot = api.create_snapshot(sdk_sandbox.sandbox_id, mode=FS_ONLY)
         assert status in (200, 201), (status, snapshot)
         snapshot_id = snapshot["snapshotID"]
         with managed_volume(sdk_e2e_config) as (volume_id, _volume_api):
-            child = _create_from_snapshot(
-                sdk_backend,
-                sdk_e2e_config,
-                snapshot_id,
-                role="fs_only_child_restart",
-                options={
-                    "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)},
-                    **_RESTART_OPTIONS,
-                },
-            )
-            assert_command_ok(
-                child.run_command(
-                    f"printf child-before > {_PLUGIN_MOUNT}/marker",
-                    timeout=sdk_e2e_config.command_timeout,
+            try:
+                child = _create_from_snapshot(
+                    sdk_backend,
+                    sdk_e2e_config,
+                    snapshot_id,
+                    role="fs_only_child_restart",
+                    options={
+                        "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)},
+                        **_RESTART_OPTIONS,
+                    },
                 )
-            )
+                assert_command_ok(
+                    child.run_command(
+                        f"printf child-before > {_PLUGIN_MOUNT}/marker",
+                        timeout=sdk_e2e_config.command_timeout,
+                    )
+                )
 
-            _cold_restart(child, sdk_e2e_config)
+                _cold_restart(child, sdk_e2e_config)
 
-            _assert_mounted(child, sdk_e2e_config, _PLUGIN_MOUNT, role="after restart")
-            marker = child.run_command(
-                f"cat {_PLUGIN_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
-            )
-            assert_command_ok(marker)
-            assert marker.stdout.strip() == "child-before", (
-                f"sandbox {child.sandbox_id} lost the volume across restart: {marker.stdout!r}"
-            )
+                _assert_mounted(
+                    child,
+                    sdk_e2e_config,
+                    _PLUGIN_MOUNT,
+                    role="after restart",
+                    source=volume_id,
+                )
+                marker = child.run_command(
+                    f"cat {_PLUGIN_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
+                )
+                assert_command_ok(marker)
+                assert marker.stdout.strip() == "child-before", (
+                    f"sandbox {child.sandbox_id} lost the volume across restart: {marker.stdout!r}"
+                )
+            finally:
+                if child is not None:
+                    errors.extend(safe_kill(child, sdk_e2e_config))
+                    child = None
     finally:
         api.close()
-        errors = safe_kill(child, sdk_e2e_config) if child is not None else []
+        if child is not None:
+            errors.extend(safe_kill(child, sdk_e2e_config))
         if snapshot_id:
             try:
                 delete_snapshot_after_runtime_release(
@@ -436,45 +491,60 @@ def test_fs_only_child_pause_resume_keeps_plugin_volume(
     snapshot_id = None
     child = None
     resumed = None
+    errors: list[str] = []
     try:
         status, snapshot = api.create_snapshot(sdk_sandbox.sandbox_id, mode=FS_ONLY)
         assert status in (200, 201), (status, snapshot)
         snapshot_id = snapshot["snapshotID"]
         with managed_volume(sdk_e2e_config) as (volume_id, _volume_api):
-            child = _create_from_snapshot(
-                sdk_backend,
-                sdk_e2e_config,
-                snapshot_id,
-                role="fs_only_child_pause_resume",
-                options={
-                    "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)}
-                },
-            )
-            assert_command_ok(
-                child.run_command(
-                    f"printf paused > {_PLUGIN_MOUNT}/marker",
-                    timeout=sdk_e2e_config.command_timeout,
+            try:
+                child = _create_from_snapshot(
+                    sdk_backend,
+                    sdk_e2e_config,
+                    snapshot_id,
+                    role="fs_only_child_pause_resume",
+                    options={
+                        "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=False)}
+                    },
                 )
-            )
-            child.pause(timeout=sdk_e2e_config.default_timeout)
-            resumed = child.resume_or_connect(timeout=sdk_e2e_config.default_timeout)
-            wait_until_data_plane_ready(
-                resumed,
-                timeout=sdk_e2e_config.default_timeout,
-                command_timeout=sdk_e2e_config.command_timeout,
-            )
-            _assert_mounted(resumed, sdk_e2e_config, _PLUGIN_MOUNT, role="after resume")
-            marker = resumed.run_command(
-                f"cat {_PLUGIN_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
-            )
-            assert_command_ok(marker)
-            assert marker.stdout.strip() == "paused", (
-                f"sandbox {resumed.sandbox_id} lost the volume across resume: {marker.stdout!r}"
-            )
+                assert_command_ok(
+                    child.run_command(
+                        f"printf paused > {_PLUGIN_MOUNT}/marker",
+                        timeout=sdk_e2e_config.command_timeout,
+                    )
+                )
+                child.pause(timeout=sdk_e2e_config.default_timeout)
+                resumed = child.resume_or_connect(timeout=sdk_e2e_config.default_timeout)
+                wait_until_data_plane_ready(
+                    resumed,
+                    timeout=sdk_e2e_config.default_timeout,
+                    command_timeout=sdk_e2e_config.command_timeout,
+                )
+                _assert_mounted(
+                    resumed,
+                    sdk_e2e_config,
+                    _PLUGIN_MOUNT,
+                    role="after resume",
+                    source=volume_id,
+                )
+                marker = resumed.run_command(
+                    f"cat {_PLUGIN_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
+                )
+                assert_command_ok(marker)
+                assert marker.stdout.strip() == "paused", (
+                    f"sandbox {resumed.sandbox_id} lost the volume across resume: {marker.stdout!r}"
+                )
+            finally:
+                owner = resumed if resumed is not None else child
+                if owner is not None:
+                    errors.extend(safe_kill(owner, sdk_e2e_config))
+                    child = None
+                    resumed = None
     finally:
         api.close()
         owner = resumed if resumed is not None else child
-        errors = safe_kill(owner, sdk_e2e_config) if owner is not None else []
+        if owner is not None:
+            errors.extend(safe_kill(owner, sdk_e2e_config))
         if snapshot_id:
             try:
                 delete_snapshot_after_runtime_release(
@@ -497,37 +567,45 @@ def test_fs_only_create_keeps_a_read_only_volume_read_only(
     api = _snapshot_api(sdk_e2e_config)
     snapshot_id = None
     child = None
+    errors: list[str] = []
     try:
         status, snapshot = api.create_snapshot(sdk_sandbox.sandbox_id, mode=FS_ONLY)
         assert status in (200, 201), (status, snapshot)
         snapshot_id = snapshot["snapshotID"]
         with managed_volume(sdk_e2e_config) as (volume_id, _volume_api):
-            child = _create_from_snapshot(
-                sdk_backend,
-                sdk_e2e_config,
-                snapshot_id,
-                role="fs_only_read_only_volume",
-                options={
-                    "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=True)}
-                },
-            )
-            _assert_mounted(
-                child,
-                sdk_e2e_config,
-                _PLUGIN_MOUNT,
-                role="fs-only read-only child",
-                read_only=True,
-            )
-            denied = child.run_command(
-                f"printf denied > {_PLUGIN_MOUNT}/denied-marker",
-                timeout=sdk_e2e_config.command_timeout,
-            )
-            assert denied.exit_code != 0, (
-                f"sandbox {child.sandbox_id} wrote through a read-only volume"
-            )
+            try:
+                child = _create_from_snapshot(
+                    sdk_backend,
+                    sdk_e2e_config,
+                    snapshot_id,
+                    role="fs_only_read_only_volume",
+                    options={
+                        "volume_mounts": {_PLUGIN_MOUNT: VolumeMount(volume_id, read_only=True)}
+                    },
+                )
+                _assert_mounted(
+                    child,
+                    sdk_e2e_config,
+                    _PLUGIN_MOUNT,
+                    role="fs-only read-only child",
+                    source=volume_id,
+                    read_only=True,
+                )
+                denied = child.run_command(
+                    f"printf denied > {_PLUGIN_MOUNT}/denied-marker",
+                    timeout=sdk_e2e_config.command_timeout,
+                )
+                assert denied.exit_code != 0, (
+                    f"sandbox {child.sandbox_id} wrote through a read-only volume"
+                )
+            finally:
+                if child is not None:
+                    errors.extend(safe_kill(child, sdk_e2e_config))
+                    child = None
     finally:
         api.close()
-        errors = safe_kill(child, sdk_e2e_config) if child is not None else []
+        if child is not None:
+            errors.extend(safe_kill(child, sdk_e2e_config))
         if snapshot_id:
             try:
                 delete_snapshot_after_runtime_release(
@@ -562,7 +640,13 @@ def test_fs_only_child_restart_keeps_host_mount(sdk_backend, sdk_sandbox, sdk_e2
             metadata=host_mount_metadata(mount),
             options=_RESTART_OPTIONS,
         )
-        _assert_mounted(child, sdk_e2e_config, _HOST_MOUNT, role="before restart")
+        _assert_mounted(
+            child,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="before restart",
+            source="hostdir-0",
+        )
         assert_command_ok(
             child.run_command(
                 f"printf child-before > {_HOST_MOUNT}/marker",
@@ -572,7 +656,13 @@ def test_fs_only_child_restart_keeps_host_mount(sdk_backend, sdk_sandbox, sdk_e2
 
         _cold_restart(child, sdk_e2e_config)
 
-        _assert_mounted(child, sdk_e2e_config, _HOST_MOUNT, role="after restart")
+        _assert_mounted(
+            child,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="after restart",
+            source="hostdir-0",
+        )
         marker = child.run_command(
             f"cat {_HOST_MOUNT}/marker", timeout=sdk_e2e_config.command_timeout
         )

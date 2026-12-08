@@ -5,12 +5,12 @@ package s3fsmnt
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/examples/volume/s3/internal/config"
@@ -219,7 +219,7 @@ func TestMountWithSpecCleansDynamicPasswdOnFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m.mountChecker = func(string) (bool, error) { return false, nil }
+			m.mountInspector = func(string) (mountState, error) { return mountAbsent, nil }
 			m.commandRunner = func(name string, _ ...string) ([]byte, error) {
 				if name != "s3fs" {
 					t.Fatalf("unexpected command %q", name)
@@ -250,15 +250,15 @@ func TestMountWithSpecPreservesPasswdWhenMountMayBeActive(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, volumeID, spec := dynamicMountFixture(t)
 			checks := 0
-			m.mountChecker = func(string) (bool, error) {
+			m.mountInspector = func(string) (mountState, error) {
 				checks++
 				if checks == 1 {
-					return false, nil
+					return mountAbsent, nil
 				}
 				if tc.secondCall {
-					return true, nil
+					return mountHealthy, nil
 				}
-				return false, errors.New("mount status unavailable")
+				return mountAbsent, errors.New("mount status unavailable")
 			}
 			m.commandRunner = func(string, ...string) ([]byte, error) { return []byte("s3fs output"), tc.mountErr }
 			mnt, err := m.MountWithSpec(t.TempDir(), volumeID, spec)
@@ -290,7 +290,7 @@ func TestMountFailureRequiresRemovedMountDirectory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, id, spec := dynamicMountFixture(t)
 			base := t.TempDir()
-			m.mountChecker = func(string) (bool, error) { return false, nil }
+			m.mountInspector = func(string) (mountState, error) { return mountAbsent, nil }
 			m.commandRunner = func(string, ...string) ([]byte, error) {
 				if tc.residual {
 					if err := os.WriteFile(filepath.Join(m.MountPoint(base, id), "residual"), nil, 0600); err != nil {
@@ -567,66 +567,105 @@ func TestEnsurePasswdFileRewritesOnCredentialChange(t *testing.T) {
 	}
 }
 
-func TestIsMountPointTreatsAnyNonZeroAsNotMounted(t *testing.T) {
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "mountpoint")
-	script := "#!/bin/sh\nexit ${MOUNTPOINT_EXIT:-1}\n"
-	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
-		t.Fatalf("write stub: %v", err)
-	}
-
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	for _, code := range []int{1, 32} {
-		t.Setenv("MOUNTPOINT_EXIT", fmt.Sprintf("%d", code))
-		mounted, err := IsMountPoint(dir)
-		if err != nil {
-			t.Fatalf("exit %d: IsMountPoint: %v", code, err)
+func TestInspectMountInfo(t *testing.T) {
+	const mountInfo = `20 19 0:42 / /vol/s3\040one rw - fuse.s3fs s3fs rw`
+	for _, test := range []struct {
+		path    string
+		statErr error
+		want    mountState
+		probed  bool
+	}{
+		{path: "/vol/s3 one", want: mountHealthy, probed: true},
+		{path: "/vol/s3 one", statErr: syscall.ENOTCONN, want: mountStale, probed: true},
+		{path: "/vol/s3 one", statErr: syscall.EIO, want: mountAbsent, probed: true},
+		{path: "/vol/s3", want: mountAbsent},
+		{path: "/vol/s3 one/file", want: mountAbsent},
+	} {
+		probed := false
+		state, err := inspectMountInfo(strings.NewReader(mountInfo), test.path, func(string) error {
+			probed = true
+			return test.statErr
+		})
+		if state != test.want || probed != test.probed || (err != nil) != (test.statErr == syscall.EIO) {
+			t.Errorf("inspect %q with %v: state=%v probed=%v err=%v", test.path, test.statErr, state, probed, err)
 		}
-		if mounted {
-			t.Errorf("exit %d: mounted=true, want false", code)
-		}
 	}
 }
 
-func requireMountpointCmd(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("mountpoint"); err != nil {
-		t.Skip("mountpoint(1) not available")
+func TestInspectStackedMountUsesTopFilesystem(t *testing.T) {
+	for _, test := range []struct {
+		top  string
+		base string
+		want mountState
+	}{
+		{top: "fuse", base: "tmpfs", want: mountStale},
+		{top: "tmpfs", base: "fuse.s3fs", want: mountAbsent},
+	} {
+		t.Run(test.top, func(t *testing.T) {
+			info := "10 20 0:42 / /vol/s3 rw - " + test.top + " none rw\n" +
+				"20 19 0:41 / /vol/s3 rw - " + test.base + " none rw\n"
+			probes := 0
+			state, err := inspectMountInfo(strings.NewReader(info), "/vol/s3", func(string) error {
+				probes++
+				return syscall.ENOTCONN
+			})
+			if state != test.want || probes != 1 || errors.Is(err, syscall.ENOTCONN) != (test.want == mountAbsent) {
+				t.Fatalf("state=%v probes=%d err=%v", state, probes, err)
+			}
+		})
 	}
 }
 
-func TestIsMountPointMissingPath(t *testing.T) {
-	requireMountpointCmd(t)
-
-	mounted, err := IsMountPoint(filepath.Join(t.TempDir(), "absent"))
-	if err != nil {
-		t.Fatalf("IsMountPoint: %v", err)
-	}
-	if mounted {
-		t.Error("IsMountPoint on missing path = true, want false")
-	}
-}
-
-func TestIsMountPointPlainDir(t *testing.T) {
-	requireMountpointCmd(t)
-
-	// A regular temp directory is not a mount. Older mountpoint(1) exits 1
-	// here and newer util-linux exits 32; both must report mounted=false.
-	mounted, err := IsMountPoint(t.TempDir())
-	if err != nil {
-		t.Fatalf("IsMountPoint: %v", err)
-	}
-	if mounted {
-		t.Error("IsMountPoint on plain dir = true, want false")
+func TestDisconnectedMountRecovery(t *testing.T) {
+	for _, operation := range []string{"attach", "detach", "unmount fails"} {
+		t.Run(operation, func(t *testing.T) {
+			manager, volumeID, spec := dynamicMountFixture(t)
+			base := t.TempDir()
+			state := mountStale
+			manager.mountInspector = func(string) (mountState, error) { return state, nil }
+			manager.commandRunner = func(name string, args ...string) ([]byte, error) {
+				switch name {
+				case "fusermount":
+					if args[0] != "-uz" {
+						t.Fatalf("expected lazy unmount, got %v", args)
+					}
+					return nil, errors.New("try fallback")
+				case "umount":
+					if operation == "unmount fails" {
+						return nil, syscall.EBUSY
+					}
+					state = mountAbsent
+				case "s3fs":
+					if state != mountAbsent {
+						t.Fatal("mounted over stale mount")
+					}
+					state = mountHealthy
+				default:
+					t.Fatalf("unexpected command %s", name)
+				}
+				return nil, nil
+			}
+			if operation == "detach" {
+				if err := manager.Unmount(manager.MountPoint(base, volumeID)); err != nil || state != mountAbsent {
+					t.Fatalf("detach: state=%v err=%v", state, err)
+				}
+				return
+			}
+			_, err := manager.MountWithSpec(base, volumeID, spec)
+			if operation == "unmount fails" {
+				if !errors.Is(err, syscall.EBUSY) || errors.Is(err, ErrMountRolledBack) || state != mountStale {
+					t.Fatalf("failed recovery: state=%v err=%v", state, err)
+				}
+			} else if err != nil || state != mountHealthy {
+				t.Fatalf("attach: state=%v err=%v", state, err)
+			}
+		})
 	}
 }
 
 // Detach must clear the mountpoint directory that attach created, and must not
 // fail when the volume was never mounted on this node.
 func TestUnmountRemovesUnmountedDir(t *testing.T) {
-	requireMountpointCmd(t)
-
 	m := testManager(t)
 	mnt := filepath.Join(t.TempDir(), "s3-v1")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
@@ -642,8 +681,6 @@ func TestUnmountRemovesUnmountedDir(t *testing.T) {
 }
 
 func TestUnmountAbsentDir(t *testing.T) {
-	requireMountpointCmd(t)
-
 	m := testManager(t)
 	if err := m.Unmount(filepath.Join(t.TempDir(), "never-there")); err != nil {
 		t.Fatalf("Unmount on absent dir: %v", err)
@@ -653,8 +690,6 @@ func TestUnmountAbsentDir(t *testing.T) {
 // A leftover non-empty directory is not fatal: the bucket data is intact and the
 // next attach reuses the path.
 func TestUnmountKeepsNonEmptyDir(t *testing.T) {
-	requireMountpointCmd(t)
-
 	m := testManager(t)
 	mnt := filepath.Join(t.TempDir(), "s3-v1")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
@@ -718,17 +753,6 @@ func TestRemoveStalePasswdFileKeepsStaticKeys(t *testing.T) {
 // volume that is already mounted must not depend on IMDS. Stale-secret cleanup,
 // on the other hand, runs either way.
 func TestMountRunsBeforeMountOnlyWhenMounting(t *testing.T) {
-	dir := t.TempDir()
-	for name, body := range map[string]string{
-		"mountpoint": "#!/bin/sh\nexit ${MOUNTPOINT_EXIT:-1}\n",
-		"s3fs":       "#!/bin/sh\necho s3fs must not run >&2\nexit 1\n",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
-			t.Fatalf("write stub %s: %v", name, err)
-		}
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
 	passwd := filepath.Join(t.TempDir(), "passwd")
 	m := New(&config.Config{
 		Credentials: config.CredentialsInstanceRole,
@@ -740,12 +764,16 @@ func TestMountRunsBeforeMountOnlyWhenMounting(t *testing.T) {
 	calls := 0
 	probeErr := errors.New("no role")
 	m.BeforeMount = func() error { calls++; return probeErr }
+	m.commandRunner = func(name string, _ ...string) ([]byte, error) {
+		t.Fatalf("unexpected command %s", name)
+		return nil, nil
+	}
 
 	t.Run("already mounted", func(t *testing.T) {
 		if err := os.WriteFile(passwd, []byte("b:AK:SK\n"), 0o600); err != nil {
 			t.Fatalf("seed passwd: %v", err)
 		}
-		t.Setenv("MOUNTPOINT_EXIT", "0")
+		m.mountInspector = func(string) (mountState, error) { return mountHealthy, nil }
 		if _, err := m.Mount(t.TempDir(), "v1"); err != nil {
 			t.Fatalf("Mount: %v", err)
 		}
@@ -758,7 +786,7 @@ func TestMountRunsBeforeMountOnlyWhenMounting(t *testing.T) {
 	})
 
 	t.Run("not mounted", func(t *testing.T) {
-		t.Setenv("MOUNTPOINT_EXIT", "1")
+		m.mountInspector = func(string) (mountState, error) { return mountAbsent, nil }
 		base := t.TempDir()
 		if _, err := m.Mount(base, "v1"); !errors.Is(err, probeErr) || !errors.Is(err, ErrMountRolledBack) {
 			t.Fatalf("Mount error = %v, want a clean rollback with the BeforeMount error", err)

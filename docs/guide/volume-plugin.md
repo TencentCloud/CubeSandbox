@@ -18,10 +18,10 @@ Inspired by Kubernetes CSI, CubeSandbox splits Volume plugin responsibilities in
 
 | Role | Invoked By | Hooks | Responsibility |
 |------|------------|-------|----------------|
-| **Controller** | CubeMaster | `Create` / `Destroy` | Provision or delete backend resources; optionally issue `token` and persist opaque `private_data` |
+| **Controller** | CubeMaster | `Create` / `Destroy` / `Presign` (optional) | Provision or delete backend resources; optionally issue `token`, persist opaque `private_data`, and sign presigned object-store URLs for direct SDK reads |
 | **Node** | Cubelet | `Attach` / `Detach` | Mount or unmount backend storage on the compute node, returning a `hostPath` inside `volumeBaseDir` |
 
-The same Hook contract can be implemented as a **binary** (executable invoked per call) or **rpc** (long-running gRPC service) plugin. All four hooks can live in a single executable/service or be split by role.
+The same Hook contract can be implemented as a **binary** (executable invoked per call) or **rpc** (long-running gRPC service) plugin. All four core hooks (plus optional `Presign`) can live in a single executable/service or be split by role.
 
 #### Control Plane (Controller)
 
@@ -38,14 +38,17 @@ flowchart LR
     subgraph PluginC["Volume Plugin · Controller"]
         CH1["Create"]
         CH2["Destroy"]
+        CH3["Presign (optional)"]
     end
 
     BE[("Storage Backend")]
 
     CM -->|"POST /volumes · /v2/volumes"| CH1
     CM -->|"DELETE /volumes/:id"| CH2
+    CM -->|"POST /volumes/:id/content-url"| CH3
     CH1 --> BE
     CH2 --> BE
+    CH3 -.->|"local SigV4 signing, no backend I/O"| SDK1
 
     style PluginC fill:#fff3e0,stroke:#e65100,stroke-width:2px
     style Cube fill:#e3f2fd,stroke:#1565c0,stroke-width:1px
@@ -58,9 +61,9 @@ flowchart LR
     subgraph Cube2["Cube Platform"]
         CM2["CubeMaster"]
         CL["Cubelet"]
-        VF["virtiofs<br/>per-sandbox bind-mount"]
+        VF["virtiofs<br/>bind-mount / HotplugVirtioFs"]
         SB["MicroVM"]
-        CM2 -->|"plugin-volume-mounts /<br/>plugin-volume-sources"| CL
+        CM2 -->|"plugin-volume-mounts /<br/>plugin-volume-sources /<br/>attach-volume"| CL
         CL --> VF --> SB
     end
 
@@ -71,7 +74,7 @@ flowchart LR
 
     HP["hostPath<br/>(Cubelet mntns)"]
 
-    CL -->|"Sandbox create"| NH1
+    CL -->|"Sandbox create / runtime attach"| NH1
     CL -->|"Sandbox destroy / rollback"| NH2
     NH1 --> HP
     NH2 --> HP
@@ -83,12 +86,12 @@ flowchart LR
 
 ### 1.2 Data-Plane Mount Chain & Mount Namespace
 
-Understanding how your plugin's `hostPath` reaches the MicroVM is essential for writing reliable Node hooks. Inside Cubelet (`Cubelet/storage/pluginvolume.go`), the pipeline executes as follows:
+Understanding how your plugin's `hostPath` reaches the MicroVM is essential for writing reliable Node hooks. Inside Cubelet (`Cubelet/storage/pluginvolume.go` and `Cubelet/services/cubebox/volume_hotplug.go`), the pipeline executes as follows:
 
-1. **Metadata injection**: On sandbox creation, CubeAPI forwards `volumeMounts` to CubeMaster. CubeMaster looks up each Volume in `t_cube_volume` to resolve `driver` and `private_data`, and injects `plugin-volume-mounts` and `plugin-volume-sources` annotations into the Cubelet create request.
+1. **Metadata injection**: On sandbox creation, CubeAPI forwards `volumeMounts` to CubeMaster. CubeMaster looks up each Volume in `t_cube_volume` to resolve `driver` and `private_data`, and injects `plugin-volume-mounts` and `plugin-volume-sources` annotations into the Cubelet create request. On runtime attach (`POST /sandboxes/{id}/volumes`, Cube ≥ 0.9.0), CubeMaster sends `driver`, `private_data`, target mount path, and `readOnly` to Cubelet via an `attach-volume` update request and merges the mount into the sandbox's cold-start spec.
 2. **Driver routing & serialization**: Cubelet's `volume.Manager` routes by exact `driver` name and acquires a per-`volumeID` mutex (`volMu`) to serialize concurrent `Attach` / `Detach` calls on the same volume. This prevents two concurrent first-attaches from both seeing `refCount == 0` or an attach/detach race on the shared host mount.
-3. **Host path enforcement**: After `Attach` returns, Cubelet validates `hostPath` via `validateHostPathUnderBase`: it must be an absolute path strictly inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`). If invalid, Cubelet immediately calls `Detach` to roll back and fails sandbox creation.
-4. **Per-sandbox bind mount → virtiofs**: Cubelet bind-mounts `hostPath` (`MS_BIND | MS_REC`) into the sandbox's virtiofs share directory `/data/cubelet/hostdir/<sandboxID>/<rw|ro>/<volumeName>`. When the sandbox requests `readOnly: true`, Cubelet performs an additional `MS_BIND | MS_REMOUNT | MS_RDONLY` remount — so **plugins do not need to enforce per-sandbox read-only mode themselves**.
+3. **Host path enforcement**: After `Attach` returns, Cubelet validates `hostPath` via `validateHostPathUnderBase`: it must be an absolute path strictly inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`). If invalid, Cubelet immediately calls `Detach` to roll back and fails sandbox creation or runtime attach.
+4. **Per-sandbox bind mount → virtiofs**: Cubelet bind-mounts `hostPath` (`MS_BIND | MS_REC`) into the sandbox's virtiofs share directory `/data/cubelet/hostdir/<sandboxID>/<rw|ro>/<volumeName>`. When the sandbox requests `readOnly: true`, Cubelet performs an additional `MS_BIND | MS_REMOUNT | MS_RDONLY` remount — so **plugins do not need to enforce per-sandbox read-only mode themselves**. For runtime attach, Cubelet then invokes CubeShim's extension ttrpc RPC `ShimExtService.HotplugVirtioFs` to hot-add the virtiofs share into the running MicroVM and mount it inside the target container's mount namespace (see [`CubeShim/docs/shimapi/hotplug-virtiofs.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/CubeShim/docs/shimapi/hotplug-virtiofs.md)).
 5. **Teardown**: When a sandbox is destroyed, Cubelet calls `Detach` (the plugin unmounts the shared backend only if `refCount == 0`), then calls `umount(MNT_DETACH)` on the per-sandbox bind mount.
 
 #### Mount Namespace Isolation
@@ -106,7 +109,7 @@ A Volume may be shared concurrently by multiple sandboxes on the same node or ac
 - **Node-local RefCount (managed by Cubelet)**: Cubelet persists a per-`(namespace, volumeID)` sandbox count in `refcount.Store`:
   - Before calling `Attach`, Cubelet calls `Acquire` and passes the **pre-attach count** in `refCount`: `0` means the volume is not mounted on this node (perform backend mount): either this is the first sandbox here, or the host rebooted since the existing holders mounted it, so the mount is gone; `> 0` means already mounted (return the existing `hostPath`). If the plugin fails, Cubelet rolls back the local count.
   - Before calling `Detach`, Cubelet calls `Release` and passes the **post-detach count** in `refCount`: `0` means last sandbox on this node (tear down host mount while **keeping persistent data**); `> 0` is a no-op. If the plugin fails, Cubelet rolls back the local count.
-- **Cluster-wide RefCount (managed by CubeMaster)**: Only when a node's local count transitions **`0 → 1`** or **`1 → 0`** does Cubelet emit an event in the create/destroy response `ext_info["cube-volume-refcount-events"]` (`referenced=1` or `referenced=0`; create-failure rollbacks never emit events). CubeMaster applies `+1` / `-1` (clamped at 0) to `t_cube_volume.refcount`. While `refcount ≠ 0`, `DELETE /volumes/:id` is rejected with HTTP **409**.
+- **Cluster-wide RefCount (managed by CubeMaster)**: Only when a node's local count transitions **`0 → 1`** or **`1 → 0`** does Cubelet emit an event in the sandbox create, runtime-attach, or destroy response `ext_info["cube-volume-refcount-events"]` (`referenced=1` or `referenced=0`; failed rollbacks never emit events). CubeMaster applies `+1` / `-1` (clamped at 0) to `t_cube_volume.refcount`. While `refcount ≠ 0`, `DELETE /volumes/:id` is rejected with HTTP **409**.
 
 ```mermaid
 flowchart TD
@@ -195,7 +198,7 @@ In both modes, CubeMaster and Cubelet select the plugin by configured `name` (`d
 | Input | `name` | string | Display name |
 | Input | `private_data` | string | Optional opaque caller input forwarded unchanged by CubeMaster (max **1024** UTF-8 bytes). binary: `--private-data`, omitted when empty |
 | Output | `token` | string | Optional auth token returned to SDK |
-| Output | `private_data` | string | Opaque plugin state (max **1024** bytes) persisted in `t_cube_volume` and forwarded to **Attach** and **Destroy**; omitted from Volume API/SDK responses. May be empty |
+| Output | `private_data` | string | Opaque plugin state (max **1024** bytes) persisted in `t_cube_volume` and forwarded to **Attach**, **Destroy**, and **Presign**; omitted from Volume API/SDK responses. May be empty |
 | Output | `error` | string | `""` on success (binary stdout JSON only) |
 | Output | `error_kind` | string | Optional closed-set error classification for binary Create failures; **must be omitted** on success |
 
@@ -255,7 +258,7 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 
 | Direction | Field | Type | Description |
 |-----------|-------|------|-------------|
-| Input | `sandboxID` | string | Sandbox being created |
+| Input | `sandboxID` | string | Sandbox being created or hot-attached |
 | Input | `namespace` | string | containerd namespace |
 | Input | `volumeID` | string | Volume ID (matches `volumeMounts[].name`) |
 | Input | `refCount` | int64 | Sandbox count **on this node before** attach; `0` = mount needed (first attach on this node, or the mount was lost in a host reboot) |
@@ -298,11 +301,36 @@ Use `volumeID` and `private_data` to delete only resources belonging to that vol
 {"error":""}
 ```
 
+#### Presign (optional, Cube ≥ 0.9.0)
+
+CubeMaster calls Presign when the SDK reads volume content (`Volume.read_file`, `list`, `get_info`, `exists`). The plugin returns presigned object-store URLs; the SDK sends them to the store itself, so file bytes never pass through Cube. binary plugins implement it as `--op presign`, rpc plugins as `VolumeControllerService.Presign` with the same fields (`op` for `--content-op`, `expires_at_unix` for `expires_at`; errors as a gRPC status). An rpc server that leaves `Presign` unimplemented, and a builtin driver, return HTTP 501. A binary plugin without the op fails the call with HTTP 500 and its own error, so report an unknown `--op` as a normal error reply. CubeMaster runs at most 32 Presign calls at a time and answers 429 beyond that. Presign must not contact the store: SigV4 signing is local.
+
+| Direction | Field | Type | Description |
+|-----------|-------|------|-------------|
+| Input | `--volume-id` | string | Volume to read |
+| Input | `--private-data` | string | Persisted state returned by Create; omitted when empty |
+| Input | `--content-op` | string | `read`, `stat` or `list` |
+| Input | `--path` | string | Volume-relative path, validated by CubeMaster (no leading `/`, no `.`/`..`/empty segment); omitted for the root. `read` is never called for the root |
+| Input | `--recursive` | bool | `list` only: list without a delimiter |
+| Input | `--continuation` | string | `list` only: `NextContinuationToken` of the previous page |
+| Output | `urls` | map[string]string | `read`: `file` (GET on the object). `stat`: `file` (HEAD on the object), `dir` (HEAD on `<key>/`), `list` (ListObjectsV2 of `<key>/`, `max-keys=1`); only `dir` (HEAD on the volume prefix) for the root. `list`: `list` (ListObjectsV2) |
+| Output | `prefix` | string | `list` only: the key prefix the list URL lists under |
+| Output | `expires_at` | int64 | Unix seconds; CubeMaster rejects a reply that is already expired |
+| Output | `error` | string | `""` on success |
+
+The plugin chooses the bucket, prefix, credentials, endpoint and lifetime from `private_data`, and is responsible for scoping: the URLs must not reach keys outside the volume. CubeMaster only checks that the URLs the op needs are present and not expired; it does not check their host or key.
+
+```bash
+/opt/cube-plugins/my-plugin --op presign --volume-id my-vol --content-op read --path data/a.csv
+
+{"urls":{"file":"https://s3.example.com/bucket/volumes/my-vol/data/a.csv?X-Amz-Signature=..."},"expires_at":1767000000,"error":""}
+```
+
 ### 1.6 `private_data` Contract
 
 - Legacy `POST /volumes` keeps its existing `name` / `driver` schema; `POST /v2/volumes` accepts optional `private_data` and forwards it unchanged to CubeMaster `POST /cube/volume`.
 - **Content rules**: Both caller input **A** and plugin-returned state **B** must be valid UTF-8, at most **1024 bytes** (`len`, not character count), contain no NUL bytes, and contain only BMP characters (≤ U+FFFF). CubeMaster treats the value as opaque (no JSON parsing, trimming, or normalization) and returns HTTP 400 (`ret_code = 130400`) on violation.
-- **State flow**: Create receives **A** and may return normalized state **B**. CubeMaster **persists only B** and forwards B to Attach and Destroy. Returning an empty string stores empty — CubeMaster never falls back to A.
+- **State flow**: Create receives **A** and may return normalized state **B**. CubeMaster **persists only B** and forwards B to Attach, Destroy, and Presign. Returning an empty string stores empty — CubeMaster never falls back to A.
 - **Create rollback**: If Create succeeds but validation of B or DB persistence fails, CubeMaster performs a best-effort rollback `Destroy(volumeID, B)` (logging only `volume_id`, `driver`, `phase`, and a fixed error class on failure — never the state or raw plugin error).
 - **Security rule**: `private_data` is stored in plaintext in the DB and passed via annotations/CLI args. Carry only bucket, prefix, region, or a **credential reference (`cred_ref`)** — **never plaintext secrets**. Plugins must never log `private_data` or echo it in error messages.
 
@@ -312,7 +340,7 @@ RPC plugins implement the two gRPC services in [`pkgs/proto/services/volumeplugi
 
 | Service | Caller | RPCs |
 |---------|--------|------|
-| `VolumeControllerService` | CubeMaster | `Create`, `Destroy` |
+| `VolumeControllerService` | CubeMaster | `Create`, `Destroy`, `Presign` (optional) |
 | `VolumePluginService` | Cubelet | `Attach`, `Detach` |
 
 | File | Description |
@@ -660,7 +688,7 @@ Volume.destroy(vol.volume_id)
 
 If your plugin needs persistent backend connection pools, in-memory caches, or lower per-call overhead than subprocess forks, implement `type: rpc`:
 
-1. Import `github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1` and implement `VolumeControllerServiceServer` (`Create` / `Destroy`) and `VolumePluginServiceServer` (`Attach` / `Detach`).
+1. Import `github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1` and implement `VolumeControllerServiceServer` (`Create` / `Destroy` / optional `Presign`) and `VolumePluginServiceServer` (`Attach` / `Detach`).
 2. Serve on a Unix socket (e.g. `/run/my-plugin.sock`) or TCP address and configure `type: rpc` with `socket_path` on both CubeMaster and Cubelet.
 3. Ensure Node-side mounts are visible in Cubelet's mount namespace.
 
@@ -733,7 +761,7 @@ Important compatibility details:
 | Item | Description |
 |------|-------------|
 | Delete guard | `DELETE /volumes` is rejected (409) whenever `t_cube_volume.refcount ≠ 0`; running sandboxes are never auto-detached |
-| Cross-node RefCount drift | Node `0→1` / `1→0` events ride on sandbox create/destroy **responses**; node crashes or lost responses can cause temporary drift |
+| Cross-node RefCount drift | Node `0→1` / `1→0` events ride on sandbox create, runtime-attach, and destroy **responses**; node crashes or lost responses can cause temporary drift |
 | FUSE POSIX semantics | Hard links, atomic rename, and locking semantics depend on the underlying backend and FUSE driver |
 
 ---
@@ -744,7 +772,7 @@ Important compatibility details:
 
 | Plugin | Docs & Code | Key Takeaways |
 |--------|-------------|---------------|
-| **S3 (`s3`)** | [`examples/volume/s3/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md) | Production Go binary plugin: built-in S3 client, dynamic `private_data`, credential refs, `error_kind`, lockfiles |
+| **S3 (`s3`)** | [`examples/volume/s3/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md) | Production Go binary plugin: built-in S3 client, dynamic `private_data`, credential refs, `Presign` direct reads, `error_kind`, lockfiles |
 | **NFS (`nfs`)** | [`examples/volume/nfs/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.md) | Static Go binary plugin: pre-provisioned directory claiming/binding, timeout contexts, retain-on-destroy |
 | **JuiceFS (`juicefs`)** | [`examples/volume/juicefs/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md) | Shell binary plugin: persistent control-plane mount + per-volume `--subdir` isolation, timeout locks |
 | **Tencent Cloud COS (`cos` / `cos-rpc`)** | [`examples/volume/cos/README.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md) | Both Shell binary (`cos/binary/`) and Go gRPC (`cos/rpc/`) reference implementations |
@@ -759,10 +787,13 @@ Important compatibility details:
 | Node binary driver | `Cubelet/plugins/volume/binary/driver.go` | Node Hook → CLI / JSON mapping |
 | Node rpc driver | `Cubelet/plugins/volume/rpc/driver.go` | Node Hook → gRPC client |
 | Node mount & virtiofs | `Cubelet/storage/pluginvolume.go` | `hostPath` check, bind-mount + read-only remount, RefCount event reporting |
-| Controller interface | `CubeMaster/pkg/volume/plugin/plugin.go` | `ControllerPlugin` interface & registry |
-| Controller binary driver | `CubeMaster/pkg/volume/plugin/binary/driver.go` | Controller Hook → CLI / JSON / `error_kind` handling |
-| Controller rpc driver | `CubeMaster/pkg/volume/plugin/rpc/driver.go` | Controller Hook → gRPC client |
+| Node runtime attach | `Cubelet/services/cubebox/volume_hotplug.go` | Runtime volume attach and `ShimExtService.HotplugVirtioFs` call |
+| Controller interface | `CubeMaster/pkg/volume/plugin/plugin.go` | `ControllerPlugin` / `ContentSigner` interfaces & registry |
+| Controller binary driver | `CubeMaster/pkg/volume/plugin/binary/driver.go` | Controller Hook → CLI / JSON / `error_kind` / `Presign` handling |
+| Controller rpc driver | `CubeMaster/pkg/volume/plugin/rpc/driver.go` | Controller Hook → gRPC client (including `Presign`) |
 | Volume HTTP handlers | `CubeMaster/pkg/service/httpservice/cube/volume.go` | Volume CRUD, `private_data` validation & rollback |
+| Volume presign handler | `CubeMaster/pkg/service/httpservice/cube/volume_content.go` | `POST /cube/volume/{id}/content-url` validation, concurrency cap & `Presign` |
+| Control-plane runtime attach | `CubeMaster/pkg/service/sandbox/volume_hotplug.go` | `AttachVolume` validation, dispatch & cold-start spec persistence |
 | Cross-node RefCount | `CubeMaster/pkg/volume/refcount/refcount.go` | Parse `ext_info` events and update `t_cube_volume.refcount` |
 | Volume DB model | `CubeMaster/pkg/base/db/models/volume.go` | `VolumeRecord` schema |
 | gRPC protocol | `pkgs/proto/services/volumeplugin/v1/volumeplugin.proto` | RPC plugin protobuf contract |

@@ -13,12 +13,16 @@ import (
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -112,6 +116,30 @@ func destroySandboxWithContextForTest(t *testing.T, s *service, ctx context.Cont
 	})
 	require.NoError(t, err)
 	return rsp
+}
+
+func TestDestroyContinuesIncomingTrace(t *testing.T) {
+	rec, flush := setupSnapshotTracer(t)
+	sb := newCubeboxWithStatusForTest("traced-delete", cubeboxstore.Status{
+		StartedAt: time.Now().Add(-time.Minute).UnixNano(),
+	})
+	sb.FirstContainer().Container = &fakeDestroyContainer{}
+	s, _, _ := newDestroyLifecycleServiceForTest(sb)
+	ctx := metadata.NewIncomingContext(context.Background(),
+		metadata.Pairs("traceparent", rollbackTraceparent))
+
+	rsp := destroySandboxWithContextForTest(t, s, ctx, sb.ID)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode())
+	flush()
+
+	spans := rec.named(telemetry.SpanDelete)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", spans[0].Parent().TraceID().String())
+	assert.Equal(t, "00f067aa0ba902b7", spans[0].Parent().SpanID().String())
+	assert.Contains(t, spans[0].Attributes(), attribute.String(telemetry.AttrSandboxID, sb.ID))
+	code, ok := retCodeAttr(spans[0])
+	require.True(t, ok)
+	assert.Equal(t, int(rsp.GetRet().GetRetCode()), code)
 }
 
 func TestDestroyRunningSandboxDoesNotResume(t *testing.T) {
@@ -251,4 +279,49 @@ func TestDestroyDebugCleanupPreservesDeleteMarker(t *testing.T) {
 	require.NotNil(t, sb.UserMarkDeletedTime)
 	assert.Equal(t, "debug-cleanup-request", sb.DeleteRequestID)
 	assert.Equal(t, []string{sb.ID}, manager.syncIDs)
+}
+
+func TestDestroyDetachesCubestorRuntimeSnapshotMemorySynchronously(t *testing.T) {
+	origGet := getLocalSnapshotForFn
+	origList := listCubeboxesForTest
+	origDeactivate := deactivateSnapshotMemoryForFn
+	t.Cleanup(func() {
+		getLocalSnapshotForFn = origGet
+		listCubeboxesForTest = origList
+		deactivateSnapshotMemoryForFn = origDeactivate
+	})
+
+	snapID := "snap-destroy-sync-00000001"
+	sb := newCubeboxWithStatusForTest("sb-destroy-sync", cubeboxstore.Status{
+		StartedAt: time.Now().Add(-time.Minute).UnixNano(),
+	})
+	sb.BindRestoreBase(snapID)
+	sb.AddAnnotations(map[string]string{
+		constants.MasterAnnotationStorageBackend: "cubestor",
+	})
+	s, _, flow := newDestroyLifecycleServiceForTest(sb)
+
+	listCubeboxesForTest = func() []*cubeboxstore.CubeBox { return nil }
+	getLocalSnapshotForFn = func(_ context.Context, _, id string) (*storage.SnapshotCatalogEntry, error) {
+		return &storage.SnapshotCatalogEntry{
+			SnapshotID: id,
+			Kind:       storage.CatalogKindRuntimeSnapshot,
+			MemoryVol:  "tpl-" + id + "-memory",
+			MemoryKind: storage.CowKindSnapshot,
+		}, nil
+	}
+	var detached []string
+	deactivateSnapshotMemoryForFn = func(_ context.Context, backend, name, kind string) error {
+		detached = append(detached, backend+":"+name+":"+kind)
+		return nil
+	}
+
+	rsp, err := s.Destroy(context.Background(), &cubebox.DestroyCubeSandboxRequest{
+		SandboxID: sb.ID,
+		RequestID: "destroy-sync-detach-req",
+	})
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode)
+	require.Equal(t, 1, flow.destroyCalls)
+	require.Equal(t, []string{"cubestor:tpl-" + snapID + "-memory:snapshot"}, detached)
 }

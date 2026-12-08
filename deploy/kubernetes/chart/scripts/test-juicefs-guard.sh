@@ -1,6 +1,6 @@
 #!/bin/sh
 # Guard: JuiceFS is off by default; enabling it renders the format Job,
-# per-node FUSE mount DaemonSet, and Cubelet configuration environment.
+# per-node FUSE mount template and Cubelet configuration environment.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -8,7 +8,7 @@ CHART_DIR="$(dirname "$SCRIPT_DIR")"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test"
+COMMON_SETS="--set-string mysql.password=test --set-string mysql.rootPassword=test --set-string redis.password=test --set cubeCubestor.enabled=false"
 
 expect_fail() {
   name="$1"
@@ -41,21 +41,30 @@ helm template jfs-on "$CHART_DIR" $COMMON_SETS \
 grep -q 'app.kubernetes.io/component: cube-juicefs-format' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must include the format Job" >&2; exit 1; }
 grep -q 'app.kubernetes.io/component: cube-juicefs' "$TMP_DIR/on.yaml" \
-  || { echo "enabled render must include the mount DaemonSet" >&2; exit 1; }
+  || { echo "enabled render must include the mount template" >&2; exit 1; }
 grep -q 'mountPropagation: Bidirectional' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must propagate through data-cubelet" >&2; exit 1; }
+[ "$(grep -c 'findmnt -rnU -M .*FSTYPE' "$TMP_DIR/on.yaml")" -eq 3 ] \
+  || { echo "JuiceFS probes must check the visible mount" >&2; exit 1; }
 grep -q 'path: /dev/fuse' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must expose /dev/fuse" >&2; exit 1; }
-grep -q 'type: OnDelete' "$TMP_DIR/on.yaml" \
-  || { echo "JuiceFS mount updates must require an explicit drained-node delete" >&2; exit 1; }
+grep -q 'template-cube-juicefs.yaml: |' "$TMP_DIR/on.yaml"
+juice_template=$(sed -n '/^  template-cube-juicefs.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/on.yaml")
+printf '%s\n' "$juice_template" | grep -q 'juicefs umount "'
+if printf '%s\n' "$juice_template" | grep -q 'juicefs umount --flush'; then
+  echo 'JuiceFS preStop must not wait for flush during unmount' >&2
+  exit 1
+fi
+printf '%s\n' "$juice_template" | grep -q 'terminationGracePeriodSeconds: 640$'
+grep -q 'juicefs-enabled: "true"' "$TMP_DIR/on.yaml"
 grep -q 'name: wait-volume-format' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must wait for the format Job" >&2; exit 1; }
 grep -q 'name: CUBE_JFS_ENABLED' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must configure Cubelet" >&2; exit 1; }
-grep -q 'cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/on.yaml" \
+grep -q 'cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must pull JuiceFS from TCR int" >&2; exit 1; }
-grep -q 'command: \["/usr/local/bin/juicefs"\]' "$TMP_DIR/on.yaml" \
-  || { echo "mount DaemonSet must invoke JuiceFS instead of the image default command" >&2; exit 1; }
+grep -q 'command: \["/usr/bin/flock", "--no-fork", .*"/usr/local/bin/juicefs"\]' "$TMP_DIR/on.yaml" \
+  || { echo "mount template must run JuiceFS under the host mount lock" >&2; exit 1; }
 grep -q 'app.kubernetes.io/component: cube-juicefs-redis' "$TMP_DIR/on.yaml" \
   || { echo "enabled render must include a dedicated JuiceFS Redis" >&2; exit 1; }
 grep -q 'redis://jfs-on-cube-juicefs-redis.default.svc.cluster.local:6379/0' "$TMP_DIR/on.yaml" \
@@ -116,13 +125,13 @@ fi
 helm template jfs-mirror "$CHART_DIR" $COMMON_SETS \
   --set cubeJuiceFS.enabled=true \
   --set-string global.imageRegistry=mirror.example.com > "$TMP_DIR/mirror.yaml"
-grep -q 'mirror.example.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/mirror.yaml" \
+grep -q 'mirror.example.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/mirror.yaml" \
   || { echo "global.imageRegistry must rewrite the JuiceFS image to the mirror host" >&2; exit 1; }
 
 helm template jfs-cn "$CHART_DIR" $COMMON_SETS \
   --set cubeJuiceFS.enabled=true \
   -f "$CHART_DIR/values-cn.yaml" > "$TMP_DIR/cn.yaml"
-grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1' "$TMP_DIR/cn.yaml" \
+grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2' "$TMP_DIR/cn.yaml" \
   || { echo "values-cn must render the JuiceFS image from the CN host" >&2; exit 1; }
 grep -q 'cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/redis:7-alpine' "$TMP_DIR/cn.yaml" \
   || { echo "values-cn must render the JuiceFS metadata Redis from the CN host" >&2; exit 1; }
@@ -152,7 +161,8 @@ expect_fail jfs-bad-root "clean relative path" \
   --set-string cubeJuiceFS.root=..
 expect_fail jfs-no-minio "storage.bucket is required" \
   --set cubeJuiceFS.enabled=true \
-  --set minio.enabled=false
+  --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false
 expect_fail jfs-external-no-creds "requires storage.existingSecret" \
   --set cubeJuiceFS.enabled=true \
   --set-string cubeJuiceFS.storage.bucket=https://bucket.example

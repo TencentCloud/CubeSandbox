@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	dbmodels "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
@@ -24,6 +26,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
+	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeboximages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
@@ -238,12 +241,12 @@ func getReqResource(req *types.CreateCubeSandboxReq) (cpu, mem resource.Quantity
 		return cpu, mem, err
 	}
 
-	if config.GetConfig().Scheduler != nil {
-		if cpu.Cmp(config.GetConfig().Scheduler.MaxMvmCPURes()) >= 0 {
+	if cfg := config.GetConfig(); cfg != nil && cfg.Scheduler != nil {
+		if cpu.Cmp(cfg.Scheduler.MaxMvmCPURes()) >= 0 {
 			return cpu, mem, ret.Errorf(errorcode.ErrorCode_MasterParamsError, "request Resources cpu[%dm] is invalid",
 				cpu.MilliValue())
 		}
-		if mem.Cmp(config.GetConfig().Scheduler.MaxMvmMemoryRes()) >= 0 {
+		if mem.Cmp(cfg.Scheduler.MaxMvmMemoryRes()) >= 0 {
 			return cpu, mem, ret.Errorf(errorcode.ErrorCode_MasterParamsError, "request Resources  mem[%dKB] is invalid",
 				mem.Value()/1024)
 		}
@@ -291,6 +294,12 @@ func ConstructCubeletReq(ctx context.Context, req *types.CreateCubeSandboxReq) (
 		RuntimeHandler:    req.RuntimeHandler,
 		Namespace:         req.Namespace,
 		CubeNetworkConfig: mapCubeNetworkConfig(req.CubeNetworkConfig),
+	}
+	if !IsEvacuationReplay(ctx) {
+		// Pre-generate the idle policy ID so Cubelet arms its per-sandbox timer
+		// immediately on Create and Master persists the exact same ID in Redis.
+		out.Annotations[idleAnnoPolicyID] = uuid.NewString()
+		out.Annotations[idleAnnoTimeoutSeconds] = strconv.Itoa(timeoutSeconds)
 	}
 	if b, ok, err := constants.OptionalSnapshotBackend(req.Backend); err == nil && ok {
 		out.Backend = b
@@ -576,9 +585,10 @@ func getExposedPorts(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandbo
 	}
 	return nil
 }
+
 func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 
-	for _, cnt := range req.Containers {
+	for i, cnt := range req.Containers {
 		if cnt.Resources == nil {
 			return errors.New("request Resources nil")
 		}
@@ -632,7 +642,7 @@ func checkAndGetContainers(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 		if err := checkAndGetProbe(c, cnt); err != nil {
 			return err
 		}
-		if err := checkAndGetContainerAnnotation(c, cnt); err != nil {
+		if err := checkAndGetContainerAnnotation(c, cnt, i == 0); err != nil {
 			return err
 		}
 		if err := checkAndGetContainerHooks(c, cnt); err != nil {
@@ -669,7 +679,33 @@ func checkAndGetImageSpec(c *cubebox.ContainerConfig, cnt *types.Container) erro
 	return nil
 }
 
-func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container) error {
+// ValidateVMKernelCmdline validates and normalizes the guest kernel cmdline
+// annotation using the shared pkgs/kernelcmdline policy.
+func ValidateVMKernelCmdline(raw string) (string, error) {
+	return kernelcmdline.Validate(raw)
+}
+
+func checkAndGetContainerAnnotation(c *cubebox.ContainerConfig, cnt *types.Container,
+	isFirst bool) error {
+	// This annotation is outside the cube.master.* namespace and is not passed
+	// through by the generic annotation filter; validate it before CubeShim sees it.
+	if raw, ok := cnt.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		// The cmdline is sandbox-wide and only first-container annotations are copied,
+		// so a value on any other container would be silently dropped.
+		if !isFirst {
+			return fmt.Errorf("annotation %q must be set on the first container; "+
+				"the guest kernel command line is sandbox-wide",
+				constants.CubeAnnotationVMKernelCmdlineAppend)
+		}
+		filtered, err := ValidateVMKernelCmdline(raw)
+		if err != nil {
+			return err
+		}
+		if filtered != "" {
+			c.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend] = filtered
+		}
+	}
+
 	for k, v := range cnt.Annotations {
 
 		if !strings.HasPrefix(k, "cube.") &&
@@ -969,6 +1005,8 @@ func checkAndGetVolumes(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSan
 	return nil
 }
 
+var errVolumeNotFound = errors.New("volume not found")
+
 // resolveVolumeRecord looks up a VolumeRecord by volumeID from the DB.
 func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 	var record dbmodels.VolumeRecord
@@ -977,7 +1015,7 @@ func resolveVolumeRecord(volumeID string) (*dbmodels.VolumeRecord, error) {
 		First(&record).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("volume not found: %s", volumeID)
+			return nil, fmt.Errorf("%w: %s", errVolumeNotFound, volumeID)
 		}
 		return nil, fmt.Errorf("db error: %w", err)
 	}
@@ -1017,6 +1055,13 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 		return errors.New("annotation param is nil")
 	}
 
+	// This annotation is read from the first container, with no sandbox-request
+	// passthrough; reject a sandbox-level value rather than silently dropping it.
+	if _, ok := req.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; ok {
+		return fmt.Errorf("annotation %q must be set on the first container, not the sandbox request",
+			constants.CubeAnnotationVMKernelCmdlineAppend)
+	}
+
 	if out.Annotations == nil {
 		out.Annotations = make(map[string]string)
 	}
@@ -1051,7 +1096,11 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 	if v, ok := req.Annotations[constants.CubeAnnotationsInsRegion]; !ok || v == "" {
 		out.Annotations[constants.CubeAnnotationsInsRegion] = config.GetConfig().Log.Region
 	}
-	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, req.CreateTimeEnvVars); err != nil {
+	envdEnvs, err := envdInitEnvVars(req)
+	if err != nil {
+		return err
+	}
+	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, envdEnvs); err != nil {
 		return err
 	}
 	return nil
@@ -1086,12 +1135,19 @@ func setCreateTimeEnvVarsAnnotation(out map[string]string, envVars map[string]st
 // lets a client pin cube.master.pause.snapshot.id on a running sandbox
 // and make CleanupTemplate no-op for another tenant's pause catalog.
 func rejectUserCubeMasterAnnotation(key string) bool {
-	switch strings.TrimSpace(key) {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, idleAnnoPrefix) {
+		return true
+	}
+	switch trimmed {
 	case constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
-		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt:
+		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
+		constants.CubeAnnotationRuntimeCAEnv,
+		constants.CubeAnnotationCreateTimeEnvVars,
+		resumeRequestIDLabel:
 		return true
 	default:
 		return false
@@ -1151,7 +1207,13 @@ func collectMemoryOption(req *types.DeleteCubeSandboxReq, out *cubebox.DestroyCu
 		out.Annotations[constants.CubeAnnotationCollectMemOnExit] = v
 	}
 }
-func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+
+// SafePrintCreateCubeSandboxReq clones req, redacts sensitive credentials and
+// plugin private_data annotations, and formats it for logging.
+func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
 	tmpReq := &types.CreateCubeSandboxReq{}
 	tmpData, _ := types.FastestJsoniter.Marshal(req)
 	types.FastestJsoniter.Unmarshal(tmpData, tmpReq)
@@ -1165,6 +1227,7 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
+	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
 		if v.Image.Token != "" {
@@ -1188,6 +1251,23 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		}
 	}
 	return utils.InterfaceToString(tmpReq)
+}
+
+// SafePrintDeleteCubeSandboxReq clones req, redacts any plugin private_data
+// annotations carried on the destroy request, and formats it for logging.
+func SafePrintDeleteCubeSandboxReq(req *types.DeleteCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
+	tmpReq := *req
+	if req.Annotations != nil {
+		tmpReq.Annotations = maps.Clone(req.Annotations)
+		if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
+			tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
+		}
+		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	}
+	return utils.InterfaceToString(&tmpReq)
 }
 
 func safePrintCreateCubeSandboxRes(rsp *types.CreateCubeSandboxRes) string {

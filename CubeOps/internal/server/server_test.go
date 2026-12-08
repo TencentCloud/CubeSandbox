@@ -5,6 +5,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -275,5 +279,31 @@ func TestCubeopsRecovery_NoDoubleWriteWhenHandlerAlreadyWrote(t *testing.T) {
 	}
 	if !strings.Contains(oc.buf.String(), "panic recovered") {
 		t.Errorf("expected cubelog to record \"panic recovered\"; got:\n%s", oc.buf.String())
+	}
+}
+
+// TestDispositionRoutesRegistered: the node failure workflow exposes four
+// actions on both the internal and authenticated API.
+func TestDispositionRoutesRegistered(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{}
+
+	nodeSvc, err := nodemanagement.New(context.Background(), nil, nodemanagement.DefaultDeclaredVersionInfo())
+	if err != nil {
+		t.Fatalf("node service: %v", err)
+	}
+	s := &Server{cfg: cfg, store: &store.Store{}, nodeSvc: nodeSvc}
+
+	routes := make(map[string]bool)
+	for _, route := range s.buildRouter().Routes() {
+		routes[route.Method+" "+route.Path] = true
+	}
+	for _, prefix := range []string{"/internal/v1", "/api/v1"} {
+		for _, suffix := range []string{"down", "recovery", "sandboxes/destroy", "evacuations"} {
+			want := "POST " + prefix + "/nodes/:nodeID/" + suffix
+			if !routes[want] {
+				t.Fatalf("route %q not registered; got %v", want, routes)
+			}
+		}
 	}
 }

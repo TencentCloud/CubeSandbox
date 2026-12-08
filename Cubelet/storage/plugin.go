@@ -7,6 +7,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -133,10 +134,34 @@ type Config struct {
 // Users may tune `[log]` and `[cow.s3]` (s3lvol enable / socket); reflink
 // `root_dir` and s3 `state_dir` are derived from `data_path`.
 type CowInlineConfig struct {
-	Log     CowLogConfig     `toml:"log"`
-	Backend CowBackendConfig `toml:"-"`
-	S3      CowS3UserConfig  `toml:"s3"`
-	JFS     CowJFSUserConfig `toml:"jfs"`
+	Log      CowLogConfig          `toml:"log"`
+	Backend  CowBackendConfig      `toml:"-"`
+	S3       CowS3UserConfig       `toml:"s3"`
+	JFS      CowJFSUserConfig      `toml:"jfs"`
+	Cubestor CowCubestorUserConfig `toml:"cubestor"`
+}
+
+// CowCubestorUserConfig configures the cubestord local-overlay backend over a
+// shared POSIX directory. It is deliberately opt-in.
+type CowCubestorUserConfig struct {
+	Enable bool `toml:"enable"`
+	// ConfigPath is the cubestor.conf consumed by both cubestord and
+	// cubestorcli. It carries socket, local-dir and shared-dir, so Cubelet's
+	// calls only name the operation and the object.
+	ConfigPath       string `toml:"config_path"`
+	CubestorCLIPath  string `toml:"cubestorcli_path"`
+	SocketPath       string `toml:"socket_path"`
+	LocalDir         string `toml:"local_dir"`
+	SharedDir        string `toml:"shared_dir"`
+	CommandTimeoutMS uint64 `toml:"command_timeout_ms"`
+	// SyncTimeoutMS overrides the bound for `cubestorcli sync` alone, which
+	// merges the local overlay into the shared image. Zero uses the 5 minute
+	// default; a non-zero value replaces it (raising or lowering it) without
+	// touching CommandTimeoutMS.
+	SyncTimeoutMS uint64 `toml:"sync_timeout_ms"`
+	// VerifyCRC enables per-page CRC32C checksums by passing --verify to
+	// `cubestorcli create`. Defaults to false.
+	VerifyCRC bool `toml:"verify_crc"`
 }
 
 // CowJFSUserConfig is the operator-facing `[cow.jfs]` block. backend=jfs
@@ -464,6 +489,25 @@ func init() {
 			SetSnapshotCatalogRootsFor(cow.BackendS3, catalogKindRoots(cow.BackendS3)...)
 			if localStorage.config.jfsConfigured() {
 				SetSnapshotCatalogRootsFor(cow.BackendJFS, catalogKindRoots(cow.BackendJFS)...)
+			}
+			if localStorage.config.Cow.Cubestor.Enable {
+				SetSnapshotCatalogRootsFor(cow.BackendCubestor, catalogKindRoots(cow.BackendCubestor)...)
+				cubestor, err := newCubestorStore(localStorage.config)
+				switch {
+				case err == nil:
+					localStorage.cubestorManager = cubestor
+					CubeLog.Infof("cubestor storage initialized: socket=%s local=%s shared=%s",
+						cubestor.socketPath, cubestor.localDir, cubestor.sharedDir)
+				case errors.Is(err, ErrCubestorNotReady):
+					// Enabling the backend is a two-step rollout: cubestor.conf
+					// only appears once cubestor/init.sh and mount.sh have
+					// run. Until then xfs/s3/jfs must keep working, so this is a
+					// warning rather than a boot failure. cubestor requests fail
+					// with ErrCubestorNotReady; mounting restarts Cubelet.
+					CubeLog.Warnf("cubestor storage enabled but not ready yet: %v", err)
+				default:
+					return nil, fmt.Errorf("initialize cubestor storage: %w", err)
+				}
 			}
 			localStorage.initJFSCow(ic.Context)
 

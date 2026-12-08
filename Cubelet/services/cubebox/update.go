@@ -6,8 +6,10 @@ package cubebox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -16,7 +18,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
@@ -60,7 +61,7 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		InstanceID:   req.SandboxID,
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
-	log.G(ctx).Errorf("Update:%s", utils.InterfaceToString(req))
+	log.G(ctx).Infof("Update:%s", redactUpdateRequest(req))
 	start := time.Now()
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {
@@ -115,12 +116,43 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 			return rsp, nil
 		}
+		if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+			switch action {
+			case constants.UpdateActionAttachVolumeStatus:
+				return s.attachVolumeStatus(ctx, req, nil, rsp)
+			case constants.UpdateActionAttachVolume:
+				markHotplugAdmission(rsp, storage.HotplugPrepare{NotStarted: true})
+			}
+		}
 		rsp.Ret.RetMsg = err.Error()
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
 	rt.CalleeAction = action
 	switch action {
+	case "idle_sync":
+		if s.idle == nil || req.Annotations[idleNodeKey] != s.idle.node {
+			reason := "idle_control_disabled"
+			if s.idle != nil {
+				reason = "node_mismatch"
+			}
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %s", req.SandboxID, reason)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = reason
+			return rsp, nil
+		}
+		secs, parseErr := strconv.ParseInt(req.Annotations[idleTimeoutSecondsKey], 10, 64)
+		if parseErr != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+			rsp.Ret.RetMsg = "invalid timeout_seconds"
+			return rsp, nil
+		}
+		if err := s.idle.ArmFromSync(sb, req.Annotations[idlePolicyKey], secs); err != nil {
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %v", req.SandboxID, err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+		}
+		return rsp, nil
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -138,6 +170,10 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return res, err
 	case constants.UpdateActionNetwork:
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolume:
+		return s.attachVolume(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolumeStatus:
+		return s.attachVolumeStatus(ctx, req, sb, rsp)
 	case constants.UpdateActionResume:
 		// Resume is Master Create(same sandboxID from pause snap), not Update(resume).
 		rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"
@@ -210,100 +246,6 @@ func resumeTaskLocked(ctx context.Context, sb *cubeboxstore.CubeBox, task resume
 		ret:     &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 		running: true,
 	}
-}
-
-// resumeAdmissionInputs sizes the incremental demand of a Create-from-pause
-// and resolves the quota it is checked against. There is exactly one live
-// admission path in production (admitAndReserveResume in resume_admission.go);
-// the old Update(resume) path was removed, so keeping a second implementation
-// here would only let the two drift apart.
-type resumeAdmission struct {
-	needMemMB     int64
-	needCPUMilli  int64
-	memQuotaMB    int64
-	cpuQuotaMilli int64
-}
-
-// resumeAdmissionState says whether the inputs can be compared at all.
-type resumeAdmissionState int
-
-const (
-	// resumeAdmissionCheck: the policy is on and the demand is known.
-	resumeAdmissionCheck resumeAdmissionState = iota
-	// resumeAdmissionOff: the policy is off, so a paused sandbox kept its full
-	// quota and resume is guaranteed — no check at all.
-	resumeAdmissionOff
-	// resumeAdmissionUnsizable: the policy is on but the demand cannot be
-	// sized. Callers fail closed rather than admit an unknown demand.
-	resumeAdmissionUnsizable
-)
-
-func resumeAdmissionInputs(sb *cubeboxstore.CubeBox, hostQuota config.HostConfigQuota, releaseRatio float64) (resumeAdmission, resumeAdmissionState) {
-	releaseRatio = clampRatio(releaseRatio)
-	if releaseRatio <= 0 {
-		return resumeAdmission{}, resumeAdmissionOff
-	}
-	if sb == nil || sb.ResourceWithOverHead == nil {
-		return resumeAdmission{}, resumeAdmissionUnsizable
-	}
-	in := resumeAdmission{
-		// Node registration reports the *resolved* quota as Capacity/Allocatable:
-		// it falls back to node capacity / host RAM when mcpu_limit or mem_limit
-		// is unset. Reading the raw values here would leave both dimensions
-		// unbounded on the default config and silently disable the guard.
-		cpuQuotaMilli: config.ResolvedHostQuotaCPUMilli(hostQuota),
-		memQuotaMB:    config.ResolvedHostQuotaMemMB(hostQuota),
-	}
-	// Only the released fraction is the incremental demand of resuming: while
-	// paused the sandbox still contributes (1-ratio) of its quota to
-	// aggregateSandboxResources, so a full reservation adds back just `ratio`.
-	in.needMemMB, in.needCPUMilli = resumeDemand(sb.ResourceWithOverHead, releaseRatio)
-	return in, resumeAdmissionCheck
-}
-
-// resumeDemand returns the incremental CPU/memory a resume re-adds to the node
-// under releaseRatio. While paused, the sandbox already contributes (1-ratio)
-// of its quota to aggregateAllocated, so resuming it (a full reservation) only
-// adds back the released `ratio` fraction. The memory side scales at byte
-// precision and truncates to MB only at the very end, identical to
-// aggregateSandboxResources, so the admission and accounting paths cannot
-// disagree by a sub-MB rounding gap. Callers must pass a clamped ratio.
-func resumeDemand(r *cubeboxstore.ResourceWithOverHead, releaseRatio float64) (needMemMB, needCPUMilli int64) {
-	needMemMB = bytesToMB(scaleInt64(r.HostMemQ.Value(), releaseRatio))
-	needCPUMilli = scaleInt64(r.HostCpuQ.MilliValue(), releaseRatio)
-	return needMemMB, needCPUMilli
-}
-
-// resumeQuotaCheck bundles the post-resume quota inputs so call sites name each
-// value explicitly (six positional int64s are easy to transpose) and future
-// dimensions (e.g. disk) can be added without reshuffling arguments.
-type resumeQuotaCheck struct {
-	usedMemMB, needMemMB, memQuotaMB          int64
-	usedCPUMilli, needCPUMilli, cpuQuotaMilli int64
-}
-
-// resumeQuotaRejection is the pure decision behind admitAndReserveResume: it returns a
-// non-empty human-readable reason when bringing a paused sandbox back would
-// push the node past its CPU or memory quota, or "" when the resume fits. A
-// non-positive quota means "unbounded" for that dimension and is skipped, which
-// matches how the rest of the cubelet treats an unset host quota.
-func resumeQuotaRejection(c resumeQuotaCheck) string {
-	// NOTE: these two reason formats are an explicit cross-language contract:
-	// the WebUI parses them by regex in web/src/lib/sandboxActionError.ts
-	// (formatSandboxActionError) to render the localized capacity banner. Keep
-	// the exact wording ("need %dMB + used %dMB > mem quota %dMB" and the "%dm"
-	// CPU variant) in sync with that regex, or the frontend silently falls back
-	// to a generic message. TestResumeQuotaRejectionMessageFormat locks the
-	// format on this side.
-	if c.memQuotaMB > 0 && c.usedMemMB+c.needMemMB > c.memQuotaMB {
-		return fmt.Sprintf("need %dMB + used %dMB > mem quota %dMB",
-			c.needMemMB, c.usedMemMB, c.memQuotaMB)
-	}
-	if c.cpuQuotaMilli > 0 && c.usedCPUMilli+c.needCPUMilli > c.cpuQuotaMilli {
-		return fmt.Sprintf("need %dm + used %dm > cpu quota %dm",
-			c.needCPUMilli, c.usedCPUMilli, c.cpuQuotaMilli)
-	}
-	return ""
 }
 
 // Upper bound for the Pause/Resume ttrpc calls. 30s is used because cubeshim

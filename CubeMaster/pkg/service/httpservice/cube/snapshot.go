@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -783,12 +784,7 @@ func deleteSnapshot(r *http.Request, rt *CubeLog.RequestTrace, snapshotID string
 var errSandboxNotFound = errors.New("sandbox not found")
 
 func resolveSandboxHost(ctx context.Context, requestID, sandboxID string) (string, string, error) {
-	hostIP := ""
-	hostID := ""
-	if cache := localcache.GetSandboxCache(sandboxID); cache != nil {
-		hostIP = cache.HostIP
-		hostID = cache.HostID
-	}
+	hostID, hostIP, _ := sandbox.SandboxHost(ctx, sandboxID)
 	if hostIP == "" {
 		infoRsp := sandbox.SandboxInfo(ctx, &types.GetCubeSandboxReq{
 			RequestID: requestID,
@@ -834,6 +830,10 @@ func snapshotErrorCode(err error) int {
 		return int(errorcode.ErrorCode_DBError)
 	case isMySQLLockError(err):
 		return int(errorcode.ErrorCode_DBError)
+	case errors.Is(err, sandboxlock.ErrLockNotAcquired):
+		return int(errorcode.ErrorCode_Conflict)
+	case errors.Is(err, sandboxlock.ErrRedisUnavailable):
+		return int(errorcode.ErrorCode_MasterUnavailable)
 	case errors.Is(err, context.DeadlineExceeded):
 		return int(errorcode.ErrorCode_MasterInternalError)
 	}

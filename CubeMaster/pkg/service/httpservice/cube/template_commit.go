@@ -116,12 +116,7 @@ func handleSandboxCommitAction(c *gin.Context) {
 		})
 		return
 	}
-	hostIP := ""
-	hostID := ""
-	if cache := localcache.GetSandboxCache(req.SandboxID); cache != nil {
-		hostIP = cache.HostIP
-		hostID = cache.HostID
-	}
+	hostID, hostIP, _ := sandbox.SandboxHost(c.Request.Context(), req.SandboxID)
 	if hostIP == "" {
 		infoRsp := sandbox.SandboxInfo(c.Request.Context(), &types.GetCubeSandboxReq{
 			RequestID: req.RequestID,
@@ -258,6 +253,9 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		status = "error"
 	}
 	message := job.Phase
+	if step := job.BuildStepText(); step != "" && status == "building" {
+		message += ": " + step
+	}
 	if job.ErrorMessage != "" {
 		message = job.ErrorMessage
 	}

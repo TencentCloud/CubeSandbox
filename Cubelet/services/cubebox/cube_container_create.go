@@ -56,6 +56,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/uid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/kernelcmdline"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
@@ -131,7 +132,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) error 
 	defer func() {
 		if CubeLog.GetLevel() == CubeLog.DEBUG {
 			log.G(ctx).WithFields(CubeLog.Fields{
-				"req":      log.WithJsonValue(realReq),
+				"req":      log.WithJsonValue(redactRunReqForDebug(realReq)),
 				"duration": time.Since(startTime).String(),
 			}).Debugf("create sandbox %s", opts.SandboxID)
 		}
@@ -322,6 +323,13 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	if err := EnsureCubeBoxComponents(ctx, sandBox); err != nil {
 		return err
 	}
+	if storageInfoNeedsRootfsResize(flowOpts.StorageInfo) {
+		shimCap := l.resolveSandboxShimCapabilities(ctx, sandBox)
+		guestCap := l.resolveSandboxGuestCapabilities(ctx, sandBox)
+		if refusal := rootfsResizeRefusal(shimCap, guestCap); refusal != "" {
+			return ret.Err(errorcode.ErrorCode_PreConditionFailed, refusal)
+		}
+	}
 
 	if flowOpts.UserData != nil && flowOpts.UserData.K8sPod != nil {
 		sandBox.GetOrCreatePodConfig().SetK8sPod(ctx, flowOpts.UserData.K8sPod)
@@ -340,6 +348,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 				sandBox.Labels = map[string]string{}
 			}
 			sandBox.Labels[constants.MasterAnnotationPauseSnapshotID] = pauseID
+			if reqID := strings.TrimSpace(realReq.GetRequestID()); reqID != "" {
+				sandBox.Labels["cube.master.resume.request_id"] = reqID
+			}
 		}
 	}
 
@@ -428,6 +439,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		})
 	}
 
+	vmCgroupEnabled := !config.GetCommon().DisableVmCgroup && !constants.GetDisableVMCgroup(ctx)
+	syncUpdate := vmCgroupEnabled && needsSyncCgroupUpdate(sandBox.Annotations)
+
 	postStartBudget := templatePostStartTimeout
 	if err := func() (retE error) {
 		sandBox.Lock()
@@ -480,10 +494,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			if err != nil {
 				return fmt.Errorf("failed to run container %s: %w", param.ci.ID, err)
 			}
-			if err := runTemplatePostStart(param.ctxTmp, flowOpts, param.ci, &postStartBudget); err != nil {
-				return err
-			}
-			if err := l.doProbe(param.ctxTmp, param.cntrReq, param.ci); err != nil {
+			if err := l.finishStartedContainer(ctx, param, flowOpts, sandBox, syncUpdate, &postStartBudget); err != nil {
 				return err
 			}
 			err = l.cbriManager.PostCreateContainer(ctx, sandBox, param.ci)
@@ -523,7 +534,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		}()
 	}
 
-	if !config.GetCommon().DisableVmCgroup && !constants.GetDisableVMCgroup(ctx) {
+	if vmCgroupEnabled && !syncUpdate {
 		for _, ci := range sandBox.AllContainers() {
 			if err := updateCgroup(ctx, ci); err != nil {
 				sanboxlog.Errorf("failed to update container %v cgroup: %v", ci.ID, err)
@@ -532,6 +543,27 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	}
 
 	return nil
+}
+
+func (l *local) finishStartedContainer(
+	ctx context.Context,
+	param createContainerParam,
+	flowOpts *workflow.CreateContext,
+	sandBox *cubeboxstore.CubeBox,
+	syncUpdate bool,
+	postStartBudget *time.Duration,
+) error {
+	if syncUpdate {
+		if err := updateCgroupSync(ctx, param.ci, sandBox.Annotations); err != nil {
+			log.G(ctx).Errorf("failed to update resized container %v cgroup: %v", param.ci.ID, err)
+			return ret.Errorf(errorcode.ErrorCode_SetCubeboxCgroupLimitFailed,
+				"update resized container %v cgroup: %v", param.ci.ID, err)
+		}
+	}
+	if err := runTemplatePostStart(param.ctxTmp, flowOpts, param.ci, postStartBudget); err != nil {
+		return err
+	}
+	return l.doProbe(param.ctxTmp, param.cntrReq, param.ci)
 }
 
 func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info) {
@@ -546,9 +578,7 @@ func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info)
 
 func (l *local) cleanupAfterEnvdInitFailure(flowOpts *workflow.CreateContext,
 	realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
-	// CubeMaster already compensates create failures on the main path, but
-	// cubelet workflow failover skips PreConditionFailed and runtime-local
-	// callers still benefit from immediate teardown close to the runtime.
+	// Local teardown after envd init fails.
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), envdInitCleanupTimeout)
 	defer cancel()
 	if sandBox.Namespace != "" {
@@ -585,7 +615,7 @@ func (l *local) genSandboxOptions(ctx context.Context, realReq *cubebox.RunCubeS
 	if !flowOpts.IsRetoreSnapshot() {
 		additionalSandboxOpt, err = WithCubeFsAnnotation(ctx, realReq, sandBox)
 		if err != nil {
-			return nil, fmt.Errorf("failed to set cube fs annotation opt: %w", err)
+			return nil, ret.WrapWithDefaultError(err, errorcode.ErrorCode_InvalidParamFormat)
 		}
 	}
 
@@ -816,9 +846,9 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 	return nil
 }
 
-// hostDirRootfsMounts renders the plan as container rootfs mounts, for creates
-// that build new containers; memory restore and template builds use other
-// transports. The source is the volume's channel name, resolved by the shim.
+// hostDirRootfsMounts renders the plan as container rootfs mounts for creates
+// that build a new container. Memory restore and template builds use the
+// propagation annotations instead. The source is the legacy channel name.
 func hostDirRootfsMounts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]virtiofs.CubeRootfsMount, error) {
 	if flowOpts == nil || flowOpts.StorageInfo == nil {
 		return nil, nil
@@ -906,7 +936,7 @@ func WithCubeFsAnnotation(ctx context.Context,
 			return nil, err
 		}
 		if limit != nil {
-			virtiofsConfig.RateLimiter = *limit
+			virtiofsConfig.RateLimiter = limit
 		}
 
 		if sandBox.VirtiofsMap == nil {
@@ -929,7 +959,14 @@ func WithCubeFsAnnotation(ctx context.Context,
 			s.Annotations = make(map[string]string)
 		}
 		for k, v := range sandBox.FirstContainer().Annotations {
-			s.Annotations[k] = v
+			if k == constants.AnnotationVMKernelCmdlineAppend {
+				if err := kernelcmdline.ValidateUserParams(v); err != nil {
+					return err
+				}
+			}
+			if err := kernelcmdline.MergeAnnotation(s.Annotations, k, v); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -1452,54 +1489,122 @@ func setCgroup(ctx context.Context, pid uint32, group string) {
 	log.G(ctx).Debugf("set cgroup proc success, pid: %d, cgroup: %s", pid, group)
 }
 
-func updateCgroup(ctx context.Context, ci *cubeboxstore.Container) error {
-	cpuStr := ci.Config.GetResources().GetCpuLimit()
-	if cpuStr == "" {
-		cpuStr = ci.Config.GetResources().GetCpu()
+func buildContainerLinuxResources(res *cubebox.Resource) (*specs.LinuxResources, error) {
+	if res == nil {
+		return nil, nil
 	}
-	if cpuStr != "" {
-		cpuQ, err := resource.ParseQuantity(cpuStr)
-		if err != nil {
-			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat,
-				"cpu resource:%s", err.Error())
-		}
-		var (
-			period = uint64(100000)
-			quota  = cpuQ.MilliValue() * 100
-		)
-		res := &specs.LinuxResources{
-			CPU: &specs.LinuxCPU{
-				Quota:  &quota,
-				Period: &period,
-			},
-		}
-		go func(ctx context.Context) {
-			namespace, err := namespaces.NamespaceRequired(ctx)
-			if err != nil {
-				log.G(ctx).Fatal(err.Error())
-				return
-			}
-			ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
+	cpuStr := res.GetCpuLimit()
+	if cpuStr == "" {
+		cpuStr = res.GetCpu()
+	}
+	if cpuStr == "" {
+		return nil, nil
+	}
+	cpuQ, err := resource.ParseQuantity(cpuStr)
+	if err != nil {
+		return nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "cpu resource:%s", err.Error())
+	}
+	period := uint64(100000)
+	quota := cpuQ.MilliValue() * 100
+	return &specs.LinuxResources{
+		CPU: &specs.LinuxCPU{Quota: &quota, Period: &period},
+	}, nil
+}
 
-			ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
-			ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
-			defer cancel()
-			defer recov.HandleCrash(func(panicError interface{}) {
-				err = fmt.Errorf("update Resources panic :%v,stack:%s", panicError, string(debug.Stack()))
-				log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
-			})
-			t, err := ci.Container.Task(ctxTmp, nil)
-			if err != nil && !errdefs.IsNotFound(err) {
-				log.G(ctxTmp).Fatalf("Update Resources, load task %q:%v", ci.Container.ID(), err)
-			}
-			if err == nil {
-				if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
-					log.G(ctxTmp).Fatalf("Update Resources error:%v", err)
-				}
-			}
-		}(ctx)
+// buildResizedContainerLinuxResources builds the container cgroup update for a
+// post-restore resized sandbox. Memory.Limit is included only when the target
+// memory exceeds the snapshot's boot memory, leaving CPU-only resizes and
+// ordinary sandboxes without a Memory.Limit write.
+func buildResizedContainerLinuxResources(res *cubebox.Resource, annotations map[string]string) (*specs.LinuxResources, error) {
+	out, err := buildContainerLinuxResources(res)
+	if err != nil {
+		return nil, err
+	}
+	bootMemMB, err := strconv.ParseInt(strings.TrimSpace(annotations[constants.MasterAnnotationVMSnapshotMemoryMB]), 10, 64)
+	if err != nil || bootMemMB <= 0 {
+		return out, nil
+	}
+	memStr := res.GetMemLimit()
+	if memStr == "" {
+		memStr = res.GetMem()
+	}
+	if memStr == "" {
+		return out, nil
+	}
+	memQ, err := resource.ParseQuantity(memStr)
+	if err != nil {
+		return nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "mem resource:%s", err.Error())
+	}
+	limit := memQ.Value()
+	if limit <= bootMemMB*1024*1024 {
+		return out, nil
+	}
+	if out == nil {
+		out = &specs.LinuxResources{}
+	}
+	out.Memory = &specs.LinuxMemory{Limit: &limit}
+	return out, nil
+}
+
+// needsSyncCgroupUpdate reports whether container cgroup limits should be
+// applied synchronously before startup hooks run: true only when this sandbox
+// overrode the template's resource spec (stamped via snapshot boot-spec
+// annotations), leaving unresized sandboxes on the original async CPU-only path.
+func needsSyncCgroupUpdate(annotations map[string]string) bool {
+	if len(annotations) == 0 {
+		return false
+	}
+	return strings.TrimSpace(annotations[constants.MasterAnnotationVMSnapshotCPU]) != "" ||
+		strings.TrimSpace(annotations[constants.MasterAnnotationVMSnapshotMemoryMB]) != ""
+}
+
+func applyContainerCgroupUpdate(ctx context.Context, ci *cubeboxstore.Container, res *specs.LinuxResources, ignoreNotFound bool) error {
+	namespace, err := namespaces.NamespaceRequired(ctx)
+	if err != nil {
+		return err
+	}
+	ctxTmp := CubeLog.WithRequestTrace(context.Background(), CubeLog.GetTraceInfo(ctx))
+	ctxTmp = namespaces.WithNamespace(ctxTmp, namespace)
+	ctxTmp, cancel := context.WithTimeout(ctxTmp, 2*time.Second)
+	defer cancel()
+
+	t, err := ci.Container.Task(ctxTmp, nil)
+	if err != nil {
+		if ignoreNotFound && errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("load task %q: %w", ci.Container.ID(), err)
+	}
+	if err := t.Update(ctxTmp, containerd.WithResources(res)); err != nil {
+		return err
 	}
 	return nil
+}
+
+func updateCgroupSync(ctx context.Context, ci *cubeboxstore.Container, annotations map[string]string) error {
+	res, err := buildResizedContainerLinuxResources(ci.Config.GetResources(), annotations)
+	if err != nil || res == nil {
+		return err
+	}
+	return applyContainerCgroupUpdate(ctx, ci, res, false)
+}
+
+func updateCgroup(ctx context.Context, ci *cubeboxstore.Container) error {
+	res, err := buildContainerLinuxResources(ci.Config.GetResources())
+	if err != nil || res == nil {
+		return err
+	}
+	go runAsyncContainerCgroupUpdate(ctx, ci, res)
+	return nil
+}
+
+func runAsyncContainerCgroupUpdate(ctx context.Context, ci *cubeboxstore.Container, res *specs.LinuxResources) {
+	defer recov.HandleCrash(func(panicError interface{}) {
+		log.G(ctx).Errorf("update container %q cgroup panic: %v, stack: %s", ci.ID, panicError, string(debug.Stack()))
+	})
+	if err := applyContainerCgroupUpdate(ctx, ci, res, true); err != nil {
+		log.G(ctx).Errorf("update container %q cgroup failed: %v", ci.ID, err)
+	}
 }
 
 func (l *local) runContainer(

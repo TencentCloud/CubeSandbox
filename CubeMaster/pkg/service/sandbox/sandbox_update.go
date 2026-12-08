@@ -31,13 +31,12 @@ type updateStages struct {
 	runtime  string
 	finalize string
 	active   trace.Span
-	cur      context.Context
 }
 
 type updateStagesKey struct{}
 
 func startUpdateStages(ctx context.Context, action string, attrs ...attribute.KeyValue) (*updateStages, context.Context) {
-	s := &updateStages{root: ctx, cur: ctx}
+	s := &updateStages{root: ctx}
 	switch action {
 	case "pause":
 		s.prepare, s.runtime, s.finalize = telemetry.SpanSandboxPausePrepare,
@@ -56,7 +55,6 @@ func (s *updateStages) enter(base context.Context, name string, attrs ...attribu
 	stageCtx, span := telemetry.StartIfTraced(telemetry.DetachTrace(base, s.root), name,
 		trace.WithAttributes(attrs...))
 	s.active = span
-	s.cur = stageCtx
 	return context.WithValue(stageCtx, updateStagesKey{}, s)
 }
 
@@ -78,13 +76,6 @@ func (s *updateStages) annotate(attrs ...attribute.KeyValue) {
 func updateStagesFrom(ctx context.Context) *updateStages {
 	s, _ := ctx.Value(updateStagesKey{}).(*updateStages)
 	return s
-}
-
-func currentStageCtx(ctx context.Context) context.Context {
-	if s := updateStagesFrom(ctx); s != nil && s.cur != nil {
-		return s.cur
-	}
-	return ctx
 }
 
 func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
@@ -139,7 +130,6 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		return
 	}
 
-	// Covers API pause/resume and CLM auto-pause/auto-resume (both hit Update).
 	// Hold until pause/resume reaches a terminal Master outcome; concurrent
 	// delete/resume/pause on the same sandboxID must wait or Conflict.
 	lockOpts := sandboxlock.Options{Value: req.Action}
@@ -153,17 +143,8 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
-		var hostID, hostIP string
-		if v := localcache.GetSandboxCache(req.SandboxID); v != nil {
-			hostID = v.HostID
-			hostIP = v.HostIP
-		} else if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, req.SandboxID); ok {
-			hostID = proxyMap.HostID
-			hostIP = proxyMap.HostIP
-		} else if id, ip, ok := resolvePauseHost(ctx, req.SandboxID); ok {
-			hostID = id
-			hostIP = ip
-		} else {
+		hostID, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
+		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -179,9 +160,6 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 			*rsp = *pauseSandbox(ctx, req, hostID, hostIP)
 		case "resume":
 			*rsp = *resumeFromPauseSnapshot(ctx, req, hostIP)
-			if rsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
-				publishUpdateTimeout(currentStageCtx(ctx), req)
-			}
 		}
 		return nil
 	})
@@ -189,22 +167,6 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		applyLifecycleLockError(rsp, err)
 	}
 	return
-}
-
-// publishUpdateTimeout persists a resume-supplied timeout into lifecycle
-// metadata once the sandbox is running again. A positive Timeout replaces the
-// stored timeout and opens a new window from now; -1 (NeverTimeout) marks the
-// sandbox as never expiring. Nil or 0 keeps the stored timeout unchanged.
-// Best effort by design: metadata failures are logged and never alter the
-// already-successful resume response.
-func publishUpdateTimeout(ctx context.Context, req *types.UpdateRequest) {
-	if req == nil || req.Action != "resume" || req.Timeout == nil || *req.Timeout == 0 {
-		return
-	}
-	// refreshTimeoutMeta updates lifecycle metadata through the timeout
-	// provider. Resume does not return endAt, so the computed value is
-	// intentionally ignored.
-	refreshTimeoutMeta(ctx, req.SandboxID, *req.Timeout)
 }
 
 func applyLifecycleLockError(rsp *types.Res, err error) {
@@ -274,8 +236,8 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		hostIP, ok := resolveSandboxHostIP(ctx, req.SandboxID)
-		if !ok {
+		_, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
+		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -346,14 +308,42 @@ func persistSandboxNetworkSpec(ctx context.Context, req *types.UpdateNetworkRequ
 	}
 }
 
-// resolveSandboxHostIP finds the node currently hosting the sandbox, trying the
-// same sources as the pause/resume path.
-func resolveSandboxHostIP(ctx context.Context, sandboxID string) (string, bool) {
-	if v := localcache.GetSandboxCache(sandboxID); v != nil {
-		return v.HostIP, true
+// hostSource reports which backing store answered a host resolution.
+type hostSource int
+
+const (
+	hostSourceNone hostSource = iota
+	hostSourceRoute
+	hostSourcePause
+)
+
+// resolveSandboxHost tries the route, then the pause binding.
+func resolveSandboxHost(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
+	if hostID, hostIP, ok := SandboxHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourceRoute
 	}
-	if proxyMap, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok {
-		return proxyMap.HostIP, true
+	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourcePause
 	}
-	return resolvePauseHostIP(ctx, sandboxID)
+	return "", "", hostSourceNone
+}
+
+// resolveSandboxHostAuthoritative reads the shared route, with the pause-binding
+// fallback.
+func resolveSandboxHostAuthoritative(ctx context.Context, sandboxID string) (hostID, hostIP string, source hostSource) {
+	if res := sandboxRouteAuthoritative(ctx, sandboxID); res.Host.IP != "" {
+		return res.Host.ID, res.Host.IP, hostSourceRoute
+	}
+	if hostID, hostIP, ok := pauseBindingHost(ctx, sandboxID); ok {
+		return hostID, hostIP, hostSourcePause
+	}
+	return "", "", hostSourceNone
+}
+
+// ResolveEventHostIP returns the sandbox's node. Not inlined for gomonkey tests.
+//
+//go:noinline
+func ResolveEventHostIP(ctx context.Context, sandboxID string) (hostIP string, fromPause bool) {
+	_, hostIP, source := resolveSandboxHost(ctx, sandboxID)
+	return hostIP, source == hostSourcePause
 }

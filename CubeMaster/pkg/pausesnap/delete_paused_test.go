@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"gorm.io/gorm"
@@ -135,6 +137,18 @@ func TestBeginCompletePersistsBackendAndRemoteStatus(t *testing.T) {
 
 	_, err = Begin(ctx, "sb-bad", "node-1", "10.0.0.9", "cubebox", "nfs")
 	require.Error(t, err)
+}
+
+func TestMarkFailedWithVolumesRecordsReleasedIDs(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	seedPauseBinding(t, db, "sb", "snap", StatusCreating, "node-ip")
+
+	MarkFailedWithVolumes(context.Background(), "sb", "snap", "pause failed after detach",
+		[]string{"vol-a", "vol-a", ""})
+	rec, err := GetBySandbox(context.Background(), "sb")
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, rec.Status)
+	require.Equal(t, []string{"vol-a"}, rec.PluginVolumeIDs)
 }
 
 func TestTryDeletePausedNoBinding(t *testing.T) {
@@ -300,6 +314,65 @@ func TestTryDeletePausedRetriesDeleteFailedWithTombstone(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
+func TestDeleteRefusesUnknownStates(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, cleans := mockCubeletOK(t)
+	for _, state := range []string{"FUTURE"} {
+		seedPauseBinding(t, db, state, "snap-"+state, state, "127.0.0.1")
+		handled, err := TryDeletePaused(t.Context(), "request", state, "127.0.0.1")
+		require.True(t, handled)
+		require.Error(t, err)
+		r, err := GetBySandbox(t.Context(), state)
+		require.NoError(t, err)
+		require.Equal(t, state, r.Status)
+		old := *r
+		old.Status = StatusReady // State observed before the node probe or Delete RPC.
+		require.ErrorIs(t, DeleteObservedBinding(t.Context(), &old), ErrNotFound)
+		require.ErrorIs(t, DeleteObservedBinding(t.Context(), r), ErrNotFound)
+		_, err = GetBySandbox(t.Context(), state)
+		require.NoError(t, err)
+	}
+	require.Empty(t, *destroys)
+	require.Empty(t, *cleans)
+}
+
+func TestTryDeletePausedCleansInterruptedResuming(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, cleans := mockCubeletOK(t)
+	seedPauseBinding(t, db, "sb-resuming", "snap-resuming", StatusReady, "10.0.0.1")
+	_, err := BeginResume(t.Context(), "sb-resuming", "snap-resuming", "node-2", "10.0.0.2", "req-r")
+	require.NoError(t, err)
+
+	handled, err := TryDeletePaused(t.Context(), "req-del", "sb-resuming", "10.0.0.1")
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, *destroys, 2)
+	require.Equal(t, "10.0.0.2:50051", (*destroys)[0].addr)
+	require.Equal(t, "10.0.0.1:50051", (*destroys)[1].addr)
+	require.Len(t, *cleans, 1)
+	require.Equal(t, "snap-resuming", (*cleans)[0].req.GetTemplateID())
+	_, err = GetBySandbox(t.Context(), "sb-resuming")
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestTryDeletePausedResumingResolvesUpdatedNodeIP(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	destroys, _ := mockCubeletOK(t)
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{InsID: "node-2", IP: "10.0.0.99"})
+	seedPauseBinding(t, db, "sb-resuming-ip", "snap-resuming-ip", StatusReady, "10.0.0.1")
+	_, err := BeginResume(t.Context(), "sb-resuming-ip", "snap-resuming-ip", "node-2", "10.0.0.2", "req-r")
+	require.NoError(t, err)
+
+	handled, err := TryDeletePaused(t.Context(), "req-del", "sb-resuming-ip", "10.0.0.1")
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, *destroys, 2)
+	require.Equal(t, "10.0.0.99:50051", (*destroys)[0].addr, "must dial resolved current IP, not stale marker IP")
+	require.Equal(t, "10.0.0.1:50051", (*destroys)[1].addr)
+}
+
 func TestPausedBindingDeleteFailureKeepsWarnOnlyResult(t *testing.T) {
 	db := setupPauseDeleteTest(t)
 	seedPauseBinding(t, db, "sb-binding-fail", "snap-binding-fail", statusReady, "10.0.0.7")
@@ -331,6 +404,17 @@ func TestCheckDestroyRet(t *testing.T) {
 	require.Error(t, checkDestroyRet(&cubebox.DestroyCubeSandboxResponse{
 		Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Unknown, RetMsg: "disk full"},
 	}, "sb", "destroy"))
+}
+
+func TestTryDeletePausedWithRecordNilAndEmptySnapshot(t *testing.T) {
+	t.Parallel()
+	handled, err := TryDeletePausedWithRecord(t.Context(), "req", "sb-running", "10.0.0.1", nil)
+	require.NoError(t, err)
+	require.False(t, handled, "nil pause record means running sandbox and must pass through")
+
+	handled, err = TryDeletePausedWithRecord(t.Context(), "req", "sb-corrupt", "10.0.0.1", &Record{SandboxID: "sb-corrupt"})
+	require.Error(t, err)
+	require.True(t, handled, "non-nil record with empty SnapshotID must fail closed")
 }
 
 func TestDropPausedTombstoneLeavesPausePackage(t *testing.T) {

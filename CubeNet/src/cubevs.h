@@ -44,12 +44,19 @@
 #define NET_POLICY_FLAG_L7_REQUIRED	1
 /* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
  * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
- * to derive the plain /32 any-port row in addition to the L7 (ip, port)/48
- * rows, so non-rule ports keep plain SNAT access while the rule's ports are
+ * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/56
+ * rows, so non-rule ports (and UDP/ICMP on every port, since L7 rows authorize
+ * TCP only) keep plain SNAT access while the rule's TCP ports are
  * L7-intercepted. Without it an L7 rule silently narrows a same-domain plain
  * allow_out to only the rule's ports.
  */
 #define NET_POLICY_FLAG_L3_ALLOWED	2
+/* dns_allow_value only: the entry exists so queries for a domain that has
+ * only port-scoped allow_out entries ("<domain>:<port>:tcp") are tracked. It
+ * grants nothing itself; the user-space learner installs the domain's
+ * (ip, port, proto)/56 rows. The datapath does not read it.
+ */
+#define NET_POLICY_FLAG_PORT_RULE	4
 #define NSEC_PER_SEC			1000000000ULL
 
 /* L7 scheme values embedded in dns_allow_value / net_policy_value_v2 per-port
@@ -173,6 +180,7 @@ const volatile __u16 egress_smacaddr_p2     = 0xfcfc;
 const volatile __u32 egress_dmacaddr_p1     = 0xcf6f9022;	/* 22:90:6f:cf:cf:cf */
 const volatile __u16 egress_dmacaddr_p2     = 0xcfcf;
 const volatile __u64 egress_redirect_flags  = BPF_F_INGRESS;
+const volatile __u32 egress_ifindex = 0;
 
 /* Ifindex, IP and MAC address of Node itself */
 const volatile __u32 nodenic_ip         = 0x020a8709;	/* 9.135.10.2, network byte order */
@@ -207,7 +215,8 @@ struct mvm_meta {
 	__u8 dns_policy_flags;
 	__u8 reserved0[3];	/* aligns policy_version; reserved starts at an odd offset */
 	__u32 policy_version;
-	__u8 reserved[48];
+	__u64 last_active_ns;	/* approximate monotonic ns of last mapped inbound packet (unlocked; may step back) */
+	__u8 reserved[40];
 };
 
 /* https://elixir.bootlin.com/linux/v5.4.217/source/include/uapi/linux/if_arp.h#L144 */
@@ -258,11 +267,17 @@ struct lpm_key {
 };
 
 /* LPM key for allow_out_v3. Carries the destination IP (32-bit, network
- * byte order) and an optional destination port (16-bit, network byte order)
- * so a single longest-prefix lookup resolves:
- *   - exact (ip, port): prefixlen = 48  (ip[4] + port[2])
- *   - ip only (any port): prefixlen = 32  (ip[4], port ignored)
- *   - ip/mask subnet:        prefixlen < 32  (only top bits of ip matter)
+ * byte order), an optional destination port (16-bit, network byte order) and
+ * an optional IP protocol, so a single longest-prefix lookup resolves:
+ *   - exact (ip, port, proto): prefixlen = 56  (ip[4] + port[2] + proto[1]);
+ *     L7 rows (proto TCP) and port-scoped allow_out rows
+ *   - exact (ip, port):        prefixlen = 48  (ip[4] + port[2], any proto);
+ *     legacy L7 rows written by older releases, replaced on the next converge
+ *   - ip only (any port):      prefixlen = 32  (ip[4], port ignored)
+ *   - ip/mask subnet:          prefixlen < 32  (only top bits of ip matter)
+ * The datapath always looks up at /56, so shorter rows keep matching through
+ * the trie's longest-prefix fallback. ICMP rows use port 0. Rows shorter than
+ * /56 leave proto 0 (the trie ignores bits past an entry's prefixlen).
  * The struct is padded to 12 bytes (8-byte data payload) so the trie's
  * word-wise compare stays 4-byte aligned on every kernel. Insert and
  * lookup MUST both fill ip/port from network-byte-order bytes (matching
@@ -272,8 +287,9 @@ struct lpm_key {
 struct lpm_key_v3 {
 	__u32 prefixlen;
 	__u32 ip;     /* network byte order */
-	__u16 port;   /* network byte order; 0 when key is ip-only/subnet */
-	__u16 _pad;   /* 0; keeps the data payload at 8 bytes */
+	__u16 port;   /* network byte order; 0 when key is ip-only/subnet/icmp */
+	__u8 proto;   /* IPPROTO_*; 0 for rows shorter than /56 */
+	__u8 _pad;    /* 0; keeps the data payload at 8 bytes */
 };
 
 struct dns_allow_key {

@@ -125,10 +125,7 @@ func sandboxExistsOnMaster(ctx context.Context, sandboxID string) bool {
 	if sandboxID == "" {
 		return false
 	}
-	if localcache.GetSandboxCache(sandboxID) != nil {
-		return true
-	}
-	if _, ok := localcache.GetSandboxProxyMap(ctx, sandboxID); ok {
+	if localcache.HasSandboxRoute(ctx, sandboxID) {
 		return true
 	}
 	if _, err := sandboxspec.Get(ctx, sandboxID); err == nil {

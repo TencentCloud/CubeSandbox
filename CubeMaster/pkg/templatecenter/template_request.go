@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -66,6 +67,9 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 	if req.CgroupMode != nil && *req.CgroupMode != "" {
 		annotations[constants.CubeAnnotationCgroupMode] = *req.CgroupMode
 	}
+	if err := applyTemplateMaxResourceAnnotations(req, annotations); err != nil {
+		return nil, err
+	}
 	rootVolume := &types.Volume{
 		Name: rootfsWritableVolumeName,
 		VolumeSource: &types.VolumeSource{
@@ -74,11 +78,11 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 			},
 		},
 	}
-	// Always hand Cubelets / create-requests the CubeMaster download endpoint,
-	// never a direct S3 presigned URL. The endpoint is the one address the
-	// deployment guarantees every node can reach; it can then proxy to
-	// CubeTemplateCenter / S3 as needed. This avoids K8s multi-node drift where
-	// some nodes can dial the object store endpoint and others cannot.
+	// The stored request always carries the CubeMaster download endpoint, the
+	// one address the deployment guarantees every node can reach; it can then
+	// proxy to CubeTemplateCenter / S3 as needed. The optional direct S3 URL is
+	// added only at distribution time (artifactDirectDownloadURL) and is never
+	// persisted here, so nodes that cannot dial the object store still work.
 	downloadURL := buildDownloadURL(effectiveArtifactDownloadBaseURL(downloadBaseURL, artifact), artifact.ArtifactID, artifact.DownloadToken)
 	imageAnnotations := map[string]string{
 		constants.CubeAnnotationRootfsArtifactID:        artifact.ArtifactID,
@@ -100,8 +104,32 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		}
 	}
 	envs := envListToKeyValues(imageCfg.Env)
+	withRuntimeCA := runtimeCAEnvEnabled(req) && artifact.CubeEgressCABaked && imageCfg.CubeEgressCABundlePath != ""
+	if withRuntimeCA {
+		// Image ENV and explicit template overrides both win over defaults.
+		envs = mergeEnvOverrides(runtimeCAEnvDefaults(imageCfg.CubeEgressCABundlePath), envs)
+	}
 	if req.ContainerOverrides != nil {
 		envs = mergeEnvOverrides(envs, req.ContainerOverrides.Envs)
+	}
+	if withRuntimeCA {
+		// envd does not inherit the container environment for commands. Carry
+		// just these defaults through the template for its /init request too.
+		selected := make(map[string]bool, len(defaultRuntimeCAEnvNames))
+		for _, name := range defaultRuntimeCAEnvNames {
+			selected[name] = true
+		}
+		caEnvs := make(map[string]string, len(selected))
+		for _, kv := range envs {
+			if selected[kv.Key] {
+				caEnvs[kv.Key] = kv.Value
+			}
+		}
+		payload, err := json.Marshal(caEnvs)
+		if err != nil {
+			return nil, fmt.Errorf("marshal runtime CA environment: %w", err)
+		}
+		annotations[constants.CubeAnnotationRuntimeCAEnv] = string(payload)
 	}
 	workingDir := imageCfg.WorkingDir
 	if req.ContainerOverrides != nil && req.ContainerOverrides.WorkingDir != "" {

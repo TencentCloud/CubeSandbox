@@ -197,7 +197,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
-                { text: 'Tencent Cloud Cluster (Terraform)', link: '/guide/tencentcloud-terraform-deploy' },
+                { text: 'Tencent Cloud Cluster (Terraform, Deprecated)', link: '/guide/tencentcloud-terraform-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
                 { text: 'Downloads & Releases', link: '/guide/downloads' }
@@ -215,9 +215,11 @@ export default withMermaid(defineConfig({
                   text: 'Cross-Node Migration',
                   collapsed: true,
                   items: [
-                    { text: 'Requirements', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
                     { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol Service', link: '/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
                   ]
                 }
               ]
@@ -247,6 +249,7 @@ export default withMermaid(defineConfig({
                 { text: 'Local & Remote Image Practice', link: '/guide/tutorials/template-build-practice' },
                 { text: 'Environment Variables', link: '/guide/environment-variables' },
                 { text: 'Template Aliases', link: '/guide/template-aliases' },
+                { text: 'Dynamic CPU, Memory & Rootfs Resize', link: '/guide/dynamic-cpu-memory-resize' },
                 { text: 'MCP in Sandboxes', link: '/guide/mcp-gateway' }
               ]
             },
@@ -290,6 +293,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
+                { text: 'Guest Memory Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
               ]
@@ -374,6 +378,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Architecture Overview', link: '/architecture/overview' },
                 { text: 'JuiceFS Storage Architecture', link: '/architecture/juicefs-storage' },
+                { text: 'Cubestor Storage Architecture', link: '/architecture/cubestor-storage' },
                 { text: 'CubeVS Network Model', link: '/architecture/network' }
               ]
             }
@@ -447,7 +452,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
-                { text: '腾讯云集群（Terraform）', link: '/zh/guide/tencentcloud-terraform-deploy' },
+                { text: '腾讯云集群（Terraform，即将废弃）', link: '/zh/guide/tencentcloud-terraform-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
                 { text: '下载与 Release 说明', link: '/zh/guide/downloads' }
@@ -465,9 +470,11 @@ export default withMermaid(defineConfig({
                   text: '跨机迁移',
                   collapsed: true,
                   items: [
-                    { text: '跨机条件', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
                     { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
-                    { text: 'CubeS3lvol 服务配置', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
+                    { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
                   ]
                 }
               ]
@@ -497,6 +504,7 @@ export default withMermaid(defineConfig({
                 { text: '本地与远程镜像实战', link: '/zh/guide/tutorials/template-build-practice' },
                 { text: '环境变量', link: '/zh/guide/environment-variables' },
                 { text: '模板别名', link: '/zh/guide/template-aliases' },
+                { text: '动态调整 CPU、内存与 Rootfs', link: '/zh/guide/dynamic-cpu-memory-resize' },
                 { text: '在沙箱中使用 MCP', link: '/zh/guide/mcp-gateway' }
               ]
             },
@@ -540,6 +548,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
+                { text: 'Guest 内存回收配置', link: '/zh/guide/memory-reclaim' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
               ]
@@ -624,6 +633,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '架构概览 (Overview)', link: '/zh/architecture/overview' },
                 { text: 'JuiceFS 跨机存储架构', link: '/zh/architecture/juicefs-storage' },
+                { text: 'Cubestor 跨机存储架构', link: '/zh/architecture/cubestor-storage' },
                 { text: 'CubeVS 网络模型', link: '/zh/architecture/network' }
               ]
             }

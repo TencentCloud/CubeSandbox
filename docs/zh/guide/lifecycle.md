@@ -30,7 +30,7 @@
 |------|------|
 | 不传 | 使用服务端配置的默认空闲超时；服务端未配置或设为 ≤ 0 时，**永不超时** |
 | `NEVER_TIMEOUT`（`-1`） | **永不超时**——不会因空闲被自动回收 |
-| `0` | **立刻超时**——空闲后首次扫描即回收 |
+| `0` | 可立即成为到期候选；不会跳过观测和策略复核，也不是同步销毁 |
 | 正整数 `N` | 空闲 **N 秒**后触发超时 |
 
 Go：`cubesandbox.NeverTimeout`；Python：`from cubesandbox import NEVER_TIMEOUT`。
@@ -41,17 +41,17 @@ Go：`cubesandbox.NeverTimeout`；Python：`from cubesandbox import NEVER_TIMEOU
    create()       ┌────▼────┐   timeout & on_timeout=pause   ┌─────────┐
   ───────────────►│ running │ ──────────────────────────────►│ paused  │
                   │         │◄──────── connect() 或          │         │
-                  └──┬────┬─┘     auto_resume 触发的请求      └──┬────┬─┘
-                     │    │                                     │    │
-                     │    │ timeout & on_timeout=kill           │    │ timeout & on_timeout=kill
-                     │    └────────────────┐                    │    └──────────────┐
-                     │                     ▼                    │                   ▼
-                     │               ┌────────────┐◄────────────┘
-                     │               │ terminated │
-                     │               └──────▲─────┘
-                     │                      │
-                     │ kill()               │ kill()
-                     └──────────────────────┘
+                  └──┬────┬─┘     auto_resume 触发的请求      └────┬────┘
+                     │    │                                       │
+                     │    │ timeout & on_timeout=kill             │
+                     │    └────────────────┐                      │
+                     │                     ▼                      │
+                     │               ┌────────────┐               │
+                     │               │ terminated │               │
+                     │               └──────▲─────┘               │
+                     │                      │                     │
+                     │ kill()               │              kill() │
+                     └──────────────────────┴─────────────────────┘
 ```
 
 ### 异常与退出原因（`errorReason`）
@@ -92,6 +92,9 @@ print(sandbox.sandbox_id)
 | `metadata`              | 任意键值对，写入沙箱元数据，可在列表 / 详情接口中读出                      |
 | `env_vars`              | 注入沙箱进程的环境变量                                                     |
 | `allow_internet_access` | 是否允许出公网；`network` 提供更细粒度的出站策略                           |
+| `cpu_count`             | 可选，请求 CPU，单位为**毫核**（非 vCPU 核数，如 `4000` = 4 核；需为模板 `[cpu, maxCpu]` 内的整核，仅 `x86_64`）。详见[动态调整 CPU、内存与 Rootfs](./dynamic-cpu-memory-resize.md) |
+| `memory_mb`             | 可选，请求内存（MiB，需在模板 `[memory, maxMemory]` 内且按 128 MiB 步进，仅 `x86_64`）。详见[动态调整 CPU、内存与 Rootfs](./dynamic-cpu-memory-resize.md) |
+| `rootfs_size`           | 可选，目标可写 rootfs 大小（Kubernetes 容量字符串，`512Mi` 步进，最大 `1Pi`，如 `"2560Mi"`、`"20Gi"`；仅支持扩容，无需在模板中声明上限）。详见[动态调整 CPU、内存与 Rootfs](./dynamic-cpu-memory-resize.md) |
 
 > Cube 不像托管 e2b 那样有严格的 24h/1h 单次运行上限。省略 `timeout` 时，实际空闲 TTL 由集群运维在服务端配置（见下文[设计与运维要点](#设计与运维要点)）。
 
@@ -111,7 +114,7 @@ print(info)
 # }
 ```
 
-`endAt` 是沙箱预计超时的时间，用最后一次设置 `timeout` 的时刻（创建、`set_timeout`、`resume`）加上 `timeout` 算出来。有流量的沙箱会被保活，实际暂停可能晚于这个时间，所以把它当作"最早可能暂停的时间"，而不是准确时刻。暂停不会取消有限的超时，因此暂停中的沙箱在详情和列表 API 里仍返回相同的 `endAt`。E2B SDK 要求每个响应都带该字段，所以它总是存在；具体含义看旁边的 `endAtStatus`：
+`endAt` 是沙箱预计超时的时间，用最后一次设置 `timeout` 的时刻（创建、`set_timeout`、`resume`）加上 `timeout` 算出来。有流量的沙箱会被保活，实际暂停可能晚于这个时间，所以把它当作"最早可能暂停的时间"，而不是准确时刻。沙箱暂停后不会自动超时，接口仍显示暂停前的 `endAt`。E2B SDK 要求每个响应都带该字段，所以它总是存在；具体含义看旁边的 `endAtStatus`：
 
 | `endAtStatus` | `endAt` | 含义 |
 |---|---|---|
@@ -177,15 +180,15 @@ sandbox.run_code("print('back!')")    # 像没暂停过一样继续用
 
 Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中的 `update.check_pause_allowed`）时才会先做该预检——见[快照能力声明](#快照能力声明)。没有声明的 shim 不再被调用，Pause 直接走 `PauseToSnapshot`，由它在冻结前做同样的检查。该 busy-reject 处理仍需要 Cubelet、CubeMaster 与 CubeShim 一起升级：分类发生在 CubeMaster，只升一侧可能导致状态展示或快照血缘短暂不对。新版 CubeShim 会在拒绝信息前加 `shim_error_pause_busy` 错误码，CubeMaster 同时识别该错误码与历史文案，因此无论滚动升级的先后顺序如何，分类都不会失效。
 
-`pause()` **不会取消**空闲回收。默认 `on_timeout="kill"` 时，之后被暂停的沙箱空闲仍超过 `timeout` 一样会被销毁。若要保住暂停中的沙箱，请传 `timeout=NEVER_TIMEOUT`、省略 `timeout`（且服务端未设正数默认）、或把 `timeout` 设得足够大——见下文 [行为说明](#行为说明)。
+与 E2B 语义对齐，`on_timeout="kill"` 仅对**运行中**的沙箱生效。手动 `pause()` 的沙箱不会因超时被自动删除，而是保持 `paused` 状态直到显式恢复或删除。
 
-`connect(timeout=...)` 可以更新空闲超时，无论沙箱已经在运行，还是需要先从暂停状态恢复。对于运行中的沙箱，正数 timeout 只会在请求窗口更长时延长 deadline；如果要主动缩短生命周期，请使用 `set_timeout(...)`：
+`connect(timeout=...)` 可以更新空闲超时，无论沙箱已经在运行，还是需要先从暂停状态恢复。对于运行中的沙箱，正数 timeout 会从当前时刻起按 `max(当前超时, timeout)` 重新续期（不会缩短已有超时）；如果要主动缩短生命周期，请使用 `set_timeout(...)`：
 
 | `connect(timeout=...)` | 效果 |
 |---|---|
 | 不传 / `None` | 保持当前超时 |
 | `NEVER_TIMEOUT`（`-1`） | 连接后永不超时 |
-| `N > 0` | 确保至少剩余 N 秒；运行中或暂停中的沙箱保留更长的现有 deadline，否则在连接后重新开 N 秒窗口 |
+| `N > 0` | 从当前时刻起重新开始 `max(当前超时, N)` 秒窗口（不会缩短已有超时；重复调用 `connect(timeout=...)` 会续期） |
 | `0` 或 `N < -1` | 拒绝请求并返回 HTTP 400 |
 
 连接或恢复暂停中的沙箱时，如果该沙箱上另一个生命周期操作尚未完成、沙箱还没有运行，CubeAPI 返回 HTTP 503 和 `Retry-After: 2`；请至少等待该时间后重试。如果并发请求已经把沙箱恢复，connect 会成功并返回连接信息，`POST /sandboxes/<id>/resume` 则返回 409（已在运行）。connect 返回 409 也可能是沙箱容器已经退出：这种状态不可恢复，重试不会成功，详见[状态模型](#状态模型)。
@@ -200,15 +203,23 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 | `N > 0` | 从恢复时刻起重新开 N 秒窗口 |
 | `N < -1` | 拒绝请求并返回 HTTP 400 |
 
-可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`jfs` 或 `s3`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
+可参考示例：[`examples/code-sandbox-quickstart/pause.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/pause.py)。跨机 Resume（`--backend jfs`，且 `remote_status=ready`）见[跨机迁移](./cross-node-snapshot/requirements.md)。
 
 ### Resume 后的 CubeProxy 缓存
 
 Resume 会重建 guest NIC／主机端口，并重写 Redis 沙箱代理路由。CubeMaster 随后调用 CubeProxy 的 `POST /admin/backend_cache/delete` 清理 `local_cache`，避免流量继续打到 pause 前的旧 IP；清理失败时，Resume 会直接返回错误。
 
-**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，旧路由不会自行过期，沙箱将一直不可达。
+CubeProxy 从 Redis 读到路由后缓存 `timeout_min`–`timeout_max` 秒（默认 55–65；one-click 在 `global.conf`，Helm 为 `cubeProxy.timeout.min/max`）。命中缓存不会延长这个时间，所以即使清理失败，路由变化也会在 `timeout_max` 秒内同步到所有副本。Redis 不可达期间，CubeProxy 会继续使用已过期（但未被清理）的条目，保证运行中的沙箱仍可访问。这个兜底没有时长上限：故障前漏掉清理的副本，在 Redis 恢复前会一直使用旧路由，请求可能转发给该地址的新主人。调小这两个值可以缩短这个窗口，代价是 Redis 读取增多：每个副本对每个活跃沙箱，每个缓存周期读一次路由。
 
-轮换 `lifecycleManager.adminToken` 时，master、proxy、lifecycle-manager 会在同一次 `helm upgrade` 中依次滚动；滚动完成前发起的 Resume 可能因旧 token 仍被校验而失败。请等滚动结束后重试。
+**CubeMaster 与 CubeProxy 必须配置相同的 admin token**：Helm 安装由 Chart 自动完成，手写部署需自行对齐。两端不一致时清理会返回 **403**，resume 失败；CubeProxy 会继续把请求转发到暂停前的地址，直到缓存条目过期。
+
+Cubelet 完成暂停后，即使 Master 随后记录暂停元数据失败，沙箱路由在 resume 之前也不再带任何地址。如果调用 Cubelet 暂停超时，路由保持不变，因为沙箱可能仍在运行；若 Cubelet 实际已暂停并把地址分给了新沙箱，新沙箱的 claim 会驱逐这条路由，窗口约为一次沙箱创建的耗时。路由没有地址并不能证明 VM 已暂停。对于已鉴权的请求，CubeProxy 可以请 CubeMaster 核对快照与唤醒策略；没有经过验证的路由时不向沙箱拨号。端口未映射时，`GET /sandboxes/{id}/exposed-ports/{port}` 返回 404。运行中的沙箱如果主机端口或沙箱 IP 被 Cubelet 分给了新沙箱（例如节点重启后），表现相同；这类情况计入 `cube_route_owner_evictions_total`，按地址类型和命中的节点索引（`id` 表示 HostID，`ip` 表示 HostIP）分标签。
+
+Pause、Destroy，以及新沙箱接管已释放的主机端口或沙箱 IP 时，CubeMaster 也会清理受影响沙箱的缓存，因为它的旧地址可能已分配给其他沙箱。这类清理是尽力而为，失败不会导致操作失败。漏掉清理的副本，或者清理到达时正在从 Redis 读取路由、并在清理之后才写入旧数据的副本，在缓存过期前（Redis 可用时最长 `timeout_max` 秒；Redis 故障期间见上文）可能把这个沙箱的流量转发给地址的新主人。即使清理成功，只要新路由删掉了某个容器端口，这个上限同样适用：失效操作只删除固定字段，被删端口的 `{sid}:{port}` 会保留到自己的 TTL 到期，跨节点请求该端口仍会拨到之前的 hostPort。整条剥离是安全的——`SandboxIP` 已不存在，读缓存时的完整性检查不会通过；只删部分端口则不然。请对 `cube_route_owner_purge_failures_total` 配置告警；如果这个窗口对你很重要，请保持较小的 `timeout_max`。
+
+**升级。** CubeProxy 需先于 CubeMaster 升级，或与之同时升级：旧版 CubeProxy 每次命中缓存都会续期，漏掉的清理会一直持续到它重启。旧版 CubeMaster 写入的路由没有 owner 索引，新沙箱拿到它们的地址时不会驱逐它们；仍存放在旧 key `bypass_host_proxy:{id}` 下的路由在 pause 时也不会被摘除拨号字段。升级完成后，请对升级前就在运行的每个沙箱执行一次 pause 再 resume（或重建）；升级后创建或 resume 的沙箱不受影响。
+
+轮换路由缓存管理凭据（Helm 的 `cubeProxy.adminToken`）时，请同时更新 CubeMaster 和 CubeProxy，等到两边都加载相同的凭据后再重试失败的 Resume。
 
 ## 快照能力声明
 
@@ -247,8 +258,8 @@ sandbox = Sandbox.create(
 
 ### 行为说明
 
-- **`on_timeout="pause"`**：沙箱空闲 `timeout` 秒后，平台调度暂停流程，`state` 变为 `paused`，VM 内存被冷藏到快照存储。
-- **`auto_resume=True`**：当再有任何请求路由到这个 `paused` 沙箱（HTTP 请求、`run_code`、文件读写等），平台自动唤醒它，调用方**无需**显式 `connect()`；典型恢复时间在亚秒级到秒级。
+- **`on_timeout="pause"`**：在已验证的节点上，沙箱达到空闲超时后可以被暂停，快照就绪后状态变为 `paused`。
+- **`auto_resume=True`**：已鉴权的请求没有可拨路由时，CubeProxy 可以请求唤醒。CubeMaster 核对当前策略和暂停快照，再执行恢复；随后 CubeProxy 重新读取路由并检查访问权限。Redis 读取失败或单个端口未开放不会触发唤醒。在唤醒路径上，未获授权返回 `403`，确认不可恢复返回 `502`，Master 繁忙或不可用返回 `503` 并带 `Retry-After: 2`。
 - 如果 `auto_resume=False`（或省略），沙箱暂停后必须显式 `Sandbox.connect(sandbox_id=...)` 才能再用 —— 适合"等用户决定"的场景。
 
 ### 自动恢复后的 timeout 重置
@@ -257,14 +268,13 @@ sandbox = Sandbox.create(
 
 ### 何时算"活跃"
 
-下列动作都会重置 idle 计时：
+计算节点按**成功转发到沙箱映射端口的入站 TCP 包**计时，包括经过此路径的 SDK 请求。访问这些端口的探针也会续期；纯计算、未映射流量、已识别的出站回包和控制面状态查询不续期。没有新入站包的长请求可能在执行期间超时；必要时先调大超时时间。`endAt` 是预计值，不是最后入站包的时间。
 
-- 通过 SDK 调用：`sandbox.run_code(...)`、`sandbox.commands.run(...)`、`sandbox.files.read(...)` / `write(...)`。
-- 通过 HTTP 直连沙箱内的服务（例如 `getHost()` 返回的 URL）。
+沙箱空闲定时器到期时，Cubelet 上报候选，CubeMaster 持沙箱锁复核归属与策略后直接下发暂停或删除。不能把未知当作空闲。
 
-请求在**开始**时和响应**结束**时各算一次活跃，中间的执行时间不算。因此单个请求若运行时间超过 `timeout`（例如 `timeout=300` 时执行 `commands.run("sleep 900")`），可能在执行途中被暂停。对这类调用，请在长请求运行期间定期（间隔小于 `timeout`）向沙箱发送轻量请求，或先用 `set_timeout(...)` 调大超时。
+### 暂停沙箱与 `on_timeout="kill"`
 
-未配置 `auto_pause` / 不传 `lifecycle` 的沙箱默认行为是 `on_timeout="kill"`：空闲超过 `timeout` 秒后，平台会主动销毁该沙箱。这与 e2b `lifecycle.on_timeout="kill"` 语义一致。手动 `pause()` **不会取消** auto-kill：之后被暂停的沙箱，空闲仍超过 `timeout` 时一样会被销毁。若要保住暂停中的沙箱，请传 `timeout=NEVER_TIMEOUT`、省略 `timeout`（且服务端未设正数默认）、把 `timeout` 设得足够大，或通过定期活动刷新空闲计时。
+与 E2B 语义对齐，`on_timeout="kill"` 仅对**运行中**的沙箱生效，手动 `pause()` 后的沙箱不会因超时被自动删除。恢复已下发但结果不明时，`RESUMING` 会阻止重复创建 VM；回退前核对派发目标、原请求、实际 VM、卷引用和路由，不能只因路由缺失就清除绑定或重置为 `READY`。
 
 ### 端到端示例
 
@@ -299,9 +309,26 @@ python examples/code-sandbox-quickstart/auto-kill.py
 同一段里的 `create_timeout_insec` 与空闲 TTL 无关，仅限制创建/调度 RPC 的截止时间。更多 CubeMaster 配置项见[服务管理 — CubeMaster 配置项](service-management.md#cubemaster-settings)。
 
 - **暂停的状态保真度**：CPU 寄存器、进程内存、TCP 连接（无外部对端）、文件系统改动都会随快照保留；面向外部的连接（如 sandbox 主动建立的 outbound socket）会在暂停时断开，恢复后由应用层自行重连。
-- **集群一致性**：自动暂停由 `cube-lifecycle-manager` 协调。Helm chart 与 Terraform 一键部署默认都是两个温备副本。两个副本都消费生命周期事件、发现 CubeProxy 并处理恢复回调，由 Redis 租约选出一个副本执行空闲扫描、销毁和过期注册清理。leader 故障切换后沙箱可能多一次 pause/resume，下次请求会照常 auto-resume（见 [Kubernetes FAQ](kubernetes/faq.md)）。每沙箱 Redis 状态转换与 CubeMaster lifecycle lock 共同串行化跨副本的有效暂停/恢复操作。
-- **失败回退**：自动恢复 RPC 失败时，CubeProxy 直接对客户端返回 503 + `Retry-After`，不会让用户卡在长超时上；当沙箱已经被销毁（`killing` / `killed`），则返回 502（消息为 `The sandbox was not found`，与 E2B 对已销毁沙箱的回复一致），让客户端立即停止重试。
-- **故障排查**：控制节点上执行 `docker logs cube-lifecycle-manager` 查看运行日志，关键事件包括 `create event applied`、`auto-paused sandbox`、`auto-resumed sandbox`、`timeout-killed sandbox`。每个 CubeProxy 副本额外提供 `GET http://<node-ip>:8082/admin/healthz`，其中 `heartbeat_last_pushed_ms` 表示该副本最近一次向 manager 上报心跳的时间戳。管理端口默认为 `8082`；由于 CubeProxy 使用主机网络，当该端口已被占用时可通过 `CUBE_PROXY_ADMIN_PORT` 覆盖。
+
+### 自动动作的启用、升级与回退
+
+1. **在维护窗口升级。** 备份策略和快照，暂停生命周期写入和入口唤醒请求。让旧版本生命周期服务的所有副本停止接收新操作，排空已受理的暂停、删除与恢复，并确认不会被自动拉起。新旧执行方不能同时派发操作。
+2. **恢复流量前核对控制面。** 对账策略、路由、节点归属和暂停快照绑定。验证显式暂停、连接、删除；验证只有获授权的请求能唤醒符合策略的快照。绑定或策略不明时，不得回收。
+3. **核验计算节点的空闲观测。** 分别验证跨节点及同节点 Proxy、映射端口直连和 hairpin；确认映射流量计入活动、未映射流量和已识别的出站回包不计入。无需保活的探针不要访问映射端口；同时验证缺少活动时间戳或策略过期时不会回收。排查时，从 Cubelet 日志看本机候选，从 CubeMaster 日志看决策结果。
+4. **回退须恢复整套旧版本，不是切换模式。** 再次暂停写入和入口唤醒，停止新候选，排空在途操作并核实结果，特别是未收尾的删除与恢复。随后一并恢复版本匹配的控制面、Proxy、节点组件、部署脚本与配置。新执行方未停净、策略和绑定尚未与路由对账时，不得启动旧执行方。
+
+### 跨 CubeMaster 副本的路由缓存（`sandbox_cache_ttl`）
+
+每个 CubeMaster 副本都会缓存沙箱所在的节点。沙箱被迁到其他节点（跨节点 resume 或节点疏散）或被销毁时，会通知其他副本并在下一次请求生效；`common.sandbox_cache_ttl` 决定漏掉通知时最长的不一致时间。
+
+| 场景 | 行为 |
+|------|------|
+| 沙箱在其他副本上被销毁 | 通知到达后，或最迟 `sandbox_cache_ttl` 后，`exec`、`info`、`update`、`timeout`、`refresh` 提示沙箱不存在 |
+| 沙箱迁到其他节点（跨节点 resume 或节点疏散） | 通知到达后，或最迟 `sandbox_cache_ttl` 后，请求转向新节点；原节点已下线或不健康时，首个请求会重新读取路由而无需等缓存过期，刷新结果最多复用 5 秒 |
+| resume 重写路由连续 3 次失败 | resume 接口返回错误，但沙箱已在新节点上运行；`sandbox:proxy` 保留 resume 之前的路由，直到后续被重写，因此重试若被调度到其他节点可能再创建一份实例。其他副本的缓存仍会过期，但这不会修正路由 |
+| Redis 500ms 内无响应 | 路由读取暂停 5 秒；已缓存节点的沙箱继续使用该节点，其余提示沙箱不存在 |
+
+`sandbox_cache_ttl` 默认 `1m`；小于 `1s` 的值会被提升为 `1s`；负值关闭过期，此时只靠通知和 2 小时的整体缓存重置收敛。`cube_route_resolve_total{mode,outcome}` 反映路由解析情况；`cube_route_events_total{direction="publish",result="queue_full"|"error"}` 统计未能投递的通知。后者应配置告警：通知丢失后，各副本只能靠 `sandbox_cache_ttl` 收敛。
 
 ### 暂停资源释放与节点调度配额
 

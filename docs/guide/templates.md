@@ -73,8 +73,27 @@ An OCI image is one possible input for building a template; it is not itself a d
 
 The same OCI image can therefore produce different templates depending on CPU, memory, network, startup command, and other settings. A template committed from a running sandbox preserves that sandbox's filesystem and memory state at commit time.
 
+## Dynamic CPU and Memory Resize
+
+Templates can declare optional hotplug ceilings so sandboxes restored from the same template snapshot can scale **up** CPU and/or memory at creation time without rebuilding the template:
+
+- **Template creation (`POST /templates`)**: set `maxCpu` (millicores) and/or `maxMemory` (MiB) alongside the baseline `cpu` and `memory`.
+- **Sandbox creation (`POST /sandboxes`)**: pass optional `cpu` (millicores), `memory` (MiB) within the template's `[cpu, maxCpu]` / `[memory, maxMemory]` ranges, and/or `rootfsSize` (Kubernetes quantity string in `512Mi` steps up to `1Pi`, e.g. `"20Gi"`, no template-side ceiling needed; XFS/JFS and Cubestor backends, supported for templates and full snapshots, rejected for `fs-only` snapshots).
+
+> **Unit note**: Both `cpu`/`maxCpu` in REST/Go and `cpu_count`/`max_cpu_count` (Python) or `cpuCount`/`maxCpuCount` (Node.js) are in **millicores**, not vCPU counts — for example, pass `4000` for **4 vCPUs** and `8000` for **8 vCPUs**.
+
+### Behavior and Constraints
+
+- **Scale-up only**: requested `cpu` and `memory` must be greater than or equal to the template's boot values and less than or equal to `maxCpu` / `maxMemory`.
+- **Granularity**: requested `cpu` and `maxCpu` must be whole-vCPU multiples of `1000` millicores; memory growth (`memory - template.memory` and `maxMemory - template.memory`) must be a multiple of `128` MiB.
+- **Architecture**: VM CPU/memory hotplug is currently supported on **`x86_64` hosts only** (ARM64 hosts reject VM hotplug resize requests).
+- **ACPI memory hotplug slot limit**: Cloud Hypervisor exposes at most **8 ACPI memory hotplug slots** per VM. Each memory scale-up on a VM snapshot consumes one slot and persists across pause/resume and `commit` into derived VM-snapshot templates. Up to 8 chained memory scale-ups are supported on the same snapshot lineage; a 9th memory growth fails explicitly at VM resize time (`NoSlotAvailable` / ACPI memory hotplug slot limit exceeded). Use a fresh base template or a `fs-only` snapshot to reset slots.
+- **Lifecycle persistence**: resized CPU and memory remain intact across `pause` / `resume`, and `commit` produces a new template whose new baseline is the resized specification while preserving the original `maxCpu` / `maxMemory` ceilings. Note that after a **memory** scale-up, the next `pause` or snapshot (`create_snapshot` / `commit`) falls back to a **full memory snapshot** (taking longer than an incremental snapshot) because the expanded memory exceeds the base image size; subsequent operations at the same memory size return to incremental snapshots.
+- **Pre-resize ceiling overhead & resize startup latency**: templates with `maxCpu` / `maxMemory` still boot at the baseline `cpu` and `memory` without allocating maximum host vCPU threads or backing RAM upfront. However, exposing a larger `maxCpu` expands the guest kernel's possible-CPU structures (~0.5 MiB guest kernel memory per possible vCPU, e.g., ~30 MiB guest `MemAvailable` and ~15 MiB host VMM RSS delta for `boot=1, max=64` vs `boot=1, max=1`; `maxMemory` adds negligible pre-resize overhead). At creation time, actively scaling up adds hotplug and guest online latency (measured on `x86_64` XFS `boot=2C/1G`: ~52 ms baseline, ~108 ms memory-only `2G`, ~203 ms CPU-only `4C`, ~223 ms `4C/2G`). See [Dynamic CPU & Memory Resize](./dynamic-cpu-memory-resize.md) for details.
+
 ## Next Steps
 
 - [Create Templates from OCI Image](./tutorials/template-from-image.md) — complete CLI workflow, including probes, progress monitoring, and troubleshooting.
 - [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md) — preserve a sandbox environment and optionally override its create request.
+- [Dynamic CPU, Memory & Rootfs Resize](./dynamic-cpu-memory-resize.md) — declare template `maxCpu`/`maxMemory` ceilings, scale up sandbox CPU, memory, and writable rootfs (`rootfsSize`) via REST/CLI/SDKs, and understand pre-resize overhead.
 - [Template Inspection and Request Preview](./template-inspection-and-preview.md) — inspect template state and preview the effective request.

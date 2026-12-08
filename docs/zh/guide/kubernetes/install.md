@@ -20,6 +20,8 @@
 
 ## 1. 前置条件
 
+节点侧空闲检测、升级和回退要求见[沙箱生命周期](../lifecycle.md)。
+
 | 项目 | 要求 |
 | --- | --- |
 | Kubernetes | **≥ v1.24+** |
@@ -70,12 +72,17 @@ helm version --short # ≥ v3.10
 # 控制面节点
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# 计算节点（跑沙箱）
+# 裸金属计算节点（保持宿主机内核）
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# 若计算节点不是裸金属服务器，则还需要打这个 label ，即可自动安装 PVM
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM 计算节点（同时打全两个标签，自动安装 PVM）
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+请在加入新 PVM 节点时同时打上这两个标签。已运行的普通计算节点不支持直接补打标签切为 PVM（模板所用内核不同），如需切换请先迁移走节点上的沙箱并按[升级指南 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后再以这两个标签重新加入集群。
 
 打角色污点（避免无关负载落到这些节点上）：
 
@@ -153,17 +160,20 @@ Cube 会在宿主机 `/data/cubelet`下写入数据，且该路径必须是 **XF
 
 若您希望在生产环境部署，或调整相关配置，请转到 [8.2 计算节点数据盘配置](#_8-2-计算节点数据盘配置)。
 
-**计算节点网络（cube-node 重建）**
+**计算节点网络**
 
-::: warning 请在部署前决定
-默认的**宿主机网络**下，沙箱设备留在宿主机 netns，不随 `cube-node` Pod 重建销毁；在 cubelet 重启后沙箱存活的实机验证落地前，drain 仍是支持路径。若改用 Pod 网络（`cubeNode.hostNetwork: false`），则沙箱运行期间该 Pod **不可重建**——该节点上所有沙箱的网络**全部中断（入站、出站均中断）**，且无法自愈。详细说明与取舍（含 NetworkPolicy）：[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
+::: warning 固定 Pod IP 依赖 CNI 支持
+Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并推荐使用 Pod 网络**（`cubeNode.hostNetwork: false`）；`pause-resume` 也支持宿主网络。选型与注意事项见[8.3 cube-node 网络与 Pod 重建](#_8-3-cube-node-网络与-pod-重建)。
 
-宿主机网络默认值是新增行为，尚未在所有 CNI / admission 配置下验证。`hostNetwork` Pod 绕过 CNI IPAM、不被 NetworkPolicy 选中；eBPF 型 CNI（如 Cilium）自身的 eBPF 程序可能与宿主机网卡上的 cubevs 钩子冲突；集群若强制 `restricted` Pod Security Admission，会拒绝 `hostNetwork` Pod。**请先在测试集群验证此默认值**，再用于生产；集群不允许 `hostNetwork` 时设 `cubeNode.hostNetwork: false`（见 [8.3](#_8-3-cube-node-网络与-pod-重建)）。
 :::
 
 **链路追踪（可选）**
 
 如需将沙箱生命周期 span 导出到外部 OTLP/gRPC 接收端，请在各组件的 `env` 数组中添加 `OTEL_EXPORTER_OTLP_ENDPOINT`——见 [8.4 链路追踪配置](#_8-4-链路追踪配置)。
+
+**跨机存储**
+
+默认已开启 Cubestor（创建模板时指定 `--backend cubestor` 即可支持跨节点快照与迁移）。如需关闭、改用 JuiceFS 或接入外部对象存储，见 [8.5 跨机存储配置](#_8-5-跨机存储配置)。
 
 
 ## 5. Helm 安装
@@ -305,49 +315,15 @@ bootstrap:
 
 ### 8.3 cube-node 网络与 Pod 重建
 
-::: tip 一句话结论
-`cube-node` 默认使用**宿主机网络**，Pod 重建不再改变沙箱网络设备所在的 network namespace。在 cubelet 重启后沙箱存活的实机验证落地前，计算面仍以 drain 为支持路径——见[升级](./upgrade.md)。若改用 Pod 网络（`cubeNode.hostNetwork: false`），则该 Pod **不可重建**——重建会导致该节点上所有沙箱的网络**全部中断（入站、出站均中断）且无法自愈**。
-:::
+**新部署推荐使用默认的 Pod 网络（`cubeNode.hostNetwork: false`）：**
 
-#### 为什么网络模式决定这件事
+- **避免与 CNI 冲突**：`hostNetwork: true` 已知可能与 Cilium、Calico 等 CNI 插件冲突，导致网络不通或 CubeEgress 出站策略失效；Pod 网络隔离更干净稳定。
+- **不干扰宿主机服务**：宿主机网络模式下，`cubevs` 的流量拦截与端口使用可能干扰节点上直接运行的其他宿主机服务；Pod 网络不会产生此类干扰。
+- **性能开销可控**：在 Flannel 等 overlay 网络下运行小包负载时，Pod 网络的宿主机 CPU 开销约比 `hostNetwork` 高 10%，对绝大多数场景完全可接受。
 
-沙箱的网络设备（TAP 设备）与 cubevs 钩子位于 `cube-node` Pod 的 network namespace 中，因此 Pod 的网络模式决定了重建时它们会怎样：
+如确需使用节点 IP（`cubeNode.hostNetwork: true`），启用前请务必验证不会与集群 CNI（如 Cilium / Calico）及宿主机上的其他服务冲突，并确认宿主机端口和沙箱 CIDR 无重叠。已有 release 切换 `hostNetwork` 模式需要排空并**重启计算节点机器**，详见[升级 · 切换 Big Pod 网络模式](./upgrade.md#切换-big-pod-网络模式)。
 
-| 项目 | 说明 |
-| --- | --- |
-| 触发条件 | 任何导致 Pod 重建的操作：DaemonSet template 变更、镜像升级、手工 `kubectl delete pod` 等 |
-| hostNetwork（默认） | netns 即宿主机 netns，不随 Pod 重建变化，设备得以保留。cubelet 重启后沙箱存活尚未实机验证——在此之前仍应 drain（见[升级](./upgrade.md)） |
-| Pod 网络（`hostNetwork: false`） | Pod netns 被销毁：该节点上**所有沙箱**的网络全部中断（**入站、出站均中断**）且**不能自愈**。只能销毁并重建受影响的沙箱 |
-
-计算面升级同样受此影响，详见[升级](./upgrade.md)。
-
-#### 默认：宿主机网络
-
-`cubeNode.hostNetwork` 默认为 `true`，全新安装无需任何操作。保持默认时需要确认：
-
-| 事项 | 说明 |
-| --- | --- |
-| DNS | `dnsPolicy` 自动切为 `ClusterFirstWithHostNet`，集群内域名解析正常 |
-| 端口冲突 | cubelet（9998 / 9999 / 9966）与启用时的 CubeS3lvol 占用宿主机端口；已被占用时 `cube-node-init` 会 fail-fast（`bootstrap.nodeInit.checkHostPorts`）。CubeEgress 端口不在此检查中——启用时请自行确认。cubelet 端口无认证，防火墙按 kubelet 10250 同级对待 |
-| NetworkPolicy | 无法管控沙箱流量，见下文 |
-| 监控 / 防火墙 | 基于 Pod IP / Pod CIDR 的规则需改为基于节点 IP |
-| CNI / admission | `hostNetwork` Pod 绕过 CNI IPAM、不被 NetworkPolicy 选中；eBPF 型 CNI（如 Cilium）可能与宿主机网卡上的 cubevs 钩子冲突；`restricted` Pod Security Admission 会拒绝 `hostNetwork` Pod。此默认是新增的——先在测试集群验证，或设 `cubeNode.hostNetwork: false` |
-
-#### 改用 Pod 网络
-
-当 Kubernetes NetworkPolicy 需要管控沙箱流量（例如「沙箱能否访问某个 Service」）时，设 `cubeNode.hostNetwork: false`。Pod 网络其余方面都是代价：
-
-- `cube-node` Pod 重建会中断该节点上所有沙箱的网络；
-- guest MTU 需要容纳 CNI 封装——`cubeNode.network.mtu: auto` 会按探测到的网卡下调。
-
-在已有 release 上改这个值会重建所有 Big Pod，因此由一个 pre-upgrade Hook 拦截：见[升级 · 切换网络模式](./upgrade.md#切换网络模式)。
-
-::: info 后续工作：PR #1189（尚未合入，仅供参考）
-若要在保持宿主机网络的同时用 NetworkPolicy 管控沙箱访问集群内 Service / Pod 的流量，以及实现完整的 `cube-node` 原地替换，可参考 [PR #1189](https://github.com/TencentCloud/CubeSandbox/pull/1189)：
-
-- 仅将发往集群 CIDR 的流量经节点本地 **EgressProxy Pod** 转发，并 SNAT 为 Proxy Pod IP，使其受您自定义的 NetworkPolicy 管控；其余流量仍走正常路由。
-:::
-
+两种网络模式都用 `pause-resume` 滚动升级。升级不要求固定 Pod IP；沙箱恢复后，客户端需要重连。TKE 配置仅在 Pod 网络模式下请求固定 Pod IP，要求启用共享网卡 VPC-CNI 和固定 Pod IP 支持。
 
 ### 8.4 链路追踪配置
 
@@ -388,7 +364,7 @@ cubeNode:
 
 CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程：已在运行的 shim 会保留原有设置，只有新起的 shim 才继承更新后的 env，因此仅 CubeShim 的 span 取决于是否新建了 shim 进程。
 
-各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 与 lifecycle manager 目前不上报 span。
+各服务以各自的名字上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置全局共享的 `OTEL_SERVICE_NAME`。CubeOps 目前不上报 span。
 
 可按 trace ID 在后端查询，或用 TraceQL，例如：
 
@@ -397,6 +373,25 @@ CubeShim 是由 Cubelet 内嵌的 containerd shim manager 单独新起的进程�
 ```
 
 被追踪的工作流、可供检索的 span 属性以及如何解读各阶段耗时，见 [分布式链路追踪](../tracing.md)。
+
+### 8.5 跨机存储配置
+
+默认已开启 **Cubestor**（本地 XFS 读写层 + 共享层），会自动部署专用元数据 Redis、初始化 Job 与逐节点存储工作负载，默认使用内置 MinIO（仅适合快速体验；关闭内置 MinIO 时需配置外部对象存储桶与凭据）。
+
+如果只需单机本地存储可关闭 Cubestor，或改用 JuiceFS：
+
+```yaml
+# 关闭 Cubestor（回退为仅使用本地 XFS）
+cubeCubestor:
+  enabled: false
+
+# 或改用 JuiceFS（直接挂载共享文件系统）
+# cubeJuiceFS:
+#   enabled: true
+```
+
+- **替换外部元数据 / 对象存储、验证与生产调优**：见 [Cubestor 服务配置](../cross-node-snapshot/cubestor.md#k8s-安装部署) 或 [JuiceFS 服务配置](../cross-node-snapshot/juicefs.md#kubernetes-helm-部署)（选型对比见[跨机迁移说明](../cross-node-snapshot/requirements.md)）。
+- **已有集群开启或关闭**：需要排空计算节点并临时设置 `lifecycleChangeAck: true`，见[升级 · 修改独立存储开关或配置](./upgrade.md#修改独立存储开关或配置)。
 
 
 ---

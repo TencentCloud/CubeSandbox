@@ -130,7 +130,7 @@ default resolver is unreachable in your lab, rebuild the template with
 
 ## Lifecycle and cleanup
 
-Platform lifecycle cases normally use `slow` and `requires_cubeproxy`:
+Use `slow` and `platform_lifecycle` for idle timeout and traffic-triggered wake cases:
 
 ```bash
 SDK_E2E_PLATFORM_LIFECYCLE=true \

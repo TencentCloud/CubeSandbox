@@ -53,8 +53,11 @@ type VolumeMount struct {
 
 type NetworkOptions struct {
 	// AllowPublicTraffic gates default public egress; nil leaves it to the
-	// server default. AllowOut/DenyOut are L3/L4 CIDRs or hostnames; Rules are
-	// L7 host/path/SNI matches with audit and credential injection.
+	// server default. AllowOut/DenyOut are L3/L4 CIDRs or hostnames; an
+	// AllowOut entry may be limited to one port and protocol
+	// ("<host>:<port>:tcp", "<host>:<port>:udp", "<host>:icmp"; host is a
+	// single IPv4 address or a domain), DenyOut takes no such entries. Rules
+	// are L7 host/path/SNI matches with audit and credential injection.
 	AllowPublicTraffic *bool
 	AllowOut           []string
 	DenyOut            []string
@@ -80,8 +83,20 @@ type CreateOptions struct {
 	// Without TemplateID, Config.MCPTemplateID is tried first and
 	// Config.TemplateID is used only if that template does not exist. Connect
 	// with Sandbox.GetMCPURL and Sandbox.GetMCPToken.
-	MCP   MCPServers
-	Extra map[string]any
+	MCP MCPServers
+	// CPU is the optional requested CPU in millicores (NOT vCPU count — e.g.
+	// 4000 = 4 vCPUs; positive multiple of 1000 within template [cpu, maxCpu],
+	// x86_64 only).
+	CPU *uint32
+	// Memory is the optional requested memory in MiB (within template
+	// [memory, maxMemory] in 128 MiB steps, x86_64 only).
+	Memory *uint32
+	// RootfsSize is the optional target writable rootfs size as a Kubernetes
+	// quantity string in 512Mi steps, up to 1Pi (e.g. "2560Mi", "20Gi").
+	// Scale-up only against the template or snapshot baseline; shrinking is
+	// rejected. Sent as CubeAPI rootfsSize.
+	RootfsSize string
+	Extra      map[string]any
 }
 
 // UpdateNetworkOptions is the desired egress policy for Sandbox.UpdateNetwork.
@@ -112,6 +127,13 @@ func DurationPtr(d time.Duration) *time.Duration {
 // ForkOptions.Count, where nil means "not provided; use the default".
 func IntPtr(i int) *int {
 	return &i
+}
+
+// Uint32Ptr returns a pointer to v, for optional uint32 fields such as
+// CreateOptions.CPU, CreateOptions.Memory, BuildTemplateOptions.MaxCPU,
+// and BuildTemplateOptions.MaxMemory.
+func Uint32Ptr(v uint32) *uint32 {
+	return &v
 }
 
 // NeverTimeout requests a sandbox that never idle-times-out. See docs/guide/lifecycle.md.

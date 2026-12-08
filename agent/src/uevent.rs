@@ -104,7 +104,7 @@ impl Uevent {
 
     #[instrument]
     async fn process(&self, logger: &Logger, sandbox: &Arc<Mutex<Sandbox>>) {
-        if self.action == U_EVENT_ACTION_ADD {
+        if self.action == U_EVENT_ACTION_ADD || self.action == U_EVENT_ACTION_BIND {
             return self.process_add(logger, sandbox).await;
         } else if self.action == U_EVENT_ACTION_REMOVE {
             return self.process_remove(logger, sandbox).await;

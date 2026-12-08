@@ -133,6 +133,62 @@ def test_never_timeout_and_repeated_network(request, sdk_backend, sdk_e2e_config
     assert not new_events(observed(), "updated", before_timeout, "set_timeout")
 
 
+def test_port_scoped_network_projection(request, sdk_backend, sdk_e2e_config):
+    """Port-scoped allow_out entries surface as network_egress.allowed_ports.
+
+    The field is a CubeSandbox extension: present, normalized and deduplicated
+    when the update carries such entries, and absent otherwise, so the payload
+    of a policy without them is unchanged.
+    """
+    path = os.environ.get("WEBHOOK_TEST_RECEIVER_LOG")
+    subscription = os.environ.get("WEBHOOK_TEST_SUBSCRIPTION_ID")
+    if not path or not subscription or sdk_backend != "cubesandbox":
+        pytest.skip("dedicated CubeSandbox receiver required")
+    sandbox = request.getfixturevalue("sdk_sandbox")
+
+    def observed():
+        return records(path, sandbox.sandbox_id, subscription)
+
+    def network_update(network):
+        before = {event["id"] for _, event in observed()}
+        sandbox.update_network(network=network)
+        wait_until(lambda: bool(new_events(observed(), "updated", before, "network_egress")),
+                   timeout=sdk_e2e_config.default_timeout, description="network webhook")
+        matches = new_events(observed(), "updated", before, "network_egress")
+        assert len(matches) == 1, "one network update produced multiple event identities"
+        return matches[0]
+
+    event = network_update({
+        "allow_internet_access": False,
+        "allow_out": [
+            "8.8.8.8",
+            "api.example.com",
+            "203.0.113.10:993:tcp",
+            "203.0.113.10/32:993:tcp",  # same entry in /32 form: deduplicated
+            "IMAP.Example.com.:993:TCP",  # normalized to lowercase, no trailing dot
+            "10.0.0.56/32:3000:tcp",
+            "8.8.4.4:ICMP",
+        ],
+    })
+    assert_payload(event, "updated", template="", network={
+        "allowed_cidrs": ["8.8.8.8/32"],
+        "denied_cidrs": ["0.0.0.0/0"],
+        "allowed_domains": ["api.example.com"],
+        "allowed_ports": [
+            "203.0.113.10:993:tcp",
+            "imap.example.com:993:tcp",
+            "10.0.0.56:3000:tcp",
+            "8.8.4.4:icmp",
+        ],
+    })
+
+    # Without port-scoped entries the key is omitted, not sent as null.
+    event = network_update({"allow_internet_access": False, "allow_out": ["8.8.8.8"]})
+    assert "allowed_ports" not in event["event_data"]["network_egress"]
+    assert_payload(event, "updated", template="", network={
+        "allowed_cidrs": ["8.8.8.8/32"], "denied_cidrs": ["0.0.0.0/0"], "allowed_domains": None})
+
+
 def test_zero_timeout_deadline(request, sdk_backend, sdk_e2e_config):
     path = os.environ.get("WEBHOOK_TEST_RECEIVER_LOG")
     subscription = os.environ.get("WEBHOOK_TEST_SUBSCRIPTION_ID")

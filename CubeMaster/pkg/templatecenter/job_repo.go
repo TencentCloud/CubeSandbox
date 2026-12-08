@@ -167,6 +167,20 @@ func getTemplateImageJobByRequestID(ctx context.Context, requestID string) (*mod
 	return record, nil
 }
 
+// getActiveSandboxJobBySandboxID is any pending or running job recorded
+// against the sandbox. Snapshot create, rollback, and commit all qualify.
+// Pause and resume do not: they hold the sandbox lock for the whole call.
+func getActiveSandboxJobBySandboxID(ctx context.Context, sandboxID string) (*models.TemplateImageJob, error) {
+	record := &models.TemplateImageJob{}
+	err := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("sandbox_id = ? AND status IN ?", sandboxID, []string{JobStatusPending, JobStatusRunning}).
+		Order("id desc").First(record).Error
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 func getActiveSnapshotJobBySandboxID(ctx context.Context, sandboxID string) (*models.TemplateImageJob, error) {
 	record := &models.TemplateImageJob{}
 	err := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).

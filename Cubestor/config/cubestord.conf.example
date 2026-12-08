@@ -1,0 +1,76 @@
+# cubestord configuration.
+# Section order does not matter. Keys inside a section do not matter.
+
+[common]
+threads = 16
+readonly = false
+pidfile = /run/cubestord.pid
+log-level = info
+# Count iops, throughput, latency, and error counters. Off by default. --debug still enables it.
+metrics = false
+# A second cubestord refuses to start while one without this option is running.
+# Either mode records its pid, so a later start can drop bindings whose process has exited.
+# multi-instance = false
+log-file = /var/log/cubestord.log
+stats-file = /run/cubestord.stats
+# Stats listener, independent of the data plane. Path or ADDR:PORT.
+# Set it explicitly; it is not derived from the frontend listen address.
+# control-socket = /run/cubestord.ctl
+# control-socket = 127.0.0.1:9100
+
+[frontend]
+# Omitting type selects nvme. Default listen is 127.0.0.1:4420.
+type = nvme
+listen = 127.0.0.1:4420
+io-queues = 4
+
+# NBD instead of NVMe:
+# type = nbd
+# listen = 127.0.0.1:10809
+
+# Per-volume limits. 0, the default, does not limit. Each open volume has
+# its own buckets. Bandwidth is bytes/sec; K/M/G/T are powers of 1024.
+# vol-read-iops = 0
+# vol-read-bandwidth = 0
+# vol-write-iops = 0
+# vol-write-bandwidth = 0
+
+[backend]
+type = overlay
+local-dir = /var/lib/cubestor/local
+shared-dir = /var/lib/cubestor/shared
+# shared-dir, shared-plugin-so, and shared-plugin-grpc are mutually exclusive.
+# All three are shared-baseline adapters. shared-plugin-so loads a C ABI .so;
+# shared-plugin-so-config is passed to its init unchanged. shared-plugin-grpc is
+# HOST:PORT of cubestor-shared-fs-grpc, which forwards file operations to its
+# own --dir. The built-in directory path does not load a plugin. Without
+# shared-dir, cubestorcli create/sync/clone/delete/info/check use the configured
+# .so or gRPC endpoint. Reclaim still deletes only local files; with a plugin it
+# checks shared presence through that store.
+# Set shared-fallback-low = 0 unless the store advertises shared fallback.
+# shared-plugin-so = /usr/lib/cubestor/libcubestor_shared_fs_so.so
+# shared-plugin-so-config = /var/lib/cubestor/shared
+# shared-plugin-grpc = 127.0.0.1:50051
+follow = true
+# shared-fallback-low = 0
+# shared-fallback-high = 0
+# Process-wide storage limits for this daemon. 0, the default, does not limit.
+# local-* covers every volume's local-dir I/O. shared-* covers shared-dir I/O.
+# A local backend accepts local-* only.
+# local-read-iops = 0
+# local-read-bandwidth = 0
+# local-write-iops = 0
+# local-write-bandwidth = 0
+# shared-read-iops = 0
+# shared-read-bandwidth = 0
+# shared-write-iops = 0
+# shared-write-bandwidth = 0
+
+[cli]
+# cubestorcli sync limits. 0 means unlimited. --iops and --bandwidth override these.
+# sync-iops = 0
+# sync-bandwidth = 0
+
+# Local backend instead of overlay:
+# type = local
+# dir = /var/lib/cubestor/volumes

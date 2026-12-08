@@ -307,6 +307,15 @@ impl Utils {
     }
 
     pub fn clean_sandbox_resource(sandbox_id: &String) -> CResult<()> {
+        // Unlink the extension socket before the directory. A live listener
+        // can keep the name busy; unlinking lets the rest of the directory go.
+        let ext_sock = Self::shim_ext_socket_path(sandbox_id);
+        let ret_extsock: Result<(), String> = match fs::remove_file(&ext_sock) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("del {} failed:{}", ext_sock.display(), e)),
+        };
+
         //delete vmm workdir
         let vm_dir = PathBuf::from(VM_PATH).join(sandbox_id);
         let ret_vmdir: Result<(), String> = match fs::remove_dir_all(&vm_dir) {
@@ -348,6 +357,10 @@ impl Utils {
         let ret_logdir = crate::container::remove_sandbox_log_dir_sync(sandbox_id);
 
         let mut err_msg = String::new();
+        if let Err(e) = ret_extsock {
+            err_msg = err_msg + e.as_str();
+        }
+
         if let Err(e) = ret_vmdir {
             err_msg = err_msg + e.as_str();
         }
@@ -467,6 +480,14 @@ impl Utils {
 
     pub fn vsock_path(sandbox_id: &str) -> PathBuf {
         PathBuf::from(format!("{}/{}/cube.sock", VM_PATH, sandbox_id))
+    }
+
+    /// Extension ttrpc socket, next to the cloud-hypervisor API socket in the
+    /// per-sandbox runtime directory. Cubelet dials this path directly.
+    pub fn shim_ext_socket_path(sandbox_id: &str) -> PathBuf {
+        PathBuf::from(VM_PATH)
+            .join(sandbox_id)
+            .join("shim-ext.sock")
     }
 
     pub fn chapi_path(sandbox_id: &str) -> String {
@@ -895,6 +916,7 @@ mod tests {
             size: 1024,
             fs_quota: 1024,
             rate_limiter_config: None,
+            need_resize: false,
         }];
         let disk_configs = Utils::restore_disks_config(&disks);
         assert_eq!(disk_configs.len(), disks.len());
@@ -929,6 +951,12 @@ mod tests {
     fn utils_vsock_path() {
         let p = Utils::vsock_path("123");
         assert_eq!(p, PathBuf::from(format!("{}/{}/cube.sock", VM_PATH, "123")));
+    }
+
+    #[test]
+    fn utils_shim_ext_socket_path() {
+        let p = Utils::shim_ext_socket_path("123");
+        assert_eq!(p, PathBuf::from(VM_PATH).join("123").join("shim-ext.sock"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui, cube-lifecycle-manager)'
+        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cubestord, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui)'
         required: false
         type: string
         default: all
@@ -207,10 +207,12 @@ jobs:
               "cube-egress",
               "cube-egress-net",
               "cube-s3lvol",
+              "cubestord",
               "cube-master",
               "cubemastercli",
               "cube-templatecenter",
               "cubelet",
+              "cube-node-operator",
               "cube-shim",
               "cube-kernel",
               "cube-guest",
@@ -223,7 +225,6 @@ jobs:
               "cube-ops-agent",
               "cube-proxy",
               "webui",
-              "cube-lifecycle-manager",
           }
           if selected is not None:
               unknown = sorted(selected - known)
@@ -259,6 +260,13 @@ jobs:
                   "arches": ["amd64"],
               },
               {
+                  "component": "cubestord",
+                  "image": "cubestord",
+                  "context": ".",
+                  "dockerfile": "deploy/one-click/cubestord/Dockerfile",
+                  "cache_scope": "cubestord",
+              },
+              {
                   "component": "cube-master",
                   "image": "cube-master",
                   "context": ".",
@@ -285,6 +293,13 @@ jobs:
                   "context": ".",
                   "dockerfile": "Cubelet/Dockerfile",
                   "cache_scope": "cubelet",
+              },
+              {
+                  "component": "cube-node-operator",
+                  "image": "cube-node-operator",
+                  "context": "deploy/kubernetes/operator",
+                  "dockerfile": "deploy/kubernetes/operator/Dockerfile",
+                  "cache_scope": "cube-node-operator",
               },
               {
                   "component": "cube-shim",
@@ -371,13 +386,6 @@ jobs:
                   "context": ".",
                   "dockerfile": "deploy/one-click/webui/Dockerfile",
                   "cache_scope": "webui",
-              },
-              {
-                  "component": "cube-lifecycle-manager",
-                  "image": "cube-lifecycle-manager",
-                  "context": "cube-lifecycle-manager",
-                  "dockerfile": "cube-lifecycle-manager/Dockerfile",
-                  "cache_scope": "cube-lifecycle-manager",
               },
           ]
           arches = [
@@ -703,44 +711,55 @@ jobs:
             --dir /tmp/cube-pvm-host-dl \
             --pattern "*.deb" || true
 
-          rpm_src=""
-          deb_src=""
           shopt -s nullglob
-          for f in /tmp/cube-pvm-host-dl/*.rpm; do
-            base="$(basename "${f}")"
-            case "${base}" in
-              kernel-*opencloudos9.cubesandbox.pvm.host*.x86_64.rpm)
-                case "${base}" in
-                  *headers*) continue ;;
-                esac
-                rpm_src="${f}"
-                break
-                ;;
-            esac
+          core_matches=(/tmp/cube-pvm-host-dl/kernel-core-[0-9]*.x86_64.rpm)
+          shopt -u nullglob
+          if [[ "${#core_matches[@]}" -eq 0 ]]; then
+            echo "pinned PVM release ${KERNEL_PVM_RELEASE_TAG} has no kernel-core RPM (split host RPM contract); update deploy/release-assets.yaml" >&2
+            ls -la /tmp/cube-pvm-host-dl >&2 || true
+            exit 1
+          fi
+          mapfile -t core_matches < <(printf '%s\n' "${core_matches[@]}" | sort -V)
+          if [[ "${#core_matches[@]}" -gt 1 ]]; then
+            echo "multiple kernel-core RPMs on ${KERNEL_PVM_RELEASE_TAG}; using newest $(basename "${core_matches[${#core_matches[@]}-1]}")" >&2
+          fi
+          rpm_version="$(basename "${core_matches[${#core_matches[@]}-1]}")"
+          rpm_version="${rpm_version#kernel-core-}"
+          rpm_version="${rpm_version%.x86_64.rpm}"
+          kernel_version="${rpm_version%%-*}"
+          declare -A staged_names=(
+            [kernel]="kernel-pvm-host-meta.rpm"
+            [kernel-core]="kernel-pvm-host.rpm"
+            [kernel-modules]="kernel-pvm-host-modules.rpm"
+            [kernel-devel]="kernel-pvm-host-devel.rpm"
+            [kernel-headers]="kernel-pvm-host-headers.rpm"
+          )
+          for package in kernel kernel-core kernel-modules kernel-devel kernel-headers; do
+            src="/tmp/cube-pvm-host-dl/${package}-${rpm_version}.x86_64.rpm"
+            if [[ ! -f "${src}" ]]; then
+              echo "missing ${package}-${rpm_version}.x86_64.rpm on ${KERNEL_PVM_RELEASE_TAG}" >&2
+              ls -la /tmp/cube-pvm-host-dl >&2 || true
+              exit 1
+            fi
+            install -m 0644 "${src}" "cube-pvm-host-bootstrap-ctx/artifacts/${staged_names[${package}]}"
           done
-          for f in /tmp/cube-pvm-host-dl/*.deb; do
-            base="$(basename "${f}")"
-            case "${base}" in
-              linux-image-*opencloudos9.cubesandbox.pvm.host*_amd64.deb)
-                case "${base}" in
-                  *-dbg_*) continue ;;
-                esac
-                deb_src="${f}"
-                break
-                ;;
+          shopt -s nullglob
+          deb_matches=()
+          for f in /tmp/cube-pvm-host-dl/linux-image-*"${kernel_version}"*opencloudos9.cubesandbox.pvm.host*_amd64.deb; do
+            case "$(basename "${f}")" in
+              *-dbg_*) continue ;;
             esac
+            deb_matches+=("${f}")
           done
           shopt -u nullglob
-
-          [[ -n "${rpm_src}" ]] \
-            || { echo "missing main PVM host kernel RPM on ${KERNEL_PVM_RELEASE_TAG}" >&2; ls -la /tmp/cube-pvm-host-dl >&2 || true; exit 1; }
-          [[ -n "${deb_src}" ]] \
-            || { echo "missing main PVM host kernel DEB on ${KERNEL_PVM_RELEASE_TAG}" >&2; ls -la /tmp/cube-pvm-host-dl >&2 || true; exit 1; }
-
-          install -m 0644 "${rpm_src}" cube-pvm-host-bootstrap-ctx/artifacts/kernel-pvm-host.rpm
-          install -m 0644 "${deb_src}" cube-pvm-host-bootstrap-ctx/artifacts/linux-image-pvm-host.deb
+          if [[ "${#deb_matches[@]}" -ne 1 ]]; then
+            echo "expected exactly one linux-image DEB for kernel ${kernel_version} on ${KERNEL_PVM_RELEASE_TAG}, found ${#deb_matches[@]}" >&2
+            printf '%s\n' "${deb_matches[@]}" >&2
+            exit 1
+          fi
+          install -m 0644 "${deb_matches[0]}" cube-pvm-host-bootstrap-ctx/artifacts/linux-image-pvm-host.deb
           echo "asset_tag=${KERNEL_PVM_RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
-          echo "staged rpm=$(basename "${rpm_src}") deb=$(basename "${deb_src}") from ${KERNEL_PVM_RELEASE_TAG}"
+          echo "staged rpms for ${rpm_version} deb=$(basename "${deb_matches[0]}") from ${KERNEL_PVM_RELEASE_TAG}"
 
       - name: Build and push per-arch image
         uses: docker/build-push-action@v6

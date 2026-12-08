@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+set +x
 set -euo pipefail
 
 # Owner-only perms for anything written locally during teardown (the rewritten
@@ -15,6 +16,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
+
+echo -e "${YELLOW}[DEPRECATION NOTICE] The Tencent Cloud Terraform deployer is deprecated as of v0.9.0 and scheduled for removal in v1.0.0 (teardown remains supported).${NC}" >&2
 
 # Set to 1 by best-effort cleanups (recycle bin, etc.) that could not confirm a
 # resource was released, so the final summary reminds the user to delete it by
@@ -70,17 +73,7 @@ export TF_VAR_ssh_private_key_path="$SSH_PRI_KEY"
 export TF_VAR_compute_node_count="${TF_VAR_compute_node_count:-${TENCENTCLOUD_COMPUTE_NODE_COUNT:-2}}"
 export TF_VAR_cubelet_node_status_update_frequency="${TF_VAR_cubelet_node_status_update_frequency:-${TENCENTCLOUD_CUBELET_NODE_STATUS_UPDATE_FREQUENCY:-1s}}"
 export TF_VAR_tke_node_count="${TF_VAR_tke_node_count:-${TENCENTCLOUD_TKE_NODE_COUNT:-2}}"
-export TF_VAR_cube_lifecycle_manager_image="${TF_VAR_cube_lifecycle_manager_image:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_IMAGE:-}}"
-export TF_VAR_cube_lifecycle_manager_replicas="${TF_VAR_cube_lifecycle_manager_replicas:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_REPLICAS:-2}}"
-export TF_VAR_cube_lifecycle_manager_default_idle_timeout="${TF_VAR_cube_lifecycle_manager_default_idle_timeout:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DEFAULT_IDLE_TIMEOUT:-5m}}"
-export TF_VAR_cube_lifecycle_manager_heartbeat_ttl="${TF_VAR_cube_lifecycle_manager_heartbeat_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_HEARTBEAT_TTL:-15s}}"
-export TF_VAR_cube_lifecycle_manager_discovery_refresh="${TF_VAR_cube_lifecycle_manager_discovery_refresh:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_DISCOVERY_REFRESH:-3s}}"
-export TF_VAR_cube_lifecycle_manager_leader_election_enabled="${TF_VAR_cube_lifecycle_manager_leader_election_enabled:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_ELECTION_ENABLED:-true}}"
-export TF_VAR_cube_lifecycle_manager_leader_lease_ttl="${TF_VAR_cube_lifecycle_manager_leader_lease_ttl:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_LEASE_TTL:-10s}}"
-export TF_VAR_cube_lifecycle_manager_leader_renew_interval="${TF_VAR_cube_lifecycle_manager_leader_renew_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RENEW_INTERVAL:-3s}}"
-export TF_VAR_cube_lifecycle_manager_leader_retry_interval="${TF_VAR_cube_lifecycle_manager_leader_retry_interval:-${TENCENTCLOUD_CUBE_LIFECYCLE_MANAGER_LEADER_RETRY_INTERVAL:-1s}}"
-export TF_VAR_cube_admin_token="${TF_VAR_cube_admin_token:-${TENCENTCLOUD_CUBE_ADMIN_TOKEN:-}}"
-export TF_VAR_cube_proxy_heartbeat_interval_ms="${TF_VAR_cube_proxy_heartbeat_interval_ms:-${TENCENTCLOUD_CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}}"
+export TF_VAR_cube_api_allow_get_host_port="${TF_VAR_cube_api_allow_get_host_port:-${TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT:-false}}"
 export TF_VAR_cube_proxy_admin_port="${TF_VAR_cube_proxy_admin_port:-${TENCENTCLOUD_CUBE_PROXY_ADMIN_PORT:-8082}}"
 
 mkdir -p "$SCRIPT_DIR/.kube"

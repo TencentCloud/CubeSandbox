@@ -73,6 +73,8 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	rt.CalleeEndpoint = endpoint
 	if endpoint != "" {
 		if err := doget(ctx, endpoint, cubeletReq, rsp); err != nil {
+			// A failed dial may mean the sandbox moved; drop the cached route.
+			expireResolvedRouteOnFailure(req.SandboxID, locatedHost)
 			setError(errorcode.ErrorCode_ReqCubeAPIFailed, rsp)
 			return
 		}
@@ -139,6 +141,13 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 	if req.SandboxID != "" {
 		cubeletReq.Id = &req.SandboxID
 		rec = lookupPauseBindingWith(ctx, req.SandboxID, deps.getPauseBinding)
+		if rec != nil && rec.Status == pausesnap.StatusResuming {
+			// Neither the source tombstone nor a target VM proves that Resume
+			// committed its route and policy. Do not advertise a connection yet.
+			setError(errorcode.ErrorCode_MasterUnavailable, rsp)
+			rsp.Ret.RetMsg = "sandbox resume has not been confirmed; retry later"
+			return "", "", rec, false
+		}
 	}
 
 	var (
@@ -183,18 +192,11 @@ func checkValidAndGetReqWithDeps(ctx context.Context, req *types.GetCubeSandboxR
 	return deps.getCubeletAddr(locatedHost), locatedHost, rec, true
 }
 
-// cachedSandboxHostIPWith returns where the sandbox was last seen running. It
-// wins over the pause binding's node: after a cross-node resume whose binding
-// cleanup failed, the binding still names the origin node.
+// cachedSandboxHostIPWith returns where the sandbox was last seen running,
+// ahead of a pause binding left stale by a failed resume cleanup.
 func cachedSandboxHostIPWith(ctx context.Context, sandboxID string,
 	getSandboxProxyMap func(context.Context, string) (*basetypes.SandboxProxyMap, bool)) string {
-	if v := localcache.GetSandboxCache(sandboxID); v != nil {
-		return v.HostIP
-	}
-	if proxyMap, ok := getSandboxProxyMap(ctx, sandboxID); ok && proxyMap != nil {
-		return proxyMap.HostIP
-	}
-	return ""
+	return resolveSandboxRoute(ctx, sandboxID, false, getSandboxProxyMap).Host.IP
 }
 
 func lookupPauseBindingWith(ctx context.Context, sandboxID string,
@@ -343,12 +345,20 @@ func applySandboxConfig(items []*types.SandboxData, specs map[string]*types.Crea
 		}
 		item.EndAtStatus = endAtStatusFor(item.EndAt, d)
 		spec, ok := specs[item.SandboxID]
-		if !ok {
+		if !ok || spec == nil {
+			if item.DiskSizeMB == 0 {
+				item.DiskSizeMB = RootfsDiskSizeMBFromAnnotations(item.Annotations)
+			}
 			continue
 		}
 		item.AutoPause = &spec.AutoPause
 		item.AutoResume = &spec.AutoResume
 		item.CubeNetworkConfig = echoNetworkConfig(spec.CubeNetworkConfig)
+		if diskMB := RootfsDiskSizeMB(spec); diskMB > 0 {
+			item.DiskSizeMB = diskMB
+		} else if item.DiskSizeMB == 0 {
+			item.DiskSizeMB = RootfsDiskSizeMBFromAnnotations(item.Annotations)
+		}
 	}
 }
 

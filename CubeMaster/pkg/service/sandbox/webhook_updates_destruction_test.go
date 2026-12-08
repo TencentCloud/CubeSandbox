@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/queueworker"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
@@ -37,6 +38,15 @@ func (p timeoutFixture) RefreshTimeout(context.Context, string, int) (int64, err
 	return p.end, p.err
 }
 func (p timeoutFixture) LookupEndAt(context.Context, string) (int64, error) { return p.end, p.err }
+func (p timeoutFixture) LookupDeadlines(context.Context, []string) (map[string]DeadlineInfo, error) {
+	return map[string]DeadlineInfo{}, p.err
+}
+func (p timeoutFixture) LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error) {
+	return map[string]IdlePolicy{}, p.err
+}
+func (p timeoutFixture) UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error) {
+	return IdlePolicy{}, p.err
+}
 func readUpdateDestroyEvent(t *testing.T, p *webhook.BufferedPublisher) map[string]any {
 	t.Helper()
 	select {
@@ -53,10 +63,11 @@ func readUpdateDestroyEvent(t *testing.T, p *webhook.BufferedPublisher) map[stri
 		return nil
 	}
 }
-func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
+func TestTimeoutWebhookRequiresCommittedDeadline(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
+	runningTimeoutFixture(t, nil)
 	localcache.SetSandboxCache("sb-timeout", &localcache.SandboxCache{SandboxID: "sb-timeout", HostIP: "127.0.0.1"})
 	defer localcache.DeleteSandboxCache("sb-timeout")
 	old := getTimeoutProvider()
@@ -70,17 +81,16 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 		{"finite", timeoutFixture{1700000000123, nil}, 5, true},
 		{"zero", timeoutFixture{1700000000123, nil}, 0, true},
 		{"infinite", timeoutFixture{0, nil}, -1, false},
-		{"provider-error-fallback", timeoutFixture{0, errors.New("read")}, 5, true},
-		{"missing-provider-fallback", nil, 5, true},
-		{"zero-result-fallback", timeoutFixture{0, nil}, 5, true},
+		{"provider-error", timeoutFixture{0, errors.New("read")}, 5, false},
+		{"missing-provider", nil, 5, false},
+		{"unconfirmed-deadline", timeoutFixture{0, nil}, 5, false},
 		{"invalid", timeoutFixture{1700000000123, nil}, -2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := lifecycleBuffer(t)
 			SetTimeoutProvider(tc.provider)
-			before := time.Now().UnixMilli()
 			rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: "sb-timeout", Timeout: tc.value})
-			if tc.value >= -1 {
+			if tc.event || tc.name == "infinite" {
 				require.Equal(t, 200, rsp.Ret.RetCode)
 			} else {
 				require.NotEqual(t, 200, rsp.Ret.RetCode)
@@ -90,9 +100,7 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 				body := readUpdateDestroyEvent(t, p)
 				require.Equal(t, "sb-timeout", body["sandbox_id"])
 				require.Equal(t, time.UnixMilli(rsp.EndAt).UTC().Format(time.RFC3339), body["event_data"].(map[string]any)["set_timeout"])
-				if strings.Contains(tc.name, "fallback") {
-					require.GreaterOrEqual(t, rsp.EndAt, before+5000)
-				}
+				require.EqualValues(t, 1700000000123, rsp.EndAt)
 			}
 			require.Empty(t, p.Events())
 		})
@@ -104,8 +112,6 @@ func TestTimeoutResponseBoundaryIncludesFallback(t *testing.T) {
 		require.Equal(t, 200, rsp.Ret.RetCode)
 		readUpdateDestroyEvent(t, p)
 	}
-	// Resume's shared refresh helper retains ordinary context and never publishes.
-	refreshTimeoutMeta(context.Background(), "sb-timeout", 5)
 	require.Empty(t, p.Events())
 }
 
@@ -121,6 +127,7 @@ type destroyFixture struct {
 	pending                   *task.Task
 	nodeCalls, specReads      int
 	order                     []string
+	purges                    []string
 }
 
 type capturedDestroyQueue struct {
@@ -146,6 +153,10 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 	p.ApplyFunc(localcache.GetSandboxCache, func(string) *localcache.SandboxCache {
 		return &localcache.SandboxCache{SandboxID: "sb-destroy", HostIP: "127.0.0.1"}
 	})
+	p.ApplyFunc(localcache.IsCachedNodeRoutable, func(string, string) bool { return true })
+	p.ApplyFunc(localcache.LoadSandboxCacheSnapshot, func(string) (*localcache.SandboxCache, localcache.SandboxCacheSnapshot) {
+		return &localcache.SandboxCache{SandboxID: "sb-destroy", HostIP: "127.0.0.1"}, localcache.SandboxCacheSnapshot{}
+	})
 	p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return &node.Node{IP: "127.0.0.1"}, f.node })
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(string) string { return "127.0.0.1:1" })
 	p.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
@@ -160,8 +171,16 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		f.order = append(f.order, "spec-put")
 		return f.specErr
 	})
-	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
+	p.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
+	p.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) { return false, nil })
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
+	// Patching the function itself covers both the sync (sandbox) and async
+	// (task) destroy paths, which hold it in package variables.
+	p.ApplyFunc(cubeproxy.PurgeRouteCache, func(_ context.Context, sandboxID, nodeIP string) error {
+		f.order = append(f.order, "proxy-purge")
+		f.purges = append(f.purges, sandboxID+"@"+nodeIP)
+		return nil
+	})
 	p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 		f.nodeCalls++
 		f.order = append(f.order, "node-destroy")
@@ -205,7 +224,7 @@ func TestNetworkBoundary(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
-	for _, scenario := range []string{"success", "spec-write-fail", "spec-missing", "rpc-fail", "nil", "oversize", "same", "l7-empty", "mixed", "l7-only"} {
+	for _, scenario := range []string{"success", "spec-write-fail", "spec-missing", "rpc-fail", "nil", "oversize", "same", "l7-empty", "mixed", "l7-only", "port-scoped"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := setupDestroyFixture(t)
 			p := lifecycleBuffer(t)
@@ -223,6 +242,8 @@ func TestNetworkBoundary(t *testing.T) {
 				req.CubeNetworkConfig.AllowOut = []string{strings.Repeat("a", 17000)}
 			case "l7-empty":
 				req.CubeNetworkConfig = &types.CubeNetworkConfig{}
+			case "port-scoped":
+				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "IMAP.example.com:icmp")
 			}
 			if scenario == "mixed" || scenario == "l7-only" {
 				if scenario == "l7-only" {
@@ -243,7 +264,12 @@ func TestNetworkBoundary(t *testing.T) {
 			body := readUpdateDestroyEvent(t, p)
 			data := body["event_data"].(map[string]any)
 			n := data["network_egress"].(map[string]any)
-			require.Len(t, n, 3)
+			if scenario == "port-scoped" {
+				require.Len(t, n, 4)
+				require.Equal(t, []any{"203.0.113.10:993:tcp", "imap.example.com:icmp"}, n["allowed_ports"])
+			} else {
+				require.Len(t, n, 3)
+			}
 			wire, _ := json.Marshal(body)
 			require.NotContains(t, string(wire), "never-export")
 			require.NotContains(t, string(wire), "private.example")
@@ -388,7 +414,9 @@ func TestUpdateDestroyNotificationFailureIsolation(t *testing.T) {
 				require.NoError(t, (&task.DestroySandboxTaskHandler{}).HandleTask(f.pending.Ctx, f.pending))
 			}
 		}
-		require.Equal(t, []string{"node-network", "spec-get", "spec-put", "spec-get", "node-destroy", "proxy-delete", "spec-get", "node-destroy", "proxy-delete"}, f.order)
+		// Both destroy paths purge CubeProxy only after the route is deleted.
+		require.Equal(t, []string{"node-network", "spec-get", "spec-put", "spec-get", "node-destroy", "proxy-delete", "proxy-purge", "spec-get", "node-destroy", "proxy-delete", "proxy-purge"}, f.order)
+		require.Equal(t, []string{"sb-destroy@127.0.0.1", "sb-destroy@127.0.0.1"}, f.purges)
 		require.Equal(t, 3, f.nodeCalls)
 		require.Equal(t, 3, f.specReads)
 	})
@@ -458,7 +486,8 @@ func TestProducerFailureBoundaries(t *testing.T) {
 					return &cubebox.UpdateCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_TaskStateInvalid}}, nil
 				})
 			case "paused-unproven", "paused-error", "paused-binding-failed", "paused-complete":
-				f.patches.ApplyFunc(pausesnap.TryDeletePaused, func(_ context.Context, _, _, _ string) (bool, error) {
+				f.patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+				f.patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(_ context.Context, _, _, _ string, _ *pausesnap.Record) (bool, error) {
 					if scenario == "paused-error" {
 						return true, errors.New("cleanup")
 					}
@@ -497,7 +526,8 @@ func TestAsyncPausedWarnOnlyBindingFailurePublishesKilled(t *testing.T) {
 	p := lifecycleBuffer(t)
 	task.SetWebhookPublisher(p)
 	defer task.SetWebhookPublisher(nil)
-	f.patches.ApplyFunc(pausesnap.TryDeletePaused, func(_ context.Context, _, _, _ string) (bool, error) {
+	f.patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
+	f.patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(_ context.Context, _, _, _ string, _ *pausesnap.Record) (bool, error) {
 		return true, nil
 	})
 	require.Equal(t, 200, DestroySandbox(context.Background(), &types.DeleteCubeSandboxReq{SandboxID: "sb-destroy", InstanceType: "cubebox"}).Ret.RetCode)

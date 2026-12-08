@@ -14,14 +14,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 WORKTREE_ROOT="${REPO_ROOT}"
 
-VERSION="${VERSION:-v0.8.0}"
+VERSION="${VERSION:-v0.9.0-rc1}"
 IMAGE_TAG="${IMAGE_TAG:-${VERSION}}"
 REGISTRY="${REGISTRY:-cube-sandbox-int.tencentcloudcr.com/cube-sandbox}"
 # SOURCE_REF pins the CubeMaster / CubeAPI / CubeOps / pkgs/cubedb / CubeProxy /
-# CubeEgress / cube-lifecycle-manager / web / deploy/one-click/webui (and
+# CubeEgress / web / deploy/one-click/webui (and
 # cube-master / cubemastercli / cubelet / cube-shim sibling modules) source
 # tree used when building cube-master / cubemastercli / cubelet / cube-shim /
-# cube-api / cube-ops / cube-proxy / cube-egress / cube-lifecycle-manager /
+# cube-api / cube-ops / cube-proxy / cube-egress /
 # cube-webui from repository source, ensuring the delivered images match the
 # release tag rather than the current worktree. Set SOURCE_REF="" to build
 # from the current worktree.
@@ -37,7 +37,7 @@ CUBE_EGRESS_OPENRESTY_BASE_IMAGE="${CUBE_EGRESS_OPENRESTY_BASE_IMAGE:-cube-sandb
 # a reachable image (same knobs CI passes as OPENRESTY_BASE_IMAGE).
 CUBE_PROXY_BASE_IMAGE="${CUBE_PROXY_BASE_IMAGE:-openresty/openresty:1.21.4.1-6-alpine-fat}"
 OPENRESTY_BASE_IMAGE="${OPENRESTY_BASE_IMAGE:-${CUBE_PROXY_BASE_IMAGE}}"
-# Match CI release-docker-images.yml metadata build-args for cube-master / webui / LCM.
+# Match CI release-docker-images.yml metadata build-args for cube-master / webui.
 CUBE_COMMIT="${CUBE_COMMIT:-$(git -C "${WORKTREE_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)}"
 CUBE_BUILD_TIME="${CUBE_BUILD_TIME:-$(date -u +'%Y-%m-%dT%H:%M:%SZ')}"
 # Builder image for Cubelet/Dockerfile and CubeShim/Dockerfile
@@ -53,7 +53,13 @@ ONE_CLICK_ARCH="${ONE_CLICK_ARCH:-amd64}"
 # Explicit ONE_CLICK_URL / PVM_KERNEL_*_URL overrides still win.
 MIRROR="${MIRROR:-}"
 ONE_CLICK_ARTIFACT="${ONE_CLICK_ARTIFACT:-cube-sandbox-one-click-${VERSION}-${ONE_CLICK_ARCH}.tar.gz}"
-PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-6.6.117_opencloudos9.cubesandbox.pvm.host_gbc75224fca7e-1.x86_64.rpm}"
+PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+# Empty companion names are derived from PVM_KERNEL_RPM_ARTIFACT so overriding
+# only the kernel-core filename cannot leave the other four packages behind.
+PVM_KERNEL_META_RPM_ARTIFACT="${PVM_KERNEL_META_RPM_ARTIFACT:-}"
+PVM_KERNEL_MODULES_RPM_ARTIFACT="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-}"
+PVM_KERNEL_DEVEL_RPM_ARTIFACT="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-}"
+PVM_KERNEL_HEADERS_RPM_ARTIFACT="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-}"
 PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbc75224fca7e_6.6.117-gbc75224fca7e-1_amd64.deb}"
 case "${MIRROR}" in
   cn|CN|cnb|CNB)
@@ -72,6 +78,10 @@ ONE_CLICK_URL="${ONE_CLICK_URL:-${RELEASE_DOWNLOAD_BASE}/${ONE_CLICK_ARTIFACT}}"
 # deploy/release-assets.yaml), not the product VERSION / IMAGE_TAG.
 # Filled after load_release_asset_pins unless the operator set the URL.
 PVM_KERNEL_RPM_URL="${PVM_KERNEL_RPM_URL:-}"
+PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-}"
+PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-}"
+PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-}"
+PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-}"
 PVM_KERNEL_DEB_URL="${PVM_KERNEL_DEB_URL:-}"
 
 # Optional SHA256 checksums for the downloaded artifacts. When set, the
@@ -80,6 +90,10 @@ PVM_KERNEL_DEB_URL="${PVM_KERNEL_DEB_URL:-}"
 # release-mirror tampering. Leave empty for interactive development builds.
 ONE_CLICK_SHA256="${ONE_CLICK_SHA256:-}"
 PVM_KERNEL_RPM_SHA256="${PVM_KERNEL_RPM_SHA256:-}"
+PVM_KERNEL_META_RPM_SHA256="${PVM_KERNEL_META_RPM_SHA256:-}"
+PVM_KERNEL_MODULES_RPM_SHA256="${PVM_KERNEL_MODULES_RPM_SHA256:-}"
+PVM_KERNEL_DEVEL_RPM_SHA256="${PVM_KERNEL_DEVEL_RPM_SHA256:-}"
+PVM_KERNEL_HEADERS_RPM_SHA256="${PVM_KERNEL_HEADERS_RPM_SHA256:-}"
 PVM_KERNEL_DEB_SHA256="${PVM_KERNEL_DEB_SHA256:-}"
 
 # Bake kernel packages into cube-pvm-host-bootstrap by default so delivery only
@@ -97,13 +111,14 @@ ALL_IMAGES=(
   cube-ops-agent
   cubemastercli
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
   cube-s3lvol
+  cubestord
   cube-webui
   cube-observability
   cubelet
+  cube-node-operator
   cube-shim
   cube-kernel
   cube-guest
@@ -123,15 +138,16 @@ SOURCE_IMAGES=(
   cube-templatecenter
   cubemastercli
   cubelet
+  cube-node-operator
   cube-shim
   cube-api
   cube-ops
   cube-ops-agent
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
   cube-s3lvol
+  cubestord
   cube-webui
 )
 
@@ -260,9 +276,9 @@ Examples:
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-shim
   CUBE_KERNEL_VMLINUX=/path/vmlinux CUBE_KERNEL_PVM_VMLINUX=/path/vmlinux-pvm \\
     IMAGE_TAG=dev $0 cube-kernel
-  IMAGE_TAG=v0.8.0 $0 cube-kernel
+  IMAGE_TAG=v0.9.0-rc1 $0 cube-kernel
   CUBE_GUEST_IMAGE_DIR=/path/to/cube-image IMAGE_TAG=dev $0 cube-guest
-  IMAGE_TAG=v0.8.0 $0 cube-guest
+  IMAGE_TAG=v0.9.0-rc1 $0 cube-guest
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-api
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-ops
 
@@ -436,10 +452,10 @@ ensure_source_tree() {
   SOURCE_READY=1
 
   # When SOURCE_REF is set (default: ${VERSION}), export the CubeMaster / CubeAPI /
-  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / cube-lifecycle-manager / web /
+  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / web /
   # deploy/one-click/webui trees at that ref into ${SOURCE_TREE_DIR} and point
   # REPO_ROOT there. This ensures cube-master, cubemastercli, cubelet, cube-api,
-  # cube-ops, cube-proxy, cube-egress, cube-lifecycle-manager, cube-webui and
+  # cube-ops, cube-proxy, cube-egress, cube-webui and
   # related contexts are compiled from the release-tag source, not from whatever
   # happens to be in the current worktree (which may be ahead of the tag).
   if [[ -z "${SOURCE_REF}" ]]; then
@@ -454,7 +470,7 @@ ensure_source_tree() {
   SOURCE_REF_SHA="$(git -C "${WORKTREE_ROOT}" rev-parse "${SOURCE_REF}^{commit}")"
   SOURCE_TREE_STAMP="${SOURCE_TREE_DIR}/.exported-sha"
   # Probe cubelog only when a consumer image is selected. cube-api / cube-proxy /
-  # cube-webui / cube-egress / cube-s3lvol / cube-lifecycle-manager never export it, so a
+  # cube-webui / cube-egress / cube-s3lvol never export it, so a
   # SOURCE_REF that predates both pkgs/CubeLog and cubelog must still be able to
   # build those images (same reason CubeOps is gated below).
   CUBELOG_SRC=""
@@ -490,9 +506,12 @@ ensure_source_tree() {
   # deploy/scripts for volume-deps. cubelet needs Cubelet / CubeNet / ${CUBELOG_SRC} /
   # cubecow / deploy scripts + volume plugin examples.
   # cube-shim needs CubeShim / hypervisor / config-cube.toml + entrypoint.
-  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress cube-lifecycle-manager web deploy/one-click/webui"
+  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress web deploy/one-click/webui"
   if should_build cube-s3lvol; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeS3lvol deploy/kubernetes/images/scripts deploy/kubernetes/images/cube-s3lvol"
+  fi
+  if should_build cubestord; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubestor deploy/one-click/cubestord deploy/one-click/scripts/common/cubestor_quota.sh"
   fi
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
@@ -512,6 +531,14 @@ ensure_source_tree() {
   fi
   if should_build cubelet; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
+    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
+      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
+        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
+      fi
+    done
+  fi
+  if should_build cube-node-operator; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
   fi
   if should_build cube-shim; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeShim hypervisor deploy/one-click/config-cube.toml deploy/kubernetes/images/scripts"
@@ -637,8 +664,6 @@ copy_cube_proxy_component_context() {
   [[ -f "${src}/nginx.conf" ]] || fail "missing CubeProxy nginx.conf"
   [[ -d "${src}/conf/includes" ]] || fail "missing CubeProxy conf/includes"
 
-  # Auto-pause/resume moved out of cube-proxy-sidecar into the standalone
-  # cube-lifecycle-manager image. cube-proxy is nginx/OpenResty only.
   cp -a "${src}/lua" "${ctx}/lua"
   mkdir -p "${ctx}/conf"
   cp -a "${src}/conf/includes" "${ctx}/conf/includes"
@@ -646,17 +671,6 @@ copy_cube_proxy_component_context() {
   cp "${src}/rotate_nginx_log.sh" "${ctx}/rotate_nginx_log.sh"
   cp "${src}/root" "${ctx}/root"
   cp "${src}/start.sh" "${ctx}/start.sh"
-}
-
-build_cube_lifecycle_manager_image() {
-  local src="${REPO_ROOT}/cube-lifecycle-manager"
-  [[ -f "${src}/Dockerfile" ]] || fail "missing cube-lifecycle-manager Dockerfile"
-  [[ -f "${src}/go.mod" ]] || fail "missing cube-lifecycle-manager go.mod"
-  build_image cube-lifecycle-manager "${src}" "${src}/Dockerfile" \
-    --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
-    --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
-    --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
-  record_built cube-lifecycle-manager
 }
 
 build_cube_observability_image() {
@@ -956,6 +970,19 @@ build_cube_s3lvol_image() {
   record_built cube-s3lvol
 }
 
+# Same as .github/workflows/release-docker-images.yml for component "cubestord":
+# context=., file=deploy/one-click/cubestord/Dockerfile, CUBE_BUILDER_IMAGE.
+build_cubestord_image() {
+  local dockerfile="${REPO_ROOT}/deploy/one-click/cubestord/Dockerfile"
+  [[ -f "${dockerfile}" ]] \
+    || fail "missing deploy/one-click/cubestord/Dockerfile"
+  [[ -d "${REPO_ROOT}/Cubestor" ]] || fail "missing Cubestor tree in ${REPO_ROOT}"
+  build_image cubestord "${REPO_ROOT}" "${dockerfile}" \
+    --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
+    --build-arg "CUBE_VERSION=${IMAGE_TAG}"
+  record_built cubestord
+}
+
 copy_cube_egress_net_context() {
   local ctx="$1"
   local init_script="${REPO_ROOT}/CubeEgress/scripts/cube-egress-iptables-init.sh"
@@ -1019,13 +1046,51 @@ kernel_bm_release_tag() {
   esac
 }
 
+derive_pvm_rpm_url() {
+  local core_url="$1"
+  local package_name="$2"
+  [[ "${core_url}" == *kernel-core-* ]] || return 1
+  printf '%s%s-%s\n' "${core_url%%kernel-core-*}" "${package_name}" "${core_url##*kernel-core-}"
+}
+
+derive_pvm_rpm_artifact() {
+  local core_artifact="$1"
+  local package_name="$2"
+  [[ "${core_artifact}" == kernel-core-* ]] || return 1
+  printf '%s-%s\n' "${package_name}" "${core_artifact#kernel-core-}"
+}
+
 fill_pvm_host_package_urls() {
-  local pvm_base
+  local pvm_base custom_core_url=0
   load_release_asset_pins
   pvm_base="$(release_download_base_for_tag "${KERNEL_PVM_RELEASE_TAG}")"
+  [[ -n "${PVM_KERNEL_RPM_URL}" ]] && custom_core_url=1
   PVM_KERNEL_RPM_URL="${PVM_KERNEL_RPM_URL:-${pvm_base}/${PVM_KERNEL_RPM_ARTIFACT}}"
   PVM_KERNEL_DEB_URL="${PVM_KERNEL_DEB_URL:-${pvm_base}/${PVM_KERNEL_DEB_ARTIFACT}}"
+  local meta_artifact modules_artifact devel_artifact headers_artifact
+  meta_artifact="${PVM_KERNEL_META_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel || true)}"
+  modules_artifact="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-modules || true)}"
+  devel_artifact="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-devel || true)}"
+  headers_artifact="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-$(derive_pvm_rpm_artifact "${PVM_KERNEL_RPM_ARTIFACT}" kernel-headers || true)}"
+  if [[ "${custom_core_url}" == "1" ]]; then
+    PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel || true)}"
+    PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-modules || true)}"
+    PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-devel || true)}"
+    PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-$(derive_pvm_rpm_url "${PVM_KERNEL_RPM_URL}" kernel-headers || true)}"
+  else
+    PVM_KERNEL_META_RPM_URL="${PVM_KERNEL_META_RPM_URL:-${pvm_base}/${meta_artifact}}"
+    PVM_KERNEL_MODULES_RPM_URL="${PVM_KERNEL_MODULES_RPM_URL:-${pvm_base}/${modules_artifact}}"
+    PVM_KERNEL_DEVEL_RPM_URL="${PVM_KERNEL_DEVEL_RPM_URL:-${pvm_base}/${devel_artifact}}"
+    PVM_KERNEL_HEADERS_RPM_URL="${PVM_KERNEL_HEADERS_RPM_URL:-${pvm_base}/${headers_artifact}}"
+  fi
+  [[ -n "${PVM_KERNEL_META_RPM_URL}" && -n "${PVM_KERNEL_MODULES_RPM_URL}" \
+    && -n "${PVM_KERNEL_DEVEL_RPM_URL}" && -n "${PVM_KERNEL_HEADERS_RPM_URL}" ]] \
+    || fail "PVM_KERNEL_RPM_URL must name a kernel-core RPM, or all companion RPM URLs must be set"
   PVM_KERNEL_RPM="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_RPM_URL}")"
+  PVM_KERNEL_META_RPM="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_META_RPM_URL}")"
+  PVM_KERNEL_MODULES_RPM="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_MODULES_RPM_URL}")"
+  PVM_KERNEL_DEVEL_RPM="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_DEVEL_RPM_URL}")"
+  PVM_KERNEL_HEADERS_RPM="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_HEADERS_RPM_URL}")"
   PVM_KERNEL_DEB="${DOWNLOAD_DIR}/$(basename "${PVM_KERNEL_DEB_URL}")"
   log "PVM host packages from dedicated Release ${KERNEL_PVM_RELEASE_TAG}"
 }
@@ -1248,11 +1313,6 @@ run_selected_builds() {
     build_cube_proxy_image "${ctx}"
   fi
 
-  if should_build cube-lifecycle-manager; then
-    ensure_source_tree
-    build_cube_lifecycle_manager_image
-  fi
-
   if should_build cube-egress; then
     ensure_source_tree
     build_cube_egress_openresty_base_image
@@ -1272,6 +1332,11 @@ run_selected_builds() {
     build_cube_s3lvol_image
   fi
 
+  if should_build cubestord; then
+    ensure_source_tree
+    build_cubestord_image
+  fi
+
   if should_build cube-webui; then
     ensure_source_tree
     build_cube_webui_image
@@ -1284,6 +1349,12 @@ run_selected_builds() {
   if should_build cubelet; then
     ensure_source_tree
     build_cubelet_image
+  fi
+  if should_build cube-node-operator; then
+    ensure_source_tree
+    build_image cube-node-operator "${REPO_ROOT}/deploy/kubernetes/operator" \
+      "${REPO_ROOT}/deploy/kubernetes/operator/Dockerfile" --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}"
+    record_built cube-node-operator
   fi
   if should_build cube-shim; then
     ensure_source_tree
@@ -1323,9 +1394,17 @@ run_selected_builds() {
       pvm-startup-gate-reconcile.sh \
       pvm-startup-gate-preflight.sh
     if [[ "${INCLUDE_PVM_KERNEL_RPM}" == "1" ]]; then
-      log "downloading PVM host kernel rpm for bootstrap image"
+      log "downloading PVM host kernel rpms for bootstrap image"
       download_file "${PVM_KERNEL_RPM_URL}" "${PVM_KERNEL_RPM}" file "${PVM_KERNEL_RPM_SHA256}"
+      download_file "${PVM_KERNEL_META_RPM_URL}" "${PVM_KERNEL_META_RPM}" file "${PVM_KERNEL_META_RPM_SHA256}"
+      download_file "${PVM_KERNEL_MODULES_RPM_URL}" "${PVM_KERNEL_MODULES_RPM}" file "${PVM_KERNEL_MODULES_RPM_SHA256}"
+      download_file "${PVM_KERNEL_DEVEL_RPM_URL}" "${PVM_KERNEL_DEVEL_RPM}" file "${PVM_KERNEL_DEVEL_RPM_SHA256}"
+      download_file "${PVM_KERNEL_HEADERS_RPM_URL}" "${PVM_KERNEL_HEADERS_RPM}" file "${PVM_KERNEL_HEADERS_RPM_SHA256}"
       cp "${PVM_KERNEL_RPM}" "${ctx}/artifacts/kernel-pvm-host.rpm"
+      cp "${PVM_KERNEL_META_RPM}" "${ctx}/artifacts/kernel-pvm-host-meta.rpm"
+      cp "${PVM_KERNEL_MODULES_RPM}" "${ctx}/artifacts/kernel-pvm-host-modules.rpm"
+      cp "${PVM_KERNEL_DEVEL_RPM}" "${ctx}/artifacts/kernel-pvm-host-devel.rpm"
+      cp "${PVM_KERNEL_HEADERS_RPM}" "${ctx}/artifacts/kernel-pvm-host-headers.rpm"
     fi
     if [[ "${INCLUDE_PVM_KERNEL_DEB}" == "1" ]]; then
       log "downloading PVM host kernel deb for bootstrap image"
@@ -1371,6 +1450,10 @@ SOURCE_TREE_DIR="${BUILD_ROOT}/source-tree"
 ONE_CLICK_DIRNAME="cube-sandbox-one-click-${VERSION}-${ONE_CLICK_ARCH}"
 ONE_CLICK_TAR="${DOWNLOAD_DIR}/${ONE_CLICK_DIRNAME}.tar.gz"
 PVM_KERNEL_RPM=""
+PVM_KERNEL_META_RPM=""
+PVM_KERNEL_MODULES_RPM=""
+PVM_KERNEL_DEVEL_RPM=""
+PVM_KERNEL_HEADERS_RPM=""
 PVM_KERNEL_DEB=""
 SANDBOX_PACKAGE_TAR="${EXTRACT_DIR}/${ONE_CLICK_DIRNAME}/assets/package/sandbox-package.tar.gz"
 PACKAGE_DIR="${BUILD_ROOT}/sandbox-package"

@@ -115,6 +115,8 @@ pub enum Error {
     VhostUserGetConfig(VhostError),
     #[error("Failed setting the configuration: {0}")]
     VhostUserSetConfig(VhostError),
+    #[error("{0}")]
+    VirtioFsTag(io::Error),
     #[error("Failed getting inflight shm log: {0}")]
     VhostUserGetInflight(VhostError),
     #[error("Failed setting inflight shm log: {0}")]

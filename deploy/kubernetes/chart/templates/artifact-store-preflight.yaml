@@ -1,0 +1,127 @@
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+{{- $hookAnnotations := dict
+  "helm.sh/hook" "pre-upgrade"
+  "helm.sh/hook-weight" "-108"
+  "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded,hook-failed"
+-}}
+{{- $s3Backed := ((.Values.controlPlane.artifactStore).s3Backed) | default false -}}
+{{- $migrationAck := ((.Values.controlPlane.artifactStore).storageMigrationAck) | default false -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: artifact-store-preflight
+  annotations:
+    {{- toYaml $hookAnnotations | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: artifact-store-preflight
+  annotations:
+    {{- toYaml $hookAnnotations | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: artifact-store-preflight
+  annotations:
+    {{- toYaml $hookAnnotations | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "cube.fullname" . }}-artifact-store-preflight
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: artifact-store-preflight
+  annotations:
+    {{- toYaml $hookAnnotations | nindent 4 }}
+data:
+  artifact-store-preflight.sh: |
+{{ .Files.Get "files/artifact-store-preflight.sh" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "cube.fullname" . }}-artifact-store-preflight
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: artifact-store-preflight
+  annotations:
+    {{- toYaml $hookAnnotations | nindent 4 }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: artifact-store-preflight
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "cube.fullname" . }}-artifact-store-preflight
+      {{- with .Values.placement.controlPlane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        {{- with .Values.placement.controlPlane.tolerations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - key: {{ .Values.bootstrap.pvmHostKernel.startupGate.taintKey }}
+          operator: Exists
+          effect: {{ .Values.bootstrap.pvmHostKernel.startupGate.effect }}
+      containers:
+        - name: preflight
+          image: {{ include "cube.image" .Values.images.kubectl | quote }}
+          imagePullPolicy: {{ .Values.images.kubectl.pullPolicy }}
+          command: ["/bin/bash", "/scripts/artifact-store-preflight.sh"]
+          env:
+            {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: RELEASE_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: CUBE_MASTER_NAME
+              value: {{ include "cube.masterName" . | quote }}
+            - name: CUBE_ARTIFACT_DESIRED_S3_BACKED
+              value: {{ ternary "true" "false" $s3Backed | quote }}
+            - name: CUBE_MASTER_DESIRED_PERSISTENCE_ENABLED
+              value: {{ ternary "true" "false" .Values.controlPlane.master.persistence.enabled | quote }}
+            - name: CUBE_ARTIFACT_STORAGE_MIGRATION_ACK
+              value: {{ ternary "true" "false" $migrationAck | quote }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ include "cube.fullname" . }}-artifact-store-preflight
+            defaultMode: 0755
+{{- end }}

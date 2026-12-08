@@ -27,6 +27,12 @@ type NetworkEgressData struct {
 	AllowedCIDRs   []string `json:"allowed_cidrs"`
 	DeniedCIDRs    []string `json:"denied_cidrs"`
 	AllowedDomains []string `json:"allowed_domains"`
+	// AllowedPorts lists the port-scoped AllowOut entries
+	// ("<host>:<port>:tcp|udp", "<host>:icmp"), normalized. It is a
+	// CubeSandbox extension to the v2 payload and is omitted when the request
+	// has none, so payloads for policies without port-scoped entries are
+	// unchanged.
+	AllowedPorts []string `json:"allowed_ports,omitempty"`
 }
 
 // MapToProtocol runs in the Writer, including resource parsing.

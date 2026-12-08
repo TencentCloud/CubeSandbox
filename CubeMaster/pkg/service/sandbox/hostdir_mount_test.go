@@ -225,6 +225,27 @@ func TestInjectPluginVolumeMountsRejectsConflictingStoredMount(t *testing.T) {
 	assert.Contains(t, err.Error(), "conflicts")
 }
 
+func TestPluginVolumeMountsEqual(t *testing.T) {
+	base := &types.CreateCubeSandboxReq{Annotations: map[string]string{
+		AnnotationPluginVolumeMounts: `[{"name":"data","container_path":"/data/vol","readonly":false}]`,
+	}}
+	same := &types.CreateCubeSandboxReq{Annotations: map[string]string{
+		AnnotationPluginVolumeMounts: `[{"name":"data","container_path":"/data/vol"}]`,
+	}}
+	extra := &types.CreateCubeSandboxReq{Annotations: map[string]string{
+		AnnotationPluginVolumeMounts: `[{"name":"data","container_path":"/data/vol"},{"name":"other","container_path":"/data/other"}]`,
+	}}
+	ok, err := PluginVolumeMountsEqual(base, same)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = PluginVolumeMountsEqual(nil, &types.CreateCubeSandboxReq{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = PluginVolumeMountsEqual(base, extra)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
 func TestValidateHostPath(t *testing.T) {
 	tests := []struct {
 		name     string

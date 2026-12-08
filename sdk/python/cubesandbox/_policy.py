@@ -433,12 +433,28 @@ def _validate_allow_out_domains_require_deny_all(
     *,
     default_deny_all: bool = False,
 ) -> None:
+    """Validate allow_out/deny_out targets client-side.
+
+    Port-scoped allow_out entries (``"<host>:<port>:tcp"``, ``"<host>:<port>:udp"``,
+    ``"<host>:icmp"``) must be well formed, deny_out takes none, and allow_out
+    domains (port-scoped ones included) require all other egress to be denied.
+    """
+    from ._exceptions import ApiError
+
+    for target in allow_out or []:
+        if isinstance(target, str) and _is_port_scoped_target(target.strip()):
+            _parse_port_scoped_target(target.strip())
+    for target in deny_out or []:
+        if isinstance(target, str) and _is_port_scoped_target(target.strip()):
+            raise ApiError(
+                f"invalid deny_out target '{target.strip()}': "
+                "deny_out does not support port-scoped targets",
+                400,
+            )
     if not any(_is_domain_allow_out_target(target) for target in allow_out or []):
         return
     if default_deny_all or any(str(target).strip() == DENY_ALL_IPV4_CIDR for target in deny_out or []):
         return
-    from ._exceptions import ApiError
-
     raise ApiError(ALLOW_OUT_DOMAIN_REQUIRES_DENY_ALL, 400)
 
 
@@ -516,12 +532,99 @@ def _build_network_payload(
     return net
 
 
+def _is_port_scoped_target(target: str) -> bool:
+    """Whether an allow_out entry uses the port-scoped syntax.
+
+    IPv6 literals and CIDRs also contain ':' but are not port-scoped.
+    """
+    import ipaddress
+
+    if ":" not in target:
+        return False
+    try:
+        ipaddress.IPv6Address(target.split("/", 1)[0])
+        return False
+    except ValueError:
+        return True
+
+
+def _parse_port_scoped_target(target: str) -> str:
+    """Parse ``"<host>:<port>:tcp|udp"`` or ``"<host>:icmp"`` and return the host.
+
+    Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
+    host is a single IPv4 address or a domain (no CIDR). Raises
+    :class:`ApiError` (400) otherwise.
+    """
+    import ipaddress
+
+    from ._exceptions import ApiError
+
+    def bad(reason: str) -> ApiError:
+        return ApiError(f"invalid allow_out target '{target}': {reason}", 400)
+
+    parts = target.split(":")
+    if len(parts) == 2:
+        if parts[1].lower() != "icmp":
+            raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
+    elif len(parts) == 3:
+        port, proto = parts[1], parts[2].lower()
+        if proto == "icmp":
+            raise bad("icmp takes no port, use <host>:icmp")
+        if proto not in ("tcp", "udp"):
+            raise bad("protocol must be tcp or udp")
+        canonical = port.isascii() and port.isdigit() and not port.startswith("0")
+        if not (canonical and len(port) <= 5 and int(port) <= 65535):
+            raise bad("port must be a decimal number in 1-65535")
+    else:
+        raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
+
+    host = parts[0]
+    if "/" in host:
+        # "<ip>/32" names the same single address; anything wider cannot carry a port.
+        addr, prefix = host.split("/", 1)
+        try:
+            single_ipv4 = prefix == "32" and ipaddress.ip_address(addr).version == 4
+        except ValueError:
+            single_ipv4 = False
+        if not single_ipv4:
+            raise bad(
+                "a port-scoped target must be a single IPv4 address (optionally /32) "
+                "or a domain, not a CIDR"
+            )
+        host = addr
+    if not host:
+        raise bad("empty host")
+    try:
+        if ipaddress.ip_address(host).version == 4:
+            return host
+        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+    except ValueError:
+        pass
+    if _is_dotted_decimal_like_target(host):
+        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+    if not _is_domain_allow_out_target(host):
+        raise ApiError(f"invalid allow_out domain target: {target}", 400)
+    return host
+
+
 def _is_domain_allow_out_target(target: object) -> bool:
     import ipaddress
 
     if not isinstance(target, str):
         return False
     target = target.strip()
+    if _is_port_scoped_target(target):
+        from ._exceptions import ApiError
+
+        try:
+            host = _parse_port_scoped_target(target)
+        except ApiError:
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            return True
     if not target or "/" in target:
         return False
     try:

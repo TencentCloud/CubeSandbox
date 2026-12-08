@@ -162,8 +162,13 @@ export interface TemplateBuildOptions {
   exposedPorts?: number[];
   probePort?: number;
   probePath?: string;
+  /** CPU in **millicores** (NOT vCPU count — e.g. `2000` = 2 vCPUs). */
   cpuCount?: number;
   memoryMb?: number;
+  /** Maximum hotplug vCPU ceiling in **millicores** (NOT vCPU count — e.g. `8000` = 8 vCPUs; x86_64 only). */
+  maxCpuCount?: number;
+  /** Maximum hotplug memory ceiling in MiB (128 MiB delta alignment, x86_64 only). */
+  maxMemoryMb?: number;
   envs?: Record<string, string>;
   allowInternetAccess?: boolean;
   networkType?: string;
@@ -173,8 +178,10 @@ export interface TemplateBuildOptions {
   command?: string[];
   args?: string[];
   dns?: string[];
+  /** Allowed outbound targets: IPv4 addresses/CIDRs, domains, or port-scoped entries (`"203.0.113.10:993:tcp"`). */
   allowOut?: string[];
   denyOut?: string[];
+  /** CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"). */
   backend?: string;
   /** Container user: uid, uid:gid, username, or username:gid. gid must be numeric. */
   user?: string;
@@ -244,6 +251,8 @@ export class Template {
     if (options.probePath !== undefined) payload.probePath = options.probePath;
     if (options.cpuCount !== undefined) payload.cpu = options.cpuCount;
     if (options.memoryMb !== undefined) payload.memory = options.memoryMb;
+    if (options.maxCpuCount !== undefined) payload.maxCpu = options.maxCpuCount;
+    if (options.maxMemoryMb !== undefined) payload.maxMemory = options.maxMemoryMb;
     if (options.envs !== undefined) {
       payload.env = Object.entries(options.envs).map(([k, v]) => `${k}=${v}`);
     }
@@ -263,7 +272,21 @@ export class Template {
     if (options.dns !== undefined) payload.dns = options.dns;
     if (options.allowOut !== undefined) payload.allowOut = options.allowOut;
     if (options.denyOut !== undefined) payload.denyOut = options.denyOut;
-    if (options.backend !== undefined) payload.backend = options.backend;
+    if (options.backend !== undefined) {
+      if (options.backend.trim().toLowerCase() === "s3") {
+        const msg =
+          "backend='s3' (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend='jfs'.";
+        if (typeof process !== "undefined" && typeof process.emitWarning === "function") {
+          process.emitWarning(msg, {
+            code: "CUBESANDBOX_S3_DEPRECATED",
+            type: "DeprecationWarning",
+          });
+        } else {
+          console.warn(msg);
+        }
+      }
+      payload.backend = options.backend;
+    }
     if (options.user !== undefined) payload.user = options.user;
     if (options.extra) Object.assign(payload, options.extra);
 

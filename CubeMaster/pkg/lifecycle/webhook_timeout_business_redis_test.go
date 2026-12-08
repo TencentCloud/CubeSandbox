@@ -7,108 +7,108 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/gomodule/redigo/redis"
-	"github.com/stretchr/testify/require"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/internal/webhooktest"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/agiledragon/gomonkey/v2"
+	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/internal/webhooktest"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 )
 
 type timeoutBusinessRedis struct {
 	fakeRedis
 	readErr error
-	missing bool
 }
 
 func (r *timeoutBusinessRedis) Do(cmd string, args ...interface{}) (interface{}, error) {
-	if cmd == "HGET" {
-		if r.readErr != nil {
-			return nil, r.readErr
-		}
-		if r.missing {
-			return nil, nil
-		}
-		b, _ := json.Marshal(&SandboxLifecycleMeta{SandboxID: "sb", EndAt: 1})
-		return b, nil
+	v, err := r.fakeRedis.Do(cmd, args...)
+	if cmd == "HGET" && r.readErr != nil {
+		return nil, r.readErr
 	}
-	return r.fakeRedis.Do(cmd, args...)
+	return v, err
 }
-func TestRefreshTimeoutKeepsBestEffortWriteOrder(t *testing.T) {
-	for _, hfail := range []bool{false, true} {
-		for _, xfail := range []bool{false, true} {
-			r := &timeoutBusinessRedis{fakeRedis: fakeRedis{failHSET: hfail, failXADD: xfail}}
+
+func TestRefreshTimeoutReturnsOnlyCommittedDeadline(t *testing.T) {
+	const raw = `{"sandbox_id":"sb","policy_id":"p","auto_pause":true,"timeout_seconds":5}`
+	for _, tc := range []struct {
+		name     string
+		raw      any
+		readErr  error
+		failHSET bool
+		wrote    bool
+		ok       bool
+	}{
+		{"success", raw, nil, false, true, true},
+		{"write-error", raw, nil, true, true, false},
+		{"missing", nil, nil, false, false, false},
+		{"read-error", nil, errors.New("read"), false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &timeoutBusinessRedis{fakeRedis: fakeRedis{hgetReply: tc.raw, failHSET: tc.failHSET}, readErr: tc.readErr}
 			p := &storeTimeoutProvider{store: NewStore(r)}
 			end, err := p.RefreshTimeout(context.Background(), "sb", 10)
-			if err != nil || end <= 0 {
-				t.Fatalf("HSET fail=%v XADD fail=%v: %d %v", hfail, xfail, end, err)
-			}
 			calls := r.snapshot()
-			if len(calls) != 2 || calls[0].cmd != "HSET" || calls[1].cmd != "XADD" {
-				t.Fatalf("calls=%+v", calls)
-			}
-			var meta SandboxLifecycleMeta
-			if err := json.Unmarshal(calls[0].args[2].([]byte), &meta); err != nil || meta.EndAt != end {
-				t.Fatalf("written deadline differs: %+v %v", meta, err)
-			}
-		}
-	}
-	for _, name := range []string{"missing", "read-error", "disabled", "no-store"} {
-		t.Run(name, func(t *testing.T) {
-			r := &timeoutBusinessRedis{}
-			s := NewStore(r)
-			p := &storeTimeoutProvider{store: s}
-			switch name {
-			case "missing":
-				r.missing = true
-			case "read-error":
-				r.readErr = errors.New("read")
-			case "disabled":
-				s.enabled.Store(false)
-			case "no-store":
-				p.store = nil
-			}
-			end, err := p.RefreshTimeout(context.Background(), "sb", 10)
-			if name == "disabled" {
-				require.Positive(t, end)
+			require.Equal(t, "HGET", calls[0].cmd)
+			if tc.wrote {
+				require.Len(t, calls, 2)
+				require.Equal(t, "HSET", calls[1].cmd)
 			} else {
-				require.Zero(t, end)
+				require.Len(t, calls, 1)
 			}
-			if name == "read-error" {
+			if !tc.ok {
 				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
+				require.Zero(t, end)
+				return
 			}
-			require.Empty(t, r.snapshot())
+			require.NoError(t, err)
+			var meta SandboxLifecycleMeta
+			require.NoError(t, json.Unmarshal(calls[1].args[2].([]byte), &meta))
+			require.NotEmpty(t, meta.PolicyID)
+			require.NotEqual(t, "p", meta.PolicyID)
+			require.True(t, meta.AutoPause)
+			require.Equal(t, meta.CreatedAt+10000, end)
+			require.Equal(t, end, meta.EndAt)
 		})
 	}
+	end, err := (&storeTimeoutProvider{}).RefreshTimeout(context.Background(), "sb", 10)
+	require.Error(t, err)
+	require.Zero(t, end)
 }
 
 func TestBusinessRedisTimeoutRuntimeHTTP(t *testing.T) {
-	if os.Getenv("WEBHOOK_TEST_BUSINESS_REDIS_ADDR") == "" {
+	addr := os.Getenv("WEBHOOK_TEST_BUSINESS_REDIS_ADDR")
+	if addr == "" {
 		t.Skip("isolated business lifecycle Redis required; webhook delivery itself is in memory")
 	}
 	r, bodies := webhooktest.Runtime(t, webhook.TypeUpdated)
-	conn, err := redis.Dial("tcp", os.Getenv("WEBHOOK_TEST_BUSINESS_REDIS_ADDR"), redis.DialPassword(os.Getenv("WEBHOOK_TEST_BUSINESS_REDIS_PASSWORD")), redis.DialDatabase(8))
-	require.NoError(t, err)
-	defer conn.Close()
-	s := NewStore(conn)
-	payload, _ := json.Marshal(&SandboxLifecycleMeta{SandboxID: "sb-destroy-authority"})
-	_, err = conn.Do("HSET", MetaKey, "sb-destroy-authority", payload)
-	require.NoError(t, err)
+	pool := wrapredis.GetRedisConnPoolWrap("timeout-webhook", &config.RedisConf{Nodes: addr, Password: os.Getenv("WEBHOOK_TEST_BUSINESS_REDIS_PASSWORD"), DbNo: 8, MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	patch := gomonkey.ApplyFuncReturn(wrapredis.GetRedis, pool)
+	t.Cleanup(patch.Reset)
+	pausesnap.Init(webhooktest.SnapshotDB(t))
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	s := NewStore(pool)
+	const id = "sb-destroy-authority"
+	seconds := 60
+	require.NoError(t, s.writePolicy(&SandboxLifecycleMeta{SandboxID: id, TimeoutSeconds: &seconds}))
+	t.Cleanup(func() { require.NoError(t, s.deletePolicy(id)) })
 	sandbox.SetTimeoutProvider(&storeTimeoutProvider{store: s})
 	defer sandbox.SetTimeoutProvider(nil)
 	sandbox.SetWebhookPublisher(r.Publisher())
 	defer sandbox.SetWebhookPublisher(nil)
-	localcache.SetSandboxCache("sb-destroy-authority", &localcache.SandboxCache{SandboxID: "sb-destroy-authority"})
-	defer localcache.DeleteSandboxCache("sb-destroy-authority")
-	rsp := sandbox.SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: "sb-destroy-authority", Timeout: 5})
+	localcache.SetSandboxCache(id, &localcache.SandboxCache{SandboxID: id, HostIP: "127.0.0.1"})
+	defer localcache.DeleteSandboxCache(id)
+	rsp := sandbox.SetTimeout(context.Background(), &types.SetTimeoutRequest{SandboxID: id, Timeout: 5})
 	require.Equal(t, 200, rsp.Ret.RetCode)
-	stored, err := s.LoadMeta(context.Background(), "sb-destroy-authority")
+	stored, err := s.LoadMeta(context.Background(), id)
 	require.NoError(t, err)
 	require.Equal(t, rsp.EndAt, stored.EndAt)
 	select {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Guard: redis.masterName enables external Redis Sentinel for CubeMaster /
-# CubeProxy / CLM, skips the chart-managed Redis StatefulSet, and wires
+# CubeProxy, skips the chart-managed Redis StatefulSet, and wires
 # master_name / sentinel_nodes into conf + env.
 set -eu
 
@@ -79,8 +79,6 @@ redis:
   sentinelPassword: sentpass
 cubeProxy:
   enabled: false
-lifecycleManager:
-  enabled: false
 mysql:
   password: test
   rootPassword: test
@@ -115,7 +113,7 @@ if awk '
   exit 1
 fi
 
-# Proxy + CLM get Sentinel env when enabled.
+# Proxy and its registry get Sentinel env when enabled.
 cat > "$TMP_DIR/proxy-values.yaml" <<'EOF'
 redis:
   password: test
@@ -140,8 +138,8 @@ grep -q 'value: "mymaster"' "$TMP_DIR/proxy.yaml" || {
   echo "CubeProxy REDIS_MASTER_NAME value missing" >&2
   exit 1
 }
-grep -q 'name: CUBE_LCM_REDIS_MASTER_NAME' "$TMP_DIR/proxy.yaml" || {
-  echo "CLM missing CUBE_LCM_REDIS_MASTER_NAME" >&2
+grep -q 'name: CUBE_PROXY_REGISTRY_REDIS_MASTER_NAME' "$TMP_DIR/proxy.yaml" || {
+  echo "CubeProxy registry missing REDIS_MASTER_NAME" >&2
   exit 1
 }
 grep -q 'name: CUBE_PROXY_REGISTRY_REDIS_SENTINEL_NODES' "$TMP_DIR/proxy.yaml" || {

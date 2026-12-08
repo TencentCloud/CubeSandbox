@@ -54,17 +54,16 @@ func DisplayPolicy(raw string) string {
 	return sandboxrestart.Display(raw)
 }
 
-// Upsert writes rec when its status_seq is strictly newer than the stored one.
-// An older or equal seq is ignored. A soft-deleted row stays deleted so a
-// late report after destroy cannot bring the sandbox back. The bool is true
-// only when a row was created or updated.
-func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error) {
+// Upsert applies a newer status report. Reports from another host, a
+// tombstone, or an older seq are ignored. It returns true when a row was
+// created or updated.
+func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, error) {
 	client := getDB()
 	if client == nil {
-		return false, "", ErrNotReady
+		return false, ErrNotReady
 	}
 	if rec == nil || strings.TrimSpace(rec.SandboxID) == "" {
-		return false, "", errors.New("sandboxstatus.Upsert: sandbox_id is required")
+		return false, errors.New("sandboxstatus.Upsert: sandbox_id is required")
 	}
 	rec.SandboxID = strings.TrimSpace(rec.SandboxID)
 	if rec.ReportedAt.IsZero() {
@@ -79,31 +78,137 @@ func Upsert(ctx context.Context, rec *models.SandboxStatus) (bool, string, error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = client.WithContext(ctx).Create(rec).Error
 		if err == nil {
-			return true, "", nil
+			return true, nil
 		}
 		if !isDuplicateKey(err) {
-			return false, "", err
+			return false, err
 		}
 		err = client.WithContext(ctx).Unscoped().
 			Where("sandbox_id = ?", rec.SandboxID).
 			First(&existing).Error
 	}
 	if err != nil {
-		return false, "", err
+		return false, err
 	}
-	if existing.DeletedAt.Valid || existing.StatusSeq >= rec.StatusSeq {
-		return false, existing.RestartState, nil
+	if existing.DeletedAt.Valid {
+		return false, nil
 	}
-	// The WHERE keeps a destroy that lands between the read and the write
-	// from being overwritten. RowsAffected 0 means the row was deleted or
-	// a newer seq won.
-	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("id = ? AND deleted_at IS NULL AND status_seq < ?", existing.ID, rec.StatusSeq).
-		Updates(statusUpdates(rec))
+	// A stale owner cannot take the row back.
+	if strings.TrimSpace(existing.HostID) != "" &&
+		strings.TrimSpace(existing.HostID) != strings.TrimSpace(rec.HostID) {
+		return false, nil
+	}
+	if existing.StatusSeq >= rec.StatusSeq {
+		return false, nil
+	}
+	// A move resets status_seq to -1: only the new owner's first report keeps
+	// the pre-move count.
+	if existing.StatusSeq < 0 && rec.RestartCount < existing.RestartCount {
+		rec.RestartCount = existing.RestartCount
+	}
+	// Pin a same-host report and do not overwrite a concurrent destroy.
+	q := client.WithContext(ctx).Model(&models.SandboxStatus{}).
+		Where("id = ? AND deleted_at IS NULL AND status_seq < ?", existing.ID, rec.StatusSeq)
+	q = q.Where("host_id = ?", existing.HostID)
+	tx := q.Updates(statusUpdates(rec))
 	if tx.Error != nil {
-		return false, existing.RestartState, tx.Error
+		return false, tx.Error
 	}
-	return tx.RowsAffected > 0, existing.RestartState, nil
+	return tx.RowsAffected > 0, nil
+}
+
+// UpdateHost moves the status row to a new owner and resets status_seq so the
+// target's first report is accepted. A tombstone is never revived.
+func UpdateHost(ctx context.Context, sandboxID, hostID, restartPolicy string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	return updateHostWithDB(ctx, client, sandboxID, hostID, restartPolicy)
+}
+
+// UpdateHostTx applies UpdateHost on a caller-owned transaction.
+func UpdateHostTx(ctx context.Context, tx *gorm.DB, sandboxID, hostID, restartPolicy string) error {
+	if tx == nil {
+		return ErrNotReady
+	}
+	return updateHostWithDB(ctx, tx, sandboxID, hostID, restartPolicy)
+}
+
+func updateHostWithDB(ctx context.Context, client *gorm.DB, sandboxID, hostID, restartPolicy string) error {
+	sandboxID = strings.TrimSpace(sandboxID)
+	hostID = strings.TrimSpace(hostID)
+	if sandboxID == "" || hostID == "" {
+		return errors.New("sandboxstatus.UpdateHost: sandbox_id and host_id are required")
+	}
+	rows, err := applyHostUpdate(ctx, client, sandboxID, hostID)
+	if err != nil {
+		return err
+	}
+	if rows > 0 {
+		return nil
+	}
+
+	var existing models.SandboxStatus
+	err = client.WithContext(ctx).Unscoped().
+		Where("sandbox_id = ?", sandboxID).
+		First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		policy := ""
+		if strings.TrimSpace(restartPolicy) != "" {
+			policy = DisplayPolicy(restartPolicy)
+		}
+		rec := &models.SandboxStatus{
+			SandboxID:     sandboxID,
+			HostID:        hostID,
+			StatusSeq:     -1,
+			RestartCount:  1,
+			RestartPolicy: policy,
+			ReportedAt:    time.Now(),
+		}
+		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil {
+			if !isDuplicateKey(cerr) {
+				return cerr
+			}
+			// A concurrent writer created the row after the missing check.
+			// Move that row instead of leaving it on the previous host.
+			if rows, err := applyHostUpdate(ctx, client, sandboxID, hostID); err != nil || rows > 0 {
+				return err
+			}
+			if err := client.WithContext(ctx).Unscoped().
+				Where("sandbox_id = ?", sandboxID).
+				First(&existing).Error; err != nil {
+				return err
+			}
+			if existing.DeletedAt.Valid {
+				return errors.New("sandbox status is deleted; refusing to revive it")
+			}
+			return nil
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.DeletedAt.Valid {
+		return errors.New("sandbox status is deleted; refusing to revive it")
+	}
+	return nil
+}
+
+func applyHostUpdate(ctx context.Context, client *gorm.DB, sandboxID, hostID string) (int64, error) {
+	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
+		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
+		Updates(map[string]any{
+			"host_id":       hostID,
+			"status_seq":    int64(-1),
+			"restart_count": gorm.Expr("restart_count + 1"),
+			"reported_at":   time.Now(),
+		})
+	if tx.Error != nil {
+		return 0, tx.Error
+	}
+	return tx.RowsAffected, nil
 }
 
 func exitCodeColumn(code *int32) any {
@@ -153,6 +258,36 @@ func Get(ctx context.Context, sandboxID string) (*models.SandboxStatus, error) {
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// BatchGetUnscoped returns rows for the given ids including soft-deleted
+// tombstones. The ownership verdict uses DeletedAt to tell a deleted sandbox
+// apart from one that never reported.
+func BatchGetUnscoped(ctx context.Context, sandboxIDs []string) (map[string]*models.SandboxStatus, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrNotReady
+	}
+	ids := make([]string, 0, len(sandboxIDs))
+	for _, id := range sandboxIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	out := map[string]*models.SandboxStatus{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var rows []models.SandboxStatus
+	if err := client.WithContext(ctx).Unscoped().
+		Where("sandbox_id IN ?", ids).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		out[rows[i].SandboxID] = &rows[i]
+	}
+	return out, nil
 }
 
 // BatchGet returns live rows for the given ids. Missing ids are omitted.

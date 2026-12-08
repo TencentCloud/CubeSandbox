@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/store"
 )
 
@@ -80,6 +81,22 @@ func (f *fakeNodeService) DeleteNode(ctx context.Context, nodeID string, force b
 		return nil, errors.New("not implemented")
 	}
 	return f.deleteNode(ctx, nodeID, force)
+}
+
+func (f *fakeNodeService) MarkNodeDown(context.Context, string, string) (*service.NodeDispositionState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeNodeService) RecoverNode(context.Context, string, string) (*service.NodeDispositionState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeNodeService) DestroyNodeSandboxes(context.Context, string, string, []string) (json.RawMessage, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeNodeService) EvacuateNode(context.Context, string, string, service.EvacuateNodeOptions) (json.RawMessage, error) {
+	return nil, errors.New("not implemented")
 }
 func (f *fakeNodeService) GetNodeQuotaView(ctx context.Context, nodeID string) (*model.QuotaView, error) {
 	return f.getNodeQuotaView(ctx, nodeID)

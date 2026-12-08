@@ -91,6 +91,44 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	}
 }
 
+func TestNormalizeTemplateImageRequestValidatesKernelCmdline(t *testing.T) {
+	base := func(raw string) *types.CreateTemplateFromImageReq {
+		return &types.CreateTemplateFromImageReq{
+			Request:           &types.Request{RequestID: "req-1"},
+			SourceImageRef:    "docker.io/library/nginx:latest",
+			WritableLayerSize: "20Gi",
+			ContainerOverrides: &types.ContainerOverrides{
+				Annotations: map[string]string{
+					constants.CubeAnnotationVMKernelCmdlineAppend: raw,
+				},
+			},
+		}
+	}
+
+	t.Run("valid", func(t *testing.T) {
+		raw := `["damon_reclaim.enabled=Y","damon_reclaim.monitor_region_start=4096","damon_reclaim.monitor_region_end=5368709120"]`
+		req, err := normalizeTemplateImageRequest(base(raw))
+		require.NoError(t, err)
+		require.Equal(t, raw, req.ContainerOverrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"non-allowlisted", `["init=/bin/sh"]`},
+		{"single-sided region", `["damon_reclaim.monitor_region_start=4096"]`},
+		{"lone zero", `["damon_reclaim.monitor_region_start=0"]`},
+		{"leading zero", `["damon_reclaim.monitor_region_start=010","damon_reclaim.monitor_region_end=5368709120"]`},
+		{"bare region key", `["damon_reclaim.monitor_region_start"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := normalizeTemplateImageRequest(base(tc.raw))
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestNormalizeTemplateImageRequestTrimsAndValidatesSourceImageRef(t *testing.T) {
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
@@ -384,7 +422,7 @@ func TestBuildTemplateSpecFingerprintUsesDigest(t *testing.T) {
 	}
 }
 
-func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
+func TestBuildTemplateSpecFingerprintIgnoresExposedPorts(t *testing.T) {
 	reqA := &types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
@@ -403,8 +441,8 @@ func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
 		NetworkType:       reqA.NetworkType,
 		ExposedPorts:      []int32{8080, 9000},
 	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when exposed ports change")
+	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA != gotB {
+		t.Fatalf("exposed ports are per template and must not change the fingerprint")
 	}
 }
 
@@ -465,8 +503,8 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 		PreStop:   []string{"/bin/flush"},
 	}
 	withHooks := buildTemplateSpecFingerprint(req, "sha256:image")
-	if withoutHooks == withHooks {
-		t.Fatal("artifact requests with different lifecycle commands must not share a fingerprint")
+	if withoutHooks != withHooks {
+		t.Fatal("lifecycle commands are applied per template and must not split the artifact")
 	}
 	generated, err := generateTemplateCreateRequest(context.Background(), req, &models.RootfsArtifact{}, DockerImageConfig{}, "")
 	if err != nil {
@@ -483,67 +521,6 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 	}
 }
 
-func TestBuildTemplateSpecFingerprintUsesDNSConfig(t *testing.T) {
-	reqA := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
-		NetworkType:       cubeboxv1.NetworkType_tap.String(),
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}},
-		},
-	}
-	reqB := &types.CreateTemplateFromImageReq{
-		Request:           reqA.Request,
-		SourceImageRef:    reqA.SourceImageRef,
-		TemplateID:        reqA.TemplateID,
-		WritableLayerSize: reqA.WritableLayerSize,
-		InstanceType:      reqA.InstanceType,
-		NetworkType:       reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"1.1.1.1"}},
-		},
-	}
-	reqC := &types.CreateTemplateFromImageReq{
-		Request:            reqA.Request,
-		SourceImageRef:     reqA.SourceImageRef,
-		TemplateID:         reqA.TemplateID,
-		WritableLayerSize:  reqA.WritableLayerSize,
-		InstanceType:       reqA.InstanceType,
-		NetworkType:        reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{},
-	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when DNS config changes")
-	}
-	if gotA, gotC := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqC, "repo@sha256:aaa"); gotA == gotC {
-		t.Fatalf("fingerprint should change when DNS config is removed")
-	}
-}
-
-func TestBuildTemplateSpecFingerprintEmptyCAMatchesLegacy(t *testing.T) {
-	// Critical invariant: an environment with no CubeEgress configured
-	// must produce the SAME fingerprint as before the CA feature
-	// existed. Otherwise every dev/test deployment would rebuild every
-	// artifact on first run after upgrade, even though no CA was ever
-	// involved. The "" CA fingerprint omitempty's out of the JSON.
-	req := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
-		NetworkType:       cubeboxv1.NetworkType_tap.String(),
-	}
-	legacy := buildTemplateSpecFingerprint(req, "repo@sha256:aaa")
-	withEmptyCA := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "")
-	if legacy != withEmptyCA {
-		t.Fatalf("empty CA fingerprint must yield the legacy spec fingerprint:\n legacy=%s\n withEmptyCA=%s", legacy, withEmptyCA)
-	}
-}
-
 func TestBuildTemplateSpecFingerprintWithCAChangesOnRotation(t *testing.T) {
 	req := &types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
@@ -553,8 +530,12 @@ func TestBuildTemplateSpecFingerprintWithCAChangesOnRotation(t *testing.T) {
 		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
 		NetworkType:       cubeboxv1.NetworkType_tap.String(),
 	}
+	noCA := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "")
 	a := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "fp-old")
 	b := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "fp-new")
+	if noCA == a {
+		t.Fatal("baking a CA must yield a different spec fingerprint than omitting it")
+	}
 	if a == b {
 		t.Fatal("CA fingerprint rotation must yield a different spec fingerprint, otherwise the artifact reuse cache would serve stale CAs")
 	}

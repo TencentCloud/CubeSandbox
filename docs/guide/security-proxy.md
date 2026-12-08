@@ -356,6 +356,62 @@ write. The audit log records only the rule name and the fact that
 inject ran; the secret itself never leaves the lua VM in clear.
 :::
 
+## Application runtime trust
+
+New image templates built with CA baking enabled also receive default
+`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, and `CARGO_HTTP_CAINFO` environment variables. Each points to an actual PEM bundle
+containing the CubeEgress root inside the image. The builder uses the first
+available bundle in this order: `/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, then
+`/etc/pki/tls/certs/ca-bundle.crt`. Images without a usable bundle receive a
+seeded `/etc/ssl/certs/ca-certificates.crt`. Existing bundle certificates are
+retained. A newly seeded bundle contains only the CubeEgress root; certificates
+in anchor directories are not collected into it. Clients that use this bundle
+as their replacement trust store may reject direct HTTPS connections signed by
+other roots. Include the required roots in the image's PEM bundle for those
+connections. Disabling runtime variables with `with_cube_ca_env=false` does
+not disable bundle seeding while CA baking remains enabled.
+
+The application entrypoint receives these defaults in its container environment;
+they do not depend on a login shell or `/etc/profile`. For templates with
+injected or detected envd, CubeMaster also sends the defaults through envd's
+`/init` endpoint so SDK commands receive them. Images without envd do not gain
+an envd dependency. Explicit image ENV values override these defaults, and
+template `--env` overrides image ENV, including explicitly empty values.
+Sandbox creation `envs` override the defaults sent to envd, and per-command
+SDK environment overrides take precedence over those initialized values.
+
+Use `cubemastercli template create-from-image --with-cube-ca-env=false ...`
+to keep CA baking while disabling these automatic variables. The corresponding
+CubeAPI `POST /templates` option is `"with_cube_ca_env": false`, and the web
+console exposes the same switch. `--with-cube-ca=false` (API:
+`"with_cube_ca": false`) disables both CA baking and automatic runtime CA
+variables. Both options default to true. Point any other runtime at the same
+bundle with template `--env` or sandbox create `envs`.
+
+Injected or detected envd does not inherit the container environment. CubeMaster
+sends these defaults through envd `POST /init` when a sandbox is created from a
+template whose snapshot recorded an envd version. The build snapshot itself does
+not call `/init`: envd is started in the background and is not listening within
+the short create-time retry window. An inject flag without a detected version
+does not call `/init` either, so sandbox create is not failed before envd is
+actually there. The container entrypoint still receives the defaults. An
+explicit sandbox `envs` entry overrides a default sent to envd, including an
+explicit empty value. Images without envd do not gain that dependency.
+
+The change applies to newly built templates. Existing templates and running
+sandboxes are not modified. Upgrade CubeTemplateCenter and CubeMaster together:
+the builder records the verified bundle path in artifact metadata, and the
+master uses it when generating the template configuration. Every new CA bake,
+including `with_cube_ca_env=false`, uses a separate artifact fingerprint so
+old cached rootfs images without that path are not reused. Reuse and redo
+retain the recorded path.
+
+TLS certificate-chain and hostname verification remain enabled. Custom TLS
+contexts, certificate pinning, clients that ignore these environment variables,
+and Java truststores may still require application-specific configuration.
+
 ## When the proxy isn't in the path
 
 A few edge cases skip CubeEgress entirely; they're worth knowing

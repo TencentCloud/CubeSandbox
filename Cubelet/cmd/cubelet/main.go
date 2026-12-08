@@ -320,7 +320,7 @@ func App() *cli.App {
 		&cli.IntFlag{
 			Name:  "state-tmpfs-size",
 			Value: 1024,
-			Usage: "state-tmpfs-size(MB)",
+			Usage: "deprecated: the state directory is no longer mounted as tmpfs",
 		},
 		&cli.IntFlag{
 			Name:  "go-max-procs",
@@ -400,8 +400,8 @@ func App() *cli.App {
 			log.G(ctx).WithError(err).Warn("set pid file failed")
 		}
 
-		if err := mountTmpfsDir(config.State, context); err != nil {
-			return fmt.Errorf("mountTmpfsDir: %w", err)
+		if err := prepareStateDir(config.State, context.IsSet("state-tmpfs-size")); err != nil {
+			return fmt.Errorf("prepareStateDir: %w", err)
 		}
 
 		if err := ensureRootSharedMount(config.Root); err != nil {

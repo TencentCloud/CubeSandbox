@@ -21,7 +21,9 @@ How it works:
 
 Exposed ports come from the TEMPLATE (`cubemastercli tpl create-from-image
 --expose-port ...`); cubemaster `cubelet_conf.enable_exposed_port` must be
-true (shipped default). The host port is discovered with the CubeSandbox SDK:
+true (shipped default), and CubeAPI must allow host-port endpoint lookup
+(`CUBE_API_ALLOW_GET_HOST_PORT=true`, off by default; the lookup answers 403
+otherwise). The host port is discovered with the CubeSandbox SDK:
 
     endpoint = sandbox_b.get_exposed_port_endpoint(8080)
     # "<hostIP>:<hostPort>", usable by off-node and in-sandbox callers

@@ -39,11 +39,10 @@ pytest --run-e2e -m "lifecycle and slow"
 | `cases/lifecycle/test_kill.py` | unusable after kill, list removal, idempotent terminal semantics | `lifecycle` | P1 |
 | `cases/lifecycle/test_list_metadata_filter.py` | sandbox list `metadata` filter: values E2B's SDKs percent-encode twice (space, `/`, non-ASCII, `=`, `&`, `%`), multi-key AND, single-encoded values from older callers (as written, `urlencode`, `quote`; an escaped `&` stays in the value), hand-built URL needs the value's `&`/`=` double-encoded, 400 on a value that is not key=value pairs (v1 and v2) | `lifecycle`; SDK cases run on the `e2b` backend only | P1 |
 | `cases/lifecycle/test_list_state_filter.py` | `GET /v2/sandboxes` comma-separated `state`, whole-request 400 on any bad token, default list limited to states E2B can parse, paused/running separation; E2B SDK `SandboxQuery(state=...)` | `lifecycle`; paused cases also `pause_resume`; SDK cases run on the `e2b` backend only | P1 |
-| `cases/lifecycle/test_auto_lifecycle.py` | auto-pause, manual/auto resume, reentrant resume, auto-kill, manual pause before timeout | `platform_lifecycle`, CubeProxy, lifecycle-manager, partially Code Interpreter | P1 + `slow`, daily run |
+| `cases/lifecycle/test_auto_lifecycle.py` | business traffic keeps the sandbox running, idle auto-pause, manual/authorized wake, reentrant resume, auto-kill, manual pause before timeout | `platform_lifecycle`, node idle observation, CubeProxy, partially Code Interpreter | P1 + `slow`, daily run |
 | `cases/lifecycle/test_restart_policy.py` | policy on info, default Never, rejected values, healthy sandbox stays up, guest crash keeps id and durable file, kill does not restart, maxRestarts gives up, exit 0 only restarts Always, non-zero main-process exit, backoff schedule, stable-period reset, pause during backoff, pause and resume after a cold restart, delete during backoff, liveness failure | `restart_policy` (CubeSandbox only). Runs with `--run-e2e`. Cluster needs envd on port 49983. Pause cases also need `pause_resume` | P1 control plane; P2/P3 + `slow` for crash, exit, backoff and give-up |
 
-The current `platform_lifecycle` prerequisite reflects this branch's execution
-configuration: it depends on CubeProxy and lifecycle-manager coordination, but
+`platform_lifecycle` exercises node idle timeouts and traffic-triggered wake via CubeProxy.
 E2B is not enabled yet because its lifecycle create parameters must be aligned
 with the CubeAPI create fields. That compatibility work is tracked by
 [PR #988](https://github.com/TencentCloud/CubeSandbox/pull/988). After that
@@ -165,14 +164,37 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   and A is created with `allow_out` for the node IP so the case also holds
   when the node IP falls inside the built-in always-denied private ranges;
 - egress policy applied to hairpin traffic: a deny-all A is rejected when
-  curling `nodeIP:hostPort`.
+  curling `nodeIP:hostPort`;
+- a paused B has no host-port endpoint: the exposed-port API answers 404 (the
+  SDK raises its not-found error), a port B never exposed stays 404, and after
+  resume a new endpoint is published and reachable from A (requires
+  `pause_resume`);
+- a restricted B (`allow_public_traffic=False`) still answers 403 without a
+  token and 200 with its original token after pause/resume through CubeProxy,
+  i.e. pause releases only the route's dial addresses (requires
+  `pause_resume`);
+- after A is paused and a new B receives A's released sandbox IP or host
+  port, requests for A through CubeProxy never reach B: with auto-resume
+  disabled they return 502 "The sandbox was not found". A's exposed-port
+  answers 404, and after resume A and B each
+  serve their own traffic (requires `pause_resume`; skipped when the node
+  does not recycle A's address within four creates).
 
 All cases create B from a module-provisioned template that declares the
 service port (same pattern as `test_mask_request_host.py`), which makes them
 scheduler-placement independent: the CubeProxy route resolves cross-node via
 the host-port mapping, and same-node pairs exercise the in-software hairpin
 loopback while cross-node pairs traverse the wire, both satisfying the same
-assertions. Neither group needs public internet.
+assertions. Neither group needs public internet. Five cases need the
+deployment to set `CUBE_API_ALLOW_GET_HOST_PORT=true`: the three host-port
+mapping cases, the pause/resume endpoint case, and the paused-address-reuse
+case, which uses the exposed-port lookup to tell when a new sandbox got A's
+released address. With the default (off) a module fixture probes the lookup
+once, sees CubeAPI's gate 403, and skips all five before building the template
+or creating sandboxes. **This also drops the CubeProxy cross-tenant routing
+regression (paused-address reuse) on default deployments**, so the live E2E
+deployment should enable the switch. Only the gate's own 403 (naming
+`CUBE_API_ALLOW_GET_HOST_PORT`) skips; any other 403 fails the case.
 
 `cases/lifecycle/test_pause_resume_network.py` covers the same create-time
 policies after an SDK pause + connect resume:
@@ -225,6 +247,8 @@ This proves basic instance isolation, but it is not a concurrency stress test,
 resource contention test or multi-worker safety validation.
 
 ### 2.8 Volume
+
+`cases/volume/test_runtime_attach.py` attaches a plugin volume to a sandbox that is already running, through the CubeSandbox SDK `attach_volume` method. It checks an idempotent re-attach, path and read-only conflicts, rejection while paused, and that the mount and file survive resume, snapshot plus rollback, create-from-snapshot, and an OnFailure restart. A shim that does not declare the hotplug capability is not covered here; that check needs a binary swap on the node.
 
 `cases/volume/` covers Volume Plugin CRUD, sandbox bind/unbind and delete-while-bound behavior. It also verifies that one Volume can remain writable in one sandbox while a concurrent attachment is read-only in another sandbox, including read access and rejected create, write, rename and delete operations. These cases are CubeSandbox-only, default to the S3 driver, and run with `--run-e2e` unless `SDK_E2E_VOLUME_PLUGIN=false`.
 
@@ -305,7 +329,7 @@ contract maturity, environment reproducibility and CI budget.
 | --- | --- | --- | --- |
 | Adapter contract | Hermetic tests for parameter mapping, result normalization, exception mapping and unsupported capability | Find adapter regressions without a live cluster | `tests/e2e/sdk_compat/tests/` or adapter-near unit tests |
 | Cleanup semantics | running, paused, resume failure, REST fallback and repeated teardown | Prevent leaked sandboxes in online suites | `framework/cleanup` unit tests |
-| Preflight | missing SDK/key, unhealthy API, missing/non-ready template, stale lifecycle heartbeat | Fail configuration errors before creating sandboxes | `framework/preflight` unit tests |
+| Preflight | missing SDK/key, unhealthy API, missing/non-ready template | Fail configuration errors before creating sandboxes | `framework/preflight` unit tests |
 | Lifecycle terminal states | connect, command, list and REST consistency after auto-kill | Prevent “request failed but instance leaked” regressions | `cases/lifecycle/` |
 | Reporting contract | JSONL schema, trace truncation, redaction and file length summaries | Keep CI-consumable diagnostics safe and stable | `framework/trace`, `framework/reporting` unit tests |
 
