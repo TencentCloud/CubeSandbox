@@ -46,10 +46,12 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 		runReq.Annotations = map[string]string{}
 	}
 	runReq.Annotations[constants.MasterAnnotationAppSnapshotVersion] = constants.AppSnapshotVersionV2
-	// Pause snapshot captures the sandbox at its current resized spec, so clear
-	// any prior template snapshot boot-spec override before packing.
+	// Clear transient boot-spec and idle annotations before packing.
 	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotCPU)
 	delete(runReq.Annotations, constants.MasterAnnotationVMSnapshotMemoryMB)
+	delete(runReq.Annotations, idlePolicyKey)
+	delete(runReq.Annotations, idleTimeoutSecondsKey)
+	delete(runReq.Annotations, idleNodeKey)
 	if runReq.InstanceType == "" {
 		runReq.InstanceType = cubebox.InstanceType_cubebox.String()
 	}
@@ -251,6 +253,7 @@ func (b pauseRestoreBinding) applyTo(req *cubebox.RunCubeSandboxRequest) {
 	// Create spec; apply only the values carried by this Resume request.
 	delete(req.Annotations, idlePolicyKey)
 	delete(req.Annotations, idleTimeoutSecondsKey)
+	delete(req.Annotations, idleNodeKey)
 	if b.idlePolicyID != "" && b.idleTimeoutSeconds != "" {
 		req.Annotations[idlePolicyKey] = b.idlePolicyID
 		req.Annotations[idleTimeoutSecondsKey] = b.idleTimeoutSeconds

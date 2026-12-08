@@ -6,7 +6,6 @@ package cube
 
 import (
 	"net/http"
-	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -49,12 +48,6 @@ func idleCandidate(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	id, err := strconv.ParseUint(body.Ifindex, 10, 32)
-	if err != nil || id == 0 || strconv.FormatUint(id, 10) != body.Ifindex {
-		log.G(c.Request.Context()).Warnf("idle candidate: invalid ifindex=%q sandbox=%s", body.Ifindex, body.SandboxID)
-		c.Status(http.StatusBadRequest)
-		return
-	}
 	code, current := sandbox.ProcessIdleCandidate(c.Request.Context(), body)
 	if code == http.StatusConflict && current != nil {
 		log.G(c.Request.Context()).Infof("idle candidate: stale policy sandbox=%s node=%s got=%s current=%s",
@@ -63,8 +56,8 @@ func idleCandidate(c *gin.Context) {
 		return
 	}
 	if code != http.StatusOK {
-		log.G(c.Request.Context()).Infof("idle candidate: rejected sandbox=%s node=%s policy=%s ifindex=%s status=%d",
-			body.SandboxID, body.NodeID, body.PolicyID, body.Ifindex, code)
+		log.G(c.Request.Context()).Infof("idle candidate: rejected sandbox=%s node=%s policy=%s status=%d",
+			body.SandboxID, body.NodeID, body.PolicyID, code)
 	}
 	c.Status(code)
 }

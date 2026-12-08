@@ -377,11 +377,15 @@ func TestIsPauseBusyReject(t *testing.T) {
 		{`Others("Other: update sandbox failed:sandbox pause forbidding, terminate exec tasks first")`, true},
 		{"PAUSE FORBIDDING", true},
 		{"terminate exec tasks first", true},
+		{"sandbox sb-1 is not running", true},
 		{"task pause failed: oom", false},
 		{"", false},
 	} {
 		require.Equal(t, tc.want, isPauseBusyReject(tc.msg), tc.msg)
 	}
+	require.True(t, rejectUserCubeMasterAnnotation(idleAnnoPolicyID))
+	require.True(t, rejectUserCubeMasterAnnotation(idleAnnoTimeoutSeconds))
+	require.True(t, rejectUserCubeMasterAnnotation(idleAnnoNodeID))
 }
 
 func TestFinalizePauseCubeletFailureBusyAborts(t *testing.T) {

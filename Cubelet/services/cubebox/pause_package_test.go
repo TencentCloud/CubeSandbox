@@ -500,3 +500,23 @@ func TestPauseRestoreBindingPreservesAndStripsIdleAnnotations(t *testing.T) {
 	assert.False(t, hasPol, "stale packed policy_id must be stripped when absent from Resume")
 	assert.False(t, hasTimeout, "stale packed timeout_seconds must be stripped when absent from Resume")
 }
+
+func TestBuildPauseSandboxSpecStripsIdleAnnotations(t *testing.T) {
+	sb := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			ID:        "sb-idle",
+			SandboxID: "sb-idle",
+			Annotations: map[string]string{
+				"kept":                "v",
+				idlePolicyKey:         "pol-old",
+				idleTimeoutSecondsKey: "-1",
+				idleNodeKey:           "node-old",
+			},
+		},
+	}
+	got := buildPauseSandboxSpec(sb, "req-pause")
+	assert.Equal(t, "v", got.Annotations["kept"])
+	assert.NotContains(t, got.Annotations, idlePolicyKey)
+	assert.NotContains(t, got.Annotations, idleTimeoutSecondsKey)
+	assert.NotContains(t, got.Annotations, idleNodeKey)
+}

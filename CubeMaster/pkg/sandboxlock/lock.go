@@ -121,15 +121,7 @@ func withLock(ctx context.Context, r doer, key, token string, opts Options, fn f
 			log.G(ctx).Warnf("sandboxlock: unlock %s failed: %v", key, err)
 		}
 	}()
-	return fn(context.WithValue(ctx, holderKey{}, token))
-}
-
-type holderKey struct{}
-
-// Holder identifies the acquisition, never just the sandbox or action.
-func Holder(ctx context.Context) string {
-	token, _ := ctx.Value(holderKey{}).(string)
-	return token
+	return fn(ctx)
 }
 
 func unlock(r doer, key, token string) error {

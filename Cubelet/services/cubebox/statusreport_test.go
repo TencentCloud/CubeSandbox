@@ -118,7 +118,7 @@ func TestIdleTimerOnFireReportsAndHandles409And404(t *testing.T) {
 	}
 	select {
 	case c := <-m.repCh:
-		if c.SandboxID != "s" || c.NodeID != "n" || c.Ifindex != "77" || c.PolicyID != "p1" {
+		if c.SandboxID != "s" || c.NodeID != "n" || c.PolicyID != "p1" {
 			t.Fatalf("unexpected candidate %+v", c)
 		}
 	case <-time.After(2 * time.Second):
@@ -348,4 +348,118 @@ func TestLivenessFailureOmitsExitCode(t *testing.T) {
 	if !ok || item.LastExitCode != nil {
 		t.Fatalf("exit code %+v ok=%v", item.LastExitCode, ok)
 	}
+}
+
+type blockingIdleMaster struct {
+	fakeIdleMaster
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingIdleMaster) ReportIdle(ctx context.Context, c statusclient.IdleCandidate) (statusclient.IdleReportResult, error) {
+	if m.started != nil {
+		close(m.started)
+	}
+	if m.release != nil {
+		<-m.release
+	}
+	return m.fakeIdleMaster.ReportIdle(ctx, c)
+}
+
+func TestIdleLate409DoesNotOverwriteNewerSync(t *testing.T) {
+	never := int64(-1)
+	master := &blockingIdleMaster{
+		fakeIdleMaster: fakeIdleMaster{
+			repRes: statusclient.IdleReportResult{
+				StatusCode: http.StatusConflict,
+				Policy:     &statusclient.IdlePolicy{SandboxID: "s", PolicyID: "p-stale-never", TimeoutSeconds: &never},
+			},
+			repErr: errors.New("http 409"),
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	now := uint64(10 * time.Second)
+	r := &idleObserver{
+		ctx:         context.Background(),
+		node:        "n",
+		master:      master,
+		minInterval: 5 * time.Millisecond,
+		now:         func() uint64 { return now },
+		read:        func(string) (uint32, uint64, error) { return 9, 0, nil },
+	}
+	sb := newCubeboxWithStatusForTest("s", cubeboxstore.Status{StartedAt: 1})
+	t.Cleanup(func() { r.Disarm(sb) })
+
+	if !r.Arm(sb, "p-old", 0, 9) {
+		t.Fatal("Arm(p-old) failed")
+	}
+	tm := r.timerFor(sb, false)
+	tm.mu.Lock()
+	oldGen := tm.gen
+	if tm.timer != nil {
+		tm.timer.Stop()
+		tm.timer = nil
+	}
+	tm.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.onFire(sb, tm, oldGen)
+	}()
+	<-master.started
+
+	if err := r.ArmFromSync(sb, "p-new", 30); err != nil {
+		t.Fatalf("ArmFromSync failed: %v", err)
+	}
+	close(master.release)
+	<-done
+
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.policyID != "p-new" || tm.timeoutSeconds != 30 || tm.disarmed || tm.timer == nil {
+		t.Fatalf("late 409 clobbered newer timer: %+v", tm)
+	}
+}
+
+func TestIdleTransferToRestartedPreservesPolicyAndDisarmsOld(t *testing.T) {
+	now := uint64(time.Second)
+	r := &idleObserver{
+		ctx:         context.Background(),
+		node:        "n",
+		minInterval: 5 * time.Millisecond,
+		now:         func() uint64 { return now },
+		read:        func(string) (uint32, uint64, error) { return 11, 0, nil },
+	}
+	oldSB := newCubeboxWithStatusForTest("sb-restart", cubeboxstore.Status{StartedAt: 1})
+	newSB := newCubeboxWithStatusForTest("sb-restart", cubeboxstore.Status{StartedAt: 2})
+	t.Cleanup(func() {
+		r.Disarm(oldSB)
+		r.Disarm(newSB)
+	})
+
+	if !r.Arm(oldSB, "pol-live", 45, 7) {
+		t.Fatal("Arm(oldSB) failed")
+	}
+	r.TransferToRestarted(oldSB, newSB)
+
+	oldTm := r.timerFor(oldSB, false)
+	oldTm.mu.Lock()
+	if !oldTm.disarmed || oldTm.timer != nil {
+		oldTm.mu.Unlock()
+		t.Fatalf("old timer was not disarmed: %+v", oldTm)
+	}
+	oldTm.mu.Unlock()
+
+	newTm := r.timerFor(newSB, false)
+	if newTm == nil {
+		t.Fatal("new CubeBox has no idle timer after restart")
+	}
+	newTm.mu.Lock()
+	if newTm.disarmed || newTm.policyID != "pol-live" || newTm.timeoutSeconds != 45 || newTm.ifindex != 11 || newTm.timer == nil {
+		newTm.mu.Unlock()
+		t.Fatalf("unexpected restarted timer: %+v", newTm)
+	}
+	newTm.mu.Unlock()
 }

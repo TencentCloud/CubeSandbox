@@ -9,7 +9,6 @@ import (
 	"errors"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -115,13 +114,11 @@ func NodeIdlePolicies(ctx context.Context, node string, ids []string) ([]IdlePol
 			continue
 		}
 		var upgraded IdlePolicy
-		lockCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		lockErr := sandboxlock.WithLock(lockCtx, id, sandboxlock.Options{Value: "upgrade-policy"}, func(held context.Context) error {
+		lockErr := sandboxlock.WithLock(ctx, id, sandboxlock.Options{Value: "upgrade-policy", FailFast: true}, func(held context.Context) error {
 			var upErr error
 			upgraded, upErr = tp.UpgradeIdlePolicy(held, id)
 			return upErr
 		})
-		cancel()
 		if lockErr != nil {
 			if errors.Is(lockErr, sandboxlock.ErrLockNotAcquired) && ctx.Err() == nil {
 				log.G(ctx).Warnf("idle policies: defer contended legacy policy upgrade sandbox=%s node=%s: %v", id, node, lockErr)

@@ -44,6 +44,7 @@ type idleTimer struct {
 	ifindex        uint32
 	baseMonoNS     uint64
 	gen            uint64
+	failCount      int
 	timer          *time.Timer
 	disarmed       bool
 }
@@ -226,6 +227,7 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 		t.timer = nil
 	}
 	t.gen++
+	t.failCount = 0
 	t.disarmed = false
 	t.policyID = policyID
 	t.timeoutSeconds = timeoutSeconds
@@ -256,6 +258,102 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	gen := t.gen
 	t.timer = time.AfterFunc(delay, func() { r.onFire(cb, t, gen) })
 	return true
+}
+
+// armIfGen updates the timer only if its generation has not changed.
+func (r *idleObserver) armIfGen(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, policyID string, timeoutSeconds int64, ifindex uint32) bool {
+	if r == nil || cb == nil || t == nil || policyID == "" || ifindex == 0 || !validIdleTimeoutSeconds(timeoutSeconds) {
+		return false
+	}
+	now := r.now()
+	if now == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.disarmed || t.gen != gen {
+		return false
+	}
+	if t.policyID == policyID && t.ifindex == ifindex {
+		return t.timeoutSeconds == timeoutSeconds
+	}
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.gen++
+	t.failCount = 0
+	t.policyID = policyID
+	t.timeoutSeconds = timeoutSeconds
+	t.ifindex = ifindex
+	t.baseMonoNS = now
+	if timeoutSeconds == -1 {
+		return true
+	}
+	delay := time.Duration(timeoutSeconds) * time.Second
+	if delay > 0 {
+		delay += r.jitterDuration(delay)
+	}
+	if minD := r.minDelay(); delay < minD {
+		delay = minD
+	}
+	nextGen := t.gen
+	t.timer = time.AfterFunc(delay, func() { r.onFire(cb, t, nextGen) })
+	return true
+}
+
+func (r *idleObserver) disarmIfGen(t *idleTimer, gen uint64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.disarmed && t.gen == gen {
+		t.disarmed = true
+		t.gen++
+		if t.timer != nil {
+			t.timer.Stop()
+			t.timer = nil
+		}
+	}
+	t.mu.Unlock()
+}
+
+// TransferToRestarted disarms old and carries its idle policy onto next.
+func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
+	if r == nil || next == nil {
+		return
+	}
+	var policyID string
+	var timeoutSeconds int64
+	hasPolicy := false
+	if old != nil {
+		if t := r.timerFor(old, false); t != nil {
+			t.mu.Lock()
+			if !t.disarmed && t.policyID != "" {
+				policyID = t.policyID
+				timeoutSeconds = t.timeoutSeconds
+				hasPolicy = true
+			}
+			t.disarmed = true
+			t.gen++
+			if t.timer != nil {
+				t.timer.Stop()
+				t.timer = nil
+			}
+			t.mu.Unlock()
+		}
+	}
+	if hasPolicy {
+		if idx, _, err := r.read(next.ID); err == nil && idx != 0 {
+			r.Arm(next, policyID, timeoutSeconds, idx)
+			return
+		}
+	}
+	if r.master != nil {
+		time.AfterFunc(2*time.Second, func() {
+			r.syncSinglePolicy(next)
+		})
+	}
 }
 
 // Disarm stops the sandbox's idle timer and fences any in-flight callback.
@@ -436,7 +534,7 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 	}
 }
 
-func (r *idleObserver) reschedule(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, delay time.Duration) {
+func (r *idleObserver) reschedule(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, delay time.Duration, resetFail bool) {
 	if minD := r.minDelay(); delay < minD {
 		delay = minD
 	}
@@ -445,10 +543,35 @@ func (r *idleObserver) reschedule(cb *cubeboxstore.CubeBox, t *idleTimer, gen ui
 	if t.disarmed || t.gen != gen || t.timeoutSeconds < 0 {
 		return
 	}
+	if resetFail {
+		t.failCount = 0
+	}
 	if t.timer != nil {
 		t.timer.Stop()
 	}
 	t.timer = time.AfterFunc(delay, func() { r.onFire(cb, t, gen) })
+}
+
+func (r *idleObserver) rescheduleFailure(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, exited bool) {
+	t.mu.Lock()
+	if t.disarmed || t.gen != gen || t.timeoutSeconds < 0 {
+		t.mu.Unlock()
+		return
+	}
+	if t.failCount < 3 {
+		t.failCount++
+	}
+	shift := t.failCount - 1
+	t.mu.Unlock()
+
+	var delay time.Duration
+	if exited {
+		delay = 60*time.Second + r.jitterDuration(15*time.Second)
+	} else {
+		base := min(10*time.Second<<shift, 60*time.Second)
+		delay = base + r.jitterDuration(5*time.Second)
+	}
+	r.reschedule(cb, t, gen, delay, false)
 }
 
 func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64) {
@@ -466,32 +589,19 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 	}
 	policyID := t.policyID
 	timeoutSeconds := t.timeoutSeconds
-	ifindex := t.ifindex
 	baseMonoNS := t.baseMonoNS
 	t.mu.Unlock()
 
-	if !idleObservableState(cb) {
-		r.Disarm(cb)
+	state, ok := idleContainerState(cb)
+	if !ok || (state != cubebox.ContainerState_CONTAINER_RUNNING && state != cubebox.ContainerState_CONTAINER_EXITED) {
+		r.disarmIfGen(t, gen)
 		return
 	}
 
 	idx, lastNS, err := r.read(cb.ID)
-	if err != nil || idx == 0 {
-		r.reschedule(cb, t, gen, 10*time.Second+r.jitterDuration(5*time.Second))
-		return
-	}
-	if idx != ifindex {
-		t.mu.Lock()
-		if !t.disarmed && t.gen == gen {
-			t.ifindex = idx
-			ifindex = idx
-		}
-		t.mu.Unlock()
-	}
-
 	now := r.now()
-	if now == 0 || lastNS > now || baseMonoNS > now {
-		r.reschedule(cb, t, gen, 10*time.Second+r.jitterDuration(5*time.Second))
+	if err != nil || idx == 0 || now == 0 || lastNS > now || baseMonoNS > now {
+		r.rescheduleFailure(cb, t, gen, false)
 		return
 	}
 
@@ -505,16 +615,15 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 	window := uint64(timeoutSeconds) * uint64(time.Second)
 	if elapsed < window {
 		remaining := time.Duration(window - elapsed)
-		r.reschedule(cb, t, gen, remaining+r.jitterDuration(remaining))
+		r.reschedule(cb, t, gen, remaining+r.jitterDuration(remaining), true)
 		return
 	}
 
 	// Report synchronously inside the AfterFunc goroutine.
-	exited := idleStateIs(cb, cubebox.ContainerState_CONTAINER_EXITED)
+	exited := state == cubebox.ContainerState_CONTAINER_EXITED
 	candidate := statusclient.IdleCandidate{
 		SandboxID: cb.ID,
 		NodeID:    r.node,
-		Ifindex:   strconv.FormatUint(uint64(ifindex), 10),
 		PolicyID:  policyID,
 		Exited:    exited,
 	}
@@ -522,23 +631,25 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 	if err == nil {
 		// Pause/Destroy normally disarmed the timer. If still armed with the
 		// same generation, schedule a conservative recheck.
-		r.reschedule(cb, t, gen, 10*time.Second+r.jitterDuration(5*time.Second))
+		r.reschedule(cb, t, gen, 10*time.Second+r.jitterDuration(5*time.Second), true)
 		return
 	}
 	if res.StatusCode == http.StatusConflict &&
 		res.Policy != nil && res.Policy.PolicyID != "" && res.Policy.TimeoutSeconds != nil {
-		r.Arm(cb, res.Policy.PolicyID, *res.Policy.TimeoutSeconds, ifindex)
-		return
+		if r.armIfGen(cb, t, gen, res.Policy.PolicyID, *res.Policy.TimeoutSeconds, idx) {
+			return
+		}
+		t.mu.Lock()
+		stale := t.disarmed || t.gen != gen
+		t.mu.Unlock()
+		if stale {
+			return
+		}
 	}
 	// Do not disarm on Master error responses (including 404/410): a newly
 	// created sandbox can race with Master publishing its route/policy, and
 	// genuinely orphaned sandboxes are disarmed by Destroy/Pause/ownership GC
 	// or an explicit never_timeout (-1) update.
-	backoff := 10*time.Second + r.jitterDuration(5*time.Second)
-	if exited || idleStateIs(cb, cubebox.ContainerState_CONTAINER_EXITED) {
-		// Avoid rapid retries when Master's on_timeout is "pause" on an EXITED sandbox.
-		backoff = 60*time.Second + r.jitterDuration(15*time.Second)
-	}
 	log.G(ctx).Warnf("idle candidate deferred for %s: %v", cb.ID, err)
-	r.reschedule(cb, t, gen, backoff)
+	r.rescheduleFailure(cb, t, gen, exited || idleStateIs(cb, cubebox.ContainerState_CONTAINER_EXITED))
 }

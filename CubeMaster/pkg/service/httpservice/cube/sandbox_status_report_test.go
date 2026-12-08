@@ -82,7 +82,7 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 		}
 		return &cubebox.DestroyCubeSandboxResponse{RequestID: req.RequestID, Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
 	})
-	c := sandbox.IdleCandidate{SandboxID: "s", PolicyID: "policy", NodeID: "n", Ifindex: "17"}
+	c := sandbox.IdleCandidate{SandboxID: "s", PolicyID: "policy", NodeID: "n"}
 	route := rediskey.SandboxProxy(c.SandboxID)
 	r.HSet(route, "HostID", "n", "HostIP", "192.0.2.10", "SandboxIP", "192.0.2.11")
 	r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
@@ -121,7 +121,7 @@ func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
 	RegisterInternalSandboxStatusRoutes(e.Group(""))
 	for _, tc := range []struct{ path, body string }{
 		{"policies", `{"sandbox_ids":["s"]}`},
-		{"candidates", `{"sandbox_id":"s","policy_id":"p","ifindex":"1"}`},
+		{"candidates", `{"sandbox_id":"s","policy_id":"p"}`},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/"+tc.path, strings.NewReader(tc.body))
 		r := httptest.NewRecorder()

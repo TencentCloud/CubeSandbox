@@ -60,7 +60,6 @@ func PresetPolicyIDFromContext(ctx context.Context) string {
 type IdleCandidate struct {
 	SandboxID string `json:"sandbox_id"`
 	NodeID    string `json:"node_id"`
-	Ifindex   string `json:"ifindex"`
 	PolicyID  string `json:"policy_id"`
 	Exited    bool   `json:"exited,omitempty"`
 }

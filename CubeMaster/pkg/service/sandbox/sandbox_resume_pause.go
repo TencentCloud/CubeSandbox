@@ -234,13 +234,12 @@ func pauseNeedsRemoteStatusWatch(backend string) bool {
 	return constants.IsRemoteTrackedBackend(backend)
 }
 
-// isPauseBusyReject reports a Cubelet/Shim preflight reject: open exec
-// sessions forbid Pause while the MicroVM is still running. Matching the
-// Shim wording keeps Master aligned with Cubelet without a new wire code.
+// isPauseBusyReject reports a pre-freeze rejection where the VM was untouched.
 func isPauseBusyReject(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "pause forbidding") ||
-		strings.Contains(lower, "terminate exec tasks first")
+		strings.Contains(lower, "terminate exec tasks first") ||
+		strings.Contains(lower, "is not running")
 }
 
 // finalizePauseCubeletFailure records a definitive Cubelet Pause failure.
@@ -931,9 +930,6 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		rsp.Ret.RetMsg = fmt.Sprintf("refreshSandboxProxyMap after resume fail:%s", err.Error())
 		return rsp
 	}
-	if !hasResumeTimeout {
-		syncNodeIdleTimerFromStore(ctx, req.SandboxID, targetNodeID, targetIP, instanceType)
-	}
 	if crossNode {
 		if err := commitResumeMove(ctx, req.SandboxID, targetNodeID, targetIP, createReq); err != nil {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
@@ -941,6 +937,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			log.G(ctx).Errorf("resume %s: %v", req.SandboxID, err)
 			return rsp
 		}
+	}
+	if !hasResumeTimeout {
+		syncNodeIdleTimerFromStore(ctx, req.SandboxID, targetNodeID, targetIP, instanceType)
 	}
 	return finishResume(ctx, rsp, req, rec, createReq, marker, targetNodeID, targetIP)
 }
@@ -993,7 +992,6 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 		rsp.Ret.RetMsg = fmt.Sprintf("sandbox resumed but idle policy update failed: %v", err)
 		return rsp, false
 	}
-	syncNodeIdleTimerFromStore(ctx, req.SandboxID, dispatch.NodeID, probeIP, rec.InstanceType)
 	if !routeReady {
 		sandboxIP := strings.TrimSpace(labels[cubeletSandboxIPLabel])
 		if sandboxIP == "" {
@@ -1018,6 +1016,7 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 			return rsp, false
 		}
 	}
+	syncNodeIdleTimerFromStore(ctx, req.SandboxID, dispatch.NodeID, probeIP, rec.InstanceType)
 	localcache.SetSandboxCache(req.SandboxID, &localcache.SandboxCache{
 		SandboxID: req.SandboxID,
 		HostID:    dispatch.NodeID,

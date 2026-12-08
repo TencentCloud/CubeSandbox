@@ -1130,7 +1130,11 @@ func setCreateTimeEnvVarsAnnotation(out map[string]string, envVars map[string]st
 // lets a client pin cube.master.pause.snapshot.id on a running sandbox
 // and make CleanupTemplate no-op for another tenant's pause catalog.
 func rejectUserCubeMasterAnnotation(key string) bool {
-	switch strings.TrimSpace(key) {
+	trimmed := strings.TrimSpace(key)
+	if strings.HasPrefix(trimmed, idleAnnoPrefix) {
+		return true
+	}
+	switch trimmed {
 	case constants.CubeAnnotationPauseSnapshotID,
 		constants.CubeAnnotationPauseAbortedSnapshotID,
 		constants.CubeAnnotationLaunchMemorySnapshotID,

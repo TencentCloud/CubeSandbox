@@ -85,7 +85,6 @@ type IdlePolicy struct {
 type IdleCandidate struct {
 	SandboxID string `json:"sandbox_id"`
 	NodeID    string `json:"node_id"`
-	Ifindex   string `json:"ifindex"`
 	PolicyID  string `json:"policy_id"`
 	Exited    bool   `json:"exited,omitempty"`
 }
@@ -132,7 +131,7 @@ func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Durat
 }
 
 func (c *Client) IdlePolicies(ctx context.Context, node string, ids []string) ([]IdlePolicy, []string, error) {
-	status, b, err := c.doIdlePost(ctx, "/internal/v1/idle/policies", 0, struct {
+	status, b, err := c.doIdlePost(ctx, "/internal/v1/idle/policies", 15*time.Second, struct {
 		NodeID string   `json:"node_id"`
 		IDs    []string `json:"sandbox_ids"`
 	}{node, ids}, 1<<20)

@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 // SetTimeout implements POST /cube/sandbox/timeout. It is the master-side
@@ -240,13 +241,20 @@ func syncNodeIdleTimer(ctx context.Context, sandboxID, nodeID, nodeIP, instanceT
 		}
 		req.RequestID = uuid.NewString()
 		rsp, err := cubelet.UpdateWithTimeout(ctx, ep, req, 2*time.Second)
-		if err == nil && rsp.GetRet() != nil && int(rsp.GetRet().GetRetCode()) == int(errorcode.ErrorCode_Success) {
-			return nil
+		if err == nil && rsp.GetRet() != nil {
+			code := rsp.GetRet().GetRetCode()
+			if int(code) == int(errorcode.ErrorCode_Success) {
+				return nil
+			}
+			// Older nodes do not implement idle_sync; do not retry or fail SetTimeout.
+			if code == cubeleterrorcode.ErrorCode_InvalidParamFormat {
+				log.G(ctx).Infof("idle_sync unsupported by node; skipping sandbox=%s node=%s policy=%s timeout=%d",
+					sandboxID, nodeID, policyID, timeoutSeconds)
+				return nil
+			}
+			lastCode = int32(code)
 		}
 		lastErr = err
-		if rsp != nil && rsp.GetRet() != nil {
-			lastCode = int32(rsp.GetRet().GetRetCode())
-		}
 	}
 	log.G(ctx).Warnf("idle_sync push failed after retries sandbox=%s node=%s policy=%s timeout=%d code=%d err=%v",
 		sandboxID, nodeID, policyID, timeoutSeconds, lastCode, lastErr)

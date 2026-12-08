@@ -270,3 +270,56 @@ func TestApplyAndClearPortMappingsUseCubeVSAdapter(t *testing.T) {
 		t.Fatalf("deletePortMappings = %#v", adapter.deletePortMappings)
 	}
 }
+
+func TestReadSandboxActivityUsesSingleTAPMetadataLookup(t *testing.T) {
+	store, err := newStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := net.ParseIP("10.0.0.5")
+	if err := store.WriteTmp(&persistedState{SandboxID: "sb-act", TapName: "tap0", TapIfIndex: 7, SandboxIP: ip.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitCreating("sb-act"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitSuccess("sb-act"); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := NewTapPoolEntry("tap0", 7, ip, "sb-act", TapPoolActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewTapPool(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &fakeCubeVSAdapter{
+		getTAPDeviceByIndex: map[uint32]*cubevs.TAPDevice{
+			7: {ID: "sb-act", IP: ip, Ifindex: 7, LastActiveNS: 123456789},
+		},
+	}
+	ctrl := &NetworkController{
+		locks:         NewSandboxLocks(),
+		states:        map[string]*managedState{"sb-act": {tap: &tapDevice{Index: 7, Name: "tap0", IP: ip}}},
+		tapPool:       pool,
+		store:         store,
+		cubevsAdapter: adapter,
+	}
+
+	idx, last, err := ctrl.ReadSandboxActivity("sb-act")
+	if err != nil || idx != 7 || last != 123456789 {
+		t.Fatalf("ReadSandboxActivity = (%d, %d, %v), want (7, 123456789, nil)", idx, last, err)
+	}
+
+	adapter.getTAPDeviceByIndex[7].LastActiveNS = 0
+	if _, _, err := ctrl.ReadSandboxActivity("sb-act"); err != ebpf.ErrKeyNotExist {
+		t.Fatalf("zero LastActiveNS err = %v, want %v", err, ebpf.ErrKeyNotExist)
+	}
+
+	adapter.getTAPDeviceByIndex[7].LastActiveNS = 999
+	adapter.getTAPDeviceByIndex[7].ID = "other-sb"
+	if _, _, err := ctrl.ReadSandboxActivity("sb-act"); err != ErrNetworkNotActive {
+		t.Fatalf("owner mismatch err = %v, want %v", err, ErrNetworkNotActive)
+	}
+}

@@ -67,12 +67,16 @@ func TestConnectMinimumUsesNodeRemaining(t *testing.T) {
 		{"requested never clears deadline", 30, -1, true, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			held := func(ctx context.Context) {
+			var lockToken string
+			held := func(context.Context) {
 				t.Helper()
 				token, err := r.Get(rediskey.LockSandbox(id))
 				require.NoError(t, err)
 				require.NotEmpty(t, token)
-				require.Equal(t, token, sandboxlock.Holder(ctx))
+				if lockToken == "" {
+					lockToken = token
+				}
+				require.Equal(t, lockToken, token)
 			}
 			provider := &connectTimeoutProvider{
 				policy: IdlePolicy{SandboxID: id, PolicyID: "p", TimeoutSeconds: tc.stored},
@@ -587,4 +591,21 @@ func TestTimeoutFollowsRouteResolution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSyncNodeIdleTimerToleratesUnsupportedOlderCubelet(t *testing.T) {
+	calls := 0
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFuncReturn(cubelet.GetCubeletAddr, "node-rpc")
+	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, _ *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+		calls++
+		return &cubebox.UpdateCubeSandboxResponse{
+			Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_InvalidParamFormat, RetMsg: "invalid update action"},
+		}, nil
+	})
+
+	err := syncNodeIdleTimer(context.Background(), "sb-old-node", "node-1", "10.0.0.1", "cubebox", "pol-1", 30)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls, "older Cubelet returning InvalidParamFormat must not be retried")
 }
