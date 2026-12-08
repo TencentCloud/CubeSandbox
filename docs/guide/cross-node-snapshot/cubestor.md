@@ -348,7 +348,7 @@ By default the `local` directory quota is 1024G. Once its free space drops below
 
 ### Adding a node
 
-Newly installed compute nodes enable and mount Cubestor automatically. If your cluster uses an external metadata engine or object store, put the matching `CUBE_CUBESTOR_*` settings in the new node's `.env` before running `install-compute.sh`.
+Newly installed compute nodes enable and mount Cubestor automatically. Before running `install-compute.sh`, copy `CUBE_CUBESTOR_META_PASSWORD` from the control node's `.one-click.env` (plus any external `CUBE_CUBESTOR_*` settings) into the new node's `.env`.
 
 If Cubestor was disabled on the node, run the enable script on that node (**do not run `init.sh` again**):
 

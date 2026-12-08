@@ -2258,6 +2258,9 @@ CUBE_CUBESTOR_COMPRESS="${CUBE_CUBESTOR_COMPRESS:-lz4}"
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
   cubestor_derive_meta_defaults "${DEPLOY_ROLE}"
   cubestor_derive_bucket_default "${DEPLOY_ROLE}"
+  if [[ "${CUBESTOR_META_PASSWORD_GENERATED:-0}" == "1" ]]; then
+    log "generated CUBE_CUBESTOR_META_PASSWORD (24 chars); it will be saved to .one-click.env"
+  fi
   cubestor_explicit_on=0
   if [[ "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" == "1" \
         || "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" == "1" ]]; then
@@ -2267,6 +2270,7 @@ if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
     log "Cubestor control-plane metadata Redis (${CUBE_CUBESTOR_META_URL}) is not reachable; keeping Cubestor off on this compute node."
     log "To enable it later, run scripts/cubestor/enable.sh on the control node first, then on this compute node."
   fi
+  cubestor_require_compute_meta_password "${DEPLOY_ROLE}"
 fi
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
   die "CUBE_CUBESTOR_META_URL is required when Cubestor is enabled"
@@ -3012,6 +3016,10 @@ elif [[ -n "${obs_installer}" ]]; then
 fi
 
 log "install complete (role=${DEPLOY_ROLE})"
+if [[ "${CUBESTOR_META_PASSWORD_GENERATED:-0}" == "1" && "${DEPLOY_ROLE}" != "compute" ]]; then
+  log "For multi-node installs, copy CUBE_CUBESTOR_META_PASSWORD to each compute node's .env:"
+  log "  grep '^CUBE_CUBESTOR_META_PASSWORD=' ${RUNTIME_ENV_FILE}"
+fi
 if [[ "${CUBESTOR_LEGACY_KEPT_OFF}" == "1" ]]; then
   log "Cubestor stayed off: this node was upgraded from a release that never set ONE_CLICK_ENABLE_CUBESTOR (v0.8)."
   log "Turn it on with one command, on the control node first and then on each compute node:"

@@ -58,13 +58,41 @@ reset_meta
 ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR="10.1.2.3:8089"
 cubestor_derive_meta_defaults compute
 assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.1.2.3:6381/0"
-assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" ""
 
 reset_meta
 CUBE_SANDBOX_NODE_IP="10.0.0.8"
 cubestor_derive_meta_defaults control
 assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.0.0.8:6381/0"
-assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+[[ ${#CUBE_CUBESTOR_META_PASSWORD} -eq 24 ]] || fail "control node must generate a 24-char password (got len=${#CUBE_CUBESTOR_META_PASSWORD})"
+[[ "${CUBE_CUBESTOR_META_PASSWORD}" != "cube_stor_redis_pass" ]] || fail "control node must not use hardcoded cube_stor_redis_pass"
+assert_eq "${CUBESTOR_META_PASSWORD_GENERATED}" "1"
+first_pw="${CUBE_CUBESTOR_META_PASSWORD}"
+
+reset_meta
+CUBE_SANDBOX_NODE_IP="10.0.0.8"
+cubestor_derive_meta_defaults control
+[[ "${CUBE_CUBESTOR_META_PASSWORD}" != "${first_pw}" ]] || fail "generated passwords must be random"
+
+# Existing stored password is kept (never overwritten on upgrade).
+reset_meta
+CUBE_SANDBOX_NODE_IP="10.0.0.8"
+CUBE_CUBESTOR_META_PASSWORD="existing-custom-pass"
+cubestor_derive_meta_defaults control
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "existing-custom-pass"
+assert_eq "${CUBESTOR_META_PASSWORD_GENERATED}" "0"
+
+# Compute node using default-derived Redis without a password fails fast.
+reset_meta
+ONE_CLICK_ENABLE_CUBESTOR=1
+ONE_CLICK_CONTROL_PLANE_IP="10.1.2.3"
+cubestor_derive_meta_defaults compute
+set +e
+( die() { printf '%s\n' "$*" >&2; exit 9; }; cubestor_require_compute_meta_password compute ) 2>"${TMP_DIR}/comp-pw.err"
+comp_pw_rc=$?
+set -e
+[[ "${comp_pw_rc}" -eq 9 ]] || fail "compute node missing meta password must fail (rc=${comp_pw_rc})"
+grep -q "CUBE_CUBESTOR_META_PASSWORD=" "${TMP_DIR}/comp-pw.err" || fail "missing copy hint in compute password error"
 
 reset_meta
 CUBE_CUBESTOR_META_URL="redis://:s3cret@redis.example:6379/0"
@@ -171,10 +199,19 @@ grep -q 'start cube-sandbox-minio.service' "${SYSTEMCTL_LOG}" || fail "control e
 # shellcheck disable=SC1090
 source "${TMP_DIR}/prefix/.one-click.env"
 assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.0.0.8:6381/0"
-assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "cube_stor_redis_pass"
+[[ ${#CUBE_CUBESTOR_META_PASSWORD} -eq 24 ]] || fail "control enable must generate a 24-char password"
+[[ "${CUBE_CUBESTOR_META_PASSWORD}" != "cube_stor_redis_pass" ]] || fail "control enable must not write hardcoded password"
 assert_eq "${ONE_CLICK_ENABLE_CUBESTOR}" "1"
 
-run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=10.9.8.7:8089\nCUBE_SANDBOX_MINIO_ENABLED=0\n'
+# Compute enable without password fails fast; with copied password succeeds.
+set +e
+run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=10.9.8.7:8089\nCUBE_SANDBOX_MINIO_ENABLED=0\n' >/dev/null 2>"${TMP_DIR}/enable-comp.err"
+enable_comp_rc=$?
+set -e
+[[ "${enable_comp_rc}" -ne 0 ]] || fail "compute enable without password must fail"
+grep -q 'CUBE_CUBESTOR_META_PASSWORD' "${TMP_DIR}/enable-comp.err" || fail "compute enable error must mention CUBE_CUBESTOR_META_PASSWORD"
+
+run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR=10.9.8.7:8089\nCUBE_CUBESTOR_META_PASSWORD=copied-control-secret-24\nCUBE_SANDBOX_MINIO_ENABLED=0\n'
 if grep -q postcheck "${ACTION_LOG}" || grep -q init "${ACTION_LOG}"; then
   fail "compute enable must not initialize MinIO or the volume"
 fi
@@ -182,6 +219,7 @@ grep -qx mount "${ACTION_LOG}" || fail "compute enable must mount"
 # shellcheck disable=SC1090
 source "${TMP_DIR}/prefix/.one-click.env"
 assert_eq "${CUBE_CUBESTOR_META_URL}" "redis://10.9.8.7:6381/0"
+assert_eq "${CUBE_CUBESTOR_META_PASSWORD}" "copied-control-secret-24"
 
 run_enable $'ONE_CLICK_DEPLOY_ROLE=compute\nexport CUBE_CUBESTOR_META_URL="redis://:s3cret@redis.example:6379/0"\nCUBE_CUBESTOR_BUCKET="my bucket#1"\n'
 unset CUBE_CUBESTOR_META_PASSWORD || true
@@ -257,5 +295,54 @@ env -i PATH="${pc_bin}:/usr/bin:/bin" \
   bash "${TMP_DIR}/pc-root/scripts/systemd/minio-postcheck.sh"
 grep -q 'cubeminio|random24charpassword1234|.*-b cubestor-custom' "${PC_LOG}" \
   || fail "minio-postcheck.sh failed to load password and ensure cubestor bucket from ONE_CLICK_RUNTIME_ENV_FILE"
+
+# Verify cubestor_ensure_local_redis keeps existing container on matching
+# password and recreates it (preserving the data volume) when rotated.
+rot_bin="${TMP_DIR}/rot-bin"
+mkdir -p "${rot_bin}"
+ROT_LOG="${TMP_DIR}/rot.log"
+: > "${ROT_LOG}"
+cat > "${rot_bin}/ip" <<'EOF'
+#!/bin/sh
+echo "2: eth0    inet 10.0.0.8/24 brd 10.0.0.255 scope global eth0"
+EOF
+cat > "${rot_bin}/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${ROT_LOG}"
+case "$1" in
+  container)
+    exit 0
+    ;;
+  inspect)
+    printf 'PATH=/usr/bin\nREDIS_PASSWORD=%s\n' "${EXISTING_REDIS_PW}"
+    exit 0
+    ;;
+  exec)
+    echo "PONG"
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod 0755 "${rot_bin}/ip" "${rot_bin}/docker"
+
+# Matching password: only docker start, never rm/run.
+: > "${ROT_LOG}"
+PATH="${rot_bin}:${PATH}" EXISTING_REDIS_PW="old-pass" CUBE_CUBESTOR_META_PASSWORD="old-pass" ROT_LOG="${ROT_LOG}" \
+  bash -c "source '${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh'; log() { :; }; die() { exit 1; }; cubestor_ensure_local_redis 'redis://10.0.0.8:6381/0' 0"
+grep -q '^start cube-sandbox-cubestor-redis$' "${ROT_LOG}" || fail "matching password should only start container"
+if grep -q '^rm -f' "${ROT_LOG}" || grep -q '^run ' "${ROT_LOG}"; then
+  fail "matching password must not recreate container"
+fi
+
+# Rotated password: rm -f old container + run new container with same data volume.
+: > "${ROT_LOG}"
+PATH="${rot_bin}:${PATH}" EXISTING_REDIS_PW="old-pass" CUBE_CUBESTOR_META_PASSWORD="new-rotated-pass" ROT_LOG="${ROT_LOG}" \
+  bash -c "source '${ONE_CLICK_DIR}/scripts/common/cubestor_env.sh'; log() { :; }; die() { exit 1; }; cubestor_ensure_local_redis 'redis://10.0.0.8:6381/0' 0"
+grep -q '^rm -f cube-sandbox-cubestor-redis$' "${ROT_LOG}" || fail "password rotation must remove old container"
+grep -q '^run -d .* -v cube-sandbox-cubestor-redis-data:/data ' "${ROT_LOG}" || fail "password rotation must keep persistent data volume"
+grep -q '^exec cube-sandbox-cubestor-redis redis-cli -a new-rotated-pass ping$' "${ROT_LOG}" || fail "password rotation must verify new password"
 
 echo "test_cubestor_default_enable: ok"

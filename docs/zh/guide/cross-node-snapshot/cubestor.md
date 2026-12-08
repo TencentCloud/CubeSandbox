@@ -365,7 +365,7 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 
 ### 新增节点
 
-新安装的计算节点默认会自动开启并挂载 Cubestor。如果集群使用了外部元数据或对象存储，在运行 `install-compute.sh` 前将相同的 `CUBE_CUBESTOR_*` 配置写入新节点的 `.env` 即可。
+新安装的计算节点默认会自动开启并挂载 Cubestor。在运行 `install-compute.sh` 前，将控制节点 `.one-click.env` 中的 `CUBE_CUBESTOR_META_PASSWORD`（以及集群使用的外部 `CUBE_CUBESTOR_*` 配置）写入新节点的 `.env` 即可。
 
 若该节点安装时关闭了 Cubestor，执行一次开启脚本即可（**不要再次执行 `init.sh`**）：
 

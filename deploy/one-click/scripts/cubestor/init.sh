@@ -27,43 +27,7 @@ cubestor_derive_meta_defaults "${role}"
 cubestor_derive_bucket_default "${role}"
 
 start_local_redis_if_configured() {
-  local meta_url="$1"
-  local redis_password redis_host redis_port
-  if [[ "${meta_url}" =~ ^redis://:([^@]+)@([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)/[0-9]+$ ]]; then
-    redis_password="${BASH_REMATCH[1]}"
-    redis_host="${BASH_REMATCH[2]}"
-    redis_port="${BASH_REMATCH[3]}"
-  elif [[ "${meta_url}" =~ ^redis://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)/[0-9]+$ \
-      && -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
-    redis_password="${CUBE_CUBESTOR_META_PASSWORD}"
-    redis_host="${BASH_REMATCH[1]}"
-    redis_port="${BASH_REMATCH[2]}"
-  else
-    return 0
-  fi
-  ip -o -4 addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 |
-    grep -qxF "${redis_host}" || return 0
-
-  local container="cube-sandbox-cubestor-redis"
-  local volume="cube-sandbox-cubestor-redis-data"
-  local image="${CUBE_SANDBOX_REDIS_IMAGE:-cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine}"
-  docker volume create "${volume}" >/dev/null
-  if docker container inspect "${container}" >/dev/null 2>&1; then
-    docker start "${container}" >/dev/null
-  else
-    log "starting dedicated Cubestor JuiceFS Redis on ${redis_host}:${redis_port}"
-    REDIS_PASSWORD="${redis_password}" docker run -d --restart unless-stopped --name "${container}" \
-      --env REDIS_PASSWORD \
-      -p "${redis_host}:${redis_port}:6379" \
-      -v "${volume}:/data" \
-      "${image}" sh -c 'exec redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"' >/dev/null
-  fi
-  for _ in $(seq 1 30); do
-    docker exec "${container}" redis-cli -a "${redis_password}" ping 2>/dev/null |
-      grep -qx PONG && return 0
-    sleep 1
-  done
-  die "dedicated Cubestor Redis did not become ready; check docker logs ${container}"
+  cubestor_ensure_local_redis "$1" 1
 }
 
 image_int="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"

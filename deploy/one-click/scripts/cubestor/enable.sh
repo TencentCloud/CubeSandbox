@@ -45,6 +45,7 @@ cubestor_derive_bucket_default "${role}"
 if cubestor_url_has_password "${CUBE_CUBESTOR_META_URL}" && [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
   die "do not set both CUBE_CUBESTOR_META_PASSWORD and a password in CUBE_CUBESTOR_META_URL"
 fi
+ONE_CLICK_ENABLE_CUBESTOR=1 cubestor_require_compute_meta_password "${role}"
 if [[ "${role}" != "compute" && -z "${CUBE_CUBESTOR_BUCKET:-}" ]]; then
   die "CUBE_CUBESTOR_BUCKET is empty. Set it (and the access key) for external object storage, turn bundled MinIO on, or leave Cubestor disabled."
 fi
@@ -122,3 +123,7 @@ fi
 log "mounting Cubestor and restarting Cubelet"
 bash "${SCRIPT_DIR}/mount.sh"
 log "Cubestor is enabled on this ${role} node"
+if [[ "${CUBESTOR_META_PASSWORD_GENERATED:-0}" == "1" && "${role}" != "compute" ]]; then
+  log "Generated a random Cubestor Redis password in ${ENV_FILE}. Copy it to each compute node before running enable.sh there:"
+  log "  grep '^CUBE_CUBESTOR_META_PASSWORD=' ${ENV_FILE}"
+fi

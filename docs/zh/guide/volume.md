@@ -156,6 +156,8 @@ volumeS3:
   # extraOpts: -ouse_path_request_style
 ```
 
+> 关闭内置 MinIO 后，如仍需使用 Cubestor，请同时配置 `cubeCubestor.storage.bucket` 与凭据（见 [Cubestor 服务配置](./cross-node-snapshot/cubestor.md#使用外部对象存储)），或设置 `cubeCubestor.enabled: false`。
+
 #### 常见 S3 兼容后端参数参考
 
 | 提供方 | `ENDPOINT` | `REGION` |
