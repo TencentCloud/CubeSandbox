@@ -164,7 +164,7 @@ func redactPreviewMergedRequest(req *types.CreateCubeSandboxReq) *types.CreateCu
 	if err != nil {
 		return nil
 	}
-	sandbox.RedactPluginVolumeAnnotations(cloned.Annotations)
+	api.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return cloned
 }
 
@@ -180,7 +180,7 @@ func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCu
 	if err := jsoniter.Unmarshal(payload, cloned); err != nil {
 		return nil
 	}
-	sandbox.RedactPluginVolumeAnnotations(cloned.Annotations)
+	api.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return cloned
 }
 

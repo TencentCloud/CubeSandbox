@@ -114,7 +114,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		TaskType:  task.DestroySandbox,
 		Request:   destroyReq,
 	}
-	log.G(ctx).Warnf("async DestroySandbox:%+v", utils.InterfaceToString(req))
+	log.G(ctx).Warnf("async DestroySandbox:%+v", SafePrintDeleteCubeSandboxReq(req))
 	defer func() {
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			log.G(t.Ctx).WithFields(map[string]interface{}{

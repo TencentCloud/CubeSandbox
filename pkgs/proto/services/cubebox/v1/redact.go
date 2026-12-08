@@ -1,53 +1,49 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
-//
 
-package utils
+package cubebox
 
-import (
-	"encoding/json"
-
-	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
-)
+import "encoding/json"
 
 // RedactPluginVolumeAnnotations strips plugin private_data / privateData from
-// sandbox annotation maps before logging. Malformed or null JSON payloads are
-// deleted so raw plugin state cannot leak through log lines.
+// sandbox annotation maps before logging or previewing. Malformed or null JSON
+// payloads are deleted so raw plugin state cannot leak.
 func RedactPluginVolumeAnnotations(annotations map[string]string) {
 	if len(annotations) == 0 {
 		return
 	}
-	if raw := annotations[cubebox.AnnotationPluginVolumeSources]; raw != "" {
+	if raw := annotations[AnnotationPluginVolumeSources]; raw != "" {
 		var entries []map[string]any
 		if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
-			delete(annotations, cubebox.AnnotationPluginVolumeSources)
+			delete(annotations, AnnotationPluginVolumeSources)
 		} else {
 			for _, entry := range entries {
 				if entry == nil {
 					continue
 				}
 				delete(entry, "private_data")
+				delete(entry, "privateData")
 			}
 			encoded, err := json.Marshal(entries)
 			if err != nil {
-				delete(annotations, cubebox.AnnotationPluginVolumeSources)
+				delete(annotations, AnnotationPluginVolumeSources)
 			} else {
-				annotations[cubebox.AnnotationPluginVolumeSources] = string(encoded)
+				annotations[AnnotationPluginVolumeSources] = string(encoded)
 			}
 		}
 	}
-	if raw := annotations[cubebox.AnnotationRuntimeVolumeHotplug]; raw != "" {
+	if raw := annotations[AnnotationRuntimeVolumeHotplug]; raw != "" {
 		var payload map[string]any
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload == nil {
-			delete(annotations, cubebox.AnnotationRuntimeVolumeHotplug)
+			delete(annotations, AnnotationRuntimeVolumeHotplug)
 		} else {
 			delete(payload, "privateData")
 			delete(payload, "private_data")
 			encoded, err := json.Marshal(payload)
 			if err != nil {
-				delete(annotations, cubebox.AnnotationRuntimeVolumeHotplug)
+				delete(annotations, AnnotationRuntimeVolumeHotplug)
 			} else {
-				annotations[cubebox.AnnotationRuntimeVolumeHotplug] = string(encoded)
+				annotations[AnnotationRuntimeVolumeHotplug] = string(encoded)
 			}
 		}
 	}

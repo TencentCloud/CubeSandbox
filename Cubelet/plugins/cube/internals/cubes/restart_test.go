@@ -477,7 +477,7 @@ func TestRedactCubeBoxForLog(t *testing.T) {
 		},
 	}))
 
-	redacted := redactCubeBoxForLog(box)
+	redacted := box.RedactForLog()
 	logged := utils.InterfaceToString(redacted)
 	require.NotContains(t, logged, "secret-pd")
 	require.NotContains(t, logged, "secret-hp")

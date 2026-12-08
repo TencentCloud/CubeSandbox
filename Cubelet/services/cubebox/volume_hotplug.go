@@ -631,7 +631,7 @@ func redactUpdateRequest(req *cubebox.UpdateCubeSandboxRequest) string {
 	if cloned == nil {
 		return ""
 	}
-	utils.RedactPluginVolumeAnnotations(cloned.Annotations)
+	cubebox.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return utils.InterfaceToString(cloned)
 }
 

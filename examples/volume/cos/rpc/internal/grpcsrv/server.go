@@ -51,7 +51,7 @@ func (s *Server) Create(ctx context.Context, req *vpb.CreateRequest) (*vpb.Creat
 	}
 	// private_data carries the COS key prefix for Attach (max 1024 bytes).
 	privateData := fmt.Sprintf("volumes/%s/", volumeID)
-	log.Printf("[cos-rpc] create volumeID=%s name=%s has_private_data=%t", volumeID, name, privateData != "")
+	log.Printf("[cos-rpc] create volumeID=%s name=%s", volumeID, name)
 	return &vpb.CreateResponse{Token: "", PrivateData: privateData}, nil
 }
 

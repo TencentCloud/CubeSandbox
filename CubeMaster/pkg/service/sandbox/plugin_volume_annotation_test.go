@@ -113,3 +113,25 @@ func TestSafePrintCreateCubeSandboxReqRedactsPrivateData(t *testing.T) {
 	assert.Contains(t, got, `\"driver\":\"s3\"`)
 	assert.Contains(t, req.Annotations[AnnotationPluginVolumeSources], "secret-pd")
 }
+
+func TestSafePrintDeleteCubeSandboxReqRedactsPrivateData(t *testing.T) {
+	t.Parallel()
+
+	req := &types.DeleteCubeSandboxReq{
+		RequestID: "req-del-1",
+		SandboxID: "sb-1",
+		Annotations: map[string]string{
+			AnnotationPluginVolumeSources:          `[{"name":"vol-a","driver":"s3","private_data":"secret-pd"}]`,
+			cubebox.AnnotationRuntimeVolumeHotplug: `{"volumeID":"vol-a","driver":"s3","privateData":"secret-hp"}`,
+		},
+	}
+
+	got := SafePrintDeleteCubeSandboxReq(req)
+	assert.NotContains(t, got, "secret-pd")
+	assert.NotContains(t, got, "secret-hp")
+	assert.NotContains(t, got, "private_data")
+	assert.NotContains(t, got, "privateData")
+	assert.Contains(t, got, `\"driver\":\"s3\"`)
+	assert.Contains(t, req.Annotations[AnnotationPluginVolumeSources], "secret-pd")
+	assert.Equal(t, "null", SafePrintDeleteCubeSandboxReq(nil))
+}

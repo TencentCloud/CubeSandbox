@@ -144,25 +144,32 @@ func (cb *CubeBox) DeepCopy() *CubeBox {
 }
 
 func (m Metadata) DeepCopy() Metadata {
-	copied := Metadata{
-		ID:                      m.ID,
-		Name:                    m.Name,
-		SandboxID:               m.SandboxID,
-		Namespace:               m.Namespace,
-		CreatedAt:               m.CreatedAt,
-		InstanceType:            m.InstanceType,
-		RestartCount:            m.RestartCount,
-		LastRestartAt:           m.LastRestartAt,
-		LastSuccessfulRestartAt: m.LastSuccessfulRestartAt,
-		LastFailedRestartAt:     m.LastFailedRestartAt,
-		LastExitCode:            m.LastExitCode,
-		LastExitReason:          m.LastExitReason,
-		RestartState:            m.RestartState,
-		NextRestartAt:           m.NextRestartAt,
-		StatusSeq:               m.StatusSeq,
-		DestroyFailCount:        m.DestroyFailCount,
-		StableSince:             m.StableSince,
-		OriginalRequest:         append([]byte(nil), m.OriginalRequest...),
+	var copied Metadata
+	m.copyInto(&copied, true)
+	return copied
+}
+
+func (m *Metadata) copyInto(copied *Metadata, includeOriginalRequest bool) {
+	copied.ID = m.ID
+	copied.Name = m.Name
+	copied.SandboxID = m.SandboxID
+	copied.Namespace = m.Namespace
+	copied.CreatedAt = m.CreatedAt
+	copied.InstanceType = m.InstanceType
+	copied.RestartCount = m.RestartCount
+	copied.LastRestartAt = m.LastRestartAt
+	copied.LastSuccessfulRestartAt = m.LastSuccessfulRestartAt
+	copied.LastFailedRestartAt = m.LastFailedRestartAt
+	copied.LastExitCode = m.LastExitCode
+	copied.LastExitReason = m.LastExitReason
+	copied.RestartState = m.RestartState
+	copied.NextRestartAt = m.NextRestartAt
+	copied.StatusSeq = m.StatusSeq
+	copied.DestroyFailCount = m.DestroyFailCount
+	copied.StableSince = m.StableSince
+
+	if includeOriginalRequest {
+		copied.OriginalRequest = append([]byte(nil), m.OriginalRequest...)
 	}
 
 	if m.Annotations != nil {
@@ -187,8 +194,6 @@ func (m Metadata) DeepCopy() Metadata {
 		timeCopy := *m.DeletedTime
 		copied.DeletedTime = &timeCopy
 	}
-
-	return copied
 }
 
 func (r *ResourceWithOverHead) DeepCopy() *ResourceWithOverHead {
