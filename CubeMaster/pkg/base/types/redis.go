@@ -48,6 +48,21 @@ type DescribeTaskMap struct {
 	TaskID       string `json:"TaskId,omitempty" redis:"task_id"`
 }
 
+// Build step names and units stored in TemplateImageJobPullProgressMap.
+const (
+	BuildStepApplyLayers = "apply"
+	BuildStepMkfs        = "mkfs"
+	BuildStepE2fsck      = "e2fsck"
+	BuildStepResize      = "resize2fs"
+	BuildStepVerify      = "verify"
+	BuildStepSHA256      = "sha256"
+	BuildStepUpload      = "upload"
+
+	BuildStepUnitLayers  = "layers"
+	BuildStepUnitBytes   = "bytes"
+	BuildStepUnitPercent = "percent"
+)
+
 type TemplateImageJobPullProgressMap struct {
 	JobID               string `json:"JobID,omitempty" redis:"job_id"`
 	PullTotalBytes      int64  `json:"PullTotalBytes,omitempty" redis:"pull_total_bytes"`
@@ -56,4 +71,9 @@ type TemplateImageJobPullProgressMap struct {
 	PullCompletedLayers int32  `json:"PullCompletedLayers,omitempty" redis:"pull_completed_layers"`
 	PullSpeedBPS        int64  `json:"PullSpeedBPS,omitempty" redis:"pull_speed_bps"`
 	UpdatedAtMs         int64  `json:"UpdatedAtMs,omitempty" redis:"updated_at_ms"`
+	// Build step running after the pull (apply, mkfs, e2fsck, upload, ...).
+	BuildStep      string `json:"BuildStep,omitempty" redis:"build_step"`
+	BuildStepUnit  string `json:"BuildStepUnit,omitempty" redis:"build_step_unit"`
+	BuildStepDone  int64  `json:"BuildStepDone,omitempty" redis:"build_step_done"`
+	BuildStepTotal int64  `json:"BuildStepTotal,omitempty" redis:"build_step_total"`
 }

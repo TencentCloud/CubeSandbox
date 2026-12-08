@@ -6,6 +6,7 @@
 package utils
 
 import (
+	"fmt"
 	"io"
 	"reflect"
 	"unsafe"
@@ -95,4 +96,18 @@ func MapToSlice[K comparable, V any](m map[K]V) []K {
 		result = append(result, k)
 	}
 	return result
+}
+
+// HumanBytes formats a byte count using binary IEC units (B, KiB, MiB, ...).
+func HumanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f%ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/sync/errgroup"
@@ -360,6 +361,7 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 	eg.Go(func() error {
 		var br *bufio.Reader
 
+		buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
 		for i := 0; i < len(layers); i++ {
 			select {
 			case <-egCtx.Done():
@@ -402,6 +404,7 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 			// TODO: Cache layers securely per-tenant.
 			// Delete temp file immediately to save disk space.
 			_ = os.Remove(path)
+			buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, int64(i+1), int64(len(layers)))
 		}
 		return nil
 	})

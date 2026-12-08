@@ -20,7 +20,7 @@ func TestNewBuildResult(t *testing.T) {
 	}
 	sum := sha256.Sum256(data)
 
-	got, err := newBuildResult(path, false)
+	got, err := newBuildResult(t.Context(), path, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestNewBuildResult(t *testing.T) {
 		t.Fatalf("hashed result = %+v", got)
 	}
 
-	got, err = newBuildResult(path, true)
+	got, err = newBuildResult(t.Context(), path, true)
 	if err != nil {
 		t.Fatal(err)
 	}

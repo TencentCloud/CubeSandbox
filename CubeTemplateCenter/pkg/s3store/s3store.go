@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
 	fsdriver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/fs"
 	s3driver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/s3"
@@ -117,6 +119,9 @@ func (c *Client) FullObjectKey(artifactID string) string {
 	return blobstore.ArtifactExt4Key(c.cfg.ArtifactPrefix, artifactID)
 }
 
+// StepUpload is the build step reported while Upload reads the local file.
+const StepUpload = basetypes.BuildStepUpload
+
 // Upload uploads a local ext4 file and returns the object key and the SHA-256
 // the store computed over the uploaded bytes.
 // sha256 is optional; when set it is verified and written as UserMetadata on
@@ -132,7 +137,7 @@ func (c *Client) Upload(ctx context.Context, artifactID, localPath, sha256 strin
 	if err != nil {
 		return "", "", fmt.Errorf("stat %s: %w", localPath, err)
 	}
-	info, err := c.store.Put(ctx, key, f, blobstore.PutOptions{
+	info, err := c.store.Put(ctx, key, buildstep.Reader(ctx, StepUpload, f, st.Size()), blobstore.PutOptions{
 		ContentType: "application/octet-stream",
 		Size:        st.Size(),
 		SHA256:      sha256,

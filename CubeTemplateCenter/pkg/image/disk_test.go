@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 )
 
 func TestArtifactStoreDirOf(t *testing.T) {
@@ -187,6 +189,34 @@ case "$1" in --find) echo /dev/loop9 ;; esac`)
 	}
 	if traceIndex(lines, "mkfs.ext4 -F -b 4096 -O ^has_journal") < 0 {
 		t.Fatalf("streaming mkfs must use DAX-compatible 4KiB blocks without a journal: %v", lines)
+	}
+}
+
+func TestStreamingReportsBuildSteps(t *testing.T) {
+	binDir, _, ext4Path := setupStreamingFakes(t)
+	installFakeCommand(t, binDir, "losetup", `echo "losetup $*" >> "$FAKE_TRACE"
+case "$1" in --find) echo /dev/loop9 ;; esac`)
+
+	var (
+		mu    sync.Mutex
+		steps []string
+	)
+	ctx := buildstep.WithReporter(context.Background(), func(p buildstep.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(steps) == 0 || steps[len(steps)-1] != p.Step {
+			steps = append(steps, p.Step)
+		}
+	})
+
+	source := &PreparedSource{LocalRef: "local/img:latest", ExportMode: ExportModeNative}
+	if err := createExt4ImageStreaming(ctx, source, t.TempDir(), ext4Path, 1024, nil); err != nil {
+		t.Fatalf("streaming build failed: %v", err)
+	}
+
+	want := []string{StepMkfs, StepE2fsck, StepResize, StepVerify}
+	if !reflect.DeepEqual(steps, want) {
+		t.Fatalf("reported streaming steps = %v, want %v", steps, want)
 	}
 }
 
