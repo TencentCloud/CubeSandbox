@@ -16,8 +16,25 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"gorm.io/gorm"
 )
+
+func TestCanonicalizeRequestStripsPluginVolumeSources(t *testing.T) {
+	req := &sandboxtypes.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			cubeboxv1.AnnotationPluginVolumeSources: `[{"name":"data","driver":"s3","private_data":"secret"}]`,
+			"plugin-volume-mounts":                  `[{"name":"data","container_path":"/data"}]`,
+		},
+	}
+	out, err := CanonicalizeRequest(req)
+	require.NoError(t, err)
+	_, present := out.Annotations[cubeboxv1.AnnotationPluginVolumeSources]
+	assert.False(t, present, "plugin private state must never be persisted")
+	assert.Equal(t, req.Annotations["plugin-volume-mounts"], out.Annotations["plugin-volume-mounts"])
+	// Input request must not be mutated.
+	assert.Contains(t, req.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
+}
 
 // TestCanonicalizeRequestStripsTransientSnapshotAnnotations locks in the v4+
 // contract: per-invocation runtime-snapshot binding annotations are scrubbed

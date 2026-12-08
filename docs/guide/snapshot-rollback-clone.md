@@ -248,7 +248,7 @@ Each fork succeeds or fails independently. The return value has exactly `count` 
 
 ## Rollback
 
-`sb.rollback(snapshot_id)` restores the sandbox **in place** to the specified snapshot state: the filesystem is fully reset, the **sandbox ID stays the same**, and the `sb` object remains usable. Rollback requires a **full** snapshot — rolling back to an fs-only snapshot is rejected with `snapshot_filesystem_only_rollback_unsupported` (see the comparison table above).
+`sb.rollback(snapshot_id)` restores the sandbox **in place** to the specified snapshot state: the filesystem is fully reset, the **sandbox ID stays the same**, and the `sb` object remains usable. Rollback requires a **full** snapshot — rolling back to an fs-only snapshot is rejected with `snapshot_filesystem_only_rollback_unsupported` (see the comparison table above). It also requires the sandbox's mounted Volumes to match the snapshot: if a Volume was attached after the snapshot was taken, rollback returns `409 snapshot_rollback_volume_mounts_changed`.
 
 ```python
 sb = Sandbox.create(template=TEMPLATE_ID)

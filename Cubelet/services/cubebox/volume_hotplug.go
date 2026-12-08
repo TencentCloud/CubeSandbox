@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -51,7 +52,10 @@ type pluginMountRecord struct {
 	Readonly      bool   `json:"readonly,omitempty"`
 }
 
-var callHotplugVirtioFS = dialHotplugVirtioFS
+var (
+	callHotplugVirtioFS         = dialHotplugVirtioFS
+	hotplugPluginVolumeAttached = storage.HotplugPluginVolumeAttached
+)
 
 func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, sb *cubeboxstore.CubeBox, rsp *cubebox.UpdateCubeSandboxResponse) (*cubebox.UpdateCubeSandboxResponse, error) {
 	fail := func(code errorcode.ErrorCode, msg string) (*cubebox.UpdateCubeSandboxResponse, error) {
@@ -124,13 +128,122 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 	if err := s.cubeboxMgr.cubeboxManger.Save(ctx, sb); err != nil {
 		return fail(errorcode.ErrorCode_UpdateLocalMetaDataFailed, fmt.Sprintf("volume is mounted; saving the sandbox spec failed: %v", err))
 	}
-	if updated, err := sb.CopyOriginalRequest(); err == nil {
-		s.restarts.noteHotplug(req.GetSandboxID(), updated)
+	if s.restarts != nil {
+		if updated, err := sb.CopyOriginalRequest(); err == nil {
+			s.restarts.noteHotplug(req.GetSandboxID(), updated)
+		}
 	}
-	if err := setHotplugVolumeRefEvents(rsp, sb.Namespace, req.GetSandboxID(), payload.VolumeID); err != nil {
+	if err := setHotplugVolumeRefEvents(rsp, sb.Namespace, req.GetSandboxID(), req.GetRequestID(), payload.VolumeID); err != nil {
 		return fail(errorcode.ErrorCode_UpdateLocalMetaDataFailed, err.Error())
 	}
 	return rsp, nil
+}
+
+type volumeBindingMatch int
+
+const (
+	volumeBindingAbsent volumeBindingMatch = iota
+	volumeBindingMatched
+	volumeBindingConflict
+	volumeBindingIncomplete
+)
+
+// attachVolumeStatus reports whether the target volume binding is attached and
+// persisted on the sandbox, including any pending node-level refcount report.
+func (s *service) attachVolumeStatus(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest, sb *cubeboxstore.CubeBox, rsp *cubebox.UpdateCubeSandboxResponse) (*cubebox.UpdateCubeSandboxResponse, error) {
+	payload, err := parseHotplugVolumePayload(req.GetAnnotations())
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	storageAttached, err := hotplugPluginVolumeAttached(ctx, req.GetSandboxID(), payload.VolumeID)
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+	setStatus := func(status string) (*cubebox.UpdateCubeSandboxResponse, error) {
+		if rsp.ExtInfo == nil {
+			rsp.ExtInfo = map[string][]byte{}
+		}
+		rsp.ExtInfo[cubebox.ExtVolumeAttachStatus] = []byte(status)
+		return rsp, nil
+	}
+	switch inspectVolumeBinding(sb, payload) {
+	case volumeBindingMatched:
+		if !storageAttached {
+			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+			rsp.Ret.RetMsg = fmt.Sprintf("volume %s is recorded on sandbox without storage info", payload.VolumeID)
+			return rsp, nil
+		}
+		if err := s.cubeboxMgr.cubeboxManger.Save(ctx, sb, cubes.WithNoEvent); err != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+			rsp.Ret.RetMsg = fmt.Sprintf("volume is mounted; saving the sandbox spec failed: %v", err)
+			return rsp, nil
+		}
+		if s.restarts != nil {
+			if updated, err := sb.CopyOriginalRequest(); err == nil {
+				s.restarts.noteHotplug(req.GetSandboxID(), updated)
+			}
+		}
+		if err := setHotplugVolumeRefEvents(rsp, sb.Namespace, req.GetSandboxID(), req.GetRequestID(), payload.VolumeID); err != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+			rsp.Ret.RetMsg = err.Error()
+			return rsp, nil
+		}
+		return setStatus(cubebox.VolumeAttachStatusAttached)
+	case volumeBindingConflict:
+		return setStatus(cubebox.VolumeAttachStatusAbsent)
+	case volumeBindingAbsent:
+		if storageAttached {
+			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+			rsp.Ret.RetMsg = fmt.Sprintf("volume %s has storage info without sandbox binding", payload.VolumeID)
+			return rsp, nil
+		}
+		return setStatus(cubebox.VolumeAttachStatusAbsent)
+	default:
+		rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+		rsp.Ret.RetMsg = fmt.Sprintf("volume %s binding is incomplete on sandbox", payload.VolumeID)
+		return rsp, nil
+	}
+}
+
+func inspectVolumeBinding(sb *cubeboxstore.CubeBox, payload hotplugVolumePayload) volumeBindingMatch {
+	if sb == nil {
+		return volumeBindingAbsent
+	}
+	declared := 0
+	for _, v := range sb.Volumes {
+		if v != nil && v.GetName() == payload.VolumeID {
+			declared++
+		}
+	}
+	ctr, err := singleHotplugContainer(sb)
+	if err != nil || ctr.Config == nil {
+		if declared == 0 {
+			return volumeBindingAbsent
+		}
+		return volumeBindingIncomplete
+	}
+	var mount *cubebox.VolumeMounts
+	mountCount := 0
+	for _, m := range ctr.Config.GetVolumeMounts() {
+		if m != nil && m.GetName() == payload.VolumeID {
+			mountCount++
+			mount = m
+		}
+	}
+	if declared == 0 && mountCount == 0 {
+		return volumeBindingAbsent
+	}
+	if declared != 1 || mountCount != 1 {
+		return volumeBindingIncomplete
+	}
+	if filepath.Clean(mount.GetContainerPath()) != payload.ContainerPath || mount.GetReadonly() != payload.ReadOnly {
+		return volumeBindingConflict
+	}
+	return volumeBindingMatched
 }
 
 func parseHotplugVolumePayload(annotations map[string]string) (hotplugVolumePayload, error) {
@@ -550,8 +663,8 @@ func markHotplugAdmission(rsp *cubebox.UpdateCubeSandboxResponse, prepared stora
 	}
 }
 
-func setHotplugVolumeRefEvents(rsp *cubebox.UpdateCubeSandboxResponse, namespace, sandboxID, volumeID string) error {
-	ids, err := volume.Global().TakeCreateReports(namespace, sandboxID, []string{volumeID})
+func setHotplugVolumeRefEvents(rsp *cubebox.UpdateCubeSandboxResponse, namespace, sandboxID, requestID, volumeID string) error {
+	ids, err := volume.Global().TakeCreateReportsForRequest(namespace, sandboxID, requestID, []string{volumeID})
 	if err != nil {
 		return err
 	}

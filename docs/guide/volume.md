@@ -453,6 +453,23 @@ Volume.destroy(vol.volume_id)
 > - Dynamic S3 volumes require the target bucket to already exist (never auto-created) and the prefix to be empty.
 > - See [`examples/volume/s3/README.md#dynamic-buckets-and-credential-references`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md) for complete setup details.
 
+### Attaching a Volume to a Running Sandbox
+
+An existing Volume can be mounted into a running sandbox without restarting it.
+
+```python
+sandbox.attach_volume(vol, "/data")                 # read-write
+sandbox.attach_volume(vol, "/data", read_only=True) # read-only
+```
+
+Go: `sandbox.AttachVolume(ctx, volumeID, "/data", false)`.
+Node: `await sandbox.attachVolume(vol, "/data")`.
+
+- The Volume must already exist and the sandbox must be running (paused sandboxes return HTTP 409).
+- The mount persists across pause/resume, snapshots, and restarts — you do not need to re-attach it.
+- Repeating the same Volume, path, and access mode succeeds as a no-op; re-attaching the same Volume at a different path or access mode returns HTTP 409.
+- **No detach:** The Volume stays attached until the sandbox is destroyed, so deleting it returns HTTP 409 while the sandbox exists. Attach only Volumes needed for the rest of the sandbox's lifetime.
+
 ### 4.5 Direct Volume Content Read & Authorization
 
 For plugins that implement the `Presign` hook (such as the bundled `s3` plugin), the Python SDK can read volume contents without starting a sandbox (`vol.read_file`, `vol.list`, `vol.get_info`, `vol.exists`). Each call asks CubeAPI (`POST /volumes/{volumeID}/content-url`) for short-lived, read-only presigned URLs (15 minutes, scoped to one object key or one listing prefix inside that volume), and then reads directly from the object store without routing file bytes through Cube. See the [Python SDK Volume guide](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.md#4-read-volume-content-without-a-sandbox) for full method details and metadata semantics.
@@ -469,7 +486,7 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 
 - **FromSnap**: you may omit `volumeMounts` and the snapshot's recorded mounts are reattached automatically. Re-sending `volumeMounts` (as E2B clients do) is also accepted as long as they match the snapshot exactly (same volumes, paths, and read-only flags); any mismatch returns HTTP 400.
 - **Filesystem-only snapshots**: record no mounts; re-declare `volumeMounts` on the create request if you want Volumes attached.
-- **Rollback**: restores VM memory and rootfs state while keeping the existing Volume attachment; Volume contents remain at their current state and are not rewound.
+- **Rollback**: restores VM memory and rootfs state while keeping the existing Volume attachment; Volume contents remain at their current state and are not rewound. If a Volume was attached after the snapshot was taken, rollback is rejected with `409 snapshot_rollback_volume_mounts_changed`.
 - **Clone**: clones share the same Volume; writes through a read-write mount are visible to the source sandbox and other clones.
 - **Cross-node restore**: the Volume backend is independent of the VM snapshot backend. As long as the VM snapshot uses a shared backend (`--backend jfs` with `remote_status=ready`) and every eligible target Cubelet node has the same Volume driver and backend access, the sandbox automatically reattaches the Volume on the target node. See [Cross-Node Migration Requirements](./cross-node-snapshot/requirements.md).
 

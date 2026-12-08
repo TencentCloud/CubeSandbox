@@ -453,6 +453,23 @@ Volume.destroy(vol.volume_id)
 > - 动态 S3 卷所使用的桶必须预先存在（不会自动建桶），且目标前缀必须为空。
 > - 完整配置方法见 [`examples/volume/s3/README.zh.md#动态桶与凭证引用`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md#动态桶与凭证引用)。
 
+### 在运行中的沙箱里挂载卷
+
+已创建的卷可以挂载到正在运行的沙箱中，沙箱内的进程不会中断。
+
+```python
+sandbox.attach_volume(vol, "/data")                 # 读写
+sandbox.attach_volume(vol, "/data", read_only=True) # 只读
+```
+
+Go：`sandbox.AttachVolume(ctx, volumeID, "/data", false)`。
+Node：`await sandbox.attachVolume(vol, "/data")`。
+
+- 卷必须已存在，且沙箱处于运行状态（已 pause 的沙箱返回 HTTP 409）。
+- 挂载配置会随沙箱保留，后续 pause/resume、快照或重启后会自动保持挂载，无需重复调用。
+- 使用相同的卷、挂载路径和只读设置重复调用是幂等的；同一卷若改用不同路径或读写模式会返回 HTTP 409。
+- **不支持运行中卸载：** 卷会一直挂载到沙箱销毁为止，在此期间删除该卷会返回 HTTP 409。请只挂载沙箱后续生命周期内持续需要的卷。
+
 ### 4.5 不启动沙箱直读卷内容与鉴权
 
 对于实现了 `Presign` 钩子的卷插件（例如默认内置的 `s3` 插件），Python SDK 支持在不启动沙箱的情况下直接读取卷内容（`vol.read_file`、`vol.list`、`vol.get_info`、`vol.exists`）。每次调用先通过 CubeAPI（`POST /volumes/{volumeID}/content-url`）获取短期只读预签名 URL（有效期 15 分钟，仅覆盖该卷内的单个对象 key 或单个列举前缀），再由 SDK 直连对象存储读取，文件数据不经过 Cube。完整方法与元数据说明见 [Python SDK Volume 文档](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.zh.md#4-不启动沙箱直接读取卷内容)。
@@ -469,7 +486,7 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 
 - **FromSnap（从快照创建）**：可以省略 `volumeMounts`，平台会自动按快照记录重新挂载；也可以像 E2B 客户端一样重新传入 `volumeMounts`，但必须与快照记录完全一致（相同的卷、路径和只读属性），否则返回 HTTP 400。
 - **fs-only 快照**：仅包含根文件系统，不记录挂载配置；从 fs-only 快照创建沙箱时，如需挂载卷必须重新声明 `volumeMounts`。
-- **Rollback（回滚）**：恢复 VM 内存和根文件系统状态，保留当前外部 Volume 挂载；Volume 内数据保持最新状态，不会回滚到快照时刻。
+- **Rollback（回滚）**：恢复 VM 内存和根文件系统状态，保留当前外部 Volume 挂载；Volume 内数据保持最新状态，不会回滚到快照时刻。如果快照之后新增了挂载卷（例如运行中挂载了新卷），回滚会被 `409 snapshot_rollback_volume_mounts_changed` 拒绝。
 - **Clone（克隆）**：克隆出的沙箱共享同一个 Volume；读写挂载的修改对源沙箱及其他克隆可见。
 - **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend jfs` 且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
 
