@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
 	fsdriver "github.com/tencentcloud/CubeSandbox/pkgs/blobstore/driver/fs"
@@ -119,7 +120,7 @@ func (c *Client) FullObjectKey(artifactID string) string {
 }
 
 // StepUpload is the build step reported while Upload reads the local file.
-const StepUpload = "upload"
+const StepUpload = basetypes.BuildStepUpload
 
 // Upload uploads a local ext4 file and returns the object key and the SHA-256
 // the store computed over the uploaded bytes.

@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/urfave/cli"
 )
@@ -279,9 +280,9 @@ func (m imageJobTUI) renderPull() string {
 	switch {
 	case m.job.PullTotalBytes > 0:
 		pct = float64(m.job.PullDownloadedBytes) / float64(m.job.PullTotalBytes)
-		detail = fmt.Sprintf("%s/%s", humanBytes(m.job.PullDownloadedBytes), humanBytes(m.job.PullTotalBytes))
+		detail = fmt.Sprintf("%s/%s", utils.HumanBytes(m.job.PullDownloadedBytes), utils.HumanBytes(m.job.PullTotalBytes))
 		if m.job.PullSpeedBPS > 0 && !jobDone {
-			detail += fmt.Sprintf("  %s/s", humanBytes(m.job.PullSpeedBPS))
+			detail += fmt.Sprintf("  %s/s", utils.HumanBytes(m.job.PullSpeedBPS))
 		}
 		if m.job.PullTotalLayers > 0 {
 			detail += fmt.Sprintf("  layer %d/%d", m.job.PullCompletedLayers, m.job.PullTotalLayers)
@@ -490,19 +491,6 @@ func clampUnit(v float64) float64 {
 		return 1
 	}
 	return v
-}
-
-func humanBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%dB", n)
-	}
-	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit; v /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f%ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func formatElapsed(d time.Duration) string {

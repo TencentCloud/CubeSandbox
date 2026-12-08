@@ -16,17 +16,18 @@ import (
 	"syscall"
 	"time"
 
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 )
 
 // Build step names reported while the job is in BUILDING_EXT4.
 const (
-	StepApplyLayers = "apply"
-	StepMkfs        = "mkfs"
-	StepE2fsck      = "e2fsck"
-	StepResize      = "resize2fs"
-	StepVerify      = "verify"
-	StepSHA256      = "sha256"
+	StepApplyLayers = basetypes.BuildStepApplyLayers
+	StepMkfs        = basetypes.BuildStepMkfs
+	StepE2fsck      = basetypes.BuildStepE2fsck
+	StepResize      = basetypes.BuildStepResize
+	StepVerify      = basetypes.BuildStepVerify
+	StepSHA256      = basetypes.BuildStepSHA256
 )
 
 var allocatedPollInterval = 2 * time.Second

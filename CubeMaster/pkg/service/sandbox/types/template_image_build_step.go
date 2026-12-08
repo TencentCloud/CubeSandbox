@@ -4,7 +4,12 @@
 
 package types
 
-import "fmt"
+import (
+	"fmt"
+
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
+)
 
 // BuildStepText renders the running build step for humans, e.g.
 // "apply 24/73 layers (32%)", "mkfs 4.1GiB/7.8GiB (52%)" or "e2fsck 63%".
@@ -20,26 +25,13 @@ func (j *TemplateImageJobInfo) BuildStepText() string {
 	done = min(max(done, 0), total)
 	pct := done * 100 / total
 	switch j.BuildStepUnit {
-	case "percent":
+	case basetypes.BuildStepUnitPercent:
 		return fmt.Sprintf("%s %d%%", j.BuildStep, pct)
-	case "bytes":
-		return fmt.Sprintf("%s %s/%s (%d%%)", j.BuildStep, formatStepBytes(done), formatStepBytes(total), pct)
+	case basetypes.BuildStepUnitBytes:
+		return fmt.Sprintf("%s %s/%s (%d%%)", j.BuildStep, utils.HumanBytes(done), utils.HumanBytes(total), pct)
 	case "":
 		return fmt.Sprintf("%s %d/%d (%d%%)", j.BuildStep, done, total, pct)
 	default:
 		return fmt.Sprintf("%s %d/%d %s (%d%%)", j.BuildStep, done, total, j.BuildStepUnit, pct)
 	}
-}
-
-func formatStepBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%dB", n)
-	}
-	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit; v /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f%ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }

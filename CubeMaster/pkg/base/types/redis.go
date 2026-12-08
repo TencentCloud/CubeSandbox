@@ -48,6 +48,21 @@ type DescribeTaskMap struct {
 	TaskID       string `json:"TaskId,omitempty" redis:"task_id"`
 }
 
+// Build step names and units stored in TemplateImageJobPullProgressMap.
+const (
+	BuildStepApplyLayers = "apply"
+	BuildStepMkfs        = "mkfs"
+	BuildStepE2fsck      = "e2fsck"
+	BuildStepResize      = "resize2fs"
+	BuildStepVerify      = "verify"
+	BuildStepSHA256      = "sha256"
+	BuildStepUpload      = "upload"
+
+	BuildStepUnitLayers  = "layers"
+	BuildStepUnitBytes   = "bytes"
+	BuildStepUnitPercent = "percent"
+)
+
 type TemplateImageJobPullProgressMap struct {
 	JobID               string `json:"JobID,omitempty" redis:"job_id"`
 	PullTotalBytes      int64  `json:"PullTotalBytes,omitempty" redis:"pull_total_bytes"`

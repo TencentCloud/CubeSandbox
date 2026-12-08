@@ -20,9 +20,9 @@ import (
 // the image package into Redis live snapshots, and pushes the durable terminal
 // snapshot to CubeMaster through the status callback.
 //
-// Mirrors CubeMaster/pkg/templatecenter/job_pull_progress.go. The Redis key is
-// the same (localcache.SetTemplateImageJobPullProgress), so a progress query
-// served by ANY CubeMaster replica sees TC's live snapshot — this is what makes
+// Writes to the shared Redis live-progress key
+// (localcache.SetTemplateImageJobPullProgress), so a progress query served by
+// ANY CubeMaster replica sees TC's live snapshot — this is what makes
 // remote-mode progress reporting work without request affinity (design §9.4).
 type pullProgressSink struct {
 	ctx      context.Context
@@ -35,7 +35,8 @@ type pullProgressSink struct {
 	lastSnap      image.PullProgress
 	lastStep      buildstep.Progress
 	lastStepAt    time.Time
-	cacheTTLSet   bool
+	lastTTLAt     time.Time
+	liveCleared   bool
 	lastHeartbeat time.Time
 }
 
@@ -47,6 +48,11 @@ var (
 )
 
 const pullProgressFlushTimeout = 5 * time.Second
+
+// pullProgressTTLRefreshInterval refreshes the Redis key's 1h TTL during
+// multi-hour pulls or ext4 builds so a later HSET cannot recreate an expired
+// key without a TTL.
+const pullProgressTTLRefreshInterval = 30 * time.Minute
 
 // buildStepCacheInterval throttles Redis writes for a running build step;
 // step changes and completions are always written.
@@ -119,11 +125,12 @@ func (s *pullProgressSink) onBuildStep(p buildstep.Progress) {
 	}
 }
 
-// writeLive stores the whole live snapshot: every write replaces all fields of
-// the Redis hash, so pull and step state always travel together.
+// writeLive stores the whole live snapshot: every write sets all tagged fields
+// of the Redis hash via AddFlat, so pull and step state always travel together.
 func (s *pullProgressSink) writeLive(p image.PullProgress, step buildstep.Progress, now time.Time) bool {
 	s.mu.Lock()
-	cacheWithTTL := !s.cacheTTLSet
+	cacheWithTTL := s.lastTTLAt.IsZero() || now.Sub(s.lastTTLAt) >= pullProgressTTLRefreshInterval
+	s.liveCleared = false
 	s.mu.Unlock()
 
 	progress := &basetypes.TemplateImageJobPullProgressMap{
@@ -150,24 +157,31 @@ func (s *pullProgressSink) writeLive(p image.PullProgress, step buildstep.Progre
 	}
 	if cacheWithTTL {
 		s.mu.Lock()
-		s.cacheTTLSet = true
+		s.lastTTLAt = now
 		s.mu.Unlock()
 	}
 	return true
 }
 
 // clearLive drops the Redis live snapshot once the build steps are over, so a
-// finished step is not shown in the phases CubeMaster runs after BUILT.
+// finished step is not shown in the phases CubeMaster runs after BUILT. It is
+// idempotent until the next writeLive so explicit clear + defer clear only
+// issue one DEL.
 func (s *pullProgressSink) clearLive() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	alreadyCleared := s.liveCleared
+	s.liveCleared = true
+	s.lastStep = buildstep.Progress{}
+	s.lastTTLAt = time.Time{}
+	s.mu.Unlock()
+	if alreadyCleared {
+		return
+	}
 	ctx, cancel := s.flushContext()
 	defer cancel()
-	s.mu.Lock()
-	s.lastStep = buildstep.Progress{}
-	s.cacheTTLSet = false
-	s.mu.Unlock()
 	if err := deletePullProgressCache(ctx, s.jobID); err != nil {
 		log.G(s.ctx).Warnf("delete pull progress cache for job %s failed: %v", s.jobID, err)
 	}
@@ -214,7 +228,8 @@ func (s *pullProgressSink) flush(completed bool) {
 	// final pull numbers and set a fresh TTL.
 	s.mu.Lock()
 	s.lastSnap = p
-	s.cacheTTLSet = false
+	s.lastTTLAt = time.Time{}
+	s.liveCleared = true
 	s.mu.Unlock()
 
 	flushCtx, cancel := s.flushContext()

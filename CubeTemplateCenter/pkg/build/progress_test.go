@@ -140,6 +140,17 @@ func TestPullProgressSinkOnBuildStepThrottling(t *testing.T) {
 	if spy.writes[4].progress.BuildStepUnit != buildstep.UnitPercent || spy.writes[4].progress.BuildStepDone != 10 {
 		t.Fatalf("unit change write = %+v", spy.writes[4].progress)
 	}
+
+	// 7. Once pullProgressTTLRefreshInterval elapses, the next write refreshes
+	// the Redis key TTL so long builds cannot recreate an expired key without TTL.
+	spy.now = t0.Add(pullProgressTTLRefreshInterval)
+	sink.onBuildStep(buildstep.Progress{Step: "mkfs", Unit: buildstep.UnitPercent, Done: 50, Total: 100})
+	if len(spy.writes) != 6 {
+		t.Fatalf("after TTL refresh interval: writes = %d, want 6", len(spy.writes))
+	}
+	if !spy.writes[5].withTTL {
+		t.Fatalf("write after pullProgressTTLRefreshInterval should refresh TTL")
+	}
 }
 
 func TestPullProgressSinkClearLive(t *testing.T) {
@@ -164,6 +175,8 @@ func TestPullProgressSinkClearLive(t *testing.T) {
 	// so the Redis snapshot is still deleted.
 	cancel()
 	sink.clearLive()
+	// A second clearLive (e.g. deferred after explicit clear) must not issue a duplicate DEL.
+	sink.clearLive()
 
 	if len(spy.deletes) != 1 {
 		t.Fatalf("clearLive deletes = %d, want 1", len(spy.deletes))
@@ -172,8 +185,8 @@ func TestPullProgressSinkClearLive(t *testing.T) {
 		t.Fatalf("unexpected delete record: %+v", spy.deletes[0])
 	}
 
-	// After clearLive, lastStep and cacheTTLSet are reset: a subsequent write
-	// sets TTL again and carries no stale step if written via onProgress.
+	// After clearLive, lastStep and lastTTLAt are reset: a subsequent write
+	// sets TTL again, re-arms clearLive, and carries no stale step if written via onProgress.
 	sink.ctx = context.Background()
 	sink.onProgress(image.PullProgress{TotalBytes: 100, DownloadedBytes: 50})
 	if len(spy.writes) != 2 {
@@ -184,5 +197,9 @@ func TestPullProgressSinkClearLive(t *testing.T) {
 	}
 	if spy.writes[1].progress.BuildStep != "" || spy.writes[1].progress.BuildStepDone != 0 {
 		t.Fatalf("post-clear write carried stale step: %+v", spy.writes[1].progress)
+	}
+	sink.clearLive()
+	if len(spy.deletes) != 2 {
+		t.Fatalf("clearLive after new write: deletes = %d, want 2", len(spy.deletes))
 	}
 }

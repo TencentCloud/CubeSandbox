@@ -25,6 +25,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	commands "github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -1535,9 +1536,9 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	log.Printf("phase: %s\n", job.Phase)
 	log.Printf("progress: %d%%\n", job.Progress)
 	if job.PullTotalBytes > 0 {
-		pullLine := fmt.Sprintf("pull: %s/%s", humanBytes(job.PullDownloadedBytes), humanBytes(job.PullTotalBytes))
+		pullLine := fmt.Sprintf("pull: %s/%s", utils.HumanBytes(job.PullDownloadedBytes), utils.HumanBytes(job.PullTotalBytes))
 		if job.PullSpeedBPS > 0 {
-			pullLine += fmt.Sprintf(" %s/s", humanBytes(job.PullSpeedBPS))
+			pullLine += fmt.Sprintf(" %s/s", utils.HumanBytes(job.PullSpeedBPS))
 		}
 		log.Printf("%s\n", pullLine)
 	}
@@ -1603,6 +1604,9 @@ func formatTemplateImageJobWatchLine(job *types.TemplateImageJobInfo) string {
 	}
 	parts := []string{formatTemplateImageJobWatchPhase(job)}
 	parts = append(parts, fmt.Sprintf("progress=%d%%", job.Progress))
+	if step := job.BuildStepText(); step != "" {
+		parts = append(parts, "step="+step)
+	}
 	if job.ExpectedNodeCount > 0 || job.ReadyNodeCount > 0 || job.FailedNodeCount > 0 {
 		parts = append(parts, fmt.Sprintf("distribution=%d/%d ready, %d failed", job.ReadyNodeCount, job.ExpectedNodeCount, job.FailedNodeCount))
 	}

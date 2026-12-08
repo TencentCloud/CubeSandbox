@@ -10,12 +10,14 @@ package buildstep
 import (
 	"context"
 	"io"
+
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 )
 
 const (
-	UnitLayers  = "layers"
-	UnitBytes   = "bytes"
-	UnitPercent = "percent"
+	UnitLayers  = basetypes.BuildStepUnitLayers
+	UnitBytes   = basetypes.BuildStepUnitBytes
+	UnitPercent = basetypes.BuildStepUnitPercent
 )
 
 // Progress is one snapshot of the running step. Total is zero when the step
