@@ -347,7 +347,7 @@ func (b *CreateContext) IsCubeboxV2() bool {
 	if b.ReqInfo == nil {
 		return false
 	}
-	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == "v2"
+	return b.ReqInfo.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion] == constants.AppSnapshotVersionV2
 }
 
 func (b *CreateContext) GetRegion() string {
