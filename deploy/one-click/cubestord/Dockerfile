@@ -23,16 +23,18 @@ COPY Cubestor/ /workspace/Cubestor/
 
 RUN set -eux; \
     cd /workspace/Cubestor; \
-    cargo build --release --locked --bin cubestord; \
+    cargo build --release --locked --bin cubestord --bin cubestorcli; \
     install -Dm0755 target/release/cubestord /out/cubestord; \
+    install -Dm0755 target/release/cubestorcli /out/cubestorcli; \
     /out/cubestord --help >/dev/null 2>&1; \
-    /out/cubestord --version
+    /out/cubestord --version; \
+    /out/cubestorcli --help >/dev/null 2>&1
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
 FROM ubuntu:20.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG CUBE_VERSION=0.0.0-dev
+ARG CUBE_VERSION=unknown
 ARG CUBE_COMMIT=unknown
 ARG CUBE_BUILD_TIME=unknown
 
@@ -44,10 +46,17 @@ LABEL org.opencontainers.image.title="cubestord" \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       ca-certificates \
+      curl \
+      kmod \
       tzdata \
+      util-linux \
+      xfsprogs \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /out/cubestord /usr/local/bin/cubestord
+COPY --from=builder /out/cubestorcli /usr/local/bin/cubestorcli
+COPY deploy/one-click/scripts/common/cubestor_quota.sh /usr/local/lib/cubestor_quota.sh
+RUN chmod 0644 /usr/local/lib/cubestor_quota.sh
 
 STOPSIGNAL SIGTERM
 

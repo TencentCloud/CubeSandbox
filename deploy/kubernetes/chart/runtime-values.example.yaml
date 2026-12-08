@@ -157,6 +157,25 @@ redis:
 #     bucket: https://bucket.example.com/cube-jfs
 #     existingSecret: cube-jfs-object     # keys: access-key, secret-key
 
+# Optional: Cubestor layered cross-node CoW backend (local XFS overlay +
+# dedicated JuiceFS shared tier), managed as per-node StatefulSets by
+# cube-node-operator. Uses a dedicated Redis StatefulSet/PVC and the cubestor
+# bucket in chart-managed MinIO by default.
+# cubeCubestor:
+#   enabled: true
+#
+# External services:
+# cubeCubestor:
+#   enabled: true
+#   metadata:
+#     url: redis://redis.example.com:6379/0
+#     existingSecret: cube-cubestor-meta    # key: meta-password
+#     secretRevision: initial               # bump whenever that Secret rotates
+#   storage:
+#     type: s3
+#     bucket: https://bucket.example.com/cubestor
+#     existingSecret: cube-cubestor-object  # keys: access-key, secret-key
+
 # Optional: mirror the official Cube images into a private registry
 # (only official Cube TCR hosts are rewritten):
 # global:

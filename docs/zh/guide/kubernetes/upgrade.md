@@ -219,6 +219,7 @@ kubectl rollout status deploy/cube-master -n cube-system
 | node-init / 节点预检逻辑 | **Bootstrap**（`cube-node-bootstrap`） | `images.nodeInit` | 否 |
 | PVM 宿主机换核脚本 | **PVM**（`cube-node-pvm`） | `images.pvmHostBootstrap` | 否（改参数时节点可能 reboot） |
 | 节点本地 JuiceFS 挂载 | **JuiceFS**（`cube-juicefs`） | `images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
+| 节点本地 Cubestor 挂载与守护进程 | **Cubestor**（`cube-cubestor`） | `images.cubestord`、`images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
 | 节点遥测采集 | **Node Collector**（`node-otelcol`） | `observability.otelCollector.image` | 否 |
 
 ### 也会触发 Big Pod 重建的配置变更

@@ -219,6 +219,7 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
 | PVM host kernel-swap scripts | **PVM** (`cube-node-pvm`) | `images.pvmHostBootstrap` | No (node may reboot on policy changes) |
 | Node-local JuiceFS mount | **JuiceFS** (`cube-juicefs`) | `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
+| Node-local Cubestor mount & daemon | **Cubestor** (`cube-cubestor`) | `images.cubestord`, `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node telemetry | **Node Collector** (`node-otelcol`) | `observability.otelCollector.image` | No |
 
 ### Other changes that recreate the Big Pod

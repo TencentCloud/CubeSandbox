@@ -168,7 +168,151 @@ CUBE_CUBESTOR_SECRET_KEY="<COS-SecretKey>"
 
 ## K8s 安装部署
 
-TODO
+请先参考 [Kubernetes Helm 安装](/zh/guide/kubernetes/install) 完成 Helm 安装与 Kubernetes 集群初始化。启用后 Chart 会额外部署专用的元数据 Redis（使用外部元数据引擎时跳过）、首次格式化 Job，以及每个计算节点上的 `cube-cubestor`（架构细节见 [Kubernetes 架构说明](/zh/guide/kubernetes/architecture)）。
+
+### 安装与启用
+
+```bash
+cp deploy/kubernetes/chart/runtime-values.example.yaml runtime-values.yaml
+```
+
+默认不会启用 Cubestor，在 `runtime-values.yaml` 中开启：
+
+```yaml
+cubeCubestor:
+  enabled: true
+```
+
+然后参考 [Helm 安装](/zh/guide/kubernetes/install#_5-helm-安装) 执行安装（国内镜像源额外追加 `-f deploy/kubernetes/chart/values-cn.yaml`，腾讯云 TKE 额外追加 `-f deploy/kubernetes/chart/values-tke.yaml`）：
+
+```bash
+helm upgrade --install cube ./deploy/kubernetes/chart \
+  -n cube-system \
+  --create-namespace \
+  -f runtime-values.yaml \
+  --wait \
+  --timeout 90m
+```
+
+如果 Cube 已在集群中运行、之前未启用 Cubestor，现在需要升级开启（或关闭）Cubestor，须先排空所有计算节点上的存量沙箱，使用全量 `nodeRollout`（不加节点过滤条件），并临时设置 `lifecycleChangeAck: true`：
+
+```yaml
+cubeCubestor:
+  enabled: true
+  lifecycleChangeAck: true
+```
+
+第一次 `helm upgrade` 成功后，把 `lifecycleChangeAck` 改回 `false`（或删除该行）再执行一次相同的 `helm upgrade` 清除一次性确认，第二次升级不会重建 `cube-node`、`cube-cubestor` 或 Redis。
+
+### 验证 Kubernetes 部署
+
+1. 查看格式化 Job、元数据 Redis 以及逐节点 `cube-cubestor` / `cube-node` StatefulSet 与 Pod：
+
+```bash
+kubectl get job,statefulset,pod -n cube-system \
+  -l 'app.kubernetes.io/component in (cube-cubestor-format,cube-cubestor-redis,cube-cubestor,cube-node)'
+```
+
+2. 确认 `cube-cubestor` Pod 与 `cube-node` Big Pod 均能看到 JuiceFS 共享挂载以及 `cubestord` 控制套接字：
+
+```bash
+# 检查 cube-cubestor Pod 中的共享层挂载与控制套接字
+kubectl exec -n cube-system <cube-cubestor-pod> -c cubestord -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && test -S /run/cubestor/cubestord.ctl'
+
+# 检查 cube-node Big Pod 中 cubelet 的视角以及 cubestorcli 连通性
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && cubestorcli -c /etc/cubestor/cubestor.conf devices'
+```
+
+两次 `findmnt` 均应显示 `fuse.juicefs`。随后通过 `cubemastercli` 创建模板时指定 `--backend cubestor` 即可使用：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- sh -lc '
+  cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl create-from-image \
+    --image cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+    --writable-layer-size 1G \
+    --expose-port 49999 \
+    --expose-port 49983 \
+    --probe 49999 \
+    --backend cubestor
+'
+```
+
+### 更换元数据引擎与对象存储（Kubernetes）
+
+Chart 默认创建独立的 `cube-cubestor-redis` StatefulSet，并使用内置 MinIO 的 `cubestor` 桶。生产环境建议替换为外部高可用元数据引擎与对象存储（两者可独立替换）。
+
+#### 使用外部对象存储
+
+先创建对象存储凭据 Secret：
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-object \
+  --from-literal=access-key='<access-key>' \
+  --from-literal=secret-key='<secret-key>'
+```
+
+在 `runtime-values.yaml` 中配置 `cubeCubestor.storage`：
+
+```yaml
+cubeCubestor:
+  enabled: true
+  storage:
+    type: s3
+    bucket: https://<bucket>-<appid>.cos.<region>.myqcloud.com/cubestor
+    existingSecret: cube-cubestor-object
+```
+
+#### 使用外部元数据引擎
+
+先创建元数据引擎密码 Secret：
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-meta \
+  --from-literal=meta-password='<meta-password>'
+```
+
+在 `runtime-values.yaml` 中配置 `cubeCubestor.metadata`（留空则部署内置 Redis；设置 `url` 后自动跳过内置 Redis StatefulSet）：
+
+```yaml
+cubeCubestor:
+  enabled: true
+  metadata:
+    url: redis://redis.example.com:6379/0
+    existingSecret: cube-cubestor-meta
+    secretRevision: initial # 轮换 Secret 后更新此值，触发 cube-node-operator 滚动 cube-cubestor
+```
+
+> 若同时启用 `cubeJuiceFS` 与 `cubeCubestor`，两者的 `metadata.url`（或 Redis DB 编号）以及本地/共享目录均须保持独立，不可共用同一个 JuiceFS 卷。
+
+### Kubernetes 常用 Helm 参数
+
+| Helm Values 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `cubeCubestor.enabled` | `false` | 启用 Cubestor 跨机存储后端 |
+| `cubeCubestor.lifecycleChangeAck` | `false` | 已有 release 开关 Cubestor 时，排空计算节点后的一次性确认 |
+| `cubeCubestor.volumeName` | `cubestor` | Cubestor 专用 JuiceFS 卷名 |
+| `cubeCubestor.localDir` | `/data/cubelet/storage/cubestor/local` | 本地 XFS 读写层目录（须位于 `hostPaths.dataCubelet` 下） |
+| `cubeCubestor.shareDir` | `/data/cubelet/storage/cubestor/share` | 共享层 JuiceFS 挂载点（须位于 `hostPaths.dataCubelet` 下） |
+| `cubeCubestor.cacheDir` / `cacheSizeMB` | `/data/cubelet/cubestor-jfs-cache` / `102400` | Cubestor 专用 JuiceFS 读缓存目录与上限（MiB） |
+| `cubeCubestor.localQuota` / `localQuotaProjectID` | `"1024G"` / `4242` | `localDir` 的 XFS 目录配额（宿主机数据盘需以 `prjquota` 挂载；设为 `"0"` 关闭） |
+| `cubeCubestor.frontend.type` / `port` | `nvme` / `4420`（`nbd` 为 `10809`） | 本地块前端类型与宿主机回环监听端口；若同时启用 `cubeS3lvol`，须设置不同端口 |
+| `cubeCubestor.daemon.reclaimLowMB` / `reclaimHighMB` | `10240` / `102400` | 本地层剩余空间回收低/高水位（MiB） |
+| `cubeCubestor.daemon.syncIops` / `syncBandwidth` | `""`（不限） | 模板/快照上传到共享层的 IOPS 与带宽限速（如 `"200M"`） |
+| `images.cubestord` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord` | `cubestord` 与 `cubestorcli` 镜像（`values-cn.yaml` 自动切到 CN 源） |
+
+> 升级 `images.cubestord` 或调整 `cubeCubestor.*` 守护进程参数时，可通过 `nodeRollout` 按节点灰度滚动；Operator 会在替换 `cube-cubestor` 前自动等待该节点上 Cubestor 暂停快照上传完成。详见 [Kubernetes 升级说明](/zh/guide/kubernetes/upgrade)。
+
+### Kubernetes 常见排障
+
+- **首次安装格式化 Job 失败**：凭据或对象存储地址填错时，格式化 Job 重试耗尽后失败，`cube-cubestor` Pod 会停在 `Init` 阶段等待 `wait-volume-format`。修正配置后删除失败的 Job 并重新执行 `helm upgrade`：
+  ```bash
+  kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
+  ```
+- **切勿删除 Chart 创建的元数据 Secret（`<release>-cubestor-meta`）**：Helm 升级会通过 `lookup` 保留既有 Redis 密码；误删后 Chart 会生成新随机密码导致新建 `cube-cubestor` Pod 认证失败。
+- **`prepare-cubestor` 报内核模块或 XFS 校验失败**：确认计算节点宿主机内核具备 `nvme-tcp`（或 `nbd`）模块，且 `hostPaths.dataCubelet`（默认 `/data/cubelet`）为 XFS 文件系统。
 
 ## 配置说明
 

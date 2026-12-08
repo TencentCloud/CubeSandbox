@@ -102,6 +102,28 @@
             - name: CUBE_JFS_CACHE_DIR
               value: {{ .Values.cubeJuiceFS.cacheDir | quote }}
             {{- end }}
+            {{- if .Values.cubeCubestor.enabled }}
+            - name: CUBE_CUBESTOR_ENABLED
+              value: "1"
+            - name: CUBE_CUBESTOR_CONFIG_PATH
+              value: "/etc/cubestor/cubestor.conf"
+            - name: CUBE_CUBESTOR_FRONTEND_ENDPOINT
+              value: {{ printf "%s://127.0.0.1:%s" (((.Values.cubeCubestor.frontend).type) | default "nvme") (include "cube.cubestorFrontendPort" .) | quote }}
+            - name: CUBE_CUBESTOR_CONTROL_SOCKET
+              value: {{ include "cube.cubestorControlSocket" . | quote }}
+            - name: CUBE_CUBESTOR_LOCAL_DIR
+              value: {{ .Values.cubeCubestor.localDir | quote }}
+            - name: CUBE_CUBESTOR_SHARE_DIR
+              value: {{ .Values.cubeCubestor.shareDir | quote }}
+            - name: CUBE_CUBESTOR_CLI_HOST_NETNS
+              value: {{ ternary "0" "1" $hostNetwork | quote }}
+            - name: CUBE_CUBESTOR_COMMAND_TIMEOUT_MS
+              value: {{ ((.Values.cubeCubestor.daemon).commandTimeoutMs) | default 30000 | quote }}
+            - name: CUBE_CUBESTOR_SYNC_TIMEOUT_MS
+              value: {{ ((.Values.cubeCubestor.daemon).syncTimeoutMs) | default 300000 | quote }}
+            - name: CUBE_CUBESTOR_VERIFY_CRC
+              value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
+            {{- end }}
           ports:
             - name: cubelet-grpc
               containerPort: 9999
@@ -183,6 +205,13 @@
           {{- if .Values.cubeS3lvol.enabled }}
             - name: s3lvol-rpc
               mountPath: /var/run/s3lvol
+          {{- end }}
+          {{- if .Values.cubeCubestor.enabled }}
+            - name: cubestor-conf
+              mountPath: /etc/cubestor
+              readOnly: true
+            - name: cubestor-run
+              mountPath: /run/cubestor
           {{- end }}
           resources:
             {{- toYaml $resources | nindent 12 }}
@@ -518,5 +547,15 @@
           secret:
             secretName: {{ include "cube.s3lvolSecretName" . }}
             defaultMode: 0400
+      {{- end }}
+      {{- if .Values.cubeCubestor.enabled }}
+        - name: cubestor-conf
+          configMap:
+            name: {{ include "cube.cubestorConfigMapName" . }}
+            defaultMode: 0444
+        - name: cubestor-run
+          hostPath:
+            path: {{ trimSuffix "/" (.Values.cubeCubestor.runDir | default "/run/cubestor") }}
+            type: DirectoryOrCreate
       {{- end }}
 {{- end }}

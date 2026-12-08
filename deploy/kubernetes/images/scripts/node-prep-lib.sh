@@ -333,7 +333,7 @@ HOST_PORT_RESERVED_PORTS="${HOST_PORT_RESERVED_PORTS:-9998 9999 9966}"
 # Holders that are not conflicts: our own components, including a Big Pod that
 # is still exiting. Matched against /proc/<pid>/exe basename first (thread
 # rename does not change exe), then comm.
-HOST_PORT_ALLOWED_COMMS="${HOST_PORT_ALLOWED_COMMS:-cubelet cube-s3lvol s3lvol_tgt}"
+HOST_PORT_ALLOWED_COMMS="${HOST_PORT_ALLOWED_COMMS:-cubelet cube-s3lvol s3lvol_tgt cubestord}"
 
 # host_listen_ports <proc-net-dir>
 #   Print "<port> <inode>" for every LISTENing TCP socket in that netns view.

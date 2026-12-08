@@ -9,6 +9,9 @@
 {{- if eq (include "cube.juicefsEnabled" .) "true" -}}
 {{- $list = append $list (dict "name" "cube-juicefs" "namePrefix" (include "cube.juicefsName" .) "nodeSelector" $compute "storageBackend" "jfs") -}}
 {{- end -}}
+{{- if eq (include "cube.cubestorEnabled" .) "true" -}}
+{{- $list = append $list (dict "name" "cube-cubestor" "namePrefix" (include "cube.cubestorName" .) "nodeSelector" $compute "storageBackend" "cubestor") -}}
+{{- end -}}
 {{- $list = append $list (dict "name" "cube-node" "namePrefix" (include "cube.nodeName" .) "nodeSelector" $compute) -}}
 {{- if .Values.observability.enabled -}}
 {{- $list = append $list (dict "name" "node-otelcol" "namePrefix" (printf "%s-node-otelcol" (include "cube.fullname" .)) "nodeSelector" $compute) -}}
@@ -562,4 +565,332 @@
           hostPath:
             path: /dev/fuse
             type: CharDevice
+{{- end -}}
+
+{{- define "cube.workload.cubestor" -}}
+{{- $cs := .Values.cubeCubestor }}
+{{- $meta := default dict ($cs.metadata) }}
+{{- $fe := default dict ($cs.frontend) }}
+{{- $runDir := trimSuffix "/" ($cs.runDir | default "/run/cubestor") }}
+{{- $logDir := trimSuffix "/" ($cs.logDir | default "") }}
+{{- $controlSocket := include "cube.cubestorControlSocket" . }}
+{{- $termGrace := $cs.terminationGracePeriodSeconds | default 45 | int }}
+{{- $preStopWait := max 15 (sub $termGrace 10) }}
+    metadata:
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cube-cubestor
+      annotations:
+        cube.tencent.com/cubestor-config-hash: {{ include "cube.cubestorConfigHash" . | quote }}
+    spec:
+      serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
+      automountServiceAccountToken: false
+      # cubestord enforces loopback-only TCP listeners (127.0.0.1:<port>) and
+      # Linux nvme-tcp reconnects run in init_net, so cube-cubestor shares the
+      # host network and PID namespaces while keeping cluster DNS resolution.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      hostPID: true
+      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) ($cs.terminationGracePeriodSeconds | default 45) }}
+      priorityClassName: {{ include "cube.computePriorityClassName" . }}
+      {{- include "cube.computePlacement" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: wait-node-prep
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.waitNodePrep.pullPolicy }}
+          env:
+            - name: STATE_DIR
+              value: {{ .Values.hostPaths.bootstrapState | quote }}
+          volumeMounts:
+            - name: bootstrap-state
+              mountPath: {{ .Values.hostPaths.bootstrapState }}
+          {{- with .Values.cubeNodeBootstrap.waitResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        - name: wait-volume-format
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.juicefs "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.juicefs.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              i=0
+              until juicefs status "$JFS_META_URL" >/dev/null 2>&1; do
+                i=$((i + 1))
+                [ "$i" -lt 180 ] || { echo "timed out waiting for Cubestor JuiceFS format" >&2; exit 1; }
+                sleep 5
+              done
+          env:
+            - name: JFS_META_URL
+              value: {{ include "cube.cubestorMetadataURL" . | quote }}
+            - name: META_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cube.cubestorMetadataSecretName" . }}
+                  key: {{ $meta.passwordKey | default "meta-password" }}
+        - name: prepare-cubestor
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubestord "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubestord.pullPolicy }}
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              case "$FRONTEND_TYPE" in
+                nvme)
+                  [ -d /sys/module/nvme_tcp ] || modprobe nvme-tcp
+                  ;;
+                nbd)
+                  [ -d /sys/module/nbd ] || modprobe nbd nbds_max="$NBDS_MAX" max_part="$NBD_MAX_PART"
+                  ;;
+                *)
+                  echo "unsupported Cubestor frontend: $FRONTEND_TYPE" >&2
+                  exit 1
+                  ;;
+              esac
+              mkdir -p "$LOCAL_DIR" "$SHARE_DIR" "$CACHE_DIR" "$RUN_DIR" "$TOOLBOX_ROOT/cubestor/bin"
+              if [ -n "$LOG_DIR" ]; then
+                mkdir -p "$LOG_DIR"
+              fi
+              fstype="$(findmnt -rn -T "$LOCAL_DIR" -o FSTYPE 2>/dev/null | head -n1 || true)"
+              if [ "$fstype" != "xfs" ]; then
+                echo "Cubestor localDir ($LOCAL_DIR) must be backed by XFS (got '${fstype:-unknown}')" >&2
+                exit 1
+              fi
+              if [ -f /usr/local/lib/cubestor_quota.sh ]; then
+                . /usr/local/lib/cubestor_quota.sh
+                cubestor_quota_apply "$LOCAL_DIR" "$LOCAL_QUOTA" "$LOCAL_QUOTA_PROJECT_ID" || true
+              fi
+              if [ -x /usr/local/bin/cubestorcli ]; then
+                tmp_cli="${TOOLBOX_ROOT}/cubestor/bin/cubestorcli.tmp.$$"
+                install -m 0755 /usr/local/bin/cubestorcli "$tmp_cli"
+                mv -f "$tmp_cli" "${TOOLBOX_ROOT}/cubestor/bin/cubestorcli"
+              else
+                echo "missing /usr/local/bin/cubestorcli in cubestord image" >&2
+                exit 1
+              fi
+          env:
+            - name: FRONTEND_TYPE
+              value: {{ ($fe.type) | default "nvme" | quote }}
+            - name: NBDS_MAX
+              value: {{ ($fe.nbdsMax) | default 1000 | quote }}
+            - name: NBD_MAX_PART
+              value: {{ ($fe.nbdMaxPart) | default 15 | quote }}
+            - name: LOCAL_DIR
+              value: {{ $cs.localDir | quote }}
+            - name: SHARE_DIR
+              value: {{ $cs.shareDir | quote }}
+            - name: CACHE_DIR
+              value: {{ $cs.cacheDir | quote }}
+            - name: RUN_DIR
+              value: "/run/cubestor"
+            - name: LOG_DIR
+              value: {{ $logDir | quote }}
+            - name: LOCAL_QUOTA
+              value: {{ $cs.localQuota | default "" | quote }}
+            - name: LOCAL_QUOTA_PROJECT_ID
+              value: {{ $cs.localQuotaProjectID | default 4242 | quote }}
+            - name: TOOLBOX_ROOT
+              value: {{ .Values.hostPaths.toolbox | quote }}
+          volumeMounts:
+            - name: data-cubelet
+              mountPath: {{ .Values.hostPaths.dataCubelet }}
+            - name: toolbox
+              mountPath: {{ .Values.hostPaths.toolbox }}
+            - name: lib-modules
+              mountPath: {{ .Values.hostPaths.libModules }}
+              readOnly: true
+            - name: cubestor-run
+              mountPath: /run/cubestor
+            {{- if ne $logDir "" }}
+            - name: cubestor-log
+              mountPath: {{ $logDir }}
+            {{- end }}
+          {{- with ($cs.resources).prepare }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      containers:
+        - name: juicefs
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.juicefs "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.juicefs.pullPolicy }}
+          command: ["/usr/bin/flock", "--no-fork", {{ printf "%s/.cubestor-juicefs.lock" .Values.hostPaths.dataCubelet | quote }}, "/usr/local/bin/juicefs"]
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+            capabilities:
+              add: ["SYS_ADMIN"]
+          args:
+            - mount
+            - --no-usage-report
+            - --cache-dir
+            - {{ $cs.cacheDir | quote }}
+            - --cache-size
+            - {{ $cs.cacheSizeMB | quote }}
+            {{- range $cs.mountOptions }}
+            - {{ . | quote }}
+            {{- end }}
+            - {{ include "cube.cubestorMetadataURL" . | quote }}
+            - {{ $cs.shareDir | quote }}
+          env:
+            {{- include "cube.shutdownEnv" . | nindent 12 }}
+            - name: META_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cube.cubestorMetadataSecretName" . }}
+                  key: {{ $meta.passwordKey | default "meta-password" }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -ec
+                  - |
+                    {{- include "cube.requestDrain" . | nindent 20 }}
+                    i=0
+                    while [ "$i" -lt {{ $preStopWait }} ]; do
+                      pid="$(cat /run/cubestor/cubestord.pid 2>/dev/null || true)"
+                      if [ -z "$pid" ] || [ "$(cat "/proc/${pid}/comm" 2>/dev/null || true)" != "cubestord" ]; then
+                        break
+                      fi
+                      i=$((i + 1))
+                      sleep 1
+                    done
+                    juicefs umount {{ $cs.shareDir | quote }} || true
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+            periodSeconds: {{ $cs.probes.startup.periodSeconds }}
+            failureThreshold: {{ $cs.probes.startup.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+            periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
+            failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
+          volumeMounts:
+            {{- include "cube.shutdownTokenMount" . | nindent 12 }}
+            - name: data-cubelet
+              mountPath: {{ .Values.hostPaths.dataCubelet }}
+              mountPropagation: Bidirectional
+            - name: dev-fuse
+              mountPath: /dev/fuse
+            - name: cubestor-run
+              mountPath: /run/cubestor
+              readOnly: true
+          {{- with ($cs.resources).juicefs }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        - name: cubestord
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubestord "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.cubestord.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              i=0
+              until [ "$(findmnt -rnU -o FSTYPE -M "$SHARE_DIR" 2>/dev/null)" = "fuse.juicefs" ]; do
+                i=$((i + 1))
+                [ "$i" -lt 120 ] || { echo "timed out waiting for Cubestor JuiceFS mount at $SHARE_DIR" >&2; exit 1; }
+                sleep 1
+              done
+              exec /usr/bin/flock --no-fork "$CUBESTORD_LOCK" /bin/sh -ec 'rm -f "$CONTROL_SOCKET"; exec /usr/local/bin/cubestord -c /etc/cubestor/cubestor.conf'
+          env:
+            {{- include "cube.shutdownEnv" . | nindent 12 }}
+            - name: SHARE_DIR
+              value: {{ $cs.shareDir | quote }}
+            - name: CONTROL_SOCKET
+              value: {{ $controlSocket | quote }}
+            - name: CUBESTORD_LOCK
+              value: {{ printf "%s/.cubestord.lock" .Values.hostPaths.dataCubelet | quote }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -ec
+                  - |
+                    {{- include "cube.requestDrain" . | nindent 20 }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+            periodSeconds: {{ $cs.probes.startup.periodSeconds }}
+            failureThreshold: {{ $cs.probes.startup.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+            periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
+            failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
+          volumeMounts:
+            {{- include "cube.shutdownTokenMount" . | nindent 12 }}
+            - name: data-cubelet
+              mountPath: {{ .Values.hostPaths.dataCubelet }}
+              mountPropagation: HostToContainer
+            - name: cubestor-run
+              mountPath: /run/cubestor
+            {{- if ne $logDir "" }}
+            - name: cubestor-log
+              mountPath: {{ $logDir }}
+            {{- end }}
+            - name: cubestor-conf
+              mountPath: /etc/cubestor
+              readOnly: true
+          {{- with ($cs.resources).cubestord }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- include "cube.shutdownTokenVolume" . | nindent 8 }}
+        - name: bootstrap-state
+          hostPath:
+            path: {{ .Values.hostPaths.bootstrapState }}
+            type: DirectoryOrCreate
+        - name: toolbox
+          hostPath:
+            path: {{ .Values.hostPaths.toolbox }}
+            type: DirectoryOrCreate
+        - name: lib-modules
+          hostPath:
+            path: {{ .Values.hostPaths.libModules }}
+            type: Directory
+        - name: data-cubelet
+          hostPath:
+            path: {{ .Values.hostPaths.dataCubelet }}
+            type: DirectoryOrCreate
+        - name: dev-fuse
+          hostPath:
+            path: /dev/fuse
+            type: CharDevice
+        - name: cubestor-run
+          hostPath:
+            path: {{ $runDir }}
+            type: DirectoryOrCreate
+        {{- if ne $logDir "" }}
+        - name: cubestor-log
+          hostPath:
+            path: {{ $logDir }}
+            type: DirectoryOrCreate
+        {{- end }}
+        - name: cubestor-conf
+          configMap:
+            name: {{ include "cube.cubestorConfigMapName" . }}
+            defaultMode: 0444
 {{- end -}}
