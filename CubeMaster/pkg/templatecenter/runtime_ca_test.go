@@ -6,7 +6,6 @@ package templatecenter
 import (
 	"context"
 	"encoding/json"
-	"reflect"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -16,18 +15,20 @@ import (
 )
 
 func TestRuntimeCAFingerprintRetainsLifecycleIdentity(t *testing.T) {
+	no := false
 	seen := map[string]bool{}
 	for _, command := range []string{"/bin/flush-a", "/bin/flush-b"} {
-		for _, enabled := range []bool{false, true} {
-			req := &types.CreateTemplateFromImageReq{
-				WithCubeCAEnv: &enabled,
-				Lifecycle:     &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{command}},
-			}
-			fingerprint := buildTemplateSpecFingerprintWithCA(req, "image", "ca")
-			if seen[fingerprint] {
-				t.Fatal("different lifecycle or runtime CA settings reused the same artifact identity")
-			}
-			seen[fingerprint] = true
+		req := &types.CreateTemplateFromImageReq{
+			Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{command}},
+		}
+		fingerprint := buildTemplateSpecFingerprintWithCA(req, "image", "ca")
+		if seen[fingerprint] {
+			t.Fatal("different lifecycle reused the same artifact identity")
+		}
+		seen[fingerprint] = true
+		req.WithCubeCAEnv = &no
+		if got := buildTemplateSpecFingerprintWithCA(req, "image", "ca"); got != fingerprint {
+			t.Fatal("env opt-out changed the CA-baked artifact identity")
 		}
 	}
 }
@@ -102,87 +103,54 @@ func TestRuntimeCAEnvironmentPrecedenceAndOptOut(t *testing.T) {
 	}
 }
 
-func TestRuntimeCAConfiguredNamesSurviveJobAndReachApplicationAndEnvd(t *testing.T) {
-	for _, names := range [][]string{nil, {}, {"CUSTOM_CA_FILE", "CARGO_HTTP_CAINFO", "CUSTOM_CA_FILE"}} {
-		req := &types.CreateTemplateFromImageReq{
-			Request: &types.Request{RequestID: "custom-ca"}, SourceImageRef: "python:3.12",
-			WritableLayerSize: "1Gi", CubeCAEnvVars: names,
-			ContainerOverrides: &types.ContainerOverrides{Envs: []*types.KeyValue{{Key: "CARGO_HTTP_CAINFO", Value: ""}}},
-		}
-		raw, err := json.Marshal(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored, err := unmarshalTemplateImageJobRequest(string(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if (stored.CubeCAEnvVars == nil) != (names == nil) {
-			t.Fatal("lost omitted versus empty distinction")
-		}
-		got, err := generateTemplateCreateRequest(context.Background(), stored,
-			&models.RootfsArtifact{ArtifactID: "custom-ca", CubeEgressCABaked: true},
-			DockerImageConfig{CubeEgressCABundlePath: "/bundle", Env: []string{"CUSTOM_CA_FILE=/image.pem", "OTHER=kept"}}, "http://master.example")
-		if err != nil {
-			t.Fatal(err)
-		}
-		app := map[string]string{}
-		for _, kv := range got.Containers[0].Envs {
-			app[kv.Key] = kv.Value
-		}
-		if app["CARGO_HTTP_CAINFO"] != "" || app["CUSTOM_CA_FILE"] != "/image.pem" {
-			t.Fatal(app)
-		}
-		envd := map[string]string{}
-		if raw := got.Annotations[constants.CubeAnnotationRuntimeCAEnv]; raw != "" {
-			if err := json.Unmarshal([]byte(raw), &envd); err != nil {
-				t.Fatal(err)
-			}
-		}
-		wanted := runtimeCAEnvNames(stored)
-		if len(envd) != len(wanted) {
-			t.Fatalf("selected=%v envd=%v", wanted, envd)
-		}
-		for _, name := range wanted {
-			if value, ok := envd[name]; !ok || value != app[name] {
-				t.Fatalf("app=%v envd=%v", app, envd)
-			}
-		}
-		if names != nil && len(names) > 0 && !reflect.DeepEqual(stored.CubeCAEnvVars, []string{"CARGO_HTTP_CAINFO", "CUSTOM_CA_FILE"}) {
-			t.Fatal(stored.CubeCAEnvVars)
+func TestRuntimeCAEnvOptOutSurvivesJob(t *testing.T) {
+	no := false
+	req := &types.CreateTemplateFromImageReq{
+		Request: &types.Request{RequestID: "ca"}, SourceImageRef: "python:3.12",
+		WritableLayerSize: "1Gi", WithCubeCAEnv: &no,
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := unmarshalTemplateImageJobRequest(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.WithCubeCAEnv == nil || *stored.WithCubeCAEnv {
+		t.Fatal("opt-out lost")
+	}
+	got, err := generateTemplateCreateRequest(context.Background(), stored,
+		&models.RootfsArtifact{ArtifactID: "ca", CubeEgressCABaked: true},
+		DockerImageConfig{CubeEgressCABundlePath: "/bundle", Env: []string{"PATH=/usr/bin"}}, "http://master.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Annotations[constants.CubeAnnotationRuntimeCAEnv]; ok {
+		t.Fatal("opt-out still injected runtime CA defaults")
+	}
+	for _, kv := range got.Containers[0].Envs {
+		switch kv.Key {
+		case "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "CARGO_HTTP_CAINFO":
+			t.Fatalf("opt-out injected %s", kv.Key)
 		}
 	}
 }
 
-func TestRuntimeCAConfiguredNamesValidationAndFingerprint(t *testing.T) {
-	for _, name := range []string{"", "A=B", "1BAD", "HAS SPACE", "HAS\nNEWLINE", "变量"} {
-		req := &types.CreateTemplateFromImageReq{Request: &types.Request{RequestID: "bad"}, SourceImageRef: "python:3.12", WritableLayerSize: "1Gi", CubeCAEnvVars: []string{name}}
-		if _, err := normalizeTemplateImageRequest(req); err == nil {
-			t.Fatalf("accepted %q", name)
-		}
+func TestRuntimeCATrustVersionTracksBakingNotEnv(t *testing.T) {
+	if got := runtimeCATrustVersion("ca"); got != "1" {
+		t.Fatalf("trust version=%q, want 1", got)
 	}
-	req := &types.CreateTemplateFromImageReq{CubeCAEnvVars: []string{"CUSTOM_CA_FILE", "CARGO_HTTP_CAINFO"}}
-	first := buildTemplateSpecFingerprintWithCA(req, "image", "ca")
-	req.CubeCAEnvVars = []string{"CARGO_HTTP_CAINFO", "CUSTOM_CA_FILE", "CUSTOM_CA_FILE"}
-	if first != buildTemplateSpecFingerprintWithCA(req, "image", "ca") {
-		t.Fatal("order or duplicates changed fingerprint")
-	}
-	req.CubeCAEnvVars = []string{"NEW_CA_FILE"}
-	if first == buildTemplateSpecFingerprintWithCA(req, "image", "ca") {
-		t.Fatal("changed selection reused template spec")
+	if got := runtimeCATrustVersion(""); got != "" {
+		t.Fatalf("trust version=%q, want empty without a CA fingerprint", got)
 	}
 	no := false
-	req.WithCubeCAEnv = &no
-	before := buildTemplateSpecFingerprintWithCA(req, "image", "ca")
-	req.CubeCAEnvVars = nil
-	if before != buildTemplateSpecFingerprintWithCA(req, "image", "ca") {
-		t.Fatal("disabled selection affected fingerprint")
+	optOut := &types.CreateTemplateFromImageReq{WithCubeCAEnv: &no}
+	if buildTemplateSpecFingerprintWithCA(optOut, "digest", "ca") != buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{}, "digest", "ca") {
+		t.Fatal("with_cube_ca_env must not change artifact identity")
 	}
-	req.WithCubeCAEnv = nil
-	before = buildTemplateSpecFingerprintWithCA(req, "image", "")
-	req.CubeCAEnvVars = []string{"NEW_CA_FILE"}
-	if before != buildTemplateSpecFingerprintWithCA(req, "image", "") {
-		t.Fatal("unbaked selection affected fingerprint")
+	if buildTemplateSpecFingerprintWithCA(optOut, "digest", "ca") == buildTemplateSpecFingerprintWithCA(optOut, "digest", "") {
+		t.Fatal("CA opt-out reused an artifact that does not record a bundle path")
 	}
 }
 
@@ -209,16 +177,18 @@ func TestRuntimeCAMetadataSurvivesImageConfigDecodeAndPersistence(t *testing.T) 
 
 func TestRuntimeCAFingerprintSeparatesLegacyAndOptOut(t *testing.T) {
 	req := &types.CreateTemplateFromImageReq{SourceImageRef: "image", WritableLayerSize: "1Gi"}
-	withEnv := buildTemplateSpecFingerprintWithCA(req, "digest", "ca")
+	baked := buildTemplateSpecFingerprintWithCA(req, "digest", "ca")
 	no := false
 	req.WithCubeCAEnv = &no
-	withoutEnv := buildTemplateSpecFingerprintWithCA(req, "digest", "ca")
-	if withEnv == withoutEnv {
-		t.Fatal("new runtime defaults could reuse a legacy artifact")
+	if got := buildTemplateSpecFingerprintWithCA(req, "digest", "ca"); got != baked {
+		t.Fatal("env opt-out must keep the CA-baked artifact identity")
 	}
-	withoutCA := buildTemplateSpecFingerprintWithCA(req, "digest", "")
+	legacy := buildTemplateSpecFingerprintWithCA(req, "digest", "")
+	if baked == legacy {
+		t.Fatal("CA bake reused an artifact that does not record a bundle path")
+	}
 	req.WithCubeCAEnv = nil
-	if got := buildTemplateSpecFingerprintWithCA(req, "digest", ""); got != withoutCA {
+	if got := buildTemplateSpecFingerprintWithCA(req, "digest", ""); got != legacy {
 		t.Fatal("env option should not affect artifacts when CA baking is disabled")
 	}
 }

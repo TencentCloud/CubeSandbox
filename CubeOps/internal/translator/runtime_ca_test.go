@@ -3,23 +3,7 @@
 
 package translator
 
-import (
-	"reflect"
-	"testing"
-)
-
-func TestTransformCreateTemplateRequestCustomCAEnvNames(t *testing.T) {
-	for _, value := range []interface{}{nil, []interface{}{}, []interface{}{"CARGO_HTTP_CAINFO", "CUSTOM_CA_FILE"}} {
-		got := TransformCreateTemplateRequest(map[string]interface{}{"image": "python:3.12", "cube_ca_env_vars": value})
-		if actual, ok := got["cube_ca_env_vars"]; !ok || !reflect.DeepEqual(actual, value) {
-			t.Fatalf("lost selection: %v", got)
-		}
-	}
-	got := TransformCreateTemplateRequest(map[string]interface{}{"image": "python:3.12"})
-	if _, ok := got["cube_ca_env_vars"]; ok {
-		t.Fatal("omitted selection became explicit")
-	}
-}
+import "testing"
 
 func TestTransformCreateTemplateRequestRuntimeCAOptions(t *testing.T) {
 	for _, key := range []string{"with_cube_ca", "with_cube_ca_env"} {
@@ -42,5 +26,8 @@ func TestTransformCreateTemplateRequestRuntimeCAOptions(t *testing.T) {
 	})
 	if got["with_cube_ca"] != true || got["with_cube_ca_env"] != false {
 		t.Fatalf("runtime opt-out must not disable baking: %v", got)
+	}
+	if _, ok := got["cube_ca_env_vars"]; ok {
+		t.Fatal("removed variable list was forwarded")
 	}
 }

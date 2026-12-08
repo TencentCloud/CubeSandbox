@@ -92,15 +92,10 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 		CubeEgressCAFingerprint string                    `json:"cube_egress_ca_fingerprint,omitempty"`
 		EnvdBinarySHA256        string                    `json:"envd_binary_sha256,omitempty"`
 		RuntimeCATrustVersion   string                    `json:"runtime_ca_trust_version,omitempty"`
-		RuntimeCAEnvVars        []string                  `json:"runtime_ca_env_vars,omitempty"`
 
 		// Artifact metadata also stores the generated create request used by
 		// replica backfill, so templates with different hooks cannot share it.
 		Lifecycle *cubeboxv1.TemplateLifecycleCommands `json:"lifecycle,omitempty"`
-	}
-	var caEnvVars []string
-	if cubeEgressCAFingerprint != "" && runtimeCAEnvEnabled(req) {
-		caEnvVars = runtimeCAEnvNames(req)
 	}
 	payload, _ := json.Marshal(fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
@@ -111,8 +106,7 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 		ContainerOverrides:      fingerprintContainerOverrides(req.ContainerOverrides),
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
-		RuntimeCATrustVersion:   runtimeCATrustVersion(req, cubeEgressCAFingerprint),
-		RuntimeCAEnvVars:        caEnvVars,
+		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
 		Lifecycle:               req.Lifecycle,
 	})
 	sum := sha256.Sum256(payload)

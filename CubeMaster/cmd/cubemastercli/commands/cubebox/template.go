@@ -191,6 +191,15 @@ func mergeCreateFromImageCubeNetworkConfigFlags(c *cli.Context, existing *types.
 	return mergeCubeNetworkConfigValues(existing, hasAllowInternetAccess, allowInternetAccess, allowOut, denyOut), nil
 }
 
+func applyCreateFromImageRuntimeCAFlags(c *cli.Context, req *types.CreateTemplateFromImageReq) {
+	// BoolTFlag defaults true. Always materialise the pointers so non-CLI
+	// callers can still rely on nil as the server-side default.
+	withCubeCA := c.BoolT("with-cube-ca")
+	req.WithCubeCA = &withCubeCA
+	withCubeCAEnv := c.BoolT("with-cube-ca-env")
+	req.WithCubeCAEnv = &withCubeCAEnv
+}
+
 func applyCreateFromImageIvshmemFlag(c *cli.Context, req *types.CreateTemplateFromImageReq) {
 	if !c.IsSet("enable-ivshmem") {
 		return
@@ -937,7 +946,6 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.IntFlag{Name: "max-memory", Usage: "Maximum hotplug memory ceiling in MiB (>= --memory, delta must be a multiple of 128 MiB)"},
 		cli.BoolTFlag{Name: "with-cube-ca", Usage: "bake the CubeEgress root CA at /etc/cube/ca/cube-root-ca.crt into the template rootfs so sandboxes trust CubeEgress's MITM. Pass --with-cube-ca=false to skip (default: true)"},
 		cli.BoolTFlag{Name: "with-cube-ca-env", Usage: "configure application runtime CA defaults when baking the CA; false keeps CA baking without injecting environment variables (default: true)"},
-		cli.StringSliceFlag{Name: "cube-ca-env-var", Usage: "replace the default CA variable list with these PEM bundle variable names (repeatable); use --with-cube-ca-env=false to disable"},
 		cli.BoolFlag{Name: "enable-inject-envd", Usage: "enable cubesandbox-envd injection for this template build"},
 		cli.StringFlag{Name: "envd-path", Usage: "local envd binary path to upload when --enable-inject-envd is set; defaults to the CLI-embedded envd if available"},
 		cli.StringSliceFlag{Name: "kernel-cmdline-append", Usage: "append guest kernel cmdline params; repeat for multiple params; only page_reporting.* and damon_reclaim.* are allowed, e.g. --kernel-cmdline-append page_reporting.page_reporting_order=6 --kernel-cmdline-append damon_reclaim.enabled=Y"},
@@ -988,16 +996,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 			Qos:                qosConfig,
 			ContainerOverrides: containerOverrides,
 		}
-		// --with-cube-ca defaults true (BoolTFlag). We always materialise
-		// the *bool on the wire so non-CLI callers (HTTP clients, future
-		// SDKs) can still rely on `nil = server-side default`.
-		withCubeCA := c.BoolT("with-cube-ca")
-		req.WithCubeCA = &withCubeCA
-		withCubeCAEnv := c.BoolT("with-cube-ca-env")
-		req.WithCubeCAEnv = &withCubeCAEnv
-		if c.IsSet("cube-ca-env-var") {
-			req.CubeCAEnvVars = c.StringSlice("cube-ca-env-var")
-		}
+		applyCreateFromImageRuntimeCAFlags(c, req)
 		applyCreateFromImageIvshmemFlag(c, req)
 		applyCreateFromImageCgroupModeFlag(c, req)
 		applyCreateFromImageMaxResourceFlags(c, req)

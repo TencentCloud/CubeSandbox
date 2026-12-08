@@ -12,13 +12,28 @@ import (
 )
 
 func envdInitEnvVars(req *types.CreateCubeSandboxReq) (map[string]string, error) {
-	// Non-envd images must not gain an /init dependency merely because they
-	// use runtime CA defaults. Preinstalled envd is detected during snapshot
-	// collection; injected envd is known before the template's first start.
-	hasEnvd := req.Annotations[constants.CubeAnnotationsInjectEnvd] == constants.CubeAnnotationsInjectEnvdOptIn ||
-		req.Annotations[constants.CubeAnnotationComponentEnvdVersion] != ""
-	raw := req.Annotations[constants.CubeAnnotationRuntimeCAEnv]
-	if !hasEnvd || raw == "" {
+	if req == nil {
+		return nil, nil
+	}
+	annotations := req.Annotations
+	if annotations == nil {
+		return req.CreateTimeEnvVars, nil
+	}
+	injected := annotations[constants.CubeAnnotationsInjectEnvd] == constants.CubeAnnotationsInjectEnvdOptIn
+	hasEnvd := injected || annotations[constants.CubeAnnotationComponentEnvdVersion] != ""
+	if !hasEnvd {
+		return req.CreateTimeEnvVars, nil
+	}
+	// Snapshot capture starts envd in the background, and cubelet gives /init only
+	// a few hundred milliseconds. Calling it then fails the build. Later creates
+	// call /init only after the template has recorded a detected envd version;
+	// an inject flag alone does not mean the process is listening.
+	if annotations[constants.CubeAnnotationsAppSnapshotCreate] == "true" ||
+		annotations[constants.CubeAnnotationComponentEnvdVersion] == "" {
+		return req.CreateTimeEnvVars, nil
+	}
+	raw := annotations[constants.CubeAnnotationRuntimeCAEnv]
+	if raw == "" {
 		return req.CreateTimeEnvVars, nil
 	}
 	envs := map[string]string{}

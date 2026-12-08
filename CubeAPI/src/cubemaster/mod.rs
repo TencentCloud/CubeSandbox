@@ -2511,9 +2511,6 @@ pub struct CreateTemplateFromImageReq {
     /// Configure application CA environment defaults (server default: true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca_env: Option<bool>,
-    /// Replace CA variable names; preserve an explicit empty list.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cube_ca_env_vars: Option<Vec<String>>,
     /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
