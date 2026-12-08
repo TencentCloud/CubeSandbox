@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,18 +84,8 @@ var evacuateCreateFn = CreateSandbox
 // reconstruct a route whose publication failed.
 func verifyEvacuationTargetRoute(ctx context.Context, sandboxID, nodeID, nodeIP string) error {
 	route, state := readEvacuationProxyRouteFn(ctx, sandboxID)
-	if state == localcache.RouteReadFound && route != nil && route.HostIP == nodeIP &&
-		(route.HostID == "" || route.HostID == nodeID) {
-		if net.ParseIP(route.SandboxIP) != nil {
-			return nil
-		}
-		for containerPort, hostPort := range route.ContainerToHostPorts {
-			container, containerErr := strconv.ParseUint(containerPort, 10, 16)
-			host, hostErr := strconv.ParseUint(hostPort, 10, 16)
-			if containerErr == nil && hostErr == nil && container != 0 && host != 0 {
-				return nil
-			}
-		}
+	if state == localcache.RouteReadFound && localcache.RouteTargetsNode(route, nodeID, nodeIP) {
+		return nil
 	}
 	return fmt.Errorf("sandbox %s route reconciliation required: no verified dial route to target %s (%s)", sandboxID, nodeID, nodeIP)
 }
@@ -617,9 +606,16 @@ func evacuateToTarget(
 				out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 				return nil
 			}
-		}
-		if st != nil {
+		} else if st != nil {
+			// Status-only placement is trusted only with a dialable route.
 			if host := strings.TrimSpace(st.HostID); host != "" && host != sourceNodeID {
+				nodeIP := ""
+				if n, ok := localcache.GetNode(host); ok && n != nil {
+					nodeIP = n.IP
+				}
+				if err := verifyEvacuationTargetRoute(ctx, sandboxID, host, nodeIP); err != nil {
+					return err
+				}
 				out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: "already_moved"}
 				return nil
 			}
@@ -637,6 +633,12 @@ func evacuateToTarget(
 		if refuseCreateReason != "" {
 			out = &EvacuateItem{SandboxID: sandboxID, State: EvacuateSkipped, Reason: refuseCreateReason}
 			return nil
+		}
+
+		// Read the route before Create so a failed read leaves no instance.
+		prev, state := readEvacuationProxyRouteFn(ctx, sandboxID)
+		if state != localcache.RouteReadFound && state != localcache.RouteReadGone {
+			return fmt.Errorf("read prior proxy route for sandbox %s: inconclusive", sandboxID)
 		}
 
 		// A non-zero generation keeps the rebuilt rootfs name distinct from the source.
@@ -660,7 +662,7 @@ func evacuateToTarget(
 				return fmt.Errorf("reserve snapshot: %w", err)
 			}
 		}
-		rsp := evacuateCreateFn(withEvacuationReplay(ctx), req)
+		rsp := evacuateCreateFn(withEvacuationPriorRoute(withEvacuationReplay(ctx), sourceNodeID, prev, state), req)
 		if rsp == nil || rsp.Ret == nil {
 			return fmt.Errorf("create returned no result")
 		}

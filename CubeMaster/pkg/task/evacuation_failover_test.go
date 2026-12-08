@@ -14,9 +14,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -97,16 +99,16 @@ func TestEvacuationFailoverRetainsInstanceAndMetadata(t *testing.T) {
 	}{
 		{name: "source route", placement: source, statusHost: sourceID, route: source, wantPending: true},
 		{name: "committed target route", placement: target, statusHost: sourceID, route: target},
-		{name: "adopted target by status", placement: source, statusHost: targetID, route: target},
+		{name: "status on target is not a commit", placement: source, statusHost: targetID, route: target, wantPending: true},
 		{name: "committed peer route", placement: peer, statusHost: peer.HostID, route: peer, wantPending: true},
 		{name: "uncommitted target may be a newer attempt", placement: source, statusHost: sourceID, route: target, wantPending: true},
 		{name: "legacy target matched by IP", placement: target, route: target, legacyTarget: true},
 		{name: "legacy placement with only IP", placement: sandboxspec.Placement{Found: true, HostIP: targetIP}, route: target},
-		{name: "both records absent", route: target, wantPending: true},
+		{name: "placement absent", route: target},
 		{name: "placement store not ready", placementErr: sandboxspec.ErrSandboxSpecStoreNotReady, route: target, wantErr: "placement unknown"},
-		{name: "status store not ready", placement: source, statusErr: sandboxstatus.ErrNotReady, route: source, wantErr: "status unknown"},
+		{name: "status errors are ignored", placement: source, statusErr: sandboxstatus.ErrNotReady, route: source, wantPending: true},
 		{name: "placement DB error", placementErr: dbErr, route: target, wantErr: "placement unknown"},
-		{name: "status DB error", placement: source, statusErr: dbErr, route: source, wantErr: "status unknown"},
+		{name: "status DB error ignored", placement: source, statusErr: dbErr, route: source, wantPending: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads := gomonkey.NewPatches()
@@ -143,7 +145,6 @@ func TestEvacuationFailoverRetainsInstanceAndMetadata(t *testing.T) {
 
 			job := destroyJob(sandboxID, false)
 			job.CreateFailover, job.EvacuationFailover = true, true
-			job.RootfsGeneration = "23"
 			job.Request.(*cubebox.DestroyCubeSandboxRequest).RequestID = "failed-attempt"
 			if tc.legacyTarget {
 				job.NodeID = ""
@@ -164,6 +165,98 @@ func TestEvacuationFailoverRetainsInstanceAndMetadata(t *testing.T) {
 				require.Equal(t, value, mr.HGet(key, field), "route field %s", field)
 			}
 			require.Zero(t, publisher.published)
+		})
+	}
+}
+
+func TestEvacuationFailoverRepublishGuards(t *testing.T) {
+	const sandboxID = "sb-republish"
+	const targetID, targetIP = "node-a", "10.0.0.1"
+	const sourceID = "node-source"
+
+	mr := miniredis.RunT(t)
+	wrapper := wrapredis.GetRedisConnPoolWrap("evacuation-republish-test", &config.RedisConf{Nodes: mr.Addr(), MaxRetry: 1})
+	t.Cleanup(func() { _ = wrapper.RedisConnPool.Close() })
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return wrapper })
+	inlineDestroyLock(patches)
+	down := &node.Node{InsID: targetID, IP: targetIP, NodeLabels: map[string]string{
+		constants.NodeDispositionLabel: constants.NodeDispositionDown,
+	}}
+	live := &node.Node{InsID: targetID, IP: targetIP, Healthy: true}
+	current := live
+	patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+		if id == targetID && current != nil {
+			return current, true
+		}
+		return nil, false
+	})
+	patches.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+		t.Error("republish must not destroy")
+		return nil, errors.New("unexpected destroy")
+	})
+
+	pending := &basetypes.SandboxProxyMap{
+		HostID: targetID, HostIP: targetIP, SandboxID: sandboxID, SandboxIP: "192.168.0.9",
+		AllowPublicTraffic: false, TrafficAccessToken: "kept-token", CreatedAt: "50",
+	}
+	source := sandboxspec.Placement{Found: true, HostID: sourceID, HostIP: "10.0.0.2"}
+	peer := sandboxspec.Placement{Found: true, HostID: "node-peer", HostIP: "10.0.0.3"}
+
+	for _, tc := range []struct {
+		name        string
+		placement   sandboxspec.Placement
+		node        *node.Node
+		routeHost   string
+		routeIP     string
+		wantHost    string
+		wantErr     string
+		wantPending bool
+	}{
+		{name: "third node is left alone", placement: peer, node: live, routeHost: "node-peer", routeIP: "10.0.0.3", wantHost: "node-peer"},
+		{name: "down target is not republished", placement: source, node: down, routeHost: sourceID, routeIP: "10.0.0.2", wantHost: sourceID, wantPending: true},
+		{name: "missing target is not republished", placement: source, routeHost: sourceID, routeIP: "10.0.0.2", wantHost: sourceID, wantPending: true},
+		{name: "dialable target route is kept", placement: source, node: live, routeHost: targetID, routeIP: targetIP, wantHost: targetID},
+		{name: "inconclusive read retries", placement: source, node: live, routeHost: sourceID, routeIP: "10.0.0.2", wantHost: sourceID, wantErr: "inconclusive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localcache.ResetRouteBreakerForTest()()
+			current = tc.node
+			reads := gomonkey.NewPatches()
+			t.Cleanup(reads.Reset)
+			reads.ApplyFunc(sandboxspec.GetPlacement, func(context.Context, string) (sandboxspec.Placement, error) {
+				return tc.placement, nil
+			})
+			key := rediskey.SandboxProxy(sandboxID)
+			mr.HSet(key, "HostID", tc.routeHost, "HostIP", tc.routeIP, "SandboxIP", "192.168.0.8",
+				"AllowPublicTraffic", "false", "TrafficAccessToken", "original-token")
+			if tc.wantErr == "inconclusive" {
+				mr.SetError("ERR route read")
+				t.Cleanup(func() { mr.SetError("") })
+			}
+			job := destroyJob(sandboxID, false)
+			job.CreateFailover, job.EvacuationFailover = true, true
+			job.EvacuationSourceNodeID = sourceID
+			copied := *pending
+			job.EvacuationPendingProxy = &copied
+			before := testutil.ToFloat64(evacuationFailoverPendingTotal)
+			err := (&DestroySandboxTaskHandler{}).HandleTask(t.Context(), job)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, before, testutil.ToFloat64(evacuationFailoverPendingTotal))
+			} else {
+				require.NoError(t, err)
+				want := before
+				if tc.wantPending {
+					want++
+				}
+				require.Equal(t, want, testutil.ToFloat64(evacuationFailoverPendingTotal))
+			}
+			require.Equal(t, tc.wantHost, mr.HGet(key, "HostID"))
+			if tc.wantHost != targetID || tc.name == "dialable target route is kept" {
+				require.Equal(t, "original-token", mr.HGet(key, "TrafficAccessToken"))
+			}
 		})
 	}
 }

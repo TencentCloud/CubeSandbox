@@ -495,7 +495,6 @@ func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, 
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
 		return nil, fmt.Errorf("initialize cubestor default medium %s: %w", name, errors.Join(err, cleanupErr))
 	}
-	volume.Gen = gen
 	return volume, nil
 }
 

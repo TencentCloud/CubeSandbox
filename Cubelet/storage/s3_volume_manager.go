@@ -51,7 +51,7 @@ func (m *S3Cow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volume
 			return nil, err
 		}
 	}
-	return newCowVolume(name, cowKindVolume, gen, devPath), nil
+	return newCowVolume(name, cowKindVolume, 0, devPath), nil
 }
 
 func (m *S3Cow) createOrResolveVolumePath(ctx context.Context, name string, sizeBytes uint64) (string, bool, error) {

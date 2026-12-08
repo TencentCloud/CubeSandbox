@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/recov"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/retry"
@@ -35,7 +36,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -237,12 +237,22 @@ func handleTask(t *Task) error {
 				} else {
 					log.G(t.Ctx).Errorf("task_backoff_retry_delay: %v,loopRetry:%v,retries:%d,exceed:%v", t.delay, t.loopRetry,
 						t.retryTimes, err.Error())
+					noteEvacuationFailoverExhausted(t, err)
 				}
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func noteEvacuationFailoverExhausted(t *Task, err error) {
+	if t == nil || !t.EvacuationFailover {
+		return
+	}
+	evacuationFailoverPendingTotal.Inc()
+	log.G(t.Ctx).Warnf("evacuation failover retries exhausted: sandboxID=%s nodeID=%s err=%v",
+		t.SandboxID, t.NodeID, err)
 }
 
 type DestroySandboxTaskHandler struct {
@@ -417,6 +427,8 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 
 // checkEvacuationFailover runs under the sandbox lock. A failed rebuild shares
 // the original sandbox's ID and metadata, even if it reached a different node.
+// It never destroys the target; it republishes a confirmed route so a retry
+// can adopt the instance.
 func checkEvacuationFailover(ctx context.Context, t *Task, req *cubebox.DestroyCubeSandboxRequest) error {
 	sandboxID := req.GetSandboxID()
 	placement, err := sandboxspec.GetPlacement(ctx, sandboxID)
@@ -424,32 +436,138 @@ func checkEvacuationFailover(ctx context.Context, t *Task, req *cubebox.DestroyC
 		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
 			"evacuation failover for sandbox %s: placement unknown: %v", sandboxID, err)
 	}
-	status, err := sandboxstatus.Get(ctx, sandboxID)
-	if err != nil && !errors.Is(err, sandboxstatus.ErrNotFound) {
-		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
-			"evacuation failover for sandbox %s: status unknown: %v", sandboxID, err)
-	}
-
-	targetIP := taskEndpointIP(t.CallEp)
-	target := t.NodeID
-	if target == "" {
-		target = targetIP
-	}
-	placedOnTarget := placement.Found && (placement.HostID == target ||
-		((placement.HostID == "" || t.NodeID == "") && targetIP != "" && placement.HostIP == targetIP))
-	if target != "" && (placedOnTarget || (status != nil && status.HostID == target)) {
-		log.G(ctx).Infof("evacuation failover: sandbox %s already recorded on %s; keeping the instance", sandboxID, target)
+	if !placement.Found {
+		log.G(ctx).Infof("evacuation failover: sandbox %s has no placement; not republishing a route", sandboxID)
 		return nil
 	}
 
-	// Cubelet Destroy cannot compare create attempts atomically. Keep the
-	// instance for peer adoption or reconciliation even when it is uncommitted:
-	// it may be a newer create on the same node. Keep the route as well, whether
-	// it still names the source, a committed peer, or this retained target.
-	evacuationFailoverPendingTotal.Inc()
-	log.G(ctx).Warnf("evacuation failover pending reconciliation: sandboxID=%s nodeID=%s endpoint=%s requestID=%s rootfsGeneration=%s; attempt ownership unverified, keeping instance and route for evacuation retry or explicit reconciliation",
-		sandboxID, t.NodeID, t.CallEp, req.GetRequestID(), t.RootfsGeneration)
+	targetID, targetIP := evacuationFailoverTarget(t)
+	if movedElsewhere(placement, t.EvacuationSourceNodeID, t.NodeID, targetID, targetIP) {
+		log.G(ctx).Infof("evacuation failover: sandbox %s already recorded on %s; leaving its route", sandboxID, placement.HostID)
+		return nil
+	}
+	if t.EvacuationPendingProxy == nil {
+		if placementOnTarget(placement, t.NodeID, targetID, targetIP) {
+			log.G(ctx).Infof("evacuation failover: sandbox %s already recorded on %s; keeping the instance", sandboxID, targetID)
+			return nil
+		}
+		evacuationFailoverPendingTotal.Inc()
+		log.G(ctx).Warnf("evacuation failover pending reconciliation: sandboxID=%s nodeID=%s endpoint=%s requestID=%s; attempt ownership unverified, keeping instance and route",
+			sandboxID, t.NodeID, t.CallEp, req.GetRequestID())
+		return nil
+	}
+
+	target, ok := evacuationTargetNode(t.NodeID, targetIP)
+	if !ok || target.IsMarkedDown() {
+		evacuationFailoverPendingTotal.Inc()
+		log.G(ctx).Warnf("evacuation failover: sandbox %s target %s is missing or down; keeping the instance without republishing", sandboxID, targetID)
+		return nil
+	}
+	liveIP := target.IP
+	if liveIP == "" {
+		liveIP = targetIP
+	}
+	current, state := localcache.ReadProxyRoute(ctx, sandboxID)
+	switch state {
+	case localcache.RouteReadFound:
+		if localcache.RouteTargetsNode(current, target.ID(), liveIP) {
+			log.G(ctx).Infof("evacuation failover: sandbox %s already has a dial route to %s", sandboxID, target.ID())
+			return nil
+		}
+	case localcache.RouteReadInconclusive:
+		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+			"evacuation failover for sandbox %s: route read inconclusive", sandboxID)
+	}
+
+	proxy := t.EvacuationPendingProxy
+	if id := target.ID(); id != "" {
+		proxy.HostID = id
+	}
+	if liveIP != "" {
+		proxy.HostIP = liveIP
+	}
+	evictions, err := localcache.ClaimSandboxProxyMap(ctx, proxy)
+	purgeEvacuationRouteEvictions(ctx, evictions)
+	localcache.PublishSandboxRouteInvalidate(ctx, sandboxID)
+	if err != nil {
+		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+			"evacuation failover for sandbox %s: republish route: %v", sandboxID, err)
+	}
+	log.G(ctx).Infof("evacuation failover: republished route for sandbox %s to %s (%s)", sandboxID, proxy.HostID, proxy.HostIP)
 	return nil
+}
+
+func evacuationFailoverTarget(t *Task) (targetID, targetIP string) {
+	targetIP = taskEndpointIP(t.CallEp)
+	targetID = t.NodeID
+	if proxy := t.EvacuationPendingProxy; proxy != nil {
+		if proxy.HostID != "" {
+			targetID = proxy.HostID
+		}
+		if proxy.HostIP != "" {
+			targetIP = proxy.HostIP
+		}
+	}
+	if targetID == "" {
+		targetID = targetIP
+	}
+	return targetID, targetIP
+}
+
+func placementOnTarget(placement sandboxspec.Placement, nodeID, targetID, targetIP string) bool {
+	if !placement.Found {
+		return false
+	}
+	if placement.HostID != "" && targetID != "" && placement.HostID == targetID {
+		return true
+	}
+	if targetIP == "" || placement.HostIP != targetIP {
+		return false
+	}
+	// Legacy rows may identify the node only by IP.
+	return placement.HostID == "" || nodeID == "" || targetID == ""
+}
+
+// movedElsewhere reports a placement that is neither the source nor this target.
+// An empty source skips the check.
+func movedElsewhere(placement sandboxspec.Placement, sourceID, nodeID, targetID, targetIP string) bool {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" || !placement.Found || placementOnTarget(placement, nodeID, targetID, targetIP) {
+		return false
+	}
+	host := strings.TrimSpace(placement.HostID)
+	if host == "" {
+		host = strings.TrimSpace(placement.HostIP)
+	}
+	return host != "" && host != sourceID
+}
+
+func evacuationTargetNode(nodeID, nodeIP string) (*node.Node, bool) {
+	if nodeID != "" {
+		n, ok := localcache.GetNode(nodeID)
+		return n, ok && n != nil
+	}
+	if nodeIP != "" {
+		n, ok := localcache.GetNodesByIp(nodeIP)
+		return n, ok && n != nil
+	}
+	return nil, false
+}
+
+func purgeEvacuationRouteEvictions(ctx context.Context, evictions []localcache.RouteEviction) {
+	seen := make(map[string]struct{}, len(evictions))
+	for _, ev := range evictions {
+		if ev.SandboxID == "" {
+			continue
+		}
+		if _, ok := seen[ev.SandboxID]; ok {
+			continue
+		}
+		seen[ev.SandboxID] = struct{}{}
+		if err := purgeDeletedRouteFn(ctx, ev.SandboxID, ev.NodeIP); err != nil {
+			log.G(ctx).Errorf("evacuation failover: purge CubeProxy cache of displaced sandbox %s: %v", ev.SandboxID, err)
+		}
+	}
 }
 
 // taskNodeMarkedDown reports the node's down disposition.

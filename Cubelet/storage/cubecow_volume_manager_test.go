@@ -324,7 +324,7 @@ func TestCreateDefaultMediumVolumeSkipsFormatForExistingVolume(t *testing.T) {
 			assert.Empty(t, engine.deletedVolumes)
 			assert.Equal(t, []string{tc.volume}, engine.createVolumes)
 			assert.Equal(t, tc.volume, volume.VolumeName)
-			assert.Equal(t, tc.gen, volume.Gen)
+			assert.Equal(t, uint32(0), volume.Gen)
 			assert.Equal(t, path, volume.FilePath)
 		})
 	}

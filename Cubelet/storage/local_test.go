@@ -298,7 +298,7 @@ func testEvacuationDefaultMediumReclaim(t *testing.T, backend string) {
 	require.NoError(t, target.dealDefaultMedium(t.Context(), targetOpts, sandboxID, volumeName, "32Mi", targetInfo))
 	targetVolume := targetInfo.Volumes[volumeName]
 	require.Equal(t, targetName, targetVolume.VolumeName)
-	require.Equal(t, uint32(23), targetVolume.Gen)
+	require.Zero(t, targetVolume.Gen)
 	require.Equal(t, []string{sourcePath, targetPath}, formatted)
 	require.Len(t, engine.volumeInfos, 2)
 
@@ -326,7 +326,7 @@ func (m *fakeCowVolumeManager) CreateDefaultMediumVolume(ctx context.Context, sa
 			path = v
 		}
 	}
-	return &cowVolume{VolumeName: name, Kind: cowKindVolume, Gen: gen, FilePath: path}, nil
+	return &cowVolume{VolumeName: name, Kind: cowKindVolume, FilePath: path}, nil
 }
 
 func (m *fakeCowVolumeManager) CreateSandboxRootfsFromTemplate(ctx context.Context, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64) (*cowVolume, error) {

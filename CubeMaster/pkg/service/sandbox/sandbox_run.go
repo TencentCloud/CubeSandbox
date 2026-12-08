@@ -112,6 +112,11 @@ type createSandboxContext struct {
 	redisCost time.Duration
 	specCost  time.Duration
 
+	// Set when an evacuation route write fails after Create; the failover
+	// task republishes it instead of destroying the target.
+	pendingEvacuationProxy *proxytypes.SandboxProxyMap
+	evacuationSourceNodeID string
+
 	queueSpan    trace.Span
 	queueSpanEnd sync.Once
 }
@@ -147,6 +152,34 @@ type evacuationReplayKey struct{}
 
 func withEvacuationReplay(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evacuationReplayKey{}, true)
+}
+
+type evacuationPriorRouteKey struct{}
+
+type evacuationPriorRoute struct {
+	state        localcache.RouteReadState
+	route        *proxytypes.SandboxProxyMap
+	sourceNodeID string
+}
+
+// withEvacuationPriorRoute carries the pre-create route for replay and failover.
+func withEvacuationPriorRoute(ctx context.Context, sourceNodeID string, route *proxytypes.SandboxProxyMap, state localcache.RouteReadState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, evacuationPriorRouteKey{}, evacuationPriorRoute{
+		state:        state,
+		route:        route,
+		sourceNodeID: sourceNodeID,
+	})
+}
+
+func evacuationPriorRouteFromContext(ctx context.Context) (evacuationPriorRoute, bool) {
+	if ctx == nil {
+		return evacuationPriorRoute{}, false
+	}
+	v, ok := ctx.Value(evacuationPriorRouteKey{}).(evacuationPriorRoute)
+	return v, ok
 }
 
 // IsEvacuationReplay reports an evacuation rebuild, which must not rewrite
@@ -624,12 +657,13 @@ func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string)
 				InstanceType: c.cubeletReq.GetInstanceType(),
 			},
 		},
-		TaskType:           task.DestroySandbox,
-		CallEp:             endpoint,
-		NodeID:             c.selectHost.ID(),
-		CreateFailover:     true,
-		EvacuationFailover: IsEvacuationReplay(c.ctx),
-		RootfsGeneration:   c.cubeletReq.GetAnnotations()[constants.CubeAnnotationRootfsGeneration],
+		TaskType:               task.DestroySandbox,
+		CallEp:                 endpoint,
+		NodeID:                 c.selectHost.ID(),
+		CreateFailover:         true,
+		EvacuationFailover:     IsEvacuationReplay(c.ctx),
+		EvacuationSourceNodeID: c.evacuationSourceNodeID,
+		EvacuationPendingProxy: c.pendingEvacuationProxy,
 	}
 }
 
@@ -846,6 +880,15 @@ func (c *createSandboxContext) setMasterRsp(code int, msg string) {
 	})
 }
 
+// priorEvacuationRoute returns the pre-create route when evacuate supplied one.
+func (c *createSandboxContext) priorEvacuationRoute(sandboxID string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState, string, error) {
+	if prep, ok := evacuationPriorRouteFromContext(c.ctx); ok {
+		return prep.route, prep.state, prep.sourceNodeID, nil
+	}
+	prev, state := readEvacuationProxyRouteFn(c.ctx, sandboxID)
+	return prev, state, "", nil
+}
+
 func (c *createSandboxContext) setProxyToRedis() error {
 	if c.hasSetRet &&
 		c.masterRsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
@@ -879,9 +922,16 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		}
 		evacuation := IsEvacuationReplay(c.ctx)
 		if evacuation {
-			prev, state := readEvacuationProxyRouteFn(c.ctx, proxy.SandboxID)
+			prev, state, sourceNodeID, err := c.priorEvacuationRoute(proxy.SandboxID)
+			if err != nil {
+				return err
+			}
+			c.evacuationSourceNodeID = sourceNodeID
 			switch state {
 			case localcache.RouteReadFound:
+				if prev == nil {
+					return fmt.Errorf("read prior proxy route for sandbox %s: empty", proxy.SandboxID)
+				}
 				// Older specs can lack policy fields. Keep the live policy for
 				// fields the stored request does not explicitly configure.
 				if network == nil || network.AllowPublicTraffic == nil {
@@ -895,9 +945,6 @@ func (c *createSandboxContext) setProxyToRedis() error {
 				}
 				if prev.CreatedAt != "" {
 					proxy.CreatedAt = prev.CreatedAt
-				}
-				if prev.SandboxPort != "" {
-					proxy.SandboxPort = prev.SandboxPort
 				}
 			case localcache.RouteReadGone:
 				// Confirmed absent. Use the defaults for a new route.
@@ -923,6 +970,10 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			publishSandboxRouteInvalidateFn(c.ctx, proxy.SandboxID)
 		}
 		if err != nil {
+			if evacuation {
+				copied := *proxy
+				c.pendingEvacuationProxy = &copied
+			}
 			return err
 		}
 		// Surface the token to the master response only after the proxy

@@ -250,9 +250,9 @@ func TestSetProxyToRedisEvacuationPreservesRouteMetadata(t *testing.T) {
 			require.Equal(t, c.masterRsp.SandboxIP, stored.SandboxIP)
 			require.Equal(t, tc.allowPublic, stored.AllowPublicTraffic)
 			require.Equal(t, stored.TrafficAccessToken, c.masterRsp.TrafficAccessToken)
+			require.Equal(t, "8080", stored.SandboxPort)
 			if tc.state == localcache.RouteReadFound {
 				require.Equal(t, prev.CreatedAt, stored.CreatedAt)
-				require.Equal(t, prev.SandboxPort, stored.SandboxPort)
 				if tc.allowPublic {
 					require.Empty(t, stored.TrafficAccessToken)
 				} else {
@@ -261,10 +261,46 @@ func TestSetProxyToRedisEvacuationPreservesRouteMetadata(t *testing.T) {
 			} else {
 				require.Regexp(t, "^[0-9a-f]{64}$", stored.TrafficAccessToken)
 				require.NotEmpty(t, stored.CreatedAt)
-				require.Equal(t, "8080", stored.SandboxPort)
 			}
 		})
 	}
+}
+
+func TestSetProxyToRedisUsesPreparedEvacuationRoute(t *testing.T) {
+	originalSet, originalRead, originalPublish := setSandboxProxyMapFn, readEvacuationProxyRouteFn, publishSandboxRouteInvalidateFn
+	t.Cleanup(func() {
+		setSandboxProxyMapFn, readEvacuationProxyRouteFn, publishSandboxRouteInvalidateFn = originalSet, originalRead, originalPublish
+	})
+	reads := 0
+	readEvacuationProxyRouteFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, localcache.RouteReadState) {
+		reads++
+		return nil, localcache.RouteReadInconclusive
+	}
+	var stored *proxytypes.SandboxProxyMap
+	setSandboxProxyMapFn = func(_ context.Context, route *proxytypes.SandboxProxyMap) error {
+		stored = route
+		return errors.New("write failed")
+	}
+	publishSandboxRouteInvalidateFn = func(context.Context, string) {}
+	prev := &proxytypes.SandboxProxyMap{
+		AllowPublicTraffic: false, TrafficAccessToken: "kept-token", CreatedAt: "100",
+	}
+	ctx := withEvacuationPriorRoute(withEvacuationReplay(t.Context()), "source", prev, localcache.RouteReadFound)
+	c := &createSandboxContext{
+		ctx:        ctx,
+		selectHost: &node.Node{InsID: "target", IP: "10.0.0.2"},
+		masterRsp:  &sandboxtypes.CreateCubeSandboxRes{SandboxID: "sb-prepared", SandboxIP: "192.168.0.9"},
+		cubeletReq: &cubebox.RunCubeSandboxRequest{InstanceType: cubebox.InstanceType_cubebox.String()},
+	}
+	err := c.setProxyToRedis()
+	require.ErrorContains(t, err, "write failed")
+	require.Zero(t, reads)
+	require.Equal(t, "kept-token", stored.TrafficAccessToken)
+	require.Equal(t, "100", stored.CreatedAt)
+	require.False(t, stored.AllowPublicTraffic)
+	require.Equal(t, "source", c.evacuationSourceNodeID)
+	require.Equal(t, "kept-token", c.pendingEvacuationProxy.TrafficAccessToken)
+	require.Equal(t, "192.168.0.9", c.pendingEvacuationProxy.SandboxIP)
 }
 
 func TestNewCreateFailoverTaskMarksEvacuationReplay(t *testing.T) {
@@ -279,11 +315,14 @@ func TestNewCreateFailoverTaskMarksEvacuationReplay(t *testing.T) {
 	}
 	require.False(t, c.newCreateFailoverTask("endpoint", "sb").EvacuationFailover)
 	c.ctx = withEvacuationReplay(c.ctx)
+	c.evacuationSourceNodeID = "source"
+	c.pendingEvacuationProxy = &proxytypes.SandboxProxyMap{SandboxID: "sb", HostID: "target", SandboxIP: "192.168.0.2"}
 	job := c.newCreateFailoverTask("endpoint", "sb")
 	require.True(t, job.CreateFailover)
 	require.True(t, job.EvacuationFailover)
 	require.Equal(t, task.DestroySandbox, job.TaskType)
 	require.Equal(t, "target", job.NodeID)
-	require.Equal(t, "23", job.RootfsGeneration)
+	require.Equal(t, "source", job.EvacuationSourceNodeID)
+	require.Equal(t, "192.168.0.2", job.EvacuationPendingProxy.SandboxIP)
 	require.Equal(t, "create-attempt", job.Request.(*cubebox.DestroyCubeSandboxRequest).GetRequestID())
 }

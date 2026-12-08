@@ -17,6 +17,16 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
+// defaultMediumVolumeName isolates an evacuated volume from the source's name
+// on a shared backend. gen 0 keeps the historical name.
+func defaultMediumVolumeName(sandboxID, volumeName string, gen uint32) string {
+	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
+	if gen == 0 {
+		return name
+	}
+	return fmt.Sprintf("%s-gen%d", name, gen)
+}
+
 // volumeDeleteDeferredLog is the stable prefix leak detection greps for.
 // A volume Cubelet failed to delete is not a leak: the backend collects it.
 const volumeDeleteDeferredLog = "volume delete deferred"

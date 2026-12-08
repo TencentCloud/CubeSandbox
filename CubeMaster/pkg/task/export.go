@@ -14,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/queueworker"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/recov"
+	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 )
 
 type OpType string
@@ -36,8 +37,11 @@ type Task struct {
 
 	CreateFailover bool
 	// EvacuationFailover is for a rebuild that reuses an existing sandbox ID.
-	EvacuationFailover bool
-	RootfsGeneration   string
+	// The task keeps the target instance and republishes EvacuationPendingProxy
+	// instead of destroying it.
+	EvacuationFailover     bool
+	EvacuationSourceNodeID string
+	EvacuationPendingProxy *basetypes.SandboxProxyMap
 	// NodeLostTarget marks a batch cleanup of a node already declared lost.
 	NodeLostTarget bool
 	DescribeTaskID string

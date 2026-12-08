@@ -50,6 +50,10 @@ type Store interface {
 	// Name returns the backend subclass id (NameXfsCow / NameS3).
 	Name() string
 
+	// CreateDefaultMediumVolume creates a default-medium volume.
+	// gen != 0 suffixes the name to isolate an evacuated sandbox from its source
+	// on a shared backend. The returned Object.Gen stays 0: gen names the
+	// volume, it is not rollback lineage.
 	CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*Object, error)
 	CreateSandboxRootfsFromTemplate(ctx context.Context, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64) (*Object, error)
 	RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRootfsVol string, gen uint32, desiredSizeBytes uint64) (*Object, error)
