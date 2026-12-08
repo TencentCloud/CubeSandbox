@@ -229,3 +229,22 @@ func TestAttachVolumeStatusValidationAndRefEvents(t *testing.T) {
 	require.Equal(t, errorcode.ErrorCode_InvalidParamFormat, rsp.Ret.RetCode)
 	require.Equal(t, "true", string(rsp.ExtInfo[cubebox.ExtVolumeAttachNotStarted]))
 }
+
+func TestRedactUpdateRequestOmitsPrivateData(t *testing.T) {
+	req := &cubebox.UpdateCubeSandboxRequest{
+		SandboxID: "sb-1",
+		Annotations: map[string]string{
+			cubebox.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","containerPath":"/data/vol","driver":"s3","privateData":"secret-hp"}`,
+			cubebox.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+		},
+	}
+
+	got := redactUpdateRequest(req)
+	require.NotContains(t, got, "secret-hp")
+	require.NotContains(t, got, "secret-pd")
+	require.NotContains(t, got, "privateData")
+	require.NotContains(t, got, "private_data")
+	require.Contains(t, got, `\"driver\":\"s3\"`)
+	require.Contains(t, req.Annotations[cubebox.AnnotationRuntimeVolumeHotplug], "secret-hp")
+	require.Contains(t, req.Annotations[cubebox.AnnotationPluginVolumeSources], "secret-pd")
+}

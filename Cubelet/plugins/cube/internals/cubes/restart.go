@@ -23,6 +23,16 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func redactCubeBoxForLog(cb *cubeboxstore.CubeBox) *cubeboxstore.CubeBox {
+	if cb == nil {
+		return nil
+	}
+	copied := cb.DeepCopy()
+	copied.OriginalRequest = nil
+	utils.RedactPluginVolumeAnnotations(copied.Annotations)
+	return copied
+}
+
 func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx context.Context, cb *cubeboxstore.CubeBox) error) error {
 	start := time.Now()
 	defer func() {
@@ -53,7 +63,7 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 		}
 		cb.ReconcileRecoveredWritableLayer(podCtx)
 
-		log.G(podCtx).Infof("Loaded sandbox %v", utils.InterfaceToString(&cb))
+		log.G(podCtx).Infof("Loaded sandbox %v", utils.InterfaceToString(redactCubeBoxForLog(cb)))
 		if cb.GetStatus() != nil && cb.GetStatus().IsTerminated() {
 			pid := cb.GetStatus().Get().Pid
 			if pid != 0 {

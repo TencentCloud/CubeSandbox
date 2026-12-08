@@ -189,7 +189,7 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 			rsp.Ret.RetCode == int(errorcode.ErrorCode_Success), startTime, createCtx.endTime)
 	}()
 	if log.IsDebug() {
-		log.G(ctx).Debugf("CreateSandbox:%s", safePrintCreateCubeSandboxReq(req))
+		log.G(ctx).Debugf("CreateSandbox:%s", SafePrintCreateCubeSandboxReq(req))
 	} else {
 		log.G(ctx).Infof("CreateSandbox:%s", simplePrintCreateCubeSandboxReq(req))
 	}

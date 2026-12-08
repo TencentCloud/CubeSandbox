@@ -12,11 +12,11 @@ import (
 	"os"
 	"path/filepath"
 
-	vpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/proto/volumeplugin/grpctarget"
 	"github.com/tencentcloud/CubeSandbox/examples/volume/cos/rpc/internal/config"
 	"github.com/tencentcloud/CubeSandbox/examples/volume/cos/rpc/internal/cosapi"
 	"github.com/tencentcloud/CubeSandbox/examples/volume/cos/rpc/internal/cosfs"
+	vpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/volumeplugin/grpctarget"
 	"google.golang.org/grpc"
 )
 
@@ -51,7 +51,7 @@ func (s *Server) Create(ctx context.Context, req *vpb.CreateRequest) (*vpb.Creat
 	}
 	// private_data carries the COS key prefix for Attach (max 1024 bytes).
 	privateData := fmt.Sprintf("volumes/%s/", volumeID)
-	log.Printf("[cos-rpc] create volumeID=%s name=%s private_data=%s", volumeID, name, privateData)
+	log.Printf("[cos-rpc] create volumeID=%s name=%s has_private_data=%t", volumeID, name, privateData != "")
 	return &vpb.CreateResponse{Token: "", PrivateData: privateData}, nil
 }
 
@@ -83,8 +83,8 @@ func (s *Server) Attach(_ context.Context, req *vpb.AttachRequest) (*vpb.AttachR
 	if err != nil {
 		return nil, fmt.Errorf("attach volume %q: %w", volumeID, err)
 	}
-	log.Printf("[cos-rpc] attach sandbox=%s volume=%s host_path=%s private_data=%s",
-		req.GetSandboxId(), volumeID, hostPath, privateData)
+	log.Printf("[cos-rpc] attach sandbox=%s volume=%s host_path=%s has_private_data=%t",
+		req.GetSandboxId(), volumeID, hostPath, privateData != "")
 
 	return &vpb.AttachResponse{
 		HostPath: hostPath,

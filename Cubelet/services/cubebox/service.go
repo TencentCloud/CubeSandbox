@@ -286,6 +286,9 @@ func (s *service) Register(server *grpc.Server) error {
 }
 
 func safePrint(req *cubebox.RunCubeSandboxRequest) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
 	tmpReq := &cubebox.RunCubeSandboxRequest{}
 	body, _ := jsoniter.Marshal(req)
 	jsoniter.Unmarshal(body, tmpReq)
@@ -302,8 +305,20 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsNetWork] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsFSQos] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
+		utils.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
 
+	return utils.InterfaceToString(tmpReq)
+}
+
+func safePrintDebug(req *cubebox.RunCubeSandboxRequest) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
+	tmpReq := &cubebox.RunCubeSandboxRequest{}
+	body, _ := jsoniter.Marshal(req)
+	jsoniter.Unmarshal(body, tmpReq)
+	utils.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	return utils.InterfaceToString(tmpReq)
 }
 
@@ -468,7 +483,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", utils.InterfaceToString(req))
+		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", safePrintDebug(req))
 	} else {
 		log.G(ctx).Errorf("RunCubeSandboxRequest:%s", safePrint(req))
 	}

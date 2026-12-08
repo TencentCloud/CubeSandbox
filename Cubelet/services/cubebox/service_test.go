@@ -912,3 +912,36 @@ func TestSetShimIntentTTLIsReadableFromTheDestroyPath(t *testing.T) {
 	l.SetShimIntentTTL(3 * time.Minute)
 	assert.Equal(t, 3*time.Minute, l.ShimIntentTTL())
 }
+
+func TestSafePrintAndDebugRedactPrivateData(t *testing.T) {
+	req := &cubeboxv1.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
+			cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","containerPath":"/data","driver":"s3","privateData":"secret-hp"}`,
+		},
+		Containers: []*cubeboxv1.ContainerConfig{
+			{
+				Name: "main",
+				Envs: []*cubeboxv1.KeyValue{{Key: "FOO", Value: "bar"}},
+			},
+		},
+	}
+
+	errLog := safePrint(req)
+	assert.NotContains(t, errLog, "secret-pd")
+	assert.NotContains(t, errLog, "secret-hp")
+	assert.NotContains(t, errLog, "private_data")
+	assert.NotContains(t, errLog, "privateData")
+	assert.Contains(t, errLog, `\"driver\":\"s3\"`)
+
+	dbgLog := safePrintDebug(req)
+	assert.NotContains(t, dbgLog, "secret-pd")
+	assert.NotContains(t, dbgLog, "secret-hp")
+	assert.NotContains(t, dbgLog, "private_data")
+	assert.NotContains(t, dbgLog, "privateData")
+	assert.Contains(t, dbgLog, `\"driver\":\"s3\"`)
+	assert.Contains(t, dbgLog, "FOO")
+
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+}

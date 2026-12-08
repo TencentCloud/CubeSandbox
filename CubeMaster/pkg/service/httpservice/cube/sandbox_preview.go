@@ -164,7 +164,7 @@ func redactPreviewMergedRequest(req *types.CreateCubeSandboxReq) *types.CreateCu
 	if err != nil {
 		return nil
 	}
-	redactPluginVolumeSources(cloned.Annotations)
+	sandbox.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return cloned
 }
 
@@ -180,29 +180,8 @@ func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCu
 	if err := jsoniter.Unmarshal(payload, cloned); err != nil {
 		return nil
 	}
-	redactPluginVolumeSources(cloned.Annotations)
+	sandbox.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return cloned
-}
-
-func redactPluginVolumeSources(annotations map[string]string) {
-	raw := annotations[sandbox.AnnotationPluginVolumeSources]
-	if raw == "" {
-		return
-	}
-	var entries []map[string]interface{}
-	if err := jsoniter.UnmarshalFromString(raw, &entries); err != nil {
-		delete(annotations, sandbox.AnnotationPluginVolumeSources)
-		return
-	}
-	for _, entry := range entries {
-		delete(entry, "private_data")
-	}
-	redacted, err := jsoniter.MarshalToString(entries)
-	if err != nil {
-		delete(annotations, sandbox.AnnotationPluginVolumeSources)
-		return
-	}
-	annotations[sandbox.AnnotationPluginVolumeSources] = redacted
 }
 
 func cloneCreateReq(req *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {

@@ -1200,7 +1200,54 @@ func collectMemoryOption(req *types.DeleteCubeSandboxReq, out *cubebox.DestroyCu
 		out.Annotations[constants.CubeAnnotationCollectMemOnExit] = v
 	}
 }
-func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+
+// RedactPluginVolumeAnnotations strips plugin private_data / privateData from
+// sandbox annotation maps before logging or previewing. Malformed or null JSON
+// payloads are deleted so raw plugin state cannot leak.
+func RedactPluginVolumeAnnotations(annotations map[string]string) {
+	if len(annotations) == 0 {
+		return
+	}
+	if raw := annotations[AnnotationPluginVolumeSources]; raw != "" {
+		var entries []map[string]any
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
+			delete(annotations, AnnotationPluginVolumeSources)
+		} else {
+			for _, entry := range entries {
+				if entry == nil {
+					continue
+				}
+				delete(entry, "private_data")
+			}
+			encoded, err := json.Marshal(entries)
+			if err != nil {
+				delete(annotations, AnnotationPluginVolumeSources)
+			} else {
+				annotations[AnnotationPluginVolumeSources] = string(encoded)
+			}
+		}
+	}
+	if raw := annotations[cubebox.AnnotationRuntimeVolumeHotplug]; raw != "" {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload == nil {
+			delete(annotations, cubebox.AnnotationRuntimeVolumeHotplug)
+		} else {
+			delete(payload, "privateData")
+			delete(payload, "private_data")
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				delete(annotations, cubebox.AnnotationRuntimeVolumeHotplug)
+			} else {
+				annotations[cubebox.AnnotationRuntimeVolumeHotplug] = string(encoded)
+			}
+		}
+	}
+}
+
+func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
 	tmpReq := &types.CreateCubeSandboxReq{}
 	tmpData, _ := types.FastestJsoniter.Marshal(req)
 	types.FastestJsoniter.Unmarshal(tmpData, tmpReq)
@@ -1214,6 +1261,7 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
+	RedactPluginVolumeAnnotations(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
 		if v.Image.Token != "" {
