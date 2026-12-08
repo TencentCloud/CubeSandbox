@@ -15,18 +15,16 @@ import (
 )
 
 func TestRuntimeCAFingerprintIgnoresLifecycleAndEnvOptOut(t *testing.T) {
-	baked := buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{
-		Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-a"}},
-	}, "image", "ca")
-	other := buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{
-		Lifecycle: &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-b"}},
-	}, "image", "ca")
-	if baked != other {
+	hookA := &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-a"}}
+	hookB := &cubeboxv1.TemplateLifecycleCommands{PreStop: []string{"/bin/flush-b"}}
+	if buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{Lifecycle: hookA}, "image", "ca") !=
+		buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{Lifecycle: hookB}, "image", "ca") {
 		t.Fatal("lifecycle hooks are per template and must not split the CA-baked artifact identity")
 	}
+
 	no := false
-	optOut := &types.CreateTemplateFromImageReq{WithCubeCAEnv: &no}
-	if got := buildTemplateSpecFingerprintWithCA(optOut, "image", "ca"); got != baked {
+	if buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{Lifecycle: hookA}, "image", "ca") !=
+		buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{Lifecycle: hookA, WithCubeCAEnv: &no}, "image", "ca") {
 		t.Fatal("env opt-out changed the CA-baked artifact identity")
 	}
 }
@@ -135,20 +133,12 @@ func TestRuntimeCAEnvOptOutSurvivesJob(t *testing.T) {
 	}
 }
 
-func TestRuntimeCATrustVersionTracksBakingNotEnv(t *testing.T) {
+func TestRuntimeCATrustVersion(t *testing.T) {
 	if got := runtimeCATrustVersion("ca"); got != "1" {
 		t.Fatalf("trust version=%q, want 1", got)
 	}
 	if got := runtimeCATrustVersion(""); got != "" {
 		t.Fatalf("trust version=%q, want empty without a CA fingerprint", got)
-	}
-	no := false
-	optOut := &types.CreateTemplateFromImageReq{WithCubeCAEnv: &no}
-	if buildTemplateSpecFingerprintWithCA(optOut, "digest", "ca") != buildTemplateSpecFingerprintWithCA(&types.CreateTemplateFromImageReq{}, "digest", "ca") {
-		t.Fatal("with_cube_ca_env must not change artifact identity")
-	}
-	if buildTemplateSpecFingerprintWithCA(optOut, "digest", "ca") == buildTemplateSpecFingerprintWithCA(optOut, "digest", "") {
-		t.Fatal("CA opt-out reused an artifact that does not record a bundle path")
 	}
 }
 

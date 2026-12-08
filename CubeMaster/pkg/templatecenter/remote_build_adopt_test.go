@@ -14,13 +14,20 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"gorm.io/gorm"
 )
+
+func newRemoteBuildAdoptTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := newMigrateSharedStoreTestDB(t)
+	require.NoError(t, db.AutoMigrate(&models.TemplateImageJob{}, &models.TemplateReplica{}, &models.SnapshotRecord{}))
+	return db
+}
 
 // Adoption must reuse the READY artifact while regenerating the create request
 // from the adopting template's own job request.
 func TestRegisterRemoteBuiltArtifactAdoptsReadyArtifactWithOwnResources(t *testing.T) {
-	db := newMigrateSharedStoreTestDB(t)
-	require.NoError(t, db.AutoMigrate(&models.TemplateImageJob{}, &models.TemplateReplica{}, &models.SnapshotRecord{}))
+	db := newRemoteBuildAdoptTestDB(t)
 
 	const (
 		fingerprint = "fp-shared-adopt"
@@ -69,12 +76,10 @@ func TestRegisterRemoteBuiltArtifactAdoptsReadyArtifactWithOwnResources(t *testi
 		"adopted template must use its own resources")
 }
 
-// Adopting a shared artifact across per-template settings must keep the
-// adopting template's own settings while inheriting the artifact's resolved
-// numeric UID/GID.
+// Adoption keeps the adopting template's settings and inherits the artifact's
+// resolved UID/GID.
 func TestRegisterRemoteBuiltArtifactAdoptsSharedArtifactWithOwnPerTemplateFields(t *testing.T) {
-	db := newMigrateSharedStoreTestDB(t)
-	require.NoError(t, db.AutoMigrate(&models.TemplateImageJob{}, &models.TemplateReplica{}, &models.SnapshotRecord{}))
+	db := newRemoteBuildAdoptTestDB(t)
 
 	const (
 		digest     = "docker.io/library/nginx@sha256:abc123"
@@ -91,9 +96,13 @@ func TestRegisterRemoteBuiltArtifactAdoptsSharedArtifactWithOwnPerTemplateFields
 		ExposedPorts:      []int32{80},
 		Lifecycle:         &cubeboxv1.TemplateLifecycleCommands{PostStart: []string{"/bin/a-start"}},
 		ContainerOverrides: &sandboxtypes.ContainerOverrides{
-			DnsConfig:       &sandboxtypes.DNSConfig{Servers: []string{"1.1.1.1"}},
-			Annotations:     map[string]string{"owner": "team-a"},
-			SecurityContext: &sandboxtypes.ContainerSecurityContext{Privileged: true, RunAsUsername: "sandbox"},
+			DnsConfig:   &sandboxtypes.DNSConfig{Servers: []string{"1.1.1.1"}},
+			Annotations: map[string]string{"owner": "team-a"},
+			SecurityContext: &sandboxtypes.ContainerSecurityContext{
+				Privileged:    true,
+				Capabilities:  &sandboxtypes.Capability{AddCapabilities: []string{"CAP_SYS_ADMIN"}},
+				RunAsUsername: "sandbox",
+			},
 		},
 	}
 	reqB := &sandboxtypes.CreateTemplateFromImageReq{
@@ -165,4 +174,6 @@ func TestRegisterRemoteBuiltArtifactAdoptsSharedArtifactWithOwnPerTemplateFields
 	require.Equal(t, int64(1000), c.SecurityContext.RunAsUser.Value)
 	require.Equal(t, int64(1001), c.SecurityContext.RunAsGroup.Value)
 	require.True(t, c.SecurityContext.NoNewPrivs)
+	require.Nil(t, c.SecurityContext.Capabilities,
+		"runtime-only SecurityContext must come from the adopting template, not the artifact owner")
 }

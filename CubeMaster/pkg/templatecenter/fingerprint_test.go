@@ -98,8 +98,7 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		}
 	}
 
-	// Per-template request fields outside ContainerOverrides do not change the
-	// rootfs either.
+	// Other per-template request fields do not change the rootfs.
 	perTemplate := []struct {
 		name string
 		mut  func(*types.CreateTemplateFromImageReq)
@@ -120,13 +119,12 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		}
 	}
 
-	// The template user identity is resolved against the rootfs and stored with
-	// the artifact, so each user field must still split artifacts while
-	// remaining invariant to runtime overrides and runtime-only SecurityContext
-	// fields.
+	// The resolved template user is stored with the artifact, so every user
+	// field must split artifacts but runtime-only fields must not.
 	uid1000 := &types.Int64Value{Value: 1000}
 	uid0 := &types.Int64Value{Value: 0}
 	gid1001 := &types.Int64Value{Value: 1001}
+	gid0 := &types.Int64Value{Value: 0}
 	userCases := []struct {
 		name string
 		sc   types.ContainerSecurityContext
@@ -134,7 +132,8 @@ func TestBuildTemplateSpecFingerprintIgnoresRuntimeOverrides(t *testing.T) {
 		{name: "run-as-user-1000", sc: types.ContainerSecurityContext{RunAsUser: uid1000}},
 		{name: "run-as-user-0", sc: types.ContainerSecurityContext{RunAsUser: uid0}},
 		{name: "run-as-username", sc: types.ContainerSecurityContext{RunAsUsername: "sandbox"}},
-		{name: "run-as-group", sc: types.ContainerSecurityContext{RunAsGroup: gid1001}},
+		{name: "run-as-user-and-group-1001", sc: types.ContainerSecurityContext{RunAsUser: uid1000, RunAsGroup: gid1001}},
+		{name: "run-as-user-and-group-0", sc: types.ContainerSecurityContext{RunAsUser: uid1000, RunAsGroup: gid0}},
 		{name: "run-as-username-and-group", sc: types.ContainerSecurityContext{RunAsUsername: "sandbox", RunAsGroup: gid1001}},
 	}
 	seenUserFPs := make(map[string]string, len(userCases))
@@ -189,8 +188,8 @@ func assertStructFieldsClassified(t *testing.T, typ reflect.Type, retained, excl
 	}
 }
 
-// TestFingerprintContainerOverridesClassifiesAllFields guards the fingerprint
-// payload when new fields are added to types.ContainerOverrides.
+// TestFingerprintContainerOverridesClassifiesAllFields forces an explicit
+// fingerprint decision when ContainerOverrides gains a field.
 func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
 	assertStructFieldsClassified(t, reflect.TypeOf(types.ContainerOverrides{}),
 		map[string]bool{"SecurityContext": true},
@@ -202,11 +201,32 @@ func TestFingerprintContainerOverridesClassifiesAllFields(t *testing.T) {
 	)
 }
 
-// TestFingerprintSecurityContextClassifiesAllFields guards
-// fingerprintUserIdentity when new fields are added to ContainerSecurityContext.
+// TestFingerprintSecurityContextClassifiesAllFields forces an explicit
+// fingerprint decision when ContainerSecurityContext gains a field.
 func TestFingerprintSecurityContextClassifiesAllFields(t *testing.T) {
 	assertStructFieldsClassified(t, reflect.TypeOf(types.ContainerSecurityContext{}),
 		map[string]bool{"RunAsUser": true, "RunAsGroup": true, "RunAsUsername": true},
 		map[string]bool{"Privileged": true, "Capabilities": true, "NoNewPrivs": true, "ReadonlyRootfs": true},
 	)
+}
+
+// TestFingerprintCreateTemplateRequestClassifiesAllFields forces an explicit
+// fingerprint decision when a top-level request field is added; influencing
+// means it is read by the builder or shapes a hash input.
+func TestFingerprintCreateTemplateRequestClassifiesAllFields(t *testing.T) {
+	influencing := map[string]bool{
+		"SourceImageRef":     true,
+		"ContainerOverrides": true,
+		"WithCubeCA":         true,
+	}
+	notInFingerprint := map[string]bool{
+		"Request": true, "RegistryUsername": true, "RegistryPassword": true,
+		"TemplateID": true, "Alias": true, "InstanceType": true,
+		"NetworkType": true, "CubeNetworkConfig": true,
+		"WritableLayerSize": true, "ExposedPorts": true,
+		"DistributionScope": true, "Qos": true, "Wait": true,
+		"Lifecycle": true, "WithCubeCAEnv": true, "EnableIvshmem": true,
+		"CgroupMode": true, "Backend": true, "MaxCPU": true, "MaxMemory": true,
+	}
+	assertStructFieldsClassified(t, reflect.TypeOf(types.CreateTemplateFromImageReq{}), influencing, notInFingerprint)
 }

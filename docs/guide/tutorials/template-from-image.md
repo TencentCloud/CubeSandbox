@@ -157,7 +157,7 @@ Key output fields:
 | `distribution` | `N/M ready` — how many cluster nodes have received the artifact. |
 | `artifact_id` | Stable ID of the built rootfs artifact. |
 | `artifact_sha256` | SHA-256 digest of the rootfs artifact for integrity verification. |
-| `template_spec_fingerprint` | Deterministic key for artifact reuse. Covers what changes the rootfs bytes (the source image digest, the baked CubeEgress CA and the injected envd) plus `--user` (its UID/GID is resolved against `/etc/passwd` and stored with the artifact). Templates that differ only in other settings (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, `--instance-type`, lifecycle hooks, ...) share one artifact (`artifact_id`). |
+| `template_spec_fingerprint` | Key for reusing a built rootfs (`artifact_id`). Determined by the source image digest, `--user`, CubeEgress CA, and injected `envd`; templates differing only in other settings (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, lifecycle hooks, etc.) share the same `artifact_id`. |
 
 > During `BUILDING_EXT4`, building and uploading the rootfs image can take several minutes while overall `progress` remains at `40%`. `tpl watch` displays the active sub-step inline next to `BUILDING_EXT4` (or as `step=...` in non-interactive logs), and `tpl status` prints it as `build_step:` so you can see the build is still making progress.
 
