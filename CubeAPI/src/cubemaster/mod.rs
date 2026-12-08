@@ -2508,6 +2508,9 @@ pub struct CreateTemplateFromImageReq {
     /// Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with_cube_ca: Option<bool>,
+    /// Configure application CA environment defaults (server default: true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with_cube_ca_env: Option<bool>,
     /// CoW backend ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs"); empty means historical xfs path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,

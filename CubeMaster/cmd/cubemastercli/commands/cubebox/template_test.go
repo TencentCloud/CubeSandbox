@@ -740,6 +740,24 @@ func TestParseContainerOverridesProbeTimeoutRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestCreateFromImageRuntimeCAFlags(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, nil), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || !*req.WithCubeCAEnv {
+		t.Fatalf("defaults: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("opt-out: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca=false", "--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || *req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("both off: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+}
+
 func TestParseContainerOverridesEnableInjectEnvd(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--enable-inject-envd"})
 	overrides, err := parseContainerOverrides(ctx)

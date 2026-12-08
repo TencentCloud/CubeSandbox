@@ -2131,6 +2131,13 @@ components:
           description: |-
             Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
             Omitted or null defaults to true on CubeMaster.
+        with_cube_ca_env:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Configure application CA environment defaults when CA baking is enabled.
+            False keeps CA baking without automatic runtime environment variables.
         writableLayerSize:
           type:
           - string

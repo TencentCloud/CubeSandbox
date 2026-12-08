@@ -666,10 +666,12 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 
 	var imageCfg DockerImageConfig
 	if strings.TrimSpace(artifact.ImageConfigJSON) != "" {
-		if err := json.Unmarshal([]byte(artifact.ImageConfigJSON), &imageCfg); err != nil {
+		decoded, err := decodeImageConfigJSON(artifact.ImageConfigJSON)
+		if err != nil {
 			failRedoTemplateImageJob(ctx, jobID, resumePhase, fmt.Sprintf("decode artifact image config fail: %v", err))
 			return
 		}
+		imageCfg = decoded
 	}
 	generatedReq, err := generateTemplateCreateRequest(ctx, withResolvedTemplateUser(&workingReq, resolvedTemplateUserFromArtifact(artifact)), artifact, imageCfg, downloadBaseURL)
 	if err != nil {

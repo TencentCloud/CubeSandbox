@@ -1096,7 +1096,11 @@ func checkAndGetAnnotation(req *types.CreateCubeSandboxReq, out *cubebox.RunCube
 	if v, ok := req.Annotations[constants.CubeAnnotationsInsRegion]; !ok || v == "" {
 		out.Annotations[constants.CubeAnnotationsInsRegion] = config.GetConfig().Log.Region
 	}
-	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, req.CreateTimeEnvVars); err != nil {
+	envdEnvs, err := envdInitEnvVars(req)
+	if err != nil {
+		return err
+	}
+	if err := setCreateTimeEnvVarsAnnotation(out.Annotations, envdEnvs); err != nil {
 		return err
 	}
 	return nil
@@ -1141,6 +1145,8 @@ func rejectUserCubeMasterAnnotation(key string) bool {
 		constants.CubeAnnotationLaunchMemorySnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotID,
 		constants.CubeAnnotationRuntimeRestoreSnapshotAttachedAt,
+		constants.CubeAnnotationRuntimeCAEnv,
+		constants.CubeAnnotationCreateTimeEnvVars,
 		resumeRequestIDLabel:
 		return true
 	default:

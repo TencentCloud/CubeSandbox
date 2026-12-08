@@ -2316,6 +2316,10 @@ pub struct CreateTemplateRequest {
     /// Omitted or null defaults to true on CubeMaster.
     #[serde(rename = "with_cube_ca", default)]
     pub with_cube_ca: Option<bool>,
+    /// Configure application CA environment defaults when CA baking is enabled.
+    /// False keeps CA baking without automatic runtime environment variables.
+    #[serde(rename = "with_cube_ca_env", default)]
+    pub with_cube_ca_env: Option<bool>,
     /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]

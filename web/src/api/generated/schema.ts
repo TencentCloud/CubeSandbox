@@ -741,6 +741,11 @@ export interface components {
              *     Omitted or null defaults to true on CubeMaster.
              */
             with_cube_ca?: boolean | null;
+            /**
+             * @description Configure application CA environment defaults when CA baking is enabled.
+             *     False keeps CA baking without automatic runtime environment variables.
+             */
+            with_cube_ca_env?: boolean | null;
             /** @description Writable layer size for the rootfs, e.g. "1G". */
             writableLayerSize?: string | null;
         };

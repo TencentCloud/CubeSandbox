@@ -124,7 +124,8 @@
     "registry": "私有映像倉庫",
     "registryUsername": "倉庫使用者名",
     "registryPassword": "倉庫密碼",
-    "withCubeCa": "將 CubeEgress CA 寫入 rootfs"
+    "withCubeCa": "將 CubeEgress CA 寫入 rootfs",
+    "withCubeCaEnv": "為 Node、Python、curl 和 Cargo 設定執行期 CA 環境變數"
   },
   "delete": {
     "button": "刪除範本",

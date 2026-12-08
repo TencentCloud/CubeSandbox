@@ -91,6 +91,7 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 		ContainerOverrides      *types.ContainerOverrides `json:"container_overrides,omitempty"`
 		CubeEgressCAFingerprint string                    `json:"cube_egress_ca_fingerprint,omitempty"`
 		EnvdBinarySHA256        string                    `json:"envd_binary_sha256,omitempty"`
+		RuntimeCATrustVersion   string                    `json:"runtime_ca_trust_version,omitempty"`
 
 		// Artifact metadata also stores the generated create request used by
 		// replica backfill, so templates with different hooks cannot share it.
@@ -105,6 +106,7 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 		ContainerOverrides:      fingerprintContainerOverrides(req.ContainerOverrides),
 		CubeEgressCAFingerprint: cubeEgressCAFingerprint,
 		EnvdBinarySHA256:        envdSHA,
+		RuntimeCATrustVersion:   runtimeCATrustVersion(cubeEgressCAFingerprint),
 		Lifecycle:               req.Lifecycle,
 	})
 	sum := sha256.Sum256(payload)

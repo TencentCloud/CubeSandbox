@@ -124,7 +124,8 @@
     "registry": "Private registry",
     "registryUsername": "Registry username",
     "registryPassword": "Registry password",
-    "withCubeCa": "Bake CubeEgress CA into rootfs"
+    "withCubeCa": "Bake CubeEgress CA into rootfs",
+    "withCubeCaEnv": "Set runtime CA environment variables for Node, Python, curl, and Cargo"
   },
   "delete": {
     "button": "Delete Template",
