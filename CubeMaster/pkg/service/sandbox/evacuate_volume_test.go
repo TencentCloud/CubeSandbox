@@ -14,6 +14,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
@@ -88,6 +89,8 @@ func TestEvacuateToTargetCommitsExistingInstance(t *testing.T) {
 	db := evacuationVolumeDB(t)
 	ctx := context.Background()
 	require.NoError(t, sandboxstatus.UpdateHost(ctx, "sb", "node-a", "OnFailure"))
+	t.Cleanup(func() { localcache.DeleteSandboxCache("sb") })
+	stubEvacuationTargetRoute(t)
 
 	origCreate := evacuateCreateFn
 	t.Cleanup(func() { evacuateCreateFn = origCreate })

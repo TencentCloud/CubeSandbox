@@ -15,6 +15,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -31,6 +34,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -42,6 +47,11 @@ import (
 // purgeDeletedRouteFn drops the CubeProxy caches of a destroyed sandbox, best
 // effort. Overridable in tests.
 var purgeDeletedRouteFn = cubeproxy.PurgeRouteCache
+
+var evacuationFailoverPendingTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "cube_evacuation_failover_pending_reconcile_total",
+	Help: "Evacuation failover tasks that retained a target with unverified create ownership.",
+})
 
 type taskHandler interface {
 	HandleTask(ctx context.Context, t *Task) error
@@ -252,11 +262,15 @@ func resolveTaskCallEp(t *Task) (string, string, bool) {
 		}
 		return "", "", false
 	}
-	fallbackIP, _, err := net.SplitHostPort(t.CallEp)
+	return t.CallEp, taskEndpointIP(t.CallEp), true
+}
+
+func taskEndpointIP(endpoint string) string {
+	hostIP, _, err := net.SplitHostPort(endpoint)
 	if err != nil {
-		fallbackIP = t.CallEp
+		return endpoint
 	}
-	return t.CallEp, fallbackIP, true
+	return hostIP
 }
 
 func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) error {
@@ -272,6 +286,10 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 		TTL:   sandboxlock.DeleteTTL,
 	}, func(ctx context.Context) error {
 		ctx = context.WithoutCancel(ctx)
+		if t.EvacuationFailover {
+			skipped = true
+			return checkEvacuationFailover(ctx, t, req)
+		}
 		callEp, hostIP, nodeFound := resolveTaskCallEp(t)
 		nodeOK := nodeFound
 		if t.NodeID == "" {
@@ -394,6 +412,43 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 	if lifecyclePublisher.Enabled() && t.InsType() == cubebox.InstanceType_cubebox.String() {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.GetSandboxID(), "", webhook.LifecycleFields{KillReason: killReason})
 	}
+	return nil
+}
+
+// checkEvacuationFailover runs under the sandbox lock. A failed rebuild shares
+// the original sandbox's ID and metadata, even if it reached a different node.
+func checkEvacuationFailover(ctx context.Context, t *Task, req *cubebox.DestroyCubeSandboxRequest) error {
+	sandboxID := req.GetSandboxID()
+	placement, err := sandboxspec.GetPlacement(ctx, sandboxID)
+	if err != nil {
+		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+			"evacuation failover for sandbox %s: placement unknown: %v", sandboxID, err)
+	}
+	status, err := sandboxstatus.Get(ctx, sandboxID)
+	if err != nil && !errors.Is(err, sandboxstatus.ErrNotFound) {
+		return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError,
+			"evacuation failover for sandbox %s: status unknown: %v", sandboxID, err)
+	}
+
+	targetIP := taskEndpointIP(t.CallEp)
+	target := t.NodeID
+	if target == "" {
+		target = targetIP
+	}
+	placedOnTarget := placement.Found && (placement.HostID == target ||
+		((placement.HostID == "" || t.NodeID == "") && targetIP != "" && placement.HostIP == targetIP))
+	if target != "" && (placedOnTarget || (status != nil && status.HostID == target)) {
+		log.G(ctx).Infof("evacuation failover: sandbox %s already recorded on %s; keeping the instance", sandboxID, target)
+		return nil
+	}
+
+	// Cubelet Destroy cannot compare create attempts atomically. Keep the
+	// instance for peer adoption or reconciliation even when it is uncommitted:
+	// it may be a newer create on the same node. Keep the route as well, whether
+	// it still names the source, a committed peer, or this retained target.
+	evacuationFailoverPendingTotal.Inc()
+	log.G(ctx).Warnf("evacuation failover pending reconciliation: sandboxID=%s nodeID=%s endpoint=%s requestID=%s rootfsGeneration=%s; attempt ownership unverified, keeping instance and route for evacuation retry or explicit reconciliation",
+		sandboxID, t.NodeID, t.CallEp, req.GetRequestID(), t.RootfsGeneration)
 	return nil
 }
 

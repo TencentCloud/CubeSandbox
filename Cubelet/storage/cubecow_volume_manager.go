@@ -95,12 +95,18 @@ var _ cow.Store = (*XfsCow)(nil)
 
 var initDefaultMediumDevice = initExt4BlockDevice
 
-func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
+func defaultMediumVolumeName(sandboxID, volumeName string, gen uint32) string {
 	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
+	if gen == 0 {
+		return name
+	}
+	// A shared store may still contain the source node's volume. The target
+	// gets a distinct name and retries of the same generation reuse it.
+	return fmt.Sprintf("%s-gen%d", name, gen)
 }
 
-func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -110,7 +116,7 @@ func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeB
 			return nil, err
 		}
 	}
-	return newCowVolume(name, cowKindVolume, 0, devPath), nil
+	return newCowVolume(name, cowKindVolume, gen, devPath), nil
 }
 
 func (m *XfsCow) createOrResolveVolumePath(ctx context.Context, name string, sizeBytes uint64) (string, bool, error) {

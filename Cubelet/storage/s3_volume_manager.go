@@ -40,12 +40,8 @@ func (m *S3Cow) Name() string {
 
 var _ cow.Store = (*S3Cow)(nil)
 
-func (m *S3Cow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
-}
-
-func (m *S3Cow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *S3Cow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -55,7 +51,7 @@ func (m *S3Cow) createInitializedVolume(ctx context.Context, name string, sizeBy
 			return nil, err
 		}
 	}
-	return newCowVolume(name, cowKindVolume, 0, devPath), nil
+	return newCowVolume(name, cowKindVolume, gen, devPath), nil
 }
 
 func (m *S3Cow) createOrResolveVolumePath(ctx context.Context, name string, sizeBytes uint64) (string, bool, error) {

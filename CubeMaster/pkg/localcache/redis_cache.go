@@ -373,6 +373,12 @@ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types
 		nodeIdIp.CreatedAt = createAt
 		delete(mapvalues, "CreatedAt")
 	}
+	// Accept a pre-existing value. Writers omit this field because older
+	// readers treat unrecognized hash fields as host-port mappings.
+	if port, ok := mapvalues["SandboxPort"]; ok {
+		nodeIdIp.SandboxPort = port
+		delete(mapvalues, "SandboxPort")
+	}
 	if sandboxIP, ok := mapvalues["SandboxIP"]; ok {
 		nodeIdIp.SandboxIP = sandboxIP
 		delete(mapvalues, "SandboxIP")

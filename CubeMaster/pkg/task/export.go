@@ -35,6 +35,9 @@ type Task struct {
 	TaskType  OpType
 
 	CreateFailover bool
+	// EvacuationFailover is for a rebuild that reuses an existing sandbox ID.
+	EvacuationFailover bool
+	RootfsGeneration   string
 	// NodeLostTarget marks a batch cleanup of a node already declared lost.
 	NodeLostTarget bool
 	DescribeTaskID string

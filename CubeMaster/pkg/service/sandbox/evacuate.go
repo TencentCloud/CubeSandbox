@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,6 +79,27 @@ type EvacuateResult struct {
 const evacuateConcurrency = 4
 
 var evacuateCreateFn = CreateSandbox
+
+// verifyEvacuationTargetRoute must run under the sandbox lock before adopting
+// a previous create. Cubelet List does not supply the sandbox IP needed to
+// reconstruct a route whose publication failed.
+func verifyEvacuationTargetRoute(ctx context.Context, sandboxID, nodeID, nodeIP string) error {
+	route, state := readEvacuationProxyRouteFn(ctx, sandboxID)
+	if state == localcache.RouteReadFound && route != nil && route.HostIP == nodeIP &&
+		(route.HostID == "" || route.HostID == nodeID) {
+		if net.ParseIP(route.SandboxIP) != nil {
+			return nil
+		}
+		for containerPort, hostPort := range route.ContainerToHostPorts {
+			container, containerErr := strconv.ParseUint(containerPort, 10, 16)
+			host, hostErr := strconv.ParseUint(hostPort, 10, 16)
+			if containerErr == nil && hostErr == nil && container != 0 && host != 0 {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("sandbox %s route reconciliation required: no verified dial route to target %s (%s)", sandboxID, nodeID, nodeIP)
+}
 
 // EvacuateNode rebuilds restartPolicy sandboxes from one node on healthy
 // peers. It is synchronous and idempotent: a sandbox already recorded on a
@@ -489,6 +511,9 @@ func adoptRunningPeer(
 	if !found {
 		return nil, false, nil
 	}
+	if err := verifyEvacuationTargetRoute(ctx, sandboxID, host.NodeID, host.NodeIP); err != nil {
+		return nil, false, err
+	}
 	if len(existingHosts) > 1 {
 		log.G(ctx).Errorf("evacuate %s: sandbox runs on multiple peers %v; adopting %s",
 			sandboxID, existingHosts, host.NodeID)
@@ -657,13 +682,18 @@ func evacuateToTarget(
 				}
 				return fmt.Errorf("create rejected: code=%d msg=%s", rsp.Ret.RetCode, rsp.Ret.RetMsg)
 			}
-			log.G(ctx).Infof("evacuate %s: create already exists on %s; committing the recorded move", sandboxID, targetID)
 		}
 		if targetID == "" || targetIP == "" {
 			return fmt.Errorf("create returned no placement")
 		}
 		if targetID == sourceNodeID {
 			return fmt.Errorf("create landed on the source node; refusing to record the move")
+		}
+		if replay {
+			if err := verifyEvacuationTargetRoute(ctx, sandboxID, targetID, targetIP); err != nil {
+				return err
+			}
+			log.G(ctx).Infof("evacuate %s: create already exists on %s; committing the recorded move", sandboxID, targetID)
 		}
 		var sourceVolumes []string
 		if releaseSourceVolumes {

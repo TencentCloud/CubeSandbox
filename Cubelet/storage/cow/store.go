@@ -50,7 +50,7 @@ type Store interface {
 	// Name returns the backend subclass id (NameXfsCow / NameS3).
 	Name() string
 
-	CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*Object, error)
+	CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*Object, error)
 	CreateSandboxRootfsFromTemplate(ctx context.Context, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64) (*Object, error)
 	RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRootfsVol string, gen uint32, desiredSizeBytes uint64) (*Object, error)
 	CreateTemplateBuildRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*Object, error)

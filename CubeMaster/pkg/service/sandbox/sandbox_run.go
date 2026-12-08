@@ -49,6 +49,7 @@ import (
 
 var setSandboxProxyMapFn = publishSandboxProxyMap
 var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
+var readEvacuationProxyRouteFn = localcache.ReadProxyRoute
 
 // publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
 var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
@@ -623,10 +624,12 @@ func (c *createSandboxContext) newCreateFailoverTask(endpoint, sandboxID string)
 				InstanceType: c.cubeletReq.GetInstanceType(),
 			},
 		},
-		TaskType:       task.DestroySandbox,
-		CallEp:         endpoint,
-		NodeID:         c.selectHost.ID(),
-		CreateFailover: true,
+		TaskType:           task.DestroySandbox,
+		CallEp:             endpoint,
+		NodeID:             c.selectHost.ID(),
+		CreateFailover:     true,
+		EvacuationFailover: IsEvacuationReplay(c.ctx),
+		RootfsGeneration:   c.cubeletReq.GetAnnotations()[constants.CubeAnnotationRootfsGeneration],
 	}
 }
 
@@ -854,25 +857,11 @@ func (c *createSandboxContext) setProxyToRedis() error {
 		// allow_public_traffic defaults to true (publicly reachable) to keep
 		// pre-feature behavior intact. Only an explicit false unlocks the
 		// per-sandbox token flow.
-		allowPublic := true
+		var network *types.CubeNetworkConfig
 		origReq := createOriginRequestFromContext(c.ctx)
-		if origReq != nil &&
-			origReq.CubeNetworkConfig != nil &&
-			origReq.CubeNetworkConfig.AllowPublicTraffic != nil {
-			allowPublic = *origReq.CubeNetworkConfig.AllowPublicTraffic
+		if origReq != nil {
+			network = origReq.CubeNetworkConfig
 		}
-		maskRequestHost := ""
-		if origReq != nil &&
-			origReq.CubeNetworkConfig != nil &&
-			origReq.CubeNetworkConfig.MaskRequestHost != nil {
-			maskRequestHost = *origReq.CubeNetworkConfig.MaskRequestHost
-		}
-		var token string
-		if !allowPublic {
-			sum := sha256.Sum256([]byte(uuid.NewString()))
-			token = hex.EncodeToString(sum[:])
-		}
-
 		proxy := &proxytypes.SandboxProxyMap{
 			HostID:             c.selectHost.ID(),
 			HostIP:             c.selectHost.HostIP(),
@@ -880,27 +869,66 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			SandboxIP:          c.masterRsp.SandboxIP,
 			SandboxPort:        "8080",
 			CreatedAt:          strconv.FormatInt(time.Now().UnixNano(), 10),
-			AllowPublicTraffic: allowPublic,
-			TrafficAccessToken: token,
-			MaskRequestHost:    maskRequestHost,
+			AllowPublicTraffic: true,
+		}
+		if network != nil && network.AllowPublicTraffic != nil {
+			proxy.AllowPublicTraffic = *network.AllowPublicTraffic
+		}
+		if network != nil && network.MaskRequestHost != nil {
+			proxy.MaskRequestHost = *network.MaskRequestHost
+		}
+		evacuation := IsEvacuationReplay(c.ctx)
+		if evacuation {
+			prev, state := readEvacuationProxyRouteFn(c.ctx, proxy.SandboxID)
+			switch state {
+			case localcache.RouteReadFound:
+				// Older specs can lack policy fields. Keep the live policy for
+				// fields the stored request does not explicitly configure.
+				if network == nil || network.AllowPublicTraffic == nil {
+					proxy.AllowPublicTraffic = prev.AllowPublicTraffic
+				}
+				if network == nil || network.MaskRequestHost == nil {
+					proxy.MaskRequestHost = prev.MaskRequestHost
+				}
+				if !proxy.AllowPublicTraffic {
+					proxy.TrafficAccessToken = prev.TrafficAccessToken
+				}
+				if prev.CreatedAt != "" {
+					proxy.CreatedAt = prev.CreatedAt
+				}
+				if prev.SandboxPort != "" {
+					proxy.SandboxPort = prev.SandboxPort
+				}
+			case localcache.RouteReadGone:
+				// Confirmed absent. Use the defaults for a new route.
+			default:
+				// Both public and private routes have metadata to preserve.
+				return fmt.Errorf("read prior proxy route for sandbox %s: inconclusive", proxy.SandboxID)
+			}
+		}
+		if !proxy.AllowPublicTraffic && proxy.TrafficAccessToken == "" {
+			sum := sha256.Sum256([]byte(uuid.NewString()))
+			proxy.TrafficAccessToken = hex.EncodeToString(sum[:])
 		}
 
 		if config.GetConfig().CubeletConf.EnableExposedPort {
 			proxy.ContainerToHostPorts = c.cubeletRspPorts
 		}
 
-		if err := setSandboxProxyMapFn(c.ctx, proxy); err != nil {
-			return err
-		}
-		// A fresh ID is cached nowhere; a rebuild may reuse an ID peers still route.
+		err := setSandboxProxyMapFn(c.ctx, proxy)
+		// A rebuild reuses an ID peers may still route. Invalidate even on
+		// error, since Redis may have applied the write before losing the reply.
 		desiredID := strings.TrimSpace(c.cubeletReq.GetAnnotations()[constants.CubeAnnotationDesiredSandboxID])
-		if IsEvacuationReplay(c.ctx) || desiredID != "" {
+		if evacuation || desiredID != "" {
 			publishSandboxRouteInvalidateFn(c.ctx, proxy.SandboxID)
+		}
+		if err != nil {
+			return err
 		}
 		// Surface the token to the master response only after the proxy
 		// metadata is durably in Redis — avoids the window where API
 		// callers receive a token CubeProxy cannot yet validate.
-		c.masterRsp.TrafficAccessToken = token
+		c.masterRsp.TrafficAccessToken = proxy.TrafficAccessToken
 		return nil
 	}
 	return nil
