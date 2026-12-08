@@ -685,12 +685,6 @@ export interface components {
              * @description CPU in millicores, e.g. 2000 means 2000m.
              */
             cpu?: number | null;
-            /**
-             * @description Replace the default CA bundle environment variable names. Omitted or null
-             *     uses defaults; an empty list disables automatic variables. Names must
-             *     match [A-Za-z_][A-Za-z0-9_]* and accept a PEM bundle file path as their value.
-             */
-            cube_ca_env_vars?: string[] | null;
             /** @description Denied outbound CIDRs for CubeVS egress policy. */
             denyOut?: string[] | null;
             /** @description Container DNS nameservers. */

@@ -63,6 +63,7 @@ interface CreateFormState {
   registryUsername: string;
   registryPassword: string;
   withCubeCa: boolean;
+  withCubeCaEnv: boolean;
 }
 
 const INITIAL_FORM: CreateFormState = {
@@ -88,6 +89,7 @@ const INITIAL_FORM: CreateFormState = {
   registryUsername: '',
   registryPassword: '',
   withCubeCa: true,
+  withCubeCaEnv: true,
 };
 
 /** Split a comma- or newline-separated list into a clean string array. */
@@ -159,6 +161,7 @@ function buildCreateBody(state: CreateFormState): Record<string, unknown> {
   setStr('registryUsername', state.registryUsername);
   setStr('registryPassword', state.registryPassword);
   body.with_cube_ca = state.withCubeCa;
+  body.with_cube_ca_env = state.withCubeCa ? state.withCubeCaEnv : false;
 
   return body;
 }
@@ -534,6 +537,18 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                     onChange={(e) => update('withCubeCa', e.target.checked)}
                   />
                   <span className="text-sm">{t('create.withCubeCa')}</span>
+                </label>
+                <label
+                  className={`flex items-center gap-2 select-none ${form.withCubeCa ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border"
+                    checked={form.withCubeCaEnv}
+                    disabled={!form.withCubeCa}
+                    onChange={(e) => update('withCubeCaEnv', e.target.checked)}
+                  />
+                  <span className="text-sm">{t('create.withCubeCaEnv')}</span>
                 </label>
               </div>
             )}

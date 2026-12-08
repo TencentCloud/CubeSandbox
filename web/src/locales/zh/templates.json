@@ -124,7 +124,8 @@
     "registry": "私有镜像仓库",
     "registryUsername": "仓库用户名",
     "registryPassword": "仓库密码",
-    "withCubeCa": "将 CubeEgress CA 写入 rootfs"
+    "withCubeCa": "将 CubeEgress CA 写入 rootfs",
+    "withCubeCaEnv": "为 Node、Python、curl 和 Cargo 设置运行时 CA 环境变量"
   },
   "delete": {
     "button": "删除模板",

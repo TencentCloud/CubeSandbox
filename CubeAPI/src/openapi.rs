@@ -208,10 +208,9 @@ mod tests {
             .expect("runtime CA option schema");
         assert_eq!(option["type"], serde_json::json!(["boolean", "null"]));
         assert_eq!(checked_in.pointer(pointer), Some(option));
-        let names = "/components/schemas/CreateTemplateRequest/properties/cube_ca_env_vars";
-        let names_schema = generated.pointer(names).expect("CA variable list schema");
-        assert_eq!(names_schema["type"], serde_json::json!(["array", "null"]));
-        assert_eq!(checked_in.pointer(names), Some(names_schema));
+        let removed = "/components/schemas/CreateTemplateRequest/properties/cube_ca_env_vars";
+        assert!(generated.pointer(removed).is_none());
+        assert!(checked_in.pointer(removed).is_none());
     }
 
     #[test]
