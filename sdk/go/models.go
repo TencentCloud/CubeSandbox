@@ -3,7 +3,10 @@
 
 package cubesandbox
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Sandbox is a connected CubeSandbox instance returned by create/connect.
 type Sandbox struct {
@@ -202,6 +205,27 @@ type Result struct {
 	JavaScript   string         `json:"javascript,omitempty"`
 	IsMainResult bool           `json:"is_main_result,omitempty"`
 	Extra        map[string]any `json:"extra,omitempty"`
+}
+
+// UnmarshalJSON reads application/json output from "json", the key the code
+// interpreter sends, and falls back to "json_data". A "json" value that is not
+// an object, such as display(JSON([1, 2])), is ignored rather than dropping the
+// whole result.
+func (r *Result) UnmarshalJSON(data []byte) error {
+	type alias Result
+	var tmp struct {
+		alias
+		JSON json.RawMessage `json:"json"`
+	}
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	var obj map[string]any
+	if json.Unmarshal(tmp.JSON, &obj) == nil && obj != nil {
+		tmp.JSONData = obj
+	}
+	*r = Result(tmp.alias)
+	return nil
 }
 
 type Execution struct {

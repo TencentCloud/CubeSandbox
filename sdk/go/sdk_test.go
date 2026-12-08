@@ -517,6 +517,41 @@ func TestParseLineAcceptsStringTraceback(t *testing.T) {
 	}
 }
 
+func TestParseLineReadsResultJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want any // JSONData["a"]
+	}{
+		// The code interpreter sends application/json output under "json".
+		{"json", `{"type":"result","json":{"a":1},"is_main_result":true}`, float64(1)},
+		{"legacy json_data", `{"type":"result","json_data":{"a":1}}`, float64(1)},
+		{"json wins over json_data", `{"type":"result","json":{"a":1},"json_data":{"a":2}}`, float64(1)},
+		{"null json falls back", `{"type":"result","json":null,"json_data":{"a":2}}`, float64(2)},
+		// display(JSON([1, 2])) sends an array; keep the rest of the result.
+		{"non-object json", `{"type":"result","json":[1,2],"text":"[1, 2]"}`, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var fromCallback Result
+			execution := &Execution{}
+			parseLine(execution, []byte(tc.line), RunCodeOptions{
+				OnResult: func(result Result) { fromCallback = result },
+			})
+
+			if len(execution.Results) != 1 {
+				t.Fatalf("results=%#v", execution.Results)
+			}
+			if got := execution.Results[0].JSONData["a"]; got != tc.want {
+				t.Fatalf("Results[0].JSONData=%#v, want a=%v", execution.Results[0].JSONData, tc.want)
+			}
+			if got := fromCallback.JSONData["a"]; got != tc.want {
+				t.Fatalf("OnResult JSONData=%#v, want a=%v", fromCallback.JSONData, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunCodeUsesProxyNodeIPAndPreservesHost(t *testing.T) {
 	var gotHost string
 	var gotE2BToken string
