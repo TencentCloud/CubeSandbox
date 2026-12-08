@@ -429,3 +429,34 @@ func TestValidateRollbackSandboxRequestRejectsUnsafeSandboxID(t *testing.T) {
 		NewGen:     1,
 	}))
 }
+
+func TestValidateRollbackRootfsSize(t *testing.T) {
+	t.Parallel()
+
+	snap2Gi := &storage.CowSnapshotObject{Name: "tpl-snap-rootfs", SizeBytes: 2 << 30}
+	cur2Gi := &storage.CowSnapshotObject{Name: "sb-1-rootfs-gen0", SizeBytes: 2 << 30}
+	cur4Gi := &storage.CowSnapshotObject{Name: "sb-1-rootfs-gen0", SizeBytes: 4 << 30}
+
+	require.NoError(t, validateRollbackRootfsSize(0, cur2Gi, snap2Gi))
+	require.NoError(t, validateRollbackRootfsSize(2<<30, cur2Gi, snap2Gi))
+
+	// Desired size larger than snapshot must be rejected (no guest ext4 resize on rollback).
+	err := validateRollbackRootfsSize(4<<30, cur4Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support resizing rootfs")
+
+	// Desired size smaller than snapshot must be rejected.
+	err = validateRollbackRootfsSize(1<<30, cur2Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support resizing rootfs")
+
+	// Desired size with unknown snapshot size must fail closed.
+	err = validateRollbackRootfsSize(4<<30, cur4Gi, &storage.CowSnapshotObject{Name: "tpl-snap-rootfs"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "snapshot rootfs size is unknown")
+
+	// Rolling a resized sandbox back to a snapshot of a different size must be rejected.
+	err = validateRollbackRootfsSize(0, cur4Gi, snap2Gi)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rollback does not support changing rootfs size")
+}

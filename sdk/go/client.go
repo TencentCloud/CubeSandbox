@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 type ClientOption func(*Client)
@@ -252,6 +253,13 @@ func (c *Client) createPayload(opts CreateOptions) (map[string]any, error) {
 	}
 	if opts.Memory != nil {
 		payload["memory"] = *opts.Memory
+	}
+	if opts.RootfsSize != "" {
+		rootfsSize := strings.TrimSpace(opts.RootfsSize)
+		if rootfsSize == "" {
+			return nil, fmt.Errorf("cubesandbox: rootfsSize must not be empty")
+		}
+		payload["rootfsSize"] = rootfsSize
 	}
 
 	for key, value := range opts.Extra {

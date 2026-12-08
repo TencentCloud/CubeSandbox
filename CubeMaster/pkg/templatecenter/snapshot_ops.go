@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1861,47 +1860,11 @@ func getSandboxData(ctx context.Context, sandboxID, instanceType string) (*sandb
 	return rsp.Data[0], nil
 }
 
-func resolveSandboxDesiredSizeBytes(ctx context.Context, sandboxInfo *sandboxtypes.SandboxData) (uint64, error) {
-	if sandboxInfo == nil {
-		return 0, nil
-	}
-	if size := parseSystemDiskSizeBytesFromAnnotations(sandboxInfo.Annotations); size > 0 {
-		return size, nil
-	}
-	templateID := strings.TrimSpace(sandboxInfo.TemplateID)
-	if templateID == "" {
-		return 0, nil
-	}
-	req, err := GetTemplateRequest(ctx, templateID)
-	if err != nil {
-		if errors.Is(err, ErrTemplateNotFound) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	return parseSystemDiskSizeBytes(req), nil
-}
-
 func parseSystemDiskSizeBytes(req *sandboxtypes.CreateCubeSandboxReq) uint64 {
-	if req == nil {
-		return 0
+	if q, ok, err := sandbox.BaselineRootfsSize(req); err == nil && ok {
+		return sandbox.EffectiveBackendAllocBytes(q)
 	}
-	return parseSystemDiskSizeBytesFromAnnotations(req.Annotations)
-}
-
-func parseSystemDiskSizeBytesFromAnnotations(annotations map[string]string) uint64 {
-	if annotations == nil {
-		return 0
-	}
-	raw := strings.TrimSpace(annotations[constants.CubeAnnotationsSystemDiskSize])
-	if raw == "" {
-		return 0
-	}
-	value, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return value << 30
+	return 0
 }
 
 func generateSnapshotID() string {

@@ -463,8 +463,10 @@ impl SandboxService {
             liveness_probe,
             cpu,
             memory,
+            rootfs_size,
             ..
         } = body;
+        let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
         }
@@ -580,6 +582,7 @@ impl SandboxService {
             restart_backoff: restart_backoff.map(to_restart_backoff),
             liveness_probe: liveness_probe.as_ref().map(to_liveness_probe),
             resources,
+            rootfs_size,
         };
 
         let resp = self
@@ -1726,7 +1729,11 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         } else {
             s.memory_mb
         },
-        disk_size_mb: Some(0),
+        disk_size_mb: Some(if s.disk_size_mb > 0 {
+            s.disk_size_mb
+        } else {
+            crate::cubemaster::disk_size_mb_from_annotations(&s.annotations)
+        }),
         metadata: optional_metadata(s.labels),
         state: sandbox_state_from_str(&s.status),
         envd_version,
@@ -1736,6 +1743,21 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         allow_internet_access,
         network,
         end_at_status: s.end_at_status,
+    }
+}
+
+fn normalize_optional_rootfs_size(raw: Option<String>) -> AppResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest(
+                    "rootfsSize must not be empty".to_string(),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
     }
 }
 
@@ -2659,6 +2681,7 @@ mod tests {
             liveness_probe: None,
             cpu: None,
             memory: None,
+            rootfs_size: None,
         }
     }
 
@@ -5291,6 +5314,7 @@ mod tests {
             memory_mb: 2048,
             cpu_milli: 0,
             memory_mib: 0,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
@@ -5347,6 +5371,7 @@ mod tests {
             memory_mb: 1024,
             cpu_milli: 0,
             memory_mib: 0,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
             annotations,
             labels: HashMap::new(),
@@ -5374,6 +5399,7 @@ mod tests {
             memory_mb: 537,
             cpu_milli: 500,
             memory_mib: 512,
+            disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
@@ -5497,6 +5523,7 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             resources: None,
+            rootfs_size: None,
         };
 
         // Both false → both fields are omitted (skip_serializing_if = Not::not).
@@ -5623,6 +5650,7 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             resources: None,
+            rootfs_size: None,
         }
     }
 
@@ -5841,6 +5869,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -5933,6 +5962,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6016,6 +6046,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6102,6 +6133,7 @@ mod tests {
                 liveness_probe: None,
                 cpu: None,
                 memory: None,
+                rootfs_size: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -7414,5 +7446,74 @@ mod tests {
         let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
         assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
         assert_eq!(cpu_only.mem, None);
+    }
+
+    #[tokio::test]
+    async fn rootfs_size_forwarded_on_create_and_disk_size_mb_mapped() {
+        let create_body = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let cb = create_body.clone();
+
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox",
+                    post(move |Json(payload): Json<Value>| {
+                        let cb = cb.clone();
+                        async move {
+                            *cb.lock().unwrap() = Some(payload);
+                            Json(serde_json::json!({
+                                "requestID": "req-create",
+                                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                                "sandbox_id": "sb-resized",
+                                "host_id": "host-1",
+                                "host_ip": "10.0.0.1",
+                                "sandbox_ip": "10.0.0.2",
+                                "traffic_access_token": "tok-1",
+                                "ext_info": {}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "requestID": "req-info",
+                            "ret": { "ret_code": 0, "ret_msg": "ok" },
+                            "data": [{
+                                "sandbox_id": "sb-resized",
+                                "host_id": "host-1",
+                                "status": 1,
+                                "template_id": "tpl-1",
+                                "disk_size_mb": 20480,
+                                "containers": [{ "container_id": "sb-resized", "type": "sandbox" }]
+                            }]
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let mut create_req = probe_sandbox();
+        create_req.rootfs_size = Some("20Gi".to_string());
+        service
+            .create_sandbox(create_req)
+            .await
+            .expect("create with rootfs_size should succeed");
+        assert_eq!(
+            create_body
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|v| v.get("rootfs_size"))
+                .and_then(|v| v.as_str()),
+            Some("20Gi")
+        );
+
+        let detail = service
+            .get_sandbox("sb-resized")
+            .await
+            .expect("get_sandbox should succeed");
+        assert_eq!(detail.disk_size_mb, Some(20480));
     }
 }

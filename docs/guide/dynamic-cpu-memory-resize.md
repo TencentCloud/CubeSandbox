@@ -1,41 +1,67 @@
-# Dynamic CPU & Memory Resize
+# Dynamic CPU, Memory & Rootfs Resize
 
-Normally, every sandbox created from a CubeSandbox template inherits the exact CPU and memory baked into that template's MicroVM snapshot. If a workload needs `2C/1G`, `4C/2G`, and `8C/4G` tiers, you would otherwise have to build, distribute, and maintain three separate templates.
+Normally, every sandbox created from a CubeSandbox template inherits the exact CPU, memory, and writable rootfs size baked into that template's snapshot. If a workload needs `2C/1G`, `4C/2G`, `8C/4G`, or a larger writable root disk (`4Gi`, `20Gi`), you would otherwise have to build, distribute, and maintain separate templates for every tier.
 
-With **dynamic CPU and memory resize**, you can declare optional hotplug ceilings (`maxCpu` and `maxMemory`) when building a template, and then specify a larger `cpu` and/or `memory` when creating a sandbox from that template. Sandboxes still restore from the same warm snapshot and hotplug the additional vCPUs and RAM before startup hooks (`postStart`), readiness probes, and SDK commands run.
+With **dynamic CPU, memory, and rootfs resize**:
+
+- **CPU & memory**: declare optional hotplug ceilings (`maxCpu` and `maxMemory`) when building a template, then specify a larger `cpu` and/or `memory` when creating a sandbox from that template.
+- **Writable rootfs**: pass `rootfsSize` directly when creating a sandbox from any template or full snapshot — **no template-side `maxRootfsSize` ceiling or template rebuild is required**.
+
+Sandboxes still restore from the same warm snapshot and expand the requested vCPUs, RAM, and rootfs before startup hooks (`postStart`), readiness probes, and SDK commands run.
 
 ## How It Works
 
-1. **Template build (`POST /templates`)**: The template boots and takes its snapshot at the baseline `cpu` and `memory`, while configuring the MicroVM with hotplug ceilings `maxCpu` and `maxMemory`.
-2. **Baseline sandbox creation**: If you omit `cpu` and `memory` on `POST /sandboxes`, the sandbox restores directly at the template's baseline specification.
-3. **Resized sandbox creation**: If you pass a larger `cpu` and/or `memory` within `[cpu, maxCpu]` and `[memory, maxMemory]`, CubeMaster schedules and places the sandbox using the **resized** capacity requirement, and Cubelet/CubeShim hotplugs the extra vCPUs and memory into the restored VM, updates host and guest cgroups, and exposes the expanded resources to `postStart` hooks and user processes.
+1. **Template build (`POST /templates`)**: The template boots and takes its snapshot at the baseline `cpu`, `memory`, and `writableLayerSize`. For CPU/memory scale-up, optionally configure the MicroVM with hotplug ceilings `maxCpu` and `maxMemory` (rootfs scale-up does not require any ceiling field on the template).
+2. **Baseline sandbox creation**: If you omit `cpu`, `memory`, and `rootfsSize` on `POST /sandboxes`, the sandbox restores directly at the template's baseline specification.
+3. **Resized sandbox creation**:
+   - **CPU / memory**: If you pass a larger `cpu` and/or `memory` within `[cpu, maxCpu]` and `[memory, maxMemory]`, CubeMaster schedules and places the sandbox using the **resized** capacity requirement, and Cubelet/CubeShim hotplugs the extra vCPUs and memory into the restored VM, updates host and guest cgroups, and exposes the expanded resources to `postStart` hooks and user processes.
+   - **Rootfs**: If you pass a larger `rootfsSize`, CubeMaster validates it against the template/snapshot baseline and updates scheduling/quota requirements. Cubelet expands only the new sandbox's private CoW/cloned rootfs volume (leaving the shared template/snapshot untouched), the hypervisor updates the `virtio-blk` capacity and notifies the guest, and `cube-agent` performs online `ext4` expansion before delivering the sandbox.
 
 ## Units, Rules, and Constraints
 
-> **Unit warning**: CPU fields in REST, CLI, Go (`cpu` / `maxCpu`), Python (`cpu_count` / `max_cpu_count`), and Node.js (`cpuCount` / `maxCpuCount`) are in **millicores**, not vCPU counts — pass `2000` for **2 vCPUs**, `4000` for **4 vCPUs**, and `8000` for **8 vCPUs**. Memory fields are in **MiB**.
+> **Unit warning**: CPU fields in REST, CLI, Go (`cpu` / `maxCpu`), Python (`cpu_count` / `max_cpu_count`), and Node.js (`cpuCount` / `maxCpuCount`) are in **millicores**, not vCPU counts — pass `2000` for **2 vCPUs**, `4000` for **4 vCPUs**, and `8000` for **8 vCPUs**. Memory fields are in **MiB**. `rootfsSize` uses **Kubernetes quantity strings** (same syntax as `writableLayerSize`, e.g. `"2560Mi"`, `"4Gi"`, `"20Gi"`).
+
+### CPU & Memory
 
 - **Scale-up only**: Sandbox `cpu` and `memory` must satisfy `template.cpu <= cpu <= template.maxCpu` and `template.memory <= memory <= template.maxMemory`. Scaling below the template baseline is rejected.
 - **Granularity**:
   - `maxCpu` and any overridden sandbox `cpu` must be whole-vCPU multiples of `1000` millicores (for example `2000`, `4000`, `8000`).
   - Memory growth (`maxMemory - template.memory` and `memory - template.memory`) must be a multiple of `128` MiB.
-- **Single-dimension resize**: You can scale only CPU, only memory, or both at the same time. Any omitted dimension stays at the template's baseline value.
+- **Single-dimension resize**: You can scale only CPU, only memory, only rootfs, or any combination in the same `POST /sandboxes` call. Any omitted dimension stays at the template's baseline value.
 - **Architecture**: VM CPU/memory hotplug is supported on **`x86_64` hosts only**. ARM64 hosts reject VM hotplug resize requests.
 - **ACPI memory hotplug slot limit**: Cloud Hypervisor exposes at most **8 ACPI memory hotplug slots** per VM. Each memory scale-up on a VM snapshot consumes one slot, and consumed slots persist across `pause`/`resume` and `commit` into derived VM-snapshot templates. Up to 8 chained memory scale-ups are supported on the same snapshot lineage; a 9th memory growth fails explicitly at restore/resize time (`NoSlotAvailable`). Build from a fresh base template or use an `fs-only` snapshot to reset slots.
-- **Lifecycle persistence**:
-  - `pause` / `resume` preserves the resized CPU and memory.
-  - Cold-boot `restart` boots directly with the resized specification.
-  - `commit` (creating a template or snapshot from a resized sandbox) promotes the resized CPU/memory to the new baseline while retaining the original `maxCpu` / `maxMemory` ceilings, allowing further scale-up up to those ceilings.
+
+### Writable Rootfs (`rootfsSize`)
+
+- **No template ceiling needed**: Templates do not declare a `maxRootfsSize`. You can pass `rootfsSize` against existing templates or full snapshots without rebuilding them.
+- **Scale-up only & idempotency**: `rootfsSize` must be greater than or equal to the template/snapshot baseline rootfs size. Passing a value equal to the baseline is an idempotent no-op; shrinking below the baseline is rejected before placement/restore.
+- **Granularity & ceiling**: Must be a valid Kubernetes quantity string that is a positive multiple of **`512Mi`** and at most **`1Pi`** (for example `"2560Mi"`, `"4Gi"`, `"20Gi"`). Represents the target writable rootfs user quota.
+- **Storage backend & snapshot mode support**:
+  - Supported on **XFS / JFS (`XfsCow`)** and **Cubestor (`HybridStore`)** backends with `ext4` rootfs.
+  - **S3** backend rootfs scale-up is rejected at create time.
+  - **`fs-only` snapshots**: scaling rootfs up when creating from an `fs-only` snapshot is rejected at create time (passing the equal baseline size is allowed as a no-op).
+- **Isolated to the new sandbox**: Only the newly created sandbox's private rootfs volume is expanded; the shared template, snapshot, and sibling sandboxes remain unchanged.
+- **Observability**: Effective rootfs capacity is visible inside the guest (`df -h /`) and reported in sandbox detail/list responses as `diskSizeMB` (Python `disk_size_mb`, Go `DiskSizeMB`).
+- **Node upgrade order**: Compute nodes must run `cube-agent`, hypervisor, `CubeShim`, and `Cubelet` versions that support online rootfs resize before sending `rootfsSize` scale-up requests (older agents fail closed during capability probing).
+
+### Lifecycle Persistence
+
+- `pause` / `resume` preserves resized CPU, memory, and rootfs capacity.
+- Cold-boot `restart` boots directly with the resized CPU, memory, and rootfs specification.
+- `commit` / `create_snapshot` promotes resized CPU, memory, and rootfs capacity to the new baseline (while retaining original `maxCpu` / `maxMemory` ceilings for CPU/memory).
 
 ## Parameter Mapping Across Interfaces
 
-| Operation | REST API (`CubeAPI`) | CLI (`cubemastercli`) | Python SDK | Node.js SDK | Go SDK | Unit |
+| Operation | REST API (`CubeAPI`) | CLI (`cubemastercli`) | Python SDK | Node.js SDK | Go SDK | Unit / Format |
 | --- | --- | --- | --- | --- | --- | --- |
 | Template base CPU | `cpu` | `--cpu` | `cpu_count` | `cpuCount` | `CPU` | Millicores (`2000` = 2 vCPUs) |
 | Template base memory | `memory` | `--memory` | `memory_mb` | `memoryMb` | `Memory` | MiB |
 | Template max CPU | `maxCpu` | `--max-cpu` | `max_cpu_count` | `maxCpuCount` | `MaxCPU` | Millicores (multiple of `1000`) |
 | Template max memory | `maxMemory` | `--max-memory` | `max_memory_mb` | `maxMemoryMb` | `MaxMemory` | MiB (`128` MiB step above base) |
+| Template base rootfs | `writableLayerSize` | `--writable-layer-size` | `writable_layer_size` | `writableLayerSize` | `WritableLayerSize` | Kubernetes quantity (e.g. `"2Gi"`) |
 | Sandbox CPU override | `cpu` | — | `cpu_count` | `cpuCount` | `CPU` | Millicores (multiple of `1000`) |
 | Sandbox memory override | `memory` | — | `memory_mb` | `memoryMb` | `Memory` | MiB (`128` MiB step above base) |
+| Sandbox rootfs override | `rootfsSize` | — | `rootfs_size` | `rootfsSize` | `RootfsSize` | Kubernetes quantity (`512Mi` step, max `1Pi`) |
 
 ## Step 1: Build a Template with Max CPU and Memory
 
@@ -190,13 +216,13 @@ func main() {
 
 :::
 
-## Step 2: Create a Sandbox with Custom CPU and Memory
+## Step 2: Create a Sandbox with Custom CPU, Memory, and Rootfs Size
 
-Once the template is `READY`, create sandboxes at either the baseline size (by omitting CPU/memory) or a scaled-up size within `[cpu, maxCpu]` and `[memory, maxMemory]`.
+Once the template is `READY`, create sandboxes at either the baseline size (by omitting CPU/memory/rootfs fields) or a scaled-up size within `[cpu, maxCpu]`, `[memory, maxMemory]`, and any rootfs size `>=` the baseline in `512Mi` steps up to `1Pi`.
 
 ### REST API (`POST /sandboxes`)
 
-Scale up both CPU and memory to **4 vCPUs / 2048 MiB**:
+Scale up CPU, memory, and writable rootfs to **4 vCPUs / 2048 MiB / 20Gi**:
 
 ```bash
 curl -X POST "http://<cubeapi-host>:3000/sandboxes" \
@@ -206,11 +232,12 @@ curl -X POST "http://<cubeapi-host>:3000/sandboxes" \
     "templateID": "python-resizable",
     "timeout": 300,
     "cpu": 4000,
-    "memory": 2048
+    "memory": 2048,
+    "rootfsSize": "20Gi"
   }'
 ```
 
-You can also scale a single dimension (for example pass only `"memory": 2048` to keep 2 vCPUs, or only `"cpu": 4000` to keep 1024 MiB), or omit both fields to launch at the baseline `2C/1024Mi`.
+You can scale any single dimension independently (for example pass only `"rootfsSize": "20Gi"` on any existing template or full snapshot, only `"memory": 2048`, or only `"cpu": 4000`), or omit all three fields to launch at the template baseline.
 
 ### SDKs
 
@@ -219,17 +246,22 @@ You can also scale a single dimension (for example pass only `"memory": 2048` to
 ```python [Python]
 from cubesandbox import Sandbox
 
-# Scaled-up sandbox: 4 vCPUs / 2048 MiB
+# Scaled-up sandbox: 4 vCPUs / 2048 MiB / 20Gi rootfs
 with Sandbox.create(
     template="python-resizable",
     timeout=300,
-    cpu_count=4000,   # 4 vCPUs (millicores)
-    memory_mb=2048,   # 2048 MiB
+    cpu_count=4000,      # 4 vCPUs (millicores)
+    memory_mb=2048,      # 2048 MiB
+    rootfs_size="20Gi",  # 20Gi writable rootfs (512Mi step, up to 1Pi)
 ) as sb:
-    res = sb.commands.run("nproc && grep MemTotal /proc/meminfo")
+    res = sb.commands.run("nproc && grep MemTotal /proc/meminfo && df -h /")
     print(res.stdout)
 
-# Baseline sandbox: inherits template's 2 vCPUs / 1024 MiB
+# Rootfs-only resize (works on any template/full snapshot without maxCpu/maxMemory)
+with Sandbox.create(template="python-resizable", rootfs_size="20Gi") as sb:
+    print(sb.get_info().disk_size_mb)
+
+# Baseline sandbox: inherits template's 2 vCPUs / 1024 MiB / 2G rootfs
 with Sandbox.create(template="python-resizable", timeout=300) as sb:
     print(sb.commands.run("nproc").stdout)
 ```
@@ -237,16 +269,17 @@ with Sandbox.create(template="python-resizable", timeout=300) as sb:
 ```ts [Node.js]
 import { Sandbox } from "@cubesandbox/sdk";
 
-// Scaled-up sandbox: 4 vCPUs / 2048 MiB
+// Scaled-up sandbox: 4 vCPUs / 2048 MiB / 20Gi rootfs
 const sb = await Sandbox.create({
   template: "python-resizable",
   timeout: 300,
-  cpuCount: 4000, // 4 vCPUs (millicores)
-  memoryMb: 2048, // 2048 MiB
+  cpuCount: 4000,     // 4 vCPUs (millicores)
+  memoryMb: 2048,     // 2048 MiB
+  rootfsSize: "20Gi", // 20Gi writable rootfs (512Mi step, up to 1Pi)
 });
 
 try {
-  const res = await sb.commands.run("nproc && grep MemTotal /proc/meminfo");
+  const res = await sb.commands.run("nproc && grep MemTotal /proc/meminfo && df -h /");
   console.log(res.stdout);
 } finally {
   await sb.kill();
@@ -266,25 +299,23 @@ import (
 
 func main() {
 	ctx := context.Background()
-	client, err := cubesandbox.NewClient()
-	if err != nil {
-		panic(err)
-	}
+	client := cubesandbox.NewClient(cubesandbox.NewConfigFromEnv())
 	defer client.Close()
 
-	// Scaled-up sandbox: 4 vCPUs / 2048 MiB
+	// Scaled-up sandbox: 4 vCPUs / 2048 MiB / 20Gi rootfs
 	sb, err := client.Create(ctx, cubesandbox.CreateOptions{
 		TemplateID: "python-resizable",
-		Timeout:    5 * time.Minute,
+		Timeout:    cubesandbox.DurationPtr(5 * time.Minute),
 		CPU:        cubesandbox.Uint32Ptr(4000), // 4 vCPUs (millicores)
 		Memory:     cubesandbox.Uint32Ptr(2048), // 2048 MiB
+		RootfsSize: "20Gi",                      // 20Gi writable rootfs (512Mi step, up to 1Pi)
 	})
 	if err != nil {
 		panic(err)
 	}
 	defer sb.Kill(ctx)
 
-	res, err := sb.Commands().Run(ctx, "nproc && grep MemTotal /proc/meminfo", cubesandbox.CommandOptions{})
+	res, err := sb.Commands().Run(ctx, "nproc && grep MemTotal /proc/meminfo && df -h /", cubesandbox.CommandOptions{})
 	if err != nil {
 		panic(err)
 	}

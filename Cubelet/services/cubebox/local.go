@@ -216,6 +216,9 @@ func init() {
 				envdHTTPClient: newEnvdHTTPClient(),
 				envdInitPort:   defaultEnvdInitPort,
 			}
+			if preflightSetter, ok := storagePluginObj.(storage.RootfsResizePreflightSetter); ok {
+				preflightSetter.SetRootfsResizePreflight(l.preflightRootfsResizeCapabilities)
+			}
 
 			CubeLog.Info("Start recovering state")
 

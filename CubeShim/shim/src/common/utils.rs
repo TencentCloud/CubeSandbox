@@ -916,6 +916,7 @@ mod tests {
             size: 1024,
             fs_quota: 1024,
             rate_limiter_config: None,
+            need_resize: false,
         }];
         let disk_configs = Utils::restore_disks_config(&disks);
         assert_eq!(disk_configs.len(), disks.len());

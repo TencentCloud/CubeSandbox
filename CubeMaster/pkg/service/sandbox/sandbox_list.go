@@ -357,6 +357,9 @@ func enrichSandboxList(ctx context.Context, items []*types.SandboxBriefData) {
 		}
 		spec, ok := specs[item.SandboxID]
 		if !ok || spec == nil {
+			if item.DiskSizeMB == 0 {
+				item.DiskSizeMB = RootfsDiskSizeMBFromAnnotations(item.Annotations)
+			}
 			continue
 		}
 		if strings.TrimSpace(item.Backend) == "" {
@@ -365,6 +368,11 @@ func enrichSandboxList(ctx context.Context, items []*types.SandboxBriefData) {
 		item.AutoPause = &spec.AutoPause
 		item.AutoResume = &spec.AutoResume
 		item.CubeNetworkConfig = echoNetworkConfig(spec.CubeNetworkConfig)
+		if diskMB := RootfsDiskSizeMB(spec); diskMB > 0 {
+			item.DiskSizeMB = diskMB
+		} else if item.DiskSizeMB == 0 {
+			item.DiskSizeMB = RootfsDiskSizeMBFromAnnotations(item.Annotations)
+		}
 	}
 }
 

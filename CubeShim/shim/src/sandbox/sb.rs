@@ -138,6 +138,13 @@ impl SnapshotFreezeState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRootfsResize {
+    guest_mount_point: String,
+    host_path: String,
+    expected_device_size_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct SandBox {
     id: String,
@@ -164,6 +171,7 @@ pub struct SandBox {
     tx_oom_exited: Option<Sender<()>>,
     oom_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     trace_puller: Arc<Mutex<Option<TracePuller>>>,
+    pending_rootfs_resizes: Vec<PendingRootfsResize>,
 }
 
 /// Absolute container path that stays below `/`. `.` and repeated slashes
@@ -226,6 +234,7 @@ impl SandBox {
             tx_oom_exited: None,
             oom_handle: None,
             trace_puller: Arc::new(Mutex::new(None)),
+            pending_rootfs_resizes: Vec::new(),
         }
     }
 
@@ -710,6 +719,10 @@ impl SandBox {
             self.apply_post_restore_resize().await?;
         }
 
+        if !self.pending_rootfs_resizes.is_empty() {
+            self.apply_post_restore_rootfs_resize().await?;
+        }
+
         if !self.conf.app_snapshot_create {
             //watch oom
             let (sender, handle) = self.watch_oom().await?;
@@ -1103,6 +1116,7 @@ impl SandBox {
     }
 
     async fn boot_vm(&mut self, trace: &Trace) -> CResult<()> {
+        let pending = self.collect_cold_boot_rootfs_resizes()?;
         let config = trace
             .start(telemetry::SPAN_PREPARE_RESOURCE)
             .run(self.prepare_resource())
@@ -1120,6 +1134,7 @@ impl SandBox {
         }
         self.conf.vm_res.snap_cpu = self.conf.vm_res.cpu;
         self.conf.vm_res.snap_memory = self.conf.vm_res.memory;
+        self.pending_rootfs_resizes = pending;
         Ok(())
     }
 
@@ -1142,8 +1157,9 @@ impl SandBox {
     }
 
     async fn restore_vm(&mut self, trace: &Trace) -> CResult<()> {
+        self.pending_rootfs_resizes.clear();
         let stage = trace.start(telemetry::SPAN_PREPARE_SNAPSHOT);
-        let (align_pmem, config) = stage
+        let (align_pmem, config, pending_resizes) = stage
             .run(async {
                 // Ensure the sandbox-specific ivshmem shm file exists when enabled by template annotation.
                 let enable_ivshmem = self.is_ivshmem_enabled();
@@ -1172,9 +1188,12 @@ impl SandBox {
                 ss_req.set_pmems(&align_pmem);
 
                 //ss_file must be treated as a self object.
-                ss_file
-                    .eq(&ss_req)
+                let resizable_disks: Vec<bool> =
+                    self.conf.disk.iter().map(|d| d.need_resize).collect();
+                let resized_indices = ss_file
+                    .eq_for_restore(&ss_req, &resizable_disks)
                     .map_err(|e| format!("snapshot metadata not match:{}", e))?;
+                let pending_resizes = self.collect_pending_rootfs_resizes(&resized_indices)?;
 
                 let snapshot =
                     Utils::get_snapshot_dir(self.conf.snapshot_base.as_str(), snap_cpu, snap_mem);
@@ -1210,12 +1229,13 @@ impl SandBox {
                     ..Default::default()
                 };
 
-                Ok::<_, String>((align_pmem, config))
+                Ok::<_, String>((align_pmem, config, pending_resizes))
             })
             .await?;
 
         let add_missing_virtiofs = !self.guest_mount_restore();
         let fs_configs = Utils::restore_virtiofs_configs(&self.conf.virtiofs);
+        self.pending_rootfs_resizes = pending_resizes;
         let ch = self.ch.as_mut().unwrap().lock().await;
         trace
             .start(telemetry::SPAN_RESTORE_VM)
@@ -2378,6 +2398,110 @@ impl SandBox {
         Ok(())
     }
 
+    fn collect_pending_rootfs_resizes(
+        &self,
+        resized_indices: &[usize],
+    ) -> CResult<Vec<PendingRootfsResize>> {
+        let mut pending = Vec::new();
+        for &i in resized_indices {
+            let Some(d) = self.conf.disk.get(i) else {
+                continue;
+            };
+            let actual = host_disk_size_bytes(&d.path)?;
+            // Align down to 512-byte virtio-blk sector boundary to match hypervisor Block::new.
+            let expected = actual & !511u64;
+            pending.push(PendingRootfsResize {
+                guest_mount_point: Disk::guest_mount_point(i as u32),
+                host_path: d.path.clone(),
+                expected_device_size_bytes: expected,
+            });
+        }
+        Ok(pending)
+    }
+
+    /// On cold boot (e.g. evacuation rootfs-only rebuild), collect only disks
+    /// explicitly marked `need_resize` by Cubelet instead of scanning disk 0 blindly.
+    fn collect_cold_boot_rootfs_resizes(&self) -> CResult<Vec<PendingRootfsResize>> {
+        let mut pending = Vec::new();
+        for (i, d) in self.conf.disk.iter().enumerate() {
+            if !d.need_resize {
+                continue;
+            }
+            if d.fs_type != "ext4" {
+                return Err(format!(
+                    "online rootfs resize is only supported on ext4 disks, got {} for {}",
+                    d.fs_type, d.path
+                ));
+            }
+            let actual = host_disk_size_bytes(&d.path)? & !511u64;
+            pending.push(PendingRootfsResize {
+                guest_mount_point: Disk::guest_mount_point(i as u32),
+                host_path: d.path.clone(),
+                expected_device_size_bytes: actual,
+            });
+        }
+        Ok(pending)
+    }
+
+    async fn apply_post_restore_rootfs_resize(&mut self) -> CResult<()> {
+        let pending = std::mem::take(&mut self.pending_rootfs_resizes);
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "client is None in apply_post_restore_rootfs_resize".to_string())?
+            .lock()
+            .await
+            .clone();
+
+        let details_req = agent::GuestDetailsRequest::default();
+        let mut probe_ctx = self.ctx.clone();
+        probe_ctx.timeout_nano = 15 * 1000 * 1000 * 1000;
+        let details = client
+            .get_guest_details(probe_ctx, &details_req)
+            .await
+            .map_err(|e| format!("probe guest rootfs resize capability failed: {e}"))?;
+        if !details.support_rootfs_resize {
+            return Err(
+                "guest agent does not support online rootfs resize (upgrade cube-agent)".into(),
+            );
+        }
+
+        for item in pending {
+            infof!(
+                self.log,
+                "post-restore online rootfs resize: mount={}, host={}, expected_bytes={}",
+                item.guest_mount_point,
+                item.host_path,
+                item.expected_device_size_bytes
+            );
+            let mut ctx = self.ctx.clone();
+            // Sit above cube-agent's internal 60s FSRESIZE_TIMEOUT so agent-side
+            // timeout/error diagnostics surface before the ttrpc client gives up.
+            ctx.timeout_nano = 70 * 1000 * 1000 * 1000;
+            let req = agent::ResizeRootfsRequest {
+                mount_point: item.guest_mount_point.clone(),
+                expected_device_size_bytes: item.expected_device_size_bytes,
+                ..Default::default()
+            };
+            let resp = client.resize_rootfs(ctx, &req).await.map_err(|e| {
+                format!(
+                    "online rootfs resize failed on {}: {e}",
+                    item.guest_mount_point
+                )
+            })?;
+            infof!(
+                self.log,
+                "post-restore online rootfs resize done: mount={}, device_bytes={}, fs_bytes={}, blocks={}*{}",
+                item.guest_mount_point,
+                resp.device_size_bytes,
+                resp.filesystem_size_bytes,
+                resp.block_count,
+                resp.block_size_bytes
+            );
+        }
+        Ok(())
+    }
+
     async fn store_pause_snapshot_metadata(&self, spec_dir: &str) -> CResult<()> {
         let mut snap_info = SnapshotInfo::new_with_limits(
             self.conf.vm_res.cpu,
@@ -2635,6 +2759,18 @@ fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
         .parse::<IpAddr>()
         .map_err(|_| format!("invalid dns ip {}", entry))?;
     Ok(format!("nameserver {}", ip))
+}
+
+fn host_disk_size_bytes(path: &str) -> CResult<u64> {
+    use std::io::{Seek, SeekFrom};
+
+    // Use lseek(SEEK_END) instead of BLKGETSIZE64 ioctl: it works uniformly for
+    // regular files and block devices (e.g. cubestor NVMe/NBD) and is permitted
+    // by the in-process hypervisor seccomp filter.
+    let mut file =
+        stdfs::File::open(path).map_err(|e| format!("open host rootfs disk {path} failed: {e}"))?;
+    file.seek(SeekFrom::End(0))
+        .map_err(|e| format!("seek host rootfs disk {path} failed: {e}"))
 }
 
 #[cfg(test)]
@@ -3365,5 +3501,53 @@ mod tests {
             .await
             .unwrap_err()
             .contains("frozen for snapshot"));
+    }
+
+    #[test]
+    fn collect_cold_boot_rootfs_resizes_uses_explicit_need_resize_flag() {
+        let dir = std::env::temp_dir().join(format!("shim-ext4-resize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img0 = dir.join("disk0.img");
+        let img1 = dir.join("disk1.img");
+
+        let f0 = std::fs::File::create(&img0).unwrap();
+        f0.set_len(4 * 1024 * 1024).unwrap();
+        let f1 = std::fs::File::create(&img1).unwrap();
+        f1.set_len(8 * 1024 * 1024).unwrap();
+
+        let mut sb = new_ut_sandbox();
+        sb.conf.disk.push(super::Disk {
+            path: img0.to_str().unwrap().to_string(),
+            fs_type: "ext4".to_string(),
+            size: 4 * 1024 * 1024,
+            need_resize: false,
+            ..Default::default()
+        });
+        sb.conf.disk.push(super::Disk {
+            path: img1.to_str().unwrap().to_string(),
+            fs_type: "ext4".to_string(),
+            size: 8 * 1024 * 1024,
+            need_resize: false,
+            ..Default::default()
+        });
+
+        // Without explicit need_resize, cold boot never triggers resize blindly.
+        assert!(sb.collect_cold_boot_rootfs_resizes().unwrap().is_empty());
+
+        // Explicit need_resize on disk 1 targets /run/blk-cube/vdb without guessing disk 0.
+        sb.conf.disk[1].need_resize = true;
+        let pending = sb.collect_cold_boot_rootfs_resizes().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].guest_mount_point, "/run/blk-cube/vdb");
+        assert_eq!(pending[0].expected_device_size_bytes, 8 * 1024 * 1024);
+
+        // Non-ext4 disk marked need_resize fails explicitly.
+        sb.conf.disk[1].fs_type = "xfs".to_string();
+        assert!(sb
+            .collect_cold_boot_rootfs_resizes()
+            .unwrap_err()
+            .contains("only supported on ext4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

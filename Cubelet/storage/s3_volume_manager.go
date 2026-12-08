@@ -112,7 +112,9 @@ func (m *S3Cow) RollbackDeriveNewGen(ctx context.Context, sandboxID, snapshotRoo
 			return nil, err
 		}
 	}
-	return newCowVolume(volumeName, cowKindVolume, gen, devPath), nil
+	vol := newCowVolume(volumeName, cowKindVolume, gen, devPath)
+	vol.Resized = resized
+	return vol, nil
 }
 
 func (m *S3Cow) resizeVolumeIfTooSmall(volumeName string, desiredSizeBytes uint64) (bool, error) {

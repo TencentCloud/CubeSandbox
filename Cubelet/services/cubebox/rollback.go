@@ -218,7 +218,15 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	restored := false
 	defer func() { deactivateRollbackPackageObjects(ctx, backend, refs, restored) }()
 
-	newRootfs, err := storage.DeriveRollbackRootfsFor(prepareCtx, backend, req.GetSandboxID(), refs.Rootfs.Name, req.GetNewGen(), req.GetDesiredSize())
+	if err := validateRollbackRootfsSize(req.GetDesiredSize(), currentRootfs, refs.Rootfs); err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = err.Error()
+		return rsp, nil
+	}
+
+	// Rollback restores the snapshot's committed filesystem without online ext4
+	// resize, so always derive the new generation at the snapshot's native size.
+	newRootfs, err := storage.DeriveRollbackRootfsFor(prepareCtx, backend, req.GetSandboxID(), refs.Rootfs.Name, req.GetNewGen(), 0)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to derive rollback rootfs: %v", err)
@@ -386,6 +394,28 @@ func validateRollbackSandboxRequest(req *cubebox.RollbackSandboxRequest) error {
 	}
 	if req.GetNewGen() == 0 {
 		return fmt.Errorf("new_gen is required")
+	}
+	return nil
+}
+
+// validateRollbackRootfsSize rejects any rollback that would change rootfs size
+// relative to the snapshot's committed filesystem, because rollback restores VM
+// state directly without running guest ext4 resize (and ext4 cannot shrink).
+func validateRollbackRootfsSize(desiredSize uint64, currentRootfs, snapshotRootfs *storage.CowSnapshotObject) error {
+	var snapshotSize uint64
+	if snapshotRootfs != nil {
+		snapshotSize = snapshotRootfs.SizeBytes
+	}
+	if desiredSize > 0 {
+		if snapshotSize == 0 {
+			return fmt.Errorf("rollback does not support resizing rootfs (desired_size=%d): snapshot rootfs size is unknown", desiredSize)
+		}
+		if desiredSize != snapshotSize {
+			return fmt.Errorf("rollback does not support resizing rootfs (desired_size=%d, snapshot_size=%d)", desiredSize, snapshotSize)
+		}
+	}
+	if currentRootfs != nil && currentRootfs.SizeBytes > 0 && snapshotSize > 0 && currentRootfs.SizeBytes != snapshotSize {
+		return fmt.Errorf("rollback does not support changing rootfs size (current_size=%d, snapshot_size=%d)", currentRootfs.SizeBytes, snapshotSize)
 	}
 	return nil
 }

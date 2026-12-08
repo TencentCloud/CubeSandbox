@@ -1604,3 +1604,72 @@ func TestBindSnapshotCreateReplicaEvaluatesEffectiveResizedResourcesForCrossNode
 	require.Error(t, err)
 	assert.False(t, called, "invalid resource override must be rejected before placement")
 }
+
+func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
+	stubSnapshotReadyForNewUse(t)
+	origSource := getSnapshotRestoreSourceFn
+	origDecide := decideRestorePlacementFn
+	t.Cleanup(func() {
+		getSnapshotRestoreSourceFn = origSource
+		decideRestorePlacementFn = origDecide
+	})
+
+	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
+		return &templatecenter.RestoreSource{
+			SnapshotID:                snapshotID,
+			Backend:                   constants.SnapshotBackendXFS,
+			Mode:                      snapshotmode.FsOnly,
+			OriginNodeID:              "node-origin",
+			OriginNodeIP:              "10.0.0.1",
+			InstanceType:              "cubebox",
+			RootfsSizeBytesAtSnapshot: 2 << 30,
+		}, nil
+	}
+
+	placementCalled := false
+	decideRestorePlacementFn = func(context.Context, restoreplace.Input) (*restoreplace.Placement, error) {
+		placementCalled = true
+		return &restoreplace.Placement{NodeID: "node-origin", NodeIP: "10.0.0.1"}, nil
+	}
+
+	templateReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		Volumes: []*types.Volume{{
+			Name: "tmp",
+			VolumeSource: &types.VolumeSource{
+				EmptyDir: &types.EmptyDirVolumeSource{Medium: 0, SizeLimit: "2Gi"},
+			},
+		}},
+		Containers: []*types.Container{{
+			Name:      "main",
+			Resources: &types.Resource{Cpu: "2000m", Mem: "1024Mi"},
+		}},
+	}
+
+	// Scale-up on an fs-only snapshot must be rejected before placement.
+	scaleUpReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		RootfsSize:   "4Gi",
+	}
+	_, _, err := bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", scaleUpReq, templateReq, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "filesystem-only snapshot")
+	assert.False(t, placementCalled, "fs-only rootfs scale-up must fail before placement")
+
+	// Idempotent baseline rootfsSize on an fs-only snapshot is allowed.
+	equalReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+		RootfsSize:   "2Gi",
+	}
+	_, plan, err := bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", equalReq, templateReq, false)
+	require.NoError(t, err)
+	assert.False(t, plan.NeedsResize())
+
+	// Omitting rootfsSize on an fs-only snapshot is allowed.
+	defaultReq := &types.CreateCubeSandboxReq{
+		InstanceType: "cubebox",
+	}
+	_, plan, err = bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", defaultReq, templateReq, false)
+	require.NoError(t, err)
+	assert.False(t, plan.NeedsResize())
+}

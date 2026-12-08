@@ -2680,6 +2680,14 @@ components:
           - string
           - 'null'
           description: Never, OnFailure or Always. Omitted means Never.
+        rootfsSize:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional target rootfs size as a Kubernetes quantity string in 512Mi
+            steps, up to 1Pi (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against
+            the template or snapshot baseline; shrinking is rejected.
         secure:
           type:
           - boolean

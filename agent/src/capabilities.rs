@@ -25,15 +25,23 @@ pub const COMPONENT: &str = "cube-agent";
 /// The agent can freeze and thaw a mounted filesystem, which is what a
 /// filesystem-only snapshot needs.
 pub const CAP_GUEST_FS_FREEZE: &str = "guest.fs_freeze";
+/// The agent can expand a mounted ext4 rootfs online via `ResizeRootfs`.
+pub const CAP_GUEST_FS_RESIZE: &str = "guest.fs_resize";
 
 /// The RPCs backing `guest.fs_freeze`. A test asserts the declaration and the
 /// served surface agree: freeze without thaw would wedge the guest's disk.
 #[cfg(test)]
 pub const FS_FREEZE_RPCS: &[&str] = &["FreezeRootfsRequest", "ThawRootfsRequest"];
 
-/// Capabilities of this build. `fsfreeze` is compiled unconditionally; if it ever
-/// gains a feature gate, gate this entry the same way.
-pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[(CAP_GUEST_FS_FREEZE, 1)];
+/// The RPC backing `guest.fs_resize`.
+#[cfg(test)]
+pub const FS_RESIZE_RPCS: &[&str] = &["ResizeRootfsRequest"];
+
+/// Capabilities of this build. `fsfreeze` and `fsresize` are compiled
+/// unconditionally; if either ever gains a feature gate, gate its entry the
+/// same way.
+pub const STATIC_CAPABILITIES: &[(&str, u32)] =
+    &[(CAP_GUEST_FS_FREEZE, 1), (CAP_GUEST_FS_RESIZE, 1)];
 
 // ── document ─────────────────────────────────────────────────────────────────
 
@@ -102,6 +110,17 @@ mod tests {
         );
         assert!(FS_FREEZE_RPCS.contains(&"FreezeRootfsRequest"));
         assert!(FS_FREEZE_RPCS.contains(&"ThawRootfsRequest"));
+    }
+
+    #[test]
+    fn fs_resize_declaration_matches_the_served_rpc() {
+        let declared_resize = declared(CAP_GUEST_FS_RESIZE).is_some();
+        assert_eq!(
+            declared_resize,
+            FS_RESIZE_RPCS.len() == 1,
+            "guest.fs_resize must be declared when ResizeRootfs is served"
+        );
+        assert!(FS_RESIZE_RPCS.contains(&"ResizeRootfsRequest"));
     }
 
     #[test]

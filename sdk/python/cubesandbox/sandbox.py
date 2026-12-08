@@ -144,6 +144,18 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _normalize_rootfs_size(rootfs_size: str | None) -> str | None:
+    """Validate and trim an optional rootfs size Kubernetes quantity string."""
+    if rootfs_size is None:
+        return None
+    if not isinstance(rootfs_size, str):
+        raise ValueError(f"rootfs_size must be a string, got {type(rootfs_size).__name__}")
+    trimmed = rootfs_size.strip()
+    if not trimmed:
+        raise ValueError("rootfs_size must not be empty")
+    return trimmed
+
+
 class Sandbox:
     """A CubeSandbox code execution environment.
 
@@ -300,6 +312,7 @@ class Sandbox:
         mcp: Dict[str, Any] | None = None,
         cpu_count: int | None = None,
         memory_mb: int | None = None,
+        rootfs_size: str | None = None,
         config: Config | None = None,
         **kwargs: Any,
     ) -> "Sandbox":
@@ -381,6 +394,10 @@ class Sandbox:
             memory_mb: Optional requested memory in MiB (within template
                 ``[memory, maxMemory]`` in 128 MiB steps, x86_64 only). Sent as
                 CubeAPI ``memory``.
+            rootfs_size: Optional target rootfs size as a Kubernetes quantity
+                string in 512 MiB steps, up to 1 PiB (e.g. ``"2560Mi"``,
+                ``"20Gi"``). Scale-up only against the template or snapshot
+                baseline; shrinking is rejected. Sent as CubeAPI ``rootfsSize``.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -442,6 +459,9 @@ class Sandbox:
             payload["cpu"] = cpu_count
         if memory_mb is not None:
             payload["memory"] = memory_mb
+        normalized_rootfs_size = _normalize_rootfs_size(rootfs_size)
+        if normalized_rootfs_size is not None:
+            payload["rootfsSize"] = normalized_rootfs_size
         s = requests.Session()
         for tpl in templates:
             resp = s.post(

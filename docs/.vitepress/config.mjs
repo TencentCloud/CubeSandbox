@@ -249,7 +249,7 @@ export default withMermaid(defineConfig({
                 { text: 'Local & Remote Image Practice', link: '/guide/tutorials/template-build-practice' },
                 { text: 'Environment Variables', link: '/guide/environment-variables' },
                 { text: 'Template Aliases', link: '/guide/template-aliases' },
-                { text: 'Dynamic CPU & Memory Resize', link: '/guide/dynamic-cpu-memory-resize' },
+                { text: 'Dynamic CPU, Memory & Rootfs Resize', link: '/guide/dynamic-cpu-memory-resize' },
                 { text: 'MCP in Sandboxes', link: '/guide/mcp-gateway' }
               ]
             },
@@ -504,7 +504,7 @@ export default withMermaid(defineConfig({
                 { text: '本地与远程镜像实战', link: '/zh/guide/tutorials/template-build-practice' },
                 { text: '环境变量', link: '/zh/guide/environment-variables' },
                 { text: '模板别名', link: '/zh/guide/template-aliases' },
-                { text: '动态调整 CPU 与内存', link: '/zh/guide/dynamic-cpu-memory-resize' },
+                { text: '动态调整 CPU、内存与 Rootfs', link: '/zh/guide/dynamic-cpu-memory-resize' },
                 { text: '在沙箱中使用 MCP', link: '/zh/guide/mcp-gateway' }
               ]
             },

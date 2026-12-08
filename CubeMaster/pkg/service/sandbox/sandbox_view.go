@@ -205,6 +205,7 @@ func sandboxDataFromSpec(sandboxID string, spec *types.CreateCubeSandboxReq) *ty
 	one.Annotations = id.annotations
 	one.NameSpace = id.namespace
 	one.VolumeMounts = id.volumeMounts
+	one.DiskSizeMB = RootfsDiskSizeMB(spec)
 	primary := &types.ContainerInfo{ContainerID: sandboxID, Type: "sandbox"}
 	if c := id.primary; c != nil {
 		primary.Name = c.Name
@@ -288,6 +289,7 @@ func briefFromPauseBinding(rec *pausesnap.Record, spec *types.CreateCubeSandboxR
 	item.Annotations = id.annotations
 	item.NameSpace = id.namespace
 	item.VolumeMounts = id.volumeMounts
+	item.DiskSizeMB = RootfsDiskSizeMB(spec)
 	if c := id.primary; c != nil && c.Resources != nil {
 		item.CpuCount = parseCPUCount(c.Resources.Cpu)
 		item.MemoryMB = parseMemoryMB(c.Resources.Mem)

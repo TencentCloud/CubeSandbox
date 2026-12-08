@@ -3884,3 +3884,27 @@ class TestControlPlaneTimeout:
         assert seen == {999.0}, (
             f"request_timeout above floors should pass through; saw {seen}"
         )
+
+
+class TestRootfsResize:
+    """Tests for rootfs_size parameter forwarding on Sandbox.create."""
+
+    def test_create_forwards_rootfs_size_and_omits_when_none(self):
+        cfg = make_config()
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)) as mock_post:
+            Sandbox.create(template="tpl-test", rootfs_size=" 20Gi ", config=cfg)
+            payload = mock_post.call_args.kwargs["json"]
+            assert payload["rootfsSize"] == "20Gi"
+
+            Sandbox.create(template="tpl-test", config=cfg)
+            payload_omitted = mock_post.call_args.kwargs["json"]
+            assert "rootfsSize" not in payload_omitted
+
+    def test_blank_or_non_string_rootfs_size_raises_value_error(self):
+        cfg = make_config()
+        for bad in ("", "   "):
+            with pytest.raises(ValueError, match="must not be empty"):
+                Sandbox.create(template="tpl-test", rootfs_size=bad, config=cfg)
+        with pytest.raises(ValueError, match="must be a string"):
+            Sandbox.create(template="tpl-test", rootfs_size=20, config=cfg)  # type: ignore[arg-type]
+

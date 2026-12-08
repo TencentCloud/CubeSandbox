@@ -194,15 +194,16 @@ func requestFromSnapshotJSON(raw string) (*sandboxtypes.CreateCubeSandboxReq, er
 
 // RestoreSource is the subset of a snapshot row needed by restoreplace.Decide.
 type RestoreSource struct {
-	SnapshotID          string
-	Backend             string
-	Mode                snapshotmode.Mode
-	RemoteStatus        string
-	OriginNodeID        string
-	OriginNodeIP        string
-	OriginHostFactsJSON string
-	InstanceType        string
-	ExportUUIDs         string
+	SnapshotID                string
+	Backend                   string
+	Mode                      snapshotmode.Mode
+	RemoteStatus              string
+	OriginNodeID              string
+	OriginNodeIP              string
+	OriginHostFactsJSON       string
+	InstanceType              string
+	ExportUUIDs               string
+	RootfsSizeBytesAtSnapshot uint64
 }
 
 // GetSnapshotRestoreSource loads backend, remote_status, origin node and
@@ -216,15 +217,16 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 		return nil, wrapSnapshotNotFound(snapshotID)
 	}
 	return &RestoreSource{
-		SnapshotID:          rec.SnapshotID,
-		Backend:             rec.Backend,
-		Mode:                snapshotmode.Normalize(rec.Mode),
-		RemoteStatus:        rec.RemoteStatus,
-		OriginNodeID:        rec.OriginNodeID,
-		OriginNodeIP:        rec.OriginNodeIP,
-		OriginHostFactsJSON: rec.OriginHostFactsJSON,
-		InstanceType:        rec.InstanceType,
-		ExportUUIDs:         rec.ExportUUIDs,
+		SnapshotID:                rec.SnapshotID,
+		Backend:                   rec.Backend,
+		Mode:                      snapshotmode.Normalize(rec.Mode),
+		RemoteStatus:              rec.RemoteStatus,
+		OriginNodeID:              rec.OriginNodeID,
+		OriginNodeIP:              rec.OriginNodeIP,
+		OriginHostFactsJSON:       rec.OriginHostFactsJSON,
+		InstanceType:              rec.InstanceType,
+		ExportUUIDs:               rec.ExportUUIDs,
+		RootfsSizeBytesAtSnapshot: rec.RootfsSizeBytesAtSnapshot,
 	}, nil
 }
 

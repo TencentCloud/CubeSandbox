@@ -78,7 +78,7 @@ The same OCI image can therefore produce different templates depending on CPU, m
 Templates can declare optional hotplug ceilings so sandboxes restored from the same template snapshot can scale **up** CPU and/or memory at creation time without rebuilding the template:
 
 - **Template creation (`POST /templates`)**: set `maxCpu` (millicores) and/or `maxMemory` (MiB) alongside the baseline `cpu` and `memory`.
-- **Sandbox creation (`POST /sandboxes`)**: pass optional `cpu` (millicores) and/or `memory` (MiB) within the template's `[cpu, maxCpu]` and `[memory, maxMemory]` ranges.
+- **Sandbox creation (`POST /sandboxes`)**: pass optional `cpu` (millicores), `memory` (MiB) within the template's `[cpu, maxCpu]` / `[memory, maxMemory]` ranges, and/or `rootfsSize` (Kubernetes quantity string in `512Mi` steps up to `1Pi`, e.g. `"20Gi"`, no template-side ceiling needed; XFS/JFS and Cubestor backends, supported for templates and full snapshots, rejected for `fs-only` snapshots).
 
 > **Unit note**: Both `cpu`/`maxCpu` in REST/Go and `cpu_count`/`max_cpu_count` (Python) or `cpuCount`/`maxCpuCount` (Node.js) are in **millicores**, not vCPU counts — for example, pass `4000` for **4 vCPUs** and `8000` for **8 vCPUs**.
 
@@ -95,5 +95,5 @@ Templates can declare optional hotplug ceilings so sandboxes restored from the s
 
 - [Create Templates from OCI Image](./tutorials/template-from-image.md) — complete CLI workflow, including probes, progress monitoring, and troubleshooting.
 - [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md) — preserve a sandbox environment and optionally override its create request.
-- [Dynamic CPU & Memory Resize](./dynamic-cpu-memory-resize.md) — declare template `maxCpu`/`maxMemory` ceilings, scale up sandboxes via REST/CLI/SDKs, and understand pre-resize overhead.
+- [Dynamic CPU, Memory & Rootfs Resize](./dynamic-cpu-memory-resize.md) — declare template `maxCpu`/`maxMemory` ceilings, scale up sandbox CPU, memory, and writable rootfs (`rootfsSize`) via REST/CLI/SDKs, and understand pre-resize overhead.
 - [Template Inspection and Request Preview](./template-inspection-and-preview.md) — inspect template state and preview the effective request.
