@@ -141,6 +141,11 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 			constants.CubeAnnotationRuntimeSnapshotID: snapID,
 		},
 	}
+	if candidate, ok := ctx.Value(idleActionKey{}).(IdleCandidate); ok {
+		cubeletReq.Annotations[constants.CubeAnnotationsUpdateAction] = cubebox.UpdateActionIdlePause
+		cubeletReq.Annotations[idleAnnoPolicyID] = candidate.PolicyID
+		cubeletReq.Annotations[idleAnnoNodeID] = candidate.NodeID
+	}
 	if b := strings.TrimSpace(req.Backend); b != "" {
 		cubeletReq.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
@@ -180,6 +185,16 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	}
 	rsp.Ret.RetCode = int(cubeRsp.GetRet().GetRetCode())
 	rsp.Ret.RetMsg = cubeRsp.GetRet().GetRetMsg()
+	if _, guarded := ctx.Value(idleActionKey{}).(IdleCandidate); guarded && rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
+		// Only an explicit pre-action rejection (or old-node unknown action) proves
+		// that the CREATING reservation can be discarded. Ambiguous failures retain it.
+		notStarted := string(cubeRsp.GetExtInfo()[cubebox.ExtIdleActionNotStarted]) == "1"
+		unsupported := cubeRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_InvalidParamFormat && rsp.Ret.RetMsg == "invalid update action"
+		if notStarted || unsupported {
+			pausesnap.Abort(ctx, req.SandboxID, snapID)
+			return rsp
+		}
+	}
 	// Apply volume ref deltas whenever Cubelet returned a response with
 	// ext_info — including explicit Pause failure after a successful Detach
 	// (node 1→0). Timeout / nil-response paths have no ext_info (do not adjust).

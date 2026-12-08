@@ -73,14 +73,17 @@ func TestIdleCandidateAuthorizationRoundTrip(t *testing.T) {
 		return rec
 	}
 	calls := 0
-	patches.ApplyFunc(cubelet.Destroy, func(_ context.Context, ep string, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.Update, func(_ context.Context, ep string, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
 		calls++
+		require.Equal(t, cubebox.UpdateActionIdleDestroy, req.Annotations[constants.CubeAnnotationsUpdateAction])
+		require.Equal(t, "policy", req.Annotations["cube.master.idle.policy_id"])
+		require.Equal(t, "n", req.Annotations["cube.master.idle.node_id"])
 		require.Equal(t, "127.0.0.1", ep)
 		require.Equal(t, "timeout", req.GetAnnotations()[constants.CubeAnnotationsKillReason])
 		if calls == 1 {
 			return nil, errors.New("transient destroy error")
 		}
-		return &cubebox.DestroyCubeSandboxResponse{RequestID: req.RequestID, Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
+		return &cubebox.UpdateCubeSandboxResponse{RequestID: req.RequestID, Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_Success}}, nil
 	})
 	c := sandbox.IdleCandidate{SandboxID: "s", PolicyID: "policy", NodeID: "n"}
 	route := rediskey.SandboxProxy(c.SandboxID)
@@ -136,7 +139,7 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 	patches.ApplyFunc(wrapredis.GetRedis, func() *wrapredis.RedisWrap { return pool })
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
 	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
-		if req.GetAnnotations()[constants.CubeAnnotationsUpdateAction] == "pause" {
+		if req.GetAnnotations()[constants.CubeAnnotationsUpdateAction] == cubebox.UpdateActionIdlePause {
 			pauseCalls++
 			return &cubebox.UpdateCubeSandboxResponse{
 				RequestID: req.RequestID,
@@ -383,4 +386,82 @@ func TestSandboxStatusBatchRejectsMalformedWithoutFailingBatch(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	_, err = sandboxstatus.Get(context.Background(), "sb-ok")
 	require.NoError(t, err)
+}
+
+func TestIdleCandidateRejectionPreservesRunningSandbox(t *testing.T) {
+	for _, action := range []string{"kill", "pause"} {
+		for _, reason := range []string{"active", "old-node", "ambiguous", "nil-response", "nil-ret"} {
+			t.Run(action+"/"+reason, func(t *testing.T) {
+				r := miniredis.RunT(t)
+				pool := wrapredis.GetRedisConnPoolWrap("idle-reject", &config.RedisConf{Nodes: r.Addr(), MaxActive: 4, MaxRetry: 1})
+				defer pool.RedisConnPool.Close()
+				p := gomonkey.NewPatches()
+				defer p.Reset()
+				p.ApplyFuncReturn(wrapredis.GetRedis, pool)
+				p.ApplyFunc(cubelet.GetCubeletAddr, func(s string) string { return s })
+				pausesnap.Init(webhooktest.SnapshotDB(t))
+				defer pausesnap.Init(nil)
+				if action == "kill" {
+					sandbox.SetTimeoutProvider(chainIdlePolicy{})
+				} else {
+					sandbox.SetTimeoutProvider(autoResumeIdlePolicy{})
+				}
+				defer sandbox.SetTimeoutProvider(nil)
+				id := "idle-rejection"
+				route := rediskey.SandboxProxy(id)
+				r.HSet(route, "HostID", "n", "HostIP", "127.0.0.1", "SandboxIP", "192.0.2.1")
+				r.HSet(rediskey.NodeEndpoint(), "n", "127.0.0.1")
+				calls := 0
+				reject := func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
+					calls++
+					require.Equal(t, "policy", req.Annotations["cube.master.idle.policy_id"])
+					require.Equal(t, "n", req.Annotations["cube.master.idle.node_id"])
+					expected := cubebox.UpdateActionIdleDestroy
+					if action == "pause" {
+						expected = cubebox.UpdateActionIdlePause
+					}
+					require.Equal(t, expected, req.Annotations[constants.CubeAnnotationsUpdateAction])
+					if reason == "nil-response" {
+						return nil, nil
+					}
+					if reason == "nil-ret" {
+						return &cubebox.UpdateCubeSandboxResponse{}, nil
+					}
+					if reason == "ambiguous" {
+						return nil, context.DeadlineExceeded
+					}
+					res := &cubebox.UpdateCubeSandboxResponse{Ret: &nodecode.Ret{RetCode: nodecode.ErrorCode_PreConditionFailed, RetMsg: "sandbox became active"}, ExtInfo: map[string][]byte{cubebox.ExtIdleActionNotStarted: []byte("1")}}
+					if reason == "old-node" {
+						res.Ret.RetCode = nodecode.ErrorCode_InvalidParamFormat
+						res.Ret.RetMsg = "invalid update action"
+						res.ExtInfo = nil
+					}
+					return res, nil
+				}
+				p.ApplyFunc(cubelet.Update, reject)
+				p.ApplyFunc(cubelet.UpdateWithTimeout, func(ctx context.Context, ep string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+					return reject(ctx, ep, req)
+				})
+				purges := 0
+				p.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { purges++; return nil })
+				c := sandbox.IdleCandidate{SandboxID: id, NodeID: "n", PolicyID: "policy"}
+				status, _ := sandbox.ProcessIdleCandidate(context.Background(), c)
+				require.Equal(t, http.StatusServiceUnavailable, status)
+				require.True(t, r.Exists(route))
+				require.Zero(t, purges)
+				require.Equal(t, 1, calls)
+				if action == "pause" {
+					_, err := pausesnap.GetBySandbox(context.Background(), id)
+					if reason == "ambiguous" || reason == "nil-response" || reason == "nil-ret" {
+						require.NoError(t, err)
+					} else {
+						require.ErrorIs(t, err, pausesnap.ErrNotFound)
+						status, _ = sandbox.ProcessIdleCandidate(context.Background(), c)
+						require.Equal(t, http.StatusServiceUnavailable, status)
+						require.Equal(t, 2, calls, "a rejected candidate must not leave a binding blocking retries")
+					}
+				}
+			})
+		}
+	}
 }
