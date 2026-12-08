@@ -694,6 +694,202 @@ fn punch_or_zero(fd: RawFd, mut offset: u64, mut len: u64) -> io::Result<()> {
     Ok(())
 }
 
+const CLONE_ABI: u32 = 1;
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+#[repr(C)]
+pub struct CloneV1 {
+    abi_version: u32,
+    clone_volume: Option<
+        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
+    >,
+}
+
+static CLONE: CloneV1 = CloneV1 {
+    abi_version: CLONE_ABI,
+    clone_volume: Some(plugin_clone_volume),
+};
+
+/// Export the v1 clone plugin vtable.
+///
+/// # Safety
+/// If `out` is non-null, it must be valid for writing a `*const CloneV1` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cubestor_shared_plugin_clone_v1(out: *mut *const CloneV1) -> c_int {
+    if out.is_null() {
+        return libc::EINVAL;
+    }
+    *out = &CLONE;
+    0
+}
+
+fn try_ficlone(src_fd: RawFd, dst_fd: RawFd) -> io::Result<bool> {
+    // SAFETY: `FICLONE` takes `src_fd` by value as an `int` argument on `dst_fd`.
+    let rc = unsafe { libc::ioctl(dst_fd, FICLONE as _, src_fd as c_int) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EINVAL | libc::ENOTTY)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+fn try_copy_file_range(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<bool> {
+    let mut off_in: libc::loff_t = 0;
+    let mut off_out: libc::loff_t = 0;
+    let mut rem = len;
+    let mut copied_any = false;
+    while rem > 0 {
+        let chunk = rem.min(1 << 30) as usize;
+        // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_copy_file_range,
+                src_fd,
+                &mut off_in as *mut libc::loff_t,
+                dst_fd,
+                &mut off_out as *mut libc::loff_t,
+                chunk,
+                0 as libc::c_uint,
+            )
+        };
+        if n > 0 {
+            copied_any = true;
+            rem -= n as u64;
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if !copied_any
+            && matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+            )
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+unsafe extern "C" fn plugin_clone_volume(
+    src: *const c_char,
+    dst: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if src.is_null() || dst.is_null() {
+        write_err(err, err_len, "missing volume name");
+        return libc::EINVAL;
+    }
+    let src_name = match CStr::from_ptr(src).to_str() {
+        Ok(text) if valid_volume_name(text) => text,
+        _ => {
+            write_err(err, err_len, "invalid source volume name");
+            return libc::EINVAL;
+        }
+    };
+    let dst_name = match CStr::from_ptr(dst).to_str() {
+        Ok(text) if valid_volume_name(text) => text,
+        _ => {
+            write_err(err, err_len, "invalid destination volume name");
+            return libc::EINVAL;
+        }
+    };
+    if src_name == dst_name {
+        write_err(err, err_len, "clone source and destination must differ");
+        return libc::EINVAL;
+    }
+    let dir = match shared_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            write_err(err, err_len, "shared plugin is not initialized");
+            return libc::EINVAL;
+        }
+    };
+
+    let src_file = match dir.with_fd(|dirfd| {
+        open_at(dirfd, src_name, libc::O_RDONLY | libc::O_CLOEXEC, 0)
+    }) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) => {
+            write_err(err, err_len, &format!("open {src_name}: {error}"));
+            return error.raw_os_error().unwrap_or(libc::EIO);
+        }
+    };
+    let src_len = match src_file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => {
+            write_err(err, err_len, &format!("stat {src_name}: {error}"));
+            return error.raw_os_error().unwrap_or(libc::EIO);
+        }
+    };
+
+    let dst_flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+    let dst_file = match dir.with_fd(|dirfd| open_at(dirfd, dst_name, dst_flags, 0o644)) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) => {
+            write_err(err, err_len, &format!("create {dst_name}: {error}"));
+            return error.raw_os_error().unwrap_or(libc::EIO);
+        }
+    };
+
+    let cleanup = |dst_file: std::fs::File| {
+        drop(dst_file);
+        let _ = dir.with_fd(|dirfd| unlink_name(dirfd, dst_name));
+    };
+
+    if src_len > 0 {
+        let cloned = match try_ficlone(src_file.as_raw_fd(), dst_file.as_raw_fd()) {
+            Ok(true) => true,
+            Ok(false) => match try_copy_file_range(src_file.as_raw_fd(), dst_file.as_raw_fd(), src_len) {
+                Ok(ok) => ok,
+                Err(error) => {
+                    cleanup(dst_file);
+                    write_err(err, err_len, &format!("copy_file_range {src_name} -> {dst_name}: {error}"));
+                    return error.raw_os_error().unwrap_or(libc::EIO);
+                }
+            },
+            Err(error) => {
+                cleanup(dst_file);
+                write_err(err, err_len, &format!("ficlone {src_name} -> {dst_name}: {error}"));
+                return error.raw_os_error().unwrap_or(libc::EIO);
+            }
+        };
+        if !cloned {
+            cleanup(dst_file);
+            write_err(err, err_len, "fast clone unsupported on filesystem");
+            return libc::ENOTSUP;
+        }
+    }
+
+    if let Err(error) = dst_file.sync_data() {
+        cleanup(dst_file);
+        write_err(err, err_len, &format!("fdatasync {dst_name}: {error}"));
+        return error.raw_os_error().unwrap_or(libc::EIO);
+    }
+    drop(dst_file);
+
+    let rc = control_sync_namespace();
+    if rc != 0 {
+        let _ = dir.with_fd(|dirfd| unlink_name(dirfd, dst_name));
+        write_err(err, err_len, "sync namespace failed");
+        return rc;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
