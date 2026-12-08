@@ -231,7 +231,12 @@ still rejects is a mounted ReadWriteOnce artifact PVC with master.replicas>1
 — it cannot attach on several nodes, so the extra replica stays Pending
 forever (a scheduling failure, not a degradation). A ReadWriteMany claim
 (CFS/NFS — TC mounts the master's claim by default) is genuinely shared and
-is neither rejected nor warned.
+is neither rejected nor warned. When the artifact store is on a network/FUSE
+filesystem (such as CFS/NFS), TC keeps intermediate rootfs/ext4 build files on
+its local scratch directory (`CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR`, default
+`/tmp/cubemaster-rootfs-artifacts`) and writes only the final `.ext4` to the
+shared store; size local ephemeral storage accordingly (~2.5x uncompressed
+image size per concurrent build).
 
 ### 9.2 DB locks
 

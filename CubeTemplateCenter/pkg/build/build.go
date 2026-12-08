@@ -136,7 +136,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		}
 	}
 
-	// Step 1: Preflight. Assert mkfs.ext4/truncate/cp (and losetup et al. when
+	// Step 1: Preflight. Assert mkfs.ext4/truncate/resize2fs/e2fsck (and losetup et al. when
 	// loop-mount is enabled) exist and that mkfs.ext4 supports -d BEFORE
 	// spending minutes pulling an image, so a misconfigured host fails fast
 	// at PULLING with a clear message instead of deep inside BUILDING_EXT4.

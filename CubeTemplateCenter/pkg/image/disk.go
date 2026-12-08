@@ -47,7 +47,7 @@ func createExt4ImageStreaming(ctx context.Context, source *PreparedSource, workD
 		return fmt.Errorf("loop mount not available")
 	}
 
-	// Ensure the per-artifact store dir exists (Phase-1 creates it lazily via relocate); otherwise truncate ENOENTs → silent fallback.
+	// Ensure the ext4 parent directory exists (workDir on slow stores, storeDir on local fast stores); otherwise truncate ENOENTs → silent fallback.
 	// 0o700 (owner-only, matching the mount point below): the finished image is a full container rootfs and must not be world-readable on a shared host.
 	if err := os.MkdirAll(filepath.Dir(ext4Path), 0o700); err != nil {
 		return fmt.Errorf("create artifact store dir for streaming: %w", err)

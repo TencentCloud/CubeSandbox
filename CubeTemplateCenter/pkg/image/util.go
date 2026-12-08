@@ -94,7 +94,8 @@ func checkDiskSpace(ctx context.Context, storeDir string, estimatedSizeBytes int
 }
 
 // isLocalFastFS returns true when the filesystem of the given path appears safe
-// for direct rootfs export rather than requiring workDir + relocate.  It is
+// for direct intermediate build work (rootfs export and ext4 creation) rather
+// than building in local workDir and publishing only the final ext4. It is
 // conservative for known network or FUSE filesystems and falls back to the
 // parent directory when the artifact directory has not been created yet.
 func isLocalFastFS(path string) bool {
