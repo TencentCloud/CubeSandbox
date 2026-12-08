@@ -659,6 +659,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/volumes:
+    post:
+      tags:
+      - handlers::sandboxes
+      operationId: attach_sandbox_volume
+      summary: Attach a plugin volume to a running sandbox
+      description: |-
+        Mounts one existing plugin volume into a running sandbox. The same
+        volume, path, and readOnly flag can be sent again and succeeds. A
+        different path or flag is rejected. Pause, resume, and snapshot keep
+        the mount. There is no detach API.
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttachVolumeRequest'
+        required: true
+      responses:
+        '204':
+          description: Volume attached
+        '400':
+          description: Invalid volume id or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox or volume not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Sandbox cannot accept the volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/timeout:
     post:
       tags:
@@ -3345,6 +3396,25 @@ components:
           type:
           - string
           - 'null'
+    AttachVolumeRequest:
+      type: object
+      description: |-
+        Request body for POST /sandboxes/{sandboxID}/volumes.
+
+        `path` is an absolute container path below `/`. `readOnly` defaults to false.
+      required:
+      - volumeID
+      - path
+      properties:
+        volumeID:
+          type: string
+          description: Existing plugin volume id.
+        path:
+          type: string
+          description: Absolute mount path inside the sandbox, below `/`.
+        readOnly:
+          type: boolean
+          description: Mount the volume read-only. Defaults to false.
     SetTimeoutRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/timeout

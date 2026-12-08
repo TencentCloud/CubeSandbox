@@ -131,10 +131,15 @@ fn build_sandbox_routes(state: &AppState, auth_configured: bool) -> Router<AppSt
     with_auth_and_rate_limit(routes, state, auth_configured)
 }
 
-/// Pause / Resume / Connect use the 120s lifecycle budget; keep them off the
-/// default 30s TimeoutLayer.
+/// Pause / Resume / Connect / volume attach use the 120s lifecycle budget;
+/// keep them off the default 30s TimeoutLayer. Attach can mount a cold FUSE
+/// volume, and a 30s cancel leaves the volume's in-flight create count set.
 fn build_e2b_pause_resume_router(state: &AppState, auth_configured: bool) -> Router<AppState> {
     let routes = Router::new()
+        .route(
+            "/sandboxes/:sandboxID/volumes",
+            post(sandboxes::attach_sandbox_volume),
+        )
         .route(
             "/sandboxes/:sandboxID/pause",
             post(sandboxes::pause_sandbox),

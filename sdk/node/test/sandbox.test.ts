@@ -12,6 +12,7 @@ import {
   AuthenticationError,
   SandboxNotFoundError,
   TemplateNotFoundError,
+  VolumeNotFoundError,
 } from "../src/exceptions.js";
 import { NEVER_TIMEOUT, Sandbox } from "../src/index.js";
 import { stubCubeEnv } from "./_env.js";
@@ -634,6 +635,40 @@ describe("Sandbox instance operations", () => {
     await sb.resume(0);
     expect(JSON.parse(requests[0].body.toString())).toEqual({ timeout: 0 });
     sb.close();
+  });
+
+  describe("Sandbox.attachVolume", () => {
+    it("posts the volume id, path, and readOnly flag", async () => {
+      const sb = await createSandbox();
+      setHandler((req) => {
+        expect(req.method).toBe("POST");
+        expect(req.pathname).toBe(`/sandboxes/${SANDBOX_ID}/volumes`);
+        expect(JSON.parse(req.body.toString())).toEqual({
+          volumeID: "vol-1",
+          path: "/data/vol",
+          readOnly: true,
+        });
+        return { status: 204 };
+      });
+
+      await sb.attachVolume("vol-1", "/data/vol", true);
+      expect(requests).toHaveLength(1);
+      sb.close();
+    });
+
+    it("rejects the root path before sending a request", async () => {
+      const sb = await createSandbox();
+      await expect(sb.attachVolume("vol-1", "/")).rejects.toThrow();
+      expect(requests).toHaveLength(0);
+      sb.close();
+    });
+
+    it("maps a missing volume to VolumeNotFoundError", async () => {
+      const sb = await createSandbox();
+      setHandler(() => ({ status: 404, json: { message: "plugin volume not found" } }));
+      await expect(sb.attachVolume("vol-1", "/data/vol")).rejects.toBeInstanceOf(VolumeNotFoundError);
+      sb.close();
+    });
   });
 
   describe("Sandbox.setTimeout", () => {

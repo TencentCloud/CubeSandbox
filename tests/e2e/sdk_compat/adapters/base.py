@@ -102,6 +102,10 @@ class SandboxAdapter(ABC):
     ) -> CodeResult:
         raise NotImplementedError
 
+    def attach_volume(self, volume_id: str, path: str, *, read_only: bool = False) -> None:
+        """Mount an existing plugin volume into this running sandbox."""
+        raise UnsupportedCapability(self.backend, "volume_runtime_attach")
+
     def pause(self, *, timeout: int = 60) -> None:
         raise UnsupportedCapability(self.backend, "pause_resume")
 

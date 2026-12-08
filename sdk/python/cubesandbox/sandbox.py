@@ -20,7 +20,7 @@ from ._config import (
     Config,
     _auth_headers,
 )
-from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError
+from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError, VolumeNotFoundError
 from ._filesystem import Filesystem
 from ._models import (
     Execution,
@@ -38,7 +38,7 @@ from ._policy import (
 from ._pty import Pty
 from ._stream import _parse_line
 from ._transport import build_client
-from ._volume import VolumeMountsArg, _serialize_volume_mounts
+from ._volume import VolumeMountsArg, _resolve_volume_id, _serialize_volume_mounts, _validate_mount_path
 
 JUPYTER_PORT = 49999
 
@@ -101,7 +101,12 @@ def _check_response(resp: requests.Response) -> None:
     if code in (401, 403):
         raise AuthenticationError(msg, code)
     if code == 404:
-        raise (TemplateNotFoundError if "template" in msg.lower() else SandboxNotFoundError)(msg, code)
+        lower = msg.lower()
+        if "template" in lower:
+            raise TemplateNotFoundError(msg, code)
+        if "volume not found" in lower:
+            raise VolumeNotFoundError(msg, code)
+        raise SandboxNotFoundError(msg, code)
     raise ApiError(msg, code)
 
 
@@ -723,6 +728,37 @@ class Sandbox:
         resp = self._session.post(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/resume",
             json=body,
+            timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
+        )
+        _check_response(resp)
+
+    def attach_volume(self, volume, path: str, *, read_only: bool = False) -> None:
+        """POST /sandboxes/:sandboxID/volumes - Mount a volume into this sandbox.
+
+        The volume must already exist. The same volume, path, and read-only
+        flag can be sent again and succeeds. A different path or flag for a
+        volume that is already mounted is rejected.
+
+        Args:
+            volume: A :class:`~cubesandbox.Volume`, :class:`~cubesandbox.VolumeInfo`,
+                or volume id string.
+            path: Absolute path inside the sandbox, below ``/``.
+            read_only: Mount the volume read-only. Defaults to ``False``.
+
+        Raises:
+            ValueError: If ``volume`` or ``path`` is not usable.
+            SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
+            VolumeNotFoundError: If the volume does not exist (HTTP 404).
+            ApiError: If the sandbox is paused, not running, the shim cannot
+                hot-plug, or the volume is already mounted differently (HTTP 409).
+        """
+        volume_id = _resolve_volume_id(volume)
+        mount_path = _validate_mount_path(path)
+        if mount_path == "/":
+            raise ValueError("volume mount path must be below '/'")
+        resp = self._session.post(
+            f"{self._config.api_url}/sandboxes/{self.sandbox_id}/volumes",
+            json={"volumeID": volume_id, "path": mount_path, "readOnly": read_only},
             timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
         )
         _check_response(resp)

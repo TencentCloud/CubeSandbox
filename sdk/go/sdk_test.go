@@ -2351,6 +2351,45 @@ func TestSetTimeoutWireValues(t *testing.T) {
 	}
 }
 
+func TestAttachVolumeWire(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method=%s, want POST", r.Method)
+		}
+		expectedPath := "/sandboxes/" + testSandboxID + "/volumes"
+		if r.URL.Path != expectedPath {
+			t.Errorf("path=%s, want %s", r.URL.Path, expectedPath)
+		}
+		json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL})
+	sb := &Sandbox{client: client, SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "vol-1", "/data/vol", true); err != nil {
+		t.Fatalf("AttachVolume: %v", err)
+	}
+	if got["volumeID"] != "vol-1" || got["path"] != "/data/vol" || got["readOnly"] != true {
+		t.Fatalf("body=%v", got)
+	}
+}
+
+func TestAttachVolumeRejectsBadVolumeID(t *testing.T) {
+	sb := &Sandbox{client: NewClient(Config{APIURL: "http://127.0.0.1"}), SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "..", "/data/vol", false); err == nil {
+		t.Fatal("AttachVolume(..) should return an error")
+	}
+}
+
+func TestAttachVolumeRejectsRoot(t *testing.T) {
+	sb := &Sandbox{client: NewClient(Config{APIURL: "http://127.0.0.1"}), SandboxID: testSandboxID}
+	if err := sb.AttachVolume(context.Background(), "vol-1", "/", false); err == nil {
+		t.Fatal("AttachVolume(/) should return an error")
+	}
+}
+
 func TestSetTimeoutRejectsInvalidNegative(t *testing.T) {
 	client := NewClient(Config{APIURL: "http://unreachable"})
 	sb := &Sandbox{client: client, SandboxID: testSandboxID}
