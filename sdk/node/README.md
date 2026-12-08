@@ -504,7 +504,12 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 | `vol.getInfo(path, options?)` | Get file or directory metadata (`VolumeEntryStat`, with `defaulted` field set) |
 | `vol.exists(path, options?)` | `true` if path exists (`false` on 404) |
 
-Direct volume content reads use `POST /volumes/:id/content-url` and send presigned URLs straight to the object store (read-only; `writeFile`, `makeDir`, `updateMetadata`, and `remove` throw an error).
+Direct volume content reads use `POST /volumes/:id/content-url` and send presigned URLs straight to the object store (read-only; `writeFile`, `makeDir`, `updateMetadata`, and `remove` throw an error):
+
+- **Errors**: missing paths throw `VolumePathNotFoundException`; a missing volume during content calls throws an error matching both `VolumePathNotFoundException` and `VolumeNotFoundError` (`VolumeNotFoundException`); HTTP 401/403 from CubeAPI or the object store throws `AuthenticationException`; unsupported drivers (HTTP 501/500), rate limits (HTTP 429), store/network failures, and invalid listing parameters throw `VolumeException`.
+- **`exists(path)`**: returns `false` on any 404 (both a missing path and a missing volume, matching e2b).
+- **Metadata (`defaulted`)**: `VolumeEntryStat.defaulted` lists every field filled with a default when the store has no `x-amz-meta-*` metadata (`mode` `0o640` for files / `0o750` for directories, `uid`/`gid` `0`, `atime`/`ctime` copied from `mtime`, and Unix epoch `mtime` for implicit prefix-only directories).
+- **Listing limits**: `depth` must be between `1` and `3`, and a single `list()` scans at most `10,000` keys across at most `20` pages.
 
 ### `Sandbox` — instance methods
 

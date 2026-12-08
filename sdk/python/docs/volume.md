@@ -184,8 +184,8 @@ read-only: `write_file`, `make_dir`, `update_metadata` and `remove` raise
 > `vol.get_info(volume_id)` on an instance to manage volumes must call
 > `Volume.list()` / `Volume.get_info(volume_id)` on the class instead.
 >
-> Only this SDK reads content: the official e2b SDK calls `/volumecontent`,
-> which Cube does not serve.
+> Only CubeSandbox SDKs (Python, Go, and Node.js) read content: the official
+> e2b SDK calls `/volumecontent`, which Cube does not serve.
 
 Each call asks CubeAPI for presigned object-store URLs
 (`POST /volumes/{id}/content-url`, behind the normal API authentication), then

@@ -174,6 +174,32 @@ func (f *fakeVolumeContentServer) handleStore(w http.ResponseWriter, r *http.Req
 		}
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/slow.bin") {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		for range 6 {
+			_, _ = w.Write([]byte("chunk-"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/stalled.bin") {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("head"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+		return
+	}
 	if r.URL.Path != "/bucket" {
 		obj, ok := f.objects[strings.TrimPrefix(r.URL.Path, "/bucket/")]
 		if !ok {
@@ -471,5 +497,37 @@ func TestVolumeContentErrors(t *testing.T) {
 		if !errors.Is(callErr, errors.ErrUnsupported) {
 			t.Fatalf("expected ErrUnsupported, got %v", callErr)
 		}
+	}
+}
+
+func TestVolumeIdleTimeoutOnSlowAndStalledDownloads(t *testing.T) {
+	f, _, _ := newFakeVolumeContentServer(t)
+	// Client with a 200ms RequestTimeout must still finish a 360ms slow read
+	// while bytes keep arriving, and abort promptly when a stream stalls even
+	// if ctx carries a much longer deadline.
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	client := NewClient(Config{APIURL: srv.URL, APIKey: "secret-cube-key", RequestTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { _ = client.Close() })
+	vol := client.Volume("vol")
+
+	got, err := vol.ReadFile(context.Background(), "/slow.bin")
+	if noErr(t, err); got != strings.Repeat("chunk-", 6) {
+		t.Fatalf("ReadFile(/slow.bin) = %q", got)
+	}
+
+	origIdle := volumeStreamIdleTimeout
+	volumeStreamIdleTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { volumeStreamIdleTimeout = origIdle })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	stream, err := vol.ReadFileStream(ctx, "/stalled.bin")
+	noErr(t, err)
+	defer stream.Close()
+	_, err = io.ReadAll(stream)
+	if !errors.Is(err, ErrVolume) || time.Since(start) > 2*time.Second {
+		t.Fatalf("stalled stream: err=%v elapsed=%v", err, time.Since(start))
 	}
 }

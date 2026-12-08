@@ -21,17 +21,19 @@ import (
 )
 
 const (
-	// volumeStreamIdleTimeout matches e2b's idle read timeout for streamed
-	// volume downloads; it resets on every Read that produces bytes.
-	volumeStreamIdleTimeout = 60 * time.Second
-	maxVolumeListDepth      = 3
-	maxVolumeListKeys       = 10000
+	maxVolumeListDepth = 3
+	maxVolumeListKeys  = 10000
 	// Stops a store that keeps returning empty truncated pages; the s3 plugin
 	// lists 1000 keys per page, so maxVolumeListKeys needs 10.
 	maxVolumeListPages = 20
 )
 
-var volumeEpoch = time.Unix(0, 0).UTC()
+var (
+	// volumeStreamIdleTimeout matches e2b's idle read timeout for streamed
+	// volume downloads; it resets on every Read that produces bytes.
+	volumeStreamIdleTimeout = 60 * time.Second
+	volumeEpoch             = time.Unix(0, 0).UTC()
+)
 
 // VolumeFileType identifies the kind of entry inside a volume (e2b VolumeFileType).
 type VolumeFileType string
@@ -214,17 +216,49 @@ func (v *Volume) fetchStore(ctx context.Context, httpClient *http.Client, method
 	}
 }
 
+func (v *Volume) storeIdleTimeout() time.Duration {
+	if v.client.controlHTTP.Timeout > 0 {
+		return v.client.controlHTTP.Timeout
+	}
+	return volumeStreamIdleTimeout
+}
+
+// openStoreBody opens a GET response from the object store without a total
+// http.Client.Timeout, bounding both header receipt and subsequent body reads
+// with idleTimeout (in addition to any deadline on ctx).
+func (v *Volume) openStoreBody(ctx context.Context, rawURL, path string, idleTimeout time.Duration) (io.ReadCloser, error) {
+	httpClient := *v.client.controlHTTP
+	httpClient.Timeout = 0
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	headerTimer := time.AfterFunc(idleTimeout, cancel)
+	resp, err := v.fetchStore(streamCtx, &httpClient, http.MethodGet, rawURL, path, false)
+	if !headerTimer.Stop() && err == nil {
+		resp.Body.Close()
+		cancel()
+		return nil, &APIError{Message: fmt.Sprintf("cannot reach the object store at %s: %s", urlHost(rawURL), errTypeName(context.DeadlineExceeded)), Kind: apiErrorKindVolume}
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &volumeStreamReader{
+		body:    resp.Body,
+		cancel:  cancel,
+		timer:   time.AfterFunc(idleTimeout, cancel),
+		timeout: idleTimeout,
+		path:    path,
+		host:    urlHost(rawURL),
+	}, nil
+}
+
 func (v *Volume) fetchBytes(ctx context.Context, rawURL, path string) ([]byte, error) {
-	resp, err := v.fetchStore(ctx, v.client.controlHTTP, http.MethodGet, rawURL, path, false)
+	rc, err := v.openStoreBody(ctx, rawURL, path, v.storeIdleTimeout())
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, &APIError{Message: fmt.Sprintf("reading %s from the object store at %s failed: %s", path, urlHost(rawURL), errTypeName(err)), Kind: apiErrorKindVolume}
-	}
-	return data, nil
+	defer rc.Close()
+	return io.ReadAll(rc)
 }
 
 func (v *Volume) fetchListPage(ctx context.Context, rawURL, path string) (s3ListResult, error) {
@@ -259,41 +293,15 @@ func (v *Volume) ReadFileBytes(ctx context.Context, path string) ([]byte, error)
 }
 
 // ReadFileStream opens a streaming download of path directly from the object
-// store. The caller must Close the returned reader. When ctx has no deadline,
-// reads are bounded by a 60-second idle timeout that resets on every Read.
+// store. The caller must Close the returned reader. Reads are bounded by a
+// 60-second idle timeout (in addition to any deadline on ctx) that resets on
+// every Read that produces bytes.
 func (v *Volume) ReadFileStream(ctx context.Context, path string) (io.ReadCloser, error) {
 	signed, err := v.sign(ctx, volumeContentRequest{Op: "read", Path: path})
 	if err != nil {
 		return nil, err
 	}
-	rawURL := signed.URLs["file"]
-	httpClient := *v.client.controlHTTP
-	httpClient.Timeout = 0
-
-	streamCtx, cancel := context.WithCancel(ctx)
-	var timer *time.Timer
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		timer = time.AfterFunc(volumeStreamIdleTimeout, cancel)
-	}
-	resp, err := v.fetchStore(streamCtx, &httpClient, http.MethodGet, rawURL, path, false)
-	if err != nil {
-		if timer != nil {
-			timer.Stop()
-		}
-		cancel()
-		return nil, err
-	}
-	if timer != nil {
-		timer.Reset(volumeStreamIdleTimeout)
-	}
-	return &volumeStreamReader{
-		body:    resp.Body,
-		cancel:  cancel,
-		timer:   timer,
-		timeout: volumeStreamIdleTimeout,
-		path:    path,
-		host:    urlHost(rawURL),
-	}, nil
+	return v.openStoreBody(ctx, signed.URLs["file"], path, volumeStreamIdleTimeout)
 }
 
 // GetInfo returns metadata for a file or directory inside the volume.

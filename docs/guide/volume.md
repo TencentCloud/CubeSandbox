@@ -509,8 +509,10 @@ Volumes follow **external-reference** semantics — snapshots record the Volume 
 | Mount mismatch on snapshot restore | `ApiError` (400 / `130400`) | `volumeMounts` sent on FromSnap differ from the snapshot's recorded mounts |
 | Runtime attach conflict or invalid state | `ApiError` (409) | Sandbox is paused, or the same Volume is re-attached at a different path or access mode |
 | Rollback after runtime volume attach | `ApiError` (409 / `snapshot_rollback_volume_mounts_changed`) | Sandbox volume mounts changed after the snapshot was taken |
-| Driver does not support direct content read | `VolumeException` (501 / 500) | Builtin drivers and RPC plugins without `Presign` return `501`; binary plugins without `--op presign` return `500` |
-| Direct content read rate-limited | `VolumeException` (429) | CubeMaster caps concurrent `Presign` calls at 32; retry shortly |
+| Driver does not support direct content read | `VolumeException` / `ErrVolume` (501 / 500) | Builtin drivers and RPC plugins without `Presign` return `501`; binary plugins without `--op presign` return `500` |
+| Direct content read rate-limited | `VolumeException` / `ErrVolume` (429) | CubeMaster caps concurrent `Presign` calls at 32; retry shortly |
+| Path or volume not found on direct content read | `VolumePathNotFoundException` / `ErrVolumePathNotFound` (404) | Missing key/prefix, or missing volume (which also matches `VolumeNotFoundError` / `ErrVolumeNotFound`); `exists()` returns `false` on any 404 |
+| Direct content listing limit exceeded | `VolumeException` / `ErrVolume` (400) | `depth` must be 1–3; a single listing scans at most 10,000 keys across 20 pages — list a subdirectory or lower `depth` |
 
 #### Common Deployment & Runtime Issues
 

@@ -253,7 +253,6 @@ const STREAM_IDLE_TIMEOUT_MS = 60_000;
 const MAX_LIST_DEPTH = 3;
 const MAX_LIST_KEYS = 10_000;
 const MAX_LIST_PAGES = 20;
-const EPOCH = new Date(0);
 const UTF8_DECODER = new TextDecoder("utf-8");
 const XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
@@ -337,7 +336,7 @@ function buildEntry(
     defaulted.add(name);
     return fallback;
   };
-  const mtime = field("mtime", parseUnixTime, modified ?? EPOCH);
+  const mtime = field("mtime", parseUnixTime, modified ? new Date(modified.getTime()) : new Date(0));
   if (modified !== null) defaulted.delete("mtime");
   return {
     name: posix.basename(entryPath) || "/",
@@ -350,9 +349,9 @@ function buildEntry(
     }, kind === VolumeFileType.DIRECTORY ? 0o750 : 0o640),
     uid: field("uid", parseStrictInt, 0),
     gid: field("gid", parseStrictInt, 0),
-    atime: field("atime", parseUnixTime, mtime),
+    atime: field("atime", parseUnixTime, new Date(mtime.getTime())),
     mtime,
-    ctime: field("ctime", parseUnixTime, mtime),
+    ctime: field("ctime", parseUnixTime, new Date(mtime.getTime())),
     defaulted,
   };
 }
@@ -637,11 +636,30 @@ export class Volume extends VolumeInfo {
   }
 
   private async fetchStoreBytes(url: string, path: string, requestTimeoutMs?: number): Promise<Uint8Array> {
-    const resp = (await this.fetchStore("GET", url, path, { requestTimeoutMs }))!;
+    const idle = createIdleTimeout(requestTimeoutMs ?? this._config.requestTimeoutMs);
     try {
-      return new Uint8Array(await resp.arrayBuffer());
+      const resp = (await this.fetchStore("GET", url, path, { signal: idle.signal }))!;
+      if (!resp.body) return new Uint8Array(0);
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for await (const chunk of resp.body as unknown as AsyncIterable<Uint8Array>) {
+        idle.reset();
+        const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        chunks.push(buf);
+        total += buf.byteLength;
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.byteLength;
+      }
+      return out;
     } catch (err) {
+      if (err instanceof CubeSandboxError) throw err;
       throw new VolumeException(`reading ${path} from the object store at ${safeHost(url)} failed: ${err instanceof Error ? err.name : "Error"}`);
+    } finally {
+      idle.clear();
     }
   }
 

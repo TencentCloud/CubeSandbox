@@ -107,6 +107,28 @@ beforeAll(async () => {
         res.write("x".repeat(10), () => res.socket?.destroy());
         return;
       }
+      if (url.pathname.endsWith("/slow.bin")) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        let sent = 0;
+        const timer = setInterval(() => {
+          if (res.destroyed) {
+            clearInterval(timer);
+            return;
+          }
+          res.write("chunk-");
+          if (++sent === 6) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 60);
+        res.on("close", () => clearInterval(timer));
+        return;
+      }
+      if (url.pathname.endsWith("/stalled.bin")) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.write("head");
+        return;
+      }
       if (url.pathname !== "/bucket") {
         const entry = objects[decodeURIComponent(url.pathname.slice("/bucket/".length))];
         if (!entry) return send(res, req.method, 404, "<Error><Message>The specified key does not exist.</Message></Error>");
@@ -325,5 +347,19 @@ describe("Volume content (presigned direct reads)", () => {
     ]) {
       await expect(call()).rejects.toThrow(/read-only/);
     }
+  });
+
+  it("uses idle timeout for non-stream reads and clones defaulted Date instances", async () => {
+    const vol = makeVol();
+    // 6 chunks x 60ms = 360ms > 200ms requestTimeoutMs, but each chunk resets the idle timer.
+    expect(await vol.readFile("/slow.bin", { requestTimeoutMs: 200 })).toBe("chunk-".repeat(6));
+    await expect(vol.readFile("/stalled.bin", { requestTimeoutMs: 150 })).rejects.toBeInstanceOf(VolumeException);
+
+    const a = await vol.getInfo("/implicit");
+    a.mtime.setTime(123456);
+    expect(a.atime.getTime()).toBe(0);
+    expect(a.ctime.getTime()).toBe(0);
+    const b = await vol.getInfo("/implicit");
+    expect(b.mtime.getTime()).toBe(0);
   });
 });

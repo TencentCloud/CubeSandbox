@@ -509,8 +509,10 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 | 快照恢复挂载不匹配 | `ApiError`（400 / `130400`） | 从 VM 快照创建时传入的 `volumeMounts` 与快照原始挂载不一致 |
 | 运行中热插冲突或状态不符 | `ApiError`（409） | 沙箱处于暂停态，或同一卷使用了不同路径/读写模式重复热插 |
 | 快照后新增热插卷再回滚 | `ApiError`（409 / `snapshot_rollback_volume_mounts_changed`） | 快照后沙箱挂载列表已变更，无法直接回滚到旧快照 |
-| 驱动不支持直读卷内容 | `VolumeException`（501 / 500） | builtin 驱动或未实现 `Presign` 的 rpc 插件返回 `501`；未实现 `--op presign` 的 binary 插件返回 `500` |
-| 直读卷内容触发限流 | `VolumeException`（429） | CubeMaster 同时最多执行 32 个 `Presign` 请求，超限后稍后重试 |
+| 驱动不支持直读卷内容 | `VolumeException` / `ErrVolume`（501 / 500） | builtin 驱动或未实现 `Presign` 的 rpc 插件返回 `501`；未实现 `--op presign` 的 binary 插件返回 `500` |
+| 直读卷内容触发限流 | `VolumeException` / `ErrVolume`（429） | CubeMaster 同时最多执行 32 个 `Presign` 请求，超限后稍后重试 |
+| 直读卷内容路径或卷不存在 | `VolumePathNotFoundException` / `ErrVolumePathNotFound`（404） | 路径不存在或卷不存在（卷不存在时同时匹配 `VolumeNotFoundError` / `ErrVolumeNotFound`）；`exists()` 对所有 404 返回 `false` |
+| 直读列举超出限制 | `VolumeException` / `ErrVolume`（400） | `depth` 须为 1–3，单次列举最多扫描 10,000 个 key、最多 20 页，可改为列举子目录或减小 `depth` |
 
 #### 部署与运行时排障
 
