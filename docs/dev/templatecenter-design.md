@@ -13,8 +13,9 @@ control plane. TC takes over the data-plane half of that work.
 
 The split exists for three reasons:
 
-- **Privilege isolation.** Building needs root (`umoci unpack` preserving
-  uid/gid, `mkfs.ext4`, loop devices). Keeping that out of the process that
+- **Privilege isolation.** The loop-mount and rootfs-directory builds need root
+  (`umoci unpack` preserving uid/gid, loop devices); only the layer-stream
+  build (§5.4) runs unprivileged. Keeping that out of the process that
   answers public API calls shrinks the blast radius.
 - **Resource isolation.** A build spikes CPU/IO; the control plane's latency
   SLO should not depend on how many builds are running.
@@ -167,7 +168,8 @@ loop device, or privileges). Set
 When `mke2fs` is older or an image uses features `mke2fs -d -` cannot preserve
 (non-`security.capability` xattrs, non-regular held hook targets or non-directory
 ancestors, unresolvable cross-layer hard links, or scan-budget overflow), TC
-falls back automatically to the loop-mount or rootfs-directory build.
+falls back automatically to the loop-mount or rootfs-directory build. Those
+fallbacks need root, so in an unprivileged (`CapEff=0`) pod such a build fails.
 
 ## 6. Security
 

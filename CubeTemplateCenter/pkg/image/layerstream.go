@@ -31,8 +31,6 @@ import (
 const (
 	whiteoutPrefix = ".wh."
 	opaqueMarker   = ".wh..wh..opq"
-	// heldFileMaxBytes bounds the files kept in memory for the post-export hook.
-	heldFileMaxBytes = 64 << 20
 	// minLayerStreamImageBytes keeps tiny images above mke2fs's minimum ext4 size;
 	// the file is sparse and resize2fs -M shrinks it back down.
 	minLayerStreamImageBytes = 64 << 20
@@ -271,8 +269,8 @@ func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan
 				continue
 			}
 			if owner, claimed := plan.owner[e.path]; claimed {
-				if owner == layer && plan.unsupported == "" {
-					plan.unsupported = e.path + ": duplicate entry in layer"
+				if owner == layer && plan.unsupported == "" && !sameDir(plan.dirHdr[e.path], e) {
+					plan.unsupported = e.path + ": conflicting duplicate entry in layer"
 				}
 				continue
 			}
@@ -330,20 +328,25 @@ func resolveLayers(scans [][]scanEntry, heldPaths, heldDirs []string) *layerPlan
 	return plan
 }
 
-type heldEntry struct {
-	hdr  *tar.Header
-	data []byte
+// sameDir reports whether e repeats, with the same metadata, the directory
+// already recorded as prev; pass 2 emits each directory once.
+func sameDir(prev *tar.Header, e scanEntry) bool {
+	return prev != nil && e.kind == kindDir && !e.lossy &&
+		prev.Mode == e.hdr.Mode && prev.Uid == e.hdr.Uid && prev.Gid == e.hdr.Gid &&
+		prev.ModTime.Equal(e.hdr.ModTime) && prev.PAXRecords[keptXattr] == e.hdr.PAXRecords[keptXattr]
 }
 
 // flatStream writes the flattened rootfs as one tar stream: every directory is
-// emitted before its children, with its final metadata.
+// emitted before its children, with its final metadata. Held files are written
+// to scratch instead, for the post-export hook.
 type flatStream struct {
 	tw       *tar.Writer
 	plan     *layerPlan
 	emitted  map[string]bool
 	hold     map[string]bool
 	holdDirs []string
-	held     map[string]*heldEntry
+	held     map[string]*tar.Header
+	scratch  string
 	buf      []byte
 }
 
@@ -394,15 +397,11 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 			if !isRegularTypeflag(hdr.Typeflag) {
 				return fmt.Errorf("%w: held path %s has type %c", errLayerStreamUnsupported, p, hdr.Typeflag)
 			}
-			if hdr.Size > heldFileMaxBytes {
-				return fmt.Errorf("%w: %s is %d bytes", errLayerStreamUnsupported, p, hdr.Size)
-			}
-			data, err := io.ReadAll(tr)
-			if err != nil {
+			if err := s.writeHeld(p, tr); err != nil {
 				return err
 			}
 			h := *hdr
-			s.held[p] = &heldEntry{hdr: &h, data: data}
+			s.held[p] = &h
 			continue
 		}
 		if err := s.ensureParents(p); err != nil {
@@ -425,6 +424,10 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 			if !s.emitted[h.Linkname] {
 				return fmt.Errorf("%w: hard link %s -> %s", errLayerStreamUnsupported, p, h.Linkname)
 			}
+			// libarchive honors a non-zero size on header-only entries.
+			h.Size = 0
+		case tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+			h.Size = 0
 		}
 		if err := s.tw.WriteHeader(&h); err != nil {
 			return err
@@ -438,25 +441,32 @@ func (s *flatStream) copyLayer(layer int, r io.Reader) error {
 	}
 }
 
-// runHeldThroughHook materializes the held files (and any existing held
-// directories the hook looks for) under a scratch directory, runs the
-// post-export hook there, and emits the result, keeping the original ownership
-// and mode of held files.
-func (s *flatStream) runHeldThroughHook(ctx context.Context, scratch string, postExport func(context.Context, string) error) error {
+func (s *flatStream) writeHeld(p string, r io.Reader) error {
+	full := filepath.Join(s.scratch, p)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// runHeldThroughHook adds the held directories the hook looks for to scratch,
+// runs the post-export hook there, and emits the result, keeping the original
+// ownership and mode of held files.
+func (s *flatStream) runHeldThroughHook(ctx context.Context, postExport func(context.Context, string) error) error {
+	scratch := s.scratch
 	for _, d := range s.holdDirs {
 		if s.emitted[d] {
 			if err := os.MkdirAll(filepath.Join(scratch, d), 0o755); err != nil {
 				return err
 			}
-		}
-	}
-	for p, e := range s.held {
-		full := filepath.Join(scratch, p)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, e.data, 0o644); err != nil {
-			return err
 		}
 	}
 	if postExport != nil {
@@ -483,10 +493,9 @@ func (s *flatStream) runHeldThroughHook(ctx context.Context, scratch string, pos
 		if err != nil {
 			return err
 		}
-		held := s.held[p]
 		var h tar.Header
-		if held != nil {
-			h = *held.hdr
+		if held := s.held[p]; held != nil {
+			h = *held
 		} else {
 			h = tar.Header{Mode: int64(info.Mode().Perm())}
 		}
@@ -598,6 +607,11 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 			return fmt.Errorf("%w: %w", errLayerStreamUnsupported, err)
 		}
 	}
+	scratch, err := os.MkdirTemp(workDir, "hook-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
 	sink, wait, err := startMke2fs(ctx, ext4Path, imageSize)
 	if err != nil {
 		return err
@@ -608,7 +622,8 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 		emitted:  map[string]bool{},
 		hold:     normalizePathSet(heldPaths),
 		holdDirs: normalizeDirList(heldDirs),
-		held:     map[string]*heldEntry{},
+		held:     map[string]*tar.Header{},
+		scratch:  scratch,
 		buf:      make([]byte, nativeCopyBufferSize),
 	}
 	// Pass 2: emit the survivors bottom-up, then the hook output.
@@ -625,19 +640,17 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 			}
 			_ = os.Remove(fetches[i].path)
 		}
-		scratch, err := os.MkdirTemp(workDir, "hook-*")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(scratch)
-		if err := stream.runHeldThroughHook(ctx, scratch, postExport); err != nil {
+		if err := stream.runHeldThroughHook(ctx, postExport); err != nil {
 			return err
 		}
 		return stream.tw.Close()
 	}()
 	if streamErr != nil {
 		sink.CloseWithError(streamErr)
-		_ = wait()
+		// mke2fs's own error (with its output) usually names the real cause.
+		if werr := wait(); werr != nil && !errors.Is(streamErr, werr) {
+			streamErr = errors.Join(streamErr, werr)
+		}
 		return streamErr
 	}
 	_ = sink.Close()

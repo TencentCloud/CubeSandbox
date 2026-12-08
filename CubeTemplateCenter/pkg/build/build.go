@@ -887,7 +887,6 @@ func artifactDataExists(artifact *models.RootfsArtifact, statS3 func() (bool, er
 func postExportHeldPaths() (paths, dirs []string) {
 	paths = []string{
 		"etc/passwd",
-		"etc/group",
 		strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"),
 	}
 	paths = append(paths, cube_egress_ca.BundleFiles()...)

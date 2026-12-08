@@ -28,6 +28,7 @@ type tarEntry struct {
 	body     string
 	linkname string
 	xattr    map[string]string
+	size     int64 // overrides len(body) in the header
 }
 
 func buildLayer(t *testing.T, entries ...tarEntry) []byte {
@@ -36,6 +37,9 @@ func buildLayer(t *testing.T, entries ...tarEntry) []byte {
 	tw := tar.NewWriter(&buf)
 	for _, e := range entries {
 		h := &tar.Header{Name: e.name, Typeflag: e.typ, Mode: e.mode, Uid: e.uid, Size: int64(len(e.body)), Linkname: e.linkname}
+		if e.size != 0 {
+			h.Size = e.size
+		}
 		if e.typ == tar.TypeChar {
 			h.Devmajor, h.Devminor = 1, 3
 		}
@@ -74,7 +78,7 @@ func TestFlattenLayersStream(t *testing.T) {
 		buildLayer(t,
 			tarEntry{name: "usr/", typ: tar.TypeDir, mode: 0o755, uid: 7},
 			tarEntry{name: "usr/bin/tool", typ: tar.TypeReg, mode: 0o4755, uid: 1234, body: "v2", xattr: map[string]string{"security.capability": "cap"}},
-			tarEntry{name: "usr/bin/hard", typ: tar.TypeLink, mode: 0o100755, linkname: "usr/bin/tool"},
+			tarEntry{name: "usr/bin/hard", typ: tar.TypeLink, mode: 0o100755, linkname: "usr/bin/tool", size: 5},
 			tarEntry{name: "lib/base-hard", typ: tar.TypeLink, mode: 0o100644, linkname: "lib/base"},
 			tarEntry{name: "usr/bin/sym", typ: tar.TypeSymlink, linkname: "tool"},
 			tarEntry{name: "dev/null2", typ: tar.TypeChar, mode: 0o644},
@@ -92,17 +96,16 @@ func TestFlattenLayersStream(t *testing.T) {
 		t.Fatalf("unexpected unsupported plan: %q", plan.unsupported)
 	}
 	s := flattenLayers(t, &out, plan, heldPaths, nil, layers)
-	scratch := t.TempDir()
 	hook := func(_ context.Context, dir string) error {
 		if _, err := os.Stat(filepath.Join(dir, "etc/passwd")); err != nil {
 			return err
 		}
+		if err := os.MkdirAll(filepath.Join(dir, "usr/local/bin"), 0o755); err != nil {
+			return err
+		}
 		return os.WriteFile(filepath.Join(dir, "usr/local/bin/envd"), []byte("envd"), 0o755)
 	}
-	if err := os.MkdirAll(filepath.Join(scratch, "usr/local/bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.runHeldThroughHook(context.Background(), scratch, hook); err != nil {
+	if err := s.runHeldThroughHook(context.Background(), hook); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.tw.Close(); err != nil {
@@ -146,7 +149,7 @@ func TestFlattenLayersStream(t *testing.T) {
 		h.PAXRecords["SCHILY.xattr.security.capability"] != "cap" {
 		t.Errorf("usr/bin/tool = %+v body %q", h, bodies["usr/bin/tool"])
 	}
-	if h := got["usr/bin/hard"]; h == nil || h.Typeflag != tar.TypeLink || h.Linkname != "usr/bin/tool" || h.Mode != 0o755 {
+	if h := got["usr/bin/hard"]; h == nil || h.Typeflag != tar.TypeLink || h.Linkname != "usr/bin/tool" || h.Mode != 0o755 || h.Size != 0 {
 		t.Errorf("hard link = %+v", h)
 	}
 	if h := got["lib/base-hard"]; h == nil || h.Typeflag != tar.TypeLink || h.Linkname != "lib/base" || h.Mode != 0o644 {
@@ -183,7 +186,8 @@ func flattenLayers(t *testing.T, w io.Writer, plan *layerPlan, heldPaths, heldDi
 		emitted:  map[string]bool{},
 		hold:     normalizePathSet(heldPaths),
 		holdDirs: normalizeDirList(heldDirs),
-		held:     map[string]*heldEntry{},
+		held:     map[string]*tar.Header{},
+		scratch:  t.TempDir(),
 		buf:      make([]byte, 4096),
 	}
 	for i, l := range layers {
@@ -241,6 +245,10 @@ func TestResolveLayersEdgeCases(t *testing.T) {
 	if _, ok := p.owner["d/old"]; ok || p.owner["d/new"] != 2 || p.owner["d"] != 2 {
 		t.Fatalf("dir->file->dir plan = %v", p.owner)
 	}
+	sameDirTwice := buildLayer(t, tarEntry{name: "d/", typ: tar.TypeDir, mode: 0o755}, tarEntry{name: "d/", typ: tar.TypeDir, mode: 0o755})
+	if p := planFor(t, nil, nil, sameDirTwice); p.unsupported != "" {
+		t.Fatalf("identical repeated directory must stay supported: %q", p.unsupported)
+	}
 
 	heldPaths := []string{"etc/passwd", "etc/ssl/certs/ca-certificates.crt"}
 	heldDirs := []string{"usr/local/share/ca-certificates"}
@@ -253,6 +261,27 @@ func TestResolveLayersEdgeCases(t *testing.T) {
 			name:    "duplicate in layer",
 			entries: []tarEntry{{name: "etc/a", typ: tar.TypeReg, mode: 0o644}, {name: "etc/a", typ: tar.TypeReg, mode: 0o644}},
 			want:    "duplicate",
+		},
+		{
+			name:    "conflicting duplicate dir",
+			entries: []tarEntry{{name: "d/", typ: tar.TypeDir, mode: 0o755}, {name: "d/", typ: tar.TypeDir, mode: 0o700}},
+			want:    "duplicate",
+		},
+		{
+			name: "lossy duplicate dir",
+			entries: []tarEntry{
+				{name: "d/", typ: tar.TypeDir, mode: 0o755},
+				{name: "d/", typ: tar.TypeDir, mode: 0o755, xattr: map[string]string{"security.selinux": "l"}},
+			},
+			want: "duplicate",
+		},
+		{
+			name: "capability duplicate dir",
+			entries: []tarEntry{
+				{name: "d/", typ: tar.TypeDir, mode: 0o755},
+				{name: "d/", typ: tar.TypeDir, mode: 0o755, xattr: map[string]string{"security.capability": "c"}},
+			},
+			want: "duplicate",
 		},
 		{
 			name:    "held symlink",
@@ -334,7 +363,7 @@ func buildStreamExt4(t *testing.T, img string, est int64, heldPaths []string, ho
 	}
 	s := flattenLayers(t, sink, plan, heldPaths, nil, layers)
 	if hook != nil {
-		if err := s.runHeldThroughHook(ctx, t.TempDir(), hook); err != nil {
+		if err := s.runHeldThroughHook(ctx, hook); err != nil {
 			t.Fatal(err)
 		}
 	}

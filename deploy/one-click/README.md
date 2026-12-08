@@ -792,6 +792,7 @@ One-of-two commands:
 
 Conditional commands:
 
+- CubeTemplateCenter builds template ext4 images without privileges only when the host `mke2fs` is `e2fsprogs >= 1.47.1` built with libarchive (for example Ubuntu 26.04 `e2fsprogs` + `libarchive13t64`). Older hosts still work through the slower loop-mount or rootfs-directory build.
 - If `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` is enabled and `/etc/docker/daemon.json` already exists, `python3` is required.
 - If the packaged `Cubelet/config/config.toml` enables `storage_backend = "cubecow"`, one-click also checks:
   `mkfs.ext4`, `mount`, `umount`, `losetup`
