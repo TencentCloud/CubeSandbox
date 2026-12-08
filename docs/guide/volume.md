@@ -158,6 +158,8 @@ volumeS3:
   # extraOpts: -ouse_path_request_style
 ```
 
+> When disabling built-in MinIO, also configure `cubeCubestor.storage.bucket` and credentials if you use Cubestor (see [Cubestor Service](./cross-node-snapshot/cubestor.md#external-object-store)), or set `cubeCubestor.enabled: false`.
+
 #### Common S3-Compatible Provider Endpoints
 
 | Provider | `ENDPOINT` | `REGION` |

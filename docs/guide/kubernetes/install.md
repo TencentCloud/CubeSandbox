@@ -173,9 +173,9 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 
 To export sandbox-lifecycle spans to an external OTLP/gRPC receiver, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the per-component `env` arrays — see [8.4 Tracing configuration](#_8-4-tracing-configuration).
 
-**Cross-node storage (optional)**
+**Cross-node storage**
 
-By default sandboxes use node-local XFS and stay pinned to their origin node. If you need cross-node pause/resume or migration, enable Cubestor or JuiceFS during the **initial install** (to avoid draining compute nodes later) — see [8.5 Cross-node storage configuration](#_8-5-cross-node-storage-configuration).
+Cubestor is enabled by default (create templates with `--backend cubestor` for cross-node snapshots and pause/resume). To turn it off, switch to JuiceFS, or use external object storage, see [8.5 Cross-node storage configuration](#_8-5-cross-node-storage-configuration).
 
 
 ## 5. Helm install
@@ -396,19 +396,19 @@ durations, see [Distributed Tracing](../tracing.md).
 
 ### 8.5 Cross-node storage configuration
 
-To enable cross-node pause/resume or sandbox migration, turn on one of the shared storage backends in `runtime-values.yaml` before installing (both default to `false`):
+**Cubestor** is enabled by default (local XFS writable layer plus a shared tier), deploying a dedicated metadata Redis, a one-time format Job, and per-node storage workloads backed by the built-in MinIO (suitable for evaluation; if you disable built-in MinIO, configure an external bucket and credentials for Cubestor).
+
+If you only need node-local XFS, disable Cubestor, or switch to JuiceFS instead:
 
 ```yaml
-# Recommended: Cubestor (local XFS tier + shared baseline)
+# Disable Cubestor (node-local XFS only)
 cubeCubestor:
-  enabled: true
+  enabled: false
 
-# Or: JuiceFS (shared FUSE filesystem)
+# Or use JuiceFS (shared FUSE filesystem) instead
 # cubeJuiceFS:
 #   enabled: true
 ```
-
-When enabled, the chart deploys a dedicated metadata Redis, a one-time format Job, and per-node storage workloads, using the built-in MinIO as object storage by default (suitable for evaluation).
 
 - **External metadata / object store, verification, and production notes**: see [Cubestor Service](../cross-node-snapshot/cubestor.md#kubernetes-deployment) or [JuiceFS Service](../cross-node-snapshot/juicefs.md#kubernetes-helm-deployment) (see [Migration Overview](../cross-node-snapshot/requirements.md) for backend selection).
 - **Enabling or disabling on an existing release**: requires draining compute nodes and setting `lifecycleChangeAck: true` — see [Upgrade · Changing independent storage enablement or configuration](./upgrade.md#changing-independent-storage-enablement-or-configuration).

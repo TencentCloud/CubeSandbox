@@ -1567,8 +1567,32 @@ generated-secret
 {{- toJson $spec | sha256sum -}}
 {{- end -}}
 
+{{- define "cube.cubestorControlEnabled" -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- $storage := $cs.storage | default dict -}}
+{{- $hasStore := or (eq (include "cube.minioBuiltinEnabled" .) "true") (ne ($storage.bucket | default "") "") -}}
+{{- if and .Values.controlPlane.enabled $cs.enabled (or .Values.cubeNode.enabled $hasStore) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
 {{- define "cube.cubestorEnabled" -}}
-{{- if ((.Values.cubeCubestor).enabled) -}}true{{- else -}}false{{- end -}}
+{{- $cs := .Values.cubeCubestor | default dict -}}
+{{- $storage := $cs.storage | default dict -}}
+{{- if and .Values.cubeNode.enabled $cs.enabled (or .Values.controlPlane.enabled (ne ($storage.bucket | default "") "")) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorLocalDir" -}}
+{{- $val := ((.Values.cubeCubestor).localDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/storage/cubestor/local" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorShareDir" -}}
+{{- $val := ((.Values.cubeCubestor).shareDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/storage/cubestor/share" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
+{{- end -}}
+
+{{- define "cube.cubestorCacheDir" -}}
+{{- $val := ((.Values.cubeCubestor).cacheDir) | default "" -}}
+{{- if ne $val "" -}}{{- $val -}}{{- else -}}{{- printf "%s/cubestor-jfs-cache" (trimSuffix "/" .Values.hostPaths.dataCubelet) -}}{{- end -}}
 {{- end -}}
 
 {{- define "cube.cubestorName" -}}
@@ -1711,8 +1735,8 @@ io-queues = {{ $fe.ioQueues | default 4 }}
 
 [backend]
 type = overlay
-local-dir = {{ $cs.localDir }}
-shared-dir = {{ $cs.shareDir }}
+local-dir = {{ include "cube.cubestorLocalDir" . }}
+shared-dir = {{ include "cube.cubestorShareDir" . }}
 follow = true
 {{- if and (hasKey $dm "reclaim") (not (kindIs "invalid" $dm.reclaim)) (ne (toString $dm.reclaim) "") }}
 reclaim = {{ $dm.reclaim }}
@@ -1754,13 +1778,13 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) -}}
 {{- $spec := dict
-  "enabled" ((.Values.cubeCubestor).enabled)
+  "enabled" (eq (include "cube.cubestorEnabled" .) "true")
   "cubestordImage" .Values.images.cubestord
   "juicefsImage" .Values.images.juicefs
   "volumeName" .Values.cubeCubestor.volumeName
-  "localDir" .Values.cubeCubestor.localDir
-  "shareDir" .Values.cubeCubestor.shareDir
-  "cacheDir" .Values.cubeCubestor.cacheDir
+  "localDir" (include "cube.cubestorLocalDir" .)
+  "shareDir" (include "cube.cubestorShareDir" .)
+  "cacheDir" (include "cube.cubestorCacheDir" .)
   "cacheSizeMB" .Values.cubeCubestor.cacheSizeMB
   "runDir" .Values.cubeCubestor.runDir
   "logDir" .Values.cubeCubestor.logDir

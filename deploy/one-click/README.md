@@ -353,6 +353,16 @@ Before installation, you can explicitly set the current node's internal IP in `.
 
 If `CUBE_SANDBOX_NODE_IP` is explicitly set, the installation script will use that value directly; otherwise, the auto-detected node IP is persisted in the runtime environment and used to render `cube proxy` / DNS addresses.
 
+### Cubestor
+
+Fresh installs enable Cubestor by default: the installer initializes the shared volume and starts `cube-sandbox-cubestor.service` (set `ONE_CLICK_ENABLE_CUBESTOR=0` in `.env` to disable it).
+
+Upgrades from v0.8 keep Cubestor disabled. To enable it afterward, run on the control node first, then on each compute node:
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
 ### CubeS3lvol stop/upgrade semantics
 
 > **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**

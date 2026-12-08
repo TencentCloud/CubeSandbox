@@ -160,7 +160,7 @@ fi
 # be an unused copy of the trust material.
 if helm template extcp "$CHART_DIR" $COMMON_SETS \
      --set trustedCACerts.enabled=true -f "$TMP_DIR/certs-values.yaml" \
-     --set controlPlane.enabled=false --set externalControlPlane.enabled=true \
+     --set controlPlane.enabled=false --set cubeCubestor.enabled=false --set externalControlPlane.enabled=true \
      --set externalControlPlane.masterEndpoint=http://external:8089 \
      --set externalControlPlane.opsEndpoint=http://external:3010 \
      >"$TMP_DIR/extcp.yaml" 2>"$TMP_DIR/extcp.err"; then

@@ -44,7 +44,7 @@ reject 'uploadTimeoutSeconds must be a positive integer' --set-json "$pause.uplo
 reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadPolicy=upload"
 reject 'must be under nodeRollout.upgradeStrategy.pauseResume' --set "$scope.upgradeStrategy.uploadTimeoutSeconds=900"
 render "${features[@]}" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
-  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-node", "node-otelcol"]
+  [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-cubestor", "cube-node", "node-otelcol"]
 ' >/dev/null
 render "${features[@]}" --set cubeCubestor.enabled=true | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
   [.workloads[].name] == ["cube-node-pvm", "cube-node-bootstrap", "cube-node-installer", "cube-juicefs", "cube-cubestor", "cube-node", "node-otelcol"] and
@@ -54,7 +54,7 @@ priority=$(helm template cube "$chart_dir" --show-only templates/priorityclass.y
   --set-string mysql.password=test,mysql.rootPassword=test,redis.password=test)
 compute_class=$(awk '/^  name: cube-compute-/ {print $2}' <<<"$priority")
 grep -Fxq 'value: 500000' <<<"$priority"
-[[ $(render "${features[@]}" --set "$scope.enabled=false" | grep -Fc "priorityClassName: $compute_class") == 4 ]]
+[[ $(render "${features[@]}" --set "$scope.enabled=false" | grep -Fc "priorityClassName: $compute_class") == 5 ]]
 
 for filter in 'nodes={worker}' 'excludeNodes={worker}' 'nodeSelector.ring=canary'; do
   reject 'enabled=false cannot be combined' --set "$scope.enabled=false,$scope.$filter"

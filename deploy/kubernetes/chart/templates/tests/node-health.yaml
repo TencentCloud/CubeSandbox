@@ -488,8 +488,8 @@ spec:
           {{- if .Values.cubeJuiceFS.enabled }}
           awk '$2 == {{ .Values.cubeJuiceFS.mountPath | quote }} && $3 == "fuse.juicefs" { found=1 } END { exit !found }' /proc/mounts
           {{- end }}
-          {{- if .Values.cubeCubestor.enabled }}
-          awk '$2 == {{ .Values.cubeCubestor.shareDir | quote }} && $3 == "fuse.juicefs" { found=1 } END { exit !found }' /proc/mounts
+          {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
+          awk '$2 == {{ include "cube.cubestorShareDir" . | quote }} && $3 == "fuse.juicefs" { found=1 } END { exit !found }' /proc/mounts
           test -S {{ include "cube.cubestorControlSocket" . | quote }}
           {{- end }}
       volumeMounts:
@@ -502,10 +502,10 @@ spec:
         - name: data-cubelet
           mountPath: {{ .Values.hostPaths.dataCubelet }}
           readOnly: true
-          {{- if or .Values.cubeJuiceFS.enabled .Values.cubeCubestor.enabled }}
+          {{- if or .Values.cubeJuiceFS.enabled (eq (include "cube.cubestorEnabled" .) "true") }}
           mountPropagation: HostToContainer
           {{- end }}
-        {{- if .Values.cubeCubestor.enabled }}
+        {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-run
           mountPath: /run/cubestor
           readOnly: true
@@ -526,7 +526,7 @@ spec:
       hostPath:
         path: {{ .Values.hostPaths.dataCubelet }}
         type: DirectoryOrCreate
-    {{- if .Values.cubeCubestor.enabled }}
+    {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
     - name: cubestor-run
       hostPath:
         path: {{ trimSuffix "/" (.Values.cubeCubestor.runDir | default "/run/cubestor") }}

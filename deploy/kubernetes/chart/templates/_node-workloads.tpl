@@ -578,6 +578,9 @@
 {{- $fe := default dict ($cs.frontend) }}
 {{- $runDir := trimSuffix "/" ($cs.runDir | default "/run/cubestor") }}
 {{- $logDir := trimSuffix "/" ($cs.logDir | default "") }}
+{{- $localDir := include "cube.cubestorLocalDir" . }}
+{{- $shareDir := include "cube.cubestorShareDir" . }}
+{{- $cacheDir := include "cube.cubestorCacheDir" . }}
 {{- $controlSocket := include "cube.cubestorControlSocket" . }}
 {{- $termGrace := $cs.terminationGracePeriodSeconds | default 45 | int }}
 {{- $preStopWait := max 15 (sub $termGrace 10) }}
@@ -687,11 +690,11 @@
             - name: NBD_MAX_PART
               value: {{ ($fe.nbdMaxPart) | default 15 | quote }}
             - name: LOCAL_DIR
-              value: {{ $cs.localDir | quote }}
+              value: {{ $localDir | quote }}
             - name: SHARE_DIR
-              value: {{ $cs.shareDir | quote }}
+              value: {{ $shareDir | quote }}
             - name: CACHE_DIR
-              value: {{ $cs.cacheDir | quote }}
+              value: {{ $cacheDir | quote }}
             - name: RUN_DIR
               value: "/run/cubestor"
             - name: LOG_DIR
@@ -731,14 +734,14 @@
               add: ["SYS_ADMIN"]
           args:
             - |
-              share={{ $cs.shareDir | quote }}
+              share={{ $shareDir | quote }}
               fstype="$(findmnt -rnU -M "$share" -o FSTYPE 2>/dev/null || true)"
               if [ "$fstype" = "fuse.juicefs" ] || { [ -n "$fstype" ] && ! stat "$share" >/dev/null 2>&1; }; then
                 fusermount -uz "$share" 2>/dev/null || umount -l "$share" 2>/dev/null || true
               fi
               exec /usr/local/bin/juicefs mount \
                 --no-usage-report \
-                --cache-dir {{ $cs.cacheDir | quote }} \
+                --cache-dir {{ $cacheDir | quote }} \
                 --cache-size {{ $cs.cacheSizeMB | quote }} \
                 {{- range $cs.mountOptions }}
                 {{ . | quote }} \
@@ -772,13 +775,13 @@
                     if [ "$i" -ge {{ $preStopWait }} ]; then
                       echo "WARNING: cubestord did not exit before unmounting Cubestor JuiceFS" >&2
                     fi
-                    juicefs umount {{ $cs.shareDir | quote }} || echo "WARNING: failed to unmount Cubestor JuiceFS" >&2
+                    juicefs umount {{ $shareDir | quote }} || echo "WARNING: failed to unmount Cubestor JuiceFS" >&2
           startupProbe:
             exec:
               command:
                 - /bin/sh
                 - -ec
-                - test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+                - test "$(findmnt -rnU -o FSTYPE -M {{ $shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
             periodSeconds: {{ $cs.probes.startup.periodSeconds }}
             failureThreshold: {{ $cs.probes.startup.failureThreshold }}
           readinessProbe:
@@ -786,7 +789,7 @@
               command:
                 - /bin/sh
                 - -ec
-                - test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+                - test "$(findmnt -rnU -o FSTYPE -M {{ $shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
             periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
             failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
           volumeMounts:
@@ -823,7 +826,7 @@
           env:
             {{- include "cube.shutdownEnv" . | nindent 12 }}
             - name: SHARE_DIR
-              value: {{ $cs.shareDir | quote }}
+              value: {{ $shareDir | quote }}
             - name: CONTROL_SOCKET
               value: {{ $controlSocket | quote }}
             - name: CUBESTORD_LOCK
@@ -841,7 +844,7 @@
               command:
                 - /bin/sh
                 - -ec
-                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
             periodSeconds: {{ $cs.probes.startup.periodSeconds }}
             failureThreshold: {{ $cs.probes.startup.failureThreshold }}
           readinessProbe:
@@ -849,7 +852,7 @@
               command:
                 - /bin/sh
                 - -ec
-                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $cs.shareDir | quote }} >/dev/null
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $shareDir | quote }} >/dev/null
             periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
             failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
           livenessProbe:
@@ -857,7 +860,7 @@
               command:
                 - /bin/sh
                 - -ec
-                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $cs.shareDir | quote }} >/dev/null
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $shareDir | quote }} >/dev/null
             initialDelaySeconds: 30
             periodSeconds: 20
             failureThreshold: 6

@@ -33,9 +33,15 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/check.sh dep
 
 ## One-click installation
 
-The one-click installer does not enable Cubestor by default. You must enable it manually.
+Fresh one-click installs enable Cubestor automatically. Once installation finishes, you can jump straight to [Node check and verification](#node-check-and-verification) and use `--backend cubestor` (to disable it, set `ONE_CLICK_ENABLE_CUBESTOR=0` in `.env` before installing).
 
-**Configure the control node first, then operate on the compute nodes.**
+Upgrades from v0.8 keep Cubestor off; to enable it, run on the control node first, then on each compute node:
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
+> Fresh installs and `enable.sh` handle initialization and mounting automatically. Follow the manual steps below only when setting up by hand or switching to an external metadata engine / object store (control node first, then compute nodes).
 
 You can edit the one-click package's `.env` before installation, or edit the global configuration file after installation:
 
@@ -168,18 +174,16 @@ Then run `init.sh` (control node only) and `mount.sh` (all nodes) following [Ini
 
 Follow [Kubernetes Helm install](/guide/kubernetes/install) to prepare your cluster and `runtime-values.yaml`.
 
-### Enabling Cubestor
+### Default setup and toggle
 
-Enable `cubeCubestor` in `runtime-values.yaml` and run the install command in [Helm install](/guide/kubernetes/install#_5-helm-install):
+New deployments enable Cubestor by default, creating a dedicated metadata Redis, a one-time format Job, and `cube-cubestor` on each compute node. To turn it off, set in `runtime-values.yaml`:
 
 ```yaml
 cubeCubestor:
-  enabled: true
+  enabled: false
 ```
 
-When enabled, the chart deploys a dedicated metadata Redis, a one-time format Job, and a `cube-cubestor` workload on each compute node (see [Kubernetes architecture](/guide/kubernetes/architecture)).
-
-> To enable or disable Cubestor on an **existing** release, drain compute nodes first and temporarily set `cubeCubestor.lifecycleChangeAck: true` — see [Kubernetes upgrade · Changing independent storage enablement or configuration](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
+> When upgrading a cluster that had Cubestor off, keep `cubeCubestor.enabled: false` in `runtime-values.yaml`; to enable it on an existing cluster, see [Kubernetes upgrade · Changing independent storage enablement or configuration](/guide/kubernetes/upgrade#changing-independent-storage-enablement-or-configuration).
 
 ### Verifying the deployment
 
@@ -344,16 +348,13 @@ By default the `local` directory quota is 1024G. Once its free space drops below
 
 ### Adding a node
 
-1. Install and join the new Cube compute node through the normal flow.
-2. Set `ONE_CLICK_ENABLE_CUBESTOR=1` in the new node's `.one-click.env`.
-3. If you changed metadata or backend storage settings, sync the same `CUBE_CUBESTOR_*` parameters used by the cluster.
-4. Run the following on the new node:
+Newly installed compute nodes enable and mount Cubestor automatically. Before running `install-compute.sh`, copy `CUBE_CUBESTOR_META_PASSWORD` from the control node's `.one-click.env` (plus any external `CUBE_CUBESTOR_*` settings) into the new node's `.env`.
+
+If Cubestor was disabled on the node, run the enable script on that node (**do not run `init.sh` again**):
 
 ```bash
-sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
-
-> New nodes only need `mount.sh`. **Do not run `init.sh` again.**
 
 ### Upgrading Cubestor
 

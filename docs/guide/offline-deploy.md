@@ -89,22 +89,22 @@ Supplying the required container images is the most important part of offline pr
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | MySQL | `cube-sandbox-image.tencentcloudcr.com/opensource/mysql:8.0` | `CUBE_SANDBOX_MYSQL_IMAGE` | Skip if using external MySQL / PostgreSQL |
-| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | Skip if using external Redis |
+| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | Skip if using external Redis and not using Cubestor's built-in Redis |
 | MinIO | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/minio:<release>` | `CUBE_SANDBOX_MINIO_IMAGE` | Enabled by default; skip if bundled MinIO is disabled |
 | CoreDNS | `cube-sandbox-image.tencentcloudcr.com/opensource/coredns/coredns:1.14.2` | `CUBE_PROXY_COREDNS_IMAGE` | Required |
 | WebUI (OpenResty) | `cube-sandbox-image.tencentcloudcr.com/opensource/openresty:1.21.4.1-6-alpine-fat` | `WEB_UI_IMAGE` | Required |
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | Required |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | Required |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1` or `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
-| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Only when `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Required by default (skip if Cubestor and JFS are both off); `MIRROR=cn` selects `-cn` |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Required by default (skip if Cubestor is off); `MIRROR=cn` selects `-cn` |
 
 **2. Compute node (`./install-compute.sh`):**
 
 | Image | Default Reference | `.env` Override Variable | Notes |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **Required** (transparent egress proxy runs on every compute node) |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Only when `ONE_CLICK_ENABLE_JFS=1` or `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
-| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Only when `ONE_CLICK_ENABLE_CUBESTOR=1`; `MIRROR=cn` selects the `-cn` host |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | Required by default (skip if Cubestor and JFS are both off); `MIRROR=cn` selects `-cn` |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | Required by default (skip if Cubestor is off); `MIRROR=cn` selects `-cn` |
 
 > **Resolve exact `<tag>` / `<release>` values:** extract the release bundle and run the following command from the bundle root:
 >
@@ -122,9 +122,9 @@ docker pull <image-ref-1>
 docker pull <image-ref-2>
 # ...
 
-# 2. Pack per node role (compute nodes only need cube-egress by default; also include juicefs/cubestord when enabling JFS or Cubestor)
+# 2. Pack per node role (compute nodes need cube-egress, juicefs, and cubestord by default; omit the last two if Cubestor is disabled)
 docker save -o cube-images-control.tar <image-1> <image-2> ...
-docker save -o cube-images-compute.tar <cube-egress-image>
+docker save -o cube-images-compute.tar <cube-egress-image> <juicefs-image> <cubestord-image>
 
 # 3. Transfer to the target node and load into local Docker
 docker load -i cube-images-control.tar

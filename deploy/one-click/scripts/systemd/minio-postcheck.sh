@@ -36,3 +36,10 @@ ensure_bucket "${CUBE_SANDBOX_MINIO_BUCKET:-cube-volumes}"
 ensure_bucket "${CUBE_S3_BUCKET:-${CUBE_SANDBOX_MINIO_BUCKET:-cube-volumes}}"
 ensure_bucket "${CUBE_S3LVOL_BUCKET:-cube-s3lvol}"
 ensure_bucket "${CUBE_OPS_S3_BUCKET:-cube-ops}"
+# CUBE_CUBESTOR_BUCKET may be a URL; the bucket is its last path segment.
+if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]]; then
+  cubestor_bucket="${CUBE_CUBESTOR_BUCKET:-}"
+  cubestor_bucket="${cubestor_bucket%/}"
+  cubestor_bucket="${cubestor_bucket##*/}"
+  ensure_bucket "${cubestor_bucket:-cubestor}"
+fi

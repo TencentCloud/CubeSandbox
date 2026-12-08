@@ -490,7 +490,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `cubeS3lvol.enabled` | `false` | (Deprecated) Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
 | `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |
-| `cubeCubestor.enabled` | `false` | Cubestor layered cross-node CoW backend; adds a dedicated metadata Redis, format Job, and per-node `cube-cubestor` StatefulSet |
+| `cubeCubestor.enabled` | `true` | Cubestor layered cross-node CoW backend; adds a dedicated metadata Redis, format Job, and per-node `cube-cubestor` StatefulSet |
 | `cubeCubestor.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables Cubestor |
 | `cubeOps.enabled` | `true` | CubeOps (JWT ops API; WebUI upstream) |
 | `webui.enabled` | `true` | WebUI (requires `cubeOps.enabled=true`) |

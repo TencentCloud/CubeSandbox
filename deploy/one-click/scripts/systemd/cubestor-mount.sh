@@ -15,6 +15,8 @@ CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common/cubestor_quota.sh
 source "${SCRIPT_DIR}/../common/cubestor_quota.sh"
+# shellcheck source=../common/cubestor_env.sh
+source "${SCRIPT_DIR}/../common/cubestor_env.sh"
 if [[ -n "${CUBE_CUBESTOR_JFS_IMAGE:-}" ]]; then
   JFS_IMAGE="${CUBE_CUBESTOR_JFS_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then
@@ -231,6 +233,11 @@ apply_nofile_limit() {
   fi
 }
 
+# Wait only for the Redis on this host (and apply password updates if rotated).
+ensure_local_cubestor_redis() {
+  cubestor_ensure_local_redis "$1" 0
+}
+
 is_endpoint_ready() {
   local endpoint="$1"
   if [[ "${endpoint}" == /* ]]; then
@@ -363,16 +370,14 @@ do_start() {
     esac
   done
   trap stop_components EXIT INT TERM
-  if [[ -z "${CUBE_CUBESTOR_META_URL:-}" ]]; then
-    if [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
-      CUBE_CUBESTOR_META_URL="redis://${ONE_CLICK_CONTROL_PLANE_IP}:6381/0"
-    elif [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" != "compute" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
-      CUBE_CUBESTOR_META_URL="redis://${CUBE_SANDBOX_NODE_IP}:6381/0"
-    fi
-  fi
-  [[ -n "${CUBE_CUBESTOR_META_URL:-}" ]] || die "CUBE_CUBESTOR_META_URL is not set"
   command -v docker >/dev/null 2>&1 || die "docker is not installed"
+  cubestor_derive_meta_defaults "${ONE_CLICK_DEPLOY_ROLE:-control}"
+  [[ -n "${CUBE_CUBESTOR_META_URL:-}" ]] || die "CUBE_CUBESTOR_META_URL is not set"
+  ensure_local_cubestor_redis "${CUBE_CUBESTOR_META_URL}"
   command -v modprobe >/dev/null 2>&1 || die "modprobe is not installed"
+  if [[ ! -c /dev/fuse ]]; then
+    modprobe fuse >/dev/null 2>&1 || true
+  fi
   [[ -c /dev/fuse ]] || die "/dev/fuse is not available"
   [[ "${CACHE_SIZE_MB}" =~ ^[0-9]+$ ]] || die "CUBE_CUBESTOR_CACHE_SIZE_MB must be an integer"
 

@@ -89,22 +89,22 @@
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | MySQL | `cube-sandbox-image.tencentcloudcr.com/opensource/mysql:8.0` | `CUBE_SANDBOX_MYSQL_IMAGE` | 若使用外部 MySQL / PostgreSQL 可跳过 |
-| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | 若使用外部 Redis 可跳过 |
+| Redis | `cube-sandbox-image.tencentcloudcr.com/opensource/redis:7-alpine` | `CUBE_SANDBOX_REDIS_IMAGE` | 使用外部 Redis 且不使用 Cubestor 内置 Redis 时可跳过 |
 | MinIO | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/minio:<release>` | `CUBE_SANDBOX_MINIO_IMAGE` | 默认开启；关闭内置 MinIO 时可跳过 |
 | CoreDNS | `cube-sandbox-image.tencentcloudcr.com/opensource/coredns/coredns:1.14.2` | `CUBE_PROXY_COREDNS_IMAGE` | 必需 |
 | WebUI（OpenResty） | `cube-sandbox-image.tencentcloudcr.com/opensource/openresty:1.21.4.1-6-alpine-fat` | `WEB_UI_IMAGE` | 必需 |
 | cube-proxy | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:<tag>` | `CUBE_SANDBOX_CUBE_PROXY_IMAGE` | 必需 |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | 必需 |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 或 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
-| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 仅当 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 默认需要（关闭 Cubestor 且未启用 JFS 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 默认需要（关闭 Cubestor 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
 
 **2. 计算节点（`./install-compute.sh`）：**
 
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | cube-egress | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（出口透明代理运行在每个计算节点） |
-| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 仅当 `ONE_CLICK_ENABLE_JFS=1` 或 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
-| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 仅当 `ONE_CLICK_ENABLE_CUBESTOR=1` 时需要；`MIRROR=cn` 时默认走 `-cn` 域名 |
+| JuiceFS mount | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | `CUBE_JFS_IMAGE` / `CUBE_CUBESTOR_JFS_IMAGE` | 默认需要（关闭 Cubestor 且未启用 JFS 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
+| cubestord | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:<tag>` | `CUBE_CUBESTOR_CUBESTORD_IMAGE` | 默认需要（关闭 Cubestor 时可跳过）；`MIRROR=cn` 时走 `-cn` 域名 |
 
 > **查询精确版本 `<tag>` / `<release>`：** 先在准备机或目标机解压部署包，在解压后的根目录执行：
 >
@@ -122,9 +122,9 @@ docker pull <镜像引用1>
 docker pull <镜像引用2>
 # ...
 
-# 2. 按节点角色分别打包（计算节点默认只需打包 cube-egress；若启用 JFS 或 Cubestor，请一并打包 juicefs / cubestord）
+# 2. 按节点角色分别打包（计算节点默认需包含 cube-egress、juicefs 和 cubestord；若关闭 Cubestor 可省略后两者）
 docker save -o cube-images-control.tar <镜像1> <镜像2> ...
-docker save -o cube-images-compute.tar <cube-egress镜像>
+docker save -o cube-images-compute.tar <cube-egress镜像> <juicefs镜像> <cubestord镜像>
 
 # 3. 拷贝到目标节点并导入本地 Docker
 docker load -i cube-images-control.tar

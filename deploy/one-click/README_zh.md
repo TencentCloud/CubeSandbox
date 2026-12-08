@@ -297,6 +297,16 @@ sudo ./smoke.sh
 sudo ./down.sh
 ```
 
+### Cubestor
+
+全新安装默认开启 Cubestor，安装器会自动初始化共享卷并启动 `cube-sandbox-cubestor.service`（如需关闭可在 `.env` 中设置 `ONE_CLICK_ENABLE_CUBESTOR=0`）。
+
+从 v0.8 升级不会自动开启；如需启用，先在控制节点、再在每台计算节点执行：
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
 ### CubeS3lvol 的停止与升级语义
 
 > **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**

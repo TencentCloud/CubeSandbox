@@ -90,7 +90,7 @@ extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
 assert_cubelet_dev_shm "$TMP_DIR/podnet-node.yaml" pod-network /dev/shm
 
 helm template dev-shm-s3lvol "$CHART_DIR" $COMMON_SETS \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   > "$TMP_DIR/s3lvol.yaml"
 extract_big_pod "$TMP_DIR/s3lvol.yaml" "$TMP_DIR/s3lvol-node.yaml"
 assert_cubelet_dev_shm "$TMP_DIR/s3lvol-node.yaml" s3lvol /dev/shm
@@ -126,7 +126,7 @@ expect_fail dev-shm-relative "$TMP_DIR/relative.err" "hostPaths.devShm" \
 expect_fail dev-shm-dotdot "$TMP_DIR/dotdot.err" "hostPaths.devShm" \
   --set-string hostPaths.devShm=/dev/shm/../other
 expect_fail dev-shm-s3lvol-overlap "$TMP_DIR/overlap.err" "cube-s3lvol" \
-  --set cubeS3lvol.enabled=true \
+  --set cubeS3lvol.enabled=true --set cubeCubestor.enabled=false \
   --set-string hostPaths.devShm=/dev/shm/cube-s3lvol
 
 echo "ok: cubelet host /dev/shm mount guard passed"
