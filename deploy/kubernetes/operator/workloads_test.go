@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -630,6 +631,71 @@ func TestUnifiedBudgetCountsUnavailableNodes(t *testing.T) {
 		if (updated.Annotations[hashKey] == old.Annotations[hashKey]) != (budget == 1) {
 			t.Fatalf("expected both unavailable workloads on busy to use only one slot, with budget %d", budget)
 		}
+	}
+}
+
+func TestCubestorConfigGC(t *testing.T) {
+	ctx := context.Background()
+	config, _ := rolloutFixture()
+	config.Labels = map[string]string{instanceLabel: "cube"}
+	owner := *metav1.NewControllerRef(config, core.SchemeGroupVersion.WithKind("ConfigMap"))
+	volume := func(name string) core.PodSpec {
+		return core.PodSpec{Volumes: []core.Volume{{Name: "conf", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: name}}}}}}
+	}
+	now := time.Now()
+	previousNow := cubestorConfigGCNow
+	cubestorConfigGCNow = func() time.Time { return now }
+	t.Cleanup(func() { cubestorConfigGCNow = previousNow })
+	aged := metav1.NewTime(now.Add(-cubestorConfigGCMinAge - time.Minute))
+	young := metav1.NewTime(now.Add(-time.Minute))
+	labeled := func(name, instance string, created metav1.Time) *core.ConfigMap {
+		return &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: config.Namespace, Labels: map[string]string{cubestorConfigLabel: "true", instanceLabel: instance}, CreationTimestamp: created}}
+	}
+	set := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cube-node-a", Namespace: config.Namespace, Labels: map[string]string{componentLabel: cubeNodeComponent}, OwnerReferences: []metav1.OwnerReference{owner}}, Spec: apps.StatefulSetSpec{Template: core.PodTemplateSpec{Spec: volume("sts-conf")}}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cube-cubestor-a-0", Namespace: config.Namespace, Labels: map[string]string{componentLabel: cubestorComponent}}, Spec: volume("pod-conf")}
+	client := fake.NewSimpleClientset(config, labeled("current-conf", "cube", aged), labeled("sts-conf", "cube", aged), labeled("pod-conf", "cube", aged), labeled("stale-conf", "cube", aged), labeled("fresh-conf", "cube", young), labeled("other-conf", "other", aged), set, pod)
+	ctrl := &controller{client: client, namespace: config.Namespace}
+	options := settings{Workloads: []nodeWorkload{{Name: cubeNodeComponent, Template: core.PodTemplateSpec{Spec: volume("current-conf")}}}}
+	configs := client.CoreV1().ConfigMaps(config.Namespace)
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"current-conf", "sts-conf", "pod-conf", "fresh-conf", "other-conf"} {
+		if _, err := configs.Get(ctx, name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("%s was collected: %v", name, err)
+		}
+	}
+	if _, err := configs.Get(ctx, "stale-conf", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("stale config was not collected: %v", err)
+	}
+	blank := config.DeepCopy()
+	blank.Labels = nil
+	if _, err := configs.Create(ctx, labeled("unscoped-conf", "cube", aged), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, blank, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "unscoped-conf", metav1.GetOptions{}); err != nil {
+		t.Fatalf("missing release label collected a config: %v", err)
+	}
+	if _, err := configs.Create(ctx, &core.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: config.Namespace}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "plain", metav1.GetOptions{}); err != nil {
+		t.Fatalf("unlabeled config was collected: %v", err)
+	}
+	if err := client.CoreV1().Pods(config.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.gcCubestorConfigs(ctx, config, options, []apps.StatefulSet{*set}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "pod-conf", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unreferenced pod config was not collected: %v", err)
 	}
 }
 

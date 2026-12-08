@@ -769,7 +769,10 @@
                       i=$((i + 1))
                       sleep 1
                     done
-                    juicefs umount {{ $cs.shareDir | quote }} || true
+                    if [ "$i" -ge {{ $preStopWait }} ]; then
+                      echo "WARNING: cubestord did not exit before unmounting Cubestor JuiceFS" >&2
+                    fi
+                    juicefs umount {{ $cs.shareDir | quote }} || echo "WARNING: failed to unmount Cubestor JuiceFS" >&2
           startupProbe:
             exec:
               command:
@@ -846,7 +849,7 @@
               command:
                 - /bin/sh
                 - -ec
-                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs"
+                - test -S {{ $controlSocket | quote }} && test "$(findmnt -rnU -o FSTYPE -M {{ $cs.shareDir | quote }} 2>/dev/null)" = "fuse.juicefs" && stat {{ $cs.shareDir | quote }} >/dev/null
             periodSeconds: {{ $cs.probes.readiness.periodSeconds }}
             failureThreshold: {{ $cs.probes.readiness.failureThreshold }}
           livenessProbe:

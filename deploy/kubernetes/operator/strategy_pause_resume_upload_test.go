@@ -17,6 +17,7 @@ func TestEvaluateUploads(t *testing.T) {
 	}{
 		{name: "local compute", policy: "local", backend: "jfs", remote: "inprogress", paused: true},
 		{name: "local storage includes user pause", policy: "local", backend: "JuiceFS", remote: "inprogress", stopping: []string{"jfs"}, pending: true},
+		{name: "cubestor waits for cubestor", policy: "local", backend: "cubestor", remote: "inprogress", stopping: []string{"cubestor"}, pending: true},
 		{name: "local storage blocks user pause with unknown upload status", policy: "local", backend: "jfs", pause: "READY", remote: "unknown", status: sandboxPaused, stopping: []string{"jfs"}, blocked: true},
 		{name: "local compute ignores user pause with unknown upload status", policy: "local", backend: "jfs", pause: "READY", remote: "unknown", status: sandboxPaused},
 		{name: "unaffected storage", policy: "local", backend: "s3", remote: "inprogress", stopping: []string{"jfs"}},

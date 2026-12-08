@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,7 +38,9 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 				juice.Name, juice.UID = "storage", "juice"
 				juice.Annotations[storageBackendKey] = "jfs"
 				target = juice
-				objects = append(objects, juice)
+				other := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage", Namespace: "test", UID: "other", Annotations: map[string]string{storageBackendKey: "s3"}}}
+				otherPod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other-storage-0", Namespace: "test", UID: "other-pod", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(other, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+				objects = append(objects, juice, other, otherPod)
 			}
 			pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: target.Name + "-0", Namespace: "test", UID: "old", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(target, apps.SchemeGroupVersion.WithKind("StatefulSet"))}},
 				Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
@@ -63,7 +66,7 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 				live := nodeSets{}
 				if juice != nil {
 					live[juiceComponent] = juice
-					live["other-storage"] = &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage",
+					live["other-storage"] = &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "other-storage", Namespace: "test", UID: "other",
 						Annotations: map[string]string{storageBackendKey: "s3"}}}
 				}
 				if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
@@ -108,6 +111,101 @@ func TestRestartWaitsForReplacement(t *testing.T) {
 			current, err := sets.Get(ctx, anchor.Name, metav1.GetOptions{})
 			if err != nil || len(strategy.finalized) != 1 || current.Annotations[restartOperationKey] != "" {
 				t.Fatalf("restart did not finalize: %v, %+v", err, strategy)
+			}
+		})
+	}
+}
+
+func TestRestartMergesTerminatingStorageBackends(t *testing.T) {
+	ctx := context.Background()
+	readyPod := func(set *apps.StatefulSet, uid types.UID, deleting bool) *core.Pod {
+		pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", Namespace: "test", UID: uid, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+		if deleting {
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+	for _, scenario := range []struct {
+		name           string
+		target         string
+		deleteJuice    bool
+		deleteCubestor bool
+		omitJuice      bool
+		unreadyJuice   bool
+		finalize       bool
+		want           []string
+	}{
+		{name: "big pod alone", target: "compute"},
+		{name: "big pod while cubestor terminates", target: "compute", deleteCubestor: true, want: []string{"cubestor"}},
+		{name: "juicefs while cubestor terminates", target: "storage", deleteJuice: true, deleteCubestor: true, want: []string{"cubestor", "jfs"}},
+		{name: "cubestor while juicefs is already gone", target: "cubestor", omitJuice: true, want: []string{"cubestor", "jfs"}},
+		{name: "cubestor ignores unready sibling", target: "cubestor", want: []string{"cubestor"}, unreadyJuice: true, finalize: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			anchor := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "anchor", Annotations: map[string]string{}}, Status: apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "current", UpdateRevision: "current"}}
+			juice := anchor.DeepCopy()
+			juice.Name, juice.UID = "storage", "juice"
+			juice.Annotations = map[string]string{storageBackendKey: "jfs"}
+			cubestor := anchor.DeepCopy()
+			cubestor.Name, cubestor.UID = "cubestor", "cubestor"
+			cubestor.Annotations = map[string]string{storageBackendKey: "cubestor"}
+			anchorPod := readyPod(anchor, "anchor-pod", scenario.target == "compute")
+			juicePod := readyPod(juice, "juice-pod", scenario.deleteJuice || scenario.target == "storage")
+			if scenario.unreadyJuice {
+				juicePod.Status.Conditions[0].Status = core.ConditionFalse
+			}
+			cubestorPod := readyPod(cubestor, "cubestor-pod", scenario.deleteCubestor || scenario.target == "cubestor")
+			objects := []runtime.Object{anchor, juice, cubestor, anchorPod, cubestorPod}
+			if !scenario.omitJuice {
+				objects = append(objects, juicePod)
+			}
+			client := fake.NewSimpleClientset(objects...)
+			c := &controller{client: client, namespace: "test"}
+			strategy := &fakeStrategy{prepareReady: true, finalizeDone: true}
+			targetPod := anchorPod
+			if scenario.target == "storage" {
+				targetPod = juicePod
+			} else if scenario.target == "cubestor" {
+				targetPod = cubestorPod
+			}
+			if err := c.beginRestart(ctx, anchor, targetPod); err != nil {
+				t.Fatal(err)
+			}
+			current, err := client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30}}}
+			live := nodeSets{juiceComponent: juice, cubestorComponent: cubestor}
+			if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, current, live, current.Annotations[restartOperationKey]); err != nil {
+				t.Fatal(err)
+			}
+			if len(strategy.stopping) != 1 || !slices.Equal(strategy.stopping[0], scenario.want) {
+				t.Fatalf("stopping=%v, want %v", strategy.stopping, scenario.want)
+			}
+			if !scenario.finalize {
+				if len(scenario.want) != 0 && len(strategy.finalized) != 0 {
+					t.Fatal("finalized before every storage pod was ready")
+				}
+				return
+			}
+			if err := client.CoreV1().Pods("test").Delete(ctx, cubestorPod.Name, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			replacement := readyPod(cubestor, "cubestor-new", false)
+			if _, err := client.CoreV1().Pods("test").Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			current, err = client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, current, live, current.Annotations[restartOperationKey]); err != nil {
+				t.Fatal(err)
+			}
+			if len(strategy.finalized) != 1 {
+				t.Fatalf("unready unrelated storage blocked finalize: %+v", strategy)
 			}
 		})
 	}

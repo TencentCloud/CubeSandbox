@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -18,17 +19,23 @@ import (
 )
 
 const (
-	componentLabel    = "app.kubernetes.io/component"
-	cubeNodeComponent = "cube-node"
-	juiceComponent    = "cube-juicefs"
-	otelComponent     = "node-otelcol"
-	pvmComponent      = "cube-node-pvm"
-	applyingPhase     = "applying"
-	provisioningKey   = "cube.tencent.com/provisioning"
-	collectorLabel    = "cube.tencent.com/node-otelcol-config"
-	collectorConfig   = "config-node-otelcol.yaml"
-	storageBackendKey = "cube.tencent.com/storage-backend"
+	componentLabel         = "app.kubernetes.io/component"
+	cubeNodeComponent      = "cube-node"
+	cubestorComponent      = "cube-cubestor"
+	cubestorConfigLabel    = "cube.tencent.com/cubestor-config"
+	instanceLabel          = "app.kubernetes.io/instance"
+	juiceComponent         = "cube-juicefs"
+	otelComponent          = "node-otelcol"
+	pvmComponent           = "cube-node-pvm"
+	applyingPhase          = "applying"
+	provisioningKey        = "cube.tencent.com/provisioning"
+	collectorLabel         = "cube.tencent.com/node-otelcol-config"
+	collectorConfig        = "config-node-otelcol.yaml"
+	storageBackendKey      = "cube.tencent.com/storage-backend"
+	cubestorConfigGCMinAge = 5 * time.Minute
 )
+
+var cubestorConfigGCNow = time.Now
 
 type nodeWorkload struct {
 	Name           string               `json:"name"`
@@ -394,6 +401,67 @@ func (c *controller) gcCollectorConfigs(ctx context.Context, config *core.Config
 			if err := configs.Delete(ctx, candidate.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &candidate.UID}}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func (c *controller) gcCubestorConfigs(ctx context.Context, config *core.ConfigMap, options settings, sets []apps.StatefulSet) error {
+	release := config.Labels[instanceLabel]
+	if release == "" {
+		return nil
+	}
+	configs := c.client.CoreV1().ConfigMaps(c.namespace)
+	selector := labels.SelectorFromSet(labels.Set{cubestorConfigLabel: "true", instanceLabel: release})
+	listed, err := configs.List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil || len(listed.Items) == 0 {
+		return err
+	}
+	used := make(map[string]bool)
+	markUsed := func(spec core.PodSpec) {
+		for _, volume := range spec.Volumes {
+			if volume.ConfigMap != nil {
+				used[volume.ConfigMap.Name] = true
+			}
+		}
+	}
+	for _, workload := range options.Workloads {
+		if workload.Name == cubestorComponent || workload.Name == cubeNodeComponent {
+			markUsed(workload.Template.Spec)
+		}
+	}
+	for _, set := range sets {
+		component := set.Labels[componentLabel]
+		if metav1.IsControlledBy(&set, config) && (component == cubestorComponent || component == cubeNodeComponent) {
+			markUsed(set.Spec.Template.Spec)
+		}
+	}
+	now := cubestorConfigGCNow()
+	var stale []core.ConfigMap
+	for _, candidate := range listed.Items {
+		if used[candidate.Name] || now.Sub(candidate.CreationTimestamp.Time) < cubestorConfigGCMinAge {
+			continue
+		}
+		stale = append(stale, candidate)
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	for _, component := range []string{cubestorComponent, cubeNodeComponent} {
+		pods, err := c.client.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{LabelSelector: componentLabel + "=" + component})
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods.Items {
+			markUsed(pod.Spec)
+		}
+	}
+	for _, candidate := range stale {
+		if used[candidate.Name] {
+			continue
+		}
+		if err := configs.Delete(ctx, candidate.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &candidate.UID}}); err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
 	}
 	return nil
