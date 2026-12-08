@@ -79,7 +79,7 @@ OCI 镜像是制作模板的一种输入，而不是可直接启动的 CubeSandb
 制作模板时可以声明可选的热插拔上限，使基于同一模板快照恢复的沙箱在创建时直接**向上扩容** CPU 和/或内存，而无需重建模板：
 
 - **制作模板（`POST /templates`）**：在基础规格 `cpu`、`memory` 之外，指定 `maxCpu`（毫核）和/或 `maxMemory`（MiB）。
-- **创建沙箱（`POST /sandboxes`）**：按需传入 `cpu`（毫核）和/或 `memory`（MiB），范围需落在模板的 `[cpu, maxCpu]` 与 `[memory, maxMemory]` 区间内。
+- **创建沙箱（`POST /sandboxes`）**：按需传入 `cpu`（毫核）、`memory`（MiB，落在 `[cpu, maxCpu]` / `[memory, maxMemory]` 区间内）和/或 `rootfsSize`（Kubernetes 容量字符串，`512Mi` 步进、上限 `1Pi`，如 `"20Gi"`，无需在模板中声明上限，支持 XFS/JFS 与 Cubestor 后端及完整快照）。
 
 > **单位注意**：REST / Go SDK 的 `cpu`、`maxCpu`，以及 Python SDK 的 `cpu_count`、`max_cpu_count` 和 Node.js SDK 的 `cpuCount`、`maxCpuCount`，单位均为**毫核（millicores）**，而非 vCPU 核数——例如 **4 核需传 `4000`**，**8 核需传 `8000`**。
 
@@ -96,5 +96,5 @@ OCI 镜像是制作模板的一种输入，而不是可直接启动的 CubeSandb
 
 - [从 OCI 镜像制作模板](./tutorials/template-from-image.md) — 完整的 CLI 指南，包括探针配置、进度监控和故障排查。
 - [将运行中的沙箱提交为模板](./tutorials/template-from-sandbox.md) — 固化沙箱当前环境，并按需覆盖创建请求。
-- [动态调整 CPU 与内存](./dynamic-cpu-memory-resize.md) — 声明模板 `maxCpu`/`maxMemory` 上限、通过 REST/CLI/各语言 SDK 扩容创建沙箱，以及预留开销实测分析。
+- [动态调整 CPU、内存与 Rootfs](./dynamic-cpu-memory-resize.md) — 声明模板 `maxCpu`/`maxMemory` 上限、通过 REST/CLI/各语言 SDK 扩容创建沙箱（含 `rootfsSize` 可写根文件系统扩容），以及预留开销实测分析。
 - [环境变量](./environment-variables.md) — 区分模板、Sandbox 与单次执行的环境变量作用域和覆盖规则。

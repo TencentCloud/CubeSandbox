@@ -138,6 +138,13 @@ export interface CreateOptions {
   cpuCount?: number;
   /** Optional requested memory in MiB (within template `[memory, maxMemory]`, 128 MiB step, x86_64 only). */
   memoryMb?: number;
+  /**
+   * Optional target rootfs size as a Kubernetes quantity string in 512 MiB
+   * steps, up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against the
+   * template or snapshot baseline; shrinking is rejected. Sent as CubeAPI
+   * `rootfsSize`.
+   */
+  rootfsSize?: string;
   config?: Config | ConfigOptions;
   /** Extra fields forwarded verbatim into the create request body. */
   extra?: Record<string, unknown>;
@@ -220,6 +227,20 @@ function serializeLifecycle(lifecycle: LifecycleOptions): Record<string, unknown
     out.autoResume = Boolean(lifecycle.autoResume);
   }
   return out;
+}
+
+function normalizeRootfsSize(rootfsSize: unknown): string | undefined {
+  if (rootfsSize === undefined) {
+    return undefined;
+  }
+  if (typeof rootfsSize !== "string") {
+    throw new TypeError(`rootfsSize must be a string, got ${typeof rootfsSize}`);
+  }
+  const trimmed = rootfsSize.trim();
+  if (!trimmed) {
+    throw new Error("rootfsSize must not be empty");
+  }
+  return trimmed;
 }
 
 async function errorMessageFromResponse(resp: {
@@ -526,6 +547,10 @@ export class Sandbox {
     }
     if (options.memoryMb !== undefined) {
       payload.memory = options.memoryMb;
+    }
+    const normalizedRootfsSize = normalizeRootfsSize(options.rootfsSize);
+    if (normalizedRootfsSize !== undefined) {
+      payload.rootfsSize = normalizedRootfsSize;
     }
     let resp: Response | undefined;
     for (const tpl of templates) {

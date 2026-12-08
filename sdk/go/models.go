@@ -91,7 +91,12 @@ type CreateOptions struct {
 	// Memory is the optional requested memory in MiB (within template
 	// [memory, maxMemory] in 128 MiB steps, x86_64 only).
 	Memory *uint32
-	Extra  map[string]any
+	// RootfsSize is the optional target writable rootfs size as a Kubernetes
+	// quantity string in 512Mi steps, up to 1Pi (e.g. "2560Mi", "20Gi").
+	// Scale-up only against the template or snapshot baseline; shrinking is
+	// rejected. Sent as CubeAPI rootfsSize.
+	RootfsSize string
+	Extra      map[string]any
 }
 
 // UpdateNetworkOptions is the desired egress policy for Sandbox.UpdateNetwork.

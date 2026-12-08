@@ -43,6 +43,9 @@ const (
 	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.
 	// A sandbox whose shim does not declare it cannot attach a volume at runtime.
 	CapExtHotplugVirtioFS = "ext.hotplug_virtiofs"
+	// CapRootfsResize means the shim supports explicit per-disk create-time online
+	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
+	CapRootfsResize = "rootfs.resize"
 )
 
 // ── guest-agent capabilities (`guest.*`) ────────────────────────────────────
@@ -54,6 +57,9 @@ const (
 	// in the agent artifact's declaration, so it never has to be probed per
 	// sandbox.
 	CapGuestFSFreeze = "guest.fs_freeze"
+	// CapGuestFSResize means the guest agent serves the online ext4 ResizeRootfs
+	// ttrpc endpoint needed to expand a grown writable rootfs block device.
+	CapGuestFSResize = "guest.fs_resize"
 )
 
 // ── coded error prefixes ─────────────────────────────────────────────────────

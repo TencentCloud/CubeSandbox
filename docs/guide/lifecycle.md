@@ -93,8 +93,9 @@ Key parameters of `Sandbox.create()`:
 | `metadata`              | Arbitrary key/value pairs stored on the sandbox; readable from the list / detail endpoints. |
 | `env_vars`              | Environment variables injected into the sandbox process.                                     |
 | `allow_internet_access` | Whether outbound internet is allowed; `network` provides finer-grained egress control.       |
-| `cpu_count`             | Optional requested CPU in **millicores** (NOT vCPU count — e.g. `4000` = 4 vCPUs; whole vCPUs within template `[cpu, maxCpu]`, `x86_64` only). See [Dynamic CPU and Memory Resize](./templates.md#dynamic-cpu-and-memory-resize). |
-| `memory_mb`             | Optional requested memory in MiB (within template `[memory, maxMemory]` in 128 MiB steps, `x86_64` only). See [Dynamic CPU and Memory Resize](./templates.md#dynamic-cpu-and-memory-resize). |
+| `cpu_count`             | Optional requested CPU in **millicores** (NOT vCPU count — e.g. `4000` = 4 vCPUs; whole vCPUs within template `[cpu, maxCpu]`, `x86_64` only). See [Dynamic CPU, Memory & Rootfs Resize](./dynamic-cpu-memory-resize.md). |
+| `memory_mb`             | Optional requested memory in MiB (within template `[memory, maxMemory]` in 128 MiB steps, `x86_64` only). See [Dynamic CPU, Memory & Rootfs Resize](./dynamic-cpu-memory-resize.md). |
+| `rootfs_size`           | Optional target writable rootfs size as a Kubernetes quantity string in `512Mi` steps up to `1Pi` (e.g. `"2560Mi"`, `"20Gi"`; scale-up only, no template ceiling required). See [Dynamic CPU, Memory & Rootfs Resize](./dynamic-cpu-memory-resize.md). |
 
 > Cube doesn't impose hard wall-clock ceilings (24h Pro / 1h Base) the way hosted e2b does. When you omit `timeout`, the effective idle TTL is set by your cluster operator — see [Operational Notes](#operational-notes) below.
 

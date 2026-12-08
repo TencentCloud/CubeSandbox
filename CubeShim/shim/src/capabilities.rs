@@ -39,6 +39,8 @@ pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
 /// Hotplug one virtiofs volume into a running sandbox.
 pub const CAP_EXT_HOTPLUG_VIRTIOFS: &str = "ext.hotplug_virtiofs";
+/// Online rootfs resize during snapshot restore and cold boot (`need_resize`).
+pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
 
 // ── coded error prefixes ─────────────────────────────────────────────────────
 
@@ -77,6 +79,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
+    (CAP_ROOTFS_RESIZE, 1),
 ];
 
 // ── Update action names ──────────────────────────────────────────────────────
@@ -225,6 +228,7 @@ mod tests {
             assert!(*level >= 1, "{name} declared at level {level}");
             assert!(!name.is_empty() && name.is_ascii(), "{name} must be ascii");
         }
+        assert_eq!(declared(CAP_ROOTFS_RESIZE), Some(1));
     }
 
     #[test]

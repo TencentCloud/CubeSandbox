@@ -170,7 +170,7 @@ func TestCreateOmitsOptionalFieldsAndRequiresTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create returned error: %v", err)
 	}
-	for _, key := range []string{"allow_internet_access", "allowInternetAccess", "cpu", "memory"} {
+	for _, key := range []string{"allow_internet_access", "allowInternetAccess", "cpu", "memory", "rootfsSize"} {
 		if _, ok := got[key]; ok {
 			t.Fatalf("%s should be omitted when unset: %#v", key, got)
 		}
@@ -203,6 +203,45 @@ func TestCreateForwardsCPUAndMemory(t *testing.T) {
 	}
 	assertNumber(t, got, "cpu", 4000)
 	assertNumber(t, got, "memory", 2048)
+}
+
+func TestCreateForwardsRootfsSizeAndRejectsBlank(t *testing.T) {
+	var got map[string]any
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		got = nil
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, sandboxJSON(testSandboxID, "tpl-resize"))
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, Timeout: 300 * time.Second})
+	_, err := client.Create(context.Background(), CreateOptions{
+		TemplateID: "tpl-resize",
+		RootfsSize: " 20Gi ",
+	})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if got["rootfsSize"] != "20Gi" {
+		t.Fatalf("rootfsSize = %#v, want %q", got["rootfsSize"], "20Gi")
+	}
+
+	_, err = client.Create(context.Background(), CreateOptions{
+		TemplateID: "tpl-resize",
+		RootfsSize: "   ",
+	})
+	if err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("whitespace rootfsSize err = %v, want error containing 'must not be empty'", err)
+	}
+	if requests != 1 {
+		t.Fatalf("blank rootfsSize should fail before sending request, got %d requests", requests)
+	}
 }
 
 func TestCreateTimeoutWireValues(t *testing.T) {

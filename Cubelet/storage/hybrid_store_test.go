@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -146,6 +147,33 @@ func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
 				}
 			}
 			return []byte("cloned a -> b\n"), nil
+		case "resize":
+			var name string
+			var size uint64
+			for i := 1; i+1 < len(args); i++ {
+				switch args[i] {
+				case "--name":
+					name = args[i+1]
+				case "--size":
+					parsed, err := strconv.ParseUint(args[i+1], 10, 64)
+					if err != nil {
+						return nil, err
+					}
+					size = parsed
+				}
+			}
+			if name == "" || size == 0 {
+				return nil, fmt.Errorf("resize needs --name and --size")
+			}
+			for _, dir := range []string{localDir, sharedDir} {
+				p := filepath.Join(dir, name)
+				if _, err := os.Stat(p); err == nil {
+					if err := os.WriteFile(p, cubestorTestImageData(size), 0o600); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return []byte("resized\n"), nil
 		case "info":
 			var dir, name string
 			sizeOnly := false
@@ -2469,5 +2497,78 @@ func TestCubestorFindDeviceSingleflightIsolatesCallerCancel(t *testing.T) {
 	}
 	if got.dev != "/dev/nbd9" {
 		t.Fatalf("second caller device = %q, want /dev/nbd9", got.dev)
+	}
+}
+
+func TestCubestorRollbackDeriveNewGenResizesBeforeAttach(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-src-rootfs"
+	for _, dir := range []string{store.localDir, store.sharedDir} {
+		if err := os.WriteFile(filepath.Join(dir, src), cubestorTestImageData(8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	vol, err := store.RollbackDeriveNewGen(context.Background(), "sb1", src, 0, 16384)
+	if err != nil {
+		t.Fatalf("RollbackDeriveNewGen failed: %v", err)
+	}
+	if vol.SizeBytes != 16384 {
+		t.Fatalf("vol.SizeBytes = %d, want 16384", vol.SizeBytes)
+	}
+	if !vol.Resized {
+		t.Fatalf("vol.Resized = false, want true")
+	}
+	if vol.FilePath != "/dev/nbd7" {
+		t.Fatalf("vol.FilePath = %q, want /dev/nbd7", vol.FilePath)
+	}
+
+	var resizeIdx, attachIdx = -1, -1
+	for i, c := range *calls {
+		if strings.Contains(c, "resize --name sb-sb1-rootfs-gen0 --size 16384") {
+			resizeIdx = i
+		}
+		if strings.Contains(c, "attach --name sb-sb1-rootfs-gen0") {
+			attachIdx = i
+		}
+	}
+	if resizeIdx < 0 || attachIdx < 0 || resizeIdx >= attachIdx {
+		t.Fatalf("expected resize before attach, got resizeIdx=%d attachIdx=%d calls=%v", resizeIdx, attachIdx, *calls)
+	}
+}
+
+func TestCubestorRollbackDeriveNewGenCleansUpOnResizeError(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-src-rootfs"
+	for _, dir := range []string{store.localDir, store.sharedDir} {
+		if err := os.WriteFile(filepath.Join(dir, src), cubestorTestImageData(8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origRun := store.run
+	store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		trimmed := cubestorTestArgs(args)
+		if len(trimmed) > 0 && trimmed[0] == "resize" {
+			*calls = append(*calls, cubestorTestCLI(args))
+			return []byte("resize failed\n"), errors.New("exit status 1")
+		}
+		return origRun(ctx, bin, args...)
+	}
+
+	_, err := store.RollbackDeriveNewGen(context.Background(), "sb2", src, 0, 16384)
+	if err == nil || !strings.Contains(err.Error(), "resize cubestor volume") {
+		t.Fatalf("expected resize error, got %v", err)
+	}
+	deleted := false
+	for _, c := range *calls {
+		if strings.Contains(c, "delete") && strings.Contains(c, "sb-sb2-rootfs-gen0") {
+			deleted = true
+			break
+		}
+	}
+	if !deleted {
+		t.Fatalf("expected cleanup delete after resize error, calls=%v", *calls)
 	}
 }

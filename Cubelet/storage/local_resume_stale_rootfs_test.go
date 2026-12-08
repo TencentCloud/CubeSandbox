@@ -235,3 +235,67 @@ func TestResumeRetryRederivesRemovedRootfsOnFiclone(t *testing.T) {
 	requirePrefix(t, volume.FilePath, pauseRootfsData)
 	requirePrefix(t, pausePath, pauseRootfsData)
 }
+
+// Regression: cubecow's reflink engine rejects ResizeVolume on snapshots.
+// When a sandbox requests a larger rootfs than the template snapshot, XfsCow
+// must derive a writable volume, resize it, allow snapshotting it, survive
+// parent deletion, and support secondary scale-up from that snapshot.
+func TestCreateSandboxRootfsFromTemplateResizesOnReflink(t *testing.T) {
+	ctx := context.Background()
+	engine := newReflinkTestEngine(t)
+	mgr := newCowVolumeManager(engine)
+
+	buildRootfs := "tpl-resize1-build-rootfs"
+	buildPath, err := engine.CreateVolume(buildRootfs, 1<<20)
+	require.NoError(t, err)
+	writeAt0(t, buildPath, pauseRootfsData)
+	_, err = mgr.CommitTemplateRootfs(ctx, buildRootfs, "resize1")
+	require.NoError(t, err)
+
+	// Grow 1 MiB template snapshot -> 2 MiB sandbox rootfs.
+	vol, err := mgr.CreateSandboxRootfsFromTemplate(ctx, "sb-grow-1", "resize1", 0, 2<<20)
+	require.NoError(t, err)
+	require.Equal(t, cowKindVolume, vol.Kind)
+	stat, err := os.Stat(vol.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<20), stat.Size())
+	requirePrefix(t, vol.FilePath, pauseRootfsData)
+
+	// Retrying the same resized create is idempotent and reuses the existing volume.
+	volRetry, err := mgr.CreateSandboxRootfsFromTemplate(ctx, "sb-grow-1", "resize1", 0, 2<<20)
+	require.NoError(t, err)
+	require.Equal(t, vol.VolumeName, volRetry.VolumeName)
+	require.Equal(t, vol.FilePath, volRetry.FilePath)
+	require.Equal(t, cowKindVolume, volRetry.Kind)
+	require.True(t, volRetry.Resized)
+	statRetry, err := os.Stat(volRetry.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<20), statRetry.Size())
+	requirePrefix(t, volRetry.FilePath, pauseRootfsData)
+
+	// Snapshot the resized sandbox, then delete the sandbox volume while the
+	// snapshot remains live.
+	snap, err := mgr.CommitTemplateRootfs(ctx, vol.VolumeName, "snap-2m")
+	require.NoError(t, err)
+	snapStat, err := os.Stat(snap.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<20), snapStat.Size())
+	require.NoError(t, mgr.DeleteByKind(ctx, vol.VolumeName, vol.Kind))
+
+	// Secondary scale-up: 2 MiB snapshot -> 4 MiB child sandbox rootfs.
+	vol2, err := mgr.CreateSandboxRootfsFromTemplate(ctx, "sb-grow-2", "snap-2m", 0, 4<<20)
+	require.NoError(t, err)
+	require.Equal(t, cowKindVolume, vol2.Kind)
+	stat2, err := os.Stat(vol2.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(4<<20), stat2.Size())
+	requirePrefix(t, vol2.FilePath, pauseRootfsData)
+
+	// Same-size derive from the 2 MiB snapshot still works.
+	volSame, err := mgr.CreateSandboxRootfsFromTemplate(ctx, "sb-same-2m", "snap-2m", 0, 2<<20)
+	require.NoError(t, err)
+	statSame, err := os.Stat(volSame.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, int64(2<<20), statSame.Size())
+	requirePrefix(t, volSame.FilePath, pauseRootfsData)
+}

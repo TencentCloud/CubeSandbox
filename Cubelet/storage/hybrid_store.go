@@ -509,9 +509,13 @@ func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourc
 		return nil, err
 	}
 	if desiredSizeBytes > volume.SizeBytes {
-		resizeErr := fmt.Errorf("cubestor resize is not supported: source=%d requested=%d", volume.SizeBytes, desiredSizeBytes)
-		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindSnapshot)
-		return nil, errors.Join(resizeErr, cleanupErr)
+		resizedBytes, resizeErr := s.resizeUnattached(ctx, name, desiredSizeBytes)
+		if resizeErr != nil {
+			cleanupErr := s.DeleteByKind(context.Background(), name, cowKindSnapshot)
+			return nil, errors.Join(resizeErr, cleanupErr)
+		}
+		volume.SizeBytes = resizedBytes
+		volume.Resized = true
 	}
 	dev, err := s.ResolveDevPath(ctx, name, cowKindSnapshot)
 	if err != nil {
@@ -521,6 +525,22 @@ func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourc
 	volume.FilePath = dev
 	volume.Gen = gen
 	return volume, nil
+}
+
+func (s *HybridStore) resizeUnattached(ctx context.Context, name string, desiredSizeBytes uint64) (uint64, error) {
+	if err := validateCubestorName(name); err != nil {
+		return 0, err
+	}
+	if desiredSizeBytes > ^uint64(0)-(4096-1) {
+		return 0, fmt.Errorf("cubestor object %s size overflows block alignment", name)
+	}
+	aligned := (desiredSizeBytes + 4095) &^ uint64(4095)
+	unlock := s.nameLocks.lock(name)
+	defer unlock()
+	if _, err := s.command(ctx, "resize", "--name", name, "--size", strconv.FormatUint(aligned, 10)); err != nil {
+		return 0, fmt.Errorf("resize cubestor volume %s to %d bytes: %w", name, aligned, err)
+	}
+	return aligned, nil
 }
 
 func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {

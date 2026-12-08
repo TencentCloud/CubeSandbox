@@ -881,6 +881,9 @@ pub struct CreateSandboxRequest {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<CreateTemplateResources>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rootfs_size: Option<String>,
 }
 
 /// Wire shape of cubebox.RestartBackoffConfig (proto JSON names).
@@ -1342,6 +1345,8 @@ pub struct SandboxInfo {
     #[serde(default)]
     pub memory_mib: i32,
     #[serde(default)]
+    pub disk_size_mb: i32,
+    #[serde(default)]
     pub template_id: String,
     #[serde(default)]
     pub annotations: HashMap<String, String>,
@@ -1387,6 +1392,8 @@ pub struct GetSandboxDataItem {
     pub error_reason: Option<String>,
     #[serde(default)]
     pub template_id: String,
+    #[serde(default)]
+    pub disk_size_mb: i32,
     #[serde(default)]
     pub annotations: HashMap<String, String>,
     #[serde(default)]
@@ -1535,6 +1542,23 @@ fn parse_mem_mib(s: &str) -> i32 {
         return 0;
     }
     (bytes / (1024.0 * 1024.0)).ceil().min(i32::MAX as f64) as i32
+}
+
+pub(crate) fn disk_size_mb_from_annotations(annotations: &HashMap<String, String>) -> i32 {
+    if let Some(raw) = annotations.get("cube.master.rootfs.writable_layer_size") {
+        let mib = parse_mem_mib(raw);
+        if mib > 0 {
+            return mib;
+        }
+    }
+    if let Some(raw) = annotations.get("cube.master.system_disk_size") {
+        if let Ok(gib) = raw.trim().parse::<i64>() {
+            if gib > 0 {
+                return (gib.saturating_mul(1024)).min(i32::MAX as i64) as i32;
+            }
+        }
+    }
+    0
 }
 
 pub(crate) fn datetime_from_unix_nanos(value: i64) -> Option<DateTime<Utc>> {
@@ -1699,6 +1723,11 @@ impl GetSandboxResponse {
         };
         let template_id = extract_template_id(&item.template_id, &item.annotations, &item.labels);
         let sid = item.sandbox_id;
+        let disk_size_mb = if item.disk_size_mb > 0 {
+            item.disk_size_mb
+        } else {
+            disk_size_mb_from_annotations(&item.annotations)
+        };
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
             host_id: item.host_id,
@@ -1712,7 +1741,7 @@ impl GetSandboxResponse {
             cpu_count: cpu_milli / 1000,
             cpu_milli,
             memory_mb,
-            disk_size_mb: 0,
+            disk_size_mb,
             annotations: item.annotations,
             labels: item.labels,
             volume_mounts: item.volume_mounts,

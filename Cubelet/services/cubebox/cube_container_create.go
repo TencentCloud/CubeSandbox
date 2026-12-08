@@ -323,6 +323,13 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	if err := EnsureCubeBoxComponents(ctx, sandBox); err != nil {
 		return err
 	}
+	if storageInfoNeedsRootfsResize(flowOpts.StorageInfo) {
+		shimCap := l.resolveSandboxShimCapabilities(ctx, sandBox)
+		guestCap := l.resolveSandboxGuestCapabilities(ctx, sandBox)
+		if refusal := rootfsResizeRefusal(shimCap, guestCap); refusal != "" {
+			return ret.Err(errorcode.ErrorCode_PreConditionFailed, refusal)
+		}
+	}
 
 	if flowOpts.UserData != nil && flowOpts.UserData.K8sPod != nil {
 		sandBox.GetOrCreatePodConfig().SetK8sPod(ctx, flowOpts.UserData.K8sPod)

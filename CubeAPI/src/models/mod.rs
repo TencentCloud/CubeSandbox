@@ -579,6 +579,17 @@ pub struct NewSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1)]
     pub memory: Option<u32>,
+
+    /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
+    /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
+    /// and at most 1Pi.
+    #[serde(
+        rename = "rootfsSize",
+        alias = "rootfs_size",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rootfs_size: Option<String>,
 }
 
 /// Backoff between sandbox restarts. Zero fields use the node default.

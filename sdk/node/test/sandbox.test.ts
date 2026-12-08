@@ -137,6 +137,7 @@ describe("Sandbox.create", () => {
     expect(body.timeout).toBe(600);
     expect(body.cpu).toBeUndefined();
     expect(body.memory).toBeUndefined();
+    expect(body.rootfsSize).toBeUndefined();
     sb.close();
   });
 
@@ -152,6 +153,39 @@ describe("Sandbox.create", () => {
     expect(body.cpu).toBe(4000);
     expect(body.memory).toBe(2048);
     sb.close();
+  });
+
+  it("forwards trimmed rootfsSize when provided and omits it when undefined", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb1 = await Sandbox.create({
+      template: "tpl-foo",
+      rootfsSize: " 20Gi ",
+      config: makeConfig(),
+    });
+    expect(JSON.parse(requests[0].body.toString()).rootfsSize).toBe("20Gi");
+    sb1.close();
+
+    requests = [];
+    const sb2 = await Sandbox.create({ template: "tpl-foo", config: makeConfig() });
+    expect("rootfsSize" in JSON.parse(requests[0].body.toString())).toBe(false);
+    sb2.close();
+  });
+
+  it("rejects blank or non-string rootfsSize before sending a request", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    for (const bad of ["", "   "]) {
+      await expect(
+        Sandbox.create({ template: "tpl-foo", rootfsSize: bad, config: makeConfig() }),
+      ).rejects.toThrow(/must not be empty/);
+    }
+    await expect(
+      Sandbox.create({
+        template: "tpl-foo",
+        rootfsSize: 20 as unknown as string,
+        config: makeConfig(),
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(requests).toHaveLength(0);
   });
 
   it("omits timeout when not explicitly provided", async () => {

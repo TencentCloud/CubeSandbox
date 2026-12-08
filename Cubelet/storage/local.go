@@ -86,6 +86,27 @@ type local struct {
 	// It is a sibling file to meta.db in the same db directory.
 	rcDB    *bolt.DB
 	rcStore *refcount.Store
+
+	rootfsResizePreflight RootfsResizePreflightFunc
+}
+
+// RootfsResizePreflightFunc gates create-time online rootfs expansion before
+// storage allocates or resizes the rootfs volume. The needsResize predicate is
+// invoked lazily only when the pinned components lack resize capability, so the
+// normal resize-capable create path avoids an extra source-size lookup.
+type RootfsResizePreflightFunc func(ctx context.Context, opts *workflow.CreateContext, needsResize func() bool) error
+
+// RootfsResizePreflightSetter is implemented by the storage plugin so the
+// cubebox service can register its capability gate at init time.
+type RootfsResizePreflightSetter interface {
+	SetRootfsResizePreflight(fn RootfsResizePreflightFunc)
+}
+
+func (l *local) SetRootfsResizePreflight(fn RootfsResizePreflightFunc) {
+	if l == nil {
+		return
+	}
+	l.rootfsResizePreflight = fn
 }
 
 type HostStorageMeta struct {
@@ -1383,6 +1404,7 @@ func newDefaultMediumBackendInfo(name, filePath string, requested resource.Quant
 		info.VolumeName = volume.VolumeName
 		info.Kind = volume.Kind
 		info.Gen = volume.Gen
+		info.NeedResize = volume.Resized
 	}
 	return info
 }
@@ -1419,6 +1441,9 @@ func (l *local) dealCowV2SandboxDefaultMedium(ctx context.Context, opts *workflo
 	volume, err := l.allocateSnapshotRootfs(ctx, opts, sandboxID, templateID, uint64(sizes.backendAllocSize.Value()), result)
 	if err != nil {
 		log.G(ctx).Errorf("derive v2 default-medium from template fail: %v", err)
+		if _, ok := ret.FromError(err); ok {
+			return err
+		}
 		return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "derive v2 default-medium from template fail: %v", err)
 	}
 	result.Volumes[name] = newDefaultMediumBackendInfo(name, volume.FilePath, size, sizes, volume)
@@ -1571,6 +1596,16 @@ func (l *local) allocateSnapshotRootfs(ctx context.Context, opts *workflow.Creat
 	if err != nil {
 		return nil, err
 	}
+	// Fail fast before cloning/resizing the rootfs volume if this sandbox pins
+	// an older shim or guest agent that lacks online rootfs resize support.
+	if l.rootfsResizePreflight != nil && desiredSizeBytes > 0 && CrossNodeSandboxImport(opts.ReqInfo.GetAnnotations()) == nil {
+		if err := l.rootfsResizePreflight(ctx, opts, func() bool {
+			sourceSize, sizeErr := store.GetSizeBytes(ctx, cowTemplateRootfsName(templateID))
+			return sizeErr == nil && sourceSize > 0 && sourceSize < desiredSizeBytes
+		}); err != nil {
+			return nil, err
+		}
+	}
 	// The ownership generation doubles as the rootfs generation. A sandbox
 	// rebuilt on another node must never reuse the source node's on-disk name,
 	// which matters on the shared JFS namespace and on S3 import alike.
@@ -1630,13 +1665,22 @@ func (l *local) createSnapshotRootfsFor(
 // Not covered: the check and delete are not atomic; when leases are
 // unavailable the volume is kept; a volume already removed outside cubecow has
 // no path left to check.
+func staleResumeRootfsKind(existsErr error) string {
+	var alreadyExists *CowObjectAlreadyExistsError
+	if errors.As(existsErr, &alreadyExists) && alreadyExists.Kind != "" {
+		return alreadyExists.Kind
+	}
+	return cowKindSnapshot
+}
+
 func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, templateID string, gen uint32, desiredSizeBytes uint64, existsErr error) (*cowVolume, error) {
 	name := SandboxRootfsName(sandboxID, gen)
 	source := cowTemplateRootfsName(templateID)
+	staleKind := staleResumeRootfsKind(existsErr)
 	if _, err := store.ResolveDevPath(ctx, source, cowKindSnapshot); err != nil {
 		return nil, fmt.Errorf("%w; keeping it: resolving %s to derive it again failed: %w", existsErr, source, err)
 	}
-	path, err := store.ResolveDevPath(ctx, name, cowKindSnapshot)
+	path, err := store.ResolveDevPath(ctx, name, staleKind)
 	// The volume may have been removed outside cubecow (by hand, say) after
 	// the collision. It is still deleted below: in FICLONE mode (the xfs
 	// default) the engine keeps the name taken until it is deleted, and
@@ -1661,7 +1705,7 @@ func replaceStaleResumeRootfs(ctx context.Context, store cow.Store, sandboxID, t
 			return nil, fmt.Errorf("%w; keeping it, %s is still open or mapped on this node", existsErr, path)
 		}
 	}
-	if err := store.DeleteByKind(ctx, name, cowKindSnapshot); err != nil {
+	if err := store.DeleteByKind(ctx, name, staleKind); err != nil {
 		return nil, fmt.Errorf("%w; removing the stale copy failed: %w", existsErr, err)
 	}
 	if gone {
@@ -1736,6 +1780,9 @@ func (l *local) dealCubeboxSnapV1Medium(ctx context.Context, opts *workflow.Crea
 		volume, err := l.allocateSnapshotRootfs(ctx, opts, sandboxID, templateID, uint64(sizes.backendAllocSize.Value()), result)
 		if err != nil {
 			log.G(ctx).Errorf("allocate cubebox storage fail:%v", err)
+			if _, ok := ret.FromError(err); ok {
+				return err
+			}
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "allocate cubebox storage fail:%v", err)
 		}
 		result.Volumes[name] = newDefaultMediumBackendInfo(name, volume.FilePath, size, sizes, volume)
@@ -2246,6 +2293,10 @@ type BackendFileInfo struct {
 	Medium cubebox.StorageMedium
 
 	BDF string
+
+	// NeedResize is a transient create-time signal telling CubeShim to run
+	// online ext4 expansion on first boot; never persisted across restarts.
+	NeedResize bool `json:"-"`
 }
 
 type StorageInfo struct {

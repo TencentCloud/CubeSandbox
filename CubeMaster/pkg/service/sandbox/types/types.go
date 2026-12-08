@@ -108,6 +108,11 @@ type CreateCubeSandboxReq struct {
 	// Resources optionally overrides the template's CPU and/or memory within
 	// the template's [boot, max] hotplug bounds.
 	Resources *Resource `json:"resources,omitempty"`
+
+	// RootfsSize optionally expands the sandbox's private writable rootfs
+	// (Kubernetes quantity syntax in 512Mi steps, up to 1Pi, e.g. "2560Mi", "4Gi")
+	// above the template/snapshot baseline.
+	RootfsSize string `json:"rootfs_size,omitempty"`
 }
 
 func (r *CreateCubeSandboxReq) UnmarshalJSON(data []byte) error {
@@ -617,6 +622,7 @@ type SandboxBriefData struct {
 	MemoryMB        int32              `json:"memory_mb,omitempty"`
 	CPUMilli        int32              `json:"cpu_milli,omitempty"`
 	MemoryMiB       int32              `json:"memory_mib,omitempty"`
+	DiskSizeMB      int32              `json:"disk_size_mb,omitempty"`
 	Annotations     map[string]string  `json:"annotations,omitempty"`
 	Labels          map[string]string  `json:"labels,omitempty"`
 	NameSpace       string             `json:"namespace,omitempty"`
@@ -669,6 +675,7 @@ type SandboxData struct {
 	HostIP                 string            `json:"host_ip,omitempty"`
 	SandboxIP              string            `json:"sandbox_ip,omitempty"`
 	TemplateID             string            `json:"template_id,omitempty"`
+	DiskSizeMB             int32             `json:"disk_size_mb,omitempty"`
 	Annotations            map[string]string `json:"annotations,omitempty"`
 	Labels                 map[string]string `json:"labels,omitempty"`
 	Containers             []*ContainerInfo  `json:"containers,omitempty"`

@@ -41,6 +41,9 @@ type Object struct {
 	Gen        uint32
 	FilePath   string
 	SizeBytes  uint64
+	// Resized reports that the derived object's backing volume was expanded
+	// beyond its source size and needs guest-side filesystem expansion on boot.
+	Resized bool
 }
 
 // Store is the CoW object storage abstraction (base class).
