@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
@@ -1200,7 +1201,13 @@ func collectMemoryOption(req *types.DeleteCubeSandboxReq, out *cubebox.DestroyCu
 		out.Annotations[constants.CubeAnnotationCollectMemOnExit] = v
 	}
 }
-func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+
+// SafePrintCreateCubeSandboxReq clones req, redacts sensitive credentials and
+// plugin private_data annotations, and formats it for logging.
+func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
 	tmpReq := &types.CreateCubeSandboxReq{}
 	tmpData, _ := types.FastestJsoniter.Marshal(req)
 	types.FastestJsoniter.Unmarshal(tmpData, tmpReq)
@@ -1214,6 +1221,7 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
+	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
 		if v.Image.Token != "" {
@@ -1237,6 +1245,23 @@ func safePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		}
 	}
 	return utils.InterfaceToString(tmpReq)
+}
+
+// SafePrintDeleteCubeSandboxReq clones req, redacts any plugin private_data
+// annotations carried on the destroy request, and formats it for logging.
+func SafePrintDeleteCubeSandboxReq(req *types.DeleteCubeSandboxReq) string {
+	if req == nil {
+		return utils.InterfaceToString(req)
+	}
+	tmpReq := *req
+	if req.Annotations != nil {
+		tmpReq.Annotations = maps.Clone(req.Annotations)
+		if _, ok := tmpReq.Annotations[constants.CubeAnnotationsInsUserData]; ok {
+			tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
+		}
+		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	}
+	return utils.InterfaceToString(&tmpReq)
 }
 
 func safePrintCreateCubeSandboxRes(rsp *types.CreateCubeSandboxRes) string {

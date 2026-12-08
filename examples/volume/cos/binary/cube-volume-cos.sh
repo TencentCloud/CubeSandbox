@@ -366,7 +366,11 @@ do_attach() {
     local sandbox_id="$1" volume_id="$2" ref_count="$3"
     local private_data="${4:-}"
 
-    log "attach sandbox=${sandbox_id} volumeID=${volume_id} refcount_before=${ref_count} private_data=${private_data}"
+    local has_private_data="false"
+    if [[ -n "$private_data" ]]; then
+        has_private_data="true"
+    fi
+    log "attach sandbox=${sandbox_id} volumeID=${volume_id} refcount_before=${ref_count} has_private_data=${has_private_data}"
 
     load_config
     ensure_passwd_file

@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/utils/clock"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -285,10 +286,40 @@ func (s *service) Register(server *grpc.Server) error {
 	return nil
 }
 
+func cloneRunReqForLog(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	if req == nil {
+		return nil
+	}
+	cloned, _ := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	return cloned
+}
+
+func redactRunReqForDebug(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	tmpReq := cloneRunReqForLog(req)
+	if tmpReq == nil {
+		return nil
+	}
+	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	return tmpReq
+}
+
+func redactDestroyRequest(req *cubebox.DestroyCubeSandboxRequest) *cubebox.DestroyCubeSandboxRequest {
+	if req == nil {
+		return nil
+	}
+	cloned, _ := proto.Clone(req).(*cubebox.DestroyCubeSandboxRequest)
+	if cloned == nil {
+		return nil
+	}
+	cubebox.RedactPluginVolumeAnnotations(cloned.Annotations)
+	return cloned
+}
+
 func safePrint(req *cubebox.RunCubeSandboxRequest) string {
-	tmpReq := &cubebox.RunCubeSandboxRequest{}
-	body, _ := jsoniter.Marshal(req)
-	jsoniter.Unmarshal(body, tmpReq)
+	tmpReq := cloneRunReqForLog(req)
+	if tmpReq == nil {
+		return utils.InterfaceToString(req)
+	}
 	for _, c := range tmpReq.GetContainers() {
 		c.Envs = []*cubebox.KeyValue{
 			{
@@ -302,8 +333,17 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsNetWork] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsFSQos] = "*"
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
+		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
 
+	return utils.InterfaceToString(tmpReq)
+}
+
+func safePrintDebug(req *cubebox.RunCubeSandboxRequest) string {
+	tmpReq := redactRunReqForDebug(req)
+	if tmpReq == nil {
+		return utils.InterfaceToString(req)
+	}
 	return utils.InterfaceToString(tmpReq)
 }
 
@@ -468,7 +508,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", utils.InterfaceToString(req))
+		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", safePrintDebug(req))
 	} else {
 		log.G(ctx).Errorf("RunCubeSandboxRequest:%s", safePrint(req))
 	}
@@ -830,7 +870,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		"cubeboxID": req.SandboxID,
 		"step":      "cubeboxDestroy",
 	})
-	log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", req)
+	log.G(ctx).Errorf("DestroyCubeSandboxRequest:%+v", redactDestroyRequest(req))
 
 	defer func() {
 		if !ret.IsSuccessCode(rsp.Ret.RetCode) {

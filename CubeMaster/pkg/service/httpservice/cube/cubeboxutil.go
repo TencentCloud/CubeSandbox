@@ -97,7 +97,7 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
-	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", utils.InterfaceToString(reqInOut))
+	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	return nil
 }
 
@@ -575,7 +575,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		}
 	}
 	if log.IsDebug() {
-		log.G(ctx).Debugf("getTemplateParam success:%s", utils.InterfaceToString(templateReq))
+		log.G(ctx).Debugf("getTemplateParam success:%s", sandbox.SafePrintCreateCubeSandboxReq(templateReq))
 	} else {
 		log.G(ctx).Infof("getTemplateParam success:template=%s %s", templateID, summarizeTemplateRequest(templateReq))
 	}
@@ -636,7 +636,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", utils.InterfaceToString(reqInOut))
+		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	} else {
 		log.G(ctx).Infof("dealCubeboxCreateReqWithTemplateCenter success:template=%s %s", templateID, summarizeTemplateRequest(reqInOut))
 	}

@@ -631,19 +631,7 @@ func redactUpdateRequest(req *cubebox.UpdateCubeSandboxRequest) string {
 	if cloned == nil {
 		return ""
 	}
-	if raw := cloned.GetAnnotations()[cubebox.AnnotationRuntimeVolumeHotplug]; raw != "" {
-		var payload map[string]any
-		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-			delete(cloned.Annotations, cubebox.AnnotationRuntimeVolumeHotplug)
-		} else {
-			delete(payload, "privateData")
-			if encoded, err := json.Marshal(payload); err != nil {
-				delete(cloned.Annotations, cubebox.AnnotationRuntimeVolumeHotplug)
-			} else {
-				cloned.Annotations[cubebox.AnnotationRuntimeVolumeHotplug] = string(encoded)
-			}
-		}
-	}
+	cubebox.RedactPluginVolumeAnnotations(cloned.Annotations)
 	return utils.InterfaceToString(cloned)
 }
 

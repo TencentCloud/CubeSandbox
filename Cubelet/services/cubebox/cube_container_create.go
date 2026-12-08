@@ -132,7 +132,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) error 
 	defer func() {
 		if CubeLog.GetLevel() == CubeLog.DEBUG {
 			log.G(ctx).WithFields(CubeLog.Fields{
-				"req":      log.WithJsonValue(realReq),
+				"req":      log.WithJsonValue(redactRunReqForDebug(realReq)),
 				"duration": time.Since(startTime).String(),
 			}).Debugf("create sandbox %s", opts.SandboxID)
 		}
