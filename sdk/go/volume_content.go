@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -130,10 +129,6 @@ type s3ListResult struct {
 	} `xml:"CommonPrefixes"`
 }
 
-func volumeErr(statusCode int, msg string) *APIError {
-	return &APIError{StatusCode: statusCode, Message: msg, Kind: apiErrorKindVolume}
-}
-
 func (v *Volume) sign(ctx context.Context, req volumeContentRequest) (*volumeContentURLs, error) {
 	if v == nil || v.client == nil {
 		return nil, errors.New("volume is not attached to a client")
@@ -154,7 +149,7 @@ func (v *Volume) sign(ctx context.Context, req volumeContentRequest) (*volumeCon
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var signed volumeContentURLs
 		if err := json.NewDecoder(resp.Body).Decode(&signed); err != nil {
-			return nil, volumeErr(resp.StatusCode, fmt.Sprintf("decode content-url response: %v", err))
+			return nil, &APIError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("decode content-url response: %v", err), Kind: apiErrorKindVolume}
 		}
 		return &signed, nil
 	}
@@ -169,7 +164,7 @@ func (v *Volume) sign(ctx context.Context, req volumeContentRequest) (*volumeCon
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, &APIError{StatusCode: resp.StatusCode, Message: msg, Kind: apiErrorKindAuthentication}
 	default:
-		return nil, volumeErr(resp.StatusCode, msg)
+		return nil, &APIError{StatusCode: resp.StatusCode, Message: msg, Kind: apiErrorKindVolume}
 	}
 }
 
@@ -177,16 +172,16 @@ func (v *Volume) sign(ctx context.Context, req volumeContentRequest) (*volumeCon
 // CubeAPI auth headers and without leaking the signed URL on transport errors.
 func (v *Volume) fetchStore(ctx context.Context, httpClient *http.Client, method, rawURL, path string, missingOK bool) (*http.Response, error) {
 	if rawURL == "" {
-		return nil, volumeErr(0, "control plane returned no presigned URL")
+		return nil, &APIError{Message: "control plane returned no presigned URL", Kind: apiErrorKindVolume}
 	}
 	host := urlHost(rawURL)
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
-		return nil, volumeErr(0, fmt.Sprintf("invalid presigned URL for host %s", host))
+		return nil, &APIError{Message: fmt.Sprintf("invalid presigned URL for host %s", host), Kind: apiErrorKindVolume}
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, volumeErr(0, fmt.Sprintf("cannot reach the object store at %s: %s", host, sanitizeStoreErr(err)))
+		return nil, &APIError{Message: fmt.Sprintf("cannot reach the object store at %s: %s", host, errTypeName(err)), Kind: apiErrorKindVolume}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil
@@ -195,7 +190,14 @@ func (v *Volume) fetchStore(ctx context.Context, httpClient *http.Client, method
 	code := resp.StatusCode
 	msg := fmt.Sprintf("HTTP %d", code)
 	if method != http.MethodHead {
-		msg = parseStoreError(resp)
+		if raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes)); rerr == nil && len(raw) > 0 {
+			var parsed struct {
+				Message string `xml:"Message"`
+			}
+			if xml.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Message) != "" {
+				msg = strings.TrimSpace(parsed.Message)
+			}
+		}
 	}
 	resp.Body.Close()
 
@@ -208,7 +210,7 @@ func (v *Volume) fetchStore(ctx context.Context, httpClient *http.Client, method
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, &APIError{StatusCode: code, Message: "object store rejected the request: " + msg, Kind: apiErrorKindAuthentication}
 	default:
-		return nil, volumeErr(code, "object store error: "+msg)
+		return nil, &APIError{StatusCode: code, Message: "object store error: " + msg, Kind: apiErrorKindVolume}
 	}
 }
 
@@ -220,9 +222,21 @@ func (v *Volume) fetchBytes(ctx context.Context, rawURL, path string) ([]byte, e
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, volumeStreamReadError(path, urlHost(rawURL), err)
+		return nil, &APIError{Message: fmt.Sprintf("reading %s from the object store at %s failed: %s", path, urlHost(rawURL), errTypeName(err)), Kind: apiErrorKindVolume}
 	}
 	return data, nil
+}
+
+func (v *Volume) fetchListPage(ctx context.Context, rawURL, path string) (s3ListResult, error) {
+	body, err := v.fetchBytes(ctx, rawURL, path)
+	if err != nil {
+		return s3ListResult{}, err
+	}
+	var page s3ListResult
+	if err := xml.Unmarshal(body, &page); err != nil {
+		return s3ListResult{}, &APIError{Message: fmt.Sprintf("invalid object store listing response: %v", err), Kind: apiErrorKindVolume}
+	}
+	return page, nil
 }
 
 // ReadFile reads a file from the volume as UTF-8 text, replacing invalid UTF-8
@@ -306,11 +320,7 @@ func (v *Volume) GetInfo(ctx context.Context, path string) (*VolumeEntryStat, er
 		}
 	}
 	if listURL := signed.URLs["list"]; listURL != "" {
-		body, err := v.fetchBytes(ctx, listURL, path)
-		if err != nil {
-			return nil, err
-		}
-		page, err := parseS3List(body)
+		page, err := v.fetchListPage(ctx, listURL, path)
 		if err != nil {
 			return nil, err
 		}
@@ -343,7 +353,7 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 		depth = 1
 	}
 	if depth < 1 || depth > maxVolumeListDepth {
-		return nil, volumeErr(http.StatusBadRequest, fmt.Sprintf("depth must be between 1 and %d", maxVolumeListDepth))
+		return nil, &APIError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("depth must be between 1 and %d", maxVolumeListDepth), Kind: apiErrorKindVolume}
 	}
 
 	base := ""
@@ -360,31 +370,21 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 
 	scanned := 0
 	continuation := ""
-	completed := false
 	for range maxVolumeListPages {
-		signed, err := v.sign(ctx, volumeContentRequest{
-			Op:           "list",
-			Path:         path,
-			Recursive:    depth > 1,
-			Continuation: continuation,
-		})
+		signed, err := v.sign(ctx, volumeContentRequest{Op: "list", Path: path, Recursive: depth > 1, Continuation: continuation})
 		if err != nil {
 			return nil, err
 		}
-		body, err := v.fetchBytes(ctx, signed.URLs["list"], path)
+		page, err := v.fetchListPage(ctx, signed.URLs["list"], path)
 		if err != nil {
 			return nil, err
 		}
-		page, err := parseS3List(body)
-		if err != nil {
-			return nil, err
-		}
-		prefix := signed.Prefix
 		scanned += len(page.Contents) + len(page.CommonPrefixes)
 		if scanned > maxVolumeListKeys {
-			return nil, volumeErr(http.StatusBadRequest, fmt.Sprintf("%s has more than %d keys; list a subdirectory or a lower depth", path, maxVolumeListKeys))
+			return nil, &APIError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("%s has more than %d keys; list a subdirectory or a lower depth", path, maxVolumeListKeys), Kind: apiErrorKindVolume}
 		}
 
+		prefix := signed.Prefix
 		for _, obj := range page.Contents {
 			if !strings.HasPrefix(obj.Key, prefix) || len(obj.Key) == len(prefix) {
 				continue
@@ -396,12 +396,16 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 			}
 			if len(parts) <= depth {
 				p := base + "/" + strings.Join(parts, "/")
-				isDir := strings.HasSuffix(rel, "/")
 				kind, size := VolumeFileTypeFile, obj.Size
-				if isDir {
+				if strings.HasSuffix(rel, "/") {
 					kind, size = VolumeFileTypeDirectory, 0
 				}
-				entries[p] = buildVolumeEntry(p, kind, size, parseRFC3339(obj.LastModified), nil)
+				var mod *time.Time
+				if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(obj.LastModified)); err == nil {
+					utc := t.UTC()
+					mod = &utc
+				}
+				entries[p] = buildVolumeEntry(p, kind, size, mod, nil)
 			}
 		}
 		for _, common := range page.CommonPrefixes {
@@ -417,16 +421,15 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 			nextToken = page.NextContinuationToken
 		}
 		if nextToken != "" && nextToken == continuation {
-			return nil, volumeErr(0, "object store repeated a listing continuation token")
+			return nil, &APIError{Message: "object store repeated a listing continuation token", Kind: apiErrorKindVolume}
 		}
 		continuation = nextToken
 		if continuation == "" {
-			completed = true
 			break
 		}
 	}
-	if !completed {
-		return nil, volumeErr(http.StatusBadRequest, fmt.Sprintf("%s needs more than %d listing pages", path, maxVolumeListPages))
+	if continuation != "" {
+		return nil, &APIError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("%s needs more than %d listing pages", path, maxVolumeListPages), Kind: apiErrorKindVolume}
 	}
 
 	if len(entries) == 0 && base != "" {
@@ -435,7 +438,7 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 			return nil, err
 		}
 		if info.Type != VolumeFileTypeDirectory {
-			return nil, volumeErr(http.StatusBadRequest, fmt.Sprintf("Path %s is not a directory", path))
+			return nil, &APIError{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("Path %s is not a directory", path), Kind: apiErrorKindVolume}
 		}
 	}
 
@@ -449,54 +452,55 @@ func (v *Volume) List(ctx context.Context, path string, opts VolumeListOptions) 
 
 // WriteFile is not supported yet; volume content is read-only.
 func (v *Volume) WriteFile(context.Context, string, []byte) (*VolumeEntryStat, error) {
-	return nil, readOnlyVolumeError("WriteFile")
+	return nil, fmt.Errorf("Volume.WriteFile is not supported yet: volume content is read-only: %w", errors.ErrUnsupported)
 }
 
 // MakeDir is not supported yet; volume content is read-only.
 func (v *Volume) MakeDir(context.Context, string) (*VolumeEntryStat, error) {
-	return nil, readOnlyVolumeError("MakeDir")
+	return nil, fmt.Errorf("Volume.MakeDir is not supported yet: volume content is read-only: %w", errors.ErrUnsupported)
 }
 
 // UpdateMetadata is not supported yet; volume content is read-only.
 func (v *Volume) UpdateMetadata(context.Context, string) (*VolumeEntryStat, error) {
-	return nil, readOnlyVolumeError("UpdateMetadata")
+	return nil, fmt.Errorf("Volume.UpdateMetadata is not supported yet: volume content is read-only: %w", errors.ErrUnsupported)
 }
 
 // Remove is not supported yet; volume content is read-only.
 func (v *Volume) Remove(context.Context, string) error {
-	return readOnlyVolumeError("Remove")
+	return fmt.Errorf("Volume.Remove is not supported yet: volume content is read-only: %w", errors.ErrUnsupported)
 }
 
-func readOnlyVolumeError(method string) error {
-	return fmt.Errorf("Volume.%s is not supported yet: volume content is read-only: %w", method, errors.ErrUnsupported)
+func metaField[T any](meta map[string]string, defaulted map[string]bool, name string, def T, parse func(string) (T, bool)) T {
+	if raw, ok := meta[name]; ok {
+		if val, ok := parse(raw); ok {
+			return val
+		}
+	}
+	defaulted[name] = true
+	return def
+}
+
+func parseMetaInt(raw string) (int, bool) {
+	val, err := strconv.Atoi(strings.TrimSpace(raw))
+	return val, err == nil
+}
+
+func parseMetaTime(raw string) (time.Time, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < -1e15 || f > 1e15 {
+		return time.Time{}, false
+	}
+	sec, frac := math.Modf(f)
+	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC(), true
 }
 
 func buildVolumeEntry(entryPath string, kind VolumeFileType, size int64, modified *time.Time, meta map[string]string) VolumeEntryStat {
 	defaulted := map[string]bool{}
-	intField := func(name string, def int) int {
-		if raw, ok := meta[name]; ok {
-			if val, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
-				return val
-			}
-		}
-		defaulted[name] = true
-		return def
-	}
-	timeField := func(name string, def time.Time) time.Time {
-		if raw, ok := meta[name]; ok {
-			if t, ok := parseUnixTimestamp(raw); ok {
-				return t
-			}
-		}
-		defaulted[name] = true
-		return def
-	}
-
 	fallbackMtime := volumeEpoch
 	if modified != nil {
 		fallbackMtime = modified.UTC()
 	}
-	mtime := timeField("mtime", fallbackMtime)
+	mtime := metaField(meta, defaulted, "mtime", fallbackMtime, parseMetaTime)
 	if modified != nil {
 		delete(defaulted, "mtime")
 	}
@@ -505,10 +509,10 @@ func buildVolumeEntry(entryPath string, kind VolumeFileType, size int64, modifie
 	if kind == VolumeFileTypeDirectory {
 		defaultMode = 0o750
 	}
-	mode := intField("mode", defaultMode)
-	if !defaulted["mode"] {
-		mode &= 0o7777
-	}
+	mode := metaField(meta, defaulted, "mode", defaultMode, func(raw string) (int, bool) {
+		v, ok := parseMetaInt(raw)
+		return v & 0o7777, ok
+	})
 
 	name := posixpath.Base(entryPath)
 	if name == "" {
@@ -520,11 +524,11 @@ func buildVolumeEntry(entryPath string, kind VolumeFileType, size int64, modifie
 		Path:      entryPath,
 		Size:      size,
 		Mode:      mode,
-		UID:       intField("uid", 0),
-		GID:       intField("gid", 0),
-		Atime:     timeField("atime", mtime),
+		UID:       metaField(meta, defaulted, "uid", 0, parseMetaInt),
+		GID:       metaField(meta, defaulted, "gid", 0, parseMetaInt),
+		Atime:     metaField(meta, defaulted, "atime", mtime, parseMetaTime),
 		Mtime:     mtime,
-		Ctime:     timeField("ctime", mtime),
+		Ctime:     metaField(meta, defaulted, "ctime", mtime, parseMetaTime),
 		Defaulted: defaulted,
 	}
 }
@@ -538,11 +542,9 @@ func headVolumeEntry(entryPath string, kind VolumeFileType, headers http.Header)
 		}
 	}
 	var modified *time.Time
-	if raw := headers.Get("Last-Modified"); raw != "" {
-		if t, err := http.ParseTime(raw); err == nil {
-			utc := t.UTC()
-			modified = &utc
-		}
+	if t, err := http.ParseTime(headers.Get("Last-Modified")); err == nil {
+		utc := t.UTC()
+		modified = &utc
 	}
 	var size int64
 	if kind == VolumeFileTypeFile {
@@ -553,58 +555,14 @@ func headVolumeEntry(entryPath string, kind VolumeFileType, headers http.Header)
 	return buildVolumeEntry(entryPath, kind, size, modified, meta)
 }
 
-func parseRFC3339(raw string) *time.Time {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	t, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return nil
-	}
-	utc := t.UTC()
-	return &utc
-}
-
-func parseUnixTimestamp(raw string) (time.Time, bool) {
-	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < -1e15 || f > 1e15 {
-		return time.Time{}, false
-	}
-	sec, frac := math.Modf(f)
-	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC(), true
-}
-
-func parseS3List(body []byte) (s3ListResult, error) {
-	var parsed s3ListResult
-	if err := xml.Unmarshal(body, &parsed); err != nil {
-		return s3ListResult{}, volumeErr(0, fmt.Sprintf("invalid object store listing response: %v", err))
-	}
-	return parsed, nil
-}
-
-func parseStoreError(resp *http.Response) string {
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-	if err == nil && len(raw) > 0 {
-		var parsed struct {
-			Message string `xml:"Message"`
-		}
-		if xml.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Message) != "" {
-			return strings.TrimSpace(parsed.Message)
-		}
-	}
-	return fmt.Sprintf("HTTP %d", resp.StatusCode)
-}
-
 func urlHost(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
+	if u, err := url.Parse(rawURL); err == nil {
+		return u.Host
 	}
-	return u.Host
+	return ""
 }
 
-func sanitizeStoreErr(err error) string {
+func errTypeName(err error) string {
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
 		err = ue.Err
@@ -612,59 +570,36 @@ func sanitizeStoreErr(err error) string {
 	return fmt.Sprintf("%T", err)
 }
 
-func volumeStreamReadError(path, host string, err error) error {
-	return volumeErr(0, fmt.Sprintf("reading %s from the object store at %s failed: %s", path, host, sanitizeStoreErr(err)))
-}
-
 type volumeStreamReader struct {
-	body      io.ReadCloser
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	timer     *time.Timer
-	timeout   time.Duration
-	closed    bool
-	path      string
-	host      string
-	closeOnce sync.Once
-}
-
-func (r *volumeStreamReader) stopTimer() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.closed = true
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
-	}
+	body    io.ReadCloser
+	cancel  context.CancelFunc
+	timer   *time.Timer
+	timeout time.Duration
+	path    string
+	host    string
 }
 
 func (r *volumeStreamReader) Read(p []byte) (int, error) {
 	n, err := r.body.Read(p)
-	if n > 0 {
-		r.mu.Lock()
-		if !r.closed && r.timer != nil {
-			r.timer.Reset(r.timeout)
-		}
-		r.mu.Unlock()
-	}
 	if err != nil {
-		r.stopTimer()
+		if r.timer != nil {
+			r.timer.Stop()
+		}
 		if errors.Is(err, io.EOF) {
 			return n, io.EOF
 		}
-		return n, volumeStreamReadError(r.path, r.host, err)
+		return n, &APIError{Message: fmt.Sprintf("reading %s from the object store at %s failed: %s", r.path, r.host, errTypeName(err)), Kind: apiErrorKindVolume}
+	}
+	if n > 0 && r.timer != nil {
+		r.timer.Reset(r.timeout)
 	}
 	return n, nil
 }
 
 func (r *volumeStreamReader) Close() error {
-	var closeErr error
-	r.closeOnce.Do(func() {
-		r.stopTimer()
-		if r.cancel != nil {
-			r.cancel()
-		}
-		closeErr = r.body.Close()
-	})
-	return closeErr
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.cancel()
+	return r.body.Close()
 }

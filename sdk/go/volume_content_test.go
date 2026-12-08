@@ -27,13 +27,7 @@ const (
 	testVolumeModified = int64(1_700_000_000)
 )
 
-var testDefaultedFields = map[string]bool{
-	"mode":  true,
-	"uid":   true,
-	"gid":   true,
-	"atime": true,
-	"ctime": true,
-}
+var testDefaultedFields = map[string]bool{"mode": true, "uid": true, "gid": true, "atime": true, "ctime": true}
 
 type fakeStoreObject struct {
 	data []byte
@@ -49,30 +43,16 @@ type fakeVolumeContentServer struct {
 	emptyPages   string // "", "increment", "repeat"
 	overrideHost string
 	storeAuth    []string
-	server       *httptest.Server
 }
 
 func newFakeVolumeContentServer(t *testing.T) (*fakeVolumeContentServer, *Client, *Volume) {
 	t.Helper()
 	f := &fakeVolumeContentServer{
 		objects: map[string]fakeStoreObject{
-			testVolumePrefix: {
-				data: nil,
-				meta: map[string]string{"mode": strconv.Itoa(0o40755), "uid": "0", "gid": "0", "mtime": strconv.FormatInt(testVolumeModified, 10)},
-			},
-			testVolumePrefix + "note.txt": {
-				data: []byte("héllo"),
-				meta: map[string]string{
-					"mode":  strconv.Itoa(0o100644),
-					"uid":   "1000",
-					"gid":   "1000",
-					"mtime": "1600000000",
-					"atime": "1600000001",
-					"ctime": "1600000002",
-				},
-			},
+			testVolumePrefix:                    {meta: map[string]string{"mode": strconv.Itoa(0o40755), "uid": "0", "gid": "0", "mtime": strconv.FormatInt(testVolumeModified, 10)}},
+			testVolumePrefix + "note.txt":       {data: []byte("héllo"), meta: map[string]string{"mode": strconv.Itoa(0o100644), "uid": "1000", "gid": "1000", "mtime": "1600000000", "atime": "1600000001", "ctime": "1600000002"}},
 			testVolumePrefix + "plain.bin":      {data: []byte{0x00, 0x01}},
-			testVolumePrefix + "dir/":           {data: nil},
+			testVolumePrefix + "dir/":           {},
 			testVolumePrefix + "dir/a.txt":      {data: []byte("a")},
 			testVolumePrefix + "dir/sub/b.txt":  {data: []byte("bb")},
 			testVolumePrefix + "implicit/c.txt": {data: []byte("c")},
@@ -80,11 +60,18 @@ func newFakeVolumeContentServer(t *testing.T) (*fakeVolumeContentServer, *Client
 		signStatus:  http.StatusOK,
 		storeStatus: http.StatusOK,
 	}
-	f.server = httptest.NewServer(f)
-	t.Cleanup(f.server.Close)
-	client := NewClient(Config{APIURL: f.server.URL, APIKey: "secret-cube-key"})
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	client := NewClient(Config{APIURL: srv.URL, APIKey: "secret-cube-key"})
 	t.Cleanup(func() { _ = client.Close() })
 	return f, client, client.Volume("vol")
+}
+
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func (f *fakeVolumeContentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -110,12 +97,11 @@ func (f *fakeVolumeContentServer) handleSign(w http.ResponseWriter, r *http.Requ
 	}
 	f.mu.Lock()
 	f.signed = append(f.signed, req)
-	status := f.signStatus
-	host := f.overrideHost
+	status, host := f.signStatus, f.overrideHost
 	f.mu.Unlock()
 
+	w.Header().Set("Content-Type", "application/json")
 	if status != http.StatusOK {
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		fmt.Fprintf(w, `{"code":%d,"message":"nope"}`, status)
 		return
@@ -153,21 +139,15 @@ func (f *fakeVolumeContentServer) handleSign(w http.ResponseWriter, r *http.Requ
 		if rel == "" {
 			resp.URLs = map[string]string{"dir": obj(testVolumePrefix)}
 		} else {
-			resp.URLs = map[string]string{
-				"file": obj(key),
-				"dir":  obj(key + "/"),
-				"list": listing(key+"/", "1"),
-			}
+			resp.URLs = map[string]string{"file": obj(key), "dir": obj(key + "/"), "list": listing(key+"/", "1")}
 		}
 	default:
+		resp.Prefix = testVolumePrefix
 		if rel != "" {
 			resp.Prefix = key + "/"
-		} else {
-			resp.Prefix = testVolumePrefix
 		}
 		resp.URLs = map[string]string{"list": listing(resp.Prefix, "2")}
 	}
-	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
@@ -176,12 +156,7 @@ func (f *fakeVolumeContentServer) handleStore(w http.ResponseWriter, r *http.Req
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		f.storeAuth = append(f.storeAuth, auth)
 	}
-	status := f.storeStatus
-	emptyPages := f.emptyPages
-	objects := make(map[string]fakeStoreObject, len(f.objects))
-	for k, v := range f.objects {
-		objects[k] = v
-	}
+	status, emptyPages := f.storeStatus, f.emptyPages
 	f.mu.Unlock()
 
 	if status != http.StatusOK {
@@ -192,23 +167,15 @@ func (f *fakeVolumeContentServer) handleStore(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/truncated.bin") {
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+		if conn, rw, err := w.(http.Hijacker).Hijack(); err == nil {
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nxxxxxxxxxx")
+			_ = rw.Flush()
+			_ = conn.Close()
 		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nxxxxxxxxxx")
-		_ = rw.Flush()
-		_ = conn.Close()
 		return
 	}
 	if r.URL.Path != "/bucket" {
-		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
-		obj, ok := objects[key]
+		obj, ok := f.objects[strings.TrimPrefix(r.URL.Path, "/bucket/")]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			if r.Method != http.MethodHead {
@@ -229,8 +196,7 @@ func (f *fakeVolumeContentServer) handleStore(w http.ResponseWriter, r *http.Req
 	}
 
 	q := r.URL.Query()
-	prefix := q.Get("prefix")
-	delimiter := q.Get("delimiter")
+	prefix, delimiter := q.Get("prefix"), q.Get("delimiter")
 	start, _ := strconv.Atoi(q.Get("continuation-token"))
 	if emptyPages != "" {
 		token := strconv.Itoa(start + 1)
@@ -241,64 +207,52 @@ func (f *fakeVolumeContentServer) handleStore(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	keys := make([]string, 0, len(objects))
-	for k := range objects {
+	keys := make([]string, 0, len(f.objects))
+	for k := range f.objects {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
-	type listItem struct {
-		kind  string
-		value string
-	}
-	var items []listItem
+	var items [][2]string
 	seen := map[string]bool{}
 	for _, key := range keys {
 		if !strings.HasPrefix(key, prefix) {
 			continue
 		}
-		rest := key[len(prefix):]
-		if delimiter != "" {
+		if rest := key[len(prefix):]; delimiter != "" {
 			if idx := strings.Index(rest, delimiter); idx >= 0 {
-				common := prefix + rest[:idx+1]
-				if !seen[common] {
+				if common := prefix + rest[:idx+1]; !seen[common] {
 					seen[common] = true
-					items = append(items, listItem{"p", common})
+					items = append(items, [2]string{"p", common})
 				}
 				continue
 			}
 		}
-		items = append(items, listItem{"k", key})
+		items = append(items, [2]string{"k", key})
 	}
 
 	maxKeys, _ := strconv.Atoi(q.Get("max-keys"))
 	if maxKeys <= 0 {
 		maxKeys = 1000
 	}
-	end := start + maxKeys
-	if end > len(items) {
-		end = len(items)
-	}
-	page := items[min(start, len(items)):end]
+	page := items[min(start, len(items)):min(start+maxKeys, len(items))]
 	more := start+len(page) < len(items)
 
 	var b strings.Builder
-	b.WriteString(`<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'>`)
-	fmt.Fprintf(&b, `<IsTruncated>%v</IsTruncated>`, more)
+	fmt.Fprintf(&b, `<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><IsTruncated>%v</IsTruncated>`, more)
 	if more {
 		fmt.Fprintf(&b, `<NextContinuationToken>%d</NextContinuationToken>`, start+len(page))
 	}
 	for _, item := range page {
-		var escaped strings.Builder
-		_ = xml.EscapeText(&escaped, []byte(item.value))
-		if item.kind == "p" {
-			fmt.Fprintf(&b, `<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>`, escaped.String())
+		var esc strings.Builder
+		_ = xml.EscapeText(&esc, []byte(item[1]))
+		if item[0] == "p" {
+			fmt.Fprintf(&b, `<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>`, esc.String())
 		} else {
-			fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>2023-11-14T22:13:20.000Z</LastModified></Contents>`, escaped.String(), len(objects[item.value].data))
+			fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>2023-11-14T22:13:20.000Z</LastModified></Contents>`, esc.String(), len(f.objects[item[1]].data))
 		}
 	}
 	b.WriteString(`</ListBucketResult>`)
-	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
 }
 
@@ -306,55 +260,40 @@ func TestVolumeReadFileFormats(t *testing.T) {
 	f, _, vol := newFakeVolumeContentServer(t)
 	ctx := context.Background()
 
-	text, err := vol.ReadFile(ctx, "/note.txt")
-	if err != nil || text != "héllo" {
-		t.Fatalf("ReadFile(/note.txt) = %q, %v", text, err)
+	gotText, err := vol.ReadFile(ctx, "/note.txt")
+	if noErr(t, err); gotText != "héllo" {
+		t.Fatalf("ReadFile(/note.txt) = %q", gotText)
 	}
 	raw, err := vol.ReadFileBytes(ctx, "/plain.bin")
-	if err != nil || !reflect.DeepEqual(raw, []byte{0x00, 0x01}) {
-		t.Fatalf("ReadFileBytes(/plain.bin) = %v, %v", raw, err)
+	if noErr(t, err); !reflect.DeepEqual(raw, []byte{0x00, 0x01}) {
+		t.Fatalf("ReadFileBytes(/plain.bin) = %v", raw)
 	}
 	stream, err := vol.ReadFileStream(ctx, "/dir/sub/b.txt")
-	if err != nil {
-		t.Fatalf("ReadFileStream: %v", err)
-	}
+	noErr(t, err)
 	defer stream.Close()
-	got, err := io.ReadAll(stream)
-	if err != nil || string(got) != "bb" {
-		t.Fatalf("ReadAll(stream) = %q, %v", got, err)
+	gotStream, err := io.ReadAll(stream)
+	if noErr(t, err); string(gotStream) != "bb" {
+		t.Fatalf("stream = %q", gotStream)
 	}
-	f.mu.Lock()
-	last := f.signed[len(f.signed)-1]
-	authCount := len(f.storeAuth)
-	f.mu.Unlock()
-	if last != (volumeContentRequest{Op: "read", Path: "/dir/sub/b.txt"}) {
+	if last := f.signed[len(f.signed)-1]; last != (volumeContentRequest{Op: "read", Path: "/dir/sub/b.txt"}) {
 		t.Fatalf("last signed = %+v", last)
 	}
-	if authCount != 0 {
+	if len(f.storeAuth) != 0 {
 		t.Fatalf("object store requests must not carry CubeAPI Authorization header")
 	}
-
-	_, err = vol.ReadFile(ctx, "/missing.txt")
-	if !errors.Is(err, ErrVolumePathNotFound) || errors.Is(err, ErrVolume) {
+	if _, err := vol.ReadFile(ctx, "/missing.txt"); !errors.Is(err, ErrVolumePathNotFound) || errors.Is(err, ErrVolume) {
 		t.Fatalf("ReadFile(/missing.txt) err = %v", err)
 	}
 }
 
 func TestVolumeStreamCutMidTransferHidesSignedURL(t *testing.T) {
 	_, _, vol := newFakeVolumeContentServer(t)
-	ctx := context.Background()
-
-	stream, err := vol.ReadFileStream(ctx, "/truncated.bin")
-	if err != nil {
-		t.Fatalf("ReadFileStream(/truncated.bin) unexpected open err: %v", err)
-	}
+	stream, err := vol.ReadFileStream(context.Background(), "/truncated.bin")
+	noErr(t, err)
 	defer stream.Close()
 	_, err = io.ReadAll(stream)
-	if !errors.Is(err, ErrVolume) {
-		t.Fatalf("ReadAll(/truncated.bin) err = %v, want ErrVolume", err)
-	}
-	if !strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "Signature") {
-		t.Fatalf("error should contain host and hide signed URL: %v", err)
+	if !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "Signature") {
+		t.Fatalf("truncated stream err = %v", err)
 	}
 }
 
@@ -363,19 +302,19 @@ func TestVolumeManagementAndContentHandle(t *testing.T) {
 	ctx := context.Background()
 
 	vols, err := client.ListVolumes(ctx)
-	if err != nil || len(vols) != 1 || vols[0].VolumeID != "vol" {
-		t.Fatalf("ListVolumes = %#v, %v", vols, err)
+	if noErr(t, err); len(vols) != 1 || vols[0].VolumeID != "vol" {
+		t.Fatalf("ListVolumes = %#v", vols)
 	}
 	vol, err := client.ConnectVolume(ctx, "vol")
-	if err != nil || vol.VolumeID != "vol" || vol.Token != "tok-123" {
-		t.Fatalf("ConnectVolume = %#v, %v", vol, err)
+	if noErr(t, err); vol.VolumeID != "vol" || vol.Token != "tok-123" {
+		t.Fatalf("ConnectVolume = %#v", vol)
 	}
 	if s := vol.String(); strings.Contains(s, "tok-123") || !strings.Contains(s, "***") {
 		t.Fatalf("Volume.String should mask token: %s", s)
 	}
 	entries, err := vol.List(ctx, "/", VolumeListOptions{})
-	if err != nil || len(entries) == 0 || entries[0].Path != "/dir" {
-		t.Fatalf("vol.List(/) = %#v, %v", entries, err)
+	if noErr(t, err); len(entries) == 0 || entries[0].Path != "/dir" {
+		t.Fatalf("vol.List(/) = %#v", entries)
 	}
 }
 
@@ -384,57 +323,39 @@ func TestVolumeGetInfoUsesS3FSMetadataAndNamesDefaults(t *testing.T) {
 	ctx := context.Background()
 
 	note, err := vol.GetInfo(ctx, "/note.txt")
-	if err != nil {
-		t.Fatalf("GetInfo(/note.txt): %v", err)
-	}
-	if note.Type != VolumeFileTypeFile || note.Size != 6 || note.Mode != 0o644 || note.UID != 1000 || len(note.Defaulted) != 0 {
+	if noErr(t, err); note.Type != VolumeFileTypeFile || note.Size != 6 || note.Mode != 0o644 || note.UID != 1000 || len(note.Defaulted) != 0 ||
+		note.Mtime.Unix() != 1600000000 || note.Ctime.Unix() != 1600000002 {
 		t.Fatalf("note mismatch: %+v", note)
-	}
-	if note.Mtime.Unix() != 1600000000 || note.Ctime.Unix() != 1600000002 {
-		t.Fatalf("note times: mtime=%d ctime=%d", note.Mtime.Unix(), note.Ctime.Unix())
 	}
 
 	plain, err := vol.GetInfo(ctx, "/plain.bin")
-	if err != nil {
-		t.Fatalf("GetInfo(/plain.bin): %v", err)
-	}
-	if plain.Mode != 0o640 || plain.UID != 0 || !reflect.DeepEqual(plain.Defaulted, testDefaultedFields) {
+	if noErr(t, err); plain.Mode != 0o640 || plain.UID != 0 || !reflect.DeepEqual(plain.Defaulted, testDefaultedFields) ||
+		plain.Mtime.Unix() != testVolumeModified || plain.Atime.Unix() != testVolumeModified {
 		t.Fatalf("plain mismatch: %+v", plain)
-	}
-	if plain.Mtime.Unix() != testVolumeModified || plain.Atime.Unix() != testVolumeModified {
-		t.Fatalf("plain times: mtime=%d atime=%d", plain.Mtime.Unix(), plain.Atime.Unix())
 	}
 
 	root, err := vol.GetInfo(ctx, "/")
-	if err != nil {
-		t.Fatalf("GetInfo(/): %v", err)
-	}
-	wantRootDefaulted := map[string]bool{"atime": true, "ctime": true}
-	if root.Name != "/" || root.Path != "/" || root.Type != VolumeFileTypeDirectory || root.Mode != 0o755 || !reflect.DeepEqual(root.Defaulted, wantRootDefaulted) {
+	if noErr(t, err); root.Name != "/" || root.Path != "/" || root.Type != VolumeFileTypeDirectory || root.Mode != 0o755 ||
+		!reflect.DeepEqual(root.Defaulted, map[string]bool{"atime": true, "ctime": true}) {
 		t.Fatalf("root mismatch: %+v", root)
 	}
 
 	dir, err := vol.GetInfo(ctx, "/dir")
-	if err != nil || dir.Type != VolumeFileTypeDirectory {
-		t.Fatalf("GetInfo(/dir) = %+v, %v", dir, err)
+	if noErr(t, err); dir.Type != VolumeFileTypeDirectory {
+		t.Fatalf("dir = %+v", dir)
 	}
 
 	implicit, err := vol.GetInfo(ctx, "/implicit")
-	if err != nil {
-		t.Fatalf("GetInfo(/implicit): %v", err)
-	}
-	wantImplicitDefaulted := map[string]bool{"mode": true, "uid": true, "gid": true, "atime": true, "ctime": true, "mtime": true}
-	if implicit.Type != VolumeFileTypeDirectory || implicit.Mode != 0o750 || !reflect.DeepEqual(implicit.Defaulted, wantImplicitDefaulted) {
+	wantImplicit := map[string]bool{"mode": true, "uid": true, "gid": true, "atime": true, "ctime": true, "mtime": true}
+	if noErr(t, err); implicit.Type != VolumeFileTypeDirectory || implicit.Mode != 0o750 || !reflect.DeepEqual(implicit.Defaulted, wantImplicit) {
 		t.Fatalf("implicit mismatch: %+v", implicit)
 	}
 
-	ok, err := vol.Exists(ctx, "/dir/a.txt")
-	if err != nil || !ok {
-		t.Fatalf("Exists(/dir/a.txt) = %v, %v", ok, err)
-	}
-	ok, err = vol.Exists(ctx, "/nope")
-	if err != nil || ok {
-		t.Fatalf("Exists(/nope) = %v, %v", ok, err)
+	ok1, err := vol.Exists(ctx, "/dir/a.txt")
+	noErr(t, err)
+	ok2, err := vol.Exists(ctx, "/nope")
+	if noErr(t, err); !ok1 || ok2 {
+		t.Fatalf("Exists = (%v, %v), want (true, false)", ok1, ok2)
 	}
 }
 
@@ -443,73 +364,48 @@ func TestVolumeListPagesAndDepth(t *testing.T) {
 	ctx := context.Background()
 
 	top, err := vol.List(ctx, "/", VolumeListOptions{})
-	if err != nil {
-		t.Fatalf("List(/): %v", err)
-	}
-	type pair struct {
-		path string
-		kind VolumeFileType
-	}
-	got := make([]pair, len(top))
+	noErr(t, err)
+	got := make([][2]string, len(top))
 	for i, e := range top {
-		got[i] = pair{e.Path, e.Type}
+		got[i] = [2]string{e.Path, string(e.Type)}
 	}
-	want := []pair{
-		{"/dir", VolumeFileTypeDirectory},
-		{"/implicit", VolumeFileTypeDirectory},
-		{"/note.txt", VolumeFileTypeFile},
-		{"/plain.bin", VolumeFileTypeFile},
+	want := [][2]string{{"/dir", "directory"}, {"/implicit", "directory"}, {"/note.txt", "file"}, {"/plain.bin", "file"}}
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(top[2].Defaulted, testDefaultedFields) || top[2].Size != 6 {
+		t.Fatalf("List(/) mismatch: got=%+v top[2]=%+v", got, top[2])
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("List(/) = %+v, want %+v", got, want)
-	}
-	if !reflect.DeepEqual(top[2].Defaulted, testDefaultedFields) || top[2].Size != 6 {
-		t.Fatalf("top[2] = %+v", top[2])
-	}
-	f.mu.Lock()
 	listCalls := 0
 	for _, r := range f.signed {
 		if r.Op == "list" {
 			listCalls++
 		}
 	}
-	f.mu.Unlock()
 	if listCalls != 3 {
 		t.Fatalf("listCalls = %d, want 3", listCalls)
 	}
 
 	deep, err := vol.List(ctx, "/dir", VolumeListOptions{Depth: 2})
-	if err != nil {
-		t.Fatalf("List(/dir, depth=2): %v", err)
-	}
+	noErr(t, err)
 	deepPaths := make([]string, len(deep))
 	for i, e := range deep {
 		deepPaths[i] = e.Path
 	}
-	if !reflect.DeepEqual(deepPaths, []string{"/dir/a.txt", "/dir/sub", "/dir/sub/b.txt"}) {
-		t.Fatalf("deepPaths = %v", deepPaths)
-	}
-	f.mu.Lock()
-	lastSigned := f.signed[len(f.signed)-1]
-	f.mu.Unlock()
-	if !lastSigned.Recursive {
-		t.Fatalf("expected recursive=true, got %+v", lastSigned)
+	if !reflect.DeepEqual(deepPaths, []string{"/dir/a.txt", "/dir/sub", "/dir/sub/b.txt"}) || !f.signed[len(f.signed)-1].Recursive {
+		t.Fatalf("deep = %v, lastSigned = %+v", deepPaths, f.signed[len(f.signed)-1])
 	}
 
 	imp, err := vol.List(ctx, "/implicit", VolumeListOptions{})
-	if err != nil || len(imp) != 1 || imp[0].Path != "/implicit/c.txt" {
-		t.Fatalf("List(/implicit) = %+v, %v", imp, err)
+	if noErr(t, err); len(imp) != 1 || imp[0].Path != "/implicit/c.txt" {
+		t.Fatalf("List(/implicit) = %+v", imp)
 	}
-
 	if _, err := vol.List(ctx, "/note.txt", VolumeListOptions{}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatalf("List(/note.txt) err = %v", err)
 	}
 	if _, err := vol.List(ctx, "/nope", VolumeListOptions{}); !errors.Is(err, ErrVolumePathNotFound) {
 		t.Fatalf("List(/nope) err = %v", err)
 	}
-	for _, badDepth := range []int{-1, 4} {
-		if _, err := vol.List(ctx, "/", VolumeListOptions{Depth: badDepth}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "depth") {
-			t.Fatalf("List(depth=%d) err = %v", badDepth, err)
+	for _, d := range []int{-1, 4} {
+		if _, err := vol.List(ctx, "/", VolumeListOptions{Depth: d}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "depth") {
+			t.Fatalf("List(depth=%d) err = %v", d, err)
 		}
 	}
 }
@@ -518,37 +414,23 @@ func TestVolumeListStopsOnEmptyTruncatedPages(t *testing.T) {
 	f, _, vol := newFakeVolumeContentServer(t)
 	ctx := context.Background()
 
-	f.mu.Lock()
 	f.emptyPages = "increment"
-	f.mu.Unlock()
-	if _, err := vol.List(ctx, "/", VolumeListOptions{}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "listing pages") {
-		t.Fatalf("expected listing pages error, got %v", err)
+	if _, err := vol.List(ctx, "/", VolumeListOptions{}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "listing pages") || len(f.signed) != 20 {
+		t.Fatalf("increment empty pages: err=%v calls=%d", err, len(f.signed))
 	}
-	f.mu.Lock()
-	if len(f.signed) != 20 {
-		t.Fatalf("list calls = %d, want 20", len(f.signed))
-	}
+
 	f.emptyPages = "repeat"
 	f.signed = nil
-	f.mu.Unlock()
-
-	if _, err := vol.List(ctx, "/", VolumeListOptions{}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "repeated") {
-		t.Fatalf("expected repeated token error, got %v", err)
+	if _, err := vol.List(ctx, "/", VolumeListOptions{}); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "repeated") || len(f.signed) != 2 {
+		t.Fatalf("repeat empty pages: err=%v calls=%d", err, len(f.signed))
 	}
-	f.mu.Lock()
-	if len(f.signed) != 2 {
-		t.Fatalf("list calls = %d, want 2", len(f.signed))
-	}
-	f.mu.Unlock()
 }
 
 func TestVolumeContentErrors(t *testing.T) {
 	f, client, vol := newFakeVolumeContentServer(t)
 	ctx := context.Background()
 
-	f.mu.Lock()
 	f.signStatus = http.StatusNotFound
-	f.mu.Unlock()
 	if _, err := vol.ReadFile(ctx, "/note.txt"); !errors.Is(err, ErrVolumeNotFound) || !errors.Is(err, ErrVolumePathNotFound) {
 		t.Fatalf("sign 404 ReadFile err = %v", err)
 	}
@@ -559,38 +441,27 @@ func TestVolumeContentErrors(t *testing.T) {
 		t.Fatalf("sign 404 Exists = %v, %v", ok, err)
 	}
 
-	f.mu.Lock()
 	f.signStatus = http.StatusNotImplemented
-	f.mu.Unlock()
 	_, err := vol.ReadFile(ctx, "/note.txt")
 	var apiErr *APIError
 	if !errors.Is(err, ErrVolume) || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("sign 501 err = %v", err)
 	}
 
-	f.mu.Lock()
-	f.signStatus = http.StatusOK
-	f.storeStatus = http.StatusForbidden
-	f.mu.Unlock()
+	f.signStatus, f.storeStatus = http.StatusOK, http.StatusForbidden
 	if _, err := vol.ReadFile(ctx, "/note.txt"); !errors.Is(err, ErrAuthentication) || !strings.Contains(err.Error(), "Request has expired") {
 		t.Fatalf("store 403 err = %v", err)
 	}
 
-	f.mu.Lock()
-	f.storeStatus = http.StatusOK
-	f.overrideHost = "127.0.0.1:1"
-	f.mu.Unlock()
-	_, err = vol.ReadFile(ctx, "/note.txt")
-	if !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "127.0.0.1:1") || strings.Contains(err.Error(), "Signature") {
+	f.storeStatus, f.overrideHost = http.StatusOK, "127.0.0.1:1"
+	if _, err := vol.ReadFile(ctx, "/note.txt"); !errors.Is(err, ErrVolume) || !strings.Contains(err.Error(), "127.0.0.1:1") || strings.Contains(err.Error(), "Signature") {
 		t.Fatalf("unreachable store err = %v", err)
 	}
 
-	// Unsafe volumeID fails client-side before sending a request.
 	if _, err := client.Volume("../escape").ReadFile(ctx, "/note.txt"); err == nil {
 		t.Fatalf("expected validation error for unsafe volumeID")
 	}
 
-	// Read-only stubs return errors.ErrUnsupported.
 	for _, callErr := range []error{
 		func() error { _, err := vol.WriteFile(ctx, "/a", nil); return err }(),
 		func() error { _, err := vol.MakeDir(ctx, "/d"); return err }(),
