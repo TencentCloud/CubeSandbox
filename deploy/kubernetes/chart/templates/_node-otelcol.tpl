@@ -274,6 +274,9 @@
             field: resource["service.name"]
             value: "cubesandbox-cubelet"
           - type: add
+            field: resource["cubesandbox.cluster.id"]
+            value: {{ $obs.clusterId | default "cubesandbox" | quote }}
+          - type: add
             field: resource["cubesandbox.log.source"]
             value: "component"
           - type: add
@@ -287,6 +290,7 @@
         include_file_path: true
         resource:
           service.name: "cubesandbox-cubelet"
+          cubesandbox.cluster.id: {{ $obs.clusterId | default "cubesandbox" | quote }}
           cubesandbox.log.source: "component"
           cubesandbox.component.name: "cubelet"
 {{- end }}
@@ -307,9 +311,6 @@
           - key: host.name
             value: "${env:CUBE_NODE_NAME}"
             action: upsert
-          - key: cubesandbox.cluster.id
-            value: {{ $obs.clusterId | default "cubesandbox" | quote }}
-            action: upsert
 {{- if and $logsEnabled (ne $logsEs "") }}
       transform/es_flat:
         error_mode: ignore
@@ -320,8 +321,10 @@
               - set(attributes["host_name"], resource.attributes["host.name"]) where resource.attributes["host.name"] != nil
               - set(attributes["cubesandbox_cluster_id"], resource.attributes["cubesandbox.cluster.id"]) where resource.attributes["cubesandbox.cluster.id"] != nil
               - set(attributes["cubesandbox_log_source"], attributes["cubesandbox.log.source"]) where attributes["cubesandbox.log.source"] != nil
+{{- if $nodeComponentLogsEnabled }}
               - set(attributes["cubesandbox_log_source"], resource.attributes["cubesandbox.log.source"]) where resource.attributes["cubesandbox.log.source"] != nil
               - set(attributes["cubesandbox_component_name"], resource.attributes["cubesandbox.component.name"]) where resource.attributes["cubesandbox.component.name"] != nil
+{{- end }}
               - set(attributes["log_file_path"], attributes["log.file.path"]) where attributes["log.file.path"] != nil
 {{- end }}
       batch:

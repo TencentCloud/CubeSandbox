@@ -226,4 +226,27 @@ fi
 if render_components "${TMP_DIR}/bad.yaml" CUBE_LOGS_COMPONENTS_ENABLED=yes; then
   fail "non-boolean component switches must be rejected"
 fi
-echo "OK component metrics follow installed units and component logs are opt-in"
+full_units="${TMP_DIR}/full-units"
+mkdir -p "${full_units}"
+touch \
+  "${full_units}/cube-sandbox-cubemaster.service" \
+  "${full_units}/cube-sandbox-cube-templatecenter.service" \
+  "${full_units}/cube-sandbox-cube-proxy.service" \
+  "${full_units}/cube-sandbox-cubelet.service" \
+  "${full_units}/cube-sandbox-cube-api.service" \
+  "${full_units}/cube-sandbox-cubeops.service"
+compute_out="${TMP_DIR}/components-compute.yaml"
+env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
+  ONE_CLICK_RUNTIME_ENV_FILE=/nonexistent \
+  ONE_CLICK_DEPLOY_ROLE=compute \
+  CUBE_SANDBOX_NODE_IP=127.0.0.1 \
+  CUBE_SYSTEMD_UNIT_DIR="${full_units}" \
+  CUBE_OTEL_CONFIG_OUTPUT="${compute_out}" \
+  CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:9092/api/v1/otlp \
+  CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://127.0.0.1:3100/otlp \
+  CUBE_PROXY_METRICS_ENABLE=1 \
+  bash "${OTEL_INSTALLER}" render >/dev/null 2>&1 || fail "compute-node component render failed"
+if grep -Fq 'cubesandbox-components' "${compute_out}"; then
+  fail "compute node must not scrape control-plane component targets even when all unit files exist"
+fi
+echo "OK component metrics follow deploy role and installed units, and component logs are opt-in"

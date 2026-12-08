@@ -50,13 +50,51 @@
 {{- if and $proxyLogFilesEnabled (or (eq $proxyLogDir "/") (contains ".." $proxyLogDir)) -}}
 {{- fail "cubeProxy.logs.hostPath must not be the host root or contain '..'" -}}
 {{- end -}}
-{{- $componentMetricsEnabled := ($obs.metrics.components | default dict).enabled | default false -}}
+{{- $componentMetrics := $obs.metrics.components | default dict -}}
+{{- $componentMetricsEnabled := $componentMetrics.enabled | default false -}}
+{{- $defaultComponentTargets := list (dict "component" "master" "portName" "cubemaster") (dict "component" "templatecenter" "portName" "templatecenter") -}}
+{{- $rawComponentTargets := $defaultComponentTargets -}}
+{{- if hasKey $componentMetrics "targets" -}}
+{{- $rawComponentTargets = $componentMetrics.targets | default (list) -}}
+{{- end -}}
 {{- $proxyMetrics := .Values.cubeProxy.metrics | default dict -}}
 {{- $proxyMetricsListen := $proxyMetrics.listen | default "127.0.0.1:18082" -}}
 {{- $proxyMetricsPort := regexFind ":[0-9]+$" $proxyMetricsListen | trimPrefix ":" -}}
 {{- $proxyMetricsHost := trimSuffix (printf ":%s" $proxyMetricsPort) $proxyMetricsListen | lower -}}
-{{- $proxyMetricsLoopback := or (hasPrefix "127." $proxyMetricsHost) (has $proxyMetricsHost (list "" "localhost" "[::1]" "::1")) -}}
+{{- $proxyMetricsLoopback := or (hasPrefix "127." $proxyMetricsHost) (has $proxyMetricsHost (list "localhost" "[::1]" "::1")) -}}
 {{- $proxyMetricsReachable := and $componentMetricsEnabled (eq (include "cube.proxyEnabled" .) "true") ($proxyMetrics.enabled | default false) (ne $proxyMetricsPort "") (not $proxyMetricsLoopback) -}}
+{{- $scrapeComponents := list -}}
+{{- $scrapeKeepRules := list -}}
+{{- if $componentMetricsEnabled -}}
+{{- range $target := $rawComponentTargets -}}
+{{- $comp := ($target.component | default "") | toString -}}
+{{- $portName := ($target.portName | default "") | toString -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $comp) -}}
+{{- fail (printf "invalid observability.metrics.components.targets component %q" $comp) -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $portName) -}}
+{{- fail (printf "invalid observability.metrics.components.targets portName %q" $portName) -}}
+{{- end -}}
+{{- if not (has $comp $scrapeComponents) -}}
+{{- $scrapeComponents = append $scrapeComponents $comp -}}
+{{- end -}}
+{{- $rule := printf "%s;%s" $comp $portName -}}
+{{- if not (has $rule $scrapeKeepRules) -}}
+{{- $scrapeKeepRules = append $scrapeKeepRules $rule -}}
+{{- end -}}
+{{- end -}}
+{{- if $proxyMetricsReachable -}}
+{{- if not (has "cube-proxy" $scrapeComponents) -}}
+{{- $scrapeComponents = append $scrapeComponents "cube-proxy" -}}
+{{- end -}}
+{{- if not (has "cube-proxy;admin" $scrapeKeepRules) -}}
+{{- $scrapeKeepRules = append $scrapeKeepRules "cube-proxy;admin" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq (len $scrapeKeepRules) 0 -}}
+{{- fail "observability.metrics.components.targets must include at least one target when observability.metrics.components.enabled=true" -}}
+{{- end -}}
+{{- end -}}
 {{- if and $componentLogsEnabled (not $obs.logs.enabled) -}}
 {{- fail "observability.logs.components.enabled requires observability.logs.enabled=true" -}}
 {{- end -}}
@@ -217,12 +255,12 @@ data:
                     names: [{{ .Release.Namespace | quote }}]
                   selectors:
                     - role: pod
-                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component in (master,templatecenter%s)" .Release.Name (ternary ",cube-proxy" "" $proxyMetricsReachable) | quote }}
+                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component in (%s)" .Release.Name (join "," $scrapeComponents) | quote }}
                       field: "spec.nodeName=${env:CUBE_NODE_NAME}"
               relabel_configs:
                 - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
                   action: keep
-                  regex: {{ ternary "(master;cubemaster|templatecenter;templatecenter|cube-proxy;admin);true" "(master;cubemaster|templatecenter;templatecenter);true" $proxyMetricsReachable | quote }}
+                  regex: {{ printf "(%s);true" (join "|" $scrapeKeepRules) | quote }}
 {{- if $proxyMetricsReachable }}
                 - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component, __meta_kubernetes_pod_ip]
                   regex: "cube-proxy;([^:]+)"
@@ -383,22 +421,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or $componentLogs.nodeSelector $componentLogs.affinity $componentLogs.tolerations }}
-      {{- with $componentLogs.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with $componentLogs.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with $componentLogs.tolerations }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- else }}
       {{- include "cube.controlPlanePlacement" . | nindent 6 }}
-      {{- end }}
       containers:
         - name: otelcol-components
           image: {{ $obs.otelCollector.image | quote }}

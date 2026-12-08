@@ -40,20 +40,9 @@ class DashboardTests(unittest.TestCase):
                 self.assertNotIn("or on() vector(0)", expressions)
                 self.assertIn("unless on (cluster,node,sandbox_id,container_id)", expressions)
                 self.assertNotIn("sum(cubesandbox_guest_workload_metrics_epoch{", expressions)
-                rows = {p["title"]: p for p in doc["panels"] if p["type"] == "row"}
-                for title in ("Inventory and sample coverage", "Host Sandbox · CPU", "Host Sandbox · Memory"):
-                    self.assertFalse(rows[title]["collapsed"], title)
-                for title in ("Guest Workload · CPU", "Guest Workload · Memory", "Guest lifecycle · current epoch"):
-                    self.assertTrue(rows[title]["collapsed"], title)
-                    self.assertTrue(rows[title]["panels"], title)
                 for panel in all_panels:
                     for target in panel.get("targets", []):
                         self.assertIn('job="cubesandbox-resource"', target["expr"])
-                        if panel["type"] == "table":
-                            self.assertNotIn("or on()", target["expr"])
-                        elif panel["type"] == "timeseries" and target["legendFormat"] != "Inventory":
-                            self.assertIn("or on() (", target["expr"])
-                            self.assertIn("0 * sum(max by (cluster,node) (cubesandbox_node_sandbox_count{", target["expr"])
 
     def test_dependent_dropdowns_and_scope(self):
         for level, expected in (("cluster", ["datasource", "cluster"]),
@@ -116,10 +105,15 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((SOURCE / "cubesandbox-components.json").read_bytes(), (CHART / "cubesandbox-components.json").read_bytes())
         self.assertEqual([v["name"] for v in doc["templating"]["list"]], ["datasource", "cluster", "node", "component"])
         self.assertIn("${node:queryparam}&${component:queryparam}", doc["links"][0]["url"])
-        for panel in doc["panels"]:
+        expressions = []
+        for panel in iter_panels(doc["panels"]):
             for target in panel.get("targets", []):
                 self.assertIn('job="cubesandbox-components"', target["expr"])
                 self.assertIn('component=~"${component:regex}"', target["expr"])
+                expressions.append(target["expr"])
+        joined = "\n".join(expressions)
+        for metric in ("cube_proxy_request_total", "cube_proxy_inflight_requests", "cube_proxy_upstream_response_seconds_bucket"):
+            self.assertIn(metric, joined)
 
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",

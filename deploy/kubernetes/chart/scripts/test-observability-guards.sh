@@ -178,11 +178,44 @@ grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$T
 grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-cm.yaml"
 grep -Fq 'regex: "(?:cube-)?(.+)"' "$TMP_DIR/proxy-cm.yaml"
+render --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=:18082 > "$TMP_DIR/proxy-bare-port.yaml"
+yaml_doc "$TMP_DIR/proxy-bare-port.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-bare-cm.yaml"
 if command -v otelcol-contrib >/dev/null 2>&1; then
   awk '/^  otelcol\.yaml: \|/{flag=1;next} flag{sub(/^    /,""); print}' "$TMP_DIR/proxy-cm.yaml" > "$TMP_DIR/proxy-otel.yaml"
   POD_IP=127.0.0.1 CUBE_NODE_NAME=node-1 otelcol-contrib validate --config="file:$TMP_DIR/proxy-otel.yaml"
 fi
 echo "OK CubeProxy metrics scraped only when non-loopback listen is enabled"
+
+render \
+  --set 'observability.metrics.components.targets[0].component=master' \
+  --set 'observability.metrics.components.targets[0].portName=cubemaster' \
+  --set 'observability.metrics.components.targets[1].component=custom-svc' \
+  --set 'observability.metrics.components.targets[1].portName=metrics' \
+  > "$TMP_DIR/custom-targets.yaml"
+yaml_doc "$TMP_DIR/custom-targets.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/custom-targets-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,custom-svc)' "$TMP_DIR/custom-targets-cm.yaml"
+grep -Fq 'regex: "(master;cubemaster|custom-svc;metrics);true"' "$TMP_DIR/custom-targets-cm.yaml"
+if render --set 'observability.metrics.components.targets[0].component=bad/name' \
+  --set 'observability.metrics.components.targets[0].portName=metrics' \
+  > "$TMP_DIR/bad-target.yaml" 2> "$TMP_DIR/bad-target.err"; then
+  echo "invalid component metrics target must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'invalid observability.metrics.components.targets component' "$TMP_DIR/bad-target.err"
+echo "OK configurable component metrics targets validated and rendered"
+
+# With component logs disabled, node-otelcol resource/common must not inject
+# cubesandbox.cluster.id into sandbox metrics.
+yaml_doc "$TMP_DIR/default.yaml" 'config-node-otelcol.yaml: [|]' > "$TMP_DIR/default-node-template.yaml"
+sed -n '/^  config-node-otelcol.yaml: |/,$p' "$TMP_DIR/default-node-template.yaml" > "$TMP_DIR/default-node-cm.yaml"
+if awk '/resource\/common:/,/batch:/' "$TMP_DIR/default-node-cm.yaml" | grep -Fq 'cubesandbox.cluster.id'; then
+  echo "node-otelcol resource/common must not add cubesandbox.cluster.id to sandbox metrics" >&2
+  exit 1
+fi
+echo "OK node-otelcol sandbox metrics keep original resource attributes"
 
 render --set observability.clusterId=cluster-a > "$TMP_DIR/cluster-a.yaml"
 render --set observability.clusterId=cluster-b > "$TMP_DIR/cluster-b.yaml"

@@ -1645,11 +1645,18 @@ observability:
       existingSecret: ""
       authorizationKey: metrics-authorization
       tenantIdKey: ""
-    # Scrape /metrics of CubeMaster, CubeTemplateCenter, and (when
-    # cubeProxy.metrics.enabled=true with a non-loopback cubeProxy.metrics.listen)
-    # CubeProxy through the control-plane component Collector (placement.controlPlane).
+    # Scrape /metrics of control-plane components through the control-plane
+    # component Collector (placement.controlPlane). Each target selects Pods
+    # labeled app.kubernetes.io/component=<component> on their named container
+    # port. CubeProxy is added automatically when cubeProxy.metrics.enabled=true
+    # with a non-loopback cubeProxy.metrics.listen (e.g. 0.0.0.0:18082 or :18082).
     components:
       enabled: true
+      targets:
+        - component: master
+          portName: cubemaster
+        - component: templatecenter
+          portName: templatecenter
   logs:
     # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
     enabled: true

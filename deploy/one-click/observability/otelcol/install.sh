@@ -117,6 +117,10 @@ load_one_click_env() {
       caller_keys+=("${key}")
       caller_values+=("${!key}")
     done < <(compgen -A variable CUBE_)
+    if [[ -n "${ONE_CLICK_DEPLOY_ROLE+x}" ]]; then
+      caller_keys+=("ONE_CLICK_DEPLOY_ROLE")
+      caller_values+=("${ONE_CLICK_DEPLOY_ROLE}")
+    fi
 
     # shellcheck disable=SC1090
     [[ $- == *u* ]] && had_nounset=1
@@ -296,8 +300,14 @@ install_binary() {
   log "installed ${BIN_PATH}"
 }
 
-# "<component> <host:port>" for each component installed on this node.
+# "<component> <host:port>" for each component running on this node.
+# install-units.sh installs every cube-sandbox-*.service unit file on all roles,
+# so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
 component_metrics_targets() {
+  local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
+  if [[ "${role,,}" == "compute" ]]; then
+    return 0
+  fi
   [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
   [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
   local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
