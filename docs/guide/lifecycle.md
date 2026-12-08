@@ -481,6 +481,12 @@ None of the following is ever brought back automatically: `Never`, a paused sand
 
 When many sandboxes come back at once, the node rebuilds them in fixed-size batches (16 by default, well below the node's own create/destroy limits) and leaves the rest queued in `BackOff`. Queueing does not spend `maxRestarts`: an attempt rejected by the node's concurrency limit does not count as a failed restart.
 
+## Idle-action admission and rolling upgrades
+
+Cubelet rechecks the local idle policy, network interface and activity timestamp under its sandbox lifecycle lock before admitting an automatic pause or delete. If traffic has resumed or the evidence is unavailable, the action is deferred and Master keeps the running route. A rejected automatic pause also releases its unused pause reservation. Explicit user pause/delete operations keep their existing behavior.
+
+Upgrade Cubelets before CubeMaster to enable this guard across the cluster. The new Master sends dedicated guarded actions; older Cubelets reject them rather than silently performing an unguarded operation. Automatic reclamation on those nodes is deferred until they are upgraded. The check is an admission boundary, not a guarantee against traffic arriving afterwards; activity timestamps retain CubeVS's existing update granularity.
+
 ## Next Steps
 
 - [Templates Overview](./templates.md) — sandboxes boot from templates; the template's build also shapes cold-start cost.
