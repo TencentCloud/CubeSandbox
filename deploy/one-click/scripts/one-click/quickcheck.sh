@@ -400,7 +400,7 @@ quickcheck_main() {
     wait_until "s3lvol data-plane layout mismatch (rcow_recovery.sh --verify-only failed)" \
       s3lvol_recovery_verify_ok
   fi
-  if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]]; then
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" && "${ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR:-0}" != "1" ]]; then
     local cubestor_share="${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}"
     local cubestor_ctl="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
     echo "[quickcheck] check cube-sandbox-cubestor.service"

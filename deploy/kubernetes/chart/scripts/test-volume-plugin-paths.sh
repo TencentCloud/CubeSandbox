@@ -22,10 +22,10 @@ if printf '%s\n' "$defaults" | grep -Eq 'volume-s3-credentials|CUBE_COS_PASSWD_F
   exit 1
 fi
 
-configured=$(render --set cubeCubestor.enabled=false --set hostPaths.dataCubelet=/srv/cubelet \
+configured=$(render --set hostPaths.dataCubelet=/srv/cubelet \
   --set volumeCos.enabled=true --set volumeCos.existingSecret=cos-conf \
   --set volumeS3.credentialsExistingSecret=volume-refs)
-for path in state/volume-s3/passwd run/volume-s3 state/volume-cos/.passwd-cosfs run/volume-cos; do
+for path in state/volume-s3/passwd run/volume-s3 state/volume-cos/.passwd-cosfs run/volume-cos storage/cubestor/local storage/cubestor/share; do
   printf '%s\n' "$configured" | grep -Fq "\"/srv/cubelet/$path\""
 done
 assert_secret "$configured"

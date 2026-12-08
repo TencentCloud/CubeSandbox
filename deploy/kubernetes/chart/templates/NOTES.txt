@@ -105,7 +105,12 @@ Status:
 {{- if eq (include "cube.cubestorEnabled" .) "true" }}
   Cubestor: on (per-node StatefulSet cube-cubestor, frontend={{ (.Values.cubeCubestor.frontend.type) | default "nvme" }}:{{ include "cube.cubestorFrontendPort" . }})
 {{- else if eq (include "cube.cubestorControlEnabled" .) "true" }}
-  Cubestor: metadata Redis and volume format run on this control plane. Compute nodes outside the cluster use that Redis and bucket; this release has no per-node cubestord because cubeNode is off.
+{{- $csRedisSvcType := (((((.Values.cubeCubestor).metadata).redis).service).type) | default "" }}
+{{- if ne $csRedisSvcType "" }}
+  Cubestor: control-plane metadata Redis and volume format enabled (Service {{ include "cube.cubestorRedisName" . }}-external, type={{ $csRedisSvcType }}; no per-node cubestord because cubeNode is off).
+{{- else }}
+  Cubestor: control-plane metadata Redis and volume format enabled (no per-node cubestord because cubeNode is off). For compute nodes outside this cluster, expose Redis via cubeCubestor.metadata.redis.service.type or configure external metadata.url and a reachable storage.bucket.
+{{- end }}
 {{- end }}
 {{- if .Values.cubeS3lvol.enabled }}
 

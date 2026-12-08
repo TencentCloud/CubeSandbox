@@ -642,13 +642,19 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- $cubestorNode := eq (include "cube.cubestorEnabled" .) "true" }}
 {{- $cubestorControl := eq (include "cube.cubestorControlEnabled" .) "true" }}
+{{- if and (not .Values.controlPlane.enabled) .Values.cubeNode.enabled ((.Values.cubeCubestor).enabled) (ne ((((.Values.cubeCubestor).metadata).url) | default "") "") (eq ((((.Values.cubeCubestor).storage).bucket) | default "") "") }}
+{{- fail "compute-only Cubestor with cubeCubestor.metadata.url also requires cubeCubestor.storage.bucket (and credentials)" }}
+{{- end }}
 {{- if or $cubestorNode $cubestorControl }}
 {{- $cs := .Values.cubeCubestor }}
 {{- $meta := default dict $cs.metadata }}
 {{- $storage := default dict $cs.storage }}
 {{- $fe := default dict $cs.frontend }}
 {{- $dm := default dict $cs.daemon }}
-{{- if not .Values.images.cubestord.repository }}
+{{- $csLocalDir := include "cube.cubestorLocalDir" . }}
+{{- $csShareDir := include "cube.cubestorShareDir" . }}
+{{- $csCacheDir := include "cube.cubestorCacheDir" . }}
+{{- if and $cubestorNode (not .Values.images.cubestord.repository) }}
 {{- fail "cubeCubestor.enabled=true requires images.cubestord.repository" }}
 {{- end }}
 {{- if not .Values.images.juicefs.repository }}
@@ -661,7 +667,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "cubeCubestor.volumeName must not contain quotes or newlines" }}
 {{- end }}
 {{- $dataPrefix := printf "%s/" (trimSuffix "/" .Values.hostPaths.dataCubelet) }}
-{{- range $entry := list (dict "key" "localDir" "val" $cs.localDir) (dict "key" "shareDir" "val" $cs.shareDir) (dict "key" "cacheDir" "val" $cs.cacheDir) }}
+{{- range $entry := list (dict "key" "localDir" "val" $csLocalDir) (dict "key" "shareDir" "val" $csShareDir) (dict "key" "cacheDir" "val" $csCacheDir) }}
 {{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $entry.val)) (not (hasPrefix $dataPrefix $entry.val)) }}
 {{- fail (printf "cubeCubestor.%s must be an absolute child of hostPaths.dataCubelet" $entry.key) }}
 {{- end }}
@@ -671,7 +677,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $csDirs := list (dict "key" "localDir" "val" $cs.localDir) (dict "key" "shareDir" "val" $cs.shareDir) (dict "key" "cacheDir" "val" $cs.cacheDir) }}
+{{- $csDirs := list (dict "key" "localDir" "val" $csLocalDir) (dict "key" "shareDir" "val" $csShareDir) (dict "key" "cacheDir" "val" $csCacheDir) }}
 {{- range $i, $a := $csDirs }}
 {{- range $j, $b := $csDirs }}
 {{- if lt $i $j }}
@@ -821,6 +827,24 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if or (lt ($redis.port | int) 1) (gt ($redis.port | int) 65535) }}
 {{- fail "cubeCubestor.metadata.redis.port must be in 1..65535" }}
+{{- end }}
+{{- $redisSvc := default dict $redis.service }}
+{{- $redisSvcType := $redisSvc.type | default "" | toString }}
+{{- if and (ne $redisSvcType "") (not (has $redisSvcType (list "ClusterIP" "NodePort" "LoadBalancer"))) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.type must be empty, ClusterIP, NodePort, or LoadBalancer (got %q)" $redisSvcType) }}
+{{- end }}
+{{- $redisNP := $redisSvc.nodePort | default "" | toString }}
+{{- if ne $redisNP "" }}
+{{- if not (has $redisSvcType (list "NodePort" "LoadBalancer")) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort requires service.type NodePort or LoadBalancer (got %q)" $redisSvcType) }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]+$" $redisNP) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort must be in 30000-32767 (got %q)" $redisNP) }}
+{{- end }}
+{{- $redisNPInt := $redisNP | int }}
+{{- if or (lt $redisNPInt 30000) (gt $redisNPInt 32767) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort must be in 30000-32767 (got %v)" $redisNP) }}
+{{- end }}
 {{- end }}
 {{- if and $redisPersistence.hostPath $redisPersistence.existingClaim }}
 {{- fail "cubeCubestor.metadata.redis.persistence.hostPath and existingClaim are mutually exclusive" }}

@@ -112,7 +112,9 @@ if [[ "${role}" != "compute" ]]; then
   if [[ "${CUBE_SANDBOX_MINIO_ENABLED:-0}" == "1" ]]; then
     log "starting bundled MinIO"
     systemctl start cube-sandbox-minio.service
-    bash "${PREFIX}/scripts/systemd/minio-postcheck.sh"
+    ONE_CLICK_ENABLE_CUBESTOR=1 \
+      ONE_CLICK_RUNTIME_ENV_FILE="${ENV_FILE}" \
+      bash "${PREFIX}/scripts/systemd/minio-postcheck.sh"
   fi
   log "initializing the shared Cubestor volume"
   bash "${SCRIPT_DIR}/init.sh"

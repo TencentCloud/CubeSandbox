@@ -1386,9 +1386,11 @@ cubeCubestor:
   # Does not validate or migrate changes to the backing storage or volume identity.
   lifecycleChangeAck: false
   volumeName: cubestor
-  localDir: /data/cubelet/storage/cubestor/local
-  shareDir: /data/cubelet/storage/cubestor/share
-  cacheDir: /data/cubelet/cubestor-jfs-cache
+  # Empty derives under hostPaths.dataCubelet (/storage/cubestor/{local,share}
+  # and /cubestor-jfs-cache). Explicit overrides must stay under dataCubelet.
+  localDir: ""
+  shareDir: ""
+  cacheDir: ""
   cacheSizeMB: 102400
   # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
   # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
@@ -1463,6 +1465,12 @@ cubeCubestor:
         tag: "7-alpine"
         pullPolicy: IfNotPresent
       port: 6379
+      # Optional companion Service for exposing the built-in metadata Redis
+      # (e.g. NodePort or LoadBalancer for hybrid compute nodes outside K8s).
+      service:
+        type: ""
+        nodePort: ""
+        annotations: {}
       persistence:
         enabled: true
         existingClaim: ""

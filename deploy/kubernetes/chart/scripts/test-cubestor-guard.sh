@@ -44,15 +44,69 @@ grep -q 'cubestor-enabled: "false"' "$TMP_DIR/off.yaml" \
   || { echo "disabled render must record cubestor-enabled=false" >&2; exit 1; }
 
 helm template cs-control-only "$CHART_DIR" $COMMON_SETS \
-  --set cubeNode.enabled=false > "$TMP_DIR/control-only.yaml"
+  --set cubeNode.enabled=false \
+  --set cubeCubestor.metadata.redis.service.type=NodePort \
+  --set cubeCubestor.metadata.redis.service.nodePort=30638 > "$TMP_DIR/control-only.yaml"
 grep -q 'app.kubernetes.io/component: cube-cubestor-redis' "$TMP_DIR/control-only.yaml" \
   || { echo "control-plane-only must deploy the Cubestor metadata Redis" >&2; exit 1; }
+grep -q 'name: cs-control-only-cube-cubestor-redis-external' "$TMP_DIR/control-only.yaml" \
+  || { echo "control-plane-only must render optional external Redis Service" >&2; exit 1; }
+grep -q 'nodePort: 30638' "$TMP_DIR/control-only.yaml" \
+  || { echo "control-plane-only Redis Service must apply configured nodePort" >&2; exit 1; }
 grep -q 'app.kubernetes.io/component: cube-cubestor-format' "$TMP_DIR/control-only.yaml" \
   || { echo "control-plane-only must format the shared Cubestor volume" >&2; exit 1; }
 if grep -q 'template-cube-cubestor.yaml: |' "$TMP_DIR/control-only.yaml"; then
   echo "control-plane-only must not deploy per-node cubestord" >&2
   exit 1
 fi
+
+# Hybrid control-plane-only without bundled MinIO or an explicit Cubestor bucket skips Cubestor.
+helm template cs-hybrid-no-minio "$CHART_DIR" $COMMON_SETS \
+  --set cubeNode.enabled=false \
+  --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=false \
+  --set controlPlane.artifactStore.backend=fs \
+  --set controlPlane.master.persistence.enabled=true \
+  --set cubeOps.store.backend=fs \
+  --set cubeOps.store.fs.publicURL=http://10.0.0.10:3010 \
+  --set controlPlane.master.replicas=1 \
+  --set controlPlane.templateCenter.replicas=1 \
+  --set cubeOps.replicas=1 > "$TMP_DIR/hybrid-no-minio.yaml"
+if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/hybrid-no-minio.yaml"; then
+  echo "control-plane-only without MinIO or external bucket must skip Cubestor" >&2
+  exit 1
+fi
+helm template cs-hybrid-ext-s3 "$CHART_DIR" $COMMON_SETS \
+  --set cubeNode.enabled=false \
+  --set minio.enabled=false \
+  --set controlPlane.artifactStore.s3Backed=true \
+  --set volumeS3.endpoint=https://s3.example.com \
+  --set volumeS3.accessKeyId=ak \
+  --set volumeS3.secretAccessKey=sk \
+  --set volumeS3.bucket=cube-volumes > "$TMP_DIR/hybrid-ext-s3.yaml"
+if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/hybrid-ext-s3.yaml"; then
+  echo "control-plane-only with external S3 but no Cubestor bucket must skip Cubestor" >&2
+  exit 1
+fi
+
+# Custom hostPaths.dataCubelet derives Cubestor local/share/cache directories automatically.
+helm template cs-custom-data "$CHART_DIR" $COMMON_SETS \
+  --set hostPaths.dataCubelet=/srv/cubelet > "$TMP_DIR/custom-data.yaml"
+grep -q 'local-dir = /srv/cubelet/storage/cubestor/local' "$TMP_DIR/custom-data.yaml" \
+  || { echo "custom hostPaths.dataCubelet must derive localDir" >&2; exit 1; }
+grep -q 'shared-dir = /srv/cubelet/storage/cubestor/share' "$TMP_DIR/custom-data.yaml" \
+  || { echo "custom hostPaths.dataCubelet must derive shareDir" >&2; exit 1; }
+grep -q '/srv/cubelet/cubestor-jfs-cache' "$TMP_DIR/custom-data.yaml" \
+  || { echo "custom hostPaths.dataCubelet must derive cacheDir" >&2; exit 1; }
+
+expect_fail cs-bad-redis-svc-type "service.type" \
+  --set cubeCubestor.metadata.redis.service.type=ExternalName
+expect_fail cs-bad-redis-nodeport "30000-32767" \
+  --set cubeCubestor.metadata.redis.service.type=NodePort \
+  --set cubeCubestor.metadata.redis.service.nodePort=29999
+expect_fail cs-bad-redis-nodeport-clusterip "NodePort or LoadBalancer" \
+  --set cubeCubestor.metadata.redis.service.type=ClusterIP \
+  --set cubeCubestor.metadata.redis.service.nodePort=30638
 
 COMPUTE_ONLY="--set controlPlane.enabled=false --set externalControlPlane.enabled=true --set externalControlPlane.masterEndpoint=http://external:8089 --set externalControlPlane.opsEndpoint=http://external:3010"
 helm template cs-compute-only "$CHART_DIR" $COMMON_SETS \
@@ -61,6 +115,10 @@ if grep -q 'app.kubernetes.io/component: cube-cubestor' "$TMP_DIR/compute-only.y
   echo "compute-only without an external bucket must skip Cubestor" >&2
   exit 1
 fi
+expect_fail cs-compute-url-no-bucket "storage.bucket" \
+  $COMPUTE_ONLY \
+  --set cubeCubestor.metadata.url=redis://redis.example:6379/0 \
+  --set cubeCubestor.metadata.password=secret
 helm template cs-compute-bucket "$CHART_DIR" $COMMON_SETS \
   $COMPUTE_ONLY \
   --set cubeCubestor.storage.bucket=https://s3.example.com/cubestor \

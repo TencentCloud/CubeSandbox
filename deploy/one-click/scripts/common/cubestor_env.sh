@@ -21,23 +21,49 @@ cubestor_kernel_module_ready() {
 # Fill CUBE_CUBESTOR_META_URL when it is empty. The default password is applied
 # only for that derived built-in Redis, never for a URL the operator supplied.
 cubestor_derive_meta_defaults() {
-  local role="$1" derived=0 host
+  local role="$1" host
+  CUBESTOR_META_URL_DERIVED=0
   if [[ -z "${CUBE_CUBESTOR_META_URL:-}" ]]; then
     if [[ "${role}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_IP:-}" ]]; then
       CUBE_CUBESTOR_META_URL="redis://${ONE_CLICK_CONTROL_PLANE_IP}:6381/0"
-      derived=1
+      CUBESTOR_META_URL_DERIVED=1
     elif [[ "${role}" == "compute" && -n "${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR:-}" ]]; then
       host="${ONE_CLICK_CONTROL_PLANE_CUBEMASTER_ADDR%%:*}"
       CUBE_CUBESTOR_META_URL="redis://${host}:6381/0"
-      derived=1
+      CUBESTOR_META_URL_DERIVED=1
     elif [[ "${role}" != "compute" && -n "${CUBE_SANDBOX_NODE_IP:-}" ]]; then
       CUBE_CUBESTOR_META_URL="redis://${CUBE_SANDBOX_NODE_IP}:6381/0"
-      derived=1
+      CUBESTOR_META_URL_DERIVED=1
     fi
   fi
-  if [[ "${derived}" == "1" && -z "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
+  if [[ "${CUBESTOR_META_URL_DERIVED}" == "1" && -z "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
     CUBE_CUBESTOR_META_PASSWORD="cube_stor_redis_pass"
   fi
+}
+
+cubestor_tcp_reachable() {
+  local host="$1" port="$2" wait_s="${3:-2}"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${wait_s}" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1
+  else
+    bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1
+  fi
+}
+
+# For a compute node using default-derived built-in Redis (not explicitly forced
+# on), keep Cubestor off when the control plane does not expose :6381.
+cubestor_compute_probe_default_redis() {
+  local role="$1" explicit="${2:-0}"
+  [[ "${role}" == "compute" && "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" \
+     && "${CUBESTOR_META_URL_DERIVED:-0}" == "1" && "${explicit}" != "1" ]] || return 0
+  if [[ "${CUBE_CUBESTOR_META_URL}" =~ ^redis://([^/:@]+):([0-9]+)/ ]]; then
+    local host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
+    if ! cubestor_tcp_reachable "${host}" "${port}" "${CUBE_CUBESTOR_PROBE_TIMEOUT_S:-2}"; then
+      ONE_CLICK_ENABLE_CUBESTOR=0
+      return 1
+    fi
+  fi
+  return 0
 }
 
 cubestor_derive_bucket_default() {

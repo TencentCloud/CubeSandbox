@@ -113,9 +113,9 @@
             - name: CUBE_CUBESTOR_CONTROL_SOCKET
               value: {{ include "cube.cubestorControlSocket" . | quote }}
             - name: CUBE_CUBESTOR_LOCAL_DIR
-              value: {{ .Values.cubeCubestor.localDir | quote }}
+              value: {{ include "cube.cubestorLocalDir" . | quote }}
             - name: CUBE_CUBESTOR_SHARE_DIR
-              value: {{ .Values.cubeCubestor.shareDir | quote }}
+              value: {{ include "cube.cubestorShareDir" . | quote }}
             - name: CUBE_CUBESTOR_CLI_HOST_NETNS
               value: {{ ternary "0" "1" $hostNetwork | quote }}
             - name: CUBE_CUBESTOR_COMMAND_TIMEOUT_MS

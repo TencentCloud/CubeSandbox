@@ -1878,7 +1878,8 @@ start_systemd_target() {
         log "starting bundled MinIO before Cubestor initialization"
         systemctl start cube-sandbox-minio.service || cubestor_bringup_ok=0
         if [[ "${cubestor_bringup_ok}" == "1" ]]; then
-          bash "${INSTALL_PREFIX}/scripts/systemd/minio-postcheck.sh" || cubestor_bringup_ok=0
+          ONE_CLICK_RUNTIME_ENV_FILE="${RUNTIME_ENV_FILE}" \
+            bash "${INSTALL_PREFIX}/scripts/systemd/minio-postcheck.sh" || cubestor_bringup_ok=0
         fi
       fi
       if [[ "${cubestor_bringup_ok}" == "1" ]]; then
@@ -2257,6 +2258,15 @@ CUBE_CUBESTOR_COMPRESS="${CUBE_CUBESTOR_COMPRESS:-lz4}"
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" ]]; then
   cubestor_derive_meta_defaults "${DEPLOY_ROLE}"
   cubestor_derive_bucket_default "${DEPLOY_ROLE}"
+  cubestor_explicit_on=0
+  if [[ "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" == "1" \
+        || "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[ONE_CLICK_ENABLE_CUBESTOR]:-}" == "1" ]]; then
+    cubestor_explicit_on=1
+  fi
+  if ! cubestor_compute_probe_default_redis "${DEPLOY_ROLE}" "${cubestor_explicit_on}"; then
+    log "Cubestor control-plane metadata Redis (${CUBE_CUBESTOR_META_URL}) is not reachable; keeping Cubestor off on this compute node."
+    log "To enable it later, run scripts/cubestor/enable.sh on the control node first, then on this compute node."
+  fi
 fi
 if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && -z "${CUBE_CUBESTOR_META_URL}" ]]; then
   die "CUBE_CUBESTOR_META_URL is required when Cubestor is enabled"
@@ -2970,7 +2980,11 @@ check_runtime_file_paths_not_directories
 start_systemd_target
 
 if [[ "${ONE_CLICK_RUN_QUICKCHECK:-1}" == "1" ]]; then
-  "${INSTALL_PREFIX}/scripts/one-click/quickcheck.sh"
+  if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
+    ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR=1 "${INSTALL_PREFIX}/scripts/one-click/quickcheck.sh"
+  else
+    "${INSTALL_PREFIX}/scripts/one-click/quickcheck.sh"
+  fi
 fi
 
 obs_installer=""

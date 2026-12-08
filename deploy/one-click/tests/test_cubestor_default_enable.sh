@@ -193,4 +193,69 @@ if [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
   fail "external metadata URL must not receive the built-in Redis password"
 fi
 
+# Compute node using default-derived :6381 falls back to off when unreachable.
+reset_meta
+ONE_CLICK_ENABLE_CUBESTOR=1
+ONE_CLICK_CONTROL_PLANE_IP="127.0.0.1"
+cubestor_derive_meta_defaults compute
+cubestor_tcp_reachable() { return 1; }
+if cubestor_compute_probe_default_redis compute 0; then
+  fail "unreachable default-derived control Redis must fall back"
+fi
+assert_eq "${ONE_CLICK_ENABLE_CUBESTOR}" "0"
+
+# Explicit opt-in does not silently fall back even when unreachable.
+ONE_CLICK_ENABLE_CUBESTOR=1
+cubestor_compute_probe_default_redis compute 1 \
+  || fail "explicit compute Cubestor opt-in must not silently fall back"
+assert_eq "${ONE_CLICK_ENABLE_CUBESTOR}" "1"
+
+# Quickcheck honors ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR=1.
+assert_contains "${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh" 'ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR'
+assert_contains "${install}" 'ONE_CLICK_QUICKCHECK_SKIP_CUBESTOR=1'
+assert_contains "${install}" 'ONE_CLICK_RUNTIME_ENV_FILE="${RUNTIME_ENV_FILE}"'
+assert_contains "${enable}" 'ONE_CLICK_RUNTIME_ENV_FILE="${ENV_FILE}"'
+
+# Verify real minio-postcheck.sh loads ONE_CLICK_RUNTIME_ENV_FILE without
+# relying on pre-exported credentials and ensures the cubestor bucket.
+postcheck_env="${TMP_DIR}/postcheck.env"
+cat > "${postcheck_env}" <<'EOF'
+CUBE_SANDBOX_MINIO_ENABLED=1
+CUBE_SANDBOX_MINIO_ROOT_USER=cubeminio
+CUBE_SANDBOX_MINIO_ROOT_PASSWORD=random24charpassword1234
+CUBE_SANDBOX_MINIO_API_BIND=127.0.0.1
+CUBE_SANDBOX_MINIO_API_PORT=9000
+ONE_CLICK_ENABLE_CUBESTOR=1
+CUBE_CUBESTOR_BUCKET=http://127.0.0.1:9000/cubestor-custom
+EOF
+pc_bin="${TMP_DIR}/pc-bin"
+mkdir -p "${pc_bin}"
+cat > "${pc_bin}/docker" <<'EOF'
+#!/bin/sh
+echo "healthy"
+EOF
+cat > "${pc_bin}/curl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "${pc_bin}/python3" <<'EOF'
+#!/bin/sh
+printf '%s|%s|%s\n' "${AWS_ACCESS_KEY_ID:-}" "${AWS_SECRET_ACCESS_KEY:-}" "$*" >> "${PC_LOG}"
+EOF
+chmod 0755 "${pc_bin}/docker" "${pc_bin}/curl" "${pc_bin}/python3"
+PC_LOG="${TMP_DIR}/pc.log"
+: > "${PC_LOG}"
+mkdir -p "${TMP_DIR}/pc-root/CubeS3lvol/scripts" "${TMP_DIR}/pc-root/scripts/systemd" "${TMP_DIR}/pc-root/scripts/common"
+: > "${TMP_DIR}/pc-root/CubeS3lvol/scripts/s3_bucket.py"
+sed "s|^TOOLBOX_ROOT=.*|TOOLBOX_ROOT=\"${TMP_DIR}/pc-root\"|" \
+  "${ONE_CLICK_DIR}/scripts/systemd/common.sh" > "${TMP_DIR}/pc-root/scripts/systemd/common.sh"
+cp "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" "${TMP_DIR}/pc-root/scripts/systemd/minio-postcheck.sh"
+cp "${ONE_CLICK_DIR}/scripts/common/"*.sh "${TMP_DIR}/pc-root/scripts/common/"
+env -i PATH="${pc_bin}:/usr/bin:/bin" \
+  ONE_CLICK_RUNTIME_ENV_FILE="${postcheck_env}" \
+  PC_LOG="${PC_LOG}" \
+  bash "${TMP_DIR}/pc-root/scripts/systemd/minio-postcheck.sh"
+grep -q 'cubeminio|random24charpassword1234|.*-b cubestor-custom' "${PC_LOG}" \
+  || fail "minio-postcheck.sh failed to load password and ensure cubestor bucket from ONE_CLICK_RUNTIME_ENV_FILE"
+
 echo "test_cubestor_default_enable: ok"
