@@ -8,6 +8,8 @@ CubeSandbox 的 Volume 体系兼容 E2B Volume 协议，同时通过可插拔的
 >
 > - 基础 Volume 能力（创建、查询、删除、挂载、只读挂载、多沙箱共享）：要求 **Cube 平台 ≥ 0.6.0**（CubeAPI、CubeMaster、Cubelet 均需升级），使用 Python SDK 时要求 **`cubesandbox` ≥ 0.6.0**。
 > - 通过 `private_data` 动态绑定桶与凭证（`POST /v2/volumes`）：要求 **CubeAPI、所有 CubeMaster、Cubelet ≥ 0.8.0**、所选插件支持该协议，以及 **Python / Go / Node SDK ≥ 0.8.0**。该接口不会自动回退到 `POST /volumes`。
+> - 运行中热插 Volume（`POST /sandboxes/{id}/volumes`）：要求 **Cube 平台 ≥ 0.9.0**（CubeAPI、CubeMaster、Cubelet、CubeShim 与 `cube-agent` 均需升级支持 `HotplugVirtioFs`），以及 **Python / Go / Node SDK ≥ 0.9.0**。
+> - 不启动沙箱直读卷内容（`POST /volumes/{id}/content-url`）：要求 **Cube 平台 ≥ 0.9.0**（CubeAPI、CubeMaster 及实现 `Presign` 钩子的插件，如默认内置的 `s3` 插件），以及 **Python SDK ≥ 0.9.0**。
 
 ---
 
@@ -20,15 +22,15 @@ flowchart TB
     User["用户 / SDK (Python · Go · Node.js) / REST API"]
 
     subgraph CP["管理面 Control Plane"]
-        API["CubeAPI<br/>/volumes · /v2/volumes"]
+        API["CubeAPI<br/>/volumes · /v2/volumes · content-url<br/>/sandboxes/{id}/volumes"]
         Master["CubeMaster<br/>元数据 DB (t_cube_volume) · 跨节点 RefCount"]
-        CtrlPlugin["Volume Plugin · Controller<br/>Create / Destroy"]
+        CtrlPlugin["Volume Plugin · Controller<br/>Create / Destroy / Presign"]
         API --> Master
         Master --> CtrlPlugin
     end
 
     subgraph DP["数据面 Data Plane（每个计算节点）"]
-        Cubelet["Cubelet<br/>节点本地 RefCount · Bind Mount"]
+        Cubelet["Cubelet<br/>节点本地 RefCount · Bind Mount / Hotplug"]
         NodePlugin["Volume Plugin · Node<br/>Attach / Detach"]
         VirtioFS["virtiofs 共享目录"]
         VM1["MicroVM 沙箱 A<br/>/workspace (rw)"]
@@ -62,14 +64,14 @@ flowchart TB
 | **引用计数自动管挂载** | 同一节点上多个沙箱挂载同一个 Volume 时，Cubelet 只在首个沙箱创建时挂载一次（`0→1`），后续沙箱复用已有挂载；直到该节点最后一个沙箱销毁（`1→0`）才卸载。 |
 | **安全删除保护** | CubeMaster 在 `t_cube_volume` 维护集群级引用计数；只要仍有节点持有挂载（`refcount ≠ 0`），`DELETE /volumes/{id}` 会返回 **409**，防止误删使用中的数据。 |
 | **单沙箱读写/只读隔离** | 读写与只读是**每次挂载的属性**而非卷的全局属性。同一个 Volume 可以同时以读写方式挂给写入沙箱，以只读方式挂给多个只读沙箱。 |
-| **兼容跨机恢复** | Volume 数据存放在共享后端，与 VM Snapshot 后端解耦；使用支持跨机的快照（`jfs`）时，沙箱可在其他配置了相同驱动的节点上恢复并自动重新挂载。 |
+| **兼容跨机恢复** | Volume 数据存放在共享后端，与 VM Snapshot 后端解耦；使用支持跨机的快照（`cubestor` 或 `jfs`）时，沙箱可在其他配置了相同驱动的节点上恢复并自动重新挂载。 |
 
 ### 生命周期速览
 
 | 阶段 | 触发操作 | 平台与插件行为 |
 |------|----------|----------------|
 | **1. 创建卷** | `Volume.create(...)` | CubeMaster 调用 Controller `Create` 在后端准备资源，写入 `t_cube_volume`。 |
-| **2. 首次挂载** | 节点上第 1 个沙箱挂载该卷 | Cubelet 调用 Node `Attach(refCount=0)` 将后端挂载到宿主机，再经 virtiofs bind-mount 进 MicroVM。 |
+| **2. 首次挂载** | 节点上第 1 个沙箱创建或热插挂载该卷 | Cubelet 调用 Node `Attach(refCount=0)` 将后端挂载到宿主机，再经 virtiofs bind-mount（或 `HotplugVirtioFs` 热添加）进 MicroVM。 |
 | **3. 共享复用** | 同节点第 N 个沙箱挂载该卷 | Cubelet 调用 Node `Attach(refCount>0)`，直接复用已有宿主挂载，不重复 mount。 |
 | **4. 沙箱销毁** | 仍有其他沙箱使用该卷 | 卸载当前沙箱的 bind-mount 并扣减计数，共享后端挂载保持不变。 |
 | **5. 最后卸载** | 节点上最后一个沙箱销毁 | Cubelet 调用 Node `Detach(refCount=0)` 卸载宿主侧挂载，**后端数据保留**。 |
@@ -246,11 +248,14 @@ CubeAPI 提供与 E2B 协议兼容的 `/volumes` REST 接口，但官方 `e2b` P
 **安装 SDK：**
 
 ```bash
-# Python SDK（基础 Volume ≥ 0.6.0；private_data 动态卷 ≥ 0.8.0）
-pip install 'cubesandbox>=0.8.0'
+# Python SDK（基础 Volume ≥ 0.6.0；private_data 动态卷 ≥ 0.8.0；热插与直读 ≥ 0.9.0）
+pip install 'cubesandbox>=0.9.0'
 
 # Go SDK
 go get github.com/tencentcloud/CubeSandbox/sdk/go
+
+# Node.js / TypeScript SDK
+npm install @cubesandbox/sdk
 ```
 
 **配置环境变量：**
@@ -274,9 +279,10 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | 创建卷 | `POST /volumes` | `Volume.create(...)` | `client.CreateVolume` | `Volume.create(...)` |
 | 携带 `private_data` 创建（≥ 0.8.0） | `POST /v2/volumes` | `Volume.create_with_private_data(...)` | `client.CreateVolumeWithPrivateData` | `Volume.createWithPrivateData(...)` |
 | 查询单个卷（含 `token`） | `GET /volumes/{volumeID}` | `Volume.get_info(...)` / `Volume.connect(...)` | `client.GetVolume` | `Volume.getInfo(...)` / `Volume.connect(...)` |
-| 不启动沙箱直读卷内容（预签名 URL） | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 | 删除卷（使用中返回 409） | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
-| 挂载到沙箱（读写 / 只读） | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
+| 创建时挂载到沙箱（读写 / 只读） | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
+| 运行中热插到沙箱（≥ 0.9.0） | `POST /sandboxes/{sandboxID}/volumes` | `sandbox.attach_volume(...)` | `sandbox.AttachVolume(...)` | `sandbox.attachVolume(...)` |
+| 不启动沙箱直读卷内容（≥ 0.9.0） | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
 
 > `Volume.list()` 不返回 `token`；仅创建与单查接口返回插件签发的 `token`（若插件未签发则为空字符串）。
 
@@ -376,7 +382,7 @@ func main() {
 #### Node.js SDK
 
 ```ts
-import { Sandbox, Volume, VolumeMount } from "cubesandbox";
+import { Sandbox, Volume, VolumeMount } from "@cubesandbox/sdk";
 
 // 1. 创建 Volume
 const vol = await Volume.create({ name: "my-data", driver: "s3" });
@@ -453,7 +459,7 @@ Volume.destroy(vol.volume_id)
 > - 动态 S3 卷所使用的桶必须预先存在（不会自动建桶），且目标前缀必须为空。
 > - 完整配置方法见 [`examples/volume/s3/README.zh.md#动态桶与凭证引用`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md#动态桶与凭证引用)。
 
-### 在运行中的沙箱里挂载卷
+### 4.5 在运行中的沙箱里挂载卷（Cube ≥ 0.9.0）
 
 已创建的卷可以挂载到正在运行的沙箱中，沙箱内的进程不会中断。
 
@@ -470,7 +476,7 @@ Node：`await sandbox.attachVolume(vol, "/data")`。
 - 使用相同的卷、挂载路径和只读设置重复调用是幂等的；同一卷若改用不同路径或读写模式会返回 HTTP 409。
 - **不支持运行中卸载：** 卷会一直挂载到沙箱销毁为止，在此期间删除该卷会返回 HTTP 409。请只挂载沙箱后续生命周期内持续需要的卷。
 
-### 4.5 不启动沙箱直读卷内容与鉴权
+### 4.6 不启动沙箱直读卷内容与鉴权（Cube ≥ 0.9.0）
 
 对于实现了 `Presign` 钩子的卷插件（例如默认内置的 `s3` 插件），Python SDK 支持在不启动沙箱的情况下直接读取卷内容（`vol.read_file`、`vol.list`、`vol.get_info`、`vol.exists`）。每次调用先通过 CubeAPI（`POST /volumes/{volumeID}/content-url`）获取短期只读预签名 URL（有效期 15 分钟，仅覆盖该卷内的单个对象 key 或单个列举前缀），再由 SDK 直连对象存储读取，文件数据不经过 Cube。完整方法与元数据说明见 [Python SDK Volume 文档](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.zh.md#4-不启动沙箱直接读取卷内容)。
 
@@ -480,7 +486,7 @@ Node：`await sandbox.attachVolume(vol, "/data")`。
 - 开启 CubeAPI **回调鉴权**（`AUTH_CALLBACK_URL`）后，CubeAPI 会在 CubeMaster 签名之前将调用方凭证（`Authorization: Bearer` 或 `X-API-Key`）、`X-Request-Method: POST` 和 `X-Request-Path: /volumes/{volumeID}/content-url` 转发给回调服务（带百分号编码的 `volumeID` 会被直接返回 HTTP 400）。业务方可在回调中对 `POST /volumes/{id}/content-url`、`GET /volumes/{id}` 与 `DELETE /volumes/{id}` 做**按调用方 × 卷 ID** 的访问控制。
 - 注意回调边界：回调只接收 Header、不接收请求体，因此无法限制卷内子路径，也无法校验 `POST /sandboxes` 请求体中的 `volumeMounts`、`POST /v2/volumes` 中的 `private_data` 或按租户过滤 `GET /volumes`；此外预签名 URL 一旦签出，15 分钟内无法通过回调提前吊销。回调示例与多租户隔离建议见[鉴权配置 — 按资源 ID 鉴权](./authentication.md#按资源-id-鉴权以-volume-为例)。
 
-### 4.6 配合快照、回滚、克隆与跨机恢复
+### 4.7 配合快照、回滚、克隆与跨机恢复
 
 Volume 采用**外部引用（external-reference）**语义——快照只保存卷 ID、容器挂载路径与只读标志，**不会复制 Volume 中的数据**：
 
@@ -488,19 +494,23 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 - **fs-only 快照**：仅包含根文件系统，不记录挂载配置；从 fs-only 快照创建沙箱时，如需挂载卷必须重新声明 `volumeMounts`。
 - **Rollback（回滚）**：恢复 VM 内存和根文件系统状态，保留当前外部 Volume 挂载；Volume 内数据保持最新状态，不会回滚到快照时刻。如果快照之后新增了挂载卷（例如运行中挂载了新卷），回滚会被 `409 snapshot_rollback_volume_mounts_changed` 拒绝。
 - **Clone（克隆）**：克隆出的沙箱共享同一个 Volume；读写挂载的修改对源沙箱及其他克隆可见。
-- **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend jfs` 且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
+- **跨机恢复**：Volume 后端与 VM Snapshot 后端相互独立。只要 VM Snapshot 使用共享后端（`--backend cubestor` 或 `--backend jfs`，且 `remote_status=ready`），并且目标节点注册了同名 Volume driver 且能访问同一后端存储，沙箱即可在目标节点自动 `Attach` 并恢复运行。更多条件见 [跨机迁移](./cross-node-snapshot/requirements.md)。
 
-### 4.7 常见错误与排障
+### 4.8 常见错误与排障
 
 #### SDK 常见异常
 
 | 现象 | SDK 异常 / 状态码 | 原因与处理 |
 |------|-------------------|------------|
-| 卷不存在 | `VolumeNotFoundError`（404） | `get_info` / `connect` 传入了无效或已删除的 `volume_id` |
+| 卷不存在 | `VolumeNotFoundError`（404） | `get_info` / `connect` / `attach_volume` 传入了无效或已删除的 `volume_id` |
 | 未知驱动 | `ApiError`（400 / `130400`） | CubeMaster 未在 `volume_plugins` 中注册对应 `driver`，或未重启 |
 | 卷仍被占用 | `ApiError` / `VolumeInUseError`（409 / `130409`） | 仍有沙箱挂载该 Volume；先销毁所有使用它的沙箱再删除 |
 | 非法卷名 | `ValueError` | 名称须匹配 `^[a-zA-Z0-9_-]+$` 且 ≤ 128 字符 |
 | 快照恢复挂载不匹配 | `ApiError`（400 / `130400`） | 从 VM 快照创建时传入的 `volumeMounts` 与快照原始挂载不一致 |
+| 运行中热插冲突或状态不符 | `ApiError`（409） | 沙箱处于暂停态，或同一卷使用了不同路径/读写模式重复热插 |
+| 快照后新增热插卷再回滚 | `ApiError`（409 / `snapshot_rollback_volume_mounts_changed`） | 快照后沙箱挂载列表已变更，无法直接回滚到旧快照 |
+| 驱动不支持直读卷内容 | `VolumeException`（501 / 500） | builtin 驱动或未实现 `Presign` 的 rpc 插件返回 `501`；未实现 `--op presign` 的 binary 插件返回 `500` |
+| 直读卷内容触发限流 | `VolumeException`（429） | CubeMaster 同时最多执行 32 个 `Presign` 请求，超限后稍后重试 |
 
 #### 部署与运行时排障
 
