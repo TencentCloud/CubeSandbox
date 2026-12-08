@@ -443,6 +443,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			configureSnapshotRuntimeRefHooks()
 			configureSandboxSpecHooks()
 			sandbox.SetJFSTemplateVariantResolver(resolveReadyJFSTemplateVariant)
+			sandbox.SetTemplateReplicaComponentResolver(resolveReadyTemplateReplicaComponents)
 		}
 		if includeSnapshotSide {
 			pausesnap.Init(store.db)
@@ -493,6 +494,52 @@ func resolveReadyJFSTemplateVariant(ctx context.Context, templateID, variantID s
 		return "", err
 	}
 	return strings.TrimSpace(replica.TemplateVariantID), nil
+}
+
+func resolveReadyTemplateReplicaComponents(
+	ctx context.Context, templateID, nodeID, variantID string, allowAnyReady bool,
+) (sandbox.ReplicaComponentVersions, bool, error) {
+	if !isReady() {
+		return sandbox.ReplicaComponentVersions{}, false, nil
+	}
+	templateID = strings.TrimSpace(templateID)
+	nodeID = strings.TrimSpace(nodeID)
+	variantID = strings.TrimSpace(variantID)
+	query := func(extra string, args ...any) (sandbox.ReplicaComponentVersions, bool, error) {
+		var r models.TemplateReplica
+		q := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
+			Select("guest_image_version, agent_version, kernel_version, shim_version").
+			Where("template_id = ? AND status = ? AND cleanup_required = ?",
+				templateID, ReplicaStatusReady, false)
+		if extra != "" {
+			q = q.Where(extra, args...)
+		}
+		err := q.Order("node_id asc").First(&r).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return sandbox.ReplicaComponentVersions{}, false, nil
+		}
+		if err != nil {
+			return sandbox.ReplicaComponentVersions{}, false, err
+		}
+		return sandbox.ReplicaComponentVersions{
+			GuestImage: r.GuestImageVersion,
+			Agent:      r.AgentVersion,
+			Kernel:     r.KernelVersion,
+			Shim:       r.ShimVersion,
+		}, true, nil
+	}
+	if variantID != "" {
+		return query("template_variant_id = ?", variantID)
+	}
+	if nodeID != "" {
+		if v, ok, err := query("node_id = ?", nodeID); err != nil || ok {
+			return v, ok, err
+		}
+	}
+	if allowAnyReady {
+		return query("")
+	}
+	return sandbox.ReplicaComponentVersions{}, false, nil
 }
 
 func configureSnapshotRuntimeRefHooks() {

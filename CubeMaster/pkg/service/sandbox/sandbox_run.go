@@ -65,6 +65,33 @@ func SetJFSTemplateVariantResolver(resolver JFSTemplateVariantResolver) {
 	jfsTemplateVariantResolver = resolver
 }
 
+// ReplicaComponentVersions holds component versions recorded on a ready replica.
+type ReplicaComponentVersions struct {
+	GuestImage string
+	Agent      string
+	Kernel     string
+	Shim       string
+}
+
+// TemplateReplicaComponentResolver looks up component versions for the
+// scheduled node's ready replica (or matched shared-remote variant replica).
+type TemplateReplicaComponentResolver func(
+	ctx context.Context, templateID, nodeID, variantID string, allowAnyReady bool,
+) (ReplicaComponentVersions, bool, error)
+
+var templateReplicaComponentResolver TemplateReplicaComponentResolver
+
+func SetTemplateReplicaComponentResolver(resolver TemplateReplicaComponentResolver) {
+	templateReplicaComponentResolver = resolver
+}
+
+var replicaComponentVersionKeys = [4]string{
+	constants.CubeAnnotationComponentCubeImageVersion,
+	constants.CubeAnnotationComponentCubeAgentVersion,
+	constants.CubeAnnotationComponentCubeKernelVersion,
+	constants.CubeAnnotationComponentCubeShimVersion,
+}
+
 const (
 	createDispatchPending int32 = iota
 	createDispatchStarted
@@ -95,6 +122,8 @@ type createSandboxContext struct {
 	masterRsp        *types.CreateCubeSandboxRes
 	cubeletReq       *cubebox.RunCubeSandboxRequest
 	cubeletRsp       *cubebox.RunCubeSandboxResponse
+
+	baseComponentVersions map[string]string
 
 	cubeletRspPorts map[string]string
 
@@ -351,6 +380,7 @@ func (c *createSandboxContext) handleCubelet() {
 				c.selectHost.ID(), err)
 			continue
 		}
+		c.bindTemplateReplicaComponentVersions()
 
 		retry := c.callCubelet()
 		if c.volumeAdmissionFailed {
@@ -449,6 +479,65 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	}
 	annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
 	return nil
+}
+
+// bindTemplateReplicaComponentVersions injects component versions from the
+// scheduled node's ready replica (or resolved JFS/Cubestor variant), keeping
+// operator pins intact and resetting prior-node values across reschedules.
+func (c *createSandboxContext) bindTemplateReplicaComponentVersions() {
+	if c == nil || c.cubeletReq == nil || c.selectHost == nil || templateReplicaComponentResolver == nil {
+		return
+	}
+	annotations := c.cubeletReq.GetAnnotations()
+	templateID := strings.TrimSpace(annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+	if templateID == "" || strings.TrimSpace(annotations[constants.CubeAnnotationRuntimeSnapshotID]) != "" {
+		return
+	}
+	c.resetComponentVersionAnnotations(annotations)
+
+	variantID := strings.TrimSpace(annotations[constants.CubeAnnotationJFSTemplateVariantID])
+	allowAnyReady := variantID == "" && constants.IsSharedRemoteBackend(annotations[constants.CubeAnnotationStorageBackend])
+	versions, ok, err := templateReplicaComponentResolver(c.ctx, templateID, c.selectHost.ID(), variantID, allowAnyReady)
+	if err != nil {
+		log.G(c.ctx).Warnf("resolve template replica component versions failed template=%s host=%s variant=%s: %v",
+			templateID, c.selectHost.ID(), variantID, err)
+		return
+	}
+	if ok {
+		applyReplicaComponentVersions(annotations, versions)
+	}
+}
+
+func (c *createSandboxContext) resetComponentVersionAnnotations(annotations map[string]string) {
+	if c.baseComponentVersions == nil {
+		c.baseComponentVersions = make(map[string]string, len(replicaComponentVersionKeys))
+		for _, k := range replicaComponentVersionKeys {
+			if v := strings.TrimSpace(annotations[k]); v != "" {
+				c.baseComponentVersions[k] = v
+			}
+		}
+		return
+	}
+	for _, k := range replicaComponentVersionKeys {
+		if v, pinned := c.baseComponentVersions[k]; pinned {
+			annotations[k] = v
+		} else {
+			delete(annotations, k)
+		}
+	}
+}
+
+func applyReplicaComponentVersions(annotations map[string]string, versions ReplicaComponentVersions) {
+	for _, kv := range [4]struct{ key, val string }{
+		{constants.CubeAnnotationComponentCubeImageVersion, versions.GuestImage},
+		{constants.CubeAnnotationComponentCubeAgentVersion, versions.Agent},
+		{constants.CubeAnnotationComponentCubeKernelVersion, versions.Kernel},
+		{constants.CubeAnnotationComponentCubeShimVersion, versions.Shim},
+	} {
+		if v := strings.TrimSpace(kv.val); v != "" && strings.TrimSpace(annotations[kv.key]) == "" {
+			annotations[kv.key] = v
+		}
+	}
 }
 
 func (c *createSandboxContext) refreshAndAdmitHost() error {
