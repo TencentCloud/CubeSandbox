@@ -156,7 +156,7 @@ template_status:           READY
 | `distribution` | `N/M ready` — 已收到 artifact 的集群节点数。 |
 | `artifact_id` | 构建出的 rootfs artifact 的稳定 ID。 |
 | `artifact_sha256` | rootfs artifact 的 SHA-256 摘要，用于完整性校验。 |
-| `template_spec_fingerprint` | 判断能否复用 artifact 的确定性指纹。不包含 `--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、工作目录、volume 挂载、rlimit，仅这些字段不同的模板共享同一 artifact（相同 `artifact_id`）。`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、`--instance-type`、`--user` 仍会改变指纹。 |
+| `template_spec_fingerprint` | 用于复用已构建 rootfs（`artifact_id`）的指纹键。仅由源镜像 digest、`--user`、CubeEgress CA 和注入的 `envd` 决定；仅修改其他配置（`--cpu`/`--memory`、`--cmd`/`--arg`、`--env`、`--probe`、`--expose-port`、`--network-type`、`--dns`、`--writable-layer-size`、生命周期钩子等）的模板会共享同一 `artifact_id`。 |
 
 > 在 `BUILDING_EXT4` 阶段，构建和上传 rootfs 可能需要数分钟，期间整体 `progress` 会停留在 `40%`。此时 `tpl watch` 会在 `BUILDING_EXT4` 旁（非交互式日志中为 `step=...`）、`tpl status` 会通过 `build_step:` 实时显示当前子步骤进度，便于确认构建仍在推进。
 
