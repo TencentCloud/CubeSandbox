@@ -1563,7 +1563,10 @@ fn map_update_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
         CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
             AppError::ServiceUnavailable {
                 message: if ret_msg.trim().is_empty() {
-                    format!("sandbox {} is temporarily unavailable; retry later", sandbox_id)
+                    format!(
+                        "sandbox {} is temporarily unavailable; retry later",
+                        sandbox_id
+                    )
                 } else {
                     ret_msg
                 },
