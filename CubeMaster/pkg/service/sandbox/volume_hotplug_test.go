@@ -82,22 +82,66 @@ func TestHotplugSpecCompleteAcceptsMountWithoutSources(t *testing.T) {
 	require.Error(t, err, "a stored source with a different driver must conflict")
 }
 
-func TestVolumeRefEventIsReferencedOne(t *testing.T) {
-	events, err := volumeRefEvent("data")
-	require.NoError(t, err)
-	require.JSONEq(t, `[{"volume_id":"data","referenced":1}]`, string(events[refcount.ExtInfoKey]))
-}
-
-func TestAttachVolumeReconcilesLostReply(t *testing.T) {
+func TestAttachVolumeReconcilesUnknownOutcome(t *testing.T) {
+	refEventBytes := []byte(`[{"volume_id":"data","referenced":1}]`)
 	for _, tc := range []struct {
-		name       string
-		status     string
-		wantRef    int64
-		wantCode   int
-		wantStored bool
+		name           string
+		initialRef     int64
+		attachRsp      *cubeboxv1.UpdateCubeSandboxResponse
+		attachErr      error
+		probeStatus    string
+		probeRefEvents []byte
+		wantRef        int64
+		wantCode       int
+		wantStored     bool
 	}{
-		{"node attached", cubeboxv1.VolumeAttachStatusAttached, 1, int(errorcode.ErrorCode_Success), true},
-		{"node did not attach", cubeboxv1.VolumeAttachStatusAbsent, 0, int(errorcode.ErrorCode_ReqCubeAPIFailed), false},
+		{
+			name:           "lost reply attached first node holder",
+			attachErr:      errors.New("deadline exceeded"),
+			probeStatus:    cubeboxv1.VolumeAttachStatusAttached,
+			probeRefEvents: refEventBytes,
+			wantRef:        1,
+			wantCode:       int(errorcode.ErrorCode_Success),
+			wantStored:     true,
+		},
+		{
+			name:        "lost reply attached shared node does not double count",
+			initialRef:  1,
+			attachErr:   errors.New("deadline exceeded"),
+			probeStatus: cubeboxv1.VolumeAttachStatusAttached,
+			wantRef:     1,
+			wantCode:    int(errorcode.ErrorCode_Success),
+			wantStored:  true,
+		},
+		{
+			name:        "lost reply node absent",
+			attachErr:   errors.New("deadline exceeded"),
+			probeStatus: cubeboxv1.VolumeAttachStatusAbsent,
+			wantRef:     0,
+			wantCode:    int(errorcode.ErrorCode_ReqCubeAPIFailed),
+			wantStored:  false,
+		},
+		{
+			name: "cubelet post-mount failure settled attached by probe",
+			attachRsp: &cubeboxv1.UpdateCubeSandboxResponse{
+				Ret: &codes.Ret{RetCode: codes.ErrorCode_UpdateLocalMetaDataFailed, RetMsg: "save failed"},
+			},
+			probeStatus:    cubeboxv1.VolumeAttachStatusAttached,
+			probeRefEvents: refEventBytes,
+			wantRef:        1,
+			wantCode:       int(errorcode.ErrorCode_Success),
+			wantStored:     true,
+		},
+		{
+			name: "cubelet post-mount failure settled absent keeps cubelet error",
+			attachRsp: &cubeboxv1.UpdateCubeSandboxResponse{
+				Ret: &codes.Ret{RetCode: codes.ErrorCode_UpdateLocalMetaDataFailed, RetMsg: "save failed"},
+			},
+			probeStatus: cubeboxv1.VolumeAttachStatusAbsent,
+			wantRef:     0,
+			wantCode:    int(codes.ErrorCode_UpdateLocalMetaDataFailed),
+			wantStored:  false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			patches := gomonkey.NewPatches()
@@ -110,7 +154,7 @@ func TestAttachVolumeReconcilesLostReply(t *testing.T) {
 			t.Cleanup(func() { _ = sqlDB.Close() })
 			require.NoError(t, db.AutoMigrate(&models.VolumeRecord{}))
 			require.NoError(t, db.Create(&models.VolumeRecord{
-				VolumeID: "data", Name: "data", Driver: "s3", PrivateData: "secret",
+				VolumeID: "data", Name: "data", Driver: "s3", PrivateData: "secret", RefCount: tc.initialRef,
 			}).Error)
 			patches.ApplyFunc(dao.Default, func() *gorm.DB { return db })
 
@@ -125,15 +169,24 @@ func TestAttachVolumeReconcilesLostReply(t *testing.T) {
 			})
 
 			probes := 0
+			var attachReqID string
 			patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, req *cubeboxv1.UpdateCubeSandboxRequest, _ time.Duration) (*cubeboxv1.UpdateCubeSandboxResponse, error) {
 				switch req.GetAnnotations()[constants.CubeAnnotationsUpdateAction] {
 				case updateActionAttachVolume:
-					return nil, errors.New("deadline exceeded")
+					attachReqID = req.GetRequestID()
+					return tc.attachRsp, tc.attachErr
 				case updateActionAttachVolumeStatus:
 					probes++
+					require.Equal(t, attachReqID, req.GetRequestID())
+					require.NotContains(t, req.GetAnnotations()[cubeboxv1.AnnotationRuntimeVolumeHotplug], "privateData")
+					require.NotContains(t, req.GetAnnotations()[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret")
+					ext := map[string][]byte{cubeboxv1.ExtVolumeAttachStatus: []byte(tc.probeStatus)}
+					if tc.probeRefEvents != nil {
+						ext[refcount.ExtInfoKey] = tc.probeRefEvents
+					}
 					return &cubeboxv1.UpdateCubeSandboxResponse{
 						Ret:     &codes.Ret{RetCode: codes.ErrorCode_Success},
-						ExtInfo: map[string][]byte{cubeboxv1.ExtVolumeAttachStatus: []byte(tc.status)},
+						ExtInfo: ext,
 					}, nil
 				default:
 					t.Fatalf("unexpected action %q", req.GetAnnotations()[constants.CubeAnnotationsUpdateAction])

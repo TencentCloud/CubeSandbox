@@ -154,3 +154,47 @@ func TestRestoreWithRemainingHoldersKeepsBoot(t *testing.T) {
 	require.EqualValues(t, 2, rec.Count)
 	require.Equal(t, "boot-1", rec.BootID)
 }
+
+func TestTakeCreateReportsForRequestReplayAndSharing(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "rc.db"), "boot-1")
+
+	_, err := s.Acquire("ns", "vol", "sb-1", "s3")
+	require.NoError(t, err)
+
+	// First claim consumes ReportPending and binds ReportRequestID.
+	reports, err := s.TakeCreateReportsForRequest("ns", "sb-1", "req-1", []string{"vol"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vol"}, reports)
+
+	// Same requestID replays the +1 after a lost reply.
+	reports, err = s.TakeCreateReportsForRequest("ns", "sb-1", "req-1", []string{"vol"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vol"}, reports)
+
+	// Different requestID does not duplicate +1.
+	reports, err = s.TakeCreateReportsForRequest("ns", "sb-1", "req-2", []string{"vol"})
+	require.NoError(t, err)
+	require.Empty(t, reports)
+
+	// Second sandbox on the same node does not emit a second +1.
+	_, err = s.Acquire("ns", "vol", "sb-2", "s3")
+	require.NoError(t, err)
+	reports, err = s.TakeCreateReportsForRequest("ns", "sb-2", "req-3", []string{"vol"})
+	require.NoError(t, err)
+	require.Empty(t, reports)
+
+	// Release all holders: last detach is reported and record is removed.
+	rr, err := s.Release("ns", "vol", "sb-1")
+	require.NoError(t, err)
+	require.False(t, rr.LastReportedDetach())
+	rr, err = s.Release("ns", "vol", "sb-2")
+	require.NoError(t, err)
+	require.True(t, rr.LastReportedDetach())
+
+	// Next attach starts fresh with ReportPending=true.
+	_, err = s.Acquire("ns", "vol", "sb-3", "s3")
+	require.NoError(t, err)
+	reports, err = s.TakeCreateReportsForRequest("ns", "sb-3", "req-4", []string{"vol"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vol"}, reports)
+}

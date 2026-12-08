@@ -6,6 +6,7 @@ package cubebox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -112,6 +114,14 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 			rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 			return rsp, nil
+		}
+		if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+			switch action {
+			case constants.UpdateActionAttachVolumeStatus:
+				return s.attachVolumeStatus(ctx, req, nil, rsp)
+			case constants.UpdateActionAttachVolume:
+				markHotplugAdmission(rsp, storage.HotplugPrepare{NotStarted: true})
+			}
 		}
 		rsp.Ret.RetMsg = err.Error()
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
