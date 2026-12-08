@@ -181,7 +181,7 @@ Cubelet 只有在 shim 声明支持 `CheckPauseAllowed`（shim 能力声明中�
 
 与 E2B 语义对齐，`on_timeout="kill"` 仅对**运行中**的沙箱生效。手动 `pause()` 的沙箱不会因超时被自动删除，而是保持 `paused` 状态直到显式恢复或删除。
 
-`connect(timeout=...)` 可以更新空闲超时，无论沙箱已经在运行，还是需要先从暂停状态恢复。对于运行中的沙箱，正数 timeout 只会在请求窗口更长时延长 deadline；如果要主动缩短生命周期，请使用 `set_timeout(...)`：
+`connect(timeout=...)` 可以更新空闲超时，无论沙箱已经在运行，还是需要先从暂停状态恢复。对于运行中的沙箱，正数 timeout 会从当前时刻起按 `max(当前超时, timeout)` 重新续期（不会缩短已有超时）；如果要主动缩短生命周期，请使用 `set_timeout(...)`：
 
 | `connect(timeout=...)` | 效果 |
 |---|---|

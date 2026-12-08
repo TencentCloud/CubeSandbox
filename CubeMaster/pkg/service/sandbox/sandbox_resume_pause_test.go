@@ -90,7 +90,7 @@ func TestNodeResumeDispatchSurvivesUnknownOutcome(t *testing.T) {
 				rsp := resumeFromPauseSnapshot(t.Context(), req, "127.0.0.1")
 				require.NotEqual(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 				if i == 1 && (scenario == "lost-reply" || scenario == "publish-failed") {
-					require.Equal(t, int(errorcode.ErrorCode_Conflict), rsp.Ret.RetCode)
+					require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), rsp.Ret.RetCode)
 					require.Equal(t, "resume dispatch pending reconciliation", rsp.Ret.RetMsg)
 				}
 			}

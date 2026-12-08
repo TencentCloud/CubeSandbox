@@ -101,7 +101,7 @@ CubeMaster 通过 Redis 注册表发现 CubeProxy 副本以清理路由缓存，
 
 **启动工作负载前必须准备生命周期凭据。** 在 `cubesandbox` 命名空间准备 `cubemaster-idle` 与 `cube-proxy-idle` Secret，两端配置相同的 `CUBE_PROXY_ADMIN_TOKEN`（清理路由缓存）。不得将这些凭据写入 Terraform state、共享 `.env` 或 cloud-init。`create.sh` 如因缺少凭据停止，按发布包 `env.example` 的说明准备完毕后再运行。
 
-未逐节点验证业务入站观测覆盖前，禁止开启运行中沙箱的自动空闲回收。升级现有集群需安排维护窗口，先停止旧服务受理新操作并排空在途操作。定向 apply 不会移除已退役的资源，请针对原 Terraform state 审查完整 plan。`create.sh` 继续前会确认原 state 不再跟踪旧 Deployment、Service 和 Secret，且 `cubesandbox` 命名空间中不再有旧 Deployment、ReplicaSet 或 Pod。这是只读检查，不会代删资源；读不到 API 时会停止升级。仅缩容到零或手工确认不能替代排空后移除旧资源。回退要求见[沙箱生命周期](./lifecycle.md)。
+升级现有集群需安排维护窗口，先停止旧服务受理新操作并排空在途操作。定向 apply 不会移除已退役的资源，请针对原 Terraform state 审查完整 plan。`create.sh` 继续前会确认原 state 不再跟踪旧 Deployment、Service 和 Secret，且 `cubesandbox` 命名空间中不再有旧 Deployment、ReplicaSet 或 Pod。这是只读检查，不会代删资源；读不到 API 时会停止升级。仅缩容到零或手工确认不能替代排空后移除旧资源。回退要求见[沙箱生命周期](./lifecycle.md)。
 
 **已有安装目录的计算 CVM：** 重跑 Terraform 前，请先在该节点手动完成迁移。只有暂停写入与入口唤醒、核实全群旧执行方已排空后，才能仅为该 CVM 上本次安装器调用设置 `ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1`。Terraform 不传递这项确认；不要写入共享 `.env`，也不要设成自动化流程的默认值。新建 CVM 无需此步骤。
 

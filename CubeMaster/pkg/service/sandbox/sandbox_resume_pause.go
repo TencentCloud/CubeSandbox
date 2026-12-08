@@ -640,7 +640,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			return doneRsp
 		}
 		if !ok {
-			rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterUnavailable)
 			rsp.Ret.RetMsg = "resume dispatch pending reconciliation"
 			return rsp
 		}

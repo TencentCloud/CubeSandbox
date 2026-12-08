@@ -248,7 +248,7 @@ CubeProxy 经 Redis 中的 owner 元数据转发到目标 compute 节点 sandbox
 
 ### 2.5 生命周期决策
 
-Cubelet 观测业务入站并上报空闲候选；CubeMaster 决定暂停或删除，并在副本间串行化同一沙箱的操作。已鉴权的请求没有可拨路由时，CubeProxy 可以向 CubeMaster 请求唤醒。控制面健康不代表节点的流量观测完整。凭据、流量路径和沙箱绑定未验证前不要启用自动动作。升级与回退要求见[沙箱生命周期](../lifecycle.md)。
+Cubelet 观测映射端口入站 TCP 流量并上报空闲候选；CubeMaster 决定暂停或删除，并在副本间串行化同一沙箱的操作。已鉴权的请求没有可拨路由时，CubeProxy 向 CubeMaster 请求唤醒。默认 `default_timeout_insec` 为 `-1`（未显式设置正数 `timeout` 时不自动回收）。升级与回退要求见[沙箱生命周期](../lifecycle.md)。
 
 ## 3. DNS
 

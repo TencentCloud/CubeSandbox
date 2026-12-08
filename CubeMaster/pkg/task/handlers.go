@@ -313,7 +313,7 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 
 		if nodeLost {
 			// Node unreachable: drop the pause binding; finish cleanup without contacting it.
-			releaseNodeLostPauseBinding(ctx, req.GetSandboxID())
+			releaseNodeLostPauseBinding(ctx, req.GetSandboxID(), authNodeID, hostIP)
 		} else {
 			pauseRec, recErr := pausesnap.GetBySandbox(ctx, req.GetSandboxID())
 			if recErr != nil && !errors.Is(recErr, pausesnap.ErrNotFound) {

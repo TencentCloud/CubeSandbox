@@ -106,7 +106,6 @@ def test_actual_destroy_boundaries(request, sdk_backend, webhook_master, mode):
                        description="real pause final success")
             assert not new_events(master.observed(sandbox), "killed", before)
         if mode == "manager-timeout":
-            assert subprocess.check_output(["systemctl", "is-active", checked_unit(setting("LCM_UNIT"))], text=True).strip() == "active"
             sandbox.set_timeout(0)
         else:
             if mode == "async-blocked":

@@ -263,7 +263,7 @@ CubeProxy forwards to the target compute-node sandbox via owner metadata in Redi
 
 ### 2.5 Lifecycle decisions
 
-Cubelet observes inbound activity and reports idle candidates; CubeMaster decides whether to pause or delete and coordinates requests across its replicas. CubeProxy can request a wake through CubeMaster when an authorized request lacks a dialable route. A healthy control plane does not prove node traffic coverage. Keep automatic actions off until credentials, traffic paths and sandbox bindings are verified. See [Sandbox lifecycle](../lifecycle.md) for upgrades and rollback.
+Cubelet observes mapped inbound TCP activity and reports idle candidates; CubeMaster decides whether to pause or delete and coordinates requests across its replicas. CubeProxy requests a wake through CubeMaster when an authorized request lacks a dialable route. By default `default_timeout_insec` is `-1` (no automatic reclamation unless a positive `timeout` is set). See [Sandbox lifecycle](../lifecycle.md) for upgrades and rollback.
 
 ## 3. DNS
 

@@ -19,8 +19,8 @@ import (
 )
 
 // releaseNodeLostPauseBinding removes the pause binding of a sandbox on an
-// unreachable node. Volume refs are released once per node-volume elsewhere.
-func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
+// unreachable node, keeping a RESUMING binding whose dispatch target is still live.
+func releaseNodeLostPauseBinding(ctx context.Context, sandboxID, lostNodeID, lostNodeIP string) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return
@@ -28,6 +28,17 @@ func releaseNodeLostPauseBinding(ctx context.Context, sandboxID string) {
 	pause, err := pausesnap.GetBySandbox(ctx, sandboxID)
 	if err != nil || pause == nil || strings.TrimSpace(pause.SnapshotID) == "" {
 		return
+	}
+	if pause.Status == pausesnap.StatusResuming {
+		if dispatch, ok := pausesnap.ParseResumeMarker(pause.LastError); ok && (dispatch.NodeID != "" || dispatch.NodeIP != "") {
+			sameLost := (lostNodeID != "" && dispatch.NodeID != "" && dispatch.NodeID == lostNodeID) ||
+				(lostNodeIP != "" && dispatch.NodeIP != "" && dispatch.NodeIP == lostNodeIP)
+			if !sameLost && !taskNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP) {
+				log.G(ctx).Infof("node-lost destroy: keep RESUMING binding %s for sandbox %s dispatched to live target %s/%s",
+					pause.SnapshotID, sandboxID, dispatch.NodeID, dispatch.NodeIP)
+				return
+			}
+		}
 	}
 	if err := pausesnap.DeleteForLostNode(ctx, pause.SnapshotID); err != nil {
 		log.G(ctx).Warnf("node-lost destroy: delete pause binding %s: %v", pause.SnapshotID, err)

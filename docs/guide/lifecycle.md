@@ -181,7 +181,7 @@ Cubelet asks the shim whether a Pause is allowed only when the shim declares it 
 
 Aligned with E2B semantics, `on_timeout="kill"` applies only while a sandbox is **running**. A manually `pause()`d sandbox is **not** automatically deleted when its idle timeout elapses; it remains `paused` until explicitly resumed or deleted.
 
-`connect(timeout=...)` can update the idle timeout whether the sandbox is already running or must first resume from a pause. For a running sandbox, a positive timeout only extends the deadline when the requested window is longer; use `set_timeout(...)` when you intentionally need to shorten it:
+`connect(timeout=...)` can update the idle timeout whether the sandbox is already running or must first resume from a pause. For a running sandbox, a positive timeout starts a new `max(current, timeout)` window from now (never shortening an existing timeout); use `set_timeout(...)` when you intentionally need to shorten it:
 
 | `connect(timeout=...)` | Effect |
 |---|---|
@@ -257,7 +257,7 @@ sandbox = Sandbox.create(
 
 ### Behaviour
 
-- **`on_timeout="pause"`**: on a verified node, a sandbox can be paused after its idle timeout. State becomes `paused` once the snapshot is ready.
+- **`on_timeout="pause"`**: the sandbox is paused after its idle timeout elapses. State becomes `paused` once the snapshot is ready.
 - **`auto_resume=True`**: if an authorized request has no dialable route, CubeProxy can request a wake. CubeMaster checks the current policy and paused snapshot before restoring it; CubeProxy then reads the route again and rechecks access. Redis errors and unopened ports do not trigger wake. On the wake path an unauthorized request gets `403`, a non-restorable sandbox gets `502`, and a busy or unavailable Master gets `503` with `Retry-After: 2`.
 - If `auto_resume=False` (or unset), the sandbox stays paused until you explicitly `Sandbox.connect(sandbox_id=...)`. Useful for "wait for the user" workflows.
 
@@ -315,7 +315,7 @@ The repository ships with **no cluster-wide idle timeout** (`default_timeout_ins
 
 1. **Upgrade in a maintenance window.** Back up policies and snapshots. Fence lifecycle writes and ingress wake requests. Stop every instance of the previous release's lifecycle manager from accepting work, drain accepted pauses, deletes and resumes, then prevent it from restarting. Do not roll active coordinators side by side.
 2. **Check the new control plane before admitting traffic.** Reconcile policies, routes, node ownership and paused snapshot bindings. Verify explicit pause/connect/delete and that only an authorized request can wake an eligible snapshot. Unknown or mismatched state must not trigger reclamation.
-3. **Verify idle observation on compute nodes.** Check cross-node and same-node Proxy traffic, direct mapped-port and hairpin traffic. Confirm that mapped ingress counts, while unmapped traffic and known egress replies do not. Avoid mapped ports for probes that should not renew the timer. Verify that missing activity metadata or a stale policy prevents reclamation. Use Cubelet logs for the local candidate and CubeMaster logs for the decision.
+3. **Verify inbound traffic coverage on compute nodes.** Check cross-node and same-node Proxy traffic, direct mapped-port and hairpin traffic. Confirm that mapped ingress counts, while unmapped traffic and known egress replies do not. Avoid mapped ports for probes that should not renew the timer. Keep `default_timeout_insec: -1` if you do not want sandboxes without an explicit timeout to be reclaimed automatically. Use Cubelet logs for local candidates and CubeMaster logs for decisions.
 4. **Rollback means restoring the previous release**, not selecting another mode. Fence writes and wake traffic again, stop new candidates, drain in-flight operations and reconcile their outcomes, including pending deletes and resumes. Only then restore matching control-plane, proxy, node and deployment artifacts/configuration together. Do not restart the previous coordinator until the new executors have stopped and bindings, policies and routes agree.
 
 ### Route cache across CubeMaster replicas (`sandbox_cache_ttl`)
