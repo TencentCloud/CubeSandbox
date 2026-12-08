@@ -98,6 +98,12 @@ pub trait SharedStore: Send + Sync {
         let _ = name;
         Err(Error::enotsup("shared store cannot remove volumes"))
     }
+    /// Clone an existing volume to a new name (e.g., via reflink or copy_file_range).
+    /// Returns `ENOTSUP` when the store does not support fast server-side cloning.
+    fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+        let _ = (src, dst);
+        Err(Error::enotsup("shared store cannot clone volumes"))
+    }
     /// Persist a create or remove. Stores without a namespace succeed.
     fn sync_namespace(&self) -> Result<()> {
         Ok(())

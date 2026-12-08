@@ -1394,8 +1394,8 @@ fn copy_volume_span(
     dst: &dyn SharedVolume,
     offset: u64,
     len: u64,
+    buf: &mut [u8],
 ) -> Result<(), String> {
-    let mut buf = vec![0u8; 1024 * 1024];
     let mut done = 0u64;
     while done < len {
         let n = ((len - done) as usize).min(buf.len());
@@ -1436,11 +1436,13 @@ fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> Result<(
         .get_size()
         .map_err(|error| format!("stat shared source: {error}"))?;
     let info = read_volume_header(src).map_err(|error| error.message)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
     let prefix = info.chunk_meta_offset.min(len);
-    copy_volume_span(src, dst, 0, prefix)?;
+    copy_volume_span(src, dst, 0, prefix, &mut buf)?;
     let bitmap_len = bitmap_bytes(info.nentries) as usize;
     let map = load_map_sink(&VolSink(src), &info, "shared");
     let block_bytes = info.block_size as u64;
+    let mut bitmap = vec![0u8; bitmap_len];
     for chunk in 0..info.chunk_count.max(1) as usize {
         let meta = chunk_meta_begin(
             info.chunk_meta_offset,
@@ -1451,9 +1453,8 @@ fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> Result<(
         );
         let chunk_end = (meta + info.chunk_meta_bytes).min(len);
         if chunk_end > meta {
-            copy_volume_span(src, dst, meta, chunk_end - meta)?;
+            copy_volume_span(src, dst, meta, chunk_end - meta, &mut buf)?;
         }
-        let mut bitmap = vec![0u8; bitmap_len];
         if bitmap_len > 0 {
             src.read_at(
                 chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
@@ -1463,18 +1464,29 @@ fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> Result<(
         }
         let start = chunk * info.nentries as usize;
         let end = start + info.nentries as usize;
-        for blk in volume_blocks_to_copy(&info, &map[start..end], &bitmap) {
-            let off = chunk_data_begin(
-                info.chunk_meta_offset,
-                info.chunk_meta_bytes,
-                info.chunk_blocks,
-                info.block_size,
-                chunk as u32,
-            ) + (u64::from(blk) - 1) * block_bytes;
+        let data_base = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            chunk as u32,
+        );
+        let blocks = volume_blocks_to_copy(&info, &map[start..end], &bitmap);
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let first_blk = blocks[idx];
+            let mut last_blk = first_blk;
+            while idx + 1 < blocks.len() && blocks[idx + 1] == last_blk + 1 {
+                idx += 1;
+                last_blk = blocks[idx];
+            }
+            let off = data_base + (u64::from(first_blk) - 1) * block_bytes;
             if off >= len {
                 break;
             }
-            copy_volume_span(src, dst, off, block_bytes.min(len - off))?;
+            let run_bytes = u64::from(last_blk - first_blk + 1) * block_bytes;
+            copy_volume_span(src, dst, off, run_bytes.min(len - off), &mut buf)?;
+            idx += 1;
         }
     }
     Ok(())
@@ -1485,6 +1497,16 @@ fn copy_store_volume(
     src_name: &str,
     dst_name: &str,
 ) -> Result<(), String> {
+    match store.clone_volume(src_name, dst_name) {
+        Ok(()) => return Ok(()),
+        Err(error) if matches!(error.errno, libc::ENOTSUP | libc::ENOSYS) => {}
+        Err(error) => {
+            return Err(store_error(
+                &format!("clone shared {src_name} -> {dst_name}"),
+                error,
+            ));
+        }
+    }
     let src = store
         .open_volume(src_name, false)
         .map_err(|error| store_error(&format!("open shared {src_name}"), error))?;
@@ -2522,14 +2544,23 @@ fn clone_through_store(
         delta,
         None,
     );
-    if let Err(error) = copy_store_volume(store, src_name, dst_name) {
+    let (lres, sres) = thread::scope(|s| {
+        let lh = s.spawn(|| local.copy_in_place());
+        let sh = s.spawn(|| copy_store_volume(store, src_name, dst_name));
+        (lh.join(), sh.join())
+    });
+    let failed = match (&lres, &sres) {
+        (Ok(Ok(_)), Ok(Ok(_))) => None,
+        (Ok(Err(e)), _) => Some(e.clone()),
+        (_, Ok(Err(e))) => Some(e.clone()),
+        _ => Some("clone thread panicked".to_string()),
+    };
+    if let Some(error) = failed {
         local.cleanup();
-        die(format!("clone failed: {error}"));
-    }
-    if let Err(error) = local.copy_in_place() {
-        local.cleanup();
-        let _ = store.remove_volume(dst_name);
-        let _ = store.sync_namespace();
+        if matches!(sres, Ok(Ok(_))) {
+            let _ = store.remove_volume(dst_name);
+            let _ = store.sync_namespace();
+        }
         die(format!("clone failed: {error}"));
     }
     say!("cloned {} -> {}", local.src_path, local.dst_path);
