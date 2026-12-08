@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 
 	"github.com/containerd/containerd/archive/compression"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/tcconfig"
 	"golang.org/x/sync/errgroup"
 )
@@ -628,6 +629,7 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 	}
 	// Pass 2: emit the survivors bottom-up, then the hook output.
 	streamErr := func() error {
+		buildstep.Report(ctx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
 		for i := range layers {
 			rc, closeLayer, err := openLayer(fetches[i].path)
 			if err != nil {
@@ -639,6 +641,7 @@ func createExt4FromLayers(ctx context.Context, source *PreparedSource, workDir, 
 				return fmt.Errorf("copy layer %d: %w", i, err)
 			}
 			_ = os.Remove(fetches[i].path)
+			buildstep.Report(ctx, StepApplyLayers, buildstep.UnitLayers, int64(i+1), int64(len(layers)))
 		}
 		if err := stream.runHeldThroughHook(ctx, postExport); err != nil {
 			return err
