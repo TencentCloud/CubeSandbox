@@ -322,6 +322,7 @@ mod tests {
                     130589,
                     "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
                 ),
+                "sb-rollback" => (130600, "previous resume rollback is in progress"),
                 "sb-capacity" => (
                     130409,
                     "resume rejected by paused_resource_release_ratio policy: node is full",
@@ -364,6 +365,11 @@ mod tests {
                 "sb-resume-failed",
                 "5",
                 "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
+            ),
+            (
+                "sb-rollback",
+                "2",
+                "previous resume rollback is in progress",
             ),
         ] {
             let response = server.delete(&format!("/sandboxes/{sandbox_id}")).await;

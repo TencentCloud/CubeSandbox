@@ -40,3 +40,7 @@ const ExtVolumeCreateReportFailed = "cube-volume-create-report-failed"
 
 // Create-from-pause did not fit this node.
 const ExtResumeCapacityRejected = "cube.resume.capacity_rejected"
+
+// ExtResumeRollbackPending preserves the original Create error while telling
+// Master to reconcile this target before dispatching another resume.
+const ExtResumeRollbackPending = "cube.resume.rollback_pending"
