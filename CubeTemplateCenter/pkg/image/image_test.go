@@ -6,7 +6,9 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"github.com/agiledragon/gomonkey/v2"
@@ -856,7 +858,7 @@ func TestOciLayoutImageRefUsesExplicitSourceTag(t *testing.T) {
 func TestEnsureArtifactBuildPreflightAllowsDockerlessWithoutDockerOrTar(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
-	for _, cmd := range []string{"truncate", "cp", "skopeo", "umoci", "resize2fs", "e2fsck"} {
+	for _, cmd := range []string{"truncate", "skopeo", "umoci", "resize2fs", "e2fsck"} {
 		installFakeCommand(t, binDir, cmd, "exit 0")
 	}
 	installFakeCommand(t, binDir, "mkfs.ext4", "echo 'mkfs.ext4 help supports -d'")
@@ -870,7 +872,7 @@ func TestEnsureArtifactBuildPreflightRequiresTarForDockerFallback(t *testing.T) 
 	disableNativeRootfsExport(t)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
-	for _, cmd := range []string{"docker", "truncate", "cp", "skopeo", "resize2fs", "e2fsck"} {
+	for _, cmd := range []string{"docker", "truncate", "skopeo", "resize2fs", "e2fsck"} {
 		installFakeCommand(t, binDir, cmd, "exit 0")
 	}
 	installFakeCommand(t, binDir, "mkfs.ext4", "echo 'mkfs.ext4 help supports -d'")
@@ -1155,6 +1157,230 @@ func TestBuildExt4Phase1FailureCleansStoreDir(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(storeRoot, "artifact-fail")); !os.IsNotExist(statErr) {
 		t.Fatalf("storeDir should be removed on phase-1 failure, stat err=%v", statErr)
 	}
+}
+
+func TestBuildExt4SlowStoreKeepsIntermediatesInWorkDir(t *testing.T) {
+	for _, skipSHA := range []bool{false, true} {
+		name := "with_sha256"
+		if skipSHA {
+			name = "skip_sha256"
+		}
+		t.Run(name, func(t *testing.T) {
+			workRoot := t.TempDir()
+			storeRoot := t.TempDir()
+			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_DIR", workRoot)
+			t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", storeRoot)
+
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(loopMountExt4Enabled, func() bool { return false })
+			patches.ApplyFunc(estimateImageSizeFromInspect, func(ctx context.Context, source *PreparedSource) (int64, error) {
+				return 1024, nil
+			})
+			patches.ApplyFunc(checkDiskSpace, func(ctx context.Context, storeDir string, estimatedSizeBytes int64) error {
+				return nil
+			})
+			patches.ApplyFunc(isLocalFastFS, func(path string) bool { return false })
+
+			artifactID := "artifact-slow-store"
+			wantWorkRootfs := filepath.Join(workRoot, artifactID, "rootfs")
+			wantWorkExt4 := filepath.Join(workRoot, artifactID, artifactID+".ext4")
+			ext4Payload := []byte("ext4-built-on-local-work-dir")
+
+			patches.ApplyFunc(exportImageRootfs, func(ctx context.Context, source *PreparedSource, destRootfsDir string) error {
+				if destRootfsDir != wantWorkRootfs {
+					t.Fatalf("exportImageRootfs dest=%q, want %q", destRootfsDir, wantWorkRootfs)
+				}
+				return os.WriteFile(filepath.Join(destRootfsDir, "hello"), []byte("world"), 0o644)
+			})
+			postHookCalled := false
+			postHook := func(ctx context.Context, rootfsDir string) error {
+				postHookCalled = true
+				if rootfsDir != wantWorkRootfs {
+					t.Fatalf("PostRootfsExport rootfsDir=%q, want %q", rootfsDir, wantWorkRootfs)
+				}
+				return nil
+			}
+			patches.ApplyFunc(createExt4Image, func(ctx context.Context, rootfsDir, ext4Path string) error {
+				if rootfsDir != wantWorkRootfs {
+					t.Fatalf("createExt4Image rootfsDir=%q, want %q", rootfsDir, wantWorkRootfs)
+				}
+				if ext4Path != wantWorkExt4 {
+					t.Fatalf("createExt4Image ext4Path=%q, want %q", ext4Path, wantWorkExt4)
+				}
+				if _, err := os.Stat(filepath.Join(storeRoot, artifactID, "rootfs")); !os.IsNotExist(err) {
+					t.Fatalf("storeDir/rootfs must never be created on slow store, stat err=%v", err)
+				}
+				return os.WriteFile(ext4Path, ext4Payload, 0o644)
+			})
+
+			result, err := BuildExt4(
+				context.Background(),
+				&PreparedSource{LocalRef: "docker.io/library/nginx:latest"},
+				BuildOptions{ArtifactID: artifactID, PostRootfsExport: postHook, SkipSHA256: skipSHA},
+			)
+			if err != nil {
+				t.Fatalf("BuildExt4 failed: %v", err)
+			}
+			if !postHookCalled {
+				t.Fatal("expected PostRootfsExport to be called")
+			}
+
+			wantExt4Path := filepath.Join(storeRoot, artifactID, artifactID+".ext4")
+			if result.Ext4Path != wantExt4Path {
+				t.Fatalf("Ext4Path=%q, want %q", result.Ext4Path, wantExt4Path)
+			}
+			if result.SizeBytes != int64(len(ext4Payload)) {
+				t.Fatalf("SizeBytes=%d, want %d", result.SizeBytes, len(ext4Payload))
+			}
+			wantSHA := ""
+			if !skipSHA {
+				sum := sha256.Sum256(ext4Payload)
+				wantSHA = hex.EncodeToString(sum[:])
+			}
+			if result.SHA256 != wantSHA {
+				t.Fatalf("SHA256=%q, want %q", result.SHA256, wantSHA)
+			}
+			gotBytes, err := os.ReadFile(wantExt4Path)
+			if err != nil {
+				t.Fatalf("read published ext4: %v", err)
+			}
+			if string(gotBytes) != string(ext4Payload) {
+				t.Fatalf("published ext4 content=%q, want %q", string(gotBytes), string(ext4Payload))
+			}
+			if _, err := os.Stat(filepath.Join(workRoot, artifactID)); !os.IsNotExist(err) {
+				t.Fatalf("workDir should be cleaned up after build, stat err=%v", err)
+			}
+			if _, err := os.Stat(filepath.Join(storeRoot, artifactID, "rootfs")); !os.IsNotExist(err) {
+				t.Fatalf("storeDir/rootfs should not exist on slow store, stat err=%v", err)
+			}
+		})
+	}
+}
+
+func TestBuildExt4SlowStoreStreamingBuildsInWorkDirAndPublishes(t *testing.T) {
+	workRoot := t.TempDir()
+	storeRoot := t.TempDir()
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_DIR", workRoot)
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", storeRoot)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFuncReturn(loopMountExt4Enabled, true)
+	patches.ApplyFuncReturn(canUseLoopMount, true)
+	patches.ApplyFuncReturn(estimateImageSizeFromInspect, int64(1024), nil)
+	patches.ApplyFuncReturn(checkDiskSpace, nil)
+	patches.ApplyFuncReturn(isLocalFastFS, false)
+
+	artifactID := "artifact-slow-stream"
+	wantWorkExt4 := filepath.Join(workRoot, artifactID, artifactID+".ext4")
+	payload := []byte("streamed-on-local-disk")
+
+	patches.ApplyFunc(createExt4ImageStreaming, func(ctx context.Context, source *PreparedSource, workDir, ext4Path string, estimatedSizeBytes int64, postExport func(context.Context, string) error) error {
+		if ext4Path != wantWorkExt4 {
+			t.Fatalf("streaming ext4Path=%q, want %q", ext4Path, wantWorkExt4)
+		}
+		if err := os.MkdirAll(filepath.Dir(ext4Path), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(ext4Path, payload, 0o644)
+	})
+
+	result, err := BuildExt4(
+		context.Background(),
+		&PreparedSource{LocalRef: "docker.io/library/nginx:latest", ExportMode: ExportModeNative},
+		BuildOptions{ArtifactID: artifactID},
+	)
+	if err != nil {
+		t.Fatalf("BuildExt4 failed: %v", err)
+	}
+	sum := sha256.Sum256(payload)
+	if result.SHA256 != hex.EncodeToString(sum[:]) || result.SizeBytes != int64(len(payload)) {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+	if _, err := os.Stat(filepath.Join(storeRoot, artifactID, artifactID+".ext4")); err != nil {
+		t.Fatalf("expected published ext4 in storeDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, artifactID)); !os.IsNotExist(err) {
+		t.Fatalf("workDir should be cleaned up, stat err=%v", err)
+	}
+}
+
+func TestBuildExt4SlowStorePhase1FailureCleansBothDirs(t *testing.T) {
+	workRoot := t.TempDir()
+	storeRoot := t.TempDir()
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_DIR", workRoot)
+	t.Setenv("CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR", storeRoot)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFuncReturn(loopMountExt4Enabled, false)
+	patches.ApplyFuncReturn(estimateImageSizeFromInspect, int64(1024), nil)
+	patches.ApplyFuncReturn(checkDiskSpace, nil)
+	patches.ApplyFuncReturn(isLocalFastFS, false)
+	patches.ApplyFunc(exportImageRootfs, func(ctx context.Context, source *PreparedSource, destRootfsDir string) error {
+		return os.WriteFile(filepath.Join(destRootfsDir, "f"), []byte("x"), 0o644)
+	})
+	patches.ApplyFunc(createExt4Image, func(ctx context.Context, rootfsDir, ext4Path string) error {
+		_ = os.WriteFile(ext4Path, []byte("partial"), 0o644)
+		return errors.New("mkfs failed")
+	})
+
+	artifactID := "artifact-slow-fail"
+	_, err := BuildExt4(context.Background(), &PreparedSource{LocalRef: "docker.io/library/nginx:latest"}, BuildOptions{ArtifactID: artifactID})
+	if err == nil || !strings.Contains(err.Error(), "mkfs failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, artifactID)); !os.IsNotExist(err) {
+		t.Fatalf("workDir should be removed on failure, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(storeRoot, artifactID)); !os.IsNotExist(err) {
+		t.Fatalf("storeDir should be removed on failure, stat err=%v", err)
+	}
+}
+
+func TestPublishExt4CrossFSFailureCleansTmp(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "a.ext4")
+	if err := os.WriteFile(srcPath, []byte("ext4-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("copy_error", func(t *testing.T) {
+		tmpDst := filepath.Join(dstDir, "a.ext4.tmp.1")
+		dstPath := filepath.Join(dstDir, "a.ext4")
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(copyFile, func(src, dst string) error {
+			_ = os.WriteFile(dst, []byte("partial"), 0o644)
+			return errors.New("disk full")
+		})
+		if _, err := publishExt4(srcPath, tmpDst, dstPath, false); err == nil {
+			t.Fatal("expected publishExt4 to fail on copy error")
+		}
+		if _, err := os.Stat(tmpDst); !os.IsNotExist(err) {
+			t.Fatalf("tmpDst should be removed on copy error, stat err=%v", err)
+		}
+		if _, err := os.Stat(dstPath); !os.IsNotExist(err) {
+			t.Fatalf("dstPath should not exist on copy error, stat err=%v", err)
+		}
+	})
+
+	t.Run("rename_error", func(t *testing.T) {
+		tmpDst := filepath.Join(dstDir, "a.ext4.tmp.2")
+		// Destination is an existing non-empty directory so os.Rename fails.
+		dstPath := filepath.Join(dstDir, "occupied")
+		if err := os.MkdirAll(filepath.Join(dstPath, "child"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := publishExt4(srcPath, tmpDst, dstPath, true); err == nil {
+			t.Fatal("expected publishExt4 to fail on rename error")
+		}
+		if _, err := os.Stat(tmpDst); !os.IsNotExist(err) {
+			t.Fatalf("tmpDst should be removed on rename error, stat err=%v", err)
+		}
+	})
 }
 
 func TestPrepareLocalSourceUsesDockerlessWhenAvailable(t *testing.T) {

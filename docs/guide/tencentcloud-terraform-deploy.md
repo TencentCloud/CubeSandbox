@@ -242,6 +242,8 @@ Only when `TENCENTCLOUD_USE_CFS=true` and cubemaster runs multiple replicas.
 
 Docs: [CFS quick start](https://cloud.tencent.com/document/product/582/9132). If the account is not activated the console may show no instances; prefer running `destroy.sh`'s CFS stage on teardown.
 
+> **Local scratch space for template builds**: When the artifact store is backed by CFS/NFS, CubeTemplateCenter keeps intermediate rootfs and ext4 build files on local scratch storage (default `/tmp/cubemaster-rootfs-artifacts`, configurable via `CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR`) and writes only the final `.ext4` sequentially to CFS. Ensure the TC Pod/node local ephemeral disk has at least ~2.5x the uncompressed image size available per concurrent build.
+
 #### 5. Other service preflight
 
 | Service | Console |

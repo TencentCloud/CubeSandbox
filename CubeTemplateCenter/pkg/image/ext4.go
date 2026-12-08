@@ -8,12 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
@@ -125,7 +125,7 @@ func runE2fsck(ctx context.Context, ext4Path string) error {
 // EnsureArtifactBuildPreflight asserts that the host has all necessary tools
 // installed to build images before starting a long-running workflow.
 func EnsureArtifactBuildPreflight(ctx context.Context) error {
-	requiredCommands := []string{"mkfs.ext4", "truncate", "cp", "resize2fs", "e2fsck"}
+	requiredCommands := []string{"mkfs.ext4", "truncate", "resize2fs", "e2fsck"}
 	if !nativeRootfsExportEnabled() {
 		if hasDockerlessRootfsExportTools() {
 			requiredCommands = append(requiredCommands, "skopeo", "umoci")
@@ -157,30 +157,52 @@ func checkMkfsExt4DSupport(ctx context.Context) error {
 	return nil
 }
 
-func relocateRootfsToArtifactStore(ctx context.Context, srcRootfsDir, dstRootfsDir string) error {
-	if err := os.RemoveAll(dstRootfsDir); err != nil { // NOCC:Path Traversal()
-		return err
+// publishExt4 atomically makes the built ext4 visible at dstPath.
+// When built in local workDir (srcPath != tmpDstPath), it hashes locally first
+// (avoiding a network read-back) and streams the single file into tmpDstPath
+// before renaming into place.
+func publishExt4(srcPath, tmpDstPath, dstPath string, skipSHA256 bool) (BuildResult, error) {
+	if srcPath == tmpDstPath {
+		if err := os.Rename(tmpDstPath, dstPath); err != nil { // NOCC:Path Traversal()
+			_ = os.Remove(tmpDstPath)
+			return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
+		}
+		return newBuildResult(dstPath, skipSHA256)
 	}
-	if err := os.MkdirAll(filepath.Dir(dstRootfsDir), 0o755); err != nil {
-		return err
+
+	result, err := newBuildResult(srcPath, skipSHA256)
+	if err != nil {
+		return BuildResult{}, err
 	}
-	if err := os.Rename(srcRootfsDir, dstRootfsDir); err == nil {
-		return nil
-	} else if !isCrossDeviceRenameErr(err) {
-		return err
+	if err := copyFile(srcPath, tmpDstPath); err != nil {
+		_ = os.Remove(tmpDstPath)
+		return BuildResult{}, fmt.Errorf("copy ext4 artifact to store failed: %w", err)
 	}
-	if err := runCommand(ctx, "", "cp", "-a", srcRootfsDir, dstRootfsDir); err != nil {
-		return fmt.Errorf("copy rootfs to artifact store failed: %w", err)
+	if err := os.Rename(tmpDstPath, dstPath); err != nil { // NOCC:Path Traversal()
+		_ = os.Remove(tmpDstPath)
+		return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
 	}
-	return os.RemoveAll(srcRootfsDir) // NOCC:Path Traversal()
+	result.Ext4Path = dstPath
+	return result, nil
 }
 
-func isCrossDeviceRenameErr(err error) bool {
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) {
-		return errors.Is(linkErr.Err, syscall.EXDEV)
+func copyFile(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath) // NOCC:Path Traversal()
+	if err != nil {
+		return err
 	}
-	return errors.Is(err, syscall.EXDEV)
+	defer src.Close()
+
+	dst, err := os.Create(dstPath) // NOCC:Path Traversal()
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.CopyBuffer(dst, src, make([]byte, 4*1024*1024))
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (BuildResult, error) {
@@ -189,6 +211,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 	if err != nil {
 		return BuildResult{}, err
 	}
+	localFastStore := isLocalFastFS(storeDir)
 	storeRootfsDir := filepath.Join(storeDir, "rootfs")
 	ext4Path := filepath.Join(storeDir, opts.ArtifactID+".ext4")
 	// Build into a temp sibling and atomically rename into place. The artifact
@@ -198,6 +221,12 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 	// prove completion. The build marker now only guards against concurrent
 	// cleanup; existence of the final name is what reuse trusts.
 	tmpExt4Path := ext4Path + ".tmp." + strconv.Itoa(os.Getpid())
+	// When storeDir is on a slow/shared filesystem (e.g. NFS/CFS), keep all
+	// intermediate build files in local workDir and publish only the final ext4.
+	buildExt4Path := tmpExt4Path
+	if !localFastStore {
+		buildExt4Path = filepath.Join(workDir, opts.ArtifactID+".ext4")
+	}
 	keepStoreDir := false
 
 	// Publish the in-progress marker before anything is written under storeDir.
@@ -228,7 +257,7 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 					attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
 					attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
 				))
-			streamErr := createExt4ImageStreaming(streamCtx, source, workDir, tmpExt4Path, estimatedPhase2, opts.PostRootfsExport)
+			streamErr := createExt4ImageStreaming(streamCtx, source, workDir, buildExt4Path, estimatedPhase2, opts.PostRootfsExport)
 			if streamErr != nil {
 				telemetry.End(streamSpan, streamErr)
 				if errors.Is(streamErr, ErrPostExportPermanent) {
@@ -240,14 +269,11 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 				_ = os.RemoveAll(workDir)
 				_ = os.Remove(tmpExt4Path)
 			} else {
-				if err := os.Rename(tmpExt4Path, ext4Path); err != nil { // NOCC:Path Traversal()
-					telemetry.End(streamSpan, err)
-					_ = os.Remove(tmpExt4Path)
-					return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
-				}
-				result, err := newBuildResult(ext4Path, opts.SkipSHA256)
+				result, err := publishExt4(buildExt4Path, tmpExt4Path, ext4Path, opts.SkipSHA256)
 				if err != nil {
 					telemetry.End(streamSpan, err)
+					_ = os.RemoveAll(workDir)
+					_ = os.Remove(tmpExt4Path)
 					return BuildResult{}, err
 				}
 				telemetry.End(streamSpan, nil)
@@ -279,11 +305,9 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 					log.G(ctx).Warnf("cleanup storeDir %s failed: %v", storeDir, err)
 				}
 			}
-		} else {
-			if storeRootfsDir != "" {
-				if err := os.RemoveAll(storeRootfsDir); err != nil {
-					log.G(ctx).Warnf("cleanup storeRootfsDir %s failed: %v", storeRootfsDir, err)
-				}
+		} else if localFastStore && storeRootfsDir != "" {
+			if err := os.RemoveAll(storeRootfsDir); err != nil {
+				log.G(ctx).Warnf("cleanup storeRootfsDir %s failed: %v", storeRootfsDir, err)
 			}
 		}
 	}()
@@ -293,35 +317,20 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
 			attribute.Bool(telemetry.AttrPullDeferred, source.ExportMode != ExportModeDocker),
 		))
-	if isLocalFastFS(storeDir) {
-		if err := exportImageRootfs(rootfsCtx, source, storeRootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
-			return BuildResult{}, err
-		}
-	} else {
-		rootfsDir := filepath.Join(workDir, "rootfs")
+	rootfsDir := storeRootfsDir
+	if !localFastStore {
+		rootfsDir = filepath.Join(workDir, "rootfs")
 		if err := os.MkdirAll(rootfsDir, 0o755); err != nil {
 			telemetry.End(rootfsSpan, err)
 			return BuildResult{}, err
 		}
-		if err := exportImageRootfs(rootfsCtx, source, rootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
-			return BuildResult{}, err
-		}
-		if err := relocateRootfsToArtifactStore(rootfsCtx, rootfsDir, storeRootfsDir); err != nil {
-			telemetry.End(rootfsSpan, err)
-			return BuildResult{}, err
-		}
 	}
-
-	if workDir != "" {
-		if err := os.RemoveAll(workDir); err != nil {
-			log.G(ctx).Warnf("cleanup workDir %s failed: %v", workDir, err)
-		}
+	if err := exportImageRootfs(rootfsCtx, source, rootfsDir); err != nil {
+		telemetry.End(rootfsSpan, err)
+		return BuildResult{}, err
 	}
-
 	if opts.PostRootfsExport != nil {
-		if err := opts.PostRootfsExport(rootfsCtx, storeRootfsDir); err != nil {
+		if err := opts.PostRootfsExport(rootfsCtx, rootfsDir); err != nil {
 			telemetry.End(rootfsSpan, err)
 			return BuildResult{}, err
 		}
@@ -333,17 +342,12 @@ func BuildExt4(ctx context.Context, source *PreparedSource, opts BuildOptions) (
 			attribute.String(telemetry.AttrArtifactID, opts.ArtifactID),
 			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
 		))
-	if err := createExt4Image(ext4Ctx, storeRootfsDir, tmpExt4Path); err != nil {
+	if err := createExt4Image(ext4Ctx, rootfsDir, buildExt4Path); err != nil {
 		telemetry.End(ext4Span, err)
-		_ = os.Remove(tmpExt4Path)
+		_ = os.Remove(buildExt4Path)
 		return BuildResult{}, err
 	}
-	if err := os.Rename(tmpExt4Path, ext4Path); err != nil { // NOCC:Path Traversal()
-		telemetry.End(ext4Span, err)
-		_ = os.Remove(tmpExt4Path)
-		return BuildResult{}, fmt.Errorf("publish ext4 artifact failed: %w", err)
-	}
-	result, err := newBuildResult(ext4Path, opts.SkipSHA256)
+	result, err := publishExt4(buildExt4Path, tmpExt4Path, ext4Path, opts.SkipSHA256)
 	if err != nil {
 		telemetry.End(ext4Span, err)
 		return BuildResult{}, err

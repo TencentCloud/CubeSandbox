@@ -241,6 +241,8 @@ provider_installation {
 
 文档：[CFS 快速入门](https://cloud.tencent.com/document/product/582/9132)。若账号未开通，控制台可能看不到实例列表；销毁时优先运行 `destroy.sh` 的 CFS 阶段。
 
+> **模板构建本地临时空间提示**：当产物目录挂载在 CFS/NFS 上时，CubeTemplateCenter 会把中间 rootfs 与 ext4 转换文件保留在本地临时目录（默认为 `/tmp/cubemaster-rootfs-artifacts`，可通过 `CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR` 指定），仅将成品 `.ext4` 顺序写入 CFS。请确保 TC 节点/Pod 的本地临时盘具备约单个并发构建镜像解压体积 2.5 倍以上的可用空间。
+
 #### 5. 其他服务 Preflight
 
 | 服务 | 控制台 |
