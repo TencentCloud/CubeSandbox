@@ -450,7 +450,7 @@
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) (.Values.cubeJuiceFS.terminationGracePeriodSeconds | default 30) }}
+      terminationGracePeriodSeconds: {{ add (include "cube.storageShutdownWaitSeconds" .) 60 }}
       priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       {{- with .Values.imagePullSecrets }}
@@ -527,8 +527,8 @@
                   - /bin/sh
                   - -ec
                   - |
-                    {{- include "cube.requestDrain" . | nindent 20 }}
-                    juicefs umount {{ .Values.cubeJuiceFS.mountPath | quote }} || true
+                    {{- include "cube.requestStorageDrain" . | nindent 20 }}
+                    juicefs umount {{ .Values.cubeJuiceFS.mountPath | quote }} || echo "WARNING: failed to unmount JuiceFS" >&2
           startupProbe:
             exec:
               command:
@@ -582,8 +582,8 @@
 {{- $shareDir := include "cube.cubestorShareDir" . }}
 {{- $cacheDir := include "cube.cubestorCacheDir" . }}
 {{- $controlSocket := include "cube.cubestorControlSocket" . }}
-{{- $termGrace := $cs.terminationGracePeriodSeconds | default 45 | int }}
-{{- $preStopWait := max 15 (sub $termGrace 10) }}
+{{- $termGrace := $cs.terminationGracePeriodSeconds | default 90 | int }}
+{{- $preStopWait := min 45 (max 15 (sub $termGrace 45)) }}
     metadata:
       labels:
         {{- include "cube.selectorLabels" . | nindent 8 }}
@@ -599,7 +599,7 @@
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       hostPID: true
-      terminationGracePeriodSeconds: {{ add (include "cube.shutdownWaitSeconds" .) ($cs.terminationGracePeriodSeconds | default 45) }}
+      terminationGracePeriodSeconds: {{ add (include "cube.storageShutdownWaitSeconds" .) $termGrace }}
       priorityClassName: {{ include "cube.computePriorityClassName" . }}
       {{- include "cube.computePlacement" . | nindent 6 }}
       {{- with .Values.imagePullSecrets }}
@@ -762,7 +762,7 @@
                   - /bin/sh
                   - -ec
                   - |
-                    {{- include "cube.requestDrain" . | nindent 20 }}
+                    {{- include "cube.requestStorageDrain" . | nindent 20 }}
                     i=0
                     while [ "$i" -lt {{ $preStopWait }} ]; do
                       pid="$(cat /run/cubestor/cubestord.pid 2>/dev/null || true)"
@@ -838,7 +838,7 @@
                   - /bin/sh
                   - -ec
                   - |
-                    {{- include "cube.requestDrain" . | nindent 20 }}
+                    {{- include "cube.requestStorageDrain" . | nindent 20 }}
           startupProbe:
             exec:
               command:

@@ -167,7 +167,8 @@ run_bootstrap() {
   PVM_KERNEL_HEADERS_RPM_PATH="$TMP_DIR/artifacts/kernel-pvm-host-headers.rpm" \
   PVM_KERNEL_DEB_PATH="${PVM_KERNEL_DEB_PATH:-$TMP_DIR/artifacts/missing.deb}" \
   DESIRED_KERNEL_PATTERN="${DESIRED_KERNEL_PATTERN:-cubesandbox\\.\\(oc9\\|pvm\\.host\\)}" \
-  KERNEL_BOOT_ARGS= \
+  KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-}" \
+  PVM_ENABLED="${PVM_ENABLED:-1}" \
   REBOOT_COORDINATED=true \
   NODE_NAME=test-node \
   POD_NAMESPACE=test-ns \
@@ -505,5 +506,61 @@ REBOOT_MAX_COUNT=0 \
 }
 grep -q 'rpm -ivh --oldpackage --replacepkgs' "$TMP_DIR/bootstrap.log"
 unset TEST_EXTRA_PODS
+
+# 16. Missing boot args must not drain or reboot without a maintenance taint,
+#     including a plain =true taint and a disabled startup gate.
+for taint in '' 'NoSchedule=true '; do
+  TEST_UNAME="$LEGACY_RELEASE" \
+  TEST_INITIAL_TAINT="$taint" \
+  KERNEL_BOOT_ARGS=pvm_test_arg \
+  REBOOT_ENABLED=true \
+  REBOOT_MAX_COUNT=1 \
+    run_bootstrap && {
+    echo "missing boot args unexpectedly proceeded without maintenance taint (${taint})" >&2
+    exit 1
+  }
+  grep -q 'without maintenance taint' "$TMP_DIR/output.log"
+  if grep -Eq 'delete pod|grubby' "$TMP_DIR/kubectl.log" "$TMP_DIR/bootstrap.log"; then
+    echo "missing boot args drained or changed GRUB without maintenance taint" >&2
+    exit 1
+  fi
+done
+STARTUP_GATE_ENABLED=false \
+TEST_UNAME="$LEGACY_RELEASE" \
+TEST_INITIAL_TAINT='' \
+KERNEL_BOOT_ARGS=pvm_test_arg \
+REBOOT_ENABLED=true \
+REBOOT_MAX_COUNT=1 \
+  run_bootstrap && {
+  echo "missing boot args unexpectedly proceeded with startupGate disabled" >&2
+  exit 1
+}
+grep -q 'startupGate disabled' "$TMP_DIR/output.log"
+if grep -Eq 'delete pod|grubby' "$TMP_DIR/kubectl.log" "$TMP_DIR/bootstrap.log"; then
+  echo "disabled startup gate drained or changed GRUB" >&2
+  exit 1
+fi
+unset STARTUP_GATE_ENABLED
+
+# 17. Missing boot args with a maintenance taint drain storage pods before cube-node.
+TEST_UNAME="$LEGACY_RELEASE" \
+TEST_INITIAL_TAINT='NoSchedule=maintenance ' \
+TEST_EXPECT_RELEASE="$LEGACY_RELEASE" \
+KERNEL_BOOT_ARGS=pvm_test_arg \
+TEST_EXTRA_PODS='cube-node-a\tcube-node\ncube-juicefs-a\tcube-juicefs\ncube-cubestor-a\tcube-cubestor\n' \
+REBOOT_ENABLED=true \
+REBOOT_MAX_COUNT=1 \
+  run_bootstrap && {
+  echo "missing boot args with maintenance taint unexpectedly skipped reboot" >&2
+  exit 1
+}
+grep -q 'maintenance taint verified' "$TMP_DIR/output.log"
+grep -q 'grubby' "$TMP_DIR/bootstrap.log"
+delete_order="$(awk '/delete pod/ {print $6}' "$TMP_DIR/kubectl.log" | tr '\n' ' ')"
+case "$delete_order" in
+  "cube-juicefs-a cube-cubestor-a cube-node-a "*) ;;
+  *) echo "dependent pods were not deleted storage-first: ${delete_order}" >&2; exit 1 ;;
+esac
+unset KERNEL_BOOT_ARGS TEST_EXTRA_PODS TEST_EXPECT_RELEASE
 
 echo "PVM host bootstrap tests passed"
