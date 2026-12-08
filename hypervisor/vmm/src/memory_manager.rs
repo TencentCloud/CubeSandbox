@@ -305,6 +305,7 @@ pub struct MemoryManager {
     next_hotplug_slot: usize,
     shared: bool,
     hugepages: bool,
+    has_hugepages: bool,
     hugepage_size: Option<u64>,
     prefault: bool,
     thp: bool,
@@ -326,7 +327,7 @@ pub struct MemoryManager {
     dirty_log: bool,
     manual_dirty_log: bool,
     manual_dirty_log_protect2: bool,
-    dirty_log_accumulated: Mutex<HashMap<u64, Vec<u64>>>,
+    dirty_log_state: Mutex<ManualDirtyLogState>,
 
     // Keep track of calls to create_userspace_mapping() for guest RAM.
     // This is useful for getting the dirty pages as we need to know the
@@ -1299,6 +1300,7 @@ impl MemoryManager {
             next_hotplug_slot,
             shared: config.shared,
             hugepages: config.hugepages,
+            has_hugepages,
             hugepage_size: config.hugepage_size,
             prefault: config.prefault,
             #[cfg(target_arch = "x86_64")]
@@ -1316,7 +1318,7 @@ impl MemoryManager {
             dirty_log: config.dirty_log,
             manual_dirty_log: false,
             manual_dirty_log_protect2: false,
-            dirty_log_accumulated: Mutex::new(HashMap::new()),
+            dirty_log_state: Mutex::new(ManualDirtyLogState::default()),
             #[cfg(target_arch = "aarch64")]
             uefi_flash: None,
             thp: config.thp,
@@ -2380,7 +2382,7 @@ impl MemoryManager {
             .any(|z| z.virtio_mem_zone().is_some());
         if self.dirty_log
             || !self.log_dirty
-            || self.hugepages
+            || self.has_hugepages
             || self.shared
             || has_virtio_mem
             || !no_thp
@@ -2418,7 +2420,7 @@ impl MemoryManager {
             return;
         }
         self.manual_dirty_log = false;
-        self.dirty_log_accumulated.lock().unwrap().clear();
+        self.dirty_log_state.lock().unwrap().clear();
         let _ = self.vm.stop_dirty_log();
         info!("Disabled KVM manual dirty-log tracking; falling back to pagemap");
     }
@@ -2680,19 +2682,17 @@ impl MemoryManager {
     fn harvest_region_dirty_bitmap(
         &self,
         guest_memory: &GuestMemoryMmap,
-        accumulated: &mut HashMap<u64, Vec<u64>>,
+        state: &mut ManualDirtyLogState,
         range: &MemoryRange,
     ) -> result::Result<(u32, Vec<u64>, Vec<u64>, Vec<u64>), MigratableError> {
-        let vmm_bitmap = guest_memory
+        let region = guest_memory
             .find_region(GuestAddress(range.gpa))
             .ok_or_else(|| {
                 MigratableError::MigrateSend(anyhow!(
                     "Guest memory region not found at 0x{:x}",
                     range.gpa
                 ))
-            })?
-            .bitmap()
-            .get_and_reset();
+            })?;
         let slot = self
             .guest_ram_mappings
             .iter()
@@ -2708,13 +2708,18 @@ impl MemoryManager {
             .vm
             .get_dirty_log(slot, range.gpa, range.length)
             .map_err(|e| MigratableError::MigrateSend(anyhow!("Get dirty log failed: {e}")))?;
+        let vmm_bitmap = merge_dirty_bitmap(
+            &mut state.pending_vmm,
+            range.gpa,
+            &region.bitmap().get_and_reset(),
+        );
 
         let fresh: Vec<u64> = vm_bitmap
             .iter()
             .zip(&vmm_bitmap)
             .map(|(a, b)| a | b)
             .collect();
-        let union = merge_dirty_bitmap(accumulated, range.gpa, &fresh);
+        let union = merge_dirty_bitmap(&mut state.accumulated, range.gpa, &fresh);
         Ok((slot, vm_bitmap, fresh, union))
     }
 
@@ -2743,13 +2748,13 @@ impl MemoryManager {
         let memory_file = open_incremental_target(target)?;
         let is_commit = snapshot_type == SnapshotType::SoftDirty;
         let guest_memory = self.guest_memory.memory();
-        let mut accumulated = self.dirty_log_accumulated.lock().unwrap();
+        let mut state = self.dirty_log_state.lock().unwrap();
         let mut dirty_ranges = MemoryRangeTable::default();
         let mut to_clear = Vec::new();
 
         for range in self.snapshot_memory_ranges.regions() {
             let (slot, vm_bitmap, fresh, union) =
-                self.harvest_region_dirty_bitmap(&guest_memory, &mut accumulated, range)?;
+                self.harvest_region_dirty_bitmap(&guest_memory, &mut state, range)?;
             let bitmap = if is_commit { fresh } else { union };
             dirty_ranges.extend(MemoryRangeTable::from_bitmap(
                 bitmap,
@@ -2760,32 +2765,38 @@ impl MemoryManager {
                 to_clear.push((slot, range.length, vm_bitmap));
             }
         }
-        drop(accumulated);
+        drop(state);
 
         if !is_commit && std::env::var_os("CUBE_VERIFY_DIRTY_LOG").is_some() {
             verify_pagemap_anon_subset(&guest_memory, &self.snapshot_memory_ranges, &dirty_ranges)?;
         }
 
         self.write_ranges_to_file(&memory_file, dirty_ranges.regions())?;
-        self.clear_manual_dirty_logs(to_clear)
+        if is_commit {
+            self.clear_manual_dirty_logs(to_clear)?;
+            self.dirty_log_state.lock().unwrap().pending_vmm.clear();
+        }
+        Ok(())
     }
 
-    /// Fold current dirty bits into `dirty_log_accumulated` and re-arm KVM after a
+    /// Fold current dirty bits into `dirty_log_state.accumulated` and re-arm KVM after a
     /// `SparseFull` capture so the next `SoftDirty` commit starts from a clean window
     /// while `Incremental` retains the full union since restore.
     fn rearm_manual_dirty_log(&self) -> result::Result<(), MigratableError> {
         let guest_memory = self.guest_memory.memory();
-        let mut accumulated = self.dirty_log_accumulated.lock().unwrap();
+        let mut state = self.dirty_log_state.lock().unwrap();
         let mut to_clear = Vec::new();
 
         for range in self.snapshot_memory_ranges.regions() {
             let (slot, vm_bitmap, _, _) =
-                self.harvest_region_dirty_bitmap(&guest_memory, &mut accumulated, range)?;
+                self.harvest_region_dirty_bitmap(&guest_memory, &mut state, range)?;
             to_clear.push((slot, range.length, vm_bitmap));
         }
-        drop(accumulated);
+        drop(state);
 
-        self.clear_manual_dirty_logs(to_clear)
+        self.clear_manual_dirty_logs(to_clear)?;
+        self.dirty_log_state.lock().unwrap().pending_vmm.clear();
+        Ok(())
     }
 
     /// Calculate the file offset for a given GPA within the snapshot file.
@@ -2843,6 +2854,19 @@ fn open_incremental_target(target: &MemorySnapshotFile) -> result::Result<File, 
         )));
     }
     target.open_read_write()
+}
+
+#[derive(Default)]
+struct ManualDirtyLogState {
+    accumulated: HashMap<u64, Vec<u64>>,
+    pending_vmm: HashMap<u64, Vec<u64>>,
+}
+
+impl ManualDirtyLogState {
+    fn clear(&mut self) {
+        self.accumulated.clear();
+        self.pending_vmm.clear();
+    }
 }
 
 fn find_uncovered_ranges(expected: &[MemoryRange], actual: &[MemoryRange]) -> Vec<(u64, u64)> {
@@ -3592,7 +3616,7 @@ impl Migratable for MemoryManager {
     // hand ownership to migration so future snapshots fall back to pagemap.
     fn start_dirty_log(&mut self) -> std::result::Result<(), MigratableError> {
         if std::mem::take(&mut self.manual_dirty_log) {
-            self.dirty_log_accumulated.lock().unwrap().clear();
+            self.dirty_log_state.lock().unwrap().clear();
             self.clear_all_kvm_dirty_logs()?;
             for r in self.guest_memory.memory().iter() {
                 r.bitmap().reset();
@@ -3605,7 +3629,7 @@ impl Migratable for MemoryManager {
     fn stop_dirty_log(&mut self) -> std::result::Result<(), MigratableError> {
         // Also covers migration failures before start_dirty_log() where VMM stops dirty logging.
         self.manual_dirty_log = false;
-        self.dirty_log_accumulated.lock().unwrap().clear();
+        self.dirty_log_state.lock().unwrap().clear();
         self.vm
             .stop_dirty_log()
             .map_err(|e| MigratableError::MigrateSend(anyhow!("Error stopping VM dirty log {}", e)))
@@ -4757,8 +4781,8 @@ mod sparse_full_tests {
 #[cfg(test)]
 mod manual_dirty_log_tests {
     use super::{
-        find_uncovered_ranges, is_thp_never, merge_dirty_bitmap, HashMap, MemoryConfig,
-        MemoryManager,
+        find_uncovered_ranges, is_thp_never, merge_dirty_bitmap, HashMap, ManualDirtyLogState,
+        MemoryConfig, MemoryManager, MemorySnapshotFile,
     };
     use crate::pagemap_anon::host_page_size;
     use anyhow::anyhow;
@@ -4767,12 +4791,13 @@ mod manual_dirty_log_tests {
         UserMemoryRegion, Vcpu, Vm, VmOps,
     };
     use std::any::Any;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use vm_memory::bitmap::Bitmap;
-    use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemory};
-    use vm_migration::protocol::MemoryRange;
-    use vm_migration::Migratable;
+    use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemory};
+    use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
+    use vm_migration::{Migratable, SnapshotType};
     use vmm_sys_util::eventfd::EventFd;
 
     type VmResult<T> = std::result::Result<T, HypervisorVmError>;
@@ -5067,6 +5092,16 @@ mod manual_dirty_log_tests {
             assert!(!mm.lock().unwrap().manual_dirty_log);
         }
 
+        // Per-zone hugepages (even when top-level hugepages == false) must block manual dirty-log.
+        let vm = MockVm::new(true);
+        let mm = new_test_mm(vm, false);
+        {
+            let mut g = mm.lock().unwrap();
+            g.has_hugepages = true;
+            g.try_enable_manual_dirty_log_with(true);
+            assert!(!g.manual_dirty_log);
+        }
+
         // Eligible VM enables cleanly, harvests VMM | KVM dirty bits, and disables on demand.
         let vm = MockVm::new(true);
         let mm = new_test_mm(vm.clone(), false);
@@ -5090,22 +5125,26 @@ mod manual_dirty_log_tests {
             gpa: mapping.gpa,
             length: mapping.size,
         };
-        let mut acc = HashMap::new();
+        let mut state = ManualDirtyLogState::default();
         let (_, _, fresh, union) = guard
-            .harvest_region_dirty_bitmap(&guard.guest_memory.memory(), &mut acc, &range)
+            .harvest_region_dirty_bitmap(&guard.guest_memory.memory(), &mut state, &range)
             .unwrap();
         assert_eq!(fresh[0] & 0b0110, 0b0110);
         assert_eq!(union[0] & 0b0110, 0b0110);
 
         guard
-            .dirty_log_accumulated
+            .dirty_log_state
             .lock()
             .unwrap()
+            .accumulated
             .insert(0, vec![1]);
         guard.disable_manual_dirty_log();
         assert!(!guard.manual_dirty_log);
         assert!(!vm.dirty_log_active.load(Ordering::SeqCst));
-        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        let state = guard.dirty_log_state.lock().unwrap();
+        assert!(state.accumulated.is_empty());
+        assert!(state.pending_vmm.is_empty());
+        drop(state);
         assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -5121,16 +5160,17 @@ mod manual_dirty_log_tests {
         let slot = guard.guest_ram_mappings[0].slot;
         vm.set_dirty(slot, vec![0b0011]);
         guard
-            .dirty_log_accumulated
+            .dirty_log_state
             .lock()
             .unwrap()
+            .accumulated
             .insert(0, vec![0b0011]);
 
         // Migration takes ownership: clears snapshot state and re-arms KVM dirty bits.
         guard.start_dirty_log().unwrap();
         assert!(!guard.manual_dirty_log);
         assert!(guard.manual_dirty_log_protect2);
-        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        assert!(guard.dirty_log_state.lock().unwrap().accumulated.is_empty());
         assert_eq!(vm.clear_calls.load(Ordering::SeqCst), 1);
         assert!(guard.dirty_log().unwrap().is_empty());
 
@@ -5160,16 +5200,17 @@ mod manual_dirty_log_tests {
         let mut guard = mm.lock().unwrap();
         guard.try_enable_manual_dirty_log_with(true);
         guard
-            .dirty_log_accumulated
+            .dirty_log_state
             .lock()
             .unwrap()
+            .accumulated
             .insert(0, vec![0b11]);
 
         // Simulates migration failing during connect/handshake before start_dirty_log().
         guard.stop_dirty_log().unwrap();
         assert!(!guard.manual_dirty_log);
         assert!(guard.manual_dirty_log_protect2);
-        assert!(guard.dirty_log_accumulated.lock().unwrap().is_empty());
+        assert!(guard.dirty_log_state.lock().unwrap().accumulated.is_empty());
         assert!(!vm.dirty_log_active.load(Ordering::SeqCst));
     }
 
@@ -5191,5 +5232,106 @@ mod manual_dirty_log_tests {
         assert!(mm.lock().unwrap().manual_dirty_log_protect2);
         assert_eq!(vm.start_calls.load(Ordering::SeqCst), 1);
         assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_soft_dirty_write_error_preserves_vmm_dirty_bits() {
+        let vm = MockVm::new(true);
+        let mm = new_test_mm(vm.clone(), false);
+        let mut guard = mm.lock().unwrap();
+        guard.try_enable_manual_dirty_log_with(true);
+
+        let mapping = guard.guest_ram_mappings[0].clone();
+        guard.snapshot_memory_ranges = MemoryRangeTable::default();
+        guard.snapshot_memory_ranges.push(MemoryRange {
+            gpa: mapping.gpa,
+            length: mapping.size,
+        });
+
+        let page_size = host_page_size() as usize;
+        let words = (mapping.size as usize / page_size).div_ceil(64);
+        let mut kvm_bits = vec![0u64; words];
+        kvm_bits[0] = 0b0010; // page 1 dirty in KVM
+        vm.set_dirty(mapping.slot, kvm_bits);
+
+        let guest_mem = guard.guest_memory.memory();
+        guest_mem
+            .write_slice(
+                &vec![0xAA; page_size],
+                GuestAddress(mapping.gpa + page_size as u64),
+            )
+            .unwrap();
+        guest_mem
+            .write_slice(
+                &vec![0xBB; page_size],
+                GuestAddress(mapping.gpa + (page_size * 2) as u64),
+            )
+            .unwrap();
+        let region = guest_mem.find_region(GuestAddress(mapping.gpa)).unwrap();
+        region.bitmap().reset();
+        region.bitmap().mark_dirty(page_size * 2, page_size); // page 2 dirty only in VMM
+
+        // Force write_ranges_to_file() to fail via /dev/full (opens R/W, returns ENOSPC on write).
+        let failing_target = MemorySnapshotFile {
+            path: PathBuf::from("/dev/full"),
+            external: true,
+        };
+        assert!(guard
+            .send_manual_dirty_log_memory(&failing_target, SnapshotType::SoftDirty)
+            .is_err());
+        assert_eq!(vm.clear_calls.load(Ordering::SeqCst), 0);
+        assert!(!guard.dirty_log_state.lock().unwrap().pending_vmm.is_empty());
+
+        // Retry onto a valid file: both KVM page 1 and VMM page 2 must be written and cleared.
+        let out_path =
+            std::env::temp_dir().join(format!("test-soft-dirty-retry-{}.bin", std::process::id()));
+        let out_file = std::fs::File::create(&out_path).unwrap();
+        out_file.set_len(mapping.size).unwrap();
+        drop(out_file);
+
+        let ok_target = MemorySnapshotFile {
+            path: out_path.clone(),
+            external: true,
+        };
+        guard
+            .send_manual_dirty_log_memory(&ok_target, SnapshotType::SoftDirty)
+            .unwrap();
+        assert_eq!(vm.clear_calls.load(Ordering::SeqCst), 1);
+        assert!(guard.dirty_log_state.lock().unwrap().pending_vmm.is_empty());
+
+        let saved = std::fs::read(&out_path).unwrap();
+        assert_eq!(&saved[page_size..page_size * 2], &vec![0xAA; page_size][..]);
+        assert_eq!(
+            &saved[page_size * 2..page_size * 3],
+            &vec![0xBB; page_size][..]
+        );
+
+        // Incremental (Pause) must keep VMM dirty bits pending for any later SoftDirty.
+        guest_mem
+            .write_slice(
+                &vec![0xCC; page_size],
+                GuestAddress(mapping.gpa + (page_size * 3) as u64),
+            )
+            .unwrap();
+        region.bitmap().mark_dirty(page_size * 3, page_size);
+        guard
+            .send_manual_dirty_log_memory(&ok_target, SnapshotType::Incremental)
+            .unwrap();
+        assert!(!guard.dirty_log_state.lock().unwrap().pending_vmm.is_empty());
+
+        let out_file = std::fs::File::create(&out_path).unwrap();
+        out_file.set_len(mapping.size).unwrap();
+        drop(out_file);
+        guard
+            .send_manual_dirty_log_memory(&ok_target, SnapshotType::SoftDirty)
+            .unwrap();
+        assert!(guard.dirty_log_state.lock().unwrap().pending_vmm.is_empty());
+        let saved = std::fs::read(&out_path).unwrap();
+        assert_eq!(
+            &saved[page_size * 3..page_size * 4],
+            &vec![0xCC; page_size][..]
+        );
+
+        let _ = std::fs::remove_file(&out_path);
     }
 }

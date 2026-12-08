@@ -829,20 +829,23 @@ impl vm::Vm for KvmVm {
     }
 
     fn clear_dirty_log(&self, slot: u32, memory_size: u64, bitmap: &[u64]) -> vm::Result<()> {
-        if bitmap.iter().all(|&w| w == 0) {
-            return Ok(());
-        }
         // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and always returns > 0 on Linux.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+        let (num_pages, required_words) =
+            validate_clear_dirty_log_bitmap(memory_size, page_size, bitmap.len())?;
+        if bitmap[..required_words].iter().all(|&w| w == 0) {
+            return Ok(());
+        }
         let mut clear_log = kvm_bindings::kvm_clear_dirty_log {
             slot,
-            num_pages: (memory_size / page_size) as u32,
+            num_pages,
             first_page: 0,
             __bindgen_anon_1: kvm_bindings::kvm_clear_dirty_log__bindgen_ty_1 {
                 dirty_bitmap: bitmap.as_ptr() as *mut std::os::raw::c_void,
             },
         };
-        // SAFETY: `self.fd` is a valid KVM VM fd and `bitmap` outlives the ioctl.
+        // SAFETY: `self.fd` is a valid KVM VM fd and `bitmap` has at least
+        // `ceil(num_pages / 64)` u64 words and outlives the ioctl.
         let ret =
             unsafe { ioctl_with_mut_ref(&*self.fd, KVM_CLEAR_DIRTY_LOG_IOCTL(), &mut clear_log) };
         if ret < 0 {
@@ -2474,6 +2477,32 @@ impl KvmVcpu {
     }
 }
 
+fn validate_clear_dirty_log_bitmap(
+    memory_size: u64,
+    page_size: u64,
+    bitmap_len: usize,
+) -> vm::Result<(u32, usize)> {
+    if page_size == 0 {
+        return Err(vm::HypervisorVmError::ClearDirtyLog(anyhow!(
+            "invalid host page size 0"
+        )));
+    }
+    let num_pages = memory_size / page_size;
+    let num_pages_u32 = u32::try_from(num_pages).map_err(|_| {
+        vm::HypervisorVmError::ClearDirtyLog(anyhow!(
+            "dirty-log region too large: {num_pages} pages exceeds u32::MAX"
+        ))
+    })?;
+    let required_words = (num_pages as usize).div_ceil(64);
+    if bitmap_len < required_words {
+        return Err(vm::HypervisorVmError::ClearDirtyLog(anyhow!(
+            "dirty-log bitmap too short: got {bitmap_len} words, need at least {required_words} \
+             for {num_pages} pages"
+        )));
+    }
+    Ok((num_pages_u32, required_words))
+}
+
 #[cfg(test)]
 mod manual_dirty_log_kvm_tests {
     use super::*;
@@ -2521,6 +2550,12 @@ mod manual_dirty_log_kvm_tests {
         let bm = vm
             .get_dirty_log(0, 0, mem_size as u64)
             .expect("get_dirty_log");
+        // Reject undersized bitmaps before issuing the ioctl.
+        assert!(vm.clear_dirty_log(0, mem_size as u64, &[]).is_err());
+        assert!(vm
+            .clear_dirty_log(0, (page_size * 65) as u64, &[1])
+            .is_err());
+
         // Verify KVM_CLEAR_DIRTY_LOG ioctl succeeds with an actual non-zero mask too.
         vm.clear_dirty_log(0, mem_size as u64, &bm)
             .expect("clear_dirty_log(bm)");
@@ -2532,5 +2567,26 @@ mod manual_dirty_log_kvm_tests {
         unsafe {
             libc::munmap(ptr, mem_size);
         }
+    }
+
+    #[test]
+    fn test_validate_clear_dirty_log_bitmap_bounds() {
+        assert_eq!(validate_clear_dirty_log_bitmap(0, 4096, 0).unwrap(), (0, 0));
+        assert_eq!(
+            validate_clear_dirty_log_bitmap(4096 * 64, 4096, 1).unwrap(),
+            (64, 1)
+        );
+        assert_eq!(
+            validate_clear_dirty_log_bitmap(4096 * 65, 4096, 2).unwrap(),
+            (65, 2)
+        );
+        assert!(validate_clear_dirty_log_bitmap(4096, 4096, 0).is_err());
+        assert!(validate_clear_dirty_log_bitmap(4096 * 65, 4096, 1).is_err());
+        assert!(validate_clear_dirty_log_bitmap(
+            (u64::from(u32::MAX) + 1) * 4096,
+            4096,
+            usize::MAX
+        )
+        .is_err());
     }
 }
