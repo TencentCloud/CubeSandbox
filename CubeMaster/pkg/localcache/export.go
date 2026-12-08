@@ -262,6 +262,8 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 
 // ProxyRouteGone reports whether both proxy keys are absent. Read errors mean
 // "not gone".
+//
+//go:noinline
 func ProxyRouteGone(ctx context.Context, sandboxID string) bool {
 	keys := rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID))
 	n, err := redis.Int64(redisReadFn("EXISTS", keys[0], keys[1]))

@@ -879,7 +879,7 @@ func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
 	// An admitted attempt cannot release its lease with allocations left
 	// behind. Reject this unsupported combination before running any step.
 	if opts != nil && opts.ReserveResources != nil && !opts.Failover {
-		return ret.Err(errorcode.ErrorCode_Unknown, "admitted creates require failure rollback")
+		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "admitted creates require failure rollback")
 	}
 	err := e.run(flow_create, ctx, opts)
 	return err
