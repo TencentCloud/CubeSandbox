@@ -60,7 +60,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **one-click 第一台节点**（默认 all-in-one） | 本机 systemd 服务 | 同机部署（无需另建监控控制面） | 设置 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 自动安装全栈 |
 | **one-click 后续计算节点** | 本机 systemd 服务 | 自动推送到第一台节点 | 填写第一台节点内网 IP，仅安装采集器 |
-| **Kubernetes Helm** | Operator 管理的每节点 `node-otelcol` StatefulSet | 控制面部署内置后端（默认）或对接外部平台 | 通过 `--set observability.enabled=true` 开启 |
+| **Kubernetes Helm** | Operator 管理的每节点 `node-otelcol` StatefulSet，以及控制面节点上采集组件指标与日志的 `component-otelcol` DaemonSet | 控制面部署内置后端（默认）或对接外部平台 | 通过 `--set observability.enabled=true` 开启 |
 | **独立安装**（不依赖 one-click/Helm） | 本机 systemd 服务 | 支持全栈（`all`）、纯后端（`backend`）或纯采集器（`cvm`） | 通过 `deploy/one-click/observability/install.sh` 直接管理 |
 
 ::: info 说明
@@ -114,6 +114,7 @@ flowchart LR
 | 计算节点 → 后端节点 | `3100`（Loki）或 `9200`（Elasticsearch） | Collector 上报日志到所选日志后端 |
 | 管理员 → 后端节点 | `3001` | 访问 Grafana Web 界面 |
 | 节点本机回环（`127.0.0.1`） | `9998`、`13133` | Collector 抓取本机 Cubelet 指标、本地健康检查 |
+| Collector → 同节点组件 | `8089`、`8090`、`18082` | 组件指标：CubeMaster、CubeTemplateCenter，以及开启指标时的 CubeProxy（one-click：控制节点上访问 `127.0.0.1`；Helm：`component-otelcol` 访问 Pod IP） |
 
 ::: warning 安全提醒
 内置部署的 Prometheus、Loki 和 Elasticsearch **不自带服务端鉴权**。请在防火墙/安全组中仅对计算节点内网放通 `9092`、`3100`、`9200`，**切勿直接暴露到公网**；如需公网或跨网段访问，请前置认证网关/反向代理，或直接对接带鉴权的外部托管平台。
@@ -392,8 +393,11 @@ sudo env \
   CUBE_GRAFANA_ADMIN_PASSWORD='<随机且至少16字符的密码>' \
   ./deploy/one-click/observability/install.sh all
 
-# 2. 其他 CVM / 裸金属计算节点（仅安装 Collector，Loki 示例）
+# 2. 其他 CVM / 裸金属计算节点（仅安装 Collector，Loki 示例）。
+#    节点上没有 .one-click.env 时需设置 ONE_CLICK_DEPLOY_ROLE=compute，
+#    否则角色默认为 control，节点上的 CubeMaster/CubeTemplateCenter unit 文件会被当作组件抓取目标。
 sudo env \
+  ONE_CLICK_DEPLOY_ROLE=compute \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
   CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:9092/api/v1/otlp \
   CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:3100/otlp \
@@ -425,6 +429,8 @@ sudo journalctl -u cube-sandbox-otelcol.service -n 100 --no-pager
 # 手动探活后端接口
 curl -fsS http://127.0.0.1:9092/-/ready
 curl -fsS http://127.0.0.1:3100/ready
+# 组件抓取状态（1 = up）：CubeMaster :8089、CubeTemplateCenter :8090、CubeProxy :18082
+curl -fsS -G http://127.0.0.1:9092/api/v1/query --data-urlencode 'query=up{job="cubesandbox-components"}'
 # Elasticsearch 场景改为：
 # curl -fsS 'http://127.0.0.1:9200/cubesandbox-logs*/_count'
 ```
@@ -575,7 +581,7 @@ helm template cube ./deploy/kubernetes/chart \
 两种安装方式都会采集[采集范围与数据流](#采集范围与数据流)中列出的组件日志和指标。
 
 新增组件 `/metrics` 抓取目标时需更新以下位置：
-- Helm：在 `deploy/kubernetes/chart/values.yaml` 的 `observability.metrics.components.targets` 中增加 `{component, portName}` 项（无需修改模板）；
+- Helm：在 `deploy/kubernetes/chart/values.yaml` 的 `observability.metrics.components.targets` 中增加 `{component, portName}` 项（无需修改模板）。`component` 填 Pod 的 `app.kubernetes.io/component` label，`portName` 填具名容器端口；抓取到的序列带 `component="cube-<component>"`（已以 `cube-` 开头的不会重复添加），看板下拉与 PromQL 中应使用该值；
 - one-click / systemd：在 `deploy/one-click/observability/otelcol/install.sh` 的 `component_metrics_targets()` 中添加目标；
 - Grafana：`cubesandbox-components.json` 的 `component` 下拉框会基于 `up{job="cubesandbox-components"}` 自动发现新组件（仅当组件导出非 Go 业务指标时需在 `CubeObservability/grafana/generate_dashboards.py` 中补充专属面板）。
 

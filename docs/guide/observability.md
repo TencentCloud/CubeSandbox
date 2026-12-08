@@ -60,7 +60,7 @@ Each node's OTel Collector exports metrics and logs through independent pipeline
 | --- | --- | --- | --- |
 | **one-click first node** (default all-in-one) | Local systemd service | Installed on the same host (no separate monitoring control plane needed) | Set `ONE_CLICK_ENABLE_OBSERVABILITY=1` to install the full stack |
 | **one-click additional compute nodes** | Local systemd service | Pushes automatically to the first node | Provide the first node's private IP; installs Collector only |
-| **Kubernetes Helm** | Operator-managed per-node `node-otelcol` StatefulSet | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
+| **Kubernetes Helm** | Operator-managed per-node `node-otelcol` StatefulSet, plus the `component-otelcol` DaemonSet on control-plane nodes for component metrics and logs | In-cluster backend on control-plane nodes (default) or external backend | Enable via `--set observability.enabled=true` |
 | **Standalone install** (independent of one-click/Helm) | Local systemd service | Supports full stack (`all`), backend-only (`backend`), or Collector-only (`cvm`) | Managed directly via `deploy/one-click/observability/install.sh` |
 
 ::: info Notes
@@ -114,6 +114,7 @@ Only **one** log backend is enabled per deployment (logs are not dual-written):
 | Compute nodes → Backend node | `3100` (Loki) or `9200` (Elasticsearch) | Collector logs ingestion to selected log backend |
 | Administrators → Backend node | `3001` | Grafana Web UI |
 | Node loopback (`127.0.0.1`) | `9998`, `13133` | Collector scraping local Cubelet metrics; local health check |
+| Collector → components on the same node | `8089`, `8090`, `18082` | Component metrics: CubeMaster, CubeTemplateCenter, and CubeProxy when its metrics are enabled (one-click: `127.0.0.1` on control nodes; Helm: `component-otelcol` to the Pod IP) |
 
 ::: warning Security Notice
 Bundled Prometheus, Loki, and Elasticsearch **do not enable server-side authentication**. Restrict `9092`, `3100`, and `9200` to private compute-node networks in your firewall or security group, and **never expose them directly to the public Internet**. For cross-network or public access, place an authentication proxy in front or use a managed backend.
@@ -392,8 +393,12 @@ sudo env \
   CUBE_GRAFANA_ADMIN_PASSWORD='<random-password-at-least-16-chars>' \
   ./deploy/one-click/observability/install.sh all
 
-# 2. Additional CVM / bare-metal compute nodes (Collector only, Loki example)
+# 2. Additional CVM / bare-metal compute nodes (Collector only, Loki example).
+#    Set ONE_CLICK_DEPLOY_ROLE=compute when the node has no .one-click.env;
+#    otherwise the role defaults to control and CubeMaster/CubeTemplateCenter
+#    unit files on the node are scraped as component targets.
 sudo env \
+  ONE_CLICK_DEPLOY_ROLE=compute \
   CUBE_OBSERVABILITY_CLUSTER_ID=cube-prod \
   CUBE_METRICS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:9092/api/v1/otlp \
   CUBE_LOGS_OTLP_HTTP_ENDPOINT=http://10.0.0.10:3100/otlp \
@@ -425,6 +430,8 @@ sudo journalctl -u cube-sandbox-otelcol.service -n 100 --no-pager
 # Probe backend health endpoints
 curl -fsS http://127.0.0.1:9092/-/ready
 curl -fsS http://127.0.0.1:3100/ready
+# Component scrape status (1 = up) for CubeMaster :8089, CubeTemplateCenter :8090, CubeProxy :18082
+curl -fsS -G http://127.0.0.1:9092/api/v1/query --data-urlencode 'query=up{job="cubesandbox-components"}'
 # For Elasticsearch:
 # curl -fsS 'http://127.0.0.1:9200/cubesandbox-logs*/_count'
 ```
@@ -575,7 +582,7 @@ helm template cube ./deploy/kubernetes/chart \
 Both installers collect the component logs and metrics listed in [Collected Data and Pipelines](#collected-data-and-pipelines).
 
 To add a new component `/metrics` target:
-- Helm: add `{component, portName}` to `observability.metrics.components.targets` in `deploy/kubernetes/chart/values.yaml` (no template change needed);
+- Helm: add `{component, portName}` to `observability.metrics.components.targets` in `deploy/kubernetes/chart/values.yaml` (no template change needed). `component` is the Pod's `app.kubernetes.io/component` label and `portName` its named container port; the scraped series carry `component="cube-<component>"` (a leading `cube-` is not doubled), which is the value to pick in the dashboard and use in PromQL;
 - one-click / systemd: add the target to `component_metrics_targets()` in `deploy/one-click/observability/otelcol/install.sh`;
 - Grafana: the `component` dropdown in `cubesandbox-components.json` discovers scraped components dynamically from `up{job="cubesandbox-components"}` (only add custom panels in `CubeObservability/grafana/generate_dashboards.py` if the component exports non-Go domain metrics).
 

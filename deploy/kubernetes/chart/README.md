@@ -41,10 +41,17 @@ default and recommended log backend; set
 `observability.logs.backend=elasticsearch` to use Elasticsearch instead.
 
 The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics and
-sandbox `stdout`/`stderr` logs. `observability.logs.components.enabled=true`
-adds a separate Collector DaemonSet for allowlisted component containers, mounting
-`/var/log/pods` read-only. Collector and backend Pods carry readiness/liveness
-probes. The chart also generates a random Grafana admin password in a
+sandbox `stdout`/`stderr` logs. The `component-otelcol` DaemonSet runs on
+control-plane nodes (`placement.controlPlane`) and scrapes component `/metrics`
+from `observability.metrics.components.targets` (on by default: CubeMaster
+`:8089`, CubeTemplateCenter `:8090`, plus CubeProxy when `cubeProxy.metrics` is
+enabled on a non-loopback listen). `observability.logs.components.enabled=true`
+adds component logs: `component-otelcol` tails allowlisted control-plane
+containers under `/var/log/pods` and the CubeProxy log files, and the
+compute-node Collector tails the Cubelet container and log files, all mounted
+read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
+logs to Pod-local files, so Helm collects only their container stdout. Collector
+and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
 credentials, persistence, and retention settings. Backend and Collector details
