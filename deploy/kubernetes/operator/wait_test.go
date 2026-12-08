@@ -151,6 +151,69 @@ func TestRolloutStatus(t *testing.T) {
 	}
 }
 
+func TestRolloutStatusBlocksInPlacePVM(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	node.Labels["pvm"] = "true"
+	node.Status.NodeInfo.KernelVersion = "6.6.119-49.oc9.x86_64"
+	config.Data["settings.json"] = strings.Replace(config.Data["settings.json"], `"workloads":[`, `"pvmKernelPattern":"cubesandbox\\.\\(oc9\\|pvm\\.host\\)","workloads":[{"name":"cube-node-pvm","namePrefix":"cube-node-pvm","nodeSelector":{"compute":"true","pvm":"true"}},`, 1)
+	config.Data["template-cube-node-pvm.yaml"] = config.Data["template-cube-node.yaml"]
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	loaded, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := desiredSet(loaded, options, template, node.Name)
+	set.Status = apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "ready", UpdateRevision: "ready"}
+	set.Annotations[lastReadyKey] = set.Annotations[hashKey]
+	if _, err := client.AppsV1().StatefulSets(config.Namespace).Create(ctx, set, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", Namespace: config.Namespace, Labels: map[string]string{revisionLabel: "ready"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+	if _, err := client.CoreV1().Pods(config.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	progress := map[string]string{}
+	ready, err := ctrl.rolloutStatus(ctx, progress, map[string]time.Time{}, time.Now(), false)
+	if err != nil || ready || !strings.Contains(progress[node.Name], "cube-node-pvm=blocked(in-place-pvm-unsupported)") {
+		t.Fatalf("ready=%t err=%v progress=%v", ready, err, progress)
+	}
+
+	// Out-of-scope frozen node reports skipped and does not fail one-shot check.
+	frozenConfig, err := client.CoreV1().ConfigMaps(config.Namespace).Get(ctx, config.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSettings := frozenConfig.Data["settings.json"]
+	frozenConfig.Data["settings.json"] = strings.TrimSuffix(origSettings, "}") + `,"rollout":{"enabled":false}}`
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, frozenConfig, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err = ctrl.rolloutStatus(ctx, progress, map[string]time.Time{}, time.Now(), true)
+	if err != nil || !ready || !strings.Contains(progress[node.Name], "cube-node-pvm=skipped(in-place-pvm-unsupported)") {
+		t.Fatalf("frozen non-target node should be skipped: ready=%t err=%v progress=%v", ready, err, progress)
+	}
+	frozenConfig.Data["settings.json"] = origSettings
+	if _, err := client.CoreV1().ConfigMaps(config.Namespace).Update(ctx, frozenConfig, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A node already running a PVM kernel is not blocked.
+	current, err := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Status.NodeInfo.KernelVersion = "6.6.117-45.16.cubesandbox.oc9.x86_64"
+	if _, err := client.CoreV1().Nodes().Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err = ctrl.rolloutStatus(ctx, progress, map[string]time.Time{}, time.Now(), false)
+	if err != nil || ready || strings.Contains(progress[node.Name], "blocked(in-place-pvm-unsupported)") {
+		t.Fatalf("already-PVM node should not be blocked: ready=%t err=%v progress=%v", ready, err, progress)
+	}
+}
+
 func TestRolloutStatusAuxiliaryImagePull(t *testing.T) {
 	for _, scenario := range []struct {
 		name       string

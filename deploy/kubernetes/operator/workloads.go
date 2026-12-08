@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -81,6 +83,104 @@ func (w nodeWorkload) matches(node *core.Node) bool {
 	return labels.SelectorFromSet(w.NodeSelector).Matches(labels.Set(node.Labels))
 }
 
+// breToRE2 converts a GNU grep BRE pattern (as used by DESIRED_KERNEL_PATTERN
+// in shell scripts) into an RE2 pattern for Go's regexp package.
+func breToRE2(pattern string) string {
+	var b strings.Builder
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if inClass {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(pattern) {
+				i++
+				b.WriteByte(pattern[i])
+			} else if ch == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if ch == '[' {
+			inClass = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' && i+1 < len(pattern) {
+			next := pattern[i+1]
+			switch next {
+			case '(', ')', '|', '+', '?', '{', '}':
+				b.WriteByte(next)
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(next)
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '(', ')', '|', '+', '?', '{', '}':
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+// nodeRunsPVMKernel reports whether the node is already running a host kernel
+// matching desiredKernelPattern. Empty kernel versions or patterns fail closed.
+func nodeRunsPVMKernel(node *core.Node, pattern string) bool {
+	if node == nil || pattern == "" {
+		return false
+	}
+	kernel := strings.TrimSpace(node.Status.NodeInfo.KernelVersion)
+	if kernel == "" {
+		return false
+	}
+	re, err := regexp.Compile(breToRE2(pattern))
+	if err != nil {
+		return false
+	}
+	return re.MatchString(kernel)
+}
+
+// Existing non-PVM compute nodes already run cube-node on a non-PVM host kernel.
+// In-place conversion to PVM is unsupported because sandbox templates use
+// different guest kernels and PVM bootstrap would reboot the active node.
+// New nodes (no cube-node yet) keep the automatic PVM-first path, and nodes
+// already running a PVM host kernel may recover/manage cube-node-pvm normally.
+func blocksInPlacePVM(workloadName string, cubeNode *apps.StatefulSet, node *core.Node, pattern string) bool {
+	return workloadName == pvmComponent && cubeNode != nil && !nodeRunsPVMKernel(node, pattern)
+}
+
+func (c *controller) beginPVMGatePass() {
+	c.pvmGateSeen = map[string]bool{}
+}
+
+func (c *controller) noteInPlacePVMBlock(node string) {
+	if c.pvmGateSeen == nil {
+		c.pvmGateSeen = map[string]bool{}
+	}
+	c.pvmGateSeen[node] = true
+	if c.pvmGateWarnings == nil {
+		c.pvmGateWarnings = map[string]bool{}
+	}
+	if c.pvmGateWarnings[node] {
+		return
+	}
+	c.pvmGateWarnings[node] = true
+	log.Printf("WARNING: refusing to enable cube-node-pvm on existing non-PVM compute node %s: in-place conversion is unsupported; remove cube.tencent.com/allow-pvm-bootstrap if applied by mistake, or migrate sandboxes, retire the node, reinstall the OS, and rejoin with both cube-node=true and allow-pvm-bootstrap=true", node)
+}
+
+func (c *controller) finishPVMGatePass() {
+	for name := range c.pvmGateWarnings {
+		if !c.pvmGateSeen[name] {
+			delete(c.pvmGateWarnings, name)
+		}
+	}
+}
+
 func (s settings) workload(name string, node *core.Node) (nodeWorkload, bool) {
 	for _, workload := range s.Workloads {
 		if workload.Name == name && workload.matches(node) {
@@ -135,6 +235,12 @@ func (c *controller) reconcileAuxiliaries(ctx context.Context, config *core.Conf
 		}
 		current := live[workload.Name]
 		allowChange := provisioning || inScope
+		if blocksInPlacePVM(workload.Name, live[cubeNodeComponent], node, options.PVMKernelPattern) {
+			if allowChange {
+				c.noteInPlacePVMBlock(node.Name)
+			}
+			continue
+		}
 		if workload.StorageBackend != "" && !provisioning {
 			switch {
 			case !stable(live[cubeNodeComponent]) && (current == nil || !stable(current)):

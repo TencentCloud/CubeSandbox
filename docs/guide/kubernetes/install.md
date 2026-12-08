@@ -74,12 +74,17 @@ Run the following commands to label the relevant nodes:
 # Control-plane nodes
 kubectl label nodes <control-node> cube.tencent.com/cube-control=true --overwrite
 
-# Compute nodes (run sandboxes)
+# Bare-metal compute nodes (stock host kernel)
 kubectl label nodes <compute-node> cube.tencent.com/cube-node=true --overwrite
 
-# If the compute node is not a bare-metal server, you also need to apply this label, and PVM will be installed automatically
-kubectl label nodes <pvm-compute-node> cube.tencent.com/allow-pvm-bootstrap=true --overwrite
+# PVM compute nodes (apply both labels together to install PVM automatically)
+kubectl label nodes <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
 ```
+
+Apply both labels together when adding a new PVM node. Running non-PVM compute nodes cannot be switched to PVM in place because sandbox templates use different kernels—migrate sandboxes off the node, follow [Upgrade · Retiring a compute node](./upgrade.md#retiring-a-compute-node), reinstall the OS, and rejoin the cluster with both labels.
 
 Set role taints (to keep unrelated workloads off these nodes):
 

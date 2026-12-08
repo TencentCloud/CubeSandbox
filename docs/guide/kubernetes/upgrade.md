@@ -179,7 +179,7 @@ nodeRollout:
 ::: tip Alternative: scaling in fresh nodes to replace old ones
 Use this approach only after [the first migration to unified compute workloads](#migrating-from-legacy-daemonsets) is complete.
 
-If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (they automatically join on the new template) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
+If your cluster has spare capacity and you prefer not to wait for existing nodes to drain before shifting traffic, you can also use `nodeRollout.enabled=false`: run `helm upgrade` with `nodeRollout.enabled=false` to freeze existing nodes and update the template → provision and label new compute nodes with `cube.tencent.com/cube-node=true` (include `allow-pvm-bootstrap=true` in the same command if the node needs PVM) → verify the new nodes, isolate the old ones, and unlabel/retire the old nodes once drained → re-enable `nodeRollout.enabled=true`.
 :::
 
 ---
@@ -251,7 +251,7 @@ The Operator pauses running sandboxes and resumes them once the replacement Pod 
 
 ### Upgrading the PVM host kernel on existing nodes
 
-Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that already run a PVM kernel (only newly added non-PVM nodes install the kernel and reboot automatically).
+Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that already run a PVM kernel (only newly added PVM nodes install the kernel and reboot automatically).
 
 To upgrade existing PVM nodes during a maintenance window, roll them out one node or batch at a time:
 
@@ -280,6 +280,10 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 2. Drain existing sandboxes on the node. If JuiceFS is enabled, confirm there are no pending uploads in the node's local cache.
 3. Remove the compute label: `kubectl label nodes <node> cube.tencent.com/cube-node-`.
 4. Confirm the Big Pod disappears (and on TKE, that its `VpcIPClaim` is removed), then run `cubeopscli node rm <node>`.
+
+::: tip Switching a non-PVM compute node to PVM
+In-place conversion of a running non-PVM compute node is not supported because sandbox templates use different guest kernels. Migrate sandboxes off the node and follow the retirement steps above, reinstall the OS, and rejoin the cluster with both `cube.tencent.com/cube-node=true` and `cube.tencent.com/allow-pvm-bootstrap=true` to run PVM bootstrap.
+:::
 
 ::: tip Permanently lost TKE nodes
 On TKE, if a Node is missing or stays `NotReady`, the Operator retains its `VpcIPClaim` and zero-replica StatefulSet. Confirm the old instance is stopped and its CNI attachment is gone before manually deleting the claim and StatefulSet.
@@ -319,7 +323,7 @@ To enable or disable JuiceFS on an existing release, drain compute nodes, use an
 
 Routine bumps of only `images.pvmHostBootstrap` with a matching fingerprint generally do **not** reapply the `pvm-not-ready` gate or reboot nodes.
 
-When changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern, select the PVM nodes with `nodeRollout`, drain their sandboxes, and apply a maintenance gate (`value=maintenance`) before `helm upgrade`. The PVM phase can reboot nodes and does not preserve their running sandboxes:
+When changing `bootstrap.pvmHostKernel.bootArgs` or the kernel pattern, select the PVM nodes with `nodeRollout`, drain their sandboxes, and apply a maintenance gate (`value=maintenance`) before `helm upgrade`. The PVM phase can reboot nodes and does not preserve their running sandboxes. If the old and new PVM kernels use different naming series, first widen `desiredKernelPattern` so it matches both the current and target kernels (for example `cubesandbox\.\(oc9\|oc10\|pvm\.host\)`), and narrow it only after every PVM node has finished the batched upgrade:
 
 ```bash
 # 1. Confirm CNI and kube-proxy tolerate this NoSchedule taint

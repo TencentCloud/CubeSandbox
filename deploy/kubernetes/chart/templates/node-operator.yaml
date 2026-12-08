@@ -47,7 +47,7 @@ data:
     {{- if not (or (hasPrefix "http://" $master) (hasPrefix "https://" $master)) }}
     {{- $master = printf "http://%s" $master }}
     {{- end }}
-    {{ dict "workloads" $workloads "serviceName" $headless "computeNodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "releaseRevision" .Release.Revision "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master | toJson }}
+    {{ dict "workloads" $workloads "serviceName" $headless "computeNodeSelector" .Values.placement.compute.nodeSelector "maxUnavailable" (int $sts.maxUnavailable) "prepullTimeoutSeconds" (int $sts.prepullTimeoutSeconds) "releaseRevision" .Release.Revision "deleteOnUnlabel" $sts.deleteOnUnlabel "ipClaimCleanup" (ternary "tke-vpcipclaim" "none" $tkePodNetwork) "upgradeStrategy" $sts.upgradeStrategy "rollout" (include "cube.nodeRollout" . | fromJson) "opsEndpoint" (include "cube.opsEndpointHTTP" .) "masterEndpoint" $master "pvmKernelPattern" .Values.bootstrap.pvmHostKernel.desiredKernelPattern | toJson }}
   juicefs-enabled: {{ include "cube.juicefsEnabled" . | quote }}
   {{- range $workload := $workloads }}
   template-{{ $workload.name }}.yaml: |

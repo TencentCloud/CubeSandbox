@@ -108,7 +108,7 @@ kubectl -n cube-system logs <test-pod-name>
 
 1. 同一节点打两枚独立 label：`cube-control=true` 与 `cube-node=true`（不要用同一个 key 覆盖写）
 2. 叠加 `values-single-node.yaml`，让控制面 / 计算面都容忍两把角色污点
-3. 需要 PVM 时再加 `allow-pvm-bootstrap=true`
+3. 需要 PVM 时，与 `cube-node=true` 一起打上 `allow-pvm-bootstrap=true`
 
 扩容纯计算节点时只打 `cube-node` + `compute` 污点，**不要**打 `cube-control`。步骤见 [Helm 安装 · 单节点](./install.md#42-单节点试用一台机器既做控制面又做计算面)。
 
@@ -309,6 +309,20 @@ kubectl exec -n cube-system <cube-node-pod> -- cubecli ls
 - **镜像已经建好**：再改 values **不会**自动扩容。生产建议关掉 loopback，改用预挂载的大容量 XFS 盘；若必须重建 loopback，需维护窗口删旧 img（会清空该路径数据）。
 
 配置示例见 [Helm 安装 · 计算节点数据盘](./install.md#_8-2-计算节点数据盘配置)。
+
+### 为什么给运行中的计算节点补打 `allow-pvm-bootstrap=true` 后没有安装 PVM？
+
+这是为了防止误打标签导致运行中的业务节点意外重启。对于已在运行的计算节点，直接补打该标签不会触发装核或重启：
+
+- **误打标签**：直接移除即可，运行中的节点和沙箱不受影响（后续 `helm upgrade` / `helm test` 也会恢复正常）：
+
+  ```bash
+  kubectl label node <node> cube.tencent.com/allow-pvm-bootstrap-
+  ```
+
+- **新节点分两步打了标签**：如果是刚加入集群、尚未跑沙箱的新节点先打了 `cube-node=true` 再补 `allow-pvm-bootstrap=true`，先移除 `cube-node` 标签等计算组件下线后，再用一条命令同时打上两个标签即可。
+
+- **确需将该节点改为 PVM**：不同模式的模板所用内核不同，不支持原地切换。请先将节点上的沙箱迁移走并按[升级 · 下线计算节点](./upgrade.md#下线计算节点)流程下线，重装系统后同时打上 `cube-node=true` 与 `allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。
 
 ### 怎么关掉某台节点的 PVM？
 

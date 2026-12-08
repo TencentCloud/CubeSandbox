@@ -179,7 +179,7 @@ nodeRollout:
 ::: tip 补充：通过弹性扩容新节点替换旧节点
 仅在[首次迁移到统一计算面](#从旧-daemonset-迁移)完成后使用此方法。
 
-如果你的集群具备弹性扩容余量、希望不等待旧节点排空即可立即切流，也可以利用 `nodeRollout.enabled=false` 的特性：先以 `nodeRollout.enabled=false` 执行 `helm upgrade` 冻结旧节点并更新模板 → 扩容新计算节点并打上 `cube.tencent.com/cube-node=true` 标签（新节点会自动直接按最新模板拉起新版 `cube-node`）→ 验证新节点后隔离旧节点 → 待旧节点存量排空后摘标签下线，最后恢复 `nodeRollout.enabled=true`。
+如果你的集群具备弹性扩容余量、希望不等待旧节点排空即可立即切流，也可以利用 `nodeRollout.enabled=false` 的特性：先以 `nodeRollout.enabled=false` 执行 `helm upgrade` 冻结旧节点并更新模板 → 扩容新计算节点并打上 `cube.tencent.com/cube-node=true` 标签（若需启用 PVM，在同一条命令里加上 `allow-pvm-bootstrap=true`）→ 验证新节点后隔离旧节点 → 待旧节点存量排空后摘标签下线，最后恢复 `nodeRollout.enabled=true`。
 :::
 
 ---
@@ -251,7 +251,7 @@ Operator 会暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复
 
 ### 受控升级存量节点的 PVM 宿主机内核
 
-日常 `helm upgrade` **不会**升级已有 PVM 节点的宿主机内核，也不会触发节点重启（仅新加入的非 PVM 节点会自动安装内核并重启）。
+日常 `helm upgrade` **不会**升级已有 PVM 节点的宿主机内核，也不会触发节点重启（仅新加入的 PVM 节点会自动安装内核并重启）。
 
 如需在维护窗口内升级存量 PVM 节点的内核，建议单机或分批推进：
 
@@ -280,6 +280,10 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 2. 排空该节点上的存量沙箱。如果启用了 JuiceFS，确认节点本地缓存中没有待上传数据。
 3. 移除计算标签：`kubectl label nodes <node> cube.tencent.com/cube-node-`。
 4. 确认 Big Pod 消失（TKE 上同时确认 `VpcIPClaim` 已清理），再执行 `cubeopscli node rm <node>`。
+
+::: tip 将非 PVM 计算节点切换为 PVM
+不同模式的模板所用内核不同，不支持直接对运行中的非 PVM 计算节点就地开启 PVM。请先按上方步骤迁移沙箱并下线节点，重装系统后同时打上 `cube.tencent.com/cube-node=true` 与 `cube.tencent.com/allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。
+:::
 
 ::: tip TKE 节点永久失联清理
 TKE 节点消失或长期 `NotReady` 时，Operator 会保留 `VpcIPClaim` 和零副本 StatefulSet。确认旧实例已停机且 CNI 接入已清理后，再手动删除对应 claim 和 StatefulSet。
@@ -319,7 +323,7 @@ helm rollback cube <revision> -n cube-system --wait --timeout 20m
 
 日常仅更新 `images.pvmHostBootstrap` 且指纹仍匹配时，通常**不会**重新触发 `pvm-not-ready` 门闩或重启。
 
-修改 `bootstrap.pvmHostKernel.bootArgs` 或 kernel pattern 时，先用 `nodeRollout` 选定本批 PVM 节点，排空沙箱，并在 `helm upgrade` 前打维护门闩（`value=maintenance`）。PVM 阶段可能重启机器，不负责保留运行中的沙箱：
+修改 `bootstrap.pvmHostKernel.bootArgs` 或 kernel pattern 时，先用 `nodeRollout` 选定本批 PVM 节点，排空沙箱，并在 `helm upgrade` 前打维护门闩（`value=maintenance`）。PVM 阶段可能重启机器，不负责保留运行中的沙箱。若新旧 PVM 内核命名系列不同，请先把 `desiredKernelPattern` 扩展为同时匹配当前内核与目标内核（例如 `cubesandbox\.\(oc9\|oc10\|pvm\.host\)`），待所有 PVM 节点分批升级完成后再收窄：
 
 ```bash
 # 1. 确认 CNI、kube-proxy 能容忍该 NoSchedule 污点
