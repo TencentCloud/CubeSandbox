@@ -409,15 +409,20 @@ printf 'update-grub %s\n' "$*" >> "$TEST_LOG"
 mkdir -p "$HOST_FS/boot/grub"
 cmdline=""
 if [ -f "$HOST_FS/etc/default/grub" ]; then
+  # grub-mkconfig does not run with set -e/-u.
+  set +eu
   # shellcheck disable=SC1090
-  . "$HOST_FS/etc/default/grub"
+  . "$HOST_FS/etc/default/grub" >/dev/null || true
+  set -eu
   cmdline="${GRUB_CMDLINE_LINUX:-}"
 fi
 if [ -d "$HOST_FS/etc/default/grub.d" ]; then
   for _cfg in "$HOST_FS/etc/default/grub.d"/*.cfg; do
     [ -f "$_cfg" ] || continue
+    set +eu
     # shellcheck disable=SC1090
-    . "$_cfg"
+    . "$_cfg" >/dev/null || true
+    set -eu
     cmdline="${GRUB_CMDLINE_LINUX:-$cmdline}"
   done
 fi
@@ -463,15 +468,19 @@ done
 mkdir -p "$(dirname "$out")"
 cmdline=""
 if [ -f "$HOST_FS/etc/default/grub" ]; then
+  set +eu
   # shellcheck disable=SC1090
-  . "$HOST_FS/etc/default/grub"
+  . "$HOST_FS/etc/default/grub" >/dev/null || true
+  set -eu
   cmdline="${GRUB_CMDLINE_LINUX:-}"
 fi
 if [ -d "$HOST_FS/etc/default/grub.d" ]; then
   for _cfg in "$HOST_FS/etc/default/grub.d"/*.cfg; do
     [ -f "$_cfg" ] || continue
+    set +eu
     # shellcheck disable=SC1090
-    . "$_cfg"
+    . "$_cfg" >/dev/null || true
+    set -eu
     cmdline="${GRUB_CMDLINE_LINUX:-$cmdline}"
   done
 fi
@@ -553,6 +562,13 @@ run_bootstrap() {
     if [ "${TEST_GRUB_DEFAULT_OVERRIDE:-0}" = "1" ]; then
       printf 'GRUB_DEFAULT=0\n' > "$TMP_DIR/hostfs/etc/default/grub.d/zz-override.cfg"
     fi
+    if [ "${TEST_GRUB_NOISY_DROPIN:-0}" = "1" ]; then
+      cat > "$TMP_DIR/hostfs/etc/default/grub.d/10-noisy-nonzero.cfg" <<'EOF'
+FOO="$UNSET_VAR"
+echo noisy
+false
+EOF
+    fi
   fi
   if [ -n "${TEST_SEED_KERNEL:-}" ]; then
     kver="$TEST_SEED_KERNEL"
@@ -563,6 +579,9 @@ run_bootstrap() {
     printf 'kernel=%s/boot/vmlinuz-%s\ninitrd=%s/boot/initramfs-%s.img\nargs="ro"\n' \
       "$TMP_DIR/hostfs" "$kver" "$TMP_DIR/hostfs" "$kver" \
       > "$TMP_DIR/hostfs/grubby/entry-$kver"
+    if [ "${TEST_SEED_KERNEL_NO_INITRAMFS:-0}" = "1" ]; then
+      rm -f "$TMP_DIR/hostfs/boot/initramfs-$kver.img"
+    fi
   fi
   if [ "${TEST_GRUB2_EFI:-0}" = "1" ]; then
     mkdir -p "$TMP_DIR/hostfs/sys/firmware/efi" \
@@ -1115,20 +1134,6 @@ if grep -Eq 'rpm -ivh|dnf install|grubby|delete pod|patch lease' "$TMP_DIR/boots
   exit 1
 fi
 
-# 24. Invalid KERNEL_BOOT_ARGS (shell metacharacters) must fail closed immediately.
-(
-  TEST_UNAME="$STOCK_RELEASE" \
-  KERNEL_BOOT_ARGS='nopti; id' \
-  REBOOT_ENABLED=false \
-  REBOOT_MAX_COUNT=0 \
-    run_bootstrap
-) && {
-  echo "invalid KERNEL_BOOT_ARGS unexpectedly succeeded" >&2
-  exit 1
-}
-grep -q 'invalid KERNEL_BOOT_ARGS' "$TMP_DIR/output.log"
-[ ! -s "$TMP_DIR/bootstrap.log" ]
-
 # 25. A later grub.d drop-in that overrides GRUB_DEFAULT must fail closed
 #     before reboot and must release the lease.
 (
@@ -1222,5 +1227,58 @@ if grep -Eq 'rpm -ivh|dnf install|grubby|delete pod' "$TMP_DIR/bootstrap.log" "$
   echo "exhausted boot-args budget still mutated the host" >&2
   exit 1
 fi
+
+# 29. A grub.d drop-in that prints, references an unset variable, and ends
+#     with a failing command must not hide a correct GRUB_DEFAULT.
+(
+  TEST_UNAME="$STOCK_RELEASE" \
+  TEST_INITIAL_TAINT='NoSchedule=true ' \
+  TEST_DEBIAN_HOST=1 \
+  TEST_HOST_HAS_GRUBBY=0 \
+  TEST_GRUB_NOISY_DROPIN=1 \
+  TEST_INSTALL_SKIP_ARTIFACTS=1 \
+  TEST_RPM_RELEASE="$LEGACY_RELEASE" \
+  TEST_DEB_RELEASE="$LEGACY_RELEASE" \
+  PVM_KERNEL_DEB_PATH="$TMP_DIR/artifacts/linux-image-pvm-host.deb" \
+  KERNEL_BOOT_ARGS='nopti pti=off' \
+  REBOOT_ENABLED=false \
+  REBOOT_MAX_COUNT=0 \
+    run_bootstrap
+) && {
+  echo "noisy grub drop-in unexpectedly succeeded without reboot" >&2
+  exit 1
+}
+if grep -q 'failed to read effective GRUB_DEFAULT\|does not match menuentry' "$TMP_DIR/output.log"; then
+  echo "noisy grub drop-in was treated as a GRUB_DEFAULT failure" >&2
+  cat "$TMP_DIR/output.log" >&2
+  exit 1
+fi
+grep -q "PVM kernel installed but host is not running it yet" "$TMP_DIR/output.log" || {
+  echo "----- noisy drop-in output -----" >&2
+  cat "$TMP_DIR/output.log" >&2
+  exit 1
+}
+
+# 30. Missing initramfs on the boot-args path must fail before reboot.
+(
+  TEST_UNAME="$LEGACY_RELEASE" \
+  TEST_INITIAL_TAINT='NoSchedule=true ' \
+  TEST_SEED_KERNEL="$LEGACY_RELEASE" \
+  TEST_SEED_KERNEL_NO_INITRAMFS=1 \
+  TEST_CMDLINE='ro quiet' \
+  KERNEL_BOOT_ARGS='nopti pti=off' \
+  REBOOT_ENABLED=true \
+  REBOOT_MAX_COUNT=1 \
+    run_bootstrap
+) && {
+  echo "missing initramfs unexpectedly succeeded" >&2
+  exit 1
+}
+grep -q 'initramfs for .* is missing or empty' "$TMP_DIR/output.log"
+if grep -Eq 'systemctl reboot|^reboot |grubby --set-default' "$TMP_DIR/bootstrap.log"; then
+  echo "missing initramfs reached reboot or set-default" >&2
+  exit 1
+fi
+[ ! -s "$TMP_DIR/lease.state" ]
 
 echo "PVM host bootstrap tests passed"

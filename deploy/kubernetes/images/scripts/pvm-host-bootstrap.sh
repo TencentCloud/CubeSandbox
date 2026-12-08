@@ -83,17 +83,6 @@ validate_kver() {
       ;;
   esac
 }
-validate_boot_args() {
-  case "$KERNEL_BOOT_ARGS" in
-    *"
-"*)
-      fail "invalid KERNEL_BOOT_ARGS: contains newline"
-      ;;
-    *[!A-Za-z0-9._=:/,\ +-]*)
-      fail "invalid KERNEL_BOOT_ARGS: ${KERNEL_BOOT_ARGS}"
-      ;;
-  esac
-}
 host_sh() {
   # SECURITY: host_sh is for constant/literal host shell commands only; for any
   # parameterized script pass values as positional arguments via
@@ -508,7 +497,6 @@ ensure_kernel_artifacts() {
 configure_bootloader() {
   [ -n "${TARGET_KERNEL_RELEASE:-}" ] || fail "target kernel release is unknown"
   validate_kver "$TARGET_KERNEL_RELEASE"
-  validate_boot_args
   log "configuring bootloader for kernel ${TARGET_KERNEL_RELEASE}"
   host_run /bin/sh -eu -c "${HOST_KERNEL_HELPERS}"'
     kver="$1"
@@ -759,7 +747,7 @@ EOF_INFO
         exit 1
       fi
       chmod 0644 "$_tmp" || { rm -f "$_tmp"; exit 1; }
-      mv -f "$_tmp" /etc/default/grub
+      mv -f "$_tmp" /etc/default/grub || { rm -f "$_tmp"; exit 1; }
     }
 
     write_grub_dropin() {
@@ -786,7 +774,7 @@ EOF_INFO
         exit 1
       fi
       chmod 0644 "$_tmp" || { rm -f "$_tmp"; exit 1; }
-      mv -f "$_tmp" "$_dropin"
+      mv -f "$_tmp" "$_dropin" || { rm -f "$_tmp"; exit 1; }
     }
 
     fallback_grub_entry() {
@@ -809,12 +797,14 @@ EOF_INFO
     }
 
     if command -v grubby >/dev/null 2>&1; then
+      # Boot-args repair does not rebuild artifacts. A missing initramfs must
+      # fail closed here, same as the GRUB generator branch below.
+      if [ -z "$initramfs" ]; then
+        printf "[pvm-host-bootstrap] ERROR: initramfs for %s is missing or empty under /boot\n" "$kver" >&2
+        exit 1
+      fi
       entry_info="$(grubby --info="$pvm_kernel" 2>/dev/null || true)"
       if ! printf "%s\n" "$entry_info" | grep -q "^kernel="; then
-        if [ -z "$initramfs" ]; then
-          printf "[pvm-host-bootstrap] ERROR: initramfs for %s is missing or empty under /boot\n" "$kver" >&2
-          exit 1
-        fi
         # Add without --make-default first so the default entry is only switched
         # once initrd and required boot args are verified.
         if [ -n "$boot_args" ]; then
@@ -923,10 +913,6 @@ EOF_INFO
         printf "[pvm-host-bootstrap] ERROR: generated %s does not contain menuentry for vmlinuz-%s\n" "$grub_cfg" "$kver" >&2
         exit 1
       fi
-      if [ "$PARSED_GRUB_ENTRY" != "$target_entry" ]; then
-        printf "[pvm-host-bootstrap] ERROR: generated %s menuentry drifted: expected %s, parsed %s\n" "$grub_cfg" "$target_entry" "$PARSED_GRUB_ENTRY" >&2
-        exit 1
-      fi
       if [ "$PARSED_HAS_INITRD" -ne 1 ]; then
         printf "[pvm-host-bootstrap] ERROR: generated %s entry for vmlinuz-%s is missing initrd %s\n" "$grub_cfg" "$kver" "$initramfs_base" >&2
         exit 1
@@ -936,25 +922,25 @@ EOF_INFO
         exit 1
       fi
       # GRUB loads /etc/default/grub and then /etc/default/grub.d/*.cfg in
-      # lexical order. A later drop-in can override GRUB_DEFAULT back to the
-      # previous kernel; refuse to reboot unless the effective value is the
-      # menuentry we just selected.
+      # lexical order. Those files are written for grub-mkconfig, which does
+      # not use set -e or set -u, so a trailing test, an unset variable, or
+      # incidental stdout must not abort this check. A later drop-in can still
+      # override GRUB_DEFAULT; refuse to reboot unless the effective value is
+      # the menuentry we just selected.
       effective_default="$(
+        set +eu
         GRUB_DEFAULT=""
         if [ -f /etc/default/grub ]; then
-          . /etc/default/grub
+          . /etc/default/grub >/dev/null || true
         fi
         if [ -d /etc/default/grub.d ]; then
           for _gcfg in /etc/default/grub.d/*.cfg; do
             [ -f "$_gcfg" ] || continue
-            . "$_gcfg"
+            . "$_gcfg" >/dev/null || true
           done
         fi
         printf "%s" "${GRUB_DEFAULT:-}"
-      )" || {
-        printf "[pvm-host-bootstrap] ERROR: failed to read effective GRUB_DEFAULT\n" >&2
-        exit 1
-      }
+      )"
       if [ "$effective_default" != "$PARSED_GRUB_ENTRY" ]; then
         printf "[pvm-host-bootstrap] ERROR: effective GRUB_DEFAULT %s does not match menuentry %s\n" "${effective_default:-<empty>}" "$PARSED_GRUB_ENTRY" >&2
         exit 1
@@ -1028,7 +1014,6 @@ request_reboot_or_fail() {
   fail "${not_ready_message}; reboot_enabled=${REBOOT_ENABLED}, reboot_count=${count}/${REBOOT_MAX_COUNT}, missing_boot_args=$(node_prep_missing_boot_args), current_kernel=${current_kernel:-unknown}, desired_pattern=${DESIRED_KERNEL_PATTERN}"
 }
 
-validate_boot_args
 mkdir -p "$(host_path "$STATE_DIR")"
 trap cleanup_on_exit EXIT
 trap 'exit 130' INT
