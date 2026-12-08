@@ -1,4 +1,4 @@
-IMAGE_TAG           ?= v0.8.0
+IMAGE_TAG           ?= v0.9.0-rc1
 IMAGE_LOCAL         := cube-proxy
 
 # Base OpenResty image; overridable for private mirrors / pinned digests.

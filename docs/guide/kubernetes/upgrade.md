@@ -73,12 +73,12 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.8.0
+    tag: v0.9.0-rc1
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.8.0
+  #   tag: v0.9.0-rc1
   # cubeShim:
-  #   tag: v0.8.0
+  #   tag: v0.9.0-rc1
 ```
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
