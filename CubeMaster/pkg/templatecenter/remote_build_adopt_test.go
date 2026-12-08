@@ -36,6 +36,7 @@ func TestRegisterRemoteBuiltArtifactAdoptsReadyArtifactWithOwnResources(t *testi
 		Status:                  ArtifactStatusReady,
 		Ext4SHA256:              "deadbeef",
 		Ext4SizeBytes:           1024,
+		WritableLayerSize:       "1Gi",
 		DownloadToken:           "tok",
 		MasterNodeIP:            "http://cube-master:8089",
 		GeneratedRequestJSON:    string(firstBuilderReq),
@@ -47,7 +48,7 @@ func TestRegisterRemoteBuiltArtifactAdoptsReadyArtifactWithOwnResources(t *testi
 		Request:           &sandboxtypes.Request{RequestID: "req-adopt-test"},
 		TemplateID:        "tpl-2c2g",
 		InstanceType:      "cubebox",
-		WritableLayerSize: "1Gi",
+		WritableLayerSize: "2Gi",
 		ContainerOverrides: &sandboxtypes.ContainerOverrides{
 			Resources: &sandboxtypes.Resource{Cpu: "2000m", Mem: "2048Mi"},
 		},
@@ -63,6 +64,7 @@ func TestRegisterRemoteBuiltArtifactAdoptsReadyArtifactWithOwnResources(t *testi
 	require.Equal(t, artifactID, record.ArtifactID, "adoption must keep the artifact id")
 	require.NotNil(t, generatedReq)
 	require.Equal(t, "cubebox", generatedReq.InstanceType)
+	require.Equal(t, "2Gi", generatedReq.Volumes[0].VolumeSource.EmptyDir.SizeLimit)
 	require.Equal(t, "cpu=2000m,mem=2048Mi", calculateRequestSpec(generatedReq),
 		"adopted template must use its own resources")
 }

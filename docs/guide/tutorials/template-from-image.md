@@ -154,7 +154,13 @@ Key output fields:
 | `distribution` | `N/M ready` — how many cluster nodes have received the artifact. |
 | `artifact_id` | Stable ID of the built rootfs artifact. |
 | `artifact_sha256` | SHA-256 digest of the rootfs artifact for integrity verification. |
-| `template_spec_fingerprint` | Deterministic key for artifact reuse. Excludes runtime-only overrides (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, working dir, volume mounts, rlimit); templates differing only in these fields share one artifact (`artifact_id`). `--expose-port`, `--network-type`, `--dns`, `--writable-layer-size`, `--instance-type` and `--user` still change the key. |
+| `template_spec_fingerprint` | Deterministic key for artifact reuse. Excludes `--writable-layer-size` (which does not affect the read-only rootfs) and runtime-only overrides (`--cpu`/`--memory`, `--cmd`/`--arg`, `--env`, `--probe`, working dir, volume mounts, rlimit); templates differing only in these fields share one artifact (`artifact_id`). `--expose-port`, `--network-type`, `--dns`, `--instance-type` and `--user` still change the key. |
+
+In the JSON output of `tpl status --json`, `job.writable_layer_size` is the template's requested writable size. `job.artifact.writable_layer_size` is the size recorded by the build that produced the shared artifact. A rebuild can update that artifact value.
+
+The first build of a spec after upgrading CubeTemplateCenter can miss the old cache. Existing templates keep using the old ext4 file, so both copies can coexist until the old templates are deleted and artifact GC removes the old file.
+
+A failed artifact record can delay registration for all templates sharing its fingerprint, across writable sizes, until artifact GC removes the record.
 
 ### Status (single snapshot)
 

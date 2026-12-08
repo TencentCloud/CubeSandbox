@@ -84,7 +84,6 @@ func fingerprintContainerOverrides(in *types.ContainerOverrides) *types.Containe
 func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageReq, sourceImageDigest, cubeEgressCAFingerprint, envdSHA string) string {
 	type fingerprintPayload struct {
 		SourceImageDigest       string                    `json:"source_image_digest"`
-		WritableLayerSize       string                    `json:"writable_layer_size"`
 		ExposedPorts            []int32                   `json:"exposed_ports,omitempty"`
 		InstanceType            string                    `json:"instance_type"`
 		NetworkType             string                    `json:"network_type"`
@@ -98,7 +97,6 @@ func buildTemplateSpecFingerprintWithEnvdSHA(req *types.CreateTemplateFromImageR
 	}
 	payload, _ := json.Marshal(fingerprintPayload{
 		SourceImageDigest:       sourceImageDigest,
-		WritableLayerSize:       req.WritableLayerSize,
 		ExposedPorts:            req.ExposedPorts,
 		InstanceType:            req.InstanceType,
 		NetworkType:             req.NetworkType,

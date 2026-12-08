@@ -365,6 +365,9 @@ func TestBackfillSharedArtifactUsesOwnTemplateID(t *testing.T) {
 	if got := f.distCalls[0].generatedReq.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]; got != "tpl-2" {
 		t.Fatalf("distribute generated request annotation = %q, want tpl-2", got)
 	}
+	if got := f.distCalls[0].generatedReq.Volumes[0].VolumeSource.EmptyDir.SizeLimit; got != "20Gi" {
+		t.Fatalf("distribute generated request writable size = %q, want 20Gi", got)
+	}
 	if len(f.snapshotCalls) != 1 {
 		t.Fatalf("AppSnapshot calls = %d, want 1", len(f.snapshotCalls))
 	}
