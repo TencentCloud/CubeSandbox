@@ -96,7 +96,7 @@ For production, **using external HA MySQL (or PostgreSQL), external HA Redis (ma
     - Template builds, template distribution, and component warehouse downloads work over HTTP without S3; the S3 Volume plugin remains disabled (compute-node install logs a warning and continues).
 - **Observability Planning (Optional: Metrics, Logs & Dashboards)**: Hybrid mode does not create `node-otelcol` StatefulSets. The local systemd service `cube-sandbox-otelcol.service` on each compute node collects sandbox resource metrics and `stdout`/`stderr` logs. To enable observability, choose one of two backend options (for full metric semantics and PromQL/LogQL queries, see [Sandbox Observability Deployment](./observability.md); for request tracing, see [Distributed Tracing](./tracing.md)):
   - **External Observability Platform (Recommended for Production)**: Push directly from compute nodes to your existing Prometheus (or VictoriaMetrics) + Loki / Elasticsearch + Grafana stack. No built-in observability components are needed in Kubernetes (you can still optionally enable `observability.logs.components.enabled: true` to ship K8s control-plane container logs).
-  - **Built-in Observability Stack on Kubernetes (Turnkey)**: Enable `observability.enabled: true` in Helm to deploy Prometheus (`9092`) + Loki (`3100`) or Elasticsearch (`9200`) + Grafana (`3001`, with 4 pre-provisioned dashboards; requires a `StorageClass`). Because the chart creates `ClusterIP` Services by default, apply companion internal `LoadBalancer` / `NodePort` Services so out-of-cluster compute nodes can ingest metrics and logs.
+  - **Built-in Observability Stack on Kubernetes (Turnkey)**: Enable `observability.enabled: true` in Helm to deploy Prometheus (`9092`) + Loki (`3100`) or Elasticsearch (`9200`) + Grafana (`3001`, with 5 pre-provisioned dashboards; requires a `StorageClass`). Because the chart creates `ClusterIP` Services by default, apply companion internal `LoadBalancer` / `NodePort` Services so out-of-cluster compute nodes can ingest metrics and logs.
 
 ## 3. Deployment Steps
 
@@ -850,7 +850,7 @@ If you enabled the Kubernetes built-in observability stack, open Grafana via `po
 kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 ```
 
-Open `http://127.0.0.1:3001` (username `admin`, password from Step 1.4) and confirm your cluster (`cluster`), bare-metal / VM nodes (`node`), and sandboxes appear across the 4 pre-provisioned dashboards: `cubesandbox-cluster` (cluster overview), `cubesandbox-node` (per-node overview), `cubesandbox-sandbox` (per-sandbox detail), and `cubesandbox-logs` (sandbox `stdout`/`stderr` logs, plus a collapsed **Component logs** section when control-plane log collection is enabled).
+Open `http://127.0.0.1:3001` (username `admin`, password from Step 1.4) and confirm your cluster (`cluster`), bare-metal / VM nodes (`node`), and sandboxes appear across the 5 pre-provisioned dashboards: `cubesandbox-cluster` (cluster overview), `cubesandbox-node` (per-node overview), `cubesandbox-sandbox` (per-sandbox detail), `cubesandbox-components` (component process metrics), and `cubesandbox-logs` (sandbox `stdout`/`stderr` logs plus a **Component logs** section).
 
 When all steps above succeed, your hybrid cluster is fully operational across control and data planes.
 

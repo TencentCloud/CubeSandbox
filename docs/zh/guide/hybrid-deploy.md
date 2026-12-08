@@ -96,7 +96,7 @@ Kubernetes 控制面所在的所有节点，以及全部物理机 / 虚拟机计
     - 此模式下模板构建、分发和组件仓库均可经 HTTP 正常工作，但 S3 Volume 插件不可用（计算节点安装时仅会打印黄色告警并继续）。
 - **可观测性规划（可选：指标、日志与看板）**：混合部署不会创建 `node-otelcol` StatefulSet。沙箱资源指标与 `stdout`/`stderr` 日志由每台计算节点本地的 systemd 服务 `cube-sandbox-otelcol.service` 采集并上报。如需启用可观测性，可在以下两种后端方案中二选一（完整指标口径与查询模板详见[沙箱可观测性部署](./observability.md)，链路追踪详见[分布式链路追踪](./tracing.md)）：
   - **外部可观测性平台（生产推荐）**：复用团队已有的 Prometheus（或 VictoriaMetrics）+ Loki / Elasticsearch + Grafana。计算节点直接推送至外部端点，K8s 侧无需部署内置监控组件（如还需采集 K8s 控制面容器日志，可按需开启 `observability.logs.components.enabled: true`）。
-  - **K8s 内置可观测性栈（开箱即用）**：在控制面 Helm 中开启 `observability.enabled: true`，自动部署 Prometheus（`9092`）+ Loki（`3100`）或 Elasticsearch（`9200`）+ Grafana（`3001`，内置 4 张看板，依赖集群 `StorageClass`）。由于 Chart 默认创建的是 `ClusterIP` Service，需额外创建内网 `LoadBalancer` / `NodePort` 伴生 Service，让集群外计算节点能够推送指标与日志。
+  - **K8s 内置可观测性栈（开箱即用）**：在控制面 Helm 中开启 `observability.enabled: true`，自动部署 Prometheus（`9092`）+ Loki（`3100`）或 Elasticsearch（`9200`）+ Grafana（`3001`，内置 5 张看板，依赖集群 `StorageClass`）。由于 Chart 默认创建的是 `ClusterIP` Service，需额外创建内网 `LoadBalancer` / `NodePort` 伴生 Service，让集群外计算节点能够推送指标与日志。
 
 ## 3. 部署步骤
 
@@ -851,7 +851,7 @@ curl -fsS -X DELETE "http://<API_ADDR>/sandboxes/${SANDBOX_ID}"
 kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 ```
 
-浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志；开启控制面组件日志时同时包含折叠的 **Component logs** 分组）。
+浏览器打开 `http://127.0.0.1:3001`（用户名 `admin`，密码见步骤 1.4），依次确认预置看板中出现集群（`cluster`）、各物理机 / 虚拟机节点（`node`）与沙箱数据：`cubesandbox-cluster`（集群汇总）、`cubesandbox-node`（节点汇总）、`cubesandbox-sandbox`（单沙箱明细）、`cubesandbox-components`（组件进程指标）以及 `cubesandbox-logs`（沙箱 `stdout`/`stderr` 日志及 **Component logs** 分组）。
 
 上述步骤全部成功，即表明 Kubernetes 控制面与物理机 / 虚拟机数据面的全链路已完全打通。
 

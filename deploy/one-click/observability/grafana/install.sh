@@ -5,6 +5,7 @@
 # Install Grafana OSS (default :3001) and automatically provision Prometheus +
 # Loki or Elasticsearch datasources and the CubeSandbox dashboards:
 #   - cubesandbox-cluster.json / cubesandbox-node.json / cubesandbox-sandbox.json
+#   - cubesandbox-components.json
 #   - cubesandbox-logs.json (selected log backend)
 # Also supports importing datasources & dashboards into an existing Grafana
 # instance via HTTP API (`./install.sh dashboards`).
@@ -324,7 +325,7 @@ require_config() {
     die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
   fi
   local dashboard
-  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox; do
+  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
   done
   [[ -f "${DASHBOARD_DIR}/cubesandbox-logs.json" ]] || die "missing ${DASHBOARD_DIR}/cubesandbox-logs.json"
@@ -534,7 +535,7 @@ providers:
 EOF
 
   local dashboard
-  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox; do
+  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components; do
     cp -f "${DASHBOARD_DIR}/${dashboard}.json" "${PROVISIONED_DASHBOARDS_DIR}/${dashboard}.json"
   done
   rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-host-sandbox.json"
@@ -601,6 +602,7 @@ install_service() {
   log "Cluster metrics: $(health_url)/d/cubesandbox-cluster"
   log "Node metrics:    $(health_url)/d/cubesandbox-node"
   log "Sandbox metrics: $(health_url)/d/cubesandbox-sandbox"
+  log "Component metrics: $(health_url)/d/cubesandbox-components"
   log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
 }
 
@@ -712,7 +714,7 @@ EOF
   fi
 
   local dash_file payload
-  for dash_file in "${DASHBOARD_DIR}/cubesandbox-cluster.json" "${DASHBOARD_DIR}/cubesandbox-node.json" "${DASHBOARD_DIR}/cubesandbox-sandbox.json" "$(logs_dashboard_file)"; do
+  for dash_file in "${DASHBOARD_DIR}/cubesandbox-cluster.json" "${DASHBOARD_DIR}/cubesandbox-node.json" "${DASHBOARD_DIR}/cubesandbox-sandbox.json" "${DASHBOARD_DIR}/cubesandbox-components.json" "$(logs_dashboard_file)"; do
     payload="$(mktemp)"
     printf '{"dashboard":' > "${payload}"
     cat "${dash_file}" >> "${payload}"
@@ -727,6 +729,7 @@ EOF
   log "Cluster metrics: ${target_url}/d/cubesandbox-cluster"
   log "Node metrics:    ${target_url}/d/cubesandbox-node"
   log "Sandbox metrics: ${target_url}/d/cubesandbox-sandbox"
+  log "Component metrics: ${target_url}/d/cubesandbox-components"
   log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
   rm -f "${datasource_payload}"
 }

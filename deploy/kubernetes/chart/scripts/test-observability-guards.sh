@@ -16,8 +16,16 @@ render() {
 }
 
 render > "$TMP_DIR/default.yaml"
-if grep -Fq 'name: obs-component-otelcol' "$TMP_DIR/default.yaml"; then
-  echo "component log Collector must be disabled by default" >&2
+grep -Fq 'job_name: cubesandbox-components' "$TMP_DIR/default.yaml"
+grep -Fq 'metrics/components:' "$TMP_DIR/default.yaml"
+if grep -Fq 'filelog/component_' "$TMP_DIR/default.yaml"; then
+  echo "component logs must be disabled by default" >&2
+  exit 1
+fi
+grep -Fq 'scrape_configs: []' "$TMP_DIR/default.yaml"
+render --set observability.metrics.components.enabled=false > "$TMP_DIR/no-components.yaml"
+if grep -Fq 'component-otelcol' "$TMP_DIR/no-components.yaml"; then
+  echo "component Collector must not render with both component switches off" >&2
   exit 1
 fi
 grep -Fq 'path: /-/ready' "$TMP_DIR/default.yaml"
@@ -57,8 +65,10 @@ grep -Fq 'mountPath: "/var/log/pods"' "$TMP_DIR/components.yaml"
 grep -Fq 'readOnly: true' "$TMP_DIR/components.yaml"
 grep -Fq 'allowPrivilegeEscalation: false' "$TMP_DIR/components.yaml"
 grep -Fq 'drop: ["ALL"]' "$TMP_DIR/components.yaml"
-grep -Fq 'key: cube.tencent.com/cube-control' "$TMP_DIR/components.yaml"
-grep -Fq 'key: cube.tencent.com/cube-node' "$TMP_DIR/components.yaml"
+grep -Fq '"/data/log/Cubelet/*.log"' "$TMP_DIR/components.yaml"
+grep -Fq '"/data/log/cube-proxy/*.log"' "$TMP_DIR/components.yaml"
+grep -Fq 'logs/component_files:' "$TMP_DIR/components.yaml"
+grep -Fq 'logs/component_cubelet:' "$TMP_DIR/components.yaml"
 echo "OK component log allowlist, read-only mount, security context, and placement"
 
 render --set observability.logs.components.enabled=true \
@@ -124,7 +134,19 @@ if grep -Fq 'hostNetwork: true' "$TMP_DIR/component-ds.yaml" ||
   echo "component Collector runs on the Pod network; probes must target the Pod IP" >&2
   exit 1
 fi
-echo "OK Collector probes match their health_check listen addresses"
+grep -Fq 'cube.tencent.com/cube-control: "true"' "$TMP_DIR/component-ds.yaml"
+if grep -Fq 'cube-node' "$TMP_DIR/component-ds.yaml"; then
+  echo "component Collector must run only on control-plane nodes by default" >&2
+  exit 1
+fi
+grep -Fq 'filelog/component_cubelet:' "$TMP_DIR/node-cm.yaml"
+grep -Fq 'filelog/component_file_cubelet:' "$TMP_DIR/node-cm.yaml"
+if grep -Fq 'component_cubelet' "$TMP_DIR/component-cm.yaml" ||
+   grep -Fq 'component_file_cubelet' "$TMP_DIR/component-cm.yaml"; then
+  echo "cubelet component logs belong in node-otelcol, not component-otelcol" >&2
+  exit 1
+fi
+echo "OK Collector probes, plane separation, and health_check listen addresses"
 
 render --set-string observability.metrics.remoteWriteUrl=http://prom.example:9090/api/v1/write \
   > "$TMP_DIR/remote-write.yaml"
@@ -144,9 +166,70 @@ fi
 grep -Fq 'hostPath must not be the host root' "$TMP_DIR/unsafe-path.err"
 echo "OK unsafe component log host path rejected"
 
+render --set cubeProxy.metrics.enabled=true > "$TMP_DIR/proxy-loopback.yaml"
+if grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-loopback.yaml"; then
+  echo "loopback cubeProxy.metrics.listen must not be scraped across Pods" >&2
+  exit 1
+fi
+render --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=0.0.0.0:18082 > "$TMP_DIR/proxy-reachable.yaml"
+yaml_doc "$TMP_DIR/proxy-reachable.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'cube-proxy;admin' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-cm.yaml"
+grep -Fq 'regex: "(?:cube-)?(.+)"' "$TMP_DIR/proxy-cm.yaml"
+render --set cubeProxy.metrics.enabled=true \
+  --set-string cubeProxy.metrics.listen=:18082 > "$TMP_DIR/proxy-bare-port.yaml"
+yaml_doc "$TMP_DIR/proxy-bare-port.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,templatecenter,cube-proxy)' "$TMP_DIR/proxy-bare-cm.yaml"
+grep -Fq 'replacement: "$$1:18082"' "$TMP_DIR/proxy-bare-cm.yaml"
+if command -v otelcol-contrib >/dev/null 2>&1; then
+  awk '/^  otelcol\.yaml: \|/{flag=1;next} flag{sub(/^    /,""); print}' "$TMP_DIR/proxy-cm.yaml" > "$TMP_DIR/proxy-otel.yaml"
+  POD_IP=127.0.0.1 CUBE_NODE_NAME=node-1 otelcol-contrib validate --config="file:$TMP_DIR/proxy-otel.yaml"
+fi
+echo "OK CubeProxy metrics scraped only when non-loopback listen is enabled"
+
+render \
+  --set 'observability.metrics.components.targets[0].component=master' \
+  --set 'observability.metrics.components.targets[0].portName=cubemaster' \
+  --set 'observability.metrics.components.targets[1].component=custom-svc' \
+  --set 'observability.metrics.components.targets[1].portName=metrics' \
+  > "$TMP_DIR/custom-targets.yaml"
+yaml_doc "$TMP_DIR/custom-targets.yaml" '  otelcol[.]yaml: [|]' > "$TMP_DIR/custom-targets-cm.yaml"
+grep -Fq 'app.kubernetes.io/component in (master,custom-svc)' "$TMP_DIR/custom-targets-cm.yaml"
+grep -Fq 'regex: "(master;cubemaster|custom-svc;metrics);true"' "$TMP_DIR/custom-targets-cm.yaml"
+if render --set 'observability.metrics.components.targets[0].component=bad/name' \
+  --set 'observability.metrics.components.targets[0].portName=metrics' \
+  > "$TMP_DIR/bad-target.yaml" 2> "$TMP_DIR/bad-target.err"; then
+  echo "invalid component metrics target must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'invalid observability.metrics.components.targets component' "$TMP_DIR/bad-target.err"
+echo "OK configurable component metrics targets validated and rendered"
+
+# With component logs disabled, node-otelcol resource/common must not inject
+# cubesandbox.cluster.id into sandbox metrics.
+yaml_doc "$TMP_DIR/default.yaml" 'config-node-otelcol.yaml: [|]' > "$TMP_DIR/default-node-template.yaml"
+sed -n '/^  config-node-otelcol.yaml: |/,$p' "$TMP_DIR/default-node-template.yaml" > "$TMP_DIR/default-node-cm.yaml"
+if awk '/resource\/common:/,/batch:/' "$TMP_DIR/default-node-cm.yaml" | grep -Fq 'cubesandbox.cluster.id'; then
+  echo "node-otelcol resource/common must not add cubesandbox.cluster.id to sandbox metrics" >&2
+  exit 1
+fi
+echo "OK node-otelcol sandbox metrics keep original resource attributes"
+
+render --set observability.clusterId=cluster-a > "$TMP_DIR/cluster-a.yaml"
+render --set observability.clusterId=cluster-b > "$TMP_DIR/cluster-b.yaml"
+hash_a="$(yaml_doc "$TMP_DIR/cluster-a.yaml" 'kind: DaemonSet' | grep 'checksum/config:' | awk '{print $2}')"
+hash_b="$(yaml_doc "$TMP_DIR/cluster-b.yaml" 'kind: DaemonSet' | grep 'checksum/config:' | awk '{print $2}')"
+if [ -z "$hash_a" ] || [ "$hash_a" = "$hash_b" ]; then
+  echo "component-otelcol checksum/config must change when clusterId changes" >&2
+  exit 1
+fi
+echo "OK component-otelcol checksum/config tracks Collector config inputs"
+
 # Grafana reads dashboards from the chart copy; CubeObservability owns the source.
 REPO_ROOT="$(dirname "$(dirname "$(dirname "$CHART_DIR")")")"
-for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-logs cubesandbox-logs-elasticsearch; do
+for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-logs cubesandbox-logs-elasticsearch; do
   src="$REPO_ROOT/CubeObservability/grafana/dashboards/$dashboard.json"
   chart="$CHART_DIR/files/cube-observability/grafana/dashboards/$dashboard.json"
   if ! cmp -s "$src" "$chart"; then
@@ -155,8 +238,8 @@ for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesa
   fi
   python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$src"
 done
-grep -Fq 'Component logs (Kubernetes Helm opt-in)' \
+grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs.json"
-grep -Fq 'Component logs (Kubernetes Helm opt-in)' \
+grep -Fq '"title": "Component logs"' \
   "$CHART_DIR/files/cube-observability/grafana/dashboards/cubesandbox-logs-elasticsearch.json"
 echo "OK dashboards are valid JSON, in sync, and expose the component-log row"

@@ -44,6 +44,14 @@
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
     }
   ],
   "liveNow": false,
@@ -61,7 +69,7 @@
       },
       "id": 1,
       "options": {
-        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. The collapsed component log row requires observability.logs.components.enabled=true (Helm only).",
+        "content": "## CubeSandbox logs\nSelect cluster and node, then filter sandbox stdout/stderr. Sandbox dropdowns follow cluster → node. The text filter uses Lucene syntax. Component logs are the CubeSandbox services' own logs; enable them with CUBE_LOGS_COMPONENTS_ENABLED=1 (one-click) or observability.logs.components.enabled=true (Helm).",
         "mode": "markdown"
       },
       "pluginVersion": "10.4.0",
@@ -232,13 +240,15 @@
         "y": 23
       },
       "id": 5,
+      "title": "Component logs",
+      "type": "row",
       "panels": [
         {
           "datasource": {
             "type": "elasticsearch",
             "uid": "$es_datasource"
           },
-          "description": "Component container log lines per component (Helm component logs).",
+          "description": "Component log lines per component.",
           "fieldConfig": {
             "defaults": {
               "custom": {
@@ -406,7 +416,7 @@
             "type": "elasticsearch",
             "uid": "$es_datasource"
           },
-          "description": "Component container logs for the selected components.",
+          "description": "Component logs for the selected components.",
           "gridPos": {
             "h": 12,
             "w": 24,
@@ -457,9 +467,7 @@
           "title": "Component log query",
           "type": "logs"
         }
-      ],
-      "title": "Component logs (Kubernetes Helm opt-in)",
-      "type": "row"
+      ]
     }
   ],
   "refresh": "10s",
@@ -502,14 +510,14 @@
           "type": "elasticsearch",
           "uid": "$es_datasource"
         },
-        "definition": "{\"find\": \"terms\", \"field\": \"cubesandbox_cluster_id.keyword\", \"query\": \"service_name.keyword:cubesandbox-sandbox\"}",
+        "definition": "{\"find\": \"terms\", \"field\": \"cubesandbox_cluster_id.keyword\", \"query\": \"service_name.keyword:cubesandbox-*\"}",
         "hide": 0,
         "includeAll": true,
         "label": "Cluster",
         "multi": true,
         "name": "cluster",
         "options": [],
-        "query": "{\"find\": \"terms\", \"field\": \"cubesandbox_cluster_id.keyword\", \"query\": \"service_name.keyword:cubesandbox-sandbox\"}",
+        "query": "{\"find\": \"terms\", \"field\": \"cubesandbox_cluster_id.keyword\", \"query\": \"service_name.keyword:cubesandbox-*\"}",
         "refresh": 2,
         "regex": "",
         "skipUrlSync": false,
@@ -531,14 +539,14 @@
           "type": "elasticsearch",
           "uid": "$es_datasource"
         },
-        "definition": "{\"find\": \"terms\", \"field\": \"host_name.keyword\", \"query\": \"service_name.keyword:cubesandbox-sandbox AND cubesandbox_cluster_id.keyword:${cluster:lucene}\"}",
+        "definition": "{\"find\": \"terms\", \"field\": \"host_name.keyword\", \"query\": \"service_name.keyword:cubesandbox-* AND cubesandbox_cluster_id.keyword:${cluster:lucene}\"}",
         "hide": 0,
         "includeAll": true,
         "label": "Node",
         "multi": true,
         "name": "node",
         "options": [],
-        "query": "{\"find\": \"terms\", \"field\": \"host_name.keyword\", \"query\": \"service_name.keyword:cubesandbox-sandbox AND cubesandbox_cluster_id.keyword:${cluster:lucene}\"}",
+        "query": "{\"find\": \"terms\", \"field\": \"host_name.keyword\", \"query\": \"service_name.keyword:cubesandbox-* AND cubesandbox_cluster_id.keyword:${cluster:lucene}\"}",
         "refresh": 2,
         "regex": "",
         "skipUrlSync": false,

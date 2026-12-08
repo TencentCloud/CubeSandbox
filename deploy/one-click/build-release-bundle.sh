@@ -1057,6 +1057,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-cluster.json \
   grafana/dashboards/cubesandbox-node.json \
   grafana/dashboards/cubesandbox-sandbox.json \
+  grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
@@ -1149,6 +1150,7 @@ for _asset in \
   grafana/dashboards/cubesandbox-cluster.json \
   grafana/dashboards/cubesandbox-node.json \
   grafana/dashboards/cubesandbox-sandbox.json \
+  grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-logs.json \
   grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"
