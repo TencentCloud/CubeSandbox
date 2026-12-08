@@ -5,6 +5,10 @@ Requires=docker.service cube-sandbox-cubelet.service
 Wants=network-online.target cube-sandbox-cube-egress-net.service
 ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
 PartOf=cube-sandbox-control.target cube-sandbox-compute.target
+# Window exceeds Burst * (60s prepare timeout + 2s RestartSec) so repeated
+# failures hit start-limit and transition to failed instead of looping forever.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 # net.service installs the host TPROXY rules and waits for cube-dev.
 # Wants= (not Requires=): if it fails, the container still starts and its
