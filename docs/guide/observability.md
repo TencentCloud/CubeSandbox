@@ -287,7 +287,7 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | Observability master switch |
 | `observability.clusterId` | `cubesandbox` | Cluster label written to metrics and logs |
 | `observability.backend.enabled` | `true` | Deploy in-cluster Prometheus, selected log backend, and Grafana |
-| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet resource-metrics scrape interval (must not be shorter than the fixed `10s` timeout) |
+| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet resource-metrics and component-metrics scrape interval (must not be shorter than the fixed `10s` timeout; `cubesandbox-network` stays fixed at `30s`) |
 | `observability.otelCollector.cubeletMetricsTarget` | `""` | Discovers the local Cubelet Pod by default; a static endpoint can be specified |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | Per-node persistent directory for offsets, queues, and WAL |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | External metrics OTLP/HTTP or Remote Write URL (choose one) |
@@ -451,7 +451,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 
 ### Pre-Provisioned Grafana Dashboards
 
-Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service / port-forward). Bundled Grafana automatically loads **four metrics dashboards and one logs dashboard**:
+Open `http://<backend-node-ip>:3001` (or access Grafana via Kubernetes Service / port-forward). Bundled Grafana automatically loads **five metrics dashboards and one logs dashboard**:
 
 | Dashboard File | Purpose | Primary Scope |
 | --- | --- | --- |

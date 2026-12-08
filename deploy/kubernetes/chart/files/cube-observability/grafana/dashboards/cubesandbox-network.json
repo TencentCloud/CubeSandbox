@@ -45,6 +45,22 @@
       "includeVars": true,
       "keepTime": true,
       "targetBlank": false
+    },
+    {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "title": "Logs",
+      "type": "link",
+      "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
     }
   ],
   "templating": {
@@ -265,6 +281,7 @@
         "y": 15
       },
       "description": "",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -322,6 +339,7 @@
         "y": 15
       },
       "description": "",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -379,6 +397,7 @@
         "y": 23
       },
       "description": "",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -436,6 +455,7 @@
         "y": 23
       },
       "description": "",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -493,6 +513,7 @@
         "y": 31
       },
       "description": "Drops divided by forwarded plus dropped packets.",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -550,6 +571,7 @@
         "y": 31
       },
       "description": "A reason-specific subset of egress drops. Do not add this rate to the drop rate.",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -599,6 +621,7 @@
         "y": 39
       },
       "description": "",
+      "interval": "2m",
       "datasource": {
         "type": "prometheus",
         "uid": "$datasource"
@@ -780,7 +803,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * (1 - cubesandbox_network_snat_ports_unused{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"} / cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"})",
+          "expr": "100 * (1 - cubesandbox_network_snat_ports_unused{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"} / (cubesandbox_network_snat_ports_capacity{job=\"cubesandbox-network\",cluster=~\"${cluster:regex}\",node=~\"${node:regex}\",snat_ip=~\"${snat_ip:regex}\"} > 0))",
           "legendFormat": "{{node}} {{snat_ip}}",
           "range": true,
           "instant": false,

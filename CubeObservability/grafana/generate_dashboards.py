@@ -57,7 +57,7 @@ def panel_builder(table_links=None):
     y = 0
     next_id = 0
 
-    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None):
+    def add(title, queries=None, unit="short", kind="timeseries", description="", full=False, height=None, interval=None):
         nonlocal y, next_id
         next_id += 1
         width = 24 if full or kind in ("row", "text", "table") else 12
@@ -70,6 +70,8 @@ def panel_builder(table_links=None):
             y += h
         panel = {"id": next_id, "title": title, "type": kind,
                  "gridPos": {"h": h, "w": width, "x": x, "y": py}, "description": description}
+        if interval is not None:
+            panel["interval"] = interval
         if kind == "row":
             panel.update(collapsed=False, panels=[])
         elif kind == "text":
@@ -176,6 +178,7 @@ def dashboard(level):
     add("Guest epoch age", [(f"time() - {started}", "{{sandbox_id}} / {{container_id}}")], "s")
     add("Observed guest epoch changes in selected range", [(aggregate(f"changes({epoch}[$__range])", True), legend("Observed changes", True))], "short", description="Only changes visible in the sampled series; not a total of newly created sandboxes or exact rollback events.")
     links = [{"title": LEVELS[target] + " metrics", "type": "link", "url": f"/d/cubesandbox-{target}", "includeVars": True, "keepTime": True, "targetBlank": False} for target in LEVELS if target != level]
+    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
     links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": True, "keepTime": True, "targetBlank": False})
     log_url = '/d/cubesandbox-logs?var-cluster=${cluster:percentencode}'
     if level != "cluster":
@@ -213,18 +216,21 @@ def network_dashboard():
     add("Source readable", [(f"min by (source) ({nsel('cubesandbox_network_exporter_up')})", "{{source}}")],
         description="1 means that source was read on the last scrape. A 0 does not zero the other families.")
     add("Sandbox traffic", kind="row")
+    # Network metrics are scraped every 30s while one-click provisions Prometheus
+    # with timeInterval=5s ($__rate_interval=20s on default ranges). Floor the
+    # panel interval at 2m (4 * 30s) so rate() always spans multiple scrapes.
     add("Forwarded throughput", [
         (f"8 * {nrate('cubesandbox_network_sandbox_ingress_bytes_total')}", "Ingress"),
-        (f"8 * {nrate('cubesandbox_network_sandbox_egress_bytes_total')}", "Egress")], "bps")
+        (f"8 * {nrate('cubesandbox_network_sandbox_egress_bytes_total')}", "Egress")], "bps", interval="2m")
     add("Forwarded packets", [
         (nrate("cubesandbox_network_sandbox_ingress_packets_total"), "Ingress"),
-        (nrate("cubesandbox_network_sandbox_egress_packets_total"), "Egress")], "pps")
+        (nrate("cubesandbox_network_sandbox_egress_packets_total"), "Egress")], "pps", interval="2m")
     add("Dropped packets", [
         (nrate("cubesandbox_network_sandbox_ingress_drop_packets_total"), "Ingress drops"),
-        (nrate("cubesandbox_network_sandbox_egress_drop_packets_total"), "Egress drops")], "pps")
+        (nrate("cubesandbox_network_sandbox_egress_drop_packets_total"), "Egress drops")], "pps", interval="2m")
     add("Dropped bytes", [
         (f"8 * {nrate('cubesandbox_network_sandbox_ingress_drop_bytes_total')}", "Ingress"),
-        (f"8 * {nrate('cubesandbox_network_sandbox_egress_drop_bytes_total')}", "Egress")], "bps")
+        (f"8 * {nrate('cubesandbox_network_sandbox_egress_drop_bytes_total')}", "Egress")], "bps", interval="2m")
     egress_fwd = nrate("cubesandbox_network_sandbox_egress_packets_total")
     egress_drop = nrate("cubesandbox_network_sandbox_egress_drop_packets_total")
     ingress_fwd = nrate("cubesandbox_network_sandbox_ingress_packets_total")
@@ -232,12 +238,12 @@ def network_dashboard():
     add("Drop ratio", [
         (f"100 * {ingress_drop} / (({ingress_fwd} + {ingress_drop}) > 0)", "Ingress"),
         (f"100 * {egress_drop} / (({egress_fwd} + {egress_drop}) > 0)", "Egress")], "percent",
-        description="Drops divided by forwarded plus dropped packets.")
+        description="Drops divided by forwarded plus dropped packets.", interval="2m")
     add("SNAT allocation failures", [(nrate("cubesandbox_network_sandbox_snat_alloc_failures_total"), "Failures/s")], "ops",
-        description="A reason-specific subset of egress drops. Do not add this rate to the drop rate.")
+        description="A reason-specific subset of egress drops. Do not add this rate to the drop rate.", interval="2m")
     add("Egress throughput by sandbox", [(
         f"sum by (cluster, node, sandbox_ip) (8 * rate({nsel('cubesandbox_network_sandbox_egress_bytes_total', sandbox=True)}[$__rate_interval]))",
-        "Egress")], "bps", "table", full=True)
+        "Egress")], "bps", "table", full=True, interval="2m")
     add("Sessions", kind="row")
     add("Sessions in use", [(f"sum by (packet_class) ({nsel('cubesandbox_network_sessions_in_use', sandbox=True)})", "{{packet_class}}")],
         description="Surviving sessions. Classes are snat, l7_proxy, port_mapping, and hairpin.")
@@ -245,7 +251,7 @@ def network_dashboard():
     unused = nsel("cubesandbox_network_snat_ports_unused", snat=True)
     capacity = nsel("cubesandbox_network_snat_ports_capacity", snat=True)
     add("Unused ports / capacity", [(unused, "{{node}} {{snat_ip}} unused"), (capacity, "{{node}} {{snat_ip}} capacity")])
-    add("Port occupancy", [(f"100 * (1 - {unused} / {capacity})", "{{node}} {{snat_ip}}")], "percent",
+    add("Port occupancy", [(f"100 * (1 - {unused} / ({capacity} > 0))", "{{node}} {{snat_ip}}")], "percent",
         description="Node-IP-wide physical source-port occupancy. One port number can be reused for different destinations. Alert on allocation failures.")
     variable_list = [
         datasource_variable(),
@@ -256,6 +262,11 @@ def network_dashboard():
     ]
     links = [{"title": LEVELS[level] + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}",
               "includeVars": True, "keepTime": True, "targetBlank": False} for level in LEVELS]
+    links.append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components",
+                  "includeVars": False, "keepTime": True, "targetBlank": False})
+    links.append({"title": "Logs", "type": "link",
+                  "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&var-node=${node:percentencode}",
+                  "includeVars": False, "keepTime": True, "targetBlank": False})
     return dashboard_document("cubesandbox-network", "CubeSandbox · Network Metrics",
                               ["cubesandbox", "metrics", "network"], links, variable_list, panels)
 
@@ -265,7 +276,7 @@ COMPONENT_JOB = 'job="cubesandbox-components"'
 
 def components_dashboard():
     scope = f'{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}",component=~"${{component:regex}}"'
-    templating = [variables("cluster")[0],
+    templating = [datasource_variable(),
                   variable("cluster", "Cluster", f"label_values(up{{{COMPONENT_JOB}}}, cluster)"),
                   variable("node", "Node", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}"}}, node)', True),
                   variable("component", "Component", f'label_values(up{{{COMPONENT_JOB},cluster=~"${{cluster:regex}}",node=~"${{node:regex}}"}}, component)', True)]
@@ -307,10 +318,9 @@ def components_dashboard():
     links = [{"title": "Component logs", "type": "link", "url": "/d/cubesandbox-logs?var-cluster=${cluster:percentencode}&${node:queryparam}&${component:queryparam}",
               "includeVars": False, "keepTime": True, "targetBlank": False}]
     links += [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
-    return {"id": None, "uid": "cubesandbox-components", "title": "CubeSandbox · Component Metrics",
-            "schemaVersion": 39, "version": 1, "editable": True, "style": "dark", "timezone": "browser",
-            "tags": ["cubesandbox", "metrics", "components"], "refresh": "30s", "time": {"from": "now-1h", "to": "now"},
-            "timepicker": {}, "annotations": {"list": []}, "links": links, "templating": {"list": templating}, "panels": panels}
+    links.append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
+    return dashboard_document("cubesandbox-components", "CubeSandbox · Component Metrics",
+                              ["cubesandbox", "metrics", "components"], links, templating, panels)
 
 
 COMPONENT_LOG_ROW = "Component logs"
@@ -370,6 +380,7 @@ def simplify_logs(document, elasticsearch):
                         cy += child["gridPos"]["h"]
     document["links"] = [{"title": label + " metrics", "type": "link", "url": f"/d/cubesandbox-{level}", "includeVars": False, "keepTime": True, "targetBlank": False} for level, label in LEVELS.items()]
     document["links"].append({"title": "Component metrics", "type": "link", "url": "/d/cubesandbox-components", "includeVars": False, "keepTime": True, "targetBlank": False})
+    document["links"].append({"title": "Network metrics", "type": "link", "url": "/d/cubesandbox-network", "includeVars": False, "keepTime": True, "targetBlank": False})
     # Cluster and node come from every CubeSandbox stream, so nodes that run
     # only control-plane components are selectable too.
     for item in document["templating"]["list"]:

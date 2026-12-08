@@ -39,6 +39,14 @@
       "targetBlank": false
     },
     {
+      "title": "Component metrics",
+      "type": "link",
+      "url": "/d/cubesandbox-components",
+      "includeVars": false,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
       "title": "Network metrics",
       "type": "link",
       "url": "/d/cubesandbox-network",

@@ -287,7 +287,7 @@ kubectl get secret -n cube-system \
 | `observability.enabled` | `false` | 可观测性总开关 |
 | `observability.clusterId` | `cubesandbox` | 写入指标与日志的集群标签 |
 | `observability.backend.enabled` | `true` | 是否部署集群内 Prometheus、日志后端与 Grafana |
-| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 资源指标抓取周期（不得小于固定的 `10s` 超时） |
+| `observability.otelCollector.scrapeInterval` | `15s` | Cubelet 资源指标与组件指标抓取周期（不得小于固定的 `10s` 超时；`cubesandbox-network` 固定为 `30s`） |
 | `observability.otelCollector.cubeletMetricsTarget` | `""` | 默认发现同节点 Cubelet Pod；可设置静态目标 |
 | `observability.otelCollector.stateHostPath` | `/var/lib/cube-sandbox/otelcol-k8s` | 节点持久状态目录（游标、队列、WAL） |
 | `observability.metrics.otlpEndpoint` / `remoteWriteUrl` | `""` | 外部指标 OTLP/HTTP 或 Remote Write 地址（二选一） |
@@ -450,7 +450,7 @@ kubectl -n cube-system rollout status daemonset/cube-component-otelcol
 
 ### 内置 Grafana 看板
 
-浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **4 张指标看板 + 1 张日志看板**：
+浏览器访问 `http://<后端节点IP>:3001`（或通过 Kubernetes Service / port-forward 访问），内置 Grafana 自动预置 **5 张指标看板 + 1 张日志看板**：
 
 | 看板文件 | 用途 | 核心维度 |
 | --- | --- | --- |

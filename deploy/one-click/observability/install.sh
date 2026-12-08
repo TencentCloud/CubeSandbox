@@ -369,6 +369,7 @@ check_status() {
     echo " [SKIP] Cubelet Resource Metrics (127.0.0.1:9998 not listening on this host; version=${cubelet_ver})"
   fi
 
+  : > "${body_tmp}"
   http_code="$(curl -sS --max-time 5 -o "${body_tmp}" -w "%{http_code}" "http://127.0.0.1:9998/v1/metrics/network" 2>/dev/null || true)"
   http_code="${http_code:-000}"
   if [[ "${http_code}" == "200" ]]; then

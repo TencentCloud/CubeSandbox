@@ -119,12 +119,43 @@ class DashboardTests(unittest.TestCase):
         source = (ROOT / "Cubelet/network/plugin_metrics.go").read_text()
         metrics = set(re.findall(r'NewDesc\(\s*"(cubesandbox_network_[^"]+)"', source))
         self.assertEqual(len(metrics), 13)
-        doc = network_dashboard()
+        doc = json.loads((SOURCE / "cubesandbox-network.json").read_text())
+        self.assertEqual(doc, network_dashboard())
         expressions = "\n".join(target["expr"] for panel in doc["panels"] for target in panel.get("targets", []))
         self.assertTrue(metrics.issubset(set(re.findall(r"cubesandbox_network_[a-z_]+", expressions))))
+        rate_panels = 0
         for panel in doc["panels"]:
-            for target in panel.get("targets", []):
-                self.assertIn('job="cubesandbox-network"', target["expr"])
+            panel_exprs = [target["expr"] for target in panel.get("targets", [])]
+            for expr in panel_exprs:
+                self.assertIn('job="cubesandbox-network"', expr)
+            if any("rate(" in expr for expr in panel_exprs):
+                rate_panels += 1
+                # Network metrics scrape at 30s while one-click provisions Prometheus
+                # with timeInterval=5s ($__rate_interval=20s on default ranges).
+                self.assertEqual(panel.get("interval"), "2m", panel["title"])
+            if panel["title"] == "Port occupancy":
+                self.assertIn(" > 0)", panel_exprs[0])
+        self.assertEqual(rate_panels, 7)
+
+    def test_dashboard_cross_links(self):
+        all_dashboards = {
+            "cubesandbox-cluster": "cubesandbox-cluster.json",
+            "cubesandbox-node": "cubesandbox-node.json",
+            "cubesandbox-sandbox": "cubesandbox-sandbox.json",
+            "cubesandbox-components": "cubesandbox-components.json",
+            "cubesandbox-network": "cubesandbox-network.json",
+            "cubesandbox-logs": "cubesandbox-logs.json",
+            "cubesandbox-logs-es": "cubesandbox-logs-elasticsearch.json",
+        }
+        for name, filename in all_dashboards.items():
+            doc = json.loads((SOURCE / filename).read_text())
+            urls = [link["url"] for link in doc["links"]]
+            if name != "cubesandbox-network":
+                self.assertTrue(any(u.startswith("/d/cubesandbox-network") for u in urls), name)
+            if name != "cubesandbox-components":
+                self.assertTrue(any(u.startswith("/d/cubesandbox-components") for u in urls), name)
+            if not name.startswith("cubesandbox-logs"):
+                self.assertTrue(any(u.startswith("/d/cubesandbox-logs") for u in urls), name)
 
     def test_deployment_assets_are_wired(self):
         for filename in ("CubeObservability/Dockerfile", "deploy/one-click/build-release-bundle.sh",
