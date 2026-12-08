@@ -9,7 +9,7 @@ lang: zh-CN
 
 本页说明 CubeSandbox 集群的主要计算节点操作：查看节点兼容性、管理机型与节点标签，以及增加、隔离、删除节点。
 
-> cubeopscli 默认访问本地 127.0.0.1:3010 的 CubeOps 服务，对于 Terraform 集群版等分离部署的方案，可以使用 `--address` 和 `--port` 参数指定控制面地址。
+> cubeopscli 默认访问本地 127.0.0.1:3010 的 CubeOps 服务。分离部署时可以用 `--address` 和 `--port` 指定控制面地址。
 
 可以通过以下命令确认节点 ID 和当前状态：
 
@@ -30,7 +30,7 @@ CubeSandbox 将计算节点的稳定身份标识（`node_id` / `InstanceID`）�
 
 1. **`node_id`（稳定节点标识）**：
    1. `CUBE_SANDBOX_NODE_ID`——最高优先级，可为任意稳定标识。在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `spec.nodeName`，因此同一宿主机上 `cube-node` Pod 重启或重建后 `node_id` 保持不变。
-   2. `CUBE_SANDBOX_NODE_IP`——当未设置 `CUBE_SANDBOX_NODE_ID` 时使用（一键安装 / systemd / Terraform 物理机部署默认走此路径，节点静态 IP 直接作为 `node_id`）。
+   2. `CUBE_SANDBOX_NODE_IP`——当未设置 `CUBE_SANDBOX_NODE_ID` 时使用（一键安装 / systemd 默认走此路径，节点静态 IP 直接作为 `node_id`）。
    3. 自动探测的主网卡非回环 IPv4（默认路由网卡 → 出站探测 IPv4 → 首个非回环 IPv4）——以上两个环境变量均未设置时的兜底。
 2. **Endpoint IP（可拨号的 `HostIP`）**：
    1. `CUBE_SANDBOX_ENDPOINT_IP`——在 Kubernetes Helm 部署中，Chart 通过 Downward API 默认注入 `status.podIP`。

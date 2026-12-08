@@ -26,7 +26,6 @@ Each deployment path exposes the toggle as a configuration knob (all default to 
 
 - **one-click (docker compose):** set `CUBE_PROXY_METRICS_ENABLE=1` (and optionally `CUBE_PROXY_METRICS_LISTEN`) in your `.env` before running the installer.
 - **Helm chart:** set `cubeProxy.metrics.enabled=true` (and optionally `cubeProxy.metrics.listen`) in your values.
-- **Terraform (TKE):** set `cube_proxy_metrics_enabled = true` (and optionally `cube_proxy_metrics_listen`) in your tfvars.
 
 ## Metrics listener
 

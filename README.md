@@ -108,8 +108,7 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
     <td valign="top">
       <strong>v0.5: AutoPause, Terraform deployer, ARM64 &amp; network policy hardening</strong><br/>
       <b>AutoPause/AutoResume</b> — idle sandboxes auto-suspend and wake on the next request. <b>Terraform one-click cluster deploy</b> <b>ARM64</b> native full-stack support <b>network policy hardening</b> — per-sandbox traffic tokens, policy-routing egress.<br/>
-      <a href="./docs/changelog/v0.5.0.md">Changelog →</a> ·
-      <a href="./docs/guide/tencentcloud-terraform-deploy.md">Terraform deploy →</a>
+      <a href="./docs/changelog/v0.5.0.md">Changelog →</a>
     </td>
   </tr>
   <tr>

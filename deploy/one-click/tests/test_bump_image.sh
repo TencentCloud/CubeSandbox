@@ -164,13 +164,13 @@ if check "${TARGET}"; then fail "reverse scan should catch a stray yaml tag"; fi
 if check "${TARGET}"; then fail "reverse scan should catch a stray VERSION:- tag"; fi
 (cd "${WORK}" && rm -f stray.sh && git reset -q -- stray.sh 2>/dev/null || true)
 
-# 4. a non-image v-semver is left untouched by bump (variables.tf line guard).
+# 4. a non-image v-semver is left untouched by bump (values.yaml only rewrites tag:).
 (cd "${WORK}" && printf '\nrequired_version = "~> v1.2.0"\n' \
-	>>deploy/one-click/terraform/tencentcloud/variables.tf)
+	>>deploy/kubernetes/chart/values.yaml)
 bump "${TARGET}" || fail "bump ${TARGET} failed"
 if ! grep -q 'required_version = "~> v1.2.0"' \
-	"${WORK}/deploy/one-click/terraform/tencentcloud/variables.tf"; then
-	fail "bump must not rewrite a non-image semver in variables.tf"
+	"${WORK}/deploy/kubernetes/chart/values.yaml"; then
+	fail "bump must not rewrite a non-image semver in values.yaml"
 fi
 
 # 5. malformed version is rejected with a usage error (exit 2), not treated as a tag.

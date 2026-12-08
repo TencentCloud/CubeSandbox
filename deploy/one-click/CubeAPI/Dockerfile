@@ -9,8 +9,6 @@
 #
 #   docker build -f CubeAPI/Dockerfile -t cube-api:TAG CubeAPI/
 #
-# See terraform/tencentcloud/build_images.sh.
-#
 # The prebuilt binary is dynamically linked against glibc, so the runtime image
 # must be glibc-based (ubuntu), not musl-based (alpine). On alpine the kernel
 # cannot find the ELF interpreter and exec fails with "no such file or

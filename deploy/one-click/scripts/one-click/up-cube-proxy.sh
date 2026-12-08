@@ -119,7 +119,7 @@ CUBE_PROXY_REGISTRY_REDIS_HOST="${CUBE_PROXY_REGISTRY_REDIS_HOST:-${CUBE_PROXY_R
 CUBE_PROXY_REGISTRY_REDIS_PORT="${CUBE_PROXY_REGISTRY_REDIS_PORT:-${CUBE_PROXY_REDIS_PORT}}"
 CUBE_PROXY_REGISTRY_REDIS_PASSWORD="${CUBE_PROXY_REGISTRY_REDIS_PASSWORD:-${CUBE_PROXY_REDIS_PASSWORD}}"
 # Prefer CUBE_EXTERNAL_REDIS_DB; keep legacy per-component knobs as fallback
-# for hand-written / Terraform envs that still set them alone.
+# for hand-written envs that still set them alone.
 if [[ -z "${CUBE_EXTERNAL_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REGISTRY_REDIS_DB:-}" ]]; then

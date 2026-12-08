@@ -792,8 +792,7 @@ mkdir -p \
   "${PACKAGE_ROOT}/scripts/cube-jfs" \
   "${PACKAGE_ROOT}/scripts/logrotate" \
   "${PACKAGE_ROOT}/scripts/cube-egress" \
-  "${PACKAGE_ROOT}/cube-egress" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud"
+  "${PACKAGE_ROOT}/cube-egress"
 
 copy_file "${CORE_BIN_DIR}/cubevsmapdump" "${PACKAGE_ROOT}/cube-vs/network/bin/cubevsmapdump"
 
@@ -804,8 +803,7 @@ copy_dir_contents "${SCRIPT_DIR}/CubeAPI" "${PACKAGE_ROOT}/CubeAPI"
 copy_file "${CORE_BIN_DIR}/cube-api" "${PACKAGE_ROOT}/CubeAPI/bin/cube-api"
 
 # Lay down the one-click CubeOps package Dockerfile first, then copy the binary
-# on top so terraform/tencentcloud/build_images.sh can build cube-ops from the
-# extracted sandbox-package without the full source tree.
+# on top so the Dockerfile and the binary coexist in the package.
 copy_dir_contents "${SCRIPT_DIR}/CubeOps" "${PACKAGE_ROOT}/CubeOps"
 copy_file "${CORE_BIN_DIR}/cubeops" "${PACKAGE_ROOT}/CubeOps/bin/cubeops"
 copy_file "${CORE_BIN_DIR}/cubeopscli" "${PACKAGE_ROOT}/CubeOps/bin/cubeopscli"
@@ -832,9 +830,7 @@ chmod +x "${PACKAGE_ROOT}/CubeMaster/docker-install-volume-deps.sh"
 # templates in-process (every template-from-image build is forwarded to TC,
 # with no local fallback) -- a disabled TC would fail every build.
 # Same ordering as CubeMaster: the package Dockerfile lands first so the
-# copy_dir_contents wipe cannot remove the binary copied on top, and
-# terraform/tencentcloud/build_images.sh can build cube-templatecenter from
-# the extracted sandbox-package without the full source tree.
+# copy_dir_contents wipe cannot remove the binary copied on top.
 copy_dir_contents "${SCRIPT_DIR}/CubeTemplateCenter" "${PACKAGE_ROOT}/CubeTemplateCenter"
 copy_file "${CORE_BIN_DIR}/templatecenter" "${PACKAGE_ROOT}/CubeTemplateCenter/bin/templatecenter"
 # The repo-root CubeTemplateCenter/conf.yaml is the Helm template (its db/redis/
@@ -904,11 +900,7 @@ copy_dir_contents "${CUBE_COREDNS_TEMPLATE_DIR}" "${PACKAGE_ROOT}/coredns"
 copy_dir_contents "${CUBE_WEBUI_TEMPLATE_DIR}" "${PACKAGE_ROOT}/webui"
 copy_dir_contents "${CUBE_SYSTEMD_TEMPLATE_DIR}" "${PACKAGE_ROOT}/systemd"
 # cube-proxy runtime pulls a pre-published image (CubeProxy/Makefile `make
-# push` → cube-sandbox-{int,cn}.tencentcloudcr.com). build-context is still
-# shipped so terraform/tencentcloud/build_images.sh can rebuild into a private
-# TCR when TENCENTCLOUD_USE_TCR=true.
-copy_dir_contents "${CUBE_PROXY_SOURCE_DIR}" "${PACKAGE_ROOT}/cubeproxy/build-context"
-rm -f "${PACKAGE_ROOT}/cubeproxy/build-context/Makefile"
+# push` → cube-sandbox-{int,cn}.tencentcloudcr.com).
 generate_cube_proxy_nginx_template \
   "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
   "${PACKAGE_ROOT}/cubeproxy/nginx.conf.template"
@@ -987,41 +979,6 @@ else
   log "WARN: ONE_CLICK_S3LVOL_DIR not set; CubeS3lvol omitted from sandbox-package"
 fi
 
-copy_dir_contents "${SCRIPT_DIR}/terraform/tencentcloud" "${PACKAGE_ROOT}/terraform/tencentcloud"
-# Strip any developer-local terraform state / kubeconfig / SSH keys / TLS
-# material / saved credentials so they never ship inside sandbox-package either.
-rm -rf \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.terraform" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.bin" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.kube" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/.ssh" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/cubeproxy-certs"
-# .env holds the operator's saved selections INCLUDING passwords (mode 600); it
-# must never end up in a published tarball. Match every secret-bearing pattern
-# the deployer's .gitignore anticipates (.env / .env.* / *.pem / *.key /
-# credentials* / *.tfvars[.json] / state).
-find "${PACKAGE_ROOT}/terraform/tencentcloud" -maxdepth 1 -type f \
-  \( -name "*.tfstate" -o -name "*.tfstate.*" -o -name ".terraform.lock.hcl" \
-     -o -name ".env" -o -name ".env.*" -o -name "*.pem" -o -name "*.key" \
-     -o -name "credentials*" -o -name "*.tfvars" -o -name "*.tfvars.json" \) -delete 2>/dev/null || true
-# tke-addons.tf renders cube-webui's nginx config from webui-nginx.conf; it is
-# not maintained separately but derived from the canonical webui/nginx.conf so
-# the two never drift.
-copy_file "${CUBE_WEBUI_TEMPLATE_DIR}/nginx.conf" "${PACKAGE_ROOT}/terraform/tencentcloud/webui-nginx.conf"
-# tke-addons.tf also mounts cube-proxy's nginx.conf; render the Terraform copy
-# with placeholders so the Kubernetes deployment can bind the admin listener on
-# the Pod IP while preserving CubeProxy/nginx.conf as the canonical source.
-generate_cube_proxy_nginx_template \
-  "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
-  "${PACKAGE_ROOT}/terraform/tencentcloud/cubeproxy-nginx.conf"
-# Verify the terraform deployer actually shipped (mirrors the guarding done for
-# the other components), so a renamed/emptied source dir fails the build loudly
-# instead of producing a bundle with an absent/broken deployer.
-for _tf in create.sh destroy.sh build_images.sh lib-state-sync.sh lib-phases.sh \
-  main.tf variables.tf tke-addons.tf query_outputs.tf webui-nginx.conf cubeproxy-nginx.conf; do
-  ensure_file "${PACKAGE_ROOT}/terraform/tencentcloud/${_tf}"
-done
-
 # Ship the one-click/systemd deployment scripts and the separately owned
 # CubeObservability dashboard assets inside sandbox-package.
 copy_dir_contents "${SCRIPT_DIR}/observability" "${PACKAGE_ROOT}/observability"
@@ -1053,7 +1010,6 @@ find "${PACKAGE_ROOT}/scripts/logrotate" -type f -name "*.sh" -exec chmod +x {} 
 find "${PACKAGE_ROOT}/scripts/common" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-diag" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-egress" -type f -name "*.sh" -exec chmod +x {} \;
-find "${PACKAGE_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/observability" -type f -name "*.sh" -exec chmod +x {} \;
 
 mkdir -p "$(dirname "${PACKAGE_TAR}")"
@@ -1075,46 +1031,8 @@ copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${DIST_ROOT}/scripts/common"
 copy_file "${PACKAGE_TAR}" "${DIST_ROOT}/assets/package/sandbox-package.tar.gz"
 copy_file "${KERNEL_ARTIFACT_ZIP}" "${DIST_ROOT}/assets/kernel-artifacts/cube-kernel-scf.zip"
 
-# Ship the Tencent Cloud terraform cluster deployer at the bundle top level so
-# that, right after `tar xzf cube-sandbox-one-click-<version>.tar.gz`, the user
-# can run:
-#     cd cube-sandbox-one-click-<version>
-#     ./terraform/tencentcloud/create.sh
-# to spin up a clustered CubeSandbox (TKE control plane + CVM compute nodes).
-# The same files are also embedded inside sandbox-package (consumed by the
-# jumpserver-side build_images.sh), but those stay buried in the inner package
-# until it is extracted; surfacing them here makes the deployer reachable.
-copy_dir_contents "${SCRIPT_DIR}/terraform/tencentcloud" "${DIST_ROOT}/terraform/tencentcloud"
-# Never leak a developer's local terraform state, kubeconfig, SSH keys,
-# TLS material or saved credentials (.env) into the release; create.sh
-# regenerates them.
-rm -rf \
-  "${DIST_ROOT}/terraform/tencentcloud/.terraform" \
-  "${DIST_ROOT}/terraform/tencentcloud/.bin" \
-  "${DIST_ROOT}/terraform/tencentcloud/.kube" \
-  "${DIST_ROOT}/terraform/tencentcloud/.ssh" \
-  "${DIST_ROOT}/terraform/tencentcloud/cubeproxy-certs"
-find "${DIST_ROOT}/terraform/tencentcloud" -maxdepth 1 -type f \
-  \( -name "*.tfstate" -o -name "*.tfstate.*" -o -name ".terraform.lock.hcl" \
-     -o -name ".env" -o -name ".env.*" -o -name "*.pem" -o -name "*.key" \
-     -o -name "credentials*" -o -name "*.tfvars" -o -name "*.tfvars.json" \) -delete 2>/dev/null || true
-# Derive cube-webui's nginx config from the canonical webui/nginx.conf (see the
-# sandbox-package copy above) so create.sh can apply tke-addons.tf straight from
-# the extracted bundle without the source tree present.
-copy_file "${CUBE_WEBUI_TEMPLATE_DIR}/nginx.conf" "${DIST_ROOT}/terraform/tencentcloud/webui-nginx.conf"
-# Ship the placeholder-rendered cube-proxy nginx config for Terraform too.
-generate_cube_proxy_nginx_template \
-  "${CUBE_PROXY_SOURCE_DIR}/nginx.conf" \
-  "${DIST_ROOT}/terraform/tencentcloud/cubeproxy-nginx.conf"
-# Verify the top-level terraform deployer copy shipped intact too.
-for _tf in create.sh destroy.sh build_images.sh lib-state-sync.sh lib-phases.sh \
-  main.tf variables.tf tke-addons.tf query_outputs.tf webui-nginx.conf cubeproxy-nginx.conf; do
-  ensure_file "${DIST_ROOT}/terraform/tencentcloud/${_tf}"
-done
-find "${DIST_ROOT}/terraform" -type f -name "*.sh" -exec chmod +x {} \;
-
 # Surface the deployment scripts and CubeObservability assets at the bundle
-# top level beside ./install.sh and ./terraform/tencentcloud/create.sh.
+# top level beside ./install.sh.
 copy_dir_contents "${SCRIPT_DIR}/observability" "${DIST_ROOT}/observability"
 copy_dir_contents "${ROOT_DIR}/CubeObservability" "${DIST_ROOT}/CubeObservability"
 for _mf in \

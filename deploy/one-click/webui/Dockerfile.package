@@ -9,8 +9,6 @@
 # webui/ directory, so it builds straight from an extracted release bundle:
 #
 #   docker build -f webui/Dockerfile.package -t cube-webui:TAG webui/
-#
-# See terraform/tencentcloud/build_images.sh.
 FROM cube-sandbox-image.tencentcloudcr.com/opensource/openresty:1.21.4.1-6-alpine-fat
 
 RUN sed -i 's#https\?://dl-cdn.alpinelinux.org#http://mirrors.tencent.com#g' /etc/apk/repositories \
@@ -18,11 +16,10 @@ RUN sed -i 's#https\?://dl-cdn.alpinelinux.org#http://mirrors.tencent.com#g' /et
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone
 
-# Default upstreams baked into the image's nginx.conf. In the TKE deployment
-# these are overridden by the cube-webui-nginx-conf ConfigMap mount (see
-# terraform/tencentcloud/tke-addons.tf); for standalone `docker run` use
-# --build-arg WEB_UI_UPSTREAM=... / --build-arg SANDBOX_PROXY_UPSTREAM=... or
-# mount a custom nginx.conf. Both placeholders MUST be substituted, otherwise
+# Default upstreams baked into the image's nginx.conf. For standalone
+# `docker run`, use --build-arg WEB_UI_UPSTREAM=... /
+# --build-arg SANDBOX_PROXY_UPSTREAM=... or mount a custom nginx.conf.
+# Both placeholders MUST be substituted, otherwise
 # nginx rejects the leftover literal with "invalid URL prefix".
 #   WEB_UI_UPSTREAM        → cubeops    (the /health backend, port 3010)
 #   SANDBOX_PROXY_UPSTREAM → cube-proxy (the /sandbox/ backend, port 80)

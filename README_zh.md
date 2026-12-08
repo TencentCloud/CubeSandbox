@@ -108,8 +108,7 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
     <td valign="top">
       <strong>v0.5：自动暂停恢复、Terraform 一键集群、ARM64 全栈支持、沙箱网络策略增强</strong><br/>
       <b>自动暂停恢复</b> — 闲置沙箱自动暂停，新请求到达时毫秒级唤醒。<b>Terraform 一键集群部署</b> <b>ARM64</b> 全栈原生支持 <b>沙箱网络策略增强</b> — 流量令牌鉴权、出向策略路由。<br/>
-      <a href="./docs/zh/changelog/v0.5.0.md">更新日志 →</a> ·
-      <a href="./docs/zh/guide/tencentcloud-terraform-deploy.md">Terraform 部署 →</a>
+      <a href="./docs/zh/changelog/v0.5.0.md">更新日志 →</a>
     </td>
   </tr>
   <tr>

@@ -1716,9 +1716,9 @@ remove_obsolete_network_agent_unit() {
 }
 
 # The TC unit was renamed to cube-sandbox-cube-templatecenter.service to match
-# the cube-templatecenter naming used by the image, the Helm chart, and
-# terraform. Remove the pre-rename unit so an upgrade does not leave two units
-# managing the same process.
+# the cube-templatecenter naming used by the image and the Helm chart. Remove
+# the pre-rename unit so an upgrade does not leave two units managing the same
+# process.
 remove_obsolete_templatecenter_unit() {
   local unit="cube-sandbox-cubetemplatecenter.service"
   systemctl disable --now "${unit}" >/dev/null 2>&1 || true

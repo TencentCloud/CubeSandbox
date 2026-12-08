@@ -9,7 +9,7 @@
 #
 #   docker build -f CubeTemplateCenter/Dockerfile -t cube-templatecenter:TAG CubeTemplateCenter/
 #
-# See terraform/tencentcloud/build_images.sh. The runtime toolset mirrors the
+# The runtime toolset mirrors the
 # repo-root release image (CubeTemplateCenter/docker/Dockerfile).
 FROM ubuntu:24.04
 

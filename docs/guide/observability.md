@@ -61,7 +61,6 @@ Each node's OTel Collector exports metrics and logs through independent pipeline
 | **Standalone install** (independent of one-click/Helm) | Local systemd service | Supports full stack (`all`), backend-only (`backend`), or Collector-only (`cvm`) | Managed directly via `deploy/one-click/observability/install.sh` |
 
 ::: info Notes
-- Terraform deployment does not include observability installation.
 - Repository ownership: Grafana image and dashboards live in `CubeObservability/`; one-click/systemd scripts in `deploy/one-click/observability/`; Helm chart templates and values in `deploy/kubernetes/chart/`.
 :::
 

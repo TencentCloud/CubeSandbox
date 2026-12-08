@@ -45,9 +45,6 @@
 # CubeS3lvol: S3/COS-backed block storage (s3lvol)
 /CubeS3lvol/ @changpe1
 
-# Terraform deployment
-/deploy/one-click/terraform/ @lkml-likexu @tinklone
-
 # CI / test cases / examples
 /.github/workflows/ @tinklone
 /examples/ @tinklone

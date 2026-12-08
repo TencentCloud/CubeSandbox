@@ -13,7 +13,7 @@ const (
 	// public HTTP port.
 	TemplateCallbackTokenHeader = "X-Cube-Template-Callback-Token"
 	// TemplateCallbackTokenEnv is the environment variable both sides read the
-	// shared secret from. The chart, one-click installer and Terraform always
+	// shared secret from. The chart and one-click installer always
 	// generate one; when it is unset both ends fail CLOSED (the callback and
 	// TC's internal API refuse all calls) unless the operator explicitly opts
 	// into token-less mode via TemplateCallbackInsecureNoTokenEnv.

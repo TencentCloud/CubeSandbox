@@ -26,7 +26,6 @@ CUBE_PROXY_METRICS_ENABLE=1
 
 - **one-click（docker compose）**：运行安装脚本前，在 `.env` 中设置 `CUBE_PROXY_METRICS_ENABLE=1`（可选 `CUBE_PROXY_METRICS_LISTEN`）。
 - **Helm chart**：在 values 中设置 `cubeProxy.metrics.enabled=true`（可选 `cubeProxy.metrics.listen`）。
-- **Terraform（TKE）**：在 tfvars 中设置 `cube_proxy_metrics_enabled = true`（可选 `cube_proxy_metrics_listen`）。
 
 ## 指标监听器
 

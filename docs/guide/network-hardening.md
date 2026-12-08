@@ -81,8 +81,8 @@ or a firewall rule instead.
 returns a sandbox's `nodeIP:hostPort`. While it is off the lookup answers 403.
 Keep it off unless you use host-port
 [sandbox-to-sandbox access](./sandbox-to-sandbox.md). Helm sets it with
-`controlPlane.api.allowGetHostPort`, the Tencent Cloud Terraform deployment with
-`TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT`.
+`controlPlane.api.allowGetHostPort`. One-click sets
+`CUBE_API_ALLOW_GET_HOST_PORT`.
 
 ::: warning
 This switch only hides the address and is not a security boundary. CubeVS

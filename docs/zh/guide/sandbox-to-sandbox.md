@@ -149,8 +149,7 @@ B 用按上文声明了服务端口的模板创建。调用方在 Host 头里指
   `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
   返回 **403**。安装时开启：
   - one-click：在 `.env` 中设置 `CUBE_API_ALLOW_GET_HOST_PORT=true`；
-  - Helm：设置 `controlPlane.api.allowGetHostPort: true`；
-  - 腾讯云 Terraform：设置 `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`。
+  - Helm：设置 `controlPlane.api.allowGetHostPort: true`。
 
 > **这不是安全边界。** 该开关只决定 API 是否返回 `nodeIP:hostPort` 地址，
 > 并不会关闭 hostPort：CubeVS 接受任何能访问节点 IP 的来源发往 hostPort

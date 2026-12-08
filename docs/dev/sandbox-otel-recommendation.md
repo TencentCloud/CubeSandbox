@@ -118,9 +118,8 @@ The shared log contract includes:
 
 The supported one-click and Kubernetes entry points are disabled by default.
 Enable with `ONE_CLICK_ENABLE_OBSERVABILITY=1` or
-`observability.enabled=true`. Terraform-managed observability deployment is not
-included. See the [observability guide](../guide/observability.md) for shared
-settings and installation commands.
+`observability.enabled=true`. See the [observability guide](../guide/observability.md)
+for shared settings and installation commands.
 
 ## 6. Grafana
 

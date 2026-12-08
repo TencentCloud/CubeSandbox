@@ -12,7 +12,6 @@
 |----------|------|
 | one-click / systemd | `/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` |
 | 源码配置模板 | `configs/single-node/cubemaster.yaml` |
-| Terraform / TKE | `tke-addons.tf` 中的 `kubernetes_secret.cubemaster_conf` |
 | Helm chart | `chart/files/cube-master/conf.yaml`（渲染为 Secret） |
 
 修改后重启或滚动更新 cube-master 使其生效。

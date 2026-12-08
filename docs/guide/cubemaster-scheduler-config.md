@@ -12,7 +12,6 @@ Scheduler configuration lives in CubeMaster's `conf.yaml`. Location per deployme
 |------------|----------|
 | one-click / systemd | `/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` |
 | source config template | `configs/single-node/cubemaster.yaml` |
-| Terraform / TKE | `kubernetes_secret.cubemaster_conf` in `tke-addons.tf` |
 | Helm chart | `chart/files/cube-master/conf.yaml` (rendered into a Secret) |
 
 Restart or roll cube-master after editing.

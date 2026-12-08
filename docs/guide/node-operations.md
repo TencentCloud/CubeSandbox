@@ -9,7 +9,7 @@ For day-to-day node management, use the `cubeopscli` CLI on the control node, or
 
 This page covers the main compute-node operations in a CubeSandbox cluster: inspecting node compatibility, managing machine types and node labels, and adding, isolating, or deleting nodes.
 
-> `cubeopscli` reaches the CubeOps service at `127.0.0.1:3010` by default. For split deployments such as the Terraform cluster edition, point it at the control-plane address with `--address` and `--port`.
+> `cubeopscli` reaches the CubeOps service at `127.0.0.1:3010` by default. For a split deployment, point it at the control-plane address with `--address` and `--port`.
 
 Use the following commands to confirm node IDs and the current state:
 
@@ -30,7 +30,7 @@ On startup, `cubelet` resolves its identity in the following precedence order (`
 
 1. **`node_id` (stable node identity)**:
    1. `CUBE_SANDBOX_NODE_ID` — highest priority; can be any stable identifier. In Kubernetes Helm deployments, the chart injects `spec.nodeName` via the Downward API so `node_id` stays unchanged across `cube-node` Pod restarts or recreations on the same Kubernetes node.
-   2. `CUBE_SANDBOX_NODE_IP` — used when `CUBE_SANDBOX_NODE_ID` is unset (the default in one-click / systemd / Terraform bare-metal deployments, where the host IP is static and doubles as `node_id`).
+   2. `CUBE_SANDBOX_NODE_IP` — used when `CUBE_SANDBOX_NODE_ID` is unset (the default in one-click / systemd deployments, where the host IP is static and doubles as `node_id`).
    3. Auto-detected primary non-loopback IPv4 address (default route interface → outbound IPv4 → first non-loopback IPv4) when neither environment variable is set.
 2. **Endpoint IP (dialable `HostIP`)**:
    1. `CUBE_SANDBOX_ENDPOINT_IP` — in Kubernetes Helm deployments, the chart injects `status.podIP` via the Downward API.

@@ -8,8 +8,6 @@
 # extracted one-click release bundle:
 #
 #   docker build -f CubeOps/Dockerfile -t cube-ops:TAG CubeOps/
-#
-# See terraform/tencentcloud/build_images.sh.
 FROM ubuntu:24.04
 
 RUN apt-get update \

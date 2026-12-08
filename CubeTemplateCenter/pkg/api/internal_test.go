@@ -157,8 +157,8 @@ func TestInternalAPIRequiresTokenWhenConfigured(t *testing.T) {
 	}
 }
 
-// With no token configured the endpoint fails closed: the chart, one-click
-// installer and Terraform all generate the secret on both sides, so an unset
+// With no token configured the endpoint fails closed: the chart and one-click
+// installer generate the secret on both sides, so an unset
 // token is a misconfiguration. Every call — with or without a header — gets
 // 503 rather than anonymous access to build submit / artifact delete.
 func TestInternalAPIClosedWhenTokenUnset(t *testing.T) {

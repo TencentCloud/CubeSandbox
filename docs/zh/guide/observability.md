@@ -61,7 +61,6 @@ flowchart LR
 | **独立安装**（不依赖 one-click/Helm） | 本机 systemd 服务 | 支持全栈（`all`）、纯后端（`backend`）或纯采集器（`cvm`） | 通过 `deploy/one-click/observability/install.sh` 直接管理 |
 
 ::: info 说明
-- Terraform 集群部署不包含可观测性安装。
 - 源码目录职责：Grafana 镜像与看板源文件位于 `CubeObservability/`；one-click/systemd 安装器位于 `deploy/one-click/observability/`；Helm 模板与配置位于 `deploy/kubernetes/chart/`。
 :::
 

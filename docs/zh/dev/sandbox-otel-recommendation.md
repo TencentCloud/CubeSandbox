@@ -150,7 +150,7 @@ receivers:
 - one-click：`.env` 中 `ONE_CLICK_ENABLE_OBSERVABILITY=1`
 - Helm：`--set observability.enabled=true`
 
-Terraform 部署不包含可观测性安装。日志后端通过
+日志后端通过
 `CUBE_LOGS_BACKEND=loki|elasticsearch`（one-click/systemd）或
 `observability.logs.backend`（Helm）选择。一次只启用一个日志后端。
 

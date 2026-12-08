@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Single source of truth for the release image tag hard-coded across the
-# one-click deployment surface (terraform defaults, systemd launcher, env
+# one-click deployment surface (systemd launcher, env
 # examples, CubeEgress Makefile, install docs), the Helm chart defaults
 # (deploy/kubernetes/chart/values.yaml component image tags and Chart.yaml
 # version / appVersion), and the kubernetes image-build docs / usage examples
@@ -98,28 +98,11 @@ edit_expr() {
 		deploy/one-click/scripts/one-click/up-cube-proxy.sh)
 		echo "s{:${PERL_SEMVER}}{:\$ENV{VER}}g"
 		;;
-	deploy/one-click/terraform/tencentcloud/variables.tf)
-		# Only rewrite semvers on image-tag `default` lines (the bare image_tag
-		# default and the fully-qualified per-component image defaults), so an
-		# unrelated v-prefixed semver added later (e.g. a provider constraint)
-		# is left untouched.
-		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /^\\s*default\\s*=.*(?:\"v\\d|:v\\d)/;"
-		;;
-	deploy/one-click/terraform/tencentcloud/create.sh | \
-		deploy/one-click/README.md | \
-		deploy/one-click/README_zh.md | \
-		docs/guide/tencentcloud-terraform-deploy.md | \
-		docs/zh/guide/tencentcloud-terraform-deploy.md)
-		# Only touch the image-tag defaults/examples (:- fallbacks, select_env
-		# positional default, generated env template, `TAG=vX`), never other
-		# semvers that may live in these files.
+	deploy/one-click/README.md | \
+		deploy/one-click/README_zh.md)
+		# Only touch image-tag examples (`CUBE_IMAGE_TAG`), never other semvers
+		# that may live in these files.
 		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /CUBE_IMAGE_TAG/;"
-		;;
-	deploy/one-click/terraform/tencentcloud/build_images.sh)
-		echo "s{(TAG:-)${PERL_SEMVER}}{\$1\$ENV{VER}}g"
-		;;
-	deploy/one-click/terraform/tencentcloud/env.example)
-		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /IMAGE/;"
 		;;
 	deploy/kubernetes/chart/values.yaml)
 		# Only rewrite unquoted release tags (tag: vX.Y.Z). Third-party pins
@@ -173,14 +156,8 @@ FILES=(
 	deploy/one-click/scripts/one-click/up-cube-lifecycle-manager.sh
 	CubeProxy/Makefile
 	deploy/one-click/scripts/one-click/up-cube-proxy.sh
-	deploy/one-click/terraform/tencentcloud/variables.tf
-	deploy/one-click/terraform/tencentcloud/create.sh
-	deploy/one-click/terraform/tencentcloud/build_images.sh
-	deploy/one-click/terraform/tencentcloud/env.example
 	deploy/one-click/README.md
 	deploy/one-click/README_zh.md
-	docs/guide/tencentcloud-terraform-deploy.md
-	docs/zh/guide/tencentcloud-terraform-deploy.md
 	deploy/kubernetes/chart/values.yaml
 	deploy/kubernetes/chart/Chart.yaml
 	deploy/kubernetes/chart/runtime-values.example.yaml

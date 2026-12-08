@@ -166,9 +166,9 @@ endpoint therefore requires a shared secret: TC sends
 `X-Cube-Template-Callback-Token`, CubeMaster compares it against
 `CUBE_TEMPLATE_CALLBACK_TOKEN` in constant time and rejects mismatches with
 401. Both ends fail closed when the variable is unset (503) — Helm
-(auto-generated `cube-template-callback-token` Secret key), one-click
-(generated into `.one-click.env`), and terraform (`random_password`) all wire
-it by default, so unset means misconfiguration; the only exception is the
+(auto-generated `cube-template-callback-token` Secret key) and one-click
+(generated into `.one-click.env`) wire it by default, so unset means
+misconfiguration; the only exception is the
 explicit single-binary-dev opt-in `CUBE_TEMPLATE_CALLBACK_INSECURE_NO_TOKEN=true`.
 Both the Master callback route and TC's internal routes are registered
 outside `GinRequestMiddleware`, so `checkAuth` can never answer them with an
@@ -386,8 +386,7 @@ TC writes the ext4 and CubeMaster serves it to cubelet over
 directory. one-click: same host filesystem. Helm: the same PVC (ReadWriteOnce
 is per-node, so the chart pins TC to master's node via required podAffinity;
 `colocateWithMaster=false` requires a genuinely shared ReadWriteMany volume).
-terraform: shared CFS when enabled, otherwise pod-local emptyDir with
-single-replica co-location. Because the directory is shared, a path recorded
+Because the directory is shared, a path recorded
 at build time remains valid for the reconciler even if TC has restarted since.
 
 When the object store is the durable copy, the ext4 TC writes is not one: it is

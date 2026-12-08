@@ -9,7 +9,6 @@
 #
 #   docker build -f CubeMaster/Dockerfile -t cubemaster:TAG CubeMaster/
 #
-# See terraform/tencentcloud/build_images.sh.
 #
 # The prebuilt cubemaster binary is a default `go build` (cgo-enabled) artifact
 # dynamically linked against glibc, so the runtime image must be glibc-based
