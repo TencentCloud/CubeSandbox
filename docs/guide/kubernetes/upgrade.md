@@ -212,8 +212,9 @@ This chart defaults `controlPlane.logs.console.enabled` to `true` (see the
 `controlPlane.logs` note in `values.yaml`). Upgrading a release that predates
 this switch rolls all five control-plane Deployments (CubeMaster, CubeAPI,
 CubeOps, CubeTemplateCenter, and CubeProxy). Plan the change so in-flight
-TemplateCenter builds and CubeProxy streams are not interrupted, or set the
-switch explicitly before the upgrade.
+TemplateCenter builds and CubeProxy streams are not interrupted, and expect
+RWO `fs` CubeOps to be briefly recreated; alternatively, set the switch
+explicitly before the upgrade.
 
 Component images must support the console switches (`CUBE_*_LOG_CONSOLE` for
 CubeAPI/CubeOps/CubeProxy and `log.console` in the Master/TemplateCenter

@@ -212,7 +212,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 `values.yaml` 中的 `controlPlane.logs` 说明）。从尚未包含该开关的版本升级时，
 会滚动全部 5 个控制面 Deployment（CubeMaster、CubeAPI、CubeOps、
 CubeTemplateCenter 和 CubeProxy）。请据此安排升级，避免中断正在进行的
-TemplateCenter 构建与 CubeProxy 连接，或在升级前显式设置该开关。
+TemplateCenter 构建与 CubeProxy 连接，并预留 RWO `fs` CubeOps 的短暂重建
+时间；也可以在升级前显式设置该开关。
 
 组件镜像必须支持控制台开关（CubeAPI/CubeOps/CubeProxy 的
 `CUBE_*_LOG_CONSOLE`，以及 Master/TemplateCenter 配置中的 `log.console`）。
