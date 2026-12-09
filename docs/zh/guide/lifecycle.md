@@ -274,6 +274,27 @@ paused_resource_release_ratio = 0.5   # 值域 [0, 1]，默认 0
 
 ---
 
+## 幂等重试沙箱创建
+
+`POST /sandboxes` 和 `POST /v2/sandboxes` 接受可选请求头 `Idempotency-Key`，格式为 1–255 个小写 ASCII 字母、数字或连字符。为每次预期创建生成一个键。遇到超时或断线时，保留原键、端点、凭据和有效创建参数。CubeMaster 在解析模板前比较规范化后的请求。每次调用的 request ID 和 JSON 对象字段顺序不影响比较。记录保留期间，跨 v1/v2 路径使用同键会返回冲突。派发前校验失败会释放键。
+
+| HTTP 状态 | `error_code` | 行为 |
+| --- | --- | --- |
+| 201 | | 创建成功。成功后 24 小时内可回放原 `sandboxID`。 |
+| 409 | `idempotency_request_mismatch` | `Should-Retry: false`。使用原请求。 |
+| 409 | `idempotency_in_progress` | `Should-Retry: true`。用原键和原请求重试。 |
+| 422 | `idempotency_outcome_unknown` | `Should-Retry: false`。原派发可能已启动 VM，键继续保留。 |
+| 503 | `idempotency_unavailable` | 暂时不可用或网关超时时 `Should-Retry: true`，用原键和原请求重试。部署缺少支持时为 `false`。 |
+| 503 | `idempotency_replay_route_missing` | `Should-Retry: false`。私有沙箱路由缺失。已成功的键继续保留至回放期结束。 |
+
+CubeAPI 对每次 HTTP 请求重新鉴权。配置同一个静态密钥的调用方共享作用域，Bearer 和 `X-API-Key` 形式等价。鉴权回调只返回授权结果，键按回调批准的凭据和凭据头类型隔离。凭据轮换会改变作用域。回放依赖原作用域。无鉴权部署使用共享匿名作用域，并拒绝带键的私有沙箱创建。授权后回放私有沙箱时读取当前共享路由和令牌。暂停态保留的访问元数据可用于回放，沙箱可能需要恢复后才能接收流量。
+
+带键请求在派发前拒绝 MCP 配置和 `secure=false`。省略 `secure` 与设为 `true` 的创建行为相同。
+
+成功回放期从 CubeMaster 记录成功时起算。成功记录到期后可再次使用同键。已派发且结果未知的操作在 24 小时后仍保留，空节点查询和路由缺失均不足以证明 VM 从未启动。若 Master 在落库确认成功前丢失创建结果，即使 VM 仍在运行，重试也可能得到 422。
+
+依赖幂等重试前，先应用数据库迁移，再升级 CubeMaster 和所有处理带键流量的 CubeAPI。新版 CubeAPI 通过专用 Master 路由发送带键请求，路由缺失时返回 503。旧版 CubeAPI 会忽略该请求头。CubeMaster 端点应留在受信任的控制面网络中，回滚组件二进制时应保留操作表。
+
 ## 下一步
 
 - [生命周期 Webhook](./webhooks.md) —— 实时订阅沙箱创建、暂停、恢复、更新与销毁事件。
