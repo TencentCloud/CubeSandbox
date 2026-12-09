@@ -478,6 +478,170 @@ func mountParent(t *testing.T, mountinfoText, target string) string {
 	return ""
 }
 
+func countMountpoints(mountinfoText, target string) int {
+	n := 0
+	for _, line := range strings.Split(mountinfoText, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 5 && fields[4] == target {
+			n++
+		}
+	}
+	return n
+}
+
+func startHost(t *testing.T, script string, readyFile, stopFile string) (*exec.Cmd, *bytes.Buffer) {
+	t.Helper()
+	host := exec.Command("unshare", "--mount", "/bin/bash", "-c", script)
+	var out bytes.Buffer
+	host.Stdout = &out
+	host.Stderr = &out
+	if err := host.Start(); err != nil {
+		t.Fatalf("start host holder: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(stopFile, []byte("1"), 0o600)
+		_ = host.Wait()
+	})
+	waitForFile(t, readyFile, 5*time.Second, &out)
+	return host, &out
+}
+
+func runInPod(t *testing.T, bin, hostMntns, pinDir, pinFile, paths, body string, hostOut *bytes.Buffer) string {
+	t.Helper()
+	podScript := fmt.Sprintf(`
+set -euo pipefail
+mount --make-rprivate /
+exec env CUBELET_DEPLOYED_IN_BIG_POD=true %q \
+  --host-mntns %q --pin-dir %q --pin-file %q --paths %q -- \
+  /bin/bash -ec "$POD_BODY"
+`, bin, hostMntns, pinDir, pinFile, paths)
+	cmd := exec.Command("unshare", "--mount", "/bin/bash", "-c", podScript)
+	cmd.Env = append(os.Environ(), "POD_BODY="+body)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pod failed: %v\noutput:\n%s\nhost:\n%s", err, out, hostOut.String())
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestCoveredAncestorRebindsCleanly(t *testing.T) {
+	if os.Geteuid() != 0 {
+		if os.Getenv("CUBELET_REQUIRE_MOUNT_TESTS") == "1" {
+			t.Fatal("CUBELET_REQUIRE_MOUNT_TESTS=1 requires root")
+		}
+		t.Skip("requires root (CAP_SYS_ADMIN)")
+	}
+
+	bin := buildHelper(t)
+	work := t.TempDir()
+	hostData := filepath.Join(work, "host")
+	parent := filepath.Join(hostData, "parent")
+	d1 := filepath.Join(parent, "d1")
+	pinDir := filepath.Join(work, "pin")
+	pinFile := filepath.Join(pinDir, "anchor")
+	readyFile := filepath.Join(work, "host_ready")
+	stopFile := filepath.Join(work, "host_stop")
+	if err := os.MkdirAll(hostData, 0o755); err != nil {
+		t.Fatalf("mkdir host data: %v", err)
+	}
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Fatalf("mkdir pin dir: %v", err)
+	}
+
+	hostScript := fmt.Sprintf(`
+set -euo pipefail
+mount --make-rprivate /
+mount -t tmpfs -o size=32m tmpfs %q
+mkdir -p %q
+mount -t tmpfs -o size=4m tmpfs %q
+printf hidden > %q/marker
+mount -t tmpfs -o size=16m tmpfs %q
+mkdir -p %q
+touch %q
+while [ ! -f %q ]; do sleep 0.05; done
+`, hostData, d1, d1, d1, parent, d1, readyFile, stopFile)
+	host, hostOut := startHost(t, hostScript, readyFile, stopFile)
+	hostMntns := fmt.Sprintf("/proc/%d/ns/mnt", host.Process.Pid)
+
+	got := runInPod(t, bin, hostMntns, pinDir, pinFile, d1, fmt.Sprintf(`
+mkdir -p %q/sb
+mount -t tmpfs -o size=2m tmpfs %q/sb
+printf leak > %q/sb/x
+printf ok
+`, d1, d1, d1), hostOut)
+	if got != "ok" {
+		t.Fatalf("cubelet output = %q, want ok", got)
+	}
+	hostMI := readMountInfo(t, host.Process.Pid)
+	if strings.Contains(hostMI, filepath.Join(d1, "sb")) {
+		t.Fatalf("host mountinfo leaked cubelet mount:\n%s", hostMI)
+	}
+	if parentMP := mountParent(t, hostMI, d1); parentMP != parent {
+		t.Fatalf("visible d1 parent = %q, want %q\n%s", parentMP, parent, hostMI)
+	}
+}
+
+func TestSymlinkPathDoesNotStackSelfBind(t *testing.T) {
+	if os.Geteuid() != 0 {
+		if os.Getenv("CUBELET_REQUIRE_MOUNT_TESTS") == "1" {
+			t.Fatal("CUBELET_REQUIRE_MOUNT_TESTS=1 requires root")
+		}
+		t.Skip("requires root (CAP_SYS_ADMIN)")
+	}
+
+	bin := buildHelper(t)
+	work := t.TempDir()
+	hostData := filepath.Join(work, "host")
+	real := filepath.Join(hostData, "real")
+	alias := filepath.Join(hostData, "alias")
+	d1 := filepath.Join(alias, "d1")
+	realD1 := filepath.Join(real, "d1")
+	pinDir := filepath.Join(work, "pin")
+	pinFile := filepath.Join(pinDir, "anchor")
+	readyFile := filepath.Join(work, "host_ready")
+	stopFile := filepath.Join(work, "host_stop")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Fatalf("mkdir pin dir: %v", err)
+	}
+
+	hostScript := fmt.Sprintf(`
+set -euo pipefail
+mount --make-rprivate /
+mount -t tmpfs -o size=16m tmpfs %q
+mkdir -p %q
+ln -sfn real %q
+touch %q
+while [ ! -f %q ]; do sleep 0.05; done
+`, hostData, real, alias, readyFile, stopFile)
+	host, hostOut := startHost(t, hostScript, readyFile, stopFile)
+	hostMntns := fmt.Sprintf("/proc/%d/ns/mnt", host.Process.Pid)
+
+	for i := 0; i < 3; i++ {
+		runInPod(t, bin, hostMntns, pinDir, pinFile, d1, "printf ok", hostOut)
+	}
+	hostMI := readMountInfo(t, host.Process.Pid)
+	if n := countMountpoints(hostMI, realD1); n != 1 {
+		t.Fatalf("self-bind count for %s = %d, want 1\n%s", realD1, n, hostMI)
+	}
+
+	got := runInPod(t, bin, hostMntns, pinDir, pinFile, d1, fmt.Sprintf(`
+mkdir -p %q/sb
+mount -t tmpfs -o size=2m tmpfs %q/sb
+printf from-pod1 > %q/sb/data
+printf ok
+`, d1, d1, d1), hostOut)
+	if got != "ok" {
+		t.Fatalf("pod1 output = %q", got)
+	}
+	got = runInPod(t, bin, hostMntns, pinDir, pinFile, d1, fmt.Sprintf(`cat %q/sb/data`, d1), hostOut)
+	if got != "from-pod1" {
+		t.Fatalf("pod2 did not see shared mount, got %q", got)
+	}
+}
+
 func TestRejectsContainerPID1WithoutHostPID(t *testing.T) {
 	if os.Geteuid() != 0 {
 		if os.Getenv("CUBELET_REQUIRE_MOUNT_TESTS") == "1" {
