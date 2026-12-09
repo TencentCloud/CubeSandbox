@@ -74,7 +74,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Guest Memory Reclaim](../memory-reclaim.md).
+For full configuration examples, DAMON monitor region behavior, and caveats with dynamic memory resize, see [Sandbox Memory Optimization & Reclaim](../memory-reclaim.md).
 
 :::
 
