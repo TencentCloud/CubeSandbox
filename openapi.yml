@@ -67,6 +67,18 @@ paths:
       tags:
       - handlers::sandboxes
       operationId: create_sandbox
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Caller-scoped create retry key. Successful results can be replayed for 24 hours.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+          minLength: 1
+          pattern: ^[a-z0-9-]+$
       requestBody:
         content:
           application/json:
@@ -81,7 +93,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sandbox'
         '400':
-          description: Invalid request
+          description: Invalid request, including keyed create with mcp or secure=false
           content:
             application/json:
               schema:
@@ -93,13 +105,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: A referenced resource is in a conflicting state and cannot be used to create a sandbox
+          description: Resource conflict, idempotency_request_mismatch, or idempotency_in_progress
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: idempotency_outcome_unknown
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: idempotency_unavailable or idempotency_replay_route_missing
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -1333,6 +1369,18 @@ paths:
       tags:
       - handlers::sandboxes
       operationId: create_sandbox_v2
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Caller-scoped create retry key. Reusing a v1 key on this path conflicts while its record is retained.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+          minLength: 1
+          pattern: ^[a-z0-9-]+$
       requestBody:
         content:
           application/json:
@@ -1347,13 +1395,49 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sandbox'
         '400':
-          description: Invalid request
+          description: Invalid request, including keyed create with mcp or secure=false
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Template or snapshot not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Resource conflict, idempotency_request_mismatch, or idempotency_in_progress
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: idempotency_outcome_unknown
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: idempotency_unavailable or idempotency_replay_route_missing
+          headers:
+            Should-Retry:
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -1753,6 +1837,10 @@ components:
         code:
           type: integer
           format: int32
+        error_code:
+          type:
+          - string
+          - 'null'
         message:
           type: string
     BlockIoQosConfig:

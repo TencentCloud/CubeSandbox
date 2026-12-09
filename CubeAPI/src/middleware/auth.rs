@@ -8,6 +8,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use sha2::{Digest, Sha256};
+
+#[derive(Clone)]
+pub(crate) struct CreateCallerScope(pub String);
 
 /// Auth credential extracted from the request headers.
 #[derive(Debug)]
@@ -78,7 +82,7 @@ pub(crate) fn extract_credential(request: &Request) -> Option<AuthCredential> {
 /// callback to enforce fine-grained (path + method) authorization.
 pub async fn unified_auth(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
     // Mode 1: callback auth — if a callback URL is configured, forward the
@@ -112,6 +116,12 @@ pub async fn unified_auth(
                     return Err(AppError::Unauthorized(
                         "Invalid API key or token".to_string(),
                     ));
+                }
+                if request.headers().contains_key("idempotency-key") {
+                    let digest = Sha256::digest(provided.as_bytes());
+                    request
+                        .extensions_mut()
+                        .insert(CreateCallerScope(format!("shared:{digest:x}")));
                 }
             }
         }
@@ -160,6 +170,16 @@ pub async fn unified_auth(
     };
 
     if callback_resp.status().as_u16() == 200 {
+        if request.headers().contains_key("idempotency-key") {
+            // Callback auth supplies a decision, without a principal ID.
+            let secret = match &credential {
+                AuthCredential::Bearer(secret) | AuthCredential::ApiKey(secret) => secret,
+            };
+            let digest = Sha256::digest(secret.as_bytes());
+            request
+                .extensions_mut()
+                .insert(CreateCallerScope(format!("{auth_type}:{digest:x}")));
+        }
         tracing::debug!(
             path = %request_path,
             method = %request_method,
