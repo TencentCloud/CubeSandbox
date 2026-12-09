@@ -224,6 +224,7 @@ export default withMermaid(defineConfig({
                 { text: 'Sandbox Lifecycle', link: '/guide/lifecycle' },
                 { text: 'Lifecycle Webhooks', link: '/guide/webhooks' },
                 { text: 'Sandbox QoS', link: '/guide/qos' },
+                { text: 'Sandbox Memory Optimization & Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
                 {
                   text: 'Cross-Node Migration',
@@ -293,7 +294,6 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
-                { text: 'Guest Memory Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
               ]
@@ -479,6 +479,7 @@ export default withMermaid(defineConfig({
                 { text: '沙箱生命周期', link: '/zh/guide/lifecycle' },
                 { text: '生命周期 Webhook', link: '/zh/guide/webhooks' },
                 { text: '沙箱 QoS', link: '/zh/guide/qos' },
+                { text: '沙箱内存节省与回收', link: '/zh/guide/memory-reclaim' },
                 { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
                 {
                   text: '跨机迁移',
@@ -548,7 +549,6 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
-                { text: 'Guest 内存回收配置', link: '/zh/guide/memory-reclaim' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
               ]

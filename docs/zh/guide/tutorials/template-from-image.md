@@ -74,7 +74,7 @@ cubemastercli tpl create-from-image \
   --kernel-cmdline-append page_reporting.page_reporting_order=6
 ```
 
-关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [Guest 内存回收配置](../memory-reclaim.md)。
+关于完整配置示例、DAMON 监控区间行为以及与动态内存扩容配合时的注意事项，请参阅 [沙箱内存节省与回收](../memory-reclaim.md)。
 
 :::
 
