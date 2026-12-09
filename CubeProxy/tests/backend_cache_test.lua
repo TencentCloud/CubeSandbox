@@ -33,25 +33,21 @@ local backend_cache = require "backend_cache"
 
 store["sb-1:HostID"] = "node-1"
 store["sb-1:HostIP"] = "10.0.0.1"
-store["sb-1:SandboxIP"] = "192.168.0.10"
-store["sb-1:CreatedAt"] = "1786900000000000000"
 store["sb-1:AllowPublicTraffic"] = "false"
 store["sb-1:TrafficAccessToken"] = false
 store["sb-1:MaskRequestHost"] = false
--- The raw per-port host-port mapping is gated by the fixed keys (HostIP /
--- SandboxIP) and overwritten on the next fill, so invalidate need not delete it.
+-- The raw per-port host-port mapping is gated by the fixed keys (HostIP) and
+-- overwritten on the next fill, so invalidate need not delete it.
 store["sb-1:49999"] = "30001"
 store["sb-2:HostIP"] = "10.0.0.5"
 store["cube_proxy_heartbeat_last_pushed_ms"] = "1"
 
 local deleted = backend_cache.invalidate_sandbox("sb-1")
-assert(deleted == 7, "deleted=" .. tostring(deleted))
+assert(deleted == 5, "deleted=" .. tostring(deleted))
 
 local fixed_suffixes = {
     "HostID",
     "HostIP",
-    "SandboxIP",
-    "CreatedAt",
     "AllowPublicTraffic",
     "TrafficAccessToken",
     "MaskRequestHost",

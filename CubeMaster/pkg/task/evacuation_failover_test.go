@@ -230,7 +230,7 @@ func TestEvacuationFailoverRepublishGuards(t *testing.T) {
 			})
 			key := rediskey.SandboxProxy(sandboxID)
 			mr.HSet(key, "HostID", tc.routeHost, "HostIP", tc.routeIP, "SandboxIP", "192.168.0.8",
-				"AllowPublicTraffic", "false", "TrafficAccessToken", "original-token")
+				"49983", "20001", "AllowPublicTraffic", "false", "TrafficAccessToken", "original-token")
 			if tc.wantErr == "inconclusive" {
 				mr.SetError("ERR route read")
 				t.Cleanup(func() { mr.SetError("") })

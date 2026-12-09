@@ -171,8 +171,7 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_REDIS_MASTER_NAME__/$(escape_sed "${CUBE_PROXY_REDIS_MASTER_NAME}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_NODES__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_NODES}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_PASSWORD__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_PASSWORD}" '/')/g" \
-  -e "s/__CUBE_PROXY_REDIS_DB__/$(escape_sed "${CUBE_PROXY_REDIS_DB}" '/')/g" \
-  -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g"
+  -e "s/__CUBE_PROXY_REDIS_DB__/$(escape_sed "${CUBE_PROXY_REDIS_DB}" '/')/g"
 
 NGINX_TEMPLATE="${PROXY_DIR}/nginx.conf.template"
 NGINX_CONF="${PROXY_DIR}/nginx.conf"

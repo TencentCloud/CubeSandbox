@@ -2804,10 +2804,8 @@ pub struct VolumeContentUrls {
 
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.
 ///
-/// `mode` selects the address family of `endpoint`: "host_port" (endpoint is
-/// hostIP:hostPort, usable from any caller) or "tap_ip" (endpoint is
-/// sandboxIP:containerPort, only meaningful for callers on the sandbox's own
-/// node).
+/// `mode` is `"host_port"` (`endpoint` is `hostIP:hostPort`, usable from any
+/// caller, including same-node sandboxes and host-local processes).
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ExposedPortEndpoint {
     #[serde(rename = "sandboxID")]
@@ -2820,6 +2818,4 @@ pub struct ExposedPortEndpoint {
     pub host_ip: Option<String>,
     #[serde(rename = "hostPort", skip_serializing_if = "Option::is_none")]
     pub host_port: Option<i32>,
-    #[serde(rename = "sandboxIP", skip_serializing_if = "Option::is_none")]
-    pub sandbox_ip: Option<String>,
 }

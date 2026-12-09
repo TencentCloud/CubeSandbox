@@ -49,16 +49,6 @@ local function get_cache_timeout()
     return math.random(tonumber(ngx.var.timeout_min), tonumber(ngx.var.timeout_max))
 end
 
-local function get_caller_host_ip()
-    if not utils:is_null(ngx.var.cube_proxy_host_ip) then
-        return ngx.var.cube_proxy_host_ip
-    end
-    if not utils:is_null(ngx.var.server_addr) then
-        return ngx.var.server_addr
-    end
-    return ""
-end
-
 -- Optional metadata must still have a cache entry when absent. ngx.shared.DICT
 -- returns nil both for "not cached" and "evicted"; boolean false is therefore
 -- used as an unambiguous negative-cache value (Redis values are strings).
@@ -212,10 +202,11 @@ end
 -- check.
 --
 -- The serving backend is computed from the raw route fields the fill mirrors
--- for the whole sandbox (HostIP / SandboxIP / the per-port host-port mapping),
--- resolved for the caller's host. A single fill writes every port's mapping at
--- once, so after an invalidate all ports converge on fresh data from one
--- reload.
+-- for the whole sandbox (HostID / HostIP / per-port host-port mappings). Both
+-- same-host and cross-host requests dial resolved_host_ip:mapped_port (CubeVS
+-- handles host-local loopback on lo egress). A single fill writes every port's
+-- mapping at once, so after an invalidate all ports converge on fresh data from
+-- one reload.
 --
 -- A hit does not renew the TTLs: every entry is re-read from Redis at most
 -- timeout_max seconds after its fill. CubeMaster purges a route when its
@@ -228,7 +219,7 @@ end
 -- sandboxes that were reachable a moment ago. A purged entry is deleted, not
 -- expired, so it is never served this way. There is no age limit: a replica
 -- that missed a purge before the outage serves that route until Redis is back.
-local function read_cached_backend(cache, ins_id, container_port, caller_host_ip, stale)
+local function read_cached_backend(cache, ins_id, container_port, stale)
     local get = function(key)
         return cache:get(key)
     end
@@ -242,13 +233,12 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     end
     local target_host_id = get(ins_id .. ":HostID")
     local target_host_ip = get(ins_id .. ":HostIP")
-    local target_sandbox_ip = get(ins_id .. ":SandboxIP")
     local mapped_port = get(ins_id .. ":" .. container_port)
     local allow_public = get(ins_id .. ":AllowPublicTraffic")
     local traffic_token = get(ins_id .. ":TrafficAccessToken")
     local mask_request_host = get(ins_id .. ":MaskRequestHost")
 
-    if not (target_host_ip and target_sandbox_ip
+    if not (target_host_ip and mapped_port
             and target_host_id ~= nil
             and allow_public ~= nil and traffic_token ~= nil
             and mask_request_host ~= nil) then
@@ -258,29 +248,13 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     local resolved_host_ip = resolve_node_ip(
         cache, decode_optional_cache_value(target_host_id), target_host_ip)
 
-    -- Same-host callers dial the sandbox IP + container port directly; only a
-    -- cross-host caller needs the mapped host port.
-    local same_host = not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip
-    if not same_host and mapped_port == nil then
-        return nil
-    end
-
     -- The cache-hit path must still enforce the per-sandbox traffic token,
     -- otherwise a single warm entry would let unauthenticated callers bypass
     -- the gate for the whole cache TTL.
     enforce_traffic_token(decode_optional_cache_value(allow_public),
                           decode_optional_cache_value(traffic_token), ins_id)
 
-    local host_ip, host_port
-    if same_host then
-        host_ip = target_sandbox_ip
-        host_port = container_port
-    else
-        host_ip = resolved_host_ip
-        host_port = mapped_port
-    end
-
-    return host_ip, host_port, decode_optional_cache_value(mask_request_host)
+    return resolved_host_ip, mapped_port, decode_optional_cache_value(mask_request_host)
 end
 
 -- Only call after Redis confirmed absence, or after checking the retained
@@ -320,14 +294,13 @@ end
     On unrecoverable error this function calls ngx.exit() and does not return.
 --]]
 function _M.resolve_backend(ins_id, container_port, after_wake)
-    local caller_host_ip = get_caller_host_ip()
     local cache = ngx.shared.local_cache
     local timeout = get_cache_timeout()
 
     local host_ip, host_port, mask_request_host
     if not after_wake then
         host_ip, host_port, mask_request_host =
-            read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
+            read_cached_backend(cache, ins_id, container_port, false)
         if host_ip then
             return host_ip, host_port, mask_request_host
         end
@@ -340,7 +313,7 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
             return utils:respond_unavailable()
         end
         host_ip, host_port, mask_request_host =
-            read_cached_backend(cache, ins_id, container_port, caller_host_ip, true)
+            read_cached_backend(cache, ins_id, container_port, true)
         if host_ip then
             ngx.log(ngx.ERR, "LEVEL_WARN||",
                 string.format("request %s serving instance %s from an expired cache entry: Redis unavailable",
@@ -356,9 +329,6 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         return wake_or_not_found(ins_id, container_port, after_wake)
     end
 
-    -- Fill path: mirror every metadata key (including every port's host-port
-    -- mapping), so one fill refreshes the whole sandbox's route. The read gate
-    -- then sees every served field present, which is the completeness signal.
     local metadata_map = {}
     local has_port_mapping = false
     for i = 1, #metadata, 2 do
@@ -368,19 +338,35 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         if k:match("^%d+$") then
             has_port_mapping = true
         end
-        cache:set(ins_id .. ":" .. k, v, timeout)
     end
-    -- Optional fields must be re-written with encode_optional_cache_value so a
-    -- missing Redis key becomes an explicit false negative-cache sentinel
-    -- (ngx.shared.DICT returns nil for both "missing" and "evicted").
+
     local target_host_id = metadata_map["HostID"]
+    local target_host_ip = metadata_map["HostIP"]
     local allow_public = metadata_map["AllowPublicTraffic"]
     local traffic_token = metadata_map["TrafficAccessToken"]
     local mask_request_host = metadata_map["MaskRequestHost"]
-    cache:set(ins_id .. ":HostID", encode_optional_cache_value(target_host_id), timeout)
-    cache:set(ins_id .. ":AllowPublicTraffic", encode_optional_cache_value(allow_public), timeout)
-    cache:set(ins_id .. ":TrafficAccessToken", encode_optional_cache_value(traffic_token), timeout)
-    cache:set(ins_id .. ":MaskRequestHost", encode_optional_cache_value(mask_request_host), timeout)
+
+    -- Fill path: mirror only complete dialable routes (with HostIP and at
+    -- least one host-port mapping) before enforcing the traffic token, so:
+    --   1) a stripped/paused route never repopulates the fixed gate keys
+    --      (which would otherwise resurrect a pre-invalidation per-port key);
+    --   2) a running restricted route is still cached even on a 403, so a
+    --      subsequent authenticated request survives a transient Redis outage.
+    if not utils:is_null(target_host_ip) and has_port_mapping then
+        cache:set(ins_id .. ":HostIP", target_host_ip, timeout)
+        -- Optional fields must be written with encode_optional_cache_value so a
+        -- missing Redis key becomes an explicit false negative-cache sentinel
+        -- (ngx.shared.DICT returns nil for both "missing" and "evicted").
+        cache:set(ins_id .. ":HostID", encode_optional_cache_value(target_host_id), timeout)
+        cache:set(ins_id .. ":AllowPublicTraffic", encode_optional_cache_value(allow_public), timeout)
+        cache:set(ins_id .. ":TrafficAccessToken", encode_optional_cache_value(traffic_token), timeout)
+        cache:set(ins_id .. ":MaskRequestHost", encode_optional_cache_value(mask_request_host), timeout)
+        for k, v in pairs(metadata_map) do
+            if k:match("^%d+$") then
+                cache:set(ins_id .. ":" .. k, v, timeout)
+            end
+        end
+    end
 
     -- Restrict Public Access: gate the request before exposing any backend
     -- info. Legacy entries written before this feature have no
@@ -391,8 +377,6 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         traffic_token,
         ins_id)
 
-    local target_host_ip = metadata_map["HostIP"]
-    local target_sandbox_ip = metadata_map["SandboxIP"]
     local mapped_port = metadata_map[container_port]
     if utils:is_null(target_host_ip) then
         ngx.log(ngx.ERR, "LEVEL_WARN||",
@@ -401,13 +385,10 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         utils:respond_not_found()
     end
 
-    -- Pause and displacement remove every dial field at once, so a route that
-    -- kept neither SandboxIP nor any port mapping has no address left. Answer
-    -- it like a missing route: the E2B SDK reads only a 502 as "not running".
-    -- Key off the whole route, not the requested port: a legacy route without
-    -- SandboxIP that still maps other ports has an address, and the port it
-    -- does not map is the ordinary "port is not open" case below.
-    if utils:is_null(target_sandbox_ip) and not has_port_mapping then
+    -- Pause and displacement remove every dial field at once, so a route with
+    -- no port mapping has no address left. Answer it like a missing route: the
+    -- E2B SDK reads only a 502 as "not running".
+    if not has_port_mapping then
         ngx.log(ngx.WARN, "LEVEL_WARN||",
             string.format("request %s using instance %s has no dial fields",
                 ngx.var.http_x_cube_request_id, ins_id))
@@ -416,24 +397,13 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
 
     local resolved_host_ip = resolve_node_ip(cache, target_host_id, target_host_ip)
 
-    if not utils:is_null(caller_host_ip) and caller_host_ip == resolved_host_ip then
-        if utils:is_null(target_sandbox_ip) then
-            ngx.log(ngx.ERR, "LEVEL_ERROR||",
-                string.format("request %s instance %s on local host %s misses SandboxIP",
-                    ngx.var.http_x_cube_request_id, ins_id, caller_host_ip))
-            utils:respond_not_found()
-        end
-        host_ip = target_sandbox_ip
-        host_port = container_port
-    else
-        host_ip = resolved_host_ip
-        host_port = mapped_port
-        if utils:is_null(host_port) then
-            ngx.log(ngx.ERR, "LEVEL_ERROR||",
-                string.format("request %s instance %s misses host port mapping for container_port %s",
-                    ngx.var.http_x_cube_request_id, ins_id, container_port))
-            utils:respond_port_not_open(ins_id, container_port)
-        end
+    host_ip = resolved_host_ip
+    host_port = mapped_port
+    if utils:is_null(host_port) then
+        ngx.log(ngx.ERR, "LEVEL_ERROR||",
+            string.format("request %s instance %s misses host port mapping for container_port %s",
+                ngx.var.http_x_cube_request_id, ins_id, container_port))
+        utils:respond_port_not_open(ins_id, container_port)
     end
 
     -- The serving backend is recomputed from the mirrored raw fields on the

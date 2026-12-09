@@ -846,10 +846,8 @@ export interface components {
         /**
          * @description Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.
          *
-         *     `mode` selects the address family of `endpoint`: "host_port" (endpoint is
-         *     hostIP:hostPort, usable from any caller) or "tap_ip" (endpoint is
-         *     sandboxIP:containerPort, only meaningful for callers on the sandbox's own
-         *     node).
+         *     `mode` is `"host_port"` (`endpoint` is `hostIP:hostPort`, usable from any
+         *     caller, including same-node sandboxes and host-local processes).
          */
         ExposedPortEndpoint: {
             /** Format: int32 */
@@ -860,7 +858,6 @@ export interface components {
             hostPort?: number | null;
             mode: string;
             sandboxID: string;
-            sandboxIP?: string | null;
         };
         /**
          * @description Per-fork error entry inside a fork response element. CubeMaster's business

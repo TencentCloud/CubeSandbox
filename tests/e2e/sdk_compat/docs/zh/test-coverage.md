@@ -140,6 +140,26 @@ pytest --run-e2e -m "lifecycle and slow"
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个
 空闲 socket 观察不到任何现象。
 
+`cases/network/test_sandbox_to_sandbox.py` 覆盖沙箱间与宿主机到沙箱的数据面互访
+（`network_sandbox_to_sandbox`，仅 CubeSandbox），对应
+`examples/code-sandbox-quickstart/sandbox-curl-sandbox.py` 与
+`sandbox-port-mapping.py`：
+
+- 经 CubeProxy Host 路由访问沙箱 B 的 HTTP 服务，以及 `allow_public_traffic=False`
+  时的 403/200 token 校验；
+- 沙箱 B 内即使有服务监听在未暴露端口，经 CubeProxy（含同机 CubeProxy）访问时
+  统一返回 502 `"The sandbox is running but port is not open"`；
+- 宿主机测试进程直接拨号 B 的 `hostIP:hostPort`（含 128 KiB 响应体），同机走
+  `from_lo`（`lo` egress → TAP → `lo` ingress），异机走 `from_world`；
+- 沙箱 A 经 `hostIP:hostPort` 访问沙箱 B（同机 hairpin / 跨机物理链路）及出站
+  egress 策略校验；
+- 暂停中的 B 无 hostPort 端点（返回 404），resume 后分配新端点并恢复可用；
+  暂停后主机端口被新沙箱复用时，对旧沙箱的 CubeProxy 请求返回 502
+  `"The sandbox was not found"` 而不串流。
+
+其中 6 个依赖 `get_exposed_port_endpoint` 的用例需要部署开启
+`CUBE_API_ALLOW_GET_HOST_PORT=true`（默认关闭时探测到 403 后自动跳过）。
+
 `cases/lifecycle/test_pause_resume_network.py` 覆盖 SDK pause + connect resume
 后同一批创建时策略仍生效：
 

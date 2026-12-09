@@ -993,12 +993,10 @@ func reconcileResuming(ctx context.Context, rsp *types.Res, req *types.UpdateReq
 		return rsp, false
 	}
 	if !routeReady {
-		sandboxIP := strings.TrimSpace(labels[cubeletSandboxIPLabel])
-		if sandboxIP == "" {
+		if len(item.GetPortMappings()) == 0 {
 			return nil, false
 		}
 		synth := &cubebox.RunCubeSandboxResponse{
-			SandboxIP:    sandboxIP,
 			PortMappings: item.GetPortMappings(),
 		}
 		if err := refreshProxyMapAfterResume(ctx, req.SandboxID, dispatch.NodeID, probeIP, synth); err != nil {
@@ -1250,23 +1248,17 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 			proxy.SandboxPort = prev.SandboxPort
 		}
 	}
-	if proxy.SandboxIP == "" {
-		return fmt.Errorf("cubelet create response missing SandboxIP")
-	}
-
-	if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil && cfg.CubeletConf.EnableExposedPort {
-		ports := make(map[string]string, len(cubeRsp.GetPortMappings()))
-		for _, m := range cubeRsp.GetPortMappings() {
-			if m == nil {
-				continue
-			}
-			ports[strconv.FormatInt(int64(m.GetContainerPort()), 10)] = strconv.FormatInt(int64(m.GetHostPort()), 10)
+	ports := make(map[string]string, len(cubeRsp.GetPortMappings()))
+	for _, m := range cubeRsp.GetPortMappings() {
+		if m == nil {
+			continue
 		}
-		proxy.ContainerToHostPorts = ports
-		if len(ports) == 0 {
-			log.G(ctx).Warnf("resume: no port mapping in create response sandbox=%s", sandboxID)
-		}
+		ports[strconv.FormatInt(int64(m.GetContainerPort()), 10)] = strconv.FormatInt(int64(m.GetHostPort()), 10)
 	}
+	if len(ports) == 0 {
+		return fmt.Errorf("cubelet create response missing port mappings")
+	}
+	proxy.ContainerToHostPorts = ports
 
 	// Retry to ride out Cluster transport errors and short Redis failovers.
 	bf := &wait.Backoff{Steps: 3, Duration: 100 * time.Millisecond, Factor: 2, Jitter: 0.3}

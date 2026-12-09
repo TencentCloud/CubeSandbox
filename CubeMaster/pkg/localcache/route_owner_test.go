@@ -29,21 +29,9 @@ func idPortKey(hostID, hostPort string) string {
 	return rediskey.SandboxRouteOwnerHostPort(rediskey.RouteOwnerNodeID, hostID, hostPort)
 }
 
-func ipVMIPKey(hostIP, sandboxIP string) string {
-	return rediskey.SandboxRouteOwnerVMIP(rediskey.RouteOwnerNodeIP, hostIP, sandboxIP)
-}
-
-func idVMIPKey(hostID, sandboxIP string) string {
-	return rediskey.SandboxRouteOwnerVMIP(rediskey.RouteOwnerNodeID, hostID, sandboxIP)
-}
-
-// portKeys and vmipKeys list both owner indexes of an address on the test node.
+// portKeys lists both owner indexes of a host port on the test node.
 func portKeys(hostPort string) []string {
 	return []string{idPortKey(testHostID, hostPort), ipPortKey(testNodeIP, hostPort)}
-}
-
-func vmipKeys(sandboxIP string) []string {
-	return []string{idVMIPKey(testHostID, sandboxIP), ipVMIPKey(testNodeIP, sandboxIP)}
 }
 
 func setupRouteOwnerTest(t *testing.T) *miniredis.Miniredis {
@@ -151,7 +139,7 @@ func TestClaimSandboxProxyMapReleasesEvictedOwnerIndexes(t *testing.T) {
 
 	mustClaim(t, restrictedRoute("sb-b", "192.168.0.9", map[string]string{"9000": "20000"}))
 
-	for _, key := range append(portKeys("20001"), vmipKeys("192.168.0.5")...) {
+	for _, key := range portKeys("20001") {
 		if mr.Exists(key) {
 			t.Fatalf("owner index %s of the evicted sandbox leaked", key)
 		}
@@ -169,49 +157,6 @@ func TestClaimSandboxProxyMapReleasesEvictedOwnerIndexes(t *testing.T) {
 		if got, _ := mr.Get(key); got != "sb-b|9000" {
 			t.Fatalf("delete of the evicted sandbox touched %s: %q", key, got)
 		}
-	}
-}
-
-func TestClaimSandboxProxyMapEvictsVMIPOwner(t *testing.T) {
-	mr := setupRouteOwnerTest(t)
-	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000"}))
-
-	evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.5", map[string]string{"8080": "20010"}))
-
-	if len(evictions) != 1 || evictions[0].SandboxID != "sb-a" || evictions[0].Kind != routeOwnerKindVMIP {
-		t.Fatalf("evictions = %#v", evictions)
-	}
-	assertDialFieldsStripped(t, mr, "sb-a")
-}
-
-func TestClaimSandboxProxyMapWithoutPortsEvictsVMIPOwner(t *testing.T) {
-	mr := setupRouteOwnerTest(t)
-	mustClaim(t, restrictedRoute("sb-a", "192.168.0.5", map[string]string{"8080": "20000", "49983": "20001"}))
-
-	// sb-b exposes no port, so its route carries only SandboxIP. Reusing
-	// sb-a's sandbox IP must still evict sb-a: same-node CubeProxy dials
-	// SandboxIP:containerPort for any port and would otherwise reach sb-b.
-	evictions := mustClaim(t, restrictedRoute("sb-b", "192.168.0.5", nil))
-
-	if len(evictions) != 1 || evictions[0].SandboxID != "sb-a" || evictions[0].Claimant != "sb-b" ||
-		evictions[0].Kind != routeOwnerKindVMIP || evictions[0].Address != "192.168.0.5" {
-		t.Fatalf("evictions = %#v", evictions)
-	}
-	assertDialFieldsStripped(t, mr, "sb-a")
-	for _, key := range vmipKeys("192.168.0.5") {
-		if got, _ := mr.Get(key); got != "sb-b" {
-			t.Fatalf("vmip owner index %s = %q, want sb-b", key, got)
-		}
-	}
-	// sb-b claimed no host port; eviction released sb-a's host-port indexes,
-	// so the next sandbox taking one of them claims it without evicting.
-	for _, key := range portKeys("20000") {
-		if mr.Exists(key) {
-			t.Fatalf("hostport owner index %s of the evicted sb-a was not released", key)
-		}
-	}
-	if evictions := mustClaim(t, restrictedRoute("sb-c", "192.168.0.9", map[string]string{"9000": "20000"})); len(evictions) != 0 {
-		t.Fatalf("claim of a stripped route's port evicted %#v", evictions)
 	}
 }
 
@@ -319,7 +264,7 @@ func TestClaimSandboxProxyMapReleasesOwnPreviousAddresses(t *testing.T) {
 	if evictions := mustClaim(t, restrictedRoute("sb-a", "192.168.0.6", map[string]string{"8080": "20010"})); len(evictions) != 0 {
 		t.Fatalf("self rewrite evicted %#v", evictions)
 	}
-	for _, key := range append(portKeys("20000"), vmipKeys("192.168.0.5")...) {
+	for _, key := range portKeys("20000") {
 		if mr.Exists(key) {
 			t.Fatalf("previous owner index %s was not released", key)
 		}
@@ -327,11 +272,6 @@ func TestClaimSandboxProxyMapReleasesOwnPreviousAddresses(t *testing.T) {
 	for _, key := range portKeys("20010") {
 		if got, _ := mr.Get(key); got != "sb-a|8080" {
 			t.Fatalf("new owner index %s = %q", key, got)
-		}
-	}
-	for _, key := range vmipKeys("192.168.0.6") {
-		if got, _ := mr.Get(key); got != "sb-a" {
-			t.Fatalf("new vmip owner index %s = %q", key, got)
 		}
 	}
 }
@@ -374,7 +314,7 @@ func TestDeleteSandboxProxyMapReleasesOnlyOwnClaims(t *testing.T) {
 	if mr.Exists(rediskey.SandboxProxy("sb-a")) {
 		t.Fatal("route was not deleted")
 	}
-	for _, key := range append(append(portKeys("20000"), idPortKey(testHostID, "20001")), vmipKeys("192.168.0.5")...) {
+	for _, key := range append(portKeys("20000"), idPortKey(testHostID, "20001")) {
 		if mr.Exists(key) {
 			t.Fatalf("owner index %s was not released", key)
 		}
@@ -385,11 +325,11 @@ func TestDeleteSandboxProxyMapReleasesOnlyOwnClaims(t *testing.T) {
 }
 
 func TestBuildRouteClaimsSkipsIncompleteRoutes(t *testing.T) {
-	if claims := buildRouteClaims("sb-a", "", "", "192.168.0.5", map[string]string{"8080": "20000"}); claims != nil {
+	if claims := buildRouteClaims("sb-a", "", "", map[string]string{"8080": "20000"}); claims != nil {
 		t.Fatalf("claims without a node = %#v", claims)
 	}
 	ports := map[string]string{"8080": "", "MaskRequestHost": "x", "49983": "20001"}
-	claims := buildRouteClaims("sb-a", testHostID, testNodeIP, "", ports)
+	claims := buildRouteClaims("sb-a", testHostID, testNodeIP, ports)
 	if len(claims) != 2 || claims[0].key != idPortKey(testHostID, "20001") || claims[1].key != ipPortKey(testNodeIP, "20001") {
 		t.Fatalf("claims = %#v", claims)
 	}
@@ -399,7 +339,7 @@ func TestBuildRouteClaimsSkipsIncompleteRoutes(t *testing.T) {
 		}
 	}
 	// A route without HostID is indexed by HostIP only.
-	if claims := buildRouteClaims("sb-a", "", testNodeIP, "", ports); len(claims) != 1 || claims[0].key != ipPortKey(testNodeIP, "20001") {
+	if claims := buildRouteClaims("sb-a", "", testNodeIP, ports); len(claims) != 1 || claims[0].key != ipPortKey(testNodeIP, "20001") {
 		t.Fatalf("claims without HostID = %#v", claims)
 	}
 }
@@ -412,7 +352,7 @@ func TestStripSandboxProxyDialFieldsReleasesClaims(t *testing.T) {
 		t.Fatalf("StripSandboxProxyDialFields = %v, %v", stripped, err)
 	}
 	assertDialFieldsStripped(t, mr, "sb-a")
-	for _, key := range append(append(portKeys("20000"), portKeys("20001")...), vmipKeys("192.168.0.5")...) {
+	for _, key := range append(portKeys("20000"), portKeys("20001")...) {
 		if mr.Exists(key) {
 			t.Fatalf("owner index %s survived the pause", key)
 		}
@@ -498,14 +438,13 @@ func TestClaimSandboxProxyMapDropsRemovedDialFields(t *testing.T) {
 			}
 			for _, key := range []string{
 				idPortKey(tc.hostID, tc.hostPort), ipPortKey(tc.hostIP, tc.hostPort),
-				idVMIPKey(tc.hostID, tc.sandboxIP), ipVMIPKey(tc.hostIP, tc.sandboxIP),
 			} {
 				if !mr.Exists(key) {
 					t.Fatalf("owner index %s of the rewritten route is missing", key)
 				}
 			}
 			if tc.hostIP != testNodeIP {
-				for _, key := range append(portKeys("20000"), vmipKeys("192.168.0.5")...) {
+				for _, key := range portKeys("20000") {
 					if mr.Exists(key) {
 						t.Fatalf("old-node owner index %s was not released", key)
 					}

@@ -66,7 +66,6 @@ ngx = {
     var = {
         timeout_min = "55",
         timeout_max = "65",
-        cube_proxy_host_ip = "10.0.0.1",
         server_addr = "10.0.0.1",
         http_x_cube_request_id = "test-request",
     },
@@ -87,12 +86,12 @@ ngx = {
 local routes = {
     open = {
         "HostID", "node-remote", "HostIP", "10.0.0.9",
-        "SandboxIP", "192.168.0.5", "AllowPublicTraffic", "true",
+        "AllowPublicTraffic", "true",
         "8080", "30001",
     },
     restricted = {
         "HostID", "node-remote", "HostIP", "10.0.0.9",
-        "SandboxIP", "192.168.0.6", "AllowPublicTraffic", "false",
+        "AllowPublicTraffic", "false",
         "TrafficAccessToken", "tok", "8080", "30002",
     },
 }
@@ -138,7 +137,7 @@ end
 local host, port = resolve("open")
 assert(host == "10.0.0.9" and port == "30001", "fill must dial the host port")
 assert(redis_calls == 1)
-for _, k in ipairs({ "open:HostIP", "open:SandboxIP", "open:8080", "open:AllowPublicTraffic" }) do
+for _, k in ipairs({ "open:HostIP", "open:8080", "open:AllowPublicTraffic" }) do
     assert(ttl_set[k] and ttl_set[k] >= 55 and ttl_set[k] <= 65,
         k .. " TTL must be within timeout_min..timeout_max, got " .. tostring(ttl_set[k]))
 end
@@ -156,7 +155,7 @@ assert(route_sets == sets_after_fill, "a hit must not rewrite any route cache ke
 
 -- 3. Even under steady traffic the entry expires on schedule and reloads,
 -- so a route change that a failed purge did not deliver is picked up.
-routes.open[10] = "30009" -- the 8080 host port changes
+routes.open[8] = "30009" -- the 8080 host port changes
 now = fill_ttl
 host, port = resolve("open")
 assert(redis_calls == 2, "a busy entry must still reload once its TTL is over")
@@ -191,11 +190,11 @@ assert(host == "10.0.0.9" and port == "30002", "a stale entry must serve with th
 host, port, status = resolve("never-seen")
 assert(host == nil and status == 503)
 
--- 8. Pause or eviction strips SandboxIP and every port field, then purges the
--- route. Both the same-host and the cross-node path answer 502 "The sandbox
--- was not found" and reload on every request. invalidate_sandbox leaves the
--- earlier fill's per-port host-port key behind, but without SandboxIP the read
--- gate never serves it.
+-- 8. Pause or eviction strips every port field, then purges the route. Both
+-- same-host and cross-node paths answer 502 "The sandbox was not found" and
+-- reload on every request. invalidate_sandbox leaves the earlier fill's
+-- per-port host-port key behind, and the stripped route is never cached back,
+-- so the read gate never serves that stale port key.
 redis_down = false
 ngx.var.http_e2b_traffic_access_token = nil
 now = 3000
@@ -212,10 +211,10 @@ end
 
 routes.same = {
     "HostID", "node-local", "HostIP", "10.0.0.1",
-    "SandboxIP", "192.168.0.10", "AllowPublicTraffic", "true", "8080", "20000",
+    "AllowPublicTraffic", "true", "8080", "20000",
 }
 host, port = resolve("same")
-assert(host == "192.168.0.10" and port == "8080", "running same-host route must dial the sandbox IP")
+assert(host == "10.0.0.1" and port == "20000", "running same-host route must dial hostIP:hostPort")
 routes.same = identity_only("node-local", "10.0.0.1")
 backend_cache.invalidate_sandbox("same")
 assert(items["same:8080"] ~= nil, "precondition: the per-port key survives invalidation")
@@ -224,7 +223,7 @@ expect_sandbox_gone("same", "49983")
 
 routes.cross = {
     "HostID", "node-remote", "HostIP", "10.0.0.9",
-    "SandboxIP", "192.168.0.11", "AllowPublicTraffic", "true", "8080", "30001",
+    "AllowPublicTraffic", "true", "8080", "30001",
 }
 host, port = resolve("cross")
 assert(host == "10.0.0.9" and port == "30001", "running cross-node route must dial the host port")
@@ -265,7 +264,7 @@ assert(wakes == 2)
 wake_status = 200
 expect_sandbox_gone(sid, "8080")
 assert(wakes == 3, "must not wake twice without a new route")
-resumed = { "HostID", "node-remote", "HostIP", "10.0.0.9", "SandboxIP", "192.168.0.11",
+resumed = { "HostID", "node-remote", "HostIP", "10.0.0.9",
     "AllowPublicTraffic", "false", "TrafficAccessToken", "new-token", "8080", "31000" }
 host, port, status = resolve(sid)
 assert(status == 403 and wakes == 4, "fresh route must recheck access")

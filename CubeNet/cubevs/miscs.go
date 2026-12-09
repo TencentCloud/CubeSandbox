@@ -38,7 +38,22 @@ const (
 	defaultL7MarkHTTP  = 0xCE010000
 	defaultL7MarkHTTPS = 0xCE020000
 	defaultL7MarkMask  = 0xFFFF0000
+	loIfindex          = uint32(1)
 )
+
+var loAcceptLocalSysctlPath = "/proc/sys/net/ipv4/conf/lo/accept_local"
+
+// enableLoAcceptLocal enables net.ipv4.conf.lo.accept_local so packets
+// redirected into lo ingress by from_cube (port-mapping replies) and from_lo
+// (rollback RSTs) — which arrive with saddr == daddr == nodeIP and no skb_dst
+// after dev_forward_skb/skb_scrub_packet — pass __fib_validate_source()
+// instead of being dropped as martian sources.
+func enableLoAcceptLocal() error {
+	if err := os.WriteFile(loAcceptLocalSysctlPath, []byte("1"), 0644); err != nil {
+		return fmt.Errorf("enable %s failed: %w", loAcceptLocalSysctlPath, err)
+	}
+	return nil
+}
 
 // resolveL7Marks returns the effective L7 mark values shared by the dataplane
 // and iptables, applying shipped defaults for any field left at zero and
@@ -372,6 +387,18 @@ func Init(params Params) (retErr error) {
 
 	// attach TC filter to eth0
 	err = attachTCFilter(programNameFromWorld, params.NodeIfindex, TCIngress)
+	if err != nil {
+		return err
+	}
+
+	// Enable lo accept_local before attaching from_lo so replies and RSTs
+	// redirected to lo ingress are never dropped as martian sources.
+	if err := enableLoAcceptLocal(); err != nil {
+		return err
+	}
+
+	// attach TC filter to lo
+	err = attachTCFilter(programNameFromLo, loIfindex, TCEgress)
 	if err != nil {
 		return err
 	}

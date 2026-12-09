@@ -122,15 +122,9 @@ curl -sS --resolve 8080-<sandboxID-B>.cube.app:80:<proxy-node-ip> \
 ```
 
 Create B from a template that declares the service port as shown above. The
-caller names B's container port in the Host header: same-node, CubeProxy
-dials `sandboxIP:containerPort` directly; cross-node, it enters B through
-that port's `hostIP:hostPort` mapping (an undeclared port gets a 502 "port
-is not open" cross-node).
-
-> Implementation detail: same-node, CubeProxy's direct dial does not consult
-> the port mapping, so undeclared ports happen to work — but that is lenient
-> behavior that stops working as soon as A and B land on different nodes.
-> Do not rely on it.
+caller names B's container port in the Host header, and CubeProxy dials B
+through that port's `hostIP:hostPort` mapping on both same-node and cross-node
+paths (an undeclared port gets a 502 "port is not open").
 
 Properties:
 
@@ -152,8 +146,9 @@ Limitations:
 
 When a template declares `--expose-port`, Cubelet programs a CubeVS port
 mapping at sandbox create: TCP traffic to `<nodeIP>:<hostPort>` is DNAT'd by
-the `from_world` eBPF program on the primary NIC ingress directly into the
-sandbox — **no CubeProxy involved**.
+CubeVS directly into the sandbox — **no CubeProxy involved** (`from_world` on
+the primary NIC ingress for external / hairpin callers, and `from_lo` on `lo`
+egress for host-local callers).
 
 ### Prerequisites
 
@@ -186,17 +181,18 @@ endpoint = sandbox_b.get_exposed_port_endpoint(8080)
 # "9.135.152.214:20006" — always the hostIP:hostPort form
 ```
 
-The endpoint works for off-node and in-sandbox callers: same-node sandbox
-traffic is looped back through the primary NIC ingress by CubeVS hairpin.
-For processes running on the target node itself, use CubeProxy Host routing
-instead — host-local traffic does not traverse the from_world/hairpin DNAT
-path. The Go / Node SDKs expose the same method as `GetExposedPortEndpoint`
-/ `getExposedPortEndpoint`.
+The endpoint works for all callers: off-node clients traverse the wire into
+`from_world`, same-node sandboxes are looped back into the primary NIC ingress
+by CubeVS hairpin, and processes running on the target node itself are DNAT'd
+by `from_lo` on `lo` egress (except processes explicitly bound to a `127.0.0.0/8`
+source IP). The Go / Node SDKs expose the same method as
+`GetExposedPortEndpoint` / `getExposedPortEndpoint`.
 
 **Node version requirement**: same-node sandbox-to-sandbox access requires a
-hairpin-capable CubeVS (shipped in the same release as this API). Older nodes
-have no same-node access at all (neither hostPort nor tap-direct); upgrade
-the nodes to gain it — no caller-side changes needed.
+hairpin-capable CubeVS, and host-local access to `nodeIP:hostPort` requires
+`from_lo` on `lo` egress (with `net.ipv4.conf.lo.accept_local=1`, enabled
+automatically by `cubevs.Init()`). Upgrade the compute nodes to gain both —
+no caller-side changes needed.
 
 HTTP fallback (CubeAPI forwards to CubeMaster):
 

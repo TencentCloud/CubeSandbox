@@ -32,7 +32,7 @@ func stubRouteOwner(t *testing.T, evictions []localcache.RouteEviction, claimErr
 func TestPublishSandboxProxyMapPurgesEachDisplacedSandboxOnce(t *testing.T) {
 	purged := stubRouteOwner(t, []localcache.RouteEviction{
 		{SandboxID: "sb-a", NodeIP: "10.0.0.1", Kind: "hostport", Address: "20000"},
-		{SandboxID: "sb-a", NodeIP: "10.0.0.1", Kind: "vmip", Address: "192.168.0.5"},
+		{SandboxID: "sb-a", NodeIP: "10.0.0.1", Kind: "hostport", Address: "20002"},
 		{SandboxID: "sb-c", NodeIP: "10.0.0.1", Kind: "hostport", Address: "20001"},
 	}, nil, nil)
 

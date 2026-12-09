@@ -182,6 +182,9 @@ const volatile __u16 egress_dmacaddr_p2     = 0xcfcf;
 const volatile __u64 egress_redirect_flags  = BPF_F_INGRESS;
 const volatile __u32 egress_ifindex = 0;
 
+/* Loopback device (lo) always has ifindex 1 in every Linux network namespace. */
+#define LO_IFINDEX 1
+
 /* Ifindex, IP and MAC address of Node itself */
 const volatile __u32 nodenic_ip         = 0x020a8709;	/* 9.135.10.2, network byte order */
 const volatile __u32 nodenic_netmask    = 0x00ffffff;	/* 255.255.255.0, packet-byte layout */
