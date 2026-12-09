@@ -3,7 +3,10 @@
 //
 
 use axum::{
+    extract::Request,
+    http::{Method, StatusCode},
     middleware,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Router,
 };
@@ -18,6 +21,7 @@ use tower_http::{
 };
 
 use crate::{
+    error::{AppError, CreateIdempotencyError},
     handlers::{health, sandboxes, snapshots, templates, volumes},
     middleware::{auth::unified_auth, rate_limit::rate_limit},
     state::AppState,
@@ -281,10 +285,22 @@ fn apply_http_layers(router: Router<AppState>, timeout: Duration) -> Router<AppS
     router.layer(
         ServiceBuilder::new()
             .layer(TraceLayer::new_for_http())
+            .layer(middleware::from_fn(keyed_create_timeout_response))
             .layer(TimeoutLayer::new(timeout))
             .layer(CompressionLayer::new())
             .layer(CorsLayer::permissive()),
     )
+}
+
+async fn keyed_create_timeout_response(request: Request, next: middleware::Next) -> Response {
+    let keyed_create = request.method() == Method::POST
+        && matches!(request.uri().path(), "/sandboxes" | "/v2/sandboxes")
+        && request.headers().contains_key("idempotency-key");
+    let response = next.run(request).await;
+    if keyed_create && response.status() == StatusCode::REQUEST_TIMEOUT {
+        return AppError::CreateIdempotency(CreateIdempotencyError::Unavailable).into_response();
+    }
+    response
 }
 
 #[cfg(test)]
@@ -310,6 +326,274 @@ mod tests {
 
         let state = AppState::new(config, arc(NoopLogger)).await;
         TestServer::new(build_router(state)).expect("router should build")
+    }
+
+    #[tokio::test]
+    async fn keyed_create_can_retry_when_master_is_unreachable() {
+        use axum::http::{HeaderName, HeaderValue};
+        let server = test_server().await;
+        let response = server
+            .post("/sandboxes")
+            .add_header(
+                HeaderName::from_static("idempotency-key"),
+                HeaderValue::from_static("same-key"),
+            )
+            .json(&serde_json::json!({"templateID": "base"}))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.header("should-retry"), "true");
+        assert_eq!(
+            response.json::<Value>()["error_code"],
+            "idempotency_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyed_create_gateway_deadline_returns_same_key_retry_hint() {
+        use axum::http::{HeaderName, HeaderValue};
+        let state = AppState::new(ServerConfig::default(), arc(NoopLogger)).await;
+        let pending = || std::future::pending::<StatusCode>();
+        let routes = Router::new()
+            .route("/sandboxes", post(pending))
+            .route("/v2/sandboxes", post(pending));
+        let server = TestServer::new(
+            super::apply_http_layers(routes, std::time::Duration::ZERO).with_state(state),
+        )
+        .unwrap();
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let response = server
+                .post(path)
+                .add_header(
+                    HeaderName::from_static("idempotency-key"),
+                    HeaderValue::from_static("same-key"),
+                )
+                .await;
+            assert_eq!(response.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.header("should-retry"), "true");
+            assert_eq!(
+                response.json::<Value>()["error_code"],
+                "idempotency_unavailable"
+            );
+            assert_eq!(
+                server.post(path).await.status_code(),
+                StatusCode::REQUEST_TIMEOUT
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_create_uses_dedicated_master_route_and_maps_outcomes() {
+        use axum::http::{HeaderMap, HeaderName, HeaderValue};
+        use axum::response::{IntoResponse, Response};
+        use serde_json::json;
+
+        async fn keyed_master(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+            assert!(headers["x-cube-idempotency-scope"]
+                .to_str()
+                .unwrap()
+                .starts_with("shared:"));
+            assert!(headers.get("authorization").is_none());
+            assert_eq!(
+                body["annotations"]["cube.master.appsnapshot.template.id"],
+                "base"
+            );
+            let key = headers["idempotency-key"].to_str().unwrap();
+            let path = headers["x-cube-idempotency-path"].to_str().unwrap();
+            if key == "proxy-timeout" {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+            let code = match (key, path) {
+                ("valid-key", "/sandboxes" | "/v2/sandboxes") => 200,
+                ("different", "/v2/sandboxes") => 130650,
+                ("active", "/sandboxes") => 130651,
+                ("unknown", "/sandboxes") => 130652,
+                ("unavailable", "/sandboxes") => 130653,
+                ("route-missing", "/sandboxes") => 130654,
+                _ => panic!("unexpected key/path {key} {path}"),
+            };
+            Json(json!({
+                "requestID": "original",
+                "sandbox_id": "sb-original",
+                "traffic_access_token": "live-token",
+                "ret": {"ret_code": code, "ret_msg": "mock create result"}
+            }))
+            .into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let master = Router::new()
+                .route("/cube/sandbox/idempotent", post(keyed_master))
+                .route(
+                    "/cube/sandbox",
+                    post(|| async {
+                        Json(json!({
+                            "requestID": "unkeyed",
+                            "sandbox_id": "sb-unkeyed",
+                            "ret": {"ret_code": 200, "ret_msg": ""}
+                        }))
+                    }),
+                );
+            axum::serve(listener, master).await.unwrap();
+        });
+        let state = AppState::new(
+            ServerConfig {
+                cubemaster_url: format!("http://{address}"),
+                cube_api_key: Some("integration-secret".into()),
+                ..ServerConfig::default()
+            },
+            arc(NoopLogger),
+        )
+        .await;
+        let server = TestServer::new(build_router(state)).unwrap();
+        let create = |path, key: &'static str| {
+            server
+                .post(path)
+                .add_header(
+                    HeaderName::from_static("idempotency-key"),
+                    HeaderValue::from_static(key),
+                )
+                .add_header(
+                    HeaderName::from_static("authorization"),
+                    HeaderValue::from_static("Bearer integration-secret"),
+                )
+                .json(&json!({"templateID": "base"}))
+        };
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let resp = create(path, "valid-key").await;
+            assert_eq!(resp.status_code(), StatusCode::CREATED);
+            assert_eq!(resp.json::<Value>()["sandboxID"], "sb-original");
+            assert_eq!(resp.json::<Value>()["trafficAccessToken"], "live-token");
+        }
+        for (path, key, status, code, retry) in [
+            (
+                "/v2/sandboxes",
+                "different",
+                409,
+                "idempotency_request_mismatch",
+                "false",
+            ),
+            (
+                "/sandboxes",
+                "active",
+                409,
+                "idempotency_in_progress",
+                "true",
+            ),
+            (
+                "/sandboxes",
+                "unknown",
+                422,
+                "idempotency_outcome_unknown",
+                "false",
+            ),
+            (
+                "/sandboxes",
+                "unavailable",
+                503,
+                "idempotency_unavailable",
+                "true",
+            ),
+            (
+                "/sandboxes",
+                "proxy-timeout",
+                503,
+                "idempotency_unavailable",
+                "true",
+            ),
+            (
+                "/sandboxes",
+                "route-missing",
+                503,
+                "idempotency_replay_route_missing",
+                "false",
+            ),
+        ] {
+            let resp = create(path, key).await;
+            assert_eq!(resp.status_code().as_u16(), status);
+            assert_eq!(resp.json::<Value>()["error_code"], code);
+            assert_eq!(resp.header("should-retry"), retry);
+        }
+        let invalid = create("/sandboxes", "Invalid").await;
+        assert_eq!(invalid.status_code(), StatusCode::BAD_REQUEST);
+        for body in [
+            json!({"templateID": "base", "mcp": {"arxiv": {}}}),
+            json!({"templateID": "base", "secure": false}),
+        ] {
+            let response = create("/sandboxes", "invalid-options").json(&body).await;
+            assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+        }
+        let duplicate = create("/sandboxes", "valid-key")
+            .add_header(
+                HeaderName::from_static("idempotency-key"),
+                HeaderValue::from_static("another"),
+            )
+            .await;
+        assert_eq!(duplicate.status_code(), StatusCode::BAD_REQUEST);
+        let revoked = server
+            .post("/sandboxes")
+            .add_header(
+                HeaderName::from_static("idempotency-key"),
+                HeaderValue::from_static("valid-key"),
+            )
+            .json(&json!({"templateID": "base"}))
+            .await;
+        assert_eq!(revoked.status_code(), StatusCode::UNAUTHORIZED);
+        let legacy = server
+            .post("/sandboxes")
+            .add_header(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("integration-secret"),
+            )
+            .json(&json!({"templateID": "base"}))
+            .await;
+        assert_eq!(legacy.json::<Value>()["sandboxID"], "sb-unkeyed");
+    }
+
+    #[tokio::test]
+    async fn keyed_create_never_falls_back_to_legacy_master_route() {
+        use axum::http::{HeaderName, HeaderValue};
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let master = Router::new().route(
+                "/cube/sandbox",
+                post(move || async move {
+                    legacy_calls.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            );
+            axum::serve(listener, master).await.unwrap();
+        });
+        let state = AppState::new(
+            ServerConfig {
+                cubemaster_url: format!("http://{address}"),
+                ..ServerConfig::default()
+            },
+            arc(NoopLogger),
+        )
+        .await;
+        let server = TestServer::new(build_router(state)).unwrap();
+        let resp = server
+            .post("/v2/sandboxes")
+            .add_header(
+                HeaderName::from_static("idempotency-key"),
+                HeaderValue::from_static("valid-key"),
+            )
+            .json(&json!({"templateID": "base"}))
+            .await;
+        assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.header("should-retry"), "false");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

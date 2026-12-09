@@ -12,7 +12,7 @@ use super::{
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
     cubemaster::{
-        datetime_from_unix_nanos, extract_template_id, CreateSandboxRequest,
+        datetime_from_unix_nanos, extract_template_id, CreateIdempotency, CreateSandboxRequest,
         CreateTemplateResources, CubeEgressRule, CubeEgressRuleAction, CubeEgressRuleInject,
         CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
@@ -21,7 +21,7 @@ use crate::{
         SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
         VolumeSpec,
     },
-    error::{AppError, AppResult},
+    error::{AppError, AppResult, CreateIdempotencyError},
     models::{
         normalize_request, EgressRule, EgressRuleMatch, ForkError, ForkRequest, ForkResponse,
         ForkResult, LivenessProbe, LogLevel as ModelLogLevel, NewSandbox, RestartBackoff,
@@ -443,7 +443,16 @@ impl SandboxService {
         })
     }
 
+    #[cfg(test)]
     pub async fn create_sandbox(&self, body: NewSandbox) -> AppResult<Sandbox> {
+        self.create_sandbox_with_key(body, None).await
+    }
+
+    pub(crate) async fn create_sandbox_with_key(
+        &self,
+        body: NewSandbox,
+        idempotency: Option<&CreateIdempotency>,
+    ) -> AppResult<Sandbox> {
         let NewSandbox {
             template_id,
             timeout,
@@ -456,6 +465,7 @@ impl SandboxService {
             distribution_scope,
             env_vars,
             mcp,
+            secure,
             volume_mounts,
             backend,
             restart_policy,
@@ -466,6 +476,18 @@ impl SandboxService {
             rootfs_size,
             ..
         } = body;
+        if idempotency.is_some() {
+            if mcp.is_some() {
+                return Err(AppError::BadRequest(
+                    "Idempotency-Key cannot be combined with MCP gateway setup".into(),
+                ));
+            }
+            if secure == Some(false) {
+                return Err(AppError::BadRequest(
+                    "secure=false is not supported with Idempotency-Key".into(),
+                ));
+            }
+        }
         let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
         if let Some(env_vars) = env_vars.as_ref() {
             validate_env_vars(env_vars)?;
@@ -587,9 +609,15 @@ impl SandboxService {
 
         let resp = self
             .cubemaster
-            .create_sandbox(&req)
+            .create_sandbox(&req, idempotency)
             .await
-            .map_err(|e| map_create_cubemaster_err(e, &template_id))?;
+            .map_err(|e| {
+                if idempotency.is_some() {
+                    map_idempotent_create_error(e, &template_id)
+                } else {
+                    map_create_cubemaster_err(e, &template_id)
+                }
+            })?;
 
         // Belt-and-suspenders: parse_response already flattens every non-success
         // ret_code into CubeMasterError::Api on the transport path above, so the
@@ -1466,6 +1494,33 @@ fn map_create_cubemaster_err(e: CubeMasterError, template_id: &str) -> AppError 
         }
         other => params_error_or_internal(other),
     }
+}
+
+fn map_idempotent_create_error(e: CubeMasterError, template_id: &str) -> AppError {
+    use CreateIdempotencyError::*;
+    let kind = match &e {
+        CubeMasterError::Api {
+            ret_code: 130650, ..
+        } => Mismatch,
+        CubeMasterError::Api {
+            ret_code: 130651, ..
+        } => InProgress,
+        CubeMasterError::Api {
+            ret_code: 130652, ..
+        } => Unknown,
+        CubeMasterError::Api {
+            ret_code: 130653, ..
+        } => Unavailable,
+        CubeMasterError::Api {
+            ret_code: 130654, ..
+        } => RouteMissing,
+        _ if e.is_endpoint_missing() => Unsupported,
+        CubeMasterError::Http(_) | CubeMasterError::Deserialize(_) => Unavailable,
+        // A fresh lookup with the same key can still recover the outcome.
+        CubeMasterError::Api { ret_code, .. } if (500..600).contains(ret_code) => Unavailable,
+        _ => return map_create_cubemaster_err(e, template_id),
+    };
+    AppError::CreateIdempotency(kind)
 }
 
 fn ensure_create_result(ret_code: i32, ret_msg: String) -> AppResult<()> {

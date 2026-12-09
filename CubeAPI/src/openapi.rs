@@ -197,6 +197,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyed_create_matches_checked_in_contract() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let actual = &checked_in["paths"][path]["post"];
+            let expected = &generated["paths"][path]["post"];
+            assert_eq!(actual, expected, "{path} create contract");
+        }
+        assert_eq!(
+            checked_in["components"]["schemas"]["ApiError"],
+            generated["components"]["schemas"]["ApiError"]
+        );
+    }
+
+    #[test]
     fn runtime_ca_option_matches_checked_in_contract() {
         let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let checked_in: serde_json::Value =

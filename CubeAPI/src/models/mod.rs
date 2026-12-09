@@ -17,6 +17,8 @@ pub use snapshot_mode::{normalize_request, SnapshotMode};
 pub struct ApiError {
     pub code: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl ApiError {
@@ -24,6 +26,7 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
+            error_code: None,
         }
     }
 }

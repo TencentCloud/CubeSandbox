@@ -6,13 +6,15 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use validator::Validate;
 
 use crate::{
-    error::{AppError, AppResult},
+    cubemaster::CreateIdempotency,
+    error::{AppError, AppResult, CreateIdempotencyError},
     logging::{LogEvent, LogLevel},
+    middleware::auth::CreateCallerScope,
     models::{
         validate_attach_volume, ApiError, AttachVolumeRequest, ConnectSandbox, ConnectSandboxV2,
         ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
@@ -237,17 +239,31 @@ pub async fn get_sandbox(
     post,
     path = "/sandboxes",
     request_body = NewSandbox,
+    params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 255, pattern = "^[a-z0-9-]+$", description = "Caller-scoped create retry key. Successful results can be replayed for 24 hours.")),
     responses(
         (status = 201, description = "Sandbox created", body = Sandbox),
-        (status = 400, description = "Invalid request", body = ApiError),
+        (status = 400, description = "Invalid request, including keyed create with mcp or secure=false", body = ApiError),
         (status = 404, description = "Template or snapshot not found (e.g. deleted/tombstoned)", body = ApiError),
-        (status = 409, description = "A referenced resource is in a conflicting state and cannot be used to create a sandbox", body = ApiError),
+        (status = 409, description = "Resource conflict, idempotency_request_mismatch, or idempotency_in_progress", body = ApiError, headers(("Should-Retry" = bool))),
+        (status = 422, description = "idempotency_outcome_unknown", body = ApiError, headers(("Should-Retry" = bool))),
+        (status = 503, description = "idempotency_unavailable or idempotency_replay_route_missing", body = ApiError, headers(("Should-Retry" = bool))),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
 pub async fn create_sandbox(
     State(state): State<AppState>,
+    scope: Option<Extension<CreateCallerScope>>,
+    headers: HeaderMap,
     Json(body): Json<NewSandbox>,
+) -> AppResult<impl IntoResponse> {
+    let idempotency = create_idempotency(&state, scope, &headers, "/sandboxes")?;
+    create_sandbox_response(state, body, idempotency.as_ref()).await
+}
+
+async fn create_sandbox_response(
+    state: AppState,
+    body: NewSandbox,
+    idempotency: Option<&CreateIdempotency>,
 ) -> AppResult<impl IntoResponse> {
     let template_id = body.template_id.clone();
     let timeout = body.timeout;
@@ -262,7 +278,11 @@ pub async fn create_sandbox(
         .await;
 
     let requested_backend = body.backend.clone();
-    let created = state.services.sandboxes.create_sandbox(body).await?;
+    let created = state
+        .services
+        .sandboxes
+        .create_sandbox_with_key(body, idempotency)
+        .await?;
     let sandbox_id = created.sandbox_id.clone();
 
     tracing::info!(sandbox_id = %sandbox_id, template_id = %template_id, "create_sandbox: success");
@@ -285,20 +305,70 @@ pub async fn create_sandbox(
     Ok((StatusCode::CREATED, headers, Json(created)))
 }
 
+fn create_idempotency(
+    state: &AppState,
+    caller: Option<Extension<CreateCallerScope>>,
+    headers: &HeaderMap,
+    path: &'static str,
+) -> AppResult<Option<CreateIdempotency>> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let valid_key = value.to_str().ok().filter(|key| {
+        (1..=255).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    let Some(key) = valid_key.filter(|_| values.next().is_none()) else {
+        return Err(AppError::BadRequest(
+            "Supply a single Idempotency-Key of 1 to 255 lowercase ASCII letters, digits or hyphens".into()
+        ));
+    };
+    let scope = match caller {
+        Some(Extension(caller)) => caller.0,
+        None if [&state.config.cube_api_key, &state.config.auth_callback_url]
+            .into_iter()
+            .flatten()
+            .all(|value| value.is_empty()) =>
+        {
+            "anonymous".to_owned()
+        }
+        None => {
+            return Err(AppError::CreateIdempotency(
+                CreateIdempotencyError::Unsupported,
+            ))
+        }
+    };
+    Ok(Some(CreateIdempotency {
+        key: key.to_owned(),
+        scope,
+        path,
+    }))
+}
+
 // ─── POST /v2/sandboxes ────────────────────────────────────────────────────────
 
 #[utoipa::path(
     post,
     path = "/v2/sandboxes",
     request_body = NewSandboxV2,
+    params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 255, pattern = "^[a-z0-9-]+$", description = "Caller-scoped create retry key. Reusing a v1 key on this path conflicts while its record is retained.")),
     responses(
         (status = 201, description = "Sandbox created", body = Sandbox),
-        (status = 400, description = "Invalid request", body = ApiError),
+        (status = 400, description = "Invalid request, including keyed create with mcp or secure=false", body = ApiError),
+        (status = 404, description = "Template or snapshot not found", body = ApiError),
+        (status = 409, description = "Resource conflict, idempotency_request_mismatch, or idempotency_in_progress", body = ApiError, headers(("Should-Retry" = bool))),
+        (status = 422, description = "idempotency_outcome_unknown", body = ApiError, headers(("Should-Retry" = bool))),
+        (status = 503, description = "idempotency_unavailable or idempotency_replay_route_missing", body = ApiError, headers(("Should-Retry" = bool))),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
 pub async fn create_sandbox_v2(
     State(state): State<AppState>,
+    scope: Option<Extension<CreateCallerScope>>,
+    headers: HeaderMap,
     Json(body): Json<NewSandboxV2>,
 ) -> AppResult<impl IntoResponse> {
     // E2B 2.51.0 sends this only on explicit keep_memory=false opt-out; omitted otherwise.
@@ -309,7 +379,8 @@ pub async fn create_sandbox_v2(
                 .to_string(),
         ));
     }
-    create_sandbox(State(state), Json(body.base)).await
+    let idempotency = create_idempotency(&state, scope, &headers, "/v2/sandboxes")?;
+    create_sandbox_response(state, body.base, idempotency.as_ref()).await
 }
 
 // ─── POST /sandboxes/:sandboxID/fork ─────────────────────────────────────────
