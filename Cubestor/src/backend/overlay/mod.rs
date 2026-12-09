@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use format::*;
-pub use store::{CubestorState, ExportSession, VerifyPolicy};
+pub use store::{CubestorState, ExportSession, VerifyPolicy, DEFAULT_SHARED_META_CACHE_BYTES};
 
 /// Maximum read request size copied from shared into local by default.
 /// A value of zero disables the size limit.
@@ -49,6 +49,10 @@ pub struct OverlayBackend {
 impl OverlayBackend {
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
+    }
+
+    pub fn set_shared_meta_cache_bytes(&self, max_bytes: usize) {
+        self.state.set_shared_meta_cache_bytes(max_bytes);
     }
 
     pub fn open(local_dir: &Path, shared_dir: &Path, follow_enabled: bool) -> Result<Self> {
