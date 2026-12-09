@@ -390,15 +390,22 @@ console exposes the same switch. `--with-cube-ca=false` (API:
 variables. Both options default to true. Point any other runtime at the same
 bundle with template `--env` or sandbox create `envs`.
 
-Injected or detected envd does not inherit the container environment. CubeMaster
-sends these defaults through envd `POST /init` when a sandbox is created from a
-template whose snapshot recorded an envd version. The build snapshot itself does
-not call `/init`: envd is started in the background and is not listening within
-the short create-time retry window. An inject flag without a detected version
-does not call `/init` either, so sandbox create is not failed before envd is
-actually there. The container entrypoint still receives the defaults. An
-explicit sandbox `envs` entry overrides a default sent to envd, including an
-explicit empty value. Images without envd do not gain that dependency.
+Injected or detected envd does not inherit the container environment. During
+template capture, Cubelet detects envd and initializes the CA defaults before
+freezing guest memory. The snapshot catalog records a digest of the successfully
+initialized values. Memory restores with matching values skip `/init`; legacy
+snapshots without this evidence and changed sandbox `envs` still initialize.
+Rebuild existing templates to enable this fast path. Upgrade both CubeMaster
+and Cubelet; mixed versions retain the create-time fallback.
+
+Pause/resume preserves the inherited envd state without repeating `/init`.
+An explicit changed environment still requires initialization. Cold starts from
+`rootfs_only` or `fs-only`, and container restarts, always initialize because
+they do not restore envd memory. Required initialization has a six-second total
+budget with two-second attempts and 100ms retry delays, capped by the caller's deadline;
+failure uses the normal create rollback, preserving pause/restart retention.
+Images without detected envd do not gain an initialization dependency. Explicit
+empty environment values remain overrides.
 
 The change applies to newly built templates. Existing templates and running
 sandboxes are not modified. Upgrade CubeTemplateCenter and CubeMaster together:
