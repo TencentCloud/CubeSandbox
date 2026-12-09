@@ -365,3 +365,28 @@ func TestRuntimeEnvUpsertIgnoresNilOverrides(t *testing.T) {
 	require.Equal(t, "42", got[0].Value)
 	require.Equal(t, "new", got[1].Value)
 }
+
+func TestTemplateEnvdVersionRequiresInitializationEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		ca, injected bool
+		hash, want   string
+	}{
+		{name: "stopped custom daemon", ca: true},
+		{name: "initialized custom daemon", ca: true, hash: "proof", want: "0.5.7"},
+		{name: "injected daemon", ca: true, injected: true, want: "0.5.7"},
+		{name: "CA opt out preserves version", want: "0.5.7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{}}
+			if tc.ca {
+				req.Annotations[runtimeCAEnvKey] = testCAEnv
+			}
+			if tc.injected {
+				req.Annotations[constants.MasterAnnotationInjectEnvd] = "true"
+			}
+			require.Equal(t, tc.want, templateEnvdVersion(req, "0.5.7", tc.hash))
+			require.Empty(t, templateEnvdVersion(req, "", tc.hash), "never invent a version")
+		})
+	}
+}

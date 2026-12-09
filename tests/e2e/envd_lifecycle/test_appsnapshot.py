@@ -98,13 +98,15 @@ class AppSnapshotEnvdTest(unittest.TestCase):
         self.assertFalse(list(self.catalog_root.glob(tid + "*/metadata/catalog.json")))
         self.assert_temporary_sandbox_removed(tid)
 
-    def test_missing_daemon_fails_and_cleans_temporary_sandbox(self):
+    def test_missing_daemon_builds_without_initialization_digest(self):
         tid, job, code = self.build(self.idle)
-        self.assertNotEqual(code, 0)
-        self.assertEqual(job["status"], "FAILED")
-        self.assertIn("daemon could not initialize CA defaults", job["error_message"])
-        self.assertFalse(list(self.catalog_root.glob(tid + "*/metadata/catalog.json")),
-                         "failed AppSnapshot published a catalog")
+        self.assertEqual(code, 0)
+        self.assertEqual(job["status"], "READY")
+        catalogs = list(self.catalog_root.glob(tid + "*/metadata/catalog.json"))
+        self.assertTrue(catalogs, "AppSnapshot did not persist its catalog")
+        for path in catalogs:
+            self.assertFalse(json.loads(path.read_text()).get("envd_init_hash"),
+                             "a stopped daemon cannot certify initialized memory")
         self.assert_temporary_sandbox_removed(tid)
 
 

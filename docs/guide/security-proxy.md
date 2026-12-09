@@ -393,12 +393,15 @@ During template capture, Cubelet initializes CA defaults in envd before freezing
 guest memory and records a digest only after successful `/init`. Explicit envd
 injection requires initialization even if version detection is unavailable.
 For custom images, Cubelet checks the live daemon before capture and collects
-the binary version once after capture. A detected envd binary whose daemon could
-not initialize CA defaults makes the build fail; start envd in the template's
-command or disable automatic CA variables with `with_cube_ca_env=false`.
-For asynchronously started custom daemons, configure a template readiness probe
-so envd is listening before capture. Images without envd do not gain a mandatory
-envd dependency.
+its binary version once after capture. Pre-installed envd does not require the
+template command to start its daemon: an unavailable custom daemon or rejected
+initialization leaves the digest empty and does not fail the build. In that case,
+the optional envd version capability is also left unset so automatic CA defaults
+do not force `/init` when creating a plain-command sandbox. Explicit sandbox
+`envs` still require initialization; binary presence alone is not readiness. Explicit
+injection still requires successful initialization. For asynchronously started
+custom daemons, configure a readiness probe to enable pre-capture initialization.
+Images without envd do not gain a mandatory envd dependency.
 
 Full runtime memory snapshots retain the initialized-environment digest and
 inherit the source sandbox's explicit environment overrides; filesystem-only

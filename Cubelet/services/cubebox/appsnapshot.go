@@ -478,14 +478,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 
 	// Preserve the established post-capture version collection for every image.
 	// Only successful /init before capture certifies the memory environment.
-	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
-	if envdVersion != "" && envdHash == "" && createReq.GetAnnotations()[runtimeCAEnvKey] != "" &&
-		!strings.EqualFold(createReq.GetAnnotations()[constants.MasterAnnotationInjectEnvd], "true") {
-		cleanupSnapshotObjects()
-		rsp.Ret.RetCode = errorcode.ErrorCode_ExecCommandInSandboxFailed
-		rsp.Ret.RetMsg = "template has envd installed but its daemon could not initialize CA defaults; start envd or disable automatic CA environment variables"
-		return rsp, nil
-	}
+	envdVersion := templateEnvdVersion(createReq, s.collectEnvdVersion(ctx, sandboxID), envdHash)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
 	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {

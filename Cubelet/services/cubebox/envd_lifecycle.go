@@ -61,7 +61,7 @@ func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequ
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
-			log.G(ctx).Debugf("custom template has no reachable envd; leaving the digest empty; AppSnapshot checks detected envd capability before publishing: %v", err)
+			log.G(ctx).Debugf("custom template has no reachable envd; no pre-capture initialization proof recorded: %v", err)
 			return "", nil
 		}
 		resp.Body.Close()
@@ -74,17 +74,28 @@ func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequ
 		constants.MasterAnnotationInjectEnvd:        req.GetAnnotations()[constants.MasterAnnotationInjectEnvd],
 	}}
 	if err := l.doCreateTimeEnvdInitWithCapability(ctx, initReq, sb, true); err != nil {
-		// A binary in PATH does not promise a running daemon. Pre-initialization
-		// is checked against the detected version before publishing a custom image.
-		// Never certify a failed attempt. Explicit
-		// injection promises a managed envd and must still fail on init errors.
+		// A binary in PATH does not promise a running daemon. Custom images
+		// may deliberately run a plain command; never certify a failed attempt.
+		// Explicit injection promises managed envd and still fails on init errors.
 		if !injected && ctx.Err() == nil {
-			log.G(ctx).Warnf("custom template envd pre-initialization unavailable; leaving the digest empty; AppSnapshot checks detected envd capability before publishing: %v", err)
+			log.G(ctx).Warnf("custom template envd pre-initialization unavailable; no pre-capture initialization proof recorded: %v", err)
 			return "", nil
 		}
 		return "", err
 	}
 	return envdEnvironmentHash(raw), nil
+}
+
+// Master uses a detected version as capability evidence when adding automatic
+// CA defaults to /init. A custom command can leave an installed envd stopped:
+// do not advertise that capability unless pre-capture initialization succeeded.
+// Explicit injection stays strict; CA-opt-out templates need no such evidence.
+func templateEnvdVersion(req *pb.RunCubeSandboxRequest, version, initHash string) string {
+	if req.GetAnnotations()[runtimeCAEnvKey] != "" && initHash == "" &&
+		!strings.EqualFold(req.GetAnnotations()[constants.MasterAnnotationInjectEnvd], "true") {
+		return ""
+	}
+	return version
 }
 
 func (l *local) initEnvdForCreate(ctx context.Context, flow *workflow.CreateContext, req *pb.RunCubeSandboxRequest, sb *cubeboxstore.CubeBox) error {
