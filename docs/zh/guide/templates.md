@@ -74,27 +74,8 @@ OCI 镜像是制作模板的一种输入，而不是可直接启动的 CubeSandb
 
 因此，同一个 OCI 镜像可以根据 CPU、内存、网络、启动命令等配置制作出不同的模板；从运行中沙箱提交的模板，则会保留该沙箱提交时的文件系统和内存状态。
 
-## 沙箱动态 CPU / 内存扩容
-
-制作模板时可以声明可选的热插拔上限，使基于同一模板快照恢复的沙箱在创建时直接**向上扩容** CPU 和/或内存，而无需重建模板：
-
-- **制作模板（`POST /templates`）**：在基础规格 `cpu`、`memory` 之外，指定 `maxCpu`（毫核）和/或 `maxMemory`（MiB）。
-- **创建沙箱（`POST /sandboxes`）**：按需传入 `cpu`（毫核）、`memory`（MiB，落在 `[cpu, maxCpu]` / `[memory, maxMemory]` 区间内）和/或 `rootfsSize`（Kubernetes 容量字符串，`512Mi` 步进、上限 `1Pi`，如 `"20Gi"`，无需在模板中声明上限，支持 XFS/JFS 与 Cubestor 后端及完整快照）。
-
-> **单位注意**：REST / Go SDK 的 `cpu`、`maxCpu`，以及 Python SDK 的 `cpu_count`、`max_cpu_count` 和 Node.js SDK 的 `cpuCount`、`maxCpuCount`，单位均为**毫核（millicores）**，而非 vCPU 核数——例如 **4 核需传 `4000`**，**8 核需传 `8000`**。
-
-### 行为与限制
-
-- **仅支持扩容**：请求的 `cpu` 和 `memory` 必须大于等于模板基础值，且不超过 `maxCpu` / `maxMemory`。
-- **步长要求**：`cpu` 与 `maxCpu` 必须为整核（`1000` 毫核的整数倍）；内存增量（`memory - template.memory` 与 `maxMemory - template.memory`）必须为 `128` MiB 的整数倍。
-- **架构限制**：VM CPU / 内存热插拔目前**仅支持 `x86_64` 宿主机**（ARM64 宿主机将拒绝 VM 热插拔扩容请求）。
-- **ACPI 内存热插槽上限**：Cloud Hypervisor 单台 VM 最多提供 **8 个 ACPI 内存热插槽**。每次基于 VM 快照扩容内存都会占用一个插槽，并会随 `pause` / `resume` 及 `commit` 生成的派生 VM 快照保留。同一条快照链路上最多支持 **8 次**连续内存扩容，超出后会在恢复扩容阶段显式报错（ACPI 内存热插槽耗尽 / `NoSlotAvailable`）；如需继续扩容，请基于新的基础模板构建或使用 `fs-only` 快照重置插槽。
-- **生命周期保持**：扩容后的 CPU 和内存规格在 `pause` / `resume` 后保持不变；`commit` 生成的新模板会以扩容后的规格作为新基线，同时继承原有的 `maxCpu` / `maxMemory` 上限。注意：**内存**扩容后的下一次 `pause` 或打快照（`create_snapshot` / `commit`）会因内存大于原基线而回退为**全量内存快照**，耗时相对增量快照会延长；完成后同规格下的后续操作会恢复增量快照。
-- **预留开销与扩容启动耗时**：配置 `maxCpu` / `maxMemory` 后，沙箱启动仍按基础 `cpu` / `memory` 分配，不会提前占用最大宿主机 vCPU 线程或物理内存；但较大的 `maxCpu` 会增大 guest 内核的 possible-CPU 数据结构（每个 possible vCPU 约 ~0.5 MiB guest 内存，实测 `boot=1, max=64` 相比 `boot=1, max=1` 约增加 ~30 MiB guest 可用内存开销与 ~15 MiB 宿主机 VMM RSS，`maxMemory` 扩容前开销几乎可忽略）。实际扩容创建时会额外带来热插拔与 guest 上线耗时（`x86_64` XFS `boot=2C/1G` 实测：不扩容约 52 ms、仅扩内存至 2G 约 108 ms、仅扩 CPU 至 4C 约 203 ms、同时扩至 4C/2G 约 223 ms），详见[动态调整 CPU 与内存](./dynamic-cpu-memory-resize.md)。
-
 ## 下一步
 
 - [从 OCI 镜像制作模板](./tutorials/template-from-image.md) — 完整的 CLI 指南，包括探针配置、进度监控和故障排查。
 - [将运行中的沙箱提交为模板](./tutorials/template-from-sandbox.md) — 固化沙箱当前环境，并按需覆盖创建请求。
-- [动态调整 CPU、内存与 Rootfs](./dynamic-cpu-memory-resize.md) — 声明模板 `maxCpu`/`maxMemory` 上限、通过 REST/CLI/各语言 SDK 扩容创建沙箱（含 `rootfsSize` 可写根文件系统扩容），以及预留开销实测分析。
 - [环境变量](./environment-variables.md) — 区分模板、Sandbox 与单次执行的环境变量作用域和覆盖规则。
