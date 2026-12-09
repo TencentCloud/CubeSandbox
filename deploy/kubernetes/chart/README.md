@@ -48,9 +48,10 @@ from `observability.metrics.components.targets` (on by default: CubeMaster
 `:8089`, CubeTemplateCenter `:8090`, plus CubeProxy when `cubeProxy.metrics` is
 enabled on a non-loopback listen). `observability.logs.components.enabled=true`
 adds component logs: `component-otelcol` tails allowlisted control-plane
-containers under `/var/log/pods` and the CubeProxy log files, and the
-compute-node Collector tails the Cubelet container and log files, all mounted
-read-only. CubeMaster, CubeTemplateCenter, CubeAPI, CubeOps, and CubeProxy write business
+containers under `/var/log/pods`, plus the CubeProxy hostPath log files only
+when `controlPlane.logs.console.enabled=false`; the compute-node Collector
+tails the Cubelet container and log files, all mounted read-only.
+CubeMaster, CubeTemplateCenter, CubeAPI, CubeOps, and CubeProxy write business
 logs to stdout by default (`controlPlane.logs.console.enabled=true`), so the
 allowlisted containers under `/var/log/pods` carry the full business stream.
 Set that value to `false` to restore file logging. Collector
@@ -60,6 +61,10 @@ set. See `observability` in [values.yaml](values.yaml) for endpoints,
 credentials, persistence, and retention settings. Backend and Collector details
 are documented in the
 [observability guide](../../../docs/guide/observability.md).
+
+| Value | Default | Purpose |
+| --- | --- | --- |
+| `controlPlane.logs.console.enabled` | `true` | Emit control-plane business logs to stdout/stderr for collection from CRI files under `/var/log/pods`; `false` restores file logging and enables CubeProxy hostPath file collection |
 
 ## Architecture
 

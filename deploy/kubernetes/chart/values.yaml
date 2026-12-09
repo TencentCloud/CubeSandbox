@@ -249,6 +249,13 @@ controlPlane:
   # Control-plane component business logs. Enabled: write to stdout/stderr so
   # component-otelcol can collect them from /var/log/pods. Disabled: keep the
   # previous file behaviour.
+  # Upgrade impact: the default (true) rolls all five control-plane Deployments
+  # (master, api, ops, templatecenter, proxy) and replaces the 10 x 100 MiB
+  # rolling files (plus CubeProxy hostPath files) with kubelet CRI rotation.
+  # Enable observability.logs.components.enabled=true for durable collection.
+  # stdout now carries CubeProxy access logs ($request_uri/$args may include
+  # tokens or signatures) and is readable through kubectl logs: review
+  # namespace and Pod-log RBAC. Set enabled=false to restore file logging.
   logs:
     console:
       enabled: true
@@ -1779,10 +1786,11 @@ observability:
     # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
     enabled: true
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
-    # containers run in component-otelcol (placement.controlPlane); cubelet logs
-    # run in node-otelcol on compute nodes.
+    # plus the Cubelet log files already on the node (hostPaths.dataLog/Cubelet).
+    # CubeProxy hostPath files (cubeProxy.logs.hostPath) are tailed only when
+    # controlPlane.logs.console.enabled=false. Control-plane containers run in
+    # component-otelcol (placement.controlPlane); cubelet logs run in
+    # node-otelcol on compute nodes.
     components:
       enabled: false
       hostPath: /var/log/pods

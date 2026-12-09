@@ -42,7 +42,8 @@
 {{- end -}}
 {{- end -}}
 {{- $controlComponentLogsEnabled := and $componentLogsEnabled (gt (len $controlComponentContainers) 0) -}}
-{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) -}}
+{{- $consoleLogsEnabled := eq (include "cube.consoleLogsEnabled" .) "true" -}}
+{{- $proxyLogFilesEnabled := and $controlComponentLogsEnabled (eq (include "cube.proxyEnabled" .) "true") (has "cube-proxy" $controlComponentContainers) (not $consoleLogsEnabled) -}}
 {{- $proxyLogDir := clean .Values.cubeProxy.logs.hostPath -}}
 {{- if and $proxyLogFilesEnabled (not (hasPrefix "/" $proxyLogDir)) -}}
 {{- fail "cubeProxy.logs.hostPath must be an absolute path" -}}
@@ -407,7 +408,7 @@ spec:
         {{- include "cube.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: component-otelcol
       annotations:
-        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "version" .Chart.Version | toJson | sha256sum | quote }}
+        checksum/config: {{ dict "clusterId" $obs.clusterId "scrapeInterval" $obs.otelCollector.scrapeInterval "outputs" $outputs "metrics" $obs.metrics "logs" $obs.logs "proxyMetrics" $proxyMetrics "proxyEnabled" (include "cube.proxyEnabled" .) "proxyLogDir" $proxyLogDir "consoleLogsEnabled" $consoleLogsEnabled "version" .Chart.Version | toJson | sha256sum | quote }}
 {{- if and $controlComponentLogsEnabled (ne $logsAuthSecret "") }}
         checksum/logs-auth-secret: {{ $logsAuthSecretData | toJson | sha256sum | quote }}
 {{- end }}

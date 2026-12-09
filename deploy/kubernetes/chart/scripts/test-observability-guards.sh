@@ -78,7 +78,10 @@ if grep -Fq 'app.kubernetes.io/component: grafana-admin' "$TMP_DIR/external-graf
 fi
 echo "OK external Grafana admin Secret supported"
 
+# CubeProxy hostPath file collection is gated on console mode: enable it here
+# by disabling console logs so the file-log checks below exercise that path.
 render --set observability.logs.components.enabled=true \
+  --set controlPlane.logs.console.enabled=false \
   --set cubeNode.hostNetwork=false > "$TMP_DIR/components.yaml"
 for container in cube-master cube-api cube-ops cube-templatecenter cubelet cube-proxy; do
   grep -Fq "/var/log/pods/cube-system_*_*/${container}/*.log" "$TMP_DIR/components.yaml"

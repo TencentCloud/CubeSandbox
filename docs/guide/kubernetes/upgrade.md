@@ -206,6 +206,39 @@ kubectl rollout status deploy/cube-master -n cube-system
 
 ---
 
+## Control-plane console logging upgrade
+
+This chart defaults `controlPlane.logs.console.enabled` to `true` (see the
+`controlPlane.logs` note in `values.yaml`). Upgrading a release that predates
+this switch rolls all five control-plane Deployments (CubeMaster, CubeAPI,
+CubeOps, CubeTemplateCenter, and CubeProxy). Plan the change so in-flight
+TemplateCenter builds and CubeProxy streams are not interrupted, or set the
+switch explicitly before the upgrade.
+
+Component images must support the console switches (`CUBE_*_LOG_CONSOLE` for
+CubeAPI/CubeOps/CubeProxy and `log.console` in the Master/TemplateCenter
+configs). Upgrade the images first; during a mixed-version rollout, set
+`controlPlane.logs.console.enabled=false` so older images keep writing files
+instead of receiving an unsupported value.
+
+Console mode replaces the previous local sinks: each component's 10 x 100 MiB
+rolling files (and the CubeProxy hostPath files) give way to kubelet CRI
+rotation under `/var/log/pods`. For durable log collection, enable
+`observability.logs.components.enabled=true` with a log backend
+(`observability.enabled=true`). With console mode on, the Collector tails only
+the CRI streams; CubeProxy hostPath files are collected only when console mode
+is off.
+
+CubeProxy access logs now land on stdout and include `$request_uri` / `$args`,
+so URLs (and any tokens or signatures they carry) become visible through
+`kubectl logs`. Review namespace and Pod-log RBAC before enabling this in
+shared clusters.
+
+To keep the previous file-based behavior, set
+`controlPlane.logs.console.enabled=false` and upgrade again.
+
+---
+
 ## Workload boundaries and recreate rules
 
 The Operator manages the following per-node workloads. For routine releases, **change only the image tags for the components you are upgrading** to avoid unintentional Big Pod recreations. `component-otelcol` is a separate DaemonSet, outside compute rollouts.
