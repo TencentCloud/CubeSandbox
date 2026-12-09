@@ -1,6 +1,6 @@
 # Sandbox Memory Optimization & Reclaim
 
-In high-density deployments, a single host often runs dozens or hundreds of sandboxes concurrently. To maximize host memory density without weakening isolation, CubeSandbox layers memory-saving mechanisms across **allocation, sharing, and live reclamation** (all active while sandboxes keep running):
+In high-density deployments, a single host often runs hundreds or even thousands of sandboxes concurrently. To maximize host memory density without weakening isolation, CubeSandbox layers memory-saving mechanisms across **allocation, sharing, and live reclamation** (all active while sandboxes keep running):
 
 | Stage | Mechanism | Default status | Key effect |
 | --- | --- | --- | --- |
