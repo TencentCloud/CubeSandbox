@@ -373,6 +373,10 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
 
 This turns off Cubelet's Cubestor switch, restarts Cubelet, and stops `cube-sandbox-cubestor.service`. It **does not delete existing data** in the local or shared tier. After confirming the node is drained, run `cubeopscli node delete <node-id>` on the control node.
 
+### Node failure & evacuation
+
+When a compute node goes down, restartable Cubestor sandboxes can be evacuated and cold-booted onto healthy peers through the control plane. See [Handle a down node](/guide/node-operations#handle-a-down-node).
+
 ## Troubleshooting
 
 ### The service fails to start
