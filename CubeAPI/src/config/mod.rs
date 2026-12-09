@@ -60,6 +60,11 @@ pub struct ServerConfig {
     #[serde(default = "default_log_prefix")]
     pub log_prefix: String,
 
+    /// Write structured business events to stdout instead of rolling files.
+    /// Env var: LOG_CONSOLE. Helm sets it to "true" so CRI captures the stream.
+    #[serde(default)]
+    pub log_console: bool,
+
     /// Auth callback URL for HTTP authentication.
     ///
     /// When set, every request (except /health) must carry either:
@@ -194,6 +199,7 @@ impl Default for ServerConfig {
             sandbox_domain: default_sandbox_domain(),
             log_dir: default_log_dir(),
             log_prefix: default_log_prefix(),
+            log_console: false,
             auth_callback_url: None,
             cube_api_key: std::env::var("CUBE_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_get_host_port: default_allow_get_host_port(),
