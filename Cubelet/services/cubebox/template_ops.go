@@ -583,6 +583,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: cloneStringMap(cb.ComponentVersions),
 		Kind:              storage.CatalogKindRuntimeSnapshot,
+		EnvdInitHash:      runtimeSnapshotEnvdInitHash(cb, payload.HasMemory()),
 		Backend:           backend,
 	})
 	if catalogErr != nil {

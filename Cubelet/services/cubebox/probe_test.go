@@ -426,6 +426,7 @@ func TestDoCreateTimeEnvdInitFailsWithoutEnvdSupportAnnotationWhenEnvdUnavailabl
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: client, envdInitPort: 49983}
+	l.envdInitRetryPolicy = &envdRetryPolicy{total: 100 * time.Millisecond, attempt: 30 * time.Millisecond, delay: 10 * time.Millisecond}
 	retErr := l.doCreateTimeEnvdInit(context.Background(), req, sandBox)
 	if retErr == nil {
 		t.Fatal("expected init failure when envd init cannot be reached without envd support annotation")

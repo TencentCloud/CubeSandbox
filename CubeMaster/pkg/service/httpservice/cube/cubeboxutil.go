@@ -273,6 +273,14 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 	selected, bound := reqOut.Annotations[key]
 	requested := maps.Clone(reqOut.Labels)
 	maps.DeleteFunc(requested, func(k, _ string) bool { return !webhook.IsUserMetadataKey(k) })
+	// Snapshot memory contains the source environment. Preserve those values
+	// for matching memory restores and later cold starts, while explicit new
+	// values (including empty strings) take precedence. Never mutate the source.
+	if len(reqIn.CreateTimeEnvVars) > 0 {
+		envs := maps.Clone(reqIn.CreateTimeEnvVars)
+		maps.Copy(envs, reqOut.CreateTimeEnvVars)
+		reqOut.CreateTimeEnvVars = envs
+	}
 	applyTemplateAnnotationsAndLabels(reqIn, reqOut)
 	delete(reqOut.Annotations, key)
 	if bound {
@@ -286,6 +294,7 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 
 //go:noinline
 func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut *types.CreateCubeSandboxReq) {
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqOut)
 	if reqIn.Annotations != nil {
 		if reqOut.Annotations == nil {
 			reqOut.Annotations = make(map[string]string)
@@ -434,6 +443,8 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	// Also cover the cold-start compatibility path that does not merge a template.
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqInOut)
 	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
 	defer func() {
 		telemetry.End(span, err)

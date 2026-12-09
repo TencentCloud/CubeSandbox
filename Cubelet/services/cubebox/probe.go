@@ -274,6 +274,10 @@ func waitSnapshotReadinessProbe(ctx context.Context, result <-chan error) error 
 }
 
 func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
+	return l.doCreateTimeEnvdInitWithCapability(ctx, req, sandBox, false)
+}
+
+func (l *local) doCreateTimeEnvdInitWithCapability(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox, knownCapability bool) error {
 	if req == nil || sandBox == nil || req.Annotations == nil {
 		return nil
 	}
@@ -302,7 +306,8 @@ func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSa
 	}
 
 	port := l.getEnvdInitPort()
-	hasEnvdCapability := strings.TrimSpace(req.Annotations[constants.MasterAnnotationComponentEnvdVersion]) != ""
+	hasEnvdCapability := knownCapability || strings.TrimSpace(req.Annotations[constants.MasterAnnotationComponentEnvdVersion]) != "" ||
+		strings.EqualFold(req.Annotations[constants.MasterAnnotationInjectEnvd], "true")
 	if !hasEnvdCapability {
 		// Templates built before envd capability propagation do not carry the
 		// annotation. Keep them backward-compatible by probing the default envd
@@ -317,18 +322,36 @@ func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSa
 	return l.doCreateTimeEnvdInitWithRetry(ctx, sandBox.IP, port, hasEnvdCapability, body)
 }
 
+type envdRetryPolicy struct {
+	total   time.Duration
+	attempt time.Duration
+	delay   time.Duration
+}
+
 func (l *local) doCreateTimeEnvdInitWithRetry(ctx context.Context, sandboxIP string, port int, hasEnvdCapability bool, body []byte) error {
-	ctx, cancelBudget := context.WithTimeout(ctx, envdInitTotalTimeout)
+	policy := envdRetryPolicy{envdInitTotalTimeout, envdInitAttemptTimeout, envdInitRetryDelay}
+	if l != nil && l.envdInitRetryPolicy != nil {
+		policy = *l.envdInitRetryPolicy
+	}
+
+	parentCtx := ctx
+	ctx, cancelBudget := context.WithTimeout(parentCtx, policy.total)
 	defer cancelBudget()
+	budgetFailure := func(lastErr error) error {
+		if parentCtx.Err() != nil {
+			return newEnvdInitFailure("create_time_env_vars init interrupted by caller", hasEnvdCapability, parentCtx.Err())
+		}
+		return newEnvdInitFailure("create_time_env_vars init timed out after bounded retry", hasEnvdCapability, lastErr)
+	}
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			if lastErr == nil {
 				lastErr = err
 			}
-			return newEnvdInitFailure("create_time_env_vars init canceled", hasEnvdCapability, lastErr)
+			return budgetFailure(lastErr)
 		}
-		innerCtx, cancel := context.WithTimeout(ctx, envdInitAttemptTimeout)
+		innerCtx, cancel := context.WithTimeout(ctx, policy.attempt)
 		retryable, err := l.doCreateTimeEnvdInitAttempt(innerCtx, sandboxIP, port, body)
 		cancel()
 		if err == nil {
@@ -339,9 +362,9 @@ func (l *local) doCreateTimeEnvdInitWithRetry(ctx context.Context, sandboxIP str
 			return newEnvdInitFailure("create_time_env_vars init failed after bounded retry", hasEnvdCapability, err)
 		}
 		select {
-		case <-time.After(envdInitRetryDelay):
+		case <-time.After(policy.delay):
 		case <-ctx.Done():
-			return newEnvdInitFailure("create_time_env_vars init canceled during bounded retry", hasEnvdCapability, lastErr)
+			return budgetFailure(lastErr)
 		}
 	}
 }

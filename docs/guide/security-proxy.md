@@ -374,10 +374,9 @@ connections. Disabling runtime variables with `with_cube_ca_env=false` does
 not disable bundle seeding while CA baking remains enabled.
 
 The application entrypoint receives these defaults in its container environment;
-they do not depend on a login shell or `/etc/profile`. For templates with
-injected or detected envd, CubeMaster also sends the defaults through envd's
-`/init` endpoint so SDK commands receive them. Images without envd do not gain
-an envd dependency. Explicit image ENV values override these defaults, and
+they do not depend on a login shell or `/etc/profile`. SDK commands use envd's
+separately initialized environment, as described below. Explicit image ENV
+values override these defaults, and
 template `--env` overrides image ENV, including explicitly empty values.
 Sandbox creation `envs` override the defaults sent to envd, and per-command
 SDK environment overrides take precedence over those initialized values.
@@ -390,13 +389,30 @@ console exposes the same switch. `--with-cube-ca=false` (API:
 variables. Both options default to true. Point any other runtime at the same
 bundle with template `--env` or sandbox create `envs`.
 
-Injected or detected envd does not inherit the container environment. During
-template capture, Cubelet detects envd and initializes the CA defaults before
-freezing guest memory. The snapshot catalog records a digest of the successfully
-initialized values. Memory restores with matching values skip `/init`; legacy
-snapshots without this evidence and changed sandbox `envs` still initialize.
-Rebuild existing templates to enable this fast path. Upgrade both CubeMaster
-and Cubelet; mixed versions retain the create-time fallback.
+During template capture, Cubelet initializes CA defaults in envd before freezing
+guest memory and records a digest only after successful `/init`. Explicit envd
+injection requires initialization even if version detection is unavailable.
+For custom images, Cubelet checks the live daemon before capture and collects
+the binary version once after capture. A detected envd binary whose daemon could
+not initialize CA defaults makes the build fail; start envd in the template's
+command or disable automatic CA variables with `with_cube_ca_env=false`.
+For asynchronously started custom daemons, configure a template readiness probe
+so envd is listening before capture. Images without envd do not gain a mandatory
+envd dependency.
+
+Full runtime memory snapshots retain the initialized-environment digest and
+inherit the source sandbox's explicit environment overrides; filesystem-only
+snapshots have no digest. Memory restores with matching values skip `/init`;
+legacy snapshots without a digest and changed sandbox `envs` still initialize.
+Sealed-S3 catalogs reconstructed from object names after a Cubelet restart do
+not recover the digest and therefore use bounded create-time initialization.
+
+**Upgrade Cubelet first**, because it carries the six-second initialization
+budget and rollback fixes. An old Cubelet still uses `150ms x 3` (about 500ms)
+and can return `130497` even after upgrading only CubeMaster. Upgrade CubeMaster
+next to forward the trusted CA defaults, including injected envd with an
+unavailable version probe. Finally, rebuild templates to record the digest and
+enable the template memory-restore fast path.
 
 Pause/resume preserves the inherited envd state without repeating `/init`.
 An explicit changed environment still requires initialization. Cold starts from
@@ -404,8 +420,9 @@ An explicit changed environment still requires initialization. Cold starts from
 they do not restore envd memory. Required initialization has a six-second total
 budget with two-second attempts and 100ms retry delays, capped by the caller's deadline;
 failure uses the normal create rollback, preserving pause/restart retention.
-Images without detected envd do not gain an initialization dependency. Explicit
-empty environment values remain overrides.
+Explicit empty environment values remain overrides. Caller-supplied internal CA
+annotations are discarded before merging trusted template defaults; use the
+public sandbox `envs` field for overrides.
 
 The change applies to newly built templates. Existing templates and running
 sandboxes are not modified. Upgrade CubeTemplateCenter and CubeMaster together:

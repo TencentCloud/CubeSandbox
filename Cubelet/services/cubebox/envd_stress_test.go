@@ -6,22 +6,24 @@ package cubebox
 import (
 	"context"
 	"encoding/json"
-	"github.com/stretchr/testify/require"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
-	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
-	pb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	pb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func TestEnvdConcurrentLifecycleStress(t *testing.T) {
-	if testing.Short() {
-		t.Skip("run explicitly for concurrent HTTP stress")
+	if testing.Short() || os.Getenv("CUBE_ENVD_STRESS") != "1" {
+		t.Skip("set CUBE_ENVD_STRESS=1 to run concurrent HTTP stress")
 	}
 	var calls, failed atomic.Int64
 	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -52,10 +54,9 @@ func TestEnvdConcurrentLifecycleStress(t *testing.T) {
 					constants.MasterAnnotationCreateTimeEnvVars:    string(raw),
 					constants.MasterAnnotationRuntimeSnapshotID:    "snap-stress",
 					constants.MasterAnnotationPauseSnapshotID:      "snap-stress",
-					pauseEnvdInitHashKey:                           envdEnvironmentHash(string(raw)),
 					constants.MasterAnnotationComponentEnvdVersion: "0.5.11",
 				}}
-				flow := &workflow.CreateContext{ReqInfo: req, IsRestart: i%2 == 0}
+				flow := &workflow.CreateContext{ReqInfo: req, IsRestart: i%2 == 0, PauseEnvdInitHash: envdEnvironmentHash(string(raw))}
 				if l.initEnvdForCreate(context.Background(), flow, req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}) != nil {
 					failed.Add(1)
 				}

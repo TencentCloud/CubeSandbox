@@ -376,14 +376,9 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 
 	// Initialize defaults before freezing guest memory. Legacy templates remain
 	// on the create-time fallback until rebuilt with this evidence.
-	envdVersion := ""
-	if !strings.EqualFold(createReq.GetAnnotations()["cube.master.inject_envd"], "true") {
-		envdVersion = s.collectEnvdVersion(frozenCtx, sandboxID)
-	}
-	envdHash, initErr := (&local{}).initTemplateEnvd(frozenCtx, createReq, cb, envdVersion)
+	envdHash, initErr := s.cubeboxMgr.initTemplateEnvd(frozenCtx, createReq, cb)
 	if initErr != nil {
 		cleanupSnapshotObjects()
-		layout.discardTmpDir()
 		rsp.Ret.RetCode = errorcode.ErrorCode_ExecCommandInSandboxFailed
 		rsp.Ret.RetMsg = fmt.Sprintf("initialize template envd: %v", initErr)
 		return rsp, nil
@@ -481,10 +476,15 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
-	// Preserve the established post-capture version collection for injected
-	// envd. Pre-capture initialization is proven by /init, not exec output.
-	if envdVersion == "" {
-		envdVersion = s.collectEnvdVersion(ctx, sandboxID)
+	// Preserve the established post-capture version collection for every image.
+	// Only successful /init before capture certifies the memory environment.
+	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
+	if envdVersion != "" && envdHash == "" && createReq.GetAnnotations()[runtimeCAEnvKey] != "" &&
+		!strings.EqualFold(createReq.GetAnnotations()[constants.MasterAnnotationInjectEnvd], "true") {
+		cleanupSnapshotObjects()
+		rsp.Ret.RetCode = errorcode.ErrorCode_ExecCommandInSandboxFailed
+		rsp.Ret.RetMsg = "template has envd installed but its daemon could not initialize CA defaults; start envd or disable automatic CA environment variables"
+		return rsp, nil
 	}
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)

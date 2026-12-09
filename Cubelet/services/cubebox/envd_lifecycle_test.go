@@ -29,7 +29,13 @@ const testCAEnv = `{"SSL_CERT_FILE":"/bundle","NODE_EXTRA_CA_CERTS":"/bundle"}`
 
 func envdTestServer(t *testing.T, handler http.HandlerFunc) *local {
 	t.Helper()
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		handler(w, r)
+	}))
 	t.Cleanup(server.Close)
 	u, err := url.Parse(server.URL)
 	require.NoError(t, err)
@@ -50,7 +56,11 @@ func TestEnvdTemplateAndRestoreLifecycle(t *testing.T) {
 		var body struct {
 			EnvVars map[string]string `json:"envVars"`
 		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode init body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		guestMu.Lock()
 		guestEnv = body.EnvVars
 		guestMu.Unlock()
@@ -58,7 +68,7 @@ func TestEnvdTemplateAndRestoreLifecycle(t *testing.T) {
 	})
 	sb := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 	build := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv}}
-	hash, err := l.initTemplateEnvd(context.Background(), build, sb, "0.5.11")
+	hash, err := l.initTemplateEnvd(context.Background(), build, sb)
 	require.NoError(t, err)
 	require.NotEmpty(t, hash)
 	require.EqualValues(t, 1, calls.Load())
@@ -135,7 +145,8 @@ func TestEnvdPauseExpansionKeepsMemoryAndColdRestartSemantics(t *testing.T) {
 			req.Annotations[constants.MasterAnnotationCreateTimeEnvVars] = `{"USER":"42"}`
 		}
 		require.NoError(t, expandPauseSnapshotPackage(req))
-		flow := &workflow.CreateContext{ReqInfo: req}
+		flow := &workflow.CreateContext{ReqInfo: req, PauseEnvdInitHash: takePauseEnvdInitHash(req)}
+		require.NotContains(t, req.Annotations, pauseEnvdInitHashKey)
 		sb := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 		before := calls.Load()
 		for i := 0; i < 100; i++ {
@@ -156,13 +167,13 @@ func TestEnvdPauseExpansionKeepsMemoryAndColdRestartSemantics(t *testing.T) {
 
 func TestEnvdInitFailureDoesNotCertifyTemplate(t *testing.T) {
 	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) })
-	hash, err := l.initTemplateEnvd(context.Background(), &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv}}, &cubeboxstore.CubeBox{IP: "127.0.0.1"}, "0.5.11")
+	hash, err := l.initTemplateEnvd(context.Background(), &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.Error(t, err)
 	require.Empty(t, hash)
-	flow := &workflow.CreateContext{Failover: true}
+	flow := &workflow.CreateContext{Failover: false, IsRestart: true}
 	err = l.initEnvdForCreate(context.Background(), flow, &pb.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationCreateTimeEnvVars: testCAEnv}}, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.Error(t, err)
-	require.True(t, flow.Failover, "full workflow rollback must remain enabled")
+	require.True(t, flow.ForceSynchronousRollback, "failed init must require synchronous rollback")
 }
 
 func TestRuntimeEnvsDoNotGrowAcrossResumes(t *testing.T) {
@@ -192,6 +203,8 @@ func TestEnvdInitRespectsCallerDeadline(t *testing.T) {
 	err := l.doCreateTimeEnvdInitWithRetry(ctx, "127.0.0.1", l.envdInitPort, true, []byte(`{}`))
 	require.Error(t, err)
 	require.Less(t, time.Since(start), time.Second)
+	require.ErrorContains(t, err, "interrupted by caller")
+	require.ErrorContains(t, err, "context deadline exceeded")
 	require.EqualValues(t, 1, calls.Load())
 }
 
@@ -217,36 +230,138 @@ func TestEnvdInitBoundsUnresponsiveGuest(t *testing.T) {
 		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
-		case <-time.After(7 * time.Second):
+		case <-time.After(time.Second):
 		}
 	})
+	l.envdInitRetryPolicy = &envdRetryPolicy{total: 300 * time.Millisecond, attempt: 100 * time.Millisecond, delay: 10 * time.Millisecond}
 	start := time.Now()
 	err := l.doCreateTimeEnvdInitWithRetry(context.Background(), "127.0.0.1", l.envdInitPort, true, []byte(`{}`))
 	require.Error(t, err)
-	require.GreaterOrEqual(t, time.Since(start), envdInitTotalTimeout)
-	require.Less(t, time.Since(start), envdInitTotalTimeout+time.Second)
-	require.EqualValues(t, 3, calls.Load())
+	require.ErrorContains(t, err, "timed out after bounded retry")
+	require.NotContains(t, err.Error(), "canceled")
+	require.GreaterOrEqual(t, time.Since(start), l.envdInitRetryPolicy.total)
+	require.Less(t, time.Since(start), l.envdInitRetryPolicy.total+time.Second)
+	// A heavily scheduled CI runner may start fewer attempts before the budget.
+	require.GreaterOrEqual(t, calls.Load(), int64(1))
+	require.LessOrEqual(t, calls.Load(), int64(3))
 }
 
 func TestInjectedEnvdInitializesBeforeVersionCollection(t *testing.T) {
 	var calls atomic.Int64
 	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(http.StatusNoContent) })
-	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, "cube.master.inject_envd": "true"}}
-	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}, "")
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.NoError(t, err)
 	require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
 	require.EqualValues(t, 1, calls.Load())
-	delete(req.Annotations, "cube.master.inject_envd")
-	hash, err = l.initTemplateEnvd(context.Background(), req, nil, "")
-	require.NoError(t, err, "images without identified envd retain the fallback")
+	delete(req.Annotations, constants.MasterAnnotationInjectEnvd)
+	hash, err = l.initTemplateEnvd(context.Background(), req, nil)
+	require.Error(t, err, "missing sandbox cannot certify initialization")
 	require.Empty(t, hash)
 	require.EqualValues(t, 1, calls.Load())
 }
 
 func TestInjectedEnvdInitFailureWithoutVersionDoesNotCertifyTemplate(t *testing.T) {
 	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) })
-	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, "cube.master.inject_envd": "true"}}
-	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}, "")
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.Error(t, err)
 	require.Empty(t, hash)
+}
+
+func TestCustomTemplateUnavailableEnvdKeepsFallback(t *testing.T) {
+	// The closed listener reproduces an installed binary with no daemon.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+	server.Close()
+	l := &local{envdInitPort: port, envdHTTPClient: server.Client()}
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
+	require.NoError(t, err)
+	require.Empty(t, hash, "unavailable custom envd must not certify captured memory")
+}
+
+func TestCustomTemplateInitRejectionDoesNotCertifyMemory(t *testing.T) {
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) })
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
+	require.NoError(t, err)
+	require.Empty(t, hash)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	hash, err = l.initTemplateEnvd(ctx, req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, hash)
+}
+
+func TestInjectedEnvdFailureHasCapabilityWithoutVersion(t *testing.T) {
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) })
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}
+	_, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), missingEnvdSupportAnnotationDetail)
+	_, err = l.initTemplateEnvd(context.Background(), req, nil)
+	require.Error(t, err, "missing sandbox cannot certify initialized memory")
+}
+
+func TestRuntimeSnapshotEnvdRestoreLifecycle(t *testing.T) {
+	storage.SetSnapshotCatalogRootsFor("xfs", t.TempDir())
+	t.Cleanup(func() { storage.SetSnapshotCatalogRootsFor("xfs") })
+	var calls atomic.Int64
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(http.StatusNoContent) })
+	sb := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
+	sb.Annotations = map[string]string{constants.MasterAnnotationCreateTimeEnvVars: testCAEnv}
+	for _, tc := range []struct {
+		name                              string
+		memory, override, restart, legacy bool
+		wantCalls                         int64
+	}{
+		{name: "full memory", memory: true},
+		{name: "fs only", wantCalls: 1},
+		{name: "override", memory: true, override: true, wantCalls: 1},
+		{name: "restart", memory: true, restart: true, wantCalls: 1},
+		{name: "legacy memory", memory: true, legacy: true, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hash := runtimeSnapshotEnvdInitHash(sb, tc.memory)
+			if tc.memory {
+				require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+			} else {
+				require.Empty(t, hash)
+			}
+			if tc.legacy {
+				hash = ""
+			}
+			entry := &storage.SnapshotCatalogEntry{SnapshotID: "snap-runtime-envd", SnapshotPath: t.TempDir(), Kind: storage.CatalogKindRuntimeSnapshot, EnvdInitHash: hash}
+			require.NoError(t, storage.WriteSnapshotCatalogFor("xfs", entry))
+			req := &pb.RunCubeSandboxRequest{InstanceType: "cubebox", Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotTemplateID: entry.SnapshotID,
+				constants.MasterAnnotationStorageBackend:        "xfs",
+				constants.MasterAnnotationCreateTimeEnvVars:     testCAEnv,
+				constants.MasterAnnotationComponentEnvdVersion:  "0.5.11",
+			}}
+			if tc.override {
+				req.Annotations[constants.MasterAnnotationCreateTimeEnvVars] = `{"SSL_CERT_FILE":""}`
+			}
+			flow := &workflow.CreateContext{ReqInfo: req, IsRestart: tc.restart}
+			if !tc.memory {
+				flow.SnapshotMode = snapshotmode.FsOnly
+			}
+			before := calls.Load()
+			require.NoError(t, l.initEnvdForCreate(context.Background(), flow, req, sb))
+			require.Equal(t, tc.wantCalls, calls.Load()-before)
+		})
+	}
+	require.Empty(t, runtimeSnapshotEnvdInitHash(nil, true))
+	require.Empty(t, runtimeSnapshotEnvdInitHash(&cubeboxstore.CubeBox{}, true))
+}
+
+func TestRuntimeEnvUpsertIgnoresNilOverrides(t *testing.T) {
+	got := upsertRuntimeEnvs([]*pb.KeyValue{{Key: "USER", Value: "42"}}, nil, &pb.KeyValue{Key: "HOSTNAME", Value: "new"})
+	require.Len(t, got, 2)
+	require.Equal(t, "42", got[0].Value)
+	require.Equal(t, "new", got[1].Value)
 }

@@ -41,11 +41,13 @@ func TestRuntimeCAEnvdInitPaths(t *testing.T) {
 			wantCA: true,
 		},
 		{
-			name: "injected without a detected version skips init",
-			ann:  map[string]string{constants.CubeAnnotationsInjectEnvd: "true"},
+			name:   "injected without a detected version retains defaults",
+			wantCA: true,
+			ann:    map[string]string{constants.CubeAnnotationsInjectEnvd: "true"},
 		},
 		{
-			name:      "undetected envd ignores a bad annotation",
+			name:      "injected without a version rejects a bad annotation",
+			wantErr:   true,
 			ann:       map[string]string{constants.CubeAnnotationsInjectEnvd: "true"},
 			user:      user,
 			malformed: true,
@@ -152,12 +154,14 @@ func TestRejectUserRuntimeCAAnnotations(t *testing.T) {
 	}
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
-			constants.CubeAnnotationsInjectEnvd:       "true",
-			constants.CubeAnnotationRuntimeCAEnv:      runtimeCAAnnotation,
-			constants.CubeAnnotationCreateTimeEnvVars: `{"FORGED":"1"}`,
+			constants.CubeAnnotationsInjectEnvd:          "true",
+			constants.CubeAnnotationComponentEnvdVersion: "0.5.11",
+			constants.CubeAnnotationRuntimeCAEnv:         runtimeCAAnnotation,
+			constants.CubeAnnotationCreateTimeEnvVars:    `{"FORGED":"1"}`,
 		},
 		CreateTimeEnvVars: map[string]string{"SESSION": "42"},
 	}
+	StripUntrustedRuntimeCAAnnotations(req)
 	out := &cubebox.RunCubeSandboxRequest{}
 	if err := checkAndGetAnnotation(req, out); err != nil {
 		t.Fatal(err)
@@ -173,9 +177,11 @@ func TestRejectUserRuntimeCAAnnotations(t *testing.T) {
 		t.Fatalf("create-time env=%v", got)
 	}
 	bare := &types.CreateCubeSandboxReq{Annotations: map[string]string{
-		constants.CubeAnnotationCreateTimeEnvVars: `{"FORGED":"1"}`,
-		constants.CubeAnnotationRuntimeCAEnv:      runtimeCAAnnotation,
+		constants.CubeAnnotationComponentEnvdVersion: "0.5.11",
+		constants.CubeAnnotationCreateTimeEnvVars:    `{"FORGED":"1"}`,
+		constants.CubeAnnotationRuntimeCAEnv:         runtimeCAAnnotation,
 	}}
+	StripUntrustedRuntimeCAAnnotations(bare)
 	bareOut := &cubebox.RunCubeSandboxRequest{}
 	if err := checkAndGetAnnotation(bare, bareOut); err != nil {
 		t.Fatal(err)

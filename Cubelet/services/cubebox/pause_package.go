@@ -311,6 +311,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 		return fmt.Errorf("nil create request")
 	}
 	ann := req.GetAnnotations()
+	delete(ann, pauseEnvdInitHashKey)
 	if ann == nil {
 		return nil
 	}

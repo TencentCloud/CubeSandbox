@@ -8,9 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -33,23 +36,52 @@ func envdEnvironmentHash(raw string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequest, sb *cubeboxstore.CubeBox, version string) (string, error) {
+func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequest, sb *cubeboxstore.CubeBox) (string, error) {
 	raw := req.GetAnnotations()[runtimeCAEnvKey]
 	if raw == "" {
 		return "", nil
 	}
-	// Explicit injection identifies an envd-backed template even before the
-	// best-effort version probe can read guest exec output. Only a successful
-	// /init certifies the captured environment; unknown custom images retain
-	// the create-time fallback when no envd version was detected.
-	if version == "" && !strings.EqualFold(req.GetAnnotations()["cube.master.inject_envd"], "true") {
-		return "", nil
+	injected := strings.EqualFold(req.GetAnnotations()[constants.MasterAnnotationInjectEnvd], "true")
+	if sb == nil {
+		return "", fmt.Errorf("cannot initialize template envd without sandbox")
+	}
+	// Custom images may contain a binary without starting its daemon. Check
+	// the live endpoint rather than using a best-effort exec/version probe as
+	// readiness evidence. Version collection stays after capture, once only.
+	if !injected {
+		probeCtx, cancel := context.WithTimeout(ctx, envdInitAttemptTimeout)
+		defer cancel()
+		u := formatURL("http", sb.IP, l.getEnvdInitPort(), "/health")
+		probe, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := l.getEnvdHTTPClient().Do(probe)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			log.G(ctx).Debugf("custom template has no reachable envd; leaving the digest empty; AppSnapshot checks detected envd capability before publishing: %v", err)
+			return "", nil
+		}
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", nil
+		}
 	}
 	initReq := &pb.RunCubeSandboxRequest{Annotations: map[string]string{
-		constants.MasterAnnotationCreateTimeEnvVars:    raw,
-		constants.MasterAnnotationComponentEnvdVersion: version,
+		constants.MasterAnnotationCreateTimeEnvVars: raw,
+		constants.MasterAnnotationInjectEnvd:        req.GetAnnotations()[constants.MasterAnnotationInjectEnvd],
 	}}
-	if err := l.doCreateTimeEnvdInit(ctx, initReq, sb); err != nil {
+	if err := l.doCreateTimeEnvdInitWithCapability(ctx, initReq, sb, true); err != nil {
+		// A binary in PATH does not promise a running daemon. Pre-initialization
+		// is checked against the detected version before publishing a custom image.
+		// Never certify a failed attempt. Explicit
+		// injection promises a managed envd and must still fail on init errors.
+		if !injected && ctx.Err() == nil {
+			log.G(ctx).Warnf("custom template envd pre-initialization unavailable; leaving the digest empty; AppSnapshot checks detected envd capability before publishing: %v", err)
+			return "", nil
+		}
 		return "", err
 	}
 	return envdEnvironmentHash(raw), nil
@@ -59,22 +91,49 @@ func (l *local) initEnvdForCreate(ctx context.Context, flow *workflow.CreateCont
 	hash := envdEnvironmentHash(req.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
 	if hash != "" && flow != nil && flow.WantsSnapshotRestore() {
 		if flow.IsPauseResume() {
-			if hash == req.GetAnnotations()[pauseEnvdInitHashKey] {
+			if hash == flow.PauseEnvdInitHash {
 				return nil
 			}
 		} else if id, ok := flow.GetSnapshotTemplateID(); ok {
 			backend, err := storageBackendFromAnnotations(req.GetAnnotations())
 			if err == nil {
 				entry, err := storage.GetLocalSnapshotFor(ctx, backend, id)
-				if err == nil && entry != nil && entry.Kind == storage.CatalogKindTemplate && entry.EnvdInitHash == hash {
+				if err == nil && entry != nil && (entry.Kind == storage.CatalogKindTemplate || entry.Kind == storage.CatalogKindRuntimeSnapshot) && entry.EnvdInitHash == hash {
 					return nil
 				}
+				if err != nil {
+					log.G(ctx).Debugf("envd init fast path unavailable: catalog %s: %v", id, err)
+				}
+			} else {
+				log.G(ctx).Warnf("envd init fast path unavailable: storage backend: %v", err)
 			}
 		}
 	}
 	// Cold boot, changed overrides, missing/old metadata: retain initialization.
 	// Invalid input is deliberately left to the normal validator below.
-	return l.doCreateTimeEnvdInit(ctx, req, sb)
+	err := l.doCreateTimeEnvdInit(ctx, req, sb)
+	if err != nil && flow != nil {
+		flow.ForceSynchronousRollback = true
+	}
+	return err
+}
+
+// Consume the temporary transport field before the request is persisted into
+// CubeBox annotations or copied into another pause package.
+func takePauseEnvdInitHash(req *pb.RunCubeSandboxRequest) string {
+	hash := req.GetAnnotations()[pauseEnvdInitHashKey]
+	delete(req.GetAnnotations(), pauseEnvdInitHashKey)
+	return hash
+}
+
+// A running sandbox has completed create-time initialization (or restored
+// matching initialized memory). A filesystem-only capture cannot retain that
+// state. Legacy sandboxes without saved values deliberately get no proof.
+func runtimeSnapshotEnvdInitHash(sb *cubeboxstore.CubeBox, hasMemory bool) string {
+	if sb == nil || !hasMemory {
+		return ""
+	}
+	return envdEnvironmentHash(sb.Annotations[constants.MasterAnnotationCreateTimeEnvVars])
 }
 
 // Upsert only platform-owned keys, preserving user environment order/values.
@@ -82,6 +141,9 @@ func (l *local) initEnvdForCreate(ctx context.Context, flow *workflow.CreateCont
 func upsertRuntimeEnvs(envs []*pb.KeyValue, overrides ...*pb.KeyValue) []*pb.KeyValue {
 	keys := make(map[string]bool, len(overrides))
 	for _, kv := range overrides {
+		if kv == nil {
+			continue
+		}
 		keys[kv.Key] = true
 	}
 	out := make([]*pb.KeyValue, 0, len(envs)+len(overrides))
@@ -90,5 +152,10 @@ func upsertRuntimeEnvs(envs []*pb.KeyValue, overrides ...*pb.KeyValue) []*pb.Key
 			out = append(out, kv)
 		}
 	}
-	return append(out, overrides...)
+	for _, kv := range overrides {
+		if kv != nil {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
