@@ -264,6 +264,7 @@ const (
 	MasterAnnotationRootfsArtifactSizeBytes = "cube.master.rootfs.artifact.size_bytes"
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
 	MasterAnnotationTemplateSpecFingerprint = "cube.master.template.spec_fingerprint"
+	MasterAnnotationInjectEnvd              = "cube.master.inject_envd"
 	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"
 	MasterAnnotationCreateTimeEnvVars       = "cube.master.internal.create_time_env_vars"
 	MasterAnnotationInstanceType            = "cube.master.instance.type"

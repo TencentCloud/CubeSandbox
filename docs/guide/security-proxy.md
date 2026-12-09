@@ -374,10 +374,9 @@ connections. Disabling runtime variables with `with_cube_ca_env=false` does
 not disable bundle seeding while CA baking remains enabled.
 
 The application entrypoint receives these defaults in its container environment;
-they do not depend on a login shell or `/etc/profile`. For templates with
-injected or detected envd, CubeMaster also sends the defaults through envd's
-`/init` endpoint so SDK commands receive them. Images without envd do not gain
-an envd dependency. Explicit image ENV values override these defaults, and
+they do not depend on a login shell or `/etc/profile`. SDK commands use envd's
+separately initialized environment, as described below. Explicit image ENV
+values override these defaults, and
 template `--env` overrides image ENV, including explicitly empty values.
 Sandbox creation `envs` override the defaults sent to envd, and per-command
 SDK environment overrides take precedence over those initialized values.
@@ -390,15 +389,43 @@ console exposes the same switch. `--with-cube-ca=false` (API:
 variables. Both options default to true. Point any other runtime at the same
 bundle with template `--env` or sandbox create `envs`.
 
-Injected or detected envd does not inherit the container environment. CubeMaster
-sends these defaults through envd `POST /init` when a sandbox is created from a
-template whose snapshot recorded an envd version. The build snapshot itself does
-not call `/init`: envd is started in the background and is not listening within
-the short create-time retry window. An inject flag without a detected version
-does not call `/init` either, so sandbox create is not failed before envd is
-actually there. The container entrypoint still receives the defaults. An
-explicit sandbox `envs` entry overrides a default sent to envd, including an
-explicit empty value. Images without envd do not gain that dependency.
+During template capture, Cubelet initializes CA defaults in envd before freezing
+guest memory and records a digest only after successful `/init`. Explicit envd
+injection requires initialization even if version detection is unavailable.
+For custom images, Cubelet checks the live daemon before capture and collects
+its binary version once after capture. Pre-installed envd does not require the
+template command to start its daemon: an unavailable custom daemon or rejected
+initialization leaves the digest empty and does not fail the build. In that case,
+the optional envd version capability is also left unset so automatic CA defaults
+do not force `/init` when creating a plain-command sandbox. Explicit sandbox
+`envs` still require initialization; binary presence alone is not readiness. Explicit
+injection still requires successful initialization. For asynchronously started
+custom daemons, configure a readiness probe to enable pre-capture initialization.
+Images without envd do not gain a mandatory envd dependency.
+
+Full runtime memory snapshots retain the initialized-environment digest and
+inherit the source sandbox's explicit environment overrides; filesystem-only
+snapshots have no digest. Memory restores with matching values skip `/init`;
+legacy snapshots without a digest and changed sandbox `envs` still initialize.
+Sealed-S3 catalogs reconstructed from object names after a Cubelet restart do
+not recover the digest and therefore use bounded create-time initialization.
+
+**Upgrade Cubelet first**, because it carries the six-second initialization
+budget and rollback fixes. An old Cubelet still uses `150ms x 3` (about 500ms)
+and can return `130497` even after upgrading only CubeMaster. Upgrade CubeMaster
+next to forward the trusted CA defaults, including injected envd with an
+unavailable version probe. Finally, rebuild templates to record the digest and
+enable the template memory-restore fast path.
+
+Pause/resume preserves the inherited envd state without repeating `/init`.
+An explicit changed environment still requires initialization. Cold starts from
+`rootfs_only` or `fs-only`, and container restarts, always initialize because
+they do not restore envd memory. Required initialization has a six-second total
+budget with two-second attempts and 100ms retry delays, capped by the caller's deadline;
+failure uses the normal create rollback, preserving pause/restart retention.
+Explicit empty environment values remain overrides. Caller-supplied internal CA
+annotations are discarded before merging trusted template defaults; use the
+public sandbox `envs` field for overrides.
 
 The change applies to newly built templates. Existing templates and running
 sandboxes are not modified. Upgrade CubeTemplateCenter and CubeMaster together:

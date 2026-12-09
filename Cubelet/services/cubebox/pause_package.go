@@ -311,6 +311,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 		return fmt.Errorf("nil create request")
 	}
 	ann := req.GetAnnotations()
+	delete(ann, pauseEnvdInitHashKey)
 	if ann == nil {
 		return nil
 	}
@@ -346,8 +347,16 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	thinRuntimeHandler := req.GetRuntimeHandler()
 	thinExposedPorts := append([]int64(nil), req.GetExposedPorts()...)
 
+	// The packed environment already lives in the restored envd process.
+	// Keep the original annotation for future cold restarts, but distinguish
+	// an explicit override on the thin request from the inherited values.
+	inheritedHash := envdEnvironmentHash(packed.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars])
 	*req = *packed
 	binding.applyTo(req)
+	req.Annotations[pauseEnvdInitHashKey] = inheritedHash
+	if raw, present := ann[constants.MasterAnnotationCreateTimeEnvVars]; present {
+		req.Annotations[constants.MasterAnnotationCreateTimeEnvVars] = raw
+	}
 
 	// Prefer packed values; fall back to thin Create for older pause snaps.
 	if req.GetCubeNetworkConfig() == nil {

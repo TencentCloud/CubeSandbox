@@ -451,6 +451,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
+	pauseEnvdHash := takePauseEnvdInitHash(req)
 	// Serialize Create-from-pause with Pause/Destroy (same per-sandbox lock).
 	if sid := resumeFromPauseSandboxID(req); sid != "" {
 		lockCtx, lockSpan := telemetry.Start(ctx, telemetry.SpanCreateLock,
@@ -487,9 +488,10 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 
 	start := time.Now()
 	createInfo = &workflow.CreateContext{
-		ReqInfo:      req,
-		Failover:     true,
-		SnapshotMode: mode,
+		ReqInfo:           req,
+		Failover:          true,
+		SnapshotMode:      mode,
+		PauseEnvdInitHash: pauseEnvdHash,
 	}
 	ctx = setDefaultContext(ctx, req, createInfo)
 
