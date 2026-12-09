@@ -1657,104 +1657,130 @@ func TestCubestorPublishTargetsOnlySnapshotOwnedVolumes(t *testing.T) {
 	}
 }
 
-func TestCubestorCloseDetachesOnlyOwnedDevices(t *testing.T) {
+func TestCubestorClosePreservesAttachedDevices(t *testing.T) {
 	t.Parallel()
-	store, calls := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
+	var nilStore *HybridStore
+	if err := nilStore.Close(context.Background()); err != nil {
+		t.Fatalf("nil Close error=%v", err)
 	}
-	store.ownedDevice = map[string]string{"owned": "/dev/nbd7"}
+
+	store, calls := newFakeCubestorStore(t)
+	store.ownedDevice = map[string]string{
+		"tpl-a-memory":    "/dev/nvme0n1",
+		"sb-1-rootfs-gen": "/dev/nvme1n1",
+	}
+	store.unattached = map[string]bool{"sb-2-rootfs-gen": true}
+	store.bindings = map[string]cubestorDeviceIdentity{
+		"tpl-a-memory": {Name: "tpl-a-memory", Socket: store.socketPath},
+	}
 
 	if err := store.Close(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Close error=%v", err)
 	}
-	joined := strings.Join(*calls, "\n")
-	if strings.Contains(joined, "devices") {
-		t.Fatalf("Close enumerated foreign devices:\n%s", joined)
+	if len(*calls) != 0 {
+		t.Fatalf("Close must not detach or invoke cubestorcli while live sandboxes may still use devices:\n%s", strings.Join(*calls, "\n"))
 	}
-	if !strings.Contains(joined, "detach --device /dev/nbd7") {
-		t.Fatalf("owned device was not detached:\n%s", joined)
-	}
-	if strings.Contains(joined, "flush --device /dev/nbd7") {
-		t.Fatalf("Close must not issue a redundant flush before detach:\n%s", joined)
-	}
-	if len(store.ownedDevice) != 0 {
-		t.Fatalf("owned mappings remain after Close: %v", store.ownedDevice)
+	if len(store.ownedDevice) != 0 || len(store.unattached) != 0 || len(store.bindings) != 0 {
+		t.Fatalf("in-memory tracking not cleared after Close: owned=%v unattached=%v bindings=%v", store.ownedDevice, store.unattached, store.bindings)
 	}
 }
 
-func TestCubestorCloseContinuesAfterOneDetachFailure(t *testing.T) {
+func TestLocalClosePreservesCubestorDevicesAndClearsManager(t *testing.T) {
 	t.Parallel()
 	store, calls := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
-	}
-	store.ownedDevice = map[string]string{
-		"bad":  "/dev/nbd7",
-		"good": "/dev/nbd8",
-	}
-	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		*calls = append(*calls, cubestorTestCLI(args))
-		args = cubestorTestArgs(args)
-		if args[0] == "detach" && args[2] == "/dev/nbd7" {
-			return nil, errors.New("detach failed")
-		}
-		return []byte("ok\n"), nil
-	}
-
-	err := store.Close(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "detach failed") {
-		t.Fatalf("Close error=%v, want detach failure", err)
-	}
-	joined := strings.Join(*calls, "\n")
-	if !strings.Contains(joined, "detach --device /dev/nbd8") {
-		t.Fatalf("Close did not continue with healthy device:\n%s", joined)
-	}
-	if _, ok := store.ownedDevice["good"]; ok {
-		t.Fatalf("successfully closed device remained owned: %v", store.ownedDevice)
-	}
-	if _, ok := store.ownedDevice["bad"]; !ok {
-		t.Fatalf("failed device ownership was lost: %v", store.ownedDevice)
-	}
-}
-
-func TestLocalCloseClearsHybridManagerOnError(t *testing.T) {
-	t.Parallel()
-	store, _ := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
-	}
-	store.ownedDevice = map[string]string{"bad": "/dev/nbd7"}
-	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		args = cubestorTestArgs(args)
-		if args[0] == "detach" {
-			return nil, errors.New("detach failed")
-		}
-		return []byte("ok\n"), nil
-	}
+	store.ownedDevice = map[string]string{"sb-live-rootfs-gen0": "/dev/nvme1n1"}
 	l := &local{cubestorManager: store}
 
-	err := l.Close()
-	if err == nil || !strings.Contains(err.Error(), "detach failed") {
-		t.Fatalf("Close error=%v, want detach failure", err)
+	if err := l.Close(); err != nil {
+		t.Fatalf("local.Close error=%v", err)
 	}
 	if l.cubestorManager != nil {
 		t.Fatal("cubestor manager was not cleared")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("local.Close must not detach cubestor devices on Cubelet shutdown:\n%s", strings.Join(*calls, "\n"))
+	}
+}
+
+func TestCubestorRestartRediscoversSurvivingDevices(t *testing.T) {
+	t.Parallel()
+	storeBefore, callsBefore := newFakeCubestorStore(t)
+	storeBefore.ownedDevice = map[string]string{
+		"tpl-a-memory":        "/dev/nvme0n1",
+		"sb-live-rootfs-gen0": "/dev/nvme1n1",
+	}
+	if err := storeBefore.Close(context.Background()); err != nil {
+		t.Fatalf("Close error=%v", err)
+	}
+	if len(*callsBefore) != 0 {
+		t.Fatalf("Close unexpectedly invoked cubestorcli:\n%s", strings.Join(*callsBefore, "\n"))
+	}
+
+	// Simulate a restarted Cubelet with empty in-memory maps while the kernel
+	// NVMe devices from before the restart are still attached.
+	storeAfter, callsAfter := newFakeCubestorStore(t)
+	storeAfter.socketPath = "127.0.0.1:4420"
+	attached := map[string]string{
+		"tpl-a-memory":        "/dev/nvme0n1",
+		"sb-live-rootfs-gen0": "/dev/nvme1n1",
+	}
+	storeAfter.readDevice = func(device string) (cubestorDeviceIdentity, error) {
+		for name, dev := range attached {
+			if dev == device {
+				return cubestorDeviceIdentity{
+					Name:      name,
+					Socket:    storeAfter.socketPath,
+					SizeBytes: 1 << 30,
+				}, nil
+			}
+		}
+		return cubestorDeviceIdentity{}, os.ErrNotExist
+	}
+	storeAfter.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*callsAfter = append(*callsAfter, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		switch args[0] {
+		case "devices":
+			var lines []string
+			for name, dev := range attached {
+				lines = append(lines, fmt.Sprintf("%s size 1073741824 plugin cubestor name %s", filepath.Base(dev), name))
+			}
+			return []byte(strings.Join(lines, "\n") + "\n"), nil
+		case "detach":
+			for name, dev := range attached {
+				if dev == args[2] {
+					delete(attached, name)
+				}
+			}
+			return []byte("ok\n"), nil
+		case "delete":
+			return []byte("ok\n"), nil
+		default:
+			t.Fatalf("unexpected cubestorcli command after restart: %v", args)
+			return nil, nil
+		}
+	}
+
+	gotMemDev, err := storeAfter.ResolveSnapshotMemory(context.Background(), "tpl-a-memory", cowKindSnapshot)
+	if err != nil {
+		t.Fatalf("ResolveSnapshotMemory after restart failed: %v", err)
+	}
+	if gotMemDev != "/dev/nvme0n1" {
+		t.Fatalf("ResolveSnapshotMemory=%q, want /dev/nvme0n1", gotMemDev)
+	}
+	if err := storeAfter.DeleteByKind(context.Background(), "sb-live-rootfs-gen0", cowKindSnapshot); err != nil {
+		t.Fatalf("DeleteByKind after restart failed: %v", err)
+	}
+
+	joined := strings.Join(*callsAfter, "\n")
+	if strings.Contains(joined, "attach ") {
+		t.Fatalf("restarted store must reuse existing attachment instead of re-attaching:\n%s", joined)
+	}
+	if !strings.Contains(joined, "detach --device /dev/nvme1n1") {
+		t.Fatalf("restarted store did not rediscover and detach surviving sandbox rootfs:\n%s", joined)
+	}
+	if _, stillAttached := attached["tpl-a-memory"]; !stillAttached {
+		t.Fatal("template memory device should remain attached after deleting one sandbox")
 	}
 }
 
