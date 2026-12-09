@@ -339,6 +339,11 @@ func applySandboxConfig(items []*types.SandboxData, specs map[string]*types.Crea
 		if item == nil {
 			continue
 		}
+		if item.Annotations != nil && strings.TrimSpace(item.Backend) == "" {
+			if b := strings.TrimSpace(item.Annotations[constants.CubeAnnotationStorageBackend]); b != "" {
+				item.Backend = b
+			}
+		}
 		d := deadlines[item.SandboxID]
 		if d.Found {
 			item.EndAt = d.EndAtMs
@@ -350,6 +355,9 @@ func applySandboxConfig(items []*types.SandboxData, specs map[string]*types.Crea
 				item.DiskSizeMB = RootfsDiskSizeMBFromAnnotations(item.Annotations)
 			}
 			continue
+		}
+		if strings.TrimSpace(item.Backend) == "" {
+			item.Backend = strings.TrimSpace(spec.Backend)
 		}
 		item.AutoPause = &spec.AutoPause
 		item.AutoResume = &spec.AutoResume
@@ -458,6 +466,10 @@ func applyPauseBindingToInfo(ctx context.Context, req *types.GetCubeSandboxReq,
 			return false
 		}
 		item.Annotations = overlayPauseAnnotations(item.Annotations, rec, "")
+		if item.Status == int32(cubebox.ContainerState_CONTAINER_PAUSING) ||
+			item.Status == int32(cubebox.ContainerState_CONTAINER_PAUSED) {
+			applyPauseBindingToSandboxData(item, rec)
+		}
 		return false
 	}
 	if item == nil {
@@ -488,6 +500,7 @@ func applyPauseBindingToInfo(ctx context.Context, req *types.GetCubeSandboxReq,
 	}
 	setSandboxDataStatus(item, view.status)
 	item.Annotations = overlayPauseAnnotations(item.Annotations, rec, view.pauseErr)
+	applyPauseBindingToSandboxData(item, rec)
 	setPauseLocation(ctx, req, item, rec)
 	rsp.Data = []*types.SandboxData{item}
 	// The pause overlay replaced rsp.Data, so re-apply the config echo. The
@@ -506,6 +519,17 @@ func applyPauseBindingToInfo(ctx context.Context, req *types.GetCubeSandboxReq,
 	rsp.Ret.RetCode = int(errorcode.ErrorCode_Success)
 	rsp.Ret.RetMsg = errorcode.ErrorCode_Success.String()
 	return true
+}
+
+func applyPauseBindingToSandboxData(item *types.SandboxData, rec *pausesnap.Record) {
+	if item == nil || rec == nil {
+		return
+	}
+	item.PauseSnapshotID = strings.TrimSpace(rec.SnapshotID)
+	if strings.TrimSpace(item.Backend) == "" {
+		item.Backend = strings.TrimSpace(rec.Backend)
+	}
+	item.RemoteStatus = pausesnap.DerivedRemoteStatus(rec)
 }
 
 func pauseBindingOnHost(rec *pausesnap.Record, hostID string) bool {

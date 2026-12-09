@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,9 +20,18 @@ import (
 // SnapshotInfo is the metadata returned by snapshot APIs. Snapshots are stored
 // as templates, so SnapshotID doubles as a template ID for create/delete.
 type SnapshotInfo struct {
-	SnapshotID string   `json:"snapshotID"`
-	Names      []string `json:"names"`
-	ExpiresAt  string   `json:"expiresAt,omitempty"`
+	SnapshotID   string   `json:"snapshotID"`
+	Names        []string `json:"names"`
+	Mode         string   `json:"mode,omitempty"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	Backend      string   `json:"backend,omitempty"`
+	RemoteStatus string   `json:"remoteStatus,omitempty"`
+}
+
+// IsRemoteReady reports whether the remote snapshot artifact has finished
+// replicating and is ready for cross-node use.
+func (s SnapshotInfo) IsRemoteReady() bool {
+	return strings.EqualFold(strings.TrimSpace(s.RemoteStatus), "ready")
 }
 
 // CreateSnapshotOptions extends snapshot creation without changing existing
@@ -122,6 +132,76 @@ func (s *Sandbox) CreateSnapshot(ctx context.Context, name string, options ...Cr
 		return nil, err
 	}
 	return &info, nil
+}
+
+// GetSnapshot looks up a single snapshot by its snapshot ID via GET /snapshots.
+// Returns (nil, nil) when no matching snapshot is found.
+func (c *Client) GetSnapshot(ctx context.Context, snapshotID string) (*SnapshotInfo, error) {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return nil, nil
+	}
+	items, _, err := c.ListSnapshots(ctx, ListSnapshotsOptions{
+		Name:  snapshotID,
+		Limit: 100,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if items[i].SnapshotID == snapshotID {
+			return &items[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// WaitSnapshotRemoteReady polls GetSnapshot until the snapshot's RemoteStatus
+// becomes "ready". It returns an error if the snapshot is not found, has no
+// RemoteStatus (e.g. local-only backend), reports "failed", or times out
+// (default 300s when timeout <= 0).
+func (c *Client) WaitSnapshotRemoteReady(ctx context.Context, snapshotID string, timeout, pollInterval time.Duration) (*SnapshotInfo, error) {
+	if timeout <= 0 {
+		timeout = 300 * time.Second
+	}
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	var lastStatus string
+	for {
+		info, err := c.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		if info == nil {
+			return nil, fmt.Errorf("snapshot %q not found", snapshotID)
+		}
+		status := strings.ToLower(strings.TrimSpace(info.RemoteStatus))
+		switch status {
+		case "":
+			return nil, fmt.Errorf("snapshot %q has no remoteStatus (backend=%q); remote snapshot replication may be unavailable", snapshotID, info.Backend)
+		case "ready":
+			return info, nil
+		case "failed":
+			return nil, fmt.Errorf("snapshot %q remote upload failed", snapshotID)
+		default:
+			lastStatus = status
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, fmt.Errorf("snapshot %q remoteStatus did not reach 'ready' within %s (last status: %q)", snapshotID, timeout, lastStatus)
+		case <-ticker.C:
+		}
+	}
 }
 
 // ListSnapshots pages through snapshots (GET /snapshots). It returns the page

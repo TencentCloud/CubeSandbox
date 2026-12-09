@@ -28,6 +28,7 @@ from ._models import (
     OutputMessage,
     Result,
     SandboxInfo,
+    SandboxState,
     SnapshotInfo,
 )
 from ._policy import (
@@ -726,6 +727,73 @@ class Sandbox:
                 f"Sandbox {self.sandbox_id!r} did not reach 'paused' state within {timeout}s"
             )
 
+    def wait_pause_remote_ready(
+        self,
+        *,
+        timeout: float = 300.0,
+        interval: float = 1.0,
+    ) -> SandboxInfo:
+        """Poll :meth:`get_info` until the paused sandbox's ``pause_remote_status`` is ``"ready"``.
+
+        Args:
+            timeout: Maximum seconds to wait (default: 300.0).
+            interval: Polling interval in seconds (default: 1.0).
+
+        Returns:
+            The latest :class:`SandboxInfo` once ``pause_remote_status == "ready"``.
+
+        Raises:
+            RuntimeError: If the sandbox is not paused/pausing, has no
+                ``pause_remote_status`` (e.g. local-only backend), or reports
+                ``pause_remote_status == "failed"``.
+            TimeoutError: If ``pause_remote_status`` does not reach ``"ready"``
+                within ``timeout`` seconds.
+        """
+        import time
+
+        if timeout <= 0:
+            timeout = 300.0
+        if interval <= 0:
+            interval = 1.0
+        deadline = time.monotonic() + timeout
+        last_status: str | None = None
+        while True:
+            info = self.get_info()
+            raw_state = info.state
+            state = (
+                raw_state.value
+                if isinstance(raw_state, SandboxState)
+                else str(raw_state or "").strip().lower()
+            )
+            if state == "paused":
+                status = (info.pause_remote_status or "").strip().lower()
+                if not status:
+                    raise RuntimeError(
+                        f"Sandbox {self.sandbox_id!r} is paused without pauseRemoteStatus "
+                        f"(backend={info.backend!r}); remote pause replication may be unavailable"
+                    )
+                if status == "ready":
+                    return info
+                if status == "failed":
+                    raise RuntimeError(
+                        f"Sandbox {self.sandbox_id!r} pause remote upload failed "
+                        f"(pauseSnapshotID={info.pause_snapshot_id!r})"
+                    )
+                last_status = status
+            elif state == "pausing":
+                last_status = "pausing"
+            else:
+                raise RuntimeError(
+                    f"Sandbox {self.sandbox_id!r} is in state {state!r}, expected 'paused' or 'pausing'"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Sandbox {self.sandbox_id!r} pauseRemoteStatus did not reach 'ready' "
+                    f"within {timeout}s (last status: {last_status!r})"
+                )
+            time.sleep(min(interval, remaining))
+
     def resume(self, timeout: int | None = None) -> None:
         """POST /sandboxes/:sandboxID/resume - Resume a paused sandbox.
 
@@ -968,8 +1036,8 @@ class Sandbox:
                 specific ``snapshot_filesystem_only_*`` code.
 
         Returns:
-            :class:`SnapshotInfo` with ``snapshot_id``, ``names`` and the
-            ``mode`` the control plane actually recorded.
+            :class:`SnapshotInfo` with ``snapshot_id``, ``names``, ``mode``,
+            ``backend``, and ``remote_status``.
 
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
@@ -992,6 +1060,80 @@ class Sandbox:
         )
         _check_response(resp)
         return SnapshotInfo.from_dict(resp.json())
+
+    @classmethod
+    def get_snapshot(
+        cls,
+        snapshot_id: str,
+        *,
+        config: Config | None = None,
+    ) -> SnapshotInfo | None:
+        """Look up a single snapshot by its snapshot ID via ``GET /snapshots``."""
+        sid = (snapshot_id or "").strip()
+        if not sid:
+            return None
+        items, _ = cls.list_snapshots(name=sid, limit=100, config=config)
+        for item in items:
+            if item.snapshot_id == sid:
+                return item
+        return None
+
+    @classmethod
+    def wait_snapshot_remote_ready(
+        cls,
+        snapshot_id: str,
+        *,
+        timeout: float = 300.0,
+        poll_interval: float = 1.0,
+        config: Config | None = None,
+    ) -> SnapshotInfo:
+        """Poll :meth:`get_snapshot` until ``remote_status`` reaches ``"ready"``.
+
+        Args:
+            snapshot_id: Snapshot ID returned by :meth:`create_snapshot`.
+            timeout: Maximum seconds to wait (default: 300.0).
+            poll_interval: Polling interval in seconds (default: 1.0).
+            config: SDK config. Uses default (env-based) config if omitted.
+
+        Returns:
+            The latest :class:`SnapshotInfo` once ``remote_status == "ready"``.
+
+        Raises:
+            RuntimeError: If the snapshot is not found, has no ``remote_status``
+                (e.g. local-only backend), or reports ``remote_status == "failed"``.
+            TimeoutError: If ``remote_status`` does not reach ``"ready"`` within
+                ``timeout`` seconds.
+        """
+        import time
+
+        if timeout <= 0:
+            timeout = 300.0
+        if poll_interval <= 0:
+            poll_interval = 1.0
+        deadline = time.monotonic() + timeout
+        last_status: str | None = None
+        while True:
+            info = cls.get_snapshot(snapshot_id, config=config)
+            if info is None:
+                raise RuntimeError(f"Snapshot {snapshot_id!r} not found")
+            status = (info.remote_status or "").strip().lower()
+            if not status:
+                raise RuntimeError(
+                    f"Snapshot {snapshot_id!r} has no remoteStatus "
+                    f"(backend={info.backend!r}); remote snapshot replication may be unavailable"
+                )
+            if status == "ready":
+                return info
+            if status == "failed":
+                raise RuntimeError(f"Snapshot {snapshot_id!r} remote upload failed")
+            last_status = status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Snapshot {snapshot_id!r} remoteStatus did not reach 'ready' "
+                    f"within {timeout}s (last status: {last_status!r})"
+                )
+            time.sleep(min(poll_interval, remaining))
 
     @classmethod
     def list_snapshots(
@@ -1026,13 +1168,13 @@ class Sandbox:
             params["nextToken"] = next_token
         if name is not None:
             params["name"] = name
-        s = requests.Session()
-        resp = s.get(
-            f"{cfg.api_url}/snapshots",
-            params=params,
-            headers=_auth_headers(cfg),
-            timeout=cfg.request_timeout,
-        )
+        with requests.Session() as s:
+            resp = s.get(
+                f"{cfg.api_url}/snapshots",
+                params=params,
+                headers=_auth_headers(cfg),
+                timeout=cfg.request_timeout,
+            )
         _check_response(resp)
         items = [SnapshotInfo.from_dict(d) for d in (resp.json() or [])]
         nt = resp.headers.get("x-next-token") or None

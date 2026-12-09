@@ -42,6 +42,7 @@ from cubesandbox._models import (
     Result,
     SandboxInfo,
     SandboxState,
+    SnapshotInfo,
 )
 from cubesandbox._stream import _parse_line
 from cubesandbox.sandbox import Sandbox
@@ -3907,4 +3908,139 @@ class TestRootfsResize:
                 Sandbox.create(template="tpl-test", rootfs_size=bad, config=cfg)
         with pytest.raises(ValueError, match="must be a string"):
             Sandbox.create(template="tpl-test", rootfs_size=20, config=cfg)  # type: ignore[arg-type]
+
+
+class TestRemoteStatus:
+    """Tests for snapshot and pause remote_status SDK helpers."""
+
+    def test_snapshot_info_parses_backend_and_remote_status(self):
+        info = SnapshotInfo.from_dict({
+            "snapshotID": "snap-1",
+            "names": ["v1"],
+            "backend": "cubestor",
+            "remoteStatus": "ready",
+        })
+        assert info.backend == "cubestor"
+        assert info.remote_status == "ready"
+        assert info.is_remote_ready is True
+
+        pending = SnapshotInfo.from_dict({"snapshotID": "snap-2", "remoteStatus": "uploading"})
+        assert pending.is_remote_ready is False
+
+    def test_wait_snapshot_remote_ready_polls_until_ready(self):
+        cfg = make_config()
+        get_responses = [
+            mock_response([{"snapshotID": "snap-1", "backend": "cubestor", "remoteStatus": "uploading"}]),
+            mock_response([{"snapshotID": "snap-1", "backend": "cubestor", "remoteStatus": "ready"}]),
+        ]
+        with patch("requests.Session.get", side_effect=get_responses):
+            info = Sandbox.wait_snapshot_remote_ready("snap-1", timeout=5.0, poll_interval=0.01, config=cfg)
+        assert info.snapshot_id == "snap-1"
+        assert info.remote_status == "ready"
+        assert info.is_remote_ready is True
+
+    def test_get_snapshot_and_missing_remote_status(self):
+        cfg = make_config()
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response([{"snapshotID": "snap-local", "backend": "xfs"}]),
+        ):
+            snap = Sandbox.get_snapshot("snap-local", config=cfg)
+            assert snap is not None
+            assert snap.backend == "xfs"
+            assert snap.is_remote_ready is False
+            with pytest.raises(RuntimeError, match="no remoteStatus"):
+                Sandbox.wait_snapshot_remote_ready("snap-local", timeout=5.0, poll_interval=0.01, config=cfg)
+
+    def test_wait_snapshot_remote_ready_raises_on_failed(self):
+        cfg = make_config()
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response([{"snapshotID": "snap-fail", "backend": "cubestor", "remoteStatus": "failed"}]),
+        ):
+            with pytest.raises(RuntimeError, match="remote upload failed"):
+                Sandbox.wait_snapshot_remote_ready("snap-fail", timeout=5.0, poll_interval=0.01, config=cfg)
+
+    def test_sandbox_info_parses_pause_remote_status(self):
+        info = SandboxInfo.from_dict({
+            **SANDBOX_DATA,
+            "state": "paused",
+            "backend": "cubestor",
+            "pauseSnapshotID": "snap-pause-1",
+            "pauseRemoteStatus": "ready",
+        })
+        assert info.backend == "cubestor"
+        assert info.pause_snapshot_id == "snap-pause-1"
+        assert info.pause_remote_status == "ready"
+        assert info.is_pause_remote_ready is True
+
+    def test_wait_pause_remote_ready_polls_until_ready(self):
+        cfg = make_config()
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        get_responses = [
+            mock_response({**SANDBOX_DATA, "state": "pausing"}),
+            mock_response({**SANDBOX_DATA, "state": "paused", "backend": "cubestor", "pauseSnapshotID": "snap-p1", "pauseRemoteStatus": "uploading"}),
+            mock_response({**SANDBOX_DATA, "state": "paused", "backend": "cubestor", "pauseSnapshotID": "snap-p1", "pauseRemoteStatus": "ready"}),
+        ]
+        with patch("requests.Session.get", side_effect=get_responses):
+            info = sb.wait_pause_remote_ready(timeout=5.0, interval=0.01)
+        assert info.is_pause_remote_ready is True
+        assert info.pause_snapshot_id == "snap-p1"
+
+    def test_wait_pause_remote_ready_raises_without_remote_status(self):
+        cfg = make_config()
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response({**SANDBOX_DATA, "state": "paused", "backend": "xfs"}),
+        ):
+            with pytest.raises(RuntimeError, match="without pauseRemoteStatus"):
+                sb.wait_pause_remote_ready(timeout=5.0, interval=0.01)
+
+    def test_wait_pause_remote_ready_raises_on_failed(self):
+        cfg = make_config()
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response({
+                **SANDBOX_DATA,
+                "state": "paused",
+                "backend": "cubestor",
+                "pauseSnapshotID": "snap-p-fail",
+                "pauseRemoteStatus": "failed",
+            }),
+        ):
+            with pytest.raises(RuntimeError, match="pause remote upload failed"):
+                sb.wait_pause_remote_ready(timeout=5.0, interval=0.01)
+
+    def test_get_snapshot_blank_id_skips_http_request(self):
+        cfg = make_config()
+        with patch("requests.Session.get") as mock_get:
+            assert Sandbox.get_snapshot("", config=cfg) is None
+            assert Sandbox.get_snapshot("   ", config=cfg) is None
+            mock_get.assert_not_called()
+
+    def test_wait_pause_remote_ready_normalizes_state_and_reports_pausing_on_timeout(self):
+        cfg = make_config()
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response({
+                **SANDBOX_DATA,
+                "state": "PAUSED",
+                "backend": "cubestor",
+                "pauseSnapshotID": "snap-up",
+                "pauseRemoteStatus": "ready",
+            }),
+        ):
+            info = sb.wait_pause_remote_ready(timeout=-1, interval=-1)
+            assert info.is_pause_remote_ready is True
+
+        with patch(
+            "requests.Session.get",
+            return_value=mock_response({**SANDBOX_DATA, "state": "pausing"}),
+        ):
+            with pytest.raises(TimeoutError, match="last status: 'pausing'"):
+                sb.wait_pause_remote_ready(timeout=0.02, interval=0.01)
+
 

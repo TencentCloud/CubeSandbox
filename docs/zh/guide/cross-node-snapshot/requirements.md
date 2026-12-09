@@ -18,8 +18,8 @@ Cube 默认使用的 `xfs` 后端只在源节点保存 rootfs、memory 和 metad
 并不是所有沙箱都支持跨机迁移，需要满足以下条件：
 
 1. 沙箱使用共享后端的模板/快照创建；
-2. 源节点和目的节点 CPU、kernel 和 KVM 兼容；
-3. 源节点不可调度；
+2. 源节点不可调度；
+3. 源节点和目的节点 CPU、kernel 和 KVM 兼容；
 
 ### 使用共享后端创建模板
 
@@ -39,6 +39,19 @@ cubemastercli tpl create-from-image \
 ```
 
 > 已创建的模板不支持在 `xfs`、`cubestor` 与 `jfs` 之间原地转换。
+
+### 源节点不可调度
+
+由于沙箱跨机需要将共享数据上传到目标节点，第一次在非本机节点恢复的性能较差，因此在源节点可用时调度器始终优先调度源节点。调度的优先级为：
+
+1. 源节点健康且可调度时，在源节点恢复；
+2. 源节点离线或被[隔离](../node-operations.md)时，检查共享数据和主机兼容性；
+3. 条件全部满足后选择兼容节点，否则返回错误。
+
+需要注意的是，外部存储也会限制调度：
+
+- **host-mount**：如果沙箱使用了 host-mount 挂载宿主机目录，则无法跨机迁移，因为无法保证挂载的目录在目标节点上也能访问。从 fs-only 快照创建的沙箱不记录挂载，需在创建时重新声明，按普通新建沙箱调度。
+- **Plugin Volume**：如果沙箱使用了 Plugin Volume，则沙箱可以跨机，但需要保证目标节点上也安装了对应的 driver 并能访问后端。Cube 不会自动检查目标节点上的 Volume 状态以及是否可用，需要运维侧自行保证，见 [Volume 使用](../volume.md#_4-7-配合快照、回滚、克隆与跨机恢复)
 
 ### CPU、kernel 兼容
 
@@ -63,15 +76,129 @@ type-2   AMD            AMD EPYC 7B13 ...     2      node-4,node-5
 
 默认情况下两个相等门禁同时生效。CPU 相同、只是宿主内核小版本不同的机器，可以通过绑定[机型](../node-operations.md#机型配置)豁免内核门禁。
 
-### 源节点不可调度
+## 共享数据就绪检查
 
-由于沙箱跨机需要将共享数据上传到目标节点，第一次在非本机节点恢复的性能较差，因此在源节点可用时调度器始终优先调度源节点。调度的优先级为：
+制作快照和暂停的流程有两个阶段
 
-1. 源节点健康且可调度时，在源节点恢复；
-2. 源节点离线或被[隔离](../node-operations.md)时，检查共享数据和主机兼容性；
-3. 条件全部满足后选择兼容节点，否则返回错误。
+- API 返回时快照已在本机就绪，此时可以**立即在本机使用快照/恢复**。
+- 后台异步完成快照上传，上传期间在**非本机节点从快照启动/恢复会直接报错**。
+- 上传完成后，同机型的所有节点都可以使用快照/恢复。
 
-需要注意的是，外部存储也会限制调度：
+::: code-group
 
-- **host-mount**：如果沙箱使用了 host-mount 挂载宿主机目录，则无法跨机迁移，因为无法保证挂载的目录在目标节点上也能访问。从 fs-only 快照创建的沙箱不记录挂载，需在创建时重新声明，按普通新建沙箱调度。
-- **Plugin Volume**：如果沙箱使用了 Plugin Volume，则沙箱可以跨机，但需要保证目标节点上也安装了对应的 driver 并能访问后端。Cube 不会自动检查目标节点上的 Volume 状态以及是否可用，需要运维侧自行保证，见 [Volume 使用](../volume.md#_4-7-配合快照、回滚、克隆与跨机恢复)
+```python [Python]
+from cubesandbox import Sandbox
+
+# 快照：创建快照，API 返回时快照已在本机就绪
+sbx = Sandbox.create(template="<shared-backend-template>")
+snap = sbx.create_snapshot("v1")
+
+# 单次查询快照状态
+snap = Sandbox.get_snapshot(snap.snapshot_id)
+print(snap.remote_status)
+
+# 等待快照就绪
+snap = Sandbox.wait_snapshot_remote_ready(snap.snapshot_id, timeout=300)
+assert snap.is_remote_ready  # snap.remote_status == "ready"
+
+# 暂停：创建暂停，API 返回时暂停已在本机就绪
+sbx.pause()
+
+# 单次查询暂停状态
+info = sbx.get_info()
+print(info.backend, info.pause_snapshot_id, info.pause_remote_status)
+
+# 轮询等待暂停就绪
+info = sbx.wait_pause_remote_ready(timeout=300)
+assert info.is_pause_remote_ready
+```
+
+```go [Go]
+client := cubesandbox.NewClient(cubesandbox.Config{})
+
+// 快照：创建快照，API 返回时快照已在本机就绪
+sbx, err := client.Create(ctx, cubesandbox.CreateOptions{TemplateID: "<shared-backend-template>"})
+snap, err := sbx.CreateSnapshot(ctx, "v1")
+
+// 单次查询快照状态
+snap, err = client.GetSnapshot(ctx, snap.SnapshotID)
+fmt.Println(snap.RemoteStatus)
+
+// 等待快照就绪
+snap, err = client.WaitSnapshotRemoteReady(ctx, snap.SnapshotID, 5*time.Minute, time.Second)
+// snap.IsRemoteReady() == true  // snap.RemoteStatus == "ready"
+
+// 暂停：创建暂停，API 返回时暂停已在本机就绪
+err = sbx.Pause(ctx, cubesandbox.PauseOptions{})
+
+// 单次查询暂停状态
+info, err := sbx.GetInfo(ctx)
+fmt.Println(info.Backend, info.PauseSnapshotID, info.PauseRemoteStatus)
+
+// 轮询等待暂停就绪
+info, err = sbx.WaitPauseRemoteReady(ctx, 5*time.Minute, time.Second)
+// info.IsPauseRemoteReady() == true
+```
+
+```ts [Node.js]
+import { Sandbox } from "@cubesandbox/sdk";
+
+// 快照：创建快照，API 返回时快照已在本机就绪
+const sbx = await Sandbox.create({ template: "<shared-backend-template>" });
+let snap = await sbx.createSnapshot("v1");
+
+// 单次查询快照状态
+snap = (await Sandbox.getSnapshot(snap.snapshotId))!;
+console.log(snap.remoteStatus);
+
+// 等待快照就绪
+snap = await Sandbox.waitSnapshotRemoteReady(snap.snapshotId, { timeoutMs: 300_000 });
+// snap.isRemoteReady === true  // snap.remoteStatus === "ready"
+
+// 暂停：创建暂停，API 返回时暂停已在本机就绪
+await sbx.pause();
+
+// 单次查询暂停状态
+let info = await sbx.getInfo();
+console.log(info.backend, info.pauseSnapshotID, info.pauseRemoteStatus);
+
+// 轮询等待暂停就绪
+info = await sbx.waitPauseRemoteReady({ timeoutMs: 300_000 });
+// info.pauseRemoteStatus === "ready"
+```
+
+:::
+
+也可以直接通过 CubeAPI HTTP 接口查询：
+
+```bash
+# 查询快照 remoteStatus（使用 snapshotID 过滤）
+curl -H "X-API-Key: <api-key>" \
+  "http://<cubeapi-host>:3000/snapshots?name=<snapshot-id>"
+
+# 查询暂停沙箱 pauseRemoteStatus
+curl -H "X-API-Key: <api-key>" \
+  "http://<cubeapi-host>:3000/sandboxes/<sandbox-id>"
+```
+
+响应关键字段示例：
+
+```json
+// GET /snapshots?name=<snapshot-id>
+[
+  {
+    "snapshotID": "snap-01abc",
+    "backend": "cubestor",
+    "remoteStatus": "ready"
+  }
+]
+
+// GET /sandboxes/<sandbox-id>
+{
+  "sandboxID": "sb-01abc",
+  "state": "paused",
+  "backend": "cubestor",
+  "pauseSnapshotID": "snap-pause-01abc",
+  "pauseRemoteStatus": "ready"
+}
+```

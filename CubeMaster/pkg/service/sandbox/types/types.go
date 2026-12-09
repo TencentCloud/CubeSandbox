@@ -675,6 +675,9 @@ type SandboxData struct {
 	HostIP                 string            `json:"host_ip,omitempty"`
 	SandboxIP              string            `json:"sandbox_ip,omitempty"`
 	TemplateID             string            `json:"template_id,omitempty"`
+	Backend                string            `json:"backend,omitempty"`
+	PauseSnapshotID        string            `json:"pause_snapshot_id,omitempty"`
+	RemoteStatus           string            `json:"remote_status,omitempty"`
 	DiskSizeMB             int32             `json:"disk_size_mb,omitempty"`
 	Annotations            map[string]string `json:"annotations,omitempty"`
 	Labels                 map[string]string `json:"labels,omitempty"`

@@ -242,7 +242,7 @@ func pauseBindingRow(rec *pausesnap.Record) *types.SandboxBriefData {
 		HostIP:          rec.NodeIP,
 		Backend:         strings.TrimSpace(rec.Backend),
 		PauseSnapshotID: rec.SnapshotID,
-		RemoteStatus:    rec.RemoteStatus,
+		RemoteStatus:    pausesnap.DerivedRemoteStatus(rec),
 		PauseStatus:     strings.TrimSpace(rec.Status),
 	}
 	if rec.Status == pausesnap.StatusResuming {

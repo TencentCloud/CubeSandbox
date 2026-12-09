@@ -945,6 +945,15 @@ pub struct ListedSandbox {
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(rename = "restartStatus", skip_serializing_if = "Option::is_none")]
     pub restart_status: Option<RestartStatus>,
+    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
 }
 
 /// Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -1014,6 +1023,15 @@ pub struct SandboxDetail {
     pub restart_status: Option<RestartStatus>,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
+    /// CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
@@ -1487,6 +1505,9 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
         }
     }
 
@@ -1515,6 +1536,9 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
         }
     }
 

@@ -5,6 +5,7 @@ package cubesandbox
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -40,11 +41,20 @@ type SandboxInfo struct {
 	// values to 0, so prefer CPUMilli for fractional CPU.
 	CPUMilli *int `json:"cpuMilli,omitempty"`
 	// MemoryMB is memory in MiB; the historical field name is retained.
-	MemoryMB     int               `json:"memoryMB"`
-	DiskSizeMB   *int              `json:"diskSizeMB,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty"`
-	State        string            `json:"state"`
-	VolumeMounts []VolumeMount     `json:"volumeMounts,omitempty"`
+	MemoryMB          int               `json:"memoryMB"`
+	DiskSizeMB        *int              `json:"diskSizeMB,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+	State             string            `json:"state"`
+	VolumeMounts      []VolumeMount     `json:"volumeMounts,omitempty"`
+	Backend           string            `json:"backend,omitempty"`
+	PauseSnapshotID   string            `json:"pauseSnapshotID,omitempty"`
+	PauseRemoteStatus string            `json:"pauseRemoteStatus,omitempty"`
+}
+
+// IsPauseRemoteReady reports whether the paused sandbox's remote snapshot
+// artifact has finished replicating and is ready for cross-node resume.
+func (s SandboxInfo) IsPauseRemoteReady() bool {
+	return strings.EqualFold(strings.TrimSpace(s.PauseRemoteStatus), "ready")
 }
 
 type VolumeMount struct {
