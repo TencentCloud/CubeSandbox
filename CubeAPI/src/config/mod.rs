@@ -229,7 +229,27 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unrecognized_bool_flag, parse_bool_flag, parse_log_console};
+    use super::{is_unrecognized_bool_flag, parse_bool_flag, parse_log_console, ServerConfig};
+
+    fn with_log_console_env<T>(value: &str, f: impl FnOnce() -> T) -> T {
+        let previous = std::env::var_os("CUBE_API_LOG_CONSOLE");
+        std::env::set_var("CUBE_API_LOG_CONSOLE", value);
+        let result = f();
+        match previous {
+            Some(previous) => std::env::set_var("CUBE_API_LOG_CONSOLE", previous),
+            None => std::env::remove_var("CUBE_API_LOG_CONSOLE"),
+        }
+        result
+    }
+
+    #[test]
+    fn from_env_reads_log_console_leniently() {
+        let enabled = with_log_console_env("true", || ServerConfig::from_env().expect("from_env"));
+        assert!(enabled.log_console);
+
+        let typo = with_log_console_env("enabled", || ServerConfig::from_env().expect("from_env"));
+        assert!(!typo.log_console);
+    }
 
     #[test]
     fn parse_bool_flag_accepts_only_explicit_yes() {
