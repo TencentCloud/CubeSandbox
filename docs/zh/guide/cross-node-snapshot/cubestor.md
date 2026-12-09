@@ -390,6 +390,10 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
 
 该命令会关闭 Cubelet 的 Cubestor 开关、重启 Cubelet 并停止 `cube-sandbox-cubestor.service`，**不会删除本地或共享层中已有的数据**。确认节点清空后，再在控制节点执行 `cubeopscli node delete <node-id>`。
 
+### 节点故障与驱逐
+
+计算节点失联时，基于 Cubestor 且配置了自动重启的沙箱支持通过控制面驱逐到其他健康节点冷启动重建，详见[节点宕机处置](/zh/guide/node-operations#节点宕机处置)。
+
 
 ## 常见排障
 
