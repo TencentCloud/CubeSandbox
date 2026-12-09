@@ -33,9 +33,7 @@ func TestQueuedRestartUsesLatestHotplugRequest(t *testing.T) {
 			initial := resumeReplaceRequest(sb.ID)
 			initial.RestartPolicy = restartpolicy.OnFailure
 			sb.FirstContainer().Config = proto.Clone(initial.Containers[0]).(*cubebox.ContainerConfig)
-			stored := proto.Clone(initial).(*cubebox.RunCubeSandboxRequest)
-			delete(stored.Annotations, constants.MasterAnnotationDesiredSandboxID)
-			require.NoError(t, sb.SetOriginalRequest(stored))
+			require.NoError(t, sb.SetOriginalRequest(initial))
 			mgr := newRestartMgr(&memBoxes{cb: sb})
 			mgr.armCreate(sb.ID, initial)
 			t.Cleanup(func() { mgr.Stop(sb.ID) })
@@ -81,7 +79,7 @@ func TestQueuedRestartUsesLatestHotplugRequest(t *testing.T) {
 				}
 				raw := append([]byte(nil), sb.OriginalRequest...)
 				caller := proto.Clone(captured)
-				rsp, class, err := s.restartClassified(context.Background(), captured)
+				rsp, class, _, err := s.restartClassified(context.Background(), captured)
 				require.NoError(t, err)
 				require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
 				require.Equal(t, restartOK, class)
@@ -90,7 +88,7 @@ func TestQueuedRestartUsesLatestHotplugRequest(t *testing.T) {
 				require.NotNil(t, startup)
 				require.Equal(t, captured.GetRequestID(), startup.ReqInfo.GetRequestID())
 				require.Equal(t, captured.GetRequestID(), rsp.GetRequestID())
-				require.Empty(t, startup.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
+				require.Equal(t, sb.ID, startup.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
 				require.Equal(t, sb.ID, startup.SandboxID, "the workflow must keep the ID from the restart entry request")
 				require.Equal(t, sb.ID, rsp.GetSandboxID())
 				require.Equal(t, raw, sb.OriginalRequest, "per-attempt RequestID must not change stored bytes")
@@ -125,11 +123,11 @@ func TestQueuedRestartOriginalRequestMissingOrCorrupt(t *testing.T) {
 				return nil
 			}}
 			s := queuedRestartServiceForTest(sb, flow)
-			rsp, class, err := s.restartClassified(context.Background(), req)
+			rsp, class, _, err := s.restartClassified(context.Background(), req)
 			require.NoError(t, err)
 			if corrupt {
 				require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
-				require.Equal(t, restartStop, class)
+				require.Equal(t, restartRequestInvalid, class)
 				require.Zero(t, flow.destroyCalls)
 				require.Zero(t, flow.createCalls)
 				require.EqualValues(t, 3, sb.RestartCount)
@@ -173,7 +171,7 @@ func TestQueuedRestartReadsHotplugAfterLifecycleLockWait(t *testing.T) {
 	var restartErr error
 	go func() {
 		defer close(done)
-		rsp, class, restartErr = s.restartClassified(waiting, stale)
+		rsp, class, _, restartErr = s.restartClassified(waiting, stale)
 	}()
 	select {
 	case <-waiting.waiting:
@@ -201,6 +199,25 @@ func TestQueuedRestartReadsHotplugAfterLifecycleLockWait(t *testing.T) {
 	complete, err := describeVolumeBinding(startup.GetVolumes(), requestMounts(startup), startup.GetAnnotations(), payload)
 	require.NoError(t, err)
 	require.True(t, complete, "a restart waiting for hotplug must read its request after acquiring the lock")
+}
+
+func TestQueuedRestartOriginalRequestWithoutDesiredID(t *testing.T) {
+	restoreNumaQueries(t, 0, 1)
+	sb := newCubeboxWithStatusForTest("sb-restart-legacy-id", cubeboxstore.Status{StartedAt: 1})
+	req := resumeReplaceRequest(sb.ID)
+	stored := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	delete(stored.Annotations, constants.MasterAnnotationDesiredSandboxID)
+	require.NoError(t, sb.SetOriginalRequest(stored))
+	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
+		require.Equal(t, sb.ID, opts.SandboxID, "workflow must reuse the ID selected at restart entry")
+		require.Empty(t, opts.ReqInfo.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
+		return nil
+	}}
+	rsp, err := queuedRestartServiceForTest(sb, flow).Restart(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
+	require.Equal(t, sb.ID, rsp.GetSandboxID())
+	require.Equal(t, 1, flow.createCalls)
 }
 
 func queuedRestartServiceForTest(sb *cubeboxstore.CubeBox, flow *fakeCreateFlow) *service {
