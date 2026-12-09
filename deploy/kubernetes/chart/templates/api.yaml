@@ -70,7 +70,7 @@ spec:
               value: {{ .Values.controlPlane.api.sandboxDomain | quote }}
             - name: CUBE_API_ALLOW_GET_HOST_PORT
               value: {{ .Values.controlPlane.api.allowGetHostPort | default false | quote }}
-            - name: LOG_CONSOLE
+            - name: CUBE_API_LOG_CONSOLE
               value: {{ ternary "true" "false" .Values.controlPlane.logs.console.enabled | quote }}
             {{- with .Values.controlPlane.api.env }}
             {{- toYaml . | nindent 12 }}

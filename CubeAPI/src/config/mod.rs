@@ -61,8 +61,11 @@ pub struct ServerConfig {
     pub log_prefix: String,
 
     /// Write structured business events to stdout instead of rolling files.
-    /// Env var: LOG_CONSOLE. Helm sets it to "true" so CRI captures the stream.
-    #[serde(default)]
+    /// Env var: CUBE_API_LOG_CONSOLE. Helm sets it to "true" so CRI captures the stream.
+    ///
+    /// Parsed separately in `from_env` with `parse_log_console` so a malformed
+    /// value cannot fail the whole config load.
+    #[serde(skip)]
     pub log_console: bool,
 
     /// Auth callback URL for HTTP authentication.
@@ -174,13 +177,30 @@ fn is_unrecognized_bool_flag(value: &str) -> bool {
         )
 }
 
+fn parse_log_console(raw: Option<&str>) -> bool {
+    raw.map(parse_bool_flag).unwrap_or(false)
+}
+
+fn log_console_from_env() -> bool {
+    let raw = std::env::var("CUBE_API_LOG_CONSOLE").ok();
+    if let Some(value) = raw.as_deref() {
+        if is_unrecognized_bool_flag(value) {
+            eprintln!(
+                "cube-api: CUBE_API_LOG_CONSOLE={value:?} is not a recognized boolean; treating it as false"
+            );
+        }
+    }
+    parse_log_console(raw.as_deref())
+}
+
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
-        let cfg = config::Config::builder()
+        let mut cfg: Self = config::Config::builder()
             .add_source(config::Environment::default().separator("__"))
             .build()?
             .try_deserialize()?;
+        cfg.log_console = log_console_from_env();
         Ok(cfg)
     }
 }
@@ -209,7 +229,7 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unrecognized_bool_flag, parse_bool_flag};
+    use super::{is_unrecognized_bool_flag, parse_bool_flag, parse_log_console};
 
     #[test]
     fn parse_bool_flag_accepts_only_explicit_yes() {
@@ -219,6 +239,17 @@ mod tests {
         for no in ["", "0", "false", "no", "off", "ture", "enabled"] {
             assert!(!parse_bool_flag(no), "{no:?} should keep it disabled");
         }
+    }
+
+    #[test]
+    fn parse_log_console_is_lenient() {
+        assert!(parse_log_console(Some("true")));
+        assert!(parse_log_console(Some(" TRUE ")));
+        assert!(parse_log_console(Some("1")));
+        assert!(parse_log_console(Some("on")));
+        assert!(!parse_log_console(Some("enabled")));
+        assert!(!parse_log_console(Some("")));
+        assert!(!parse_log_console(None));
     }
 
     #[test]

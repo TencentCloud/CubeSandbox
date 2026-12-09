@@ -34,7 +34,7 @@ grep -Fq 'console: true' "$TMP_DIR/master.yaml"
 render templatecenter-config-secret.yaml > "$TMP_DIR/templatecenter.yaml"
 grep -Fq 'console: true' "$TMP_DIR/templatecenter.yaml"
 render api.yaml > "$TMP_DIR/api.yaml"
-assert_env "$TMP_DIR/api.yaml" LOG_CONSOLE '"true"'
+assert_env "$TMP_DIR/api.yaml" CUBE_API_LOG_CONSOLE '"true"'
 render ops.yaml > "$TMP_DIR/ops.yaml"
 assert_env "$TMP_DIR/ops.yaml" CUBE_OPS_LOG_CONSOLE '"true"'
 render proxy.yaml > "$TMP_DIR/proxy.yaml"
@@ -45,7 +45,7 @@ grep -Fq 'console: false' "$TMP_DIR/master-off.yaml"
 render templatecenter-config-secret.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/templatecenter-off.yaml"
 grep -Fq 'console: false' "$TMP_DIR/templatecenter-off.yaml"
 render api.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/api-off.yaml"
-assert_env "$TMP_DIR/api-off.yaml" LOG_CONSOLE '"false"'
+assert_env "$TMP_DIR/api-off.yaml" CUBE_API_LOG_CONSOLE '"false"'
 render ops.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/ops-off.yaml"
 assert_env "$TMP_DIR/ops-off.yaml" CUBE_OPS_LOG_CONSOLE '"false"'
 render proxy.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/proxy-off.yaml"

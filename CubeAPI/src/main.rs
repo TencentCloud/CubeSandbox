@@ -137,7 +137,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── Config ─────────────────────────────────────────────────────────────
-    let mut cfg = config::ServerConfig::from_env().unwrap_or_default();
+    let mut cfg = match config::ServerConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("cube-api: failed to load environment config, using defaults: {err:#}");
+            config::ServerConfig::default()
+        }
+    };
 
     // CLI flags override env vars / config file (highest priority)
     if cli.debug {
