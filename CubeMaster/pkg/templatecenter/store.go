@@ -1027,6 +1027,13 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.ErrorMessage = err.Error()
 		return replica, ""
 	}
+	// This is a trusted template definition, not a public create annotation.
+	if raw := nodeReq.Annotations[constants.CubeAnnotationRuntimeCAEnv]; raw != "" {
+		if cubeletReq.Annotations == nil {
+			cubeletReq.Annotations = make(map[string]string)
+		}
+		cubeletReq.Annotations[constants.CubeAnnotationRuntimeCAEnv] = raw
+	}
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
 		SnapshotDir:   req.SnapshotDir,
