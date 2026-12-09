@@ -227,3 +227,26 @@ func TestEnvdInitBoundsUnresponsiveGuest(t *testing.T) {
 	require.Less(t, time.Since(start), envdInitTotalTimeout+time.Second)
 	require.EqualValues(t, 3, calls.Load())
 }
+
+func TestInjectedEnvdInitializesBeforeVersionCollection(t *testing.T) {
+	var calls atomic.Int64
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(http.StatusNoContent) })
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, "cube.master.inject_envd": "true"}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}, "")
+	require.NoError(t, err)
+	require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+	require.EqualValues(t, 1, calls.Load())
+	delete(req.Annotations, "cube.master.inject_envd")
+	hash, err = l.initTemplateEnvd(context.Background(), req, nil, "")
+	require.NoError(t, err, "images without identified envd retain the fallback")
+	require.Empty(t, hash)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestInjectedEnvdInitFailureWithoutVersionDoesNotCertifyTemplate(t *testing.T) {
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) })
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, "cube.master.inject_envd": "true"}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}, "")
+	require.Error(t, err)
+	require.Empty(t, hash)
+}

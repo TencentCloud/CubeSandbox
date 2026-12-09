@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -33,11 +34,15 @@ func envdEnvironmentHash(raw string) string {
 }
 
 func (l *local) initTemplateEnvd(ctx context.Context, req *pb.RunCubeSandboxRequest, sb *cubeboxstore.CubeBox, version string) (string, error) {
-	if version == "" {
-		return "", nil
-	}
 	raw := req.GetAnnotations()[runtimeCAEnvKey]
 	if raw == "" {
+		return "", nil
+	}
+	// Explicit injection identifies an envd-backed template even before the
+	// best-effort version probe can read guest exec output. Only a successful
+	// /init certifies the captured environment; unknown custom images retain
+	// the create-time fallback when no envd version was detected.
+	if version == "" && !strings.EqualFold(req.GetAnnotations()["cube.master.inject_envd"], "true") {
 		return "", nil
 	}
 	initReq := &pb.RunCubeSandboxRequest{Annotations: map[string]string{

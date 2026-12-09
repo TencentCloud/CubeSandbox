@@ -376,7 +376,10 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 
 	// Initialize defaults before freezing guest memory. Legacy templates remain
 	// on the create-time fallback until rebuilt with this evidence.
-	envdVersion := s.collectEnvdVersion(frozenCtx, sandboxID)
+	envdVersion := ""
+	if !strings.EqualFold(createReq.GetAnnotations()["cube.master.inject_envd"], "true") {
+		envdVersion = s.collectEnvdVersion(frozenCtx, sandboxID)
+	}
 	envdHash, initErr := (&local{}).initTemplateEnvd(frozenCtx, createReq, cb, envdVersion)
 	if initErr != nil {
 		cleanupSnapshotObjects()
@@ -476,6 +479,12 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resume sandbox after snapshot: %v", resumeErr)
 		return rsp, nil
+	}
+
+	// Preserve the established post-capture version collection for injected
+	// envd. Pre-capture initialization is proven by /init, not exec output.
+	if envdVersion == "" {
+		envdVersion = s.collectEnvdVersion(ctx, sandboxID)
 	}
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
