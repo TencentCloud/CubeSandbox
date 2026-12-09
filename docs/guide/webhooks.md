@@ -1,21 +1,25 @@
-# Sandbox lifecycle webhooks
+# Lifecycle Webhooks
 
-[中文指南](../zh/guide/webhooks.md)
+Sandbox lifecycle webhooks let **CubeMaster** proactively POST JSON event notifications to your HTTP(S) endpoint whenever a sandbox goes through key lifecycle transitions (created, resumed, paused, checkpointed, updated, or killed). They are useful for audit logging, state synchronization, and operational alerting.
 
-CubeMaster POSTs lifecycle notifications to operator-configured receivers. Static
-subscriptions cover the whole cluster and are disabled by default; they are not
-per-user SDK subscriptions. Webhooks observe existing business results; delivery
-failure does not change them.
+> **Key characteristics**
+>
+> - **Cluster-wide static configuration**: Configured by cluster operators in CubeMaster's config file and disabled by default. Per-user dynamic subscriptions via SDK are not supported.
+> - **Asynchronous side-channel**: Webhooks only observe sandbox outcomes. Delivery failures never affect or roll back sandbox operations.
 
-## Enable notifications
+---
 
-1. Prepare a JSON POST receiver that handles duplicates and returns 2xx promptly
-   after accepting its downstream work.
-2. Merge this block into each Master's configuration and replace the placeholder
-   URL. Keep other platform settings, including business Redis.
-3. Apply the same configuration and restart **every Master**. Running subscriptions
-   do not hot-reload. Trigger a real sandbox operation and inspect receiver records
-   and Master metrics.
+## 1. Configuration
+
+### Enable in 3 steps
+
+1. **Prepare a receiver**: Expose an endpoint that accepts `POST` JSON requests, handles duplicate deliveries idempotently, and returns a `2xx` status promptly after accepting the work.
+2. **Add the `webhooks` block**: Add the top-level `webhooks` section to your CubeMaster configuration file (for example, `CubeMaster/conf.yaml` in one-click deployments, or the Master configuration in Kubernetes deployments).
+3. **Restart all Masters**: Apply the same configuration to **every CubeMaster instance** and restart them (hot-reload is not supported). Run a real sandbox operation and verify your receiver logs or Master metrics.
+
+### Configuration examples
+
+**Production (public HTTPS):**
 
 ```yaml
 webhooks:
@@ -39,147 +43,154 @@ webhooks:
         - sandbox.lifecycle.killed
 ```
 
-Both global and subscription `enabled` must be true. Filters match full event
-names exactly; wildcards and duplicate events are rejected. Subscription IDs must
-be nonblank and unique; they identify subscriptions, not sandboxes.
+**Private network or local testing (private/loopback HTTP):**
 
-| Setting under `webhooks` | Default | Accepted range / meaning |
+Reaching private or loopback addresses requires an explicit `allowed_cidrs` entry. To use plain `http://`, you must also set `allow_http: true`:
+
+```yaml
+webhooks:
+  enabled: true
+  allow_http: true
+  allowed_cidrs:
+    - "127.0.0.1/32" # Replace with the exact reachable receiver subnet for remote Masters
+  subscriptions:
+    - id: local-dev-receiver
+      enabled: true
+      url: http://127.0.0.1:18096/events
+      events:
+        - sandbox.lifecycle.created
+        - sandbox.lifecycle.killed
+```
+
+### Configuration reference
+
+| Setting (under `webhooks`) | Default | Range / constraints | Description |
+| --- | --- | --- | --- |
+| `enabled` | `false` | boolean | Global master switch. If `true` with no enabled subscriptions, no capture or delivery work runs |
+| `subscriptions` | empty | Up to 64 entries | Static subscription list |
+| `subscriptions[].id` | required | Non-blank, unique, ≤ 1024 bytes | Custom subscription identifier sent in the `e2b-webhook-id` header (not a sandbox ID) |
+| `subscriptions[].enabled` | `false` | boolean | Per-subscription switch. **Both global and subscription `enabled` must be `true`** |
+| `subscriptions[].url` | required | ≤ 4096 bytes | Receiver URL. Public HTTPS only by default; credentials and `#fragment` are rejected |
+| `subscriptions[].events` | required | 1–6 distinct event names | Exact full event names; wildcards and duplicates are rejected |
+| `request_timeout` | `5s` | `1ms`–`1m` | Total timeout per HTTP delivery attempt |
+| `max_attempts` | `3` | `1`–`1000` | Maximum attempts per target task (including the initial attempt) |
+| `workers` | `4` | `1`–`32` | Concurrent delivery workers per Master |
+| `ingress_capacity` | `1024` | `1`–`4096` | Per-Master buffer size for newly captured events |
+| `store.max_records` | `10000` | `1`–`1000000` | Per-Master cap on pending + in-flight target tasks (one event matching 3 subscriptions uses 3 records) |
+| `allow_http` | `false` | boolean | Allow plain HTTP to private/loopback targets matched by `allowed_cidrs` |
+| `allowed_cidrs` | empty | Up to 64 valid CIDRs | Allowed private/loopback subnets (also required for private HTTPS endpoints) |
+
+> **Invalid config behavior**: Unknown keys, wrong types, or out-of-range values inside `webhooks` **do not stop CubeMaster from starting**. Instead, webhooks are automatically disabled and a redacted warning is logged at startup. API health alone does not confirm webhooks are active.
+
+---
+
+## 2. Supported Events
+
+CubeSandbox emits **6** lifecycle events. Subscriptions must list exact full event names:
+
+| Event name | Summary | Specific `event_data` fields |
 | --- | --- | --- |
-| `enabled` | `false` | Global switch |
-| `ingress_capacity` | `1024` | 1–4096 captured events per Master |
-| `workers` | `4` | 1–32 delivery workers per Master |
-| `request_timeout` | `5s` | 1ms–1m for the whole HTTP operation |
-| `max_attempts` | `3` | 1–1000 attempts, including the first |
-| `store.max_records` | `10000` | 1–1000000 pending + inflight target tasks per Master |
-| `allow_http` | `false` | Explicit private/local HTTP opt-in |
-| `allowed_cidrs` | empty | At most 64 valid CIDRs for private/loopback destinations |
-| `subscriptions` | empty | At most 64 subscriptions |
-| `subscriptions[].enabled` | `false` | Subscription switch |
-| `subscriptions[].id`, `.url`, `.events` | unset | Required; ID ≤1024 bytes, URL ≤4096 bytes, 1–6 distinct supported events |
+| `sandbox.lifecycle.created` | A new sandbox was created | `sandbox_metadata` (if provided) |
+| `sandbox.lifecycle.resumed` | A paused sandbox was resumed, or a sandbox was started from a user snapshot template | `resume_mode`, `sandbox_metadata` (snapshot create only) |
+| `sandbox.lifecycle.paused` | A sandbox finished pausing locally | `pause_mode`, `execution` |
+| `sandbox.lifecycle.checkpointed` | A sandbox snapshot finished locally and became `READY` | None |
+| `sandbox.lifecycle.updated` | Sandbox timeout or egress network policy was updated | `set_timeout` or `network_egress` |
+| `sandbox.lifecycle.killed` | Sandbox destruction completed | `kill_reason`, `execution` |
 
-These count limits do not bound process RSS. Global enable with no active
-subscription does no capture or delivery work. Disabled operation skips
-notification preparation; enabling still uses CPU and memory.
+---
 
-## Events and success boundaries
+## 3. Event Semantics and Boundaries
 
-| Full event name | When CubeMaster observes success |
+### 1. `sandbox.lifecycle.created`
+
+- **When it fires**: Public sandbox creation succeeds (including fast-start from ordinary templates).
+- **Event data**: Includes `event_data.sandbox_metadata` if user metadata was supplied on the create request (internal platform keys `host-mount`, `X-Caller`, and `cube.master.*` are automatically stripped).
+- **Does not fire when**: Creation fails, or the request is cancelled before succeeding and triggers internal rollback (neither `created` nor `killed` is emitted).
+
+### 2. `sandbox.lifecycle.resumed`
+
+- **When it fires**:
+  1. A `paused` sandbox is restored to running and its proxy route refresh succeeds; or
+  2. A sandbox is created from a **user snapshot template** (determined by trusted server-side resolution, not caller annotations or ID prefixes).
+- **Event data**: `event_data.resume_mode` is currently `"restore"`. Snapshot-template creation also carries `event_data.sandbox_metadata` from the create request if present.
+- **Does not fire when**: Resume fails. Internal timeout refreshes performed during resume do not emit an extra `updated` event.
+
+### 3. `sandbox.lifecycle.paused`
+
+- **When it fires**: The compute node finishes pausing the sandbox locally and CubeMaster records the pause state.
+- **Event data**:
+  - `event_data.pause_mode`: currently `"full"`.
+  - `event_data.execution`: includes `vcpu_count` and `memory_mb` when available for single-container `cubebox` sandboxes (see field rules below).
+- **Important boundaries**:
+  - For both XFS and S3 backends, this event indicates **local pause success** — it does **not** guarantee that S3 upload has completed or that cross-node resume is ready. Later upload outcomes never retract or repeat the event.
+  - Internal teardown of the old running instance during pause does not emit `killed`.
+
+### 4. `sandbox.lifecycle.checkpointed`
+
+- **When it fires**: A sandbox snapshot job finishes its local work and persists the `READY` state.
+- **Important boundaries**:
+  - Like `paused`, this means **local snapshot readiness**, not completed remote S3 upload.
+  - Subsequent status queries on a `READY` snapshot do not re-emit the event, and a later query failure does not retract it.
+
+### 5. `sandbox.lifecycle.updated`
+
+- **When it fires**:
+  1. **Timeout update**: `SetTimeout` (with timeout ≥ 0 seconds, including `0` for immediate expiration) or `Refresh` (positive seconds) succeeds and returns a finite deadline. **Setting `-1` (never timeout) does not emit an event.**
+  2. **Egress network update**: Updating the sandbox's outbound network policy succeeds on the node.
+- **Event data**:
+  - Timeout update: `event_data.set_timeout` (new deadline in UTC RFC3339, second precision).
+  - Network update: `event_data.network_egress` containing `allowed_cidrs`, `denied_cidrs`, `allowed_domains`, and `allowed_ports` (when port/ICMP rules are present).
+- **Important boundaries**:
+  - Repeated successful updates each emit a new `updated` event.
+  - For timeout updates, returning a positive `EndAt` triggers the event even if async persistence fails or a fallback supplies the deadline. For network updates, node enforcement triggers the event even if best-effort spec persistence fails.
+
+### 6. `sandbox.lifecycle.killed`
+
+- **When it fires**: Synchronous destruction succeeds, or the asynchronous destroy worker completes execution. **Merely accepting an async delete request into the queue does not emit `killed`.**
+- **Event data**:
+  - `event_data.kill_reason`: why the sandbox was destroyed:
+    - `"request"`: explicit user delete API call
+    - `"timeout"`: reclaimed due to idle timeout
+    - `"node_lost"`: cleaned up because the hosting node was lost
+    - `"unknown"`: no reason source available
+    - Or another explicitly supplied reason string
+  - `event_data.execution`: placeholder object `{"started_at": ""}` (destruction paths currently do not provide CPU/memory values).
+- **Important boundaries**: Follows the underlying destroy handler's tolerant success rules (for example, missing node or not-found responses treated as success still emit `killed`), and business retries may emit again.
+
+---
+
+## 4. Request Format and Payload
+
+### HTTP headers
+
+| Header | Description |
 | --- | --- |
-| `sandbox.lifecycle.created` | Public create receives the existing successful result and completes success-branch post-processing. Ordinary template fast-start remains `created`. |
-| `sandbox.lifecycle.resumed` | Successful public create from a trusted user-snapshot template, or pause restoration after final proxy purge succeeds. Caller annotations/ID prefixes alone cannot classify a snapshot. |
-| `sandbox.lifecycle.paused` | Cubelet local pause and Master `pausesnap.Complete` succeed. |
-| `sandbox.lifecycle.checkpointed` | The executing snapshot job completes local work and persists READY, before its final query. A later query failure does not retract notification; querying READY does not publish again. |
-| `sandbox.lifecycle.updated` | Public SetTimeout/Refresh returns a usable finite deadline, or the existing node network update succeeds. A best-effort spec write failure does not undo node network success. |
-| `sandbox.lifecycle.killed` | The existing synchronous destruction call or asynchronous destroy handler succeeds, including existing tolerant/warning-only cases. Queue acceptance alone does not publish. |
+| `Content-Type` | Always `application/json` |
+| `e2b-webhook-id` | Configured subscription `id` |
+| `e2b-delivery-id` | Fresh UUID generated for each delivery attempt (**changes on every retry**) |
 
-Pause/checkpoint mean **local success** for both XFS and S3, not completed S3
-upload, remote durability or cross-node recoverability. Later upload status does
-not retract or repeat events. Failed create, pause, READY write or final resume
-purge does not publish its corresponding success event. Internal create rollback,
-pause teardown and resume timeout refresh add no user-facing killed/updated.
-Mock bypasses are not real lifecycle notification entrypoints.
+### Common envelope fields (`v2` format)
 
-Create cancellation follows the existing business result. If cancellation wins
-and the operation returns failure, later background success and internal rollback
-emit no created/resumed/killed event. If business success returns first, subsequent
-request cancellation before the notification hook does not suppress created or
-snapshot resumed. Delivery remains best effort.
+Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete parity with hosted E2B):
 
-SetTimeout accepts positive seconds, `0` (immediate deadline) and `-1` (never
-timeout); `-1` emits no timeout-only event. Refresh requires positive seconds,
-rejecting `0` and negative values. A finite successful response with `EndAt > 0`
-can publish even when the provider is absent or fails, because the existing
-fallback can supply its deadline. **This does not confirm Redis HSET or XADD
-success.** Resume's internal refresh does not publish updated. Repeated successful
-operations may each produce a new event.
-
-Killed follows original success rules for missing nodes, nil/not-found responses
-and warning-only cleanup. It adds no independent proof of physical destruction
-or completed binding removal. Business retries keep their original node calls;
-notifications introduce no completion gate or producer deduplication.
-
-## Receive and deduplicate
-
-| Header | Value |
+| Field | Description |
 | --- | --- |
-| `Content-Type` | `application/json` |
-| `e2b-webhook-id` | Configured subscription ID |
-| `e2b-delivery-id` | Fresh UUID per delivery attempt |
+| `id` | Unique event UUID. **Stable across retries and multi-subscription fanout — use this for deduplication** |
+| `version` | Always `"v2"` |
+| `type` | One of the 6 full event names |
+| `timestamp` | Capture time in UTC RFC3339Nano (not the HTTP send time) |
+| `sandbox_id` | Sandbox ID |
+| `sandbox_template_id` | Template ID when already known (create, pause, resume, checkpoint); `""` for timeout/network updates and kill |
+| `sandbox_execution_id` | Always `""` (do not enforce strict UUID validation) |
+| `sandbox_build_id` | Always `""` |
+| `sandbox_team_id` | Always `""` (do not enforce strict validation) |
+| `event_category` | Always `""` (key retained) |
+| `event_label` | Always `""` (key retained) |
+| `event_data` | Event-specific payload; omitted when empty |
 
-Payload `id` and exact body remain stable across retries and subscription fanout.
-Deduplicate by payload `id`, with subscription scope if needed. Delivery ID
-identifies an attempt, not an idempotency key. Save required downstream work
-before acknowledging; tolerate concurrent, unordered and duplicate requests. A
-receiver may accept a request whose response is lost, causing retry.
+### Payload examples
 
-Any 2xx is success. Non-2xx (including 3xx/4xx/5xx), network errors and timeouts
-consume the finite budget. Claim consumes an attempt, so cancellation, identity
-creation or address checks can consume budget before HTTP headers are written.
-Exponential backoff includes jitter and is capped at 30s. Exhausted tasks are
-not automatically replayed when the receiver recovers.
-
-## Payload compatibility
-
-The feature's first release uses the existing **`v2` payload**, without claiming
-complete E2B field/operation parity. Paths below are relative to the JSON root.
-
-| Field | Source and empty/omission rule | Receiver impact |
-| --- | --- | --- |
-| `id` | UUID captured at success | Stable event deduplication key |
-| `version` | Always `"v2"` | Not the feature release/signature version |
-| `type` | One of the six full names | Exact matching |
-| `timestamp` | Capture time, UTC RFC3339Nano | Not HTTP send time or execution start |
-| `sandbox_id` | Actual response/request sandbox ID | Not an E2B execution ID |
-| `sandbox_template_id` | Trusted create resolution or already-read spec; otherwise `""` | Timeout/network/killed do not query to fill it |
-| `sandbox_execution_id` | `""`; no equivalent execution identity | Strict UUID/required-value decoders may reject |
-| `sandbox_build_id` | `""`; no trusted build identity | No job/snapshot ID substitution |
-| `sandbox_team_id` | `""`; no equivalent team | Strict UUID/team validation may reject |
-| `event_category` | `""`, key retained | No invented legacy classification |
-| `event_label` | `""`, key retained | No invented legacy label |
-| `events_ttl_days` | Omitted | No event-history retention service |
-| `event_data` | Omitted when empty | Do not assume it always exists |
-| `event_data.sandbox_metadata` | Trusted current public create input before template merge; nil/unknown omitted, known empty `{}` | Snapshot create may carry current input; later operations do not inherit it |
-| `event_data.execution` | Only paused/killed; at least `{"started_at":""}` | Requires tolerant partial-data decoding |
-| `event_data.execution.started_at` | `""`; no reliable execution start | Empty string is not valid RFC3339 |
-| `event_data.execution.execution_time` | Omitted; no reliable duration | No fabricated zero; unsuitable for billing |
-| `event_data.execution.vcpu_count` | Available single-container `cubebox` CPU, exact positive integer; otherwise omitted | `1000m` → 1; `1500m` omitted |
-| `event_data.execution.memory_mb` | Available single-container `cubebox` memory, ceil bytes then integer MiB; otherwise omitted | `1Gi` → 1024, `512M` → 488, `1.5Mi` → 1 |
-| `event_data.set_timeout` | Captured finite response EndAt, UTC RFC3339 seconds precision | Can be fallback; no persistence confirmation or `-1` encoding |
-| `event_data.network_egress.allowed_cidrs` | Requested IPv4 IP/CIDR; IP → `/32`, CIDR normalized; empty `null` | Not a complete policy diff; explicit DNS IPs remain |
-| `event_data.network_egress.denied_cidrs` | Requested IPv4 denies; internet false overrides with `["0.0.0.0/0"]`; empty `null` | Internet true/nil uses this request's DenyOut |
-| `event_data.network_egress.allowed_domains` | AllowOut domains/wildcards, lowercased and trailing dot removed; empty `null` | No L7 Rules/Inject/credentials or node-injected DNS |
-| `event_data.network_egress.allowed_ports` | Port-scoped AllowOut entries normalized to `<host>:<port>:tcp\|udp` or `<host>:icmp` (IPv4 canonical, `/32` dropped, domain lowercased without trailing dot, duplicates removed); **omitted** when the request has none | CubeSandbox extension to `v2`; strict decoders that reject unknown keys need updating before such policies are used. Not reflected in `allowed_cidrs` / `allowed_domains`; no node-injected resolver entries |
-| `event_data.pause_mode` | `"full"` on the current confirmed pause path | Not internal snapshot_type |
-| `event_data.resume_mode` | `"restore"` on current pause/user-snapshot restore paths | No claim about future paths |
-| `event_data.kill_reason` | Explicit reason preserved; known user request `"request"`, timeout `"timeout"`, absent source `"unknown"` | No internal error text or extra cleanup events |
-
-Metadata excludes exact `host-mount`, `X-Caller` and the `cube.master.` namespace;
-ordinary user keys containing token/secret/password remain user data. Treat
-receiver logs accordingly. Create capture allows 64 user entries, 16 KiB total
-key/value bytes, keys ≤256 bytes and values ≤4096 bytes. Unknown metadata is not
-recovered from merged labels, caches or private stored fields. Oversize input
-drops the whole notification without truncation or business failure.
-
-Resource fields are independent of missing time. Other instance types, multiple
-containers, invalid/fractional CPU and unavailable quantities are not guessed;
-current killed producers have no resource source. Network projection does not
-represent IPv6 policies (rejected by the current node), all L7-only changes or
-internal DNS/private rules. No E2B default DNS is synthesized. Empty categories
-are `null`, including protobuf round trips of empty lists; `[]`-requiring consumers
-need adaptation.
-
-There is no secret, configurable authentication header, signature,
-`e2b-signature`, `e2b-signature-version` or other version header. Headers and IDs
-do not authenticate the sender. Signature-required receivers are incompatible;
-retain their security requirements when choosing an integration. Dynamic
-subscription CRUD, per-user subscriptions and a public test-event API are absent.
-
-### Encoding example
-
-This is the existing `TestEncodeSixEvents` created fixture with `captureInput`
-from `capture_test.go`, checked against the current encoder. IDs/time are test
-data, not production observations. Unknown metadata omits `event_data`; a public
-create with known empty metadata instead includes `sandbox_metadata: {}`.
+**Created (`sandbox.lifecycle.created`):**
 
 ```json
 {
@@ -193,120 +204,141 @@ create with known empty metadata instead includes `sandbox_metadata: {}`.
   "sandbox_execution_id": "",
   "sandbox_template_id": "tpl-1",
   "sandbox_build_id": "",
-  "sandbox_team_id": ""
+  "sandbox_team_id": "",
+  "event_data": {
+    "sandbox_metadata": {
+      "env": "prod"
+    }
+  }
 }
 ```
 
-## Capacity, loss and shutdown
+**Timeout updated (`sandbox.lifecycle.updated`):**
 
-Each Master owns two bounds, shared by all its subscriptions:
-
-- Ingress counts captured events awaiting the writer. Full ingress drops the event.
-- `store.max_records` counts target tasks, including pending retries and inflight
-  HTTP. An event matching three subscriptions needs three records. Fanout can
-  partially succeed; full task capacity drops that target without waiting. Retry
-  reuses its record; success/exhaustion/cancellation releases it.
-
-Each target task stores at most 256 KiB of encoded body. Target copies and
-workers/transports also consume memory, so these bounds do not cap process RSS.
-
-Notification state is process-local memory behind `DeliveryStore`. Restart, crash
-or shutdown can lose remaining work. Masters neither share notification backlog
-nor take over each other's tasks. There is no disk/Redis persistence, strict
-ordering, exactly-once, zero-loss, history/query or replay API. Redis persistence/HA
-is deferred work; business Redis remains a platform dependency. Some webhook
-integration tests deliberately exercise business Redis → memory Runtime → HTTP;
-this is not a notification Redis backend.
-
-Webhook shutdown stops admission and tries to drain within **one two-second total
-budget**, or the caller's earlier deadline. It cancels notification HTTP/waits and
-discards remaining work. It neither guarantees all delivery nor limits the whole
-App/systemd shutdown to two seconds. SIGKILL bypasses drain.
-
-App assembles the current memory + HTTP adapters. Go integrations can inject a
-`DeliveryStore` and `DeliverySender` through public `NewRuntime` options and
-generic static subscriptions; this adds no backend YAML settings or durable
-implementation. Store Put/Claim/Retry/Complete are bounded (App: 1s), and cleanup
-shares the remaining shutdown budget. A failed Complete does not confirm a
-terminal state. Store Close reports actual discarded tasks; a future durable
-backend retaining work would not count it as discarded. Implementations must
-honor context cancellation; sender Close releases local resources promptly.
-
-## HTTP and configuration safety
-
-Public destinations require HTTPS with normal certificate/hostname checks.
-Private/loopback HTTPS also requires a matching explicit `allowed_cidrs`. For
-local HTTP testing, merge this exception into `webhooks` and change the
-subscription URL to `http://127.0.0.1:18096/events`:
-
-```yaml
-allow_http: true
-allowed_cidrs: ["127.0.0.1/32"]
+```json
+{
+  "id": "8f2a9c40-6b3e-4e11-a210-1c82b90c3e44",
+  "version": "v2",
+  "type": "sandbox.lifecycle.updated",
+  "timestamp": "2026-10-14T12:05:00Z",
+  "event_category": "",
+  "event_label": "",
+  "sandbox_id": "sb-1",
+  "sandbox_execution_id": "",
+  "sandbox_template_id": "",
+  "sandbox_build_id": "",
+  "sandbox_team_id": "",
+  "event_data": {
+    "set_timeout": "2026-10-14T13:00:00Z"
+  }
+}
 ```
 
-HTTP requires both opt-in and a matching private/loopback CIDR; public HTTP remains
-blocked. Use the narrow reachable receiver subnet for remote Masters. CIDRs never
-disable TLS or unblock prohibited special-use addresses such as metadata,
-link-local, unspecified, multicast or documentation ranges. All DNS answers must
-pass policy; mixed allowed/forbidden answers are rejected. New connections dial
-checked IPs directly; checked connections may be reused. Environment proxies,
-redirects and automatic POST replay are disabled. URL user credentials/fragments,
-unknown keys and wrong types are rejected. Responses are bounded to 8 KiB body
-reads and 16 KiB headers.
+**Killed (`sandbox.lifecycle.killed`):**
 
-Invalid webhook configuration disables only notifications, with webhook values
-redacted in diagnostics. Invalid main YAML and other modules keep their existing
-error policy; this does not promise a separate generic configuration logging fix.
-API health alone does not prove webhooks are enabled.
+```json
+{
+  "id": "3c7b1e90-1a2f-4d55-9b08-7f6e5d4c3b2a",
+  "version": "v2",
+  "type": "sandbox.lifecycle.killed",
+  "timestamp": "2026-10-14T12:10:00Z",
+  "event_category": "",
+  "event_label": "",
+  "sandbox_id": "sb-1",
+  "sandbox_execution_id": "",
+  "sandbox_template_id": "",
+  "sandbox_build_id": "",
+  "sandbox_team_id": "",
+  "event_data": {
+    "kill_reason": "request",
+    "execution": {
+      "started_at": ""
+    }
+  }
+}
+```
 
-For sensitive revocation, stop every old delivery instance before applying the
-new startup configuration; mixed configurations can still send to old targets.
-An already-started request cannot be recalled. Restart discards old memory
-backlog; new subscriptions do not receive historical events.
+### Nested field notes
 
-## Diagnose and verify
+- **`event_data.execution`** (`paused` and `killed` only):
+  - `started_at` is currently `""` (not a valid RFC3339 timestamp), and `execution_time` is omitted — **do not use this for billing**.
+  - `vcpu_count`: populated only for single-container `cubebox` sandboxes with an exact positive integer CPU value (e.g., `1000m` → `1`; fractional values like `1500m` are omitted).
+  - `memory_mb`: populated only for single-container `cubebox` sandboxes as integer MiB after ceiling bytes (e.g., `1Gi` → `1024`, `512M` → `488`).
+- **`event_data.network_egress`** (network `updated` only):
+  - Projects only the requested IPv4 CIDRs, domains, and port-scoped allow rules — does not include IPv6, L7 proxy rules, or node-injected DNS entries.
+  - Empty lists are serialized as `null` rather than `[]`. When `allow_internet_access=false`, `denied_cidrs` becomes `["0.0.0.0/0"]`.
+  - `allowed_ports` is a CubeSandbox extension to `v2` (normalized as `<host>:<port>:tcp|udp` or `<host>:icmp`) and is omitted when the request has no port-scoped entries. Strict decoders that reject unknown JSON keys should be updated before using port-scoped policies.
 
-| Metric | Meaning |
+---
+
+## 5. Receiver Guidelines and Retries
+
+- **Success criteria**: Any **2xx** HTTP response counts as delivered.
+- **Retry policy**: Non-2xx responses (including 3xx/4xx/5xx — **redirects are not followed**), network errors, and timeouts trigger retries using **exponential backoff with jitter** (capped at **30 seconds** per interval) up to `max_attempts`.
+- **Budget exhaustion**: Once `max_attempts` is exhausted, the task is dropped and will **not** be replayed automatically when the receiver recovers. Note that claiming a task consumes an attempt, so address rejection or cancellation also counts against the budget.
+- **Idempotent deduplication**: Deduplicate using the payload `id` (scoped with `e2b-webhook-id` if multiple subscriptions share one URL). **Never use `e2b-delivery-id`** as an idempotency key. A lost HTTP response after you processed the request can still trigger a retry.
+- **Best practices**: Persist or enqueue downstream work before returning `2xx`, keep response times well below `request_timeout`, and tolerate **concurrent, out-of-order, and duplicate** deliveries.
+
+---
+
+## 6. Caveats and Limitations
+
+### 1. Best-effort in-memory delivery (no zero-loss guarantee)
+
+- Pending and retrying delivery tasks live purely in **each CubeMaster's local process memory**. There is no disk/Redis persistence, and Masters do not share queues or take over each other's tasks.
+- Events can be lost if:
+  - A Master crashes, restarts, or receives `SIGKILL`;
+  - `ingress_capacity` or `store.max_records` is full (new events/targets are dropped immediately without blocking sandbox operations);
+  - All retry attempts are exhausted.
+- On graceful shutdown, webhooks stop admitting new events and attempt to drain remaining tasks within a **2-second total budget**, after which remaining work is discarded.
+- There is no event history API, replay API, or strict ordering guarantee.
+
+### 2. Security and authentication limits
+
+- **No signing or custom auth headers**: There is currently no shared secret, `e2b-signature`, or custom auth header. Request headers and IDs do not authenticate the sender. Receivers that strictly require signature verification are not compatible; protect your receiver via private networking, IP allowlists, or an API gateway.
+- **Strict outbound SSRF protections**:
+  - Public endpoints must use HTTPS with valid TLS certificates and hostname matching;
+  - Private and loopback endpoints (including HTTPS) require a matching `allowed_cidrs` entry;
+  - Plain HTTP is allowed only when both `allow_http: true` and a matching private/loopback `allowed_cidrs` are configured — public HTTP is always blocked;
+  - Special-use ranges (cloud metadata `169.254.169.254`, link-local, multicast, unspecified, etc.) are always blocked regardless of `allowed_cidrs`;
+  - If DNS returns multiple IPs, **every resolved IP** must satisfy the policy;
+  - Environment proxies and HTTP redirects are disabled; responses are capped at 16 KiB for headers and 8 KiB for body reads.
+
+### 3. Size limits and sensitive data
+
+- **Oversized events are dropped, not truncated**: Create metadata is limited to 64 user entries, 16 KiB total key/value bytes, 256 bytes per key, and 4096 bytes per value. Encoded event bodies are capped at 256 KiB. Exceeding any limit **drops the entire notification** without affecting the sandbox operation.
+- **Sensitive metadata**: All user metadata keys outside `host-mount`, `X-Caller`, and `cube.master.*` (including keys named `token`, `secret`, or `password`) are forwarded as-is. Sanitize receiver logs accordingly.
+
+### 4. Operational changes and revocation
+
+- Subscription changes require restarting **every CubeMaster** instance.
+- To revoke a sensitive target URL cleanly, **stop all instances running the old configuration before starting the new configuration**, so old instances cannot continue sending during a rolling restart. In-flight HTTP requests cannot be recalled.
+
+---
+
+## 7. Metrics and Troubleshooting
+
+### Prometheus metrics
+
+| Metric | Description |
 | --- | --- |
-| `cubemaster_webhook_operations_total{operation,result}` | Local capture/ingress, mapping/encoding, put/claim/complete/retry, send/HTTP/status and terminal outcomes |
-| `cubemaster_webhook_claim_age_seconds` | Histogram of age since target task creation at claim, including retry; not execution duration |
-| `cubemaster_webhook_ingress_depth` | Writer-observed local buffer depth; can lag admission, not target task backlog |
-| `cubemaster_webhook_inflight` | Local active worker tasks, including pre-send checks |
+| `cubemaster_webhook_operations_total{operation,result}` | Operation counters across capture, ingress, mapping/encoding, store, send, and terminal outcomes |
+| `cubemaster_webhook_claim_age_seconds` | Histogram of time from task creation to worker claim (including retry backoff) |
+| `cubemaster_webhook_ingress_depth` | Current depth of the local ingress buffer |
+| `cubemaster_webhook_inflight` | Number of active in-flight delivery tasks |
 
-Useful counter pairs: `capture/oversized`, `ingress/full`, `event/unmatched`,
-`put/capacity`, `http/attempt`, `http/success`, `terminal/failed`,
-`terminal/cancelled`, `task/shutdown_discarded`, `ingress/unprocessed_shutdown`.
-HTTP attempts count header writes, not claims or confirmed receiver processing.
-HTTP attempt/status/success counters are emitted only by the HTTP adapter.
-`send/timeout` means the attempt deadline or transport timeout expired;
-`send/cancelled` means explicit cancellation. A request timeout still retries
-within the finite budget and may end as `terminal/failed`. HTTP 2xx success and
-Runtime terminal state are separate: cancellation can win before Complete.
-Non-HTTP senders use `SendResult.Succeeded`, with no required HTTP status.
-Finite diagnostic labels are not persistent delivery history. There are no
-shared Redis backlog gauges.
+### Missing notifications checklist
 
-For missing events, check both startup switches, exact filters, actual business
-success, capture/ingress drops, mapping/put outcomes, then receiver HTTP status,
-timeout and address/TLS policy. Check process restarts and exhausted budgets.
-Do not weaken TLS or change business behavior to obtain notifications. Trigger
-real actions using [lifecycle operations](./lifecycle.md).
+1. **Verify startup config**: Check Master logs for `webhooks disabled: invalid startup configuration`. Confirm both global `enabled` and the subscription's `enabled` are `true`, and that `events` uses exact full event names.
+2. **Verify the operation reached a success boundary**: Confirm the sandbox call actually succeeded and is an event-emitting operation (e.g., `SetTimeout(-1)` does not emit `updated`; cancelled/rolled-back creates do not emit `created` or `killed`). See [Sandbox Lifecycle](./lifecycle.md).
+3. **Check drop counters** (`cubemaster_webhook_operations_total`):
+   - `capture/oversized`: metadata or payload exceeded size limits;
+   - `ingress/full` or `put/capacity`: local buffer or `store.max_records` was full;
+   - `event/unmatched`: event was captured, but no enabled subscription subscribed to its type.
+4. **Check delivery and failure counters**:
+   - `send/address_rejected`: blocked by URL/CIDR/TLS/DNS policy (check HTTPS, `allow_http`, `allowed_cidrs`, and DNS answers);
+   - `send/timeout` or `send/transport_error`: receiver timed out or was unreachable;
+   - `http_status/*` and `terminal/failed`: receiver returned non-2xx and retries were exhausted;
+   - `task/shutdown_discarded`: pending tasks were discarded during Master shutdown/restart.
 
-The repository [webhook test runbook](https://github.com/TencentCloud/CubeSandbox/blob/master/tests/e2e/webhook/README.md)
-provides the bounded local receiver, environment example, component checks and
-real SDK six-event command. The [SDK test README](https://github.com/TencentCloud/CubeSandbox/blob/master/tests/e2e/sdk_compat/README.md)
-describes existing requirements and platform preflight. Use an existing matching
-toolchain. Receiver/framework checks and collection do not certify deployed
-Master/Cubelet, XFS/S3, TLS or faults. Run prepared applicable scenarios, preserve
-first failures and distinguish skipped, collection-only and unrun items.
-Documentation checks are not lifecycle acceptance.
-
-## Migrate an earlier PR trial configuration
-
-Remove `store.backend`, `store.redis`, `lease`, old store pool keys,
-`operation_timeout` and `terminal_retention`; keep only `store.max_records` inside
-the notification store block. Removed keys disable notifications through strict
-validation; they do not silently select memory or retain durability. No automatic
-Redis-to-memory backlog migration or replay exists. Review both switches,
-subscriptions and capacity, then restart every Master. Leave platform business
-Redis configuration unchanged.
+> For local end-to-end verification using the repository's built-in test receiver across all six events, see the [webhook test runbook](https://github.com/TencentCloud/CubeSandbox/blob/master/tests/e2e/webhook/README.md).
