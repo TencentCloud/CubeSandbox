@@ -9,6 +9,7 @@
 {{- $redisHost = default (include "cube.redisHost" .) .Values.cubeProxy.redis.host -}}
 {{- end -}}
 {{- $redisPort := default .Values.redis.port .Values.cubeProxy.redis.port -}}
+{{- $consoleLogsEnabled := eq (include "cube.consoleLogsEnabled" .) "true" -}}
 {{- $proxyCertSecretName := include "cube.proxyCertSecretName" . -}}
 {{- /* Self-signed cert rotation is opt-in: the default keeps reusing an
      existing Secret across upgrades. */ -}}
@@ -327,8 +328,10 @@ spec:
             - name: proxy-certs
               mountPath: /usr/local/openresty/nginx/certs
               readOnly: true
+          {{- if not $consoleLogsEnabled }}
             - name: proxy-logs
               mountPath: /data/log/cube-proxy
+          {{- end }}
             - name: entrypoint
               mountPath: /etc/cube-proxy
               readOnly: true
@@ -345,10 +348,12 @@ spec:
                 path: cube.app+3.pem
               - key: {{ .Values.cubeProxy.tls.keySecretKey | quote }}
                 path: cube.app+3-key.pem
+        {{- if not $consoleLogsEnabled }}
         - name: proxy-logs
           hostPath:
             path: {{ .Values.cubeProxy.logs.hostPath | quote }}
             type: DirectoryOrCreate
+        {{- end }}
         - name: entrypoint
           configMap:
             name: {{ include "cube.proxyName" . }}-entrypoint

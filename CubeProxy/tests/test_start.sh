@@ -695,103 +695,82 @@ test_master_wake_env
 # Exercise exact argv, idempotence, counter parsing, and stale-rule handling;
 # these shell functions replace both firewall binaries, including for failures.
 
-test_cube_proxy_start_console_logs_rewrites_targets() {
-  local nginx_conf="${TMP_DIR}/nginx-console.conf"
-  local value
+test_cube_proxy_start_console_logs_renders_stdout_targets() {
+  local main_inc="${TMP_DIR}/log_main.inc"
+  local http_inc="${TMP_DIR}/log_http.inc"
 
-  for value in 1 on TRUE Yes; do
-    cat > "${nginx_conf}" <<'EOF'
-error_log /data/log/cube-proxy/error.log notice;
-    access_log /data/log/cube-proxy/access.log access;
-EOF
-
-    CUBE_PROXY_NGINX_CONF_PATH="${nginx_conf}" \
-    CUBE_PROXY_LOG_CONSOLE="${value}" \
-      bash -c '
-        set -euo pipefail
-        source "'"${CUBE_PROXY_START_SH}"'"
-        configure_log_output
-      '
-
-    assert_contains "${nginx_conf}" 'error_log /dev/stderr notice;'
-    assert_contains "${nginx_conf}" 'access_log /dev/stdout access;'
-    if grep -Fq '/data/log/cube-proxy' "${nginx_conf}"; then
-      fail "console mode (value='${value}') should stop writing nginx logs under /data/log/cube-proxy"
-    fi
-  done
-}
-
-test_cube_proxy_start_console_logs_real_conf() {
-  local nginx_conf="${TMP_DIR}/nginx-real.conf"
-  cp "${CUBE_PROXY_DIR}/nginx.conf" "${nginx_conf}"
-
-  CUBE_PROXY_NGINX_CONF_PATH="${nginx_conf}" \
-  CUBE_PROXY_LOG_CONSOLE='1' \
+  CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+  CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+  CUBE_PROXY_LOG_CONSOLE='true' \
     bash -c '
       set -euo pipefail
       source "'"${CUBE_PROXY_START_SH}"'"
-      configure_log_output
+      render_log_includes
     '
 
-  assert_contains "${nginx_conf}" 'error_log /dev/stderr notice;'
-  assert_contains "${nginx_conf}" 'access_log /dev/stdout access;'
+  assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+  assert_contains "${http_inc}" 'access_log /dev/stdout access;'
 }
 
-test_cube_proxy_start_console_logs_fails_without_conf() {
-  local missing="${TMP_DIR}/missing-nginx.conf"
-  local err="${TMP_DIR}/nginx-console-missing.err"
+test_cube_proxy_start_console_logs_disabled_renders_file_targets() {
+  local main_inc="${TMP_DIR}/log_main-file.inc"
+  local http_inc="${TMP_DIR}/log_http-file.inc"
 
-  if CUBE_PROXY_NGINX_CONF_PATH="${missing}" \
-    CUBE_PROXY_LOG_CONSOLE='true' \
-      bash -c '
-        set -euo pipefail
-        source "'"${CUBE_PROXY_START_SH}"'"
-        configure_log_output
-      ' 2>"${err}"; then
-    fail "configure_log_output should fail when nginx.conf is missing"
-  fi
-  assert_contains "${err}" "failed to rewrite nginx log targets"
-}
-
-test_cube_proxy_start_console_logs_disabled_keeps_files() {
-  local nginx_conf="${TMP_DIR}/nginx-file.conf"
-
-  cat > "${nginx_conf}" <<'EOF'
-error_log /data/log/cube-proxy/error.log notice;
-    access_log /data/log/cube-proxy/access.log access;
-EOF
-
-  CUBE_PROXY_NGINX_CONF_PATH="${nginx_conf}" \
+  CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+  CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
   CUBE_PROXY_LOG_CONSOLE='false' \
     bash -c '
       set -euo pipefail
       source "'"${CUBE_PROXY_START_SH}"'"
-      configure_log_output
+      render_log_includes
     '
 
-  assert_contains "${nginx_conf}" 'error_log /data/log/cube-proxy/error.log notice;'
-  assert_contains "${nginx_conf}" 'access_log /data/log/cube-proxy/access.log access;'
+  assert_contains "${main_inc}" 'error_log /data/log/cube-proxy/error.log notice;'
+  assert_contains "${http_inc}" 'access_log /data/log/cube-proxy/access.log access;'
 }
 
-test_cube_proxy_start_console_logs_fails_on_drift() {
-  local nginx_conf="${TMP_DIR}/nginx-drift.conf"
-  local err="${TMP_DIR}/nginx-console-drift.err"
+test_cube_proxy_start_console_logs_idempotent_and_toggle_back() {
+  local main_inc="${TMP_DIR}/log_main-toggle.inc"
+  local http_inc="${TMP_DIR}/log_http-toggle.inc"
+  local run
 
-  cat > "${nginx_conf}" <<'EOF'
-error_log /var/log/nginx/error.log warn;
-    access_log /var/log/nginx/access.log main;
-EOF
-
-  if CUBE_PROXY_NGINX_CONF_PATH="${nginx_conf}" \
-    CUBE_PROXY_LOG_CONSOLE='true' \
+  run() {
+    CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+    CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+    CUBE_PROXY_LOG_CONSOLE="$1" \
       bash -c '
         set -euo pipefail
         source "'"${CUBE_PROXY_START_SH}"'"
-        configure_log_output
-      ' 2>"${err}"; then
-    fail "configure_log_output should fail when nginx.conf patterns drift"
-  fi
-  assert_contains "${err}" "console log rewrite had no effect"
+        render_log_includes
+      '
+  }
+
+  run 'true'
+  run 'true'
+  assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+  assert_contains "${http_inc}" 'access_log /dev/stdout access;'
+
+  run 'false'
+  assert_contains "${main_inc}" 'error_log /data/log/cube-proxy/error.log notice;'
+  assert_contains "${http_inc}" 'access_log /data/log/cube-proxy/access.log access;'
+}
+
+test_cube_proxy_start_console_logs_truthy_values() {
+  local value
+  for value in 1 on TRUE Yes; do
+    local main_inc="${TMP_DIR}/log_main-${value}.inc"
+    local http_inc="${TMP_DIR}/log_http-${value}.inc"
+    CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+    CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+    CUBE_PROXY_LOG_CONSOLE="${value}" \
+      bash -c '
+        set -euo pipefail
+        source "'"${CUBE_PROXY_START_SH}"'"
+        render_log_includes
+      '
+    assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+    assert_contains "${http_inc}" 'access_log /dev/stdout access;'
+  done
 }
 
 test_cube_proxy_start_discover_resolver_addresses
@@ -818,10 +797,9 @@ test_cube_proxy_start_metrics_disabled_emits_no_server_block
 test_cube_proxy_start_render_metrics_include_replaces_previous_value
 test_cube_proxy_start_rejects_invalid_metrics_listen
 test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf
-test_cube_proxy_start_console_logs_rewrites_targets
-test_cube_proxy_start_console_logs_real_conf
-test_cube_proxy_start_console_logs_fails_without_conf
-test_cube_proxy_start_console_logs_disabled_keeps_files
-test_cube_proxy_start_console_logs_fails_on_drift
+test_cube_proxy_start_console_logs_renders_stdout_targets
+test_cube_proxy_start_console_logs_disabled_renders_file_targets
+test_cube_proxy_start_console_logs_idempotent_and_toggle_back
+test_cube_proxy_start_console_logs_truthy_values
 
 echo "CubeProxy start.sh tests OK"
