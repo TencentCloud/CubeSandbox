@@ -141,9 +141,10 @@ func (l *localTask) acquireTask(t *Task) error {
 		return errors.New("task type not found")
 	}
 	if err := handler.Acquire(t.Ctx); err != nil {
-
 		l.backoffRetryDelay(t)
 		AddAsyncTask(t)
+		// Propagate the error so workHandler skips execution and Release() for an unacquired permit.
+		return err
 	}
 	return nil
 }
