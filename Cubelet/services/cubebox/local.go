@@ -532,6 +532,10 @@ func (l *local) CleanUp(ctx context.Context, opts *workflow.CleanContext) error 
 		CubeLog.WithContext(ctx).Warnf("clean up getSandBoxInfo [%s] fail:%v", sandBoxID, err)
 		return err
 	}
+	if info == nil || info.UserMarkDeletedTime == nil {
+		stepLog.Warnf("skip cleanup for live sandbox %s", sandBoxID)
+		return nil
+	}
 
 	ns := info.Namespace
 	if ns == "" {
