@@ -36,6 +36,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/sandboxlock"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -218,7 +219,7 @@ func init() {
 				config:                config,
 				events:                ep.(*exchange.Exchange),
 				numaNodeIndex:         0,
-				sandboxLifecycleLocks: utils.NewResourceLocks(),
+				sandboxLifecycleLocks: sandboxlock.Locks,
 				otherRuntime: &ociRuntime{
 					cubeboxMgr: cb,
 				},
