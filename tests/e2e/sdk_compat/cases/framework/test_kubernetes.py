@@ -197,7 +197,65 @@ def test_context_is_explicit_and_not_globally_changed(monkeypatch):
         "pods", namespace="cube"
     )
     assert commands[0][0:3] == ["kubectl", "--context", "chosen-context"]
+    assert "--request-timeout=20s" in commands[0]
     assert "use-context" not in commands[0]
+
+
+def test_mock_service_uses_command_timeouts_for_readiness_and_deletion(monkeypatch):
+    namespace = '{"metadata":{"uid":"owned-uid"}}'
+    responses = iter(
+        (
+            namespace,  # Create namespace.
+            "",  # Create Pod.
+            "",  # Create Service.
+            "",  # Wait for Pod readiness.
+            '{"spec":{"clusterIP":"10.96.0.5"}}',
+            '{"spec":{"nodeName":"node-b"},"status":{"podIP":"10.42.0.8"}}',
+            namespace,  # Verify namespace ownership before deletion.
+            "",  # Delete namespace.
+        )
+    )
+    calls = []
+
+    def run(command, *, timeout, **kwargs):
+        calls.append((command, timeout))
+        return SimpleNamespace(returncode=0, stdout=next(responses), stderr="")
+
+    monkeypatch.setattr("framework.kubernetes.subprocess.run", run)
+    kube = Kubectl(KubernetesConfig("chosen-context", "cube", "cube"))
+    with mock_service(kube, Reporter()) as service:
+        name = service["namespace"]
+
+    wait, delete = calls[3], calls[7]
+    assert wait == (
+        [
+            "kubectl",
+            "--context",
+            "chosen-context",
+            "wait",
+            "-n",
+            name,
+            "pod/http",
+            "--for=condition=Ready",
+            "--timeout=120s",
+        ],
+        130,
+    )
+    assert delete == (
+        [
+            "kubectl",
+            "--context",
+            "chosen-context",
+            "delete",
+            "namespace",
+            name,
+            "--wait=true",
+            "--timeout=45s",
+        ],
+        55,
+    )
+    for command, _ in calls[:3] + calls[4:7]:
+        assert "--request-timeout=20s" in command
 
 
 def test_suite_reuses_shared_cases():

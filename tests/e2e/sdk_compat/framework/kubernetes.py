@@ -48,14 +48,17 @@ class Kubectl:
     def __init__(self, config: KubernetesConfig):
         self.config = config
 
-    def run(self, *args: str, payload: dict | None = None, timeout: int = 30) -> str:
-        command = [
-            "kubectl",
-            "--context",
-            self.config.context,
-            "--request-timeout=20s",
-            *args,
-        ]
+    def run(
+        self,
+        *args: str,
+        payload: dict | None = None,
+        timeout: int = 30,
+        request_timeout: str | None = "20s",
+    ) -> str:
+        command = ["kubectl", "--context", self.config.context]
+        if request_timeout is not None:
+            command.append(f"--request-timeout={request_timeout}")
+        command.extend(args)
         try:
             result = subprocess.run(
                 command,
@@ -552,6 +555,7 @@ def mock_service(kube: Kubectl, reporter, *, avoid_node: str | None = None):
             "--for=condition=Ready",
             f"--timeout={kube.config.ready_timeout}s",
             timeout=kube.config.ready_timeout + 10,
+            request_timeout=None,
         )
         svc = kube.get("service/http", namespace=name)
         pod = kube.get("pod/http", namespace=name)
@@ -585,6 +589,7 @@ def mock_service(kube: Kubectl, reporter, *, avoid_node: str | None = None):
                     "--wait=true",
                     "--timeout=45s",
                     timeout=55,
+                    request_timeout=None,
                 )
                 reporter.record(
                     "kubernetes_mock_cleanup", namespace=name, outcome="passed"

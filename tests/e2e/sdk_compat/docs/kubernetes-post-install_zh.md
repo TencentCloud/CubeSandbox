@@ -38,12 +38,15 @@ pytest --run-e2e --k8s-post-install
 到健康注册节点，HTTP Pod 优先调度到另一节点；报告记录 `same-node` 或
 `cross-node`，单节点结果不能代表跨节点验证。
 
-创建沙箱时关闭一般公网访问，显式放行 CoreDNS 和 Service IP。FQDN 请求使用
-模板配置的集群 DNS，不修改 `/etc/resolv.conf`。HTTP 响应必须匹配本次运行标记。
-CubeProxy 用例在模板声明端口启动沙箱 HTTP 服务，并验证其标记。Service 测试
-依赖原生 CubeSandbox `distribution_scope`；其他 SDK 后端及通用 allow/deny
-用例仍通过原有套件运行。
-公网 DNS/HTTPS 用例开启公网访问，并显式放行发现的集群 DNS IP（可能是私网地址）。
+Service 用例关闭一般公网访问，显式放行临时 Service IP 和集群 DNS。公网 DNS/HTTPS
+用例开启公网访问，并显式放行集群 DNS。Service FQDN 和公网 DNS/HTTPS 用例均从
+`kube-system` 中发现的 `kube-dns` Service ClusterIP 生成 DNS 出站放行列表。
+测试模板中的 DNS 解析器需向列表中的 ClusterIP 发送查询。集群使用 NodeLocal DNSCache
+或自定义解析器时，为本套件配置测试模板，直接使用该 ClusterIP。
+
+Service 的 HTTP 响应必须匹配本次运行标记。CubeProxy 用例在模板声明端口启动沙箱
+HTTP 服务，并验证其标记。Service 测试依赖原生 CubeSandbox `distribution_scope`。
+其他 SDK 后端及通用 allow/deny 用例仍通过原有套件运行。
 
 | 可选变量 | 默认值 |
 | --- | --- |
@@ -52,7 +55,11 @@ CubeProxy 用例在模板声明端口启动沙箱 HTTP 服务，并验证其标�
 | `SDK_E2E_K8S_CUSTOM_PORT` | `8088`，模板必须声明 |
 | `SDK_E2E_K8S_PUBLIC_URL` | `https://example.com/`，应返回 HTTP 200 |
 
-沿用 trace、JSONL、重试及失败保留沙箱的调试选项。删除 namespace 前检查 UID，
-沙箱清理后通过 API 确认资源消失；清理失败会使测试失败。强制终止可能遗留资源，
-可根据 `kubernetes_mock_created` 事件定位。建议先串行执行；报告中列明跳过项和
+沿用 trace、JSONL 和重试设置。删除 namespace 前检查 UID，沙箱清理后通过 API
+确认资源消失。清理失败会使测试失败。启用 `SDK_E2E_KEEP_SANDBOX_ON_FAILURE`
+保留失败用例的沙箱以便调试时，`sandbox_kept` 事件会记录保留行为，清理阶段跳过
+该沙箱的删除与 API 缺失校验。
+
+强制终止后如有遗留资源，可根据 `kubernetes_mock_created` 事件定位。
+建议先串行执行；报告中列明跳过项和
 保留沙箱，跳过公网用例不能代表公网验证通过。本套件不构成 CNI 全面认证。

@@ -44,12 +44,16 @@ The sandbox is pinned to a healthy registered compute node; the HTTP Pod prefers
 a different node. Reports record `same-node` or `cross-node`. Single-node results
 do not cover cross-node routing.
 
-Creation disables general internet access and explicitly allows CoreDNS and the
-Service IP. FQDN access uses the guest's configured cluster DNS without modifying
-`/etc/resolv.conf`. HTTP responses must match this run's marker. The CubeProxy case
-starts a guest HTTP server on the template's declared port and verifies its marker.
-The public DNS/HTTPS case enables internet access and explicitly allows the
-discovered cluster DNS IPs, which may be private addresses.
+The Service cases disable general internet access and explicitly allow the mock
+Service IP and cluster DNS. The public DNS/HTTPS case enables internet access and
+explicitly allows cluster DNS. Both the Service FQDN and public DNS/HTTPS cases
+build their DNS allow-out lists from the `kube-dns` Service ClusterIPs discovered
+in `kube-system`. Configure the test template's guest resolver to query a discovered
+ClusterIP. On clusters with NodeLocal DNSCache or a custom resolver, configure the
+test template to use that ClusterIP directly for this profile.
+
+Service HTTP responses must match this run's marker. The CubeProxy case starts a
+guest HTTP server on the template's declared port and verifies its marker.
 Service tests require the native CubeSandbox `distribution_scope` extension.
 Other SDK backends and general allow/deny tests remain in the existing suite.
 
@@ -60,9 +64,13 @@ Other SDK backends and general allow/deny tests remain in the existing suite.
 | `SDK_E2E_K8S_CUSTOM_PORT` | `8088`; must be declared by the template |
 | `SDK_E2E_K8S_PUBLIC_URL` | `https://example.com/`; must return HTTP 200 |
 
-Existing trace, JSONL, retries and debug retention settings apply. Namespace cleanup
-checks UID ownership; sandbox cleanup confirms API absence. Cleanup failures fail
-this profile. Forced termination can leave resources; use the
-`kubernetes_mock_created` report event to locate them. Start with serial execution.
+Existing trace, JSONL and retry settings apply. Namespace cleanup checks UID
+ownership, and sandbox cleanup confirms API absence. Cleanup failures fail this
+profile. When `SDK_E2E_KEEP_SANDBOX_ON_FAILURE` retains a failed test's sandbox
+for debugging, the `sandbox_kept` event records the retention and teardown skips
+both deletion and API absence verification for that sandbox.
+
+If forced termination leaves resources behind, locate them using the
+`kubernetes_mock_created` report event. Start with serial execution.
 Report skipped checks and retained sandboxes alongside results; skipping internet
 checks does not validate public egress. These tests do not certify a CNI configuration.
