@@ -5,10 +5,20 @@
 package cube
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
+
+func createIdempotentSandboxGinHandler(c *gin.Context) {
+	if c.GetHeader("Idempotency-Key") == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Idempotency-Key is required"})
+		return
+	}
+	createSandboxGinHandler(c)
+}
 
 func createSandboxGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
