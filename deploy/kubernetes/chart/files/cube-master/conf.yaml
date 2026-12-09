@@ -34,6 +34,7 @@ log:
   file_size: 100
   file_num: 10
   level: "info"
+  console: {{ .Values.controlPlane.logs.console.enabled }}
 
 cubelet_conf:
   grpc:

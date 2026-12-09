@@ -228,6 +228,8 @@ spec:
               value: {{ .Values.cubeProxy.adminListen | quote }}
             - name: CUBE_PROXY_ADMIN_PORT
               value: {{ .Values.cubeProxy.adminPort | quote }}
+            - name: CUBE_PROXY_LOG_CONSOLE
+              value: {{ ternary "true" "false" .Values.controlPlane.logs.console.enabled | quote }}
             - name: CUBE_PROXY_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:

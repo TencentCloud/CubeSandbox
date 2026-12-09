@@ -246,6 +246,12 @@ externalControlPlane:
 controlPlane:
   enabled: true
   namespaceScoped: true
+  # Control-plane component business logs. Enabled: write to stdout/stderr so
+  # component-otelcol can collect them from /var/log/pods. Disabled: keep the
+  # previous file behaviour.
+  logs:
+    console:
+      enabled: true
   # Native Deployment rolling strategy for stateless control-plane workloads
   # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.

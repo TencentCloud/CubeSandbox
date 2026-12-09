@@ -46,6 +46,8 @@ spec:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_OPS_BIND
               value: {{ .Values.cubeOps.bind | quote }}
+            - name: CUBE_OPS_LOG_CONSOLE
+              value: {{ ternary "true" "false" .Values.controlPlane.logs.console.enabled | quote }}
             # ops-agent push channel: node-local agents listen on the compute
             # nodes at .Values.opsAgent.port.
             - name: CUBE_OPS_OPSAGENT_PORT
