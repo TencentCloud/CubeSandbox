@@ -295,8 +295,13 @@
             privileged: {{ .Values.security.privileged }}
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: STATE_DIR
+              value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBELET_SHARED_MNT_PATHS
               value: {{ include "cube.sharedMntPaths" . | quote }}
+          volumeMounts:
+            - name: bootstrap-state
+              mountPath: {{ .Values.hostPaths.bootstrapState }}
       containers:
         - name: write-node-prep-ready
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
@@ -477,6 +482,8 @@
               value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBE_NODE_HOST_NETWORK
               value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
@@ -628,6 +635,8 @@
               value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBE_NODE_HOST_NETWORK
               value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state

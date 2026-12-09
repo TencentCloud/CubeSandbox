@@ -2,49 +2,18 @@
 # Make the shared dataplane directories host mountpoints before later mounts.
 set -eu
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/node-prep-lib.sh"
+
 log() { printf '[prepare-shared-mounts] %s\n' "$*"; }
 fail() { printf '[prepare-shared-mounts] ERROR: %s\n' "$*" >&2; exit 1; }
 
-PATHS="${CUBELET_SHARED_MNT_PATHS:-}"
-[ -n "$PATHS" ] || fail "CUBELET_SHARED_MNT_PATHS is empty"
+normalized="$(node_prep_normalize_shared_mnt_paths "${CUBELET_SHARED_MNT_PATHS:-}")" \
+  || fail "invalid CUBELET_SHARED_MNT_PATHS"
 
-validate_path() {
-  p="$1"
-  case "$p" in
-    /*) ;;
-    *) fail "invalid shared mount path '${p}' (must be absolute)" ;;
-  esac
-  [ "$p" != "/" ] || fail "invalid shared mount path '/' (must be non-root)"
-  case "$p" in
-    *"/../"*|*/..) fail "invalid shared mount path '${p}' (contains '..')" ;;
-  esac
-}
-
-oldifs=$IFS
-IFS=:
-set -f
-# shellcheck disable=SC2086
-set -- $PATHS
-set +f
-IFS=$oldifs
-[ "$#" -gt 0 ] || fail "CUBELET_SHARED_MNT_PATHS is empty"
-normalized=""
-for p in "$@"; do
-  [ -n "$p" ] || continue
-  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
-    p="${p%/}"
-  done
-  validate_path "$p"
-  if [ -n "$normalized" ]; then
-    normalized="${normalized}:${p}"
-  else
-    normalized="$p"
-  fi
-done
-[ -n "$normalized" ] || fail "CUBELET_SHARED_MNT_PATHS is empty"
-
-# Mount in the host mount namespace.
-exec nsenter --target 1 --mount -- /bin/sh -s -- "$normalized" <<'EOF'
+# Mount in the host mount namespace, then record the per-boot sentinel.
+nsenter --target 1 --mount -- /bin/sh -s -- "$normalized" <<'EOF'
 set -eu
 log() { printf '[prepare-shared-mounts] %s\n' "$*"; }
 fail() { printf '[prepare-shared-mounts] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -71,3 +40,6 @@ for p in "$@"; do
   log "shared mount ready: ${p}"
 done
 EOF
+
+write_shared_mounts_ready "$normalized" || fail "failed to record shared-mounts-ready"
+log "recorded shared-mounts-ready"

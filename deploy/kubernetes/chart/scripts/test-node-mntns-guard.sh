@@ -137,6 +137,43 @@ if node_got != expected_paths:
     raise SystemExit(
         f"{label}: cubelet CUBELET_SHARED_MNT_PATHS={node_got!r} drifted from bootstrap {expected_paths!r}"
     )
+
+def container(text, name):
+    match = re.search(
+        rf"(?m)^        - name: {re.escape(name)}\n.*?(?=^        - name: |\Z)",
+        text,
+        re.S,
+    )
+    return match.group(0) if match else ""
+
+def template_body(key):
+    marker = f"  template-{key}.yaml: |"
+    found = [item for item in documents if marker in item]
+    if len(found) != 1:
+        return None
+    body = found[0].split(marker, 1)[1]
+    return body.split("  template-", 1)[0]
+
+prep = container(doc, "prepare-shared-mounts")
+if "name: STATE_DIR" not in prep or "name: bootstrap-state" not in prep:
+    raise SystemExit(f"{label}: prepare-shared-mounts must mount bootstrap-state and set STATE_DIR")
+
+for workload in ("cube-node", "cube-cubestor", "cube-juicefs"):
+    body = template_body(workload)
+    if body is None:
+        continue
+    waiter = container(body, "wait-node-prep")
+    if not waiter:
+        raise SystemExit(f"{label}: {workload} is missing wait-node-prep")
+    waiter_paths = re.search(
+        r'(?m)^\s+- name: CUBELET_SHARED_MNT_PATHS\n\s+value: "([^"]+)"$',
+        waiter,
+    )
+    got_paths = waiter_paths.group(1) if waiter_paths else "<missing>"
+    if got_paths != expected_paths:
+        raise SystemExit(
+            f"{label}: {workload} wait-node-prep CUBELET_SHARED_MNT_PATHS={got_paths!r}, want {expected_paths!r}"
+        )
 print(f"ok: {label} prepares shared mountpoints in bootstrap before cubelet")
 PY
 }
@@ -169,6 +206,9 @@ assert_bootstrap_prepare "$TMP_DIR/custom-paths.yaml" custom-paths \
 
 render "$TMP_DIR/nodeinit-off.yaml" --set bootstrap.nodeInit.enabled=false
 assert_bootstrap_prepare "$TMP_DIR/nodeinit-off.yaml" nodeinit-off "$DEFAULT_PATHS"
+
+render "$TMP_DIR/juicefs.yaml" --set cubeJuiceFS.enabled=true
+assert_bootstrap_prepare "$TMP_DIR/juicefs.yaml" juicefs "$DEFAULT_PATHS"
 
 REPO_ROOT="$(cd "$CHART_DIR/../../.." && pwd)"
 grep -Fq 'ENTRYPOINT ["/usr/local/bin/cube-mntns-init", "--", "/usr/bin/tini", "--", "/usr/local/bin/component-entrypoint.sh"]' \
@@ -228,5 +268,57 @@ for mode in daemonset statefulset; do
   fi
   grep -Fq "cubeNode.workloadMode was removed" "$TMP_DIR/invalid.err"
 done
+
+assert_shared_mounts_boot_gate() {
+  lib="$REPO_ROOT/deploy/kubernetes/images/scripts/node-prep-lib.sh"
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC1090
+  (
+    set -eu
+    unset ALWAYS_HOST_PORT_RESERVED_PORTS CUBE_NODE_HOST_NETWORK || true
+    STATE_DIR="$tmp/state"
+    NODE_PREP_BOOT_ID_FILE="$tmp/boot_id"
+    CUBELET_SHARED_MNT_PATHS="/data/cubelet:/data/shared/"
+    export STATE_DIR NODE_PREP_BOOT_ID_FILE CUBELET_SHARED_MNT_PATHS
+    # shellcheck disable=SC1090
+    . "$lib"
+    printf 'boot-a\n' > "$NODE_PREP_BOOT_ID_FILE"
+    mkdir -p "$STATE_DIR"
+    cat > "$(node_prep_ready_path)" <<EOF
+version=1
+mode=noop
+kernel=$(uname -r)
+boot_args=
+prep_generation=2
+pvm_enabled=0
+node_init_enabled=0
+EOF
+    if node_prep_host_sentinel_is_ready; then
+      echo "FAIL: missing shared-mounts-ready must block waiters" >&2
+      exit 1
+    fi
+    write_shared_mounts_ready "$CUBELET_SHARED_MNT_PATHS" >/dev/null
+    node_prep_host_sentinel_is_ready || {
+      echo "FAIL: matching shared-mounts-ready must admit waiters" >&2
+      exit 1
+    }
+    printf 'boot-b\n' > "$NODE_PREP_BOOT_ID_FILE"
+    if node_prep_host_sentinel_is_ready; then
+      echo "FAIL: boot_id change must block waiters" >&2
+      exit 1
+    fi
+    printf 'boot-a\n' > "$NODE_PREP_BOOT_ID_FILE"
+    CUBELET_SHARED_MNT_PATHS="/data/other"
+    export CUBELET_SHARED_MNT_PATHS
+    if shared_mounts_sentinel_is_ready; then
+      echo "FAIL: path change must block waiters" >&2
+      exit 1
+    fi
+  )
+  rm -rf "$tmp"
+  echo "ok: shared-mounts-ready follows boot_id and paths"
+}
+
+assert_shared_mounts_boot_gate
 
 echo "ok: cubelet Big Pod mntns guard passed"

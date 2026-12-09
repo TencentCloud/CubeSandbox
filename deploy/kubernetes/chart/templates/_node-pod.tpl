@@ -36,6 +36,8 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- if $hostNetwork }}
             - name: CUBE_NODE_HOST_NETWORK
               value: "true"
