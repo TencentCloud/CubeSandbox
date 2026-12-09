@@ -317,7 +317,15 @@ func singleHotplugContainer(sb *cubeboxstore.CubeBox) (*cubeboxstore.Container, 
 }
 
 func hotplugBindingConflict(sb *cubeboxstore.CubeBox, payload hotplugVolumePayload) error {
-	if _, err := describeVolumeBinding(sb.Volumes, containerMounts(sb), sb.Annotations, payload); err != nil {
+	ctr, err := singleHotplugContainer(sb)
+	if err != nil {
+		return err
+	}
+	annotations := pluginAnnotationSubset(sb)
+	sb.RLock()
+	_, err = describeVolumeBinding(sb.Volumes, ctr.Config.GetVolumeMounts(), annotations, payload)
+	sb.RUnlock()
+	if err != nil {
 		return err
 	}
 	orig, err := sb.CopyOriginalRequest()
@@ -339,9 +347,11 @@ func mergeHotplugBinding(sb *cubeboxstore.CubeBox, payload hotplugVolumePayload)
 	if err != nil {
 		return false, err
 	}
+	annotations := pluginAnnotationSubset(sb)
+	sb.RLock()
 	volumes := append([]*cubebox.Volume{}, sb.Volumes...)
 	mounts := append([]*cubebox.VolumeMounts{}, ctr.Config.GetVolumeMounts()...)
-	annotations := pluginAnnotationSubset(sb.Annotations)
+	sb.RUnlock()
 	changed, err := applyVolumeBinding(&volumes, &mounts, &annotations, payload)
 	if err != nil {
 		return false, err
@@ -364,6 +374,11 @@ func mergeHotplugBinding(sb *cubeboxstore.CubeBox, payload hotplugVolumePayload)
 		orig.Containers[0].VolumeMounts = origMounts
 	}
 
+	// Update's lifecycle lock serializes hotplug; this lock also protects readers.
+	sb.Lock()
+	defer sb.Unlock()
+	sb.LockHotplug()
+	defer sb.UnlockHotplug()
 	if origChanged {
 		if err := sb.SetOriginalRequest(orig); err != nil {
 			return false, err
@@ -378,7 +393,10 @@ func mergeHotplugBinding(sb *cubeboxstore.CubeBox, payload hotplugVolumePayload)
 	return changed, nil
 }
 
-func pluginAnnotationSubset(annotations map[string]string) map[string]string {
+func pluginAnnotationSubset(sb *cubeboxstore.CubeBox) map[string]string {
+	sb.MetaLock.Lock()
+	defer sb.MetaLock.Unlock()
+	annotations := sb.Annotations
 	out := map[string]string{}
 	if annotations == nil {
 		return out
@@ -389,14 +407,6 @@ func pluginAnnotationSubset(annotations map[string]string) map[string]string {
 		}
 	}
 	return out
-}
-
-func containerMounts(sb *cubeboxstore.CubeBox) []*cubebox.VolumeMounts {
-	ctr, err := singleHotplugContainer(sb)
-	if err != nil || ctr.Config == nil {
-		return nil
-	}
-	return ctr.Config.GetVolumeMounts()
 }
 
 func requestMounts(req *cubebox.RunCubeSandboxRequest) []*cubebox.VolumeMounts {
