@@ -70,6 +70,38 @@ func TestInitConsoleWritesToStdout(t *testing.T) {
 	}
 }
 
+func TestOnChangeConfWarnsWhenConsoleDiffers(t *testing.T) {
+	resetCubeLog(t)
+
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	os.Stdout = w
+	writeClosed := false
+	t.Cleanup(func() {
+		os.Stdout = old
+		if !writeClosed {
+			_ = w.Close()
+		}
+		_ = r.Close()
+	})
+
+	Init(&Conf{Module: "console-reload-test", Path: filepath.Join(t.TempDir(), "logs"), Level: "info", Console: true})
+	OnChangeConf(&Conf{Console: false, Level: "info"})
+	_ = w.Close()
+	writeClosed = true
+
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read captured stdout: %v", err)
+	}
+	if !strings.Contains(string(data), "startup-only") {
+		t.Fatalf("OnChangeConf wrote %q, want startup-only warning", string(data))
+	}
+}
+
 func TestInitFileModeKeepsRollingWriter(t *testing.T) {
 	resetCubeLog(t)
 

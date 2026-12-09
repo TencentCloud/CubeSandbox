@@ -77,6 +77,9 @@ func OnChangeConf(c *Conf) {
 	} else {
 		CubeLog.SetReportCaller(false)
 	}
+	if c.Console != CubeLog.GetDefaultLogger().IsConsoleWriter() {
+		CubeLog.Warnf("config reload: log.console=%v is startup-only and does not match the active writer; restart required", c.Console)
+	}
 	fmt.Printf("setLogLevel:%+v\n", c.Level)
 }
 
