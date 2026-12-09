@@ -93,6 +93,17 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rsp.Ret.RetMsg = "sandbox is being deleted"
 		return rsp, restartStop, nil
 	}
+	// A queued restart may have captured its request before a hotplug completed.
+	latest, err := old.CopyOriginalRequest()
+	if err != nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+		rsp.Ret.RetMsg = "cannot decode original create request: " + err.Error()
+		return rsp, restartStop, nil
+	}
+	if latest != nil {
+		latest.RequestID = req.GetRequestID()
+		req = latest
+	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()

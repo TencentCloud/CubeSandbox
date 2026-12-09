@@ -136,10 +136,9 @@ func restartDisabled() bool {
 	return config.GetCommon().DisableRestartPolicy
 }
 
-// noteHotplug replaces the request a later restart will rebuild from.
-// The copy taken at create stays in memory until this process exits, so a
-// hotplug has to refresh it. A restart that has already begun keeps the
-// request it captured.
+// noteHotplug refreshes the cached request for future restart scheduling.
+// restartClassified reloads the stored request under the lifecycle lock so
+// already queued restarts also include subsequently hotplugged volumes.
 func (m *restartMgr) noteHotplug(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
 	if m == nil || sandboxID == "" || req == nil || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
 		return
