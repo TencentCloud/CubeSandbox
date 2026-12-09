@@ -141,9 +141,18 @@ func (l *localTask) acquireTask(t *Task) error {
 		return errors.New("task type not found")
 	}
 	if err := handler.Acquire(t.Ctx); err != nil {
-
 		l.backoffRetryDelay(t)
-		AddAsyncTask(t)
+		// Re-queue for a later retry. AddAsyncTask is the only requeue path:
+		// the queue worker records the returned error but never re-pushes, so
+		// returning here both retries the task and stops workHandler from
+		// running it and releasing a slot that was never acquired.
+		if requeueErr := AddAsyncTask(t); requeueErr != nil {
+			// The task is now dropped for real and the caller already got a
+			// 2xx. Nothing else retries it, so this must not fail silently.
+			log.G(t.Ctx).Errorf("async task %s sandbox=%s dropped: acquire failed: %v, re-queue failed: %v", t.TaskType, t.SandBoxID(), err, requeueErr)
+			return fmt.Errorf("acquire %s task: %w; re-queue: %v", t.TaskType, err, requeueErr)
+		}
+		return err
 	}
 	return nil
 }
@@ -155,6 +164,10 @@ func (l *localTask) workHandler(data interface{}) (err error) {
 	}
 	t.start = time.Now()
 	if err := l.acquireTask(t); err != nil {
+		// The queue worker only funnels this error into a size-1, unconsumed
+		// errCh, so without this line an acquire failure is invisible beyond a
+		// Debug backoff log.
+		log.G(t.Ctx).Warnf("async task %s sandbox=%s not acquired, re-queued for retry: %v", t.TaskType, t.SandBoxID(), err)
 		return err
 	}
 
