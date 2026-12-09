@@ -257,7 +257,7 @@ Routine `helm upgrade` does **not** upgrade the host kernel or reboot nodes that
 
 To upgrade existing PVM nodes during a maintenance window, roll them out one node or batch at a time:
 
-1. Isolate the target node and drain running sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`.
+1. Isolate the target node so it stops accepting new sandboxes: `cubeopscli node isolate <node>`, plus `kubectl cordon <node>`. The upgrade pauses existing sandboxes and waits for JuiceFS / Cubestor pause snapshots to finish uploading before reboot. Migrate or remove sandboxes first if you want a shorter window.
 2. Mark the node for maintenance so the upgrade is authorized to reboot it:
 
 ```bash

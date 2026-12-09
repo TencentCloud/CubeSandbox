@@ -150,8 +150,8 @@ printf '%s\n' "$cubestor_template" | grep -q 'dnsPolicy: ClusterFirstWithHostNet
   || { echo "cube-cubestor must set dnsPolicy: ClusterFirstWithHostNet" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'hostPID: true' \
   || { echo "cube-cubestor must set hostPID: true" >&2; exit 1; }
-printf '%s\n' "$cubestor_template" | grep -q 'terminationGracePeriodSeconds: 655$' \
-  || { echo "cube-cubestor terminationGracePeriodSeconds must cover shutdown drain + 45s" >&2; exit 1; }
+printf '%s\n' "$cubestor_template" | grep -q 'terminationGracePeriodSeconds: 1300$' \
+  || { echo "cube-cubestor terminationGracePeriodSeconds must cover pause, upload, and unmount" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'name: prepare-cubestor' \
   || { echo "cube-cubestor must run prepare-cubestor initContainer" >&2; exit 1; }
 printf '%s\n' "$cubestor_template" | grep -q 'mountPropagation: Bidirectional' \

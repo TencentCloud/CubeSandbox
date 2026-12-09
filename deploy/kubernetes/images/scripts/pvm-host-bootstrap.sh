@@ -352,6 +352,17 @@ request_reboot_or_fail() {
   fail "${not_ready_message}; reboot_enabled=${REBOOT_ENABLED}, reboot_count=${count}/${REBOOT_MAX_COUNT}, missing_boot_args=$(node_prep_missing_boot_args), current_kernel=${current_kernel:-unknown}, desired_pattern=${DESIRED_KERNEL_PATTERN}"
 }
 
+require_maintenance_taint_for_existing_pvm() {
+  reason="$1"
+  startup_gate_active \
+    || fail "refusing to ${reason} on ${NODE_NAME} with startupGate disabled"
+  startup_gate_require_kubectl
+  if ! startup_gate_has_maintenance_taint; then
+    fail "refusing to ${reason} on ${NODE_NAME} without maintenance taint; isolate the node and run: kubectl taint node ${NODE_NAME} ${STARTUP_GATE_TAINT_KEY}=maintenance:${STARTUP_GATE_TAINT_EFFECT} --overwrite"
+  fi
+  log "maintenance taint verified on ${NODE_NAME}; proceeding to ${reason}"
+}
+
 current_kernel="$(uname -r || true)"
 log "current kernel: ${current_kernel} (upgradePolicy=${UPGRADE_POLICY})"
 running_pvm=0
@@ -377,6 +388,7 @@ if [ "$UPGRADE_POLICY" = "IfAbsent" ] && [ "$running_pvm" -eq 1 ]; then
   fi
   log "PVM kernel is running but required boot args are missing: $(node_prep_missing_boot_args)"
   TARGET_KERNEL_RELEASE="$current_kernel"
+  require_maintenance_taint_for_existing_pvm "change PVM boot args"
   ensure_startup_gate_taint
   drain_startup_gate_dependents
   invalidate_pvm_gate_sentinels
@@ -419,6 +431,7 @@ if [ "$running_pvm" -eq 1 ] && [ "$package_matches" -eq 1 ]; then
   if [ -z "$TARGET_KERNEL_RELEASE" ]; then
     TARGET_KERNEL_RELEASE="$current_kernel"
   fi
+  require_maintenance_taint_for_existing_pvm "change PVM boot args"
   ensure_startup_gate_taint
   drain_startup_gate_dependents
   invalidate_pvm_gate_sentinels
@@ -427,16 +440,8 @@ if [ "$running_pvm" -eq 1 ] && [ "$package_matches" -eq 1 ]; then
   request_reboot_or_fail boot-args-reboot-count "PVM kernel boot args configured but host is not running with required boot args yet"
 fi
 
-# Guard cross-release upgrades on nodes already running a PVM kernel: require
-# an explicit maintenance taint before draining, installing, or rebooting.
 if [ "$running_pvm" -eq 1 ]; then
-  startup_gate_active \
-    || fail "refusing to upgrade existing PVM kernel (${current_kernel} -> ${TARGET_KERNEL_RELEASE}) on ${NODE_NAME} with startupGate disabled"
-  startup_gate_require_kubectl
-  if ! startup_gate_has_maintenance_taint; then
-    fail "refusing to upgrade existing PVM kernel (${current_kernel} -> ${TARGET_KERNEL_RELEASE}) on ${NODE_NAME} without maintenance taint; isolate/drain the node and run: kubectl taint node ${NODE_NAME} ${STARTUP_GATE_TAINT_KEY}=maintenance:${STARTUP_GATE_TAINT_EFFECT} --overwrite"
-  fi
-  log "maintenance taint verified on ${NODE_NAME}; proceeding with PVM kernel upgrade (${current_kernel} -> ${TARGET_KERNEL_RELEASE})"
+  require_maintenance_taint_for_existing_pvm "upgrade existing PVM kernel (${current_kernel} -> ${TARGET_KERNEL_RELEASE})"
 fi
 
 # First-time install on a node that already runs cube-node is unsupported

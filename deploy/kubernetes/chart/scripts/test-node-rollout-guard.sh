@@ -31,7 +31,9 @@ render | grep -F -A 1 'resourceNames: ["cube-node-template"]' | grep -Fx '    ve
 features=(--set cubeJuiceFS.enabled=true,observability.enabled=true)
 cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$scope.nodes={worker}" | sed -n '/^  template-/,$p')
 pause="$scope.upgradeStrategy.pauseResume"
-cmp <(render "${features[@]}" | sed -n '/^  template-/,$p') <(render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  template-/,$p')
+upload_templates=$(render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  template-/,$p')
+grep -q 'timeout 2405' <<<"$upload_templates"
+grep -q 'timeout 605' <<<"$(render "${features[@]}" | sed -n '/^  template-/,$p')"
 render | sed -n '/^  settings.json: |/{n;p;}' | jq -e '.upgradeStrategy.pauseResume | .uploadPolicy == "local" and .uploadTimeoutSeconds == 600' >/dev/null
 render "${features[@]}" --set "$pause.uploadPolicy=upload,$pause.uploadTimeoutSeconds=1800" | sed -n '/^  settings.json: |/{n;p;}' | jq -e '
   (.upgradeStrategy.pauseResume | .uploadPolicy == "upload" and .uploadTimeoutSeconds == 1800) and

@@ -230,6 +230,190 @@ func TestExternalRestartReleasesDrainAfterConfiguredTimeout(t *testing.T) {
 	}
 }
 
+func TestRestartUploadBudgetOutlivesDrainTimeout(t *testing.T) {
+	ctx := context.Background()
+	anchor := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "anchor", Annotations: map[string]string{
+		upgradePhaseKey: "preparing:pausing",
+	}}, Status: apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "current", UpdateRevision: "current"}}
+	juice := anchor.DeepCopy()
+	juice.Name, juice.UID = "storage", "juice"
+	juice.Annotations = map[string]string{storageBackendKey: "jfs"}
+	now := metav1.Now()
+	anchorPod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "compute-0", Namespace: "test", UID: "old", DeletionTimestamp: &now, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(anchor, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+	juicePod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "storage-0", Namespace: "test", UID: "juice-pod", DeletionTimestamp: &now, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(juice, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+	client := fake.NewSimpleClientset(anchor, juice, anchorPod, juicePod)
+	c := &controller{client: client, namespace: "test"}
+	strategy := &fakeStrategy{}
+	options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30, UploadTimeoutSeconds: 600}}}
+	started := time.Now().Add(-31 * time.Second).UTC().Format(time.RFC3339)
+	anchor.Annotations[restartOperationKey] = `{"target":"compute-0","originPodUID":"old","started":"` + started + `"}`
+	if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, anchor, nodeSets{juiceComponent: juice}, anchor.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Annotations[upgradePhaseKey] == finalizingPhase || len(strategy.stopping) != 1 || !slices.Equal(strategy.stopping[0], []string{"jfs"}) {
+		t.Fatalf("upload budget released early: phase=%s stopping=%v", current.Annotations[upgradePhaseKey], strategy.stopping)
+	}
+	anchor.Annotations[restartOperationKey] = `{"target":"compute-0","originPodUID":"old","started":"2020-01-01T00:00:00Z"}`
+	strategy.stopping = nil
+	if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, current, nodeSets{juiceComponent: juice}, anchor.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	current, err = client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Annotations[upgradePhaseKey] != finalizingPhase || len(strategy.stopping) != 0 {
+		t.Fatalf("combined budget did not release: phase=%s stopping=%v", current.Annotations[upgradePhaseKey], strategy.stopping)
+	}
+}
+
+func TestPVMGateTaintMergesEveryStorageBackend(t *testing.T) {
+	ctx := context.Background()
+	anchor := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "anchor", Annotations: map[string]string{}}, Status: apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "current", UpdateRevision: "current"}}
+	juice := anchor.DeepCopy()
+	juice.Name, juice.UID = "storage", "juice"
+	juice.Annotations = map[string]string{storageBackendKey: "jfs"}
+	cubestor := anchor.DeepCopy()
+	cubestor.Name, cubestor.UID = "cubestor", "cubestor"
+	cubestor.Annotations = map[string]string{storageBackendKey: "cubestor"}
+	ready := func(set *apps.StatefulSet, uid types.UID, deleting bool) *core.Pod {
+		pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", Namespace: "test", UID: uid, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+		if deleting {
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+	anchorPod := ready(anchor, "anchor-pod", true)
+	client := fake.NewSimpleClientset(anchor, juice, cubestor, anchorPod, ready(juice, "juice-pod", false), ready(cubestor, "cubestor-pod", false))
+	c := &controller{client: client, namespace: "test"}
+	if err := c.beginRestart(ctx, anchor, anchorPod); err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strategy := &fakeStrategy{}
+	options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30, UploadTimeoutSeconds: 600}}}
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}, Spec: core.NodeSpec{Taints: []core.Taint{{Key: pvmNotReadyTaintKey, Value: "true", Effect: core.TaintEffectNoSchedule}}}}
+	live := nodeSets{juiceComponent: juice, cubestorComponent: cubestor}
+	if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	if len(strategy.stopping) != 1 || !slices.Equal(strategy.stopping[0], []string{"cubestor", "jfs"}) {
+		t.Fatalf("pvm taint did not merge storage backends: %v", strategy.stopping)
+	}
+	if current.Annotations[upgradePhaseKey] == finalizingPhase {
+		t.Fatal("merged storage was finalized before pause and upload")
+	}
+}
+
+func TestUploadPolicyExtendsDeadlineWithoutStoppingStorage(t *testing.T) {
+	ctx := context.Background()
+	anchor := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "anchor", Annotations: map[string]string{
+		upgradePhaseKey: "preparing:pausing",
+	}}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "compute-0", Namespace: "test", UID: "old"}}
+	client := fake.NewSimpleClientset(anchor, pod)
+	c := &controller{client: client, namespace: "test"}
+	strategy := &fakeStrategy{}
+	options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30, UploadPolicy: uploadPolicyUpload}}}
+	anchor.Annotations[restartOperationKey] = `{"target":"compute-0","originPodUID":"old","started":"` + time.Now().Add(-601*time.Second).UTC().Format(time.RFC3339) + `"}`
+	if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, anchor, nil, anchor.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Annotations[upgradePhaseKey] == finalizingPhase || len(strategy.stopping) != 1 || len(strategy.stopping[0]) != 0 {
+		t.Fatalf("upload policy released at the drain timeout: phase=%s stopping=%v", current.Annotations[upgradePhaseKey], strategy.stopping)
+	}
+	anchor.Annotations[restartOperationKey] = `{"target":"compute-0","originPodUID":"old","started":"` + time.Now().Add(-700*time.Second).UTC().Format(time.RFC3339) + `"}`
+	if err := c.reconcileRestart(ctx, options, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, current, nil, anchor.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	current, err = client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Annotations[upgradePhaseKey] != finalizingPhase {
+		t.Fatalf("combined budget stayed open: phase=%s", current.Annotations[upgradePhaseKey])
+	}
+}
+
+func TestPVMTaintIsObservedOnLaterPrepare(t *testing.T) {
+	ctx := context.Background()
+	anchor := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "anchor", Annotations: map[string]string{}}, Status: apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "current", UpdateRevision: "current"}}
+	juice := anchor.DeepCopy()
+	juice.Name, juice.UID = "storage", "juice"
+	juice.Annotations = map[string]string{storageBackendKey: "jfs"}
+	cubestor := anchor.DeepCopy()
+	cubestor.Name, cubestor.UID = "cubestor", "cubestor"
+	cubestor.Annotations = map[string]string{storageBackendKey: "cubestor"}
+	zero := int32(0)
+	retired := cubestor.DeepCopy()
+	retired.Name, retired.UID = "retired", "retired"
+	retired.Annotations = map[string]string{storageBackendKey: "s3"}
+	retired.Spec.Replicas = &zero
+	pod := func(set *apps.StatefulSet, uid types.UID, deleting bool) *core.Pod {
+		item := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: set.Name + "-0", Namespace: "test", UID: uid, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, apps.SchemeGroupVersion.WithKind("StatefulSet"))}}, Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}}
+		if deleting {
+			now := metav1.Now()
+			item.DeletionTimestamp = &now
+		}
+		return item
+	}
+	anchorPod := pod(anchor, "anchor-pod", true)
+	client := fake.NewSimpleClientset(anchor, juice, cubestor, retired, anchorPod, pod(juice, "juice-pod", false), pod(cubestor, "cubestor-pod", false))
+	c := &controller{client: client, namespace: "test"}
+	if err := c.beginRestart(ctx, anchor, anchorPod); err != nil {
+		t.Fatal(err)
+	}
+	current, err := client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strategy := &fakeStrategy{}
+	options := settings{strategy: strategy, UpgradeStrategy: upgradeStrategyConfig{PauseResume: pauseResumeConfig{DrainTimeoutSeconds: 30, UploadTimeoutSeconds: 600}}}
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+	live := nodeSets{juiceComponent: juice, cubestorComponent: cubestor, "retired": retired}
+	if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	if len(strategy.stopping) != 1 || len(strategy.stopping[0]) != 0 {
+		t.Fatalf("untainted prepare included storage: %v", strategy.stopping)
+	}
+	current, err = client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Spec.Taints = []core.Taint{{Key: pvmNotReadyTaintKey, Value: "maintenance", Effect: core.TaintEffectNoSchedule}}
+	if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	if len(strategy.stopping) != 2 || !slices.Equal(strategy.stopping[1], []string{"cubestor", "jfs"}) {
+		t.Fatalf("taint added during pause did not merge live storage: %v", strategy.stopping)
+	}
+	current, err = client.AppsV1().StatefulSets("test").Get(ctx, anchor.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Annotations[upgradePhaseKey] = finalizingPhase
+	calls := len(strategy.stopping)
+	if err := c.reconcileRestart(ctx, options, node, current, live, current.Annotations[restartOperationKey]); err != nil {
+		t.Fatal(err)
+	}
+	if len(strategy.stopping) != calls {
+		t.Fatalf("taint after finalize reentered pause: %v", strategy.stopping)
+	}
+}
+
 func TestDisruptionBudgetFollowsStatefulSet(t *testing.T) {
 	ctx := context.Background()
 	set := &apps.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: "test", UID: "owner"},

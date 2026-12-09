@@ -1404,7 +1404,7 @@ cubeCubestor:
   localQuota: "1024G"
   localQuotaProjectID: 4242
   # Extra time after shutdown drain wait for cubestord to exit and JuiceFS to unmount.
-  terminationGracePeriodSeconds: 45
+  terminationGracePeriodSeconds: 90
   # Cubestor requires JuiceFS writeback disabled (--writeback=false) so shared-image
   # fsync waits for object storage before Cubelet marks packages ready.
   mountOptions:
@@ -1585,7 +1585,7 @@ bootstrap:
       # Verify PVM and CNI readiness before rolling compute workloads.
       requirePreflight: true
       preflightTimeoutSeconds: 900
-      drainTimeoutSeconds: 300
+      drainTimeoutSeconds: 1320
 
   nodeInit:
     enabled: true

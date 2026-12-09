@@ -46,6 +46,18 @@ func TestEvaluateUploads(t *testing.T) {
 	}
 }
 
+func TestEvaluateUploadsStopsEveryListedBackend(t *testing.T) {
+	pending, err := evaluateUploads([]upgradeSandbox{
+		{ID: "juice", Backend: "JuiceFS", RemoteStatus: "inprogress"},
+		{ID: "cube", Backend: "cubestor", RemoteStatus: "pending"},
+		{ID: "local", Backend: "xfs", RemoteStatus: "inprogress"},
+		{ID: "other", Backend: "s3", RemoteStatus: "running"},
+	}, nil, uploadPolicyLocal, []string{"jfs", "cubestor"})
+	if err != nil || !slices.Equal(pending, []string{"cube", "juice"}) {
+		t.Fatalf("pending=%v err=%v", pending, err)
+	}
+}
+
 func TestUploadBudgetAndPolicyChanges(t *testing.T) {
 	api := &pauseTestAPI{healthy: true, ip: "pod-address", sandboxes: map[string]int{"uploading": sandboxPaused},
 		snapshots: map[string]upgradeSandbox{"uploading": {Backend: "jfs", RemoteStatus: "inprogress"}}}

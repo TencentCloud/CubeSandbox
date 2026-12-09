@@ -55,7 +55,9 @@ if printf '%s\n' "$juice_template" | grep -q 'juicefs umount --flush'; then
   echo 'JuiceFS preStop must not wait for flush during unmount' >&2
   exit 1
 fi
-printf '%s\n' "$juice_template" | grep -q 'terminationGracePeriodSeconds: 640$'
+printf '%s\n' "$juice_template" | grep -q 'WARNING: failed to unmount JuiceFS' \
+  || { echo "JuiceFS preStop must warn when umount fails" >&2; exit 1; }
+printf '%s\n' "$juice_template" | grep -q 'terminationGracePeriodSeconds: 1270$'
 grep -q 'juicefs-enabled: "true"' "$TMP_DIR/on.yaml"
 grep -q 'name: wait-volume-format' "$TMP_DIR/on.yaml" \
   || { echo "JuiceFS mount must wait for the format Job" >&2; exit 1; }

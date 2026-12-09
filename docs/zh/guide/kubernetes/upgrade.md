@@ -257,7 +257,7 @@ Operator 会暂停该节点上运行中的沙箱，待新 Pod 就绪后再恢复
 
 如需在维护窗口内升级存量 PVM 节点的内核，建议单机或分批推进：
 
-1. 隔离目标节点并排空运行中的沙箱：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
+1. 隔离目标节点，停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。升级会自动暂停该节点上的存量沙箱，并等待 JuiceFS / Cubestor 暂停快照上传完成后再重启；也可以提前清理或迁移沙箱来缩短维护时间。
 2. 为目标节点打上维护污点，授权本次换核与重启：
 
 ```bash
