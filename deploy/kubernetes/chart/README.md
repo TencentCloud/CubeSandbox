@@ -50,8 +50,10 @@ enabled on a non-loopback listen). `observability.logs.components.enabled=true`
 adds component logs: `component-otelcol` tails allowlisted control-plane
 containers under `/var/log/pods` and the CubeProxy log files, and the
 compute-node Collector tails the Cubelet container and log files, all mounted
-read-only. CubeMaster, CubeTemplateCenter, CubeAPI, and CubeOps write business
-logs to Pod-local files, so Helm collects only their container stdout. Collector
+read-only. CubeMaster, CubeTemplateCenter, CubeAPI, CubeOps, and CubeProxy write business
+logs to stdout by default (`controlPlane.logs.console.enabled=true`), so the
+allowlisted containers under `/var/log/pods` carry the full business stream.
+Set that value to `false` to restore file logging. Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
