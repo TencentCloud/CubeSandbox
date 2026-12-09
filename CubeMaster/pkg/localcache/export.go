@@ -249,6 +249,8 @@ func GetSandboxProxyMap(ctx context.Context, sandboxID string) (*types.SandboxPr
 	for _, key := range rediskey.ReadKeysWithFallback(rediskey.SandboxProxy(sandboxID), rediskey.LegacySandboxProxy(sandboxID)) {
 		proxyMap, err := l.getByPassProsyFromRedis(ctx, key)
 		if err == nil && proxyMap != nil {
+			// Redis stores the sandbox identity in the route key.
+			proxyMap.SandboxID = sandboxID
 			proxyMap.HostIP = ResolveNodeIP(proxyMap.HostID, proxyMap.HostIP)
 			return proxyMap, true
 		}

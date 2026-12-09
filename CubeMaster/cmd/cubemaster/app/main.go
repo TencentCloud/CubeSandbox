@@ -33,6 +33,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/server"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
@@ -178,6 +179,7 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	if err := initDatabaseSchema(ctx, cfg); err != nil {
 		return fmt.Errorf("dao migrate: %w", err)
 	}
+	go pruneCreateOperations(ctx)
 
 	// Launch the scheduled tombstone purger (issue #973): hard-purges
 	// soft-deleted rows older than the configured retention. Registered
@@ -260,6 +262,24 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 // in parallel, so it is safe to invoke unconditionally from every
 // process; whoever loses the lock race blocks until the winner is done,
 // then sees the schema is already at HEAD and returns immediately.
+func pruneCreateOperations(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := createoperation.Prune(pruneCtx, dao.Default())
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				stdlog.Printf("prune expired sandbox creates: %v", err)
+			}
+		}
+	}
+}
+
 func initDatabaseSchema(ctx context.Context, cfg *config.Config) error {
 	// Migrations put every table in the one configured database; build the
 	// dao config through the shared helper so both dao.Open identities match.
