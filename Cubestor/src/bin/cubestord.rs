@@ -150,6 +150,7 @@ fn print_usage() {
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
          \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
+         \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
          Backend local: --dir DIR [--follow[=BOOL]]\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\

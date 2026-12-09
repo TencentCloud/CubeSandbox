@@ -25,7 +25,9 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use crate::backend::overlay::{VerifyPolicy, DEFAULT_SHARED_CACHE_MAX_IO_BYTES};
+use crate::backend::overlay::{
+    VerifyPolicy, DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_META_CACHE_BYTES,
+};
 use crate::control::{self, ListenAddr};
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
@@ -95,6 +97,9 @@ pub enum BackendConfig {
         /// Maximum read request size eligible for shared-to-local cache fill.
         /// `0` means unlimited.
         cache_shared_max_io_bytes: u64,
+        /// Process-wide memory cap for cached shared-layer metadata pages.
+        /// `0` disables shared metadata caching.
+        shared_meta_cache_bytes: usize,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -173,6 +178,7 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-fallback-high",
     "shared-cache",
     "shared-cache-max-io",
+    "shared-meta-cache",
     "reclaim",
     "reclaim-low",
     "reclaim-high",
@@ -527,6 +533,10 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--shared-cache-max-io")?;
             insert(sections, "backend", name, v, "command line")?;
         }
+        "shared-meta-cache" => {
+            let v = take_val(args, i, inline, "--shared-meta-cache")?;
+            insert(sections, "backend", name, v, "command line")?;
+        }
         "reclaim" | "reclaim-low" | "reclaim-high" | "reclaim-interval" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
@@ -748,6 +758,14 @@ fn assemble(
                 Some(v) => parse_size_key("shared-cache-max-io", v)?,
                 None => DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
             };
+            let shared_meta_cache_bytes = match sections.backend.get("shared-meta-cache") {
+                Some(v) => {
+                    let bytes = parse_size_key("shared-meta-cache", v)?;
+                    usize::try_from(bytes)
+                        .map_err(|_| "shared-meta-cache overflows usize".to_string())?
+                }
+                None => DEFAULT_SHARED_META_CACHE_BYTES,
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -762,6 +780,7 @@ fn assemble(
                 fallback_high_bytes,
                 cache_shared,
                 cache_shared_max_io_bytes,
+                shared_meta_cache_bytes,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -780,6 +799,7 @@ fn assemble(
                     "shared-fallback-high",
                     "shared-cache",
                     "shared-cache-max-io",
+                    "shared-meta-cache",
                     "reclaim",
                     "reclaim-low",
                     "reclaim-high",
@@ -1100,6 +1120,7 @@ pub fn build_backend_with_verify(
             fallback_high_bytes,
             cache_shared,
             cache_shared_max_io_bytes,
+            shared_meta_cache_bytes,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
@@ -1121,6 +1142,7 @@ pub fn build_backend_with_verify(
                     shared_ratelimit.to_limit(),
                 )?
                 .enable_reclaim(reclaim.clone())?;
+                backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
                 backend.set_verify_policy(verify_policy);
                 return Ok(std::sync::Arc::new(backend));
             }
@@ -1140,6 +1162,7 @@ pub fn build_backend_with_verify(
                     shared_ratelimit.to_limit(),
                 )?
                 .enable_reclaim(reclaim.clone())?;
+                backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
                 backend.set_verify_policy(verify_policy);
                 return Ok(std::sync::Arc::new(backend));
             }
@@ -1157,6 +1180,7 @@ pub fn build_backend_with_verify(
                     shared_ratelimit.to_limit(),
                     reclaim.clone(),
                 )?;
+            backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
         }
@@ -1182,6 +1206,7 @@ mod tests {
     use super::{
         parse_shared_cache, shared_fallback_bytes, DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
         DEFAULT_SHARED_FALLBACK_HIGH_MB, DEFAULT_SHARED_FALLBACK_LOW_MB,
+        DEFAULT_SHARED_META_CACHE_BYTES,
     };
     use crate::ratelimit::RateSpec;
 
@@ -1378,11 +1403,51 @@ mod tests {
             super::BackendConfig::Overlay {
                 cache_shared,
                 cache_shared_max_io_bytes,
+                shared_meta_cache_bytes,
                 ..
             } => {
                 assert!(cache_shared);
                 assert_eq!(cache_shared_max_io_bytes, DEFAULT_SHARED_CACHE_MAX_IO_BYTES);
+                assert_eq!(shared_meta_cache_bytes, DEFAULT_SHARED_META_CACHE_BYTES);
             }
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_meta_cache_parses_sizes_and_zero() {
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "overlay".to_string(),
+            "--frontend".to_string(),
+            "nbd".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10809".to_string(),
+            "--local-dir".to_string(),
+            "/tmp/local".to_string(),
+            "--shared-dir".to_string(),
+            "/tmp/shared".to_string(),
+            "--shared-meta-cache".to_string(),
+            "64M".to_string(),
+        ];
+        let (cfg, _) = super::load(&args).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_meta_cache_bytes,
+                ..
+            } => assert_eq!(shared_meta_cache_bytes, 64 * 1024 * 1024),
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let last = args.len() - 1;
+        args[last] = "0".to_string();
+        let (cfg, _) = super::load(&args).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_meta_cache_bytes,
+                ..
+            } => assert_eq!(shared_meta_cache_bytes, 0),
             other => panic!("expected overlay backend, got {other:?}"),
         }
     }
