@@ -9,7 +9,7 @@ CubeSandbox 的 Volume 体系兼容 E2B Volume 协议，同时通过可插拔的
 > - 基础 Volume 能力（创建、查询、删除、挂载、只读挂载、多沙箱共享）：要求 **Cube 平台 ≥ 0.6.0**（CubeAPI、CubeMaster、Cubelet 均需升级），使用 Python SDK 时要求 **`cubesandbox` ≥ 0.6.0**。
 > - 通过 `private_data` 动态绑定桶与凭证（`POST /v2/volumes`）：要求 **CubeAPI、所有 CubeMaster、Cubelet ≥ 0.8.0**、所选插件支持该协议，以及 **Python / Go / Node SDK ≥ 0.8.0**。该接口不会自动回退到 `POST /volumes`。
 > - 运行中热插 Volume（`POST /sandboxes/{id}/volumes`）：要求 **Cube 平台 ≥ 0.9.0**（CubeAPI、CubeMaster、Cubelet、CubeShim 与 `cube-agent` 均需升级支持 `HotplugVirtioFs`），以及 **Python / Go / Node SDK ≥ 0.9.0**。
-> - 不启动沙箱直读卷内容（`POST /volumes/{id}/content-url`）：要求 **Cube 平台 ≥ 0.9.0**（CubeAPI、CubeMaster 及实现 `Presign` 钩子的插件，如默认内置的 `s3` 插件），以及 **Python SDK ≥ 0.9.0**。
+> - 不启动沙箱直读卷内容（`POST /volumes/{id}/content-url`）：要求 **Cube 平台 ≥ 0.9.0**（CubeAPI、CubeMaster 及实现 `Presign` 钩子的插件，如默认内置的 `s3` 插件），以及 **Python / Go / Node SDK ≥ 0.9.0**。
 
 ---
 
@@ -284,7 +284,7 @@ export CUBE_PROXY_NODE_IP=<cubeproxy-or-cubelet-node-ip>
 | 删除卷（使用中返回 409） | `DELETE /volumes/{volumeID}` | `Volume.destroy(...)` | `client.DeleteVolume` | `Volume.destroy(...)` |
 | 创建时挂载到沙箱（读写 / 只读） | `POST /sandboxes` (`volumeMounts`) | `Sandbox.create(volume_mounts={...})` | `CreateOptions.VolumeMounts` | `Sandbox.create({ volumeMounts })` |
 | 运行中热插到沙箱（≥ 0.9.0） | `POST /sandboxes/{sandboxID}/volumes` | `sandbox.attach_volume(...)` | `sandbox.AttachVolume(...)` | `sandbox.attachVolume(...)` |
-| 不启动沙箱直读卷内容（≥ 0.9.0） | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | — | — |
+| 不启动沙箱直读卷内容（≥ 0.9.0） | `POST /volumes/{volumeID}/content-url` | `vol.read_file(...)` / `vol.list(...)` / `vol.get_info(...)` / `vol.exists(...)` | `vol.ReadFile*` / `vol.List` / `vol.GetInfo` / `vol.Exists` | `vol.readFile(...)` / `vol.list(...)` / `vol.getInfo(...)` / `vol.exists(...)` |
 
 > `Volume.list()` 不返回 `token`；仅创建与单查接口返回插件签发的 `token`（若插件未签发则为空字符串）。
 
@@ -480,7 +480,7 @@ Node：`await sandbox.attachVolume(vol, "/data")`。
 
 ### 4.6 不启动沙箱直读卷内容与鉴权（Cube ≥ 0.9.0）
 
-对于实现了 `Presign` 钩子的卷插件（例如默认内置的 `s3` 插件），Python SDK 支持在不启动沙箱的情况下直接读取卷内容（`vol.read_file`、`vol.list`、`vol.get_info`、`vol.exists`）。每次调用先通过 CubeAPI（`POST /volumes/{volumeID}/content-url`）获取短期只读预签名 URL（有效期 15 分钟，仅覆盖该卷内的单个对象 key 或单个列举前缀），再由 SDK 直连对象存储读取，文件数据不经过 Cube。完整方法与元数据说明见 [Python SDK Volume 文档](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.zh.md#4-不启动沙箱直接读取卷内容)。
+对于实现了 `Presign` 钩子的卷插件（例如默认内置的 `s3` 插件），Python、Go 和 Node.js SDK 均支持在不启动沙箱的情况下直接读取卷内容（`read_file` / `ReadFile*` / `readFile`、`list` / `List`、`get_info` / `GetInfo` / `getInfo`、`exists` / `Exists`）。每次调用先通过 CubeAPI（`POST /volumes/{volumeID}/content-url`）获取短期只读预签名 URL（有效期 15 分钟，仅覆盖该卷内的单个对象 key 或单个列举前缀），再由 SDK 直连对象存储读取，文件数据不经过 Cube。完整方法与元数据说明见 [Python SDK Volume 文档](https://github.com/TencentCloud/CubeSandbox/blob/master/sdk/python/docs/volume.zh.md#4-不启动沙箱直接读取卷内容)。
 
 **鉴权模型与边界：**
 
@@ -511,8 +511,10 @@ Volume 采用**外部引用（external-reference）**语义——快照只保存
 | 快照恢复挂载不匹配 | `ApiError`（400 / `130400`） | 从 VM 快照创建时传入的 `volumeMounts` 与快照原始挂载不一致 |
 | 运行中热插冲突或状态不符 | `ApiError`（409） | 沙箱处于暂停态，或同一卷使用了不同路径/读写模式重复热插 |
 | 快照后新增热插卷再回滚 | `ApiError`（409 / `snapshot_rollback_volume_mounts_changed`） | 快照后沙箱挂载列表已变更，无法直接回滚到旧快照 |
-| 驱动不支持直读卷内容 | `VolumeException`（501 / 500） | builtin 驱动或未实现 `Presign` 的 rpc 插件返回 `501`；未实现 `--op presign` 的 binary 插件返回 `500` |
-| 直读卷内容触发限流 | `VolumeException`（429） | CubeMaster 同时最多执行 32 个 `Presign` 请求，超限后稍后重试 |
+| 驱动不支持直读卷内容 | `VolumeException` / `ErrVolume`（501 / 500） | builtin 驱动或未实现 `Presign` 的 rpc 插件返回 `501`；未实现 `--op presign` 的 binary 插件返回 `500` |
+| 直读卷内容触发限流 | `VolumeException` / `ErrVolume`（429） | CubeMaster 同时最多执行 32 个 `Presign` 请求，超限后稍后重试 |
+| 直读卷内容路径或卷不存在 | `VolumePathNotFoundException` / `ErrVolumePathNotFound`（404） | 路径不存在或卷不存在（卷不存在时同时匹配 `VolumeNotFoundError` / `ErrVolumeNotFound`）；`exists()` 对所有 404 返回 `false` |
+| 直读列举超出限制 | `VolumeException` / `ErrVolume`（400） | `depth` 须为 1–3，单次列举最多扫描 10,000 个 key、最多 20 页，可改为列举子目录或减小 `depth` |
 
 #### 部署与运行时排障
 

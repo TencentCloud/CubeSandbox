@@ -186,7 +186,7 @@ vol.exists("/missing")                             # False
 > 与 e2b 一致。原先在实例上调用 `vol.list()` 或 `vol.get_info(volume_id)` 管理卷的代码，
 > 请改为在类上调用 `Volume.list()` / `Volume.get_info(volume_id)`。
 >
-> 只有本 SDK 能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
+> 只有 CubeSandbox SDK（Python、Go 和 Node.js）能读取卷内容：官方 e2b SDK 调用的是 `/volumecontent`，Cube 不提供该接口。
 
 每次调用先向 CubeAPI 申请对象存储的预签名 URL（`POST /volumes/{id}/content-url`，
 走常规 API 鉴权），再由 SDK 直接请求对象存储。文件内容不经过 CubeAPI 和
