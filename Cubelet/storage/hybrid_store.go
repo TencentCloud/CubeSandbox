@@ -458,6 +458,15 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 			}
 		}
 	}
+	if source != destination && s.localDir != "" {
+		if _, statErr := os.Lstat(filepath.Join(s.localDir, destination)); statErr == nil {
+			if delErr := s.deleteObjectLocked(ctx, destination); delErr != nil {
+				return nil, fmt.Errorf("clean stale cubestor clone destination %s: %w", destination, delErr)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat cubestor clone destination %s: %w", destination, statErr)
+		}
+	}
 	cloneArgs := []string{"clone"}
 	if follow {
 		cloneArgs = append(cloneArgs, "--follow", "true")
@@ -466,6 +475,11 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 	if _, err := s.command(ctx, cloneArgs...); err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, destination, kind)
+		}
+		if source != destination {
+			if cleanupErr := s.cleanupFailedCloneLocked(destination); cleanupErr != nil {
+				return nil, errors.Join(err, cleanupErr)
+			}
 		}
 		return nil, err
 	}
@@ -1111,6 +1125,12 @@ func (s *HybridStore) deleteLocked(ctx context.Context, name string) error {
 	if err := s.deactivateLocked(ctx, name); err != nil {
 		return err
 	}
+	return s.deleteObjectLocked(ctx, name)
+}
+
+// deleteObjectLocked removes the shared and local volume files for an object
+// that is not attached to a block device.
+func (s *HybridStore) deleteObjectLocked(ctx context.Context, name string) error {
 	// When cubestor.conf is configured, `delete --name <name>` reads both
 	// local-dir and shared-dir from the config file; pass explicit dirs only
 	// when running without a config file. Cleanup paths may call delete twice,
@@ -1130,6 +1150,24 @@ func (s *HybridStore) deleteLocked(ctx context.Context, name string) error {
 	}
 	s.forgetDevice(name)
 	return nil
+}
+
+// cleanupFailedCloneLocked removes partial destination files left behind when
+// `cubestorcli clone` fails abnormally (such as timeout/SIGKILL or context
+// cancellation). cubestorcli creates localDir/<destination> before copying to
+// shared storage, so if localDir/<destination> is absent we skip deletion to
+// avoid disturbing a pre-existing shared object created on another node.
+func (s *HybridStore) cleanupFailedCloneLocked(destination string) error {
+	if s.localDir == "" {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(s.localDir, destination)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return s.deleteObjectLocked(context.Background(), destination)
 }
 
 type cubestorInfo struct {
