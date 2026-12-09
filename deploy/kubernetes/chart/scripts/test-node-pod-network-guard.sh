@@ -78,8 +78,35 @@ host_init_order="$(sed -n '/^      initContainers:$/,/^      containers:$/p' "$T
 [[ "$host_init_order" == wait-node-prep ]] || fail "unexpected host networking init containers: $host_init_order"
 grep -A1 'name: CUBE_EGRESS_NET_SKIP_TEARDOWN$' "$TMP_DIR/host-node.yaml" | grep -q 'value: "false"$' \
   || fail "CubeEgress must tear down its rules on the host network"
-[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 5 ]] \
-  || fail "host mode must reach preflight and node preparation"
+[[ "$(grep -A1 'name: CUBE_NODE_HOST_NETWORK$' "$TMP_DIR/host.yaml" | grep -c 'value: "true"$')" == 6 ]] \
+  || fail "host mode must reach preflight, node preparation and storage waiters"
+# Storage waiters must validate the CubeNode mode, not their own Pod network.
+for mode in false true; do
+  render "$TMP_DIR/storage-$mode.yaml" \
+    --set "cubeNode.hostNetwork=$mode" \
+    --set cubeJuiceFS.enabled=true --set cubeCubestor.enabled=true
+  python3 - "$TMP_DIR/storage-$mode.yaml" "$mode" <<'PY_STORAGE'
+import pathlib
+import re
+import sys
+
+rendered = pathlib.Path(sys.argv[1]).read_text()
+expected = sys.argv[2]
+for component, container in (
+    ("cube-node-bootstrap", "write-node-prep-ready"),
+    ("cube-juicefs", "wait-node-prep"),
+    ("cube-cubestor", "wait-node-prep"),
+):
+    template = rendered.split(f"  template-{component}.yaml: |", 1)[1]
+    template = re.split(r"\n  [^ ]", template, maxsplit=1)[0]
+    block = template.split(f"        - name: {container}\n", 1)[1]
+    block = re.split(r"\n        - name: |\n      (?:containers|volumes):", block, maxsplit=1)[0]
+    values = re.findall(r'- name: CUBE_NODE_HOST_NETWORK\n\s+value: "(true|false)"', block)
+    if values != [expected]:
+        raise SystemExit(f"{component}/{container}: expected network mode {expected}, got {values}")
+PY_STORAGE
+done
+
 grep -q 'tke.cloud.tencent.com/vpc-ip-claim-delete-policy: Never' "$TMP_DIR/tke-node.yaml" \
   || fail "TKE Pod mode must retain the fixed-IP annotation"
 [[ "$(grep -c 'tke.cloud.tencent.com/eni-ip:' "$TMP_DIR/tke-node.yaml")" == 2 ]] \
