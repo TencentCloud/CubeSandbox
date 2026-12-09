@@ -66,6 +66,21 @@ When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also 
 To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
 To expand the writable rootfs at create time (scale-up only against the template or snapshot baseline), pass `RootfsSize` as a Kubernetes quantity string in 512 MiB steps up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`).
 
+## Retrying a create
+
+Set `CreateOptions.IdempotencyKey` to a new lowercase UUID or a 1–255 character string of lowercase ASCII letters, digits, and hyphens. After a timeout or disconnect, call `Create` again with the same options and a live context. Successful retries within 24 hours return the original sandbox ID.
+
+```go
+opts := cubesandbox.CreateOptions{TemplateID: "base", IdempotencyKey: "workflow-42-step-1"}
+sb, err := client.Create(ctx, opts)
+```
+
+An HTTP failure may expose `APIError.ErrorCode` and `APIError.ShouldRetry`. A true retry hint refers to the same key and options. `idempotency_outcome_unknown` means a VM may have started. A new key would request a separate sandbox.
+
+Use keyed creates only when all CubeAPI replicas handling that traffic support them. The Go SDK sends one create request per call and disables standard HTTP request-body replay for keyed creates. An older server may ignore the header, so an explicit retry against it can create a second sandbox.
+
+Keyed `Create` rejects `MCP` before the HTTP request. The SDK's MCP flow can change templates and launches a guest process after the create response. The existing MCP template fallback and gateway setup remain available on ordinary creates. See [Retrying sandbox creation](../../docs/guide/lifecycle.md#retrying-sandbox-creation).
+
 ## Commands
 
 ```go

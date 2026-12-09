@@ -72,6 +72,10 @@ type NetworkOptions struct {
 
 type CreateOptions struct {
 	TemplateID string
+	// IdempotencyKey lets the caller retry the same create on a deployment
+	// that supports keyed creates. Keep the exact key and options for retries.
+	// It cannot be combined with the SDK's MCP gateway setup.
+	IdempotencyKey string
 	// Optional idle TTL; nil omits the field. See docs/guide/lifecycle.md.
 	Timeout             *time.Duration
 	EnvVars             map[string]string
