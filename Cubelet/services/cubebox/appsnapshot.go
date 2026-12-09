@@ -374,6 +374,18 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
+	// Initialize defaults before freezing guest memory. Legacy templates remain
+	// on the create-time fallback until rebuilt with this evidence.
+	envdVersion := s.collectEnvdVersion(frozenCtx, sandboxID)
+	envdHash, initErr := (&local{}).initTemplateEnvd(frozenCtx, createReq, cb, envdVersion)
+	if initErr != nil {
+		cleanupSnapshotObjects()
+		layout.discardTmpDir()
+		rsp.Ret.RetCode = errorcode.ErrorCode_ExecCommandInSandboxFailed
+		rsp.Ret.RetMsg = fmt.Sprintf("initialize template envd: %v", initErr)
+		return rsp, nil
+	}
+
 	// The legacy sequence: capture memory with the cube-runtime CLI, then commit
 	// rootfs. Used both as the ordinary path for a shim below the coordinated
 	// boundary and as the one-shot retry described below.
@@ -465,12 +477,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resume sandbox after snapshot: %v", resumeErr)
 		return rsp, nil
 	}
-
-	// Collect the envd version after the snapshot rather than before. The
-	// probe exec carries the shim's internal probe exec-ID, which bypasses
-	// the app-snapshot exec gate, and both capture paths resume the guest
-	// before returning here, so the probe can still run.
-	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
 	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
@@ -599,6 +605,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		BuildRootfsKind:   storage.CowKindVolume,
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: frozenVersions,
+		EnvdInitHash:      envdHash,
 		Kind:              storage.CatalogKindTemplate,
 	})
 	if catalogErr != nil {

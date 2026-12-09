@@ -67,6 +67,9 @@ type SnapshotCatalogEntry struct {
 	RootfsSizeBytes uint64 `json:"rootfs_size_bytes,omitempty"`
 	// ComponentVersions: inventory dir name → version string (no absolute paths).
 	ComponentVersions map[string]string `json:"component_versions,omitempty"`
+	// EnvdInitHash proves which default env was initialized before memory capture.
+	// Empty on legacy packages; never usable for cold boots. No values are stored.
+	EnvdInitHash string `json:"envd_init_hash,omitempty"`
 	// Kind distinguishes the producer/semantics of this catalog entry so
 	// CleanupTemplate/GetLocalSnapshot consumers can branch where needed.
 	// Empty == legacy entry (pre-v4) and should be treated as a runtime
