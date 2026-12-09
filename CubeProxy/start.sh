@@ -10,6 +10,7 @@ set -u
 GLOBAL_CONF_PATH="${CUBE_PROXY_GLOBAL_CONF_PATH:-/usr/local/openresty/nginx/conf/global/global.conf}"
 RESOLVER_INCLUDE_PATH="${CUBE_PROXY_RESOLVER_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/resolver.inc}"
 METRICS_INCLUDE_PATH="${CUBE_PROXY_METRICS_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/metrics_server.inc}"
+NGINX_CONF_PATH="${CUBE_PROXY_NGINX_CONF_PATH:-/usr/local/openresty/nginx/conf/nginx.conf}"
 
 die() {
   echo "$(date -Iseconds) FATAL: $*" >&2
@@ -75,6 +76,34 @@ metrics_enabled() {
     1|on|true|yes) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+configure_log_output() {
+  # Opt-in console mode (truthy: 1/on/true/yes). Kept in sync with the Helm
+  # value controlPlane.logs.console.enabled.
+  local raw="${CUBE_PROXY_LOG_CONSOLE:-}"
+  case "$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')" in
+    1|on|true|yes) ;;
+    *) return 0 ;;
+  esac
+
+  if ! sed -i.bak \
+    -e 's#error_log /data/log/cube-proxy/error.log notice;#error_log /dev/stderr notice;#' \
+    -e 's#access_log /data/log/cube-proxy/access.log access;#access_log /dev/stdout access;#' \
+    "${NGINX_CONF_PATH}"; then
+    rm -f "${NGINX_CONF_PATH}.bak"
+    die "failed to rewrite nginx log targets in ${NGINX_CONF_PATH}"
+    return 1
+  fi
+  rm -f "${NGINX_CONF_PATH}.bak"
+
+  # Fail loudly if nginx.conf drifts and the substitutions no longer match,
+  # instead of silently keeping file logging while console mode was requested.
+  if ! grep -Eq '^[[:space:]]*error_log[[:space:]]+/dev/stderr' "${NGINX_CONF_PATH}" ||
+    ! grep -Eq '^[[:space:]]*access_log[[:space:]]+/dev/stdout' "${NGINX_CONF_PATH}"; then
+    die "console log rewrite had no effect on ${NGINX_CONF_PATH}"
+    return 1
+  fi
 }
 
 build_cube_proxy_metrics_include() {
@@ -333,6 +362,7 @@ main() {
   validate_master_wake_env || exit 1
   prepare_resolver_include || exit 1
   render_metrics_include || exit 1
+  configure_log_output || exit 1
 
   /usr/sbin/crond
   exec /usr/local/openresty/nginx/sbin/nginx
