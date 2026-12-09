@@ -73,7 +73,7 @@
             - name: CUBELET_DEPLOYED_IN_BIG_POD
               value: "true"
             - name: CUBELET_SHARED_MNT_PATHS
-              value: {{ printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube | quote }}
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- if eq (include "cube.volumeS3Enabled" .) "true" }}
             - name: CUBE_S3_PASSWD_DIR
               value: {{ printf "%s/state/volume-s3/passwd" .Values.hostPaths.dataCubelet | quote }}

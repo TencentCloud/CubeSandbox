@@ -96,10 +96,56 @@ print(f"ok: {label} configures anchor-backed Big Pod mntns on cubelet without Bi
 PY
 }
 
+assert_bootstrap_prepare() {
+  input="$1"
+  label="$2"
+  expected_paths="$3"
+  python3 - "$input" "$label" "$expected_paths" <<'PY'
+import pathlib
+import re
+import sys
+
+documents = pathlib.Path(sys.argv[1]).read_text().split("\n---\n")
+label = sys.argv[2]
+expected_paths = sys.argv[3]
+matches = [doc for doc in documents if "  template-cube-node-bootstrap.yaml: |" in doc]
+if len(matches) != 1:
+    raise SystemExit(f"{label}: expected one bootstrap template document, found {len(matches)}")
+doc = matches[0].split("  template-cube-node-bootstrap.yaml: |", 1)[1]
+doc = doc.split("  template-", 1)[0]
+if "name: prepare-shared-mounts" not in doc:
+    raise SystemExit(f"{label}: bootstrap must run prepare-shared-mounts before juicefs/cubestor")
+if "/scripts/prepare-shared-mounts.sh" not in doc:
+    raise SystemExit(f"{label}: prepare-shared-mounts must exec the host mount script")
+match = re.search(
+    r'(?m)^\s+- name: CUBELET_SHARED_MNT_PATHS\n\s+value: "([^"]+)"$',
+    doc,
+)
+got = match.group(1) if match else "<missing>"
+if got != expected_paths:
+    raise SystemExit(f"{label}: bootstrap CUBELET_SHARED_MNT_PATHS={got!r}, want {expected_paths!r}")
+node_docs = [item for item in documents if "  template-cube-node.yaml: |" in item]
+if len(node_docs) != 1:
+    raise SystemExit(f"{label}: expected one cube-node template document, found {len(node_docs)}")
+node = node_docs[0].split("  template-cube-node.yaml: |", 1)[1]
+node_match = re.search(
+    r'(?m)^\s+- name: CUBELET_SHARED_MNT_PATHS\n\s+value: "([^"]+)"$',
+    node,
+)
+node_got = node_match.group(1) if node_match else "<missing>"
+if node_got != expected_paths:
+    raise SystemExit(
+        f"{label}: cubelet CUBELET_SHARED_MNT_PATHS={node_got!r} drifted from bootstrap {expected_paths!r}"
+    )
+print(f"ok: {label} prepares shared mountpoints in bootstrap before cubelet")
+PY
+}
+
 DEFAULT_PATHS="/data/cubelet:/data/cube-shared:/data/shared:/data/cube-shim:/tmp/cube"
 
 render "$TMP_DIR/default.yaml"
 assert_big_pod_mntns "$TMP_DIR/default.yaml" default "$DEFAULT_PATHS"
+assert_bootstrap_prepare "$TMP_DIR/default.yaml" default "$DEFAULT_PATHS"
 
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
@@ -118,6 +164,11 @@ render "$TMP_DIR/custom-paths.yaml" \
   --set hostPaths.dataCubeShared=/mnt/ssd/cube-shared
 assert_big_pod_mntns "$TMP_DIR/custom-paths.yaml" custom-paths \
   "/mnt/ssd/cubelet:/mnt/ssd/cube-shared:/data/shared:/data/cube-shim:/tmp/cube"
+assert_bootstrap_prepare "$TMP_DIR/custom-paths.yaml" custom-paths \
+  "/mnt/ssd/cubelet:/mnt/ssd/cube-shared:/data/shared:/data/cube-shim:/tmp/cube"
+
+render "$TMP_DIR/nodeinit-off.yaml" --set bootstrap.nodeInit.enabled=false
+assert_bootstrap_prepare "$TMP_DIR/nodeinit-off.yaml" nodeinit-off "$DEFAULT_PATHS"
 
 REPO_ROOT="$(cd "$CHART_DIR/../../.." && pwd)"
 grep -Fq 'ENTRYPOINT ["/usr/local/bin/cube-mntns-init", "--", "/usr/bin/tini", "--", "/usr/local/bin/component-entrypoint.sh"]' \

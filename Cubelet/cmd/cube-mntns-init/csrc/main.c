@@ -236,7 +236,8 @@ static void build_anchor_in_host_mntns(const char *host_mntns,
         if (mkdir_p(paths[i], 0755) != 0)
             die("mkdir host path %s: %s", paths[i], strerror(errno));
         if (!is_mountpoint(paths[i])) {
-            if (mount(paths[i], paths[i], NULL, MS_BIND, NULL) != 0)
+            /* Recursive self-bind keeps existing submounts. */
+            if (mount(paths[i], paths[i], NULL, MS_BIND | MS_REC, NULL) != 0)
                 die("self-bind host path %s: %s", paths[i], strerror(errno));
         }
         if (mount(NULL, paths[i], NULL, MS_SHARED, NULL) != 0)

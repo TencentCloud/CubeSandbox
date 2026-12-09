@@ -1215,6 +1215,11 @@ strategy:
 {{- printf "cube-compute-%s-%s" $base (include "cube.releaseIdentityHash" .) -}}
 {{- end -}}
 
+{{/* Shared dataplane paths used by bootstrap and cubelet. */}}
+{{- define "cube.sharedMntPaths" -}}
+{{- printf "%s:%s:%s:%s:%s" .Values.hostPaths.dataCubelet .Values.hostPaths.dataCubeShared .Values.hostPaths.dataShared .Values.hostPaths.dataCubeShim .Values.hostPaths.tmpCube -}}
+{{- end -}}
+
 {{/*
 Big Pod: shared volumeMounts for component install/run containers.
 Toolbox is mounted whole at the fixed path.

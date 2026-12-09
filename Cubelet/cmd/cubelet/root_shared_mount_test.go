@@ -95,6 +95,34 @@ func TestRootSharedMountSymlinkRestartDoesNotStack(t *testing.T) {
 	require.Equal(t, "unchanged", string(data))
 }
 
+func TestRootSharedMountPreservesExistingSubmount(t *testing.T) {
+	if runMountNamespace(t) {
+		return
+	}
+	parent := t.TempDir()
+	require.NoError(t, unix.Mount("none", parent, "tmpfs", 0, "size=64m"))
+	t.Cleanup(func() { _ = unix.Unmount(parent, unix.MNT_DETACH) })
+
+	root := filepath.Join(parent, "cubelet")
+	share := filepath.Join(root, "storage", "share")
+	require.NoError(t, os.MkdirAll(share, 0o755))
+	require.NoError(t, unix.Mount("none", share, "tmpfs", 0, "size=8m"))
+	t.Cleanup(func() { _ = unix.Unmount(share, unix.MNT_DETACH) })
+	marker := filepath.Join(share, "marker")
+	require.NoError(t, os.WriteFile(marker, []byte("juicefs"), 0o644))
+
+	require.NoError(t, ensureRootSharedMount(root))
+	data, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Equal(t, "juicefs", string(data))
+	require.NotEqual(t, kernelMountID(t, root), kernelMountID(t, share),
+		"existing submount must stay visible after the recursive self-bind")
+	info, err := lookupExactMount(root)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.Contains(t, info.Optional, "shared:")
+}
+
 func TestRootSharedMountCoveredAncestor(t *testing.T) {
 	if runMountNamespace(t) {
 		return

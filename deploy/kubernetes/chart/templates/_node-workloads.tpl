@@ -286,6 +286,17 @@
             {{- include "cube.bootstrapHostVolumeMounts" . | nindent 12 }}
             {{- include "cube.bootstrapDataVolumeMounts" . | nindent 12 }}
         {{- end }}
+        # Make shared dataplane mountpoints before later workloads mount under them.
+        - name: prepare-shared-mounts
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.nodeInit "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.nodeInit.pullPolicy }}
+          command: ["/usr/bin/tini", "-s", "--", "/scripts/prepare-shared-mounts.sh"]
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+          env:
+            {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
       containers:
         - name: write-node-prep-ready
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
