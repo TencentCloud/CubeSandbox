@@ -286,6 +286,22 @@
             {{- include "cube.bootstrapHostVolumeMounts" . | nindent 12 }}
             {{- include "cube.bootstrapDataVolumeMounts" . | nindent 12 }}
         {{- end }}
+        # Make shared dataplane mountpoints before later workloads mount under them.
+        - name: prepare-shared-mounts
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.nodeInit "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.nodeInit.pullPolicy }}
+          command: ["/usr/bin/tini", "-s", "--", "/scripts/prepare-shared-mounts.sh"]
+          securityContext:
+            privileged: {{ .Values.security.privileged }}
+          env:
+            {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: STATE_DIR
+              value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
+          volumeMounts:
+            - name: bootstrap-state
+              mountPath: {{ .Values.hostPaths.bootstrapState }}
       containers:
         - name: write-node-prep-ready
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}
@@ -466,6 +482,8 @@
               value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBE_NODE_HOST_NETWORK
               value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
@@ -617,6 +635,8 @@
               value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBE_NODE_HOST_NETWORK
               value: {{ .Values.cubeNode.hostNetwork | quote }}
+            - name: CUBELET_SHARED_MNT_PATHS
+              value: {{ include "cube.sharedMntPaths" . | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state

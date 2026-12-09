@@ -15,6 +15,8 @@
 STATE_DIR="${STATE_DIR:-/var/lib/cube-node-bootstrap}"
 HOST_ROOT="${HOST_ROOT:-}"
 NODE_PREP_READY_NAME="${NODE_PREP_READY_NAME:-node-prep-ready}"
+SHARED_MOUNTS_READY_NAME="${SHARED_MOUNTS_READY_NAME:-shared-mounts-ready}"
+NODE_PREP_BOOT_ID_FILE="${NODE_PREP_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PVM_HOST_READY_NAME="${PVM_HOST_READY_NAME:-pvm-host-ready}"
 EFFECTIVE_PVM_NAME="${EFFECTIVE_PVM_NAME:-effective-pvm}"
 PVM_MUTATING_NAME="${PVM_MUTATING_NAME:-pvm-mutating}"
@@ -39,6 +41,49 @@ node_prep_state_dir() {
 
 node_prep_ready_path() {
   node_prep_host_path "${STATE_DIR}/${NODE_PREP_READY_NAME}"
+}
+
+shared_mounts_ready_path() {
+  node_prep_host_path "${STATE_DIR}/${SHARED_MOUNTS_READY_NAME}"
+}
+
+node_prep_boot_id() {
+  tr -d '[:space:]' < "${NODE_PREP_BOOT_ID_FILE}" 2>/dev/null || true
+}
+
+# Canonical colon-separated absolute paths. Empty input or any invalid path fails.
+node_prep_normalize_shared_mnt_paths() {
+  raw="$1"
+  [ -n "$raw" ] || return 1
+  oldifs=$IFS
+  IFS=:
+  set -f
+  # shellcheck disable=SC2086
+  set -- $raw
+  set +f
+  IFS=$oldifs
+  out=""
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+      p="${p%/}"
+    done
+    case "$p" in
+      /*) ;;
+      *) return 1 ;;
+    esac
+    [ "$p" != "/" ] || return 1
+    case "$p" in
+      *"/../"*|*/..) return 1 ;;
+    esac
+    if [ -n "$out" ]; then
+      out="${out}:${p}"
+    else
+      out="$p"
+    fi
+  done
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
 }
 
 pvm_host_ready_path() {
@@ -271,7 +316,48 @@ node_prep_host_sentinel_is_ready() {
     export PVM_ENABLED KERNEL_BOOT_ARGS DESIRED_KERNEL_PATTERN
     pvm_host_fingerprint_matches_file || return 1
   fi
+  if [ -n "${CUBELET_SHARED_MNT_PATHS:-}" ]; then
+    shared_mounts_sentinel_is_ready || return 1
+  fi
   return 0
+}
+
+shared_mounts_sentinel_is_ready() {
+  want="$(node_prep_normalize_shared_mnt_paths "${CUBELET_SHARED_MNT_PATHS:-}")" || return 1
+  ready="$(shared_mounts_ready_path)"
+  [ -f "$ready" ] || return 1
+  version="$(sed -n 's/^version=//p' "$ready")"
+  boot_id="$(sed -n 's/^boot_id=//p' "$ready")"
+  paths="$(sed -n 's/^paths=//p' "$ready")"
+  [ "$version" = "1" ] || return 1
+  [ -n "$boot_id" ] && [ "$boot_id" = "$(node_prep_boot_id)" ] || return 1
+  [ "$paths" = "$want" ] || return 1
+  return 0
+}
+
+write_shared_mounts_ready() {
+  paths="$(node_prep_normalize_shared_mnt_paths "$1")" || return 1
+  boot_id="$(node_prep_boot_id)"
+  [ -n "$boot_id" ] || return 1
+  dir="$(node_prep_state_dir)"
+  mkdir -p "$dir"
+  ready="$(shared_mounts_ready_path)"
+  tmp="${ready}.tmp"
+  {
+    printf 'version=1\n'
+    printf 'boot_id=%s\n' "$boot_id"
+    printf 'paths=%s\n' "$paths"
+  } > "$tmp"
+  mv -f "$tmp" "$ready"
+  printf '[node-prep] wrote %s\n' "$ready"
+}
+
+invalidate_shared_mounts_ready() {
+  ready="$(shared_mounts_ready_path)"
+  if [ -e "$ready" ] || [ -e "${ready}.tmp" ]; then
+    rm -f "$ready" "${ready}.tmp"
+    printf '[node-prep] invalidated %s\n' "$ready"
+  fi
 }
 
 invalidate_node_prep_ready() {
@@ -331,6 +417,7 @@ invalidate_pvm_gate_sentinels() {
   invalidate_node_prep_ready
   invalidate_pvm_host_ready
   invalidate_effective_pvm
+  invalidate_shared_mounts_ready
 }
 
 # Ports cube-node binds on the host under hostNetwork; the chart overrides this
