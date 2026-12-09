@@ -32,6 +32,14 @@ func Init(conf *Conf) {
 	}
 	CubeLog.SetVersion(version.ShowVersion())
 
+	if conf.Console {
+		console := &CubeLog.ConsoleWriter{}
+		CubeLog.SetOutput(console)
+		CubeLog.SetTraceOutput(console)
+		CubeLog.GetLogger("onion").SetOutput(console)
+		return
+	}
+
 	logPath := conf.Path
 	if logPath == "" {
 		logPath = "/data/log/" + conf.Module
