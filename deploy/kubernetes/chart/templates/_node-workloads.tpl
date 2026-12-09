@@ -464,6 +464,8 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
@@ -613,6 +615,8 @@
           env:
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
+            - name: CUBE_NODE_HOST_NETWORK
+              value: {{ .Values.cubeNode.hostNetwork | quote }}
             {{- include "cube.alwaysHostPortEnv" . | nindent 12 }}
           volumeMounts:
             - name: bootstrap-state
