@@ -658,3 +658,45 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 	log.G(ctx).Warnf("idle candidate deferred for %s: %v", cb.ID, err)
 	r.rescheduleFailure(cb, t, gen, exited || idleStateIs(cb, cubebox.ContainerState_CONTAINER_EXITED))
 }
+
+// checkIdleAction is called under the sandbox lifecycle lock immediately before
+// admitting an idle action. It rechecks node, policy, interface and activity;
+// this is an admission point, not a promise that packets cannot arrive later.
+func (r *idleObserver) checkIdleAction(cb *cubeboxstore.CubeBox, annotations map[string]string, allowExited bool) error {
+	if r == nil || cb == nil || r.read == nil || r.now == nil {
+		return errors.New("idle observer unavailable")
+	}
+	if annotations[idleNodeKey] == "" || annotations[idleNodeKey] != r.node {
+		return errors.New("idle node changed")
+	}
+	state, ok := idleContainerState(cb)
+	if !ok || (state != cubebox.ContainerState_CONTAINER_RUNNING && !(allowExited && state == cubebox.ContainerState_CONTAINER_EXITED)) {
+		return errors.New("sandbox no longer eligible for idle action")
+	}
+	t := r.timerFor(cb, false)
+	if t == nil {
+		return errors.New("idle timer unavailable")
+	}
+	t.mu.Lock()
+	policy, gen, base, window, idx := t.policyID, t.gen, t.baseMonoNS, t.timeoutSeconds, t.ifindex
+	valid := !t.disarmed && window >= 0 && policy != "" && policy == annotations[idlePolicyKey]
+	t.mu.Unlock()
+	if !valid {
+		return errors.New("idle policy changed")
+	}
+	currentIdx, last, err := r.read(cb.ID)
+	now := r.now()
+	if err != nil || currentIdx == 0 || currentIdx != idx || now == 0 || base > now || last > now {
+		return errors.New("idle activity unavailable or interface changed")
+	}
+	t.mu.Lock()
+	unchanged := !t.disarmed && t.gen == gen
+	t.mu.Unlock()
+	if !unchanged {
+		return errors.New("idle timer changed")
+	}
+	if now-max(base, last) < uint64(window)*uint64(time.Second) {
+		return errors.New("sandbox became active")
+	}
+	return nil
+}

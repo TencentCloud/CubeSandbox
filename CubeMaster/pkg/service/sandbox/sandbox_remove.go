@@ -316,3 +316,20 @@ func stampDestroyStorageBackend(ctx context.Context, sandboxID string, req *cube
 		req.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
 }
+
+// destroyIdleRunningLocked never falls back to an unguarded action on old nodes.
+func destroyIdleRunningLocked(ctx context.Context, endpoint string, req *cubebox.DestroyCubeSandboxRequest) error {
+	req.Annotations[constants.CubeAnnotationsUpdateAction] = cubebox.UpdateActionIdleDestroy
+	rsp, err := cubelet.Update(ctx, endpoint, &cubebox.UpdateCubeSandboxRequest{RequestID: req.RequestID, SandboxID: req.SandboxID, Annotations: req.Annotations})
+	if err != nil {
+		return err
+	}
+	if rsp == nil || rsp.GetRet() == nil {
+		return errors.New("cubelet idle delete response is nil")
+	}
+	if code := rsp.GetRet().GetRetCode(); code != cubeleterrorcode.ErrorCode_Success && code != cubeleterrorcode.ErrorCode_OK {
+		return ret.Err(errorcode.MasterCode(code), rsp.GetRet().GetRetMsg())
+	}
+	volrefcount.ApplyFromExtInfo(ctx, rsp.GetExtInfo())
+	return nil
+}

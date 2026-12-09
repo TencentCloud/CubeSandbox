@@ -272,6 +272,12 @@ When `ratio > 0` and a node lacks free quota at resume time, resume returns **`H
 
 ---
 
+## Idle-action admission and rolling upgrades
+
+Cubelet rechecks the local idle policy, network interface and activity timestamp under its sandbox lifecycle lock before admitting an automatic pause or delete. If traffic has resumed or the evidence is unavailable, the action is deferred and Master keeps the running route. A rejected automatic pause also releases its unused pause reservation. Explicit user pause/delete operations keep their existing behavior.
+
+Upgrade Cubelets before CubeMaster to enable this guard across the cluster. The new Master sends dedicated guarded actions; older Cubelets reject them rather than silently performing an unguarded operation. Automatic reclamation on those nodes is deferred until they are upgraded. The check is an admission boundary, not a guarantee against traffic arriving afterwards; activity timestamps retain CubeVS's existing update granularity.
+
 ## Next Steps
 
 - [Lifecycle Webhooks](./webhooks.md) — subscribe to sandbox created, resumed, paused, checkpointed, updated, and killed events.
