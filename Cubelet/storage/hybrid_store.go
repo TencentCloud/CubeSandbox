@@ -1353,44 +1353,19 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 	return metrics, nil
 }
 
-func (s *HybridStore) Close(ctx context.Context) error {
+// Close releases Cubelet's in-memory device tracking without detaching kernel
+// block devices. Running sandboxes (containerd-shim-cube-rs) and cubestord
+// outlive Cubelet restarts, so detaching attached NVMe/NBD devices here would
+// pull memory mappings and rootfs disks out from under live VMs. A restarted
+// Cubelet rediscovers surviving attachments on demand via findDevice.
+func (s *HybridStore) Close(_ context.Context) error {
 	if s == nil {
 		return nil
 	}
-	// Snapshot our attachments, then release the map lock: Close must not hold
-	// devMu across subprocess calls, or every concurrent attach would block on
-	// shutdown. Names are re-checked per object under their own name lock.
 	s.devMu.Lock()
-	pending := make(map[string]string, len(s.ownedDevice))
-	for name, device := range s.ownedDevice {
-		pending[name] = device
-	}
+	clear(s.ownedDevice)
+	clear(s.unattached)
+	clear(s.bindings)
 	s.devMu.Unlock()
-
-	var closeErr error
-	for name, device := range pending {
-		unlock := s.nameLocks.lock(name)
-		if !s.ownsDevice(name) {
-			// Another goroutine already detached it while we waited.
-			unlock()
-			continue
-		}
-		// Validate this exact worker rather than enumerating other devices.
-		actual, identityErr := s.deviceIdentity(device)
-		if identityErr != nil || actual.Name != name || actual.Socket != s.socketPath {
-			closeErr = errors.Join(closeErr, fmt.Errorf("cannot verify owned device %s for %s: %v", device, name, identityErr))
-			unlock()
-			continue
-		}
-		// cubestorcli nbd detach flushes the block device before NBD_DISCONNECT
-		// and waits for cubestord to release the local file lock.
-		if _, err := s.detachDevice(ctx, name, device); err != nil {
-			closeErr = errors.Join(closeErr, fmt.Errorf("detach cubestor object %s: %w", name, err))
-			unlock()
-			continue
-		}
-		s.forgetDevice(name)
-		unlock()
-	}
-	return closeErr
+	return nil
 }
