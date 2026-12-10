@@ -65,3 +65,4 @@ lang: en-US
 | [OMA: Architecture and Secure Execution Plane of a Cloud Managed Agents Platform](./oma.md) | Master Zhang's Blog | 2026-11-06 | agent, managed-agents, security, architecture |
 | [Yuxi: Sandbox Resource Management for a Multi-Tenant Agent Platform](./yuxi.md) | Zhang Wenjie | 2026-11-20 | agent, multi-tenant, pause-resume, density |
 | [AnyDev: Gateway, Network, Storage, and Blue-Green Upgrades for a Multi-Tenant Sandbox Platform](./anydev.md) | Liao Xiyou, Chang Zhenhua | 2026-11-20 | agent, multi-tenant, gateway, blue-green-deployment |
+| [Apache ShenYu: Reviving Stalled Community PRs with Sandboxed Maintenance Agents](./apache-shenyu-maintenance-agents.md) | ycf-76 | 2026-12-10 | agent, ci, e2b-compat, snapshot |
