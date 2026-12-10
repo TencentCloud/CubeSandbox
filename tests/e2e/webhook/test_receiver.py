@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ast
 import base64
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -177,6 +178,46 @@ class ReceiverTest(unittest.TestCase):
                 post(3)
                 self.assertEqual(results[-1], 507)
                 self.assertEqual(len(output.read_text().splitlines()), 3)
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+                process.stdout.close()
+
+    def test_required_signature_verifies_e2b_v1_when_secret_configured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, mode = Path(directory) / "requests.jsonl", Path(directory) / "mode"
+            mode.write_text("require-signature")
+            secret = "whsec_receiver_test"
+            process = subprocess.Popen([
+                sys.executable, str(Path(__file__).with_name("receiver.py")),
+                "--port", "0", "--output", str(output), "--mode-file", str(mode),
+                "--secret", secret, "--fsync",
+            ], stdout=subprocess.PIPE, text=True)
+            try:
+                address = ast.literal_eval(process.stdout.readline().removeprefix("listening "))
+                raw_body = b'{"id":"evt-signed","sandbox_id":"sb-1"}'
+                valid_sig = base64.b64encode(hashlib.sha256(secret.encode("utf-8") + raw_body).digest()).decode("ascii").rstrip("=")
+
+                def post(headers=None):
+                    conn = http.client.HTTPConnection(*address, timeout=3)
+                    try:
+                        conn.request("POST", "/", raw_body, headers or {})
+                        return conn.getresponse().status
+                    finally:
+                        conn.close()
+
+                self.assertEqual(post(), 401)
+                self.assertEqual(post({"e2b-signature": valid_sig, "e2b-signature-version": "v2"}), 401)
+                self.assertEqual(post({"e2b-signature": "wrong", "e2b-signature-version": "v1"}), 401)
+                self.assertEqual(post({"e2b-signature": valid_sig, "e2b-signature-version": "v1"}), 204)
+
+                rows = [json.loads(line) for line in output.read_text().splitlines()]
+                self.assertEqual([row["rejection_reason"] for row in rows], [
+                    "signature_headers_missing",
+                    "unsupported_signature_version",
+                    "signature_mismatch",
+                    None,
+                ])
             finally:
                 process.terminate()
                 process.wait(timeout=5)

@@ -72,6 +72,8 @@ webhooks:
 | `subscriptions[].enabled` | `false` | 布尔值 | 单条订阅开关，**需与全局 `enabled` 同时为 `true` 才生效** |
 | `subscriptions[].url` | 必填 | ≤ 4096 字节 | 接收端地址。默认仅允许公网 HTTPS，禁止包含用户名密码或 `#fragment` |
 | `subscriptions[].events` | 必填 | 1–6 个不重复事件名 | 精确匹配完整事件名，不支持通配符 |
+| `subscriptions[].secret` | 未设置 | 1–4096 字节，有效 UTF-8 且无控制字符 | 可选内联 E2B `v1` 签名密钥（与 `secret_env` 互斥） |
+| `subscriptions[].secret_env` | 未设置 | 合法环境变量名（`[A-Za-z_][A-Za-z0-9_]*`） | 可选通过环境变量读取 E2B `v1` 签名密钥（与 `secret` 互斥；全局与单条订阅同时启用时须解析为非空合法值） |
 | `request_timeout` | `5s` | `1ms`–`1m` | 单次 HTTP 投递（含建连、发请求、读响应）的总超时时间 |
 | `max_attempts` | `3` | `1`–`1000` | 单条通知的最大尝试次数（包含首次投递） |
 | `workers` | `4` | `1`–`32` | 每台 Master 的并发投递工作协程数 |
@@ -168,6 +170,22 @@ CubeSandbox 共提供 **6 种**沙箱生命周期事件，订阅时必须填写�
 | `Content-Type` | 固定为 `application/json` |
 | `e2b-webhook-id` | 配置中的订阅 `id` |
 | `e2b-delivery-id` | 本次投递尝试的随机 UUID，**每次重试都会变化** |
+| `e2b-signature-version` | `"v1"`（仅当订阅配置了 `secret` 或 `secret_env` 时发送） |
+| `e2b-signature` | `base64.RawStdEncoding(SHA-256(secret + rawBody))`（去掉末尾 `=` 填充，仅当订阅配置了 `secret` 或 `secret_env` 时发送） |
+
+接收端验签示例（兼容 E2B `v1` 规范）：
+
+```python
+import base64, hashlib, hmac
+
+def verify_e2b_signature(secret: str, raw_body: bytes, version: str, signature: str) -> bool:
+    if version != "v1" or not signature:
+        return False
+    expected = base64.b64encode(
+        hashlib.sha256(secret.encode("utf-8") + raw_body).digest()
+    ).decode("ascii").rstrip("=")
+    return hmac.compare_digest(expected, signature)
+```
 
 ### 公共信封字段（`v2` 格式）
 
@@ -295,7 +313,7 @@ Webhook 采用与 E2B `v2` 兼容的 JSON 结构（不承诺所有字段与托�
 
 ### 2. 安全与鉴权限制
 
-- **无签名与认证机制**：当前版本不支持配置 secret、`e2b-signature` 或自定义认证 Header，请求头里的 ID 不能用于验证发送方身份。若接收端强制要求验签，当前版本暂不兼容；建议在网络层通过内网隔离、来源 IP 白名单或网关鉴权进行保护。
+- **可选 E2B `v1` 签名验签**：按订阅配置 `secret` 或 `secret_env` 后会附加 `e2b-signature-version: v1` 与 `e2b-signature`（`base64.RawStdEncoding(SHA-256(secret + rawBody))`）。未配置密钥的订阅不发送签名 Header，普通 ID 不能验证发送方身份。密钥仅保存在 HTTP `Sender` 内存快照中（绝不写入 `DeliveryTask` 或 `DeliveryStore`），并在配置日志和 JSON 诊断中脱敏。
 - **严格的防 SSRF 出网策略**：
   - 公网目标强制使用 HTTPS，并校验 TLS 证书与主机名；
   - 访问私网或回环地址（包括 HTTPS）必须显式配置匹配的 `allowed_cidrs`；

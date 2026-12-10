@@ -31,13 +31,15 @@ var reservedPrefixes = func() []netip.Prefix {
 }()
 
 type Sender struct {
-	client    *http.Client
-	transport *http.Transport
-	allowHTTP bool
-	timeout   time.Duration
-	allowed   []netip.Prefix
-	lookup    func(context.Context, string) ([]net.IPAddr, error)
-	dial      func(context.Context, string, string) (net.Conn, error)
+	client       *http.Client
+	transport    *http.Transport
+	allowHTTP    bool
+	timeout      time.Duration
+	allowed      []netip.Prefix
+	secrets      map[string]string
+	secretFailed map[string]bool
+	lookup       func(context.Context, string) ([]net.IPAddr, error)
+	dial         func(context.Context, string, string) (net.Conn, error)
 }
 type SendResult struct {
 	Succeeded bool
@@ -58,6 +60,25 @@ func NewSender(c config.WebhookConf) *Sender {
 		p, e := netip.ParsePrefix(v)
 		if e == nil {
 			s.allowed = append(s.allowed, p)
+		}
+	}
+	for _, sub := range c.Subscriptions {
+		if !sub.Enabled || (sub.Secret == "" && sub.SecretEnv == "") {
+			continue
+		}
+		sec, err := sub.ResolveSecret()
+		if err != nil {
+			if s.secretFailed == nil {
+				s.secretFailed = make(map[string]bool)
+			}
+			s.secretFailed[sub.ID] = true
+			continue
+		}
+		if sec != "" {
+			if s.secrets == nil {
+				s.secrets = make(map[string]string)
+			}
+			s.secrets[sub.ID] = sec
 		}
 	}
 	s.transport = &http.Transport{Proxy: nil, DialContext: s.dialContext, MaxConnsPerHost: c.Workers, MaxIdleConns: c.Workers, MaxIdleConnsPerHost: c.Workers, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: c.RequestTimeout, ResponseHeaderTimeout: c.RequestTimeout, MaxResponseHeaderBytes: 16 * 1024, DisableCompression: true}
@@ -141,12 +162,16 @@ func (s *Sender) Send(ctx context.Context, t DeliveryTask, deliveryID string) (r
 			count("http", "success")
 		}
 	}()
+	if s.secretFailed[t.SubscriptionID] {
+		return SendResult{Summary: FailureSummary{Code: "signing_failed"}}
+	}
 	u, err := config.ValidateWebhookURL(t.Target, s.allowHTTP)
 	if err != nil {
 		return SendResult{Summary: FailureSummary{Code: "address_rejected"}}
 	}
 	ctx = context.WithValue(ctx, plainHTTPKey{}, u.Scheme == "http")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.Target, bytes.NewReader(t.Event.Body()))
+	body := t.Event.Body()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.Target, bytes.NewReader(body))
 	if err != nil {
 		return SendResult{Summary: FailureSummary{Code: "invalid_request"}}
 	}
@@ -157,6 +182,10 @@ func (s *Sender) Send(ctx context.Context, t DeliveryTask, deliveryID string) (r
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("e2b-webhook-id", t.SubscriptionID)
 	req.Header.Set("e2b-delivery-id", deliveryID)
+	if secret := s.secrets[t.SubscriptionID]; secret != "" {
+		req.Header.Set(HeaderSignatureVersion, SignatureVersionV1)
+		req.Header.Set(HeaderSignature, SignPayloadV1(secret, body))
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		code := "transport_error"

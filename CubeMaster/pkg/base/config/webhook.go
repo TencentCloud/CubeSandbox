@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/netip"
 	"net/url"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -36,10 +37,64 @@ type WebhookStoreConf struct {
 	MaxRecords int `yaml:"max_records"`
 }
 type WebhookSubscription struct {
-	ID      string   `yaml:"id"`
-	Enabled bool     `yaml:"enabled"`
-	URL     string   `yaml:"url"`
-	Events  []string `yaml:"events"`
+	ID        string   `yaml:"id"`
+	Enabled   bool     `yaml:"enabled"`
+	URL       string   `yaml:"url"`
+	Events    []string `yaml:"events"`
+	Secret    string   `yaml:"secret,omitempty"`
+	SecretEnv string   `yaml:"secret_env,omitempty"`
+}
+
+func (s WebhookSubscription) String() string { return "[webhook subscription redacted]" }
+func (s WebhookSubscription) MarshalJSON() ([]byte, error) {
+	return []byte(`"[webhook subscription redacted]"`), nil
+}
+
+// ResolveSecret returns the configured signing secret for this subscription,
+// or ("", nil) when signing is not configured. Inline secret and secret_env
+// are mutually exclusive.
+func (s WebhookSubscription) ResolveSecret() (string, error) {
+	if s.Secret != "" && s.SecretEnv != "" {
+		return "", ErrWebhookConfig
+	}
+	if s.Secret != "" {
+		if !validWebhookSecret(s.Secret) {
+			return "", ErrWebhookConfig
+		}
+		return s.Secret, nil
+	}
+	if s.SecretEnv != "" {
+		if !validEnvVarName(s.SecretEnv) {
+			return "", ErrWebhookConfig
+		}
+		v, ok := os.LookupEnv(s.SecretEnv)
+		if !ok || !validWebhookSecret(v) {
+			return "", ErrWebhookConfig
+		}
+		return v, nil
+	}
+	return "", nil
+}
+
+func validWebhookSecret(s string) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= 4096 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func validEnvVarName(s string) bool {
+	if len(s) == 0 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if i == 0 {
+			if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_') {
+				return false
+			}
+		} else if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func DefaultWebhookConf() WebhookConf {
@@ -97,6 +152,22 @@ func (c WebhookConf) Validate() error {
 		seen[sub.ID] = true
 		if _, err := ValidateWebhookURL(sub.URL, c.AllowHTTP); err != nil {
 			return ErrWebhookConfig
+		}
+		if sub.Secret != "" && sub.SecretEnv != "" {
+			return ErrWebhookConfig
+		}
+		if sub.Secret != "" && !validWebhookSecret(sub.Secret) {
+			return ErrWebhookConfig
+		}
+		if sub.SecretEnv != "" {
+			if !validEnvVarName(sub.SecretEnv) {
+				return ErrWebhookConfig
+			}
+			if c.Enabled && sub.Enabled {
+				if _, err := sub.ResolveSecret(); err != nil {
+					return ErrWebhookConfig
+				}
+			}
 		}
 		events := map[string]bool{}
 		for _, e := range sub.Events {

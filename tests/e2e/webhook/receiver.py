@@ -9,6 +9,8 @@ Never use sensitive payloads: this evidence file deliberately contains bodies.
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -21,13 +23,26 @@ import threading
 from uuid import UUID
 
 
-def rejection(payload, headers, mode):
+def verify_signature_v1(secret, raw_body, version, signature):
+    if version != "v1":
+        return 401, "unsupported_signature_version"
+    expected = base64.b64encode(hashlib.sha256(secret.encode("utf-8") + raw_body).digest()).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(expected, signature):
+        return 401, "signature_mismatch"
+    return 204, None
+
+
+def rejection(payload, headers, mode, raw_body=b"", secret=None):
     if mode == "require-signature":
-        if not headers.get("e2b-signature") or not headers.get("e2b-signature-version"):
+        sig = headers.get("e2b-signature")
+        ver = headers.get("e2b-signature-version")
+        if not sig or not ver:
             return 401, "signature_headers_missing"
-        # This test receiver has no signing secret or cryptographic verifier.
-        # Never accept arbitrary headers as authenticated requests.
-        return 501, "signature_verifier_not_configured"
+        if not secret:
+            # This test receiver has no signing secret or cryptographic verifier.
+            # Never accept arbitrary headers as authenticated requests.
+            return 501, "signature_verifier_not_configured"
+        return verify_signature_v1(secret, raw_body, ver, sig)
     if mode == "strict-execution":
         try:
             UUID(payload.get("sandbox_execution_id", ""))
@@ -42,7 +57,7 @@ def rejection(payload, headers, mode):
     return 204, None
 
 
-def serve(host, port, output, mode_file, limit, durable=False, workers=1, slow_seconds=10):
+def serve(host, port, output, mode_file, limit, durable=False, workers=1, slow_seconds=10, secret=None):
     attempts = {}
     lock = threading.Lock()
 
@@ -105,7 +120,7 @@ def serve(host, port, output, mode_file, limit, durable=False, workers=1, slow_s
                     status = (503 if attempts[event_id] == 1 else 204) if mode == "retry-once" else (204 if mode == "slow" else None)
                     reason = None
                     if mode in {"require-signature", "strict-execution"}:
-                        status, reason = rejection(payload, self.headers, mode)
+                        status, reason = rejection(payload, self.headers, mode, raw_body=body, secret=secret)
                     output.write(json.dumps({
                         "active_requests": self.server.active,
                         "received_at": datetime.now(timezone.utc).isoformat(),
@@ -156,6 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--limit", type=int, default=10000)
     parser.add_argument("--workers", type=int, default=1, help="bounded concurrent handlers (1–16)")
     parser.add_argument("--slow-seconds", type=float, default=10)
+    parser.add_argument("--secret", default=None, help="optional E2B v1 signing secret for require-signature mode")
     args = parser.parse_args()
     if not 1 <= args.workers <= 16 or not 0 < args.slow_seconds <= 60:
         parser.error("workers must be 1–16 and slow-seconds must be >0 and <=60")
@@ -163,4 +179,4 @@ if __name__ == "__main__":
         parser.error("limit must be positive")
     # Exclusive creation avoids overwriting previous evidence.
     with args.output.open("x", encoding="utf-8") as output:
-        serve(args.host, args.port, output, args.mode_file, args.limit, args.fsync, args.workers, args.slow_seconds)
+        serve(args.host, args.port, output, args.mode_file, args.limit, args.fsync, args.workers, args.slow_seconds, secret=args.secret)
