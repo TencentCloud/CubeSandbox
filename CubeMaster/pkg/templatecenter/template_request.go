@@ -169,6 +169,10 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 			containerAnnotations[k] = v
 		}
 	}
+	hostAliases, err := hostAliasesFromOverrides(req.ContainerOverrides)
+	if err != nil {
+		return nil, err
+	}
 	container := &types.Container{
 		Name:            "cubebox-name-0",
 		Image:           &types.ImageSpec{Image: artifact.ArtifactID, StorageMedia: imagev1.ImageStorageMediaType_ext4.String(), WritableLayerSize: req.WritableLayerSize, Annotations: imageAnnotations},
@@ -178,6 +182,7 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		Envs:            envs,
 		VolumeMounts:    volumeMounts,
 		DnsConfig:       dnsConfigOrNil(req.ContainerOverrides),
+		HostAliases:     hostAliases,
 		RLimit:          defaultRLimit(req.ContainerOverrides),
 		Resources:       resources,
 		SecurityContext: securityContext,
@@ -222,6 +227,46 @@ func dnsConfigOrNil(overrides *types.ContainerOverrides) *types.DNSConfig {
 		return nil
 	}
 	return overrides.DnsConfig
+}
+
+// hostAliasesFromOverrides copies template host aliases onto the stored sandbox
+// spec. Cubelet renders them into /etc/hosts at every start; they are not baked
+// into the rootfs image.
+func hostAliasesFromOverrides(overrides *types.ContainerOverrides) ([]*types.HostAlias, error) {
+	if overrides == nil || len(overrides.HostAliases) == 0 {
+		return nil, nil
+	}
+	out := make([]*types.HostAlias, 0, len(overrides.HostAliases))
+	for _, alias := range overrides.HostAliases {
+		if alias == nil {
+			continue
+		}
+		ip := strings.TrimSpace(alias.Ip)
+		if net.ParseIP(ip) == nil {
+			return nil, fmt.Errorf("invalid host alias ip %q", alias.Ip)
+		}
+		names := make([]string, 0, len(alias.Hostnames))
+		seen := make(map[string]struct{}, len(alias.Hostnames))
+		for _, name := range alias.Hostnames {
+			name = strings.TrimSpace(name)
+			if name == "" || strings.ContainsAny(name, " \t") || strings.Contains(name, ":") {
+				return nil, fmt.Errorf("invalid host alias hostname %q", name)
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+		if len(names) == 0 {
+			return nil, fmt.Errorf("host alias %s requires at least one hostname", ip)
+		}
+		out = append(out, &types.HostAlias{Ip: ip, Hostnames: names})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func envListToKeyValues(envs []string) []*types.KeyValue {

@@ -975,6 +975,57 @@ func TestGenerateTemplateCreateRequestAppliesDNSConfigOverride(t *testing.T) {
 	}
 }
 
+func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		TemplateID:        "template-1",
+		WritableLayerSize: "20Gi",
+		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
+		NetworkType:       cubeboxv1.NetworkType_tap.String(),
+		ContainerOverrides: &types.ContainerOverrides{
+			HostAliases: []*types.HostAlias{{
+				Ip:        " 10.0.0.8 ",
+				Hostnames: []string{" registry.internal ", "registry.internal", "git.internal"},
+			}},
+		},
+	}
+	artifact := &models.RootfsArtifact{
+		ArtifactID:              "artifact-1",
+		TemplateSpecFingerprint: "fingerprint-1",
+		Ext4SHA256:              "sha256-1",
+		Ext4SizeBytes:           1024,
+		DownloadToken:           "token-1",
+	}
+	got, err := generateTemplateCreateRequest(context.Background(), req, artifact, DockerImageConfig{}, "http://master.example")
+	if err != nil {
+		t.Fatalf("generateTemplateCreateRequest failed: %v", err)
+	}
+	want := []*types.HostAlias{{
+		Ip:        "10.0.0.8",
+		Hostnames: []string{"registry.internal", "git.internal"},
+	}}
+	if !reflect.DeepEqual(got.Containers[0].HostAliases, want) {
+		t.Fatalf("HostAliases=%+v, want %+v", got.Containers[0].HostAliases, want)
+	}
+}
+
+func TestGenerateTemplateCreateRequestRejectsHostAlias(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		TemplateID:        "template-1",
+		WritableLayerSize: "20Gi",
+		ContainerOverrides: &types.ContainerOverrides{
+			HostAliases: []*types.HostAlias{{Ip: "not-an-ip", Hostnames: []string{"registry.internal"}}},
+		},
+	}
+	artifact := &models.RootfsArtifact{ArtifactID: "artifact-1", DownloadToken: "token-1"}
+	if _, err := generateTemplateCreateRequest(context.Background(), req, artifact, DockerImageConfig{}, "http://master.example"); err == nil {
+		t.Fatal("expected invalid host alias ip to fail")
+	}
+}
+
 func TestGenerateTemplateCreateRequestClonesCubeNetworkRules(t *testing.T) {
 	allowInternetAccess := false
 	sni := "sni.example.com"

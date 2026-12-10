@@ -2086,10 +2086,14 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 		Command:             []string{"/bin/sh", "-c"},
 		Args:                []string{"sleep infinity"},
 		DNS:                 []string{"8.8.8.8", "1.1.1.1"},
-		AllowOut:            []string{"172.67.0.0/16"},
-		DenyOut:             []string{"10.0.0.0/8"},
-		Backend:             "s3",
-		User:                "1000:1000",
+		Hosts: []TemplateHost{{
+			IP:        "10.0.0.8",
+			Hostnames: []string{"registry.internal"},
+		}},
+		AllowOut: []string{"172.67.0.0/16"},
+		DenyOut:  []string{"10.0.0.0/8"},
+		Backend:  "s3",
+		User:     "1000:1000",
 	})
 	if err != nil {
 		t.Fatalf("BuildTemplate returned error: %v", err)
@@ -2112,6 +2116,18 @@ func TestBuildTemplateForwardsCreateFromImageOptions(t *testing.T) {
 	assertStringSlice(t, got["command"], []string{"/bin/sh", "-c"})
 	assertStringSlice(t, got["args"], []string{"sleep infinity"})
 	assertStringSlice(t, got["dns"], []string{"8.8.8.8", "1.1.1.1"})
+	hosts, ok := got["hosts"].([]any)
+	if !ok || len(hosts) != 1 {
+		t.Fatalf("hosts=%#v", got["hosts"])
+	}
+	host, ok := hosts[0].(map[string]any)
+	if !ok {
+		t.Fatalf("hosts[0]=%#v", hosts[0])
+	}
+	if host["ip"] != "10.0.0.8" {
+		t.Fatalf("hosts[0].ip=%#v", host["ip"])
+	}
+	assertStringSlice(t, host["hostnames"], []string{"registry.internal"})
 	assertStringSlice(t, got["allowOut"], []string{"172.67.0.0/16"})
 	assertStringSlice(t, got["denyOut"], []string{"10.0.0.0/8"})
 	assertStringSlice(t, got["env"], []string{"A=1"})

@@ -633,6 +633,41 @@ func TestParseContainerOverridesDNS(t *testing.T) {
 	}
 }
 
+func TestParseContainerOverridesHost(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{
+		"--host", "registry.internal,git.internal:10.0.0.8",
+		"--host", "registry.internal:10.0.0.8",
+		"--host", "v6.internal:[2001:db8::1]",
+	})
+	overrides, err := parseContainerOverrides(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if overrides == nil || len(overrides.HostAliases) != 2 {
+		t.Fatalf("HostAliases=%+v", overrides)
+	}
+	if overrides.HostAliases[0].Ip != "10.0.0.8" {
+		t.Fatalf("ip=%q", overrides.HostAliases[0].Ip)
+	}
+	if !reflect.DeepEqual(overrides.HostAliases[0].Hostnames, []string{"registry.internal", "git.internal"}) {
+		t.Fatalf("hostnames=%v", overrides.HostAliases[0].Hostnames)
+	}
+	if overrides.HostAliases[1].Ip != "2001:db8::1" || overrides.HostAliases[1].Hostnames[0] != "v6.internal" {
+		t.Fatalf("ipv6 alias=%+v", overrides.HostAliases[1])
+	}
+}
+
+func TestParseContainerOverridesRejectsInvalidHost(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{"--host", "registry.internal:not-an-ip"})
+	overrides, err := parseContainerOverrides(ctx)
+	if err == nil {
+		t.Fatal("expected error for invalid host")
+	}
+	if overrides != nil {
+		t.Fatalf("expected overrides to be nil on invalid host, got %+v", overrides)
+	}
+}
+
 func TestParseContainerOverridesRejectsInvalidDNS(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--dns", "not-an-ip"})
 	overrides, err := parseContainerOverrides(ctx)

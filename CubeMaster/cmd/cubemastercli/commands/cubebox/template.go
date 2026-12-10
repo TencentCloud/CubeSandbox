@@ -936,6 +936,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringSliceFlag{Name: "env", Usage: "set environment variable, KEY=VALUE format; repeat for multiple envs. Merged over the image ENV (same key overrides, like docker run -e)"},
 		cli.StringFlag{Name: "user", Usage: "container user for the template build and later sandboxes: uid, uid:gid, username, or username:gid (gid must be numeric). Omit to keep the default root user"},
 		cli.StringSliceFlag{Name: "dns", Usage: "set container DNS nameserver; repeat for multiple servers"},
+		cli.StringSliceFlag{Name: "host", Usage: "extra /etc/hosts entry as hostname:ip; repeat to add names. Several names can share one address with commas. IPv6 addresses use brackets, e.g. --host registry.internal:10.0.0.8 --host git.internal:[2001:db8::1]"},
 		cli.IntFlag{Name: "probe", Usage: "enable HTTP GET probe on the specified port (e.g. --probe 9000); sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
 		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set"},
 		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
@@ -1770,11 +1771,84 @@ func parseCreateFromImageQos(c *cli.Context) (*qos.Config, error) {
 	return configured, nil
 }
 
+// parseHostAliasFlags accepts hostname:ip, comma-separated names sharing one
+// address, and bracketed IPv6 (name:[2001:db8::1]). Repeated flags for the
+// same IP are merged.
+func parseHostAliasFlags(values []string) ([]*types.HostAlias, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	order := make([]string, 0, len(values))
+	byIP := make(map[string]*types.HostAlias, len(values))
+	for _, value := range values {
+		names, ip, err := splitHostAliasFlag(value)
+		if err != nil {
+			return nil, err
+		}
+		alias, ok := byIP[ip]
+		if !ok {
+			alias = &types.HostAlias{Ip: ip}
+			byIP[ip] = alias
+			order = append(order, ip)
+		}
+		seen := make(map[string]struct{}, len(alias.Hostnames))
+		for _, name := range alias.Hostnames {
+			seen[name] = struct{}{}
+		}
+		for _, name := range names {
+			if _, exists := seen[name]; exists {
+				continue
+			}
+			seen[name] = struct{}{}
+			alias.Hostnames = append(alias.Hostnames, name)
+		}
+	}
+	out := make([]*types.HostAlias, 0, len(order))
+	for _, ip := range order {
+		out = append(out, byIP[ip])
+	}
+	return out, nil
+}
+
+func splitHostAliasFlag(value string) ([]string, string, error) {
+	value = strings.TrimSpace(value)
+	var namesPart, ip string
+	if idx := strings.Index(value, ":["); idx >= 0 && strings.HasSuffix(value, "]") {
+		namesPart = value[:idx]
+		ip = value[idx+2 : len(value)-1]
+	} else {
+		idx := strings.LastIndex(value, ":")
+		if idx <= 0 || idx == len(value)-1 {
+			return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+		}
+		namesPart = value[:idx]
+		ip = value[idx+1:]
+	}
+	if net.ParseIP(strings.TrimSpace(ip)) == nil {
+		return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+	}
+	ip = strings.TrimSpace(ip)
+	rawNames := strings.Split(namesPart, ",")
+	names := make([]string, 0, len(rawNames))
+	for _, name := range rawNames {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.ContainsAny(name, " \t") || strings.Contains(name, ":") {
+			return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+	}
+	return names, ip, nil
+}
+
 func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) {
 	cmds := c.StringSlice("cmd")
 	args := c.StringSlice("arg")
 	rawEnvs := c.StringSlice("env")
 	dnsServers := c.StringSlice("dns")
+	hostFlags := c.StringSlice("host")
 	probePort := c.Int("probe")
 	probeTimeout := c.Duration("probe-timeout")
 	cpuMillicores := c.Int("cpu")
@@ -1783,7 +1857,7 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 	kernelCmdline := c.StringSlice("kernel-cmdline-append")
 	user := strings.TrimSpace(c.String("user"))
 
-	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
+	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && len(hostFlags) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
 		return nil, nil
 	}
 
@@ -1812,6 +1886,11 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 		overrides.DnsConfig = &types.DNSConfig{Servers: dnsServers}
 	}
+	hostAliases, err := parseHostAliasFlags(hostFlags)
+	if err != nil {
+		return nil, err
+	}
+	overrides.HostAliases = hostAliases
 	if c.IsSet("cpu") || c.IsSet("memory") {
 		overrides.Resources = &types.Resource{
 			Cpu: fmt.Sprintf("%dm", cpuMillicores),
