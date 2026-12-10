@@ -449,10 +449,16 @@ func TestCommitRootfsForVsCommitPauseRootfsForCubestorFollow(t *testing.T) {
 	_, err = CommitPauseRootfsFor(context.Background(), cow.BackendCubestor, src, "snap-pause")
 	require.NoError(t, err)
 
+	tplCtx := WithCubestorPriority(context.Background(), CubestorPriorityTemplate)
+	_, err = CommitRootfsFor(tplCtx, cow.BackendCubestor, src, "tpl-commit")
+	require.NoError(t, err)
+
 	joined := strings.Join(*calls, "\n")
-	require.Contains(t, joined, "clone sb-1-rootfs-gen0 tpl-snap-live-rootfs")
-	require.NotContains(t, joined, "clone --follow true sb-1-rootfs-gen0 tpl-snap-live-rootfs")
-	require.Contains(t, joined, "clone --follow true sb-1-rootfs-gen0 tpl-snap-pause-rootfs")
+	require.Contains(t, joined, "clone --priority 10 sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.NotContains(t, joined, "clone --follow true --priority 10 sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.Contains(t, joined, "clone --follow true --priority 20 sb-1-rootfs-gen0 tpl-snap-pause-rootfs")
+	require.Contains(t, joined, "clone --priority 30 sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
+	require.NotContains(t, joined, "clone --follow true --priority 30 sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
 }
 
 func TestFlushObjectCacheForDispatchesToCubestorAndNoOpsElsewhere(t *testing.T) {
