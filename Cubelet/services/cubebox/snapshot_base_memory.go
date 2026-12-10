@@ -265,6 +265,7 @@ func preparePauseMemoryArtifact(
 	memorySizeBytes uint64,
 	backend string,
 ) (*storage.CowSnapshotObject, string, error) {
+	ctx = storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeSnapshot)
 	stampLaunchMemoryAncestorOnce(cb, resolveLaunchAncestorSnapshotID(cb))
 	sandboxID := ""
 	if cb != nil {
@@ -334,6 +335,16 @@ func preparePauseMemoryArtifact(
 	return memoryObject, snapshotTypeSparseFull, nil
 }
 
+// commitCubestorVolumeType maps a CommitSandbox target ID to its Cubestor
+// reclaim priority class. Control-plane template commits use a "tpl-" ID
+// prefix, whereas user snapshots use "snap-".
+func commitCubestorVolumeType(templateID string) string {
+	if strings.HasPrefix(strings.TrimSpace(templateID), "tpl-") {
+		return storage.CubestorVolumeTypeTemplate
+	}
+	return storage.CubestorVolumeTypeCheckpoint
+}
+
 // prepareCommitMemoryArtifact returns the cubecow memory object that
 // cube-runtime (CommitSandbox) will write its memory snapshot into, plus
 // the snapshot type flag for this capture.
@@ -391,6 +402,9 @@ func prepareCommitMemoryArtifact(
 	memorySizeBytes uint64,
 	backend string,
 ) (*storage.CowSnapshotObject, string, error) {
+	if storage.CubestorVolumeTypeFromContext(ctx) == "" {
+		ctx = storage.WithCubestorVolumeType(ctx, commitCubestorVolumeType(templateID))
+	}
 	// ─── Tier 1: soft-dirty over previous-snapshot base ───────────────
 	baseMemoryObject, baseErr := resolveBaseMemoryObjectFn(ctx, cb, backend)
 	if baseErr == nil {

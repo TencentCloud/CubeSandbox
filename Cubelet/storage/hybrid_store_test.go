@@ -306,8 +306,8 @@ func TestCubestorDefaultMediumVolumeNamesByGeneration(t *testing.T) {
 		if volume.VolumeName != tc.name || volume.Gen != 0 {
 			t.Fatalf("volume = %+v, want name %q and gen 0", volume, tc.name)
 		}
-		if !slices.Contains(*calls, "create --size 8192 --name "+tc.name) {
-			t.Fatalf("cubestor CLI did not create %q: %v", tc.name, *calls)
+		if !slices.Contains(*calls, "create --size 8192 --name "+tc.name+" --type temporary") {
+			t.Fatalf("cubestor CLI did not create %q with --type temporary: %v", tc.name, *calls)
 		}
 	}
 
@@ -2072,7 +2072,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "snapshot rootfs omits follow because live sandbox keeps writing",
 			source:       "sb-live-rootfs-gen0",
-			wantContains: "clone sb-live-rootfs-gen0 tpl-snap-live-rootfs",
+			wantContains: "clone --type checkpoint sb-live-rootfs-gen0 tpl-snap-live-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-live-rootfs-gen0", "snap-live", false)
@@ -2082,7 +2082,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "pause rootfs passes follow true",
 			source:       "sb-paused-rootfs-gen0",
-			wantContains: "clone --follow true sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
+			wantContains: "clone --follow true --type snapshot sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-paused-rootfs-gen0", "snap-paused", true)
 				return err
@@ -2091,16 +2091,26 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "snapshot and pause memory pass follow true",
 			source:       "tpl-base-memory",
-			wantContains: "clone --follow true tpl-base-memory tpl-snap-mem-memory",
+			wantContains: "clone --follow true --type snapshot tpl-base-memory tpl-snap-mem-memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitTemplateMemory(ctx, "tpl-base-memory", "snap-mem", 8192)
 				return err
 			},
 		},
 		{
+			name:         "checkpoint memory propagates checkpoint type from context",
+			source:       "tpl-base-memory",
+			wantContains: "clone --follow true --type checkpoint tpl-base-memory tpl-ckpt-mem-memory",
+			invoke: func(s *HybridStore) error {
+				ckptCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint)
+				_, err := s.CommitTemplateMemory(ckptCtx, "tpl-base-memory", "ckpt-mem", 8192)
+				return err
+			},
+		},
+		{
 			name:         "restore and create rootfs pass follow true",
 			source:       "tpl-snap-src-rootfs",
-			wantContains: "clone --follow true tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
+			wantContains: "clone --follow true --type temporary tpl-snap-src-rootfs sb-sb1-rootfs-gen0",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CreateSandboxRootfsFromTemplate(ctx, "sb1", "snap-src", 0, 8192)
 				return err
@@ -2109,7 +2119,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "clone sandbox memory passes follow true",
 			source:       "tpl-snap-src-memory",
-			wantContains: "clone --follow true tpl-snap-src-memory sb-sb2-memory",
+			wantContains: "clone --follow true --type temporary tpl-snap-src-memory sb-sb2-memory",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CloneSandboxMemory(ctx, "sb2", "tpl-snap-src-memory")
 				return err
@@ -2118,7 +2128,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "template build rootfs omits follow because legacy capture resumes build VM",
 			source:       "tpl-tpl1-build-rootfs",
-			wantContains: "clone tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
+			wantContains: "clone --type template tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				cubestorTestImages(t, "tpl-tpl1-rootfs", 8192, s.sharedDir)
@@ -2142,6 +2152,71 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 			}
 			if tc.wantNoFollow && strings.Contains(joined, "--follow") {
 				t.Fatalf("unexpected --follow flag in:\n%s", joined)
+			}
+		})
+	}
+}
+
+func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
+	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+	ctx := context.Background()
+
+	cases := []struct {
+		name         string
+		wantContains string
+		invoke       func(s *HybridStore) error
+	}{
+		{
+			name:         "default medium uses temporary",
+			wantContains: "create --size 8192 --name sb-sb1-data --type temporary",
+			invoke: func(s *HybridStore) error {
+				_, err := s.CreateDefaultMediumVolume(ctx, "sb1", "data", 0, 8192)
+				return err
+			},
+		},
+		{
+			name:         "template build rootfs uses temporary",
+			wantContains: "create --size 8192 --name tpl-tpl1-build-rootfs --type temporary",
+			invoke: func(s *HybridStore) error {
+				_, err := s.CreateTemplateBuildRootfs(ctx, "tpl1", 8192)
+				return err
+			},
+		},
+		{
+			name:         "template memory uses template from context",
+			wantContains: "create --size 8192 --name tpl-tpl1-memory --type template",
+			invoke: func(s *HybridStore) error {
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate), "tpl1", 8192)
+				return err
+			},
+		},
+		{
+			name:         "checkpoint memory uses checkpoint from context",
+			wantContains: "create --size 8192 --name tpl-ckpt1-memory --type checkpoint",
+			invoke: func(s *HybridStore) error {
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeCheckpoint), "ckpt1", 8192)
+				return err
+			},
+		},
+		{
+			name:         "pause memory uses snapshot from context",
+			wantContains: "create --size 8192 --name tpl-pause1-memory --type snapshot",
+			invoke: func(s *HybridStore) error {
+				_, err := s.CreateMemoryVolume(WithCubestorVolumeType(ctx, CubestorVolumeTypeSnapshot), "pause1", 8192)
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, calls := newFakeCubestorStore(t)
+			if err := tc.invoke(store); err != nil {
+				t.Fatal(err)
+			}
+			joined := strings.Join(*calls, "\n")
+			if !strings.Contains(joined, tc.wantContains) {
+				t.Fatalf("missing expected create command %q in:\n%s", tc.wantContains, joined)
 			}
 		})
 	}

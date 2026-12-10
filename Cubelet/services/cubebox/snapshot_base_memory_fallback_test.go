@@ -493,3 +493,102 @@ func TestPrepareCommitAndPauseFallbackUseSparseFullAcrossBackends(t *testing.T) 
 		})
 	}
 }
+
+func TestPrepareMemoryArtifactCubestorVolumeTypes(t *testing.T) {
+	t.Run("create_paths", func(t *testing.T) {
+		installCommitMemoryTestHooks(t)
+		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cubestor-create"}}
+		resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return nil, ErrNoBaseMemoryForIncremental
+		}
+		resolveRestoreBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return nil, ErrNoBaseMemoryForIncremental
+		}
+		getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+			return nil, nil
+		}
+		commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+			t.Fatal("create path must not clone base memory")
+			return nil, nil
+		}
+
+		var volumeTypesSeen []string
+		createMemoryVolumeFor = func(gotCtx context.Context, gotBackend, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+			assert.Equal(t, cow.BackendCubestor, gotBackend)
+			volumeTypesSeen = append(volumeTypesSeen, storage.CubestorVolumeTypeFromContext(gotCtx))
+			return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
+		}
+
+		_, _, err := prepareCommitMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-commit", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		_, _, err = prepareCommitMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "tpl-commit", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		_, _, err = preparePauseMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-pause", "", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		_, _, err = prepareAppSnapshotMemoryArtifact(
+			context.Background(), log.G(context.Background()), cow.BackendCubestor, "tpl-app", 4096,
+		)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{
+			storage.CubestorVolumeTypeCheckpoint,
+			storage.CubestorVolumeTypeTemplate,
+			storage.CubestorVolumeTypeSnapshot,
+			storage.CubestorVolumeTypeTemplate,
+		}, volumeTypesSeen)
+	})
+
+	t.Run("incremental_clone_paths", func(t *testing.T) {
+		installCommitMemoryTestHooks(t)
+		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cubestor-clone"}}
+		cb.BindRestoreBase("snap-prev")
+		base := &storage.CowSnapshotObject{Name: "tpl-snap-prev-memory", Kind: storage.CowKindSnapshot, SizeBytes: 4096}
+		resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return base, nil
+		}
+		getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+			return &storage.CowSnapshotObject{Name: "sb-cubestor-clone-memory", Kind: storage.CowKindVolume, SizeBytes: 4096}, nil
+		}
+		createMemoryVolumeFor = func(context.Context, string, string, uint64) (*storage.CowSnapshotObject, error) {
+			t.Fatal("incremental path must not create empty memory volume")
+			return nil, nil
+		}
+
+		var volumeTypesSeen []string
+		commitMemoryFromBaseFor = func(gotCtx context.Context, gotBackend string, _ *storage.CowSnapshotObject, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+			assert.Equal(t, cow.BackendCubestor, gotBackend)
+			volumeTypesSeen = append(volumeTypesSeen, storage.CubestorVolumeTypeFromContext(gotCtx))
+			return &storage.CowSnapshotObject{Name: "cloned-" + id, Kind: storage.CowKindSnapshot}, nil
+		}
+
+		_, _, err := prepareCommitMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-commit-inc", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		_, _, err = prepareCommitMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "tpl-commit-inc", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		_, _, err = preparePauseMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-pause-inc", "snap-prev", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{
+			storage.CubestorVolumeTypeCheckpoint,
+			storage.CubestorVolumeTypeTemplate,
+			storage.CubestorVolumeTypeSnapshot,
+		}, volumeTypesSeen)
+	})
+}
