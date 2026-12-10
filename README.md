@@ -60,15 +60,15 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
       </a>
     </td>
     <td valign="top">
-      <strong>v0.9: Cubestor storage engine, cross-node fault recovery, dynamic resizing, K8s canary upgrades</strong><br/>
+      <strong>v0.9: Cubestor storage engine, cross-node fault recovery, dynamic resource scale-up, K8s canary upgrades</strong><br/>
       <b>Cubestor storage engine</b> — combines local disk I/O speed with cross-node pause/resume and pluggable shared backends<br/>
       <b>Cross-node fault recovery</b> — one-click evacuation &amp; rebuild on node failure and automatic recovery after host reboots<br/>
-      <b>Dynamic resource resize</b> — adjust CPU, memory, and disk size at sandbox creation without rebuilding templates<br/>
+      <b>Dynamic resource scale-up</b> — expand CPU, memory, and disk capacity at sandbox creation without rebuilding templates<br/>
       <b>K8s canary upgrades</b> — batched blue-green compute upgrades &amp; rollback with automatic sandbox protection; plus DAMON memory reclaim, live Volume mount, OTel tracing, and more<br/>
       <a href="./docs/changelog/v0.9.0.md">Changelog →</a> ·
       <a href="./docs/guide/cross-node-snapshot/cubestor.md">Cubestor →</a> ·
       <a href="./docs/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md">Benchmark →</a> ·
-      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic resize →</a> ·
+      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic scale-up →</a> ·
       <a href="./docs/guide/kubernetes/upgrade.md">K8s upgrade →</a>
     </td>
   </tr>
@@ -221,9 +221,9 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
       <a href="./docs/guide/node-operations.md#handle-a-down-node">Fault recovery →</a>
     </td>
     <td width="33%">
-      <strong>📐 Dynamic Resource Resize</strong><br/><br/>
-      Scale CPU, memory hotplug, and online RootFS capacity at sandbox creation without rebuilding templates — serve multiple tiers from one base template.<br/><br/>
-      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic resize →</a>
+      <strong>📐 Dynamic Resource Scale-Up</strong><br/><br/>
+      Scale up CPU and memory via hotplug and expand RootFS online at sandbox creation without rebuilding templates — serve higher tiers from one base template.<br/><br/>
+      <a href="./docs/guide/dynamic-cpu-memory-resize.md">Dynamic scale-up →</a>
     </td>
   </tr>
   <tr align="center" valign="top">
@@ -235,7 +235,7 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
     </td>
     <td width="33%">
       <strong>💾 Live-Mount Volume Framework</strong><br/><br/>
-      E2B-compatible decoupled Volume framework with live hot-attach (virtiofs), S3 presigned direct reads bypassing the control plane, and S3 / JuiceFS / NFS / COS plugins.<br/><br/>
+      E2B-compatible decoupled Volume framework with live hot-attach, S3 presigned direct reads bypassing the control plane, and S3 / JuiceFS / NFS / COS plugins.<br/><br/>
       <a href="./docs/guide/volume.md">Using volumes →</a> ·
       <a href="./docs/guide/volume-plugin.md">Volume plugin →</a>
     </td>
@@ -428,7 +428,7 @@ See the full [WebUI console guide](./docs/guide/webui.md).
 - [Documentation Home](./docs/index.md) — complete guide navigation
 - ☁️ [PVM Deployment](./docs/guide/pvm-deploy.md) — deploy on ordinary cloud VMs without bare metal or nested virtualization
 - 🧱 [Cubestor Cross-Node Storage](./docs/guide/cross-node-snapshot/cubestor.md) — node-local XFS hot I/O paired with shared baseline sync ([Architecture](./docs/architecture/cubestor-storage.md))
-- 📐 [Dynamic CPU, Memory & Rootfs Resize](./docs/guide/dynamic-cpu-memory-resize.md) — scale compute and disk specs at sandbox creation without rebuilding templates
+- 📐 [Dynamic CPU, Memory & Rootfs Scale-Up](./docs/guide/dynamic-cpu-memory-resize.md) — scale up compute and disk specs at sandbox creation without rebuilding templates
 - 🚀 [Kubernetes Canary Upgrades](./docs/guide/kubernetes/upgrade.md) — batched blue-green compute rollouts via Helm (`nodeRollout`) & Pod Network
 - 🩺 [Node Operations & Fault Recovery](./docs/guide/node-operations.md) — node isolation, failed-node evacuation, and machine-type grouping
 - [Template Concepts](./docs/guide/templates.md) — image-to-template concepts and workflows
@@ -480,7 +480,6 @@ We welcome contributions of all kinds—whether it's a bug report, feature sugge
 | **E2B API Compatibility** | Close remaining gaps with the E2B specification for full drop-in compatibility |
 | **GPU Sandboxes** | Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA inside the isolated VM, with GPU-aware scheduling |
 | **Automated Failover & Live Rebalancing** | Build on operator-initiated node evacuation to support automatic fault detection, affinity/anti-affinity policies, and live cluster rebalancing |
-| **Cubestor Ecosystem & Storage Tiering** | Expand Cubestor shared backend plugins, accelerate cross-node snapshot sync further, and introduce finer storage tiering |
 
 ## Contributors
 

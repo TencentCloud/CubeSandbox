@@ -24,10 +24,6 @@ Attach host GPUs to sandboxes so Agent and inference workloads can run CUDA (and
 
 v0.9.0 delivered operator-initiated node evacuation (`node evacuate`), reboot auto-recovery, and Kubernetes batched canary rollouts (`nodeRollout`). Next is full automation: automated node/VM failure detection and failover policies, affinity/anti-affinity placement rules, priority classes, and live cluster rebalancing.
 
-### Cubestor Ecosystem & Storage Tiering
-
-Cubestor (introduced in v0.9.0) brings node-local XFS hot I/O with shared baseline sync. Next is expanding the Cubestor shared backend plugin ecosystem, accelerating cross-node snapshot transfer further, and introducing finer storage tiering to reduce latency and cost.
-
 ---
 
 ## How to Influence the Roadmap

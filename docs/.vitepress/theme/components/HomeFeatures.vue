@@ -61,10 +61,10 @@ const benchmarkMetrics = computed(() => isZh.value ? [
 
 const headerData = computed(() => isZh.value ? {
   title: '专为 AI Agent 构建的下一代虚拟化沙箱底座',
-  description: '从内核级 MicroVM 硬件隔离、百毫秒级内存写时复制分叉，到 Cubestor 跨机存储、动态扩缩容与 K8s 灰度运维，支撑大规模自主智能体稳定并发执行。'
+  description: '从内核级 MicroVM 硬件隔离、百毫秒级内存写时复制分叉，到 Cubestor 跨机存储、资源动态扩容与 K8s 灰度运维，支撑大规模自主智能体稳定并发执行。'
 } : {
   title: 'Next-Gen Virtualized Sandbox Infrastructure for AI Agents',
-  description: 'From hardware-isolated MicroVM kernels and sub-100ms CoW memory forks to Cubestor cross-node storage, dynamic resizing, and canary Kubernetes rollouts for production agent execution.'
+  description: 'From hardware-isolated MicroVM kernels and sub-100ms CoW memory forks to Cubestor cross-node storage, dynamic resource scale-up, and canary Kubernetes rollouts for production agent execution.'
 })
 
 const features = computed(() => isZh.value ? [
@@ -148,12 +148,12 @@ const features = computed(() => isZh.value ? [
   {
     id: 'resize',
     index: '08',
-    category: 'SYS_ELASTIC // DYNAMIC_RESIZE',
-    metric: 'SCALE: CPU / RAM / ROOTFS',
-    title: '免重建模板的动态规格扩缩容',
+    category: 'SYS_ELASTIC // SCALE_UP',
+    metric: 'SCALE_UP: CPU / RAM / ROOTFS',
+    title: '免重建模板的动态规格扩容',
     summary: '无需为不同资源规格维护多份模板，创建沙箱时直接按需热插拔扩展 CPU 与内存并在线扩大 Rootfs，基于同一份预热快照弹性交付多档算力规格。',
     link: '/zh/guide/dynamic-cpu-memory-resize',
-    action: '查看动态扩缩容指南',
+    action: '查看动态扩容指南',
     spanClass: 'grid-span-4'
   },
   {
@@ -184,7 +184,7 @@ const features = computed(() => isZh.value ? [
     category: 'SYS_STORAGE // VOLUME_BUS',
     metric: 'STORAGE: HOTPLUG_MOUNT',
     title: '解耦式 Volume 与运行中热挂载',
-    summary: '存储生命周期与沙箱解耦，支持向运行中沙箱动态挂载卷（virtiofs 热插拔）、SDK 经 S3 预签名直读绕开控制面，并内置 S3、JuiceFS、NFS、COS 等插件。',
+    summary: '存储生命周期与沙箱解耦，支持向运行中沙箱动态挂载卷、SDK 经 S3 预签名直读绕开控制面，并内置 S3、JuiceFS、NFS、COS 等插件。',
     link: '/zh/guide/volume',
     action: '查看 Volume 使用',
     spanClass: 'grid-span-3'
@@ -281,12 +281,12 @@ const features = computed(() => isZh.value ? [
   {
     id: 'resize',
     index: '08',
-    category: 'SYS_ELASTIC // DYNAMIC_RESIZE',
-    metric: 'SCALE: CPU / RAM / ROOTFS',
-    title: 'Dynamic CPU, RAM & Rootfs Resize',
-    summary: 'Scale CPU and memory via hotplug and expand Rootfs online at sandbox creation without rebuilding templates — deliver multiple compute tiers from a single warm snapshot.',
+    category: 'SYS_ELASTIC // SCALE_UP',
+    metric: 'SCALE_UP: CPU / RAM / ROOTFS',
+    title: 'Dynamic CPU, RAM & Rootfs Scale-Up',
+    summary: 'Scale up CPU and memory via hotplug and expand Rootfs online at sandbox creation without rebuilding templates — deliver higher compute tiers from a single warm snapshot.',
     link: '/guide/dynamic-cpu-memory-resize',
-    action: 'Explore Dynamic Resize',
+    action: 'Explore Dynamic Scale-Up',
     spanClass: 'grid-span-4'
   },
   {
@@ -317,7 +317,7 @@ const features = computed(() => isZh.value ? [
     category: 'SYS_STORAGE // VOLUME_BUS',
     metric: 'STORAGE: HOTPLUG_MOUNT',
     title: 'Decoupled Volume & Live Hot-Attach',
-    summary: 'Attach volumes to running sandboxes dynamically over virtiofs, read directly via S3 presigned URLs bypassing the control plane, and plug in S3, JuiceFS, NFS, or COS drivers.',
+    summary: 'Attach volumes to running sandboxes dynamically, read directly via S3 presigned URLs bypassing the control plane, and plug in S3, JuiceFS, NFS, or COS drivers.',
     link: '/guide/volume',
     action: 'Explore Volumes',
     spanClass: 'grid-span-3'
