@@ -55,6 +55,25 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
 <table>
   <tr>
     <td align="right" valign="top" width="100">
+      <a href="./docs/zh/changelog/v0.9.0.md">
+        <img src="https://img.shields.io/badge/v0.9.0-2026.12.11-0ea5e9?style=flat-square" alt="v0.9.0" />
+      </a>
+    </td>
+    <td valign="top">
+      <strong>v0.9：Cubestor 存储引擎、跨节点故障恢复、资源动态扩缩容、K8s 灰度升级</strong><br/>
+      <b>Cubestor 存储引擎</b> — 兼顾本地盘读写性能与跨节点暂停恢复，支持共享后端插件扩展<br/>
+      <b>跨节点故障恢复</b> — 节点故障一键跨机重建、宿主机重启自动恢复，保障业务连续性<br/>
+      <b>资源动态扩缩容</b> — 创建沙箱时按需调整 CPU、内存与磁盘容量，无需重建模板<br/>
+      <b>K8s 分批灰度升级</b> — 计算节点蓝绿滚动升级与回滚，升级期间自动保护存量沙箱；另有 DAMON 内存回收、Volume 动态挂载与 OTel 追踪等<br/>
+      <a href="./docs/zh/changelog/v0.9.0.md">更新日志 →</a> ·
+      <a href="./docs/zh/guide/cross-node-snapshot/cubestor.md">Cubestor →</a> ·
+      <a href="./docs/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md">性能测试 →</a> ·
+      <a href="./docs/zh/guide/dynamic-cpu-memory-resize.md">动态扩缩容 →</a> ·
+      <a href="./docs/zh/guide/kubernetes/upgrade.md">K8s 升级 →</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="right" valign="top" width="100">
       <a href="./docs/zh/changelog/v0.8.0.md">
         <img src="https://img.shields.io/badge/v0.8.0-2026.11.12-d63384?style=flat-square" alt="v0.8.0" />
       </a>
@@ -174,32 +193,51 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
   </tr>
   <tr align="center" valign="top">
     <td width="33%">
-      <strong>📦 高密度部署</strong><br/><br/>
-      单沙箱额外开销 &lt;5MB，通过内核共享与写时复制（CoW），单机可运行数千个实例。支持沙箱的自动暂停及恢复，进一步提升部署密度，实现成本优化。<br/><br/>
-      <a href="./docs/zh/guide/quickstart.md">快速开始 →</a>
+      <strong>📦 高密度与 DAMON 内存回收</strong><br/><br/>
+      单沙箱额外开销 &lt;5MB，通过内核写时复制（CoW）与 Linux DAMON 主动回收闲置页，结合自动暂停恢复大幅提升单机部署密度。<br/><br/>
+      <a href="./docs/zh/guide/memory-reclaim.md">内存回收指南 →</a>
     </td>
     <td width="33%">
       <strong>🛡️ 网络安全</strong><br/><br/>
-      基于 eBPF 的内核态沙箱间网络隔离与出站过滤；内置 L7 安全代理支持按域名/路径/方法的精细策略及自动凭证注入，密钥对沙箱内代码不可见。<br/><br/>
+      基于 eBPF 的内核态沙箱间网络隔离与出站过滤；内置 L7 安全代理支持按域名/路径/端口精细管控与凭证动态注入，密钥对沙箱内代码不可见。<br/><br/>
       <a href="./docs/zh/guide/security-proxy.md">安全代理指南 →</a>
     </td>
     <td width="33%">
       <strong>📸 灵活的状态管理</strong><br/><br/>
-      百毫秒级的高频快照与回滚。支持对运行中沙箱创建检查点，随时回滚到任意快照状态，或从指定状态快速创建分叉探索环境。<br/><br/>
-      <a href="./docs/zh/changelog/v0.3.0.md">v0.3 更新日志 →</a>
+      百毫秒级高频快照（支持全量与纯文件系统快照），随时回滚至任意检查点或分叉出多条并行探索分支。<br/><br/>
+      <a href="./docs/zh/guide/snapshot-rollback-clone.md">快照与克隆 →</a>
     </td>
   </tr>
   <tr align="center" valign="top">
     <td width="33%">
-      <strong>💾 Volume 框架</strong><br/><br/>
-      兼容 E2B 标准的 Volume 框架，允许用户以插件形式自定义后端存储方案。Volume 拥有独立生命周期，可跨沙箱共享。<br/><br/>
-      <a href="./docs/zh/guide/volume-plugin.md">Volume 插件 →</a>
+      <strong>🧱 全新存储引擎 Cubestor</strong><br/><br/>
+      本地 XFS 承接运行时热读写（模板启动 189ms、本机恢复 175ms），共享层按需拉取与块级增量同步实现快速跨机暂停恢复与紧凑存储。<br/><br/>
+      <a href="./docs/zh/architecture/cubestor-storage.md">Cubestor 架构 →</a> ·
+      <a href="./docs/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md">基准测试 →</a>
     </td>
     <td width="33%">
-      <strong>🚀 生产部署</strong><br/><br/>
-      推荐采用混合部署（Kubernetes Helm 控制面 + 物理机/虚拟机计算节点）构建生产集群，同时支持在标准 Kubernetes 集群中通过 Helm 部署（预览版）。<br/><br/>
-      <a href="./docs/zh/guide/hybrid-deploy.md">混合部署 →</a> ·
-      <a href="./docs/zh/guide/kubernetes/">K8s 部署 →</a>
+      <strong>🩺 跨节点故障恢复与自愈</strong><br/><br/>
+      节点故障或维护时支持一键跨节点驱逐重建，宿主机重启后本地自动拉起沙箱，配合 <code>NodeID</code> 动态路由切换保障业务连续性。<br/><br/>
+      <a href="./docs/zh/guide/node-operations.md#节点宕机处置">故障处置指南 →</a>
+    </td>
+    <td width="33%">
+      <strong>📐 资源规格动态扩缩容</strong><br/><br/>
+      无需重建或维护多份模板，创建沙箱时直接按需热插拔扩展 CPU 与内存并在线扩大 Rootfs，单模板弹性交付多档算力。<br/><br/>
+      <a href="./docs/zh/guide/dynamic-cpu-memory-resize.md">动态扩缩容 →</a>
+    </td>
+  </tr>
+  <tr align="center" valign="top">
+    <td width="33%">
+      <strong>🚀 K8s 灰度升级与生产部署</strong><br/><br/>
+      支持 Helm <code>nodeRollout</code> 分批蓝绿灰度升级与 <code>pause-resume</code> 存量沙箱保护、Pod Network 隔离，同时推荐混合部署架构构建生产集群。<br/><br/>
+      <a href="./docs/zh/guide/kubernetes/upgrade.md">K8s 灰度升级 →</a> ·
+      <a href="./docs/zh/guide/hybrid-deploy.md">混合部署 →</a>
+    </td>
+    <td width="33%">
+      <strong>💾 Volume 热挂载与 S3 直读</strong><br/><br/>
+      兼容 E2B 的解耦式 Volume 框架，支持运行中动态挂载（virtiofs 热插拔）、SDK 经 S3 预签名直读绕开控制面，并内置 S3/JuiceFS/NFS/COS 插件。<br/><br/>
+      <a href="./docs/zh/guide/volume.md">Volume 使用 →</a> ·
+      <a href="./docs/zh/guide/volume-plugin.md">插件开发 →</a>
     </td>
     <td width="33%">
       <strong>💪 ARM 架构支持</strong><br/><br/>
@@ -257,7 +295,7 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
 
 > *Cube Sandbox 测试数据说明：其中，启动速度项基于裸金属环境测试，单并发下为 60ms，50 并发场景下平均 67ms（P95 90ms，P99 137ms），整体保持在百毫秒级。内存开销项基于 ≤ 32GB 规格沙箱实测，更大规格下开销会略有上升，但幅度极小。*
 
-详细的创建时延和资源消耗情况可参考 [核心操作性能基准测试报告（裸金属）](./docs/zh/blog/posts/2026-06-01-cubesandbox-perf-benchmark.md) 与 [PVM 云服务器测试报告](./docs/zh/blog/posts/2026-06-03-cubesandbox-perf-benchmark-pvm.md)。
+详细的创建时延、资源消耗及跨机存储性能测试情况可参考 [核心操作性能基准测试报告（裸金属）](./docs/zh/blog/posts/2026-06-01-cubesandbox-perf-benchmark.md)、[PVM 云服务器测试报告](./docs/zh/blog/posts/2026-06-03-cubesandbox-perf-benchmark-pvm.md) 与 [Cubestor 多节点性能基准测试报告](./docs/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md)。
 
 <table align="center">
   <tr align="center" valign="middle">
@@ -389,11 +427,16 @@ http://<控制节点 IP>:12088
 
 - [文档首页](./docs/zh/index.md) — 完整指南导航
 - ☁️ [PVM 部署](./docs/zh/guide/pvm-deploy.md) — 在普通云服务器上部署，无需裸金属或嵌套虚拟化
+- 🧱 [Cubestor 跨机存储配置](./docs/zh/guide/cross-node-snapshot/cubestor.md) — 本地 XFS 热读写结合共享基线增量同步（[架构解析](./docs/zh/architecture/cubestor-storage.md)）
+- 📐 [动态调整 CPU、内存与 Rootfs](./docs/zh/guide/dynamic-cpu-memory-resize.md) — 无需重建模板即可按需扩展计算与磁盘规格
+- 🚀 [Kubernetes 分批灰度升级](./docs/zh/guide/kubernetes/upgrade.md) — 基于 Helm `nodeRollout` 的蓝绿滚动升级与 Pod Network 隔离
+- 🩺 [节点运维与故障处置](./docs/zh/guide/node-operations.md) — 节点隔离、故障驱逐重建与机型分组管理
 - [模板概览](./docs/zh/guide/templates.md) — 镜像到模板的概念与工作流
 - [示例项目](./docs/zh/guide/tutorials/examples.md) — 展示各种使用场景的示例（涵盖代码执行、浏览器自动化、OpenClaw 集成与 RL 训练等）
 - 🖥️ [WebUI 控制台](./docs/zh/guide/webui.md) — 装完即用的可视化管理（`:12088`）
 - 🔐 [安全代理与凭证托管](./docs/zh/guide/security-proxy.md) — CubeEgress 域名过滤、注入与审计
 - 🧩 [调度插件](./docs/zh/guide/scheduler-plugin.md) — 内置插件、CEL 表达式或外部 gRPC 插件自定义沙箱调度策略
+- 📊 [可观测性与全链路追踪](./docs/zh/guide/observability.md) — OpenTelemetry 全生命周期追踪、组件指标与 Grafana 看板
 - 🤖 [数字助手 AgentHub](./docs/zh/guide/digital-assistant.md) — OpenClaw 助手创建与管理（Preview）
 - 💻 [开发环境（QEMU 虚机）](./docs/zh/guide/dev-environment.md) — 暂时没有 KVM 访问权限？在一次性的 OpenCloudOS 9 虚机里体验 Cube Sandbox
 
@@ -409,9 +452,10 @@ http://<控制节点 IP>:12088
 | **CubeMaster** | 编排调度器，接收 API 请求并分发到对应 Cubelet，负责资源调度与集群状态维护。 |
 | **CubeProxy** | 反向代理，兼容 E2B 协议，将请求路由到对应沙箱。 |
 | **Cubelet** | 计算节点本地调度组件，管理单节点所有沙箱实例的完整生命周期。 |
+| **[Cubestor (`cubestord`)](./docs/zh/architecture/cubestor-storage.md)** | 分层跨机存储引擎，通过 NVMe/NBD 暴露块设备，兼顾本地 XFS 热读写性能与共享层跨节点恢复。 |
 | **CubeVS** | 基于 eBPF 内核态转发的虚拟交换机，提供网络隔离与安全策略支持。 |
 | **CubeEgress** | 基于 OpenResty 的出站安全网关：L7 域名过滤、凭证注入、访问审计；与 CubeVS 内核策略配合，沙箱流量不可绕过。 |
-| **[CubeObservability](./docs/zh/guide/observability.md)** | 沙箱可观测性组件：采集 Cubelet 沙箱 CPU/内存/实例指标与标准输出/标准错误日志，支持 Prometheus、Loki/Elasticsearch 和 Grafana。 |
+| **[CubeObservability](./docs/zh/guide/observability.md)** | 端到端可观测性体系，支持 OpenTelemetry 分布式追踪、Cubelet/CubeProxy 指标及日志采集，直连 Prometheus、Loki/Elasticsearch 与 Grafana。 |
 | **CubeHypervisor & CubeShim** | 虚拟化层 —— CubeHypervisor 负责管理 KVM MicroVM，CubeShim 实现 containerd Shim v2 接口，将沙箱集成到容器运行时。 |
 
 详见[架构概览](./docs/zh/architecture/overview.md)和 [CubeVS 网络模型](./docs/zh/architecture/network.md)。
@@ -445,13 +489,11 @@ http://<控制节点 IP>:12088
 
 | 特性 | 说明 |
 |---|---|
-| **跨机暂停/恢复性能提升** | 降低暂停/恢复时延、加快快照传输，使跨节点恢复接近本节点恢复速度 |
+| **跨机暂停/恢复性能提升** | 基于 v0.9.0 Cubestor 持续降低暂停/恢复时延与快照传输开销，使跨节点恢复接近本节点速度（[Cubestor 基准报告](./docs/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark.md)） |
 | **E2B API 对齐补齐** | 补齐与 E2B 规范的剩余差距，实现完整的兼容替代 |
-| **沙箱异常恢复** | 自动检测并恢复 VM Crash、shim 卡死、网络分区等异常，支持可配置恢复策略 |
-| **调度与运维能力增强** | 资源感知调度、亲和规则、在线均衡与带迁移的节点排空 |
-| **存储性能与成本优化** | 优化 JuiceFS 共享快照、S3 Volume 与模板制品存储的缓存命中、吞吐和存储成本 |
-| **只带文件系统的快照** | 只保存可写文件系统、跳过内存 dump，适合磁盘冷启动场景，克隆/恢复更快更省 |
 | **GPU 沙箱** | 把宿主机 GPU 透传到沙箱，Agent / 推理可在隔离 VM 内使用 CUDA，调度感知 GPU 库存 |
+| **自动故障切换与在线均衡** | 在 v0.9 运维驱逐恢复基础上，进一步实现故障自动检测切换、亲和规则与集群在线资源均衡 |
+| **Cubestor 生态与存储分层优化** | 丰富 Cubestor 共享后端插件生态，进一步加速跨节点快照传输并提供更精细的存储分级 |
 
 ## 贡献者
 

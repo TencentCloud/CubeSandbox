@@ -12,6 +12,7 @@ The Cubestor cross-node storage solution is in preview. Configuration options, d
 
 **Note** that if you plan to use Cubestor, read the [configuration](#configuration) section carefully after installation so you can tune the storage settings for your hardware.
 
+> - For performance benchmarks, see [Cubestor Multi-Node Performance Benchmark](/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark).
 > - For the design, see [Cubestor cross-node storage architecture](/architecture/cubestor-storage).
 
 ## Prerequisites
