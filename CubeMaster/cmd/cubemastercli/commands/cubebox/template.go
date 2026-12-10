@@ -1857,10 +1857,6 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 	kernelCmdline := c.StringSlice("kernel-cmdline-append")
 	user := strings.TrimSpace(c.String("user"))
 
-	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && len(hostFlags) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
-		return nil, nil
-	}
-
 	overrides := &types.ContainerOverrides{}
 	if len(cmds) > 0 {
 		overrides.Command = cmds

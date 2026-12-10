@@ -63,6 +63,22 @@ cubemastercli tpl create-from-image \
 
 `POST /templates` 的字段名也是 `user`。模板构建仍然保持 privileged，构建过程才能准备设备；变的只是容器进程的用户。
 
+`--host` 给从这个模板创建的沙箱追加 `/etc/hosts`。可以重复传入。逗号表示多个名字共用一个地址，IPv6 地址用方括号。`POST /templates` 的字段是 `hosts`：`[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`。Cubelet 在沙箱启动时写入这个文件。这些名字不进 rootfs，也不改变 `template_spec_fingerprint`。
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --host      registry.internal:10.0.0.8 \
+  --host      git.internal:[2001:db8::1]
+```
+
+::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`
+`--host` / `hosts` 写进 `/etc/hosts` 的名字在沙箱内就解析完了，不会发出 DNS 查询。CubeVS 对域名 `allow_out`、限定端口的域名，以及 L7 `rules` 的 `host` / `sni`，只从出站 DNS A 应答里学习地址。把这些名字写进 `allow_out` 不会放行对应流量。
+
+要放行就写地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。`allow_internet_access` 保持开启时，内置内部网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，以及[网络策略](../network-policy.md#配置语法)里列出的其余网段）仍然拒绝，除非在 `allow_out` 里按 IP 写明。
+:::
+
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）
 
 如果需要在模板中调优 guest 内存回收行为，可通过 `--kernel-cmdline-append` 追加内核参数（可重复传入，格式为 `module.param` 或 `module.param=value`）。目前仅支持 `page_reporting.*` 与 `damon_reclaim.*` 参数；参数会在构建模板时固化到快照中，基于该模板创建的沙箱会自动继承。

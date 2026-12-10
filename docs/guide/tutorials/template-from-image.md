@@ -63,6 +63,22 @@ cubemastercli tpl create-from-image \
 
 The same field on `POST /templates` is `user`. The template build stays privileged so the guest can set up its devices; only the container process user changes.
 
+`--host` adds `/etc/hosts` entries for every sandbox created from the template. Repeat it to add names. Commas share one address, and IPv6 addresses use brackets. `POST /templates` sends the same list as `hosts`: `[{"ip":"10.0.0.8","hostnames":["registry.internal"]}]`. Cubelet writes the file when the sandbox starts. The names are not stored in the rootfs, and they do not change `template_spec_fingerprint`.
+
+```bash
+cubemastercli tpl create-from-image \
+  --image     ghcr.io/tencentcloud/cubesandbox-base:latest \
+  --writable-layer-size 1G \
+  --host      registry.internal:10.0.0.8 \
+  --host      git.internal:[2001:db8::1]
+```
+
+::: warning `/etc/hosts` names are not domain `allow_out` entries
+Names from `--host` / `hosts` resolve inside the sandbox and never leave as DNS queries. CubeVS learns domain `allow_out` entries, port-scoped domain entries, and L7 `rules` `host` / `sni` targets only from outbound DNS A answers, so listing one of these names in `allow_out` does not allow traffic to it.
+
+Allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. While `allow_internet_access` stays on, the built-in internal CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and the others listed under [network policy](../network-policy.md#configuration-syntax)) stay denied until that IP is named in `allow_out`.
+:::
+
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
 If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
