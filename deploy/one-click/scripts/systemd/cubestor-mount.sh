@@ -7,8 +7,8 @@ set -euo pipefail
 
 JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
-CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc2"
-CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc2"
+CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc3"
+CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc3"
 # XFS project-quota helpers for the node-local layer (CUBE_CUBESTOR_LOCAL_QUOTA).
 # Resolved relative to this script because the release bundle keeps both under
 # scripts/, and the installer path is the same relative layout.
