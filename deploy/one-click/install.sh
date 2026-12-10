@@ -2219,8 +2219,8 @@ CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin
 #   1. explicit custom CUBE_CUBESTOR_CUBESTORD_IMAGE
 #   2. MIRROR=cn -> cube-sandbox-cn.tencentcloudcr.com
 #   3. default   -> cube-sandbox-int.tencentcloudcr.com
-CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc2"
-CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc2"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc3"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0-rc3"
 if [[ -z "${CUBE_CUBESTOR_CUBESTORD_IMAGE:-}" ]]; then
   if [[ "${MIRROR:-}" == "cn" ]]; then
     CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT}"
