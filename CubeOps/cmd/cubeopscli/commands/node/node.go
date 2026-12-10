@@ -78,11 +78,9 @@ var NodeCommand = cli.Command{
 }
 
 func listAction(c *cli.Context) error {
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return err
 	}
-	port = c.GlobalString("port")
 	requestID := uuid.New().String()
 	host, err := pickHost()
 	if err != nil {
@@ -172,11 +170,9 @@ func doIsolation(c *cli.Context, method string) error {
 	if c.NArg() == 0 {
 		return errors.New("node id is required")
 	}
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return err
 	}
-	port = c.GlobalString("port")
 
 	var opErr error
 	for _, nodeID := range c.Args() {
@@ -265,11 +261,9 @@ func deleteAction(c *cli.Context) error {
 		_ = cli.ShowCommandHelp(c, "delete")
 		return errors.New("node id is required")
 	}
-	serverList = getServerAddrs(c)
-	if len(serverList) == 0 {
-		return errors.New("no server addr")
+	if err := initNodeHTTP(c); err != nil {
+		return err
 	}
-	port = c.GlobalString("port")
 
 	var opErr error
 	for _, nodeID := range c.Args() {
