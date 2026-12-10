@@ -7,6 +7,8 @@ package cubebox
 import (
 	"context"
 	"math/rand"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -142,6 +144,23 @@ func statusItem(cb *cubeboxstore.CubeBox, host string) (statusclient.Item, bool)
 	}
 	if cb.Labels != nil {
 		item.RestartPolicy = cb.Labels[restartpolicy.Label]
+	}
+	if cb.RestartState == restartpolicy.StateRunning && !cb.IsPaused() && cb.UserMarkDeletedTime == nil {
+		if ip := strings.TrimSpace(cb.IP); ip != "" {
+			item.SandboxIP = ip
+		}
+		if len(cb.PortMappings) > 0 {
+			ports := make(map[string]string, len(cb.PortMappings))
+			for _, pm := range cb.PortMappings {
+				if pm == nil || pm.ContainerPort <= 0 || pm.HostPort <= 0 {
+					continue
+				}
+				ports[strconv.FormatInt(int64(pm.ContainerPort), 10)] = strconv.FormatInt(int64(pm.HostPort), 10)
+			}
+			if len(ports) > 0 {
+				item.ContainerToHostPorts = ports
+			}
+		}
 	}
 	cb.Unlock()
 	if item.SandboxID == "" || (item.RestartState == "" && item.RestartCount == 0 && item.StatusSeq == 0) {

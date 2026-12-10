@@ -25,19 +25,21 @@ const reportPath = "/internal/v1/sandbox-status:batch"
 
 // Item is one sandbox's restart status.
 type Item struct {
-	SandboxID               string     `json:"sandbox_id"`
-	HostID                  string     `json:"host_id"`
-	Phase                   string     `json:"phase"`
-	RestartPolicy           string     `json:"restart_policy"`
-	RestartState            string     `json:"restart_state"`
-	RestartCount            int32      `json:"restart_count"`
-	LastExitCode            *int32     `json:"last_exit_code,omitempty"`
-	LastExitReason          string     `json:"last_exit_reason,omitempty"`
-	LastRestartAt           *time.Time `json:"last_restart_at,omitempty"`
-	LastSuccessfulRestartAt *time.Time `json:"last_successful_restart_at,omitempty"`
-	LastFailedRestartAt     *time.Time `json:"last_failed_restart_at,omitempty"`
-	NextRestartAt           *time.Time `json:"next_restart_at,omitempty"`
-	StatusSeq               int64      `json:"status_seq"`
+	SandboxID               string            `json:"sandbox_id"`
+	HostID                  string            `json:"host_id"`
+	Phase                   string            `json:"phase"`
+	RestartPolicy           string            `json:"restart_policy"`
+	RestartState            string            `json:"restart_state"`
+	RestartCount            int32             `json:"restart_count"`
+	LastExitCode            *int32            `json:"last_exit_code,omitempty"`
+	LastExitReason          string            `json:"last_exit_reason,omitempty"`
+	LastRestartAt           *time.Time        `json:"last_restart_at,omitempty"`
+	LastSuccessfulRestartAt *time.Time        `json:"last_successful_restart_at,omitempty"`
+	LastFailedRestartAt     *time.Time        `json:"last_failed_restart_at,omitempty"`
+	NextRestartAt           *time.Time        `json:"next_restart_at,omitempty"`
+	StatusSeq               int64             `json:"status_seq"`
+	SandboxIP               string            `json:"sandbox_ip,omitempty"`
+	ContainerToHostPorts    map[string]string `json:"container_to_host_ports,omitempty"`
 }
 
 type batchRequest struct {
