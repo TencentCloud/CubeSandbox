@@ -245,6 +245,41 @@ the built-in control plane, or an external one (compute-only mode).
 {{- if and .Values.controlPlane.enabled (dig "enabled" true $ops) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
+{{- define "cube.opsDefaultPausedReleaseRatio" -}}
+{{- $ops := default dict .Values.cubeOps -}}
+{{- $raw := index $ops "defaultPausedReleaseRatio" -}}
+{{- $str := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- $str = trim (toString $raw) -}}
+{{- end -}}
+{{- if ne $str "" -}}
+{{- $str -}}
+{{- else -}}
+{{- $liveOps := lookup "apps/v1" "Deployment" .Release.Namespace (include "cube.opsName" .) -}}
+{{- if $liveOps -}}
+{{- $liveRatio := "" -}}
+{{- range (dig "spec" "template" "spec" "containers" (list) $liveOps) -}}
+{{- if eq (.name | default "") "cube-ops" -}}
+{{- range (.env | default list) -}}
+{{- if eq (.name | default "") "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" -}}
+{{- $liveRatio = trim (toString (.value | default "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $liveRatio "" -}}
+{{- $liveRatio -}}
+{{- else -}}
+0
+{{- end -}}
+{{- else if or ((.Values.cubeCubestor).enabled) ((.Values.cubeJuiceFS).enabled) -}}
+1
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.opsFQDN" -}}
 {{- printf "%s.%s.svc.%s" (include "cube.opsName" .) .Release.Namespace (include "cube.clusterDomain" .) -}}
 {{- end -}}

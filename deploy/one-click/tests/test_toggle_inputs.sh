@@ -605,4 +605,51 @@ test_rcow_log_copied_template_keeps_process_env
 test_rcow_log_upgrade_keeps_runtime_and_process_env
 test_rcow_log_non_default_dotenv_beats_process_env
 
+test_ops_ratio_process_env_beats_merged_zero() {
+  local dotenv="${TMP_DIR}/ops-ratio-empty.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${dotenv}"
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  # Simulate upgrade merge pinning legacy missing key to 0.
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "1" ]] \
+    || fail "process-env CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1 must beat merged 0 (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_dotenv_beats_process_env() {
+  local dotenv="${TMP_DIR}/ops-ratio-explicit.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8\n' > "${dotenv}"
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "0.8" ]] \
+    || fail "explicit .env CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8 must beat process env (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_no_intent_keeps_merged_zero() {
+  local dotenv="${TMP_DIR}/ops-ratio-default.env"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${dotenv}"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO || true
+  snapshot_one_click_ops_ratio_intent "${dotenv}"
+  load_env_file "${dotenv}"
+  capture_one_click_ops_ratio_dotenv_value
+  CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0
+  apply_one_click_ops_ratio_intent
+  [[ "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" == "0" ]] \
+    || fail "copied template default must keep merged 0 (got '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+  unset CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+}
+
+test_ops_ratio_process_env_beats_merged_zero
+test_ops_ratio_dotenv_beats_process_env
+test_ops_ratio_no_intent_keeps_merged_zero
+
 echo "test_toggle_inputs: all tests passed"

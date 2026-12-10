@@ -109,3 +109,12 @@ warehouse:
     - "CubeSandbox/CubeSandbox"
   # github_token / cnb_token: leave empty for public releases.
   # CUBE_OPS_WAREHOUSE_GITHUB_TOKEN / CUBE_OPS_WAREHOUSE_CNB_TOKEN
+
+# --- Cluster default paused_resource_release_ratio (fresh install bootstrap) ---
+# Optional float in [0, 1] (env: CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO).
+# On a fresh cluster with no existing nodes and no saved cluster default,
+# CubeOps seeds the cluster quota sentinel ("*") once at startup so joining
+# nodes automatically inherit this ratio via ops-agent (only_paused_ratio=true).
+# Existing clusters upgraded from older releases keep their current setting (0
+# unless configured via cubeopscli cluster quota-defaults set).
+# default_paused_release_ratio: 1.0

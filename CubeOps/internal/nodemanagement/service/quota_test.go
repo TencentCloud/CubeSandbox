@@ -6,10 +6,12 @@ package service_test
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/service"
@@ -930,5 +932,216 @@ func TestApplyQuotaPatchRejectsPartialAdoption(t *testing.T) {
 	spec, _ := fs.GetQuotaSpec(ctx, "node-q")
 	if !spec.NodeManaged {
 		t.Fatal("full adoption must set node_managed=true")
+	}
+}
+
+func TestBootstrapClusterPausedRatio_FreshClusterSeedsAndIsIdempotent(t *testing.T) {
+	svc, fs, fp := newQuotaTestService(t)
+	ctx := context.Background()
+
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	sentinel := fs.specs[store.ClusterQuotaSentinelID]
+	if sentinel == nil || sentinel.PausedReleaseRatio == nil || *sentinel.PausedReleaseRatio != 1.0 {
+		t.Fatalf("sentinel = %+v, want ratio=1.0", sentinel)
+	}
+	if sentinel.UpdatedBy != "bootstrap" {
+		t.Fatalf("sentinel updated_by = %q, want bootstrap", sentinel.UpdatedBy)
+	}
+	ops, err := fs.ListOperations(ctx, store.ClusterQuotaSentinelID, 10)
+	if err != nil || len(ops) != 1 || ops[0].Operator != "bootstrap" {
+		t.Fatalf("bootstrap audit = %+v err=%v", ops, err)
+	}
+
+	// Second call (restart or peer replica) must be a no-op with no extra audit.
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(0.5)); err != nil {
+		t.Fatalf("second bootstrap: %v", err)
+	}
+	if *fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio != 1.0 {
+		t.Fatalf("sentinel overwritten on second bootstrap: %v", *fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio)
+	}
+	ops, _ = fs.ListOperations(ctx, store.ClusterQuotaSentinelID, 10)
+	if len(ops) != 1 {
+		t.Fatalf("want 1 audit row after idempotent bootstrap, got %d", len(ops))
+	}
+
+	// Registering a new node creates a cluster-managed row and pushes ratio=1.0 asynchronously.
+	registerQuotaNode(t, svc)
+	row := fs.specs["node-q"]
+	if row == nil || row.NodeManaged || row.PausedReleaseRatio != nil {
+		t.Fatalf("registered node spec = %+v, want cluster-managed inherited row", row)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fp.mu.Lock()
+		calls := fp.calls
+		fp.mu.Unlock()
+		if calls >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if fp.calls != 1 {
+		t.Fatalf("expected 1 async push on first registration, got %d", fp.calls)
+	}
+	if !fp.reqs[0].OnlyPausedRatio || fp.reqs[0].Spec == nil || fp.reqs[0].Spec.PausedReleaseRatio == nil || *fp.reqs[0].Spec.PausedReleaseRatio != 1.0 {
+		t.Fatalf("unexpected initial push request: %+v", fp.reqs[0])
+	}
+}
+
+func TestBootstrapClusterPausedRatio_ExistingClusterPreservesZero(t *testing.T) {
+	svc, fs, _ := newQuotaTestService(t)
+	ctx := context.Background()
+
+	// Simulate an upgraded cluster that already has registered nodes and no sentinel.
+	fs.regs["legacy-1"] = &store.NodeRegistration{NodeID: "legacy-1", HostIP: "10.0.0.10"}
+
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("bootstrap on existing cluster: %v", err)
+	}
+	sentinel := fs.specs[store.ClusterQuotaSentinelID]
+	if sentinel == nil || sentinel.PausedReleaseRatio != nil || sentinel.UpdatedBy != "upgrade-preserve" {
+		t.Fatalf("sentinel = %+v, want upgrade-preserve with nil ratio", sentinel)
+	}
+	ops, err := fs.ListOperations(ctx, store.ClusterQuotaSentinelID, 10)
+	if err != nil || len(ops) != 1 || ops[0].Operator != "upgrade-preserve" {
+		t.Fatalf("upgrade-preserve audit = %+v err=%v", ops, err)
+	}
+	defaults, err := svc.GetClusterQuotaDefaults(ctx)
+	if err != nil || defaults.PausedReleaseRatio != nil {
+		t.Fatalf("defaults = %+v err=%v, want unset", defaults, err)
+	}
+	// Even if all legacy nodes are later removed and CubeOps restarts, the
+	// preserved NULL sentinel keeps the cluster at 0 instead of flipping to 1.0.
+	delete(fs.regs, "legacy-1")
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("restart bootstrap: %v", err)
+	}
+	if fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio != nil {
+		t.Fatalf("preserved cluster flipped after node removal: %+v", fs.specs[store.ClusterQuotaSentinelID])
+	}
+	ops, _ = fs.ListOperations(ctx, store.ClusterQuotaSentinelID, 10)
+	if len(ops) != 1 {
+		t.Fatalf("want 1 audit row after idempotent restart, got %d", len(ops))
+	}
+}
+
+func TestBootstrapClusterPausedRatio_RespectsClearedAndExplicitSentinel(t *testing.T) {
+	svc, fs, _ := newQuotaTestService(t)
+	ctx := context.Background()
+
+	// Operator previously ran `cluster quota-defaults set clear`: sentinel exists with nil ratio.
+	fs.specs[store.ClusterQuotaSentinelID] = &store.NodeQuotaSpec{
+		NodeID:             store.ClusterQuotaSentinelID,
+		PausedReleaseRatio: nil,
+		Revision:           3,
+		UpdatedBy:          "alice",
+	}
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("bootstrap after clear: %v", err)
+	}
+	if fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio != nil {
+		t.Fatalf("cleared sentinel must not be re-bootstrapped: %+v", fs.specs[store.ClusterQuotaSentinelID])
+	}
+
+	// Operator previously set an explicit value (0.6): bootstrap must not overwrite it.
+	fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio = floatPtr(0.6)
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("bootstrap with explicit sentinel: %v", err)
+	}
+	if got := fs.specs[store.ClusterQuotaSentinelID].PausedReleaseRatio; got == nil || *got != 0.6 {
+		t.Fatalf("explicit sentinel overwritten: %+v, want 0.6", got)
+	}
+}
+
+func TestRegisterNode_RetriesPushOnDriftAndSkipsWhenConverged(t *testing.T) {
+	svc, _, fp := newQuotaTestService(t)
+	ctx := context.Background()
+
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(1.0)); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	waitCalls := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fp.mu.Lock()
+			got := fp.calls
+			fp.mu.Unlock()
+			if got >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		t.Fatalf("push calls = %d, want >= %d", fp.calls, want)
+	}
+
+	// 1st registration: node reports 0.0 (ops-agent unreachable yet) -> async push #1 fails.
+	fp.mu.Lock()
+	fp.applied = false
+	fp.err = errors.New("connection refused")
+	fp.mu.Unlock()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{
+		NodeID:             "node-r",
+		HostIP:             "10.0.0.5",
+		PausedReleaseRatio: floatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("1st register: %v", err)
+	}
+	waitCalls(1)
+
+	// 2nd registration: node still reports 0.0 -> retries async push #2 (now succeeds).
+	fp.mu.Lock()
+	fp.applied = true
+	fp.err = nil
+	fp.mu.Unlock()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{
+		NodeID:             "node-r",
+		HostIP:             "10.0.0.5",
+		PausedReleaseRatio: floatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("2nd register: %v", err)
+	}
+	waitCalls(2)
+
+	// 3rd registration: node reports converged 1.0 -> no redundant push.
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{
+		NodeID:             "node-r",
+		HostIP:             "10.0.0.5",
+		PausedReleaseRatio: floatPtr(1.0),
+	}); err != nil {
+		t.Fatalf("3rd register: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if fp.calls != 2 {
+		t.Fatalf("expected no extra push once converged, got calls=%d", fp.calls)
+	}
+}
+
+func TestBootstrapClusterPausedRatio_NilZeroAndValidation(t *testing.T) {
+	svc, fs, _ := newQuotaTestService(t)
+	ctx := context.Background()
+
+	if err := svc.BootstrapClusterPausedRatio(ctx, nil); err != nil {
+		t.Fatalf("nil ratio: %v", err)
+	}
+	if err := svc.BootstrapClusterPausedRatio(ctx, floatPtr(0)); err != nil {
+		t.Fatalf("zero ratio: %v", err)
+	}
+	if fs.specs[store.ClusterQuotaSentinelID] != nil {
+		t.Fatalf("nil/zero must not create sentinel: %+v", fs.specs[store.ClusterQuotaSentinelID])
+	}
+	for _, bad := range []float64{-0.1, 1.1, math.NaN(), math.Inf(1)} {
+		v := bad
+		if err := svc.BootstrapClusterPausedRatio(ctx, &v); !errors.Is(err, service.ErrQuotaValidation) {
+			t.Fatalf("bad ratio %v: want ErrQuotaValidation, got %v", bad, err)
+		}
 	}
 }

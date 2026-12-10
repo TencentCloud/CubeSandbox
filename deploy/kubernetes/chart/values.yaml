@@ -574,6 +574,12 @@ cubeOps:
   bind: "0.0.0.0:3010"
   # Empty uses cubeProxy.domain for CUBE_API_SANDBOX_DOMAIN.
   sandboxDomain: ""
+  # Default paused_resource_release_ratio seeded on fresh cluster install.
+  # Empty (auto) sets "1" when shared storage (cubeCubestor.enabled or
+  # cubeJuiceFS.enabled) is enabled, and "0" otherwise. Set a number in [0, 1]
+  # (e.g. 0 or 0.8) to override. Existing clusters upgraded from older releases
+  # preserve their current setting (0 unless configured via cubeopscli).
+  defaultPausedReleaseRatio: ""
   service:
     type: ClusterIP
     port: 3010
