@@ -87,6 +87,9 @@ func (s *Server) Start() error {
 		nodeSvc.SetOpsAgentPusher(opsagent.New(s.cfg.OpsAgent.Port, s.cfg.OpsAgent.PushTimeout))
 		logging.G(nodeCtx).Infof("ops-agent push enabled: port=%d", s.cfg.OpsAgent.Port)
 	}
+	if err := nodeSvc.BootstrapClusterPausedRatio(nodeCtx, s.cfg.DefaultPausedReleaseRatio); err != nil {
+		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
+	}
 	s.nodeSvc = nodeSvc
 
 	engine := s.buildRouter()

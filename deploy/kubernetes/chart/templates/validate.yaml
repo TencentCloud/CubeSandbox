@@ -882,6 +882,13 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- if eq (include "cube.opsEnabled" .) "true" }}
+{{- $opsPausedRatioRaw := index (.Values.cubeOps | default dict) "defaultPausedReleaseRatio" }}
+{{- if not (kindIs "invalid" $opsPausedRatioRaw) }}
+{{- $opsPausedRatioStr := trim (toString $opsPausedRatioRaw) }}
+{{- if and (ne $opsPausedRatioStr "") (not (regexMatch "^(?:0(?:\\.[0-9]+)?|\\.[0-9]+|1(?:\\.0+)?)$" $opsPausedRatioStr)) }}
+{{- fail (printf "cubeOps.defaultPausedReleaseRatio must be a number in [0, 1] (got %q)" $opsPausedRatioStr) }}
+{{- end }}
+{{- end }}
 {{- if hasKey (.Values.cubeOps | default dict) "persistence" }}
 {{- fail "cubeOps.persistence was removed; warehouse blobs are stored in S3 or cubeOps.store.fs.persistence. Remove cubeOps.persistence from your values (including values-tke.yaml)." }}
 {{- end }}

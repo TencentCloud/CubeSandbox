@@ -828,4 +828,38 @@ test_v08_missing_cubestor_key_stays_off
 test_stored_cubestor_off_does_not_adopt_new_default
 test_stored_cubestor_on_stays_on
 
+test_legacy_missing_paused_ratio_stays_zero() {
+  local new="${TMP_DIR}/pr-new.example" old="${TMP_DIR}/pr-old.env"
+  local out="${TMP_DIR}/pr-out.env" diff="${TMP_DIR}/pr-diff.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\nCUBE_SANDBOX_MYSQL_PORT=3306\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3307\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 0
+  assert_value "${out}" CUBE_SANDBOX_MYSQL_PORT 3307
+}
+
+test_stored_paused_ratio_one_preserved_on_upgrade() {
+  local new="${TMP_DIR}/pr-new2.example" old="${TMP_DIR}/pr-old2.env" base="${TMP_DIR}/pr-base2.env"
+  local out="${TMP_DIR}/pr-out2.env" diff="${TMP_DIR}/pr-diff2.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${new}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${base}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=1\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "${base}" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 1
+}
+
+test_explicit_dotenv_paused_ratio_overrides_upgrade_zero() {
+  local new="${TMP_DIR}/pr-new3.example" old="${TMP_DIR}/pr-old3.env" dotenv="${TMP_DIR}/pr-dot3.env"
+  local out="${TMP_DIR}/pr-out3.env" diff="${TMP_DIR}/pr-diff3.txt"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=\n' > "${new}"
+  printf 'CUBE_SANDBOX_MYSQL_PORT=3306\n' > "${old}"
+  printf 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=0.8\n' > "${dotenv}"
+  merge_env_three_way "${new}" "${old}" "" "${dotenv}" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 0.8
+}
+
+test_legacy_missing_paused_ratio_stays_zero
+test_stored_paused_ratio_one_preserved_on_upgrade
+test_explicit_dotenv_paused_ratio_overrides_upgrade_zero
+
 echo "env merge tests OK"

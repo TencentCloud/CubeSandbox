@@ -58,6 +58,7 @@ snapshot_one_click_toggles "${ENV_FILE}"
 snapshot_one_click_database_intent "${ENV_FILE}"
 snapshot_one_click_observability_intent "${ENV_FILE}"
 snapshot_one_click_rcow_log_intent "${ENV_FILE}"
+snapshot_one_click_ops_ratio_intent "${ENV_FILE}"
 if [[ -f "${ENV_FILE}" ]]; then
   load_env_file "${ENV_FILE}"
   # CLI flags must win over .env values: load_env_file uses `set -a; source`,
@@ -71,6 +72,7 @@ if [[ -f "${ENV_FILE}" ]]; then
   capture_one_click_toggle_dotenv_values
   # Only non-default storage log values; template defaults are not intent.
   capture_one_click_rcow_log_dotenv_values
+  capture_one_click_ops_ratio_dotenv_value
   case "${ONE_CLICK_MODE}" in
     ""|install|upgrade|auto) ;;
     *) die "unsupported --mode: ${ONE_CLICK_MODE} (expected install|upgrade|auto)" ;;
@@ -328,6 +330,7 @@ apply_one_click_observability_intent
 # A copied env.example (or the merge output) must not undo
 # `RCOW_LOG=... ./install.sh`; resolved before validation and persistence.
 apply_one_click_rcow_log_intent
+apply_one_click_ops_ratio_intent
 # Re-apply this-run DB engine intent so upgrade merge cannot keep a stale
 # opposite-engine CUBE_EXTERNAL_* marker from .one-click.env.
 apply_one_click_database_intent
@@ -2283,6 +2286,21 @@ if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" && "${DEPLOY_ROLE}" != "compute" \
       && -z "${CUBE_CUBESTOR_BUCKET}" ]]; then
   die "CUBE_CUBESTOR_BUCKET is required when Cubestor is enabled. Set CUBE_CUBESTOR_BUCKET (and its access key) for external object storage, turn bundled MinIO back on (CUBE_SANDBOX_MINIO_ENABLED=1), or set ONE_CLICK_ENABLE_CUBESTOR=0."
 fi
+# Default cluster paused_resource_release_ratio seeded on fresh installs:
+# empty (auto) enables full release (1) when shared storage (Cubestor or
+# JuiceFS) is enabled, and keeps 0 for local XFS. Upgrades from older releases
+# without this key are pinned to 0 by merge_env_three_way (UPGRADE_KEEP_OFF_UNLESS_SET).
+CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}"
+if [[ -z "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" ]]; then
+  if [[ "${ONE_CLICK_ENABLE_CUBESTOR}" == "1" || "${ONE_CLICK_ENABLE_JFS}" == "1" ]]; then
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="1"
+  else
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="0"
+  fi
+fi
+if [[ ! "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" =~ ^(0(\.[0-9]+)?|\.[0-9]+|1(\.0+)?)$ ]]; then
+  die "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO must be a number in [0, 1] (got: '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
+fi
 RCOW_WAL_MB="${RCOW_WAL_MB:-32768}"
 RCOW_JOURNAL_MB="${RCOW_JOURNAL_MB:-1024}"
 # Chunk cache region on the WAL image. The image is created once, its total
@@ -2819,6 +2837,7 @@ remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_OVERLAY_PLUGIN_PATH"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_BLOCK_SIZE" "${CUBE_CUBESTOR_BLOCK_SIZE}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMPRESS" "${CUBE_CUBESTOR_COMPRESS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_S3LVOL_BUCKET" "${CUBE_S3LVOL_BUCKET}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_S3_BUCKET" "${CUBE_OPS_S3_BUCKET:-cube-ops}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_ARTIFACT_STORE_BACKEND" "${CUBE_ARTIFACT_STORE_BACKEND:-s3}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_STORE_BACKEND" "${CUBE_OPS_STORE_BACKEND:-s3}"

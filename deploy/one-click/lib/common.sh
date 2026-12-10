@@ -883,6 +883,41 @@ apply_one_click_rcow_log_intent() {
   return 0
 }
 
+# Must run before any env file is sourced so upgrade merge's UPGRADE_KEEP_OFF_UNLESS_SET
+# (which pins missing keys to 0) does not swallow `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=... ./install.sh`.
+snapshot_one_click_ops_ratio_intent() {
+  local env_file="$1"
+  ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT=""
+  ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT=""
+  ONE_CLICK_OPS_RATIO_DOTENV_PRESENT=0
+  if [[ -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
+    ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT="${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+  fi
+  if [[ -f "${env_file}" ]] && grep -q "^CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO=" "${env_file}"; then
+    ONE_CLICK_OPS_RATIO_DOTENV_PRESENT=1
+  fi
+  return 0
+}
+
+# Run right after load_env_file of the bundle .env so quoted values are
+# shell-interpreted; empty matches the env.example auto default (not intent).
+capture_one_click_ops_ratio_dotenv_value() {
+  if [[ "${ONE_CLICK_OPS_RATIO_DOTENV_PRESENT:-0}" == "1" && -n "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO:-}" ]]; then
+    ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT="${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"
+  fi
+  return 0
+}
+
+# Re-apply explicit .env or process-env intent after upgrade merge.
+apply_one_click_ops_ratio_intent() {
+  if [[ -n "${ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="${ONE_CLICK_OPS_RATIO_DOTENV_SNAPSHOT}"
+  elif [[ -n "${ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT:-}" ]]; then
+    CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO="${ONE_CLICK_OPS_RATIO_ENV_SNAPSHOT}"
+  fi
+  return 0
+}
+
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
 # env.example, so merge_env_three_way always re-appends the previous
 # .one-click.env markers as "preserved custom settings". Without a this-run
@@ -2553,6 +2588,7 @@ LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
 # Missing or stored-off values stay off across upgrade.
 UPGRADE_KEEP_OFF_UNLESS_SET = {
     "ONE_CLICK_ENABLE_CUBESTOR": "0",
+    "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO": "0",
 }
 
 

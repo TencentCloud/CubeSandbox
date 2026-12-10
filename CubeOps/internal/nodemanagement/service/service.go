@@ -167,7 +167,20 @@ func (svc *NodeService) RegisterNode(ctx context.Context, req *model.RegisterNod
 	applyCurrentHealth(snap, now)
 	snap.SchedulingDisabled = snapSchedulingDisabled(snap)
 
-	svc.ensureClusterRow(ctx, req.NodeID)
+	if row, defaultRatio := svc.ensureClusterRow(ctx, req.NodeID); row != nil && defaultRatio != nil && svc.opsAgentPusher != nil {
+		if reg.PausedReleaseRatio == nil || *reg.PausedReleaseRatio != *defaultRatio {
+			regCopy := *reg
+			rowCopy := *row
+			ratioVal := *defaultRatio
+			go func() {
+				pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if reason := svc.pushQuotaRow(pushCtx, &regCopy, &rowCopy, &ratioVal); reason != "" {
+					logging.G(pushCtx).Warnf("nodemgmt: initial cluster ratio push deferred (pull reconcile will converge): node=%s: %s", regCopy.NodeID, reason)
+				}
+			}()
+		}
+	}
 	svc.persistVersions(ctx, req.NodeID, req.Versions, req.InventoryIncomplete, snap)
 	nodemetric.WriteNodeSnapshot(snap)
 	logging.G(ctx).Infof("nodemgmt: node registered: node=%s host=%s", req.NodeID, req.HostIP)

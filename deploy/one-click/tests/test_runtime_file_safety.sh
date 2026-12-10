@@ -1525,4 +1525,15 @@ test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
 test_cubestor_release_and_runtime_wiring
 
+test_ops_default_paused_ratio_wiring() {
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/cubeops-start.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  assert_contains "${env_example}" 'CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO='
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO" "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}"'
+  assert_contains "${start_sh}" 'export CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO'
+}
+
+test_ops_default_paused_ratio_wiring
+
 echo "runtime file safety tests OK"
