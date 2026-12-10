@@ -27,9 +27,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/bufferqueue"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	grpcpool "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/grpc-middleware/pool"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet/grpcconn"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -497,18 +499,14 @@ func TestKeyedCreateCubeletRPCTimeoutDoesNotReschedule(t *testing.T) {
 	cubebox.RegisterCubeboxMgrServer(server, service)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	grpcconn.Init(t.Context())
-	t.Cleanup(func() { grpcconn.CloseWorkerConn(listener.Addr().String()) })
-	cfg := config.GetConfig()
-	oldPort, oldDirect := cfg.CubeletConf.Grpc.GrpcPort, cfg.Common.MockCreateDirectHandle
-	oldTimeout := cfg.CubeletConf.CreateTimeoutInsec
-	cfg.CubeletConf.Grpc.GrpcPort, cfg.Common.MockCreateDirectHandle = listener.Addr().(*net.TCPAddr).Port, false
-	cfg.CubeletConf.CreateTimeoutInsec = 10
-	t.Cleanup(func() {
-		cfg.CubeletConf.Grpc.GrpcPort, cfg.Common.MockCreateDirectHandle = oldPort, oldDirect
-		cfg.CubeletConf.CreateTimeoutInsec = oldTimeout
+	pool, err := grpcpool.New("keyed-create-test", listener.Addr().String(), grpcpool.SingleConnDefaultOptions)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return sandbox.CreateSandbox(ctx, req)
 	})
-	installKeyedCreateRunner(t, sandbox.CreateSandbox)
 	createSandboxDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error {
 		req.Containers = []*types.Container{{
 			Name: "base", Image: &types.ImageSpec{Image: "base"}, Resources: &types.Resource{Cpu: "1", Mem: "512Mi"},
@@ -517,17 +515,21 @@ func TestKeyedCreateCubeletRPCTimeoutDoesNotReschedule(t *testing.T) {
 	}
 	nodeA := &node.Node{InsID: "node-a", IP: "127.0.0.1"}
 	nodeB := &node.Node{InsID: "node-b", IP: "127.0.0.2"}
-	var selections atomic.Int32
+	var submissions, selections atomic.Int32
+	var workers sync.WaitGroup
 	patches := gomonkey.NewPatches()
 	t.Cleanup(patches.Reset)
-	queue := bufferqueue.New(&bufferqueue.Options{Limit: 1})
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		queue.GraceFullStop(ctx)
+	// Map node A's configured endpoint to the test's ephemeral listener.
+	nodeAAddr := cubelet.GetCubeletAddr(nodeA.HostIP())
+	patches.ApplyFunc(grpcconn.GetWorkerConn, func(_ context.Context, addr string) (grpcpool.Conn, error) {
+		if addr != nodeAAddr {
+			return nil, fmt.Errorf("unexpected Cubelet endpoint %s", addr)
+		}
+		return pool.Get()
 	})
 	patches.ApplyFunc(scheduler.AddBufferTask, func(task interface{}, _ string) {
-		queue.Push(task)
+		submissions.Add(1)
+		workers.Go(task.(bufferqueue.WorkHandler).Handle)
 	})
 	patches.ApplyFunc(scheduler.Select, func(*selctx.SelectorCtx) (*node.Node, error) {
 		if selections.Add(1) == 1 {
@@ -550,9 +552,13 @@ func TestKeyedCreateCubeletRPCTimeoutDoesNotReschedule(t *testing.T) {
 		defer close(done)
 		router.ServeHTTP(first, keyedCreateRequest("original-rpc", "base", "rpc-timeout"))
 	}()
-	var release sync.Once
-	finishRPC := func() { release.Do(func() { close(service.reply) }); <-done }
-	defer finishRPC()
+	releaseRPC := sync.OnceFunc(func() { close(service.reply) })
+	t.Cleanup(func() {
+		releaseRPC()
+		server.Stop()
+		<-done
+		workers.Wait()
+	})
 	select {
 	case req := <-service.called:
 		var row createoperation.Record
@@ -564,11 +570,13 @@ func TestKeyedCreateCubeletRPCTimeoutDoesNotReschedule(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Cubelet did not receive Create")
 	}
-	finishRPC()
+	releaseRPC()
+	<-done
 	require.Equal(t, createoperation.Unknown, decodeKeyedCreate(t, first).Ret.RetCode)
 	server.Stop()
 	retry := sendKeyedCreate(t, keyedCreateRouter(), keyedCreateRequest("retry", "base", "rpc-timeout"))
 	require.Equal(t, createoperation.Unknown, retry.Ret.RetCode)
+	require.EqualValues(t, 1, submissions.Load())
 	require.EqualValues(t, 1, selections.Load())
 	require.Empty(t, service.called)
 }
