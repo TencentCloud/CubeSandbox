@@ -844,3 +844,199 @@ func TestResumeWithoutBindingFindsSandboxResumedOnAnotherNode(t *testing.T) {
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, probed)
 	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
 }
+
+// A CREATING binding older than the pause RPC budget outlived the Pause that
+// wrote it (Master crashed between Begin and Complete/MarkFailed). Resume must
+// ask the node what actually happened instead of rejecting CREATING forever.
+func TestResumeAbandonedCreatingPauseRunning(t *testing.T) {
+	const sandboxID = "sb-creating-running"
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, "snap-creating", 10*time.Minute)
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+		require.Equal(t, "worker", id)
+		return &node.Node{IP: "10.0.0.1", Healthy: true}, true
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	probed := false
+	patches.ApplyFunc(cubelet.List, func(_ context.Context, address string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		probed = true
+		require.Equal(t, "10.0.0.1", address)
+		require.Equal(t, sandboxID, req.GetId())
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: cubebox.ContainerState_CONTAINER_RUNNING}},
+		}}}, nil
+	})
+
+	ret := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: sandboxID}, "10.0.0.1").Ret
+	require.Equal(t, int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid)), ret.RetCode)
+	require.Contains(t, ret.RetMsg, "is already running")
+	require.True(t, probed)
+
+	_, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.ErrorIs(t, err, pausesnap.ErrNotFound)
+}
+
+func TestResumeAbandonedCreatingPauseMissing(t *testing.T) {
+	const sandboxID = "sb-creating-missing"
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, "snap-creating", 10*time.Minute)
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetNode, func(string) (*node.Node, bool) {
+		return &node.Node{IP: "10.0.0.1", Healthy: true}, true
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{}, nil
+	})
+
+	ret := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: sandboxID}, "10.0.0.1").Ret
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), ret.RetCode)
+	require.Contains(t, ret.RetMsg, "interrupted pause")
+	require.Equal(t, resumeUnrecoverable, ret.RetReason)
+
+	stored, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusFailed, stored.Status)
+}
+
+func TestResumeFreshCreatingPauseStillRejected(t *testing.T) {
+	const sandboxID = "sb-creating-fresh"
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, "snap-creating", 0)
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		t.Fatal("a fresh CREATING binding is an in-flight pause")
+		return nil, nil
+	})
+
+	ret := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{SandboxID: sandboxID}, "10.0.0.1").Ret
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), ret.RetCode)
+	require.Contains(t, ret.RetMsg, "status=CREATING")
+}
+
+func initPauseDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	sql, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sql.Close()) })
+	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	return db
+}
+
+func seedCreatingPause(t *testing.T, db *gorm.DB, sandboxID, snapID string, age time.Duration) {
+	t.Helper()
+	require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+		SandboxID:  sandboxID,
+		SnapshotID: snapID,
+		NodeID:     "worker",
+		NodeIP:     "10.0.0.1",
+		Status:     pausesnap.StatusCreating,
+		Backend:    "xfs",
+	}).Error)
+	updatedAt := time.Now().Add(-age)
+	require.NoError(t, db.Model(&dbmodels.PauseSnapshotRecord{}).
+		Where("snapshot_id = ?", snapID).
+		UpdateColumns(map[string]any{"created_at": updatedAt, "updated_at": updatedAt}).Error)
+}
+
+func pauseProbe(t *testing.T, sandboxID string, state cubebox.ContainerState) *gomonkey.Patches {
+	t.Helper()
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(localcache.GetNode, func(string) (*node.Node, bool) {
+		return &node.Node{IP: "10.0.0.1", Healthy: true}, true
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.List, func(_ context.Context, _ string, _ *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         sandboxID,
+			Containers: []*cubebox.Container{{Id: sandboxID, State: state}},
+		}}}, nil
+	})
+	return patches
+}
+
+func TestHealAbandonedCreatingPauseCompletesOnPausedNode(t *testing.T) {
+	const (
+		sandboxID = "sb-heal-paused"
+		snapID    = "snap-heal-paused"
+	)
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, snapID, 10*time.Minute)
+	pauseProbe(t, sandboxID, cubebox.ContainerState_CONTAINER_PAUSED)
+
+	rec, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusCreating, rec.Status)
+
+	healed, err := healAbandonedCreatingPause(context.Background(), sandboxID, "10.0.0.1", rec)
+	require.NoError(t, err)
+	require.NotNil(t, healed)
+	require.Equal(t, pausesnap.StatusReady, healed.Status)
+
+	stored, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusReady, stored.Status)
+}
+
+func TestPauseRetryAbortsAbandonedCreatingBindingWhenRunning(t *testing.T) {
+	const (
+		sandboxID = "sb-retry-running"
+		snapID    = "snap-retry-running"
+	)
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, snapID, 10*time.Minute)
+	pauseProbe(t, sandboxID, cubebox.ContainerState_CONTAINER_RUNNING)
+
+	require.Nil(t, clearStalePauseBindingIfRunning(context.Background(), "req", sandboxID, "10.0.0.1"))
+
+	_, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.ErrorIs(t, err, pausesnap.ErrNotFound)
+}
+
+func TestPauseRetryHealsAbandonedCreatingBindingWhenPaused(t *testing.T) {
+	const (
+		sandboxID = "sb-retry-paused"
+		snapID    = "snap-retry-paused"
+	)
+	db := initPauseDB(t)
+	seedCreatingPause(t, db, sandboxID, snapID, 10*time.Minute)
+	pauseProbe(t, sandboxID, cubebox.ContainerState_CONTAINER_PAUSED)
+
+	healed := clearStalePauseBindingIfRunning(context.Background(), "req", sandboxID, "10.0.0.1")
+	require.NotNil(t, healed)
+	require.Equal(t, pausesnap.StatusReady, healed.Status)
+
+	stored, err := pausesnap.GetBySandbox(context.Background(), sandboxID)
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusReady, stored.Status)
+}
+
+func TestPauseRetryLeavesFreshCreatingBinding(t *testing.T) {
+	const sandboxID = "sb-retry-fresh"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		return &pausesnap.Record{
+			SandboxID:  sandboxID,
+			SnapshotID: "snap-retry-fresh",
+			Status:     pausesnap.StatusCreating,
+			UpdatedAt:  time.Now(),
+		}, nil
+	})
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		t.Fatal("a fresh CREATING binding is an in-flight pause")
+		return nil, nil
+	})
+
+	require.Nil(t, clearStalePauseBindingIfRunning(context.Background(), "req", sandboxID, "10.0.0.1"))
+}
