@@ -628,3 +628,189 @@ func TestSandboxInfoHealthyEmptyListOnOtherNodeDoesNotSynthesize(t *testing.T) {
 	require.Equal(t, int(errorcode.ErrorCode_NotFoundAtCubelet), rsp.Ret.RetCode)
 	require.Empty(t, rsp.Data)
 }
+
+func TestApplyPauseBindingToInfoPopulatesRemoteStatus(t *testing.T) {
+	rec := &pausesnap.Record{
+		SandboxID:    "sb-pause-remote",
+		SnapshotID:   "snap-pause-1",
+		Status:       pausesnap.StatusReady,
+		NodeID:       "node-a",
+		NodeIP:       "10.0.0.1",
+		Backend:      "cubestor",
+		RemoteStatus: "ready",
+	}
+	rsp := &types.GetCubeSandboxRes{
+		Ret: &types.Ret{},
+		Data: []*types.SandboxData{
+			{
+				SandboxID: "sb-pause-remote",
+				Status:    int32(cubebox.ContainerState_CONTAINER_PAUSED),
+			},
+		},
+	}
+	ok := applyPauseBindingToInfo(context.Background(), &types.GetCubeSandboxReq{SandboxID: "sb-pause-remote"}, rsp, rec, "10.0.0.1")
+	require.True(t, ok)
+	require.Len(t, rsp.Data, 1)
+	require.Equal(t, "cubestor", rsp.Data[0].Backend)
+	require.Equal(t, "snap-pause-1", rsp.Data[0].PauseSnapshotID)
+	require.Equal(t, "ready", rsp.Data[0].RemoteStatus)
+
+	// Stale READY binding on a running sandbox must not stamp pause metadata.
+	running := &types.GetCubeSandboxRes{
+		Ret: &types.Ret{},
+		Data: []*types.SandboxData{
+			{
+				SandboxID: "sb-pause-remote",
+				Status:    int32(cubebox.ContainerState_CONTAINER_RUNNING),
+			},
+		},
+	}
+	ok = applyPauseBindingToInfo(context.Background(), &types.GetCubeSandboxReq{SandboxID: "sb-pause-remote"}, running, rec, "10.0.0.1")
+	require.False(t, ok)
+	require.Empty(t, running.Data[0].PauseSnapshotID)
+	require.Empty(t, running.Data[0].RemoteStatus)
+
+	// FAILED binding on a PAUSED node must map stale "pending" remote_status to "failed".
+	failedRec := &pausesnap.Record{
+		SandboxID:    "sb-pause-failed",
+		SnapshotID:   "snap-pause-fail",
+		Status:       pausesnap.StatusFailed,
+		NodeID:       "node-a",
+		NodeIP:       "10.0.0.1",
+		Backend:      "cubestor",
+		RemoteStatus: "pending",
+	}
+	failedPaused := &types.GetCubeSandboxRes{
+		Ret: &types.Ret{},
+		Data: []*types.SandboxData{
+			{
+				SandboxID: "sb-pause-failed",
+				Status:    int32(cubebox.ContainerState_CONTAINER_PAUSED),
+			},
+		},
+	}
+	ok = applyPauseBindingToInfo(context.Background(), &types.GetCubeSandboxReq{SandboxID: "sb-pause-failed"}, failedPaused, failedRec, "10.0.0.1")
+	require.False(t, ok)
+	require.Equal(t, "failed", failedPaused.Data[0].RemoteStatus)
+
+	// Non-pausing/paused status (e.g. EXITED) with non-overriding binding must not stamp pause metadata.
+	unknownRec := &pausesnap.Record{
+		SandboxID:    "sb-exited",
+		SnapshotID:   "snap-exited",
+		Status:       "UNKNOWN_STATUS",
+		Backend:      "cubestor",
+		RemoteStatus: "pending",
+	}
+	exited := &types.GetCubeSandboxRes{
+		Ret: &types.Ret{},
+		Data: []*types.SandboxData{
+			{
+				SandboxID: "sb-exited",
+				Status:    int32(cubebox.ContainerState_CONTAINER_EXITED),
+			},
+		},
+	}
+	ok = applyPauseBindingToInfo(context.Background(), &types.GetCubeSandboxReq{SandboxID: "sb-exited"}, exited, unknownRec, "10.0.0.1")
+	require.False(t, ok)
+	require.Empty(t, exited.Data[0].PauseSnapshotID)
+	require.Empty(t, exited.Data[0].RemoteStatus)
+}
+
+func TestApplySandboxConfigPopulatesBackend(t *testing.T) {
+	items := []*types.SandboxData{
+		{
+			SandboxID:   "sb-anno",
+			Status:      int32(cubebox.ContainerState_CONTAINER_RUNNING),
+			Annotations: map[string]string{constants.CubeAnnotationStorageBackend: "jfs"},
+		},
+		{
+			SandboxID: "sb-spec",
+			Status:    int32(cubebox.ContainerState_CONTAINER_RUNNING),
+		},
+	}
+	specs := map[string]*types.CreateCubeSandboxReq{
+		"sb-spec": {Backend: "cubestor"},
+	}
+	applySandboxConfig(items, specs, nil)
+	require.Equal(t, "jfs", items[0].Backend)
+	require.Equal(t, "cubestor", items[1].Backend)
+}
+
+func TestPauseBindingRemoteStatusConsistentAcrossInfoAndList(t *testing.T) {
+	cases := []struct {
+		name string
+		rec  *pausesnap.Record
+		want string
+	}{
+		{
+			name: "failed shared binding maps pending to failed",
+			rec: &pausesnap.Record{
+				SandboxID:    "sb-failed-shared",
+				SnapshotID:   "snap-failed-shared",
+				Status:       pausesnap.StatusFailed,
+				NodeID:       "node-a",
+				NodeIP:       "10.0.0.1",
+				Backend:      "cubestor",
+				RemoteStatus: "pending",
+			},
+			want: constants.RemoteStatusFailed,
+		},
+		{
+			name: "failed xfs binding stays empty",
+			rec: &pausesnap.Record{
+				SandboxID:  "sb-failed-xfs",
+				SnapshotID: "snap-failed-xfs",
+				Status:     pausesnap.StatusFailed,
+				NodeID:     "node-a",
+				NodeIP:     "10.0.0.1",
+				Backend:    "xfs",
+			},
+			want: "",
+		},
+		{
+			name: "ready shared binding keeps ready",
+			rec: &pausesnap.Record{
+				SandboxID:    "sb-ready-shared",
+				SnapshotID:   "snap-ready-shared",
+				Status:       pausesnap.StatusReady,
+				NodeID:       "node-a",
+				NodeIP:       "10.0.0.1",
+				Backend:      "cubestor",
+				RemoteStatus: constants.RemoteStatusReady,
+			},
+			want: constants.RemoteStatusReady,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			infoRsp := &types.GetCubeSandboxRes{
+				Ret: &types.Ret{},
+				Data: []*types.SandboxData{
+					{
+						SandboxID: tc.rec.SandboxID,
+						Status:    int32(cubebox.ContainerState_CONTAINER_PAUSED),
+					},
+				},
+			}
+			applyPauseBindingToInfo(context.Background(), &types.GetCubeSandboxReq{SandboxID: tc.rec.SandboxID}, infoRsp, tc.rec, tc.rec.NodeIP)
+
+			listItems := applyPauseBindings(
+				context.Background(),
+				[]*types.SandboxBriefData{
+					{
+						SandboxID: tc.rec.SandboxID,
+						Status:    int32(cubebox.ContainerState_CONTAINER_PAUSED),
+					},
+				},
+				[]*pausesnap.Record{tc.rec},
+				pauseBindingMerge{},
+			)
+			synthRow := pauseBindingRow(tc.rec)
+
+			require.Equal(t, tc.want, infoRsp.Data[0].RemoteStatus)
+			require.Equal(t, tc.want, listItems[0].RemoteStatus)
+			require.Equal(t, tc.want, synthRow.RemoteStatus)
+		})
+	}
+}

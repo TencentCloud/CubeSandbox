@@ -1349,6 +1349,12 @@ pub struct SandboxInfo {
     #[serde(default)]
     pub template_id: String,
     #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
+    #[serde(default)]
     pub annotations: HashMap<String, String>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
@@ -1392,6 +1398,12 @@ pub struct GetSandboxDataItem {
     pub error_reason: Option<String>,
     #[serde(default)]
     pub template_id: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub pause_snapshot_id: String,
+    #[serde(default)]
+    pub remote_status: String,
     #[serde(default)]
     pub disk_size_mb: i32,
     #[serde(default)]
@@ -1471,6 +1483,9 @@ pub struct SandboxDetail {
     pub instance_type: String,
     pub status: SandboxStatus,
     pub template_id: String,
+    pub backend: Option<String>,
+    pub pause_snapshot_id: Option<String>,
+    pub pause_remote_status: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub end_at: Option<DateTime<Utc>>,
     pub cpu_count: i32,
@@ -1728,6 +1743,14 @@ impl GetSandboxResponse {
         } else {
             disk_size_mb_from_annotations(&item.annotations)
         };
+        let non_empty = |v: String| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
             host_id: item.host_id,
@@ -1735,6 +1758,9 @@ impl GetSandboxResponse {
             instance_type: instance_type.to_string(),
             status,
             template_id,
+            backend: non_empty(item.backend),
+            pause_snapshot_id: non_empty(item.pause_snapshot_id),
+            pause_remote_status: non_empty(item.remote_status),
             started_at: datetime_from_unix_nanos(item.create_at)
                 .or_else(|| primary_container.and_then(|c| datetime_from_unix_nanos(c.create_at))),
             end_at: item.end_at,

@@ -103,6 +103,31 @@ type Record struct {
 	UpdatedAt           time.Time
 }
 
+// DerivedRemoteStatus returns the effective remote replication status to report
+// for a pause binding across both Info and List views.
+//
+// MarkFailed updates status and last_error without touching remote_status, so a
+// failed shared-backend binding still stores "pending" in the database; this
+// helper maps that case to "failed" so callers never observe a permanent
+// "pending" on a failed pause.
+func DerivedRemoteStatus(rec *Record) string {
+	if rec == nil {
+		return ""
+	}
+	remoteStatus := strings.TrimSpace(rec.RemoteStatus)
+	switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
+	case StatusFailed:
+		if remoteStatus != "" {
+			return constants.RemoteStatusFailed
+		}
+		return ""
+	case StatusCreating, StatusReady, StatusDeleteFailed, StatusResuming:
+		return remoteStatus
+	default:
+		return ""
+	}
+}
+
 // ListOptions narrows List. Empty fields match every binding.
 type ListOptions struct {
 	// HostID matches either node_id or node_ip, mirroring how callers

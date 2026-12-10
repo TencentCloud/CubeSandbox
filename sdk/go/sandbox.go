@@ -169,6 +169,61 @@ func (s *Sandbox) Pause(ctx context.Context, opts PauseOptions) error {
 	}
 }
 
+// WaitPauseRemoteReady polls GetInfo until the paused sandbox's
+// PauseRemoteStatus becomes "ready". It returns an error if the sandbox is not
+// paused/pausing, has no PauseRemoteStatus (e.g. local-only backend), reports
+// "failed", or times out (default 300s when timeout <= 0).
+func (s *Sandbox) WaitPauseRemoteReady(ctx context.Context, timeout, interval time.Duration) (*SandboxInfo, error) {
+	if err := s.ensureClient(); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 300 * time.Second
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var lastStatus string
+	for {
+		info, err := s.GetInfo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		switch info.State {
+		case "paused":
+			status := strings.ToLower(strings.TrimSpace(info.PauseRemoteStatus))
+			switch status {
+			case "":
+				return nil, fmt.Errorf("sandbox %q is paused without pauseRemoteStatus (backend=%q); remote pause replication may be unavailable", s.SandboxID, info.Backend)
+			case "ready":
+				return info, nil
+			case "failed":
+				return nil, fmt.Errorf("sandbox %q pause remote upload failed (pauseSnapshotID=%q)", s.SandboxID, info.PauseSnapshotID)
+			default:
+				lastStatus = status
+			}
+		case "pausing":
+			lastStatus = "pausing"
+		default:
+			return nil, fmt.Errorf("sandbox %q is in state %q, expected 'paused' or 'pausing'", s.SandboxID, info.State)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, fmt.Errorf("sandbox %q pauseRemoteStatus did not reach 'ready' within %s (last status: %q)", s.SandboxID, timeout, lastStatus)
+		case <-ticker.C:
+		}
+	}
+}
+
 // Resume resumes a paused sandbox.
 //
 // Deprecated: use Client.Connect instead, which auto-resumes paused sandboxes

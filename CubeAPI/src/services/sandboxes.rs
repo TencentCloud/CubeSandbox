@@ -382,6 +382,9 @@ impl SandboxService {
             allow_internet_access,
             network,
             end_at_status: d.end_at_status,
+            backend: d.backend,
+            pause_snapshot_id: d.pause_snapshot_id,
+            pause_remote_status: d.pause_remote_status,
         })
     }
 
@@ -1711,6 +1714,16 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         .or_else(|| datetime_from_unix_nanos(s.create_at))
         .unwrap_or(now);
 
+    let non_empty = |v: String| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let state = sandbox_state_from_str(&s.status);
+    let include_pause_meta = matches!(state, SandboxState::Paused | SandboxState::Pausing);
     ListedSandbox {
         template_id,
         alias,
@@ -1735,7 +1748,7 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
             crate::cubemaster::disk_size_mb_from_annotations(&s.annotations)
         }),
         metadata: optional_metadata(s.labels),
-        state: sandbox_state_from_str(&s.status),
+        state,
         envd_version,
         volume_mounts: map_volume_mounts(&s.volume_mounts),
         restart_status: map_restart_status(s.restart_status),
@@ -1743,6 +1756,17 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         allow_internet_access,
         network,
         end_at_status: s.end_at_status,
+        backend: non_empty(s.backend),
+        pause_snapshot_id: if include_pause_meta {
+            non_empty(s.pause_snapshot_id)
+        } else {
+            None
+        },
+        pause_remote_status: if include_pause_meta {
+            non_empty(s.remote_status)
+        } else {
+            None
+        },
     }
 }
 
@@ -5316,6 +5340,9 @@ mod tests {
             memory_mib: 0,
             disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -5373,6 +5400,9 @@ mod tests {
             memory_mib: 0,
             disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations,
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -5401,6 +5431,9 @@ mod tests {
             memory_mib: 512,
             disk_size_mb: 0,
             template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
             annotations: HashMap::new(),
             labels: HashMap::new(),
             volume_mounts: vec![],
@@ -7515,5 +7548,88 @@ mod tests {
             .await
             .expect("get_sandbox should succeed");
         assert_eq!(detail.disk_size_mb, Some(20480));
+    }
+
+    #[tokio::test]
+    async fn pause_remote_status_forwarded_on_get_sandbox() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/info",
+            get(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-info-paused",
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "data": [{
+                        "sandbox_id": "sb-paused",
+                        "host_id": "host-1",
+                        "status": 5,
+                        "template_id": "tpl-1",
+                        "backend": "cubestor",
+                        "pause_snapshot_id": "snap-pause-1",
+                        "remote_status": "ready",
+                        "containers": [{ "container_id": "sb-paused", "type": "sandbox" }]
+                    }]
+                }))
+            }),
+        ))
+        .await;
+
+        let detail = service
+            .get_sandbox("sb-paused")
+            .await
+            .expect("get_sandbox should succeed");
+        assert_eq!(detail.state, SandboxState::Paused);
+        assert_eq!(detail.backend.as_deref(), Some("cubestor"));
+        assert_eq!(detail.pause_snapshot_id.as_deref(), Some("snap-pause-1"));
+        assert_eq!(detail.pause_remote_status.as_deref(), Some("ready"));
+        let serialized = serde_json::to_value(&detail).unwrap();
+        assert_eq!(serialized["backend"], "cubestor");
+        assert_eq!(serialized["pauseSnapshotID"], "snap-pause-1");
+        assert_eq!(serialized["pauseRemoteStatus"], "ready");
+    }
+
+    #[test]
+    fn from_cubemaster_info_filters_pause_metadata_by_state() {
+        let base = |status: &str| crate::cubemaster::SandboxInfo {
+            sandbox_id: "sb-list".to_string(),
+            host_id: "node-1".to_string(),
+            status: status.to_string(),
+            started_at: None,
+            create_at: 0,
+            labels: HashMap::new(),
+            cpu_count: 2,
+            cpu_milli: 2000,
+            memory_mb: 1024,
+            memory_mib: 1024,
+            disk_size_mb: 0,
+            template_id: "tpl-1".to_string(),
+            backend: "cubestor".to_string(),
+            pause_snapshot_id: "snap-stale".to_string(),
+            remote_status: "ready".to_string(),
+            annotations: HashMap::new(),
+            volume_mounts: Vec::new(),
+            restart_status: None,
+            end_at: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
+        };
+
+        let running = from_cubemaster_info(base("running"));
+        assert_eq!(running.state, SandboxState::Running);
+        assert_eq!(running.backend.as_deref(), Some("cubestor"));
+        assert_eq!(running.pause_snapshot_id, None);
+        assert_eq!(running.pause_remote_status, None);
+
+        let paused = from_cubemaster_info(base("paused"));
+        assert_eq!(paused.state, SandboxState::Paused);
+        assert_eq!(paused.backend.as_deref(), Some("cubestor"));
+        assert_eq!(paused.pause_snapshot_id.as_deref(), Some("snap-stale"));
+        assert_eq!(paused.pause_remote_status.as_deref(), Some("ready"));
+
+        let pausing = from_cubemaster_info(base("pausing"));
+        assert_eq!(pausing.state, SandboxState::Pausing);
+        assert_eq!(pausing.pause_snapshot_id.as_deref(), Some("snap-stale"));
+        assert_eq!(pausing.pause_remote_status.as_deref(), Some("ready"));
     }
 }

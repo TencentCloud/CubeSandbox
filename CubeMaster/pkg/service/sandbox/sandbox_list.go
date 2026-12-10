@@ -297,7 +297,7 @@ func applyPauseBinding(item *types.SandboxBriefData, rec *pausesnap.Record) {
 		return
 	}
 	item.PauseSnapshotID = rec.SnapshotID
-	item.RemoteStatus = rec.RemoteStatus
+	item.RemoteStatus = pausesnap.DerivedRemoteStatus(rec)
 	item.PauseStatus = strings.TrimSpace(rec.Status)
 	if strings.TrimSpace(item.Backend) == "" {
 		item.Backend = strings.TrimSpace(rec.Backend)
