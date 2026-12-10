@@ -229,7 +229,15 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 		fetches[i] = &layerFetch{done: make(chan struct{})}
 	}
 
-	eg, egCtx := errgroup.WithContext(ctx)
+	// One-shot circuit breaker: when roughly half of the in-flight downloads
+	// are failing together, the network is effectively down for this build,
+	// and letting each layer burn its own retries only adds load and delay.
+	// Tripping cancels the build context, which aborts in-flight downloads
+	// through the per-attempt context.AfterFunc in downloadLayerToPrefetch.
+	buildCtx, cancelBuild := context.WithCancel(ctx)
+	defer cancelBuild()
+	breaker := newLayerFailureBreaker(breakerThresholdForConcurrency(jobs), cancelBuild)
+	eg, egCtx := errgroup.WithContext(buildCtx)
 
 	// Schedule concurrent downloads.
 	for i, l := range layers {
@@ -253,114 +261,80 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 				cacheKey = digest.String()
 			}
 
-			// Try the layer cache first: a hit means we copy from local disk
-			// instead of downloading from the registry.
-			var src io.ReadCloser
-			fromCache := false
-			if cache != nil && cacheKey != "" {
-				if rc, _, err := cache.Get(egCtx, cacheKey); err == nil && rc != nil {
-					src = rc
-					fromCache = true
-				}
+			onRead := func(n int) {
+				atomic.AddInt64(&downloadedBytes, int64(n))
+				reportProgress(false)
 			}
 
-			if src == nil {
-				// Cache miss (or cache disabled): open the network stream.
-				rc, err := layer.Compressed()
-				if err != nil {
-					err = fmt.Errorf("failed to open compressed stream for layer %d: %w", layerIdx, err)
+			// Retry transient failures per layer: only the failed layer is
+			// re-downloaded, and each attempt reopens the stream from the
+			// start (the registry blob API does not guarantee resumable
+			// streams). Permanent failures do not burn retries.
+			counted := false
+			defer func() {
+				if counted {
+					breaker.recordResume()
+				}
+			}()
+
+			for attempt := 1; ; attempt++ {
+				// Stop promptly when the build is canceled or the breaker
+				// tripped; the final error is reported from the breaker's
+				// preserved root cause after eg.Wait.
+				if err := egCtx.Err(); err != nil {
+					return err
+				}
+				if breaker.tripped() {
+					return errLayerDownloadAborted
+				}
+
+				path, err := downloadLayerToPrefetch(egCtx, prefetchDir, layerIdx, layer, cacheKey, cache, onRead)
+				if err == nil {
+					atomic.AddInt32(&completedLayers, 1)
+					reportProgress(true)
+
+					fetches[layerIdx].path = path
+					close(fetches[layerIdx].done)
+					return nil
+				}
+
+				if ctxErr := egCtx.Err(); ctxErr != nil {
+					err = fmt.Errorf("failed to download layer %d: %v (context canceled: %w)", layerIdx, err, ctxErr)
 					fetches[layerIdx].err = err
 					close(fetches[layerIdx].done)
 					return err
 				}
-				src = rc
-			}
-			var closeOnce sync.Once
-			closeSrc := func() { closeOnce.Do(func() { _ = src.Close() }) }
-			defer closeSrc()
 
-			// Bridge context to explicitly abort network read if context cancels early.
-			stopWatch := context.AfterFunc(egCtx, closeSrc)
-			defer stopWatch()
-
-			f, err := os.CreateTemp(prefetchDir, fmt.Sprintf("layer-%03d-*.tar", layerIdx))
-			if err != nil {
-				err = fmt.Errorf("failed to create temp file for layer %d: %w", layerIdx, err)
-				fetches[layerIdx].err = err
-				close(fetches[layerIdx].done)
-				return err
-			}
-			path := f.Name()
-
-			buf := nativeCopyBufferPool.Get().([]byte)
-			defer nativeCopyBufferPool.Put(buf)
-
-			pr := &progressReader{
-				Reader: src,
-				onRead: func(n int) {
-					atomic.AddInt64(&downloadedBytes, int64(n))
-					reportProgress(false)
-				},
-			}
-
-			// On a cache miss, tee the stream into the cache as we write the
-			// prefetch file, so the next build of a related image hits the cache.
-			// On a hit we skip re-caching (the blob is already there).
-			var writers []io.Writer
-			writers = append(writers, f)
-			var cacheWriter *layerCacheTeeWriter
-			if !fromCache && cache != nil && cacheKey != "" {
-				cacheWriter = newLayerCacheTeeWriter(egCtx, cache, cacheKey)
-				writers = append(writers, cacheWriter)
-			}
-			dest := io.MultiWriter(writers...)
-
-			if _, err := io.CopyBuffer(dest, pr, buf); err != nil {
-				_ = f.Close()
-				if cacheWriter != nil {
-					cacheWriter.Abort()
+				// Permanent failures (authentication, missing image or layer,
+				// digest mismatch, service not listening) and exhausted
+				// retries end the build immediately.
+				if !isTransientDownloadError(err) || attempt >= layerDownloadMaxAttempts {
+					err = fmt.Errorf("failed to download layer %d (attempt %d/%d): %w", layerIdx, attempt, layerDownloadMaxAttempts, err)
+					fetches[layerIdx].err = err
+					close(fetches[layerIdx].done)
+					return err
 				}
-				if ctxErr := egCtx.Err(); ctxErr != nil {
-					err = fmt.Errorf("failed to download layer %d: %v (context canceled: %w)", layerIdx, err, ctxErr)
-				} else {
-					err = fmt.Errorf("failed to download layer %d: %w", layerIdx, err)
+
+				// Transient failure with retries left: count as concurrently
+				// failing while backing off (this may trip the breaker), then
+				// retry only this layer.
+				breaker.recordFailure(err)
+				counted = true
+				log.G(egCtx).Warnf("layer %d download failed (attempt %d/%d), retrying after backoff: %v", layerIdx, attempt, layerDownloadMaxAttempts, err)
+				if !waitLayerRetryBackoff(egCtx, attempt) {
+					err = fmt.Errorf("failed to download layer %d: %v (context canceled: %w)", layerIdx, err, egCtx.Err())
+					fetches[layerIdx].err = err
+					close(fetches[layerIdx].done)
+					return err
 				}
-				fetches[layerIdx].err = err
-				close(fetches[layerIdx].done)
-				return err
+				breaker.recordResume()
+				counted = false
 			}
-
-			if err := f.Close(); err != nil {
-				if cacheWriter != nil {
-					cacheWriter.Abort()
-				}
-				err = fmt.Errorf("failed to close temp file for layer %d: %w", layerIdx, err)
-				fetches[layerIdx].err = err
-				close(fetches[layerIdx].done)
-				return err
-			}
-
-			// Commit the cache entry (tmp -> final rename) now that the layer is
-			// fully written. Failure only loses this caching opportunity.
-			if cacheWriter != nil {
-				if err := cacheWriter.Commit(); err != nil {
-					log.G(egCtx).Warnf("layer cache commit %s fail (build continues): %v", cacheKey, err)
-				}
-			}
-
-			atomic.AddInt32(&completedLayers, 1)
-			reportProgress(true)
-
-			fetches[layerIdx].path = path
-			close(fetches[layerIdx].done)
-			return nil
 		})
 	}
 
 	// Step 2: Sequentially apply and immediately delete layers as they finish downloading.
 	eg.Go(func() error {
-		var br *bufio.Reader
-
 		buildstep.Report(egCtx, StepApplyLayers, buildstep.UnitLayers, 0, int64(len(layers)))
 		for i := 0; i < len(layers); i++ {
 			select {
@@ -379,12 +353,13 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 				return fmt.Errorf("native export failed to open prefetched layer %d: %w", i, err)
 			}
 
-			// Reuse the same large buffer across all layers since extraction is strictly sequential.
-			if br == nil {
-				br = bufio.NewReaderSize(f, nativeCopyBufferSize)
-			} else {
-				br.Reset(f)
-			}
+			// A fresh buffered reader per layer. The previous implementation
+			// reused one reader across layers, but containerd's gzip
+			// decompression spawns an external decompressor whose input copier
+			// outlives DecompressStream's Close() (it does not wait for the
+			// child to exit), so the reader can still be in use when the next
+			// layer would reset it. Sharing it across layers is a data race.
+			br := bufio.NewReaderSize(f, nativeCopyBufferSize)
 
 			decompressed, err := compression.DecompressStream(br)
 			if err != nil {
@@ -409,7 +384,110 @@ func StreamRegistryToDir(ctx context.Context, source *PreparedSource, destDir st
 		return nil
 	})
 
-	return eg.Wait()
+	if err := eg.Wait(); err != nil {
+		// Preserve the root cause: a tripped breaker cancels the build
+		// context, so errgroup may surface a bare cancellation even though
+		// the failure was a global network outage. Report the underlying
+		// error (e.g. the unexpected EOF) so operators can tell a global
+		// outage apart from a user cancellation.
+		if cause := breaker.failure(); cause != nil {
+			return fmt.Errorf("native export aborted: %w (circuit breaker: too many concurrent layer failures)", cause)
+		}
+		return err
+	}
+	return nil
+}
+
+// downloadLayerToPrefetch performs one full download attempt of a single
+// layer into a fresh temp file inside prefetchDir: it serves the layer from
+// the content-addressed cache when possible, otherwise opens the network
+// stream, tees it into the cache, and copies it to the temp file with
+// progress reporting. A failed attempt removes its partial temp file and
+// aborts the cache entry; the caller decides whether to retry.
+func downloadLayerToPrefetch(egCtx context.Context, prefetchDir string, layerIdx int, layer v1.Layer, cacheKey string, cache *layerCache, onRead func(int)) (string, error) {
+	// Try the layer cache first: a hit means we copy from local disk
+	// instead of downloading from the registry.
+	var src io.ReadCloser
+	fromCache := false
+	if cache != nil && cacheKey != "" {
+		if rc, _, err := cache.Get(egCtx, cacheKey); err == nil && rc != nil {
+			src = rc
+			fromCache = true
+		}
+	}
+
+	if src == nil {
+		// Cache miss (or cache disabled): open the network stream.
+		rc, err := layer.Compressed()
+		if err != nil {
+			return "", fmt.Errorf("failed to open compressed stream for layer %d: %w", layerIdx, err)
+		}
+		src = rc
+	}
+	var closeOnce sync.Once
+	closeSrc := func() { closeOnce.Do(func() { _ = src.Close() }) }
+	defer closeSrc()
+
+	// Bridge context to explicitly abort network read if context cancels early.
+	stopWatch := context.AfterFunc(egCtx, closeSrc)
+	defer stopWatch()
+
+	f, err := os.CreateTemp(prefetchDir, fmt.Sprintf("layer-%03d-*.tar", layerIdx))
+	if err != nil {
+		return "", fmt.Errorf("failed to create temp file for layer %d: %w", layerIdx, err)
+	}
+	path := f.Name()
+
+	buf := nativeCopyBufferPool.Get().([]byte)
+	defer nativeCopyBufferPool.Put(buf)
+
+	pr := &progressReader{
+		Reader: src,
+		onRead: onRead,
+	}
+
+	// On a cache miss, tee the stream into the cache as we write the
+	// prefetch file, so the next build of a related image hits the cache.
+	// On a hit we skip re-caching (the blob is already there).
+	var writers []io.Writer
+	writers = append(writers, f)
+	var cacheWriter *layerCacheTeeWriter
+	if !fromCache && cache != nil && cacheKey != "" {
+		cacheWriter = newLayerCacheTeeWriter(egCtx, cache, cacheKey)
+		writers = append(writers, cacheWriter)
+	}
+	dest := io.MultiWriter(writers...)
+
+	if _, err := io.CopyBuffer(dest, pr, buf); err != nil {
+		_ = f.Close()
+		if cacheWriter != nil {
+			cacheWriter.Abort()
+		}
+		// Drop the partial file so failed attempts do not accumulate on disk.
+		_ = os.Remove(path)
+		if ctxErr := egCtx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("failed to download layer %d: %v (context canceled: %w)", layerIdx, err, ctxErr)
+		}
+		return "", fmt.Errorf("failed to download layer %d: %w", layerIdx, err)
+	}
+
+	if err := f.Close(); err != nil {
+		if cacheWriter != nil {
+			cacheWriter.Abort()
+		}
+		_ = os.Remove(path)
+		return "", fmt.Errorf("failed to close temp file for layer %d: %w", layerIdx, err)
+	}
+
+	// Commit the cache entry (tmp -> final rename) now that the layer is
+	// fully written. Failure only loses this caching opportunity.
+	if cacheWriter != nil {
+		if err := cacheWriter.Commit(); err != nil {
+			log.G(egCtx).Warnf("layer cache commit %s fail (build continues): %v", cacheKey, err)
+		}
+	}
+
+	return path, nil
 }
 
 func nativeImageForSource(ctx context.Context, source *PreparedSource) (v1.Image, error) {
