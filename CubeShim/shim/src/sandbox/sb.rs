@@ -15,7 +15,7 @@ use containerd_shim::protos::events::task::TaskOOM;
 use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use cube_hypervisor::config::{BackendFsConfig, RestoreConfig};
-use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig};
+use cube_hypervisor::vm_config::{DeviceConfig, FsConfig, IvshmemConfig, NetConfig};
 use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
@@ -2535,6 +2535,26 @@ impl SandBox {
         Err("legacy pausevm resume is removed".into())
     }
 
+    /// Net device configs to override a restored VM's saved net devices with.
+    ///
+    /// Every restore path replays the snapshot's saved VM config, which pins
+    /// the TAP name the sandbox owned when the snapshot was taken. If the
+    /// sandbox paused and resumed since, that TAP went back to the pool and
+    /// may now be owned by a different sandbox: opening it by name fails with
+    /// EBUSY, and the cubelet fd-handoff fast path rejects the stale name too
+    /// ("tap name mismatch"). Pause resume already overrides the saved net
+    /// devices with the sandbox's current config (`restore_vm`); rollback
+    /// must do the same, so expose the same wiring for it.
+    ///
+    /// `None` when the sandbox has no tap interfaces — the caller then keeps
+    /// whatever the restore source provides.
+    pub fn net_restore_override(&self) -> CResult<Option<Vec<NetConfig>>> {
+        if self.conf.net.interfaces.is_empty() {
+            return Ok(None);
+        }
+        Utils::restore_nets_config(&self.conf.net.interfaces).map(Some)
+    }
+
     /// Rollback: delete the current VM, then resume from a caller-supplied
     /// snapshot. Uses `VmDelete` instead of a temporary checkpoint snapshot,
     /// which avoids the I/O cost of writing VM memory to disk.
@@ -2827,6 +2847,49 @@ mod tests {
         sb.client = Some(Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             client,
         ))));
+    }
+
+    #[test]
+    fn net_restore_override_binds_to_the_current_tap() {
+        let mut sb = new_ut_sandbox();
+        sb.conf.net = crate::sandbox::net::Net {
+            interfaces: vec![crate::sandbox::net::Interface {
+                name: Some("tap-b".to_string()),
+                guest_name: "eth0".to_string(),
+                mac: "20:90:6f:fc:fc:fc".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let nets = sb
+            .net_restore_override()
+            .unwrap()
+            .expect("a tap sandbox must produce a net override");
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].tap.as_deref(), Some("tap-b"));
+        assert_eq!(nets[0].id.as_deref(), Some("tap-0"));
+    }
+
+    #[test]
+    fn net_restore_override_is_none_without_tap_interfaces() {
+        let sb = new_ut_sandbox();
+        assert!(sb.net_restore_override().unwrap().is_none());
+    }
+
+    #[test]
+    fn net_restore_override_rejects_an_unparsable_mac() {
+        let mut sb = new_ut_sandbox();
+        sb.conf.net = crate::sandbox::net::Net {
+            interfaces: vec![crate::sandbox::net::Interface {
+                name: Some("tap-b".to_string()),
+                guest_name: "eth0".to_string(),
+                mac: "not-a-mac".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(sb.net_restore_override().is_err());
     }
 
     #[tokio::test]
