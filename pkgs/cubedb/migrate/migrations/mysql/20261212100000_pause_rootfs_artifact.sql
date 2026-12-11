@@ -6,8 +6,9 @@
 -- A paused sandbox only resumes on the exact rootfs its memory snapshot was
 -- taken on, so the artifact must outlive template deletion or rebuild while
 -- the binding exists. NULL means the binding predates this column and has not
--- been backfilled yet (CubeMaster backfills it from t_cube_sandbox_spec at
--- startup); an empty string means the sandbox uses no Master-managed artifact.
+-- been backfilled yet (the artifact GC backfills it from t_cube_sandbox_spec
+-- at the start of every pass); an empty string means the sandbox uses no
+-- Master-managed artifact.
 
 -- +goose NO TRANSACTION
 -- +goose Up
