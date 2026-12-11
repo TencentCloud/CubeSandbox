@@ -121,7 +121,7 @@ cubemastercli tpl create-from-image \
 默认情况下，就绪探针对 `--probe` 端口上的 `--probe-path`（默认 `/health`）发起 HTTP `GET` 请求。另有参数可以调整探测行为：
 
 - `--probe-type <http|tcp>` — 探测方式，默认 `http`。`tcp`（原始 TCP 连接）适用于不提供 HTTP 服务的场景：安卓镜像上的 `adbd` :5555、数据库或 SSH 守护进程等。使用 `--probe-type tcp` 时 `--probe-path` 会被忽略。
-- `--probe-initial-delay <时长>` — 探针开始轮询前的等待时间，默认 `0`，用于启动耗时固定的整操作系统镜像。该延迟仅作用于模板构建沙箱；从模板恢复的沙箱会立即开始探测。
+- `--probe-initial-delay <时长>` — 探针开始轮询前的等待时间，默认 `0`，用于启动耗时固定的整操作系统镜像。该延迟仅作用于模板构建沙箱；从模板恢复的沙箱会立即开始探测。`--probe-timeout` 从第一次探测开始计时，不包含这段延迟。
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -130,8 +130,11 @@ cubemastercli tpl create-from-image \
   --expose-port 5555 \
   --probe      5555 \
   --probe-type tcp \
-  --probe-initial-delay 10s
+  --probe-initial-delay 10s \
+  --probe-timeout 3m
 ```
+
+示例中调大了 `--probe-timeout`：其默认值 30s 意味着启动较慢的客户机在延迟结束后只有 30s 时间开始监听。
 
 ## 第三步 — 监控进度
 

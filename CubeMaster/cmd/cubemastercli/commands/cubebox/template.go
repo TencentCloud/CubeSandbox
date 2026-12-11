@@ -936,9 +936,9 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringSliceFlag{Name: "env", Usage: "set environment variable, KEY=VALUE format; repeat for multiple envs. Merged over the image ENV (same key overrides, like docker run -e)"},
 		cli.StringFlag{Name: "user", Usage: "container user for the template build and later sandboxes: uid, uid:gid, username, or username:gid (gid must be numeric). Omit to keep the default root user"},
 		cli.StringSliceFlag{Name: "dns", Usage: "set container DNS nameserver; repeat for multiple servers"},
-		cli.IntFlag{Name: "probe", Usage: "enable HTTP GET probe on the specified port (e.g. --probe 9000); sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
-		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set"},
-		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
+		cli.IntFlag{Name: "probe", Usage: "enable the readiness probe on the specified port (e.g. --probe 9000): HTTP GET on --probe-path by default, a raw TCP connect with --probe-type tcp; sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
+		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set and --probe-type is http (the default)"},
+		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; counted from the first probe attempt, so it does not include --probe-initial-delay; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
 		cli.StringFlag{Name: "probe-type", Value: "http", Usage: "readiness probe transport for --probe: http (GET probe-path) or tcp (raw connect, e.g. adbd :5555); case-insensitive"},
 		cli.DurationFlag{Name: "probe-initial-delay", Value: 0, Usage: "delay before the readiness probe starts polling, as a duration (default 0, e.g. 10s); let slow-booting full-OS guests finish booting before probing. Applies to the template build sandbox only: the delay is stripped from the stored template definition in every path, so sandboxes restored from the template start probing immediately"},
 		cli.IntFlag{Name: "cpu", Value: 2000, Usage: "CPU millicores for the template container (default: 2000, i.e. 2 cores)"},
@@ -1850,7 +1850,7 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 		host := ""
 		var handler *types.ProbeHandler
-		switch strings.ToLower(strings.TrimSpace(c.String("probe-type"))) {
+		switch probeTypeVal {
 		case "", "http":
 			handler = &types.ProbeHandler{
 				HttpGet: &types.HTTPGetAction{

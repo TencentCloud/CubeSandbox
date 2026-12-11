@@ -121,7 +121,7 @@ The separate sandbox-level `lifecycle` object accepted by `POST /sandboxes` cont
 By default the readiness probe performs HTTP `GET` requests against `--probe-path` (default `/health`) on the `--probe` port. Two additional flags adjust the probe:
 
 - `--probe-type <http|tcp>` — probe transport, default `http`. `tcp` (a raw connect) suits services that speak no HTTP: an Android-based image's `adbd` on :5555, a database, or an SSH daemon. With `--probe-type tcp`, `--probe-path` is ignored.
-- `--probe-initial-delay <duration>` — delay before the probe starts polling, default `0`, for full-OS guests whose boot takes a fixed long time. The delay applies to the template build sandbox only; sandboxes restored from the template start probing immediately.
+- `--probe-initial-delay <duration>` — delay before the probe starts polling, default `0`, for full-OS guests whose boot takes a fixed long time. The delay applies to the template build sandbox only; sandboxes restored from the template start probing immediately. `--probe-timeout` starts counting at the first probe attempt, so it does not include the delay.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -130,8 +130,11 @@ cubemastercli tpl create-from-image \
   --expose-port 5555 \
   --probe      5555 \
   --probe-type tcp \
-  --probe-initial-delay 10s
+  --probe-initial-delay 10s \
+  --probe-timeout 3m
 ```
+
+The example raises `--probe-timeout` because its default of 30s gives a slow-booting guest only 30s after the delay to start listening.
 
 ## Step 3 — Monitor Progress
 

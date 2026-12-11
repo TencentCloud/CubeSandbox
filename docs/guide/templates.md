@@ -34,7 +34,7 @@ The probe has an overall timeout of `30s` by default. For images that need longe
 Two more flags tune the probe:
 
 - `--probe-type <http|tcp>` — probe transport, default `http`
-- `--probe-initial-delay <duration>` — delay before the probe starts polling, for full-OS guests whose boot takes a fixed long time, such as `--probe-initial-delay 10s`. The delay applies to the template build sandbox only; sandboxes restored from the template start probing immediately.
+- `--probe-initial-delay <duration>` — delay before the probe starts polling, for full-OS guests whose boot takes a fixed long time, such as `--probe-initial-delay 10s`. The delay applies to the template build sandbox only; sandboxes restored from the template start probing immediately. `--probe-timeout` starts counting at the first probe attempt, so it does not include the delay.
 
 `envd` is a background service preinstalled in CubeSandbox base images. After a sandbox is created, SDK operations such as running commands, reading and writing files, and opening a terminal send requests to `envd` inside the sandbox. By default, `envd` listens on port `49983`, and its `/health` endpoint returns 204 when it can accept those requests.
 
