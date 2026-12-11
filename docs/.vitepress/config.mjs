@@ -299,6 +299,13 @@ export default withMermaid(defineConfig({
               ]
             },
             {
+              text: 'High Availability',
+              items: [
+                { text: 'Control Plane High Availability', link: '/guide/high-availability/control-plane' },
+                { text: 'Data Plane High Availability', link: '/guide/high-availability/data-plane' }
+              ]
+            },
+            {
               text: 'Observability & Performance',
               items: [
                 { text: 'Sandbox Observability Deployment', link: '/guide/observability' },
@@ -551,6 +558,13 @@ export default withMermaid(defineConfig({
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
+              ]
+            },
+            {
+              text: '高可用',
+              items: [
+                { text: '控制面高可用', link: '/zh/guide/high-availability/control-plane' },
+                { text: '数据面高可用', link: '/zh/guide/high-availability/data-plane' }
               ]
             },
             {
