@@ -10,7 +10,7 @@
 
 ### 跨机暂停/恢复性能提升
 
-跨机暂停/恢复已在 v0.7.0 落地，v0.9.0 通过 Cubestor 大幅提升了跨节点恢复效率（详见 [Cubestor 性能基准报告](/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)）。下一步将继续降低暂停/恢复时延、加快快照传输，使跨节点恢复接近本节点速度。
+跨机暂停/恢复已在 v0.7.0 落地，v0.9.0 通过 Cubestor 大幅提升了跨节点恢复效率（详见 [Cubestor 性能基准报告](https://cubesandbox.com/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)）。下一步将继续降低暂停/恢复时延、加快快照传输，使跨节点恢复接近本节点速度。
 
 ### E2B API 对齐补齐
 

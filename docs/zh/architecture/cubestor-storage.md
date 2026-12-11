@@ -109,7 +109,7 @@ Cubestor 的整体架构可以分为**共享存储**与**本地读写**两个层
 
 **本机恢复**：
 
-Cubestor 的本机恢复非常快速，参考 [Cubestor 性能测试](/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark) 中恢复的数据，这得益于 follow 的设计：
+Cubestor 的本机恢复非常快速，参考 [Cubestor 性能测试](https://cubesandbox.com/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark) 中恢复的数据，这得益于 follow 的设计：
 
 | 指标 | 1 并发 | 5 并发 | 10 并发 |
 |---|---:|---:|---:|

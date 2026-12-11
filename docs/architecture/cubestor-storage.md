@@ -109,7 +109,7 @@ Snapshot creation separates the **user-visible synchronous API path** from the *
 
 **Same-node restore**:
 
-Cubestor's same-node restore is very fast. Referring to the restore numbers in the [Cubestor performance benchmark](/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark), this comes from the `FOLLOW` design:
+Cubestor's same-node restore is very fast. Referring to the restore numbers in the [Cubestor performance benchmark](https://cubesandbox.com/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark), this comes from the `FOLLOW` design:
 
 | Metric | 1 concurrent | 5 concurrent | 10 concurrent |
 |---|---:|---:|---:|

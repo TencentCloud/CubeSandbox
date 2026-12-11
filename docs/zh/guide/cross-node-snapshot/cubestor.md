@@ -12,8 +12,8 @@ Cubestor 跨机存储方案目前处于 Preview 预览阶段，配置项、部�
 
 **请注意**，如需使用 Cubestor 请在安装完成后详细阅读[配置说明](#配置说明)了解相关概念，以便针对系统存储情况进行配置。
 
-> - 性能基准见 [Cubestor 多节点性能基准测试报告](/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)。
-> - Cubestor 跨机存储架构设计见 [Cubestor 跨机存储架构](/zh/architecture/cubestor-storage)。
+> - 性能基准见 [Cubestor 多节点性能基准测试报告](https://cubesandbox.com/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)。
+> - Cubestor 跨机存储架构设计见 [Cubestor 跨机存储架构](../../architecture/cubestor-storage.md)。
 
 ## 前置条件
 
@@ -174,7 +174,7 @@ CUBE_CUBESTOR_SECRET_KEY="<COS-SecretKey>"
 
 ## K8s 安装部署
 
-请按 [Kubernetes Helm 安装](/zh/guide/kubernetes/install) 准备集群与 `runtime-values.yaml`。
+请按 [Kubernetes Helm 安装](../kubernetes/install.md) 准备集群与 `runtime-values.yaml`。
 
 ### 默认配置与开关
 
@@ -185,7 +185,7 @@ cubeCubestor:
   enabled: false
 ```
 
-> 若从原本关闭 Cubestor 的旧集群升级，保持关闭请显式设置 `cubeCubestor.enabled: false`；如需开启，见[Kubernetes 升级 · 修改独立存储开关或配置](/zh/guide/kubernetes/upgrade#修改独立存储开关或配置)。
+> 若从原本关闭 Cubestor 的旧集群升级，保持关闭请显式设置 `cubeCubestor.enabled: false`；如需开启，见[Kubernetes 升级 · 修改独立存储开关或配置](../kubernetes/upgrade.md#修改独立存储开关或配置)。
 
 ### 验证部署
 
@@ -378,11 +378,11 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 执行 `./install.sh --mode=upgrade`（或计算节点 `./install-compute.sh --mode=upgrade`）时，若节点已启用 Cubestor，安装脚本会同步升级 `cubestorcli`、重新生成 `cubestor.conf`，并重启 `cube-sandbox-cubestor.service` 以切换到新版本 `cubestord` 容器镜像。
 
 - **NVMe 模式（`nvme`，默认）**：支持安全在线升级。`cubestord` 重启期间 Linux `nvme-tcp` 内核驱动会自动重连已有块设备，运行中的沙箱无需驱逐。
-- **NBD 模式（`nbd`）**：重启 `cubestord` 会断开当前活跃的 NBD 连接并中断运行中的沙箱，**升级前必须先按[节点相关操作](/zh/guide/node-operations)隔离节点并驱逐所有运行中的沙箱**。
+- **NBD 模式（`nbd`）**：重启 `cubestord` 会断开当前活跃的 NBD 连接并中断运行中的沙箱，**升级前必须先按[节点相关操作](../node-operations.md)隔离节点并驱逐所有运行中的沙箱**。
 
 ### 停用 / 删除节点
 
-先按[节点相关操作](/zh/guide/node-operations)隔离节点并清空该节点上的所有 Cubestor 沙箱，然后在待下线节点执行：
+先按[节点相关操作](../node-operations.md)隔离节点并清空该节点上的所有 Cubestor 沙箱，然后在待下线节点执行：
 
 ```bash
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
@@ -392,7 +392,7 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
 
 ### 节点故障与驱逐
 
-计算节点失联时，基于 Cubestor 且配置了自动重启的沙箱支持通过控制面驱逐到其他健康节点冷启动重建，详见[节点宕机处置](/zh/guide/node-operations#节点宕机处置)。
+计算节点失联时，基于 Cubestor 且配置了自动重启的沙箱支持通过控制面驱逐到其他健康节点冷启动重建，详见[节点宕机处置](../node-operations.md#节点宕机处置)。
 
 
 ## 常见排障
