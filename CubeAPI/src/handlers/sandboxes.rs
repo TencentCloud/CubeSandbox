@@ -3,9 +3,9 @@
 //
 
 use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
+    extract::{Extension, Path, Query, State},
+    http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use validator::Validate;
@@ -17,9 +17,10 @@ use crate::{
         validate_attach_volume, ApiError, AttachVolumeRequest, ConnectSandbox, ConnectSandboxV2,
         ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
         NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox, SandboxDetail,
-        SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
-        UpdateSandboxNetworkRequest,
+        SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SandboxResumeAccepted,
+        SetTimeoutRequest, UpdateSandboxNetworkRequest,
     },
+    routes::RequestStart,
     state::AppState,
 };
 
@@ -455,6 +456,11 @@ pub async fn pause_sandbox(
     request_body = ResumedSandbox,
     responses(
         (status = 201, description = "Sandbox resumed", body = Sandbox),
+        (status = 202, description = "The resume did not finish within the request budget. It may still be running on the server, or may not have started yet (for example while it waits for another lifecycle operation on the sandbox). Call resume or connect again: a resume still running is waited for, not repeated. Success is 201, or 409 while GET /sandboxes/{sandboxID} shows the sandbox running. A paused sandbox after a 202 does not mean the resume failed; call resume again", body = SandboxResumeAccepted,
+            headers(
+                ("Retry-After" = u64, description = "Seconds a client should wait before calling resume again")
+            )
+        ),
         (status = 400, description = "Invalid timeout value", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 409, description = "Sandbox is already running, or node capacity is insufficient to resume it", body = ApiError),
@@ -468,9 +474,10 @@ pub async fn pause_sandbox(
 )]
 pub async fn resume_sandbox(
     State(state): State<AppState>,
+    start: Option<Extension<RequestStart>>,
     Path(sandbox_id): Path<String>,
     Json(body): Json<ResumedSandbox>,
-) -> AppResult<impl IntoResponse> {
+) -> AppResult<Response> {
     body.validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
@@ -484,11 +491,23 @@ pub async fn resume_sandbox(
         )
         .await;
     tracing::info!(sandbox_id = %sandbox_id, "resume sandbox request");
-    let sandbox = state
-        .services
-        .sandboxes
-        .resume_sandbox(&sandbox_id, body.timeout)
-        .await?;
+    let resumed = tokio::time::timeout_at(
+        response_deadline(start, state.resume_response_budget),
+        state
+            .services
+            .sandboxes
+            .resume_sandbox(&sandbox_id, body.timeout),
+    )
+    .await;
+    let sandbox = match resumed {
+        Ok(result) => result?,
+        Err(_) => {
+            // Dropping the CubeMaster call does not stop a resume already
+            // running there.
+            tracing::info!(sandbox_id = %sandbox_id, "resume_sandbox: not finished within the budget, answered 202");
+            return Ok(resume_accepted_response(&sandbox_id));
+        }
+    };
 
     tracing::info!(sandbox_id = %sandbox_id, "resume_sandbox: success");
     state
@@ -496,7 +515,37 @@ pub async fn resume_sandbox(
         .log(LogEvent::new(LogLevel::Info, "sandbox.resumed").field("sandbox_id", &sandbox_id))
         .await;
 
-    Ok((StatusCode::CREATED, Json(sandbox)))
+    Ok((StatusCode::CREATED, Json(sandbox)).into_response())
+}
+
+/// Seconds a client should wait before calling resume or connect again when
+/// the request did not finish within its budget.
+const RESUMING_RETRY_AFTER_SECS: u64 = 2;
+
+/// When resume or connect stops waiting: the budget counted from the
+/// request's arrival, or from now when the arrival was not recorded.
+fn response_deadline(
+    start: Option<Extension<RequestStart>>,
+    budget: std::time::Duration,
+) -> tokio::time::Instant {
+    let start = start.map_or_else(tokio::time::Instant::now, |Extension(start)| start.0);
+    start + budget
+}
+
+fn resume_accepted_response(sandbox_id: &str) -> Response {
+    let body = SandboxResumeAccepted {
+        sandbox_id: sandbox_id.to_string(),
+        state: "resuming".to_string(),
+        message: format!(
+            "the resume of sandbox {sandbox_id} did not finish within the request budget; \
+             call resume or connect again after {RESUMING_RETRY_AFTER_SECS} seconds"
+        ),
+    };
+    let mut response = (StatusCode::ACCEPTED, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from(RESUMING_RETRY_AFTER_SECS));
+    response
 }
 
 // ─── POST /sandboxes/:sandboxID/connect ───────────────────────────────────────
@@ -514,7 +563,7 @@ pub async fn resume_sandbox(
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 409, description = "Sandbox is not connectable in its current state, a lifecycle transition conflicts with the request, or requested distributionScope cannot be satisfied", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
-        (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed; retry", body = ApiError,
+        (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry", body = ApiError,
             headers(
                 ("Retry-After" = u64, description = "Seconds a client should wait before retrying connect")
             )
@@ -523,6 +572,7 @@ pub async fn resume_sandbox(
 )]
 pub async fn connect_sandbox(
     State(state): State<AppState>,
+    start: Option<Extension<RequestStart>>,
     Path(sandbox_id): Path<String>,
     Json(body): Json<ConnectSandbox>,
 ) -> AppResult<impl IntoResponse> {
@@ -540,11 +590,34 @@ pub async fn connect_sandbox(
         )
         .await;
     tracing::info!("connect request");
-    let sandbox = state
-        .services
-        .sandboxes
-        .connect_sandbox(&sandbox_id, body.timeout, body.distribution_scope)
-        .await?;
+    // Resuming a paused sandbox, or waiting for another lifecycle operation
+    // (including when a timeout is applied to a running sandbox), can take
+    // longer than the route allows.
+    let connected = tokio::time::timeout_at(
+        response_deadline(start, state.resume_response_budget),
+        state.services.sandboxes.connect_sandbox(
+            &sandbox_id,
+            body.timeout,
+            body.distribution_scope,
+        ),
+    )
+    .await;
+    let sandbox = match connected {
+        Ok(result) => result?,
+        Err(_) => {
+            // Dropping the CubeMaster call does not stop a resume already
+            // running there. A 503 keeps E2B SDKs from taking a non-Sandbox
+            // body as a connection.
+            tracing::info!(sandbox_id = %sandbox_id, "connect: not finished within the budget, answered 503");
+            return Err(AppError::ServiceUnavailable {
+                message: format!(
+                    "connect to sandbox {sandbox_id} did not finish within the request budget; \
+                     retry connect after {RESUMING_RETRY_AFTER_SECS} seconds"
+                ),
+                retry_after: RESUMING_RETRY_AFTER_SECS,
+            });
+        }
+    };
     Ok((StatusCode::OK, Json(sandbox)))
 }
 
@@ -563,7 +636,7 @@ pub async fn connect_sandbox(
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 409, description = "Paused sandbox cannot be resumed during a conflicting lifecycle transition or requested distributionScope cannot be satisfied", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
-        (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed; retry", body = ApiError,
+        (status = 503, description = "The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry", body = ApiError,
             headers(
                 ("Retry-After" = u64, description = "Seconds a client should wait before retrying connect")
             )
@@ -572,6 +645,7 @@ pub async fn connect_sandbox(
 )]
 pub async fn connect_sandbox_v2(
     State(state): State<AppState>,
+    start: Option<Extension<RequestStart>>,
     Path(sandbox_id): Path<String>,
     Json(body): Json<ConnectSandboxV2>,
 ) -> AppResult<impl IntoResponse> {
@@ -583,7 +657,7 @@ pub async fn connect_sandbox_v2(
                 .to_string(),
         ));
     }
-    connect_sandbox(State(state), Path(sandbox_id), Json(body.base)).await
+    connect_sandbox(State(state), start, Path(sandbox_id), Json(body.base)).await
 }
 
 // ─── GET /sandboxes/:sandboxID/logs ───────────────────────────────────────────

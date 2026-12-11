@@ -3,9 +3,11 @@
 //
 
 use axum::{
-    middleware,
+    extract::Request,
+    middleware::{self, Next},
+    response::Response,
     routing::{delete, get, patch, post, put},
-    Router,
+    Extension, Router,
 };
 use std::time::Duration;
 use tower::ServiceBuilder;
@@ -19,7 +21,10 @@ use tower_http::{
 
 use crate::{
     handlers::{health, sandboxes, snapshots, templates, volumes},
-    middleware::{auth::unified_auth, rate_limit::rate_limit},
+    middleware::{
+        auth::{unified_auth, AuthCallbackTimeout},
+        rate_limit::rate_limit,
+    },
     state::AppState,
 };
 
@@ -28,6 +33,27 @@ const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause / Resume / Connect share Master↔Cubelet Pause budget
 /// (`pauseCubeletRPCTimeout` = 120s).
 const PAUSE_RESUME_ROUTE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long resume and connect may take, counted from when CubeAPI received
+/// the request (so authentication, rate limiting and the body read count
+/// too), before answering that the request did not finish in time (resume:
+/// 202, connect: 503 + Retry-After). It sits below PAUSE_RESUME_ROUTE_TIMEOUT
+/// so the route never cuts the request off with 408. CubeMaster keeps
+/// resuming after CubeAPI drops the request.
+pub(crate) const RESUME_RESPONSE_BUDGET: Duration = Duration::from_secs(110);
+const _: () = assert!(RESUME_RESPONSE_BUDGET.as_secs() < PAUSE_RESUME_ROUTE_TIMEOUT.as_secs());
+
+/// When CubeAPI received the request, before routing, authentication, rate
+/// limiting and the body read. Handlers measure deadlines from it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestStart(pub(crate) tokio::time::Instant);
+
+async fn record_request_start(mut request: Request, next: Next) -> Response {
+    request
+        .extensions_mut()
+        .insert(RequestStart(tokio::time::Instant::now()));
+    next.run(request).await
+}
 
 /// Timeout budget for routes that front a *synchronous* CubeMaster operation
 /// which can legitimately take well beyond the default 30 s — currently
@@ -67,7 +93,8 @@ pub fn build_router(state: AppState) -> Router {
         FORK_ROUTE_TIMEOUT,
     );
 
-    // Assign the request ID before tracing the full request.
+    // Assign the request ID before tracing the full request, and record the
+    // arrival time before anything else runs.
     Router::new()
         .merge(standard_router)
         .merge(pause_resume_router)
@@ -76,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
         .layer(middleware::from_fn(crate::telemetry::layer))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(middleware::from_fn(record_request_start))
 }
 
 fn build_e2b_router(state: &AppState, auth_configured: bool) -> Router<AppState> {
@@ -143,7 +171,11 @@ fn build_e2b_pause_resume_router(state: &AppState, auth_configured: bool) -> Rou
         .route(
             "/sandboxes/:sandboxID/pause",
             post(sandboxes::pause_sandbox),
-        )
+        );
+    // Resume and connect answer within RESUME_RESPONSE_BUDGET of the
+    // request's arrival, so only they bound the auth callback; the layer
+    // sits outside auth so the extension is there when auth runs.
+    let resume_routes = Router::new()
         .route(
             "/sandboxes/:sandboxID/resume",
             post(sandboxes::resume_sandbox),
@@ -157,7 +189,11 @@ fn build_e2b_pause_resume_router(state: &AppState, auth_configured: bool) -> Rou
             post(sandboxes::connect_sandbox_v2),
         );
 
-    with_auth_and_rate_limit(routes, state, auth_configured)
+    with_auth_and_rate_limit(routes, state, auth_configured).merge(
+        with_auth_and_rate_limit(resume_routes, state, auth_configured).layer(Extension(
+            AuthCallbackTimeout(state.resume_auth_callback_timeout),
+        )),
+    )
 }
 
 /// Sandbox-rooted routes that must run on the long (240 s) budget.
@@ -289,6 +325,8 @@ fn apply_http_layers(router: Router<AppState>, timeout: Duration) -> Router<AppS
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::build_router;
     use crate::{
         config::ServerConfig,
@@ -1728,5 +1766,522 @@ mod tests {
             .await;
         assert_eq!(omitted_resp.status_code(), StatusCode::ACCEPTED);
         assert_deprecation(&omitted_resp, false);
+    }
+
+    // ─── resume / connect that outlast the request budget ────────────────
+
+    /// GET /cube/sandbox/info envelope carrying one sandbox. status follows
+    /// CubeMaster's codes (1 = running, 5 = paused).
+    fn sandbox_info_envelope(sandbox_id: &str, status: i32) -> Json<Value> {
+        Json(serde_json::json!({
+            "RequestID": "req-info",
+            "ret": { "ret_code": 0, "ret_msg": "" },
+            "data": [{
+                "sandbox_id": sandbox_id,
+                "status": status,
+                "host_id": "host-1",
+                "template_id": "tpl-1"
+            }]
+        }))
+    }
+
+    /// A mock CubeMaster for resume/connect: POST /cube/sandbox/update sleeps
+    /// `update_delay` before answering Success, and GET /cube/sandbox/info
+    /// always answers with `info_status`.
+    async fn spawn_resume_mock(update_delay: std::time::Duration, info_status: i32) -> AppState {
+        use axum::extract::Query;
+        use axum::routing::get;
+
+        #[derive(Clone, Copy)]
+        struct MockConf {
+            update_delay: std::time::Duration,
+            info_status: i32,
+        }
+
+        async fn update_handler(
+            axum::extract::State(conf): axum::extract::State<MockConf>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            tokio::time::sleep(conf.update_delay).await;
+            Json(serde_json::json!({
+                "requestID": request["requestID"],
+                "sandbox_id": request["sandbox_id"],
+                "ret": { "ret_code": 0, "ret_msg": "Success" },
+            }))
+        }
+
+        async fn info_handler(
+            axum::extract::State(conf): axum::extract::State<MockConf>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            let sandbox_id = params.get("sandbox_id").cloned().unwrap_or_default();
+            sandbox_info_envelope(&sandbox_id, conf.info_status)
+        }
+
+        let conf = MockConf {
+            update_delay,
+            info_status,
+        };
+        let mock = Router::new()
+            .route("/cube/sandbox/update", post(update_handler))
+            .route("/cube/sandbox/info", get(info_handler))
+            .with_state(conf);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        tokio::spawn(async move {
+            axum::serve(listener, mock)
+                .await
+                .expect("mock CubeMaster server should run");
+        });
+
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        AppState::new(config, arc(NoopLogger)).await
+    }
+
+    #[tokio::test]
+    async fn resume_answers_202_once_the_budget_is_spent() {
+        // CubeMaster never answers within the test's budget; the real resume
+        // keeps running there regardless of what CubeAPI tells the client.
+        let mut state = spawn_resume_mock(std::time::Duration::from_secs(3600), 1).await;
+        state.resume_response_budget = std::time::Duration::from_millis(50);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let response = server
+            .post("/sandboxes/sb-slow/resume")
+            .json(&serde_json::json!({}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::ACCEPTED);
+        assert_eq!(response.header(RETRY_AFTER), "2");
+        let body: crate::models::SandboxResumeAccepted = response.json();
+        assert_eq!(body.sandbox_id, "sb-slow");
+        assert_eq!(body.state, "resuming");
+        assert!(
+            body.message
+                .contains("did not finish within the request budget"),
+            "message={}",
+            body.message
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_within_budget_still_returns_201() {
+        // Existing (within-budget) resumes must behave exactly as before.
+        let mut state = spawn_resume_mock(std::time::Duration::from_millis(5), 1).await;
+        state.resume_response_budget = std::time::Duration::from_secs(10);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let response = server
+            .post("/sandboxes/sb-fast/resume")
+            .json(&serde_json::json!({}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::CREATED);
+        let body: crate::models::Sandbox = response.json();
+        assert_eq!(body.sandbox_id, "sb-fast");
+    }
+
+    #[tokio::test]
+    async fn connect_answers_503_once_the_budget_is_spent() {
+        // status=5 (paused) makes connect_sandbox route the resume through
+        // CubeMaster's slow update endpoint.
+        let mut state = spawn_resume_mock(std::time::Duration::from_secs(3600), 5).await;
+        state.resume_response_budget = std::time::Duration::from_millis(50);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in [
+            "/sandboxes/sb-slow/connect",
+            "/v2/sandboxes/sb-slow/connect",
+        ] {
+            let response = server.post(path).json(&serde_json::json!({})).await;
+
+            assert_eq!(
+                response.status_code(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "path={path}"
+            );
+            assert_eq!(response.header(RETRY_AFTER), "2", "path={path}");
+            let error: crate::models::ApiError = response.json();
+            assert_eq!(error.code, 503);
+            // The 503 no longer claims the sandbox is "resuming in the
+            // background": a connect can also time out waiting for the
+            // sandbox lock, before any resume has even started.
+            assert!(
+                error
+                    .message
+                    .contains("did not finish within the request budget"),
+                "path={path} message={}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_of_a_running_sandbox_returns_promptly_without_waiting_out_the_budget() {
+        // status=1 (running): connect never needs to resume, so it must
+        // return long before the (tiny) budget would otherwise force a 503 --
+        // proving the budget truly never applies here, not just that the
+        // final status happens to be 200.
+        let mut state = spawn_resume_mock(std::time::Duration::from_secs(3600), 1).await;
+        state.resume_response_budget = std::time::Duration::from_millis(50);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let start = std::time::Instant::now();
+        let response = server
+            .post("/sandboxes/sb-running/connect")
+            .json(&serde_json::json!({}))
+            .await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: crate::models::Sandbox = response.json();
+        assert_eq!(body.sandbox_id, "sb-running");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "connect of a running sandbox took {elapsed:?}, budget is irrelevant to this path and it should return almost immediately"
+        );
+    }
+
+    /// A mock CubeMaster whose POST /cube/sandbox/update answers immediately
+    /// with the given business ret_code (no GET /cube/sandbox/info route --
+    /// the RET_CODE_CONFLICT / 130409 path never needs it).
+    async fn spawn_resume_error_mock(ret_code: i32) -> AppState {
+        let update_handler = move |Json(request): Json<Value>| async move {
+            Json(serde_json::json!({
+                "requestID": request["requestID"],
+                "sandbox_id": request["sandbox_id"],
+                "ret": { "ret_code": ret_code, "ret_msg": "sandbox is already running" },
+            }))
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        let mock = Router::new().route("/cube/sandbox/update", post(update_handler));
+        tokio::spawn(async move {
+            axum::serve(listener, mock)
+                .await
+                .expect("mock CubeMaster server should run");
+        });
+
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        AppState::new(config, arc(NoopLogger)).await
+    }
+
+    #[tokio::test]
+    async fn resume_returns_409_quickly_for_a_master_conflict_not_202() {
+        // CubeMaster answers 130409 (already running / no capacity) well
+        // within the budget -- that must reach the client as 409, not be
+        // mistaken for "still resuming" and turned into a 202.
+        const RET_CODE_CONFLICT: i32 = 130_409;
+        let mut state = spawn_resume_error_mock(RET_CODE_CONFLICT).await;
+        state.resume_response_budget = std::time::Duration::from_millis(500);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let response = server
+            .post("/sandboxes/sb-conflict/resume")
+            .json(&serde_json::json!({}))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::CONFLICT);
+        let error: crate::models::ApiError = response.json();
+        assert_eq!(error.code, 409);
+    }
+
+    /// A mock CubeMaster whose POST /cube/sandbox/update answers only after
+    /// `update_delay`, paired with a mock auth callback that answers only
+    /// after `auth_delay`. Used to prove the response budget is measured
+    /// from the request's arrival at CubeAPI, not from after auth completes.
+    async fn spawn_resume_mock_with_auth_delay(
+        update_delay: std::time::Duration,
+        auth_delay: std::time::Duration,
+    ) -> AppState {
+        async fn update_handler(
+            Json(request): Json<Value>,
+            delay: std::time::Duration,
+        ) -> Json<Value> {
+            tokio::time::sleep(delay).await;
+            Json(serde_json::json!({
+                "requestID": request["requestID"],
+                "sandbox_id": request["sandbox_id"],
+                "ret": { "ret_code": 0, "ret_msg": "Success" },
+            }))
+        }
+
+        let cubemaster_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let cubemaster_addr = cubemaster_listener.local_addr().unwrap();
+        let cubemaster = Router::new().route(
+            "/cube/sandbox/update",
+            post(move |body| update_handler(body, update_delay)),
+        );
+        tokio::spawn(async move {
+            axum::serve(cubemaster_listener, cubemaster)
+                .await
+                .expect("mock CubeMaster server should run");
+        });
+
+        let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock auth listener should bind");
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_mock = Router::new().route(
+            "/auth",
+            axum::routing::any(move || async move {
+                tokio::time::sleep(auth_delay).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(auth_listener, auth_mock)
+                .await
+                .expect("mock auth server should run");
+        });
+
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{cubemaster_addr}");
+        config.auth_callback_url = Some(format!("http://{auth_addr}/auth"));
+        AppState::new(config, arc(NoopLogger)).await
+    }
+
+    #[tokio::test]
+    async fn resume_budget_is_measured_from_request_arrival_not_after_auth() {
+        // Auth alone takes ~150ms; the budget is ~250ms. If the budget were
+        // measured only after auth finished, the 202 would arrive at
+        // ~150+250=400ms. Measured from arrival (as middleware now records
+        // it), it must arrive at ~250ms -- well under 400ms, with generous
+        // slack so this never flakes.
+        let auth_delay = std::time::Duration::from_millis(150);
+        let budget = std::time::Duration::from_millis(250);
+        let mut state =
+            spawn_resume_mock_with_auth_delay(std::time::Duration::from_secs(3600), auth_delay)
+                .await;
+        state.resume_response_budget = budget;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let start = std::time::Instant::now();
+        let response = server
+            .post("/sandboxes/sb-slow/resume")
+            .add_header(
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderValue::from_static("Bearer test-token"),
+            )
+            .json(&serde_json::json!({}))
+            .await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(response.status_code(), StatusCode::ACCEPTED);
+        assert!(
+            elapsed < auth_delay + budget / 2,
+            "elapsed={elapsed:?}, want well under auth_delay ({auth_delay:?}) + budget ({budget:?}) -- \
+             the budget must count from request arrival, not from after auth"
+        );
+    }
+
+    // ── per-route auth callback timeout (resume/connect only) ─────────────
+
+    /// A mock CubeMaster answering `/cube/sandbox/update` and
+    /// `/cube/sandbox/info`, paired with a mock auth callback that answers
+    /// 200 only after `auth_delay`. Covers both the resume/connect group
+    /// (which bounds the callback via AuthCallbackTimeout) and every other
+    /// route (which does not).
+    async fn spawn_mock_with_auth_delay(
+        update_delay: std::time::Duration,
+        info_status: i32,
+        auth_delay: std::time::Duration,
+    ) -> AppState {
+        use axum::extract::Query;
+        use axum::routing::get;
+
+        #[derive(Clone, Copy)]
+        struct MockConf {
+            update_delay: std::time::Duration,
+            info_status: i32,
+        }
+
+        async fn update_handler(
+            axum::extract::State(conf): axum::extract::State<MockConf>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            tokio::time::sleep(conf.update_delay).await;
+            Json(serde_json::json!({
+                "requestID": request["requestID"],
+                "sandbox_id": request["sandbox_id"],
+                "ret": { "ret_code": 0, "ret_msg": "Success" },
+            }))
+        }
+
+        async fn info_handler(
+            axum::extract::State(conf): axum::extract::State<MockConf>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            let sandbox_id = params.get("sandbox_id").cloned().unwrap_or_default();
+            sandbox_info_envelope(&sandbox_id, conf.info_status)
+        }
+
+        let conf = MockConf {
+            update_delay,
+            info_status,
+        };
+        let cubemaster = Router::new()
+            .route("/cube/sandbox/update", post(update_handler))
+            .route("/cube/sandbox/info", get(info_handler))
+            .with_state(conf);
+        let cubemaster_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let cubemaster_addr = cubemaster_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(cubemaster_listener, cubemaster)
+                .await
+                .expect("mock CubeMaster server should run");
+        });
+
+        let auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock auth listener should bind");
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_mock = Router::new().route(
+            "/auth",
+            axum::routing::any(move || async move {
+                tokio::time::sleep(auth_delay).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(auth_listener, auth_mock)
+                .await
+                .expect("mock auth server should run");
+        });
+
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{cubemaster_addr}");
+        config.auth_callback_url = Some(format!("http://{auth_addr}/auth"));
+        AppState::new(config, arc(NoopLogger)).await
+    }
+
+    fn bearer_header() -> (axum::http::HeaderName, axum::http::HeaderValue) {
+        (
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-token"),
+        )
+    }
+
+    #[tokio::test]
+    async fn non_resume_route_auth_callback_is_not_bounded() {
+        // A route outside the resume/connect group never sets
+        // AuthCallbackTimeout, so a callback slower than the (short) resume
+        // timeout must still be awaited in full, not cut off with 503.
+        let auth_delay = std::time::Duration::from_millis(300);
+        let mut state =
+            spawn_mock_with_auth_delay(std::time::Duration::from_millis(5), 1, auth_delay).await;
+        state.resume_auth_callback_timeout = std::time::Duration::from_millis(100);
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        let (name, value) = bearer_header();
+        let response = server
+            .get("/sandboxes/sb-untouched")
+            .add_header(name, value)
+            .await;
+
+        assert_ne!(
+            response.status_code(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a non-resume/connect route must not be bounded by resume_auth_callback_timeout"
+        );
+        assert_ne!(response.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn resume_and_connect_auth_callback_is_bounded() {
+        // Resume and connect (v1 and v2) set AuthCallbackTimeout on their
+        // route group; a callback slower than that timeout must fail fast
+        // with 503 + Retry-After, not wait out the whole callback.
+        let auth_delay = std::time::Duration::from_millis(300);
+        let timeout = std::time::Duration::from_millis(100);
+        let (name, value) = bearer_header();
+
+        for (method, path) in [
+            (axum::http::Method::POST, "/sandboxes/sb-bounded/resume"),
+            (axum::http::Method::POST, "/sandboxes/sb-bounded/connect"),
+            (axum::http::Method::POST, "/v2/sandboxes/sb-bounded/connect"),
+        ] {
+            let mut state =
+                spawn_mock_with_auth_delay(std::time::Duration::from_secs(3600), 1, auth_delay)
+                    .await;
+            state.resume_auth_callback_timeout = timeout;
+            let server = TestServer::new(build_router(state)).expect("router should build");
+
+            let start = std::time::Instant::now();
+            let response = server
+                .method(method, path)
+                .add_header(name.clone(), value.clone())
+                .json(&serde_json::json!({}))
+                .await;
+            let elapsed = start.elapsed();
+
+            assert_eq!(
+                response.status_code(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "path={path}"
+            );
+            assert_eq!(response.header(RETRY_AFTER), "2", "path={path}");
+            let error: crate::models::ApiError = response.json();
+            assert_eq!(error.code, 503, "path={path}");
+            assert!(
+                error
+                    .message
+                    .contains("authentication did not finish within the request budget"),
+                "path={path} message={}",
+                error.message
+            );
+            assert!(
+                elapsed < auth_delay,
+                "path={path} elapsed={elapsed:?}, want well under the full auth_delay ({auth_delay:?}) -- \
+                 the callback must be cut off at the (shorter) resume_auth_callback_timeout"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_and_connect_pass_auth_within_the_callback_timeout() {
+        // A callback that answers inside resume_auth_callback_timeout must
+        // let resume/connect proceed exactly as before -- no behavior change
+        // for the common case.
+        let auth_delay = std::time::Duration::from_millis(20);
+        let (name, value) = bearer_header();
+
+        let mut resume_state =
+            spawn_mock_with_auth_delay(std::time::Duration::from_millis(5), 1, auth_delay).await;
+        resume_state.resume_auth_callback_timeout = std::time::Duration::from_millis(500);
+        resume_state.resume_response_budget = std::time::Duration::from_secs(10);
+        let resume_server =
+            TestServer::new(build_router(resume_state)).expect("router should build");
+        resume_server
+            .post("/sandboxes/sb-ok/resume")
+            .add_header(name.clone(), value.clone())
+            .json(&serde_json::json!({}))
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        let mut connect_state =
+            spawn_mock_with_auth_delay(std::time::Duration::from_millis(5), 1, auth_delay).await;
+        connect_state.resume_auth_callback_timeout = std::time::Duration::from_millis(500);
+        connect_state.resume_response_budget = std::time::Duration::from_secs(10);
+        let connect_server =
+            TestServer::new(build_router(connect_state)).expect("router should build");
+        connect_server
+            .post("/sandboxes/sb-running/connect")
+            .add_header(name, value)
+            .json(&serde_json::json!({}))
+            .await
+            .assert_status_ok();
     }
 }
