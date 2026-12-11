@@ -131,6 +131,32 @@ func nodeByID(nodes []convertNode, id string) (convertNode, bool) {
 	return convertNode{}, false
 }
 
+// sourcePackageID is the on-disk package id Cubelet should read. Shared
+// remote templates store that package under the replica variant id.
+func sourcePackageID(templateID string, node convertNode, rows []models.TemplateReplica) string {
+	templateID = strings.TrimSpace(templateID)
+	var fallback string
+	for _, row := range rows {
+		if row.Status != ReplicaStatusReady {
+			continue
+		}
+		variant := strings.TrimSpace(row.TemplateVariantID)
+		if variant == "" {
+			continue
+		}
+		if row.NodeID == node.NodeID {
+			return variant
+		}
+		if fallback == "" {
+			fallback = variant
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return templateID
+}
+
 func replicasFromModels(rows []models.TemplateReplica) []convertReplica {
 	out := make([]convertReplica, 0, len(rows))
 	for _, row := range rows {

@@ -121,7 +121,9 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 		NodeIP:   node.NodeIP,
 	}
 	resp, err := convertPackageFn(ctx, node.NodeIP, &snapshotv1.ConvertRequest{
-		SourceId:      def.TemplateID,
+		// JuiceFS and cubestor template packages live under the host-fact
+		// variant id, not the logical template id.
+		SourceId:      sourcePackageID(def.TemplateID, node, replicas),
 		SourceBackend: src,
 		TargetId:      newID,
 		TargetBackend: dst,
@@ -384,6 +386,13 @@ func rewriteConvertRequestJSON(raw, newID, backend, alias string) string {
 	}
 	ann[constants.CubeAnnotationStorageBackend] = backend
 	ann[constants.CubeAnnotationAppSnapshotTemplateID] = newID
+	// The converted cubestor package is stored under the new template id.
+	// A copied variant policy would make the next create look for a
+	// host-fact directory that was never built.
+	if backend == constants.SnapshotBackendCubestor {
+		delete(ann, constants.CubeAnnotationJFSTemplateVariantID)
+		delete(ann, constants.CubeAnnotationJFSTemplateVariantPolicy)
+	}
 	if strings.TrimSpace(alias) != "" {
 		ann[constants.CubeAnnotationAppSnapshotTemplateAlias] = alias
 	} else {
