@@ -1117,12 +1117,12 @@ cubeProxy:
   # Empty: generate once and persist in the release Secret. Separate from the
   # proxy wake token. An explicit change on upgrade rolls Master and Proxy.
   adminToken: ""
-  # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
+  # Prometheus request metrics (enabled by default). Serves GET /metrics.
   metrics:
-    enabled: false
-    # Listener bind address. Default loopback is Pod-local; set a Prometheus-
-    # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
-    listen: "127.0.0.1:18082"
+    enabled: true
+    # Listener bind address. Non-loopback default lets component-otelcol scrape
+    # across Pods on the cluster network. Ignored when enabled is false.
+    listen: "0.0.0.0:18082"
   # Redis registry for Master route-cache invalidations.
   registry:
     enabled: true
@@ -1725,10 +1725,8 @@ helmTest:
     tag: "1.36"
     pullPolicy: IfNotPresent
 
-# Observability suite (sandbox metrics/logs Collector on compute nodes, optional
-# component-log Collector, and optional in-cluster Prometheus / Loki or Elasticsearch /
-# Grafana backend with pre-provisioned dashboards). Disabled by default; enable via:
-#   --set observability.enabled=true
+# Observability suite (opt-in: disabled by default).
+# Enable via --set observability.enabled=true (metrics on by default; logs opt-in).
 observability:
   enabled: false
   clusterId: "cubesandbox"
@@ -1775,9 +1773,13 @@ observability:
           portName: cubemaster
         - component: templatecenter
           portName: templatecenter
+        - component: api
+          portName: metrics
+        - component: ops
+          portName: http
   logs:
-    # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
-    enabled: true
+    # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
+    enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
     # plus the Cubelet and CubeProxy log files already on the node
     # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
@@ -1793,6 +1795,8 @@ observability:
         - cube-templatecenter
         - cubelet
         - cube-proxy
+        - cube-egress
+        - cubestord
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).

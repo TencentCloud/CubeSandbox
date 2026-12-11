@@ -10,6 +10,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/httputil"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 )
 
@@ -52,12 +53,14 @@ func (h *AgentHandler) UpdateStatus(c *gin.Context) {
 	}
 	var req model.UpdateNodeStatusRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		metrics.HeartbeatErrorsTotal.Inc()
 		logging.G(c.Request.Context()).Errorf("nodemgmt-agent: status invalid body: node=%s: %v", nodeID, err)
 		httputil.WriteError(c, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
 	snap, err := h.svc.UpdateNodeStatus(c.Request.Context(), nodeID, &req)
 	if err != nil {
+		metrics.HeartbeatErrorsTotal.Inc()
 		logging.G(c.Request.Context()).Errorf("nodemgmt-agent: status update failed: node=%s: %v", nodeID, err)
 		MapNodeError(c, err)
 		return

@@ -75,7 +75,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -94,7 +94,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -110,7 +110,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -131,7 +131,7 @@ impl CubeMasterClient {
             .query(&[("sandbox_id", sandbox_id), ("instance_type", instance_type)])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -156,7 +156,7 @@ impl CubeMasterClient {
             .header("X-Cube-Caller-Host-IP", "0.0.0.0")
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -175,7 +175,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -194,7 +194,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -210,7 +210,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -226,7 +226,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -242,7 +242,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -259,7 +259,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -280,7 +280,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -319,7 +319,7 @@ impl CubeMasterClient {
         {
             builder = builder.query(&[("next_token", token)]);
         }
-        let resp = builder.send().await.map_err(CubeMasterError::Http)?;
+        let resp = builder.send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -337,7 +337,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -358,7 +358,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -379,7 +379,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -414,7 +414,7 @@ impl CubeMasterClient {
         if include_request {
             req = req.query(&[("include_request", "true")]);
         }
-        let resp = req.send().await.map_err(CubeMasterError::Http)?;
+        let resp = req.send().await.map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -430,7 +430,7 @@ impl CubeMasterClient {
             .query(&[("template_id", template_id), ("include_request", "true")])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -446,7 +446,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -465,7 +465,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -481,7 +481,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -502,7 +502,7 @@ impl CubeMasterClient {
             .json(&body)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -518,7 +518,7 @@ impl CubeMasterClient {
             .get(&url)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -530,7 +530,7 @@ impl CubeMasterClient {
             .get(&url)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -546,7 +546,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -564,7 +564,7 @@ impl CubeMasterClient {
             .query(&[("request_id", &req.request_id)])
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -580,7 +580,7 @@ impl CubeMasterClient {
             .json(req)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -593,7 +593,7 @@ impl CubeMasterClient {
             .get(&url)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -611,7 +611,7 @@ impl CubeMasterClient {
             .json(body)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -624,7 +624,7 @@ impl CubeMasterClient {
             .get(&url)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 
@@ -640,7 +640,7 @@ impl CubeMasterClient {
             .delete(&url)
             .send()
             .await
-            .map_err(CubeMasterError::Http)?;
+            .map_err(http_err)?;
         parse_response(resp).await
     }
 }
@@ -2299,11 +2299,16 @@ fn non_empty_str(value: &str) -> Option<&str> {
 
 // ─── Helper: parse HTTP response ───────────────────────────────────────────
 
+fn http_err(err: reqwest::Error) -> CubeMasterError {
+    crate::metrics::inc_upstream_error("http");
+    CubeMasterError::Http(err)
+}
+
 async fn parse_response<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, CubeMasterError> {
     let status = resp.status();
-    let body = resp.text().await.map_err(CubeMasterError::Http)?;
+    let body = resp.text().await.map_err(http_err)?;
 
     // Try to parse the envelope first — CubeMaster may return HTTP 200 even on
     // logical failures, with ret.ret_code != 0.
@@ -2316,6 +2321,9 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
 
         if let Some(code) = ret_code {
             if code != 0 && code != 200 {
+                if status.is_server_error() || (500..600).contains(&code) || (130500..130600).contains(&code) {
+                    crate::metrics::inc_upstream_error("api");
+                }
                 let msg = parsed
                     .get("ret")
                     .and_then(|r| r.get("ret_msg"))
@@ -2329,6 +2337,9 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
             }
         } else if !status.is_success() {
             // No ret envelope, but HTTP error
+            if status.is_server_error() {
+                crate::metrics::inc_upstream_error("api");
+            }
             let code = status.as_u16() as i32;
             return Err(CubeMasterError::Api {
                 ret_code: code,
@@ -2336,14 +2347,19 @@ async fn parse_response<T: for<'de> Deserialize<'de>>(
             });
         }
     } else if !status.is_success() {
+        if status.is_server_error() {
+            crate::metrics::inc_upstream_error("api");
+        }
         return Err(CubeMasterError::Api {
             ret_code: status.as_u16() as i32,
             ret_msg: body,
         });
     }
 
-    serde_json::from_str::<T>(&body)
-        .map_err(|e| CubeMasterError::Deserialize(format!("{e}: body={body}")))
+    serde_json::from_str::<T>(&body).map_err(|e| {
+        crate::metrics::inc_upstream_error("deserialize");
+        CubeMasterError::Deserialize(format!("{e}: body={body}"))
+    })
 }
 
 // ─── Templates ─────────────────────────────────────────────────────────────

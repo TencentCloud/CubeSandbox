@@ -10,6 +10,10 @@ pub struct ServerConfig {
     #[serde(default = "default_bind")]
     pub bind: String,
 
+    /// Internal Prometheus metrics bind address. Env var: CUBE_API_METRICS_BIND (default "127.0.0.1:13000"; empty disables)
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: String,
+
     /// Log level: trace | debug | info | warn | error
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -109,6 +113,9 @@ pub struct ServerConfig {
 fn default_bind() -> String {
     std::env::var("CUBE_API_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string())
 }
+fn default_metrics_bind() -> String {
+    std::env::var("CUBE_API_METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:13000".to_string())
+}
 fn default_log_level() -> String {
     "info".to_string()
 }
@@ -184,6 +191,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: default_bind(),
+            metrics_bind: default_metrics_bind(),
             log_level: default_log_level(),
             worker_threads: default_worker_threads(),
             rate_limit_per_sec: default_rate_limit(),

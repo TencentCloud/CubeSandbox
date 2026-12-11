@@ -14,11 +14,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/auth"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/cubemaster"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement"
 	nmhandler "github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/handler"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/nodemetric"
@@ -91,6 +93,23 @@ func (s *Server) Start() error {
 		return fmt.Errorf("bootstrap cluster paused release ratio: %w", err)
 	}
 	s.nodeSvc = nodeSvc
+	metrics.SetNodeStatusProvider(func(ctx context.Context) (healthy, isolated, unhealthy int, ok bool) {
+		nodes, err := nodeSvc.ListNodes(ctx)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		for _, n := range nodes {
+			switch {
+			case !n.Healthy:
+				unhealthy++
+			case n.SchedulingDisabled:
+				isolated++
+			default:
+				healthy++
+			}
+		}
+		return healthy, isolated, unhealthy, true
+	})
 
 	engine := s.buildRouter()
 
@@ -153,6 +172,7 @@ func (s *Server) buildRouter() *gin.Engine {
 		}
 		c.String(http.StatusOK, "ok")
 	})
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// Wire up service layer + handlers.
 	authSvc := service.NewAuthService(s.store, s.jm)
@@ -231,7 +251,7 @@ func requestLogger() gin.HandlerFunc {
 		caller := callerFromHeader(c)
 		// Only /health is a routed liveness endpoint; treating the unrouted
 		// /ready as a probe would silently drop its 404 from the logs.
-		isProbe := c.Request.URL.Path == "/health"
+		isProbe := c.Request.URL.Path == "/health" || c.Request.URL.Path == "/metrics"
 		if isProbe {
 			caller = "probe"
 		}

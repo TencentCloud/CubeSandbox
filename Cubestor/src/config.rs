@@ -47,8 +47,12 @@ pub struct CommonConfig {
     pub log_file: Option<PathBuf>,
     pub stats_file: Option<PathBuf>,
     pub control_socket: Option<ListenAddr>,
-    /// Per-request iops, throughput, latency, and error counters. Off by default.
+    /// Per-request iops, throughput, latency, and error counters. On by default.
     pub metrics: bool,
+    /// Optional HTTP /metrics listen address (defaults to 127.0.0.1:19092; "off" disables).
+    pub metrics_listen: Option<SocketAddr>,
+    /// True when metrics-listen was explicitly set via config, CLI, or env.
+    pub metrics_listen_explicit: bool,
     /// Allow another cubestord besides the one holding the global instance lock.
     pub multi_instance: bool,
     pub verify_policy: VerifyPolicy,
@@ -153,6 +157,7 @@ const COMMON_KEYS: &[&str] = &[
     "stats-file",
     "control-socket",
     "metrics",
+    "metrics-listen",
     "multi-instance",
     "verify-policy",
 ];
@@ -432,6 +437,16 @@ fn apply_flag(
             let v = inline.unwrap_or_else(|| "true".into());
             insert(sections, "common", "metrics".into(), v, "command line")?;
         }
+        "metrics-listen" => {
+            let v = take_val(args, i, inline, "--metrics-listen")?;
+            insert(
+                sections,
+                "common",
+                "metrics-listen".into(),
+                v,
+                "command line",
+            )?;
+        }
         "multi-instance" => {
             let v = inline.unwrap_or_else(|| "true".into());
             insert(
@@ -618,7 +633,22 @@ fn assemble(
     let stats_file = sections.common.get("stats-file").map(PathBuf::from);
     let metrics = match sections.common.get("metrics") {
         Some(v) => parse_bool(v)?,
-        None => false,
+        None => true,
+    };
+    let env_metrics_listen = std::env::var("CUBESTOR_METRICS_LISTEN").ok();
+    let raw_metrics_listen = sections
+        .common
+        .get("metrics-listen")
+        .map(String::as_str)
+        .or(env_metrics_listen.as_deref());
+    let metrics_listen_explicit = raw_metrics_listen.is_some();
+    let metrics_listen = match raw_metrics_listen.map(str::trim) {
+        Some("" | "off" | "none" | "false") => None,
+        Some(v) => Some(
+            v.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid metrics-listen '{v}': {e}"))?,
+        ),
+        None => Some("127.0.0.1:19092".parse().expect("valid default socket addr")),
     };
     let multi_instance = match sections.common.get("multi-instance") {
         Some(v) => parse_bool(v)?,
@@ -843,6 +873,8 @@ fn assemble(
                 stats_file,
                 control_socket,
                 metrics,
+                metrics_listen,
+                metrics_listen_explicit,
                 multi_instance,
                 verify_policy,
             },
@@ -1601,7 +1633,7 @@ mod tests {
             "/tmp/local".to_string(),
         ];
         let (cfg, runtime) = super::load(&debug).unwrap();
-        assert!(!cfg.common.metrics);
+        assert!(cfg.common.metrics);
         assert!(runtime.debug);
         assert!(cfg.common.collect_metrics(runtime.debug));
         let _ = std::fs::remove_dir_all(&dir);

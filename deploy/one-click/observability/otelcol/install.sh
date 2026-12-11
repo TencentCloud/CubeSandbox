@@ -25,15 +25,21 @@ UNIT_DIR="${CUBE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
 UNIT_PATH="${UNIT_DIR}/${UNIT_NAME}"
 CUBELET_METRICS_URL="http://127.0.0.1:9998/v1/metrics/resource"
 CUBELET_NETWORK_METRICS_URL="http://127.0.0.1:9998/v1/metrics/network"
-# "<component> <directory under /data/log>"; a component missing on this node
-# just has no files to read.
-COMPONENT_LOG_DIRS=(
-  "cube-master CubeMaster"
-  "cube-templatecenter CubeTemplateCenter"
-  "cubelet Cubelet"
-  "cube-api CubeAPI"
-  "cube-ops CubeOps"
-  "cube-proxy cube-proxy"
+# "<component> <glob(s) under /data/log>"; missing files are silently ignored.
+COMPONENT_LOG_SPECS=(
+  "cube-master /data/log/CubeMaster/*.log"
+  "cube-templatecenter /data/log/CubeTemplateCenter/*.log"
+  "cubelet /data/log/Cubelet/*.log"
+  "cube-api /data/log/CubeAPI/*.log"
+  "cube-ops /data/log/CubeOps/*.log"
+  "cube-proxy /data/log/cube-proxy/*.log"
+  "cube-shim /data/log/CubeShim/*.log"
+  "cube-vmm /data/log/CubeVmm/*.log"
+  "cube-egress /data/log/cube-egress/access.jsonl"
+  "cubestor /data/log/cubestor/*.log"
+  "cubecow /data/log/cubecow/*.log"
+  "rcow /data/log/rcow/*.log"
+  "template /data/log/template/*/stdout /data/log/template/*/stderr"
 )
 
 log() { echo "[cube-otelcol] $*" >&2; }
@@ -121,6 +127,10 @@ load_one_click_env() {
     if [[ -n "${ONE_CLICK_DEPLOY_ROLE+x}" ]]; then
       caller_keys+=("ONE_CLICK_DEPLOY_ROLE")
       caller_values+=("${ONE_CLICK_DEPLOY_ROLE}")
+    fi
+    if [[ -n "${ONE_CLICK_ENABLE_CUBESTOR+x}" ]]; then
+      caller_keys+=("ONE_CLICK_ENABLE_CUBESTOR")
+      caller_values+=("${ONE_CLICK_ENABLE_CUBESTOR}")
     fi
 
     # shellcheck disable=SC1090
@@ -258,6 +268,10 @@ check_cubelet_metrics() {
   http_code="$(curl -sS --max-time 5 -o "${body}" -w '%{http_code}' "${CUBELET_METRICS_URL}" || true)"
   if [[ "${http_code}" != "200" ]]; then
     rm -f "${body}"
+    if is_toggle_enabled "${CUBE_METRICS_COMPONENTS_ENABLED:-1}" && [[ -n "$(component_metrics_targets)" ]]; then
+      log "WARNING: Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}; continuing with control-plane component metrics"
+      return 0
+    fi
     die "Cubelet metrics endpoint ${CUBELET_METRICS_URL} returned ${http_code:-curl-failed}. Start cubelet before installing the collector"
   fi
   rm -f "${body}"
@@ -334,31 +348,41 @@ install_binary() {
 # "<component> <host:port>" for each component running on this node.
 # install-units.sh installs every cube-sandbox-*.service unit file on all roles,
 # so skip control-plane targets on compute nodes (ONE_CLICK_DEPLOY_ROLE=compute).
+normalize_local_target() {
+  local addr="$1"
+  local port="${addr##*:}"
+  local host="${addr%:"${port}"}"
+  case "${host,,}" in
+    ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1") printf '127.0.0.1:%s\n' "${port}" ;;
+    *) printf '%s\n' "${addr}" ;;
+  esac
+}
+
 component_metrics_targets() {
   local role="${ONE_CLICK_DEPLOY_ROLE:-control}"
-  if [[ "${role,,}" == "compute" ]]; then
-    return 0
+  if [[ "${role,,}" != "compute" ]]; then
+    [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
+    [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
+    local api_metrics="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-api.service" && -n "${api_metrics}" && "${api_metrics,,}" != "off" ]]; then
+      echo "cube-api $(normalize_local_target "${api_metrics}")"
+    fi
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cubeops.service" ]]; then
+      echo "cube-ops $(normalize_local_target "${CUBE_OPS_BIND:-0.0.0.0:3010}")"
+    fi
+    local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+    local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-1}"
+    if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
+      case "${proxy_enable,,}" in
+        1|true|on|yes) echo "cube-proxy $(normalize_local_target "${proxy_listen}")" ;;
+      esac
+    fi
   fi
-  [[ -f "${UNIT_DIR}/cube-sandbox-cubemaster.service" ]] && echo "cube-master 127.0.0.1:8089"
-  [[ -f "${UNIT_DIR}/cube-sandbox-cube-templatecenter.service" ]] && echo "cube-templatecenter 127.0.0.1:8090"
-  local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
-  local proxy_enable="${CUBE_PROXY_METRICS_ENABLE:-0}"
-  local proxy_host proxy_port
-  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-proxy.service" ]]; then
-    case "${proxy_enable,,}" in
-      1|true|on|yes)
-        proxy_port="${proxy_listen##*:}"
-        proxy_host="${proxy_listen%:"${proxy_port}"}"
-        case "${proxy_host,,}" in
-          ""|"0.0.0.0"|"[::]"|"::"|"localhost"|"127.0.0.1")
-            echo "cube-proxy 127.0.0.1:${proxy_port}"
-            ;;
-          *)
-            echo "cube-proxy ${proxy_listen}"
-            ;;
-        esac
-        ;;
-    esac
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cube-egress.service" ]]; then
+    echo "cube-egress 127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}"
+  fi
+  if [[ -f "${UNIT_DIR}/cube-sandbox-cubestor.service" ]] && is_toggle_enabled "${ONE_CLICK_ENABLE_CUBESTOR:-0}"; then
+    echo "cubestor 127.0.0.1:19092"
   fi
   return 0
 }
@@ -415,13 +439,25 @@ write_otel_config() {
     printf 'receivers:\n'
     if [[ -n "${metrics_url}" || -n "${metrics_otlp_endpoint}" ]]; then
       cat <<EOF
+  hostmetrics:
+    collection_interval: 30s
+    scrapers:
+      cpu: {}
+      memory: {}
+      load: {}
+      filesystem:
+        exclude_fs_types:
+          fs_types: [autofs, binfmt_misc, bpf, cgroup, cgroup2, configfs, debugfs, devpts, devtmpfs, fusectl, hugetlbfs, iso9660, mqueue, nsfs, overlay, proc, procfs, pstore, rpc_pipefs, securityfs, selinuxfs, squashfs, sysfs, tracefs, tmpfs]
+          match_type: strict
+      disk: {}
+      network: {}
   prometheus:
     trim_metric_suffixes: false
     config:
       scrape_configs:
         - job_name: cubesandbox-resource
-          scrape_interval: 5s
-          scrape_timeout: 3s
+          scrape_interval: 15s
+          scrape_timeout: 10s
           metrics_path: /v1/metrics/resource
           static_configs:
             - targets: ["127.0.0.1:9998"]
@@ -431,6 +467,21 @@ write_otel_config() {
           metrics_path: /v1/metrics/network
           static_configs:
             - targets: ["127.0.0.1:9998"]
+        - job_name: cubesandbox-cubelet
+          scrape_interval: 15s
+          scrape_timeout: 5s
+          metrics_path: /v1/metrics
+          static_configs:
+            - targets: ["127.0.0.1:9998"]
+              labels:
+                component: "cubelet"
+        - job_name: cubesandbox-otelcol
+          scrape_interval: 30s
+          scrape_timeout: 5s
+          static_configs:
+            - targets: ["127.0.0.1:8888"]
+              labels:
+                component: "otelcol"
 EOF
       if [[ -n "${component_targets}" ]]; then
         cat <<EOF
@@ -481,12 +532,19 @@ EOF
 EOF
     fi
     if [[ "${components_logs}" == "true" ]]; then
-      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
-        read -r component directory <<<"${entry}"
+      local -a globs=()
+      local glob_path
+      for entry in "${COMPONENT_LOG_SPECS[@]}"; do
+        read -r -a globs <<<"${entry}"
+        component="${globs[0]}"
         cat <<EOF
   filelog/component_${component//-/_}:
     include:
-      - /data/log/${directory}/*.log
+EOF
+        for glob_path in "${globs[@]:1}"; do
+          printf '      - %s\n' "${glob_path}"
+        done
+        cat <<EOF
     start_at: end
     storage: file_storage
     include_file_path: true
@@ -738,7 +796,7 @@ EOF
     if [[ -n "${metrics_url}" ]]; then
       cat <<EOF
     metrics:
-      receivers: [prometheus]
+      receivers: [hostmetrics, prometheus]
       processors: [memory_limiter, batch]
       exporters: [prometheus_remote_write]
 EOF
@@ -746,7 +804,7 @@ EOF
     if [[ -n "${metrics_otlp_endpoint}" ]]; then
       cat <<EOF
     metrics:
-      receivers: [prometheus]
+      receivers: [hostmetrics, prometheus]
       processors: [memory_limiter, resource/metrics, batch]
       exporters: [otlp_http/metrics]
 EOF
@@ -761,7 +819,7 @@ EOF
     fi
     if [[ "${components_logs}" == "true" ]]; then
       receivers=""
-      for entry in "${COMPONENT_LOG_DIRS[@]}"; do
+      for entry in "${COMPONENT_LOG_SPECS[@]}"; do
         component="${entry%% *}"
         receivers+="${receivers:+, }filelog/component_${component//-/_}"
       done

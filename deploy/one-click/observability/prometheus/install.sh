@@ -74,7 +74,7 @@ node_ip() {
 }
 
 listen_address() {
-  printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-0.0.0.0:9092}}"
+  printf '%s' "${CUBE_PROMETHEUS_LISTEN_ADDRESS:-${CUBE_PROMETHEUS_LISTEN_ADDR:-127.0.0.1:9092}}"
 }
 
 listen_host() {
@@ -241,8 +241,7 @@ ExecStart=${BIN_PATH} \\
   --storage.tsdb.retention.size=${CUBE_PROMETHEUS_RETENTION_SIZE:-40GB} \\
   --web.listen-address=$(listen_address) \\
   --web.enable-otlp-receiver \\
-  --web.enable-remote-write-receiver \\
-  --web.enable-lifecycle${web_config_arg}
+  --web.enable-remote-write-receiver${web_config_arg}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=5s
@@ -338,13 +337,24 @@ uninstall_service() {
 # 'render', which renders the configuration of the Prometheus server installed
 # by this script.
 emit_job_header() {
-  local path="$1" interval="5s" timeout="3s"
-  if [[ "${path}" == /v1/metrics/network ]]; then
-    interval="30s"
-    timeout="10s"
-  fi
+  local path="$1" job_name interval="15s" timeout="10s"
+  case "${path}" in
+    /v1/metrics/network)
+      job_name="cubesandbox-network"
+      interval="30s"
+      timeout="10s"
+      ;;
+    /v1/metrics)
+      job_name="cubesandbox-cubelet"
+      interval="15s"
+      timeout="5s"
+      ;;
+    *)
+      job_name="cubesandbox-${path##*/metrics/}"
+      ;;
+  esac
   cat <<EOF
-  - job_name: cubesandbox-${path##*/metrics/}
+  - job_name: ${job_name}
     scrape_interval: ${interval}
     scrape_timeout: ${timeout}
     metrics_path: ${path}
@@ -352,10 +362,57 @@ emit_job_header() {
 EOF
 }
 
+emit_component_scrape_targets() {
+  local node="$1"
+  local api_bind="${CUBE_API_METRICS_BIND:-127.0.0.1:13000}"
+  local ops_bind="${CUBE_OPS_BIND:-0.0.0.0:3010}"
+  local ops_port="${ops_bind##*:}"
+  cat <<EOF
+      - targets: ["${node}:8089"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-master"
+      - targets: ["${node}:8090"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-templatecenter"
+      - targets: ["${node}:${ops_port}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-ops"
+EOF
+  if [[ -n "${api_bind}" && "${api_bind,,}" != "off" ]]; then
+    local api_port="${api_bind##*:}"
+    cat <<EOF
+      - targets: ["${node}:${api_port}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-api"
+EOF
+  fi
+  case "${CUBE_PROXY_METRICS_ENABLE:-1}" in
+    1|true|on|yes)
+      local proxy_listen="${CUBE_PROXY_METRICS_LISTEN:-0.0.0.0:18082}"
+      local proxy_port="${proxy_listen##*:}"
+      cat <<EOF
+      - targets: ["${node}:${proxy_port}"]
+        labels:
+          cluster: $(yaml_dquote "${cluster}")
+          node: $(yaml_dquote "${node}")
+          component: "cube-proxy"
+EOF
+      ;;
+  esac
+}
+
 emit_cubelet_scrape_job() {
   local node="$1" path
   printf 'scrape_configs:\n'
-  for path in /v1/metrics/resource /v1/metrics/network; do
+  for path in /v1/metrics/resource /v1/metrics/network /v1/metrics; do
     emit_job_header "${path}"
     cat <<EOF
       - targets: ["${node}:9998"]
@@ -363,14 +420,26 @@ emit_cubelet_scrape_job() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
 EOF
+    if [[ "${path}" == /v1/metrics ]]; then
+      printf '          component: "cubelet"\n'
+    fi
   done
+  if [[ "${ONE_CLICK_DEPLOY_ROLE:-control}" != "compute" ]]; then
+    cat <<EOF
+  - job_name: cubesandbox-components
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    static_configs:
+EOF
+    emit_component_scrape_targets "${node}"
+  fi
 }
 
-# Same job pair for a node list read from a file (read per pass: a single
-# stdin stream cannot feed both jobs' target lists).
+# Same jobs for a node list read from a file (read per pass: a single
+# stdin stream cannot feed multiple jobs' target lists).
 emit_cubelet_scrape_jobs() {
   local list_file="$1" path node
-  for path in /v1/metrics/resource /v1/metrics/network; do
+  for path in /v1/metrics/resource /v1/metrics/network /v1/metrics; do
     emit_job_header "${path}"
     while IFS= read -r node || [[ -n "${node}" ]]; do
       [[ -z "${node}" || "${node}" == \#* ]] && continue
@@ -381,6 +450,9 @@ emit_cubelet_scrape_jobs() {
           cluster: $(yaml_dquote "${cluster}")
           node: $(yaml_dquote "${node}")
 EOF
+      if [[ "${path}" == /v1/metrics ]]; then
+        printf '          component: "cubelet"\n'
+      fi
     done < "${list_file}"
   done
 }
@@ -404,7 +476,7 @@ render_scrape_job() {
     emit_cubelet_scrape_job "${node}" > "${output}.tmp"
   fi
   mv "${output}.tmp" "${output}"
-  log "wrote ${output} (cubesandbox-resource every 5s, cubesandbox-network every 30s)"
+  log "wrote ${output} (cubesandbox-resource every 15s, cubesandbox-network every 30s)"
   log "merge these jobs into the existing Prometheus"
   log "this file is regenerated on every run; keep custom jobs in a separate scrape config file"
   log "Cubelet listens on all addresses. Allow only the Prometheus server to reach port 9998"

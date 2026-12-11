@@ -74,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(snapshot_long_router)
         .merge(fork_router)
         .with_state(state)
+        .layer(middleware::from_fn(crate::metrics::http_metrics_layer))
         .layer(middleware::from_fn(crate::telemetry::layer))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
 }

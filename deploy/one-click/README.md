@@ -311,12 +311,19 @@ state switches persisted to `.one-click.env`. Prometheus, Loki, and
 Elasticsearch endpoint variables configure destinations but do not enable
 monitoring on their own. For
 extracted local installs, edit the switch directly in `.env`; for piped online
-installs, pass it through `sudo env` as shown above. The node Collector only
-collects Cubelet sandbox resource metrics, network metrics, and
-`stdout`/`stderr` logs from
-`/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
+installs, pass it through `sudo env` as shown above. Enabling
+`ONE_CLICK_ENABLE_OBSERVABILITY=1` turns on metrics by default (sandbox resource
+and network metrics, Cubelet `/v1/metrics`, host metrics, component `/metrics`
+for CubeMaster `:8089`, CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps
+`:3010`, CubeProxy `:18082`, CubeEgress `:9091`, and Cubestor `:19092` when
+enabled, Prometheus, and Grafana); for multi-node deployments, set
+`CUBE_PROMETHEUS_LISTEN_ADDRESS=<control-plane-ip>:9092` on the control node so
+compute nodes can push metrics to Prometheus.
 
-Select the log backend with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the
+Log collection and the bundled log backend remain opt-in (`CUBE_LOGS_ENABLED=1`
+to enable sandbox `stdout`/`stderr` logs and Loki/ES; add
+`CUBE_LOGS_COMPONENTS_ENABLED=1` for component logs). Select the log backend
+with `CUBE_LOGS_BACKEND=loki|elasticsearch`. Loki is the
 current and forward-looking default; choose Elasticsearch for an existing ES
 platform or richer full-text search. The installer activates one log backend
 at a time and does not duplicate logs by default.

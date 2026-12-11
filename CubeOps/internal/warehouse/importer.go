@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/metrics"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/store"
 )
 
@@ -367,7 +368,10 @@ func (im *Importer) runJob(ctx context.Context, job store.ImportJob) {
 		slog.Info("import claim lost, completion ignored", "id", job.ID, "status", status)
 		return
 	case runErr != nil:
+		metrics.WarehouseJobsTotal.WithLabelValues("failed").Inc()
 		slog.Error("import job failed", "id", job.ID, "error", runErr)
+	default:
+		metrics.WarehouseJobsTotal.WithLabelValues("succeeded").Inc()
 	}
 	im.releaseUpload(ctx, job)
 }

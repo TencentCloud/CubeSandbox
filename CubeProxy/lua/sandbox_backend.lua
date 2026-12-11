@@ -8,6 +8,7 @@
 
 local utils = require "utils"
 local redis_keys = require "redis_keys"
+local metrics = require "metrics"
 
 local _M = { _VERSION = "0.01" }
 
@@ -109,6 +110,7 @@ local function load_node_endpoint(host_id)
     local red = new_redis_client()
     local value, err = red:hget(redis_keys.node_endpoint(), host_id)
     if err then
+        metrics.inc_redis_error()
         ngx.log(ngx.ERR, "LEVEL_WARN||",
             string.format("request %s load node endpoint %s err: %s",
                 ngx.var.http_x_cube_request_id, host_id, tostring(err)))
@@ -329,12 +331,15 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         host_ip, host_port, mask_request_host =
             read_cached_backend(cache, ins_id, container_port, caller_host_ip, false)
         if host_ip then
+            metrics.inc_route_cache("hit")
             return host_ip, host_port, mask_request_host
         end
+        metrics.inc_route_cache("miss")
     end
 
     local metadata, err = load_sandbox_proxy_metadata(ins_id)
     if err then
+        metrics.inc_redis_error()
         ngx.log(ngx.ERR, "LEVEL_ERROR||", err)
         if after_wake then
             return utils:respond_unavailable()
@@ -342,6 +347,7 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
         host_ip, host_port, mask_request_host =
             read_cached_backend(cache, ins_id, container_port, caller_host_ip, true)
         if host_ip then
+            metrics.inc_route_cache("stale_hit")
             ngx.log(ngx.ERR, "LEVEL_WARN||",
                 string.format("request %s serving instance %s from an expired cache entry: Redis unavailable",
                     ngx.var.http_x_cube_request_id, ins_id))

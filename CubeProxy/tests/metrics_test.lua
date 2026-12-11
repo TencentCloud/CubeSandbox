@@ -249,6 +249,16 @@ assert(dedup_body:find(
     true
 ), dedup_body)
 
+metrics.inc_route_cache("hit")
+metrics.inc_route_cache("miss")
+metrics.inc_route_cache("stale_hit")
+metrics.inc_redis_error()
+local extra_body = metrics.render_prometheus()
+assert(extra_body:find('cube_proxy_route_cache_total{result="hit"} 1', 1, true), extra_body)
+assert(extra_body:find('cube_proxy_route_cache_total{result="miss"} 1', 1, true), extra_body)
+assert(extra_body:find('cube_proxy_route_cache_total{result="stale_hit"} 1', 1, true), extra_body)
+assert(extra_body:find('cube_proxy_redis_errors_total 1', 1, true), extra_body)
+
 os.getenv = real_getenv
 metrics._reset_enabled_cache()
 
