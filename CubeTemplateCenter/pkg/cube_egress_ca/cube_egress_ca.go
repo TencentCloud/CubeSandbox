@@ -122,11 +122,9 @@ var bundleFiles = []string{
 // a workload that runs apt install some-package and triggers a
 // post-install hook) pick the CA up too.
 var anchorDirs = []string{
-	"usr/local/share/ca-certificates",           // Debian/Ubuntu
-	"etc/pki/ca-trust/source/anchors",           // RHEL/Fedora/CentOS
-	"etc/ca-certificates/trust-source",          // Arch
-	"system/etc/security/cacerts",               // Android system trust store (pre-APEX location)
-	"system/apex/com.android.conscrypt/cacerts", // Android 14+ conscrypt APEX system store
+	"usr/local/share/ca-certificates",  // Debian/Ubuntu
+	"etc/pki/ca-trust/source/anchors",  // RHEL/Fedora/CentOS
+	"etc/ca-certificates/trust-source", // Arch
 }
 
 // seedBundlePath is the bundle file we *create* from scratch when an
@@ -139,8 +137,7 @@ var anchorDirs = []string{
 // seed pass then creates it.
 const seedBundlePath = "etc/ssl/certs/ca-certificates.crt"
 
-// androidCacertsDirs are the Android system trust store entries from
-// anchorDirs. Unlike the Linux anchor dirs (where update-ca-* parses any
+// androidCacertsDirs are the Android system trust store directories. Unlike the Linux anchor dirs (where update-ca-* parses any
 // PEM file), Android's TLS stack loads system CAs by their OpenSSL
 // X509_NAME_hash_old file name (<hash>.<n>, as produced by
 // `openssl x509 -subject_hash_old`; see OpenSSLSubjectHashOld), so the
@@ -153,15 +150,26 @@ const seedBundlePath = "etc/ssl/certs/ca-certificates.crt"
 // tooling. Stock A14 images ship both directories with identical
 // content, so the bake writes both and whichever the runtime reads has
 // the root.
-var androidCacertsDirs = map[string]bool{
-	"system/etc/security/cacerts":               true,
-	"system/apex/com.android.conscrypt/cacerts": true,
+var androidCacertsDirs = []string{
+	"system/etc/security/cacerts",               // Android system trust store (pre-APEX location)
+	"system/apex/com.android.conscrypt/cacerts", // Android 14+ conscrypt APEX system store
+}
+
+// anchorDirs ends with the Android directories so the two lists share one
+// source and cannot drift apart.
+func init() {
+	anchorDirs = append(anchorDirs, androidCacertsDirs...)
 }
 
 // isAndroidCacertsDir reports whether rel is one of the Android system
 // trust store directories that load anchors by subject-hash name.
 func isAndroidCacertsDir(rel string) bool {
-	return androidCacertsDirs[rel]
+	for _, dir := range androidCacertsDirs {
+		if dir == rel {
+			return true
+		}
+	}
+	return false
 }
 
 // Bake runs against rootfsDir, applying caPEM to every bundle/anchor
@@ -191,17 +199,11 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		return Result{}, fmt.Errorf("cube_egress_ca: rootfsDir %q is not a directory", rootfsDir)
 	}
 
-	caBlock, fingerprint, err := parseCA(caPEM)
+	caBlock, caCert, fingerprint, err := parseCA(caPEM)
 	if err != nil {
 		return Result{}, err
 	}
 	canonical := pem.EncodeToMemory(caBlock)
-	// parseCA already validated the block parses as x509; keep the
-	// parsed form for the Android anchor's subject-hash file name.
-	caCert, err := x509.ParseCertificate(caBlock.Bytes)
-	if err != nil {
-		return Result{}, fmt.Errorf("cube_egress_ca: re-parse caPEM: %w", err)
-	}
 
 	res := Result{Fingerprint: fingerprint}
 	for _, rel := range bundleFiles {
@@ -285,30 +287,31 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 // into buildTemplateSpecFingerprint so a real CA rotation (different
 // DER) invalidates the artifact cache while a cosmetic re-encoding of
 // the same cert does not.
-func parseCA(caPEM []byte) (*pem.Block, string, error) {
+func parseCA(caPEM []byte) (*pem.Block, *x509.Certificate, string, error) {
 	if len(bytes.TrimSpace(caPEM)) == 0 {
-		return nil, "", errors.New("cube_egress_ca: caPEM is empty")
+		return nil, nil, "", errors.New("cube_egress_ca: caPEM is empty")
 	}
 	block, rest := pem.Decode(caPEM)
 	if block == nil {
-		return nil, "", errors.New("cube_egress_ca: caPEM is not PEM-encoded")
+		return nil, nil, "", errors.New("cube_egress_ca: caPEM is not PEM-encoded")
 	}
 	if block.Type != "CERTIFICATE" {
-		return nil, "", fmt.Errorf("cube_egress_ca: caPEM block type is %q, want CERTIFICATE", block.Type)
+		return nil, nil, "", fmt.Errorf("cube_egress_ca: caPEM block type is %q, want CERTIFICATE", block.Type)
 	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return nil, "", fmt.Errorf("cube_egress_ca: parse caPEM as x509: %w", err)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("cube_egress_ca: parse caPEM as x509: %w", err)
 	}
 	if extra := bytes.TrimSpace(rest); len(extra) > 0 {
 		// Reject multi-cert bundles. If we ever need to bake an
 		// intermediate chain, that's a separate decision and we'd
 		// want it called out explicitly.
 		if next, _ := pem.Decode(rest); next != nil {
-			return nil, "", errors.New("cube_egress_ca: caPEM contains more than one PEM block; expected single CERTIFICATE")
+			return nil, nil, "", errors.New("cube_egress_ca: caPEM contains more than one PEM block; expected single CERTIFICATE")
 		}
 	}
 	sum := sha256.Sum256(block.Bytes)
-	return block, hex.EncodeToString(sum[:]), nil
+	return block, cert, hex.EncodeToString(sum[:]), nil
 }
 
 // appendBundle appends `canonical` (PEM bytes) to the file at `full` if
@@ -397,8 +400,8 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 // image's own preinstalled CAs: writing .0 unconditionally would destroy
 // a preinstalled CA whose subject hashes to the same value. The scan
 // finds either our cert (idempotent "present") or the first empty slot,
-// so a collision lands at <hash>.1, <hash>.2, and so on — exactly how
-// Android's own update tools handle renewed certs sharing a subject.
+// so a collision lands at <hash>.1, <hash>.2, and so on without
+// touching the preinstalled certificate.
 func dropAndroidAnchor(dir, baseHash string, canonical []byte) (bool, string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -497,6 +500,6 @@ func bundleContainsDER(bundle, needle []byte) bool {
 // template spec fingerprint at request validation time before any
 // rootfs is on disk).
 func FingerprintOf(caPEM []byte) (string, error) {
-	_, fp, err := parseCA(caPEM)
+	_, _, fp, err := parseCA(caPEM)
 	return fp, err
 }

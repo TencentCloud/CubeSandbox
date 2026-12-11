@@ -634,3 +634,88 @@ func TestBakeAndroidAnchorCollisionFindsFreeSlot(t *testing.T) {
 		t.Fatalf("our CA must land at <hash>.1 when .0 is occupied: %v", err)
 	}
 }
+
+// androidAnchorNames returns the sorted file names of an Android trust store
+// directory inside the rootfs.
+func androidAnchorNames(t *testing.T, root, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(root, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestBakeAndroidAnchorRebakeIsIdempotent(t *testing.T) {
+	// A second bake of the same rootfs must take the "present" path of the
+	// slot scan for both Android stores: nothing is rewritten and no
+	// further slot is occupied.
+	root := t.TempDir()
+	for _, dir := range androidCacertsDirs {
+		mustMkdir(t, root, dir)
+	}
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("first bake: %v", err)
+	}
+	second, err := Bake(root, []byte(vector.pem))
+	if err != nil {
+		t.Fatalf("second bake: %v", err)
+	}
+	present := map[string]bool{}
+	for _, reason := range second.SkippedReasons {
+		for _, dir := range androidCacertsDirs {
+			if strings.HasPrefix(reason, dir+": present") {
+				present[dir] = true
+			}
+		}
+	}
+	for _, dir := range androidCacertsDirs {
+		if names := androidAnchorNames(t, root, dir); len(names) != 1 || names[0] != "13fbaf3f.0" {
+			t.Fatalf("a re-bake must not add anchor slots in %s, got %v", dir, names)
+		}
+		if !present[dir] {
+			t.Fatalf("the re-bake must report %s as present, got %v", dir, second.SkippedReasons)
+		}
+	}
+}
+
+func TestBakeAndroidAnchorRebakeFindsSlotAfterCollision(t *testing.T) {
+	// With <hash>.0 occupied by a preinstalled CA the first bake lands at
+	// <hash>.1. A re-bake must recognise that copy instead of moving on to
+	// <hash>.2, and must leave the preinstalled CA alone.
+	root := t.TempDir()
+	otherPEM, _ := makeCA(t, "Colliding CA")
+	vector := subjectHashOldVectors[0] // CN=Test Root CA, hash_old 13fbaf3f
+	for _, dir := range androidCacertsDirs {
+		mustMkdir(t, root, dir)
+		if err := os.WriteFile(filepath.Join(root, dir, "13fbaf3f.0"), otherPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("first bake: %v", err)
+	}
+	slot1 := filepath.Join(root, androidCacertsDirs[0], "13fbaf3f.1")
+	first, err := os.ReadFile(slot1)
+	if err != nil {
+		t.Fatalf("our CA must land at <hash>.1 when .0 is occupied: %v", err)
+	}
+	if _, err := Bake(root, []byte(vector.pem)); err != nil {
+		t.Fatalf("second bake: %v", err)
+	}
+	for _, dir := range androidCacertsDirs {
+		if names := androidAnchorNames(t, root, dir); len(names) != 2 || names[0] != "13fbaf3f.0" || names[1] != "13fbaf3f.1" {
+			t.Fatalf("a re-bake must keep exactly the two slots in %s, got %v", dir, names)
+		}
+		if got, _ := os.ReadFile(filepath.Join(root, dir, "13fbaf3f.1")); !bytes.Equal(got, first) {
+			t.Fatalf("the re-bake rewrote our anchor in %s", dir)
+		}
+	}
+}

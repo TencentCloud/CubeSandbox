@@ -23,9 +23,8 @@ import (
 // android.security.net.config.DirectoryCertificateSource keys its
 // directory scan the same way. Verified against a stock Android 14
 // (redroid) image: all 134 preinstalled system CA files are named by
-// subject_hash_old, none by subject_hash. Writing the CubeEgress
-// root there under any other name is silently ignored by Android's TLS
-// stack, so the Android anchor copies must use this name.
+// subject_hash_old, none by subject_hash. The Android anchor copies
+// therefore use this name.
 //
 // There is deliberately no canonicalization here: X509_NAME_hash_old
 // hashes the name exactly as encoded in the certificate (OpenSSL's
