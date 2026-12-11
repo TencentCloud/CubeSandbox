@@ -22,6 +22,7 @@ func newTombstoneDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(
 		&models.RootfsArtifact{}, &models.TemplateReplica{}, &models.TemplateDefinition{},
 		&models.SnapshotRecord{}, &models.TemplateImageJob{}, &models.ArtifactNodePlacement{},
+		&models.PauseSnapshotRecord{},
 	); err != nil {
 		t.Fatalf("AutoMigrate: %v", err)
 	}

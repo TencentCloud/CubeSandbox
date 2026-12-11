@@ -67,6 +67,10 @@ type PauseSnapshotRecord struct {
 	// ExportUUIDs is a historical compatibility column; pause packages publish
 	// into the shared namespace and leave it empty.
 	ExportUUIDs string `json:"export_uuids" gorm:"column:export_uuids"`
+	// RootfsArtifactID is the rootfs artifact this pause pins. NULL means the
+	// binding predates the column and is not backfilled yet; "" means the
+	// sandbox runs on no Master-managed artifact.
+	RootfsArtifactID *string `json:"rootfs_artifact_id" gorm:"column:rootfs_artifact_id"`
 }
 
 func (PauseSnapshotRecord) TableName() string {

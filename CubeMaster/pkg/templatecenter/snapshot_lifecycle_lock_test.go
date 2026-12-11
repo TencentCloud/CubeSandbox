@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 	holdSandboxLifecycleLock = func(ctx context.Context, _, _ string, fn func(context.Context) error) error {
 		return fn(ctx)
 	}
+	// Unit tests start with the pause-pin backfill done, so last-owner cleanup
+	// and redo behave as after startup. Gate tests reset it themselves.
+	pauseRootfsBackfillDone.Store(true)
 	os.Exit(m.Run())
 }
 

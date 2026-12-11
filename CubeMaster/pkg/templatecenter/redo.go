@@ -29,6 +29,11 @@ var (
 		if !isReady() {
 			return false, ErrTemplateStoreNotInitialized
 		}
+		// A pause binding not backfilled yet may pin the artifact without
+		// saying so; keep its node files until a backfill has completed.
+		if !pauseRootfsBackfillComplete() {
+			return true, nil
+		}
 		var refs int64
 		err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var err error
@@ -50,7 +55,7 @@ func cleanupRedoArtifactBeforeRedistribute(ctx context.Context, artifactID, inst
 		return fmt.Errorf("check shared artifact references before cleanup failed: %w", err)
 	}
 	if shared {
-		log.G(ctx).Warnf("redo template=%s artifact=%s: skipping node artifact cleanup because other templates or snapshots still reference it; existing on-node ext4 files will be kept as-is", templateID, artifactID)
+		log.G(ctx).Warnf("redo template=%s artifact=%s: skipping node artifact cleanup because other templates, snapshots or paused sandboxes may still reference it; existing on-node ext4 files will be kept as-is", templateID, artifactID)
 		return nil
 	}
 	if err := cleanupArtifactOnNodes(ctx, artifactID, instanceType, targets); err != nil {
