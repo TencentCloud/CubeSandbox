@@ -75,6 +75,40 @@ func TestCubestorMetadataPublicationAndFallback(t *testing.T) {
 	require.NoDirExists(t, remote.SnapshotPath)
 }
 
+func TestCubestorLookupUsesLiveRootsWhenRegisteredRootsMiss(t *testing.T) {
+	setupCubestorMetadataTest(t)
+	ctx := context.Background()
+	id := "snap-stale-roots"
+	home := SnapshotHome(cow.BackendCubestor, SnapshotKindNormal, id)
+	require.NoError(t, EnsureSnapshotPackage(cow.BackendCubestor, home))
+	require.NoError(t, WriteSnapshotCatalogFor(cow.BackendCubestor, &SnapshotCatalogEntry{
+		SnapshotID: id, SnapshotPath: home, RootfsVol: "rootfs", Kind: CatalogKindRuntimeSnapshot,
+	}))
+	DeleteSnapshotCatalogFor(cow.BackendCubestor, id)
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, t.TempDir())
+
+	found, err := GetLocalSnapshotFor(ctx, cow.BackendCubestor, id)
+	require.NoError(t, err)
+	require.Equal(t, id, found.SnapshotID)
+	require.Equal(t, home, found.SnapshotPath)
+}
+
+func TestCatalogStatErrorIsNotAMiss(t *testing.T) {
+	root := t.TempDir()
+	id := "snap-stat-error"
+	// A file where the snapshot directory should be makes the catalog path
+	// fail with ENOTDIR, which filepath.Glob would swallow as "not found".
+	require.NoError(t, os.WriteFile(filepath.Join(root, id), []byte("x"), 0o644))
+	old := snapshotCatalogRootsSnapshot(cow.BackendCubestor)
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, root)
+	t.Cleanup(func() { SetSnapshotCatalogRootsFor(cow.BackendCubestor, old...) })
+	DeleteSnapshotCatalogFor(cow.BackendCubestor, id)
+
+	_, err := GetLocalSnapshotFor(context.Background(), cow.BackendCubestor, id)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, ErrSnapshotCatalogNotFound))
+}
+
 func TestCubestorLegacyMetadataAndStaging(t *testing.T) {
 	setupCubestorMetadataTest(t)
 	ctx := context.Background()

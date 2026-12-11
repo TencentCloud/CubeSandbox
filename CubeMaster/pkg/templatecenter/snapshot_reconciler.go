@@ -31,6 +31,7 @@ import (
 var (
 	getSnapshotReconcilerNodes = localcache.GetHealthyNodesByInstanceType
 	getLocalSnapshotOnCubelet  = cubelet.GetLocalSnapshot
+	cubeletAddrForReconcile    = cubelet.GetCubeletAddr
 )
 
 const (
@@ -95,6 +96,47 @@ func stampReplicaPresenceFailed(ctx context.Context, snapshotID string, model mo
 		"status":     StatusFailed,
 		"last_error": msg,
 	}, StatusReady, StatusFailed)
+}
+
+// catalogMissMarker is the last_error prefix stampReplicaPresenceFailed writes
+// when a node catalog probe misses. A later successful probe may clear only
+// this failure.
+const catalogMissMarker = "missing from local catalog"
+
+func catalogMissFailure(rec models.SnapshotRecord) bool {
+	return rec.Status == StatusFailed && strings.Contains(rec.LastError, catalogMissMarker)
+}
+
+// skipCubestorCatalogMiss reports whether a cubestor catalog miss must leave
+// the snapshot row alone. The package is published onto the shared mount, and
+// a long-lived cubelet has reported "not found" while that package was still
+// intact. CleanupTemplate would then remove the shared copy. XFS stays
+// node-local and still fails closed.
+func skipCubestorCatalogMiss(ctx context.Context, rec models.SnapshotRecord, hostIP, detail string) bool {
+	if !constants.IsCubestorBackend(rec.Backend) {
+		return false
+	}
+	if rec.Status == StatusReady {
+		log.G(ctx).WithFields(map[string]any{
+			"snapshot_id": rec.SnapshotID,
+			"node":        hostIP,
+			"detail":      strings.TrimSpace(detail),
+		}).Warn("cubestor catalog miss; leaving the snapshot ready")
+	}
+	return true
+}
+
+func clearCatalogMissFailure(ctx context.Context, snapshotID string, model models.TemplateReplica) {
+	status := replicaModelToStatus(model)
+	status.Status = ReplicaStatusReady
+	status.Phase = ReplicaPhaseReady
+	status.CleanupRequired = false
+	status.ErrorMessage = ""
+	_ = UpsertReplica(ctx, snapshotID, model.InstanceType, status)
+	_, _ = updateSnapshotFieldsIfStatusIn(ctx, snapshotID, map[string]any{
+		"status":     StatusReady,
+		"last_error": "",
+	}, StatusFailed)
 }
 
 var (
@@ -396,7 +438,7 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 			// Backend must be sent: cubelet reads one backend namespace per
 			// call and an empty value means xfs, so omitting it reports every
 			// s3 package as missing and stamps a healthy snapshot FAILED.
-			rsp, err := getLocalSnapshotOnCubelet(ctx, cubelet.GetCubeletAddr(hostIP), &cubeboxv1.GetLocalSnapshotRequest{
+			rsp, err := getLocalSnapshotOnCubelet(ctx, cubeletAddrForReconcile(hostIP), &cubeboxv1.GetLocalSnapshotRequest{
 				RequestID:  uuid.NewString(),
 				SnapshotID: rec.SnapshotID,
 				Backend:    snapshotBackend,
@@ -425,11 +467,21 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 			switch retCode {
 			case cubeleterrorcode.ErrorCode_Success:
 				if rsp.GetSnapshot() == nil || strings.TrimSpace(rsp.GetSnapshot().GetSnapshotID()) == "" {
+					if skipCubestorCatalogMiss(ctx, rec, hostIP, "") {
+						continue
+					}
 					orphanCount++
 					msg := fmt.Sprintf("snapshot %s missing from local catalog on node %s", rec.SnapshotID, firstNonEmpty(replica.NodeID, hostIP))
 					stampReplicaPresenceFailed(ctx, rec.SnapshotID, model, msg)
+					continue
+				}
+				if catalogMissFailure(rec) {
+					clearCatalogMissFailure(ctx, rec.SnapshotID, model)
 				}
 			case cubeleterrorcode.ErrorCode_PreConditionFailed:
+				if skipCubestorCatalogMiss(ctx, rec, hostIP, retMsg) {
+					continue
+				}
 				orphanCount++
 				msg := fmt.Sprintf("snapshot %s missing from local catalog on node %s: %s", rec.SnapshotID, firstNonEmpty(replica.NodeID, hostIP), retMsg)
 				_ = cleanupTemplateReplicasWithLocators(ctx, rec.SnapshotID, []templateCleanupLocator{{

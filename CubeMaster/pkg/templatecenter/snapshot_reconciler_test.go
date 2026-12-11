@@ -330,6 +330,132 @@ func TestReconcileSnapshotReplicaPresenceSkipsS3(t *testing.T) {
 	require.Empty(t, *updated)
 }
 
+func TestReconcileSnapshotReplicaPresenceKeepsCubestorOnCatalogMiss(t *testing.T) {
+	updated := stubReconcilerDB(t,
+		models.SnapshotRecord{
+			SnapshotID:   "snap-cube",
+			Status:       StatusReady,
+			Backend:      constants.SnapshotBackendCubestor,
+			InstanceType: "cubebox",
+			OriginNodeID: "node-a",
+			OriginNodeIP: "10.0.0.8",
+		},
+		models.TemplateReplica{
+			TemplateID:   "snap-cube",
+			NodeID:       "node-a",
+			NodeIP:       "10.0.0.8",
+			InstanceType: "cubebox",
+			Status:       ReplicaStatusReady,
+			Phase:        ReplicaPhaseReady,
+		})
+
+	origAddr := cubeletAddrForReconcile
+	origCleanup := cleanupTemplateOnCubelet
+	origProbe := getLocalSnapshotOnCubelet
+	t.Cleanup(func() {
+		cubeletAddrForReconcile = origAddr
+		cleanupTemplateOnCubelet = origCleanup
+		getLocalSnapshotOnCubelet = origProbe
+	})
+	cubeletAddrForReconcile = func(hostIP string) string { return hostIP }
+	cleaned := false
+	cleanupTemplateOnCubelet = func(context.Context, string, *cubeboxv1.CleanupTemplateRequest) (*cubeboxv1.CleanupTemplateResponse, error) {
+		cleaned = true
+		return &cubeboxv1.CleanupTemplateResponse{}, nil
+	}
+	getLocalSnapshotOnCubelet = func(ctx context.Context, addr string,
+		req *cubeboxv1.GetLocalSnapshotRequest) (*cubeboxv1.GetLocalSnapshotResponse, error) {
+		return &cubeboxv1.GetLocalSnapshotResponse{
+			Ret: &errorcodev1.Ret{
+				RetCode: errorcodev1.ErrorCode_PreConditionFailed,
+				RetMsg:  "snapshot snap-cube not found on this node",
+			},
+		}, nil
+	}
+
+	require.NoError(t, reconcileSnapshotReplicaPresence(context.Background()))
+	require.False(t, cleaned, "a cubestor catalog miss must not delete the shared package")
+	require.Empty(t, *updated, "a cubestor catalog miss must not mark the snapshot FAILED")
+}
+
+func TestReconcileSnapshotReplicaPresenceClearsCubestorCatalogMiss(t *testing.T) {
+	updated := stubReconcilerDB(t,
+		models.SnapshotRecord{
+			SnapshotID:   "snap-cube",
+			Status:       StatusFailed,
+			LastError:    "snapshot snap-cube missing from local catalog on node node-a: snapshot snap-cube not found on this node",
+			Backend:      constants.SnapshotBackendCubestor,
+			InstanceType: "cubebox",
+			OriginNodeID: "node-a",
+			OriginNodeIP: "10.0.0.8",
+		},
+		models.TemplateReplica{
+			TemplateID:   "snap-cube",
+			NodeID:       "node-a",
+			NodeIP:       "10.0.0.8",
+			InstanceType: "cubebox",
+			Status:       ReplicaStatusFailed,
+			Phase:        ReplicaPhaseFailed,
+		})
+
+	origAddr := cubeletAddrForReconcile
+	origProbe := getLocalSnapshotOnCubelet
+	t.Cleanup(func() {
+		cubeletAddrForReconcile = origAddr
+		getLocalSnapshotOnCubelet = origProbe
+	})
+	cubeletAddrForReconcile = func(hostIP string) string { return hostIP }
+	getLocalSnapshotOnCubelet = func(ctx context.Context, addr string,
+		req *cubeboxv1.GetLocalSnapshotRequest) (*cubeboxv1.GetLocalSnapshotResponse, error) {
+		return &cubeboxv1.GetLocalSnapshotResponse{
+			Ret:      &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success},
+			Snapshot: &cubeboxv1.LocalSnapshotInfo{SnapshotID: req.GetSnapshotID()},
+		}, nil
+	}
+
+	require.NoError(t, reconcileSnapshotReplicaPresence(context.Background()))
+	require.Contains(t, *updated, constants.SnapshotTableName)
+}
+
+func TestReconcileSnapshotReplicaPresenceKeepsOtherCubestorFailure(t *testing.T) {
+	updated := stubReconcilerDB(t,
+		models.SnapshotRecord{
+			SnapshotID:   "snap-cube",
+			Status:       StatusFailed,
+			LastError:    "convert package: snapshot catalog not found",
+			Backend:      constants.SnapshotBackendCubestor,
+			InstanceType: "cubebox",
+			OriginNodeID: "node-a",
+			OriginNodeIP: "10.0.0.8",
+		},
+		models.TemplateReplica{
+			TemplateID:   "snap-cube",
+			NodeID:       "node-a",
+			NodeIP:       "10.0.0.8",
+			InstanceType: "cubebox",
+			Status:       ReplicaStatusFailed,
+			Phase:        ReplicaPhaseFailed,
+		})
+
+	origAddr := cubeletAddrForReconcile
+	origProbe := getLocalSnapshotOnCubelet
+	t.Cleanup(func() {
+		cubeletAddrForReconcile = origAddr
+		getLocalSnapshotOnCubelet = origProbe
+	})
+	cubeletAddrForReconcile = func(hostIP string) string { return hostIP }
+	getLocalSnapshotOnCubelet = func(ctx context.Context, addr string,
+		req *cubeboxv1.GetLocalSnapshotRequest) (*cubeboxv1.GetLocalSnapshotResponse, error) {
+		return &cubeboxv1.GetLocalSnapshotResponse{
+			Ret:      &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success},
+			Snapshot: &cubeboxv1.LocalSnapshotInfo{SnapshotID: req.GetSnapshotID()},
+		}, nil
+	}
+
+	require.NoError(t, reconcileSnapshotReplicaPresence(context.Background()))
+	require.NotContains(t, *updated, constants.SnapshotTableName)
+}
+
 func TestReconcileSnapshotReplicaPresenceDoesNotOverwriteTombstone(t *testing.T) {
 	for _, raced := range []string{StatusDeleted, StatusDeleting} {
 		t.Run(raced, func(t *testing.T) {
