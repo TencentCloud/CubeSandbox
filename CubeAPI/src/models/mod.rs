@@ -2418,6 +2418,9 @@ pub struct TemplateSummary {
 /// Detailed template response (GET /templates/:id).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TemplateDetail {
+    /// Collected envd version, omitted when unknown. No fallback version is supplied.
+    #[serde(rename = "envdVersion", skip_serializing_if = "Option::is_none")]
+    pub envd_version: Option<String>,
     #[serde(rename = "templateID")]
     pub template_id: String,
     pub public: bool,
