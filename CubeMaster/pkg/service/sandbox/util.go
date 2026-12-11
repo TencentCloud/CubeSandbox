@@ -23,6 +23,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
@@ -66,6 +67,9 @@ func checkAndGetReqResource(req *types.CreateCubeSandboxReq) (*selctx.RequestRes
 	if req.Annotations[constants.CubeAnnotationsFallbackToSlowPath] == "true" {
 		res.EnableSlowPath = true
 	}
+	// Persisted with the template request, so every create from the template
+	// (and its pause, evacuation and restart requests) carries it.
+	res.RootfsFormat = sandboxspec.RootfsFormat(req)
 
 	if req.Annotations != nil {
 		_, hasTemplateID := req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
