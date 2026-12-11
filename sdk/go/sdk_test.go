@@ -2200,6 +2200,30 @@ func TestBuildTemplateWarnsOnceForDeprecatedS3Backend(t *testing.T) {
 	}
 }
 
+func TestGetTemplateParsesOptionalEnvdVersion(t *testing.T) {
+	for _, version := range []string{"0.5.11", ""} {
+		t.Run("version="+version, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				response := map[string]string{"templateID": "tpl-envd", "status": "READY"}
+				if version != "" {
+					response["envdVersion"] = version
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			client := NewClient(Config{APIURL: server.URL})
+			info, err := client.GetTemplate(context.Background(), "tpl-envd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.EnvdVersion != version {
+				t.Fatalf("EnvdVersion=%q, want %q", info.EnvdVersion, version)
+			}
+		})
+	}
+}
+
 func TestGetTemplateParsesNetworkFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/templates/tpl-network" {
