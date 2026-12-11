@@ -1,4 +1,5 @@
 local metrics = require "metrics"
+local trace = require "trace"
 
 local function get_currtime()
     -- ngx.var.msec = 1663839717.105
@@ -15,3 +16,4 @@ end
 ngx.var.access_time = get_currtime()
 
 metrics.finish_current_request()
+trace.finish()

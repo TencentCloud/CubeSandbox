@@ -8,6 +8,9 @@ local metrics = require "metrics"
 local utils = require "utils"
 local sb = require "sandbox_backend"
 local request_host = require "request_host"
+local trace = require "trace"
+
+trace.start("path")
 
 local uri = ngx.var.uri or ""
 local ins_id, container_port, rest = uri:match("^/sandbox/([%w_%-]+)/(%d+)(/?.*)$")
@@ -28,6 +31,7 @@ end
 -- can rewrite Location headers and cookie Path values back into the
 -- /sandbox/<id>/<port>/ prefix on the response side.
 ngx.var.ins_id = ins_id
+trace.set_sandbox_id(ins_id)
 ngx.var.container_port = container_port
 
 -- Strip the /sandbox/<id>/<port> prefix from the upstream URI. The second

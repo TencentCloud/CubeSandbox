@@ -316,6 +316,18 @@ prepare_resolver_include() {
         "${CUBE_PROXY_REGISTRY_REDIS_HOST}" "${resolver_list}" \
         "CUBE_PROXY_REGISTRY_REDIS_HOST" || return 1
     fi
+    local trace_endpoint="${CUBE_PROXY_OTEL_ENDPOINT:-}"
+    local trace_host=""
+    local trace_url_pattern='^[[:space:]]*http://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:[0-9]+)?(/|[[:space:]]*$)'
+    if [[ "${trace_endpoint}" =~ ${trace_url_pattern} ]]; then
+      trace_host="${BASH_REMATCH[1]}"
+      trace_host="${trace_host#[}"
+      trace_host="${trace_host%]}"
+      if ! is_ip_literal "${trace_host}"; then
+        printf '%s\n' 'WARN: CUBE_PROXY_OTEL_ENDPOINT needs an nginx resolver; CubeProxy tracing disabled' >&2
+        unset CUBE_PROXY_OTEL_ENDPOINT
+      fi
+    fi
   fi
 
   render_resolver_include "${resolver_list}" || return 1
