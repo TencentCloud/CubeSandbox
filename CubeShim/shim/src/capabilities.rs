@@ -41,6 +41,8 @@ pub const CAP_ERRORS_CODED: &str = "errors.coded";
 pub const CAP_EXT_HOTPLUG_VIRTIOFS: &str = "ext.hotplug_virtiofs";
 /// Online rootfs resize during snapshot restore and cold boot (`need_resize`).
 pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
+/// Read-only virtio-blk disk support (`readonly` in `cube.disk` + `ro,noload`).
+pub const CAP_DISK_READONLY: &str = "disk.readonly";
 
 // ── coded error prefixes ─────────────────────────────────────────────────────
 
@@ -80,6 +82,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
     (CAP_ROOTFS_RESIZE, 1),
+    (CAP_DISK_READONLY, 1),
 ];
 
 // ── Update action names ──────────────────────────────────────────────────────
@@ -229,6 +232,7 @@ mod tests {
             assert!(!name.is_empty() && name.is_ascii(), "{name} must be ascii");
         }
         assert_eq!(declared(CAP_ROOTFS_RESIZE), Some(1));
+        assert_eq!(declared(CAP_DISK_READONLY), Some(1));
     }
 
     #[test]

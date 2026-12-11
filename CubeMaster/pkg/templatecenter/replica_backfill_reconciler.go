@@ -46,6 +46,7 @@ type backfillDefinition struct {
 	TemplateID       string `gorm:"column:template_id"`
 	InstanceType     string `gorm:"column:instance_type"`
 	RootfsArtifactID string `gorm:"column:rootfs_artifact_id"`
+	RequestJSON      string `gorm:"column:request_json"`
 }
 
 // Seams so the orchestration is testable without a database or live nodes.
@@ -54,7 +55,7 @@ var (
 		var defs []backfillDefinition
 		err := store.db.WithContext(ctx).
 			Table(constants.TemplateDefinitionTableName).
-			Select("template_id, instance_type, rootfs_artifact_id").
+			Select("template_id, instance_type, rootfs_artifact_id, request_json").
 			Where("status = ?", StatusReady).
 			Limit(limit).
 			Find(&defs).Error
@@ -135,6 +136,12 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	// placement row per node, and only the in-scope nodes without one are
 	// pushed here.
 	if constants.IsSharedRemoteBackend(req.Backend) {
+		// Cubestor templates tagged with a shared image volume store the ext4
+		// image inside Cubestor's shared baseline rather than per-node pmem
+		// files, so non-builder nodes need no CreateImage backfill.
+		if constants.IsCubestorBackend(req.Backend) && requestJSONUsesSharedImageVolume(def.RequestJSON) {
+			return nil
+		}
 		if strings.TrimSpace(req.WritableLayerSize) == "" {
 			req.WritableLayerSize = artifact.WritableLayerSize
 		}

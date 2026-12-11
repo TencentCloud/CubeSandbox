@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/containers"
@@ -149,11 +150,38 @@ func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 			}
 		}
 	}
+	containerKeys := make([]string, 0, len(sandBox.AllContainers()))
 	for key := range sandBox.AllContainers() {
+		containerKeys = append(containerKeys, key)
+	}
+	sort.Slice(containerKeys, func(i, j int) bool {
+		ci, errI := sandBox.Get(containerKeys[i])
+		cj, errJ := sandBox.Get(containerKeys[j])
+		if errI == nil && errJ == nil && ci.RequestIndex != cj.RequestIndex {
+			return ci.RequestIndex < cj.RequestIndex
+		}
+		return containerKeys[i] < containerKeys[j]
+	})
+	seenImageDisk := make(map[string]struct{})
+	for _, key := range containerKeys {
 		ci, err := sandBox.Get(key)
 		if err != nil {
 			log.G(ctx).Errorf("get container fail:%+v", err)
 			continue
+		}
+		if ci.CubeRootfsInfo != nil && ci.CubeRootfsInfo.ErofsImage != nil && ci.CubeRootfsInfo.ErofsImage.DiskSize > 0 {
+			hostPath := ci.CubeRootfsInfo.ErofsImage.Path
+			if _, ok := seenImageDisk[hostPath]; !ok {
+				seenImageDisk[hostPath] = struct{}{}
+				annotationInfo = append(annotationInfo, disk.CubeDiskConfig{
+					HostPath:    hostPath,
+					Type:        "ext4",
+					SourcePath:  "/",
+					Size:        ci.CubeRootfsInfo.ErofsImage.DiskSize,
+					RateLimiter: limit,
+					ReadOnly:    true,
+				})
+			}
 		}
 		if ci.HostImage != nil && ci.HostImage.ImageDevs != nil {
 			annotationInfo = append(annotationInfo, disk.CubeDiskConfig{

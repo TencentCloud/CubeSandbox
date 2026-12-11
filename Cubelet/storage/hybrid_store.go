@@ -269,7 +269,7 @@ func (s *HybridStore) Name() string {
 // the local overlay into the shared image and is bounded by syncTimeout; every
 // other verb is a local metadata operation bounded by timeout.
 func (s *HybridStore) commandTimeout(args []string) time.Duration {
-	if len(args) > 0 && args[0] == "sync" {
+	if len(args) > 0 && (args[0] == "sync" || args[0] == "import") {
 		return s.syncTimeout
 	}
 	return s.timeout

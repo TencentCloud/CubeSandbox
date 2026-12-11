@@ -148,7 +148,8 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 	realReq := flowOpts.ReqInfo
 
 	for _, c := range realReq.Containers {
-		if c.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() {
+		if c.GetImage().GetStorageMedia() == cubeimages.ImageStorageMediaType_ext4.String() &&
+			strings.TrimSpace(c.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume]) == "" {
 			specOpts = append(specOpts, e.genPmemOpt(ctx, c.GetImage().GetImage()))
 		}
 	}
