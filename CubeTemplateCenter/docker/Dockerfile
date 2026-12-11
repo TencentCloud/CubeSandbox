@@ -26,6 +26,7 @@ COPY pkgs/cubedb/go.mod pkgs/cubedb/go.sum /pkgs/cubedb/
 COPY Cubelet/go.mod Cubelet/go.sum /Cubelet/
 COPY pkgs/proto/go.mod pkgs/proto/go.sum /pkgs/proto/
 COPY pkgs/sandboxrestart/go.mod /pkgs/sandboxrestart/
+COPY pkgs/rootfsmanifest/go.mod /pkgs/rootfsmanifest/
 COPY pkgs/redisx/go.mod pkgs/redisx/go.sum /pkgs/redisx/
 COPY pkgs/snapshotmode/go.mod /pkgs/snapshotmode/
 COPY pkgs/kernelcmdline/go.mod /pkgs/kernelcmdline/
@@ -39,6 +40,7 @@ COPY pkgs/cubedb/ /pkgs/cubedb/
 COPY Cubelet/ /Cubelet/
 COPY pkgs/proto/ /pkgs/proto/
 COPY pkgs/sandboxrestart/ /pkgs/sandboxrestart/
+COPY pkgs/rootfsmanifest/ /pkgs/rootfsmanifest/
 COPY pkgs/redisx/ /pkgs/redisx/
 COPY pkgs/snapshotmode/ /pkgs/snapshotmode/
 COPY pkgs/kernelcmdline/ /pkgs/kernelcmdline/
