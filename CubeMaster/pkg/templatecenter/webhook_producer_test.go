@@ -75,3 +75,95 @@ func TestBuildStartedCarriesRowBuildMode(t *testing.T) {
 		t.Fatal("build.started was not delivered")
 	}
 }
+
+// awaitEvents collects delivered bodies until every wanted event type has
+// arrived. The two events of one build can be delivered by different workers, so
+// a helper that returns on the first match would drop the other one and then
+// wait for an event that is already gone.
+func awaitEvents(t *testing.T, bodies <-chan []byte, want ...string) map[string]map[string]any {
+	t.Helper()
+	got := make(map[string]map[string]any, len(want))
+	deadline := time.After(20 * time.Second)
+	for len(got) < len(want) {
+		select {
+		case raw := <-bodies:
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(raw, &payload))
+			eventType, _ := payload["type"].(string)
+			for _, expected := range want {
+				if eventType == expected {
+					got[expected] = payload
+				}
+			}
+		case <-deadline:
+			t.Fatalf("delivered %d of %d expected events: %v", len(got), len(want), got)
+		}
+	}
+	return got
+}
+
+// TestSnapshotDeletedCarriesNoError pins the payload contract of the delete
+// event: it fires only when the delete job committed, so there is no error to
+// carry. The producer used to take instance_type/error_message parameters that
+// every caller filled with empty strings, which is how the field table ended up
+// promising a field that could never exist.
+func TestSnapshotDeletedCarriesNoError(t *testing.T) {
+	r, bodies := webhooktest.Runtime(t, webhook.TypeSnapshotDeleted)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	PublishSnapshotDeleted(context.Background(), "snap-1")
+
+	payload := awaitEvents(t, bodies, webhook.TypeSnapshotDeleted)[webhook.TypeSnapshotDeleted]
+	require.Equal(t, "snap-1", payload["snapshot_id"])
+	data, _ := payload["event_data"].(map[string]any)
+	require.NotContains(t, data, "error_message")
+}
+
+// TestRedoFailurePairsWithItsOwnStart covers the pair that the redistribution
+// redo could not produce before: it runs in-process instead of being forwarded,
+// so it announces its own build.started and every persisted FAILED on it closes
+// that start with build.failed. The announcement is recorded on the row, so the
+// resumed path cannot announce the same start twice.
+func TestRedoFailurePairsWithItsOwnStart(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID: "job-redo", TemplateID: "tpl-redo", SourceImageRef: "registry/img:3",
+		InstanceType: "SA2", Operation: JobOperationRedo,
+		Status: JobStatusRunning, Phase: JobPhaseDistributing,
+	}).Error)
+
+	r, bodies := webhooktest.Runtime(t, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildFailed)
+	SetWebhookPublisher(r.Publisher())
+	t.Cleanup(func() { SetWebhookPublisher(nil) })
+
+	PublishTemplateBuildStartedForJob(context.Background(), "job-redo")
+	PublishTemplateBuildStartedForJob(context.Background(), "job-redo")
+	failRedoTemplateImageJob(context.Background(), "job-redo", JobPhaseDistributing,
+		"artifact redistribution failed on all 2 nodes")
+
+	events := awaitEvents(t, bodies, webhook.TypeTemplateBuildStarted, webhook.TypeTemplateBuildFailed)
+
+	startedData, _ := events[webhook.TypeTemplateBuildStarted]["event_data"].(map[string]any)
+	require.Equal(t, "redo:SA2", startedData["build_mode"])
+
+	failedData, _ := events[webhook.TypeTemplateBuildFailed]["event_data"].(map[string]any)
+	require.Equal(t, "redo:SA2", failedData["build_mode"])
+	require.Equal(t, "artifact redistribution failed on all 2 nodes", failedData["error_message"])
+
+	// Still one start for this build after it failed: the row is the record, so
+	// a late report cannot open a second pair.
+	PublishTemplateBuildStartedForJob(context.Background(), "job-redo")
+	select {
+	case raw := <-bodies:
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		t.Fatalf("unexpected duplicate event %v", payload["type"])
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	var row models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", "job-redo").First(&row).Error)
+	require.True(t, row.AnnouncedStarted)
+	require.Equal(t, JobStatusFailed, row.Status)
+}

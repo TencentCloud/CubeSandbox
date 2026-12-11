@@ -1340,7 +1340,7 @@ func runSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string) error {
 		return err
 	}
 	success = true
-	PublishSnapshotDeleted(ctx, snapshotID, "", "")
+	PublishSnapshotDeleted(ctx, snapshotID)
 	return nil
 }
 
