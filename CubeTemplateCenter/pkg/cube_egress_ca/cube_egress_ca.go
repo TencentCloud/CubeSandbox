@@ -320,7 +320,11 @@ func resolveUnderRootfs(rootfsDir, rel string) (string, error) {
 			// Dangling inside the rootfs: missing semantics for the
 			// symlink itself, remainder created at the guest-visible
 			// (rebased) target so callers stay inside the rootfs.
-			return filepath.Join(append([]string{fs}, relParts[i+1:]...)...), nil
+			joined := filepath.Join(append([]string{fs}, relParts[i+1:]...)...)
+			if !containedInRoot(cleanRoot, joined) {
+				return "", fmt.Errorf("symlink resolution escaped the rootfs: %q", rel)
+			}
+			return joined, nil
 		}
 		if err != nil {
 			return "", err

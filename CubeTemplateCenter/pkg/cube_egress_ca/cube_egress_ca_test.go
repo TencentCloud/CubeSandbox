@@ -588,6 +588,34 @@ func TestBakeDanglingSymlinkTreatedAsMissing(t *testing.T) {
 	}
 }
 
+func TestBakeDanglingEtcSymlinkCreatesRebasedDirsWithinRootfs(t *testing.T) {
+	// etc -> /system/etc while the rootfs has no system/ directory: the
+	// link dangles inside the rootfs. This pins the deliberate behaviour:
+	// the bake succeeds, the missing directories are created at the
+	// guest-visible (rebased) location inside the rootfs, and the link
+	// itself is left a symlink.
+	root := t.TempDir()
+	if err := os.Symlink("/system/etc", filepath.Join(root, "etc")); err != nil {
+		t.Fatal(err)
+	}
+
+	caPEM, der := makeCA(t, "Dangling Android Test CA")
+	res, err := Bake(root, caPEM)
+	if err != nil {
+		t.Fatalf("dangling etc -> /system/etc must not fail the bake: %v", err)
+	}
+	if !res.Baked {
+		t.Fatalf("expected Baked=true, got %+v", res)
+	}
+	if info, err := os.Lstat(filepath.Join(root, "etc")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("etc must stay a symlink, info=%+v err=%v", info, err)
+	}
+	seed := filepath.Join(root, "system/etc/ssl/certs/ca-certificates.crt")
+	if !bundleContainsDER([]byte(mustReadFile(t, seed)), der) {
+		t.Fatalf("the bundle must be created at the rebased location inside the rootfs and contain the CA")
+	}
+}
+
 func TestBakeSeedRedirectedIntoRootfsNotHost(t *testing.T) {
 	// etc -> <absolute build-host dir that exists but has no ssl/certs
 	// under it>. The walk rebases the target into the rootfs, so the
