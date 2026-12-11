@@ -46,6 +46,14 @@ impl From<&QosConfig> for CubeQosConfig {
     }
 }
 
+/// Normalize a collected envd annotation without inventing a version when unknown.
+pub(crate) fn envd_version_from_annotation(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 const DENY_ALL_IPV4_CIDR: &str = "0.0.0.0/0";
 const ALLOW_OUT_DOMAIN_REQUIRES_DENY_ALL: &str =
     "When specifying allowed domains in allow_out, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic.";
