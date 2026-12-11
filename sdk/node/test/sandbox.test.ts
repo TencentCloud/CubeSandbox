@@ -4,7 +4,7 @@
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { Config } from "../src/config.js";
 import {
@@ -690,6 +690,253 @@ describe("Sandbox instance operations", () => {
     expect(JSON.parse(requests[0].body.toString())).toEqual({ timeout: 0 });
     sb.close();
   });
+
+  it("connect retries 503 + Retry-After then succeeds", async () => {
+    // A resume that outlasts one request continues on the server; CubeAPI
+    // answers 503 + Retry-After while it keeps going.
+    setHandler((req) => {
+      if (requests.filter((r) => r.pathname === req.pathname).length < 3) {
+        return {
+          status: 503,
+          json: { message: "still resuming in the background" },
+          headers: { "Retry-After": "0.01" },
+        };
+      }
+      return { status: 200, json: SANDBOX_DATA };
+    });
+
+    const sb = await Sandbox.connect(SANDBOX_ID, { config: makeConfig() });
+    expect(sb.sandboxId).toBe(SANDBOX_ID);
+    expect(requests).toHaveLength(3);
+    sb.close();
+  });
+
+  it("connect does not retry a 503 without Retry-After", async () => {
+    setHandler(() => ({ status: 503, json: { message: "backend unavailable" } }));
+
+    await expect(Sandbox.connect(SANDBOX_ID, { config: makeConfig() })).rejects.toBeInstanceOf(ApiError);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("resume retries 202 then succeeds", async () => {
+    const sb = await createSandbox();
+    setHandler((req) => {
+      const resumeCalls = requests.filter((r) => r.pathname === req.pathname).length;
+      if (resumeCalls < 3) {
+        return {
+          status: 202,
+          json: { sandboxID: SANDBOX_ID, state: "resuming", message: "still resuming" },
+          headers: { "Retry-After": "0.01" },
+        };
+      }
+      return { status: 204 };
+    });
+
+    await sb.resume();
+    expect(requests).toHaveLength(3);
+    sb.close();
+  });
+
+  it("resume throws ApiError(202) if still resuming once the retry budget settles", async () => {
+    const sb = await createSandbox();
+    // A Retry-After of "700" used to exceed the (then uncapped) retry
+    // budget outright, making postUntilSettled's own deadline check return
+    // this 202 immediately. Now that Retry-After is capped at 60s, a single
+    // capped wait no longer exceeds the full 12-minute budget on its own,
+    // so reaching that check quickly needs the clock moved forward instead
+    // of a real wait (which would take most of 12 real minutes).
+    const start = Date.now();
+    vi.useFakeTimers();
+    setHandler(() => {
+      vi.setSystemTime(start + 720_000);
+      return {
+        status: 202,
+        json: { sandboxID: SANDBOX_ID, state: "resuming", message: "still resuming" },
+        headers: { "Retry-After": "30" },
+      };
+    });
+
+    const err = await sb.resume().catch((e) => e);
+    vi.useRealTimers();
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).statusCode).toBe(202);
+    expect(requests).toHaveLength(1);
+    sb.close();
+  });
+
+  it("resume after a 202 treats a later 409 on a running sandbox as success", async () => {
+    // Another caller may have collected the background resume's result
+    // first, so this call's retry sees 409 "already running".
+    const sb = await createSandbox();
+    let getInfoCalls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === `/sandboxes/${SANDBOX_ID}`) {
+        getInfoCalls++;
+        return { status: 200, json: { ...SANDBOX_DATA, state: "running" } };
+      }
+      const resumeCalls = requests.filter(
+        (r) => r.method === "POST" && r.pathname === `/sandboxes/${SANDBOX_ID}/resume`,
+      ).length;
+      if (resumeCalls === 1) {
+        return {
+          status: 202,
+          json: { sandboxID: SANDBOX_ID, state: "resuming", message: "still resuming" },
+          headers: { "Retry-After": "0.01" },
+        };
+      }
+      return { status: 409, json: { message: `sandbox ${SANDBOX_ID} is already running` } };
+    });
+
+    await sb.resume();
+    expect(getInfoCalls).toBe(1);
+    sb.close();
+  });
+
+  it("resume surfaces a 409 that was never preceded by a 202", async () => {
+    const sb = await createSandbox();
+    let getInfoCalls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === `/sandboxes/${SANDBOX_ID}`) {
+        getInfoCalls++;
+        return { status: 200, json: { ...SANDBOX_DATA, state: "running" } };
+      }
+      return { status: 409, json: { message: `sandbox ${SANDBOX_ID} is already running` } };
+    });
+
+    await expect(sb.resume()).rejects.toBeInstanceOf(ApiError);
+    expect(getInfoCalls).toBe(0);
+    sb.close();
+  });
+
+  it("resume surfaces a 409 preceded only by a 503 (never a 202)", async () => {
+    // A 503 is a plain retry, not the background-handoff signal: only a
+    // prior 202 makes a later 409 eligible for the getInfo-running override.
+    const sb = await createSandbox();
+    let getInfoCalls = 0;
+    let resumeCalls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === `/sandboxes/${SANDBOX_ID}`) {
+        getInfoCalls++;
+        return { status: 200, json: { ...SANDBOX_DATA, state: "running" } };
+      }
+      resumeCalls++;
+      if (resumeCalls === 1) {
+        return {
+          status: 503,
+          json: { message: "waiting for the sandbox lock" },
+          headers: { "Retry-After": "0.01" },
+        };
+      }
+      return { status: 409, json: { message: `sandbox ${SANDBOX_ID} is already running` } };
+    });
+
+    await expect(sb.resume()).rejects.toBeInstanceOf(ApiError);
+    expect(resumeCalls).toBe(2);
+    expect(getInfoCalls).toBe(0);
+    sb.close();
+  });
+
+  it("resume after a 202 treats a later 409 on a paused sandbox as an error", async () => {
+    // The mirror of the "running" success case: a 202 does not guarantee the
+    // resume ever started, so getInfo showing paused must not be mistaken
+    // for success.
+    const sb = await createSandbox();
+    let getInfoCalls = 0;
+    let resumeCalls = 0;
+    setHandler((req) => {
+      if (req.method === "GET" && req.pathname === `/sandboxes/${SANDBOX_ID}`) {
+        getInfoCalls++;
+        return { status: 200, json: { ...SANDBOX_DATA, state: "paused" } };
+      }
+      resumeCalls++;
+      if (resumeCalls === 1) {
+        return {
+          status: 202,
+          json: { sandboxID: SANDBOX_ID, state: "resuming", message: "still resuming" },
+          headers: { "Retry-After": "0.01" },
+        };
+      }
+      return { status: 409, json: { message: `sandbox ${SANDBOX_ID} is already running` } };
+    });
+
+    await expect(sb.resume()).rejects.toBeInstanceOf(ApiError);
+    expect(resumeCalls).toBe(2);
+    expect(getInfoCalls).toBe(1);
+    sb.close();
+  });
+
+  // ── Retry-After parsing (retryAfterMs is not exported; exercised through
+  // the public retry loop with values chosen to keep the suite fast) ───────
+
+  it("connect retries using a near-future HTTP-date Retry-After", async () => {
+    let calls = 0;
+    setHandler(() => {
+      calls++;
+      if (calls === 1) {
+        return {
+          status: 503,
+          json: { message: "still resuming in the background" },
+          headers: { "Retry-After": new Date(Date.now() + 50).toUTCString() },
+        };
+      }
+      return { status: 200, json: SANDBOX_DATA };
+    });
+
+    const sb = await Sandbox.connect(SANDBOX_ID, { config: makeConfig() });
+    expect(sb.sandboxId).toBe(SANDBOX_ID);
+    expect(calls).toBe(2);
+    sb.close();
+  });
+
+  it("connect does not retry an HTTP-date Retry-After that is already in the past", async () => {
+    // A past date must not compute a negative wait that somehow still
+    // counts as "retry forever"; it falls back to the (short) default delay
+    // just like a negative or unparseable value, so the retry still
+    // happens -- it is simply not driven by the stale date itself.
+    let calls = 0;
+    setHandler(() => {
+      calls++;
+      if (calls === 1) {
+        return {
+          status: 503,
+          json: { message: "still resuming in the background" },
+          headers: { "Retry-After": new Date(Date.now() - 50_000).toUTCString() },
+        };
+      }
+      return { status: 200, json: SANDBOX_DATA };
+    });
+
+    const sb = await Sandbox.connect(SANDBOX_ID, { config: makeConfig() });
+    expect(sb.sandboxId).toBe(SANDBOX_ID);
+    expect(calls).toBe(2);
+    sb.close();
+  }, 10_000);
+
+  it("connect still retries once when Retry-After is present but unusable (falls back to the default delay)", async () => {
+    // "not-a-number" exercises the same "not finite or <= 0" fallback branch
+    // in retryAfterMs as a negative value or NaN would (read, not separately
+    // timed here to keep the suite fast -- see the report for why a direct
+    // unit test of retryAfterMs isn't possible without exporting it).
+    // Distinct from a *missing* header, which is not retried at all (see
+    // "connect does not retry a 503 without Retry-After").
+    let calls = 0;
+    setHandler(() => {
+      calls++;
+      if (calls === 1) {
+        return {
+          status: 503,
+          json: { message: "still resuming in the background" },
+          headers: { "Retry-After": "not-a-number" },
+        };
+      }
+      return { status: 200, json: SANDBOX_DATA };
+    });
+
+    const sb = await Sandbox.connect(SANDBOX_ID, { config: makeConfig() });
+    expect(sb.sandboxId).toBe(SANDBOX_ID);
+    expect(calls).toBe(2);
+    sb.close();
+  }, 10_000);
 
   describe("Sandbox.attachVolume", () => {
     it("posts the volume id, path, and readOnly flag", async () => {

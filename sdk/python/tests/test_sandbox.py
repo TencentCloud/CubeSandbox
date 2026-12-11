@@ -965,6 +965,57 @@ class TestConnect:
             Sandbox.connect(SANDBOX_ID, config=make_config())
         assert "distributionScope" not in m.call_args.kwargs["json"]
 
+    def test_connect_retries_503_with_retry_after_then_succeeds(self):
+        # A resume that outlasts one request continues on the server; CubeAPI
+        # answers 503 + Retry-After while it keeps going.
+        responses = [
+            mock_response({"message": "still resuming in the background"},
+                          status=503, headers={"Retry-After": "1"}),
+            mock_response({"message": "still resuming in the background"},
+                          status=503, headers={"Retry-After": "1"}),
+            mock_response(SANDBOX_DATA),
+        ]
+        with patch("requests.Session.post", side_effect=responses) as m, \
+             patch("time.sleep") as sleep_mock:
+            sb = Sandbox.connect(SANDBOX_ID, config=make_config())
+        assert sb.sandbox_id == SANDBOX_ID
+        assert m.call_count == 3
+        assert sleep_mock.call_count == 2
+        assert sleep_mock.call_args_list[0].args[0] == 1.0
+
+    def test_connect_503_without_retry_after_is_not_retried(self):
+        # A 503 without Retry-After is an ordinary failure, not the
+        # background-resume signal; connect must raise on the first call.
+        with patch("requests.Session.post",
+                   return_value=mock_response({"message": "backend unavailable"}, status=503)) as m, \
+             patch("time.sleep") as sleep_mock:
+            with pytest.raises(ApiError):
+                Sandbox.connect(SANDBOX_ID, config=make_config())
+        assert m.call_count == 1
+        sleep_mock.assert_not_called()
+
+    def test_connect_stops_retrying_once_the_budget_is_spent(self):
+        # The retry budget (patched tiny here) must bound the wait, not retry
+        # forever against a resume that never settles. time.sleep is mocked
+        # (no real delay), so a fake clock must advance in step with it or
+        # the deadline check never observes elapsed time and loops forever.
+        fake_now = [0.0]
+
+        def fake_sleep(seconds):
+            fake_now[0] += seconds
+
+        always_503 = mock_response({"message": "still resuming in the background"},
+                                    status=503, headers={"Retry-After": "1"})
+        with patch("requests.Session.post", return_value=always_503) as m, \
+             patch("time.sleep", side_effect=fake_sleep) as sleep_mock, \
+             patch("time.monotonic", side_effect=lambda: fake_now[0]), \
+             patch("cubesandbox.sandbox.RESUME_RETRY_BUDGET_S", 2.5):
+            with pytest.raises(ApiError):
+                Sandbox.connect(SANDBOX_ID, config=make_config())
+        # ~2.5s budget / 1s waits: a few retries, then stop -- not unbounded.
+        assert 1 < m.call_count <= 4
+        sleep_mock.assert_called()
+
 
 # ── GET /sandboxes ────────────────────────────────────────────────────────────
 
@@ -1460,6 +1511,195 @@ class TestResume:
                           return_value=mock_response({"message": "not found"}, status=404)):
             with pytest.raises(SandboxNotFoundError):
                 sb.resume()
+
+    def test_resume_retries_on_202_then_succeeds(self):
+        # A resume that outlasts one request is answered 202 while it keeps
+        # running on the server; resume() must keep calling until it settles.
+        responses = [
+            mock_response({"sandboxID": SANDBOX_ID, "state": "resuming",
+                           "message": "still resuming"}, status=202, headers={"Retry-After": "1"}),
+            mock_response({"sandboxID": SANDBOX_ID, "state": "resuming",
+                           "message": "still resuming"}, status=202, headers={"Retry-After": "1"}),
+            mock_response(SANDBOX_DATA, status=201),
+        ]
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", side_effect=responses) as m, \
+             patch("time.sleep") as sleep_mock:
+            sb.resume()
+        assert m.call_count == 3
+        assert sleep_mock.call_count == 2
+
+    def test_resume_still_202_at_budget_exhaustion_raises_api_error_202(self):
+        # The retry budget (patched tiny here) must bound the wait: a resume
+        # that never settles must raise ApiError(202), not retry forever.
+        fake_now = [0.0]
+
+        def fake_sleep(seconds):
+            fake_now[0] += seconds
+
+        always_202 = mock_response({"sandboxID": SANDBOX_ID, "state": "resuming",
+                                    "message": "still resuming"}, status=202,
+                                    headers={"Retry-After": "1"})
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", return_value=always_202) as m, \
+             patch("time.sleep", side_effect=fake_sleep), \
+             patch("time.monotonic", side_effect=lambda: fake_now[0]), \
+             patch("cubesandbox.sandbox.RESUME_RETRY_BUDGET_S", 2.5):
+            with pytest.raises(ApiError) as exc_info:
+                sb.resume()
+        assert exc_info.value.status_code == 202
+        assert 1 < m.call_count <= 4
+
+    def test_resume_after_202_then_conflict_with_running_sandbox_returns_none(self):
+        # Another caller may collect the background resume's result first,
+        # so this call's retry sees 409 "already running"; resume() must
+        # check get_info and treat a running sandbox as success.
+        responses = [
+            mock_response({"sandboxID": SANDBOX_ID, "state": "resuming",
+                           "message": "still resuming"}, status=202, headers={"Retry-After": "0.01"}),
+            mock_response({"message": f"sandbox {SANDBOX_ID} is already running"}, status=409),
+        ]
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", side_effect=responses) as post_mock, \
+             patch.object(sb._session, "get",
+                          return_value=mock_response({**SANDBOX_DATA, "state": "running"})) as get_mock, \
+             patch("time.sleep"):
+            assert sb.resume() is None
+        assert post_mock.call_count == 2
+        assert get_mock.call_count == 1
+
+    def test_resume_after_503_then_conflict_is_an_error(self):
+        # A 503 (plain retry, not the background-handoff signal) followed by
+        # 409 must still surface as an error: only a prior 202 makes a later
+        # 409 eligible for the get_info-running override.
+        responses = [
+            mock_response({"message": "waiting for the sandbox lock"}, status=503,
+                          headers={"Retry-After": "0.01"}),
+            mock_response({"message": f"sandbox {SANDBOX_ID} is already running"}, status=409),
+        ]
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", side_effect=responses) as post_mock, \
+             patch.object(sb._session, "get") as get_mock, \
+             patch("time.sleep"):
+            with pytest.raises(ApiError):
+                sb.resume()
+        assert post_mock.call_count == 2
+        get_mock.assert_not_called()
+
+    def test_resume_after_202_then_conflict_with_paused_sandbox_is_an_error(self):
+        # The mirror of the "running" success case: a 202 followed by 409
+        # whose get_info shows the sandbox still paused must surface as an
+        # error, not be swallowed.
+        responses = [
+            mock_response({"sandboxID": SANDBOX_ID, "state": "resuming",
+                           "message": "still resuming"}, status=202, headers={"Retry-After": "0.01"}),
+            mock_response({"message": f"sandbox {SANDBOX_ID} is already running"}, status=409),
+        ]
+        sb = make_sandbox()
+        with patch.object(sb._session, "post", side_effect=responses) as post_mock, \
+             patch.object(sb._session, "get",
+                          return_value=mock_response({**SANDBOX_DATA, "state": "paused"})) as get_mock, \
+             patch("time.sleep"):
+            with pytest.raises(ApiError):
+                sb.resume()
+        assert post_mock.call_count == 2
+        assert get_mock.call_count == 1
+
+
+# ── _retry_after_seconds boundary table ───────────────────────────────────────
+
+class TestRetryAfterSeconds:
+    def test_missing_header_is_final(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        assert _retry_after_seconds(mock_response(status=503)) is None
+
+    def test_503_plain_seconds(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "3"})
+        assert _retry_after_seconds(resp) == 3.0
+
+    def test_503_fractional_seconds(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "0.5"})
+        assert _retry_after_seconds(resp) == 0.5
+
+    def test_503_negative_falls_back_to_default(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "-5"})
+        assert _retry_after_seconds(resp) == 2.0
+
+    def test_503_invalid_token_falls_back_to_default(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "soon"})
+        assert _retry_after_seconds(resp) == 2.0
+
+    def test_503_nan_falls_back_to_default(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "NaN"})
+        assert _retry_after_seconds(resp) == 2.0
+
+    def test_503_huge_value_is_capped(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=503, headers={"Retry-After": "1e9"})
+        assert _retry_after_seconds(resp) == 60.0
+
+    def test_503_http_date_in_the_future(self):
+        import email.utils
+        from cubesandbox.sandbox import _retry_after_seconds
+        future = email.utils.formatdate(time.time() + 10, usegmt=True)
+        resp = mock_response(status=503, headers={"Retry-After": future})
+        seconds = _retry_after_seconds(resp)
+        assert 5.0 < seconds <= 10.0
+
+    def test_503_http_date_in_the_past_falls_back_to_default(self):
+        import email.utils
+        from cubesandbox.sandbox import _retry_after_seconds
+        past = email.utils.formatdate(time.time() - 10, usegmt=True)
+        resp = mock_response(status=503, headers={"Retry-After": past})
+        assert _retry_after_seconds(resp) == 2.0
+
+    def test_202_without_retry_accepted_is_not_final(self):
+        # Without retry_accepted=True a 202 is not this signal at all (used
+        # by connect, which never retries on 202).
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=202, headers={"Retry-After": "1"})
+        assert _retry_after_seconds(resp, retry_accepted=False) is None
+
+    def test_202_with_retry_accepted_is_final(self):
+        from cubesandbox.sandbox import _retry_after_seconds
+        resp = mock_response(status=202, headers={"Retry-After": "1"})
+        assert _retry_after_seconds(resp, retry_accepted=True) == 1.0
+
+
+# ── last-request-timeout truncation ───────────────────────────────────────────
+
+class TestPostUntilSettledTimeoutTruncation:
+    def test_timeout_is_truncated_to_remaining_budget(self):
+        # Each call's timeout must be min(request_timeout, time left in the
+        # retry budget), not the full per-request timeout every time.
+        from cubesandbox.sandbox import _post_until_settled
+
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        seen_timeouts = []
+
+        def send(timeout):
+            seen_timeouts.append(timeout)
+            fake_now[0] += 1.0  # each call "takes" 1s of budget.
+            return mock_response(status=503, headers={"Retry-After": "0.01"})
+
+        with patch("time.monotonic", side_effect=fake_monotonic), \
+             patch("time.sleep", side_effect=lambda s: fake_now.__setitem__(0, fake_now[0] + s)), \
+             patch("cubesandbox.sandbox.RESUME_RETRY_BUDGET_S", 2.5):
+            _post_until_settled(send, 160.0, retry_accepted=False)
+
+        # The budget (2.5s) is far smaller than the per-request timeout
+        # (160s): every call's timeout must be clamped to what's left.
+        assert all(t < 160.0 for t in seen_timeouts)
+        assert seen_timeouts == sorted(seen_timeouts, reverse=True)
 
 
 # ── POST /sandboxes/:id/timeout ───────────────────────────────────────────────
