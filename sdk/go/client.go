@@ -66,6 +66,14 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) Create(ctx context.Context, opts CreateOptions) (*Sandbox, error) {
+	if opts.IdempotencyKey != "" {
+		if !validCreateKey(opts.IdempotencyKey) {
+			return nil, fmt.Errorf("IdempotencyKey must contain 1 to 255 lowercase ASCII letters, digits or hyphens")
+		}
+		if opts.MCP != nil || opts.Extra["mcp"] != nil {
+			return nil, fmt.Errorf("IdempotencyKey cannot be combined with MCP gateway setup")
+		}
+	}
 	payload, err := c.createPayload(opts)
 	if err != nil {
 		return nil, err
@@ -81,7 +89,21 @@ func (c *Client) Create(ctx context.Context, opts CreateOptions) (*Sandbox, erro
 		}
 	}
 	var sandbox Sandbox
-	if len(templates) == 0 {
+	if opts.IdempotencyKey != "" {
+		req, err := c.newRequest(ctx, http.MethodPost, "/sandboxes", payload)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Idempotency-Key", opts.IdempotencyKey)
+		// An old CubeAPI can ignore the key. Disable net/http's implicit
+		// replay of keyed POST bodies after connection failure.
+		req.GetBody = nil
+		client := *c.controlHTTP
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		if err := doJSONRequest(&client, req, &sandbox, http.StatusOK, http.StatusCreated); err != nil {
+			return nil, err
+		}
+	} else if len(templates) == 0 {
 		err = c.doJSON(ctx, http.MethodPost, "/sandboxes", payload, &sandbox, http.StatusOK, http.StatusCreated)
 	}
 	for i, templateID := range templates {
@@ -112,6 +134,19 @@ func (c *Client) Create(ctx context.Context, opts CreateOptions) (*Sandbox, erro
 		}
 	}
 	return &sandbox, nil
+}
+
+func validCreateKey(key string) bool {
+	if len(key) == 0 || len(key) > 255 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		if (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) Connect(ctx context.Context, sandboxID string) (*Sandbox, error) {
@@ -288,6 +323,10 @@ func (c *Client) doJSONWith(httpClient *http.Client, ctx context.Context, method
 		return err
 	}
 
+	return doJSONRequest(httpClient, req, out, okStatuses...)
+}
+
+func doJSONRequest(httpClient *http.Client, req *http.Request, out any, okStatuses ...int) error {
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err

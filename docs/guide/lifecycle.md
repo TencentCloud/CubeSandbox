@@ -280,6 +280,27 @@ When `ratio > 0` and a node lacks free quota at resume time, resume returns **`H
 
 ---
 
+## Retrying sandbox creation
+
+Send an optional `Idempotency-Key` on `POST /sandboxes` or `POST /v2/sandboxes`. Use 1–255 lowercase ASCII letters, digits, or hyphens. Generate one key per intended sandbox and keep the key, endpoint, credential, and effective create parameters when retrying after a timeout or disconnect. CubeMaster compares the normalized create input before resolving the template. Per-call request IDs and JSON object field order do not affect the comparison. Using the same key on the other endpoint conflicts while the record is retained. A request rejected before dispatch leaves the key available.
+
+| HTTP result | `error_code` | Behavior |
+| --- | --- | --- |
+| 201 | | A successful create or replay. The original `sandboxID` is returned for 24 hours after success. |
+| 409 | `idempotency_request_mismatch` | `false`. Use the original request. |
+| 409 | `idempotency_in_progress` | `true`. Retry with the same key and request. |
+| 422 | `idempotency_outcome_unknown` | `false`. The original dispatch may have started a VM. The key stays reserved. |
+| 503 | `idempotency_unavailable` | `true` for a temporary outage or gateway timeout. Retry the original request with the same key. `false` when this deployment lacks support. |
+| 503 | `idempotency_replay_route_missing` | `false`. The private sandbox route is absent. The successful create record stays reserved for the rest of its replay window. |
+
+CubeAPI authorizes every HTTP attempt. Static-key deployments share a scope among users of that key, whether it is sent as Bearer or `X-API-Key`. Callback auth scopes the operation to the approved credential and its header kind because the callback supplies an authorization decision without a stable account ID. Rotating a credential creates a new scope. Replay requires the original scope. Deployments without authentication use a shared anonymous scope and reject keyed private creates. A private replay reads current route and token metadata, including metadata retained on a paused sandbox. A paused sandbox may need to resume before accepting traffic.
+
+Requests with a key reject MCP setup and `secure=false` before dispatch. Omitting `secure` and setting it to `true` use the same create semantics.
+
+The replay window starts when CubeMaster records success. Once the window ends, a confirmed success can be replaced by a new operation. A dispatch with an unknown outcome stays reserved even after 24 hours. An empty node lookup and a missing route cannot establish that a VM never started. If the Master loses the create result before recording confirmed completion, a later retry can still return 422 even when the VM is running.
+
+Apply the database migration and upgrade CubeMaster and every CubeAPI instance serving keyed traffic before relying on retries. A new CubeAPI sends keyed requests to a dedicated Master route and returns 503 when the route is missing. An old CubeAPI ignores the header. Keep the Master endpoint inside the trusted control plane and retain the operation table when rolling back binaries.
+
 ## Next Steps
 
 - [Lifecycle Webhooks](./webhooks.md) — subscribe to sandbox created, resumed, paused, checkpointed, updated, and killed events.
