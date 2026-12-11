@@ -251,6 +251,14 @@ with Sandbox.create(template=new_snap.snapshot_id) as forked:
     assert out.strip() == "v3"
 ```
 
+## 转换到 CubeStor
+
+`xfs` 或 `jfs`（JuiceFS）上的用户快照可以复制到 `cubestor`。新快照的 id 会变，显示名转移到新快照。原来的快照，以及已经从它创建的沙箱，仍留在原后端。其他方向和暂停包不参与转换。JuiceFS 快照的共享副本必须已经是 `remote_status=ready`。
+
+```bash
+cubemastercli snapshot convert --snapshot-id snap-0123456789abcdef012345 --backend cubestor
+```
+
 ## 最佳实践
 
 - **快照不是免费的**。每个快照对应底层的一份完整镜像，记得用完即删，或定期调用 `list_snapshots()` 清理。

@@ -154,3 +154,13 @@ For a low-risk template update:
 5. Keep or delete the old template according to your rollback policy.
 
 Changing an alias does not modify or restart sandboxes that already exist.
+
+## Convert onto CubeStor
+
+An `xfs` or `jfs` (JuiceFS) template can be copied onto `cubestor`. Conversion adds a new template. The previous template and the sandboxes already using it stay on the original backend. Other directions are not supported.
+
+The new template id is different. The alias moves to the new template, so `Sandbox.create(template="python-runtime")` follows the converted template. Callers that stored the old id keep using the old template.
+
+```bash
+cubemastercli tpl convert --template-id python-runtime --backend cubestor
+```

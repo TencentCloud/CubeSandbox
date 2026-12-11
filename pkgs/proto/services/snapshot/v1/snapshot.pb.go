@@ -25,11 +25,171 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type ConvertRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	SourceId      string                 `protobuf:"bytes,2,opt,name=source_id,json=sourceId,proto3" json:"source_id,omitempty"`
+	SourceBackend string                 `protobuf:"bytes,3,opt,name=source_backend,json=sourceBackend,proto3" json:"source_backend,omitempty"`
+	TargetId      string                 `protobuf:"bytes,4,opt,name=target_id,json=targetId,proto3" json:"target_id,omitempty"`
+	TargetBackend string                 `protobuf:"bytes,5,opt,name=target_backend,json=targetBackend,proto3" json:"target_backend,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConvertRequest) Reset() {
+	*x = ConvertRequest{}
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvertRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvertRequest) ProtoMessage() {}
+
+func (x *ConvertRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvertRequest.ProtoReflect.Descriptor instead.
+func (*ConvertRequest) Descriptor() ([]byte, []int) {
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *ConvertRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ConvertRequest) GetSourceId() string {
+	if x != nil {
+		return x.SourceId
+	}
+	return ""
+}
+
+func (x *ConvertRequest) GetSourceBackend() string {
+	if x != nil {
+		return x.SourceBackend
+	}
+	return ""
+}
+
+func (x *ConvertRequest) GetTargetId() string {
+	if x != nil {
+		return x.TargetId
+	}
+	return ""
+}
+
+func (x *ConvertRequest) GetTargetBackend() string {
+	if x != nil {
+		return x.TargetBackend
+	}
+	return ""
+}
+
+type ConvertResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	RequestId       string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	TargetId        string                 `protobuf:"bytes,2,opt,name=target_id,json=targetId,proto3" json:"target_id,omitempty"`
+	TargetBackend   string                 `protobuf:"bytes,3,opt,name=target_backend,json=targetBackend,proto3" json:"target_backend,omitempty"`
+	RootfsSizeBytes uint64                 `protobuf:"varint,4,opt,name=rootfs_size_bytes,json=rootfsSizeBytes,proto3" json:"rootfs_size_bytes,omitempty"`
+	RootfsVol       string                 `protobuf:"bytes,5,opt,name=rootfs_vol,json=rootfsVol,proto3" json:"rootfs_vol,omitempty"`
+	MemoryVol       string                 `protobuf:"bytes,6,opt,name=memory_vol,json=memoryVol,proto3" json:"memory_vol,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ConvertResponse) Reset() {
+	*x = ConvertResponse{}
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConvertResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConvertResponse) ProtoMessage() {}
+
+func (x *ConvertResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConvertResponse.ProtoReflect.Descriptor instead.
+func (*ConvertResponse) Descriptor() ([]byte, []int) {
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ConvertResponse) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ConvertResponse) GetTargetId() string {
+	if x != nil {
+		return x.TargetId
+	}
+	return ""
+}
+
+func (x *ConvertResponse) GetTargetBackend() string {
+	if x != nil {
+		return x.TargetBackend
+	}
+	return ""
+}
+
+func (x *ConvertResponse) GetRootfsSizeBytes() uint64 {
+	if x != nil {
+		return x.RootfsSizeBytes
+	}
+	return 0
+}
+
+func (x *ConvertResponse) GetRootfsVol() string {
+	if x != nil {
+		return x.RootfsVol
+	}
+	return ""
+}
+
+func (x *ConvertResponse) GetMemoryVol() string {
+	if x != nil {
+		return x.MemoryVol
+	}
+	return ""
+}
+
 type StatusRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	RequestId  string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	SnapshotId string                 `protobuf:"bytes,2,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
-	// xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+	// xfs｜jfs｜cubestor｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
 	Backend string `protobuf:"bytes,3,opt,name=backend,proto3" json:"backend,omitempty"`
 	// When > 0, hold the reply until the upload state is ready or failed, or
 	// this many milliseconds pass, so the caller learns of it at once instead
@@ -41,7 +201,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[0]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -53,7 +213,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[0]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -66,7 +226,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{0}
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *StatusRequest) GetRequestId() string {
@@ -115,7 +275,7 @@ type StatusResponse struct {
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[1]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -127,7 +287,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[1]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -140,7 +300,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{1}
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *StatusResponse) GetRequestId() string {
@@ -203,7 +363,7 @@ type StatusQuery struct {
 
 func (x *StatusQuery) Reset() {
 	*x = StatusQuery{}
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[2]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -215,7 +375,7 @@ func (x *StatusQuery) String() string {
 func (*StatusQuery) ProtoMessage() {}
 
 func (x *StatusQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[2]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -228,7 +388,7 @@ func (x *StatusQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusQuery.ProtoReflect.Descriptor instead.
 func (*StatusQuery) Descriptor() ([]byte, []int) {
-	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{2}
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *StatusQuery) GetSnapshotId() string {
@@ -255,7 +415,7 @@ type BatchStatusRequest struct {
 
 func (x *BatchStatusRequest) Reset() {
 	*x = BatchStatusRequest{}
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[3]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -267,7 +427,7 @@ func (x *BatchStatusRequest) String() string {
 func (*BatchStatusRequest) ProtoMessage() {}
 
 func (x *BatchStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[3]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -280,7 +440,7 @@ func (x *BatchStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchStatusRequest.ProtoReflect.Descriptor instead.
 func (*BatchStatusRequest) Descriptor() ([]byte, []int) {
-	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{3}
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *BatchStatusRequest) GetRequestId() string {
@@ -307,7 +467,7 @@ type BatchStatusResponse struct {
 
 func (x *BatchStatusResponse) Reset() {
 	*x = BatchStatusResponse{}
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[4]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -319,7 +479,7 @@ func (x *BatchStatusResponse) String() string {
 func (*BatchStatusResponse) ProtoMessage() {}
 
 func (x *BatchStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[4]
+	mi := &file_services_snapshot_v1_snapshot_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -332,7 +492,7 @@ func (x *BatchStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchStatusResponse.ProtoReflect.Descriptor instead.
 func (*BatchStatusResponse) Descriptor() ([]byte, []int) {
-	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{4}
+	return file_services_snapshot_v1_snapshot_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *BatchStatusResponse) GetRequestId() string {
@@ -353,7 +513,24 @@ var File_services_snapshot_v1_snapshot_proto protoreflect.FileDescriptor
 
 const file_services_snapshot_v1_snapshot_proto_rawDesc = "" +
 	"\n" +
-	"#services/snapshot/v1/snapshot.proto\x12\x1ccubelet.services.snapshot.v1\"\x8d\x01\n" +
+	"#services/snapshot/v1/snapshot.proto\x12\x1ccubelet.services.snapshot.v1\"\xb7\x01\n" +
+	"\x0eConvertRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tsource_id\x18\x02 \x01(\tR\bsourceId\x12%\n" +
+	"\x0esource_backend\x18\x03 \x01(\tR\rsourceBackend\x12\x1b\n" +
+	"\ttarget_id\x18\x04 \x01(\tR\btargetId\x12%\n" +
+	"\x0etarget_backend\x18\x05 \x01(\tR\rtargetBackend\"\xde\x01\n" +
+	"\x0fConvertResponse\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1b\n" +
+	"\ttarget_id\x18\x02 \x01(\tR\btargetId\x12%\n" +
+	"\x0etarget_backend\x18\x03 \x01(\tR\rtargetBackend\x12*\n" +
+	"\x11rootfs_size_bytes\x18\x04 \x01(\x04R\x0frootfsSizeBytes\x12\x1d\n" +
+	"\n" +
+	"rootfs_vol\x18\x05 \x01(\tR\trootfsVol\x12\x1d\n" +
+	"\n" +
+	"memory_vol\x18\x06 \x01(\tR\tmemoryVol\"\x8d\x01\n" +
 	"\rStatusRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1f\n" +
@@ -382,10 +559,11 @@ const file_services_snapshot_v1_snapshot_proto_rawDesc = "" +
 	"\x13BatchStatusResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12B\n" +
-	"\x05items\x18\x02 \x03(\v2,.cubelet.services.snapshot.v1.StatusResponseR\x05items2\xe3\x01\n" +
+	"\x05items\x18\x02 \x03(\v2,.cubelet.services.snapshot.v1.StatusResponseR\x05items2\xcb\x02\n" +
 	"\bSnapshot\x12c\n" +
 	"\x06Status\x12+.cubelet.services.snapshot.v1.StatusRequest\x1a,.cubelet.services.snapshot.v1.StatusResponse\x12r\n" +
-	"\vBatchStatus\x120.cubelet.services.snapshot.v1.BatchStatusRequest\x1a1.cubelet.services.snapshot.v1.BatchStatusResponseBNZLgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1;snapshotb\x06proto3"
+	"\vBatchStatus\x120.cubelet.services.snapshot.v1.BatchStatusRequest\x1a1.cubelet.services.snapshot.v1.BatchStatusResponse\x12f\n" +
+	"\aConvert\x12,.cubelet.services.snapshot.v1.ConvertRequest\x1a-.cubelet.services.snapshot.v1.ConvertResponseBNZLgithub.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1;snapshotb\x06proto3"
 
 var (
 	file_services_snapshot_v1_snapshot_proto_rawDescOnce sync.Once
@@ -399,23 +577,27 @@ func file_services_snapshot_v1_snapshot_proto_rawDescGZIP() []byte {
 	return file_services_snapshot_v1_snapshot_proto_rawDescData
 }
 
-var file_services_snapshot_v1_snapshot_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_services_snapshot_v1_snapshot_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_services_snapshot_v1_snapshot_proto_goTypes = []any{
-	(*StatusRequest)(nil),       // 0: cubelet.services.snapshot.v1.StatusRequest
-	(*StatusResponse)(nil),      // 1: cubelet.services.snapshot.v1.StatusResponse
-	(*StatusQuery)(nil),         // 2: cubelet.services.snapshot.v1.StatusQuery
-	(*BatchStatusRequest)(nil),  // 3: cubelet.services.snapshot.v1.BatchStatusRequest
-	(*BatchStatusResponse)(nil), // 4: cubelet.services.snapshot.v1.BatchStatusResponse
+	(*ConvertRequest)(nil),      // 0: cubelet.services.snapshot.v1.ConvertRequest
+	(*ConvertResponse)(nil),     // 1: cubelet.services.snapshot.v1.ConvertResponse
+	(*StatusRequest)(nil),       // 2: cubelet.services.snapshot.v1.StatusRequest
+	(*StatusResponse)(nil),      // 3: cubelet.services.snapshot.v1.StatusResponse
+	(*StatusQuery)(nil),         // 4: cubelet.services.snapshot.v1.StatusQuery
+	(*BatchStatusRequest)(nil),  // 5: cubelet.services.snapshot.v1.BatchStatusRequest
+	(*BatchStatusResponse)(nil), // 6: cubelet.services.snapshot.v1.BatchStatusResponse
 }
 var file_services_snapshot_v1_snapshot_proto_depIdxs = []int32{
-	2, // 0: cubelet.services.snapshot.v1.BatchStatusRequest.items:type_name -> cubelet.services.snapshot.v1.StatusQuery
-	1, // 1: cubelet.services.snapshot.v1.BatchStatusResponse.items:type_name -> cubelet.services.snapshot.v1.StatusResponse
-	0, // 2: cubelet.services.snapshot.v1.Snapshot.Status:input_type -> cubelet.services.snapshot.v1.StatusRequest
-	3, // 3: cubelet.services.snapshot.v1.Snapshot.BatchStatus:input_type -> cubelet.services.snapshot.v1.BatchStatusRequest
-	1, // 4: cubelet.services.snapshot.v1.Snapshot.Status:output_type -> cubelet.services.snapshot.v1.StatusResponse
-	4, // 5: cubelet.services.snapshot.v1.Snapshot.BatchStatus:output_type -> cubelet.services.snapshot.v1.BatchStatusResponse
-	4, // [4:6] is the sub-list for method output_type
-	2, // [2:4] is the sub-list for method input_type
+	4, // 0: cubelet.services.snapshot.v1.BatchStatusRequest.items:type_name -> cubelet.services.snapshot.v1.StatusQuery
+	3, // 1: cubelet.services.snapshot.v1.BatchStatusResponse.items:type_name -> cubelet.services.snapshot.v1.StatusResponse
+	2, // 2: cubelet.services.snapshot.v1.Snapshot.Status:input_type -> cubelet.services.snapshot.v1.StatusRequest
+	5, // 3: cubelet.services.snapshot.v1.Snapshot.BatchStatus:input_type -> cubelet.services.snapshot.v1.BatchStatusRequest
+	0, // 4: cubelet.services.snapshot.v1.Snapshot.Convert:input_type -> cubelet.services.snapshot.v1.ConvertRequest
+	3, // 5: cubelet.services.snapshot.v1.Snapshot.Status:output_type -> cubelet.services.snapshot.v1.StatusResponse
+	6, // 6: cubelet.services.snapshot.v1.Snapshot.BatchStatus:output_type -> cubelet.services.snapshot.v1.BatchStatusResponse
+	1, // 7: cubelet.services.snapshot.v1.Snapshot.Convert:output_type -> cubelet.services.snapshot.v1.ConvertResponse
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -432,7 +614,7 @@ func file_services_snapshot_v1_snapshot_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_snapshot_v1_snapshot_proto_rawDesc), len(file_services_snapshot_v1_snapshot_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

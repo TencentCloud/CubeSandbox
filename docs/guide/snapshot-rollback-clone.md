@@ -274,6 +274,14 @@ with Sandbox.create(template=new_snap.snapshot_id) as forked:
     assert out.strip() == "v3"
 ```
 
+## Convert onto CubeStor
+
+An `xfs` or `jfs` (JuiceFS) user snapshot can be copied onto `cubestor`. The new snapshot id is different. The display name moves to the new snapshot. The previous snapshot and any sandbox created from it stay on the original backend. Other directions, and pause packages, are not converted. A JuiceFS snapshot's shared copy must already be `remote_status=ready`.
+
+```bash
+cubemastercli snapshot convert --snapshot-id snap-0123456789abcdef012345 --backend cubestor
+```
+
 ## Best practices
 
 - **Snapshots are not free.** Each snapshot corresponds to a full image in persistent storage. Delete snapshots when they are no longer needed, or run `list_snapshots()` periodically to clean up.

@@ -17,12 +17,32 @@ option go_package = "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/sna
 service Snapshot {
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc BatchStatus(BatchStatusRequest) returns (BatchStatusResponse);
+  // Convert copies one template or user snapshot onto another CoW backend.
+  // The caller allocates target_id. Source objects are left in place.
+  rpc Convert(ConvertRequest) returns (ConvertResponse);
+}
+
+message ConvertRequest {
+  string request_id = 1;
+  string source_id = 2;
+  string source_backend = 3;
+  string target_id = 4;
+  string target_backend = 5;
+}
+
+message ConvertResponse {
+  string request_id = 1;
+  string target_id = 2;
+  string target_backend = 3;
+  uint64 rootfs_size_bytes = 4;
+  string rootfs_vol = 5;
+  string memory_vol = 6;
 }
 
 message StatusRequest {
   string request_id = 1;
   string snapshot_id = 2;
-  // xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+  // xfs｜jfs｜cubestor｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
   string backend = 3;
   // When > 0, hold the reply until the upload state is ready or failed, or
   // this many milliseconds pass, so the caller learns of it at once instead

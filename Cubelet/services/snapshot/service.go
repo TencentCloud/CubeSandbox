@@ -12,6 +12,8 @@ import (
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -162,4 +164,23 @@ func unsetStatus(requestID, snapshotID, backend, message string) *api.StatusResp
 
 func normalizeStatusBackend(raw string) (string, error) {
 	return cow.NormalizeBackend(raw)
+}
+
+// Convert copies a template or user snapshot onto another CoW backend.
+func (s *service) Convert(ctx context.Context, req *api.ConvertRequest) (*api.ConvertResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	entry, err := storage.ConvertPackage(ctx, req.GetSourceBackend(), req.GetSourceId(), req.GetTargetBackend(), req.GetTargetId())
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "convert package: %v", err)
+	}
+	return &api.ConvertResponse{
+		RequestId:       req.GetRequestId(),
+		TargetId:        entry.SnapshotID,
+		TargetBackend:   entry.Backend,
+		RootfsSizeBytes: entry.RootfsSizeBytes,
+		RootfsVol:       entry.RootfsVol,
+		MemoryVol:       entry.MemoryVol,
+	}, nil
 }
