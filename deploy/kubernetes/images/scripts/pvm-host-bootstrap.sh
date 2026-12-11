@@ -15,8 +15,7 @@ STATE_DIR="${STATE_DIR:-/var/lib/cube-node-bootstrap}"
 # Match the PVM RPM and DEB release suffixes without accepting unrelated
 # CubeSandbox kernels (for example a guest or bare-metal build).
 DESIRED_KERNEL_PATTERN="${DESIRED_KERNEL_PATTERN:-cubesandbox\.\(oc9\|pvm\.host\)}"
-# RPM_PATH is the kernel-core package. Install it with the matching kernel
-# meta-package, modules, devel, and headers packages.
+# RPM_PATH is the kernel-core package; devel/headers are optional.
 RPM_PATH="${PVM_KERNEL_RPM_PATH:-/artifacts/kernel-pvm-host.rpm}"
 META_RPM_PATH="${PVM_KERNEL_META_RPM_PATH:-/artifacts/kernel-pvm-host-meta.rpm}"
 MODULES_RPM_PATH="${PVM_KERNEL_MODULES_RPM_PATH:-/artifacts/kernel-pvm-host-modules.rpm}"
@@ -35,6 +34,13 @@ case "$UPGRADE_POLICY" in
   IfAbsent|Always) ;;
   *) fail "unsupported PVM_KERNEL_UPGRADE_POLICY=${UPGRADE_POLICY} (expected IfAbsent or Always)" ;;
 esac
+# Kernel dev packages are optional and off by default.
+DEV_PACKAGES_ENABLED="${PVM_KERNEL_DEV_PACKAGES_ENABLED:-false}"
+case "$DEV_PACKAGES_ENABLED" in
+  true|false) ;;
+  *) fail "unsupported PVM_KERNEL_DEV_PACKAGES_ENABLED=${DEV_PACKAGES_ENABLED} (expected true or false)" ;;
+esac
+dev_packages_enabled() { [ "$DEV_PACKAGES_ENABLED" = "true" ]; }
 KERNEL_BOOT_ARGS="${KERNEL_BOOT_ARGS:-${PVM_KERNEL_BOOT_ARGS:-}}"
 REBOOT_ENABLED="${REBOOT_ENABLED:-true}"
 REBOOT_MAX_COUNT="${REBOOT_MAX_COUNT:-1}"
@@ -199,13 +205,17 @@ stage_packages() {
   if [ -n "$RPM_URL" ]; then
     META_RPM_URL="$(require_derived_url "$META_RPM_URL" kernel)" || exit 1
     MODULES_RPM_URL="$(require_derived_url "$MODULES_RPM_URL" kernel-modules)" || exit 1
-    DEVEL_RPM_URL="$(require_derived_url "$DEVEL_RPM_URL" kernel-devel)" || exit 1
-    HEADERS_RPM_URL="$(require_derived_url "$HEADERS_RPM_URL" kernel-headers)" || exit 1
     download_package "$RPM_URL" "$RPM_PATH" "kernel-core rpm"
     download_package "$META_RPM_URL" "$META_RPM_PATH" "kernel meta rpm"
     download_package "$MODULES_RPM_URL" "$MODULES_RPM_PATH" "kernel-modules rpm"
-    download_package "$DEVEL_RPM_URL" "$DEVEL_RPM_PATH" "kernel-devel rpm"
-    download_package "$HEADERS_RPM_URL" "$HEADERS_RPM_PATH" "kernel-headers rpm"
+    if dev_packages_enabled; then
+      DEVEL_RPM_URL="$(require_derived_url "$DEVEL_RPM_URL" kernel-devel)" || exit 1
+      HEADERS_RPM_URL="$(require_derived_url "$HEADERS_RPM_URL" kernel-headers)" || exit 1
+      download_package "$DEVEL_RPM_URL" "$DEVEL_RPM_PATH" "kernel-devel rpm"
+      download_package "$HEADERS_RPM_URL" "$HEADERS_RPM_PATH" "kernel-headers rpm"
+    else
+      log "PVM host kernel dev packages disabled; skipping kernel-devel and kernel-headers"
+    fi
     if [ -z "$DEB_URL" ]; then
       log "download mode requested RPM URLs; ignoring baked DEB"
       DEB_PATH=""
@@ -260,8 +270,10 @@ install_kernel() {
     copy_rpm_to_host "$RPM_PATH" cube-pvm-host-kernel.rpm
     copy_rpm_to_host "$META_RPM_PATH" cube-pvm-host-kernel-meta.rpm
     copy_rpm_to_host "$MODULES_RPM_PATH" cube-pvm-host-kernel-modules.rpm
-    copy_rpm_to_host "$DEVEL_RPM_PATH" cube-pvm-host-kernel-devel.rpm
-    copy_rpm_to_host "$HEADERS_RPM_PATH" cube-pvm-host-kernel-headers.rpm
+    if dev_packages_enabled; then
+      copy_rpm_to_host "$DEVEL_RPM_PATH" cube-pvm-host-kernel-devel.rpm
+      copy_rpm_to_host "$HEADERS_RPM_PATH" cube-pvm-host-kernel-headers.rpm
+    fi
     core_file=/tmp/cube-pvm-host-kernel.rpm
     meta_file=/tmp/cube-pvm-host-kernel-meta.rpm
     modules_file=/tmp/cube-pvm-host-kernel-modules.rpm
@@ -270,13 +282,25 @@ install_kernel() {
     TARGET_KERNEL_RELEASE="$(rpm_kernel_release "$core_file" || true)"
     [ -n "$TARGET_KERNEL_RELEASE" ] || fail "failed to read kernel release from ${RPM_PATH}"
     log "installing PVM host kernel release ${TARGET_KERNEL_RELEASE}"
+    installonly_files="${core_file} ${meta_file} ${modules_file}"
+    if dev_packages_enabled; then
+      installonly_files="${installonly_files} ${devel_file}"
+    else
+      log "PVM host kernel dev packages disabled; installing kernel core/meta/modules only"
+    fi
     # dnf honors installonly and keeps the previous kernel. Without dnf, -i
     # installs the installonly set and -U replaces only kernel-headers.
     if host_sh 'command -v dnf >/dev/null 2>&1'; then
-      host_sh "dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3 ${core_file} ${meta_file} ${modules_file} ${devel_file} ${headers_file}"
+      if dev_packages_enabled; then
+        host_sh "dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3 ${installonly_files} ${headers_file}"
+      else
+        host_sh "dnf install -y --nogpgcheck --disablerepo='*' --setopt=installonly_limit=3 ${installonly_files}"
+      fi
     else
-      host_sh "rpm -ivh --oldpackage --replacepkgs ${core_file} ${meta_file} ${modules_file} ${devel_file}"
-      host_sh "rpm -Uvh --oldpackage --replacepkgs ${headers_file}"
+      host_sh "rpm -ivh --oldpackage --replacepkgs ${installonly_files}"
+      if dev_packages_enabled; then
+        host_sh "rpm -Uvh --oldpackage --replacepkgs ${headers_file}"
+      fi
     fi
   elif [ -n "$DEB_PATH" ] && [ -f "$DEB_PATH" ]; then
     log "installing PVM host kernel deb from ${DEB_PATH}"

@@ -467,6 +467,7 @@ externalControlPlane:
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap（可能重启节点） |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | PVM 未就绪时使用 Node NoSchedule 污点硬门闩 |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | 当前 `kvm_pvm` 不支持 host KPTI |
+| `bootstrap.pvmHostKernel.package.installDevPackages` | `false` | 是否安装宿主内核 dev 包（`kernel-devel`/`kernel-headers`）；仅在需要编译外部模块时打开 |
 | `bootstrap.nodeInit.*` | 多项 | 预检、XFS、KVM、CIDR |
 | `mysql.host` / `redis.host` | `""` | 非空则用第三方 |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 配置来源：都为空且 `minio.enabled=true` 时由内置 MinIO 自动填充；显式设置任一值需 `minio.enabled=false`（二选一，互斥） |
