@@ -220,6 +220,20 @@ function _M.finish_current_request(status_override)
     end
 end
 
+function _M.inc_route_cache(result)
+    if not _M.enabled() or not result then
+        return
+    end
+    incr("route_cache|" .. result, 1)
+end
+
+function _M.inc_redis_error()
+    if not _M.enabled() then
+        return
+    end
+    incr("redis_errors", 1)
+end
+
 function _M.render_prometheus()
     local d = dict()
     local out = {}
@@ -246,6 +260,20 @@ function _M.render_prometheus()
                 escape_label_value(route), tostring(value)))
         end
     end
+
+    table.insert(out, "# HELP cube_proxy_route_cache_total CubeProxy route cache lookups by result")
+    table.insert(out, "# TYPE cube_proxy_route_cache_total counter")
+    for _, key in ipairs(keys) do
+        local kind, result = parse_key(key)
+        if kind == "route_cache" then
+            table.insert(out, string.format('cube_proxy_route_cache_total{result="%s"} %s',
+                escape_label_value(result), tostring(d:get(key) or 0)))
+        end
+    end
+
+    table.insert(out, "# HELP cube_proxy_redis_errors_total CubeProxy Redis lookup errors")
+    table.insert(out, "# TYPE cube_proxy_redis_errors_total counter")
+    table.insert(out, string.format('cube_proxy_redis_errors_total %s', tostring(d:get("redis_errors") or 0)))
 
     table.insert(out, "# HELP cube_proxy_upstream_response_seconds Time in seconds until the sandbox starts responding, by route, method and result")
     table.insert(out, "# TYPE cube_proxy_upstream_response_seconds histogram")
