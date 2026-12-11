@@ -29,7 +29,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	errorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
@@ -42,7 +44,12 @@ func EnsurePmemFile(ctx context.Context, instanceType, imageRef string) error {
 	return ensureArtifactRuntimeFiles(ctx, instanceType, imageRef)
 }
 
-// EnsurePmemRootfs ensures the ext4 rootfs artifact exists locally.
+// EnsurePmemRootfs ensures the ext4 rootfs artifact exists locally. When this
+// node cannot obtain a missing artifact (transfer error, 5xx, digest mismatch,
+// disk full), the error carries ErrorCode_RootfsUnavailable (see
+// IsRootfsUnavailable): another node may still succeed, so the scheduler
+// should try one. A failure every node would hit (no source in the spec, the
+// source answers 404 or 410) and a caller that gave up stay plain errors.
 func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error {
 	if instanceType == "" || imageRef == "" {
 		return fmt.Errorf("instanceType or imageRef is empty")
@@ -73,17 +80,57 @@ func EnsurePmemRootfs(ctx context.Context, instanceType, imageRef string) error 
 			return fmt.Errorf("pmem file %s not exist", imagePath)
 		}
 		if err := tryDownloadPmemFile(ctx, imagePath, spec); err != nil {
-			return fmt.Errorf("pmem file %s not exist and download failed: %v", imagePath, err)
+			if ctx.Err() != nil || artifactUnobtainable(err) {
+				// The caller gave up, or no node can fetch this artifact:
+				// neither says anything about this node.
+				return fmt.Errorf("pmem file %s not exist and download failed: %v", imagePath, err)
+			}
+			return rootfsUnavailable("pmem file %s not exist and download failed: %v", imagePath, err)
 		}
 		exist, err = utils.FileExistAndValid(imagePath)
 		if err != nil {
-			return fmt.Errorf("downloaded pmem file %s validation failed: %v", imagePath, err)
+			return rootfsUnavailable("downloaded pmem file %s validation failed: %v", imagePath, err)
 		}
 		if !exist {
-			return fmt.Errorf("downloaded pmem file %s not exist", imagePath)
+			return rootfsUnavailable("downloaded pmem file %s not exist", imagePath)
 		}
 	}
 	return nil
+}
+
+// rootfsUnavailable reports a rootfs this node could not obtain. The message
+// is unchanged from the plain error it replaces.
+func rootfsUnavailable(format string, a ...any) error {
+	return ret.Errorf(errorcode.ErrorCode_RootfsUnavailable, format, a...)
+}
+
+// IsRootfsUnavailable reports whether err, or any error it wraps, carries
+// ErrorCode_RootfsUnavailable.
+func IsRootfsUnavailable(err error) bool {
+	var coded *ret.Error
+	return errors.As(err, &coded) && coded.GRPCStatus().Code() == errorcode.ErrorCode_RootfsUnavailable
+}
+
+var (
+	errNoSpecAnnotations = errors.New("image spec annotations are empty")
+	errNoDownloadURL     = errors.New("artifact download url is empty")
+)
+
+// downloadStatusError is a non-success HTTP answer from an artifact source.
+type downloadStatusError struct{ status int }
+
+func (e *downloadStatusError) Error() string {
+	return fmt.Sprintf("download status code %d", e.status)
+}
+
+// artifactUnobtainable reports a download failure every node would hit: the
+// spec names no source, or the source says the object does not exist.
+func artifactUnobtainable(err error) bool {
+	if errors.Is(err, errNoSpecAnnotations) || errors.Is(err, errNoDownloadURL) {
+		return true
+	}
+	var status *downloadStatusError
+	return errors.As(err, &status) && (status.status == http.StatusNotFound || status.status == http.StatusGone)
 }
 
 // directDownloadIdleTimeout aborts a direct download whose body stops
@@ -150,11 +197,11 @@ func (b *idleTimeoutBody) Close() error {
 
 func tryDownloadPmemFile(ctx context.Context, imagePath string, spec *cubeimages.ImageSpec) error {
 	if spec == nil || spec.Annotations == nil {
-		return fmt.Errorf("image spec annotations are empty")
+		return errNoSpecAnnotations
 	}
 	downloadURL := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactURL])
 	if downloadURL == "" {
-		return fmt.Errorf("artifact download url is empty")
+		return errNoDownloadURL
 	}
 	downloadURL = rewriteDownloadHost(downloadURL, cubeMasterHTTPAddr())
 	expectedSHA := strings.TrimSpace(spec.Annotations[constants.MasterAnnotationRootfsArtifactSHA256])
@@ -247,7 +294,7 @@ func downloadArtifact(ctx context.Context, client *http.Client, imagePath, downl
 		// Full body: no partial, or the server ignored Range.
 	default:
 		resp.Body.Close()
-		return fmt.Errorf("download status code %d", resp.StatusCode)
+		return &downloadStatusError{status: resp.StatusCode}
 	}
 	if restart {
 		// The answer is not a suffix of the partial we hold. Re-fetch
@@ -260,7 +307,7 @@ func downloadArtifact(ctx context.Context, client *http.Client, imagePath, downl
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return fmt.Errorf("download status code %d", resp.StatusCode)
+			return &downloadStatusError{status: resp.StatusCode}
 		}
 	}
 	defer resp.Body.Close()

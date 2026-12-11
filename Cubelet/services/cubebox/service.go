@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"k8s.io/utils/clock"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/server/images/ext4image"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/runc"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/resourcesource"
@@ -395,7 +396,13 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		ExtInfo:   map[string][]byte{},
 	}
 	var createInfo *workflow.CreateContext
+	// Set when this node could not prepare the rootfs. The ret code is then
+	// RootfsUnavailable, or NoSpaceLeftOnDevice when the disk filled up.
+	rootfsUnavailable := false
 	defer func() {
+		if rootfsUnavailable && !ret.IsSuccessCode(rsp.GetRet().GetRetCode()) {
+			rsp.ExtInfo[cubebox.ExtResumeRootfsUnavailable] = []byte("true")
+		}
 		if ret.IsSuccessCode(rsp.GetRet().GetRetCode()) || string(rsp.ExtInfo[cubebox.ExtVolumeCreateReportFailed]) == "true" {
 			return
 		}
@@ -404,8 +411,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			if events := marshalVolumeRefEvents(createInfo.PluginVolumeRollback); events != nil {
 				rsp.ExtInfo[constants.CubeExtVolumeRefEvents] = events
 			}
-		} else if (createInfo == nil || !createInfo.PluginVolumeAttachAttempted) &&
-			(req.GetAnnotations()[cubebox.AnnotationPluginVolumeSources] != "" || resumeFromPauseSandboxID(req) != "") {
+		} else if (createInfo == nil || !createInfo.PluginVolumeAttachAttempted) && reportsPluginVolumeAttach(req) {
 			rsp.ExtInfo[cubebox.ExtVolumeAttachNotStarted] = []byte("true")
 		}
 	}()
@@ -592,6 +598,16 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			return rsp, nil
 		}
 		defer release()
+		if err := ensureRootfsBeforeVolumeAttach(ctx, req); err != nil {
+			rerr, _ := ret.FromError(err)
+			rsp.Ret.RetMsg = rerr.Message()
+			rsp.Ret.RetCode = rerr.Code()
+			rootfsUnavailable = ext4image.IsRootfsUnavailable(err)
+			if noSpaceLeft(rsp.Ret.RetMsg) {
+				rsp.Ret.RetCode = errorcode.ErrorCode_NoSpaceLeftOnDevice
+			}
+			return rsp, nil
+		}
 	}
 	s.cubeboxMgr.armPausedTombstone(ctx, req, createInfo)
 	ctx = workflow.WithCreateContext(ctx, createInfo)
@@ -627,6 +643,12 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	err, _ := ret.FromError(createErr)
 	rsp.Ret.RetMsg = err.Message()
 	rsp.Ret.RetCode = err.Code()
+	// The images step wraps the coded rootfs error; surface the code so the
+	// scheduler can try another node.
+	rootfsUnavailable = ext4image.IsRootfsUnavailable(createErr)
+	if rootfsUnavailable {
+		rsp.Ret.RetCode = errorcode.ErrorCode_RootfsUnavailable
+	}
 	if ret.IsSuccessCode(rsp.GetRet().GetRetCode()) {
 		if err := setCreateVolumeRefEvents(rsp, ns, createInfo); err != nil {
 			log.G(ctx).Errorf("create volume reference report: %v", err)
@@ -635,8 +657,10 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			rsp.ExtInfo[cubebox.ExtVolumeCreateReportFailed] = []byte("true")
 		}
 	}
-	if strings.Contains(rsp.Ret.RetMsg, "no space left") ||
-		strings.Contains(rsp.Ret.RetMsg, "No space left") {
+	// This also covers a rootfs download that filled the disk: Masters that
+	// predate RootfsUnavailable already move NoSpaceLeftOnDevice to another
+	// node, and ExtResumeRootfsUnavailable still marks it for the resume loop.
+	if noSpaceLeft(rsp.Ret.RetMsg) {
 		rsp.Ret.RetCode = errorcode.ErrorCode_NoSpaceLeftOnDevice
 	}
 
